@@ -19,6 +19,13 @@
 .prism-knowledge__header > strong {
   margin-right: auto;
 }
+.prism-knowledge__navigation {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+}
 .prism-knowledge__header > span {
   font:
     12px ui-monospace,
@@ -126,6 +133,10 @@
 .prism-knowledge__relation {
   border-style: dashed;
 }
+.prism-knowledge__node[data-unresolved] {
+  border-style: dotted;
+  border-width: 2px;
+}
 .prism-knowledge__node.is-selected {
   border-color: var(--prism-graph-accent);
   background: var(--prism-graph-hover);
@@ -149,6 +160,7 @@
 .prism-knowledge__details {
   border-top: var(--prism-border-width, 1px) solid var(--prism-graph-border);
   padding: 20px;
+  overflow-wrap: anywhere;
 }
 .prism-knowledge__details h3 {
   margin: 0 0 12px;
@@ -156,9 +168,13 @@
 }
 .prism-knowledge__ports {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 20px;
   font-size: var(--prism-type-ui, 0.875rem);
+}
+.prism-knowledge__ports button {
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 @media (max-width: 700px) {
   .prism-knowledge__index {
@@ -169,7 +185,7 @@
     max-height: 150px;
   }
   .prism-knowledge__ports {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .prism-knowledge__canvas {
     max-height: 420px;
@@ -180,7 +196,8 @@
   max-height: 560px;
 }
 
-.prism-knowledge__canvas:focus-visible {
+.prism-knowledge__canvas:focus-visible,
+.prism-knowledge__navigation:focus-visible {
   outline: var(--prism-focus-width, 2px) solid var(--prism-graph-accent);
   outline-offset: -2px;
 }

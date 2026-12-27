@@ -203,6 +203,64 @@ until its ID returns, while an uncontrolled selection clears on removal.
 Changing the visible neighbourhood, index mode or dialog keeps the view.
 Use the fit button to reframe it explicitly.
 
+For nested maps, spread `useKnowledgeNavigation` onto `KnowledgeGraph`.
+Supply a provider that authorizes each request, respects `signal` and uses
+`visibleBudget` to choose a neighbourhood. An entity or relation with a
+`subgraph` destination offers **Open subgraph**. **Load neighbourhood**
+requests a new projection around the selected object in the same graph.
+Each visit records its graph ID, request focus, current selection and
+viewport. Back and Forward fetch fresh data. Selecting, panning and zooming
+within a loaded view stay local.
+
+The map draws at most `visibleBudget` nodes and twice as many edges.
+Each input or output counts separately, including repeated references to the
+same entity. A relation that exceeds either limit is omitted as a whole.
+Select it in the index to read every port in order. The input and output
+lists each show up to 50 entries per page, or fewer when the node budget
+is smaller.
+
+```tsx
+import {
+  KnowledgeGraph,
+  useKnowledgeNavigation,
+  type KnowledgeGraphData,
+  type KnowledgeNeighborhoodRequest,
+} from '@omnitron-dev/prism/components/knowledge-graph';
+
+const overview: KnowledgeGraphData = {
+  entities: [{
+    id: 'claim', kind: 'claim', label: 'Convergence',
+    subgraph: { graphId: 'proof', focus: { type: 'relation', id: 'step' } },
+  }],
+  relations: [],
+};
+
+function ProofMap({ read }: { read: (request: KnowledgeNeighborhoodRequest) => Promise<KnowledgeGraphData> }) {
+  const view = useKnowledgeNavigation({
+    initial: { graphId: 'overview', focus: { type: 'entity', id: 'claim' } },
+    visibleBudget: 80,
+    loadNeighborhood: async (request) => request.graphId === 'overview' ? overview : read(request),
+  });
+  return <KnowledgeGraph {...view} />;
+}
+```
+
+For a partially loaded joint relation, declare each missing endpoint once
+in `entities`, for example
+`{ id: 'p', kind: 'premise', label: 'Premise P', unresolved: true }`.
+Use only IDs and labels the reader may see. Keep every ordered occurrence
+in `inputs` and `outputs`. A reference with no corresponding entity remains
+invalid. Unresolved entities count toward the budget. The details list keeps
+all ports available even if the whole relation cannot fit on the map.
+Activate an unresolved port to request that entity's neighbourhood.
+
+Use the `open({ graphId, focus, viewport })`, `back()`, `forward()` and
+`reload()` methods on `view.navigation` for external controls. The hook
+aborts superseded loads and ignores late replies. Change `revision` when
+the data or permissions change to hide the old view and fetch a fresh one.
+Remount the hook owner with a new React key when switching sessions or
+collections to clear history. The `initial` option seeds only the first visit.
+
 For private messages, import `Markdown` from `@omnitron-dev/prism/components/content-renderer` and select `embeddedMedia="text"`. Prism renders image descriptions and keeps ordinary links available for the reader to open. Markdown and HTML message bodies follow the same sanitized rendering path. The default `inline` mode displays images for authored content. Import `@omnitron-dev/prism/components/content-renderer/styles.css` once for syntax highlighting.
 
 `@omnitron-dev/prism/components/research` exports `ResearchDocument`, `parseResearchMarkdown` and validated widget definitions. Import `@omnitron-dev/prism/components/research/styles.css` once. The renderer supports GFM, heading anchors, admonitions, tabs, KaTeX and strict Mermaid diagrams.

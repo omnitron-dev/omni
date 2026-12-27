@@ -1,6 +1,7 @@
 'use client';
 
 import { DocSidebar } from '../doc-layout/doc-sidebar.js';
+import { CursorPagination } from '../table/cursor-pagination.js';
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   ReactFlow,
@@ -26,6 +27,7 @@ import TextField from '@mui/material/TextField';
 import { useTheme, type SxProps, type Theme } from '@mui/material/styles';
 import {
   entityNodeId,
+  exceedsKnowledgeBudget,
   relationNodeId,
   incidenceGraph,
   projectKnowledgeGraph,
@@ -40,6 +42,7 @@ import './graph.css';
 import { EdgeLabels, EdgeLabelsContext, useEdgeLabel, type CanvasCommands } from './edge-labels.js';
 import { EdgeLabelStore } from './label-store.js';
 import { useGraphViewport, type KnowledgeViewportOptions } from './viewport.js';
+import type { KnowledgeNavigation } from './navigation.js';
 
 export const defaultKnowledgeGraphLabels = {
   title: 'Knowledge map',
@@ -59,6 +62,8 @@ export const defaultKnowledgeGraphLabels = {
   details: 'Selected object',
   inputs: 'Inputs',
   outputs: 'Outputs',
+  previousPage: 'Previous page',
+  nextPage: 'Next page',
   fit: 'Fit to view',
   zoomIn: 'Zoom in',
   zoomOut: 'Zoom out',
@@ -67,6 +72,16 @@ export const defaultKnowledgeGraphLabels = {
   clear: 'Clear selection',
   expand: 'Expand workspace',
   collapse: 'Close expanded workspace',
+  navigation: 'Graph navigation',
+  back: 'Previous view',
+  forward: 'Next view',
+  subgraph: 'Open subgraph',
+  neighborhood: 'Load neighbourhood',
+  unresolved: 'Unresolved',
+  loading: 'Loading neighbourhood…',
+  loadFailed: 'Could not load this neighbourhood.',
+  unavailable: 'The selected object is unavailable in this view.',
+  retry: 'Retry',
 };
 export type KnowledgeGraphLabels = typeof defaultKnowledgeGraphLabels;
 type GraphNode = Node<
@@ -74,6 +89,7 @@ type GraphNode = Node<
     label: string;
     kind: string;
     selection: KnowledgeSelection;
+    unresolved?: boolean;
     description?: string;
     badges?: readonly KnowledgeBadge[];
     inputs?: number;
@@ -83,8 +99,10 @@ type GraphNode = Node<
 > & { layoutPosition: XYPosition };
 export interface KnowledgeGraphProps extends KnowledgeViewportOptions {
   data: KnowledgeGraphData;
+  /** Supplied together with the controlled view by useKnowledgeNavigation. */
+  navigation?: KnowledgeNavigation;
   labels?: Partial<KnowledgeGraphLabels>;
-  /** Bound visible DOM nodes, including relation nodes. Omitted relations are counted explicitly. */
+  /** Bound graph nodes, including relation nodes, and allow twice as many ordered edges. */
   visibleBudget?: number;
   /** Optional independent persistence key for the graph index. */
   panelPersistKey?: string;
@@ -125,6 +143,7 @@ const EntityNode = memo(function EntityNodeView({ data, selected }: NodeProps<Gr
   return (
     <div
       style={{ minHeight: Math.max(76, Math.max(data.inputs ?? 0, data.outputs ?? 0) * 24 + 24) }}
+      data-unresolved={data.unresolved || undefined}
       className={`prism-knowledge__node ${data.selection.type === 'relation' ? 'prism-knowledge__relation' : ''} ${selected ? 'is-selected' : ''}`}
     >
       {data.selection.type === 'relation' ? (
@@ -177,6 +196,50 @@ function KnowledgeEdge(props: EdgeProps) {
 }
 const edgeTypes = { knowledge: KnowledgeEdge };
 const nodeTypes = { knowledge: EntityNode };
+
+/** Each occurrence owns its original ordinal, including repeated and unresolved endpoints. */
+function RelationPorts({
+  label,
+  labels,
+  ports,
+  pageSize,
+  renderEndpoint,
+}: {
+  label: string;
+  labels: KnowledgeGraphLabels;
+  ports: KnowledgeRelation['inputs'];
+  pageSize: number;
+  renderEndpoint: (id: string) => ReactNode;
+}) {
+  const [page, setPage] = useState({ ports, start: 0 });
+  // A refreshed relation can reorder its ports without changing its ID or length.
+  if (page.ports !== ports) setPage({ ports, start: 0 });
+  const start = page.ports === ports ? page.start : 0;
+  const end = Math.min(start + pageSize, ports.length);
+  return (
+    <div>
+      <strong>{label}</strong>
+      {ports.length > pageSize ? (
+        <CursorPagination
+          labels={{ navigation: label, previous: labels.previousPage, next: labels.nextPage }}
+          previous={start > 0 ? () => setPage({ ports, start: start - pageSize }) : null}
+          next={end < ports.length ? () => setPage({ ports, start: end }) : null}
+          status={`${start + 1}–${end} / ${ports.length}`}
+        />
+      ) : (
+        <span> ({ports.length})</span>
+      )}
+      <ol aria-label={label} start={start + 1}>
+        {ports.slice(start, end).map((port, i) => (
+          <li key={start + i} aria-posinset={start + i + 1} aria-setsize={ports.length}>
+            {port.role}: {renderEndpoint(port.entity)}
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
 /** Deterministic initial grid, deliberately not a causal/topological ordering. Hosts may supply a layout algorithm. */
 function defaultLayout(p: KnowledgeProjection): Record<string, XYPosition> {
   const positions: Record<string, XYPosition> = {};
@@ -192,7 +255,8 @@ function defaultLayout(p: KnowledgeProjection): Record<string, XYPosition> {
   return positions;
 }
 export function KnowledgeGraph({
-  data,
+  data: source,
+  navigation,
   labels: overrides,
   visibleBudget = 300,
   panelPersistKey,
@@ -231,35 +295,42 @@ export function KnowledgeGraph({
   const [query, setQuery] = useState(''),
     [localSelection, setSelected] = useState<KnowledgeSelection>(),
     [view, setView] = useState<'map' | 'list'>('map');
+  const valid = useMemo(() => {
+    try {
+      validateKnowledgeGraph(source);
+      return true;
+    } catch {
+      return false;
+    }
+  }, [source]);
+  const data = useMemo(() => {
+    if (!valid) return { entities: [], relations: [] };
+    if (!source.entities.some((entity) => entity.unresolved)) return source;
+    return {
+      ...source,
+      entities: source.entities.map((entity) =>
+        entity.unresolved ? { ...entity, label: `${entity.label} (${labels.unresolved})` } : entity
+      ),
+    };
+  }, [source, valid, labels.unresolved]);
   const desired = selection === undefined ? localSelection : selection;
+  const byId = useMemo(() => new Map(data.entities.map((entity) => [entity.id, entity])), [data]);
   const object = useMemo(() => {
     if (!desired) return undefined;
-    const candidates = desired.type === 'entity' ? data.entities : data.relations;
-    return candidates.find((item) => item.id === desired.id);
-  }, [data, desired]);
+    return desired.type === 'entity' ? byId.get(desired.id) : data.relations.find((item) => item.id === desired.id);
+  }, [data, byId, desired]);
   const selected = desired && object ? desired : undefined;
+  const subgraph = object?.subgraph;
+  const browsing = !!navigation;
   useEffect(() => {
     if (selection === undefined && localSelection && !selected) {
       setSelected(undefined);
       onSelect?.(undefined);
     }
   }, [selection, localSelection, selected, onSelect]);
-  const focus = data.entities.length + data.relations.length > visibleBudget ? selected : undefined;
-  const valid = useMemo(() => {
-    try {
-      validateKnowledgeGraph(data);
-      return true;
-    } catch {
-      return false;
-    }
-  }, [data]);
-  const projection = useMemo(
-    () =>
-      valid
-        ? projectKnowledgeGraph(data, focus, visibleBudget)
-        : { entities: [], relations: [], total: 0, omittedRelations: 0, limited: false },
-    [data, valid, focus, visibleBudget]
-  );
+  const limited = useMemo(() => exceedsKnowledgeBudget(data, visibleBudget), [data, visibleBudget]);
+  const focus = limited ? selected : undefined;
+  const projection = useMemo(() => projectKnowledgeGraph(data, focus, visibleBudget), [data, focus, visibleBudget]);
   const graph = useMemo(() => incidenceGraph(projection), [projection]);
   const positions = useMemo(() => layout(projection), [layout, projection]);
   const [previous, setNodes] = useState<GraphNode[]>([]);
@@ -300,10 +371,27 @@ export function KnowledgeGraph({
       maxZoom,
     },
     previous,
-    nodes
+    nodes,
+    browsing
   );
   const commands = useRef<CanvasCommands>(null);
   const canvas = useRef<HTMLDivElement>(null);
+  const navigationBar = useRef<HTMLElement>(null);
+  const currentResult = useRef<HTMLButtonElement>(null);
+  const detailsTitle = useRef<HTMLHeadingElement>(null);
+  // Keep keyboard focus inside the same dialog while a request replaces its
+  // trigger. A user who moved elsewhere while waiting retains that focus.
+  function navigate(action: () => void) {
+    navigationBar.current?.focus({ preventScroll: true });
+    setQuery('');
+    action();
+  }
+  useLayoutEffect(() => {
+    const bar = navigationBar.current;
+    if (!bar || bar.ownerDocument.activeElement !== bar || navigation?.status !== 'ready') return;
+    const target = view === 'map' ? canvas.current : (currentResult.current ?? detailsTitle.current);
+    target?.focus();
+  }, [navigation?.status, view]);
   const lastFocused = useRef<HTMLElement | null>(null);
   useEffect(() => {
     // Flow reconciles its keyed node elements after the host projection commits.
@@ -336,11 +424,12 @@ export function KnowledgeGraph({
   );
   const choose = useCallback(
     (s: KnowledgeSelection | undefined) => {
-      if (selected?.id === s?.id && selected?.type === s?.type) return;
+      // A controlled choice may be missing from this projection and still be clearable.
+      if (desired?.id === s?.id && desired?.type === s?.type) return;
       if (selection === undefined) setSelected(s);
       onSelect?.(s);
     },
-    [onSelect, selection, selected]
+    [onSelect, selection, desired]
   );
   const onNodesChange = useCallback(
     (batch: NodeChangeset<GraphNode>) => {
@@ -376,6 +465,16 @@ export function KnowledgeGraph({
       ),
     [data, query]
   );
+  // A restored result may be deep in the index. Keep it keyboard-reachable
+  // without rendering an unbounded list or matching a different typed ID.
+  const indexed = useMemo(() => {
+    const page = index.slice(0, visibleBudget);
+    if (browsing && selected && !query && index.length > visibleBudget) {
+      const active = index.findIndex((item) => item.id === selected.id && item.selection.type === selected.type);
+      if (active >= visibleBudget) page[visibleBudget - 1] = index[active];
+    }
+    return page;
+  }, [index, browsing, selected, query, visibleBudget]);
   const graphIndex = useMemo(
     () => (
       <Box className="prism-knowledge__index">
@@ -389,9 +488,10 @@ export function KnowledgeGraph({
           sx={{ mb: 2 }}
         />
         <ul className="prism-knowledge__results">
-          {index.slice(0, visibleBudget).map((item) => (
+          {indexed.map((item) => (
             <li key={JSON.stringify(item.selection)}>
               <Button
+                ref={selected?.id === item.id && selected.type === item.selection.type ? currentResult : undefined}
                 type="button"
                 variant="text"
                 aria-current={selected?.id === item.id && selected.type === item.selection.type}
@@ -412,7 +512,7 @@ export function KnowledgeGraph({
         </Button>
       </Box>
     ),
-    [labels, query, index, visibleBudget, selected, choose]
+    [labels, query, index, indexed, visibleBudget, selected, choose]
   );
   const content = (
     <Box
@@ -426,6 +526,7 @@ export function KnowledgeGraph({
           '--prism-graph-accent': theme.palette.primary.main,
           '--prism-graph-radius': `${theme.shape.borderRadius}px`,
           '--prism-graph-hover': theme.palette.action.hover,
+          ...(expanded && { flexShrink: 0 }),
         },
         ...(Array.isArray(sx) ? sx : [sx]),
       ]}
@@ -455,9 +556,29 @@ export function KnowledgeGraph({
           {expanded ? labels.collapse : labels.expand}
         </Button>
       </header>
+      {navigation && (
+        <nav ref={navigationBar} className="prism-knowledge__navigation" aria-label={labels.navigation} tabIndex={-1}>
+          <Button type="button" disabled={!navigation.canGoBack} onClick={() => navigate(navigation.back)}>
+            {labels.back}
+          </Button>
+          <Button type="button" disabled={!navigation.canGoForward} onClick={() => navigate(navigation.forward)}>
+            {labels.forward}
+          </Button>
+          {navigation.status === 'loading' && <span role="status">{labels.loading}</span>}
+          {navigation.status === 'error' && (
+            <>
+              <span role="alert">{labels.loadFailed}</span>
+              <Button type="button" onClick={() => navigate(navigation.reload)}>
+                {labels.retry}
+              </Button>
+            </>
+          )}
+          {navigation.status === 'ready' && desired && !selected && <span role="status">{labels.unavailable}</span>}
+        </nav>
+      )}
       {!valid ? (
         <p role="alert">{labels.invalid}</p>
-      ) : (
+      ) : !navigation || navigation.status === 'ready' ? (
         <>
           <p id={titleId + '-hint'} className="prism-knowledge__hint">
             {labels.hint}
@@ -474,7 +595,7 @@ export function KnowledgeGraph({
                   {collapsed && (
                     <DocSidebar
                       compact
-                      items={index.slice(0, visibleBudget).map((item) => ({
+                      items={indexed.map((item) => ({
                         id: JSON.stringify(item.selection),
                         label: item.label,
                       }))}
@@ -578,21 +699,49 @@ export function KnowledgeGraph({
           )}
           {selected && object && (
             <section className="prism-knowledge__details" aria-label={labels.details}>
-              <h3>{object.label}</h3>
+              <h3 tabIndex={-1} ref={detailsTitle}>
+                {object.label}
+              </h3>
               <p>{object.description}</p>
+              {navigation && (
+                <>
+                  {subgraph && (
+                    <Button type="button" onClick={() => navigate(() => navigation.open(subgraph))}>
+                      {labels.subgraph}
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    onClick={() => navigate(() => navigation.open({ graphId: navigation.graphId, focus: selected }))}
+                  >
+                    {labels.neighborhood}
+                  </Button>
+                </>
+              )}
               {selected.type === 'relation' && (
                 <div className="prism-knowledge__ports">
                   {(['inputs', 'outputs'] as const).map((side) => (
-                    <div key={side}>
-                      <strong>{labels[side]}</strong>
-                      <ol>
-                        {(object as KnowledgeRelation)[side].map((port, i) => (
-                          <li key={i}>
-                            {port.role}: {data.entities.find((e) => e.id === port.entity)?.label}
-                          </li>
-                        ))}
-                      </ol>
-                    </div>
+                    <RelationPorts
+                      key={JSON.stringify([selected.id, side, visibleBudget])}
+                      label={labels[side]}
+                      labels={labels}
+                      ports={(object as KnowledgeRelation)[side]}
+                      pageSize={Math.min(visibleBudget, 50)}
+                      renderEndpoint={(id) => {
+                        const endpoint = byId.get(id);
+                        if (!navigation || !endpoint?.unresolved) return endpoint?.label;
+                        return (
+                          <Button
+                            type="button"
+                            onClick={() =>
+                              navigate(() => navigation.open({ graphId: navigation.graphId, focus: { type: 'entity', id } }))
+                            }
+                          >
+                            {endpoint.label}
+                          </Button>
+                        );
+                      }}
+                    />
                   ))}
                 </div>
               )}
@@ -600,7 +749,7 @@ export function KnowledgeGraph({
             </section>
           )}
         </>
-      )}
+      ) : null}
     </Box>
   );
   return expanded ? (

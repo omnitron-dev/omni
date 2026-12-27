@@ -1,3 +1,26 @@
+import type { KnowledgeViewport } from './viewport.js';
+
+/** A graph-local identity and optional starting position for a nested view. */
+export interface KnowledgeLocation {
+  graphId: string;
+  focus?: KnowledgeSelection;
+  viewport?: KnowledgeViewport;
+}
+
+export function validateKnowledgeViewport(view: KnowledgeViewport): void {
+  if (![view.x, view.y, view.zoom].every(Number.isFinite) || view.zoom <= 0) throw Error('invalid_graph_viewport');
+}
+
+export function validateKnowledgeLocation({ graphId, focus, viewport }: KnowledgeLocation): void {
+  if (typeof graphId !== 'string' || !graphId) throw Error('invalid_graph_location');
+  if (
+    focus !== undefined &&
+    (!focus?.id || typeof focus.id !== 'string' || !['entity', 'relation'].includes(focus.type))
+  )
+    throw Error('invalid_graph_location');
+  if (viewport !== undefined) validateKnowledgeViewport(viewport);
+}
+
 /** Host-supplied observations; badges do not change graph semantics or entailment. */
 export interface KnowledgeBadge {
   label: string;
@@ -10,6 +33,9 @@ export interface KnowledgeEntity {
   label: string;
   description?: string;
   badges?: readonly KnowledgeBadge[];
+  /** A declared endpoint whose object has not been loaded. The label must be safe to display. */
+  unresolved?: boolean;
+  subgraph?: KnowledgeLocation;
 }
 export interface KnowledgePort {
   entity: string;
@@ -23,6 +49,7 @@ export interface KnowledgeRelation {
   outputs: readonly KnowledgePort[];
   description?: string;
   badges?: readonly KnowledgeBadge[];
+  subgraph?: KnowledgeLocation;
 }
 export interface KnowledgeGraphData {
   entities: readonly KnowledgeEntity[];
@@ -36,28 +63,65 @@ export interface KnowledgeProjection {
   omittedRelations: number;
   limited: boolean;
 }
+const text = (value: unknown) => typeof value === 'string' && !!value;
+function validObject(item: KnowledgeEntity | KnowledgeRelation) {
+  return (
+    text(item?.id) &&
+    text(item.kind) &&
+    text(item.label) &&
+    (item.description === undefined || typeof item.description === 'string') &&
+    (item.badges === undefined ||
+      (Array.isArray(item.badges) &&
+        item.badges.every(
+          (badge) =>
+            typeof badge?.label === 'string' &&
+            (badge.tone === undefined || ['default', 'info', 'success', 'warning', 'error'].includes(badge.tone))
+        )))
+  );
+}
 export function validateKnowledgeGraph(data: KnowledgeGraphData): void {
+  if (!Array.isArray(data?.entities) || !Array.isArray(data.relations)) throw Error('invalid_graph');
   const ids = new Set<string>();
   for (const entity of data.entities) {
-    if (!entity.id || !entity.kind || !entity.label || ids.has(entity.id)) throw Error('invalid_entity');
+    if (
+      !validObject(entity) ||
+      ids.has(entity.id) ||
+      (entity.unresolved !== undefined && typeof entity.unresolved !== 'boolean')
+    )
+      throw Error('invalid_entity');
+    if (entity.subgraph) validateKnowledgeLocation(entity.subgraph);
     ids.add(entity.id);
   }
   const relations = new Set<string>();
   for (const relation of data.relations) {
     if (
-      !relation.id ||
-      !relation.kind ||
-      !relation.label ||
+      !validObject(relation) ||
       relations.has(relation.id) ||
+      !Array.isArray(relation.inputs) ||
+      !Array.isArray(relation.outputs) ||
       !relation.inputs.length ||
       !relation.outputs.length
     )
       throw Error('invalid_relation');
+    if (relation.subgraph) validateKnowledgeLocation(relation.subgraph);
     relations.add(relation.id);
-    for (const port of [...relation.inputs, ...relation.outputs])
-      if (!ids.has(port.entity) || !port.role) throw Error('dangling_port');
+    for (const side of [relation.inputs, relation.outputs]) {
+      for (const port of side) if (!ids.has(port?.entity) || !text(port.role)) throw Error('dangling_port');
+    }
   }
 }
+
+/** Each ordered port creates a separate edge, handle and measured label.
+ * Reserve two per visible node so ordinary binary relations always fit. */
+const edgeBudget = (budget: number) => 2 * budget;
+const edgeCount = (relation: KnowledgeRelation) => relation.inputs.length + relation.outputs.length;
+
+export function exceedsKnowledgeBudget(data: KnowledgeGraphData, budget: number): boolean {
+  if (data.entities.length + data.relations.length > budget) return true;
+  let remaining = edgeBudget(budget);
+  return data.relations.some((relation) => (remaining -= edgeCount(relation)) < 0);
+}
+
 /** A relation is included atomically, with all of its ordered input/output occurrences.
  * A tight budget reports omitted relations; it never renders half a justification. */
 export function projectKnowledgeGraph(
@@ -67,19 +131,31 @@ export function projectKnowledgeGraph(
 ): KnowledgeProjection {
   if (!Number.isSafeInteger(budget) || budget < 1) throw Error('invalid_graph_budget');
   const total = data.entities.length + data.relations.length;
-  if (!selection && total <= budget)
-    return { entities: [...data.entities], relations: [...data.relations], total, omittedRelations: 0, limited: false };
-  if (!selection) return { entities: [], relations: [], total, omittedRelations: data.relations.length, limited: true };
+  let remaining = edgeBudget(budget);
+  if (!selection) {
+    if (total > budget) return { entities: [], relations: [], total, omittedRelations: data.relations.length, limited: true };
+    const relations = data.relations.filter((relation) => {
+      const count = edgeCount(relation);
+      if (count > remaining) return false;
+      remaining -= count;
+      return true;
+    });
+    const omittedRelations = data.relations.length - relations.length;
+    return { entities: [...data.entities], relations, total, omittedRelations, limited: omittedRelations > 0 };
+  }
   const selectedEntities = new Set<string>(),
     selectedRelations: KnowledgeRelation[] = [];
   if (selection.type === 'entity' && data.entities.some((e) => e.id === selection.id))
     selectedEntities.add(selection.id);
-  const candidates =
-    selection.type === 'relation'
-      ? data.relations.filter((r) => r.id === selection.id)
-      : data.relations.filter((r) => [...r.inputs, ...r.outputs].some((p) => p.entity === selection.id));
   let omittedRelations = 0;
-  for (const relation of candidates) {
+  const referencesFocus = (port: KnowledgePort) => port.entity === selection.id;
+  for (const relation of data.relations) {
+    if (selection.type === 'relation' ? relation.id !== selection.id :
+        !relation.inputs.some(referencesFocus) && !relation.outputs.some(referencesFocus)) continue;
+    if (edgeCount(relation) > remaining) {
+      omittedRelations++;
+      continue;
+    }
     const endpoints = new Set([...relation.inputs, ...relation.outputs].map((p) => p.entity));
     const additional = [...endpoints].filter((id) => !selectedEntities.has(id)).length + 1;
     if (selectedEntities.size + selectedRelations.length + additional > budget) {
@@ -88,6 +164,7 @@ export function projectKnowledgeGraph(
     }
     for (const id of endpoints) selectedEntities.add(id);
     selectedRelations.push(relation);
+    remaining -= edgeCount(relation);
   }
   return {
     entities: data.entities.filter((e) => selectedEntities.has(e.id)),
@@ -108,6 +185,7 @@ export function incidenceGraph(projection: KnowledgeProjection) {
       kind: e.kind,
       description: e.description,
       badges: e.badges,
+      unresolved: e.unresolved,
     })),
     ...projection.relations.map((r) => ({
       id: relationNodeId(r.id),

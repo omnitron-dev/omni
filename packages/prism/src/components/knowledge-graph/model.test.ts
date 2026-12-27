@@ -1,6 +1,36 @@
 import { describe, it, expect } from 'vitest';
 import { validateKnowledgeGraph, projectKnowledgeGraph, incidenceGraph, type KnowledgeGraphData } from './model.js';
 describe('Knowledge graph projection contract', () => {
+  it('charges every repeated port and can still fit a smaller complete relation', () => {
+    const port = { entity: 'a', role: 'input' };
+    const link = { id: 'link', label: 'Step', kind: 'proof', inputs: [port], outputs: [port] };
+    const data = {
+      entities: [{ id: 'a', label: 'A', kind: 'claim' }],
+      relations: [{ ...link, id: 'huge', inputs: Array(10_000).fill(port) }, link],
+    };
+    for (const selection of [undefined, { type: 'entity' as const, id: 'a' }]) {
+      const view = projectKnowledgeGraph(data, selection, 3);
+      expect(view).toMatchObject({ limited: true, omittedRelations: 1, relations: [link] });
+      expect(incidenceGraph(view).edges).toHaveLength(2);
+    }
+    const selected = projectKnowledgeGraph(data, { type: 'relation', id: 'huge' }, 3);
+    expect(selected).toMatchObject({ limited: true, omittedRelations: 1, relations: [] });
+    expect(data.relations[0]!.inputs).toHaveLength(10_000);
+  });
+
+  it('applies the edge limit across relations, including the exact boundary', () => {
+    const port = { entity: 'a', role: 'reference' };
+    const data = {
+      entities: [{ id: 'a', label: 'A', kind: 'claim' }],
+      relations: ['one', 'two', 'three'].map((id) => ({
+        id, label: id, kind: 'proof', inputs: [port, port, port], outputs: [port],
+      })),
+    };
+    const graph = projectKnowledgeGraph(data, { type: 'entity', id: 'a' }, 4);
+    expect(graph.omittedRelations).toBe(1);
+    expect(incidenceGraph(graph).edges).toHaveLength(8);
+  });
+
   it('does not turn a joint justification into separate pairwise justifications', () => {
     const data: KnowledgeGraphData = {
       entities: ['a', 'b', 'c'].map((id) => ({ id, label: id, kind: 'claim' })),
@@ -48,6 +78,38 @@ describe('Knowledge graph projection contract', () => {
       })
     ).toThrow('dangling_port');
     expect(() => projectKnowledgeGraph({ entities: [], relations: [] }, undefined, 0)).toThrow();
+  });
+  it('validates subgraph destinations and preserves unresolved occurrences within the atomic budget', () => {
+    const stub = { id: 'x', kind: 'source', label: 'X', unresolved: true };
+    const data = {
+      entities: [stub, { id: 'y', kind: 'claim', label: 'Y' }],
+      relations: [
+        {
+          id: 'x',
+          label: 'Joint',
+          kind: 'joint',
+          inputs: [
+            { entity: 'x', role: '1' },
+            { entity: 'x', role: '2' },
+          ],
+          outputs: [{ entity: 'y', role: '3' }],
+          subgraph: { graphId: 'detail' },
+        },
+      ],
+    };
+    validateKnowledgeGraph(data);
+    const focus = { type: 'relation', id: 'x' } as const;
+    const graph = incidenceGraph(projectKnowledgeGraph(data, focus, 3));
+    expect(graph.nodes[0]).toMatchObject({ unresolved: true });
+    expect(graph.edges.map((edge) => edge.label)).toEqual(['1', '2', '3']);
+    expect(projectKnowledgeGraph(data, focus, 2)).toMatchObject({ relations: [], omittedRelations: 1 });
+    expect(() => validateKnowledgeGraph({ ...data, entities: [stub] })).toThrow('dangling_port');
+    expect(() =>
+      validateKnowledgeGraph({
+        ...data,
+        relations: [{ ...data.relations[0], subgraph: { graphId: '' } }],
+      })
+    ).toThrow('invalid_graph_location');
   });
   it('preserves cycles, repeated ports and endpoint closure over generated graphs', () => {
     for (let n = 2; n < 120; n++) {

@@ -1,5 +1,5 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { entityNodeId, relationNodeId, type KnowledgeSelection } from './model.js';
+import { entityNodeId, relationNodeId, validateKnowledgeViewport, type KnowledgeSelection } from './model.js';
 
 /** Canvas pixels = graph coordinates * zoom + (x, y). */
 export interface KnowledgeViewport {
@@ -29,33 +29,30 @@ function same(a: KnowledgeViewport | undefined, b: KnowledgeViewport) {
   return a?.zoom === b.zoom && a.x === b.x && a.y === b.y;
 }
 
-function validate(view: KnowledgeViewport) {
-  if (![view.x, view.y, view.zoom].every(Number.isFinite) || view.zoom <= 0) throw Error('invalid_graph_viewport');
-}
-
 export function useGraphViewport(
   { viewport, defaultViewport, onViewportChange, viewportAnchor, minZoom = 0.1, maxZoom = 2 }: KnowledgeViewportOptions,
   previous: readonly PositionedNode[],
-  nodes: readonly PositionedNode[]
+  nodes: readonly PositionedNode[],
+  managed = false
 ) {
   if (!Number.isFinite(minZoom) || !Number.isFinite(maxZoom) || minZoom <= 0 || maxZoom < minZoom)
     throw Error('invalid_graph_zoom_limits');
   const [local, setLocal] = useState(defaultViewport);
-  const value = viewport ?? local;
-  if (value) validate(value);
+  const value = managed ? viewport : (viewport ?? local);
+  if (value) validateKnowledgeViewport(value);
   const zoom = Math.max(minZoom, Math.min(maxZoom, value?.zoom ?? 1));
   const view = useMemo(() => (value && value.zoom !== zoom ? { ...value, zoom } : value), [value, zoom]);
   const prior = useRef(view);
   const proposal = useRef<KnowledgeViewport | undefined>(undefined);
   const change = useCallback(
     (next: KnowledgeViewport) => {
-      validate(next);
+      validateKnowledgeViewport(next);
       if (same(view, next)) return;
       proposal.current = next;
-      if (!viewport) setLocal(next);
+      if (!managed && !viewport) setLocal(next);
       onViewportChange?.(next);
     },
-    [view, viewport, onViewportChange]
+    [view, viewport, onViewportChange, managed]
   );
 
   useLayoutEffect(() => {

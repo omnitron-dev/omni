@@ -11,6 +11,7 @@ export {
   entityNodeId,
   relationNodeId,
   type KnowledgeGraphData,
+  type KnowledgeLocation,
   type KnowledgeEntity,
   type KnowledgeBadge,
   type KnowledgeRelation,
@@ -19,3 +20,9 @@ export {
   type KnowledgeProjection,
 } from './model.js';
 export type { KnowledgeViewport, KnowledgeViewportOptions } from './viewport.js';
+export {
+  useKnowledgeNavigation,
+  type KnowledgeNavigation,
+  type KnowledgeNavigationOptions,
+  type KnowledgeNeighborhoodRequest,
+} from './navigation.js';

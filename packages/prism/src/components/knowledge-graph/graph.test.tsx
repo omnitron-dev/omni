@@ -1,8 +1,17 @@
-import { act, render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor, cleanup, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 import { describe, expect, it, vi, onTestFinished } from 'vitest';
 import { createTheme, ThemeProvider } from '@mui/material/styles';
-import { KnowledgeGraph, type KnowledgeViewport, entityNodeId, relationNodeId } from './index.js';
+import {
+  KnowledgeGraph,
+  type KnowledgeGraphData,
+  type KnowledgeNeighborhoodRequest,
+  type KnowledgeViewport,
+  entityNodeId,
+  relationNodeId,
+  useKnowledgeNavigation,
+} from './index.js';
 describe('knowledge workspace controls', () => {
   it('restores the opener and preserves the index selection after closing a localized dialog', async () => {
     render(
@@ -379,4 +388,260 @@ it('does not re-fit on late edge labels or on geometry updates to a selected nod
   expect(onViewportChange).toHaveBeenCalledTimes(2);
   fireEvent.click(screen.getByRole('button', { name: 'Fit to view' }));
   await waitFor(() => expect(transform()).not.toBe(current));
+});
+
+it('navigates nested graphs with the keyboard, preserving ordered partial ports and each visit’s camera', async () => {
+  measureCanvas();
+  const user = userEvent.setup();
+  const role = 'Допущение / Hypothesis ∀x ∈ Ω. ' + 'α + β ≤ γ ∧ '.repeat(25) + 'δ';
+  const focus = { type: 'relation', id: 'a' } as const;
+  const index: KnowledgeGraphData = {
+    entities: [
+      ...Array.from({ length: 10_000 }, (_, i) => ({ ...point, id: String(i), label: String(i) })),
+      { ...point, subgraph: { graphId: 'details', focus, viewport: { x: 13, y: 18, zoom: 0.8 } } },
+    ],
+    relations: [],
+  };
+  const details: KnowledgeGraphData = {
+    entities: [point, { id: 'missing', kind: 'source', label: 'Omega', unresolved: true }],
+    relations: [
+      {
+        id: 'a',
+        label: 'Joint result',
+        kind: 'proof',
+        inputs: [
+          { entity: 'missing', role },
+          { entity: 'missing', role: 'again' },
+        ],
+        outputs: [{ entity: 'a', role: 'result' }],
+      },
+    ],
+  };
+  const load = vi.fn(async (request: KnowledgeNeighborhoodRequest) =>
+    request.graphId === 'overview' ? index : details
+  );
+  function Browser() {
+    const graph = useKnowledgeNavigation({
+      initial: { graphId: 'overview', focus: target, viewport: origin },
+      loadNeighborhood: load,
+      visibleBudget: 3,
+    });
+    return <KnowledgeGraph {...graph} labels={{ unresolved: 'Не загружено' }} />;
+  }
+  render(<Browser />);
+  await screen.findByRole('heading', { name: 'Alpha' });
+  expect(map().querySelectorAll('.react-flow__node')).toHaveLength(1);
+  fireEvent.keyDown(map(), { key: 'ArrowRight' });
+  const saved = transform();
+  expect(saved).toBe('translate(-27px,37px) scale(1.5)');
+  expect(load).toHaveBeenCalledTimes(1);
+
+  screen.getByRole('button', { name: 'Open subgraph' }).focus();
+  await user.keyboard('{Enter}');
+  await waitFor(() => expect(transform()).toBe('translate(13px,18px) scale(0.8)'));
+  expect(map()).toHaveFocus();
+  expect(load).toHaveBeenLastCalledWith(expect.objectContaining({ graphId: 'details', focus, visibleBudget: 3 }));
+  expect(screen.getByRole('group', { name: 'source: Omega (Не загружено)' })).toBeVisible();
+  const ports = screen.getByRole('region', { name: 'Selected object' }).querySelectorAll('li');
+  expect(Array.from(ports, (li) => li.textContent)).toEqual([
+    role + ': Omega (Не загружено)',
+    'again: Omega (Не загружено)',
+    'result: Alpha',
+  ]);
+  await waitFor(() => expect(map().querySelectorAll('.react-flow__edge')).toHaveLength(3));
+  fireEvent.keyDown(map(), { key: 'ArrowUp' });
+  const moved = transform();
+  expect(moved).toBe('translate(13px,66px) scale(0.8)');
+  fireEvent.click(screen.getByRole('button', { name: 'Index' }));
+  screen.getByRole('button', { name: 'Previous view' }).focus();
+  await user.keyboard('{Enter}');
+  await waitFor(() => expect(screen.getByRole('button', { name: 'claim Alpha' })).toHaveFocus());
+  expect(screen.getAllByRole('listitem')).toHaveLength(3);
+  fireEvent.click(screen.getByRole('button', { name: 'Map' }));
+  await waitFor(() => expect(transform()).toBe(saved));
+  screen.getByRole('button', { name: 'Next view' }).focus();
+  await user.keyboard('{Enter}');
+  await waitFor(() => expect(transform()).toBe(moved));
+  expect(screen.getByRole('heading', { name: 'Joint result' })).toBeVisible();
+  expect(load.mock.calls.map(([request]) => request.graphId)).toEqual(['overview', 'details', 'overview', 'details']);
+});
+
+it('pages each side independently by keyboard and opens a repeated unresolved endpoint on the last page', async () => {
+  const user = userEvent.setup();
+  const focus = { type: 'relation', id: 'proof' } as const;
+  const input = { entity: 'a', role: 'premise' };
+  const unresolved = { entity: 'missing', role: 'reference' };
+  const data = {
+    entities: [point, { id: 'missing', label: 'Source', kind: 'claim', unresolved: true }],
+    relations: [
+      {
+        id: 'proof',
+        kind: 'derivation',
+        label: 'Result',
+        inputs: [input, input, unresolved, input, unresolved],
+        outputs: [input, input, { entity: 'a', role: 'conclusion' }],
+      },
+    ],
+  };
+  const load = vi.fn(async (_request: KnowledgeNeighborhoodRequest) => data);
+  function Browser() {
+    const graph = useKnowledgeNavigation({ initial: { graphId: 'root', focus }, loadNeighborhood: load, visibleBudget: 2 });
+    return (
+      <KnowledgeGraph
+        {...graph}
+        labels={{ inputs: 'Входы', outputs: 'Выходы', previousPage: 'Назад', nextPage: 'Далее' }}
+      />
+    );
+  }
+  render(<Browser />);
+  const inputs = within(await screen.findByRole('navigation', { name: 'Входы' }));
+  const outputs = within(screen.getByRole('navigation', { name: 'Выходы' }));
+  const list = screen.getByRole('list', { name: 'Входы' });
+  const text = () => within(list).getAllByRole('listitem').map((item) => item.textContent);
+  expect(text()).toEqual(['premise: Alpha', 'premise: Alpha']);
+  expect(inputs.getByRole('status')).toHaveTextContent('1–2 / 5');
+  const next = inputs.getByRole('button', { name: 'Далее' });
+  act(() => next.focus());
+  await user.keyboard('{Enter}');
+  expect(list).toHaveAttribute('start', '3');
+  expect(text()).toEqual(['reference: Source (Unresolved)', 'premise: Alpha']);
+  expect(next).toHaveFocus();
+  await user.keyboard(' ');
+  expect(inputs.getByRole('status')).toHaveTextContent('5–5 / 5');
+  expect(list).toHaveAttribute('start', '5');
+  expect(within(list).getByRole('listitem')).toHaveAttribute('aria-posinset', '5');
+  expect(within(list).getByRole('listitem')).toHaveAttribute('aria-setsize', '5');
+  expect(next).toHaveAttribute('aria-disabled', 'true');
+  expect(inputs.getByRole('button', { name: 'Назад' })).toHaveFocus();
+  expect(outputs.getByRole('status')).toHaveTextContent('1–2 / 3');
+  fireEvent.click(outputs.getByRole('button', { name: 'Далее' }));
+  expect(screen.getByRole('list', { name: 'Выходы' })).toHaveTextContent('conclusion: Alpha');
+  expect(text()).toEqual(['reference: Source (Unresolved)']);
+  expect(load).toHaveBeenCalledOnce();
+  act(() => within(list).getByRole('button', { name: 'Source (Unresolved)' }).focus());
+  await user.keyboard('{Enter}');
+  expect(await screen.findByRole('heading', { name: 'Source (Unresolved)' })).toBeVisible();
+  expect(load).toHaveBeenLastCalledWith(expect.objectContaining({ focus: { type: 'entity', id: 'missing' } }));
+});
+
+it('caps long details at 50 occurrences per side and resets pages when the relation, ports or budget change', () => {
+  const ports = Array.from({ length: 10_001 }, (_, i) => ({ entity: 'a', role: `port-${i}` }));
+  const relation = { kind: 'proof', label: 'Many occurrences', inputs: ports, outputs: ports };
+  const data = { entities: [point], relations: [{ ...relation, id: 'one' }, { ...relation, id: 'two' }] };
+  const one = { type: 'relation', id: 'one' } as const;
+  const two = { type: 'relation', id: 'two' } as const;
+  const { rerender } = render(<KnowledgeGraph data={data} selection={one} />);
+  const inputs = () => screen.getByRole('list', { name: 'Inputs' });
+  const next = () => fireEvent.click(
+    within(screen.getByRole('navigation', { name: 'Inputs' })).getByRole('button', { name: 'Next page' })
+  );
+  expect(within(inputs()).getAllByRole('listitem')).toHaveLength(50);
+  expect(within(screen.getByRole('list', { name: 'Outputs' })).getAllByRole('listitem')).toHaveLength(50);
+  next();
+  expect(inputs()).toHaveAttribute('start', '51');
+  expect(inputs().firstElementChild).toHaveTextContent('port-50: Alpha');
+  rerender(<KnowledgeGraph data={data} selection={two} />);
+  expect(inputs()).toHaveAttribute('start', '1');
+  next();
+  const reordered = { ...data, relations: [{ ...relation, id: 'two', inputs: [...ports].reverse() }] };
+  rerender(<KnowledgeGraph data={reordered} selection={two} />);
+  expect(inputs()).toHaveAttribute('start', '1');
+  expect(inputs().firstElementChild).toHaveTextContent('port-10000: Alpha');
+  next();
+  rerender(<KnowledgeGraph data={reordered} selection={two} visibleBudget={1} />);
+  expect(inputs()).toHaveAttribute('start', '1');
+  expect(within(inputs()).getByRole('listitem')).toHaveTextContent('port-10000: Alpha');
+});
+
+it('loads a neighbourhood on demand and retries a failed load without showing stale objects', async () => {
+  const load = vi
+    .fn(async (_request: KnowledgeNeighborhoodRequest): Promise<KnowledgeGraphData> => single)
+    .mockResolvedValueOnce({ ...single, entities: [{ ...point, unresolved: true }] })
+    .mockRejectedValueOnce(new Error('private provider message'));
+  function Browser() {
+    const graph = useKnowledgeNavigation({ initial: { graphId: 'home' }, loadNeighborhood: load });
+    return <KnowledgeGraph {...graph} />;
+  }
+  render(<Browser />);
+  fireEvent.click(screen.getByRole('button', { name: 'Index' }));
+  const stub = await screen.findByRole('button', { name: 'claim Alpha (Unresolved)' });
+  fireEvent.click(stub);
+  expect(load).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole('button', { name: 'Load neighbourhood' }));
+  const alert = await screen.findByRole('alert');
+  expect(alert).toHaveTextContent('Could not load this neighbourhood.');
+  expect(document.body.textContent).not.toContain('private provider message');
+  expect(stub.isConnected).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  expect(await screen.findByRole('button', { name: 'claim Alpha' })).toHaveFocus();
+  expect(load).toHaveBeenLastCalledWith(expect.objectContaining({ graphId: 'home', focus: target }));
+  expect(load).toHaveBeenCalledTimes(3);
+});
+
+it('hides old objects immediately on permission changes and never restores a denied visit from history', async () => {
+  const load = vi.fn(async ({ graphId, revision }: KnowledgeNeighborhoodRequest) => {
+    if (revision !== 1) throw Error('denied');
+    return { entities: [{ ...point, label: graphId, subgraph: { graphId: 'child', focus: target } }], relations: [] };
+  });
+  function Browser({ revision }: { revision: number }) {
+    const graph = useKnowledgeNavigation({
+      initial: { graphId: 'parent', focus: target },
+      loadNeighborhood: load,
+      revision,
+    });
+    return <KnowledgeGraph {...graph} />;
+  }
+  const { rerender } = render(<Browser revision={1} />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Open subgraph' }));
+  await screen.findByRole('heading', { name: 'child' });
+  rerender(<Browser revision={2} />);
+  expect(screen.queryByRole('heading')).toBeNull();
+  await screen.findByRole('alert');
+  fireEvent.click(screen.getByRole('button', { name: 'Previous view' }));
+  await screen.findByRole('alert');
+  expect(load).toHaveBeenLastCalledWith(expect.objectContaining({ graphId: 'parent', revision: 2 }));
+  expect(screen.queryByRole('heading')).toBeNull();
+  expect(screen.queryByRole('searchbox')).toBeNull();
+});
+
+it('lets keyboard users clear a selection that is absent from the current revision', async () => {
+  const user = userEvent.setup();
+  function Browser({ revision }: { revision: number }) {
+    const graph = useKnowledgeNavigation({
+      initial: { graphId: 'home', focus: target },
+      revision,
+      loadNeighborhood: async () => (revision === 2 ? { entities: [], relations: [] } : single),
+    });
+    return <KnowledgeGraph {...graph} />;
+  }
+  const { rerender } = render(<Browser revision={1} />);
+  fireEvent.click(screen.getByRole('button', { name: 'Index' }));
+  expect(await screen.findByRole('button', { name: 'claim Alpha' })).toHaveAttribute('aria-current', 'true');
+  rerender(<Browser revision={2} />);
+  const unavailable = await screen.findByText('The selected object is unavailable in this view.');
+  act(() => screen.getByRole('button', { name: 'Clear selection' }).focus());
+  await user.keyboard('{Enter}');
+  expect(unavailable).not.toBeInTheDocument();
+  rerender(<Browser revision={3} />);
+  expect(await screen.findByRole('button', { name: 'claim Alpha' })).toHaveAttribute('aria-current', 'false');
+  expect(screen.queryByRole('region', { name: 'Selected object' })).toBeNull();
+});
+
+it('rejects malformed provider replies before rendering objects and keyboard actions', async () => {
+  const load = vi
+    .fn(async (): Promise<KnowledgeGraphData> => single)
+    .mockResolvedValueOnce({} as KnowledgeGraphData)
+    .mockResolvedValueOnce({ entities: [{ ...point, label: {} as string }], relations: [] })
+    .mockResolvedValueOnce({ entities: [{ ...point, subgraph: { graphId: '' } }], relations: [] });
+  function Browser() {
+    const graph = useKnowledgeNavigation({ initial: { graphId: 'home', focus: target }, loadNeighborhood: load });
+    return <KnowledgeGraph {...graph} />;
+  }
+  render(<Browser />);
+  for (let i = 0; i < 3; i++) {
+    await screen.findByRole('alert');
+    expect(screen.queryByRole('heading')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  }
+  expect(await screen.findByRole('heading', { name: 'Alpha' })).toBeVisible();
 });

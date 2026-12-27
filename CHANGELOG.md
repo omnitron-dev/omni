@@ -7,8 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Console groups controller and project tasks in the sidebar and command palette. The Backups page shows coverage and searchable archive records with their source and date.
+- Operators can review a local gateway Lua change against the original checkout and the live mounted files. The reload checks the running gateway and verifies the replacement workers while preserving the container.
+- A refused direct gateway upload can be reviewed for a single retry of the static files. Both the controller and the receiving CLI must support this review. It verifies the original request, the two installed trees for each application and the serving selector before reusing the installations.
+
 ### Fixed
 
+- The gateway receiver writes incoming archives as the service account with private permissions and checks the file identity before publication.
+- Backend recovery verifies the previous process, supervisor state and health observations before resuming an interrupted handoff. Titan shares the requested shutdown deadline across graceful stop phases.
+- Console checks the selected project, stack and process before application actions. Editing an SSH destination clears the previous credentials.
+- Prism releases the navigation drawer's focus trap and scroll lock when a wider screen replaces it with the desktop rail.
 - Lumen keeps focused links visible when document tabs activate and avoids moving a pressed link before its click.
 - Prism names the expanded knowledge graph dialog from its title and returns keyboard focus to the opener when it closes.
 - `xec check-ui-versions` finishes writing the full inventory to a pipe before reporting an incomplete check.

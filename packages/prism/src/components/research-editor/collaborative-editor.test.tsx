@@ -43,7 +43,7 @@ function sessionFor(source: string, limits?: { maxDocumentBytes: number; maxPatc
 function show(session: ResearchCollaboration) {
   return render(
     <TestWrapper>
-      <CollaborativeResearchEditor session={session} intervalMs={0} />
+      <CollaborativeResearchEditor session={session} initialMode="source" autoSave={false} />
     </TestWrapper>
   );
 }
@@ -53,7 +53,7 @@ describe('CollaborativeResearchEditor', () => {
     const { session, rpc } = sessionFor('first');
     render(
       <TestWrapper>
-        <CollaborativeResearchEditor session={session} />
+        <CollaborativeResearchEditor session={session} initialMode="source" />
       </TestWrapper>
     );
     const field = await screen.findByRole('textbox');
@@ -66,7 +66,25 @@ describe('CollaborativeResearchEditor', () => {
     expect(unload()).toBe(true);
   });
 
-  it('keeps the saved indicator steady during background polling', async () => {
+  it('requires a fresh review after reopening an unfinished merge', async () => {
+    const { session, remote } = sessionFor('old');
+    const view = show(session);
+    fireEvent.change(await screen.findByRole('textbox'), { target: { value: 'new' } });
+    remote(0, 3, 'changed');
+    await act(() => session.synchronize());
+    fireEvent.change(screen.getByRole('textbox', { name: 'Merged Markdown' }), { target: { value: 'unfinished' } });
+    view.unmount();
+    show(session);
+    const submit = await screen.findByRole('button', { name: 'Save merged text' });
+    expect(submit).toBeDisabled();
+    const confirm = screen.getByRole('button', { name: 'Review latest changes' });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    fireEvent.click(confirm);
+    expect(submit).toBeEnabled();
+    expect(screen.getByRole('textbox', { name: 'Merged Markdown' })).toHaveValue('unfinished');
+  });
+
+  it('keeps the saved indicator steady during a background cursor read', async () => {
     const { session, rpc } = sessionFor('text');
     show(session);
     await screen.findByRole('textbox');

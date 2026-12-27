@@ -3,7 +3,7 @@
 import type { ReactNode } from 'react';
 import { AddIcon } from '../../icons/controls.js';
 
-import { useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from 'react';
+import { useEffect, useLayoutEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from 'react';
 import { getSchema, type JSONContent } from '@tiptap/core';
 import { useEditor, EditorContent, useEditorState } from '@tiptap/react';
 import { TextSelection, NodeSelection } from '@tiptap/pm/state';
@@ -19,7 +19,9 @@ import type { SxProps, Theme } from '@mui/material/styles';
 import type { ResearchWidgets, ResearchLabels } from '../research/document.js';
 import { researchLimits } from '../research/parse.js';
 import { researchExtensions, ResearchViewContext } from './extensions.js';
-import { blockSource, hydrateSource, snapshot, type ResearchSnapshot } from './source.js';
+import { blockSource, editorSource, hydrateSource, snapshot, type ResearchSnapshot } from './source.js';
+import type { ResearchCollaboration, ResearchEdit } from './collaboration.js';
+import { isRemote, remoteTransaction, visualEdit } from './visual-sync.js';
 import { currentBlock, findBlock, runBlockAction } from './block-commands.js';
 import { BlockControls } from './block-controls.js';
 import { ResearchMathContext, type ResearchMathOptions } from './math-node.js';
@@ -44,6 +46,7 @@ export const defaultResearchEditorLabels = {
   apply: 'Apply',
   cancel: 'Cancel',
   invalid: 'This source cannot be applied. Check the document limits and structure.',
+  stale: 'The document changed while this dialog was open. Copy your input and reopen the dialog.',
   limit: 'Document exceeds the configured source limit.',
   hint: 'Type / for a new block. Ctrl/⌘ + Shift + M inserts an equation. Arrow keys move between text and math.',
   paragraph: 'Text',
@@ -75,6 +78,8 @@ export interface ResearchEditorHandle {
 export interface ResearchEditorProps {
   /** Initial source; replace the React key to load another edition or explicitly reconcile a draft. */
   initialSource: string;
+  /** Bound by CollaborativeResearchEditor. Keep initialSource in sync with the session snapshot. */
+  collaboration?: ResearchCollaboration;
   onChange?: (snapshot: ResearchSnapshot) => void;
   ref?: Ref<ResearchEditorHandle>;
   readOnly?: boolean;
@@ -99,6 +104,7 @@ const noWidgets: ResearchWidgets = Object.freeze({});
 const noInsertions: readonly ResearchInsertion[] = [];
 export function ResearchEditor({
   initialSource,
+  collaboration,
   onChange,
   ref,
   readOnly = false,
@@ -116,14 +122,30 @@ export function ResearchEditor({
   const labels = useMemo(() => ({ ...defaultResearchEditorLabels, ...overrides }), [overrides]);
   const workspace = useRef<HTMLDivElement>(null);
   const notify = useRef(onChange);
+  const remote = useRef<ResearchEdit | undefined>(undefined);
+  const staleDialog = useRef(false);
   notify.current = onChange;
   const [palette, setPalette] = useState(false),
     [dialog, setDialog] = useState<{ kind: 'document' | 'block' | 'link'; text: string; pos?: number }>(),
     [invalid, setInvalid] = useState('');
   const extensions = useMemo(
     () =>
-      researchExtensions(widgets, { source: maxSourceLength, onLimit: () => setInvalid(labels.limit) }, previewLabels),
-    [widgets, maxSourceLength, labels.limit, previewLabels]
+      researchExtensions(
+        widgets,
+        {
+          source: maxSourceLength,
+          onLimit: () => setInvalid(labels.limit),
+          accept: collaboration
+            ? (tr) => {
+                if (isRemote(tr)) return true;
+                const edit = visualEdit(tr);
+                return !edit || collaboration.canEdit(edit, editorSource(tr.before));
+              }
+            : undefined,
+        },
+        previewLabels
+      ),
+    [widgets, maxSourceLength, labels.limit, previewLabels, collaboration]
   );
   const [initial] = useState(() => hydrateSource(initialSource, getSchema(extensions)));
   const editor = useEditor({
@@ -161,11 +183,36 @@ export function ResearchEditor({
         return false;
       },
     },
-    onUpdate: ({ editor: e }) => {
+    onUpdate: ({ editor: e, transaction }) => {
+      if (isRemote(transaction)) return;
+      if (collaboration) {
+        const edit = visualEdit(transaction);
+        if (edit && !collaboration.edit(edit, editorSource(transaction.before))) return;
+      }
       setInvalid('');
       notify.current?.(snapshot(e.state.doc));
     },
   });
+  useLayoutEffect(
+    () =>
+      collaboration?.observeRemoteEdit((edit) => {
+        remote.current = edit;
+      }),
+    [collaboration]
+  );
+  useLayoutEffect(() => {
+    if (!dialog) staleDialog.current = false;
+    if (!collaboration || !editor || editor.isDestroyed) return;
+    const change = remoteTransaction(editor.state, initialSource, remote.current);
+    remote.current = undefined;
+    if (!change) return;
+    if (dialog) {
+      staleDialog.current = true;
+      setInvalid(labels.stale);
+    }
+    editor.view.dispatch(change);
+    if (editorSource(editor.state.doc) !== initialSource) throw Error('Visual update was refused');
+  }, [collaboration, editor, initialSource, dialog, labels.stale]);
   useImperativeHandle(
     ref,
     () => ({
@@ -285,7 +332,7 @@ export function ResearchEditor({
     setDialog({ kind: 'block', pos: block.pos, text: blockSource(editor.state.doc.child(block.index).toJSON()) });
   }
   function applyDialog(text: string) {
-    if (!editor?.isEditable || !dialog) return;
+    if (!editor?.isEditable || !dialog || staleDialog.current) return;
     try {
       if (dialog.kind === 'document') applyDocument(text);
       else if (dialog.kind === 'block') {

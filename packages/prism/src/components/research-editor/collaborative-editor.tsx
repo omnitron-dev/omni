@@ -2,6 +2,8 @@
 
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Box, Button, Stack, Typography } from '@mui/material';
+import { ErrorBoundary } from '../error-boundary/error-boundary.js';
+import { ResearchEditor, type ResearchEditorProps } from './editor.js';
 import { ResearchComparison } from '../research/comparison.js';
 import { ResearchDocument } from '../research/document.js';
 import { researchLimits } from '../research/parse.js';
@@ -13,6 +15,15 @@ import './editor.css';
 
 const defaults = {
   source: 'Markdown source',
+  visual: 'Visual',
+  visualError: 'This edition cannot be displayed losslessly in the visual editor. Edit the Markdown source instead.',
+  large: 'This article exceeds the visual editor limit. Edit the source or read the paged preview.',
+  connecting: 'Connecting…',
+  live: 'Live',
+  savedLocally: 'Draft saved on this device',
+  writing: 'Saving on this device…',
+  storageError:
+    'Could not save this draft on this device. Keep the tab open and check available storage or other editors.',
   preview: 'Preview',
   edit: 'Edit source',
   sync: 'Sync now',
@@ -23,11 +34,15 @@ const defaults = {
   version: (revision: number) => 'Revision ' + revision,
   missing: 'Document unavailable.',
   denied: 'Access to this document has ended.',
-  offline: 'Sync interrupted. Unsaved changes remain in this tab.',
+  purgeError: 'Could not remove offline copies from this device. Clear this site’s stored data before sharing it.',
+  clearError: 'Saved to the server. Could not clear the local draft. Sync again to retry.',
+  offline: 'Offline',
   invalid: 'Revision verification failed. Editing is paused.',
   invalidInput: 'Edit not applied. Use complete characters and line breaks, without NUL.',
   documentLimit: (bytes: number) => 'Document exceeds the editing limit of ' + bytes + ' UTF-8 bytes.',
   patchLimit: (bytes: number) => 'Edit exceeds ' + bytes + ' UTF-8 bytes. Apply smaller changes.',
+  draftLimit:
+    'Draft capacity reached. This edit was not applied. Sync your changes or copy the source before continuing.',
   conflict: 'These changes overlap or the base revision changed. Review both versions before saving.',
   rejected: 'The server did not accept this edit. Review the changes before trying again.',
   saved: 'Saved version',
@@ -37,6 +52,7 @@ const defaults = {
   resolve: 'Save merged text',
   refresh: 'Review latest changes',
   stale: 'The saved version changed during review. Your merge is still here.',
+  restored: 'Your unfinished merge was restored. Review it against the latest saved version before continuing.',
   previewError: 'Preview unavailable. The source has been preserved.',
 };
 type Labels = typeof defaults;
@@ -44,8 +60,13 @@ type Profile = 'research' | 'docusaurus';
 
 export interface CollaborativeResearchEditorProps {
   session: ResearchCollaboration;
-  /** Polling interval in milliseconds. Zero selects explicit synchronization. */
-  intervalMs?: number;
+  /** Send local edits after a short typing pause. Remote notifications do not use timers. */
+  autoSave?: boolean;
+  initialMode?: 'visual' | 'source' | 'preview';
+  editor?: Pick<
+    ResearchEditorProps,
+    'labels' | 'widgets' | 'previewLabels' | 'insertions' | 'blockControls' | 'math' | 'sx'
+  >;
   labels?: Partial<Labels>;
   sourceProfile?: Profile;
 }
@@ -83,9 +104,10 @@ function Review({
   labels: Labels;
 }) {
   const [review, setReview] = useState(state);
-  const [merged, setMerged] = useState(state.source!);
+  const [restored, setRestored] = useState(state.merged !== undefined);
+  const merged = state.merged ?? state.source!;
   const stale = review.revisionId !== state.revisionId || review.remote !== state.remote;
-  const blocked = stale || state.syncing || !!state.reviewError;
+  const blocked = restored || stale || state.syncing || !!state.reviewError;
   const changes = useMemo(() => compareVersions(review.remote!, merged), [review, merged]);
   function resolve(text: string) {
     if (session.resolve(review, text)) void session.synchronize();
@@ -107,15 +129,21 @@ function Review({
           value={fieldValue(merged)}
           onChange={({ currentTarget }) => {
             const edit = fieldEdit(merged, currentTarget.value, currentTarget.selectionEnd);
-            setMerged(merged.slice(0, edit.from) + edit.patch + merged.slice(edit.to));
+            session.updateMerge(merged.slice(0, edit.from) + edit.patch + merged.slice(edit.to));
           }}
         />
       </label>
       {state.reviewError && <Typography role="alert">{labels[state.reviewError]}</Typography>}
-      {stale && (
+      {(stale || restored) && (
         <Box role="alert">
-          {labels.stale}{' '}
-          <Button disabled={state.syncing || !!state.reviewError} onClick={() => setReview(state)}>
+          {stale ? labels.stale : labels.restored}{' '}
+          <Button
+            disabled={state.syncing || !!state.reviewError}
+            onClick={() => {
+              setRestored(false);
+              setReview(state);
+            }}
+          >
             {labels.refresh}
           </Button>
         </Box>
@@ -200,31 +228,34 @@ function Source({
 
 function SessionView({
   session,
-  intervalMs = 2500,
+  autoSave = true,
+  initialMode = 'visual',
+  editor,
   labels: overrides,
   sourceProfile = 'research',
 }: CollaborativeResearchEditorProps) {
   const labels = useMemo(() => ({ ...defaults, ...overrides }), [overrides]);
   const state = useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
-  const [preview, setPreview] = useState(false);
+  const [mode, setMode] = useState(initialMode);
   const { status, revision, pending, syncing, source } = state;
   const closed = status === 'denied' || status === 'missing';
-  if (!Number.isSafeInteger(intervalMs) || intervalMs < 0 || intervalMs > 2_147_483_647)
-    throw new RangeError('Invalid collaboration interval');
-  useEffect(() => {
-    if (closed) return undefined;
-    void session.synchronize();
-    if (!intervalMs) return undefined;
-    const timer = setInterval(() => void session.synchronize(), intervalMs);
-    return () => clearInterval(timer);
-  }, [session, intervalMs, closed]);
-  useEffect(() => {
-    if (!intervalMs || status !== 'ready' || !pending || syncing) return undefined;
-    const save = setTimeout(() => void session.synchronize(), 500);
-    return () => clearTimeout(save);
-  }, [session, intervalMs, source, status, pending, syncing]);
-
+  useEffect(() => session.connect(autoSave), [session, autoSave]);
   const unsaved = pending > 0;
+  const maySend =
+    autoSave &&
+    status === 'ready' &&
+    unsaved &&
+    !syncing &&
+    state.storage !== 'error' &&
+    state.connection !== 'connecting' &&
+    state.connection !== 'disconnected';
+  useEffect(() => {
+    if (!maySend) return undefined;
+    // Coalesce a burst without postponing delivery on every keystroke.
+    const save = setTimeout(() => void session.synchronize(), 120);
+    return () => clearTimeout(save);
+  }, [session, maySend]);
+
   useEffect(() => {
     if (!unsaved) return undefined;
     const warn = (event: BeforeUnloadEvent) => {
@@ -236,10 +267,19 @@ function SessionView({
     return () => window.removeEventListener('beforeunload', warn);
   }, [session, unsaved]);
 
-  if (closed) return <p role="alert">{labels[status]}</p>;
+  if (closed)
+    return (
+      <p role="alert">
+        {labels[status]}
+        {state.storage === 'error' && ' ' + labels.purgeError}
+      </p>
+    );
   const review = status === 'conflict' || status === 'rejected';
+  const large = source !== undefined && source.length > researchLimits.source;
+  const active = large && mode === 'visual' ? 'source' : mode;
   // Background cursor reads leave the visible and announced save status alone.
   const progress = () => {
+    if (state.connection === 'connecting') return labels.connecting;
     if (review) return labels.pending(pending);
     if (status !== 'ready') return labels[status];
     if (!pending) return labels.ready;
@@ -249,33 +289,57 @@ function SessionView({
     <Stack spacing={1.5} sx={{ minWidth: 0 }}>
       <Stack direction="row" useFlexGap sx={{ gap: 1, flexWrap: 'wrap', alignItems: 'center' }}>
         <Typography variant="body2" color="text.secondary" role="status" sx={{ flex: '1 1 12rem' }}>
+          {state.connection === 'live' && labels.live + ' · '}
           {revision !== undefined && labels.version(revision) + ' · '}
           {progress()}
+          {state.storage === 'saved' && pending > 0 && ' · ' + labels.savedLocally}
+          {state.storage === 'writing' && ' · ' + labels.writing}
         </Typography>
-        {source !== undefined && !review && (
-          <Button aria-pressed={preview} onClick={() => setPreview(!preview)}>
-            {preview ? labels.edit : labels.preview}
-          </Button>
-        )}
-        <Button variant="outlined" disabled={syncing} onClick={() => void session.synchronize()}>
+        {source !== undefined &&
+          !review &&
+          (['visual', 'source', 'preview'] as const).map((option) => (
+            <Button
+              key={option}
+              size="small"
+              aria-pressed={active === option}
+              variant={active === option ? 'contained' : 'text'}
+              disabled={option === 'visual' && large}
+              onClick={() => setMode(option)}
+            >
+              {option === 'source' ? labels.edit : labels[option]}
+            </Button>
+          ))}
+        <Button variant="outlined" disabled={syncing || state.connection === 'connecting'} onClick={session.refresh}>
           {labels.sync}
         </Button>
       </Stack>
+      {large && !review && <Typography variant="body2">{labels.large}</Typography>}
+      {state.storage === 'error' && (
+        <Typography role="alert">
+          {!pending && revision !== undefined ? labels.clearError : labels.storageError}
+        </Typography>
+      )}
       {state.inputError && (
         <Typography role="alert">
-          {state.inputError === 'invalidInput'
-            ? labels.invalidInput
-            : state.inputError === 'patchLimit'
-              ? labels.patchLimit(state.limits!.maxPatchBytes)
-              : labels.documentLimit(state.limits!.maxDocumentBytes)}
+          {state.inputError === 'draftLimit'
+            ? labels.draftLimit
+            : state.inputError === 'invalidInput' || !state.limits
+              ? labels.invalidInput
+              : state.inputError === 'patchLimit'
+                ? labels.patchLimit(state.limits.maxPatchBytes)
+                : labels.documentLimit(state.limits.maxDocumentBytes)}
         </Typography>
       )}
       {review ? (
         <Review session={session} state={state} labels={labels} />
       ) : (
         source !== undefined &&
-        (preview ? (
+        (active === 'preview' ? (
           <ArticlePreview source={source} profile={sourceProfile} labels={labels} />
+        ) : active === 'visual' ? (
+          <ErrorBoundary fallback={<Typography role="alert">{labels.visualError}</Typography>}>
+            <ResearchEditor {...editor} collaboration={session} initialSource={source} readOnly={state.readOnly} />
+          </ErrorBoundary>
         ) : (
           <Source source={source} label={labels.source} session={session} readOnly={state.readOnly} />
         ))

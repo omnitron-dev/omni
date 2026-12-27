@@ -1,0 +1,81 @@
+import type { ResearchEdit, ResearchEditLimits } from './collaboration.js';
+
+/** An exact local editing checkpoint. A lost response must retain its original operation ID. */
+export interface ResearchDraft {
+  readonly base: { readonly content: string; readonly revision: number; readonly hash: string };
+  readonly draft: string;
+  readonly queue: readonly (ResearchEdit & { readonly operationId: string })[];
+  readonly sent?: string;
+  readonly review?: 'conflict' | 'rejected';
+  readonly merged?: string;
+  readonly limits?: ResearchEditLimits;
+}
+
+const maxBytes = 8 * 1024 * 1024;
+const maxEdits = 4096;
+export const draftCapacity = Object.freeze({ maxBytes, maxEdits });
+const encoder = new TextEncoder();
+
+function check(condition: unknown): asserts condition {
+  if (!condition) throw new TypeError('Invalid research draft');
+}
+
+function textBytes(value: string, limit = maxBytes) {
+  check(typeof value === 'string' && value.length <= limit && !/[\0\uD800-\uDFFF]/u.test(value));
+  const bytes = encoder.encode(value).byteLength;
+  check(bytes <= limit);
+  return bytes;
+}
+
+// Copy only the wire fields. Neither a host's transport nor its credentials
+// belong in structured storage. Check on both sides of the IndexedDB boundary.
+export function snapshot(value: ResearchDraft): ResearchDraft {
+  const { base, draft, queue, review, sent, merged, limits } = value;
+  const { revision, hash, content } = base;
+  check(Number.isSafeInteger(revision) && revision >= 0);
+  check(typeof hash === 'string' && /^[0-9a-f]{64}$/.test(hash));
+  textBytes(content);
+  textBytes(draft);
+  check(Array.isArray(queue) && queue.length > 0 && queue.length <= maxEdits);
+  const pending: ResearchDraft['queue'][number][] = [];
+  const ids = new Set<string>();
+  let remaining = maxBytes;
+  for (const { operationId, from, to, patch } of queue) {
+    check(typeof operationId === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(operationId));
+    check(!ids.has(operationId));
+    ids.add(operationId);
+    check(Number.isSafeInteger(from) && Number.isSafeInteger(to) && from >= 0 && from <= to && to <= maxBytes);
+    remaining -= textBytes(patch, remaining);
+    pending.push({ operationId, from, to, patch });
+  }
+  check(sent === undefined || sent === pending[0]?.operationId);
+  check(review === undefined || review === 'conflict' || review === 'rejected');
+  if (merged !== undefined) {
+    check(review !== undefined);
+    textBytes(merged);
+  }
+  const budgets =
+    limits === undefined
+      ? undefined
+      : {
+          maxDocumentBytes: limits.maxDocumentBytes,
+          maxPatchBytes: limits.maxPatchBytes,
+        };
+  if (budgets) {
+    for (const limit of Object.values(budgets)) check(Number.isSafeInteger(limit) && limit > 0 && limit <= maxBytes);
+  }
+  return {
+    base: { revision, hash, content },
+    draft,
+    queue: pending,
+    ...(review !== undefined && { review }),
+    ...(merged !== undefined && { merged }),
+    ...(sent !== undefined && { sent }),
+    ...(budgets && { limits: budgets }),
+  };
+}
+
+export async function verifyBase({ base }: ResearchDraft) {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(base.content)));
+  check(base.hash === Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join(''));
+}

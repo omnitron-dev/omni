@@ -8,6 +8,7 @@ Lumen document services for Titan applications. The module exposes authorized re
 - Symbol contracts and theorem graphs.
 - Explicitly authorized playground execution.
 - Revision-checked editing backed by the application's database.
+- Authenticated WebSocket notifications with cursor recovery after reconnect.
 
 ## Quick start
 
@@ -86,10 +87,106 @@ async function appendNote(lumen: LumenServiceContract, path: string) {
   hash or a non-range revision requires a fresh snapshot (`reset: true`).
   Preserve unsaved work for explicit conflict resolution. Never infer offsets
   from matching text.
-- Access is checked on each request, including unchanged polls and replays.
+- Access is checked on each request, including empty cursor reads and replays.
   On an authorization refusal, discard private content and stop sending edits.
-  The process-local `live-edit` event can prompt a cursor read. Persisted
-  revisions and range receipts are the recovery source across processes.
+  Persisted revisions and range receipts are the recovery source across processes.
+
+### Live updates without polling
+
+Expose `LumenService` on the application's authenticated Netron WebSocket.
+`LumenModule` injects the existing `NetronToken`. A host constructing its own
+service supplies that same Netron instance as the fourth argument to
+`new LumenService(options, accessFilter, live, netron)` and calls
+`service.onDestroy()` on shutdown. HTTP still supports snapshots, cursor reads
+and saves. Both subscription methods require WebSocket and `lumen.documents.write`.
+
+In the browser, share one Prism transport across the documents of one signed-in
+principal. The host owns the socket and the login callback. The callback must
+authenticate the open connection and reject an invalid session with 401 or 403.
+
+```ts
+import { WebSocketClient } from '@omnitron-dev/netron-browser/client/websocket';
+import {
+  createNetronResearchTransport, ResearchCollaboration,
+} from '@omnitron-dev/prism/components/research-editor';
+
+function openEditor(url: string, docId: string, authorize: (peer: WebSocketClient) => Promise<void>) {
+  const socket = new WebSocketClient({ url, enableServiceDiscovery: true, reconnect: true });
+  const transport = createNetronResearchTransport(socket, { authorize });
+  const session = new ResearchCollaboration({ docId, transport });
+  const detach = session.connect();
+  return { socket, transport, session, detach };
+}
+```
+
+The headless session reads a snapshot on admission and synchronizes after
+each wake-up. Call `session.synchronize()` to submit local edits. Call
+`detach()` to release a view, then disconnect the socket when its last user
+leaves. `CollaborativeResearchEditor` manages its own view attachment.
+
+For a custom client, follow the same order on every connection.
+
+1. Listen for the `task` event on `WebSocketClient`. Match task name
+   `lumen:live-edit` and the fresh `subscriptionId` assigned by your client.
+   Use a UUID. The server scopes each ID to the calling peer and principal.
+2. Authenticate, then invoke `Lumen.subscribeLiveEdits({ docId, subscriptionId })`.
+   After the server returns `{ subscriptionId }`, fetch the first snapshot or
+   resume from the last verified cursor. This read covers commits made before
+   the subscription was acknowledged.
+3. A peer-specific task carries only `{ subscriptionId, type }`. On `changed`,
+   drain `readLiveEdits` until `more` is false. A wake-up during a read requires
+   another pass. Multiple commits may share one wake-up. On `denied`, revoke
+   the session and discard all private state. On `closed` or disconnect,
+   establish a fresh subscription before resuming.
+4. Invoke `Lumen.unsubscribeLiveEdits({ subscriptionId })` to release the
+   subscription. Repeating the call returns `{ success: true }`. Disconnect
+   releases all subscriptions on the peer. The service permits 16 per peer
+   and 1,024 in total, with one outstanding delivery and one pending wake-up
+   per subscription.
+
+### Access changes and multiple writers
+
+After updating the authoritative session or document policy, invalidate the
+Netron cache and notify open editors. The application calls both operations
+server-side. Omit `docId` to end all live views for that user.
+
+```ts
+netron.revokeUserSessions(userId);
+await live.revokeLiveEdits({ userId, docId });
+```
+
+The hook reaches idle editors immediately. Without it, arbitrary changes in
+an external permission store become visible on the next authorization check.
+Token expiry ends a subscription even without edits. Each delivery rechecks
+the authenticated peer, permission, method ACL and whole-document access.
+Switching principals requires fresh sessions.
+
+Configure `liveEdit.bus` with a shared Titan Events `EventBusService` when
+multiple service instances use the same corpus and database. For separate
+processes the host must bridge the same bus channel. The bridge carries
+invalidation signals with hashed identifiers, never source, patch or author
+text. The legacy `live-edit` event contains the patch and stays process-local.
+Without a bridge, immediate delivery is local to the writer. If a notification
+is lost, the next wake-up, reconnect or explicit synchronization catches up
+through the durable cursor.
+
+### Check the whole editing path
+
+Set `PRISM_CHROMIUM_PATH` to a local Chrome or Chromium executable to include
+browser tests. From the workspace root run both suites with that environment
+variable exported.
+
+```sh
+pnpm --dir packages/prism exec vitest run --maxWorkers 1 src/components/research-editor/
+pnpm --dir packages/titan-lumen exec vitest run --maxWorkers 1 tests/live-push.spec.ts
+```
+
+The second suite opens two TipTap tabs on loopback, authenticates each
+author over Netron, and checks the revision history through a separate
+SQLite connection. It closes a socket, saves an edit offline, and closes
+the tab. After the other author edits the document, a new tab reopens
+the offline slot and merges it exactly once. The test also verifies local
+undo and revocation with the other author still reading.
 
 ## Documentation
 

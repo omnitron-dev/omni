@@ -4,7 +4,7 @@ import { extname, resolve } from 'node:path';
 import { realpath, stat } from 'node:fs/promises';
 import ts from 'typescript';
 import { Injectable, Service } from '@omnitron-dev/titan';
-import { Public, getCurrentInvocationContext } from '@omnitron-dev/titan/netron';
+import { Public, getCurrentInvocationContext, type Netron } from '@omnitron-dev/titan/netron';
 import { Errors } from '@omnitron-dev/titan/errors';
 import { parseDocument, type LumenNode } from '@omnitron-dev/lumen-ast';
 import { PLAYGROUND_LIMITS } from '@omnitron-dev/lumen-ast/execution/limits';
@@ -17,6 +17,7 @@ import {
 } from './access/access-filter.service.js';
 import { LiveEditService } from './live/live-edit.service.js';
 import { resetPage } from './live/range.js';
+import { LiveEditSubscriptions } from './live/subscriptions.js';
 import type {
   LumenModuleOptions,
   LumenServiceContract,
@@ -24,6 +25,7 @@ import type {
   LiveEditPage,
   LiveEditPayload,
   LiveEditResult,
+  LiveEditSubscription,
   LumenEditableDocument,
   PlaygroundResult,
   SearchOptions,
@@ -222,12 +224,18 @@ export class LumenService implements LumenServiceContract {
   private readonly options: LumenModuleOptions;
   private readonly accessFilter: AccessFilterService;
   private readonly liveEdit: LiveEditService;
+  private readonly subscriptions?: LiveEditSubscriptions;
 
-  constructor(options: LumenModuleOptions = {}, accessFilter?: AccessFilterService, liveEdit?: LiveEditService) {
+  constructor(options: LumenModuleOptions = {}, accessFilter?: AccessFilterService, liveEdit?: LiveEditService, netron?: Netron) {
     this.options = cloneModuleOptions(options);
     this.accessFilter = accessFilter ?? new AccessFilterService(this.options.accessFilter);
     this.liveEdit = liveEdit ?? new LiveEditService(this.options.liveEdit);
+    if (netron && this.liveEdit.isEnabled())
+      this.subscriptions = new LiveEditSubscriptions(netron, this.liveEdit, async (path, roles) =>
+        !!await this.editableState(path, roles));
   }
+
+  onDestroy(): void { this.subscriptions?.dispose(); }
 
   getOptions(): LumenModuleOptions {
     return cloneModuleOptions(this.options);
@@ -245,7 +253,7 @@ export class LumenService implements LumenServiceContract {
     return [...(getCurrentInvocationContext()?.auth?.roles ?? ['anonymous'])];
   }
 
-  private requireMutation(method: 'executePlayground' | 'saveLiveEdit' | 'getEditableDocument' | 'readLiveEdits') {
+  private requireMutation(method: keyof LumenServiceContract) {
     const invocation = getCurrentInvocationContext();
     if (!invocation?.auth) throw Errors.unauthorized('An authenticated Netron invocation is required');
     if (invocation.serviceName !== 'Lumen' || invocation.methodName !== method) {
@@ -733,6 +741,25 @@ export class LumenService implements LumenServiceContract {
     });
   }
 
+  @Public({ transports: ['websocket'], auth: { permissions: ['lumen.documents.write'] } })
+  async subscribeLiveEdits(input: LiveEditSubscription & { docId: string }): Promise<LiveEditSubscription> {
+    const auth = this.requireMutation('subscribeLiveEdits');
+    if (!this.subscriptions) throw Errors.unavailable('Live edit subscriptions require Netron and durable authoring');
+    if (!input || Object.keys(input).some(k => k !== 'docId' && k !== 'subscriptionId') ||
+      !isCanonicalDocumentPath(input.docId, ALLOWED_DOC_EXTENSIONS) || !extname(input.docId) || !input.docId.isWellFormed())
+      throw Errors.badRequest('Expected a subscription ID and a canonical document path');
+    return this.subscriptions.subscribe(getCurrentInvocationContext()?.peerId, auth.userId, input);
+  }
+
+  @Public({ transports: ['websocket'], auth: { permissions: ['lumen.documents.write'] } })
+  async unsubscribeLiveEdits(input: LiveEditSubscription): Promise<{ success: true }> {
+    const auth = this.requireMutation('unsubscribeLiveEdits');
+    if (!this.subscriptions) throw Errors.unavailable('Live edit subscriptions require Netron and durable authoring');
+    if (!input || Object.keys(input).some(k => k !== 'subscriptionId')) throw Errors.badRequest('Expected a subscription ID');
+    this.subscriptions.unsubscribe(getCurrentInvocationContext()?.peerId, auth.userId, input.subscriptionId);
+    return { success: true };
+  }
+
   @Public({ auth: { permissions: ['lumen.documents.write'] } })
   async readLiveEdits(cursor: LiveEditCursor): Promise<LiveEditPage> {
     return this.withCorpusRead(async () => {
@@ -741,7 +768,7 @@ export class LumenService implements LumenServiceContract {
       if (!this.liveEdit.isEnabled()) throw Errors.badRequest('Durable authoring is not configured');
       const page = await this.liveEdit.readLiveEdits(cursor, actor);
       if (page) return page;
-      // A disk seed has no history yet. Check access even on a no-change poll.
+      // A disk seed has no history yet. Check access even on an empty cursor read.
       const current = await this.editableState(cursor.docId, actor.roles);
       if (!current) return resetPage(cursor.docId);
       if (current.revision !== 0 || cursor.afterRevision !== 0 || cursor.afterHash !== current.hash)

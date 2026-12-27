@@ -341,42 +341,70 @@ has a 262,144-unit ceiling. An indivisible block over the limit fails explicitly
 See [article navigation and limits](src/components/research/ARTICLES.md) for
 controlled pages, duplicate headings, link definitions and quote restoration.
 
-### Editing a shared Markdown document
+### Collaborative TipTap editing over Netron
 
-Use one `ResearchCollaboration` per open document and authenticated principal.
-Create the session in the host's document-open flow, outside the render loop.
-Pass the authorized Netron proxy for the Titan Lumen service. Enable durable
-authoring and apply `lumenAuthoringMigration` followed by
-`lumenCollaborationMigration` through the host's normal migration workflow.
-See [Titan Lumen authoring](../titan-lumen/README.md#authorization-and-editing).
+`CollaborativeResearchEditor` opens in the visual editor. Authors can use
+formatting, tables, equations, block controls, undo, Markdown source and
+preview. A received edit maps through the current ProseMirror document without
+remounting the editor. Remote transactions stay out of local undo history.
+The durable version is the lossless Markdown source.
+
+Enable Titan Lumen authoring and run `lumenAuthoringMigration` followed by
+`lumenCollaborationMigration` through the application's normal migration
+workflow. Follow [Titan Lumen authoring](../titan-lumen/README.md#authorization-and-editing)
+to expose the service and configure revocation and delivery across hosts.
 
 ```tsx
+import { WebSocketClient } from '@omnitron-dev/netron-browser/client/websocket';
 import {
-  CollaborativeResearchEditor, ResearchCollaboration, type ResearchEditTransport,
+  CollaborativeResearchEditor, ResearchCollaboration, createNetronResearchTransport,
+  openResearchDraft, type ResearchDraftScope,
 } from '@omnitron-dev/prism/components/research-editor';
 import '@omnitron-dev/prism/components/research/styles.css';
 import '@omnitron-dev/prism/components/research-editor/styles.css';
 
-export function openDraft(lumen: ResearchEditTransport, docId: string) {
-  const session = new ResearchCollaboration({ docId, transport: lumen });
-  return {
-    editor: <CollaborativeResearchEditor session={session} />,
-    onAccessRevoked: session.revoke,
-    onRevisionAvailable: session.synchronize,
+export function workspace(url: string, authorize: (peer: WebSocketClient) => Promise<void>) {
+  const socket = new WebSocketClient({ url, reconnect: true, enableServiceDiscovery: true });
+  const transport = createNetronResearchTransport(socket, { authorize });
+
+  return async function openPaper(scope: ResearchDraftScope, allowOffline: boolean) {
+    const draftStore = allowOffline ? await openResearchDraft(scope) : undefined;
+    const session = new ResearchCollaboration({ docId: scope.docId, transport, draftStore });
+    return {
+      editor: <CollaborativeResearchEditor session={session} />,
+      onAccessRevoked: session.revoke,
+      session, draftStore,
+    };
   };
 }
 ```
 
-- The editor opens the source, polls every 2.5 seconds and saves after a
-  500 ms typing pause. Pass `intervalMs={0}` for explicit sync after opening.
-  Supply translated controls through `labels`. Preview pages large articles
-  automatically. Editing operates on Markdown source, including embedded TeX.
+Create the transport once per authenticated socket in the host. Call
+`openPaper` once per document tab, outside the render loop. Use the host's
+authentication flow in `authorize` and reject on refusal. Netron reopens the
+connection. The transport reauthorizes and renews subscriptions before
+catching up from the durable cursor. The host owns closing the socket.
+Keep the task name `lumen:live-edit` available for Netron's shared task
+listener. The service sends a wake-up without text or document paths.
+
+- Idle views issue no recurring reads. A server notification triggers a
+  cursor read. A local edit schedules delivery within a 120 ms batching
+  window while connected. Pass `autoSave={false}` for manual submission.
+  A headless view can attach with `const detach = session.connect()`, call
+  `session.synchronize()` to send edits, and call `detach()` when finished.
+- Choose `initialMode="source"` or `initialMode="preview"` for a different
+  opening view. Pass visual editor settings in `editor` and translations
+  in `labels`. Above the visual parser limit of 262,144 UTF-16 units, the
+  editor offers source editing and the paged reader.
 - Simultaneous insertions at the same position follow commit order. Disjoint
-  edits are rebased in source order. For overlaps or a lost revision chain,
-  compare the saved source with the proposed merge. A newer server revision
-  requires another review. A network failure leaves pending work in memory.
-  The mounted editor requests a browser warning before unloading unsaved
-  work. Guard in-app navigation in the host. Reloading loses the local queue.
+  edits rebase in source order. Overlaps require a human merge. A newer
+  server revision requires another review. Stale block dialogs cannot
+  overwrite a newly received document.
+- Use IndexedDB only when the host permits an offline copy. It stores
+  plaintext and pending operation IDs under the authenticated user, corpus,
+  document and stable tab slot. Keep credentials out of the scope. Without
+  a store, a reload loses unsent work. See [draft recovery](src/components/research-editor/DRAFTS.md)
+  for slot ownership, quota failures, access changes and safe disposal.
 - Wire access revocation, logout and principal changes to `session.revoke()`.
   This clears the draft and stops further sync immediately. A denied read or
   write also closes the session. Authorization is enforced on the server.

@@ -1,4 +1,5 @@
-import { Module } from '@omnitron-dev/titan';
+import { Module, NetronToken } from '@omnitron-dev/titan';
+import type { Netron } from '@omnitron-dev/titan/netron';
 import type { DynamicModule } from '@omnitron-dev/titan/nexus';
 import { DATABASE_MANAGER, type DatabaseManager } from '@omnitron-dev/titan-database';
 import { LUMEN_OPTIONS_TOKEN } from './constants.js';
@@ -22,9 +23,9 @@ const providers = [
   },
   {
     provide: LumenService,
-    useFactory: (options: LumenModuleOptions, access: AccessFilterService, live: LiveEditService) =>
-      new LumenService(options, access, live),
-    inject: [LUMEN_OPTIONS_TOKEN, AccessFilterService, LiveEditService],
+    useFactory: (options: LumenModuleOptions, access: AccessFilterService, live: LiveEditService, netron?: Netron) =>
+      new LumenService(options, access, live, netron),
+    inject: [LUMEN_OPTIONS_TOKEN, AccessFilterService, LiveEditService, { token: NetronToken, optional: true }],
   },
 ] satisfies NonNullable<DynamicModule['providers']>;
 const exports = [LUMEN_OPTIONS_TOKEN, LumenService, AccessFilterService, LiveEditService];

@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { extname } from 'node:path';
 import { Injectable } from '@omnitron-dev/titan';
 import { Errors } from '@omnitron-dev/titan/errors';
@@ -7,7 +7,7 @@ import { withTransactionRetry, type DatabaseManager, type Kysely, type Transacti
 import { AccessFilterService, extractDocumentAccess } from '../access/access-filter.service.js';
 import type {
   LiveEditActor, LiveEditCursor, LiveEditEvent, LiveEditLimits, LiveEditMode, LiveEditPage,
-  LiveEditPayload, LiveEditResult, LiveEditServiceOptions, LiveRangeEdit,
+  LiveEditPayload, LiveEditResult, LiveEditServiceOptions, LiveEditSignal, LiveRangeEdit,
 } from '../types.js';
 import type { DocumentRow, LumenAuthoringDatabase, RevisionRow } from './schema.js';
 import { applyRange, rangeRecord, recordedChange, resetPage, validCursor, validRange } from './range.js';
@@ -37,7 +37,7 @@ export interface DocumentState {
 }
 export type DocumentRevision = Omit<DocumentState, 'origin' | 'seedHash'>;
 
-function sha256(content: string): string { return createHash('sha256').update(content).digest('hex'); }
+export function sha256(content: string): string { return createHash('sha256').update(content).digest('hex'); }
 function validPath(path: unknown): path is string {
   return isCanonicalDocumentPath(path, DOCUMENT_EXTENSIONS) && path.isWellFormed() && extname(path) !== '';
 }
@@ -67,6 +67,8 @@ export class LiveEditService extends EventEmitter {
   private readonly options?: Readonly<LiveEditServiceOptions>;
   readonly limits: Readonly<LiveEditLimits>;
   private readonly accessFilter: AccessFilterService;
+  private readonly origin = randomUUID();
+  private readonly observers = new Set<(signal: LiveEditSignal) => void>();
 
   constructor(options?: LiveEditServiceOptions, private readonly database?: DatabaseManager, accessFilter?: AccessFilterService) {
     super();
@@ -81,6 +83,34 @@ export class LiveEditService extends EventEmitter {
   }
 
   isEnabled(): boolean { return this.options !== undefined; }
+
+  private get channel() { return 'lumen.live-edit.' + sha256(this.options!.corpusId); }
+
+  /** Separate from the process-local full edit event. Only hashes leave this instance. */
+  observeLiveEdits(notify: (signal: LiveEditSignal) => void): () => void {
+    const bridge = this.options?.bus?.subscribeToChannel(this.channel, ({ data }) => {
+      if (data && data.origin !== this.origin) notify(data);
+    });
+    this.observers.add(notify);
+    return () => {
+      this.observers.delete(notify);
+      bridge?.unsubscribe();
+    };
+  }
+
+  private async signal(change: LiveEditSignal): Promise<void> {
+    for (const notify of this.observers) notify(change);
+    await this.options?.bus?.publish(this.channel, change);
+  }
+
+  /** Server-only. Call after the authorization adapter has invalidated this grant.
+   * End idle sessions too, without waiting for another edit or a client poll. */
+  async revokeLiveEdits(input: { userId: string; docId?: string }): Promise<void> {
+    if (typeof input?.userId !== 'string' || !input.userId || (input.docId !== undefined && !validPath(input.docId)))
+      throw Errors.badRequest('Invalid author or document for revocation');
+    await this.signal({ origin: this.origin, type: 'denied', author: sha256(input.userId),
+      ...(input.docId !== undefined && { document: sha256(input.docId) }) });
+  }
 
   private async connection(): Promise<Kysely<LumenAuthoringDatabase>> {
     if (!this.options) throw Errors.unavailable('Live editing is not configured');
@@ -365,6 +395,8 @@ export class LiveEditService extends EventEmitter {
     }, { maxAttempts: 4, delayMs: 4, maxDelayMs: 16 });
     if (event) {
       // Notification failure cannot undo a durable commit or pretend it did not occur.
+      void this.signal({ origin: this.origin, type: 'changed', document: sha256(event.docId) })
+        .catch(error => this.database!.logger.error({ error }, 'A committed Lumen edit could not publish its invalidation'));
       try { this.emit('live-edit', event); }
       catch (error) { this.database!.logger.error({ error, docId: event.docId, revision: event.revision }, 'A committed Lumen edit could not notify a listener'); }
     }

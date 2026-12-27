@@ -1,0 +1,117 @@
+import type { WebSocketClient } from '@omnitron-dev/netron-browser/client/websocket';
+import { isAuthError } from '@omnitron-dev/netron-browser/middleware';
+import type { ResearchEditTransport } from './collaboration.js';
+
+export type ResearchSignal = 'ready' | 'changed' | 'denied' | 'disconnected';
+
+export interface ResearchSubscription {
+  close(): void;
+  reconnect(): void;
+}
+
+export interface NetronResearchOptions {
+  /** If the host authenticates by task, authenticate the peer again after reconnect.
+   * Reject with an authorization error on refusal. The host owns the credentials. */
+  authorize?: (socket: WebSocketClient) => Promise<void>;
+}
+
+/** One transport per authenticated Netron socket. Each document registers a
+ * separate subscription. Nothing here owns the socket or its reconnect policy. */
+export function createNetronResearchTransport(
+  socket: WebSocketClient,
+  { authorize }: NetronResearchOptions = {}
+): ResearchEditTransport {
+  let authorized: Promise<void> | undefined;
+  let subscriptions = 0;
+  const call = (method: string, input: unknown) => socket.invoke('Lumen', method, [input]);
+  return {
+    getEditableDocument: (docId) => call('getEditableDocument', docId),
+    readLiveEdits: (cursor) => call('readLiveEdits', cursor),
+    saveLiveEdit: (request) => call('saveLiveEdit', request),
+    watch(docId, signal) {
+      subscriptions++;
+      let current: string | undefined;
+      let registered = false;
+      let closed = false;
+      const release = (subscriptionId: string) => {
+        if (socket.isConnected()) void call('unsubscribeLiveEdits', { subscriptionId }).catch(() => undefined);
+      };
+      const disconnect = () => {
+        current = undefined;
+        registered = false;
+        authorized = undefined;
+        if (!closed) signal('disconnected');
+      };
+      const task = (name: unknown, event: unknown) => {
+        if (closed || !current || name !== 'lumen:live-edit' || !event || typeof event !== 'object') return;
+        if (!('subscriptionId' in event) || event.subscriptionId !== current || !('type' in event)) return;
+        if (event.type === 'changed' || event.type === 'denied') signal(event.type);
+        else if (event.type === 'closed') {
+          current = undefined;
+          registered = false;
+          signal('disconnected');
+        }
+      };
+      const open = async () => {
+        if (closed || current) return;
+        const id = (current = crypto.randomUUID());
+        let issued = false;
+        try {
+          await socket.connect();
+          if (closed || id !== current) return;
+          if (authorize) {
+            const admission = (authorized ??= authorize(socket));
+            try {
+              await admission;
+            } catch (error) {
+              if (admission === authorized) authorized = undefined;
+              throw error;
+            }
+          }
+          if (closed || id !== current) return;
+          issued = true;
+          const receipt = await call('subscribeLiveEdits', { docId, subscriptionId: id });
+          if (closed || id !== current) {
+            release(id);
+            return;
+          }
+          if (receipt?.subscriptionId !== id) throw Error('Invalid subscription acknowledgement');
+          registered = true;
+          // The catch-up read starts AFTER registration, including on reconnect.
+          signal('ready');
+        } catch (error) {
+          if (issued) release(id);
+          if (closed || id !== current) return;
+          current = undefined;
+          signal(isAuthError(error) ? 'denied' : 'disconnected');
+        }
+      };
+      const reconnect = () => {
+        void open();
+      };
+      // Use the generic task listener. onTask would replace the host's handler.
+      socket.on('task', task);
+      socket.on('disconnect', disconnect);
+      // Host-initiated reconnects (for example an online event) do not emit
+      // 'reconnect'. open() still awaits Netron's handshake before subscribing.
+      socket.on('connect', reconnect);
+      socket.on('reconnect', reconnect);
+      reconnect();
+      return {
+        reconnect,
+        close() {
+          if (closed) return;
+          closed = true;
+          socket.off('task', task);
+          socket.off('disconnect', disconnect);
+          socket.off('connect', reconnect);
+          socket.off('reconnect', reconnect);
+          if (registered && current) release(current);
+          current = undefined;
+          // No stale handshake is shared after the last subscriber leaves.
+          if (--subscriptions === 0) authorized = undefined;
+        },
+      };
+    },
+  };
+}

@@ -98,6 +98,27 @@ export interface LiveEditPage {
   reset?: true;
 }
 
+export interface LiveEditSubscription {
+  /** One fresh ID per subscription, scoped to its authenticated WebSocket peer. */
+  subscriptionId: string;
+}
+
+export interface LiveEditNotice extends LiveEditSubscription {
+  type: 'changed' | 'denied' | 'closed';
+}
+
+/** Cross-instance invalidations contain only opaque identifiers. */
+export type LiveEditSignal = { origin: string } & (
+  | { type: 'changed'; document: string }
+  | { type: 'denied'; author: string; document?: string }
+);
+
+/** Structural subset of Titan Events' EventBusService. */
+export interface LiveEditBus {
+  publish(channel: string, data: LiveEditSignal): Promise<void>;
+  subscribeToChannel(channel: string, handler: (message: { data: LiveEditSignal }) => void): { unsubscribe(): void };
+}
+
 /** Supplied by the admitted Netron invocation, never by the edit payload. */
 export interface LiveEditActor { userId: string; roles: readonly string[] }
 
@@ -142,6 +163,8 @@ export interface LiveEditServiceOptions extends Partial<LiveEditLimits> {
   corpusId: string;
   /** Connection owned by the application's TitanDatabaseModule. Defaults to default. */
   connectionName?: string;
+  /** Share the same bus (or bridged channel) among all writers and subscribers. */
+  bus?: LiveEditBus;
 }
 
 export interface LumenModuleOptions {
@@ -174,6 +197,8 @@ export interface LumenServiceContract {
   getDocument(path: string): Promise<string | null>;
   getEditableDocument(path: string): Promise<LumenEditableDocument | null>;
   readLiveEdits(cursor: LiveEditCursor): Promise<LiveEditPage>;
+  subscribeLiveEdits(input: LiveEditSubscription & { docId: string }): Promise<LiveEditSubscription>;
+  unsubscribeLiveEdits(input: LiveEditSubscription): Promise<{ success: true }>;
   getSymbolContract(symbol: string): Promise<SymbolContract | null>;
   getTheoremGraph(): Promise<TheoremGraphData>;
   saveLiveEdit(payload: LiveEditPayload): Promise<LiveEditResult>;

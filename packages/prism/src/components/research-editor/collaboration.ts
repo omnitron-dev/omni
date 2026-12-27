@@ -1,6 +1,10 @@
 import { isAuthError } from '@omnitron-dev/netron-browser/middleware';
 import { createResearchQuoteMapper, split } from '../research/changes.js';
 import { compareVersions } from './source-input.js';
+import type { ResearchSignal, ResearchSubscription } from './live-transport.js';
+import type { ResearchDraft, ResearchDraftStore } from './drafts.js';
+import { DraftJournal, type DraftStatus } from './draft-journal.js';
+import { draftCapacity } from './draft-snapshot.js';
 
 export interface ResearchEdit {
   /** Offsets are in the unmodified UTF-16 source before this operation. */
@@ -34,6 +38,7 @@ export interface ResearchEditCursor {
 
 /** Structural subset of the authorized Titan Lumen RPC service. */
 export interface ResearchEditTransport {
+  watch?(docId: string, signal: (event: ResearchSignal) => void): ResearchSubscription;
   getEditableDocument(
     path: string
   ): Promise<({ docId: string; content: string; limits?: ResearchEditLimits } & Version) | null>;
@@ -58,6 +63,9 @@ export interface ResearchEditLimits {
 }
 
 export interface ResearchCollaborationState {
+  readonly connection: 'manual' | 'connecting' | 'live' | 'disconnected';
+  readonly storage: DraftStatus;
+  readonly merged?: string;
   readonly status: 'loading' | 'ready' | 'offline' | 'conflict' | 'rejected' | 'invalid' | 'denied' | 'missing';
   readonly revision?: number;
   /** Opaque key for selections on the committed source, scoped by document and hash. */
@@ -66,7 +74,7 @@ export interface ResearchCollaborationState {
   readonly reviewError?: 'invalid' | 'offline';
   readonly limits?: ResearchEditLimits;
   readonly readOnly: boolean;
-  readonly inputError?: 'patchLimit' | 'documentLimit' | 'invalidInput';
+  readonly inputError?: 'patchLimit' | 'documentLimit' | 'invalidInput' | 'draftLimit';
   readonly source?: string;
   readonly pending: number;
   readonly syncing: boolean;
@@ -83,6 +91,8 @@ export interface ResearchCommit {
 export interface ResearchCollaborationOptions {
   docId: string;
   transport: ResearchEditTransport;
+  /** Explicitly opt in to offline content for this authenticated principal. */
+  draftStore?: ResearchDraftStore;
   /** Called only for verified, contiguous operations. A reset breaks quote continuity. */
   onCommit?: (commit: ResearchCommit) => void;
   /** Optional diagnostics for host listeners. Listener errors do not affect delivery. */
@@ -148,8 +158,8 @@ function rebase(queue: readonly Queued[], remote: ResearchEdit) {
   return { pending, incoming };
 }
 
-/** One in-memory editing session per document and authenticated principal.
- * The caller chooses the delivery cadence and owns its Netron connection. */
+/** One session per document and authenticated principal. The host owns the
+ * transport and the optional private draft slot. Multiple views may attach. */
 export class ResearchCollaboration {
   readonly docId: string;
   readonly sessionId = crypto.randomUUID();
@@ -162,21 +172,117 @@ export class ResearchCollaboration {
   private limits?: ResearchEditLimits;
   private inputError?: ResearchCollaborationState['inputError'];
   private queue: Queued[] = [];
+  private queuedBytes = 0;
   private sent?: string;
+  private merged?: string;
+  private readonly journal?: DraftJournal;
+  private restoration?: Promise<void>;
+  private connection: ResearchCollaborationState['connection'] = 'manual';
+  private subscription?: ResearchSubscription;
+  private views = 0;
+  private autoSend = 0;
+  private syncOnReconnect = false;
+  private submitting = false;
+  private catchUp = false;
   private flight?: Promise<void>;
   private status: ResearchCollaborationState['status'] = 'loading';
   private reviewError?: ResearchCollaborationState['reviewError'];
-  private state: ResearchCollaborationState = { status: 'loading', pending: 0, syncing: false, readOnly: true };
+  private state: ResearchCollaborationState = {
+    status: 'loading',
+    pending: 0,
+    syncing: false,
+    readOnly: true,
+    connection: 'manual',
+    storage: 'disabled',
+  };
   private readonly observers = new Set<() => void>();
   private readonly remoteObservers = new Set<(edit: ResearchEdit, oldSource: string) => void>();
 
-  constructor({ docId, transport, onCommit, onListenerError }: ResearchCollaborationOptions) {
+  constructor({ docId, transport, onCommit, onListenerError, draftStore }: ResearchCollaborationOptions) {
     if (!docId) throw Error('Missing document ID');
     this.docId = docId;
     this.rpc = transport;
     this.onCommit = onCommit;
     this.onListenerError = onListenerError;
+    if (draftStore) {
+      if (draftStore.scope.docId !== docId) throw new Error('Draft belongs to another document');
+      this.journal = new DraftJournal(
+        draftStore,
+        () => this.publish(),
+        () => this.close('denied', false)
+      );
+    }
   }
+
+  /** Listen before reading the head. A reconnect catches up from the last
+   * verified cursor. Idle editors do not make document requests. */
+  connect = (autoSave = true) => {
+    if (this.closed()) return () => {};
+    this.views++;
+    if (autoSave) this.autoSend++;
+    if (this.views === 1) {
+      if (this.rpc.watch) {
+        this.connection = 'connecting';
+        this.publish();
+        const subscription = this.rpc.watch(this.docId, this.signal);
+        if (this.closed()) subscription.close();
+        else this.subscription = subscription;
+        // The host opted in to offline access. A stalled socket handshake must
+        // not block opening a verified local draft, or start an early RPC.
+        if (this.journal && !this.closed() && !this.base && !this.flight)
+          void this.restoreOnce().then(() => {
+            if (!this.closed() && !this.flight) this.publish();
+          });
+      } else void this.synchronize(autoSave);
+    }
+    let detached = false;
+    return () => {
+      if (detached) return;
+      detached = true;
+      if (autoSave) this.autoSend--;
+      if (--this.views === 0) this.detach();
+    };
+  };
+
+  private detach() {
+    this.subscription?.close();
+    this.subscription = undefined;
+    this.connection = 'manual';
+    this.syncOnReconnect = false;
+    this.catchUp = false;
+  }
+
+  private signal = (event: ResearchSignal) => {
+    if (this.closed() || !this.views) return;
+    if (event === 'denied') {
+      this.revoke();
+      return;
+    }
+    if (event === 'disconnected') {
+      this.syncOnReconnect = false;
+      this.connection = 'disconnected';
+      if (this.reviewing()) this.reviewError = 'offline';
+      else if (this.status !== 'invalid') this.status = 'offline';
+      this.publish();
+      if (!this.flight && !this.base) void this.synchronize(false);
+      return;
+    }
+    if (event === 'ready') this.connection = 'live';
+    if (this.connection !== 'live') return;
+    const submit = this.autoSend > 0 || this.syncOnReconnect;
+    this.syncOnReconnect = false;
+    if (this.flight) {
+      this.catchUp = true;
+      this.submitting ||= submit;
+    } else void this.synchronize(submit);
+  };
+
+  refresh = () => {
+    if (this.connection === 'disconnected') {
+      this.syncOnReconnect = true;
+      this.subscription?.reconnect();
+    } else if (this.connection !== 'connecting') void this.synchronize();
+  };
 
   getSnapshot = () => this.state;
   subscribe = (listener: () => void) => {
@@ -217,6 +323,9 @@ export class ResearchCollaboration {
 
   private publish() {
     this.state = Object.freeze({
+      connection: this.connection,
+      storage: this.journal?.status ?? 'disabled',
+      merged: this.merged,
       status: this.status,
       source: this.draft,
       revision: this.base?.revision,
@@ -236,6 +345,10 @@ export class ResearchCollaboration {
     return this.status === 'denied' || this.status === 'missing';
   }
 
+  private paused() {
+    return this.closed() || this.connection === 'disconnected' || this.connection === 'connecting';
+  }
+
   private editable() {
     return (
       this.draft !== undefined &&
@@ -244,19 +357,96 @@ export class ResearchCollaboration {
     );
   }
 
-  /** Call from a session change or revocation notification, without waiting for a poll. */
+  /** Invoke immediately on logout, principal change or an access revocation. */
   revoke = () => this.close('denied');
 
-  private close(status: 'denied' | 'missing') {
+  private close(status: 'denied' | 'missing', purge = true) {
+    if (this.closed()) return;
+    this.detach();
     this.base = undefined;
+    this.merged = undefined;
     this.draft = undefined;
     this.limits = this.inputError = undefined;
     this.draftBytes = 0;
     this.queue = [];
+    this.queuedBytes = 0;
     this.sent = undefined;
     this.reviewError = undefined;
     this.status = status;
+    this.journal?.close(purge);
     this.publish();
+  }
+
+  /** Await the newest durable slot operation before explicitly closing its store. */
+  async flushDraft() {
+    await this.journal?.flush();
+    return this.journal?.status;
+  }
+
+  /** Preserve the human merge independently of the original local draft. */
+  updateMerge(value: string) {
+    if (!this.reviewing()) return;
+    if (!validText(value) || value.includes('\0')) this.inputError = 'invalidInput';
+    else if (this.journal && bytes(value) > draftCapacity.maxBytes) this.inputError = 'draftLimit';
+    else {
+      this.inputError = undefined;
+      this.merged = value;
+      this.persist();
+    }
+    this.publish();
+  }
+
+  private persist() {
+    if (!this.journal || !this.base || this.draft === undefined) return;
+    const review = this.status === 'rejected' || this.status === 'conflict' ? this.status : undefined;
+    this.journal.write(
+      this.queue.length
+        ? {
+            base: this.base,
+            draft: this.draft,
+            queue: this.queue.slice(),
+            sent: this.sent,
+            review,
+            merged: this.merged,
+            limits: this.limits,
+          }
+        : undefined
+    );
+  }
+
+  private async restoreOnce() {
+    const opening = (this.restoration ??= this.restore());
+    try {
+      await opening;
+      return true;
+    } catch {
+      if (opening === this.restoration) this.restoration = undefined;
+      if (!this.closed()) this.status = 'invalid';
+      return false;
+    }
+  }
+
+  private async restore() {
+    const saved: ResearchDraft | undefined = await this.journal!.load();
+    if (!saved || this.closed()) return;
+    await verify(saved.base);
+    if (this.closed()) return;
+    check(saved.queue.length && (!saved.sent || saved.sent === saved.queue[0]?.operationId));
+    if (!saved.review) {
+      let source = saved.base.content;
+      for (const edit of saved.queue) source = apply(source, edit);
+      check(source === saved.draft);
+    }
+    this.base = saved.base;
+    this.limits = saved.limits;
+    this.draft = saved.draft;
+    this.draftBytes = bytes(saved.draft);
+    this.queue = saved.queue.slice();
+    this.queuedBytes = this.queue.reduce((total, item) => total + bytes(item.patch), 0);
+    this.sent = saved.sent;
+    this.merged = saved.merged;
+    this.status = saved.review ?? 'offline';
+    if (saved.review) this.reviewError = 'offline';
   }
 
   private prepare(edit: ResearchEdit, expected: string, size: number) {
@@ -265,11 +455,32 @@ export class ResearchCollaboration {
       const draft = apply(expected, edit);
       const added = bytes(patch);
       const total = size - bytes(expected.slice(from, to)) + added;
+      const last = this.queue.at(-1);
+      const replacing = this.reviewing();
+      // Never change a request with an unknown outcome. A contiguous typing
+      // run consumes one slot, including when that is the final free slot.
+      const append =
+        !replacing &&
+        last &&
+        last.operationId !== this.sent &&
+        last.from === last.to &&
+        from === to &&
+        from === last.from + last.patch.length &&
+        (!this.limits || bytes(last.patch) + added <= this.limits.maxPatchBytes)
+          ? last
+          : undefined;
       if (this.limits && added > this.limits.maxPatchBytes) this.inputError = 'patchLimit';
       else if (this.limits && total > this.limits.maxDocumentBytes) this.inputError = 'documentLimit';
+      else if (
+        this.journal &&
+        (total > draftCapacity.maxBytes ||
+          (replacing ? 0 : this.queuedBytes) + added > draftCapacity.maxBytes ||
+          (!replacing && !append && this.queue.length >= draftCapacity.maxEdits))
+      )
+        this.inputError = 'draftLimit';
       else {
         this.inputError = undefined;
-        return { draft, total, added };
+        return { draft, total, added, append };
       }
     } catch (error) {
       if (!(error instanceof InvalidStream)) throw error;
@@ -280,6 +491,10 @@ export class ResearchCollaboration {
   }
 
   /** Submit an exact local operation against a rendered snapshot. Reject stale UI callbacks. */
+  canEdit(edit: ResearchEdit, expected: string): boolean {
+    return this.draft === expected && this.editable() && !!this.prepare(edit, expected, this.draftBytes);
+  }
+
   edit(edit: ResearchEdit, expected: string): boolean {
     if (this.draft !== expected || !this.editable()) return false;
     const { from, to, patch } = edit;
@@ -289,22 +504,15 @@ export class ResearchCollaboration {
       this.publish();
       return true;
     }
-    const last = this.queue.at(-1);
-    // A typing run becomes one insert. Never change a request with an unknown outcome.
-    if (
-      last &&
-      last.operationId !== this.sent &&
-      last.from === last.to &&
-      from === to &&
-      from === last.from + last.patch.length &&
-      (!this.limits || bytes(last.patch) + input.added <= this.limits.maxPatchBytes)
-    ) {
-      this.queue[this.queue.length - 1] = { ...last, patch: last.patch + patch };
+    this.queuedBytes += input.added;
+    if (input.append) {
+      this.queue[this.queue.length - 1] = { ...input.append, patch: input.append.patch + patch };
     } else {
       this.queue.push({ from, to, patch, operationId: crypto.randomUUID() });
     }
     this.draft = input.draft;
     this.draftBytes = input.total;
+    this.persist();
     this.publish();
     return true;
   }
@@ -333,18 +541,28 @@ export class ResearchCollaboration {
     this.draftBytes = input?.total ?? size;
     this.inputError = this.limits && this.draftBytes > this.limits.maxDocumentBytes ? 'documentLimit' : undefined;
     this.queue = edit ? [{ ...edit, operationId: crypto.randomUUID() }] : [];
+    this.queuedBytes = input?.added ?? 0;
+    this.merged = undefined;
     this.sent = undefined;
     this.status = 'ready';
+    this.persist();
     this.publish();
     return true;
   }
 
   /** Read from a durable cursor, then write only against the confirmed head. */
-  synchronize = (): Promise<void> => {
+  synchronize = (send = true): Promise<void> => {
     if (this.closed()) return Promise.resolve();
-    if (this.flight) return this.flight;
+    if (this.flight) {
+      this.submitting ||= send;
+      return this.flight;
+    }
+    this.submitting = send;
     this.flight = Promise.resolve()
-      .then(() => this.exchange())
+      .then(async () => {
+        if (this.closed() || (this.journal && !this.base && !(await this.restoreOnce()))) return;
+        if (!this.paused()) await this.exchange();
+      })
       .catch((error: unknown) => {
         if (this.closed()) return;
         if (isAuthError(error)) this.revoke();
@@ -356,7 +574,15 @@ export class ResearchCollaboration {
       })
       .finally(() => {
         this.flight = undefined;
+        if (this.connection === 'disconnected' && !this.closed()) {
+          if (this.reviewing()) this.reviewError = 'offline';
+          else if (this.status !== 'invalid') this.status = 'offline';
+        }
         this.publish();
+        if (this.catchUp && !this.closed()) {
+          this.catchUp = false;
+          void this.synchronize(this.autoSend > 0 || this.submitting);
+        }
       });
     this.publish();
     return this.flight;
@@ -385,9 +611,13 @@ export class ResearchCollaboration {
     check(!this.base || base.revision >= this.base.revision);
     this.base = base;
     this.limits = limits;
+    this.inputError = undefined;
     this.reviewError = undefined;
-    if (this.queue.length) this.status = 'conflict';
-    else {
+    if (this.queue.length) {
+      this.status = 'conflict';
+      this.sent = undefined;
+      this.persist();
+    } else {
       this.draft = base.content;
       this.draftBytes = size;
       this.inputError = limits && size > limits.maxDocumentBytes ? 'documentLimit' : undefined;
@@ -409,6 +639,7 @@ export class ResearchCollaboration {
     if (local && operationId === local.operationId) {
       check(this.sent === operationId && from === local.from && to === local.to && patch === local.patch);
       this.queue.shift();
+      this.queuedBytes -= bytes(local.patch);
     } else if (!this.reviewing()) {
       const result = rebase(this.queue, edit);
       if (!result) this.status = 'conflict';
@@ -435,6 +666,7 @@ export class ResearchCollaboration {
     this.base = next;
     this.sent = undefined;
     if (!this.reviewing()) this.status = 'ready';
+    this.persist();
     if (remote)
       for (const observer of this.remoteObservers) {
         if (this.closed()) return;
@@ -469,7 +701,7 @@ export class ResearchCollaboration {
         afterHash: hash,
         limit: 32,
       });
-      if (this.closed()) return;
+      if (this.paused()) return;
       check(
         page?.docId === this.docId &&
           Array.isArray(page.changes) &&
@@ -492,14 +724,21 @@ export class ResearchCollaboration {
         await this.accept(change);
       }
       if (this.closed()) return;
-      if (page.more) continue;
+      if (page.more) {
+        if (turn === 15 && this.views) this.catchUp = true;
+        continue;
+      }
+      // A successful commit may have left a stale checkpoint if IndexedDB
+      // failed while clearing it. A retry cannot require another local edit.
+      if (this.journal?.status === 'error' && (!this.queue.length || this.reviewing() || !this.submitting))
+        this.persist();
       if (this.reviewing()) {
         this.reviewError = undefined;
         return;
       }
       this.status = 'ready';
       const local = this.queue[0];
-      if (!local || this.closed()) return;
+      if (!this.submitting || !local || this.paused()) return;
       const request: ResearchEditRequest = {
         ...local,
         docId: this.docId,
@@ -508,6 +747,10 @@ export class ResearchCollaboration {
         baseHash: this.base.hash,
       };
       this.sent = request.operationId;
+      if (this.journal) {
+        this.persist();
+        if (!(await this.journal.confirmSent(request.operationId)) || this.paused()) return;
+      }
       const ack = await this.rpc.saveLiveEdit(request);
       if (this.closed()) return;
       if (!ack?.success) {
@@ -516,11 +759,14 @@ export class ResearchCollaboration {
           continue;
         }
         this.status = 'rejected';
+        this.sent = undefined;
+        this.persist();
         return;
       }
       check(ack.content === apply(this.base.content, request) && ack.hash);
       await this.accept({ ...request, revision: ack.revision, hash: ack.hash });
       if (!this.queue.length) return;
+      if (turn === 15 && this.views) this.catchUp = true;
     }
   }
 }

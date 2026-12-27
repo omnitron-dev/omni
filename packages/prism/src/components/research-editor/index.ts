@@ -29,3 +29,20 @@ export {
   type ResearchEditTransport,
 } from './collaboration.js';
 export { CollaborativeResearchEditor, type CollaborativeResearchEditorProps } from './collaborative-editor.js';
+export {
+  createNetronResearchTransport,
+  type NetronResearchOptions,
+  type ResearchSignal,
+  type ResearchSubscription,
+} from './live-transport.js';
+export {
+  openResearchDraft,
+  listResearchDrafts,
+  ResearchDraftConflictError,
+  ResearchDraftRevokedError,
+  type ResearchDraft,
+  type ResearchDraftInfo,
+  type ResearchDraftScope,
+  type ResearchDraftStore,
+} from './drafts.js';
+export type { DraftStatus } from './draft-journal.js';

@@ -3,7 +3,7 @@ import StarterKit from '@tiptap/starter-kit';
 import TaskList from '@tiptap/extension-task-list';
 import TaskItem from '@tiptap/extension-task-item';
 import { TableKit } from '@tiptap/extension-table';
-import { Plugin, NodeSelection } from '@tiptap/pm/state';
+import { Plugin, NodeSelection, type Transaction } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import { MathNodeView, mathEntryKey } from './math-node.js';
 import { canSplit } from '@tiptap/pm/transform';
@@ -57,7 +57,7 @@ function SourceView({ node, extension }: NodeViewProps) {
 }
 export function researchExtensions(
   widgets: ResearchWidgets = {},
-  limits?: { source: number; onLimit?: () => void },
+  limits?: { source: number; onLimit?: () => void; accept?: (tr: Transaction) => boolean },
   labels?: Partial<ResearchLabels>
 ) {
   const Doc = Node.create({
@@ -211,7 +211,7 @@ export function researchExtensions(
           filterTransaction(tr) {
             if (!tr.docChanged || !limits) return true;
             try {
-              if (snapshot(tr.doc).getSource().length <= limits.source) return true;
+              if (snapshot(tr.doc).getSource().length <= limits.source) return limits.accept?.(tr) ?? true;
             } catch {
               /* reject an unserialisable operation */
             }

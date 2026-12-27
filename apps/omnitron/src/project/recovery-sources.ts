@@ -23,22 +23,24 @@ export async function recoveryQualificationInputs(scope: RuntimeStackScope, node
   return { ...scope, nodeId, incumbent: previous, candidate: next, recovery: fallback, probe, addedMigrations };
 }
 
+export async function loadIssuedRecoverySource(id: string, input: RecoveryReleaseStore, registeredRoot: string): Promise<Source> {
+  if (!input || Object.keys(input).sort().join(',') !== 'manifestSha256,sourceRoot,storeRoot' ||
+      typeof input.manifestSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(input.manifestSha256) ||
+      ![input.storeRoot, input.sourceRoot].every(dir => typeof dir === 'string' && path.isAbsolute(dir)) ||
+      await realpath(input.storeRoot) !== input.storeRoot || await realpath(input.sourceRoot) !== input.sourceRoot)
+    throw Error('An exact manifest digest, physical release store and physical source checkout are required');
+  const release = await loadRelease(id, input.storeRoot);
+  if (release.manifestSha256 !== input.manifestSha256) throw Error('The issued release manifest changed: ' + id);
+  await verifyRemoteSourceTree(input.sourceRoot, registeredRoot, release.manifest.project.commit, release.manifest.project.directory);
+  return { release, root: input.sourceRoot };
+}
+
 export async function loadIssuedRecoverySources(stores: RecoveryReleaseStores, registeredRoot: string,
   selected: { release: string; manifestSha256: string }, candidate: string, recovery: string): Promise<[Source, Source, Source]> {
   if (!stores || Object.keys(stores).sort().join(',') !== 'candidate,incumbent,recovery' ||
       stores.incumbent?.manifestSha256 !== selected.manifestSha256 ||
       new Set([selected.release, candidate, recovery]).size !== 3)
     throw Error('Three distinct issued releases including the selected manifest are required');
-  async function read(id: string, input: RecoveryReleaseStore) {
-    if (!input || Object.keys(input).sort().join(',') !== 'manifestSha256,sourceRoot,storeRoot' ||
-        typeof input.manifestSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(input.manifestSha256) ||
-        ![input.storeRoot, input.sourceRoot].every(dir => typeof dir === 'string' && path.isAbsolute(dir)) ||
-        await realpath(input.storeRoot) !== input.storeRoot || await realpath(input.sourceRoot) !== input.sourceRoot)
-      throw Error('An exact manifest digest, physical release store and physical source checkout are required');
-    const release = await loadRelease(id, input.storeRoot);
-    if (release.manifestSha256 !== input.manifestSha256) throw Error('The issued release manifest changed: ' + id);
-    await verifyRemoteSourceTree(input.sourceRoot, registeredRoot, release.manifest.project.commit, release.manifest.project.directory);
-    return { release, root: input.sourceRoot };
-  }
+  const read = (id: string, input: RecoveryReleaseStore) => loadIssuedRecoverySource(id, input, registeredRoot);
   return [await read(selected.release, stores.incumbent), await read(candidate, stores.candidate), await read(recovery, stores.recovery)];
 }

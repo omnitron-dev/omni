@@ -9,6 +9,7 @@ import { artifactReleaseContexts, assertImportableArtifact, importedReleaseRefus
 import { assertReleaseTarget } from '../release/target-runtime.js';
 import { readLocalGit, releaseLocation, releaseWorkspaceDirectory } from '../release/workspace-source.js';
 import { RecoveryInputDifference, verifyRecoveryConsumerSources } from './recovery-consumer-source.js';
+import type { RegistryIssuerHistory } from './recovery-registry-issuance.js';
 
 type Source = { manifest: ReleaseManifest; root: string };
 const location = (name?: string) => name === '.' || name === undefined ? '' : name;
@@ -21,7 +22,7 @@ type ProofStage = 'consumer-inventory' | 'import-history' | 'producer-lineage' |
   'consumer-location' | 'artifact-membership' | 'import-evidence' | 'release-target' | 'producer-sdk-changed' |
   'consumer-sdk-changed' | 'producer-tree' | 'consumer-tree' | 'repository-identity' |
   'producer-selection' | 'release-lineage' | 'producer-gates' | 'application-binding' | 'no-added-migrations' |
-  'migration-graph-unavailable' | 'handler-changes' | 'handler-archives' | 'esbuild-recovery';
+  'migration-graph-unavailable' | 'handler-changes' | 'handler-archives' | 'esbuild-recovery' | 'registry-cli' | 'registry-issuance';
 
 export interface HistoryComparison {
   recorded: number;
@@ -229,30 +230,37 @@ export async function historicalProducerScope(source: Source, apps: string[], re
 
 export type RecoveryInventory = Awaited<ReturnType<typeof recoveryInventory>>;
 
+/** Check one direct issuance. A standalone audit has no other target to
+ * compare to, but still requires a complete target and sealed closures. */
+export async function verifyDirectIssue(inventory: RecoveryInventory, registeredRoot: string,
+  original = inventory.source.manifest, next = inventory.source.manifest, history?: RegistryIssuerHistory) {
+  const { root, manifest } = inventory.source;
+  const { root: repository } = await releaseLocation(root);
+  await checkRecoveryProof('producer-gates', () => {
+    if (inventory.imported || manifest.imports?.length || !manifest.gates.length || manifest.gates.some(g => g.status !== 'passed'))
+      throw Error('Direct recovery requires a complete release with passing gates');
+    for (const artifact of manifest.artifacts) assertImportableArtifact(manifest, artifact);
+  });
+  await checkRecoveryProof('release-target', () => assertReleaseTarget(next.builtWith.target, manifest.builtWith.target));
+  await scope(repository, manifest, true, false);
+  await checkRecoveryProof('release-lineage', async () => {
+    const origin = history === undefined ? original.project.repo :
+      await (await import('./recovery-registry-issuance.js')).registeredIssuerOrigin(history, inventory.source, registeredRoot);
+    await registeredHistory(registeredRoot, repository, origin, manifest);
+    await readLocalGit(registeredRoot, ['merge-base', '--is-ancestor', original.project.commit, manifest.project.commit]);
+  });
+}
+
 /** The same repository, gate, target and registry proofs are required when
  * the application builder issued the release directly. There is no second
  * producer tree or consumer pin to exempt from the handler comparison. */
 export async function verifyHandlerLineage(before: RecoveryInventory, candidate: RecoveryInventory,
-  recovery: RecoveryInventory, registeredRoot: string) {
+  recovery: RecoveryInventory, registeredRoot: string, history?: RegistryIssuerHistory) {
   if (before.imported || candidate.imported || recovery.imported)
     return verifyImportedLineage(before, candidate, recovery, registeredRoot);
   const original = before.source.manifest, next = candidate.source.manifest;
-  for (const { source: { root, manifest } } of [before, candidate, recovery]) {
-    const { root: repository } = await releaseLocation(root);
-    await checkRecoveryProof('producer-gates', () => {
-      if (manifest.imports?.length || !manifest.gates.length || manifest.gates.some(g => g.status !== 'passed'))
-        throw Error('Direct recovery requires a complete release with passing gates');
-      for (const artifact of manifest.artifacts) assertImportableArtifact(manifest, artifact);
-    });
-    await checkRecoveryProof('release-target', () => assertReleaseTarget(next.builtWith.target, manifest.builtWith.target));
-    await scope(repository, manifest, true, false);
-    await checkRecoveryProof('release-lineage', async () => {
-      // verifyRecoveryRepository already checked any local mirror against
-      // the registered origin. Recheck the actual commit in all three roles.
-      await registeredHistory(registeredRoot, repository, original.project.repo, manifest);
-      await readLocalGit(registeredRoot, ['merge-base', '--is-ancestor', original.project.commit, manifest.project.commit]);
-    });
-  }
+  for (const inventory of [before, candidate, recovery])
+    await verifyDirectIssue(inventory, registeredRoot, original, next, history);
   if (!isDeepStrictEqual(next.omni, recovery.source.manifest.omni))
     throw new RecoveryProofFailure('consumer-sdk-changed', Error('Direct release SDK evidence differs'));
   return undefined;

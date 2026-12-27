@@ -4,6 +4,12 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { isBuiltin } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import { moduleResolve } from 'import-meta-resolve';
+import { parseBuildStamp } from '../shared/build-stamp.js';
+import { frameworkDependencyDigest } from './runtime-provenance.js';
 import { parseStrict } from '../../data/operations/recovery-observations.js';
 import { CLOSURE_FILE } from './application-closure.js';
 import { physicalArtifactDirectory } from './artifact-volumes.js';
@@ -225,6 +231,143 @@ export async function inspectHandlerArtifact(releaseId: string, app: string, rel
   });
   if (!unchangedSha256 || inspection.producer.chain.length) throw Error('Expected a directly issued handler archive');
   return { ...inspection, unchangedSha256 };
+}
+
+/** Registry CLI rehearsal reads the complete physical dist inventory inside
+ * the checked extraction. The graph verifier sees bytes, never a file URL. */
+async function registryDist(payload: string) {
+  if (await fs.realpath(path.join(payload, 'dist')) !== path.join(payload, 'dist'))
+    throw Error('Expected a physical dist directory');
+  const paths: string[] = [], seen = new Set<string>();
+  for await (const entry of archiveEntries(payload, 'dist')) {
+    const name = entry.relative.split(path.sep).join('/');
+    const folded = name.normalize('NFC').toLowerCase();
+    if (entry.link || seen.has(folded) || /(?:^|\/)(?:node_modules|package\.json)(?:\/|$)/i.test(name))
+      throw Error('Ambiguous or redirected CLI output');
+    seen.add(folded);
+    if (!entry.directory) paths.push(name);
+  }
+  const members = new Set(paths);
+  let budget = 64 * 1024 * 1024;
+  return { paths, async read(name: string) {
+    if (!members.has(name)) throw Error('Missing registry CLI output');
+    const bytes = await readPhysical(await physicalMember(payload, name), Math.min(8 * 1024 * 1024, budget));
+    budget -= bytes.length;
+    return bytes;
+  } };
+}
+
+/** Recheck actual ESM resolution without loading entry points. With nested
+ * dist packages excluded, all compiled CLI modules use this same boundary. */
+async function verifyRegistryPackages(payload: string, raw: Buffer, entry: string,
+  pins: RegistryCliPackage, externals: readonly string[]) {
+  const pkg = async (dir: string) => parseStrict(await readPhysical(await physicalMember(dir, 'package.json'),
+    1024 * 1024)) as { name: string; version: string; gitHead?: string; type?: string; dependencies?: Record<string, string> };
+  const application = await pkg(payload);
+  if (application.name !== pins.name || application.version !== pins.version || application.type !== 'module')
+    throw Error('Registry application differs from its Git package');
+  const closure = parseStrict(raw) as { bindings: Record<string, string[]>; frameworkSha256: string };
+  const roots: Record<string, string> = {};
+  const insidePackage = async (dir: string) => {
+    const real = await fs.realpath(dir);
+    if (!/^node_modules\/\.omnitron\/[1-9][0-9]*$/.test(path.relative(payload, real).split(path.sep).join('/')))
+      throw Error('Registry package is outside the materialized dependency graph');
+    return real;
+  };
+  const verifySdk = async (name: string, dir: string) => {
+    const meta = await pkg(dir);
+    if (meta.name !== name || meta.gitHead !== pins.commit || meta.version !== pins.sdk.get(name))
+      throw Error('Installed SDK identity differs from the registry inventory');
+  };
+  for (const [name, edges] of Object.entries(closure.bindings)) {
+    if (!/^@omnitron-dev\/[\w-]+$/.test(name) || !Array.isArray(edges) || !edges.length)
+      throw Error('Invalid framework binding');
+    for (const edge of edges) {
+      if (typeof edge !== 'string' || !edge.endsWith('/' + name) || !/^(?:node_modules\/\.omnitron\/[1-9]\d*\/)?node_modules\/@omnitron-dev\/[\w-]+$/.test(edge))
+        throw Error('Invalid framework edge');
+      const actual = await insidePackage(path.join(payload, edge));
+      if (roots[name] && roots[name] !== actual) throw Error('Inconsistent SDK binding');
+      roots[name] = actual;
+    }
+    await verifySdk(name, roots[name]!);
+  }
+  const titan = '@omnitron-dev/titan', omni = '@omnitron-dev/omnitron';
+  if (!roots[titan] || await frameworkDependencyDigest(payload, roots) !== closure.frameworkSha256)
+    throw Error('Registry SDK closure differs from its sealed bindings');
+  const conditions = new Set(['node', 'node-addons', 'import', 'module-sync']);
+  const parent = pathToFileURL(await physicalMember(payload, entry));
+  for (const specifier of new Set([titan, omni, ...externals])) {
+    if (specifier.startsWith('node:') && isBuiltin(specifier)) continue;
+    const name = specifier.split('/').slice(0, specifier.startsWith('@') ? 2 : 1).join('/');
+    if (!/^(?:@[\w-]+\/)?[\w-]+$/.test(name) || !Object.hasOwn(application.dependencies ?? {}, name) ||
+        !pins.direct.has(name)) throw Error('Missing registry CLI dependency');
+    const dir = await insidePackage(path.join(payload, 'node_modules', name));
+    const meta = await pkg(dir);
+    const file = await fs.realpath(fileURLToPath(moduleResolve(specifier, parent, conditions)));
+    if (meta.name !== name || meta.version !== pins.direct.get(name) || !file.startsWith(dir + path.sep) ||
+        !(await fs.lstat(file)).isFile()) throw Error('Unproven registry CLI import');
+    if (name === omni) {
+      await verifySdk(name, dir);
+      const stamp = parseBuildStamp(parseStrict(await readPhysical(await physicalMember(dir, 'dist/BUILD.json'), 1024 * 1024)));
+      if (!stamp || stamp.dirty || stamp.timeBasis !== 'source' || stamp.commit !== pins.commit)
+        throw Error('Registry CLI builder differs from the approved SDK');
+    } else if (name.startsWith('@omnitron-dev/') && roots[name] !== dir) throw Error('Unexpected SDK package binding');
+  }
+}
+
+export interface RegistryCliPackage {
+  readonly name: string;
+  readonly version: string;
+  readonly commit: string;
+  readonly sdk: ReadonlyMap<string, string>;
+  readonly direct: ReadonlyMap<string, string>;
+}
+
+type HandlerSidecar = { readonly path: string; readonly source: string; readonly sha256: string };
+
+/** A reviewed declaration still needs the compiler's mapping back to the
+ * same tracked TypeScript parent. A matching filename alone is insufficient. */
+async function verifyHandlerSidecar(dist: Awaited<ReturnType<typeof registryDist>>,
+  item: HandlerSidecar, outputs: readonly string[]) {
+  const js = item.source.replace(/^src\//, 'dist/').replace(/\.ts$/, '.js');
+  const declaration = js.slice(0, -3) + '.d.ts';
+  const parent = item.path === js + '.map' ? js : declaration;
+  const map = parent + '.map';
+  if (!outputs.includes(js) || (item.path !== declaration && item.path !== map))
+    throw Error('Invalid derived handler path');
+  const raw = await dist.read(map), output = await dist.read(parent);
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(output);
+  const link = '//# sourceMappingURL=' + path.posix.basename(map);
+  const value = parseStrict(raw) as Record<string, unknown>;
+  if (hash(item.path === map ? raw : output) !== item.sha256 ||
+      text.split('sourceMappingURL=').length !== 2 || text.trimEnd().split(/\r?\n/).at(-1) !== link ||
+      Object.keys(value).sort().join(',') !== 'file,mappings,names,sourceRoot,sources,version' ||
+      value['version'] !== 3 || value['file'] !== path.posix.basename(parent) || value['sourceRoot'] !== '' ||
+      !isDeepStrictEqual(value['sources'], [path.posix.relative(path.posix.dirname(map), item.source)]) ||
+      !isDeepStrictEqual(value['names'], []) || typeof value['mappings'] !== 'string' ||
+      !/^[A-Za-z0-9+/,;]*$/.test(value['mappings']))
+    throw Error('Unverified handler source map or declaration');
+}
+
+export async function inspectRegistryCliArtifact(releaseId: string, artifact: ReleaseArtifact, releasesRoot: string,
+  source: { paths: string[]; read(name: string): Promise<Uint8Array> }, pins: RegistryCliPackage, outputs: readonly string[],
+  sidecars: readonly HandlerSidecar[]) {
+  const { verifyRegistryCliGraph } = await import('./registry-cli-graph.js');
+  const pkg = artifact.packageSource!, program = pkg.migrationPrograms![0]!;
+  let graph: Awaited<ReturnType<typeof verifyRegistryCliGraph>> | undefined;
+  let unchangedSha256: string | undefined;
+  const files = outputs.map(name => ({ path: name }));
+  const inspection = await inspect(releaseId, artifact.app, { releasesRoot, files }, async (payload, closure, payloadSha256) => {
+    const release = await registryDist(payload);
+    graph = await verifyRegistryCliGraph({ program, source, release, migrations: pkg.migrations });
+    await verifyRegistryPackages(payload, closure, program.release, pins, graph.externals);
+    for (const sidecar of sidecars) await verifyHandlerSidecar(release, sidecar, outputs);
+    if (outputs.length) unchangedSha256 = await compareOutputs(payload, closure, payloadSha256,
+      new Map([...outputs, ...sidecars.map(item => item.path)].map(name => [name, 'reviewed-handler'])));
+  });
+  if (!graph || inspection.producer.chain.length || !isDeepStrictEqual(artifact, inspection.artifact))
+    throw Error('Expected an unchanged directly issued CLI artifact');
+  return { inspection, graph, unchangedSha256 };
 }
 
 /** Internal only. Recompute the seal inside the same checked extraction.

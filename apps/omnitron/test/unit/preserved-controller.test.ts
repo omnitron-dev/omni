@@ -15,6 +15,8 @@ import { provisionedInventory } from '../../src/project/node-stack-stop.js';
 import { StackTargets } from '../../src/project/stack-targets.js';
 import type { MigrationLayout, MigrationObservation, MigrationReceipt, PreservedMigrationOwner } from '../../src/project/preserved-migration.js';
 import { PreservedMigrationJournal } from '../../src/project/preserved-migration-journal.js';
+import { assertPreservedMigrationQualification } from '../../src/project/preserved-qualification.js';
+import { stableJson } from '../../src/shared/canonical-json.js';
 import type { OwnerCall } from '../../src/project/preserved-owner.js';
 import { PreservedMigrationRecipient } from '../../src/project/preserved-recipient.js';
 import { ProjectRpcService } from '../../src/services/project.rpc-service.js';
@@ -222,9 +224,51 @@ function setup(options: { noPipeline?: boolean; noOwner?: boolean; unconfirmed?:
 describe('registered preserved migration RPC', () => {
   it('exposes administration only to admins and owner dispatch only to a service role', () => {
     const roles = (method: string) => Reflect.getMetadata(METADATA_KEYS.METHOD_AUTH, ProjectRpcService.prototype, method);
-    for (const method of ['planPreservedMigration', 'reviewPreservedMigration', 'applyPreservedMigration', 'preservedMigrationStatus'])
+    for (const method of ['planPreservedMigration', 'preservedMigrationEnrollment', 'reviewPreservedMigration',
+      'applyPreservedMigration', 'preservedMigrationStatus'])
       expect(roles(method)).toEqual({ roles: ['admin'] });
     expect(roles('receivePreservedMigration')).toEqual({ roles: ['service_role'] });
+  });
+
+  it('exports only unprivileged qualification pins before a data owner is installed', async () => {
+    const f = setup({ noOwner: true });
+    const request = { ...f.review, approval: Buffer.from(f.handler.approval).toString(), approvalSha256: f.handler.approvalSha256 };
+    const enrollment = await f.rpc.preservedMigrationEnrollment(request);
+    const pin = ({ receipt }: typeof f.previous) => ({
+      id: receipt.release, manifestSha256: receipt.manifestSha256, prepared: receipt.digest,
+    });
+    const qualification = {
+      ...f.scope, nodeId: f.endpoint.nodeId, sshFingerprint: f.previous.receipt.sshFingerprint,
+      revision: f.before.revision, selection: digest('placement'), generations: { worker: 'worker-1' },
+      incumbent: pin(f.previous), candidate: pin(f.next), recovery: pin(f.recovery),
+      runId: request.runId, probeCommit: request.probeCommit, approvalSha256: request.approvalSha256,
+      proofDigest: digest('proof'), inputDigest: digest(stableJson(f.expected)),
+      addedMigrations: f.expected.addedMigrations, recordSets: f.expected.probe.recordSets, replayRecordSet: 'receipts',
+    };
+    expect(enrollment).toStrictEqual({ kind: 'preserved-migration-enrollment', deploymentAuthorized: false,
+      owner: f.layout.owner, qualification, digest: digest(stableJson(qualification)) });
+    expect(() => assertPreservedMigrationQualification(enrollment.qualification)).toThrow('fresh controller qualification');
+    expect(f.verify).toHaveBeenCalledWith(request.runId, f.expected);
+    expect(f.ownerRequests).toEqual([]);
+    expect(f.claims()).toEqual([[], []]);
+    expect(f.issue).not.toHaveBeenCalled();
+    expect(f.targets.inspect(f.scope)).toEqual(f.before);
+  });
+
+  it('refuses enrollment after an authority change or a missing rehearsal and never treats its digest as a review', async () => {
+    const f = setup();
+    f.verify.mockRejectedValueOnce(Error('QA run withdrawn'));
+    await expect(f.rpc.preservedMigrationEnrollment(f.review)).rejects.toThrow('withdrawn');
+    const { digest: enrollment } = await f.rpc.preservedMigrationEnrollment(f.review);
+    expect(f.ownerRequests).toEqual([]);
+    await expect(f.rpc.applyPreservedMigration({ ...f.review, ...f.lookup, review: enrollment })).rejects.toThrow('review changed');
+    f.verify.mockImplementationOnce(async () => {
+      f.targets.remember(f.scope, f.before.nodes);
+      return digest('proof');
+    });
+    await expect(f.rpc.preservedMigrationEnrollment(f.review)).rejects.toThrow('placement changed');
+    expect(f.claims()).toEqual([[], []]);
+    expect(f.issue).not.toHaveBeenCalled();
   });
 
   it('plans and reviews a registered isolated rehearsal without a reservation or a writer command', async () => {

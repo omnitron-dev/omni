@@ -590,6 +590,11 @@ export class ProjectRpcService {
   }
 
   @Public({ auth: { roles: ADMIN_ROLES } })
+  async preservedMigrationEnrollment(data: import('../shared/dto/preserved-migration.js').ReviewPreservedMigration) {
+    return this.projectService.preservedMigrationEnrollment(await this.projectService.resolveProjectStack(data, { readOnly: true }));
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
   async reviewPreservedMigration(data: import('../shared/dto/preserved-migration.js').ReviewPreservedMigration) {
     return this.projectService.reviewPreservedMigration(await this.projectService.resolveProjectStack(data, { readOnly: true }));
   }

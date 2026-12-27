@@ -99,10 +99,16 @@ export async function verifyPostWriteRecoveryMigrations(incumbent: ReleaseSource
  * different comparison. The live controller always uses verifyRecoveryInputs. */
 async function comparePostWrite(incumbent: ReleaseSource, candidate: ReleaseSource,
   recovery: ReleaseSource, apps: string[], registeredRoot: string | undefined,
-  compare: typeof verifyRecoveryInputs): Promise<string[]> {
+  compare: typeof verifyRecoveryInputs, history?: import('./recovery-registry-issuance.js').RegistryIssuerHistory): Promise<string[]> {
   const inventories: Record<string, HistoryComparison> = {};
   try {
-    await checkRecoveryProof('repository-identity', () => verifyRecoveryRepository(registeredRoot, [incumbent, candidate, recovery]));
+    // Only a verified owner checkpoint binds an isolated Linux transport to
+    // the registered origin. All inventory and archive reads use the originals.
+    const sources = [incumbent, candidate, recovery];
+    const repositories = history === undefined ? sources : sources.map(({ root, manifest }) => ({
+      root, manifest: { project: { ...manifest.project, repo: history.origin } },
+    }));
+    await checkRecoveryProof('repository-identity', () => verifyRecoveryRepository(registeredRoot, repositories));
     // Finish all local reads before the caller can release the checkouts. Report
     // refusals in role order even if a different repository responds first.
     const roles = ['incumbent', 'candidate', 'recovery'] as const;
@@ -140,10 +146,17 @@ async function comparePostWrite(incumbent: ReleaseSource, candidate: ReleaseSour
 export async function verifyHandlerRehearsalSources(incumbent: ReleaseSource, candidate: ReleaseSource,
   recovery: ReleaseSource, apps: string[], registeredRoot: string, changes: readonly import('./recovery-handlers.js').HandlerChange[],
   stamps: readonly import('./recovery-handlers.js').HandlerChange[],
-  esbuild?: import('./recovery-esbuild.js').EsbuildReview) {
+  esbuild?: import('./recovery-esbuild.js').EsbuildReview,
+  registryCli?: import('./recovery-registry-cli.js').RegistryCliReview) {
   const { verifyHandlerInputs } = await import('./recovery-handlers.js');
-  return comparePostWrite(incumbent, candidate, recovery, apps, registeredRoot, (a, b, c) =>
-    verifyHandlerInputs(a, b, c, registeredRoot, changes, stamps, esbuild));
+  const pins = registryCli?.pins.issuance;
+  const issuance = pins !== undefined && registryCli ? await checkRecoveryProof('registry-issuance', async () => {
+    const { verifyRegistryIssuance } = await import('./recovery-registry-issuance.js');
+    return verifyRegistryIssuance(registeredRoot, [incumbent, candidate, recovery], registryCli.stores, pins, registryCli.scope);
+  }) : undefined;
+  const addedMigrations = await comparePostWrite(incumbent, candidate, recovery, apps, registeredRoot, (a, b, c) =>
+    verifyHandlerInputs(a, b, c, registeredRoot, changes, stamps, esbuild, registryCli, issuance?.history), issuance?.history);
+  return { addedMigrations, issuance: issuance?.bindings };
 }
 
 export function confirmsRelease(info: IStackInfo, selection: SelectedRelease): boolean {

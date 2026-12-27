@@ -75,15 +75,22 @@ function migrationInputs(inventory: RecoveryInventory, app?: string, protectedFi
  * boundary requires the same change in both producer and consumer trees. */
 export async function verifyHandlerInputs(before: RecoveryInventory, candidate: RecoveryInventory,
   recovery: RecoveryInventory, root: string, changes: readonly HandlerChange[], stamps: readonly HandlerChange[],
-  esbuild?: import('./recovery-esbuild.js').EsbuildReview) {
-  const imported = await verifyHandlerLineage(before, candidate, recovery, root);
+  esbuild?: import('./recovery-esbuild.js').EsbuildReview,
+  registryCli?: import('./recovery-registry-cli.js').RegistryCliReview,
+  history?: import('./recovery-registry-issuance.js').RegistryIssuerHistory) {
+  const imported = await verifyHandlerLineage(before, candidate, recovery, root, history);
   const inventories = [before, candidate, recovery];
+  const cliFiles = registryCli && await checkRecoveryProof('registry-cli', async () => {
+    if (imported || esbuild || stamps.length) throw Error('Expected a directly issued registry CLI rehearsal');
+    const { verifyRegistryCliTriple } = await import('./recovery-registry-cli.js');
+    return verifyRegistryCliTriple(inventories, registryCli, changes);
+  });
   const protectedFiles = esbuild && await checkRecoveryProof('esbuild-recovery', async () => {
     const { verifyEsbuildTriple } = await import('./recovery-esbuild.js');
     return verifyEsbuildTriple(inventories, esbuild, changes);
   });
   const forbidden = await checkRecoveryProof('migration-graph-unavailable', () => {
-    const files = new Set(inventories.flatMap((item, i) => [...migrationInputs(item, esbuild?.pins.app, protectedFiles?.[i])]));
+    const files = cliFiles ?? new Set(inventories.flatMap((item, i) => [...migrationInputs(item, esbuild?.pins.app, protectedFiles?.[i])]));
     for (const artifact of candidate.source.manifest.artifacts) {
       const back = recovery.source.manifest.artifacts.find(a => a.app === artifact.app)!;
       if (!isDeepStrictEqual(artifact.packageSource, back.packageSource))

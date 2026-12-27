@@ -13,6 +13,17 @@ export interface ReviewPreservedMigration extends PreservedMigrationRequest { ru
 export interface ApplyPreservedMigration extends ReviewPreservedMigration { operationId: string; review: string }
 export interface PreservedMigrationStatus extends RuntimeStackScope { operationId: string }
 
+/** Public pins for independent comparison. No local qualification capability,
+ * handler source, enrollment authority or owner access is transferred. */
+export interface MigrationEnrollment {
+  kind: 'preserved-migration-enrollment';
+  deploymentAuthorized: false;
+  owner: string;
+  qualification: import('../../project/preserved-migration.js').MigrationContext['qualification'];
+  /** SHA-256 of the canonical qualification alone. Not an apply review. */
+  digest: string;
+}
+
 export interface MigrationPreview extends ReviewPreservedMigration {
   digest: string;
   incumbent: string;

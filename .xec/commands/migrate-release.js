@@ -5,6 +5,7 @@ import { readInput } from '../host-update/tree-verifier.js';
 
 const methods = {
   plan: 'planPreservedMigration',
+  enrollment: 'preservedMigrationEnrollment',
   review: 'reviewPreservedMigration',
   apply: 'applyPreservedMigration',
   status: 'preservedMigrationStatus',
@@ -69,8 +70,46 @@ function checkDefinition(request, definition) {
     throw Error('Unexpected qualification inputs');
 }
 
+function validEnrollment(request, result) {
+  const object = value => !!value && typeof value === 'object' && !Array.isArray(value);
+  const exact = (value, keys) => object(value) && Object.keys(value).length === keys.length &&
+    keys.every(key => Object.hasOwn(value, key));
+  const list = (values, limit, valid) => Array.isArray(values) && values.length > 0 && values.length <= limit &&
+    new Set(values).size === values.length && [...values].every(valid);
+  const physicalPath = value => typeof value === 'string' && value.length <= 1024 && !/[\\:]/.test(value) &&
+    !Array.from(value).some(c => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127) &&
+    value.split('/').every(part => part && part !== '.' && part !== '..');
+  if (!exact(result, ['kind', 'deploymentAuthorized', 'owner', 'qualification', 'digest']) ||
+      result.kind !== 'preserved-migration-enrollment' || result.deploymentAuthorized !== false ||
+      !sha(result.owner) || !sha(result.digest)) return false;
+  const q = result.qualification;
+  const bindings = ['project', 'stack', 'probeCommit', 'runId', ...(request.approvalSha256 ? ['approvalSha256'] : [])];
+  const roles = ['incumbent', 'candidate', 'recovery'];
+  if (!exact(q, [...bindings, ...roles, 'nodeId', 'sshFingerprint', 'selection', 'revision', 'generations',
+    'addedMigrations', 'recordSets', 'replayRecordSet', 'proofDigest', 'inputDigest']) ||
+      bindings.some(name => q[name] !== request[name]) || !label(q.nodeId) || q.nodeId === 'local' ||
+      typeof q.sshFingerprint !== 'string' || !/^SHA256:[A-Za-z0-9+/]{43}$/.test(q.sshFingerprint) ||
+      ![q.selection, q.proofDigest, q.inputDigest].every(sha) || !Number.isSafeInteger(q.revision) || q.revision < 1 ||
+      !list(q.addedMigrations, 64, physicalPath) || !list(q.recordSets, 32, label) || !q.recordSets.includes(q.replayRecordSet) ||
+      !object(q.generations) || !list(Object.keys(q.generations), 256, key => /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,255}$/.test(key) &&
+        typeof q.generations[key] === 'string' && q.generations[key].length > 0 && q.generations[key].length <= 256)) return false;
+  const pins = roles.map(role => q[role]);
+  if (!pins.every(pin => exact(pin, ['id', 'manifestSha256', 'prepared']) &&
+        releaseId(pin.id) && sha(pin.manifestSha256) && sha(pin.prepared)) ||
+      ['id', 'manifestSha256', 'prepared'].some(key => new Set(pins.map(pin => pin[key])).size !== 3) ||
+      q.candidate.id !== request.release || q.recovery.id !== request.recoveryRelease) return false;
+  // Match the controller's stableJson, including JSON's handling of numeric application keys.
+  const canonical = JSON.stringify(q, (_key, value) => object(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
+  return digest(canonical) === result.digest;
+}
+
 function checkReceipt(mode, request, result) {
   if (mode === 'plan') return checkDefinition(request, result);
+  if (mode === 'enrollment') {
+    if (!validEnrollment(request, result)) throw Error('Unexpected migration enrollment');
+    return;
+  }
   if (mode === 'review') {
     if (!sha(result?.digest) || Object.hasOwn(result, 'approval') ||
         ['project', 'stack', 'release', 'recoveryRelease', 'probeCommit', 'runId', 'approvalSha256']
@@ -137,7 +176,8 @@ export function command(program, options = {}) {
       .option('--approval <file>', 'Exact handler approval JSON', once)
       .option('--approval-sha256 <hex>', 'Independent SHA-256 of the handler approval', once);
     if (mode === 'plan') action.requiredOption('--qa-node <id>', 'Separate enrolled Linux QA node', once);
-    if (mode === 'review' || mode === 'apply') action.requiredOption('--run-id <uuid>', 'Successful approved native Pipeline run', once);
+    if (mode === 'enrollment' || mode === 'review' || mode === 'apply')
+      action.requiredOption('--run-id <uuid>', 'Successful approved native Pipeline run', once);
     if (mode === 'apply' || mode === 'status') action.requiredOption('--operation-id <uuid>', 'Stable migration operation UUID', once);
     if (mode === 'apply') action.requiredOption('--review <sha256>', 'Exact digest from the reviewed preview', once);
     action.action(values => execute(mode, values, options));

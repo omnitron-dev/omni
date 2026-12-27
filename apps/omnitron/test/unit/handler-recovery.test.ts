@@ -1,19 +1,28 @@
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { afterAll, expect, it } from 'vitest';
+import { afterAll, expect, it, vi } from 'vitest';
 import { digest, encoded, parseStrict, recoveryHistory, type ReplayRequest } from '../../data/operations/recovery-observations.js';
 import { exercise } from '../../data/operations/recovery-qualification.js';
-import { prepareHandlerRecovery, reviewHandlerRecovery, reviewPostWriteRecovery, stageHandlerRecoveryInputs,
+import { prepareHandlerRecovery, reviewHandlerRecovery, reviewPostWriteRecovery, reviewRegistryCliRelease, stageHandlerRecoveryInputs,
   type HandlerApproval } from '../../src/recovery-review.js';
+import { registryCliLock } from '../../src/project/recovery-registry-cli.js';
 import { packedMigrationPrograms } from '../../src/release/migration-programs.js';
 import { releaseMigrationSources } from '../../src/release/migrations.js';
 import { writePortableArchive } from '../../src/release/portable-archive.js';
-import { releaseTreeDigest } from '../../src/release/runtime-provenance.js';
+import { frameworkDependencyDigest, releaseTreeDigest } from '../../src/release/runtime-provenance.js';
 import { stableJson } from '../../src/shared/canonical-json.js';
 
-const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'handler-review-')));
+const temp = await vi.hoisted(async () => {
+  const { mkdtempSync, realpathSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  return realpathSync(mkdtempSync(join(tmpdir(), 'handler-review-')));
+});
+vi.mock('../../src/config/defaults.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../../src/config/defaults.js')>(), OMNITRON_HOME: temp,
+}));
 afterAll(() => fs.rmSync(temp, { recursive: true, force: true }));
 const repo = path.join(temp, 'repo'), workspace = path.join(repo, 'workspace');
 const consumer = 'workspace/deploy', registeredRoot = path.join(repo, consumer);
@@ -116,7 +125,7 @@ const c = await issue('back', true);
 const change = { app, file, candidateSha256: digest(handler('next')), recoverySha256: digest(handler('back')) };
 const stamps = (commit: string) => [{ app: 'core', file: stampPath, candidateSha256: digest(stampBytes(b.sourceCommit)),
   recoverySha256: digest(stampBytes(commit)) }];
-const approval: HandlerApproval = { protocol: 1, project: 'sample', stack: 'test', nodeId: 'recipient', probeCommit,
+const approval: HandlerApproval & { protocol: 1 } = { protocol: 1, project: 'sample', stack: 'test', nodeId: 'recipient', probeCommit,
   incumbent: a.input.manifestSha256, candidate: b.input.manifestSha256, recovery: c.input.manifestSha256, changes: [change],
   sourceStamps: stamps(c.sourceCommit) };
 function request(document = approval) {
@@ -332,3 +341,259 @@ it('requires independently proven registry releases and exactly the approved han
   const nonDescendant = await issue('direct-nonlinear', true, true, false, base.omni);
   await expect(prepareHandlerRecovery(direct(nonDescendant))).rejects.toThrow('release-lineage');
 }, 120_000);
+
+it('selects only the application graph in an independently pinned two-document pnpm lockfile', () => {
+  const version = '12.16.1';
+  const manager = { lockfileVersion: '9.0', importers: { '.': { configDependencies: {},
+    packageManagerDependencies: { pnpm: { specifier: version, version } } } },
+    packages: { ['pnpm@' + version]: { resolution: { integrity: sdk.integrity } } }, snapshots: { ['pnpm@' + version]: {} } };
+  const workspace = { lockfileVersion: '9.0', importers: { 'apps/sample': { dependencies: {
+    [sdk.name]: { version: sdk.version } } } }, packages: { [sdk.name + '@' + sdk.version]: { resolution: { integrity: sdk.integrity } } } };
+  const documents = (...docs: unknown[]) => Buffer.from(docs.map(d => '---\n' + JSON.stringify(d) + '\n').join(''));
+  const input = documents(manager, workspace);
+  expect(registryCliLock(input, digest(input))).toEqual(workspace);
+  expect(() => registryCliLock(input, digest(documents(workspace)))).toThrow('Unapproved lockfile');
+  for (const bad of [documents(workspace, manager), documents(manager), documents(workspace, workspace),
+    documents(manager, workspace, workspace), documents({ ...manager, importers: { ...manager.importers, rogue: {} } }, workspace),
+    documents({ ...manager, snapshots: {} }, workspace), documents({ ...manager, packages: {} }, workspace),
+    Buffer.concat([documents(manager), Buffer.from('---\ninvalid: true\ninvalid: false\n')])])
+    expect(() => registryCliLock(bad, digest(bad))).toThrow();
+});
+
+it('reconstructs directly issued CLI programs for all six request-only applications without rewriting legacy evidence', async () => {
+  const project = path.join(temp, 'cli-repo');
+  fs.mkdirSync(project);
+  const local = (...args: string[]) => git('-C', project, ...args);
+  const checkin = (id: string) => {
+    local('add', '-A');
+    local('commit', '-qm', id);
+    return local('rev-parse', 'HEAD');
+  };
+  local('init', '-q');
+  local('remote', 'add', 'origin', origin);
+  const apps = ['shop', 'orders', 'events', 'shipping', 'accounts', 'stock'];
+  const worker = apps[0]!, titan = '@omnitron-dev/titan', omni = '@omnitron-dev/omnitron';
+  const cli = (name: string) => `import { runMigrationCli } from '@omnitron-dev/omnitron/migration';
+    await runMigrationCli({ migrationsDir: new URL('./migrations', import.meta.url),
+      envPrefix: '${name.toUpperCase()}__DATABASE', defaultDatabase: '${name}' });`;
+  const entry = { mode: 'script' as const, source: 'src/database/migrate.ts', release: 'dist/database/migrate.js' };
+  const operation = 'export async function up() {} export async function down() {}';
+  const passive = `import { defineRequestOnly } from '@omnitron-dev/omnitron';
+    import main from './main.js'; export default defineRequestOnly(main, {});`;
+  const primary = 'import "./http/handler.js"; export default {};';
+  const snapshot = async (id: string, incumbent: boolean,
+    extra?: 'hidden-output' | 'untracked-migration' | 'wrong-sdk' | 'wrong-parent') => {
+    const sdkCommit = (incumbent ? '4' : '5').repeat(40), version = incumbent ? '0.4.35' : '0.4.41';
+    const packages = [omni, titan].map(name => ({ ...sdk, name, version }));
+    const dependencies = { [omni]: version, [titan]: version };
+    const importer = { dependencies: { [omni]: { version }, [titan]: { version } } };
+    const rawLock = JSON.stringify({ lockfileVersion: '9.0',
+      importers: Object.fromEntries(apps.map(name => ['apps/' + name, importer])),
+      packages: Object.fromEntries(packages.map(p => [p.name + '@' + version, { resolution: { integrity: p.integrity } }])) }) + '\n';
+    write(project, 'pnpm-lock.yaml', rawLock);
+    const staged = [];
+    const programs = [];
+    const derived = new Map<string, string>();
+    for (const name of apps) {
+      const directory = 'apps/' + name;
+      const payload = path.join(temp, 'registry-' + id, name);
+      const metadata = JSON.stringify({ name, type: 'module', version: '1.0.0', dependencies });
+      const code = handler(name === worker ? id : name);
+      const inputs = new Map([
+        ['main', primary], ['request', passive], ['http/handler', code], ['database/migrate', cli(name)],
+        ['database/migrations/001_initial', operation],
+      ]);
+      if (name === worker && !incumbent) inputs.set('database/migrations/002_added', operation);
+      write(project, directory + '/package.json', metadata);
+      write(payload, 'package.json', metadata);
+      for (const [relative, text] of inputs) {
+        write(project, directory + '/src/' + relative + '.ts', text);
+        write(payload, 'dist/' + relative + '.js', text);
+      }
+      if (name === worker && !incumbent) {
+        for (const ext of ['.js', '.d.ts']) {
+          const parent = 'handler' + ext, output = 'dist/http/' + parent;
+          const map = JSON.stringify({ version: 3, file: parent, sourceRoot: '', names: [],
+            sources: [extra === 'wrong-parent' ? '../../src/main.ts' : '../../src/http/handler.ts'],
+            mappings: id === 'cli-next' ? 'AAAA' : 'AAAA,GAAG' });
+          const content = (ext === '.js' ? code : 'declare const name: "' + id + '";') + '\n//# sourceMappingURL=' + parent + '.map';
+          write(payload, output, content);
+          write(payload, output + '.map', map);
+          if (ext === '.d.ts') derived.set(output, digest(content));
+          derived.set(output + '.map', digest(map));
+        }
+      }
+      if (extra === 'hidden-output' && name === worker) write(payload, 'dist/other.js', 'throw Error("unexpected")');
+      if (extra === 'untracked-migration' && name === worker) write(payload, 'dist/database/migrations/003_extra.js', operation);
+      const scope = path.join(payload, 'node_modules/@omnitron-dev');
+      fs.mkdirSync(scope, { recursive: true });
+      const titanRoot = path.join(payload, 'node_modules/.omnitron/1');
+      const sdkRoot = path.join(payload, 'node_modules/.omnitron/2');
+      write(titanRoot, 'package.json', JSON.stringify({ name: titan, version, gitHead: sdkCommit, main: 'dist/index.js' }));
+      write(titanRoot, 'dist/index.js', 'throw Error("never execute the packaged Titan")');
+      write(sdkRoot, 'package.json', JSON.stringify({ name: omni, version, gitHead: sdkCommit,
+        exports: { '.': './dist/index.js', './migration': './dist/migration.js' } }));
+      write(sdkRoot, 'dist/index.js', 'throw Error("never execute the packaged SDK")');
+      write(sdkRoot, 'dist/migration.js', 'throw Error("never execute the packaged CLI")');
+      write(sdkRoot, 'dist/orchestrator/bootstrap-process.js', 'throw Error("never execute the adapter")');
+      write(sdkRoot, 'dist/BUILD.json', JSON.stringify({ dirty: false, timeBasis: 'source', builtAt: base.builtAt,
+        commit: extra === 'wrong-sdk' && name === worker ? '6'.repeat(40) : sdkCommit }));
+      fs.symlinkSync('../.omnitron/1', path.join(scope, 'titan'));
+      fs.symlinkSync('../.omnitron/2', path.join(scope, 'omnitron'));
+      const packed = await packedMigrationPrograms(payload, [entry]);
+      programs.push(...packed.map(p => ({ ...p, directory, ...(!incumbent && { graph: null }) })));
+      const seal = JSON.stringify({ protocol: 1, runtime: target, nodeOptions: '',
+        bindings: { [titan]: ['node_modules/' + titan] },
+        frameworkSha256: await frameworkDependencyDigest(payload, { [titan]: titanRoot }),
+        payloadSha256: await releaseTreeDigest(payload, true) });
+      write(payload, '.omnitron-closure.json', seal);
+      const archive = path.join(storeRoot, id, 'artifacts', name + '-1.0.0.tar.gz');
+      fs.mkdirSync(path.dirname(archive), { recursive: true });
+      await writePortableArchive(payload, archive);
+      const bytes = fs.readFileSync(archive);
+      const launch = { mode: 'bootstrap' as const, file: 'dist/main.js', closureSha256: digest(seal) };
+      staged.push({ directory, artifact: { app: name, version: '1.0.0', sha256: digest(bytes), bytes: bytes.length, launch,
+        requestOnlyLaunch: { ...launch, file: 'dist/request.js' } } });
+    }
+    const commit = checkin(id);
+    const actual = await releaseMigrationSources(project, commit, staged.map(s => s.directory), programs);
+    const artifacts = staged.map(({ directory, artifact }) => ({ ...artifact, packageSource: actual.packages.get(directory)! }));
+    const manifest = { ...base, id, project: { repo: origin, commit }, migrations: actual.migrations, artifacts,
+      omni: { repo: 'sdk', commit: sdkCommit, registry: { packages } }, statics: { stack: 'test', dir: 'public', files: 1, bytes: 3 } };
+    const raw = JSON.stringify(manifest);
+    write(path.join(storeRoot, id), 'manifest.json', raw);
+    write(path.join(storeRoot, id), 'statics/index.html', 'web');
+    const sourceRoot = path.join(temp, 'checkout-' + id);
+    local('worktree', 'add', '--detach', sourceRoot, commit);
+    return { commit, pins: { sdkCommit, lockSha256: digest(rawLock) }, derived,
+      input: { release: id, storeRoot, sourceRoot, manifestSha256: digest(raw) } };
+  };
+  const old = await snapshot('cli-old', true);
+  const single = { registeredRoot: project, apps, incumbent: old.input, pin: old.pins };
+  const diagnostic = await reviewRegistryCliRelease(single);
+  expect(diagnostic).toMatchObject({ kind: 'registry-cli-review', deploymentAuthorized: false, pin: old.pins,
+    incumbent: { release: old.input.release, manifestSha256: old.input.manifestSha256, commit: old.commit } });
+  expect(diagnostic.apps).toEqual([...apps].sort().map(name => ({ app: name, envPrefix: name.toUpperCase() + '__DATABASE',
+    defaultDatabase: name, graphSha256: expect.stringMatching(/^[a-f0-9]{64}$/) })));
+  await expect(reviewRegistryCliRelease({ ...single, apps: apps.slice(1) })).rejects.toThrow('artifact-membership');
+  await expect(reviewRegistryCliRelease({ ...single, pin: { ...old.pins, lockSha256: digest('other') } })).rejects.toThrow('registry-cli');
+  await expect(reviewRegistryCliRelease({ ...single, incumbent: { ...old.input, manifestSha256: digest('other') } }))
+    .rejects.toThrow('release-stores');
+  const next = await snapshot('cli-next', false);
+  write(project, '.omnitron/recovery-qualification.json', JSON.stringify({ protocol: 3, image: 'sha256:' + digest('image'),
+    recordSets: ['items'], replayRecordSet: 'items' }));
+  write(project, '.xec/rehearse-post-write.ts', 'throw Error("do not execute the probe")');
+  const probeCommit = checkin('CLI review probe');
+  // Independently issued C is a sibling of B, not a descendant of B or its QA probe.
+  local('switch', '-qc', 'return', old.commit);
+  const back = await snapshot('cli-back', false);
+  expect(local('merge-base', next.commit, back.commit)).toBe(old.commit);
+  function approved(recovery = back, pins = { incumbent: old.pins, candidate: next.pins }) {
+    const sidecars = [...next.derived].map(([file, candidateSha256]) => ({
+      app: worker, file, candidateSha256, recoverySha256: recovery.derived.get(file)!,
+    }));
+    const document: HandlerApproval = { protocol: 3, project: 'shop', stack: 'test', nodeId: 'recipient', probeCommit,
+      incumbent: old.input.manifestSha256, candidate: next.input.manifestSha256, recovery: recovery.input.manifestSha256,
+      registryCli: { ...pins, sidecars }, changes: [{ app: worker, file: 'src/http/handler.ts', candidateSha256: digest(handler(next.input.release)),
+        recoverySha256: digest(handler(recovery.input.release)) }] };
+    const approval = encoded(document);
+    return { registeredRoot: project, apps, incumbent: old.input, candidate: next.input, recovery: recovery.input,
+      approval, approvalSha256: digest(approval) };
+  }
+  const reviewed = approved();
+  const plan = await prepareHandlerRecovery(reviewed);
+  expect(plan.deploymentAuthorized).toBe(false);
+  expect(Object.keys(plan.expected.recovery.artifacts)).toEqual(apps);
+  expect(plan.expected.addedMigrations).toEqual(['apps/shop/src/database/migrations/002_added.ts']);
+  const original = fs.readFileSync(path.join(storeRoot, old.input.release, 'manifest.json'));
+  expect(digest(original)).toBe(old.input.manifestSha256);
+  expect(original.toString()).not.toContain('"graph"');
+  await expect(prepareHandlerRecovery(approved(back, { incumbent: next.pins, candidate: next.pins }))).rejects.toThrow('registry-cli');
+  await expect(prepareHandlerRecovery(approved(back, { incumbent: { ...old.pins, lockSha256: digest('moved') },
+    candidate: next.pins }))).rejects.toThrow('registry-cli');
+  await expect(prepareHandlerRecovery({ ...reviewed, apps: apps.slice(1) })).rejects.toThrow('artifact-membership');
+  const swapped = (rename: string, hash: string) => {
+    const record = parseStrict(reviewed.approval) as { registryCli: { sidecars: Array<{ file: string; candidateSha256: string }> } };
+    const first = record.registryCli.sidecars[0]!;
+    first.file = rename;
+    first.candidateSha256 = hash;
+    const approval = encoded(record);
+    return { ...reviewed, approval, approvalSha256: digest(approval) };
+  };
+  await expect(prepareHandlerRecovery(swapped('dist/main.js.map', digest('other')))).rejects.toThrow('registry-cli');
+  await expect(prepareHandlerRecovery(swapped('dist/http/handler.js.map', digest('wrong')))).rejects.toThrow('registry-cli');
+  for (const extra of ['hidden-output', 'untracked-migration', 'wrong-sdk', 'wrong-parent'] as const) {
+    const altered = await snapshot('cli-' + extra, false, extra);
+    await expect(prepareHandlerRecovery(approved(altered))).rejects.toThrow('registry-cli');
+  }
+  write(path.join(storeRoot, back.input.release), 'statics/index.html', 'old');
+  await expect(prepareHandlerRecovery(reviewed)).rejects.toThrow('handler-archives');
+
+  // A Linux issuer can use a private Git mirror that no longer exists. A
+  // receipt is addressed by owner policy and commit, never a caller's file.
+  write(path.join(storeRoot, back.input.release), 'statics/index.html', 'web');
+  local('switch', '--detach', next.commit);
+  const dir = path.join(temp, 'automation/shop-test');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const identity = { project: 'shop', stack: 'test', nodeId: 'recipient' };
+  const registration = { registeredHead: next.commit, registeredOriginSha256: digest(origin) };
+  function mirror(source: typeof old, candidate?: { runId: string; manifestSha256: string }) {
+    const { commit, input: { release, sourceRoot } } = source;
+    const store = path.join(temp, 'issuer-store', 'qualified-' + release);
+    const root = path.join(store, release);
+    fs.cpSync(path.join(storeRoot, release), root, { recursive: true });
+    const original = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'));
+    original.project.repo = '/private-issuer/' + release + '/project.git';
+    const raw = JSON.stringify(original), manifestSha256 = digest(raw);
+    write(root, 'manifest.json', raw);
+    write(root, 'logs/gates.log', 'success');
+    write(root, 'gate-logs/build.log', 'success');
+    const entry = (name: string) => 'omnitron-source:/apps/' + name + '/src/main.ts';
+    const capture = JSON.stringify({ protocol: 1, project: 'shop', stack: 'test', release, commit, manifestSha256,
+      stackOrigin: 'ecosystem', config: { apps: apps.map(name => ({ name, bootstrap: entry(name) })),
+        stacks: { test: { nodes: [{ nodeId: 'recipient' }], apps, type: 'remote' } } },
+      declarations: apps.map(app => ({ app, bootstrap: entry(app), sha256: digest(primary), definition: {} })) });
+    const declarationsSha256 = digest(capture);
+    write(store, '.remote-sources/' + declarationsSha256 + '.json', capture);
+    const runId = randomUUID(), policySha256 = digest('policy-' + release);
+    const input = { release, storeRoot: store, sourceRoot, manifestSha256 };
+    const prepared = digest('prepared-' + release);
+    const checkpoint = { pin: policySha256, sourceRoot, commit, tree: local('rev-parse', commit + '^{tree}'),
+      bundleSha256: digest('bundle-' + release), revision: digest('revision-' + release), pipelineId: randomUUID(), runId,
+      ...(candidate ? { role: 'return', candidateRunId: candidate.runId, candidateManifestSha256: candidate.manifestSha256 } :
+        { target: { release, prepared } }),
+      issued: { ...input, declarationsSha256, buildRun: runId, apps: apps.length, gates: 1, statics: 1,
+        role: candidate ? 'return' : 'candidate', commit, sdk: source.pins.sdkCommit } };
+    const bytes = JSON.stringify(checkpoint);
+    const file = path.join(dir, candidate ? 'return-' + commit + '.json' :
+      digest(JSON.stringify([policySha256, commit])) + '.issuer.json');
+    fs.writeFileSync(file, bytes, { mode: 0o600 });
+    return { input, runId, manifestSha256, file, bytes, prepared, declarationsSha256,
+      pin: { policySha256, receiptSha256: digest(bytes) } };
+  }
+  const ca = mirror(old), cb = mirror(next), cc = mirror(back, cb);
+  const audit = { ...single, incumbent: ca.input };
+  const issuance = { ...identity, ...registration, ...ca.pin };
+  await expect(reviewRegistryCliRelease(audit)).rejects.toThrow('release-lineage');
+  await expect(reviewRegistryCliRelease({ ...audit, issuance })).resolves.toMatchObject({ apps: diagnostic.apps });
+  await expect(reviewRegistryCliRelease({ ...audit, issuance: { ...issuance, registeredOriginSha256: digest('elsewhere') } }))
+    .rejects.toThrow('registry-issuance');
+  fs.chmodSync(ca.file, 0o644);
+  await expect(reviewRegistryCliRelease({ ...audit, issuance })).rejects.toThrow('registry-issuance');
+  fs.chmodSync(ca.file, 0o600);
+  const qualified = (recovery = cc.pin) => {
+    const document = parseStrict(reviewed.approval) as Extract<HandlerApproval, { protocol: 3 }>;
+    const bytes = encoded({ ...document, incumbent: ca.manifestSha256, candidate: cb.manifestSha256, recovery: cc.manifestSha256,
+      registryCli: { ...document.registryCli, issuance: { ...registration, incumbent: ca.pin, candidate: cb.pin, recovery } } });
+    return { ...reviewed, incumbent: ca.input, candidate: cb.input, recovery: cc.input, approval: bytes, approvalSha256: digest(bytes) };
+  };
+  const issued = await prepareHandlerRecovery(qualified());
+  expect(issued.issuance).toEqual({ incumbent: { prepared: ca.prepared, declarationsSha256: ca.declarationsSha256 },
+    candidate: { prepared: cb.prepared, declarationsSha256: cb.declarationsSha256 },
+    recovery: { declarationsSha256: cc.declarationsSha256 } });
+  expect(JSON.stringify(issued)).not.toContain(temp);
+  const foreign = JSON.stringify({ ...JSON.parse(cc.bytes), candidateRunId: ca.runId });
+  fs.writeFileSync(cc.file, foreign);
+  await expect(prepareHandlerRecovery(qualified())).rejects.toThrow('registry-issuance');
+  await expect(prepareHandlerRecovery(qualified({ ...cc.pin, receiptSha256: digest(foreign) }))).rejects.toThrow('registry-issuance');
+}, 300_000);

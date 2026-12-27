@@ -125,6 +125,11 @@ async function rebuild(pins: ReturnType<typeof capture>, handler?: HandlerRecove
     const plan = await prepareHandlerRecovery(handler);
     if (!sha(plan.approvalSha256) || plan.approvalSha256 !== handler.approvalSha256)
       throw Error('Handler approval changed during review');
+    if (plan.issuance && roles.some(role => {
+      const binding = plan.issuance![role], source = sources[role];
+      return binding.declarationsSha256 !== source.declarations ||
+        (role === 'recovery' ? binding.prepared !== undefined : binding.prepared !== source.identity.prepared);
+    })) throw Error('Registry issuer receipts differ from the prepared release sources');
     expected = plan.expected;
   } else {
     const stores = { incumbent: incumbent.store, candidate: candidate.store, recovery: recovery.store };

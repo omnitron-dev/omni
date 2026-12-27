@@ -194,7 +194,7 @@ import type { LoadedRelease } from '../release/load.js';
 import { readArchiveInfrastructure } from '../release/infrastructure.js';
 import { releaseArtifactOrigins, requestOnlyArtifactOrigins } from '../release/origin.js';
 import type { DeclaredConfig } from '../project/declared-config.js';
-import type { ApplyPreservedMigration, MigrationPreview, MigrationStatus, PlanPreservedMigration, PreservedMigrationRequest,
+import type { ApplyPreservedMigration, MigrationEnrollment, MigrationPreview, MigrationStatus, PlanPreservedMigration, PreservedMigrationRequest,
   PreservedMigrationStatus, ReviewPreservedMigration } from '../shared/dto/preserved-migration.js';
 import { beforeStart, hash as migrationDigest, reviewPreservedMigration, runPreservedMigration,
   settleMigration, type MigrationSettlement } from '../project/preserved-migration.js';
@@ -4520,6 +4520,16 @@ export class ProjectService extends EventEmitter {
     const definition = await pipelines.recoveryQualificationDefinition(expected, input.qaNodeId);
     recheck();
     return definition;
+  }
+
+  async preservedMigrationEnrollment(input: ReviewPreservedMigration): Promise<MigrationEnrollment> {
+    const { runId } = input;
+    const { sources, pipelines, recheck, owner } = await this.migrationSources(input);
+    const qualification = await qualifyPreservedMigration({ ...sources, pipelines, runId });
+    recheck();
+    // Never hand out the issued object, even across an in-process RPC.
+    return { kind: 'preserved-migration-enrollment', deploymentAuthorized: false, owner,
+      qualification: structuredClone(qualification), digest: migrationDigest(qualification) };
   }
 
   private async migrationReview(input: ReviewPreservedMigration, resume?: string, issued = false) {

@@ -25,6 +25,20 @@ const preview = { ...request, runId, digest, incumbent: 'v1', nodeId: 'live', pr
   writers: ['queue', 'api'], restoreProof: sha('restore'), schemas: [0, 1].map(i => ({
     history: sha('history' + i), physical: sha('physical' + i), repairs: 0 })) };
 
+function enrollment(changes = {}) {
+  const pin = id => ({ id, prepared: sha('prepared-' + id), manifestSha256: sha('manifest-' + id) });
+  const qualification = {
+    ...scope, runId, probeCommit: request.probeCommit, nodeId: 'live', sshFingerprint: 'SHA256:' + 'a'.repeat(43),
+    revision: 3, selection: sha('selection'), generations: { z: 'z-one', a: 'a-one', 10: 'ten', 2: 'two' },
+    incumbent: pin('v1'), candidate: pin('v2'), recovery: pin('v3'), proofDigest: sha('proof'), inputDigest: sha('inputs'),
+    addedMigrations: ['db/migrations/002_more.ts'], recordSets: ['items', 'ledger'], replayRecordSet: 'ledger', ...changes,
+  };
+  const canonical = value => Array.isArray(value) ? value.map(canonical)
+    : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(k => [k, canonical(value[k])])) : value;
+  return { kind: 'preserved-migration-enrollment', deploymentAuthorized: false, owner: sha('owner'),
+    qualification, digest: sha(JSON.stringify(canonical(qualification))) };
+}
+
 function definition(overrides = {}) {
   const bytes = Buffer.from(JSON.stringify({ ...scope, nodeId: 'live', incumbent: { id: 'v1' },
     candidate: { id: request.release }, recovery: { id: request.recoveryRelease },
@@ -50,8 +64,8 @@ function operator(reply, signal) {
               calls.push({ method, payload });
               return typeof reply === 'function' ? reply(method, payload) : reply;
             };
-            return Object.fromEntries(['planPreservedMigration', 'reviewPreservedMigration', 'applyPreservedMigration',
-              'preservedMigrationStatus'].map(method => [method, call(method)]));
+            return Object.fromEntries(['planPreservedMigration', 'preservedMigrationEnrollment', 'reviewPreservedMigration',
+              'applyPreservedMigration', 'preservedMigrationStatus'].map(method => [method, call(method)]));
           },
           async disconnect() { closed++; },
         };
@@ -80,6 +94,38 @@ test('plan fails closed on automatic retries, mistaken placement, changed inputs
     await assert.rejects(cli.parse('plan', plan), /Unexpected/);
     assert.deepEqual(cli.connections(), [1, 1]);
     assert.deepEqual(cli.output, []);
+  }
+});
+
+test('enrollment returns only verified qualification pins before data owner binding', async () => {
+  const cli = operator(enrollment());
+  await cli.parse('enrollment', review);
+  assert.deepEqual(cli.calls, [{ method: 'preservedMigrationEnrollment', payload: { ...request, runId } }]);
+  assert.deepEqual(cli.output, [enrollment()]);
+  assert.deepEqual(cli.connections(), [1, 1]);
+});
+
+test('rejects an altered, unscoped or overbroad enrollment before printing any output', async () => {
+  const reply = enrollment();
+  const { incumbent, candidate, recovery } = reply.qualification;
+  const invalid = [
+    { kind: 'other' }, { deploymentAuthorized: true }, { digest: sha('other') }, { owner: 'unknown' },
+    { approval: 'source' }, { qualification: { ...reply.qualification, revision: 4 } },
+  ].map(changes => ({ ...reply, ...changes }));
+  for (const change of [
+    { project: 'other' }, { stack: 'other' }, { runId: operationId }, { probeCommit: 'b'.repeat(40) },
+    { approval: 'source' }, { approvalSha256: sha('extra') }, { nodeId: 'local' }, { generations: {} },
+    { sshFingerprint: 'unknown' }, { revision: 0 }, { proofDigest: 'unknown' }, { inputDigest: 'unknown' },
+    { candidate: { ...candidate, id: 'v4' } }, { recovery: candidate }, { incumbent: { ...incumbent, path: '/checkout' } },
+    { recovery: { ...recovery, manifestSha256: incumbent.manifestSha256 } },
+    { candidate: { ...candidate, prepared: recovery.prepared } }, { selection: 'none' },
+    { recordSets: ['items'] }, { addedMigrations: ['../outside'] }, { addedMigrations: [] },
+  ]) invalid.push(enrollment(change));
+  for (const result of invalid) {
+    const cli = operator(result);
+    await assert.rejects(cli.parse('enrollment', review), /Unexpected migration enrollment/);
+    assert.deepEqual(cli.output, []);
+    assert.deepEqual(cli.connections(), [1, 1]);
   }
 });
 
@@ -141,7 +187,7 @@ test('status uses only the selected scope and ID, distinguishes no record and re
 
 test('reject incomplete, duplicate, malformed or cross-mode options before creating a controller client', async () => {
   const cli = operator(receipt);
-  for (const [mode, values] of Object.entries({ plan, review, apply, status })) {
+  for (const [mode, values] of Object.entries({ plan, enrollment: review, review, apply, status })) {
     for (const key of Object.keys(values)) {
       const incomplete = { ...values };
       delete incomplete[key];
@@ -152,6 +198,7 @@ test('reject incomplete, duplicate, malformed or cross-mode options before creat
   }
   for (const [mode, values] of [['review', apply], ['plan', review], ['apply', { ...apply, 'qa-node': 'other' }],
     ['apply', { ...apply, review: digest.toUpperCase() }], ['status', apply], ['plan', { ...plan, 'qa-node': 'local' }],
+    ['enrollment', apply], ['enrollment', { ...review, 'run-id': operationId.toUpperCase() }],
     ['review', { ...review, 'run-id': 'not-a-uuid' }], ['status', { ...status, 'operation-id': operationId.toUpperCase() }],
     ['status', { ...status, stack: '../path' }], ['plan', { ...plan, project: './project' }], ['plan', { ...plan, release: 'v3' }],
     ['plan', { ...plan, release: 'v..4' }], ['apply', { ...apply, probe: 'short' }], ['plan', { ...plan, probe: sha('wrong') }],
@@ -166,19 +213,26 @@ async function fixture(t) {
   return path.join(dir, 'approval.json');
 }
 
-test('all three stages forward original UTF-8 approval bytes, no local path, no approval bytes in the preview', async t => {
+test('all qualification stages forward original UTF-8 approval bytes without exposing them in responses', async t => {
   const approval = await fixture(t);
   const text = JSON.stringify({ ...scope, probeCommit: request.probeCommit, changes: [{ file: 'формы.ts' }] }, null, 2) + '\r\n';
   const approvalSha256 = sha(text);
   await fs.writeFile(approval, text);
-  for (const [mode, values, result] of [['plan', plan, definition()], ['review', review, { ...preview, approvalSha256 }],
-    ['apply', apply, receipt]]) {
+  for (const [mode, values, result] of [['plan', plan, definition()], ['enrollment', review, enrollment({ approvalSha256 })],
+    ['review', review, { ...preview, approvalSha256 }], ['apply', apply, receipt]]) {
     const cli = operator(result);
     await cli.parse(mode, { ...values, approval, 'approval-sha256': approvalSha256 });
     assert.equal(cli.calls[0].payload.approval, text);
     assert.equal(cli.calls[0].payload.approvalSha256, approvalSha256);
     assert.ok(!JSON.stringify(cli.calls).includes(approval));
+    assert.ok(!JSON.stringify(cli.output).includes('формы.ts'));
     assert.deepEqual(cli.output, [result]);
+  }
+  for (const result of [enrollment(), enrollment({ approvalSha256: sha('wrong') })]) {
+    const cli = operator(result);
+    await assert.rejects(cli.parse('enrollment', { ...review, approval, 'approval-sha256': approvalSha256 }),
+      /Unexpected migration enrollment/);
+    assert.deepEqual(cli.output, []);
   }
 });
 

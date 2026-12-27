@@ -456,6 +456,7 @@ export interface IProjectRpcService {
   reviewPreparedHostBindings(data: { project: string; stack: string; release: string; digest: string; nodeId: string }): Promise<import('./host-bindings.js').HostBindingReview>;
   planRecoveryQualification(data: PlanRecoveryQualificationRequest): Promise<PipelineDef>;
   planPreservedMigration(data: import('./preserved-migration.js').PlanPreservedMigration): Promise<PipelineDef>;
+  preservedMigrationEnrollment(data: import('./preserved-migration.js').ReviewPreservedMigration): Promise<import('./preserved-migration.js').MigrationEnrollment>;
   reviewPreservedMigration(data: import('./preserved-migration.js').ReviewPreservedMigration): Promise<import('./preserved-migration.js').MigrationPreview>;
   applyPreservedMigration(data: import('./preserved-migration.js').ApplyPreservedMigration): Promise<import('../../project/preserved-migration.js').MigrationResult>;
   preservedMigrationStatus(data: import('./preserved-migration.js').PreservedMigrationStatus): Promise<import('./preserved-migration.js').MigrationStatus | null>;

@@ -1443,10 +1443,11 @@ export class OmnitronDaemon {
       }
       projectService.setClusterStop(new StopRecipient(audience, leases, stateStore), this.leaderElection ?? undefined);
     }
-    if (migrationOwner) {
-      if (!isSlave) throw Error('A preserved migration owner belongs only on the enrolled execution node');
+    if (migrationOwner && !isSlave) throw Error('A preserved migration owner belongs only on the enrolled execution node');
+    if (isSlave) {
       const { installMigrationOwner } = await import('../project/preserved-owner.js');
-      projectService.setPreservedMigrationOwner(installMigrationOwner(stateStore, migrationOwner));
+      const registration = migrationOwner ?? (await import('../project/preserved-owner-transport.js')).localMigrationDataOwner(OMNITRON_HOME);
+      projectService.setPreservedMigrationOwner(installMigrationOwner(stateStore, registration));
     }
     const projectRpcService = new ProjectRpcService(projectService, audit, this.backupWindow);
     projectService.setHostedInfrastructure(() => this.infraService ?? undefined, scope => infraRpcService.drainStackProvisioning(scope));

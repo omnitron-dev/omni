@@ -1,6 +1,9 @@
 import { qualificationFixture } from '../fixtures/preserved-qualification.js';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, realpath, rename, rm } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { runWithAuth } from '../../src/services/auth-context.js';
+import { localMigrationDataOwner, serveMigrationDataOwner } from '../../src/project/preserved-owner-transport.js';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -108,6 +111,68 @@ async function fixture() {
 }
 
 describe('preserved migration recipient', () => {
+  it('refuses a new command while busy even from an authorized controller, without reserving the key', async () => {
+    const f = await fixture();
+    f.state.barrier.inFlight = 1;
+    await expect(f.owner.issue(f.context, f.fence, structuredClone(f.state))).rejects.toThrow('active writers');
+    expect(f.history.read(f.operationId)).toBeUndefined();
+    expect(f.commands).toEqual([]);
+    f.state.barrier.inFlight = 0;
+    await f.owner.issue(f.context, f.fence, f.before);
+    expect(f.commands).toEqual([f.fence]);
+  });
+
+  it('resumes across a private owner restart, rejects absent authority and retains both journals', async () => {
+    const f = await fixture();
+    const home = await realpath(directory);
+    const registration = {
+      authorize: vi.fn(async () => {}),
+      admit: vi.fn(async () => {}),
+      driver: { ...f.driver, async retainedStop(): Promise<never> { throw Error('Unexpected stop'); } },
+    };
+    const binding = installMigrationOwner(f.store, localMigrationDataOwner(home));
+    const peer = (userId = 'mesh:controller', expiresAt = Date.now() + 60_000) => remoteMigrationOwner(async call =>
+      runWithAuth({ userId, roles: ['service_role'], permissions: [],
+        metadata: { expiresAt, principalType: 'service', isServiceRole: true } }, () => receiveOwnerCall(binding, call)));
+    const owner = peer();
+    await expect(owner.layout(f.qualification)).rejects.toThrow();
+    const start = () => serveMigrationDataOwner(home, 'mesh:controller', registration);
+    let server = await start();
+    try {
+      await expect(start()).rejects.toThrow();
+      await expect(receiveOwnerCall(binding, { kind: 'layout', qualification: f.qualification })).rejects.toThrow('authenticated');
+      await expect(peer('mesh:controller', 1).layout(f.qualification)).rejects.toThrow('authenticated');
+      await expect(peer('mesh:another').layout(f.qualification)).rejects.toThrow();
+      await chmod(path.join(home, 'migration-owner'), 0o755);
+      await expect(owner.layout(f.qualification)).rejects.toThrow('private');
+      await chmod(path.join(home, 'migration-owner'), 0o700);
+      expect(registration.authorize).not.toHaveBeenCalled();
+      expect(await owner.layout(f.qualification)).toEqual(f.layout);
+      const publish = vi.fn(async () => {});
+      const run = () => runPreservedMigration(f.qualification, {
+        owner, journal: new PreservedMigrationJournal(connect('client'), new RecoveryState()), guard: async () => {}, publish,
+      }, { operationId: f.operationId, review: f.review });
+      f.hidden.add('migrate');
+      expect(await run()).toMatchObject({ state: 'held', step: 'migrate' });
+      await server.close();
+      await expect(owner.layout(f.qualification)).rejects.toThrow();
+      // A crashed process leaves an owner-only, non-listening socket.
+      const socket = path.join(home, 'migration-owner', 'owner.sock');
+      const abandoned = createServer();
+      await new Promise<void>((resolve, reject) =>
+        abandoned.once('error', reject).listen(socket + '.old', () => resolve()));
+      await rename(socket + '.old', socket);
+      await chmod(socket, 0o600);
+      await expect(start()).rejects.toThrow('in use');
+      await new Promise<void>(resolve => abandoned.close(() => resolve()));
+      server = await start();
+      f.hidden.clear();
+      expect(await run()).toMatchObject({ state: 'accepted' });
+      expect(publish).toHaveBeenCalledTimes(1);
+      expect(f.commands.map(c => c.step)).toEqual(['fence', 'migrate', 'open-candidate', 'check-candidate']);
+      expect(registration.admit).toHaveBeenCalled();
+    } finally { await server.close(); }
+  }, 30_000);
   it('resumes through two independent daemon stores after a lost receipt without issuing a second command', async () => {
     const f = await fixture();
     const guard = vi.fn(async () => {}), publish = vi.fn(async () => {});

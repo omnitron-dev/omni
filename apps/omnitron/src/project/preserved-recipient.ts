@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { assertOperationId } from '@xec-sh/core';
 import type { DaemonStateStore } from '../daemon/daemon-state-store.service.js';
 import {
-  beforeStart, commandFor, hash, migrationReviewDigest, sameAllocation, schema, successor, validateMigrationLayout,
+  beforeStart, canReserve, commandFor, hash, migrationReviewDigest, sameAllocation, schema, successor, validateMigrationLayout,
   type MigrationCommand, type MigrationContext, type MigrationObservation, type MigrationReceipt,
   type MigrationStep, type PreservedMigrationOwner, type MigrationSettlement,
 } from './preserved-migration.js';
@@ -116,6 +116,7 @@ export class PreservedMigrationRecipient implements PreservedMigrationOwner {
     const live = await this.observe(context, previous);
     if (!previous) beforeStart(context, live);
     if (!isDeepStrictEqual(live, before)) throw Error('Migration recipient precondition changed');
+    if (!canReserve(live)) throw Error('Migration recipient still has active writers');
     // The reads above can outlast an enrollment or permission change.
     await this.authorize(structuredClone(context), structuredClone(command));
     const current = this.journal.open(binding(context, command));

@@ -90,7 +90,8 @@ async function setup(options: {
         }
       } else if ((step === 'fence' || step === 'refence') && !failed) {
         state.serving = null;
-        state.barrier = { ...state.barrier, state: 'closed', epoch: digest(step) };
+        state.barrier = { writers: state.barrier.writers, state: 'closed', inFlight: 0, epoch: digest(step),
+          ...(state.barrier.idleSessions !== undefined && { idleSessions: 0 }) };
         result.checkpoint = { epoch: state.barrier.epoch, point: digest(key), restoreProof: layout.restoreProof };
       } else if (step.startsWith('open-') && !failed) {
         state.barrier = { ...state.barrier, state: 'open', epoch: digest(step) };
@@ -125,6 +126,78 @@ async function setup(options: {
 }
 
 describe('reviewed preserved migrations with a durable controller journal', () => {
+  it('holds without a claim for unknown or active sessions, then admits only proven idle connections', async () => {
+    const f = await setup();
+    f.state.barrier.inFlight = 3;
+    const held = { ...f.approval, state: 'held', step: 'fence' };
+    expect(await f.run()).toEqual(held);
+    f.state.barrier.idleSessions = 2;
+    expect(await f.run()).toEqual(held);
+    expect(f.journal.read(f.approval.operationId)).toBeUndefined();
+    expect(f.steps()).toEqual([]);
+    f.state.barrier.idleSessions = 3;
+    expect(await f.run()).toMatchObject({ ...f.approval, state: 'accepted' });
+    const receipt = f.receipts.get(f.commands[0]!.key)!;
+    expect(receipt.before.barrier).toMatchObject({ state: 'open', inFlight: 3, idleSessions: 3 });
+    expect(receipt.after.barrier).toMatchObject({ state: 'closed', inFlight: 0, idleSessions: 0 });
+  });
+
+  it('rechecks after claiming and resumes the empty journal instead of issuing against a busy owner', async () => {
+    const f = await setup();
+    f.guard.mockResolvedValueOnce(undefined).mockImplementationOnce(async () => { f.state.barrier.inFlight = 1; });
+    expect(await f.run()).toEqual({ ...f.approval, state: 'held', step: 'fence' });
+    expect(f.journal.read(f.approval.operationId)?.events).toEqual([]);
+    expect(f.steps()).toEqual([]);
+    f.state.barrier.inFlight = 0;
+    await expect(f.run(connect().journal, randomUUID())).rejects.toMatchObject({ code: 'OPERATION_CONFLICT' });
+    expect(await f.run(connect().journal)).toMatchObject({ ...f.approval, state: 'accepted' });
+    expect(f.steps()).toEqual(['fence', 'migrate', 'open-candidate', 'check-candidate']);
+  });
+
+  it('pauses before new readiness and return steps and never repeats the confirmed prefix', async () => {
+    const f = await setup({ refuse: ['check-candidate'] });
+    f.guard.mockImplementation(async () => {
+      if (f.steps().at(-1) === 'open-candidate' || f.steps().at(-1) === 'check-candidate')
+        f.state.barrier.inFlight = 2;
+    });
+    expect(await f.run()).toEqual({ ...f.approval, state: 'held', step: 'check-candidate' });
+    expect(f.journal.read(f.approval.operationId)?.events.at(-1)).toMatchObject({ kind: 'confirmed', step: 'open-candidate' });
+    expect(f.steps()).toEqual(['fence', 'migrate', 'open-candidate']);
+    f.state.barrier.idleSessions = 2;
+    f.guard.mockImplementation(async () => {
+      if (f.steps().at(-1) === 'check-candidate') f.state.barrier.idleSessions = 1;
+    });
+    expect(await f.run(connect().journal)).toEqual({ ...f.approval, state: 'held', step: 'refence' });
+    expect(f.journal.read(f.approval.operationId)?.events.at(-1)).toMatchObject({ kind: 'refused', step: 'check-candidate' });
+    expect(f.publish).not.toHaveBeenCalled();
+    f.guard.mockResolvedValue(undefined);
+    f.state.barrier.idleSessions = 2;
+    expect(await f.run(connect().journal)).toMatchObject({ ...f.approval, state: 'returned' });
+    expect(f.steps()).toEqual(['fence', 'migrate', 'open-candidate', 'check-candidate', 'refence', 'open-recovery', 'check-recovery']);
+  });
+
+  it('preserves an uncertain issuance and binds the original idle-session count when the reply arrives', async () => {
+    const f = await setup();
+    f.state.barrier.inFlight = 2;
+    f.state.barrier.idleSessions = 2;
+    f.hidden.add('fence');
+    expect(await f.run()).toMatchObject({ state: 'held', step: 'fence' });
+    f.guard.mockImplementation(async () => { throw Error('Unexpected new issue'); });
+    expect(await f.run(connect().journal)).toMatchObject({ state: 'held', step: 'fence' });
+    f.hidden.clear();
+    f.receipts.get(f.commands[0]!.key)!.before.barrier.idleSessions = 1;
+    await expect(f.run()).rejects.toThrow('changed operation precondition');
+    expect(f.steps()).toEqual(['fence']);
+  });
+
+  it.each([-1, 0.5, 3, Number.NaN])('rejects malformed idle evidence (%s) before a claim', async idle => {
+    const f = await setup();
+    f.state.barrier.inFlight = 2;
+    f.state.barrier.idleSessions = idle;
+    await expect(f.run()).rejects.toThrow('idle session count');
+    expect(f.journal.read(f.approval.operationId)).toBeUndefined();
+  });
+
   it('publishes once and returns the original result across a journal restart', async () => {
     const f = await setup();
     const result = await f.run();
@@ -266,6 +339,11 @@ describe('reviewed preserved migrations with a durable controller journal', () =
     ['retained ledger', (r: MigrationReceipt) => { r.retained.ledger = digest('lost'); }],
     ['retained records', (r: MigrationReceipt) => { r.retained.records['items'] = digest('lost'); }],
     ['in-flight writer', (r: MigrationReceipt) => { r.after.barrier.inFlight++; }],
+    ['idle session after closure', (r: MigrationReceipt) => {
+      r.after.barrier.inFlight = 1;
+      r.after.barrier.idleSessions = 1;
+    }],
+    ['idle count on empty closed barrier', (r: MigrationReceipt) => { r.after.barrier.idleSessions = 1; }],
     ['changed resources', (r: MigrationReceipt) => { r.after.inventory = digest('other'); }],
     ['changed infrastructure', (r: MigrationReceipt) => { r.after.infrastructure = digest('other'); }],
   ] as const)('stops before migration on invalid fence evidence for %s', async (_, corrupt) => {

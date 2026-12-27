@@ -53,7 +53,12 @@ export interface MigrationObservation {
   /** Independent strict verification. Exit zero from up is never a substitute. */
   verification: 'passed' | 'incomplete';
   /** A durable barrier covers the entire closed set. No stopped process counts as a fence. */
-  barrier: { state: 'closed' | 'open'; writers: string[]; inFlight: number; epoch: string };
+  barrier: {
+    state: 'closed' | 'open'; writers: string[]; inFlight: number; epoch: string;
+    /** Subset of inFlight independently proved idle, outside a transaction,
+     * under continuous external admission control. Omission proves none. */
+    idleSessions?: number;
+  };
   /** Digest of each protected record set. Do not send rows across the management connection. */
   records: Record<string, string>;
   /** Application-owned continuity proof over the durable replay ledger, including outstanding outbox entries. */
@@ -138,6 +143,11 @@ export function schema(context: MigrationContext, state: MigrationObservation) {
     state.verification === (complete ? 'passed' : 'incomplete'), 'unrecognized schema, history or physical object state');
   exact(barrier.writers, l.writers, 'incomplete writer coverage');
   requireProof(sha(barrier.epoch) && Number.isSafeInteger(barrier.inFlight) && barrier.inFlight >= 0, 'invalid writer observation');
+  if ('idleSessions' in barrier) {
+    const idle = barrier.idleSessions;
+    requireProof(typeof idle === 'number' && Number.isSafeInteger(idle) && idle >= 0 && idle <= barrier.inFlight,
+      'invalid idle session count');
+  }
   if (barrier.state === 'closed') {
     requireProof(serving === null && barrier.inFlight === 0, 'writer or application still active');
   } else {
@@ -145,6 +155,12 @@ export function schema(context: MigrationContext, state: MigrationObservation) {
       id => typeof id === 'string' && !!id && id.length <= 256), 'unconfirmed application membership');
   }
   return position;
+}
+
+// Only new reservations need a quiet snapshot. Never reinterpret a durable
+// receipt, retry an issued effect or discount idle sessions in a closed fence.
+export function canReserve({ barrier }: MigrationObservation) {
+  return barrier.inFlight === 0 || (barrier.state === 'open' && barrier.idleSessions === barrier.inFlight);
 }
 
 function servingAs(context: MigrationContext, state: MigrationObservation, role: MigrationRole) {
@@ -365,14 +381,16 @@ export async function runPreservedMigration(qualification: PreservedMigrationQua
     schema(context, state);
     return state;
   };
+  const result = (state: MigrationResult['state'], step: MigrationStep, role?: MigrationRole): MigrationResult =>
+    ({ operationId, review, state, step, ...(role && { release: qualification[role].id }) });
   const existing = journal.read(operationId);
   if (!existing) {
     await guard();
-    beforeStart(context, await observe());
+    const initial = await observe();
+    beforeStart(context, initial);
+    if (!canReserve(initial)) return result('held', 'fence');
   }
   let snapshot: PreservedMigrationSnapshot = journal.open({ project, stack, operationId, review, databases, endpoints });
-  const result = (state: MigrationResult['state'], step: MigrationStep, role?: MigrationRole): MigrationResult =>
-    ({ operationId, review, state, step, ...(role && { release: qualification[role].id }) });
   const finished = snapshot.events.at(-1);
   if (finished?.kind === 'selected') {
     const prior = snapshot.events.at(-2)!;
@@ -396,6 +414,7 @@ export async function runPreservedMigration(qualification: PreservedMigrationQua
       const state = await observe(last);
       if (last) sameAllocation(last, state);
       else beforeStart(context, state);
+      if (!canReserve(state)) return result('held', step);
       const evidence = hash([command, state]);
       snapshot = journal.append(snapshot, { kind: 'issued', step, evidence });
       issued = snapshot.events[index]!;

@@ -90,6 +90,9 @@ async function room(cluster?: { peer?: { bus: LiveEditBus; filename: string }; w
                 },
               ],
               reminderIntervalMs: 1000,
+              allowDelegation: true,
+              routeDesigner: { roles: ['author'], scheduling: true },
+              resolveEscalations: ({ submittedBy }: { submittedBy: string }) => [actor(submittedBy)],
               resolveReviewers,
             }
           : cluster.workflow === 'staged'
@@ -187,6 +190,102 @@ async function reviewTabs(primary: number, peer: number, corpusId: string) {
 }
 
 describe('Lumen push over native Netron WebSocket', () => {
+  it.runIf(process.env.PRISM_CHROMIUM_PATH)(
+    'designs a route, delegates a seat and escalates outstanding reviews on two Netron hosts',
+    async () => {
+      const a = await room({ workflow: 'committee' });
+      const b = await room({ workflow: 'committee', peer: a });
+      const { alice, bob, click, browser, button, errors, tab } = await reviewTabs(a.port, b.port, a.options.corpusId);
+      const open = (page: typeof alice) => click(page, 'Review & publication');
+      const pick = async (page: typeof alice, label: string, user: string) => {
+        const combo = page.getByRole('combobox', { name: 'Reviewer for ' + label, exact: true });
+        await combo.fill(user);
+        await page.getByRole('option', { name: user, exact: true }).waitFor();
+        await combo.press('Enter');
+        await expect.poll(() => combo.inputValue()).toBe(user);
+      };
+      try {
+        const mia = await tab('mia', a.port);
+        const charlie = await tab('charlie', b.port);
+        const other = await b.connect('alice');
+        const appendix = 'appendix.md';
+        await b.live.applyEdit(
+          { docId: appendix, patch: '# Appendix', baseRevision: 0, baseHash: hash('') },
+          { userId: 'alice', roles: ['staff', 'author'] }
+        );
+        await other.invoke('subscribeLiveEdits', { docId: appendix, subscriptionId: 'second-article' });
+        await open(alice);
+        await click(alice, 'Design review route');
+        await alice.getByLabel('Template name').fill('Editorial board');
+        await alice.getByLabel('Stage name').fill('Release');
+        await click(alice, 'Add stage');
+        await alice.getByLabel('Stage name').fill('Panel');
+        await click(alice, 'Move stage up');
+        await alice.getByRole('combobox', { name: 'Reviewers', exact: true }).selectOption('2');
+        await alice.getByLabel('Set a deadline').check();
+        await alice.getByRole('combobox', { name: 'Time to review unit' }).selectOption('1000');
+        await alice.getByRole('spinbutton', { name: 'Time to review' }).fill('5');
+        await alice.getByLabel('Escalate overdue reviews').check();
+        await alice.setViewportSize({ width: 320, height: 700 });
+        const designer = alice.getByRole('dialog');
+        expect(await designer.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+        await click(alice, 'Save template');
+        await alice.getByText(/^Template saved/).waitFor();
+        await alice.getByText('Editorial board', { exact: true }).waitFor();
+        await vi.waitFor(
+          () => expect(other.notices).toContainEqual({ subscriptionId: 'second-article', type: 'workflow' }),
+          { timeout: 5000 }
+        );
+        expect(await other.invoke('getLiveWorkflow', { docId: appendix })).toMatchObject({
+          templates: [{ id: 'solo' }, { id: 'panel' }, { label: 'Editorial board' }],
+        });
+        await click(alice, 'Submit for review');
+        await pick(alice, 'Panel · 1 of 2', 'bob');
+        await pick(alice, 'Panel · 2 of 2', 'mia');
+        await pick(alice, 'Release', 'lin');
+        await click(alice, 'Confirm');
+        await alice.getByText('Decision recorded.').waitFor();
+        await click(alice, 'Close review & publication');
+        await open(bob);
+        expect(await button(bob, 'Design review route').count()).toBe(0);
+        await click(bob, 'Delegate my review');
+        await pick(bob, 'Panel', 'charlie');
+        expect(await button(bob, 'Confirm').isDisabled()).toBe(true);
+        await bob.getByLabel('Reason for delegation').fill('Independent assessment requested');
+        await click(bob, 'Confirm');
+        await bob.getByText('Decision recorded.').waitFor();
+        expect(await button(bob, 'Approve revision').count()).toBe(0);
+        await open(charlie);
+        await charlie.getByText('Independent assessment requested').waitFor();
+        expect(await button(charlie, 'Delegate my review').count()).toBe(0);
+        await click(charlie, 'Approve revision');
+        await click(charlie, 'Confirm');
+        await charlie.getByText('Decision recorded.').waitFor();
+        await click(alice, 'Notifications');
+        await alice.getByText('Overdue review · Panel').waitFor({ timeout: 15000 });
+        await alice
+          .getByText(/1 approval needed/)
+          .first()
+          .waitFor();
+        await open(mia);
+        await click(mia, 'Approve revision');
+        await click(mia, 'Confirm');
+        await mia.getByText('Decision recorded.').waitFor();
+        await alice.getByText('Past review escalation').waitFor();
+        const page = (await (await a.connect('alice')).invoke('listLiveInbox', {})) as {
+          items: { escalation?: true; stageLabel?: string }[];
+        };
+        const items = page.items.filter((item) => item.escalation);
+        expect(items).toHaveLength(1);
+        expect(items[0]).not.toHaveProperty('stageLabel');
+      } finally {
+        await browser.close();
+      }
+      expect(errors).toEqual([]);
+    },
+    60000
+  );
+
   it.runIf(process.env.PRISM_CHROMIUM_PATH)(
     'selects a review template, sends one automatic reminder and closes a parallel quorum on two servers',
     async () => {

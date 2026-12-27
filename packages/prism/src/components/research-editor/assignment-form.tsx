@@ -33,6 +33,10 @@ export function assignments(form: DecisionForm | undefined, choices: Choices): R
     if (reviewerIds.every(Boolean) && new Set(reviewerIds).size === reviewerIds.length)
       return { reviewerIds, ...(templateId && { templateId }) };
   }
+  if (action === 'delegate' && stage) {
+    const reviewerId = choices.get(slotKey(stage, 0));
+    return reviewerId ? { stageId: stage.id, reviewerId } : undefined;
+  }
   if (action === 'reassign' && stage && replacing) {
     const reviewerId = choices.get(slotKey(stage, 0));
     if (reviewerId) return { stageId: stage.id, reviewerId, ...(stage.reviewers && { previousReviewerId: replacing }) };
@@ -82,9 +86,12 @@ export function AssignmentForm({
           ))}
         </TextField>
       )}
-      <Typography variant="body2" color="text.secondary">
-        {replacing ? l.replacingReviewer(replacing) : l.reviewerPlan}
-      </Typography>
+      {form.action !== 'delegate' && (
+        <Typography variant="body2" color="text.secondary">
+          {replacing ? l.replacingReviewer(replacing) : l.reviewerPlan}
+        </Typography>
+      )}
+      {stage && <StageTiming stage={stage} labels={l} />}
       {picking?.map((s, stageIndex) => {
         const group = !stage && s.reviewers;
         return (
@@ -115,6 +122,7 @@ export function AssignmentForm({
                   key={key}
                   stage={s}
                   api={api}
+                  {...(form.action === 'delegate' && { purpose: 'delegate' as const })}
                   labels={l}
                   {...(templateId && { templateId })}
                   {...(group && { slotIndex: i })}

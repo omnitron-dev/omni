@@ -16,6 +16,10 @@ export const inboxLabels = {
   notifications: 'Notifications',
   reminderTitle: (label: string) => 'Review reminder · ' + label,
   pastReminder: 'Past review reminder',
+  escalationTitle: (label: string) => 'Overdue review · ' + label,
+  pastEscalation: 'Past review escalation',
+  votesNeeded: (count: number) => (count === 1 ? '1 approval needed' : count + ' approvals needed'),
+  delegatedNotice: (author: string) => author + ' delegated a review',
   inboxDue: (value: string) => 'Due ' + value,
   closeInbox: 'Close notifications',
   newNotifications: (count: string) => (count === '1' ? '1 unread notification' : count + ' unread notifications'),
@@ -147,6 +151,8 @@ function Center({
   const count = first.page?.items.length ?? 0;
   const rows = page?.items ?? [];
   const title = (item: ResearchInboxItem) => {
+    if (item.kind === 'workflow' && item.escalation)
+      return item.stageLabel ? l.escalationTitle(item.stageLabel) : l.pastEscalation;
     if (item.kind === 'workflow' && item.reminder)
       return item.stageLabel ? l.reminderTitle(item.stageLabel) : l.pastReminder;
     if (item.kind === 'workflow' && item.stageLabel) return l.yourReview(item.stageLabel);
@@ -154,6 +160,7 @@ function Center({
       return {
         submit: l.submittedNotice,
         reassign: l.reassignedNotice,
+        delegate: l.delegatedNotice,
         withdraw: l.withdrawNotice,
         approve: l.approvedNotice,
         requestChanges: l.changesNotice,
@@ -224,7 +231,8 @@ function Center({
           item.kind === 'workflow'
             ? item.dueAt === undefined
               ? undefined
-              : l.inboxDue(new Date(item.dueAt).toLocaleString())
+              : (item.pendingVotes ? l.votesNeeded(item.pendingVotes) + ' · ' : '') +
+                l.inboxDue(new Date(item.dueAt).toLocaleString())
             : item.body,
         read: item.read,
         createdAt: item.createdAt,

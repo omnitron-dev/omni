@@ -17,6 +17,8 @@ export interface ResearchReviewStage extends ResearchReviewSlot {
   readonly remindBeforeMs?: number;
   readonly dueAt?: number;
   readonly remindAt?: number;
+  readonly escalateAfterMs?: number;
+  readonly escalateAt?: number;
 }
 export interface ResearchReviewTemplate {
   readonly id: string;
@@ -78,6 +80,18 @@ export function stagesOf(stages: readonly ResearchReviewStage[], version: number
         (stage.dueAt !== undefined && stage.remindBeforeMs !== undefined
           ? stage.dueAt - stage.remindBeforeMs
           : undefined)
+    );
+    check(
+      stage.escalateAfterMs === undefined ||
+        (stage.dueInMs !== undefined &&
+          (stage.escalateAfterMs === 0 || (positive(stage.escalateAfterMs) && stage.escalateAfterMs <= 365 * 86400000)))
+    );
+    check(
+      stage.escalateAt ===
+        (stage.escalateAfterMs !== undefined && stage.dueAt !== undefined
+          ? stage.dueAt + stage.escalateAfterMs
+          : undefined) &&
+        (stage.escalateAt === undefined || time(stage.escalateAt))
     );
     check(!locked || stage.status === 'pending');
     let latest = previous,

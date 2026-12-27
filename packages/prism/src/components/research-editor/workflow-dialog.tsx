@@ -6,6 +6,8 @@ import { ReviewDialog } from '../confirm-dialog/review-dialog.js';
 import { AssignmentForm, assignments, routeFor, type DecisionForm } from './assignment-form.js';
 import { sameDecision, approvals, threshold, templateOf } from './review-route.js';
 import { ReviewStages, stageLabels } from './review-stages.js';
+import { designLabels, newRoute } from './route-design.js';
+import { RouteBuilderDialog, type RouteDraft } from './route-builder-dialog.js';
 import {
   may,
   workflowActions,
@@ -19,6 +21,7 @@ import { DeliveryError, type ReviewActionLabels } from './review-panel.js';
 import type { ResearchCollaborationState } from './collaboration.js';
 
 export const workflowLabels = {
+  ...designLabels,
   ...stageLabels,
   approval: 'Review & publication',
   approvalHistory: 'Approval history',
@@ -40,6 +43,11 @@ export const workflowLabels = {
   publishReview: 'Publish revision',
   eventSubmitted: 'Submitted',
   eventApproved: 'Approved',
+  delegateReview: 'Delegate my review',
+  delegateReason: 'Reason for delegation',
+  delegated: 'Delegated review',
+  delegateNote:
+    'Your right to vote on this stage passes to one eligible reviewer. The deadline stays the same. The reason will appear in the history.',
   eventChanges: 'Requested changes',
   eventWithdrawn: 'Withdrawn',
   eventPublished: 'Published',
@@ -107,6 +115,11 @@ export function WorkflowControl({
 }) {
   const title = useId();
   const [open, setOpen] = useState(false);
+  const [design, setDesign] = useState<RouteDraft>();
+  const [savedId, setSavedId] = useState<string>();
+  const savedTemplate = flow.capabilities.submit ? templateOf(flow, savedId) : undefined;
+  const previewStages = savedTemplate?.stages ?? flow.stages;
+  const previewLabel = savedTemplate?.label ?? flow.templateLabel;
   const [selection, select] = useState<DecisionForm>();
   const [choices, choose] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [note, change] = useState('');
@@ -137,12 +150,14 @@ export function WorkflowControl({
       l.eventApproved,
     ],
     reassign: [l.assignmentChange, l.assignmentNote, l.eventReassigned],
+    delegate: [l.delegateReview, l.delegateNote, l.delegated],
     requestChanges: [l.askForChanges, l.changesNote, l.eventChanges],
     withdraw: [l.withdrawReview, l.withdrawNote, l.eventWithdrawn],
     publish: [l.publishReview, l.publishNote, l.eventPublished],
   } as const;
   const active = selection?.action;
-  const picking = !!selection && ((active === 'submit' && !!selection.flow.stages) || active === 'reassign');
+  const picking =
+    !!selection && ((active === 'submit' && !!selection.flow.stages) || active === 'reassign' || active === 'delegate');
   const assigned = assignments(selection, choices);
   const policyChanged =
     !!selection &&
@@ -155,7 +170,7 @@ export function WorkflowControl({
     !!selection &&
     (policyChanged || !sameDecision(selection.flow, flow, selection.action) || !may(state, selection.action));
   const blocked = !online || sending || state.syncing;
-  const pending = !!note || !!unconfirmed || sending || choices.size > 0;
+  const pending = !!design || !!note || !!unconfirmed || sending || choices.size > 0;
   useEffect(() => onUnsaved(pending), [pending, onUnsaved]);
   const followed = useRef<Request>(undefined);
   useEffect(() => {
@@ -206,6 +221,7 @@ export function WorkflowControl({
         setResult(receipt.publicationBlocked ? 'blocked' : 'conflict');
         return;
       }
+      if (command.action === 'submit') setSavedId(undefined);
       reset();
       navigate([]);
       setResult('ok');
@@ -217,7 +233,7 @@ export function WorkflowControl({
     }
   }
   const current = state.pending === 0;
-  const requiresReason = active === 'requestChanges';
+  const requiresReason = active === 'requestChanges' || active === 'delegate';
   const known = flow.publishedRevision;
   const readyToConfirm =
     !blocked &&
@@ -252,8 +268,24 @@ export function WorkflowControl({
       <span hidden id={title + '-status'}>
         {step ?? status} · {l.version(flow.headRevision)}
       </span>
+      {design && (
+        <RouteBuilderDialog
+          flow={flow}
+          draft={design}
+          change={setDesign}
+          api={api}
+          labels={l}
+          open={open}
+          close={close}
+          disabled={blocked || !current}
+          saved={(id) => {
+            setSavedId(id);
+            setDesign(undefined);
+          }}
+        />
+      )}
       <ReviewDialog
-        open={open}
+        open={open && !design}
         maxWidth={copy ? 'lg' : 'sm'}
         title={l.approval}
         onClose={sending ? undefined : close}
@@ -328,6 +360,11 @@ export function WorkflowControl({
                         : staleMessage}
                 </Typography>
               )}
+              {savedTemplate && !active && (
+                <Typography variant="body2" color="success.main" role="status">
+                  {l.completed}
+                </Typography>
+              )}
               {unconfirmed ? (
                 <DeliveryError
                   labels={l}
@@ -379,7 +416,7 @@ export function WorkflowControl({
                     multiline
                     minRows={2}
                     maxRows={6}
-                    label={requiresReason ? l.changesReason : l.approvalNote}
+                    label={active === 'delegate' ? l.delegateReason : requiresReason ? l.changesReason : l.approvalNote}
                     value={note}
                     disabled={sending}
                     slotProps={{ htmlInput: { maxLength: 2000 } }}
@@ -400,23 +437,41 @@ export function WorkflowControl({
                           select({
                             flow,
                             action,
-                            ...(action === 'submit' && flow.templateId && { templateId: flow.templateId }),
+                            ...((action === 'submit' || action === 'delegate') &&
+                              flow.templateId && {
+                                templateId: action === 'submit' && savedTemplate ? savedTemplate.id : flow.templateId,
+                              }),
+                            ...(action === 'delegate' && voting && { stage: voting }),
                           });
                         }}
                       >
                         {actions[action][0]}
                       </Button>
                     ))}
+                  {flow.designer && api.supportsDesigner && (
+                    <Button
+                      variant="outlined"
+                      disabled={blocked || !current || flow.designer.full || (flow.templates?.length ?? 0) >= 16}
+                      onClick={() => {
+                        if (!flow.designer) return;
+                        setResult(undefined);
+                        setSavedId(undefined);
+                        setDesign({ version: flow.designer.version, value: newRoute(flow.designer) });
+                      }}
+                    >
+                      {flow.designer.full || (flow.templates?.length ?? 0) >= 16 ? l.catalogueFull : l.createRoute}
+                    </Button>
+                  )}
                 </Stack>
               )}
-              {flow.templateLabel && !picking && (
+              {previewLabel && !picking && (
                 <Typography variant="subtitle2" sx={{ overflowWrap: 'anywhere' }} dir="auto">
-                  {flow.templateLabel}
+                  {previewLabel}
                 </Typography>
               )}
-              {flow.stages && !picking && (
+              {previewStages && !picking && (
                 <ReviewStages
-                  stages={flow.stages}
+                  stages={previewStages}
                   labels={l}
                   change={
                     !selection && may(state, 'reassign')
@@ -464,7 +519,15 @@ export function WorkflowControl({
                     }}
                   >
                     <Typography variant="body2">
-                      <bdi>{event.author}</bdi> · {actions[event.action][2]} · {l.version(event.revision)}
+                      <bdi>{event.author}</bdi> · {actions[event.action][2]}
+                      {event.action === 'delegate' && (
+                        <>
+                          {' '}
+                          → <bdi>{event.reviewerId}</bdi> ·{' '}
+                          <bdi>{event.stages?.find((s) => s.id === event.stageId)?.label}</bdi>
+                        </>
+                      )}{' '}
+                      · {l.version(event.revision)}
                     </Typography>
                     <Typography
                       variant="caption"

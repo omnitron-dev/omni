@@ -90,6 +90,12 @@ export type {
 export type { ResearchSelection, ResearchLiveSelection, ResearchPeerSelection, ResearchLivePeer } from './presence.js';
 
 export { ResearchNotificationCenter, type ResearchNotificationCenterProps } from './inbox.js';
+export { ResearchRouteBuilder, type ResearchRouteBuilderProps } from './route-builder.js';
+export {
+  newRoute as createResearchRoute,
+  designError as researchRouteError,
+  type DesignLabels as ResearchRouteLabels,
+} from './route-design.js';
 export {
   ResearchInbox,
   type ResearchInboxItem,
@@ -104,6 +110,10 @@ export type {
   ResearchWorkflowState,
   ResearchReviewStage,
   ResearchReviewSlot,
+  ResearchRouteDesigner,
+  ResearchRouteDefinition,
+  ResearchRouteStage,
+  ResearchRouteReceipt,
   ResearchReviewTemplate,
   ResearchReviewerAssignment,
   ResearchReviewers,

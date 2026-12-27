@@ -384,6 +384,11 @@ Choose **Review** to [propose edits, accept or reject changes](src/components/re
 Use **@** in a discussion to select a coauthor. **Notifications** opens
 your private inbox across documents. With editorial roles enabled, open
 the status button to [submit, review or publish a revision](src/components/research-editor/WORKFLOW.md).
+Use [Design review route](src/components/research-editor/WORKFLOW.md#design-a-review-route)
+to save a sequence of stages, set a quorum for each group and choose when
+an overdue stage should notify its owners. Assigned reviewers can
+[delegate a pending review](src/components/research-editor/WORKFLOW.md#delegate-a-review)
+when the host enables delegation.
 Open **History** to view, compare or restore saved revisions. The
 [revision and conflict guide](src/components/research-editor/HISTORY.md)
 covers individual overlap decisions, partial reviews and recovery.
@@ -391,8 +396,8 @@ covers individual overlap decisions, partial reviews and recovery.
 Enable Titan Lumen authoring and run `lumenAuthoringMigration`,
 `lumenCollaborationMigration`, `lumenRevisionHistoryMigration`, `lumenDiscussionMigration`,
 `lumenSuggestionMigration`, `lumenNotificationMigration`,
-`lumenWorkflowMigration`, `lumenInboxMigration`, `lumenStageMigration` and
-`lumenReminderMigration` in that
+`lumenWorkflowMigration`, `lumenInboxMigration`, `lumenStageMigration`,
+`lumenReminderMigration`, `lumenEscalationMigration` and `lumenRouteMigration` in that
 order through the application's normal migration
 workflow. Follow [Titan Lumen authoring](../titan-lumen/README.md#authorization-and-editing)
 to expose the service and configure revocation and delivery across hosts.

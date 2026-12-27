@@ -165,6 +165,32 @@ it('lets an author replace one unvoted seat while keeping completed votes', asyn
   });
 });
 
+it('scopes delegate searches to the authenticated seat and binds a non-empty reason to the handoff', async () => {
+  const flow = { ...peerReview, capabilities: { ...peerReview.capabilities, delegate: true } };
+  const { api, directory, write } = await setup(flow);
+  const assignment = { stageId: science.id, reviewerId: 'Sam' };
+  const page = {
+    docId,
+    stageId: science.id,
+    headHash: hash,
+    headRevision: 1,
+    version: flow.version,
+    reviewPolicy,
+    targets: [{ userId: 'Sam' }],
+  };
+  directory.mockResolvedValueOnce(page).mockResolvedValueOnce({ ...page, purpose: 'delegate' });
+  await expect(api.reviewers(science.id, 'Sam', 20, undefined, 'delegate')).rejects.toThrow();
+  expect(await api.reviewers(science.id, 'Sam', 20, undefined, 'delegate')).toEqual(['Sam']);
+  expect(directory).toHaveBeenCalledWith({ docId, stageId: science.id, purpose: 'delegate', query: 'Sam', limit: 20 });
+  expect(() => api.command(flow, 'delegate', ' ', assignment)).toThrow();
+  expect(() => api.command(flow, 'delegate', 'Busy', { ...assignment, previousReviewerId: 'Lee' })).toThrow();
+  expect(() => api.command(flow, 'delegate', 'Busy', { ...assignment, reviewerId: 'Jo' })).toThrow();
+  const command = api.command(flow, 'delegate', '  Independent check  ', assignment);
+  expect(command).toMatchObject({ ...assignment, note: 'Independent check', action: 'delegate' });
+  await expect(api.write({ ...command, note: '' })).rejects.toThrow();
+  expect(write).not.toHaveBeenCalled();
+});
+
 it('rejects invalid quorum, deadline and duplicate voters before rendering controls', async () => {
   const { api, load } = await setup(peerReview);
   const stage = peerReview.stages[0];
@@ -175,6 +201,9 @@ it('rejects invalid quorum, deadline and duplicate voters before rendering contr
     { quorum: 1, reviewers: [stage.reviewers[0]!] },
     { reviewers: [{ ...stage.reviewers[0], activeSince: peerReview.version + 1 }, ...stage.reviewers.slice(1)] },
     { remindAt: stage.dueAt },
+    { escalateAfterMs: 0, escalateAt: stage.dueAt - 1 },
+    { escalateAfterMs: -1 },
+    { escalateAt: stage.dueAt },
     { dueInMs: -1 },
     { reviewers: [stage.reviewers[0]!, stage.reviewers[0]!] },
   ]) {

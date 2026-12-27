@@ -27,6 +27,59 @@ delivery. Wait for withdrawal or requested changes, then check the local text
 before continuing. With auto-save enabled the queue resumes when editing
 becomes available. A loss of access to the document ends the session.
 
+## Design a review route
+
+Open **Review & publication** on a draft and choose **Design review route**.
+This action is available to authors granted a designer role by the host.
+Start with a named template on the server to define which reviewer roles
+the designer can use. See [Save a reusable route](../../../../titan-lumen/WORKFLOW.md#save-a-reusable-route)
+for the host policy.
+
+1. Give the template a unique name. Name the first stage, choose eligible
+   roles and set **Reviewers** and **Approvals**. For example, use three
+   reviewers and two approvals to allow one reviewer to abstain.
+2. Choose **Add stage** for the next group. Drag a stage, use the move
+   buttons or focus it and press Alt+↑ or Alt+↓. The selected stage keeps
+   its rules when moved. A route allows eight stages, eight reviewers per
+   stage and sixteen reviewer slots in total.
+3. For a timed stage, set a deadline. Optionally ask for a reminder before
+   it expires and an escalation at the deadline or after a grace period.
+4. Choose **Save template**. Check the new stage order in the preview and
+   choose **Submit for review** to assign people. Saving alone sends no tasks.
+
+The corpus holds up to sixteen templates including those defined on the
+server. To revise a template, save a new one with a different name.
+In-progress submissions keep their original rules. If someone saves
+another route first, check the latest list before submitting again.
+If confirmation is lost, **Retry save** resends the original request.
+
+The editor handles saving and conflicts. For a custom screen, use the
+controlled builder with the designer and template names from one snapshot
+of the workflow. Mount it only after the user opens the designer.
+
+```tsx
+import { useState } from 'react';
+import {
+  ResearchRouteBuilder, createResearchRoute, researchRouteError,
+  type ResearchRouteDesigner,
+} from '@omnitron-dev/prism/components/research-editor';
+
+function RoutePreview({ designer, names }: { designer: ResearchRouteDesigner; names: string[] }) {
+  const [route, setRoute] = useState(() => createResearchRoute(designer));
+  const problem = researchRouteError(route, designer, names);
+  return (
+    <>
+      <ResearchRouteBuilder value={route} onChange={setRoute} designer={designer} existing={names} />
+      <output>{problem ?? 'Ready to save'}</output>
+    </>
+  );
+}
+```
+
+Pass the validated definition and its original catalogue version to
+`api.createTemplate(designer.version, route)`. Keep both until the server
+acknowledges the save or reports a conflict.
+
 ## Assign reviewers
 
 Open **Submit for review**. If the host offers templates, choose a route
@@ -59,7 +112,29 @@ the draft immediately. Publication still requires the publisher's action.
 votes and the deadline. Review the updated route if an assignment changes
 while a decision is open. History retains a snapshot of every decision.
 
-### Deadlines and reminders
+## Delegate a review
+
+An assigned reviewer can select **Delegate my review** before voting on
+the active stage, choose an eligible replacement and give a reason. The
+host must enable [delegation](../../../../titan-lumen/WORKFLOW.md#delegate-your-own-review).
+After confirmation the replacement receives the task and the outgoing
+reviewer loses that vote. The deadline, quorum and existing votes stay
+the same. A seat can be delegated only once per submission. Authors can
+still reassign the seat. The history records who transferred it and why.
+
+For a custom interface, load candidates with
+`api.reviewers(stage.id, query, 20, reviewed.templateId, 'delegate')`.
+Use the saved workflow snapshot and selected user ID for the decision.
+
+```ts
+const command = api.command(reviewed, 'delegate', reason, { stageId: stage.id, reviewerId });
+const receipt = await api.write(command);
+```
+
+The server derives the current reviewer from the session. Retry the same
+command if the acknowledgement is lost. Refresh the assignment on conflict.
+
+## Deadlines, reminders and escalation
 
 The editor shows a relative time before a stage starts and a local date
 and time once it opens. For example, a seven-day review with a one-day
@@ -71,6 +146,15 @@ A late stage stays open and displays
 reminders even when the editor is closed. After downtime, it can send a
 late reminder if the assignment is still active.
 
+With **Escalate overdue reviews** enabled, the server sends the people
+responsible for the review an inbox alert showing how many votes are
+missing. Reaching quorum closes the alert and leaves it in the history.
+The host provides [current escalation recipients](../../../../titan-lumen/INBOX.md#escalate-an-overdue-stage)
+through `resolveEscalations`. Titan Scheduler checks on startup and every
+minute by default. The deadline or grace period determines when an alert
+becomes eligible. Delivery can be later. Devices receive updates through
+Netron even when no editor is open, as long as the inbox is subscribed.
+
 At publication the service checks every approval against current
 permissions. If a completed reviewer is no longer eligible, withdraw
 and submit a fresh round. A request for changes also starts a new round
@@ -79,7 +163,7 @@ on resubmission. Earlier approvals remain in the history.
 ## Connect the editor
 
 Follow the [Netron setup](../../../README.md#collaborative-tiptap-editing-over-netron).
-Use the same role policy and migrations 001–010 on every writer. The host
+Use the same role policy and migrations 001–012 on every writer. The host
 controls the directory, document permissions and authenticated socket.
 Without a configured workflow the panel stays hidden.
 
@@ -87,8 +171,8 @@ Use `liveEdit.workflow.stages` for one route or `liveEdit.workflow.templates`
 for a list of named routes. Both use `resolveReviewers`. Leave these
 settings out for an independent approval without assignments.
 The [journal configuration](../../../../titan-lumen/WORKFLOW.md) includes
-a complete two-template example. For `remindBeforeMs` register
-[Titan Scheduler](../../../../titan-lumen/INBOX.md#set-deadlines-and-deliver-a-reminder).
+a complete two-template example. For `remindBeforeMs`, `escalateAfterMs`
+or `routeDesigner.scheduling` register [Titan Scheduler](../../../../titan-lumen/INBOX.md#run-the-scheduler).
 A deadline with only `dueInMs` needs no scheduler.
 
 Headless clients with the journal configuration can search each stage

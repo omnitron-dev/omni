@@ -23,6 +23,9 @@ export const stageLabels = {
   dueAt: (date: string) => 'Due ' + date,
   overdue: (date: string) => 'Overdue · ' + date,
   reminderAt: (date: string) => 'Reminder scheduled for ' + date,
+  escalateAfter: (delay: string) => (delay ? 'Escalate ' + delay + ' after the deadline' : 'Escalate at the deadline'),
+  escalationAt: (date: string) => 'Escalation scheduled for ' + date,
+  escalationDue: 'Escalation due',
   duration: (ms: number) => {
     const units: [number, string][] = [
       [86400000, 'day'],
@@ -77,7 +80,7 @@ export function StageTiming({
   labels: typeof stageLabels;
   history?: boolean;
 }) {
-  const { dueAt, remindAt, dueInMs, remindBeforeMs } = stage;
+  const { dueAt, remindAt, dueInMs, remindBeforeMs, escalateAt, escalateAfterMs } = stage;
   const active = stage.status === 'current' && !history;
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -86,12 +89,12 @@ export function StageTiming({
     const next = () => {
       const instant = Date.now();
       setNow(instant);
-      const target = remindAt && remindAt > instant ? remindAt : dueAt;
-      if (target > instant) timer = setTimeout(next, Math.min(2147483647, target - instant));
+      const target = [remindAt, dueAt, escalateAt].find((t) => t !== undefined && t > instant);
+      if (target !== undefined) timer = setTimeout(next, Math.min(2147483647, target - instant));
     };
     next();
     return () => clearTimeout(timer);
-  }, [active, dueAt, remindAt]);
+  }, [active, dueAt, remindAt, escalateAt]);
   if (!dueInMs) return null;
   const overdue = active && dueAt !== undefined && now >= dueAt;
   const date = dueAt === undefined ? undefined : new Date(dueAt);
@@ -113,6 +116,11 @@ export function StageTiming({
         <div>{l.reminderAt(new Date(remindAt).toLocaleString())}</div>
       ) : !date && remindBeforeMs ? (
         <div>{l.reminderLead(l.duration(remindBeforeMs))}</div>
+      ) : null}
+      {active && escalateAt !== undefined ? (
+        <div>{now >= escalateAt ? l.escalationDue : l.escalationAt(new Date(escalateAt).toLocaleString())}</div>
+      ) : !date && escalateAfterMs !== undefined ? (
+        <div>{l.escalateAfter(l.duration(escalateAfterMs))}</div>
       ) : null}
     </Box>
   );
@@ -243,6 +251,7 @@ export function ReviewStages({
 
 type Match = { query: string; options: string[]; error?: boolean };
 export function ReviewerPicker({
+  purpose,
   api,
   stage,
   templateId,
@@ -255,6 +264,7 @@ export function ReviewerPicker({
   autoFocus,
 }: {
   api: Pick<ResearchWorkflow, 'reviewers'>;
+  purpose?: 'delegate';
   templateId?: string;
   slotIndex?: number;
   stage: ResearchReviewStage;
@@ -277,7 +287,13 @@ export function ReviewerPicker({
     let current = true;
     const timer = setTimeout(
       () => {
-        void (templateId ? api.reviewers(stage.id, query, 20, templateId) : api.reviewers(stage.id, query)).then(
+        void (
+          purpose
+            ? api.reviewers(stage.id, query, 20, templateId, purpose)
+            : templateId
+              ? api.reviewers(stage.id, query, 20, templateId)
+              : api.reviewers(stage.id, query)
+        ).then(
           (options) => {
             if (current) setMatch({ query, options });
           },
@@ -292,7 +308,7 @@ export function ReviewerPicker({
       current = false;
       clearTimeout(timer);
     };
-  }, [api, stage.id, query, open, disabled, retry, templateId]);
+  }, [api, stage.id, query, open, disabled, retry, templateId, purpose]);
   const result = match?.query === query ? match : undefined;
   const message = query.length > 256 ? l.searchTooLong : result?.error ? l.reviewerError : undefined;
   const options = (result?.options ?? []).filter((id) => !exclude.includes(id));

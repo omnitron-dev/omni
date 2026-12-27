@@ -53,6 +53,7 @@ export function createNetronResearchTransport(
     }),
     ...(workflow && {
       getLiveWorkflow: (input) => call('getLiveWorkflow', input),
+      createLiveReviewTemplate: (input) => call('createLiveReviewTemplate', input),
       listLiveReviewers: (input) => call('listLiveReviewers', input),
       writeLiveWorkflow: (input) => call('writeLiveWorkflow', input),
       listLiveWorkflow: (input) => call('listLiveWorkflow', input),

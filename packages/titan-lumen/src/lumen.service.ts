@@ -16,9 +16,12 @@ import {
   extractDocumentMetadata,
 } from './access/access-filter.service.js';
 import { LiveEditService } from './live/live-edit.service.js';
+import { resetPage } from './live/range.js';
 import type {
   LumenModuleOptions,
   LumenServiceContract,
+  LiveEditCursor,
+  LiveEditPage,
   LiveEditPayload,
   LiveEditResult,
   LumenEditableDocument,
@@ -242,7 +245,7 @@ export class LumenService implements LumenServiceContract {
     return [...(getCurrentInvocationContext()?.auth?.roles ?? ['anonymous'])];
   }
 
-  private requireMutation(method: 'executePlayground' | 'saveLiveEdit' | 'getEditableDocument') {
+  private requireMutation(method: 'executePlayground' | 'saveLiveEdit' | 'getEditableDocument' | 'readLiveEdits') {
     const invocation = getCurrentInvocationContext();
     if (!invocation?.auth) throw Errors.unauthorized('An authenticated Netron invocation is required');
     if (invocation.serviceName !== 'Lumen' || invocation.methodName !== method) {
@@ -528,16 +531,28 @@ export class LumenService implements LumenServiceContract {
       const stored = await this.liveEdit.getDocument(path);
       if (stored) return { docId: stored.docId, content: stored.content, revision: stored.revision, hash: stored.hash, access: stored.access };
     }
+    const content = await this.readDiskSource(path);
+    return content === null ? null : {
+      docId: path, content, revision: 0, hash: createHash('sha256').update(content).digest('hex'),
+      access: extractDocumentAccess(content),
+    };
+  }
+
+  private async readDiskSource(path: string): Promise<string | null> {
     try {
       const root = await this.corpusRoot(this.options.docsDir ?? DEFAULT_DOCS_DIR);
-      const content = await readCorpusFile(root, path, MAX_DOC_FILE_BYTES);
-      return content === null ? null : {
-        docId: path, content, revision: 0, hash: createHash('sha256').update(content).digest('hex'),
-        access: extractDocumentAccess(content),
-      };
+      return await readCorpusFile(root, path, MAX_DOC_FILE_BYTES);
     } catch (error) {
       throw Errors.internal('Unable to read the configured documentation corpus', error as Error);
     }
+  }
+
+  private async editableState(path: string, roles: readonly string[]): Promise<LumenEditableDocument | null> {
+    const document = await this.readDocumentState(path);
+    if (!document) return null;
+    if (!this.accessFilter.canReadEntireDocument(document.content, [...roles], document.access))
+      throw Errors.forbidden('Editing requires access to the entire document');
+    return { ...document, limits: this.liveEdit.limits };
   }
 
   @Public({ auth: { permissions: ['lumen.documents.write'] } })
@@ -548,11 +563,7 @@ export class LumenService implements LumenServiceContract {
         throw Errors.badRequest('Editing requires a canonical document path with its extension');
       }
       if (!this.liveEdit.isEnabled()) throw Errors.badRequest('Durable authoring is not configured');
-      const document = await this.readDocumentState(path);
-      if (!document) return null;
-      const projected = this.accessFilter.projectContent(document.content, [...(actor.roles ?? [])], document.access);
-      if (projected.content === null || projected.strippedAny) throw Errors.forbidden('Editing requires access to the entire document');
-      return document;
+      return this.editableState(path, actor.roles ?? []);
     });
   }
 
@@ -723,12 +734,27 @@ export class LumenService implements LumenServiceContract {
   }
 
   @Public({ auth: { permissions: ['lumen.documents.write'] } })
+  async readLiveEdits(cursor: LiveEditCursor): Promise<LiveEditPage> {
+    return this.withCorpusRead(async () => {
+      const auth = this.requireMutation('readLiveEdits');
+      const actor = { userId: auth.userId, roles: auth.roles ?? [] };
+      if (!this.liveEdit.isEnabled()) throw Errors.badRequest('Durable authoring is not configured');
+      const page = await this.liveEdit.readLiveEdits(cursor, actor);
+      if (page) return page;
+      // A disk seed has no history yet. Check access even on a no-change poll.
+      const current = await this.editableState(cursor.docId, actor.roles);
+      if (!current) return resetPage(cursor.docId);
+      if (current.revision !== 0 || cursor.afterRevision !== 0 || cursor.afterHash !== current.hash)
+        return resetPage(cursor.docId);
+      return { docId: cursor.docId, changes: [], more: false };
+    });
+  }
+
+  @Public({ auth: { permissions: ['lumen.documents.write'] } })
   async saveLiveEdit(payload: LiveEditPayload): Promise<LiveEditResult> {
     const auth = this.requireMutation('saveLiveEdit');
     const actor = { userId: auth.userId, roles: auth.roles ?? [] };
     if (!this.liveEdit.isEnabled()) throw Errors.badRequest('Durable authoring is not configured');
-    if (!this.liveEdit.validatePayload(payload).valid) return this.liveEdit.applyEdit(payload, actor);
-    const existing = await this.readDocumentState(payload.docId);
-    return this.liveEdit.applyEdit(payload, actor, existing?.revision === 0 ? existing.content : undefined);
+    return this.liveEdit.applyEdit(payload, actor, path => this.readDiskSource(path));
   }
 }

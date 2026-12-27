@@ -77,6 +77,26 @@ describe('Lumen through the published Netron HTTP and WebSocket surface', () => 
     return peer.queryInterface<LumenServiceContract>('Lumen');
   }
 
+  it('shares a revision cursor and a durable operation receipt across HTTP and WebSocket', async () => {
+    const editor = await socket('editor');
+    const doc = await editor.getEditableDocument(payload.docId);
+    expect(doc?.limits).toMatchObject({ maxDocumentBytes: 2097152, maxPatchBytes: 262144 });
+    const request = { ...payload, operationId: crypto.randomUUID(), mode: 'range' as const,
+      from: publicSource.length, to: publicSource.length, patch: '\nπ = 3.14…' };
+    const cursor = { docId: request.docId, afterRevision: 0, afterHash: request.baseHash };
+    const committed = await editor.saveLiveEdit(request);
+    expect(committed).toMatchObject({ success: true, revision: 1, content: publicSource + request.patch });
+    expect((await invoke('saveLiveEdit', [request], 'editor')).body.data).toMatchObject(committed);
+    const page = await editor.readLiveEdits(cursor);
+    expect(page).toMatchObject({ more: false, changes: [
+      { revision: 1, operationId: request.operationId, patch: request.patch, hash: committed.hash },
+    ] });
+    expect((await invoke('readLiveEdits', [cursor], 'editor')).body.data).toEqual(page);
+    expect((await invoke('readLiveEdits', [cursor], 'editor-without-execute')).body.data.changes[0].operationId).toBeNull();
+    expect((await invoke('readLiveEdits', [cursor], 'reader')).status).toBe(403);
+    expect(edits).toHaveLength(1);
+  });
+
   it('exposes the intended methods and hides internal service configuration', async () => {
     expect((await invoke('getDocument', ['public.pdx'])).body.data).toContain('Corpus public');
     expect((await invoke('getOptions', [], 'editor')).status).toBe(404);

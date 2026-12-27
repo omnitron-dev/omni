@@ -14,7 +14,7 @@ export {
   type DocumentState,
   type DocumentRevision,
 } from './live/live-edit.service.js';
-export { lumenAuthoringMigration } from './live/migration.js';
+export { lumenAuthoringMigration, lumenCollaborationMigration } from './live/migration.js';
 export type { LumenAuthoringDatabase } from './live/schema.js';
 export { LumenMcpAdapter, type LumenMcpOptions } from './mcp.js';
 export type * from './types.js';

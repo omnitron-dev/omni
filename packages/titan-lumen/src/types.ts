@@ -49,21 +49,63 @@ export interface TheoremGraphData {
   edges: TheoremGraphEdge[];
 }
 
-export type LiveEditMode = 'append' | 'replace' | 'line-range';
+export type LiveEditMode = 'append' | 'replace' | 'line-range' | 'range';
 
-export interface LiveEditPayload {
+interface LiveEditBase {
   docId: string;
   patch: string;
   baseRevision: number;
   /** SHA-256 of the exact revision read by the editor, including a revision-zero disk seed. */
   baseHash: string;
-  mode?: LiveEditMode;
+}
+
+/** Zero-based UTF-16 offsets into the exact editor revision, with an exclusive end. */
+export interface LiveRangeEdit extends LiveEditBase {
+  mode: 'range';
+  from: number;
+  to: number;
+  operationId: string;
+}
+
+export type LiveEditPayload = LiveRangeEdit | LiveEditBase & {
+  mode?: Exclude<LiveEditMode, 'range'>;
   startLine?: number;
   endLine?: number;
+};
+
+export interface LiveEditCursor {
+  docId: string;
+  afterRevision: number;
+  afterHash: string;
+  limit?: number;
+}
+
+export interface LiveEditChange {
+  revision: number;
+  hash: string;
+  from: number;
+  to: number;
+  patch: string;
+  /** Only the author can match this operation to their pending write. */
+  operationId: string | null;
+}
+
+export interface LiveEditPage {
+  docId: string;
+  changes: LiveEditChange[];
+  more: boolean;
+  /** No exact mapping is available. Read a fresh snapshot before reconciling. */
+  reset?: true;
 }
 
 /** Supplied by the admitted Netron invocation, never by the edit payload. */
 export interface LiveEditActor { userId: string; roles: readonly string[] }
+
+/** UTF-8 byte budgets. Operation offsets remain UTF-16 code units. */
+export interface LiveEditLimits {
+  maxPatchBytes: number;
+  maxDocumentBytes: number;
+}
 
 export interface LumenEditableDocument {
   docId: string;
@@ -71,6 +113,7 @@ export interface LumenEditableDocument {
   revision: number;
   hash: string;
   access: string;
+  limits?: Readonly<LiveEditLimits>;
 }
 
 export interface LiveEditResult {
@@ -89,16 +132,16 @@ export interface LiveEditEvent {
   patch: string;
   author?: string;
   mode: LiveEditMode;
+  from?: number;
+  to?: number;
   access: string;
 }
 
-export interface LiveEditServiceOptions {
+export interface LiveEditServiceOptions extends Partial<LiveEditLimits> {
   /** Stable identity shared by all instances serving the same document corpus. */
   corpusId: string;
   /** Connection owned by the application's TitanDatabaseModule. Defaults to default. */
   connectionName?: string;
-  maxPatchBytes?: number;
-  maxDocumentBytes?: number;
 }
 
 export interface LumenModuleOptions {
@@ -130,6 +173,7 @@ export interface LumenServiceContract {
   executePlayground(code: string): Promise<PlaygroundResult>;
   getDocument(path: string): Promise<string | null>;
   getEditableDocument(path: string): Promise<LumenEditableDocument | null>;
+  readLiveEdits(cursor: LiveEditCursor): Promise<LiveEditPage>;
   getSymbolContract(symbol: string): Promise<SymbolContract | null>;
   getTheoremGraph(): Promise<TheoremGraphData>;
   saveLiveEdit(payload: LiveEditPayload): Promise<LiveEditResult>;

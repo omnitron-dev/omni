@@ -8,7 +8,7 @@ import { DatabaseManager, sql, type DatabaseConnection } from '@omnitron-dev/tit
 import { MigrationRunner } from '@omnitron-dev/titan-database/migration';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 // Exercise the compiled package entry, including migration and public type exports.
-import { LiveEditService, lumenAuthoringMigration, type LumenAuthoringDatabase } from '@omnitron-dev/titan-lumen';
+import { LiveEditService, lumenAuthoringMigration, lumenCollaborationMigration, type LumenAuthoringDatabase } from '@omnitron-dev/titan-lumen';
 
 const author = { userId: 'postgres-qualified-author', roles: ['admin'] };
 const hash = (content: string) => createHash('sha256').update(content).digest('hex');
@@ -58,7 +58,7 @@ beforeAll(async () => {
   }, pool: { max: 1, acquireTimeoutMillis: 5000, idleTimeoutMillis: 1000 } };
   const manager = await connect();
   await expect(new LiveEditService({ corpusId: 'before-migration' }, manager).getDocument('guide.pdx')).rejects.toThrow('lumen_documents');
-  await new MigrationRunner(await manager.getConnection<LumenAuthoringDatabase>(), [lumenAuthoringMigration], {
+  await new MigrationRunner(await manager.getConnection<LumenAuthoringDatabase>(), [lumenAuthoringMigration, lumenCollaborationMigration], {
     useTransactions: true, enforceChecksums: true,
   }).up();
   await closeConnections();
@@ -80,7 +80,7 @@ describe('durable authoring on real PostgreSQL', () => {
     const db = await manager.getConnection<LumenAuthoringDatabase>();
     const settings = await sql<{ engine: string; fsync: string; sync: string }>`select version() as engine, current_setting('fsync') as fsync, current_setting('synchronous_commit') as sync`.execute(db);
     expect(settings.rows[0]).toMatchObject({ engine: expect.stringContaining('PostgreSQL 16.'), fsync: 'on', sync: 'on' });
-    await new MigrationRunner(db, [lumenAuthoringMigration], { useTransactions: true, enforceChecksums: true }).up();
+    await new MigrationRunner(db, [lumenAuthoringMigration, lumenCollaborationMigration], { useTransactions: true, enforceChecksums: true }).up();
     expect(await db.selectFrom('lumen_documents').selectAll().execute()).toEqual([]);
     const inspected = JSON.parse(execFileSync('docker', ['inspect', container!.name], { encoding: 'utf8' }))[0];
     expect(inspected.HostConfig).toMatchObject({ Memory: 512 * 1024 * 1024, NanoCpus: 1_000_000_000, PidsLimit: 128 });
@@ -115,6 +115,25 @@ describe('durable authoring on real PostgreSQL', () => {
     const current = await services[0]!.getDocument('race.pdx');
     expect(current).toMatchObject({ revision: 2, hash: edits.find(result => result.success)!.hash, origin: 'disk', seedHash: hash(seed) });
     expect((await services[0]!.getHistory('race.pdx', author)).map(version => version.revision)).toEqual([2, 1, 0]);
+  });
+
+  it('returns the original range acknowledgement to concurrent writers on independent connections', async () => {
+    const services = (await Promise.all([connect(), connect()]))
+      .map(manager => new LiveEditService({ corpusId: 'range-replay' }, manager));
+    const events = vi.fn();
+    for (const service of services) service.on('live-edit', events);
+    const docId = 'shared.md';
+    const first = { docId, baseRevision: 0, baseHash: hash(''), mode: 'range' as const,
+      operationId: 'first', from: 0, to: 0, patch: 'draft' };
+    const second = { ...first, baseRevision: 1, baseHash: hash('draft'), to: 5, operationId: 'second', patch: 'revision' };
+    for (const edit of [first, second]) {
+      const results = await Promise.all(services.map(service => service.applyEdit(edit, author)));
+      expect(results[0]).toEqual({ success: true, revision: edit.baseRevision + 1, content: edit.patch, hash: hash(edit.patch) });
+      expect(results[1]).toEqual(results[0]);
+    }
+    expect(events).toHaveBeenCalledTimes(2);
+    expect(await services[0]!.readLiveEdits({ docId, afterRevision: 0, afterHash: hash('') }, author))
+      .toMatchObject({ changes: [{ revision: 1, patch: 'draft' }, { revision: 2, patch: 'revision' }], more: false });
   });
 
   it('rolls back both tables and sends no event when a deferred constraint rejects COMMIT', async () => {

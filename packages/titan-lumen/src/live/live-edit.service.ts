@@ -5,8 +5,12 @@ import { Injectable } from '@omnitron-dev/titan';
 import { Errors } from '@omnitron-dev/titan/errors';
 import { withTransactionRetry, type DatabaseManager, type Kysely, type Transaction } from '@omnitron-dev/titan-database';
 import { AccessFilterService, extractDocumentAccess } from '../access/access-filter.service.js';
-import type { LiveEditActor, LiveEditEvent, LiveEditMode, LiveEditPayload, LiveEditResult, LiveEditServiceOptions } from '../types.js';
+import type {
+  LiveEditActor, LiveEditCursor, LiveEditEvent, LiveEditLimits, LiveEditMode, LiveEditPage,
+  LiveEditPayload, LiveEditResult, LiveEditServiceOptions, LiveRangeEdit,
+} from '../types.js';
 import type { DocumentRow, LumenAuthoringDatabase, RevisionRow } from './schema.js';
+import { applyRange, rangeRecord, recordedChange, resetPage, validCursor, validRange } from './range.js';
 import { isCanonicalDocumentPath } from '../corpus-files.js';
 
 export const DEFAULT_MAX_PATCH_BYTES = 262_144;
@@ -14,8 +18,9 @@ export const DEFAULT_MAX_DOCUMENT_BYTES = 2_097_152;
 const MAX_DOCUMENT_BYTES = 8 * 1024 * 1024;
 const MAX_CORPUS_BYTES = 64 * 1024 * 1024;
 const MAX_CORPUS_ENTRIES = 10_000;
-const VALID_MODES = new Set<LiveEditMode>(['append', 'replace', 'line-range']);
+const VALID_MODES = new Set<LiveEditMode>(['append', 'replace', 'line-range', 'range']);
 const PAYLOAD_KEYS = new Set(['docId', 'patch', 'baseRevision', 'baseHash', 'mode', 'startLine', 'endLine']);
+const RANGE_KEYS = new Set(['docId', 'patch', 'baseRevision', 'baseHash', 'mode', 'from', 'to', 'operationId']);
 const DOCUMENT_EXTENSIONS = new Set(['.pdx', '.md', '.mdx']);
 
 export interface DocumentState {
@@ -34,7 +39,7 @@ export type DocumentRevision = Omit<DocumentState, 'origin' | 'seedHash'>;
 
 function sha256(content: string): string { return createHash('sha256').update(content).digest('hex'); }
 function validPath(path: unknown): path is string {
-  return isCanonicalDocumentPath(path, DOCUMENT_EXTENSIONS) && extname(path) !== '';
+  return isCanonicalDocumentPath(path, DOCUMENT_EXTENSIONS) && path.isWellFormed() && extname(path) !== '';
 }
 function bounded(value: number | undefined, fallback: number, maximum: number, label: string): number {
   const resolved = value ?? fallback;
@@ -44,7 +49,7 @@ function bounded(value: number | undefined, fallback: number, maximum: number, l
 }
 function asRevision(row: RevisionRow): DocumentRevision {
   const revision = Number(row.revision), bytes = Number(row.bytes);
-  if (typeof row.content !== 'string' || !Number.isSafeInteger(revision) || revision < 0 ||
+  if (typeof row.content !== 'string' || !row.content.isWellFormed() || !Number.isSafeInteger(revision) || revision < 0 ||
     !Number.isSafeInteger(bytes) || bytes !== Buffer.byteLength(row.content) || row.hash !== sha256(row.content))
     throw new Error('Lumen authoring revision integrity check failed');
   return { docId: row.path, content: row.content, revision, hash: row.hash,
@@ -60,8 +65,7 @@ function historyRow(row: DocumentRow): RevisionRow {
 @Injectable()
 export class LiveEditService extends EventEmitter {
   private readonly options?: Readonly<LiveEditServiceOptions>;
-  private readonly maxPatchBytes: number;
-  private readonly maxDocumentBytes: number;
+  readonly limits: Readonly<LiveEditLimits>;
   private readonly accessFilter: AccessFilterService;
 
   constructor(options?: LiveEditServiceOptions, private readonly database?: DatabaseManager, accessFilter?: AccessFilterService) {
@@ -69,8 +73,10 @@ export class LiveEditService extends EventEmitter {
     if (options && (typeof options.corpusId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(options.corpusId)))
       throw new Error('Live editing requires a stable corpusId (1–128 characters)');
     this.options = options && Object.freeze({ ...options });
-    this.maxPatchBytes = bounded(options?.maxPatchBytes, DEFAULT_MAX_PATCH_BYTES, MAX_DOCUMENT_BYTES, 'maxPatchBytes');
-    this.maxDocumentBytes = bounded(options?.maxDocumentBytes, DEFAULT_MAX_DOCUMENT_BYTES, MAX_DOCUMENT_BYTES, 'maxDocumentBytes');
+    this.limits = Object.freeze({
+      maxPatchBytes: bounded(options?.maxPatchBytes, DEFAULT_MAX_PATCH_BYTES, MAX_DOCUMENT_BYTES, 'maxPatchBytes'),
+      maxDocumentBytes: bounded(options?.maxDocumentBytes, DEFAULT_MAX_DOCUMENT_BYTES, MAX_DOCUMENT_BYTES, 'maxDocumentBytes'),
+    });
     this.accessFilter = accessFilter ?? new AccessFilterService();
   }
 
@@ -91,15 +97,18 @@ export class LiveEditService extends EventEmitter {
   validatePayload(payload: unknown): { valid: boolean; error?: string } {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return { valid: false, error: 'Payload must be an object' };
     const p = payload as Partial<LiveEditPayload>;
-    if (Object.keys(p).some(key => !PAYLOAD_KEYS.has(key)))
+    const keys = p.mode === 'range' ? RANGE_KEYS : PAYLOAD_KEYS;
+    if (Object.keys(p).some(key => !keys.has(key)))
       return { valid: false, error: 'Unknown edit field; identity and access come from the server and document' };
     if (!validPath(p.docId)) return { valid: false, error: 'docId must be a canonical relative .pdx, .md or .mdx path' };
     if (typeof p.patch !== 'string') return { valid: false, error: 'patch must be a string' };
-    if (!p.patch.isWellFormed()) return { valid: false, error: 'patch must be well-formed Unicode' };
+    if (!p.patch.isWellFormed() || p.patch.includes('\0')) return { valid: false, error: 'patch must be well-formed Unicode without NUL' };
     if (!Number.isSafeInteger(p.baseRevision) || p.baseRevision! < 0 || p.baseRevision! >= Number.MAX_SAFE_INTEGER)
       return { valid: false, error: 'baseRevision must be a non-negative revision below Number.MAX_SAFE_INTEGER' };
     if (typeof p.baseHash !== 'string' || !/^[0-9a-f]{64}$/.test(p.baseHash)) return { valid: false, error: 'baseHash must be the SHA-256 of the editor revision' };
-    if (p.mode !== undefined && !VALID_MODES.has(p.mode)) return { valid: false, error: 'mode must be append, replace, or line-range' };
+    if (p.mode !== undefined && !VALID_MODES.has(p.mode)) return { valid: false, error: 'mode must be append, replace, line-range, or range' };
+    if (p.mode === 'range' && !validRange(p))
+      return { valid: false, error: 'range requires an operationId and zero-based offsets with 0 <= from <= to' };
     if (p.mode === 'line-range' && (!Number.isSafeInteger(p.startLine) || p.startLine! < 1 ||
       !Number.isSafeInteger(p.endLine) || p.endLine! < p.startLine!))
       return { valid: false, error: 'line-range requires one-based startLine and endLine >= startLine' };
@@ -111,8 +120,7 @@ export class LiveEditService extends EventEmitter {
       !Array.isArray(actor.roles) || actor.roles.some(role => typeof role !== 'string'))
       throw Errors.unauthorized('An authenticated author is required');
     const access = extractDocumentAccess(content);
-    const projected = this.accessFilter.projectContent(content, [...actor.roles], access);
-    if (!projected.allowed || projected.strippedAny)
+    if (!this.accessFilter.canReadEntireDocument(content, [...actor.roles], access))
       throw Errors.forbidden('The author must have access to every section of both document versions');
     return access;
   }
@@ -174,42 +182,161 @@ export class LiveEditService extends EventEmitter {
     });
   }
 
-  private async conflict(transaction: Transaction<LumenAuthoringDatabase>, docId: string, actor: LiveEditActor): Promise<LiveEditResult> {
+  /** A page observes one snapshot. A missing DB document is handled by the
+   * published service, which alone can verify the current revision-zero file. */
+  async readLiveEdits(cursor: LiveEditCursor, actor: LiveEditActor): Promise<LiveEditPage | undefined> {
+    if (!validCursor(cursor) || !validPath(cursor.docId)) throw Errors.badRequest('Invalid edit cursor');
+    const { docId, afterRevision, afterHash, limit = 32 } = cursor;
+    const db = await this.connection();
+    const corpus = this.options!.corpusId;
+    return db.transaction().setIsolationLevel('serializable').execute(async transaction => {
+      const row = await transaction.selectFrom('lumen_documents').selectAll()
+        .where('corpus', '=', corpus).where('path', '=', docId).executeTakeFirst();
+      if (!row) return undefined;
+      const current = asDocument(row);
+      this.authorize(current.content, actor);
+      if (afterRevision >= current.revision) {
+        if (afterRevision !== current.revision || afterHash !== current.hash) return resetPage(docId);
+        return { docId, changes: [], more: false };
+      }
+
+      // Budget snapshots before reading the content. Leave room for the base
+      // plus at least one maximum-size edit even on large documents.
+      const revisions = transaction.selectFrom('lumen_document_revisions')
+        .where('corpus', '=', corpus).where('path', '=', docId)
+        .where('revision', '>=', afterRevision).where('revision', '<=', current.revision)
+        .orderBy('revision');
+      const metadata = await revisions.select(['revision', 'bytes']).limit(limit + 1).execute();
+      let bytes = 0, count = 0;
+      for (const meta of metadata) {
+        const size = Number(meta.bytes);
+        if (Number(meta.revision) !== afterRevision + count) return resetPage(docId);
+        if (!Number.isSafeInteger(size) || size < 0 || size > MAX_DOCUMENT_BYTES)
+          throw new Error('Lumen edit history metadata is invalid');
+        if (count > 0) {
+          bytes += size;
+          if (bytes > MAX_DOCUMENT_BYTES) break;
+        }
+        count++;
+      }
+      if (count < 2) return resetPage(docId);
+      const end = afterRevision + count - 1;
+      const ranges = await transaction.selectFrom('lumen_document_ranges').selectAll()
+        .where('corpus', '=', corpus).where('path', '=', docId)
+        .where('revision', '>', afterRevision).where('revision', '<=', end)
+        .orderBy('revision').execute();
+      if (ranges.length !== count - 1) return resetPage(docId);
+      const snapshots = (await revisions.selectAll().limit(count).execute()).map(asRevision);
+      if (snapshots.length !== count) return resetPage(docId);
+      if (end === current.revision && snapshots.at(-1)!.hash !== current.hash)
+        throw new Error('Lumen current revision and history disagree');
+      for (const snapshot of snapshots) {
+        if (snapshot.content !== current.content) this.authorize(snapshot.content, actor);
+      }
+      if (snapshots[0]!.hash !== afterHash) return resetPage(docId);
+      const changes = ranges.map((record, index) =>
+        recordedChange(snapshots[index]!, snapshots[index + 1]!, record, actor.userId));
+      return { docId, changes, more: end < current.revision };
+    });
+  }
+
+  /** The head is already authorized. Recheck both historical versions before
+   * returning a lost ACK, including after a change of roles or server restart. */
+  private async replay(
+    transaction: Transaction<LumenAuthoringDatabase>, payload: LiveRangeEdit, actor: LiveEditActor,
+  ): Promise<LiveEditResult | undefined> {
+    const corpus = this.options!.corpusId, path = payload.docId, author = actor.userId;
+    const record = await transaction.selectFrom('lumen_document_ranges').selectAll()
+      .where('corpus', '=', corpus).where('path', '=', path).where('author', '=', author)
+      .where('operation_id', '=', payload.operationId).executeTakeFirst();
+    if (!record) return undefined;
+    if (record.request_hash !== rangeRecord(corpus, author, payload).request_hash)
+      return { success: false, revision: payload.baseRevision, error: 'Operation ID already used for a different edit' };
+    const pair = await transaction.selectFrom('lumen_document_revisions').selectAll()
+      .where('corpus', '=', corpus).where('path', '=', path)
+      .where('revision', 'in', [payload.baseRevision, payload.baseRevision + 1]).orderBy('revision').execute();
+    if (pair.length !== 2) throw new Error('Missing Lumen edit history');
+    const before = asRevision(pair[0]!), after = asRevision(pair[1]!);
+    this.authorize(before.content, actor);
+    this.authorize(after.content, actor);
+    recordedChange(before, after, record, actor.userId);
+    return { success: true, revision: after.revision, hash: after.hash, content: after.content };
+  }
+
+  private async conflict(transaction: Transaction<LumenAuthoringDatabase>, payload: LiveEditPayload, actor: LiveEditActor): Promise<LiveEditResult> {
     const current = await transaction.selectFrom('lumen_documents').selectAll().where('corpus', '=', this.options!.corpusId)
-      .where('path', '=', docId).executeTakeFirst();
-    if (current) { asDocument(current); this.authorize(current.content, actor); }
+      .where('path', '=', payload.docId).executeTakeFirst();
+    if (current) {
+      asDocument(current);
+      this.authorize(current.content, actor);
+      if (payload.mode === 'range') {
+        const ack = await this.replay(transaction, payload, actor);
+        if (ack) return ack;
+      }
+    }
     return { success: false, conflict: true, revision: Number(current?.revision ?? 0), error: 'Document revision changed; reload before editing' };
   }
 
-  async applyEdit(payload: LiveEditPayload, actor: LiveEditActor, initialContent?: string): Promise<LiveEditResult> {
+  async applyEdit(
+    payload: LiveEditPayload, actor: LiveEditActor,
+    seed?: string | ((docId: string) => Promise<string | null>),
+  ): Promise<LiveEditResult> {
     const validation = this.validatePayload(payload);
     if (!validation.valid) return { success: false, revision: 0, error: validation.error };
+    // Snapshot the flat request before yielding to the driver.
+    payload = { ...payload };
+    const { maxPatchBytes, maxDocumentBytes } = this.limits;
+    if (Buffer.byteLength(payload.patch) > maxPatchBytes)
+      return { success: false, revision: payload.baseRevision, error: 'Patch exceeds ' + maxPatchBytes + ' bytes' };
     const db = await this.connection();
-    if (Buffer.byteLength(payload.patch) > this.maxPatchBytes)
-      return { success: false, revision: payload.baseRevision, error: 'Patch exceeds ' + this.maxPatchBytes + ' bytes' };
+    // A disk seed is only needed for an unclaimed path. Probe the key without
+    // copying a full document or holding a database transaction during file I/O.
+    // The transaction below always gives a concurrently created head precedence.
+    let initialContent: string | undefined;
+    if (typeof seed === 'function') {
+      const stored = await db.selectFrom('lumen_documents').select('revision')
+        .where('corpus', '=', this.options!.corpusId).where('path', '=', payload.docId).executeTakeFirst();
+      if (!stored) initialContent = await seed(payload.docId) ?? undefined;
+    } else initialContent = seed;
     const { event, ...result } = await withTransactionRetry(db, async (transaction): Promise<LiveEditResult & { event?: LiveEditEvent }> => {
-      const existing = await transaction.selectFrom('lumen_documents').selectAll().where('corpus', '=', this.options!.corpusId)
-        .where('path', '=', payload.docId).executeTakeFirst();
-      if (existing) asDocument(existing);
-      const content = existing?.content ?? initialContent ?? '';
+      const head = transaction.selectFrom('lumen_documents').selectAll().where('corpus', '=', this.options!.corpusId)
+        .where('path', '=', payload.docId);
+      const lock = payload.mode === 'range' && this.database!.getDialect(this.options!.connectionName) === 'postgres';
+      const existing = await (lock ? head.forUpdate() : head).executeTakeFirst();
+      const current = existing && asDocument(existing);
+      const content = current?.content ?? initialContent ?? '';
+      const sourceBytes = current?.byteLength ?? Buffer.byteLength(content);
+      if (sourceBytes > maxDocumentBytes)
+        return { success: false, revision: payload.baseRevision, error: 'Source document exceeds ' + maxDocumentBytes + ' bytes' };
+      if (!content.isWellFormed() || content.includes('\0')) throw Errors.badRequest('Document requires well-formed Unicode without NUL');
       const oldAccess = this.authorize(content, actor);
-      if (Buffer.byteLength(content) > this.maxDocumentBytes) throw new Error('Source document exceeds ' + this.maxDocumentBytes + ' bytes');
-      if (payload.baseRevision !== Number(existing?.revision ?? 0) || payload.baseHash !== (existing?.hash ?? sha256(content)))
-        return this.conflict(transaction, payload.docId, actor);
+      if (payload.baseRevision !== (current?.revision ?? 0) || payload.baseHash !== (current?.hash ?? sha256(content)))
+        return this.conflict(transaction, payload, actor);
       const mode = payload.mode ?? 'append';
       let next: string;
-      if (mode === 'replace') next = payload.patch;
-      else if (mode === 'line-range') {
+      if (payload.mode === 'range') {
+        if (existing) {
+          const receipt = await this.replay(transaction, payload, actor);
+          if (receipt) return receipt;
+        }
+        const target = applyRange(content, payload);
+        if (target === undefined)
+          return { success: false, revision: payload.baseRevision, error: 'Range is outside the document or splits a Unicode character or CRLF' };
+        next = target;
+      } else if (payload.mode === 'replace') next = payload.patch;
+      else if (payload.mode === 'line-range') {
         const lines = content.split('\n');
         if (payload.startLine! > lines.length || payload.endLine! > lines.length)
           return { success: false, revision: payload.baseRevision, error: 'Line range is outside the current document' };
-        lines.splice(payload.startLine! - 1, payload.endLine! - payload.startLine! + 1, ...payload.patch.split('\n'));
+        // One replacement string preserves embedded newlines without a call
+        // argument per line, even at the full patch budget.
+        lines.splice(payload.startLine! - 1, payload.endLine! - payload.startLine! + 1, payload.patch);
         next = lines.join('\n');
       } else next = payload.patch === '' ? content : content ? content + '\n' + payload.patch : payload.patch;
       const bytes = Buffer.byteLength(next);
-      if (bytes > this.maxDocumentBytes) return { success: false, revision: payload.baseRevision, error: 'Document exceeds ' + this.maxDocumentBytes + ' bytes' };
+      if (bytes > maxDocumentBytes) return { success: false, revision: payload.baseRevision, error: 'Document exceeds ' + maxDocumentBytes + ' bytes' };
       const access = this.authorize(next, actor);
-      if (existing && next === content)
+      if (existing && next === content && mode !== 'range')
         return { success: true, revision: Number(existing.revision), hash: existing.hash, content };
       const row: DocumentRow = {
         corpus: this.options!.corpusId, path: payload.docId, revision: payload.baseRevision + 1,
@@ -220,18 +347,21 @@ export class LiveEditService extends EventEmitter {
         const updated = await transaction.updateTable('lumen_documents').set(row).where('corpus', '=', row.corpus)
           .where('path', '=', row.path).where('revision', '=', payload.baseRevision).where('hash', '=', payload.baseHash)
           .returning('revision').executeTakeFirst();
-        if (!updated) return this.conflict(transaction, payload.docId, actor);
+        if (!updated) return this.conflict(transaction, payload, actor);
       } else {
         const inserted = await transaction.insertInto('lumen_documents').values(row)
           .onConflict(conflict => conflict.columns(['corpus', 'path']).doNothing()).returning('revision').executeTakeFirst();
-        if (!inserted) return this.conflict(transaction, payload.docId, actor);
+        if (!inserted) return this.conflict(transaction, payload, actor);
         await transaction.insertInto('lumen_document_revisions').values({
-          ...historyRow(row), revision: 0, content, access: oldAccess, bytes: Buffer.byteLength(content), hash: row.seed,
+          ...historyRow(row), revision: 0, content, access: oldAccess, bytes: sourceBytes, hash: row.seed,
         }).execute();
       }
       await transaction.insertInto('lumen_document_revisions').values(historyRow(row)).execute();
+      if (payload.mode === 'range')
+        await transaction.insertInto('lumen_document_ranges').values(rangeRecord(row.corpus, row.author, payload)).execute();
       return { success: true, revision: row.revision, hash: row.hash, content: row.content,
-        event: { docId: row.path, revision: row.revision, hash: row.hash, patch: payload.patch, author: actor.userId, mode, access } };
+        event: { docId: row.path, revision: row.revision, hash: row.hash, patch: payload.patch, author: actor.userId, mode, access,
+          ...(payload.mode === 'range' && { from: payload.from, to: payload.to }) } };
     }, { maxAttempts: 4, delayMs: 4, maxDelayMs: 16 });
     if (event) {
       // Notification failure cannot undo a durable commit or pretend it did not occur.

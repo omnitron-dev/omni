@@ -40,3 +40,29 @@ export const lumenAuthoringMigration: Migration<LumenAuthoringDatabase> = {
     await db.schema.dropTable('lumen_documents').execute();
   },
 };
+
+// Old revisions lack an exact edit range. Never infer one by differencing their text.
+const ranges = 'lumen-authoring-v2:ranges(corpus:varchar128,path:varchar1024,revision:bigint,author:varchar256,operation_id:varchar128,start_offset:integer,end_offset:integer,request_hash:varchar64);pk(corpus,path,revision);unique(corpus,path,author,operation_id);fk(corpus,path,revision)->revisions(restrict);all-not-null';
+
+export const lumenCollaborationMigration: Migration<LumenAuthoringDatabase> = {
+  name: 'lumen_002_collaboration',
+  checksum: createHash('sha256').update(ranges).digest('hex'),
+  async up(db) {
+    await db.schema.createTable('lumen_document_ranges')
+      .addColumn('corpus', 'varchar(128)', column => column.notNull())
+      .addColumn('path', 'varchar(1024)', column => column.notNull())
+      .addColumn('revision', 'bigint', column => column.notNull())
+      .addColumn('author', 'varchar(256)', column => column.notNull())
+      .addColumn('operation_id', 'varchar(128)', column => column.notNull())
+      .addColumn('start_offset', 'integer', column => column.notNull())
+      .addColumn('end_offset', 'integer', column => column.notNull())
+      .addColumn('request_hash', 'varchar(64)', column => column.notNull())
+      .addPrimaryKeyConstraint('lumen_document_ranges_pk', ['corpus', 'path', 'revision'])
+      .addUniqueConstraint('lumen_document_ranges_op', ['corpus', 'path', 'author', 'operation_id'])
+      .addForeignKeyConstraint('lumen_document_ranges_revision_fk', ['corpus', 'path', 'revision'],
+        'lumen_document_revisions', ['corpus', 'path', 'revision'], constraint => constraint.onDelete('restrict')).execute();
+  },
+  async down(db) {
+    await db.schema.dropTable('lumen_document_ranges').execute();
+  },
+};

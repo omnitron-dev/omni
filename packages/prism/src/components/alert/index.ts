@@ -24,3 +24,9 @@ export {
   type UpdateSnapshot,
 } from './update-monitor.js';
 export { UpdateNotice, type UpdateNoticeProps } from './update-notice.js';
+export {
+  NotificationCenter,
+  type NotificationCenterProps,
+  type NotificationCenterItem,
+  type NotificationCenterLabels,
+} from './notification-center.js';

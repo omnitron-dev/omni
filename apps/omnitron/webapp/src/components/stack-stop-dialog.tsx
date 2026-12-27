@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Box, Button, Checkbox, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, Stack, Typography } from '@mui/material';
+import { Box, Button, Checkbox, FormControlLabel, Stack, Typography } from '@mui/material';
+import { ReviewDialog } from '@omnitron-dev/prism/components/confirm-dialog';
 import { Alert } from '@omnitron-dev/prism/components/alert';
 import type { StackStopReview } from '@omnitron-dev/omnitron/dto/services';
 import { Can } from 'src/auth/access';
@@ -30,9 +31,14 @@ export function StackStopDialog({ project, stack, onClose, onConfirm }: {
   }, [project, stack, attempt, keepInfrastructure]);
   const busy = !report && !error;
   const reviewed = !!report?.digest && (report.keepInfrastructure === true) === keepInfrastructure;
-  return <Dialog open fullWidth maxWidth="sm" onClose={onClose} aria-labelledby="stack-stop-title">
-    <DialogTitle id="stack-stop-title">Review stop · {project} / {stack}</DialogTitle>
-    <DialogContent dividers aria-busy={busy}>
+  return (
+    <ReviewDialog open title="Review stop" onClose={onClose} contentBusy={busy} actions={<>
+      <Button disabled={busy} onClick={() => { setReport(null); setError(null); setAttempt(value => value + 1); }}>Check again</Button>
+      <Button autoFocus onClick={onClose}>Close</Button>
+      <Can permission="OmnitronProject.stopStack"><Button disabled={!reviewed} color="error" variant="contained"
+        onClick={() => { if (reviewed && report?.digest) onConfirm(report.digest, keepInfrastructure); }}>{keepInfrastructure ? 'Stop applications' : 'Stop stack'}</Button></Can>
+    </>}>
+      <Typography component="p" variant="subtitle2" sx={{ mb: 0.5, overflowWrap: 'anywhere' }}>{project} / {stack}</Typography>
       <FormControlLabel control={<Checkbox checked={keepInfrastructure} onChange={event => {
         setReport(null); setError(null); setKeepInfrastructure(event.target.checked);
       }} />} label="Keep infrastructure" sx={{ mb: 1 }} />
@@ -40,7 +46,7 @@ export function StackStopDialog({ project, stack, onClose, onConfirm }: {
       {error && <Alert severity="error">{error}</Alert>}
       {report && <Stack spacing={1.5}>
         <Typography variant="body2" role="status">{report.digest ? 'Stopping will disable automatic resume for this stack.' : 'Some targets could not be verified. Review their status before stopping.'}</Typography>
-        <Box component="ul" sx={{ listStyle: 'none', m: 0, p: 0 }}>
+        <Box component="ul" aria-label="Stop targets" sx={{ listStyle: 'none', m: 0, p: 0 }}>
           {report.targets.map(target => <Box component="li" key={target.node} sx={{ py: 1, overflowWrap: 'anywhere', '& + li': { borderTop: 1, borderColor: 'divider' } }}>
             <Typography variant="subtitle2">{target.node}{target.runtime && ` · ${target.runtime.project}/${target.runtime.stack}`}</Typography>
             {target.reason ? <Typography color="warning.main" variant="body2">{target.reason}</Typography> : <>
@@ -50,12 +56,6 @@ export function StackStopDialog({ project, stack, onClose, onConfirm }: {
           </Box>)}
         </Box>
       </Stack>}
-    </DialogContent>
-    <DialogActions sx={{ flexWrap: 'wrap' }}>
-      <Button disabled={busy} onClick={() => { setReport(null); setError(null); setAttempt(value => value + 1); }}>Check again</Button>
-      <Button autoFocus onClick={onClose}>Close</Button>
-      <Can permission="OmnitronProject.stopStack"><Button disabled={!reviewed} color="error" variant="contained"
-        onClick={() => { if (reviewed && report?.digest) onConfirm(report.digest, keepInfrastructure); }}>{keepInfrastructure ? 'Stop applications' : 'Stop stack'}</Button></Can>
-    </DialogActions>
-  </Dialog>;
+    </ReviewDialog>
+  );
 }

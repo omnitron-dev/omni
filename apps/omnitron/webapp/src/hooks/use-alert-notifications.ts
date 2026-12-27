@@ -14,6 +14,7 @@
 
 import { useEffect, useRef } from 'react';
 
+import type { ActiveAlert } from '@omnitron-dev/omnitron/dto/services';
 import { alerts } from 'src/netron/client';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { alertsToAnnounce, readAlertNotifySettings } from 'src/utils/alert-notify-settings';
@@ -36,18 +37,28 @@ function tone(): void {
   }
 }
 
-export function useAlertNotifications(readerId: string | null): void {
+interface AlertReading {
+  items: ActiveAlert[];
+  baseline: ReadonlySet<string>;
+}
+
+export function useAlertNotifications(readerId: string | null) {
   const seen = useRef<Set<string> | null>(null);
-  const { data } = usePolledResource(() => alerts.getActiveAlerts(), {
+  const resource = usePolledResource<AlertReading>(async previous => {
+    const items = await alerts.getActiveAlerts();
+    // The first page is visible in the inbox but is not new activity.
+    return { items, baseline: previous?.baseline ?? new Set(items.map(item => item.id)) };
+  }, {
     intervalMs: 15_000,
     enabled: readerId !== null,
     resourceKey: readerId,
     pauseWhileHidden: false,
   });
 
+  const data = resource.data?.items;
   useEffect(() => {
-    seen.current = null;
-  }, [readerId]);
+    if (!data) seen.current = null;
+  }, [readerId, data]);
 
   useEffect(() => {
     if (readerId === null || !data) return;
@@ -70,4 +81,5 @@ export function useAlertNotifications(readerId: string | null): void {
     }
     if (settings.sound) tone();
   }, [readerId, data]);
+  return resource;
 }

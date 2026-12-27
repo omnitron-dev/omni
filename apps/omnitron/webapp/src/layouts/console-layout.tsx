@@ -33,7 +33,7 @@ import { ProjectSwitcher } from 'src/components/project-switcher';
 import { StackSelector } from 'src/components/stack-selector';
 import { useWorkspace } from 'src/routes/workspace';
 import { reportCrash } from 'src/utils/report-crash';
-import { FlowNotifications } from 'src/components/flow-notifications';
+import { ConsoleNotifications } from 'src/components/console-notifications';
 import { useAlertNotifications } from 'src/hooks/use-alert-notifications';
 
 const TerminalPage = lazy(() => import('src/pages/terminal'));
@@ -56,11 +56,11 @@ function ConsoleLogo() {
 
 const themes = ['light', 'dark', 'system'] as const;
 
-function HeaderRight() {
+function HeaderRight({ alerts }: { alerts: ReturnType<typeof useAlertNotifications> }) {
   const { openCommands, openHelp } = useConsoleKeyboard();
   const signOut = useAuthStore((s) => s.signOut);
   const user = useAuthStore((s) => s.user);
-  const { snapshot } = useAccess();
+  const { snapshot, can } = useAccess();
   const { settings: { mode }, setMode } = usePrismContext();
   const { anchorEl, open, onClose, onOpen } = usePopover();
   const menuId = useId();
@@ -90,6 +90,9 @@ function HeaderRight() {
           </Typography>
         </ButtonBase>
       </Tooltip>
+      {snapshot && (can('OmnitronAlerts.getActiveAlerts') || can('OmnitronFlows.notifications')) && (
+        <ConsoleNotifications key={snapshot.userId} alerts={alerts} />
+      )}
       <Tooltip title={open ? '' : 'Account and appearance'}>
         <IconButton
           id={menuId + '-trigger'}
@@ -192,16 +195,10 @@ export function ConsoleLayout() {
   }, [terminalVisible]);
   // Every page of the console, so an alert that fires is heard wherever the
   // operator is — and only while someone is signed in to hear it.
-  useAlertNotifications(can('OmnitronAlerts.getActiveAlerts') ? snapshot?.userId ?? null : null);
+  const alerts = useAlertNotifications(can('OmnitronAlerts.getActiveAlerts') ? snapshot?.userId ?? null : null);
 
   return (
     <ConsoleKeyboard navigation={navData}>
-      {snapshot && can('OmnitronFlows.notifications') && (
-        <FlowNotifications
-          key={JSON.stringify([snapshot.userId, project, stack])}
-          workspace={{ project, ...(project && stack && { stack }) }}
-        />
-      )}
       <DashboardLayout
         contentMode="workspace"
         footer={<StatusBar docked />}
@@ -215,12 +212,12 @@ export function ConsoleLayout() {
         }}
         headerSlots={{
           leftArea: (
-            <Box data-keyboard-region="Workspace" tabIndex={-1} sx={{ display: 'flex', alignItems: 'center', gap: { xs: 0.5, sm: 1 }, minWidth: 0, '@media (max-width: 359px)': { flexDirection: 'column', alignItems: 'flex-start', gap: 0 } }}>
+            <Box data-keyboard-region="Workspace" tabIndex={-1} sx={{ display: 'flex', alignItems: 'center', gap: { xs: 0.5, sm: 1 }, minWidth: 0, '@media (max-width: 411px)': { flexDirection: 'column', alignItems: 'flex-start', gap: 0 } }}>
               <ProjectSwitcher />
               <StackSelector />
             </Box>
           ),
-          rightArea: <HeaderRight />,
+          rightArea: <HeaderRight alerts={alerts} />,
           // Notices take space inside Prism's bounded workspace, so the footer
           // and terminal stay inside the viewport when a notice appears.
           bottomArea: (

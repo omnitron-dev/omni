@@ -3,6 +3,9 @@ import { Box, Button, ButtonBase, Collapse, Tooltip, Typography } from '@mui/mat
 import { alpha, getContrastRatio, keyframes, useTheme, type Theme } from '@mui/material/styles';
 import { ChevronRightIcon, CopyIcon, CheckIcon } from '@omnitron-dev/prism/icons';
 import { useCopyToClipboard } from '@omnitron-dev/prism/core';
+import { Link } from 'react-router-dom';
+import { Can } from 'src/auth/access';
+import { traceHref } from 'src/utils/trace-timeline';
 import { shortLogLevel } from 'src/utils/log-levels';
 import { EventFields } from 'src/components/event-fields';
 import type { LogEntryRow } from '@omnitron-dev/omnitron/dto/services';
@@ -222,6 +225,13 @@ export const LogEntryRowView = memo(function LogEntryDisclosure({
               <Button size="small" onClick={() => onTrace(traceId, log.timestamp)} sx={{ minHeight: 36 }}>
                 View trace logs
               </Button>
+            )}
+            {traceId && expanded && (
+              <Can permission="OmnitronTraces.getTrace">
+                <Button component={Link} to={traceHref(traceId)} size="small" sx={{ minHeight: 36 }}>
+                  Open trace
+                </Button>
+              </Can>
             )}
             {clipboard.state === 'error' && (
               <Typography role="status" variant="caption" color="error">

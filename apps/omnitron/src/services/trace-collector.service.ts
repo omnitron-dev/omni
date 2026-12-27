@@ -92,15 +92,17 @@ export class TraceCollectorService {
 
   async getTrace(traceId: string): Promise<Trace | null> {
     const rows = await this.db
-      .selectFrom('traces' as any)
+      .selectFrom('traces')
       .selectAll()
       .where('traceId', '=', traceId)
       .orderBy('startTime', 'asc')
+      .orderBy('spanId', 'asc')
       .execute();
 
-    if (rows.length === 0) return null;
+    return rows.length ? this.assemble(traceId, rows.map(row => this.mapSpan(row))) : null;
+  }
 
-    const spans = rows.map((r: any) => this.mapSpan(r));
+  private assemble(traceId: string, spans: TraceSpan[]): Trace {
     const root = spans.find((s) => !s.parentSpanId) ?? spans[0]!;
 
     return {
@@ -116,23 +118,13 @@ export class TraceCollectorService {
   async queryTraces(filter: TraceFilter): Promise<Trace[]> {
     const limit = filter.limit ?? 50;
 
-    // Query distinct trace IDs matching the filter, then fetch full traces
-    // The most recent span of each trace decides where the trace sorts.
-    //
-    // This was `SELECT DISTINCT traceId … ORDER BY startTime`, which Postgres
-    // rejects outright — "for SELECT DISTINCT, ORDER BY expressions must
-    // appear in select list" — so the traces page has never listed anything.
-    // The console hid it: the page fired this and `getServiceMap` through
-    // `Promise.allSettled` and read only the fulfilled halves, so a rejection
-    // left the previous (empty) value on screen with nothing said.
-    //
-    // Selecting the max start time per trace both satisfies the rule and is
-    // the ordering that was intended: a trace is as recent as its latest span.
+    // Rank by the most recent matching span. Apply the limit to traces
+    // before joining every span, including roots outside the filter.
     let query = this.db
-      .selectFrom('traces' as any)
-      .select(['traceId'])
-      .select(sql`MAX("startTime")`.as('latestStart'))
-      .groupBy('traceId' as any);
+      .selectFrom('traces')
+      .select('traceId')
+      .select(eb => eb.fn.max('startTime').as('latestStart'))
+      .groupBy('traceId');
 
     if (filter.service) {
       query = query.where('serviceName', '=', filter.service);
@@ -154,22 +146,28 @@ export class TraceCollectorService {
     }
     if (filter.tags) {
       for (const [key, value] of Object.entries(filter.tags)) {
-        query = query.where(sql`tags->>${sql.lit(key)}` as any, '=', value);
+        query = query.where(sql<string>`tags->>${key}`, '=', value);
       }
     }
 
-    const traceIds = await query
-      .orderBy('latestStart' as any, 'desc')
-      .limit(limit)
+    const matching = query.orderBy('latestStart', 'desc').orderBy('traceId').limit(limit).as('matching');
+    const rows = await this.db.selectFrom('traces as span')
+      .innerJoin(matching, 'matching.traceId', 'span.traceId')
+      .selectAll('span')
+      .orderBy('matching.latestStart', 'desc')
+      .orderBy('span.traceId')
+      .orderBy('span.startTime')
+      .orderBy('span.spanId')
       .execute();
 
-    const traces: Trace[] = [];
-    for (const row of traceIds) {
-      const trace = await this.getTrace((row as any).traceId);
-      if (trace) traces.push(trace);
+    const groups = new Map<string, TraceSpan[]>();
+    for (const row of rows) {
+      const group = groups.get(row.traceId);
+      const span = this.mapSpan(row);
+      if (group) group.push(span);
+      else groups.set(row.traceId, [span]);
     }
-
-    return traces;
+    return Array.from(groups, ([id, spans]) => this.assemble(id, spans));
   }
 
   async getServiceMap(): Promise<ServiceMapEntry[]> {

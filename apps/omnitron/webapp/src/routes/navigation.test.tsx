@@ -39,6 +39,7 @@ it('keeps detail-only grants on the exact resource without exposing its catalogu
     ['/processes/Example%2FEast%2Fapi', 'OmnitronDaemon.getApp'],
     ['/projects/Example/apps/East/api?tab=logs', 'OmnitronDaemon.getApp'],
     ['/projects/Example/releases/BuildOne', 'OmnitronRelease.get'],
+    ['/traces?trace=abc%2F123', 'OmnitronTraces.getTrace'],
     ['/nodes?node=worker', 'OmnitronNodes.getNodeDaemonStatus'],
     ['/pipelines?view=runs&run=one', 'OmnitronPipelines.getRunStatus'],
     ['/projects/Example/flows?team=one&proposal=two', 'OmnitronStudio.flowProposal'],

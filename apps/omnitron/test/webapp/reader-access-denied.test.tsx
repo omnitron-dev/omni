@@ -45,6 +45,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  grants.delete('OmnitronTraces.getServiceMap');
   grants.delete('OmnitronNodes.addNode');
   grants.delete('OmnitronNodes.updateNode');
   grants.delete('OmnitronNodes.listSshKeys');
@@ -114,14 +115,41 @@ it('denied topology polling retires log rows after a transient error retained th
 });
 
 it('denied traces cannot survive a simultaneous map outage', async () => {
+  grants.add('OmnitronTraces.getServiceMap');
   rpc.queryTraces.mockResolvedValueOnce([{ traceId: '1', serviceName: 'Previous service', spans: [],
     operationName: 'List', duration: 10, startTime: '2026-01-01T00:00:00Z' }]).mockRejectedValueOnce(denied);
   rpc.getServiceMap.mockResolvedValueOnce([]).mockRejectedValueOnce(Error('Map unavailable'));
   render(view(<TracesPage />));
   await screen.findByText('Previous service');
+  expect(rpc.getServiceMap).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: 'Service map' }));
+  await screen.findByText('No service calls recorded');
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh map' }));
   fireEvent.click(screen.getByTitle('Refresh'));
+  await screen.findByText('Map unavailable');
   await waitFor(() => expect(rpc.queryTraces).toHaveBeenCalledTimes(2));
   await waitFor(() => expect(screen.queryByText('Previous service')).toBeNull());
+});
+
+it('retires an open trace when an outstanding refresh is denied, even if the same ID returns', async () => {
+  const rows = [{ traceId: 'same', serviceName: 'Billing', spans: [],
+    operationName: 'Reserve', duration: 10, startTime: '2026-01-01T00:00:00Z' }];
+  let reject!: (reason: unknown) => void;
+  rpc.queryTraces.mockResolvedValueOnce(rows)
+    .mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }))
+    .mockResolvedValue(rows);
+  render(view(<TracesPage />));
+  const inspect = await screen.findByRole('button', { name: /Inspect Billing/ });
+  fireEvent.click(screen.getByTitle('Refresh'));
+  await waitFor(() => expect(rpc.queryTraces).toHaveBeenCalledTimes(2));
+  fireEvent.click(inspect);
+  expect(await screen.findByRole('dialog', { name: 'Trace details' })).toBeTruthy();
+  await act(async () => reject(denied));
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  expect(screen.queryByText(/Trace ID · same/)).toBeNull();
+  fireEvent.click(screen.getByTitle('Refresh'));
+  await screen.findByText('Billing');
+  expect(screen.queryByRole('dialog')).toBeNull();
 });
 
 it('denied SSH key discovery ignores a previous grant’s late reply and preserves a new node draft', async () => {

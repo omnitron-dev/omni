@@ -11,6 +11,8 @@ import LogsPage from './logs';
 const query = vi.hoisted(() => vi.fn<IOmnitronLogsService['queryLogs']>());
 vi.mock('src/netron/client', () => ({ logs: { queryLogs: query }, project: {}, daemon: {}, nodes: {} }));
 vi.mock('src/auth/access', () => ({
+  Can: ({ permission, children }: { permission: string; children: React.ReactNode }) =>
+    permission === 'OmnitronLogs.queryLogs' ? children : null,
   useAccess: () => ({ can: (permission: string) => permission === 'OmnitronLogs.queryLogs' }),
 }));
 
@@ -194,6 +196,7 @@ describe('Log scope and history continuity', () => {
     show('/projects/sample/logs?stack=dev&level=error&app=sample/dev/main&node=west');
     fireEvent.click(await screen.findByRole('button', { name: /info: event 1/ }));
     clock.mockReturnValue(now + 60000);
+    expect(screen.queryByRole('link', { name: 'Open trace' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'View trace logs' }));
     await screen.findByText('test-trace');
     expect(query.mock.calls.at(-1)?.[0]).toEqual({

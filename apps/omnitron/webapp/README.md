@@ -50,6 +50,29 @@ come from separate observations, so use **Refresh application** if their
 counts differ. After an unexpected exit, **View logs** opens the log tab
 for the same runtime handle when your account can read it.
 
+### Follow a failing request
+
+Expand an entry in **Logs**. **View trace logs** keeps the current log scope.
+**Open trace** follows the exact ID into the controller's timeline. The
+`/traces?trace=<id>` link reads only that ID through `OmnitronTraces.getTrace`.
+It also works for an older request outside the recent results.
+
+In **Omnitron → Traces**, press `/` to focus **Service**. Use the exact
+service or operation name and optionally a minimum duration in milliseconds.
+Press Enter or **Apply** to run the query. It returns up to 50 recent traces
+where a single span matches all criteria. **With errors** narrows those
+results to traces with at least one failed span. The table shows each trace's
+entry operation and longest single span.
+
+Choose a service in the table to inspect the complete timeline. **Matches filters**
+marks the matching calls, including calls inside a different entry service.
+**Errors only** keeps the same time scale. Expand a span for its ID, parent,
+tags and events. Escape returns to the list.
+
+**Service map** reads controller-wide calls when opened. Its counts are
+independent of the trace filters. Select a target to replace the current
+filters with that service. Map access requires `OmnitronTraces.getServiceMap`.
+
 ### Inspect stacks
 
 Open **Stacks** with a project selected. Search by stack name, application,

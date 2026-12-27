@@ -39,37 +39,40 @@ export interface ResearchArticleProps extends Omit<
 
 const groupSize = 20;
 
-function Contents({
+export function ArticleContents({
   article,
+  identity = article,
   labels,
   anchor,
   go,
 }: {
-  article: ResearchArticleIndex;
+  article: { readonly headings: readonly { title: string; id: string; page: number }[] };
+  identity?: object;
   labels: typeof defaultResearchArticleLabels;
   anchor?: string;
   go: (page: number, anchor?: string) => void;
 }) {
-  const [filter, setFilter] = useState({ article, query: '', start: 0 });
-  if (filter.article !== article) setFilter({ article, query: '', start: 0 });
-  const { query, start } = filter;
+  const [filter, setFilter] = useState({ identity, query: '', start: 0 });
+  if (filter.identity !== identity) setFilter({ identity, query: '', start: 0 });
+  const { query } = filter;
   const matches = useMemo(() => {
     const terms = query.trim().toLowerCase();
     return terms
       ? article.headings.filter((h) => h.title.toLowerCase().includes(terms) || h.id.toLowerCase().includes(terms))
       : article.headings;
   }, [article, query]);
+  const start = filter.start < matches.length ? filter.start : 0;
   const end = Math.min(start + groupSize, matches.length);
   return (
     <details className="prism-research__contents">
       <summary>
         {labels.contents} ({article.headings.length})
       </summary>
-      {article.headings.length > groupSize && (
+      {(article.headings.length > groupSize || !!query) && (
         <Box sx={{ my: 1 }}>
           <SearchInput
             value={query}
-            onChange={(value) => setFilter({ article, query: value, start: 0 })}
+            onChange={(value) => setFilter({ identity, query: value, start: 0 })}
             aria-label={labels.search}
             placeholder={labels.search}
             clearTooltip={labels.clear}
@@ -102,8 +105,8 @@ function Contents({
       {matches.length > groupSize && (
         <CursorPagination
           labels={{ navigation: labels.contents, previous: labels.earlier, next: labels.later }}
-          previous={start ? () => setFilter({ article, query, start: start - groupSize }) : null}
-          next={end < matches.length ? () => setFilter({ article, query, start: end }) : null}
+          previous={start ? () => setFilter({ identity, query, start: start - groupSize }) : null}
+          next={end < matches.length ? () => setFilter({ identity, query, start: end }) : null}
           status={`${start + 1}–${end} / ${matches.length}`}
         />
       )}
@@ -186,7 +189,7 @@ export function ResearchArticle({
     <Box sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>
       {hasOutline && (
         <div ref={outline}>
-          <Contents
+          <ArticleContents
             article={article}
             labels={labels}
             anchor={visit.page === page ? visit.anchor : undefined}

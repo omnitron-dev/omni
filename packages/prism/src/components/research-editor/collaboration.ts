@@ -5,6 +5,7 @@ import type { ResearchSignal, ResearchSubscription } from './live-transport.js';
 import type { ResearchDraft, ResearchDraftStore } from './drafts.js';
 import { DraftJournal, type DraftStatus } from './draft-journal.js';
 import { draftCapacity } from './draft-snapshot.js';
+import { PeerSelections, validSelection, type ResearchLivePeer, type ResearchSelection } from './presence.js';
 
 export interface ResearchEdit {
   /** Offsets are in the unmodified UTF-16 source before this operation. */
@@ -38,7 +39,11 @@ export interface ResearchEditCursor {
 
 /** Structural subset of the authorized Titan Lumen RPC service. */
 export interface ResearchEditTransport {
-  watch?(docId: string, signal: (event: ResearchSignal) => void): ResearchSubscription;
+  watch?(
+    docId: string,
+    signal: (event: ResearchSignal) => void,
+    onPeers?: (peers: readonly ResearchLivePeer[]) => void
+  ): ResearchSubscription;
   getEditableDocument(
     path: string
   ): Promise<({ docId: string; content: string; limits?: ResearchEditLimits } & Version) | null>;
@@ -196,6 +201,35 @@ export class ResearchCollaboration {
     storage: 'disabled',
   };
   private readonly observers = new Set<() => void>();
+  private readonly peers = new PeerSelections();
+  /** Independent of the document snapshot. Cursor movement never triggers a log read. */
+  getPeerSelections = this.peers.get;
+  subscribePeerSelections = (listener: () => void) => this.peers.subscribe(() => this.notify(listener));
+
+  /** Positions are absolute UTF-16 offsets in the current source. Unsent text
+   * stays private until it has an acknowledged revision everyone can read. */
+  updateSelection(selection: ResearchSelection | null, expectedSource?: string): boolean {
+    if (!this.subscription?.select || this.connection !== 'live' || this.closed()) return false;
+    if (!selection) {
+      this.subscription.select(null);
+      return true;
+    }
+    if (
+      !this.base ||
+      this.status !== 'ready' ||
+      this.queue.length ||
+      expectedSource !== this.draft ||
+      !validSelection(this.base.content, selection)
+    )
+      return false;
+    const { revision, hash } = this.base;
+    this.subscription.select({ anchor: selection.anchor, head: selection.head, revision, hash });
+    return true;
+  }
+
+  private projectPeers() {
+    this.peers.project(this.connection === 'live' && this.status === 'ready' ? this.base : undefined, this.queue);
+  }
   private readonly remoteObservers = new Set<(edit: ResearchEdit, oldSource: string) => void>();
 
   constructor({ docId, transport, onCommit, onListenerError, draftStore }: ResearchCollaborationOptions) {
@@ -224,7 +258,11 @@ export class ResearchCollaboration {
       if (this.rpc.watch) {
         this.connection = 'connecting';
         this.publish();
-        const subscription = this.rpc.watch(this.docId, this.signal);
+        const subscription = this.rpc.watch(this.docId, this.signal, (peers) => {
+          if (!this.views || this.closed() || this.connection === 'disconnected') return;
+          this.peers.receive(peers);
+          this.projectPeers();
+        });
         if (this.closed()) subscription.close();
         else this.subscription = subscription;
         // The host opted in to offline access. A stalled socket handshake must
@@ -248,6 +286,8 @@ export class ResearchCollaboration {
     this.subscription?.close();
     this.subscription = undefined;
     this.connection = 'manual';
+    this.peers.receive([]);
+    this.projectPeers();
     this.syncOnReconnect = false;
     this.catchUp = false;
   }
@@ -259,6 +299,7 @@ export class ResearchCollaboration {
       return;
     }
     if (event === 'disconnected') {
+      this.peers.receive([]);
       this.syncOnReconnect = false;
       this.connection = 'disconnected';
       if (this.reviewing()) this.reviewError = 'offline';
@@ -338,6 +379,7 @@ export class ResearchCollaboration {
       pending: this.queue.length,
       syncing: !!this.flight && !this.closed(),
     });
+    this.projectPeers();
     for (const notify of this.observers) this.notify(notify);
   }
 

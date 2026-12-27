@@ -1,15 +1,19 @@
 import type { WebSocketClient } from '@omnitron-dev/netron-browser/client/websocket';
 import { isAuthError } from '@omnitron-dev/netron-browser/middleware';
 import type { ResearchEditTransport } from './collaboration.js';
+import type { ResearchLiveSelection, ResearchLivePeer } from './presence.js';
 
 export type ResearchSignal = 'ready' | 'changed' | 'denied' | 'disconnected';
 
 export interface ResearchSubscription {
+  select?(selection: ResearchLiveSelection | null): void;
   close(): void;
   reconnect(): void;
 }
 
 export interface NetronResearchOptions {
+  /** Presence is ephemeral and independent from the durable edit RPCs. */
+  onSelectionError?: (error: unknown) => void;
   /** If the host authenticates by task, authenticate the peer again after reconnect.
    * Reject with an authorization error on refusal. The host owns the credentials. */
   authorize?: (socket: WebSocketClient) => Promise<void>;
@@ -19,7 +23,7 @@ export interface NetronResearchOptions {
  * separate subscription. Nothing here owns the socket or its reconnect policy. */
 export function createNetronResearchTransport(
   socket: WebSocketClient,
-  { authorize }: NetronResearchOptions = {}
+  { authorize, onSelectionError }: NetronResearchOptions = {}
 ): ResearchEditTransport {
   let authorized: Promise<void> | undefined;
   let subscriptions = 0;
@@ -28,15 +32,22 @@ export function createNetronResearchTransport(
     getEditableDocument: (docId) => call('getEditableDocument', docId),
     readLiveEdits: (cursor) => call('readLiveEdits', cursor),
     saveLiveEdit: (request) => call('saveLiveEdit', request),
-    watch(docId, signal) {
+    watch(docId, signal, onPeers) {
       subscriptions++;
       let current: string | undefined;
       let registered = false;
       let closed = false;
+      let stopSelections: (() => void) | undefined;
+      let select: ((selection: ResearchLiveSelection | null) => void) | undefined;
+      const resetSelections = () => {
+        stopSelections?.();
+        stopSelections = select = undefined;
+      };
       const release = (subscriptionId: string) => {
         if (socket.isConnected()) void call('unsubscribeLiveEdits', { subscriptionId }).catch(() => undefined);
       };
       const disconnect = () => {
+        resetSelections();
         current = undefined;
         registered = false;
         authorized = undefined;
@@ -45,8 +56,11 @@ export function createNetronResearchTransport(
       const task = (name: unknown, event: unknown) => {
         if (closed || !current || name !== 'lumen:live-edit' || !event || typeof event !== 'object') return;
         if (!('subscriptionId' in event) || event.subscriptionId !== current || !('type' in event)) return;
-        if (event.type === 'changed' || event.type === 'denied') signal(event.type);
+        if (event.type === 'presence') {
+          if ('peers' in event) onPeers?.(event.peers as readonly ResearchLivePeer[]);
+        } else if (event.type === 'changed' || event.type === 'denied') signal(event.type);
         else if (event.type === 'closed') {
+          resetSelections();
           current = undefined;
           registered = false;
           signal('disconnected');
@@ -77,6 +91,21 @@ export function createNetronResearchTransport(
           }
           if (receipt?.subscriptionId !== id) throw Error('Invalid subscription acknowledgement');
           registered = true;
+          const outbound = selectionSender(async (selection) => {
+            try {
+              const response = await call('updateLiveSelection', { subscriptionId: id, selection });
+              if (current !== id || closed || response?.conflict === true) return false;
+              if (response?.success !== true) throw Error('Invalid selection acknowledgement');
+              return true;
+            } catch (error) {
+              if (current !== id || closed) return false;
+              if (isAuthError(error)) signal('denied');
+              else onSelectionError?.(error);
+              return false;
+            }
+          });
+          select = outbound.select;
+          stopSelections = outbound.close;
           // The catch-up read starts AFTER registration, including on reconnect.
           signal('ready');
         } catch (error) {
@@ -99,9 +128,11 @@ export function createNetronResearchTransport(
       reconnect();
       return {
         reconnect,
+        select: (value) => select?.(value),
         close() {
           if (closed) return;
           closed = true;
+          resetSelections();
           socket.off('task', task);
           socket.off('disconnect', disconnect);
           socket.off('connect', reconnect);
@@ -112,6 +143,64 @@ export function createNetronResearchTransport(
           if (--subscriptions === 0) authorized = undefined;
         },
       };
+    },
+  };
+}
+
+// Leading edge plus at most one trailing selection. Nothing runs while idle.
+function selectionSender(send: (selection: ResearchLiveSelection | null) => Promise<boolean>) {
+  let active = true;
+  let busy = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let prior: ResearchLiveSelection | null | undefined = null;
+  let next: ResearchLiveSelection | null | undefined;
+  let earliest = 0;
+  function drain() {
+    if (!active || busy || next === undefined || timer) return;
+    const delay = earliest - performance.now();
+    if (next && delay > 0) {
+      timer = setTimeout(() => {
+        timer = undefined;
+        drain();
+      }, delay);
+      return;
+    }
+    const value = next;
+    next = undefined;
+    if (
+      prior !== undefined &&
+      prior?.anchor === value?.anchor &&
+      prior?.head === value?.head &&
+      prior?.revision === value?.revision &&
+      prior?.hash === value?.hash
+    )
+      return;
+    prior = value;
+    earliest = performance.now() + 50;
+    busy = true;
+    void send(value)
+      .catch(() => false)
+      .then((confirmed) => {
+        if (!confirmed) prior = undefined;
+      })
+      .finally(() => {
+        busy = false;
+        drain();
+      });
+  }
+  return {
+    select(value: ResearchLiveSelection | null) {
+      next = value && { anchor: value.anchor, head: value.head, revision: value.revision, hash: value.hash };
+      if (!value) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      drain();
+    },
+    close() {
+      active = false;
+      clearTimeout(timer);
+      next = undefined;
     },
   };
 }

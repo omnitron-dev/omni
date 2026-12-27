@@ -1,23 +1,33 @@
 'use client';
 
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type RefObject,
+} from 'react';
 import { Box, Button, Stack, Typography } from '@mui/material';
 import { ErrorBoundary } from '../error-boundary/error-boundary.js';
 import { ResearchEditor, type ResearchEditorProps } from './editor.js';
 import { ResearchComparison } from '../research/comparison.js';
 import { ResearchDocument } from '../research/document.js';
 import { researchLimits } from '../research/parse.js';
-import { ResearchArticle } from '../research/article-view.js';
+import { ResearchArticle, type ResearchArticleProps } from '../research/article-view.js';
+import { ArticleEditor, defaultWindowLabels } from './article-editor.js';
 import { createResearchArticleAsync, type ResearchArticleIndex } from '../research/article.js';
 import type { ResearchCollaboration, ResearchCollaborationState } from './collaboration.js';
 import { compareVersions, fieldEdit, fieldValue, sourceOffset } from './source-input.js';
 import './editor.css';
 
 const defaults = {
+  ...defaultWindowLabels,
   source: 'Markdown source',
   visual: 'Visual',
   visualError: 'This edition cannot be displayed losslessly in the visual editor. Edit the Markdown source instead.',
-  large: 'This article exceeds the visual editor limit. Edit the source or read the paged preview.',
   connecting: 'Connecting…',
   live: 'Live',
   savedLocally: 'Draft saved on this device',
@@ -68,12 +78,30 @@ export interface CollaborativeResearchEditorProps {
     'labels' | 'widgets' | 'previewLabels' | 'insertions' | 'blockControls' | 'math' | 'sx'
   >;
   labels?: Partial<Labels>;
+  articleLabels?: ResearchArticleProps['labels'];
   sourceProfile?: Profile;
 }
 
-function ArticlePreview({ source, profile, labels }: { source: string; profile: Profile; labels: Labels }) {
+function ArticlePreview({
+  source,
+  profile,
+  labels,
+  position,
+  articleLabels,
+}: {
+  source: string;
+  profile: Profile;
+  labels: Labels;
+  position: RefObject<number>;
+  articleLabels?: ResearchArticleProps['labels'];
+}) {
   const id = 'preview-' + useId().replace(/[^\w-]/g, '');
-  const [result, setResult] = useState<{ source: string; profile: Profile; article?: ResearchArticleIndex }>();
+  const [result, setResult] = useState<{
+    source: string;
+    profile: Profile;
+    article?: ResearchArticleIndex;
+    page?: number;
+  }>();
   const large = source.length > researchLimits.source;
   useEffect(() => {
     if (!large) return undefined;
@@ -81,17 +109,30 @@ function ArticlePreview({ source, profile, labels }: { source: string; profile: 
     const { signal } = controller;
     void createResearchArticleAsync(source, { documentId: id, signal, sourceProfile: profile }).then(
       (article) => {
-        if (!signal.aborted) setResult({ source, profile, article });
+        if (!signal.aborted) setResult({ source, profile, article, page: article.pageForOffset(position.current) });
       },
       () => {
         if (!signal.aborted) setResult({ source, profile });
       }
     );
     return () => controller.abort();
-  }, [source, profile, id, large]);
+  }, [source, profile, id, large, position]);
   if (!large) return <ResearchDocument source={source} sourceProfile={profile} documentId={id} contents />;
   if (result?.source !== source || result.profile !== profile) return <p role="status">{labels.loading}</p>;
-  return result.article ? <ResearchArticle article={result.article} /> : <p role="alert">{labels.previewError}</p>;
+  const article = result.article;
+  return article ? (
+    <ResearchArticle
+      article={article}
+      labels={articleLabels}
+      page={result.page}
+      onPageChange={(page, anchor) => {
+        position.current = (anchor ? article.headingForAnchor(anchor)?.from : undefined) ?? article.pages[page]!.from;
+        setResult({ ...result, page });
+      }}
+    />
+  ) : (
+    <p role="alert">{labels.previewError}</p>
+  );
 }
 
 function Review({
@@ -162,16 +203,25 @@ function Review({
 
 function Source({
   session,
+  position,
   label,
   source,
   readOnly,
 }: {
   session: ResearchCollaboration;
+  position: RefObject<number>;
   source: string;
   label: string;
   readOnly: boolean;
 }) {
   const input = useRef<HTMLTextAreaElement>(null);
+  const [start] = useState(() => fieldValue(source.slice(0, position.current)).length);
+  useLayoutEffect(() => {
+    if (start && input.current) {
+      input.current.focus({ preventScroll: true });
+      input.current.setSelectionRange(start, start);
+    }
+  }, [start]);
   const value = useMemo(() => fieldValue(source), [source]);
   const beforeInput = useRef<{ from: number; to: number } | undefined>(undefined);
   useLayoutEffect(() => {
@@ -193,8 +243,8 @@ function Source({
           to: sourceOffset(before, field.selectionEnd),
           backward: field.selectionDirection === 'backward',
         };
-        const move = (position: number) =>
-          position < edit.from ? position : edit.from + edit.patch.length + Math.max(0, position - edit.to);
+        const move = (offset: number) =>
+          offset < edit.from ? offset : edit.from + edit.patch.length + Math.max(0, offset - edit.to);
         selection.current = { from: move(range.from), to: move(range.to), backward: range.backward };
       }),
     [session]
@@ -216,6 +266,9 @@ function Source({
       dir="auto"
       readOnly={readOnly}
       value={value}
+      onSelect={({ currentTarget }) => {
+        position.current = sourceOffset(source, currentTarget.selectionStart);
+      }}
       onChange={({ currentTarget }) => {
         const selected = beforeInput.current;
         beforeInput.current = undefined;
@@ -232,12 +285,18 @@ function SessionView({
   initialMode = 'visual',
   editor,
   labels: overrides,
+  articleLabels,
   sourceProfile = 'research',
 }: CollaborativeResearchEditorProps) {
   const labels = useMemo(() => ({ ...defaults, ...overrides }), [overrides]);
   const state = useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
   const [mode, setMode] = useState(initialMode);
+  const position = useRef(0);
+  const [paged, setPaged] = useState(false);
   const { status, revision, pending, syncing, source } = state;
+  // Stay in the active window if deleting text brings the article under
+  // the single-document threshold. Swapping editors would lose focus.
+  if (!paged && source && source.length > researchLimits.source) setPaged(true);
   const closed = status === 'denied' || status === 'missing';
   useEffect(() => session.connect(autoSave), [session, autoSave]);
   const unsaved = pending > 0;
@@ -275,8 +334,7 @@ function SessionView({
       </p>
     );
   const review = status === 'conflict' || status === 'rejected';
-  const large = source !== undefined && source.length > researchLimits.source;
-  const active = large && mode === 'visual' ? 'source' : mode;
+  const active = mode;
   // Background cursor reads leave the visible and announced save status alone.
   const progress = () => {
     if (state.connection === 'connecting') return labels.connecting;
@@ -303,7 +361,6 @@ function SessionView({
               size="small"
               aria-pressed={active === option}
               variant={active === option ? 'contained' : 'text'}
-              disabled={option === 'visual' && large}
               onClick={() => setMode(option)}
             >
               {option === 'source' ? labels.edit : labels[option]}
@@ -313,7 +370,6 @@ function SessionView({
           {labels.sync}
         </Button>
       </Stack>
-      {large && !review && <Typography variant="body2">{labels.large}</Typography>}
       {state.storage === 'error' && (
         <Typography role="alert">
           {!pending && revision !== undefined ? labels.clearError : labels.storageError}
@@ -335,13 +391,36 @@ function SessionView({
       ) : (
         source !== undefined &&
         (active === 'preview' ? (
-          <ArticlePreview source={source} profile={sourceProfile} labels={labels} />
+          <ArticlePreview
+            source={source}
+            profile={sourceProfile}
+            labels={labels}
+            position={position}
+            articleLabels={articleLabels}
+          />
+        ) : active === 'visual' && paged ? (
+          <ArticleEditor
+            session={session}
+            source={source}
+            profile={sourceProfile}
+            editor={editor}
+            labels={labels}
+            articleLabels={articleLabels}
+            position={position}
+            readOnly={state.readOnly}
+          />
         ) : active === 'visual' ? (
           <ErrorBoundary fallback={<Typography role="alert">{labels.visualError}</Typography>}>
             <ResearchEditor {...editor} collaboration={session} initialSource={source} readOnly={state.readOnly} />
           </ErrorBoundary>
         ) : (
-          <Source source={source} label={labels.source} session={session} readOnly={state.readOnly} />
+          <Source
+            source={source}
+            label={labels.source}
+            session={session}
+            readOnly={state.readOnly}
+            position={position}
+          />
         ))
       )}
     </Stack>

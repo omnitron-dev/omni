@@ -98,7 +98,8 @@ Expose `LumenService` on the application's authenticated Netron WebSocket.
 service supplies that same Netron instance as the fourth argument to
 `new LumenService(options, accessFilter, live, netron)` and calls
 `service.onDestroy()` on shutdown. HTTP still supports snapshots, cursor reads
-and saves. Both subscription methods require WebSocket and `lumen.documents.write`.
+and saves. Subscription and selection methods require WebSocket and
+`lumen.documents.write`.
 
 In the browser, share one Prism transport across the documents of one signed-in
 principal. The host owns the socket and the login callback. The callback must
@@ -133,7 +134,7 @@ For a custom client, follow the same order on every connection.
    After the server returns `{ subscriptionId }`, fetch the first snapshot or
    resume from the last verified cursor. This read covers commits made before
    the subscription was acknowledged.
-3. A peer-specific task carries only `{ subscriptionId, type }`. On `changed`,
+3. Wake-up and termination tasks carry only `{ subscriptionId, type }`. On `changed`,
    drain `readLiveEdits` until `more` is false. A wake-up during a read requires
    another pass. Multiple commits may share one wake-up. On `denied`, revoke
    the session and discard all private state. On `closed` or disconnect,
@@ -141,8 +142,43 @@ For a custom client, follow the same order on every connection.
 4. Invoke `Lumen.unsubscribeLiveEdits({ subscriptionId })` to release the
    subscription. Repeating the call returns `{ success: true }`. Disconnect
    releases all subscriptions on the peer. The service permits 16 per peer
-   and 1,024 in total, with one outstanding delivery and one pending wake-up
-   per subscription.
+   and 1,024 in total. Edit wake-ups and selection snapshots each have one
+   outstanding delivery per subscription. Further updates coalesce.
+
+### Show other editors' selections
+
+Send positions on the same authenticated socket as the subscription. Use the
+UTF-16 offsets in the last committed Markdown, including its original line
+endings. Preserve direction by keeping the fixed endpoint in `anchor` and the
+moving endpoint in `head`. Equal endpoints mark a caret. Neither endpoint
+can fall between a surrogate pair or between CR and LF.
+
+```ts
+const selection = { revision: document.revision, hash: document.hash, anchor, head };
+const result = await socket.invoke('Lumen', 'updateLiveSelection', [{ subscriptionId, selection }]);
+// On blur or while the local text has uncommitted changes
+await socket.invoke('Lumen', 'updateLiveSelection', [{ subscriptionId, selection: null }]);
+```
+
+The server derives the document and principal from the subscription. A
+successful call returns `{ success: true }`. On `{ success: false, conflict: true }`,
+synchronize and send a position only if it can be mapped to the resulting
+source. Invalid offsets or extra fields are rejected. A failed authorization
+ends sharing. No heartbeat is required.
+
+Listen for the same `lumen:live-edit` task with `type: 'presence'`. Replace the
+view for its `subscriptionId` with the complete `peers` array. Each entry
+contains `{ id, revision, hash, anchor, head }`. Ignore positions for a different
+revision or hash. An empty array clears the view. Each ID is random and
+stable for one subscription. Other tabs of the same account are excluded.
+Clear remote decorations on disconnect, access loss and revision changes.
+Send a fresh selection after reconnecting or synchronizing.
+
+The server keeps selections in memory for one service instance. Route
+collaborators on the same document to the same instance to share cursors.
+Movement produces no history entry, database write or Titan Events message.
+The server removes selections on blur, unsubscribe, disconnect, expiry,
+revocation and commit. Idle readers keep their position while admitted.
 
 ### Access changes and multiple writers
 

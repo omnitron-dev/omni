@@ -126,6 +126,8 @@ export function remoteTransaction(state: EditorState, source: string, edit?: Res
   // just to refresh their raw source would destroy the editor's undo mapping.
   next.forEach((block, offset, index) => {
     const existing = tr.doc.child(index);
+    const previousId = index ? tr.doc.child(index - 1).attrs.id : null;
+    if (existing.attrs.precededBy !== previousId) tr.setNodeAttribute(offset, 'precededBy', previousId);
     for (const key of ['baseline', 'raw', 'prefix']) {
       if (block.attrs[key] !== existing.attrs[key]) tr.setNodeAttribute(offset, key, block.attrs[key]);
     }

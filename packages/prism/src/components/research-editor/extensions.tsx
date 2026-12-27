@@ -74,6 +74,7 @@ export function researchExtensions(
     draggable: true,
     addAttributes: () => ({
       id: { default: null },
+      precededBy: { default: null },
       raw: { default: '' },
       prefix: { default: '' },
       baseline: { default: '' },

@@ -2,7 +2,7 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import { DOMParser, DOMSerializer } from '@tiptap/pm/model';
 import { Editor, getSchema } from '@tiptap/core';
 import { researchExtensions } from './extensions.js';
-import { sourceDocument, hydrateSource, editorSource, snapshot } from './source.js';
+import { sourceDocument, hydrateSource, editorSource, forEachEditorBlock, snapshot } from './source.js';
 const extensions = researchExtensions(),
   schema = getSchema(extensions);
 const read = (source: string) => schema.nodeFromJSON(hydrateSource(source, schema));
@@ -14,6 +14,34 @@ const edit = (source: string) => {
 };
 afterEach(() => editors.splice(0).forEach((e) => e.destroy()));
 describe('Research editor source invariants', () => {
+  it('keeps every byte outside a literal edit including trailing Markdown whitespace and compact separators', () => {
+    const source = '# Section\r\nObservation 🔬 with $x^2$ and __strong__ text. \r\n\r\nNext.\r\n';
+    const e = edit(source);
+    let from = 0;
+    e.state.doc.descendants((node, pos) => {
+      if (node.text?.startsWith('Observation')) from = pos;
+    });
+    e.view.dispatch(e.state.tr.insertText('Conclusion', from, from + 11));
+    expect(editorSource(e.state.doc)).toBe(source.replace('Observation', 'Conclusion'));
+    e.commands.undo();
+    expect(editorSource(e.state.doc)).toBe(source);
+  });
+
+  it('preserves compact blocks until a structural edit needs an explicit separator', () => {
+    const text = '# Title\r\nBody\r\n## Next\r\n';
+    const e = edit(text);
+    const spans: string[] = [];
+    forEachEditorBlock(e.state.doc, (node, at, prefix, raw) => {
+      expect(e.state.doc.nodeAt(at)).toBe(node);
+      spans.push(prefix, raw);
+    });
+    expect(spans.join('') + e.state.doc.attrs.tail).toBe(text);
+    e.view.dispatch(e.state.tr.insertText('X', 2));
+    expect(editorSource(e.state.doc)).toBe('# XTitle\r\nBody\r\n## Next\r\n');
+    e.commands.setTextSelection(3);
+    e.commands.setParagraph();
+    expect(editorSource(e.state.doc)).toBe('XTitle\n\nBody\r\n## Next\r\n');
+  });
   it('keeps a bare BOM outside editable text without moving the last character to the tail', () => {
     const source = '\uFEFFabc\r\n\r\n**Wave🌊**';
     const e = edit(source);

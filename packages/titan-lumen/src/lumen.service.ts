@@ -26,6 +26,8 @@ import type {
   LiveEditPayload,
   LiveEditResult,
   LiveEditSubscription,
+  LiveSelectionUpdate,
+  LiveSelectionResult,
   LumenEditableDocument,
   PlaygroundResult,
   SearchOptions,
@@ -231,8 +233,14 @@ export class LumenService implements LumenServiceContract {
     this.accessFilter = accessFilter ?? new AccessFilterService(this.options.accessFilter);
     this.liveEdit = liveEdit ?? new LiveEditService(this.options.liveEdit);
     if (netron && this.liveEdit.isEnabled())
-      this.subscriptions = new LiveEditSubscriptions(netron, this.liveEdit, async (path, roles) =>
-        !!await this.editableState(path, roles));
+      this.subscriptions = new LiveEditSubscriptions(netron, this.liveEdit,
+        (path, roles) => this.editableState(path, roles),
+        async path => {
+          const current = await this.liveEdit.getDocumentVersion(path);
+          if (current) return current;
+          const seed = await this.readDiskSource(path);
+          return seed === null ? null : { revision: 0, hash: createHash('sha256').update(seed).digest('hex') };
+        });
   }
 
   onDestroy(): void { this.subscriptions?.dispose(); }
@@ -749,6 +757,13 @@ export class LumenService implements LumenServiceContract {
       !isCanonicalDocumentPath(input.docId, ALLOWED_DOC_EXTENSIONS) || !extname(input.docId) || !input.docId.isWellFormed())
       throw Errors.badRequest('Expected a subscription ID and a canonical document path');
     return this.subscriptions.subscribe(getCurrentInvocationContext()?.peerId, auth.userId, input);
+  }
+
+  @Public({ transports: ['websocket'], auth: { permissions: ['lumen.documents.write'] } })
+  async updateLiveSelection(input: LiveSelectionUpdate): Promise<LiveSelectionResult> {
+    const actor = this.requireMutation('updateLiveSelection');
+    if (!this.subscriptions) throw Errors.unavailable('Live edit subscriptions require Netron and durable authoring');
+    return this.subscriptions.update(getCurrentInvocationContext()?.peerId, actor, input);
   }
 
   @Public({ transports: ['websocket'], auth: { permissions: ['lumen.documents.write'] } })

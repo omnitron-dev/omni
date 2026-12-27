@@ -5,7 +5,8 @@ import { gfmToMarkdown } from 'mdast-util-gfm';
 import { mathToMarkdown } from 'mdast-util-math';
 import type { JSONContent } from '@tiptap/core';
 import type { Node as ProseNode } from '@tiptap/pm/model';
-import { prepareResearchSource } from '../research/parse.js';
+import { prepareResearchSource, type Position } from '../research/parse.js';
+import { compareVersions } from './source-input.js';
 
 type Ast = {
   type: string;
@@ -59,7 +60,7 @@ export function sourceDocument(source: string, id: () => string = newBlockId): J
     const cleaned = nodes?.map(cleanNode) ?? [{ type: 'researchSource', attrs: { raw, kind } }];
     content.push({
       type: 'researchBlock',
-      attrs: { id: id(), raw, prefix, baseline: signature(cleaned) },
+      attrs: { id: id(), precededBy: content.at(-1)?.attrs?.id ?? null, raw, prefix, baseline: signature(cleaned) },
       content: cleaned.length ? cleaned : [{ type: 'paragraph' }],
     });
   };
@@ -176,10 +177,58 @@ function astNode(n: JSONContent): Ast {
   }
   return result;
 }
-export function blockSource(block: JSONContent): string {
+function leaves(content: JSONContent[]): JSONContent[] {
+  const out: JSONContent[] = [];
+  const visit = (item: JSONContent) => {
+    if (item.type === 'text') out.push(item);
+    else item.content?.forEach(visit);
+  };
+  content.forEach(visit);
+  return out;
+}
+
+// Replacing one literal should not also rewrite emphasis delimiters, adjacent
+// reference links, line endings or the trailing whitespace of a long paragraph.
+// Accept a splice only if parsing the candidate produces exactly the requested
+// block, including every mark and atom. Structural edits use the full writer.
+function editLiteral(raw: string, content: JSONContent[], schema: ProseNode['type']['schema'], expected: string) {
+  if (!raw) return undefined;
+  try {
+    const positions = new WeakMap<object, Position>();
+    const { tree, convert } = prepareResearchSource(raw, undefined, undefined, positions, { continuation: true });
+    const original = leaves(convert(tree) as JSONContent[]);
+    const changed = leaves(content);
+    if (original.length !== changed.length) return undefined;
+    let candidate: string | undefined;
+    for (const [i, node] of original.entries()) {
+      const text = changed[i]!.text;
+      if (text === node.text) continue;
+      if (candidate !== undefined || !text) return undefined;
+      const position = positions.get(node);
+      const start = position?.start.offset,
+        end = position?.end.offset;
+      if (start === undefined || end === undefined || raw.slice(start, end) !== node.text) return undefined;
+      const [edit] = compareVersions(node.text, text);
+      if (!edit || /[\\*_[\]`$~|<>]/.test(text.slice(edit.fromB, edit.toB))) return undefined;
+      candidate = raw.slice(0, start) + text + raw.slice(end);
+    }
+    if (candidate === undefined) return undefined;
+    const doc = hydrateSource(candidate, schema);
+    const only = doc.content?.[0]?.attrs;
+    if (doc.content?.length === 1 && only?.baseline === expected && only.raw === candidate) return candidate;
+  } catch {
+    // A typed Markdown metacharacter may need the regular writer's escaping.
+  }
+  return undefined;
+}
+
+export function blockSource(block: JSONContent, schema?: ProseNode['type']['schema']): string {
   const content = block.content ?? [];
-  if (signature(content) === block.attrs?.baseline) return String(block.attrs.raw ?? '');
+  const expected = signature(content);
+  if (expected === block.attrs?.baseline) return String(block.attrs.raw ?? '');
   if (content.length === 1 && content[0]?.type === 'researchSource') return String(content[0].attrs?.raw ?? '');
+  const literal = schema && editLiteral(String(block.attrs?.raw ?? ''), content, schema, expected);
+  if (literal !== undefined) return literal;
   return toMarkdown({ type: 'root', children: content.map(astNode) } as Parameters<typeof toMarkdown>[0], {
     extensions: [gfmToMarkdown(), mathToMarkdown()],
     bullet: '-',
@@ -187,20 +236,56 @@ export function blockSource(block: JSONContent): string {
   }).replace(/\n$/, '');
 }
 const blockCache = new WeakMap<ProseNode, string>();
-export function editorSource(doc: ProseNode): string {
-  const parts: string[] = [];
-  doc.forEach((block, _offset, index) => {
+/** Projection and serialization must count exactly the same separators. */
+export function forEachEditorBlock(
+  doc: ProseNode,
+  visit: (block: ProseNode, pos: number, prefix: string, raw: string) => void
+) {
+  let previous: ProseNode | undefined,
+    left = '';
+  doc.forEach((block, offset) => {
     let raw = blockCache.get(block);
     if (raw === undefined) {
-      raw = blockSource(block.toJSON());
+      raw = blockSource(block.toJSON(), block.type.schema);
       blockCache.set(block, raw);
     }
-    const prefix = String(block.attrs.prefix ?? '');
-    // YAML is a document envelope: the body may begin on the next line, without a blank line.
-    const afterMetadata = index === 1 && doc.firstChild?.firstChild?.attrs.kind === 'frontmatter';
-    parts.push(index === 0 || afterMetadata ? prefix : /\r?\n[ \t]*\r?\n/.test(prefix) ? prefix : '\n\n', raw);
+    let prefix = String(block.attrs.prefix ?? '');
+    if (previous && !/(?:\n|\r(?!\n))[ \t]*[\r\n]/.test(prefix)) {
+      const adjacent = previous.attrs.id && previous.attrs.id === block.attrs.precededBy;
+      const metadata = previous.firstChild?.attrs.kind === 'frontmatter' && /[\r\n]/.test(prefix);
+      // Preserve a single original line break only while it still separates
+      // the blocks. Turning a heading into a paragraph may require a blank line.
+      if (
+        !metadata &&
+        (!adjacent || ((raw !== block.attrs.raw || left !== previous.attrs.raw) && !separate(left, prefix, raw)))
+      )
+        prefix = '\n\n';
+    }
+    visit(block, offset, prefix, raw);
+    previous = block;
+    left = raw;
   });
-  return parts.join('') + String(doc.attrs.tail ?? '');
+}
+
+function separate(left: string, prefix: string, right: string) {
+  const boundary = left.length + prefix.length;
+  const { tree } = prepareResearchSource(left + prefix + right, undefined, undefined, undefined, {
+    continuation: true,
+  });
+  return tree.children?.some((child) => child.position?.start.offset === boundary);
+}
+
+// Selections can move frequently over the same immutable document. Reuse
+// its exact bytes without walking blocks or rechecking compact separators.
+const sourceCache = new WeakMap<ProseNode, string>();
+export function editorSource(doc: ProseNode): string {
+  const cached = sourceCache.get(doc);
+  if (cached !== undefined) return cached;
+  const parts: string[] = [];
+  forEachEditorBlock(doc, (_block, _pos, prefix, raw) => parts.push(prefix, raw));
+  const source = parts.join('') + String(doc.attrs.tail ?? '');
+  sourceCache.set(doc, source);
+  return source;
 }
 export interface ResearchSnapshot {
   readonly format: 'prism-research-source/1';

@@ -24,7 +24,7 @@ export function validRange(edit: Partial<LiveRangeEdit>): boolean {
     typeof edit.operationId === 'string' && OPERATION_ID.test(edit.operationId);
 }
 
-function split(text: string, offset: number) {
+export function split(text: string, offset: number) {
   const code = text.charCodeAt(offset);
   return (code >= 0xdc00 && code <= 0xdfff) || (code === 10 && text.charCodeAt(offset - 1) === 13);
 }

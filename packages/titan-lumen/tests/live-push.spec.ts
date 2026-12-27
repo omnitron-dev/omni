@@ -74,6 +74,79 @@ async function room() {
 }
 
 describe('Lumen push over native Netron WebSocket', () => {
+  it.runIf(process.env.PRISM_CHROMIUM_PATH)('keeps a visual selection and a global edit anchored in a million-character article', async () => {
+    const { field, launchResearchBrowser, mount } = await import('../../prism/tests/fixtures/research-editor-browser.js');
+    const { port, options, live } = await room();
+    const article = 'paper.md';
+    const section = (n: number) => '## Section ' + n + '\r\n\r\n' +
+      'Observation ' + n + ' 🔬, proof of $x^2$ and **repeated** text. ' +
+      'Another line of the argument. '.repeat(44) + '\r\n\r\n';
+    const content = Array.from({ length: 768 }, (_, i) => section(i)).join('');
+    expect(content.length).toBeGreaterThan(1_000_000);
+    const initial = await live.applyEdit({
+      docId: article, mode: 'range', baseHash: hash(content), baseRevision: 0,
+      from: 0, to: 0, patch: '# Article\r\n\r\n', operationId: 'title',
+    }, admin, content);
+    expect(initial.success).toBe(true);
+    const browser = await launchResearchBrowser(port);
+    const errors: string[] = [];
+    try {
+      const context = await browser.newContext();
+      context.setDefaultTimeout(15000);
+      const tab = async (userId: string) => {
+        const page = await context.newPage();
+        page.on('pageerror', error => errors.push(error.message));
+        await mount(page, { docId: article, userId, port, corpusId: options.corpusId });
+        return page;
+      };
+      const first = await tab('alice'), second = await tab('bob');
+      const advance = async (page: typeof first) => {
+        await page.getByRole('button', { name: 'Next page', exact: true }).click();
+        const region = page.locator('[data-article-window]');
+        await expect.poll(async () => Number(await region.getAttribute('data-source-from'))).toBeGreaterThan(0);
+        return Number(await region.getAttribute('data-source-from'));
+      };
+      const offset = await advance(first);
+      expect(await advance(second)).toBe(offset);
+      const paragraph = field(first).locator('p').first();
+      const text = await paragraph.textContent();
+      const start = initial.content!.indexOf(text!.slice(0, 14), offset);
+      expect(start).toBeGreaterThanOrEqual(offset);
+      // Use a real browser selection inside the second article window.
+      await paragraph.evaluate(p => {
+        (p.closest('[contenteditable]') as HTMLElement).focus();
+        window.getSelection()!.setBaseAndExtent(p.firstChild!, 11, p.firstChild!, 0);
+      });
+      const highlight = field(second).locator('.prism-science__selection');
+      await expect.poll(() => highlight.allTextContents(), { timeout: 5000 }).toEqual(['Observation']);
+      const prefix = 'Before the article.\r\n\r\n';
+      const earlier = await live.applyEdit({
+        docId: article, mode: 'range', baseRevision: 1, baseHash: initial.hash!,
+        from: 0, to: 0, patch: prefix, operationId: 'preface',
+      }, admin);
+      expect(earlier.success).toBe(true);
+      for (const page of [first, second]) {
+        await page.getByRole('status').filter({ hasText: 'Live · Revision 2 · Saved' }).waitFor();
+        expect(Number(await page.locator('[data-article-window]').getAttribute('data-source-from'))).toBe(offset + prefix.length);
+      }
+      await expect.poll(() => highlight.allTextContents(), { timeout: 5000 }).toEqual(['Observation']);
+      await first.keyboard.insertText('Conclusion');
+      await second.getByRole('status').filter({ hasText: 'Live · Revision 3 · Saved' }).waitFor();
+      expect(await field(second).locator('p').first().textContent()).toBe('Conclusion' + text!.slice(11));
+      const [head] = await live.getHistory(article, admin, { limit: 1 });
+      const expected = prefix + initial.content!.slice(0, start) + 'Conclusion' + initial.content!.slice(start + 11);
+      if (head && head.hash !== hash(expected)) {
+        let at = 0;
+        while (at < expected.length && expected[at] === head.content[at]) at++;
+        expect({at,start,revision:head.revision,text:head.content.slice(at-22,at+42),length:head.content.length})
+          .toEqual({at,start,revision:3,text:expected.slice(at-22,at+42),length:expected.length});
+      }
+      expect(head?.hash).toBe(hash(expected));
+      expect(head?.author).toBe('alice');
+    } finally { await browser.close(); }
+    expect(errors).toEqual([]);
+  }, 60000);
+
   it.runIf(process.env.PRISM_CHROMIUM_PATH)('synchronizes visual edits, local undo and a reopened offline draft across two Chrome tabs', async () => {
     const { field, insert, launchResearchBrowser, mount } = await import('../../prism/tests/fixtures/research-editor-browser.js');
     const { port, filename, options, live, revoked, netron } = await room();
@@ -91,6 +164,23 @@ describe('Lumen push over native Netron WebSocket', () => {
       const first = await tab('alice');
       const peer = Array.from(netron.peers.values())[0]!;
       const bob = await tab('bob');
+      // A selection is transient. Check the visible decorations, then the
+      // ordinary text and revision log for evidence of accidental writes.
+      const caret = field(bob).locator('.prism-science__caret');
+      const highlighted = field(bob).locator('.prism-science__selection');
+      await field(first).press('ControlOrMeta+a');
+      await field(first).press('ArrowLeft');
+      await expect.poll(() => caret.count(), { timeout: 4000 }).toBe(1);
+      await field(first).press('Shift+ArrowRight');
+      await field(first).press('Shift+ArrowRight');
+      await expect.poll(() => highlighted.allTextContents(), { timeout: 4000 }).toEqual(['Pr']);
+      expect(await field(bob).textContent()).toBe(seed);
+      expect(await field(first).locator('.prism-science__caret').count()).toBe(0);
+      await field(first).press('ArrowRight');
+      await expect.poll(() => highlighted.count(), { timeout: 4000 }).toBe(0);
+      await first.getByRole('button', { name: 'Preview', exact: true }).click();
+      await expect.poll(() => caret.count(), { timeout: 4000 }).toBe(0);
+      await first.getByRole('button', { name: 'Visual', exact: true }).click();
       const prefix = '🔬 ';
       await insert(first, 'start', prefix);
       await expect.poll(() => field(bob).textContent(), { timeout: 4000 }).toBe(prefix + seed);
@@ -377,4 +467,193 @@ describe('Lumen push over native Netron WebSocket', () => {
     await vi.waitFor(() => expect(alice.notices.at(-1)).toEqual({ subscriptionId: 'fresh', type: 'closed' }));
     await expect(alice.subscribe('late')).rejects.toThrow();
   }, 8000);
+});
+
+describe('ephemeral Lumen selections', () => {
+  const selection = { revision: 1, hash: hash(seed), anchor: 4, head: 1 };
+  const empty = { type: 'presence', subscriptionId: 'b', peers: [] };
+  const firstId = (notices: LiveEditNotice[]) => {
+    const message = notices.at(-1);
+    if (message?.type !== 'presence' || !message.peers[0]) throw Error('No live peer');
+    return message.peers[0].id;
+  };
+
+  it('pins the sender, document and UTF-16 boundaries and sends no identity or text', async () => {
+    const { live, connect, bus } = await room();
+    const content = 'ab🌍\r\nZ';
+    await live.applyEdit({ docId, mode: 'replace', patch: content, baseRevision: 1, baseHash: hash(seed) }, admin);
+    await live.applyEdit({ docId: 'other.md', patch: content, baseRevision: 0, baseHash: hash('') }, admin);
+    const alice = await connect('alice'), bob = await connect('bob'), self = await connect('alice');
+    await alice.subscribe('a');
+    await bob.subscribe('b');
+    await self.subscribe('self');
+    await bob.invoke('subscribeLiveEdits', { subscriptionId: 'other', docId: 'other.md' });
+    const publish = vi.spyOn(bus, 'publish');
+    const mark = { revision: 2, hash: hash(content), anchor: 7, head: 2 };
+    const update = { subscriptionId: 'a', selection: mark };
+    await expect(bob.invoke('updateLiveSelection', update)).rejects.toThrow();
+    for (const spoof of [{ userId: 'bob' }, { docId: 'other.md' }, { author: 'bob' }, { subscriptionId: 'unknown' }])
+      await expect(alice.invoke('updateLiveSelection', { ...update, ...spoof })).rejects.toThrow();
+    for (const invalid of [
+      { anchor: 3 }, { head: 5 }, { head: 8 }, { head: -1 }, { head: 1.1 }, { id: 'bob' }, { hash: 'bad' },
+    ]) await expect(alice.invoke('updateLiveSelection', { ...update, selection: { ...mark, ...invalid } })).rejects.toThrow();
+    for (const stale of [{ revision: 1 }, { hash: hash('different') }])
+      expect(await alice.invoke('updateLiveSelection', { ...update, selection: { ...mark, ...stale } }))
+        .toEqual({ success: false, conflict: true });
+    expect(await alice.invoke('updateLiveSelection', update)).toEqual({ success: true });
+    await vi.waitFor(() => expect(bob.notices).toHaveLength(1));
+    const id = firstId(bob.notices);
+    expect(id).toMatch(/^[a-f0-9-]{36}$/);
+    expect(bob.notices).toEqual([{ ...empty, peers: [{ id, ...mark }] }]);
+    const late = await connect('later');
+    await late.subscribe('new');
+    await vi.waitFor(() => expect(late.notices).toEqual([{ type: 'presence', subscriptionId: 'new', peers: [{ id, ...mark }] }]));
+    const caret = { ...mark, anchor: 0, head: 0 };
+    await alice.invoke('updateLiveSelection', { ...update, selection: caret });
+    await vi.waitFor(() => expect(bob.notices.at(-1)).toEqual({ ...empty, peers: [{ id, ...caret }] }));
+    await alice.invoke('updateLiveSelection', { ...update, selection: null });
+    await vi.waitFor(() => expect(bob.notices.at(-1)).toEqual(empty));
+    expect(alice.notices).toEqual([]);
+    expect(self.notices).toEqual([]);
+    expect(publish).not.toHaveBeenCalled();
+    expect(await live.getHistory(docId, admin)).toHaveLength(3);
+  });
+
+  it('removes a cursor on unsubscribe, disconnect, revocation and token expiry', async () => {
+    const { live, connect, expires } = await room();
+    const alice = await connect('alice'), bob = await connect('bob');
+    await bob.subscribe('b');
+    const start = async (peer: typeof alice, id: string) => {
+      await peer.subscribe(id);
+      await peer.invoke('updateLiveSelection', { subscriptionId: id, selection });
+      await vi.waitFor(() => expect(bob.notices.at(-1)).toMatchObject({ peers: [selection] }));
+      return firstId(bob.notices);
+    };
+    const one = await start(alice, 'first');
+    await alice.unsubscribe('first');
+    await vi.waitFor(() => expect(bob.notices.at(-1)).toEqual(empty));
+    expect(await start(alice, 'second')).not.toBe(one);
+    await alice.socket.disconnect();
+    await vi.waitFor(() => expect(bob.notices.at(-1)).toEqual(empty));
+    const carol = await connect('carol');
+    await start(carol, 'third');
+    await live.revokeLiveEdits({ userId: 'carol' });
+    await vi.waitFor(() => expect(bob.notices.at(-1)).toEqual(empty));
+    await expect(carol.invoke('updateLiveSelection', { subscriptionId: 'third', selection })).rejects.toThrow();
+    expires.set('guest', new Date(Date.now() + 600));
+    await start(await connect('guest'), 'fourth');
+    await vi.waitFor(() => expect(bob.notices.at(-1)).toEqual(empty), { timeout: 2000 });
+  });
+
+  it('coalesces motion without reloading the chapter and clears sent coordinates on a new commit', async () => {
+    const { live, connect } = await room();
+    const alice = await connect('alice'), bob = await connect('bob');
+    await alice.subscribe('a');
+    await bob.subscribe('b');
+    const document = vi.spyOn(live, 'getDocument');
+    const metadata = vi.spyOn(live, 'getDocumentVersion');
+    await Promise.all(Array.from({ length: 10 }, (_, head) => alice.invoke('updateLiveSelection', {
+      subscriptionId: 'a', selection: { ...selection, head },
+    })));
+    await vi.waitFor(() => expect(bob.notices.at(-1)).toMatchObject({ peers: [{ ...selection, head: 9 }] }));
+    expect(metadata.mock.calls.length).toBeLessThan(10);
+    expect(document).not.toHaveBeenCalled();
+    await live.applyEdit(edit, admin);
+    await vi.waitFor(() => expect(bob.notices.at(-1)).toEqual(empty));
+    expect(bob.notices).toContainEqual({ subscriptionId: 'b', type: 'changed' });
+    expect(await alice.invoke('updateLiveSelection', { subscriptionId: 'a', selection }))
+      .toEqual({ success: false, conflict: true });
+  });
+
+  it('admits a position on a just-acknowledged commit while its projection is still being checked', async () => {
+    const { live, connect } = await room();
+    const alice = await connect('alice'), bob = await connect('bob');
+    await alice.subscribe('a');
+    await bob.subscribe('b');
+    const original = live.getDocument.bind(live);
+    const started = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+    const read = vi.spyOn(live, 'getDocument').mockImplementationOnce(async path => {
+      started.resolve();
+      await resume.promise;
+      return original(path);
+    });
+    const ack = await alice.invoke('saveLiveEdit', edit);
+    await started.promise;
+    const latest = { ...selection, revision: ack.revision, hash: ack.hash };
+    const update = vi.spyOn(service!, 'updateLiveSelection');
+    const receipt = alice.invoke('updateLiveSelection', { subscriptionId: 'a', selection: latest });
+    try { await vi.waitFor(() => expect(update).toHaveBeenCalledOnce()); }
+    finally { resume.resolve(); }
+    await expect(receipt).resolves.toEqual({ success: true });
+    await vi.waitFor(() => expect(bob.notices.at(-1)).toMatchObject({ peers: [latest] }));
+    expect(read).toHaveBeenCalledOnce();
+  });
+
+  it('keeps delivering the latest position when movements outpace the recipient authority check', async () => {
+    const { netron, connect } = await room();
+    const alice = await connect('alice'), bob = await connect('bob');
+    await alice.subscribe('a');
+    await bob.subscribe('b');
+    const auth = netron.authenticationManager!;
+    const original = auth.revalidateContext.bind(auth);
+    const started = Promise.withResolvers<void>(), first = Promise.withResolvers<void>(), later = Promise.withResolvers<void>();
+    let calls = 0;
+    vi.spyOn(auth, 'revalidateContext').mockImplementation(async context => {
+      if (context.userId === 'bob') {
+        started.resolve();
+        await (++calls === 1 ? first : later).promise;
+      }
+      return original(context);
+    });
+    const move = (head: number) => alice.invoke('updateLiveSelection', {
+      subscriptionId: 'a', selection: { ...selection, head },
+    });
+    try {
+      await move(2);
+      await started.promise;
+      await move(3);
+      first.resolve();
+      await vi.waitFor(() => expect(bob.notices[0]).toMatchObject({ peers: [{ ...selection, head: 3 }] }));
+    } finally { first.resolve(); later.resolve(); }
+  });
+
+  it('discards stale positions when a commit was missed on the invalidation channel', async () => {
+    const { connect, filename, options } = await room();
+    const writer = new LiveEditService({ ...options, bus: undefined }, (await openAuthoringDatabase(filename)).manager);
+    const alice = await connect('alice'), bob = await connect('bob');
+    await alice.subscribe('a');
+    await bob.subscribe('b');
+    const move = () => alice.invoke('updateLiveSelection', { subscriptionId: 'a', selection });
+    await move();
+    await vi.waitFor(() => expect(bob.notices.at(-1)).toMatchObject({ peers: [selection] }));
+    await writer.applyEdit(edit, admin);
+    await expect(move()).resolves.toEqual({ success: false, conflict: true });
+    await vi.waitFor(() => expect(bob.notices.at(-1)).toEqual(empty));
+    expect(bob.notices).toContainEqual({ subscriptionId: 'b', type: 'changed' });
+  });
+
+  it('suppresses late position checks and revalidates the receiving session without waiting for a write', async () => {
+    const { live, connect, revoked } = await room();
+    const alice = await connect('alice'), bob = await connect('bob');
+    await alice.subscribe('a');
+    await bob.subscribe('b');
+    const started = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+    vi.spyOn(live, 'getDocumentVersion').mockImplementationOnce(async () => {
+      started.resolve();
+      await resume.promise;
+      return selection;
+    });
+    const late = alice.invoke('updateLiveSelection', { subscriptionId: 'a', selection });
+    await started.promise;
+    await alice.invoke('updateLiveSelection', { subscriptionId: 'a', selection: null });
+    resume.resolve();
+    await late;
+    const carol = await connect('carol');
+    await carol.subscribe('c');
+    revoked.add('bob');
+    await carol.invoke('updateLiveSelection', { subscriptionId: 'c', selection });
+    await vi.waitFor(() => expect(bob.notices).toEqual([{ subscriptionId: 'b', type: 'denied' }]));
+    await vi.waitFor(() => expect(alice.notices.at(-1)).toMatchObject({ peers: [selection] }));
+    expect(carol.notices).toEqual([]);
+  });
 });

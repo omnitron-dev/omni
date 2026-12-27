@@ -103,9 +103,24 @@ export interface LiveEditSubscription {
   subscriptionId: string;
 }
 
-export interface LiveEditNotice extends LiveEditSubscription {
-  type: 'changed' | 'denied' | 'closed';
+/** UTF-16 endpoints on one committed source. Selection direction is significant. */
+export interface LiveSelection {
+  revision: number;
+  hash: string;
+  anchor: number;
+  head: number;
 }
+
+export interface LiveSelectionUpdate extends LiveEditSubscription {
+  selection: LiveSelection | null;
+}
+
+export type LiveSelectionResult = { success: true } | { success: false; conflict: true };
+export type LiveSelectionPeer = LiveSelection & { id: string };
+export type LiveEditNotice = LiveEditSubscription & (
+  | { type: 'changed' | 'denied' | 'closed' }
+  | { type: 'presence'; peers: readonly LiveSelectionPeer[] }
+);
 
 /** Cross-instance invalidations contain only opaque identifiers. */
 export type LiveEditSignal = { origin: string } & (
@@ -198,6 +213,7 @@ export interface LumenServiceContract {
   getEditableDocument(path: string): Promise<LumenEditableDocument | null>;
   readLiveEdits(cursor: LiveEditCursor): Promise<LiveEditPage>;
   subscribeLiveEdits(input: LiveEditSubscription & { docId: string }): Promise<LiveEditSubscription>;
+  updateLiveSelection(input: LiveSelectionUpdate): Promise<LiveSelectionResult>;
   unsubscribeLiveEdits(input: LiveEditSubscription): Promise<{ success: true }>;
   getSymbolContract(symbol: string): Promise<SymbolContract | null>;
   getTheoremGraph(): Promise<TheoremGraphData>;

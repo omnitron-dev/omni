@@ -48,13 +48,15 @@ export interface ResearchArticleIndex {
   readonly documentId: string;
   readonly pages: readonly ResearchArticlePage[];
   readonly headings: readonly ResearchArticleHeading[];
+  /** Bounded definitions used to resolve references crossing a page boundary. */
+  readonly definitions: readonly Reference[];
   pageForOffset(offset: number): number | undefined;
   pageForAnchor(anchor: string): number | undefined;
   headingForAnchor(anchor: string): ResearchArticleHeading | undefined;
   readPage(page: number, positions?: WeakMap<TipTapNode, Position>): ResearchDocumentData;
 }
 
-type Reference = { page: number; raw: string; lines: number };
+type Reference = { readonly page: number; readonly raw: string; readonly lines: number };
 type Settings = Required<ResearchArticleOptions>;
 
 // Keep CRLF indivisible. The line scanner never interprets Markdown.
@@ -130,6 +132,11 @@ function scan(
                 };
               }
             }
+            // Keep the last group of continued rows isolated too. A following
+            // chapter is a normal block page, independent of the repeated header.
+            if (header && roots[1]) {
+              return { to: from + blockStart(roots[1]) - prefix.length, definitions: [], nextHeader: undefined };
+            }
           }
           let stop = 0;
           for (const node of roots) {
@@ -170,7 +177,7 @@ function scan(
   }
 }
 
-function referencesForPage(references: Reference[], page: number) {
+export function referencesForPage(references: readonly Reference[], page: number) {
   let raw = '',
     lines = 0;
   for (const definition of references) {
@@ -270,7 +277,7 @@ function* indexArticle(source: string, settings: ResearchArticleOptions): Genera
         totalReferences > researchArticleLimits.referenceCharacters
       )
         throw new Error('article_reference_limit');
-      references.push({ page: pages.length, raw, lines: lineBreaks(raw) });
+      references.push(Object.freeze({ page: pages.length, raw, lines: lineBreaks(raw) }));
     }
     pages.push(Object.freeze({ from, to, line, ...(tableHeader && { tableHeader }) }));
     tableHeader = nextHeader;
@@ -323,6 +330,7 @@ function* indexArticle(source: string, settings: ResearchArticleOptions): Genera
     documentId,
     pages: Object.freeze(pages),
     headings: Object.freeze(headings),
+    definitions: Object.freeze(references),
     headingForAnchor,
     pageForAnchor: (anchor) => headingForAnchor(anchor)?.page,
     pageForOffset(offset) {

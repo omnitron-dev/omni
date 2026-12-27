@@ -163,6 +163,15 @@ export class LiveEditService extends EventEmitter {
     return row && asDocument(row);
   }
 
+  /** Cursor movement needs the current identity, never the entire chapter. */
+  async getDocumentVersion(docId: string): Promise<Pick<DocumentState, 'revision' | 'hash'> | undefined> {
+    if (!validPath(docId)) throw new Error('Invalid canonical document path');
+    const db = await this.connection();
+    const row = await db.selectFrom('lumen_documents').select(['revision', 'hash'])
+      .where('corpus', '=', this.options!.corpusId).where('path', '=', docId).executeTakeFirst();
+    return row && { revision: Number(row.revision), hash: row.hash };
+  }
+
   /** Check size in the same snapshot before loading any document content. */
   async readCorpus(limits: { maxEntries?: number; maxBytes?: number } = {}): Promise<DocumentState[]> {
     const maxEntries = bounded(limits.maxEntries, MAX_CORPUS_ENTRIES, MAX_CORPUS_ENTRIES, 'maxEntries');

@@ -19,15 +19,25 @@ import type { SxProps, Theme } from '@mui/material/styles';
 import type { ResearchWidgets, ResearchLabels } from '../research/document.js';
 import { researchLimits } from '../research/parse.js';
 import { researchExtensions, ResearchViewContext } from './extensions.js';
-import { blockSource, editorSource, hydrateSource, snapshot, type ResearchSnapshot } from './source.js';
+import {
+  blockSource,
+  editorSource,
+  forEachEditorBlock,
+  hydrateSource,
+  snapshot,
+  type ResearchSnapshot,
+} from './source.js';
 import type { ResearchCollaboration, ResearchEdit } from './collaboration.js';
 import { isRemote, remoteTransaction, visualEdit } from './visual-sync.js';
+import { PeerCursors } from './peer-cursors.js';
 import { currentBlock, findBlock, runBlockAction } from './block-commands.js';
 import { BlockControls } from './block-controls.js';
 import { ResearchMathContext, type ResearchMathOptions } from './math-node.js';
 import './editor.css';
 
 export const defaultResearchEditorLabels = {
+  authors: 'Coauthors in this section',
+  author: (number: number) => 'Author ' + number,
   editor: 'Research document',
   insert: 'Insert block',
   search: 'Find a block',
@@ -80,6 +90,11 @@ export interface ResearchEditorProps {
   initialSource: string;
   /** Bound by CollaborativeResearchEditor. Keep initialSource in sync with the session snapshot. */
   collaboration?: ResearchCollaboration;
+  /** Window coordinates in the exact session source. Omit to edit the entire document. */
+  sourceOffset?: number;
+  /** A new request focuses the block containing this fragment-local Markdown offset. */
+  focusRequest?: { readonly offset: number };
+  acceptWindowEdit?: (next: string, source: string, from: number) => boolean;
   onChange?: (snapshot: ResearchSnapshot) => void;
   ref?: Ref<ResearchEditorHandle>;
   readOnly?: boolean;
@@ -102,9 +117,24 @@ const filterInsertions = createFilterOptions<ResearchInsertion>({
 });
 const noWidgets: ResearchWidgets = Object.freeze({});
 const noInsertions: readonly ResearchInsertion[] = [];
+function matchesWindow(source: string, fragment: string, offset?: number) {
+  return offset === undefined
+    ? source === fragment
+    : Number.isSafeInteger(offset) &&
+        offset >= 0 &&
+        source.startsWith(fragment, offset) &&
+        offset + fragment.length <= source.length;
+}
+
+function shiftEdit(edit: ResearchEdit, by: number): ResearchEdit {
+  return by ? { from: edit.from + by, to: edit.to + by, patch: edit.patch } : edit;
+}
 export function ResearchEditor({
   initialSource,
   collaboration,
+  sourceOffset,
+  focusRequest,
+  acceptWindowEdit,
   onChange,
   ref,
   readOnly = false,
@@ -122,6 +152,8 @@ export function ResearchEditor({
   const labels = useMemo(() => ({ ...defaultResearchEditorLabels, ...overrides }), [overrides]);
   const workspace = useRef<HTMLDivElement>(null);
   const notify = useRef(onChange);
+  const windowRef = useRef({ sourceOffset, acceptWindowEdit, initialSource });
+  windowRef.current = { sourceOffset, acceptWindowEdit, initialSource };
   const remote = useRef<ResearchEdit | undefined>(undefined);
   const staleDialog = useRef(false);
   notify.current = onChange;
@@ -139,7 +171,13 @@ export function ResearchEditor({
             ? (tr) => {
                 if (isRemote(tr)) return true;
                 const edit = visualEdit(tr);
-                return !edit || collaboration.canEdit(edit, editorSource(tr.before));
+                if (!edit) return true;
+                const { sourceOffset: start, acceptWindowEdit: guard } = windowRef.current;
+                const source = collaboration.getSnapshot().source;
+                const before = editorSource(tr.before);
+                if (source === undefined || !matchesWindow(source, before, start)) return false;
+                if (guard && !guard(editorSource(tr.doc), source, start ?? 0)) return false;
+                return collaboration.canEdit(shiftEdit(edit, start ?? 0), source);
               }
             : undefined,
         },
@@ -187,7 +225,16 @@ export function ResearchEditor({
       if (isRemote(transaction)) return;
       if (collaboration) {
         const edit = visualEdit(transaction);
-        if (edit && !collaboration.edit(edit, editorSource(transaction.before))) return;
+        if (edit) {
+          const source = collaboration.getSnapshot().source;
+          const offset = windowRef.current.sourceOffset;
+          if (
+            source === undefined ||
+            !matchesWindow(source, editorSource(transaction.before), offset) ||
+            !collaboration.edit(shiftEdit(edit, offset ?? 0), source)
+          )
+            return;
+        }
       }
       setInvalid('');
       notify.current?.(snapshot(e.state.doc));
@@ -195,8 +242,13 @@ export function ResearchEditor({
   });
   useLayoutEffect(
     () =>
-      collaboration?.observeRemoteEdit((edit) => {
-        remote.current = edit;
+      collaboration?.observeRemoteEdit((edit, old) => {
+        const { sourceOffset: offset, initialSource: before } = windowRef.current;
+        const start = offset ?? 0;
+        remote.current =
+          matchesWindow(old, before, offset) && edit.from >= start && edit.to <= start + before.length
+            ? shiftEdit(edit, -start)
+            : undefined;
       }),
     [collaboration]
   );
@@ -212,7 +264,24 @@ export function ResearchEditor({
     }
     editor.view.dispatch(change);
     if (editorSource(editor.state.doc) !== initialSource) throw Error('Visual update was refused');
-  }, [collaboration, editor, initialSource, dialog, labels.stale]);
+  }, [collaboration, editor, initialSource, sourceOffset, dialog, labels.stale]);
+  useLayoutEffect(() => {
+    if (!editor || editor.isDestroyed || !focusRequest) return;
+    const { state, view } = editor;
+    const { offset } = focusRequest;
+    if (!Number.isSafeInteger(offset) || offset < 0) return;
+    let end = 0;
+    let target: number | undefined;
+    forEachEditorBlock(state.doc, (_node, pos, prefix, raw) => {
+      const start = end + prefix.length;
+      end = start + raw.length;
+      if (offset >= start && offset < end) target = pos + 1;
+    });
+    if (target === undefined) return;
+    const selection = TextSelection.near(state.doc.resolve(target), 1);
+    view.dispatch(state.tr.setSelection(selection).setMeta('addToHistory', false).scrollIntoView());
+    view.focus();
+  }, [editor, focusRequest]);
   useImperativeHandle(
     ref,
     () => ({
@@ -329,7 +398,11 @@ export function ResearchEditor({
     if (!editor?.isEditable) return;
     const block = id ? findBlock(editor.state.doc, id) : currentBlock(editor);
     if (!block) return;
-    setDialog({ kind: 'block', pos: block.pos, text: blockSource(editor.state.doc.child(block.index).toJSON()) });
+    setDialog({
+      kind: 'block',
+      pos: block.pos,
+      text: blockSource(editor.state.doc.child(block.index).toJSON(), editor.schema),
+    });
   }
   function applyDialog(text: string) {
     if (!editor?.isEditable || !dialog || staleDialog.current) return;
@@ -429,6 +502,16 @@ export function ResearchEditor({
         })}
       </div>
       <p className="prism-science__hint">{labels.hint}</p>
+      {collaboration && editor && (
+        <PeerCursors
+          editor={editor}
+          session={collaboration}
+          source={initialSource}
+          offset={sourceOffset ?? 0}
+          label={labels.author}
+          title={labels.authors}
+        />
+      )}
       {invalid && !dialog && <p role="alert">{invalid}</p>}
       <div
         ref={workspace}

@@ -46,3 +46,4 @@ export {
   type ResearchDraftStore,
 } from './drafts.js';
 export type { DraftStatus } from './draft-journal.js';
+export type { ResearchSelection, ResearchLiveSelection, ResearchPeerSelection, ResearchLivePeer } from './presence.js';

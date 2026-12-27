@@ -316,7 +316,7 @@ Documents cannot import code or grant permissions. Host applications register wi
 
 In the research editor, press the arrow key toward an adjacent inline equation to edit it from that side. Escape commits the latest formula edit and returns the caret to the text following the equation. Opening and closing a formula without an edit preserves its original TeX spelling. Editable previews use the rendered symbols in their accessible names and expose the original TeX as their accessible descriptions.
 
-### Reading a long article
+### Reading and editing a long article
 
 Give `createResearchArticleAsync` the Markdown the reader is authorized to see.
 It indexes headings and page boundaries, then `ResearchArticle` mounts one page at
@@ -340,6 +340,16 @@ changes. The index accepts up to 8,388,608 UTF-16 units. Each parse still
 has a 262,144-unit ceiling. An indivisible block over the limit fails explicitly.
 See [article navigation and limits](src/components/research/ARTICLES.md) for
 controlled pages, duplicate headings, link definitions and quote restoration.
+
+For authors, `CollaborativeResearchEditor` automatically opens a bounded
+TipTap window above the single-document limit. Choose a section from the
+outline or move one page at a time. A section jump targets its source
+position, including when two headings have the same title. Edits use the
+original document's UTF-16 offsets. Tables spanning pages expose individual
+Markdown cells under a shared read-only header. Use **Edit source** to
+change table structure, reference definitions or several pages at once.
+See [visual editing windows](src/components/research-editor/WINDOWS.md)
+for validation, navigation and delivery guarantees.
 
 ### Collaborative TipTap editing over Netron
 
@@ -394,8 +404,8 @@ listener. The service sends a wake-up without text or document paths.
   `session.synchronize()` to send edits, and call `detach()` when finished.
 - Choose `initialMode="source"` or `initialMode="preview"` for a different
   opening view. Pass visual editor settings in `editor` and translations
-  in `labels`. Above the visual parser limit of 262,144 UTF-16 units, the
-  editor offers source editing and the paged reader.
+  in `labels`. Use `articleLabels` for page controls and section search.
+  Large documents support visual windows, full source and paged preview.
 - Simultaneous insertions at the same position follow commit order. Disjoint
   edits rebase in source order. Overlaps require a human merge. A newer
   server revision requires another review. Stale block dialogs cannot
@@ -418,6 +428,38 @@ listener. The service sends a wake-up without text or document paths.
   `mapQuote` for the adjacent revisions. Invalidate quotes if the committed
   chain breaks or the mapping returns `undefined`. Save only authorized
   content. A secure browser context is required for Web Crypto.
+
+### Coauthor cursors and selections
+
+The visual editor shares a caret while it has focus. Each active coauthor in
+the current window has a color, a local number and a marker at the moving
+end of the selection. The highlight preserves selection direction. Override
+`editor.labels.authors` and `editor.labels.author` to localize the legend.
+Labels identify a subscription in this view and are independent of account
+names. Another tab of the same account is excluded.
+
+The default Netron transport coalesces pointer movement over 50 ms and
+keeps one request in flight. Losing focus, leaving visual mode or going
+offline clears sharing. Unsaved edits stay private. After acknowledgement
+the editor announces its current position on the confirmed revision.
+Positions come from verified Markdown spans. Opaque syntax and transformed
+text without an exact position are skipped. A remote decoration never
+becomes part of the article, undo history or an offline draft.
+
+For a custom editor use absolute UTF-16 offsets in the unmodified source.
+The transport supplies the revision and hash. For a React view, subscribe
+with `useSyncExternalStore(session.subscribePeerSelections, session.getPeerSelections)`.
+
+```ts
+const { source } = session.getSnapshot();
+if (source !== undefined) session.updateSelection({ anchor, head }, source);
+// On blur
+session.updateSelection(null);
+```
+
+Route all participants editing one document to the same Netron service
+instance. See [selection delivery and access](../titan-lumen/README.md#show-other-editors-selections)
+for the server contract.
 
 ### Reviewing changes to a research document
 

@@ -1,6 +1,6 @@
 {
   "name": "@omnitron-dev/titan-events",
-  "version": "0.4.40",
+  "version": "0.4.41",
   "description": "Event bus module for Titan framework with decorators, validation, and scheduling",
   "author": "LuxQuant",
   "license": "MIT",

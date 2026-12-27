@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.41] - 2026-12-27
+
 ### Added
 
 - Operators can rehearse an additive PostgreSQL migration with an incumbent, a candidate and a compatible return release. Xec verifies the three releases, the independent data owner and the results of a full and an interrupted rehearsal before accepting a deployment review.

@@ -5,9 +5,8 @@ import { DashboardBlock } from '@omnitron-dev/prism/blocks';
 import { Alert } from '@omnitron-dev/prism/components/alert';
 import { Skeleton } from '@omnitron-dev/prism/components/skeleton';
 import { Tabs, TabPanel } from '@omnitron-dev/prism/components/tabs';
-import { Table, type TableColumn } from '@omnitron-dev/prism/components/table';
-import type { ProcessInfoDto, SubProcessInfoDto, AppDiagnosticsDto } from '@omnitron-dev/omnitron/dto/services';
-import { RestartIcon, StopIcon, PlayIcon, RefreshIcon } from 'src/assets/icons';
+import type { ProcessInfoDto, AppDiagnosticsDto } from '@omnitron-dev/omnitron/dto/services';
+import { RefreshIcon } from 'src/assets/icons';
 import { Can, useAccess } from 'src/auth/access';
 import { AppHealth } from 'src/components/app-health';
 import { Breadcrumbs } from 'src/components/page-breadcrumbs';
@@ -17,62 +16,60 @@ import { appHref, useWorkspace, workspaceHref } from 'src/routes/workspace';
 import { useProjectStore } from 'src/stores/project.store';
 import { measuredProcess, qualifiedAppHandle } from 'src/utils/app-address';
 import { statusColor } from 'src/utils/constants';
-import { formatUptime } from 'src/utils/formatters';
-import { formatBytes, formatCpu } from 'src/utils/metric-series';
+import { formatBytes } from 'src/utils/metric-series';
+import { cpu, memory, restarts, running, uptime } from 'src/utils/process-readings';
 import { ApplicationLogs } from './logs';
-import { ApplicationMetrics, ApplicationStats } from './metrics';
+import { ApplicationMetrics } from './metrics';
+import { ProcessTopology, WorkerPools } from './process-topology';
+import { commands, useApplicationCommands } from './use-application-commands';
 
-function OverviewTab({ app, diagnostics }: { app: ProcessInfoDto; diagnostics: AppDiagnosticsDto | null }) {
+function OverviewTab({ app, diagnostics, onLogs }: {
+  app: ProcessInfoDto;
+  diagnostics: AppDiagnosticsDto | null;
+  onLogs?: () => void;
+}) {
   const measured = measuredProcess(app, diagnostics);
-  const memory = diagnostics?.memory;
-  const heap = memory && memory.heapTotal > 0 ? Math.round(memory.heapUsed / memory.heapTotal * 100) : null;
+  const sample = running(app) ? diagnostics?.memory : null;
+  const heap = sample && sample.heapTotal > 0 && sample.heapUsed >= 0 && sample.heapUsed <= sample.heapTotal
+    ? Math.round(sample.heapUsed / sample.heapTotal * 100) : null;
   const exit = diagnostics?.lastExit;
   const services = diagnostics?.children?.filter(child => child.serviceName) ?? [];
-  const columns: TableColumn<SubProcessInfoDto>[] = [
-    { id: 'name', label: 'Process', rowHeader: true },
-    { id: 'status', label: 'Status', render: proc =>
-      <Chip label={proc.status} size="small" color={statusColor(proc.status)} variant="outlined" /> },
-    { id: 'type', label: 'Type' },
-    { id: 'instances', label: 'Instances', align: 'right', render: proc =>
-      proc.declaredInstances ? `${proc.instances}/${proc.declaredInstances}` : proc.instances ?? '—' },
-    { id: 'pid', label: 'PID', align: 'right', render: proc => proc.pid ?? '—' },
-    { id: 'uptime', label: 'Uptime', render: proc => formatUptime(proc.uptime) },
-    { id: 'cpu', label: 'CPU', align: 'right', render: proc => formatCpu(proc.cpu) },
-    { id: 'memory', label: 'Memory', align: 'right', render: proc => formatBytes(proc.memory) },
-    { id: 'restarts', label: 'Restarts', align: 'right', render: proc => proc.restarts ?? '—' },
-  ];
+  const stats = [
+    ['CPU', cpu(app)], ['Memory', memory(app)], ['Uptime', uptime(app)],
+    ['Restarts', restarts(app)], ['Instances', app.instances ?? '—'],
+  ] as const;
   const heading = { header: { headingComponent: 'h2' as const } };
 
   return <>
-    {exit && <Alert variant="outlined" severity={exit.expected ? 'info' : 'error'}>
+    {exit && <Alert variant="outlined" severity={exit.expected ? 'info' : 'error'}
+      action={onLogs && <Button onClick={onLogs}>View logs</Button>}>
       {exit.expected ? 'Process stopped' : 'Unexpected exit'} · {new Date(exit.atIso).toLocaleString()}
       {exit.signal && ` · ${exit.signal}`}{exit.code !== null && ` · exit code ${exit.code}`}
     </Alert>}
-    <ApplicationStats stats={[
-      { label: 'CPU', value: formatCpu(app.cpu) },
-      { label: 'Memory', value: formatBytes(app.memory) },
-      { label: 'Uptime', value: formatUptime(app.uptime) },
-      { label: 'Restarts', value: app.restarts >= 0 ? app.restarts : '—' },
-      { label: 'Instances', value: app.instances },
-    ]} />
-    {memory && heap !== null && (
+    <Box component="dl" aria-label="Application readings" sx={{
+      display: 'grid', gridTemplateColumns: { xs: 'repeat(2, minmax(0, 1fr))', sm: 'repeat(5, minmax(0, 1fr))' },
+      gap: 1, m: 0, px: 1.5, py: 1, borderRadius: 1, bgcolor: 'action.hover',
+    }}>
+      {stats.map(([label, value]) => <Box key={label}>
+        <Typography component="dt" variant="caption" color="text.secondary">{label}</Typography>
+        <Typography component="dd" variant="subtitle1" sx={{ m: 0, overflowWrap: 'anywhere', fontVariantNumeric: 'tabular-nums' }}>
+          {value}
+        </Typography>
+      </Box>)}
+    </Box>
+    {sample && heap !== null && (
       <Stack spacing={0.75}>
         <Typography variant="body2">
-          Heap{measured && ` of ${measured.name}`} · {formatBytes(memory.heapUsed)} / {formatBytes(memory.heapTotal)} · {heap}%
+          Heap{measured && ` of ${measured.name}`} · {formatBytes(sample.heapUsed)} / {formatBytes(sample.heapTotal)} · {heap}%
         </Typography>
         <LinearProgress variant="determinate" value={heap} aria-label="Heap usage" />
         <Typography variant="caption" color="text.secondary">
-          RSS {formatBytes(memory.rss)} · External {formatBytes(memory.external)}
+          RSS {formatBytes(sample.rss)} · External {formatBytes(sample.external)}
         </Typography>
       </Stack>
     )}
-    {!!app.processes?.length && (
-      <Box component="section" aria-label="Process topology">
-        <Typography component="h2" variant="subtitle1" sx={{ mb: 1 }}>Processes</Typography>
-        <Table columns={columns} data={app.processes} rowKey="name" dense scrollLabel="Process topology"
-          aria-label="Processes" sx={{ '& td, & th': { whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' } }} />
-      </Box>
-    )}
+    <ProcessTopology app={app} />
+    {!!diagnostics?.pools?.length && <WorkerPools pools={diagnostics.pools} />}
     <Grid container spacing={2}>
       <Grid size={{ xs: 12, md: services.length ? 6 : 12 }}>
         <DashboardBlock title="Runtime" variant="outlined" size="small" slotProps={heading}>
@@ -83,7 +80,7 @@ function OverviewTab({ app, diagnostics }: { app: ProcessInfoDto; diagnostics: A
             <InfoRow label="Port" value={app.port ?? '—'} />
             <InfoRow label="Critical" value={app.critical ? 'Yes' : 'No'} />
             {app.generation && <InfoRow label="Generation" value={app.generation} />}
-            {measured && memory && <InfoRow label={`RSS of ${measured.name}`} value={formatBytes(memory.rss)} />}
+            {measured && sample && <InfoRow label={`RSS of ${measured.name}`} value={formatBytes(sample.rss)} />}
           </Box>
         </DashboardBlock>
       </Grid>
@@ -113,7 +110,8 @@ function InfoRow({ label, value }: { label: string; value: string | number }) {
 export default function AppDetailPage() {
   const { name = '', project: routeProject } = useParams();
   const { project, stack } = useWorkspace();
-  const { snapshot } = useAccess();
+  const { can, snapshot } = useAccess();
+  if (!can('OmnitronDaemon.getApp')) return <Alert severity="info">Application details are unavailable with your current access.</Alert>;
   if (routeProject && (!project || !stack || name.includes('/'))) {
     return <Alert severity="warning">Invalid project application address.</Alert>;
   }
@@ -122,8 +120,6 @@ export default function AppDetailPage() {
 
 function AppDetail({ name, project, stack }: { name: string; project: string | null; stack: string | null }) {
   const { can } = useAccess();
-  const [error, setError] = useState<string | null>(null);
-  const [actionLoading, setActionLoading] = useState(false);
   const [params, setParams] = useSearchParams();
   const selectedTab = params.get('tab');
   const setTab = (value: string) => {
@@ -154,7 +150,10 @@ function AppDetail({ name, project, stack }: { name: string; project: string | n
     if (info.name !== name) throw new Error('The controller did not return this exact process handle.');
     return info;
   }, { intervalMs: 5_000, resourceKey: JSON.stringify([project, stack, name, Boolean(inventory), exact]) });
-  const app = process.error ? null : process.data;
+  const app = process.error !== null ? null : process.data;
+  const lifecycle = useApplicationCommands(project, process.refresh, !app);
+  const target = app && { key: app.name, status: app.status, remote: false, stack };
+  const error = target && lifecycle.error(target);
 
   const canReadLogs = can('OmnitronLogs.streamLogs');
   const canReadMetrics = can('OmnitronDaemon.getMetrics');
@@ -185,27 +184,7 @@ function AppDetail({ name, project, stack }: { name: string; project: string | n
     setHealthRefresh(value => value + 1);
     return process.refresh();
   };
-  const handleAction = async (action: 'start' | 'stop' | 'restart') => {
-    if (!qualifiedAppHandle(daemonName)) return;
-    setActionLoading(true);
-    setError(null);
-    try {
-      if (action === 'start') await daemon.startApp({ name: daemonName });
-      else if (action === 'stop') {
-        const result = await daemon.stopApp({ name: daemonName });
-        if (!result.success) {
-          setError(`Failed to stop "${name}": ${result.error ?? 'the daemon reported failure'}`);
-          return;
-        }
-      } else await daemon.restartApp({ name: daemonName });
-      await refresh();
-    } catch (err) {
-      setError(`Could not confirm ${action} for "${name}". Check the process before retrying. ${err instanceof Error ? err.message : ''}`);
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
+  const openLogs = canReadLogs ? () => { focusLogs.current = true; setTab('logs'); } : undefined;
   const isStopped = app?.status === 'stopped' || app?.status === 'crashed' || app?.status === 'errored';
   return (
     <Stack ref={root} spacing={2} sx={{ minWidth: 0 }}>
@@ -215,26 +194,14 @@ function AppDetail({ name, project, stack }: { name: string; project: string | n
           ...(project ? [{ name: 'Applications', ...(can('OmnitronProject.getProjectApps') && { href: workspaceHref({ project, stack }, '/apps') }) }] : []),
           { name: name.split('/').at(-1) ?? name },
         ]}
-        action={app && (
+        action={app && target && (
           <Stack direction="row" spacing={1} useFlexGap sx={{ alignItems: 'center' }}>
             <Chip label={app.status} color={statusColor(app.status)} variant="outlined" size="small" />
-            {!qualifiedAppHandle(daemonName) ? null : isStopped ? (
-              <Can permission="OmnitronDaemon.startApp">
-                <Button variant="outlined" color="success" size="small" startIcon={<PlayIcon />} disabled={actionLoading}
-                  onClick={() => handleAction('start')}>Start</Button>
-              </Can>
-            ) : (
-              <>
-                <Can permission="OmnitronDaemon.restartApp">
-                  <Button variant="outlined" color="warning" size="small" startIcon={<RestartIcon />} disabled={actionLoading}
-                    onClick={() => handleAction('restart')}>Restart</Button>
-                </Can>
-                <Can permission="OmnitronDaemon.stopApp">
-                  <Button variant="outlined" color="error" size="small" startIcon={<StopIcon />} disabled={actionLoading}
-                    onClick={() => handleAction('stop')}>Stop</Button>
-                </Can>
-              </>
-            )}
+            {lifecycle.allowed(target).map(command => {
+              const { Icon, color, label } = commands[command];
+              return <Button key={command} variant="outlined" color={color} size="small" startIcon={<Icon />}
+                disabled={lifecycle.busy(target)} onClick={() => void lifecycle.run(target, command)}>{label}</Button>;
+            })}
             {tab === 'overview' && <IconButton data-console-command="refresh" onClick={refresh} size="small" aria-label="Refresh application">
               <RefreshIcon />
             </IconButton>}
@@ -244,7 +211,8 @@ function AppDetail({ name, project, stack }: { name: string; project: string | n
       {app && !project && <Alert severity="info" variant="outlined">
         {app.workspace === null ? 'This controller process has no registered local stack.' : 'This controller does not report a project for this handle.'}
       </Alert>}
-      {error && <Alert closable severity="error" variant="outlined" onClose={() => setError(null)}>{error}</Alert>}
+      {target && error && <Alert closable severity="error" variant="outlined" sx={{ overflowWrap: 'anywhere' }}
+        onClose={() => lifecycle.dismiss(target)}>{error}</Alert>}
       {process.loading ? <Skeleton height={180} variant="rounded" /> : !app ? (
         <Alert severity="warning" variant="outlined" action={
           <Button data-console-command="refresh" onClick={() => void process.refresh()}>Retry</Button>
@@ -256,7 +224,7 @@ function AppDetail({ name, project, stack }: { name: string; project: string | n
             {tab === 'overview' && <Stack spacing={2}>
               {!isStopped && <Can permission="OmnitronDaemon.getHealth">
                 <AppHealth key={launch} appName={app.name} generation={app.generation} refreshToken={healthRefresh}
-                  onLogs={canReadLogs ? () => { focusLogs.current = true; setTab('logs'); } : undefined} />
+                  onLogs={openLogs} />
               </Can>}
               {inspect && !diag.loading && !diag.data && <Alert variant="outlined" severity="warning" action={
                 <Button onClick={() => void diag.refresh()}>Retry</Button>
@@ -264,7 +232,7 @@ function AppDetail({ name, project, stack }: { name: string; project: string | n
               {inspect && diag.data && diag.error && <Alert severity="warning" variant="outlined">
                 Diagnostics refresh failed. Showing the last inspection. {diag.error}
               </Alert>}
-              <OverviewTab app={app} diagnostics={inspect ? diag.data : null} />
+              <OverviewTab key={launch} app={app} diagnostics={inspect ? diag.data : null} onLogs={isStopped ? openLogs : undefined} />
             </Stack>}
           </TabPanel>
           {canReadLogs && <TabPanel value="logs" label="Logs">

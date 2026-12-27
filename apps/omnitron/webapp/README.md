@@ -34,6 +34,22 @@ from its runtime handle. Check the displayed handle before restarting.
 Use **Retry** if a refresh fails. The last readings stay visible with
 commands disabled until a successful read. Loss of read access clears them.
 
+### Diagnose a local application
+
+Open an application and check **Overview**. An online application can have
+a failed child or a pool with fewer or more workers than declared. Under
+**Processes**, choose **Needs attention** to isolate these rows. The two
+numbers beside a process are its reported and declared instance counts.
+An unavailable reading appears as a dash. A stopped process can still
+have a restart count and a last PID.
+
+A pool row shows one representative PID and its uptime. With inspection
+access, expand **Worker pools** to check each worker's process ID, PID and
+uptime. The memory reading there covers the whole pool. The two lists
+come from separate observations, so use **Refresh application** if their
+counts differ. After an unexpected exit, **View logs** opens the log tab
+for the same runtime handle when your account can read it.
+
 ### Inspect stacks
 
 Open **Stacks** with a project selected. Search by stack name, application,

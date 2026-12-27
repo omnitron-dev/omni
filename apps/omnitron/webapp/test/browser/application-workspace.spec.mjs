@@ -300,6 +300,46 @@ test('a remote topology placement opens only its own registry log stream', async
   expect(calls.filter(c => c.method === 'OmnitronLogs.streamLogs' && c.arg.app === 'alpha/deployed/api' && !c.arg.nodeId)).toEqual([]);
 });
 
+test('process topology keeps replica drift and individual worker readings accessible on a phone', async ({ page, context, url }) => {
+  const name = 'long-transform-worker-pool-for-recording-uploads';
+  const http = { name: 'http', type: 'server', status: 'online', pid: 303, uptime: 3000,
+    cpu: 0, memory: 0, instances: 1, declaredInstances: 1, restarts: 0 };
+  const local = { ...processes[2], processes: [http,
+    { ...http, type: 'worker', name, pid: 411, declaredInstances: 3, restarts: null }] };
+  const processId = 'transform-worker-9da60b44-aaa7-44c1-bebe-cdd844dc859a';
+  await setup(context, ['OmnitronDaemon.getApp', 'OmnitronDaemon.inspect'], {
+    'OmnitronDaemon.getApp': () => local,
+    'OmnitronDaemon.inspect': () => ({ name: local.name, pid: local.pid, status: local.status, children: [],
+      pools: [{ name, declaredInstances: 3, workers: [{ pid: 411, processId, uptimeSeconds: 17 }] }] }),
+  });
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(url + resource);
+  const table = page.getByRole('table', { name: 'Processes', exact: true });
+  await expect(table.getByRole('columnheader')).toHaveCount(4);
+  await page.setViewportSize({ width: 320, height: 800 });
+  await expect(table.getByRole('columnheader')).toHaveCount(2);
+  const filter = page.getByRole('button', { name: 'Needs attention (1)' });
+  await filter.press('Enter');
+  await expect(filter).toHaveAttribute('aria-pressed', 'true');
+  await expect(table.getByRole('rowheader')).toHaveCount(1);
+  const viewport = page.getByRole('region', { name: 'Process topology' });
+  await viewport.press('Home');
+  const row = table.getByRole('row', { name: /Below target/ });
+  await expect(row).toBeFocused();
+  await expect(row).toContainText('PID 411');
+  await page.keyboard.press('Escape');
+  await expect(viewport).toBeFocused();
+  const disclosure = page.getByRole('button', { name: name + ' · 1 reported / 3 declared' });
+  await disclosure.press('Enter');
+  await expect(disclosure).toHaveAttribute('aria-expanded', 'true');
+  const workers = page.getByRole('table', { name: 'Workers in ' + name });
+  await expect(workers.getByRole('rowheader', { name: processId + ' PID 411', exact: true })).toBeVisible();
+  await expect(workers.getByRole('cell', { name: '17s', exact: true })).toBeVisible();
+  for (const item of [page.getByRole('main'), viewport, workers]) {
+    expect(await item.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  }
+});
+
 test('readiness follows the current launch and sends keyboard focus to the scoped log tab', async ({ page, context, url }) => {
   const local = { ...processes[2], generation: 'launch-b' };
   let generation = 'launch-a';

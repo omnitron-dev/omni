@@ -7,8 +7,7 @@ import { useAccess } from 'src/auth/access';
 import { stackHref } from 'src/routes/workspace';
 import { qualifiedAppHandle, type ShownApp } from 'src/utils/app-address';
 import { statusColor } from 'src/utils/constants';
-import { formatUptime } from 'src/utils/formatters';
-import { formatBytes, formatCpu } from 'src/utils/metric-series';
+import { cpu, memory, restarts, running, uptime } from 'src/utils/process-readings';
 import { ApplicationHealthStatus } from './stack-health-status';
 import { ApplicationLink, applicationDestination } from './application-link';
 
@@ -19,13 +18,6 @@ function attention(app: ShownApp) {
     app.status === 'unknown' || app.health === 'unhealthy' || app.health === 'degraded';
 }
 
-// A stopped deployment can carry placeholder zeros even when no process exists.
-const running = (app: ShownApp) => app.status === 'online' || (app.status === 'degraded' && !!app.instances);
-const cpu = (app: ShownApp) => formatCpu(running(app) ? app.cpu : null);
-const memory = (app: ShownApp) => formatBytes(running(app) ? app.memory : null);
-const uptime = (app: ShownApp) => running(app) ? formatUptime(app.uptime) : '—';
-const restarts = (app: ShownApp) =>
-  Number.isFinite(app.restarts) && (app.restarts > 0 || (running(app) && app.restarts === 0)) ? app.restarts : '—';
 const scope = (app: ShownApp) => app.workspace
   ? app.workspace.project + '/' + app.workspace.stack
   : app.stackType ? app.stack : app.key.split('/').slice(0, -1).join('/');

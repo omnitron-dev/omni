@@ -18,9 +18,9 @@ import { verifiedSize } from './revisions.js';
 import { validateReport, type ResearchReviewAnalytics } from './review-analytics.js';
 import {
   validateOverview,
-  overviewFilter,
+  overviewRequest,
   type ResearchReviewOverview,
-  type ResearchReviewOverviewFilter,
+  type ResearchReviewOverviewRequest,
 } from './review-overview.js';
 import type { ResearchSignal, ResearchSubscription } from './live-transport.js';
 import { branchOf, type ResearchReviewBranch, type ResearchWorkflowBranch } from './review-branch.js';
@@ -158,7 +158,7 @@ export type ResearchReviewerProposal =
   | { success: false; unavailable: true };
 export interface ResearchWorkflowTransport {
   getLiveReviewOverview?(
-    input: ResearchReviewOverviewFilter & { subscriptionId?: string }
+    input: ResearchReviewOverviewRequest & { subscriptionId?: string }
   ): Promise<ResearchReviewOverview>;
   watchReviewOverview?(signal: (event: ResearchSignal, subscriptionId?: string) => void): ResearchSubscription;
   getLiveReviewAnalytics?(input: { docId: string; beforeVersion?: number }): Promise<ResearchReviewAnalytics>;
@@ -392,11 +392,11 @@ export class ResearchWorkflow extends ReviewChannel<ResearchWorkflowTransport> {
   watchOverview(signal: (event: ResearchSignal, subscriptionId?: string) => void) {
     return this.rpc.watchReviewOverview?.(signal);
   }
-  async overview(filter: ResearchReviewOverviewFilter = {}, subscriptionId?: string): Promise<ResearchReviewOverview> {
+  async overview(filter: ResearchReviewOverviewRequest = {}, subscriptionId?: string): Promise<ResearchReviewOverview> {
     const { workflow: flow, workflowError } = this.current();
     const load = this.rpc.getLiveReviewOverview;
     check(flow?.reviewTools?.overview && !workflowError && load);
-    const query = overviewFilter(filter);
+    const query = overviewRequest(filter);
     // Losing report access alone must not revoke the editing session. A
     // different article's submission can also race this document's refresh.
     const result = await load.call(this.rpc, { ...query, ...(subscriptionId !== undefined && { subscriptionId }) });

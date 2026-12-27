@@ -4,7 +4,8 @@ import { useId, useState, useMemo, useSyncExternalStore, useEffect } from 'react
 import { Box, Button, Stack, ToggleButton, ToggleButtonGroup, Typography } from '@mui/material';
 import { ReviewOverviewFeed } from './review-overview-feed.js';
 import { ReviewFilters, reportLabels } from './review-filters.js';
-import { allReviews } from './review-period.js';
+import { allReviews, chartFilter } from './review-period.js';
+import { ReviewTrends, trendLabels, type ExplorerControls, type ReviewDestination } from './review-trends.js';
 import { downloadReport } from './review-export.js';
 import { branchLabels, branchSummary } from './review-branch.js';
 import { reviewMetrics, type ResearchReviewAnalytics } from './review-analytics.js';
@@ -13,6 +14,7 @@ import type { ResearchReviewOverview } from './review-overview.js';
 import type { ResearchWorkflow } from './workflow.js';
 
 export const analyticsLabels = {
+  ...trendLabels,
   ...reportLabels,
   scope: 'Report scope',
   currentDocument: 'This document',
@@ -113,9 +115,11 @@ function DecisionMetrics({ m, l }: { m: Omit<ReturnType<typeof reviewMetrics>, '
 
 export function ResearchReviewDashboard({
   report: m,
+  controls,
   labels,
 }: {
   report: ResearchReviewOverview;
+  controls?: ExplorerControls;
   labels?: Partial<Labels>;
 }) {
   const l = { ...defaults, ...labels };
@@ -141,6 +145,7 @@ export function ResearchReviewDashboard({
         </Typography>
       </Stack>
       {!!m.pendingVotes && <Typography variant="caption">{l.activeVotes(m.pendingVotes)}</Typography>}
+      {(m.trend || m.comparison || controls) && <ReviewTrends report={m} labels={l} controls={controls} />}
       <DecisionMetrics m={{ ...m, approvals, decisions: approvals + m.changesRequested }} l={l} />
       {!!m.clockSkew && (
         <Typography variant="caption" color="warning.main">
@@ -273,6 +278,7 @@ export function ResearchReviewInsights({
 
 export function AnalyticsPanel({
   overview,
+  onDocument,
   api,
   labels: l,
   snapshot,
@@ -281,6 +287,7 @@ export function AnalyticsPanel({
   labels: Labels;
   snapshot: string;
   overview: boolean;
+  onDocument?: (target: ReviewDestination) => void;
 }) {
   const panel = useId();
   const [open, toggle] = useState(false);
@@ -310,7 +317,7 @@ export function AnalyticsPanel({
               </ToggleButtonGroup>
             )}
             {overview && all ? (
-              <Overview api={api} labels={l} />
+              <Overview api={api} labels={l} onDocument={onDocument} />
             ) : (
               <Pages api={api} labels={l} snapshot={snapshot} key={snapshot} />
             )}
@@ -321,9 +328,18 @@ export function AnalyticsPanel({
   );
 }
 
-function Overview({ api, labels: l }: { api: ResearchWorkflow; labels: Labels }) {
-  const feed = useMemo(() => new ReviewOverviewFeed(api), [api]);
-  const { status, page, live } = useSyncExternalStore(feed.subscribe, feed.snapshot, feed.snapshot);
+function Overview({
+  api,
+  labels: l,
+  onDocument,
+}: {
+  api: ResearchWorkflow;
+  labels: Labels;
+  onDocument?: (target: ReviewDestination) => void;
+}) {
+  const feed = useMemo(() => new ReviewOverviewFeed(api, {}, chartFilter), [api]);
+  const { status, page, live, scope } = useSyncExternalStore(feed.subscribe, feed.snapshot, feed.snapshot);
+  const [metric, setMetric] = useState<ExplorerControls['metric']>('rounds');
   useEffect(() => feed.connect(), [feed]);
   const [draft, setDraft] = useState(allReviews);
   const [applied, setApplied] = useState(allReviews);
@@ -360,7 +376,21 @@ function Overview({ api, labels: l }: { api: ResearchWorkflow; labels: Labels })
       {page && draft === applied && (
         <>
           {!page.rounds && <Typography variant="body2">{l.noRounds}</Typography>}
-          <ResearchReviewDashboard report={page} labels={l} />
+          <ResearchReviewDashboard
+            report={page}
+            labels={l}
+            controls={{
+              metric,
+              scope,
+              open: onDocument,
+              inspect: (query) => feed.inspect(query),
+              navigate: (forward) => feed.navigate(forward),
+              select: (key) => {
+                setMetric(key);
+                if (scope) feed.inspect({ ...scope, metric: key === 'rounds' ? undefined : key });
+              },
+            }}
+          />
         </>
       )}
       <Stack direction="row" useFlexGap sx={{ gap: 1, flexWrap: 'wrap' }}>

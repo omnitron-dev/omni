@@ -408,8 +408,9 @@ The workflow guide covers [conditional routes](src/components/research-editor/WO
 and [review analytics](src/components/research-editor/WORKFLOW.md#review-analytics)
 for one document or the [entire workspace](src/components/research-editor/WORKFLOW.md#compare-all-documents).
 Publishers can follow new decisions across documents through Netron,
-filter by submission dates and approval route, and export the visible
-summary as CSV or JSON.
+filter by submission dates and approval route, and
+[compare periods and open documents from a bar](src/components/research-editor/WORKFLOW.md#compare-periods-and-inspect-the-review-queue).
+CSV and JSON include both time series while keeping document details private.
 
 ```tsx
 import { WebSocketClient } from '@omnitron-dev/netron-browser/client/websocket';

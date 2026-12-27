@@ -6,6 +6,7 @@ import { ReviewDialog } from '../confirm-dialog/review-dialog.js';
 import { AssignmentForm, assignments, assignmentLabels, routeFor, type DecisionForm } from './assignment-form.js';
 import { branchSummary } from './review-branch.js';
 import { AnalyticsPanel, analyticsLabels } from './analytics-panel.js';
+import type { ReviewDestination } from './review-trends.js';
 import { sameDecision, approvals, threshold, templateOf } from './review-route.js';
 import { ReviewStages, stageLabels } from './review-stages.js';
 import { designLabels, newRoute } from './route-design.js';
@@ -100,6 +101,7 @@ const publication = (api: ResearchWorkflow) => api.published();
 type Request = { version?: number };
 export function WorkflowControl({
   suspended,
+  onDocument,
   api,
   flow,
   state,
@@ -109,6 +111,7 @@ export function WorkflowControl({
   onUnsaved,
 }: {
   suspended: boolean;
+  onDocument?: (target: ReviewDestination) => void;
   api: ResearchWorkflow;
   flow: ResearchWorkflowState;
   state: ResearchCollaborationState;
@@ -508,6 +511,7 @@ export function WorkflowControl({
                 key && (
                   <AnalyticsPanel
                     api={api}
+                    onDocument={!pending ? onDocument : undefined}
                     labels={l}
                     snapshot={key}
                     overview={!!flow.reviewTools.overview && api.supportsOverview}

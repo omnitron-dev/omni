@@ -191,6 +191,127 @@ async function reviewTabs(primary: number, peer: number, corpusId: string) {
 
 describe('Lumen push over native Netron WebSocket', () => {
   it.runIf(process.env.PRISM_CHROMIUM_PATH)(
+    'compares submission cohorts and opens the matching review across hosts',
+    async () => {
+      const a = await room({ workflow: 'committee' });
+      const author = { userId: 'alice', roles: ['staff', 'author'] };
+      const reviewer = { userId: 'bob', roles: ['staff', 'reviewer', 'science', 'copy'] };
+      const times = vi.spyOn(Date, 'now');
+      try {
+        const days = [1, 2, 1, 2, 0, 3, 1, 2, 1, 3, 2, 4, 3, 2];
+        for (const [index, count] of days.entries())
+          for (let i = 0; i < count; i++) {
+            const day = index + 1,
+              article = 'study-' + String(day).padStart(2, '0') + '-' + (i + 1) + '.md';
+            const at = new Date(2024, 0, day, 12, i).getTime();
+            times.mockReturnValue(at);
+            const document = { docId: article };
+            expect(
+              await a.live.applyEdit({ ...document, patch: seed, baseRevision: 0, baseHash: hash('') }, author)
+            ).toMatchObject({ success: true });
+            const policy = await a.live.getLiveWorkflow(document, author);
+            const base = { ...document, baseRevision: 1, baseHash: hash(seed) };
+            expect(
+              await a.live.writeLiveWorkflow(
+                {
+                  ...base,
+                  action: 'submit',
+                  operationId: 'submit-' + day + '-' + i,
+                  reviewPolicy: policy!.reviewPolicy!,
+                  version: 0,
+                  templateId: 'solo',
+                  reviewerIds: ['bob'],
+                },
+                author
+              )
+            ).toMatchObject({ success: true });
+            if (i === 0 && day > 10) continue;
+            times.mockReturnValue(at + (day > 7 ? 1 : 3) * 3600000);
+            expect(
+              await a.live.writeLiveWorkflow(
+                {
+                  ...base,
+                  action: (i + day) % 4 ? 'approve' : 'requestChanges',
+                  note: 'Review complete',
+                  operationId: 'vote-' + day + '-' + i,
+                  version: 1,
+                },
+                reviewer
+              )
+            ).toMatchObject({ success: true });
+          }
+      } finally {
+        times.mockRestore();
+      }
+      const b = await room({ workflow: 'committee', peer: a });
+      const { browser, tab, click, errors } = await reviewTabs(a.port, b.port, a.options.corpusId);
+      try {
+        const pat = await tab('pat', b.port);
+        await pat.setViewportSize({ width: 320, height: 760 });
+        await click(pat, 'Review & publication');
+        await click(pat, 'Review analytics');
+        await click(pat, 'All documents');
+        const dashboard = pat.getByRole('region', { name: 'All documents' });
+        await dashboard.getByText(/27 of 28 documents submitted/).waitFor();
+        await click(pat, 'Filter report');
+        await dashboard.getByLabel('Submitted from', { exact: true }).fill('2024-01-08');
+        await dashboard.getByLabel('Through', { exact: true }).fill('2024-01-14');
+        await dashboard.getByLabel('Compare periods').check();
+        expect(await dashboard.getByLabel('Compare from', { exact: true }).inputValue()).toBe('2024-01-01');
+        expect(await dashboard.getByLabel('Compare through', { exact: true }).inputValue()).toBe('2024-01-07');
+        await click(pat, 'Apply filters');
+        await dashboard.getByText(/17 of 28 documents submitted/).waitFor();
+        const table = dashboard.getByRole('table', { name: 'Period comparison' });
+        const totals = table.getByRole('row', { name: /Submitted/ });
+        expect(await totals.getByRole('cell').allTextContents()).toEqual(['17', '10', '+7']);
+        expect(await dashboard.evaluate((e) => e.scrollWidth <= e.clientWidth)).toBe(true);
+        const chart = dashboard.getByRole('group', { name: 'Comparison · Submitted' });
+        expect(await chart.getByRole('button').count()).toBe(7);
+        await chart.getByRole('button').nth(5).press('Enter');
+        const matches = dashboard.getByRole('region', { name: 'Matching documents' });
+        await matches.getByText('study-06-1.md', { exact: true }).waitFor();
+        expect(await matches.getByRole('button', { name: /Open review for/ }).count()).toBe(3);
+        expect(await dashboard.evaluate((e) => e.scrollWidth <= e.clientWidth)).toBe(true);
+        await click(pat, 'View documents · Selected');
+        await matches.getByText('1–5 of 17', { exact: false }).waitFor();
+        await click(pat, 'More documents');
+        await matches.getByText('6–10 of 17', { exact: false }).waitFor();
+        await click(pat, 'Previous documents');
+        await matches.getByText('1–5 of 17', { exact: false }).waitFor();
+        await dashboard.getByRole('combobox', { name: 'Measure', exact: true }).selectOption('active');
+        await matches.getByText('1–4 of 4', { exact: false }).waitFor();
+        await a.live.writeLiveWorkflow(
+          {
+            docId: 'study-11-1.md',
+            action: 'withdraw',
+            operationId: 'withdraw-11',
+            baseRevision: 1,
+            baseHash: hash(seed),
+            version: 1,
+          },
+          author
+        );
+        await matches.getByText('1–3 of 3', { exact: false }).waitFor();
+        expect(await matches.getByText('study-11-1.md').count()).toBe(0);
+        const [download] = await Promise.all([pat.waitForEvent('download'), click(pat, 'Export JSON')]);
+        const chunks: Buffer[] = [];
+        for await (const chunk of await download.createReadStream()) chunks.push(chunk);
+        const body = Buffer.concat(chunks).toString();
+        expect(body).not.toMatch(/study-|details|headRevision/);
+        expect(JSON.parse(body)).toMatchObject({ totals: { rounds: 17, active: 3 }, comparison: { rounds: 10 } });
+        expect(JSON.parse(body).comparisonTrend[5].rounds).toBe(3);
+        await click(pat, 'Open review for study-12-1.md');
+        await pat.getByRole('dialog').getByText('Short report', { exact: true }).first().waitFor();
+        expect(await dashboard.count()).toBe(0);
+        expect(errors).toEqual([]);
+      } finally {
+        await browser.close();
+      }
+    },
+    60000
+  );
+
+  it.runIf(process.env.PRISM_CHROMIUM_PATH)(
     'previews the selected branch, balances assignments and refreshes review analytics across hosts',
     async () => {
       const a = await room({ workflow: 'committee' });

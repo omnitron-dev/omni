@@ -1,9 +1,9 @@
+import type { ResearchReviewTotals, ResearchReviewBucket } from './review-overview.js';
 import { overviewFilter, validateOverview, type ResearchReviewOverview } from './review-overview.js';
 
 export type ResearchReportFormat = 'csv' | 'json';
 
 const metrics = [
-  'documents',
   'reviewedDocuments',
   'rounds',
   'active',
@@ -36,7 +36,10 @@ export function exportReviewOverview(view: ResearchReviewOverview, format: Resea
   validateOverview(view);
   const filter = overviewFilter(view.filter);
   const routeLabel = view.templates.find((t) => t.id === filter.templateId)?.label ?? null;
-  const totals = Object.fromEntries(metrics.map((key) => [key, view[key]]));
+  const project = (row: ResearchReviewTotals) => Object.fromEntries(metrics.map((key) => [key, row[key]]));
+  const series = (items?: readonly ResearchReviewBucket[]) =>
+    items?.map((row) => ({ from: row.from, until: row.until, ...project(row) }));
+  const totals = { documents: view.documents, ...project(view) };
   const stages = view.stages.map(({ label, active, overdue, decisions, averageDecisionMs }) => ({
     label,
     active,
@@ -49,7 +52,20 @@ export function exportReviewOverview(view: ResearchReviewOverview, format: Resea
     return {
       name,
       mime: 'application/json;charset=utf-8',
-      body: JSON.stringify({ observedAt: view.observedAt, filter, routeLabel, totals, stages }, null, 2),
+      body: JSON.stringify(
+        {
+          observedAt: view.observedAt,
+          filter,
+          routeLabel,
+          totals,
+          stages,
+          comparison: view.comparison && project(view.comparison),
+          trend: series(view.trend),
+          comparisonTrend: series(view.comparisonTrend),
+        },
+        null,
+        2
+      ),
     };
   if (format !== 'csv') throw Error('Unknown report format');
   const when = (ms?: number) => (ms === undefined ? null : new Date(ms).toISOString());
@@ -67,7 +83,25 @@ export function exportReviewOverview(view: ResearchReviewOverview, format: Resea
     ['report', null, 'templateId', filter.templateId ?? null],
     ['report', null, 'routeLabel', routeLabel],
   ];
+  rows.push(['total', null, 'documents', view.documents]);
   for (const key of metrics) rows.push(['total', null, key, view[key]]);
+  if (view.comparison && filter.compare) {
+    rows.push(
+      ['comparison', null, 'submittedFrom', when(filter.compare.from)],
+      ['comparison', null, 'submittedUntilExclusive', when(filter.compare.until)]
+    );
+    for (const key of metrics) rows.push(['comparison', null, key, view.comparison[key]]);
+  }
+  for (const scope of ['trend', 'comparisonTrend'] as const) {
+    for (const [index, row] of (view[scope] ?? []).entries()) {
+      const group = scope + '[' + index + ']';
+      rows.push(
+        [group, null, 'submittedFrom', when(row.from)],
+        [group, null, 'submittedUntilExclusive', when(row.until)]
+      );
+      for (const key of metrics) rows.push([group, null, key, row[key]]);
+    }
+  }
   for (const stage of stages)
     for (const key of ['active', 'overdue', 'decisions', 'averageDecisionMs'] as const)
       rows.push(['stage', stage.label, key, stage[key]]);

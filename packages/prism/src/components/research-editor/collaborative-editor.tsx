@@ -526,6 +526,7 @@ function SessionView({
         {session.workflow && state.workflow && (
           <WorkflowControl
             suspended={review}
+            onDocument={!protect && onOpenDocument ? go : undefined}
             api={session.workflow}
             flow={state.workflow}
             state={state}

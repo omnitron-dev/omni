@@ -1,11 +1,17 @@
 'use client';
 
 import { useId, useRef, useState } from 'react';
-import { Stack, Button, Box, TextField, Typography } from '@mui/material';
-import { allReviews, periodFilter, type ReviewPeriod } from './review-period.js';
+import { Stack, Button, Box, TextField, Typography, Checkbox, FormControlLabel } from '@mui/material';
+import { allReviews, periodFilter, recentDays, previousPeriod, type ReviewPeriod } from './review-period.js';
 import type { ResearchReviewOverview, ResearchReviewOverviewFilter } from './review-overview.js';
 
+const valid = { start: false, end: false, compareStart: false, compareEnd: false };
 export const reportLabels = {
+  comparePeriods: 'Compare periods',
+  compareStart: 'Compare from',
+  compareEnd: 'Compare through',
+  usePrevious: 'Use previous period',
+  quickRange: (days: number) => 'Last ' + days + ' days',
   filterReport: 'Filter report',
   allDates: 'All dates',
   dateLower: (date: string) => 'From ' + date,
@@ -52,9 +58,43 @@ export function ReviewFilters({
   const [expanded, expand] = useState(false);
   const controls = useId();
   const toggle = useRef<HTMLButtonElement>(null);
-  const [bad, mark] = useState({ start: false, end: false });
+  const [bad, mark] = useState(valid);
   const query = periodFilter(draft);
-  const invalid = !query || bad.start || bad.end;
+  const invalid = !query || Object.values(bad).some(Boolean);
+  const datesFor = (comparison: boolean) => (
+    <Box
+      sx={{
+        display: 'grid',
+        gridTemplateColumns: 'repeat(auto-fit,minmax(min(150px,100%),1fr))',
+        gap: 1.25,
+        pt: 0.5,
+      }}
+    >
+      {(comparison ? (['compareStart', 'compareEnd'] as const) : (['start', 'end'] as const)).map((k) => (
+        <TextField
+          key={k}
+          type="date"
+          sx={(theme) => ({ '& input': { colorScheme: theme.palette.mode } })}
+          size="small"
+          label={
+            { start: l.submittedStart, end: l.submittedEnd, compareStart: l.compareStart, compareEnd: l.compareEnd }[k]
+          }
+          value={draft[k]}
+          error={
+            bad[k] || (comparison ? draft.compareStart > draft.compareEnd : !!draft.end && draft.start > draft.end)
+          }
+          slotProps={{
+            inputLabel: { shrink: true },
+            htmlInput: { 'aria-describedby': group, min: '1970-01-01', max: '9999-12-31' },
+          }}
+          onChange={(e) => {
+            mark({ ...bad, [k]: !e.target.validity.valid });
+            setDraft({ ...draft, [k]: e.target.value });
+          }}
+        />
+      ))}
+    </Box>
+  );
   const routes = page?.templates ?? [];
   const other = draft.route === '?';
   const missing = draft.route && !other && draft.route !== '*' && !routes.some((r) => r.id === draft.route);
@@ -77,7 +117,7 @@ export function ReviewFilters({
           aria-controls={controls}
           onClick={() => {
             if (expanded) {
-              mark({ start: false, end: false });
+              mark(valid);
               setDraft(applied);
             }
             expand(!expanded);
@@ -87,7 +127,7 @@ export function ReviewFilters({
         </Button>
         {!expanded && (
           <Typography variant="caption" color="text.secondary" sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-            {routeName} · {dates.length ? dates.join(' · ') : l.allDates}
+            {routeName} · {applied.compare ? l.comparePeriods : dates.length ? dates.join(' · ') : l.allDates}
           </Typography>
         )}
         {!expanded && applied !== allReviews && (
@@ -128,34 +168,53 @@ export function ReviewFilters({
               onChange={(e) => setDraft({ ...draft, id: e.target.value })}
             />
           )}
-          <Box
-            sx={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit,minmax(min(150px,100%),1fr))',
-              gap: 1.25,
-              pt: 0.5,
-            }}
-          >
-            {(['start', 'end'] as const).map((k) => (
-              <TextField
-                key={k}
-                type="date"
-                sx={(theme) => ({ '& input': { colorScheme: theme.palette.mode } })}
+
+          <Stack direction="row" useFlexGap sx={{ flexWrap: 'wrap', gap: 0.5 }}>
+            {([7, 30, 90] as const).map((days) => (
+              <Button
+                key={days}
                 size="small"
-                label={k === 'start' ? l.submittedStart : l.submittedEnd}
-                value={draft[k]}
-                error={bad[k] || (!query && !!draft.start && !!draft.end && draft.start > draft.end)}
-                slotProps={{
-                  inputLabel: { shrink: true },
-                  htmlInput: { 'aria-describedby': group, min: '1970-01-01', max: '9999-12-31' },
+                onClick={() => {
+                  mark(valid);
+                  setDraft(recentDays(draft, days));
                 }}
-                onChange={(e) => {
-                  mark({ ...bad, [k]: !e.target.validity.valid });
-                  setDraft({ ...draft, [k]: e.target.value });
+              >
+                {l.quickRange(days)}
+              </Button>
+            ))}
+          </Stack>
+          {datesFor(false)}
+          <FormControlLabel
+            control={
+              <Checkbox
+                size="small"
+                checked={draft.compare}
+                onChange={(_, checked) => {
+                  mark(valid);
+                  setDraft(
+                    checked ? previousPeriod(draft) : { ...draft, compare: false, compareStart: '', compareEnd: '' }
+                  );
                 }}
               />
-            ))}
-          </Box>
+            }
+            label={l.comparePeriods}
+          />
+          {draft.compare && (
+            <>
+              {datesFor(true)}
+              <Button
+                size="small"
+                sx={{ alignSelf: 'start' }}
+                disabled={!draft.start || !draft.end || draft.start > draft.end}
+                onClick={() => {
+                  mark(valid);
+                  setDraft(previousPeriod(draft));
+                }}
+              >
+                {l.usePrevious}
+              </Button>
+            </>
+          )}
           <Typography id={group} variant="caption" color={invalid ? 'error' : 'text.secondary'} aria-live="polite">
             {invalid ? l.invalidPeriod : l.rangeHelp}
           </Typography>
@@ -178,7 +237,7 @@ export function ReviewFilters({
               size="small"
               disabled={draft === allReviews && applied === allReviews}
               onClick={() => {
-                mark({ start: false, end: false });
+                mark(valid);
                 apply(allReviews, {});
               }}
             >

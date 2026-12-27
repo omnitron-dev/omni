@@ -290,6 +290,40 @@ returns to the entire visible history. The selector includes archived
 routes recorded on accessible submissions. If more than 50 are available,
 use **Other template ID** to enter an exact ID.
 
+### Compare periods and inspect the review queue
+
+1. Open **Filter report**. Choose **Last 7 days**, **Last 30 days** or
+   **Last 90 days**, or enter both dates. Enable **Compare periods**.
+   The editor suggests the preceding calendar period of the same length.
+   With no complete selection it starts with the last seven days and the
+   seven before them. You can edit both pairs of dates.
+2. Apply the filter. A and B use the same approval route, access checks
+   and database snapshot. The table shows A minus B. Approval rate is
+   approved rounds (including published rounds) divided by all decided
+   rounds. The difference is in percentage points. A dash means there
+   were no qualifying observations. Overlapping windows count a shared
+   submission on both sides. Counts are absolute even for unequal periods.
+3. In **Review trends**, choose a measure. The bars use the same vertical
+   scale. A bar groups submissions by their start time. For example,
+   **Published** shows how many submissions in that interval have since
+   reached publication. Switching the measure uses the existing snapshot.
+   Closed periods use at most seven intervals. A single day is split into
+   shorter intervals. With all dates selected, the chart covers the latest
+   14 local days while the totals still include the full history.
+4. Select a bar with a pointer, Enter or Space to see the distinct documents
+   behind that value. **View documents** uses the whole period for the
+   chosen measure. A document with several submissions has one row. Expand
+   the round count to see the outcomes in the selected window. The link
+   opens the last matching review through the editor's `onOpenDocument`
+   callback. Without host navigation the list remains readable.
+
+The panel requests five rows at a time only while details are open.
+On a live change it returns to the first page so rows from different
+snapshots cannot be combined. A stale continuation gets one fresh read
+from the beginning. A permission failure clears the list and report.
+
+### Live updates and exports
+
 **Live updates** appears after the dedicated Netron subscription has been
 acknowledged and a fresh report has arrived. The panel follows accessible
 documents even when no tab has them open. A server notification invalidates
@@ -301,12 +335,15 @@ read. **Refresh analytics** lets you retry a failed request.
 
 **Export CSV** and **Export JSON** recheck access and fetch a fresh snapshot
 of the applied filters. The file contains the server observation time,
-scope, aggregate counts and up to ten stages shown on screen. Changing
+scope, aggregate counts for both periods, the displayed time series and
+up to ten stages from the selected period. Changing
 filters, leaving the view or losing access cancels a pending download.
 CSV uses UTF-8, UTC timestamps and milliseconds for durations. Spreadsheet
 formulas in labels are escaped. JSON preserves the original labels and
 stores timestamps and durations as milliseconds. Neither file contains
-the template directory, revision history or individual reviewer identities.
+the template directory, revision history, individual reviewer identities,
+document paths, detail pages or continuation cursors. In CSV the indexed
+groups `trend[0]` and `comparisonTrend[0]` identify the first intervals.
 
 For a custom dashboard, use `api.overview(filter)` when `api.supportsOverview`
 and `reviewed.reviewTools?.overview` are both true. Direct reads are one-shot.
@@ -327,13 +364,23 @@ function WorkspaceReviews({ report }: { report: ResearchReviewOverview }) {
 async function januaryCsv(api: ResearchWorkflow) {
   const report = await api.overview({
     from: Date.UTC(2026, 0, 1), until: Date.UTC(2026, 1, 1),
+    boundaries: [Date.UTC(2026, 0, 1), Date.UTC(2026, 0, 16), Date.UTC(2026, 1, 1)],
+    compare: {
+      from: Date.UTC(2025, 11, 1), until: Date.UTC(2026, 0, 1),
+      boundaries: [Date.UTC(2025, 11, 1), Date.UTC(2025, 11, 16), Date.UTC(2026, 0, 1)],
+    },
     templateId: 'journal',
   });
   return exportReviewOverview(report, 'csv'); // { name, mime, body }
 }
 ```
 
-See [report scope and timing rules](../../../../titan-lumen/WORKFLOW.md#compare-reviews-across-the-corpus)
+To inspect the second comparison interval pass
+`details: { period: 'comparison', bucket: 1, metric: 'published', limit: 5 }`
+on the same request. Use `report.details?.next` as `details.after` for
+the next page, keeping the other parameters unchanged.
+See [document detail pages](../../../../titan-lumen/REVIEW-DETAILS.md),
+[report scope and timing rules](../../../../titan-lumen/WORKFLOW.md#compare-reviews-across-the-corpus)
 and [Netron subscriptions](../../../../titan-lumen/OVERVIEW-PUSH.md).
 
 ## Connect the editor

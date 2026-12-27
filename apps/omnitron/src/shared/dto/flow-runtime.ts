@@ -67,7 +67,7 @@ export interface FlowReceipt {
 }
 export interface FlowNotificationPage {
   cursor: number;
-  items: { sequence: number; id: string; flowId: string; title: string; at: number }[];
+  items: { sequence: number; id: string; flowId: string; title: string; at: number; inboxRead?: boolean }[];
 }
 export interface FlowSave extends FlowRef {
   definition: FlowDefinition;
@@ -88,6 +88,7 @@ export interface IOmnitronFlowsService {
   deactivate(data: FlowChange): Promise<SavedFlow>;
   submit(data: FlowRef & { activation: string; event: FlowEvent }): Promise<FlowReceipt>;
   history(data: FlowRef & { limit?: number }): Promise<FlowReceipt[]>;
-  notifications(data: { workspace: FlowWorkspace; after?: number; limit?: number }): Promise<FlowNotificationPage>;
+  notifications(data: { workspace: FlowWorkspace; after?: number; limit?: number; inboxFor?: string }): Promise<FlowNotificationPage>;
+  markNotificationsRead(data: { workspace: FlowWorkspace; inboxFor: string; ids: string[] }): Promise<{ ids: string[] }>;
   retryDelivery(data: FlowRef & { activation: string; delivery: string }): Promise<FlowDelivery>;
 }

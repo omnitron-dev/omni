@@ -195,7 +195,10 @@ export function ConsoleLayout() {
   }, [terminalVisible]);
   // Every page of the console, so an alert that fires is heard wherever the
   // operator is — and only while someone is signed in to hear it.
-  const alerts = useAlertNotifications(can('OmnitronAlerts.getActiveAlerts') ? snapshot?.userId ?? null : null);
+  const alerts = useAlertNotifications(
+    can('OmnitronAlerts.getActiveAlerts') ? snapshot?.userId ?? null : null,
+    can('OmnitronAlerts.markNotificationsRead'),
+  );
 
   return (
     <ConsoleKeyboard navigation={navData}>

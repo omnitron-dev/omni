@@ -110,6 +110,35 @@ describe('the console’s event socket', () => {
     expect(heard).toEqual(['group:app.crashed', 'exact:infra.ready']);
   });
 
+  it('ignores a retired tab connection even after another account subscribes', async () => {
+    const old = fakeSocket(), fresh = fakeSocket();
+    let current = old;
+    const ws = new DaemonWsClient({
+      url: 'ws://console.example/ws',
+      token: () => current === old ? 'previous' : 'new',
+      socket: () => current.socket,
+    });
+    const pulse = vi.fn();
+    ws.on('daemon.inbox_changed', pulse);
+    ws.connect();
+    await flush();
+    ws.disconnect();
+    current = fresh;
+    ws.connect();
+    await flush();
+    const packet = { channel: 'daemon.inbox_changed', timestamp: 1, data: { source: 'alert' } };
+    old.socket.task('emit', DAEMON_EVENT_TASK, packet);
+    old.socket.fire('disconnect');
+    old.socket.fire('reconnect');
+    await flush();
+    expect(ws.connected).toBe(true);
+    expect(old.asked).toHaveLength(2);
+    expect(pulse).not.toHaveBeenCalled();
+    fresh.socket.task('emit', DAEMON_EVENT_TASK, packet);
+    expect(pulse).toHaveBeenCalledOnce();
+    ws.disconnect();
+  });
+
   it('says it is down on a disconnect, and subscribes again after a reconnect', async () => {
     const { ws, socket, asked, states } = client();
     ws.connect();

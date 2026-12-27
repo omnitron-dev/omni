@@ -19,6 +19,7 @@
  * peer: a second replaces the first. A disconnect removes it.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Service, Public } from '@omnitron-dev/titan/decorators';
 import { Errors } from '@omnitron-dev/titan/errors';
 import { NETRON_EVENT_PEER_DISCONNECT } from '@omnitron-dev/titan/netron';
@@ -26,7 +27,7 @@ import type { AuthContext } from '@omnitron-dev/titan/netron/auth';
 import type { EventBroadcasterService } from './event-broadcaster.service.js';
 import { VIEWER_ROLES } from '../shared/roles.js';
 import { ALL_EVENT_CHANNELS, DAEMON_EVENT_TASK, type DaemonEvent } from '../shared/events.js';
-import { getRequestContext } from './auth-context.js';
+import { getCurrentAuth, getRequestContext } from './auth-context.js';
 
 export interface EventConnection {
   id: string;
@@ -58,6 +59,7 @@ const MAX_EVENT_BYTES = 256 * 1024;
 interface Subscription {
   id: string;
   recipient: EventPeer;
+  principal: AuthContext;
   queue: Array<{ event: DaemonEvent; bytes: number }>;
   queuedBytes: number;
   sending: boolean;
@@ -80,6 +82,9 @@ export function readChannels(input: unknown): string[] {
 
 @Service({ name: 'OmnitronEvents' })
 export class EventBroadcasterRpcService {
+  // RemotePeer's ambient auth belongs to the current RPC. Read the durable
+  // socket identity and deliver out of band, never as the event's author.
+  private readonly detached = AsyncLocalStorage.snapshot();
   /** peer id → its one subscription */
   private readonly byPeer = new Map<string, Subscription>();
 
@@ -107,8 +112,14 @@ export class EventBroadcasterRpcService {
       );
     }
 
+    const principal = this.detached(() => peer.getAuthContext());
+    const caller = getCurrentAuth();
+    if (!principal?.userId || caller?.userId !== principal.userId ||
+        caller.metadata?.['sessionId'] !== principal.metadata?.['sessionId']) {
+      throw Errors.unauthorized('Event connection and caller differ');
+    }
     this.release(peer.id);
-    const subscription: Subscription = { id: '', recipient: peer, queue: [], queuedBytes: 0, sending: false };
+    const subscription: Subscription = { id: '', recipient: peer, principal, queue: [], queuedBytes: 0, sending: false };
     const subscriberId = this.broadcaster.subscribe(channels, event => {
       if (this.byPeer.get(peer.id) !== subscription) return;
       let bytes: number;
@@ -120,8 +131,8 @@ export class EventBroadcasterRpcService {
       }
       subscription.queue.push({ event: JSON.parse(serialized) as DaemonEvent, bytes });
       subscription.queuedBytes += bytes;
-      void this.deliver(peer.id, subscription);
-    });
+      void this.detached(() => this.deliver(peer.id, subscription));
+    }, { userId: principal.userId, roles: principal.roles });
     subscription.id = subscriberId;
     this.byPeer.set(peer.id, subscription);
     return { subscriberId, channels };
@@ -153,8 +164,8 @@ export class EventBroadcasterRpcService {
   private refuse(peerId: string, subscription: Subscription): void {
     if (this.byPeer.get(peerId) !== subscription) return;
     this.release(peerId);
-    // A closed stream is visible to Console, which resumes polling. Never
-    // silently leave a tab claiming live delivery after revocation or loss.
+    // Signal the disconnect so Console can switch to manual refresh and
+    // resynchronize on reconnect. Never silently leave a tab claiming live delivery.
     if (this.netron.peers.get(peerId) === subscription.recipient) {
       void subscription.recipient.close().catch(() => undefined);
     }
@@ -169,7 +180,8 @@ export class EventBroadcasterRpcService {
         const peer = subscription.recipient;
         if (this.netron.peers.get(peerId) !== peer) throw Errors.unauthorized('Event connection changed');
         const context = peer.getAuthContext();
-        if (!context) throw Errors.unauthorized('Event subscription authority expired');
+        if (!context || context !== subscription.principal)
+          throw Errors.unauthorized('Event subscription authority expired or changed');
         const packet = subscription.queue.shift()!;
         subscription.queuedBytes -= packet.bytes;
         let timeout: ReturnType<typeof setTimeout> | undefined;

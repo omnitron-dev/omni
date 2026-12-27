@@ -194,13 +194,19 @@ export class FlowLedger {
       .update(canonical({ definition, binding, components: this.registry.dependencies(definition) }))
       .digest('hex');
   }
+  private notify = false;
+  onNotification?: () => void;
+
   private commit<T>(work: () => T): T {
     if (this.db.inTransaction) throw Error('Flow state is busy');
     const previous = this.db.pragma('synchronous', { simple: true });
     try {
       this.db.pragma('synchronous=FULL');
-      return this.db.transaction(work).immediate();
+      const result = this.db.transaction(work).immediate();
+      if (this.notify) this.onNotification?.();
+      return result;
     } finally {
+      this.notify = false;
       this.db.pragma('synchronous=' + String(previous));
     }
   }
@@ -466,6 +472,7 @@ export class FlowLedger {
           JSON.stringify(effect),
           effect.kind === 'notification' ? 'delivered' : 'pending'
         );
+      if (effect.kind === 'notification') this.notify = true;
     }
     if (origin === 'host')
       this.db
@@ -591,6 +598,18 @@ export class FlowLedger {
         .prepare('SELECT * FROM flow_events WHERE flow_id=? ORDER BY rowid DESC LIMIT ?')
         .all(ref.id, limit) as EventRow[]
     ).map((row) => this.receipt(ref.id, row));
+  }
+  /** Reconnects and other devices start with the same bounded window.
+   * The existing cursor protocol still starts strictly after first contact. */
+  recentNotifications(workspace: FlowWorkspace): FlowNotificationPage {
+    checkFlowWorkspace(workspace);
+    const items = this.db.prepare(`SELECT d.sequence,d.id,d.flow_id AS flowId,d.title,e.at
+        FROM flow_deliveries d JOIN flow_definitions f ON f.id=d.flow_id
+        JOIN flow_events e ON e.flow_id=d.flow_id AND e.activation=d.activation AND e.event_id=d.event_id
+        WHERE d.kind='notification' AND f.project=? AND (? IS NULL OR f.stack=?)
+        ORDER BY d.sequence DESC LIMIT 64`)
+      .all(workspace.project ?? '', workspace.stack ?? null, workspace.stack ?? null) as FlowNotificationPage['items'];
+    return { cursor: items[0]?.sequence ?? 0, items: items.reverse() };
   }
   notifications(workspace: FlowWorkspace, after?: number, limit = 32): FlowNotificationPage {
     checkFlowWorkspace(workspace);

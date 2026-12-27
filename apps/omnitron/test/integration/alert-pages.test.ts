@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sql, type Kysely } from 'kysely';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import type { OmnitronDatabase } from '../../src/database/schema.js';
 import { AlertRpcService } from '../../src/services/alert.rpc-service.js';
@@ -83,7 +83,10 @@ it('binds reviewed mutations to the exact stored definition across Netron, exclu
 
     await db.updateTable('alert_rules').set({ lastEvaluatedAt: new Date() }).where('id', '=', id).execute();
     expect((await read()).revision).toBe(latest.revision);
+    const invalidate = vi.fn();
+    service.onInboxChange = invalidate;
     const changed = await rpc.updateRule({ id, expectedRevision: latest.revision!, enabled: false });
+    expect(invalidate).toHaveBeenCalledOnce();
     expect(changed).toEqual(await read());
     expect(changed.enabled).toBe(false);
     expect(changed.revision).not.toEqual(latest.revision);
@@ -92,9 +95,11 @@ it('binds reviewed mutations to the exact stored definition across Netron, exclu
       await expect(rpc.deleteRule({ id, expectedRevision: invalid as never })).rejects.toThrow(/Invalid expected/);
     }
     expect(await read()).toEqual(changed);
+    expect(invalidate).toHaveBeenCalledOnce();
     await rpc.deleteRule({ id, expectedRevision: changed.revision! });
     await expect(rpc.deleteRule({ id, expectedRevision: changed.revision! })).rejects.toThrow(/changed or was removed/);
 
+    expect(invalidate).toHaveBeenCalledTimes(2);
     const legacy = await rpc.createRule(draft);
     expect((await rpc.updateRule({ id: legacy.id, enabled: false })).enabled).toBe(false);
     await expect(rpc.deleteRule({ id: legacy.id })).resolves.toEqual({ success: true });

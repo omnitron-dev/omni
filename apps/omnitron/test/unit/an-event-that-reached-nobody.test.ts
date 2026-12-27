@@ -33,8 +33,8 @@ logger['child'] = () => logger;
 logger['isLevelEnabled'] = () => false;
 
 const freePort = () =>
-  new Promise<number>((resolve) => {
-    const s = net.createServer().listen(0, () => {
+  new Promise<number>((resolve, reject) => {
+    const s = net.createServer().once('error', reject).listen(0, '127.0.0.1', () => {
       const { port } = s.address() as net.AddressInfo;
       s.close(() => resolve(port));
     });
@@ -50,6 +50,7 @@ describe('a daemon event', () => {
   let port: number;
 
   beforeEach(async () => {
+    clients = [];
     port = await freePort();
     server = new Netron(logger as never, { id: 'daemon' });
     (server as any).authenticationManager = new AuthenticationManager(logger as never, {
@@ -61,12 +62,11 @@ describe('a daemon event', () => {
     server.registerTransport('ws', () => new WebSocketTransport());
     server.registerTransportServer('ws', {
       name: 'ws',
-      options: { host: 'localhost', port, invocationWrapper: createAuthContextWrapper() },
+      options: { host: '127.0.0.1', port, invocationWrapper: createAuthContextWrapper() },
     });
     await server.start();
     broadcaster = new EventBroadcasterService(logger as never);
     await server.peer.exposeService(new EventBroadcasterRpcService(broadcaster, server as never, async () => {}));
-    clients = [];
   });
 
   afterEach(async () => {
@@ -87,7 +87,7 @@ describe('a daemon event', () => {
     // Registers Netron's core tasks — `emit` among them — as a started peer has.
     await client.start();
     clients.push(client);
-    const peer: any = await client.connect(`ws://localhost:${port}`);
+    const peer: any = await client.connect(`ws://127.0.0.1:${port}`);
     const received: unknown[] = [];
     // What the browser's `onTask('emit')` does: a local handler, no remote subscription.
     if (local) peer.eventSubscribers.set(DAEMON_EVENT_TASK, [(event: unknown) => received.push(event)]);

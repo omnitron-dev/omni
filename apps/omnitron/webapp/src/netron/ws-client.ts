@@ -83,6 +83,7 @@ export function resolveWsUrl(location: Pick<Location, 'protocol' | 'host'>): str
 }
 
 export class DaemonWsClient {
+  private generation = 0;
   private socket: EventSocket | null = null;
   private readonly eventListeners = new Map<string, Set<EventCallback>>();
   private readonly connectionListeners = new Set<ConnectionCallback>();
@@ -104,20 +105,25 @@ export class DaemonWsClient {
     this.socket = socket;
 
     socket.onTask('emit', (name: unknown, event: unknown) => {
-      if (name === DAEMON_EVENT_TASK) this.dispatchEvent(event as DaemonEvent);
+      if (socket === this.socket && this.connected && name === DAEMON_EVENT_TASK) this.dispatchEvent(event as DaemonEvent);
     });
-    socket.on('disconnect', () => this.setConnected(false));
+    socket.on('disconnect', () => {
+      if (socket !== this.socket) return;
+      this.generation++;
+      this.setConnected(false);
+    });
     // After Netron's own handshake, which `connect()` also waits for: a
     // request sent before it has nowhere to be answered.
     socket.on('reconnect', () => void this.handshake(socket));
     socket
       .connect()
       .then(() => this.handshake(socket))
-      .catch(() => this.setConnected(false));
+      .catch(() => { if (socket === this.socket) this.setConnected(false); });
   }
 
   disconnect(): void {
     const socket = this.socket;
+    this.generation++;
     this.socket = null;
     this.setConnected(false);
     void socket?.disconnect().catch(() => undefined);
@@ -147,15 +153,19 @@ export class DaemonWsClient {
 
   /** Authenticate over the open connection, then subscribe; connected only once both answered. */
   private async handshake(socket: EventSocket): Promise<void> {
+    if (socket !== this.socket) return;
+    const generation = ++this.generation;
+    const current = () => socket === this.socket && this.generation === generation;
     const token = (this.options.token ?? getStorageToken)();
-    if (!token || socket !== this.socket) { this.setConnected(false); return; }
+    if (!token) { this.setConnected(false); return; }
     try {
       const auth = await socket.runTask<{ success?: boolean }>('authenticate', { token });
+      if (!current()) return;
       if (!auth?.success) { this.setConnected(false); return; }
       await socket.invoke('OmnitronEvents', 'subscribe', [{ channels: this.options.channels ?? CONSOLE_CHANNELS }]);
-      if (socket === this.socket) this.setConnected(true);
+      if (current()) this.setConnected(true);
     } catch {
-      this.setConnected(false);
+      if (current()) this.setConnected(false);
     }
   }
 

@@ -272,6 +272,7 @@ export const DAEMON_EVENTS = {
   STARTED: 'daemon.started',
   STOPPING: 'daemon.stopping',
   CONFIG_RELOADED: 'daemon.config_reloaded',
+  INBOX_CHANGED: 'daemon.inbox_changed',
 } as const;
 
 // =============================================================================

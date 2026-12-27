@@ -1,4 +1,6 @@
 import { Public, Service } from '@omnitron-dev/titan/decorators';
+import { Errors } from '@omnitron-dev/titan/errors';
+import type { InboxReceipts } from '../services/inbox-receipts.js';
 import { ADMIN_ROLES, OPERATOR_ROLES } from '../shared/roles.js';
 import { evaluateFlow } from '../shared/dto/flows.js';
 import type {
@@ -24,7 +26,8 @@ export class FlowsRpcService implements IOmnitronFlowsService {
     private readonly audit: Pick<AuditService, 'record'>,
     private readonly scope: FlowScopeReader,
     private readonly admit: () => Promise<void>,
-    private readonly studio?: Pick<IOmnitronStudioService, 'flowProposal'>
+    private readonly studio?: Pick<IOmnitronStudioService, 'flowProposal'>,
+    private readonly inbox?: InboxReceipts
   ) {}
   private async authorize(ref?: FlowRef, action?: string) {
     const principal = await daemonPrincipal(this.auth, 'admin');
@@ -125,7 +128,21 @@ export class FlowsRpcService implements IOmnitronFlowsService {
     await this.authorize();
     checkFlowWorkspace(data.workspace);
     await this.scope(data.workspace);
-    return this.runtime.ledger.notifications(data.workspace, data.after, data.limit);
+    if (data.inboxFor === undefined) return this.runtime.ledger.notifications(data.workspace, data.after, data.limit);
+    if (!this.inbox) throw Errors.unavailable('Inbox unavailable');
+    const page = this.runtime.ledger.recentNotifications(data.workspace);
+    return { cursor: page.cursor, items: await this.inbox.project('flow', data.inboxFor, page.items) };
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async markNotificationsRead(data: Parameters<IOmnitronFlowsService['markNotificationsRead']>[0]) {
+    if (!this.inbox) throw Errors.unavailable('Inbox unavailable');
+    return this.inbox.mark('flow', data?.inboxFor, data?.ids, async () => {
+      await this.authorize();
+      checkFlowWorkspace(data.workspace);
+      await this.scope(data.workspace);
+      return this.runtime.ledger.recentNotifications(data.workspace).items;
+    });
   }
   @Public({ auth: { roles: ADMIN_ROLES } })
   async retryDelivery(data: Parameters<IOmnitronFlowsService['retryDelivery']>[0]) {

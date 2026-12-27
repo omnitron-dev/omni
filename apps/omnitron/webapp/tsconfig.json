@@ -30,6 +30,8 @@
       "@omnitron-dev/netron-react/cache": ["../../../packages/netron-react/src/cache/index.ts"],
       "@xyflow/react": ["./node_modules/@xyflow/react"],
       "@omnitron-dev/omnitron/dto/services": ["../src/shared/dto/services.ts"],
+      "@omnitron-dev/omnitron/dto/events": ["../src/shared/events.ts"],
+      "@omnitron-dev/omnitron/alerts": ["../src/shared/alert-expression.ts"],
       "@omnitron-dev/omnitron/release-reading": ["../src/shared/release-reading.ts"],
       "@omnitron-dev/omnitron/deployment-target": ["../src/shared/deployment-target.ts"],
       "@omnitron-dev/omnitron/release-source": ["../src/shared/framework-source.ts"],

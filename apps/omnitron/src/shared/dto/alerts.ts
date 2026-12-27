@@ -132,6 +132,8 @@ export interface UpdateAlertRuleInput extends AlertRuleTarget {
  * round trip in the browser.
  */
 export interface ActiveAlert {
+  /** Only on an explicit, account-bound inbox read. Independent of acknowledgement. */
+  inboxRead?: boolean;
   id: string;
   subject?: 'host.storage';
   /** Retained label from before the master stored the mesh source separately from user annotations. */

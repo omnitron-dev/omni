@@ -524,17 +524,25 @@ test('local notifications follow the signed-in workspace while browsing another 
     event();
     await page.clock.runFor(5100);
     const toast = page.getByRole('alert').filter({ hasText: 'Disk reading available' });
-    await expect(toast).toBeVisible();
-    await expect(toast.getByRole('link', { name: 'Open flow' })).toHaveAttribute(
+    await expect(toast).toHaveCount(0);
+    const openInbox = page.getByRole('button', { name: 'Notifications', exact: true });
+    await openInbox.press('Enter');
+    const inbox = page.getByRole('dialog', { name: 'Notifications' });
+    await expect(inbox.getByText('Manual updates')).toBeVisible();
+    await expect(inbox.getByRole('link', { name: 'Open Disk reading available' })).toHaveAttribute(
       'href',
       '/projects/sample/flows?flow=' + sample.id + '&stack=dev'
     );
+    await page.keyboard.press('Escape');
+    await expect(openInbox).toBeFocused();
     await page.getByRole('combobox', { name: 'Stack filter' }).click();
     await page.getByRole('option', { name: /^other/ }).click();
     await expect(page).toHaveURL(url + '/projects/sample?stack=other');
     await expect(toast).toHaveCount(0);
     event();
     await page.clock.runFor(5100);
+    await openInbox.press('Enter');
+    await expect(inbox.getByText('Disk reading available')).toHaveCount(0);
     await expect
       .poll(() => readings.some((r) => r.input.workspace.stack === 'other' && r.input.after === 0))
       .toBe(true);

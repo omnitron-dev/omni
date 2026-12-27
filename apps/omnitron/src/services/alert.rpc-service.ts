@@ -11,6 +11,7 @@ import { readAlertRuleFields, type AlertRuleFields } from '../shared/alert-expre
 import { requireAuth } from './auth-context.js';
 import { requirePayload, requireString } from './anonymous-input.js';
 import type { AlertService } from './alert.service.js';
+import type { InboxReceipts } from './inbox-receipts.js';
 import type {
   AlertRule,
   AlertRuleTarget,
@@ -31,7 +32,7 @@ function checked(input: unknown, partial: boolean, method: string): Partial<Aler
 
 @Service({ name: 'OmnitronAlerts' })
 export class AlertRpcService implements IOmnitronAlertsService {
-  constructor(private readonly alertService: AlertService) {}
+  constructor(private readonly alertService: AlertService, private readonly inbox?: InboxReceipts) {}
 
   @Public({ auth: { roles: VIEWER_ROLES } })
   async getRules(): Promise<AlertRule[]> {
@@ -73,8 +74,16 @@ export class AlertRpcService implements IOmnitronAlertsService {
 
   /** Firing alerts joined with their rule — what the console lists. */
   @Public({ auth: { roles: VIEWER_ROLES } })
-  async getActiveAlerts(data?: { limit?: number }): Promise<ActiveAlert[]> {
-    return this.alertService.getActiveAlerts(data?.limit);
+  async getActiveAlerts(data?: { limit?: number; inboxFor?: string }): Promise<ActiveAlert[]> {
+    if (data?.inboxFor === undefined) return this.alertService.getActiveAlerts(data?.limit);
+    if (!this.inbox) throw Errors.unavailable('Inbox unavailable');
+    return this.inbox.project('alert', data.inboxFor, await this.alertService.getActiveAlerts());
+  }
+
+  @Public({ auth: { roles: VIEWER_ROLES } })
+  async markNotificationsRead(data: { inboxFor: string; ids: string[] }) {
+    if (!this.inbox) throw Errors.unavailable('Inbox unavailable');
+    return this.inbox.mark('alert', data?.inboxFor, data?.ids, () => this.alertService.getActiveAlerts());
   }
 
   @Public({ auth: { roles: VIEWER_ROLES } })

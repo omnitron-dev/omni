@@ -21,9 +21,22 @@ import type { ActiveAlert } from '../../src/shared/dto/alerts.js';
 
 const getActiveAlerts = vi.fn<() => Promise<ActiveAlert[]>>();
 const describeAccess = vi.fn();
+const connections = new Set<(online: boolean) => void>();
+const events = new Set<(event: { data: { source: string } }) => void>();
+vi.mock('src/netron/ws-client', () => ({ getDaemonWsClient: () => ({
+  connected: true,
+  onConnection: (callback: (online: boolean) => void) => {
+    connections.add(callback);
+    return () => connections.delete(callback);
+  },
+  on: (_: string, callback: (event: { data: { source: string } }) => void) => {
+    events.add(callback);
+    return () => events.delete(callback);
+  },
+}) }));
 
 vi.mock('src/netron/client', () => ({
-  alerts: { getActiveAlerts: () => getActiveAlerts() },
+  alerts: { getActiveAlerts: async () => (await getActiveAlerts()).map(item => ({ inboxRead: false, ...item })) },
   access: { describe: () => describeAccess() },
   getSessionId: () => null,
 }));
@@ -103,10 +116,13 @@ describe('an alert that fires while the console is open', () => {
   }
 
   function Console({ signedIn }: { signedIn: boolean }) {
-    useAlertNotifications(signedIn ? 'reader' : null);
+    useAlertNotifications(signedIn ? 'reader' : null, true);
     return null;
   }
-  const poll = () => act(async () => void (await vi.advanceTimersByTimeAsync(15_000)));
+  const invalidate = () => act(async () => {
+    events.forEach(listener => listener({ data: { source: 'alert' } }));
+    await vi.advanceTimersByTimeAsync(15_000);
+  });
   const setVisibility = (state: 'hidden' | 'visible') => {
     Object.defineProperty(document, 'visibilityState', { value: state, configurable: true });
     document.dispatchEvent(new Event('visibilitychange'));
@@ -137,9 +153,33 @@ describe('an alert that fires while the console is open', () => {
     expect(notified).toEqual([]);
 
     firing = [...firing, alert('a2', 'warning'), alert('a3', 'info')];
-    await poll();
+    await invalidate();
 
     expect(notified).toEqual([{ title: 'WARNING · Rule a2', body: 'message a2' }]);
+    expect(tones).toBe(1);
+  });
+
+  it('does not replay a receipt from another session or a superseded reading on reconnect', async () => {
+    render(<Console signedIn />);
+    await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+    let finish!: (rows: ActiveAlert[]) => void;
+    getActiveAlerts.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await invalidate();
+    const previouslySeen = alert('a2', 'critical');
+    const markedElsewhere = alert('a3', 'warning');
+    firing = [...firing, { ...previouslySeen, inboxRead: true }, { ...markedElsewhere, inboxRead: true }];
+    await act(async () => {
+      connections.forEach(listener => listener(false));
+      connections.forEach(listener => listener(true));
+      finish([previouslySeen]);
+    });
+    await invalidate();
+    expect(notified).toEqual([]);
+    expect(tones).toBe(0);
+    firing = [...firing, alert('a4', 'warning')];
+    await invalidate();
+    await invalidate();
+    expect(notified.map(item => item.title)).toEqual(['WARNING · Rule a4']);
     expect(tones).toBe(1);
   });
 
@@ -149,7 +189,7 @@ describe('an alert that fires while the console is open', () => {
     setVisibility('hidden');
 
     firing = [...firing, alert('a4', 'critical')];
-    await poll();
+    await invalidate();
 
     expect(notified.map((n) => n.title)).toEqual(['CRITICAL · Rule a4']);
   });
@@ -160,20 +200,20 @@ describe('an alert that fires while the console is open', () => {
     await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
 
     firing = [...firing, alert('a5', 'warning')];
-    await poll();
+    await invalidate();
     expect(notified).toEqual([]);
     expect(tones).toBe(0);
 
     localStorage.setItem(LS_DESKTOP_NOTIFICATIONS, 'false');
     firing = [...firing, alert('a6', 'critical')];
-    await poll();
+    await invalidate();
     expect(notified).toEqual([]);
     expect(tones).toBe(1);
   });
 
   it('is not asked for while nobody is signed in', async () => {
     render(<Console signedIn={false} />);
-    await poll();
+    await invalidate();
     expect(getActiveAlerts).not.toHaveBeenCalled();
   });
 
@@ -182,17 +222,17 @@ describe('an alert that fires while the console is open', () => {
     await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
     let complete!: (items: ActiveAlert[]) => void;
     getActiveAlerts.mockImplementationOnce(() => new Promise((resolve) => { complete = resolve; }));
-    await poll();
+    await invalidate();
     view.rerender(<Console signedIn={false} />);
     firing = [...firing, alert('a2', 'critical')];
     await act(async () => complete(firing));
     view.rerender(<Console signedIn />);
-    await poll();
+    await invalidate();
     expect(notified).toEqual([]);
     expect(tones).toBe(0);
   });
 
-  it.each(['/logs', '/nodes'])('polls from the shared layout on %s only with the alert read grant', async (route) => {
+  it.each(['/logs', '/nodes'])('reads from the shared layout on %s only with the alert read grant', async (route) => {
     const account = { id: 'reader', username: 'reader', displayName: 'Reader', role: 'viewer' };
     let allowed = false;
     describeAccess.mockReset().mockImplementation(async () => ({
@@ -206,15 +246,15 @@ describe('an alert that fires while the console is open', () => {
           <ConsoleAccessProvider><ConsoleLayout /></ConsoleAccessProvider>
         </MemoryRouter>
       );
-      await poll();
+      await invalidate();
       expect(describeAccess).toHaveBeenCalled();
       expect(getActiveAlerts).not.toHaveBeenCalled();
       allowed = true;
-      await poll();
+      await invalidate();
       expect(getActiveAlerts).toHaveBeenCalled();
       act(() => useAuthStore.setState({ user: null }));
       getActiveAlerts.mockClear();
-      await poll();
+      await invalidate();
       expect(getActiveAlerts).not.toHaveBeenCalled();
     } finally {
       act(() => useAuthStore.setState({ user: null }));

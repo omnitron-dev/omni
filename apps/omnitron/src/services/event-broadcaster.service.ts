@@ -14,7 +14,14 @@ import type { DaemonEvent, EventChannel } from '../shared/events.js';
 /** Subscriber callback — receives typed events */
 type SubscriberCallback = (event: DaemonEvent) => void;
 
+/** A private notification is never delivered to a wildcard without an admitted principal. */
+export interface EventAudience {
+  userId?: string;
+  role?: string;
+}
+
 interface Subscriber {
+  principal?: { userId?: string; roles?: readonly string[] } | undefined;
   id: string;
   channels: Set<string>;
   callback: SubscriberCallback;
@@ -34,12 +41,13 @@ export class EventBroadcasterService {
    *   - 'infra.ready' matches only infra.ready
    *   - '*' matches everything
    */
-  subscribe(channels: string[], callback: SubscriberCallback): string {
+  subscribe(channels: string[], callback: SubscriberCallback, principal?: Subscriber['principal']): string {
     const id = `sub_${++this.subscriberCounter}`;
     this.subscribers.set(id, {
       id,
       channels: new Set(channels),
       callback,
+      principal: principal && { ...principal, ...(principal.roles && { roles: [...principal.roles] }) },
     });
     this.logger.debug({ subscriberId: id, channels }, 'Client subscribed to events');
     return id;
@@ -54,7 +62,7 @@ export class EventBroadcasterService {
    * Broadcast an event to all matching subscribers.
    * Called by orchestrator, infrastructure, alert services, etc.
    */
-  broadcast(channel: EventChannel, data: unknown): void {
+  broadcast(channel: EventChannel, data: unknown, audience?: EventAudience): void {
     const event: DaemonEvent = {
       channel,
       timestamp: Date.now(),
@@ -62,6 +70,11 @@ export class EventBroadcasterService {
     };
 
     for (const subscriber of this.subscribers.values()) {
+      if (audience) {
+        if (!subscriber.principal?.userId) continue;
+        if (audience.userId !== undefined && subscriber.principal.userId !== audience.userId) continue;
+        if (audience.role !== undefined && !subscriber.principal.roles?.includes(audience.role)) continue;
+      }
       if (this.matchesChannel(channel, subscriber.channels)) {
         try {
           subscriber.callback(event);

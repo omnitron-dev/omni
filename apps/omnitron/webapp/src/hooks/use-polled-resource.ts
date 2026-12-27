@@ -17,8 +17,8 @@ import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'r
 import { PollRunner, type PollState } from 'src/utils/poll-runner';
 
 export interface UsePolledResourceOptions {
-  /** Milliseconds between polls. Changing it re-arms the timer. */
-  intervalMs: number;
+  /** Milliseconds between polls, or null for one initial read plus explicit invalidations. */
+  intervalMs: number | null;
   /**
    * When false, nothing is fetched and any running timer stops — for a page
    * whose query has no subject yet, such as one waiting on a selected project.
@@ -26,16 +26,13 @@ export interface UsePolledResourceOptions {
   enabled?: boolean;
   /** Read an enabled scope once, then retain it until manual refresh or a scope change. */
   paused?: boolean;
+  /** Drop an old snapshot when an explicit invalidation is already waiting. */
+  discardSuperseded?: boolean;
   /** Identity of the requested resource. A new identity starts with no previous readings. */
   resourceKey?: string | number | null;
   /** Turns an unknown throw into something worth showing. */
   describeError?: (err: unknown) => string;
-  /**
-   * False keeps polling in a background tab — for a reader who is not
-   * looking at it. Alert notifications exist for exactly that operator: a
-   * loop that paused with the tab would announce an alert only once they had
-   * come back to see it. Everything else pauses (see the header).
-   */
+  /** Set false for data needed while the tab is in the background. */
   pauseWhileHidden?: boolean;
 }
 
@@ -74,7 +71,7 @@ export function usePollingEffect(
   tickRef.current = tick;
 
   useEffect(() => {
-    if (!enabled) return undefined;
+    if (!enabled || intervalMs === null) return undefined;
 
     let timer: ReturnType<typeof setInterval> | null = null;
 
@@ -118,7 +115,7 @@ export function usePollingEffect(
 
 export function usePolledResource<T>(
   fetcher: (previous: NoInfer<T> | null) => Promise<T>,
-  { intervalMs, enabled = true, paused = false, describeError, pauseWhileHidden = true, resourceKey = null }: UsePolledResourceOptions
+  { intervalMs, enabled = true, paused = false, discardSuperseded = false, describeError, pauseWhileHidden = true, resourceKey = null }: UsePolledResourceOptions
 ): PolledResource<T> {
   // The fetcher is read through a ref so a caller need not memoise it: an
   // inline arrow would otherwise re-arm the timer on every render, which is
@@ -135,6 +132,7 @@ export function usePolledResource<T>(
     let notify: (() => void) | undefined;
     const runner = new PollRunner<T>({
       fetcher: previous => fetcherRef.current(previous),
+      discardSuperseded,
       onState: () => notify?.(),
       ...(describeRef.current && { describeError: (err) => describeRef.current!(err) }),
     });
@@ -148,7 +146,7 @@ export function usePolledResource<T>(
         return () => { notify = undefined; };
       },
     };
-  }, [resourceKey, enabled]);
+  }, [resourceKey, enabled, discardSuperseded]);
   const { runner } = resource;
   const state = useSyncExternalStore(resource.subscribe, resource.snapshot, resource.snapshot);
 
@@ -162,8 +160,8 @@ export function usePolledResource<T>(
 
   usePollingEffect(() => void runner.tick(), { intervalMs, enabled: resource.enabled && !paused, pauseWhileHidden, resourceKey: resource.key });
   useEffect(() => {
-    if (enabled && paused && runner.current.loading) void runner.tick();
-  }, [runner, enabled, paused]);
+    if (enabled && (paused || intervalMs === null) && runner.current.loading) void runner.tick();
+  }, [runner, enabled, paused, intervalMs]);
 
   const refresh = useCallback(async () => {
     await runner.refresh();

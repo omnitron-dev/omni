@@ -1755,7 +1755,11 @@ export class OmnitronDaemon {
       // Alert RPC service
       const { AlertRpcService: AlertRpc } = await import('../services/alert.rpc-service.js');
       const alertService = await container.resolveAsync<AlertService>(ALERT_SERVICE_TOKEN);
-      const alertRpcService = new AlertRpc(alertService);
+      const { InboxReceipts } = await import('../services/inbox-receipts.js');
+      const inbox = new InboxReceipts(fileState.initSync(), authService, this.eventBroadcaster);
+      alertService.onInboxChange = () => inbox.notify('alert');
+      this.syncService.onAlertIngested = alertService.onInboxChange;
+      const alertRpcService = new AlertRpc(alertService, inbox);
       await this.app.netron.peer.exposeService(alertRpcService);
 
       // Fleet management RPC service
@@ -1830,7 +1834,8 @@ export class OmnitronDaemon {
           auth: authService, pipelines: pipelineRpcService, studio, scope, admit, ...(mesh && { mesh }),
           report: error => loggerModule.logger.warn({ error: String(error) }, 'Flow source evaluation failed'),
         });
-        await this.app.netron.peer.exposeService(new FlowsRpcService(runtime, authService, audit, scope, admit, studio));
+        runtime.ledger.onNotification = () => inbox.notify('flow');
+        await this.app.netron.peer.exposeService(new FlowsRpcService(runtime, authService, audit, scope, admit, studio, inbox));
         const { FlowReviewRpcService, FlowReviewPeerRpcService } = await import('../flows/peer-review.rpc-service.js');
         const reviewHost = { ledger: runtime.ledger, scope, admit };
         await this.app.netron.peer.exposeService(new FlowReviewRpcService(reviewHost, authService, audit, (id) => {

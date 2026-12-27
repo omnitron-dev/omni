@@ -1,22 +1,11 @@
-/**
- * Tell the operator when an alert fires — the three notification settings,
- * read at last (`utils/alert-notify-settings.ts`).
- *
- * The daemon's firing list is read every fifteen seconds while the console
- * is open — in a background tab too, which is where a desktop notification
- * is for (a browser may slow a long-hidden tab's timers to once a minute).
- * What is already firing when the console opens is taken as known and not
- * announced; after that, each alert that appears at or above the chosen
- * severity gets a desktop notification (when enabled and permitted) and a
- * short tone (when enabled). Polled rather than pushed: the console's event
- * socket is not wired to anything that sends.
- */
+/** One initial firing list. An authorized inbox event, reconnect, or explicit
+ * refresh reads the current projection before any desktop or sound signal. */
 
 import { useEffect, useRef } from 'react';
 
 import type { ActiveAlert } from '@omnitron-dev/omnitron/dto/services';
 import { alerts } from 'src/netron/client';
-import { usePolledResource } from 'src/hooks/use-polled-resource';
+import { useInboxResource } from './use-inbox-resource';
 import { alertsToAnnounce, readAlertNotifySettings } from 'src/utils/alert-notify-settings';
 
 /** A short tone, made here: no sound file travels with the console. */
@@ -42,17 +31,14 @@ interface AlertReading {
   baseline: ReadonlySet<string>;
 }
 
-export function useAlertNotifications(readerId: string | null) {
+export function useAlertNotifications(readerId: string | null, shared = false) {
   const seen = useRef<Set<string> | null>(null);
-  const resource = usePolledResource<AlertReading>(async previous => {
-    const items = await alerts.getActiveAlerts();
-    // The first page is visible in the inbox but is not new activity.
+  const resource = useInboxResource<AlertReading>('alert', readerId, shared, async previous => {
+    const items = shared && readerId
+      ? await alerts.getActiveAlerts({ inboxFor: readerId })
+      : await alerts.getActiveAlerts();
+    if (shared && items.some(item => typeof item.inboxRead !== 'boolean')) throw Error('Missing alert read state');
     return { items, baseline: previous?.baseline ?? new Set(items.map(item => item.id)) };
-  }, {
-    intervalMs: 15_000,
-    enabled: readerId !== null,
-    resourceKey: readerId,
-    pauseWhileHidden: false,
   });
 
   const data = resource.data?.items;

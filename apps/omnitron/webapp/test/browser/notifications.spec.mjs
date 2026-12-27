@@ -36,18 +36,23 @@ test('the narrow inbox separates workspace flows from global alerts and local re
   const dialog = page.getByRole('dialog', { name: 'Notifications' });
   await trigger.press('Enter');
   await expect(dialog.getByText('Already firing')).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'Refresh notifications' })).toBeEnabled();
   await expect(dialog.getByRole('status')).toHaveText('0 unread');
   await page.keyboard.press('Escape');
   await expect(trigger).toBeFocused();
   latest = true;
   await page.clock.runFor(15_100);
-  await expect(trigger).toHaveAccessibleDescription('2 unread');
+  await expect(trigger).toHaveAccessibleDescription('0 unread');
+  expect(alertReads).toBe(2);
+  expect(flows).toHaveLength(2);
   await trigger.press('Space');
+  await expect(dialog.getByRole('status')).toHaveText('2 unread');
   const flowLink = dialog.getByRole('link', { name: 'Open Snapshot ready' });
   await expect(flowLink).toHaveAttribute('href', '/projects/example/flows?flow=task-1&stack=dev');
   await expect(dialog.getByRole('link', { name: 'Open Storage limit' })).toHaveAttribute('href', '/alerts#firing');
   expect(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await expect(dialog.getByRole('button', { name: 'Unread', exact: true })).toBeEnabled();
   await dialog.getByRole('button', { name: 'Unread', exact: true }).press('Enter');
   await expect(dialog.getByText('Already firing')).toHaveCount(0);
   await dialog.getByRole('button', { name: 'Flows (1)' }).press('Space');
@@ -63,7 +68,10 @@ test('the narrow inbox separates workspace flows from global alerts and local re
   await page.getByRole('option', { name: /^other/ }).click();
   await expect.poll(() => flows.some(entry => entry.workspace.stack === 'other' && entry.after === undefined)).toBe(true);
   await trigger.press('Enter');
-  await dialog.getByRole('button', { name: 'All', exact: true }).press('Space');
+  const all = dialog.getByRole('button', { name: 'All', exact: true });
+  await expect(all).toBeEnabled();
+  await all.press('Space');
+  await expect(all).toHaveAttribute('aria-pressed', 'true');
   await expect(flowLink).toHaveCount(0);
   await expect(dialog.getByText('Storage limit')).toBeVisible();
   await dialog.getByRole('button', { name: 'Mark read', exact: true }).press('Enter');
@@ -92,7 +100,8 @@ test('a flow reader without a destination can read the feed and recover its curs
   await expect.poll(() => cursors.length).toBeGreaterThan(0);
   await page.clock.runFor(5_100);
   const trigger = page.getByRole('button', { name: 'Notifications', exact: true });
-  await expect(trigger).toHaveAccessibleDescription('1 unread');
+  await expect(trigger).toHaveAccessibleDescription('0 unread');
+  expect(cursors).toEqual([undefined]);
   await trigger.press('Enter');
   const dialog = page.getByRole('dialog', { name: 'Notifications' });
   await expect(dialog.getByText('Snapshot ready')).toBeVisible();
@@ -104,8 +113,10 @@ test('a flow reader without a destination can read the feed and recover its curs
   await expect(trigger).toBeFocused();
   await expect(toast).toHaveCount(0);
   await trigger.press('Enter');
+  await expect(dialog.getByText('Manual updates')).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'Refresh notifications' })).toBeEnabled();
   failed = true;
-  await page.clock.runFor(5_100);
+  await dialog.getByRole('button', { name: 'Refresh notifications' }).click();
   await expect(dialog.getByText(/Flow notifications unavailable/)).toBeVisible();
   await expect(dialog.getByText('Snapshot ready')).toHaveCount(0);
   failed = false;
@@ -113,4 +124,49 @@ test('a flow reader without a destination can read the feed and recover its curs
   await expect(dialog.getByText('Snapshot ready')).toBeVisible();
   await expect(dialog.getByRole('link')).toHaveCount(0);
   expect(cursors.slice(-2)).toEqual([12, 12]);
+});
+
+test('account inbox receipts survive an offline socket and another session without acknowledging incidents', async ({
+  context, page, url,
+}) => {
+  const second = await context.newPage();
+  const seen = new Set(), writes = [], acknowledgements = [];
+  await stubInventory(context, {
+    'OmnitronAlerts.getActiveAlerts': request => {
+      if (request?.inboxFor !== 'reader') return new Error('Wrong account');
+      return [alert, first].map(row => ({ ...row, inboxRead: seen.has(row.id) }));
+    },
+    'OmnitronAlerts.markNotificationsRead': request => {
+      writes.push(request);
+      for (const id of request.ids) seen.add(id);
+      return { ids: request.ids };
+    },
+    'OmnitronAlerts.acknowledgeAlert': request => { acknowledgements.push(request); return { success: true }; },
+  });
+  const open = async current => {
+    await current.goto(url + '/projects/example?stack=dev');
+    const trigger = current.getByRole('button', { name: 'Notifications', exact: true });
+    await expect(trigger).toHaveAccessibleDescription('2 unread');
+    await trigger.press('Enter');
+    const dialog = current.getByRole('dialog', { name: 'Notifications' });
+    await expect(dialog.getByText('Manual updates')).toBeVisible();
+    await expect(dialog.getByRole('button', { name: 'Refresh notifications' })).toBeEnabled();
+    return dialog;
+  };
+  const laptop = await open(page);
+  await second.setViewportSize({ width: 320, height: 600 });
+  const phone = await open(second);
+  await laptop.getByRole('listitem').filter({ hasText: 'Storage limit' }).getByRole('button', { name: 'Mark read' }).press('Enter');
+  await expect(laptop.getByRole('status')).toHaveText('1 unread');
+  await expect(phone.getByRole('status')).toHaveText('2 unread');
+  await phone.getByRole('button', { name: 'Refresh notifications' }).press('Enter');
+  await expect(phone.getByRole('status')).toHaveText('1 unread');
+  const unread = phone.getByRole('button', { name: 'Unread', exact: true });
+  await expect(unread).toBeEnabled();
+  await unread.press('Space');
+  await expect(phone.getByText('Already firing')).toBeVisible();
+  await expect(phone.getByText('Storage limit')).toHaveCount(0);
+  expect(writes).toEqual([{ inboxFor: 'reader', ids: ['shared'] }]);
+  expect(acknowledgements).toEqual([]);
+  expect(await phone.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
 });

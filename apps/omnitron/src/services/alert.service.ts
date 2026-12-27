@@ -237,6 +237,7 @@ export function containerHealth(state: Pick<ContainerState, 'status' | 'health' 
 
 @Injectable()
 export class AlertService {
+  onInboxChange?: () => void;
   private readonly logger: ILogger;
 
   /**
@@ -341,6 +342,7 @@ export class AlertService {
       this.stage = `evaluating rule ${rule.id}`;
       if (storage && ALERT_EXPRESSION_FORMS[4].test(rule.expression.trim())) {
         const change = await reconcileStorageAlert(this.db, rule, storage, now, firing => this.held(rule, firing, now), this.sync);
+        if (change) this.onInboxChange?.();
         if (change && rule.severity === 'critical') this.sayOnDesktop(rule, change.status, change.value);
         continue;
       }
@@ -372,7 +374,10 @@ export class AlertService {
         const since = this.pendingSince.get(rule.id);
         try {
           const change = await reconcileCriticalAlert(this.db, this.sync, rule, firing, value, now, () => this.held(rule, true, now));
-          if (change) this.sayOnDesktop(rule, change, firing ? value : null);
+          if (change) {
+            this.onInboxChange?.();
+            this.sayOnDesktop(rule, change, firing ? value : null);
+          }
         } catch (error) {
           if (since !== undefined) this.pendingSince.set(rule.id, since);
           throw error;
@@ -405,6 +410,7 @@ export class AlertService {
             : null,
           firedAt: new Date(),
         } as any).execute();
+        this.onInboxChange?.();
         if (rule.severity === 'critical') this.sayOnDesktop(rule, 'firing', value);
       } else if (!firing && currentAlert) {
         // Alert resolved
@@ -413,6 +419,7 @@ export class AlertService {
           .set({ status: 'resolved', resolvedAt: new Date() } as any)
           .where('id', '=', currentAlert.id)
           .execute();
+        this.onInboxChange?.();
         if (rule.severity === 'critical') this.sayOnDesktop(rule, 'resolved', null);
       }
 
@@ -665,6 +672,7 @@ export class AlertService {
     if (!row) throw ruleConflict();
     // A condition that waited under the old rule proves nothing about the new one.
     this.pendingSince.delete(id);
+    this.onInboxChange?.();
     return mapRule(row);
   }
 
@@ -674,6 +682,7 @@ export class AlertService {
     if (reviewed) remove = remove.where(ruleState(this.db), '=', reviewed.state);
     const result = await remove.executeTakeFirst();
     if (reviewed && result.numDeletedRows !== 1n) throw ruleConflict();
+    if (result.numDeletedRows) this.onInboxChange?.();
     this.pendingSince.delete(id);
   }
 
@@ -788,6 +797,7 @@ export class AlertService {
       .where('status', '=', 'firing')
       .where('acknowledgedAt', 'is', null)
       .executeTakeFirst();
+    if (result.numUpdatedRows) this.onInboxChange?.();
     return Number(result.numUpdatedRows ?? 0) > 0;
   }
 

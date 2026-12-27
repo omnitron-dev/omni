@@ -50,7 +50,7 @@ export function readAlertNotifySettings(): { desktop: boolean; sound: boolean; m
 
 /**
  * The alerts to announce from one reading of the firing list: those not seen
- * before, at or above the threshold. `seen` is updated with every id read,
+ * before, still unread on this account, at or above the threshold. `seen` is updated with every id read,
  * announced or not, so an alert is announced at most once per page load.
  */
 export function alertsToAnnounce(
@@ -60,5 +60,5 @@ export function alertsToAnnounce(
 ): ActiveAlert[] {
   const fresh = firing.filter((a) => !seen.has(a.id));
   for (const a of firing) seen.add(a.id);
-  return fresh.filter((a) => severityRank(a.severity) >= severityRank(minSeverity));
+  return fresh.filter((a) => !a.inboxRead && severityRank(a.severity) >= severityRank(minSeverity));
 }

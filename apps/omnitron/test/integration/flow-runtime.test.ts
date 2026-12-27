@@ -11,6 +11,7 @@ import { FlowRuntime } from '../../src/flows/flow-runtime.js';
 import { hostFlowRuntime } from '../../src/flows/host-flow-runtime.js';
 import { FlowsRpcService } from '../../src/flows/flows.rpc-service.js';
 import { EventBroadcasterService } from '../../src/services/event-broadcaster.service.js';
+import { InboxReceipts } from '../../src/services/inbox-receipts.js';
 import { getCurrentAuth, runWithAuth } from '../../src/services/auth-context.js';
 import {
   defaultFlowRegistry,
@@ -276,6 +277,51 @@ describe('local flow runtime', () => {
     await host.runtime.tick();
     expect(host.ledger.get(ref).sources[0]?.error).toMatch(/registration|registered workspace/);
     expect(readDisk).toHaveBeenCalledTimes(5);
+  });
+
+  it('projects the latest 64 committed notifications and marks only the admitted workspace', async () => {
+    const db = newDb();
+    const ledger = new FlowLedger(db);
+    const scope = async () => binding;
+    const admit = async () => {};
+    const runtime = new FlowRuntime(ledger, { scope, admit, deliver: vi.fn(), report: vi.fn() });
+    clean.push(() => runtime.dispose());
+    const events = new EventBroadcasterService(createNullLogger());
+    const auth = { validateSession: async () => user };
+    const inbox = new InboxReceipts(db, auth, events);
+    const rpc = new FlowsRpcService(runtime, auth, { record: vi.fn() }, scope, admit, undefined, inbox);
+    const { ref, active: deployment } = active(ledger, manual());
+    const pulse = vi.fn(), viewer = vi.fn();
+    events.subscribe(['*'], pulse, session('mobile'));
+    events.subscribe(['*'], viewer, { ...session('viewer'), roles: ['viewer'] });
+    const commits: boolean[] = [];
+    ledger.onNotification = () => {
+      commits.push(!db.inTransaction);
+      inbox.notify('flow');
+    };
+    const input = { id: '0', source: 'signal', type: 'manual', data: {} };
+    const first = ledger.submit(ref, deployment.id, input);
+    expect(ledger.submit(ref, deployment.id, input)).toEqual(first);
+    for (let n = 1; n < 65; n++) ledger.submit(ref, deployment.id, { ...input, id: String(n) });
+    expect(commits).toEqual(Array(65).fill(true));
+    expect(pulse).toHaveBeenCalledTimes(65);
+    const inboxFor = user.id;
+    await runWithAuth(session('desktop'), async () => {
+      const page = await rpc.notifications({ workspace, inboxFor });
+      expect(page.items).toHaveLength(64);
+      expect(page.cursor).toBe(page.items.at(-1)?.sequence);
+      const keys = page.items.map(item => item.id);
+      expect(keys).not.toContain(first.deliveries[0]!.id);
+      expect(page.items.every(item => item.inboxRead === false)).toBe(true);
+      expect(await rpc.notifications({ workspace })).toEqual({ cursor: page.cursor, items: [] });
+      const elsewhere = { ...workspace, stack: 'other' };
+      expect(await rpc.notifications({ workspace: elsewhere, inboxFor })).toEqual({ cursor: 0, items: [] });
+      await expect(rpc.markNotificationsRead({ workspace: elsewhere, inboxFor, ids: keys })).rejects.toThrow('window');
+      expect(await rpc.markNotificationsRead({ workspace, inboxFor, ids: keys })).toEqual({ ids: keys });
+      expect((await rpc.notifications({ workspace, inboxFor })).items.every(item => item.inboxRead)).toBe(true);
+    });
+    expect(pulse).toHaveBeenCalledTimes(66);
+    expect(viewer).not.toHaveBeenCalled();
   });
 
   it('pins the active draft, rejects stale edits, conflicting event identities and replaced activations', () => {

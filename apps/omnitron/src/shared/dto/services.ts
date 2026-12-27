@@ -547,7 +547,8 @@ export interface IOmnitronAlertsService {
   updateRule(data: UpdateAlertRuleInput): Promise<AlertRule>;
   deleteRule(data: AlertRuleTarget): Promise<{ success: boolean }>;
   getEvents(data?: { ruleId?: string; status?: string; limit?: number }): Promise<AlertEvent[]>;
-  getActiveAlerts(data?: { limit?: number }): Promise<ActiveAlert[]>;
+  getActiveAlerts(data?: { limit?: number; inboxFor?: string }): Promise<ActiveAlert[]>;
+  markNotificationsRead(data: { inboxFor: string; ids: string[] }): Promise<{ ids: string[] }>;
   /** Who acknowledged is the caller — read from the session, never from the payload. */
   acknowledgeAlert(data: { alertId: string }): Promise<{ success: boolean }>;
   getSummary(): Promise<AlertSummary>;

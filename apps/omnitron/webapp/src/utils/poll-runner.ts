@@ -36,6 +36,8 @@ export interface PollState<T> {
 export interface PollRunnerOptions<T> {
   /** A cursor may advance only from this runner’s last accepted result. */
   readonly fetcher: (previous: NoInfer<T> | null) => Promise<T>;
+  /** A live snapshot superseded by a newer invalidation must not trigger irreversible notifications. */
+  readonly discardSuperseded?: boolean;
   /** Called whenever the state changes. */
   readonly onState: (state: PollState<T>) => void;
   /** Turns an unknown throw into something worth showing. */
@@ -120,7 +122,7 @@ export class PollRunner<T> {
   private async read(): Promise<boolean> {
     try {
       const data = await this.options.fetcher(this.state.data);
-      if (this.stopped) return false;
+      if (this.stopped || (this.options.discardSuperseded && this.queuedRefresh)) return false;
       this.emit({ data, error: null, loading: false });
     } catch (err) {
       if (this.stopped) return false;

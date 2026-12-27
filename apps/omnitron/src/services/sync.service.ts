@@ -227,6 +227,7 @@ interface ResolvedSyncConfig {
 }
 
 export class SyncService {
+  onAlertIngested?: () => void;
   private metricsStorage: PostgresMetricsStorage<OmnitronDatabase> | null = null;
   private metricsHistoryMaxAgeMs = 7 * 86400_000;
   private metricsRegistry: Pick<IMetricsRegistry, 'record'> | null = null;
@@ -991,6 +992,7 @@ export class SyncService {
     outcome.fresh.push(...staged);
     outcome.accepted.push(...taken.map(entry => entry.id));
     outcome.duplicates.push(...duplicates);
+    if (taken.some(entry => entry.category === 'alerts')) this.onAlertIngested?.();
     this.recordMetrics(nodeId, taken);
     return metricTransaction;
   }

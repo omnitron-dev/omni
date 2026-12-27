@@ -10,7 +10,7 @@ import { CloseIcon } from '../../icons/controls.js';
  */
 
 import { Fragment, useEffect, type ReactNode } from 'react';
-import { styled, alpha } from '@mui/material/styles';
+import { styled, alpha, useTheme } from '@mui/material/styles';
 import Drawer from '@mui/material/Drawer';
 import useMediaQuery from '@mui/material/useMediaQuery';
 import { Scrollbar } from '../../components/scrollbar/scrollbar.js';
@@ -240,7 +240,8 @@ export function MobileSidenav({
   const labels = { ...dashboardLabels, ...customLabels };
   const { config, setConfig } = useLayoutContext();
   const location = useLocation();
-  const desktop = useMediaQuery((theme: Theme) => theme.breakpoints.up(layoutQuery));
+  const { breakpoints } = useTheme();
+  const desktop = useMediaQuery(breakpoints.up(layoutQuery));
   const reducedMotion = useMediaQuery('(prefers-reduced-motion: reduce)');
   const close = () => setConfig({ drawerOpen: false });
   useEffect(() => {

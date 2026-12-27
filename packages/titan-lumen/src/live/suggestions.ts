@@ -1,3 +1,4 @@
+import { editable } from './workflow-policy.js';
 import { Errors } from '@omnitron-dev/titan/errors';
 import { withTransactionRetry, type Transaction } from '@omnitron-dev/titan-database';
 import type {
@@ -205,6 +206,8 @@ export class Suggestions extends ReviewContext {
         return { result: { success: true, id: item.id, status, revision, hash: sha256(after) } };
       }
       if (baseRevision !== source.revision || baseHash !== source.hash) return conflict;
+      if (action === 'reject' && !await editable(tx, this.session.workflow, this.session.roles,
+        corpus, path, source.revision, source.hash)) return conflict;
       const used = await tx.selectFrom('lumen_document_ranges').select('revision')
         .where('corpus', '=', corpus).where('path', '=', path).where('author', '=', author)
         .where('operation_id', '=', operationId).executeTakeFirst();

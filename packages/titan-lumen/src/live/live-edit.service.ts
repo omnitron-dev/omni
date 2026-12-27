@@ -7,15 +7,21 @@ import { AccessFilterService, extractDocumentAccess } from '../access/access-fil
 import type {
   LiveDiscussion, LiveDiscussionCursor, LiveDiscussionKey, LiveDiscussionPage, LiveDiscussionResult, LiveDiscussionWrite,
   LiveMentionPage, LiveMentionQuery, LiveNotificationCursor, LiveNotificationKey, LiveNotificationPage,
+  LiveInboxBoundary, LiveInboxCursor, LiveInboxKey, LiveInboxPage, LiveInboxReceipt,
   LiveEditActor, LiveEditCursor, LiveEditEvent, LiveEditLimits, LiveEditMode, LiveEditPage,
   LiveEditPayload, LiveEditResult, LiveEditServiceOptions, LiveEditSignal, LiveRangeEdit,
   LiveRevision, LiveRevisionKey, LiveRevisionCursor, LiveRevisionPage, LiveRevisionRestore,
   LiveSuggestionCursor, LiveSuggestionPage, LiveSuggestionResult, LiveSuggestionWrite,
+  LiveWorkflow, LiveWorkflowCursor, LiveWorkflowKey, LiveWorkflowPage, LiveWorkflowResult, LiveWorkflowWrite, PublishedDocument,
 } from '../types.js';
 import type { DocumentRow, LumenAuthoringDatabase, RevisionRow } from './schema.js';
 import { advanceDiscussionAnchors, Discussions, validateDiscussionPage, validateDiscussionWrite } from './discussions.js';
 import { copyMentions, validateInbox } from './mentions.js';
 import { Notifications } from './notifications.js';
+import { editable, privileges, workflowPolicy } from './workflow-policy.js';
+import { validateWorkflow, Workflow } from './workflow.js';
+import { publications } from './publications.js';
+import { Inbox, validateCenter } from './inbox.js';
 import type { ReviewContext, ReviewSession } from './review-context.js';
 import { advanceSuggestions, Suggestions, validateSuggestionCursor, validateSuggestionWrite } from './suggestions.js';
 import { applyRange, rangeRecord, recordedChange, resetPage, validCursor, validRange } from './range.js';
@@ -66,7 +72,7 @@ export class LiveEditService extends EventEmitter {
   constructor(options?: LiveEditServiceOptions, private readonly database?: DatabaseManager, accessFilter?: AccessFilterService) {
     super();
     if (options) this.channels = liveEditChannels(options.corpusId);
-    this.options = options && Object.freeze({ ...options });
+    this.options = options && Object.freeze({ ...options, workflow: workflowPolicy(options.workflow) });
     if (this.options?.shareSelections !== undefined && typeof this.options.shareSelections !== 'boolean')
       throw new Error('shareSelections must be a boolean');
     if (this.options?.shareSelections && !this.options.bus)
@@ -80,6 +86,12 @@ export class LiveEditService extends EventEmitter {
 
   isEnabled(): boolean { return this.options !== undefined; }
 
+  workflowEnabled(): boolean { return !!this.options?.workflow; }
+
+  canReadWorkflow(roles: readonly string[]): boolean {
+    return privileges(this.options?.workflow, roles).participant;
+  }
+
   /** @internal Keep the presence channel bound to the store's corpus. */
   connectSelections(callbacks: SelectionCallbacks): SelectionBridge | undefined {
     if (!this.options?.shareSelections || !this.options.bus) return undefined;
@@ -92,7 +104,7 @@ export class LiveEditService extends EventEmitter {
     const bridge = this.options?.bus?.subscribeToChannel(this.channels!.edits, ({ data }) => {
       if (data && data.origin !== this.origin &&
         (data.type === 'changed' || data.type === 'discussions' || data.type === 'suggestions' ||
-          data.type === 'notifications' || data.type === 'denied')) notify(data);
+          data.type === 'workflow' || data.type === 'notifications' || data.type === 'denied')) notify(data);
     });
     const unwatch = connection && this.options?.bus?.watchConnection?.(connection);
     this.observers.add(notify);
@@ -155,7 +167,7 @@ export class LiveEditService extends EventEmitter {
       !Array.isArray(actor.roles) || actor.roles.some(role => typeof role !== 'string'))
       throw Errors.unauthorized('An authenticated author is required');
     const access = extractDocumentAccess(content);
-    if (!this.accessFilter.canReadEntireDocument(content, [...actor.roles], access))
+    if (!this.canReadWorkflow(actor.roles) || !this.accessFilter.canReadEntireDocument(content, [...actor.roles], access))
       throw Errors.forbidden('The author must have access to every section of both document versions');
     return access;
   }
@@ -178,10 +190,11 @@ export class LiveEditService extends EventEmitter {
   }
 
   /** Check size in the same snapshot before loading any document content. */
-  async readCorpus(limits: { maxEntries?: number; maxBytes?: number } = {}): Promise<DocumentState[]> {
+  async readCorpus(limits: { maxEntries?: number; maxBytes?: number } = {}, reader?: LiveEditActor): Promise<DocumentState[]> {
     const maxEntries = bounded(limits.maxEntries, MAX_CORPUS_ENTRIES, MAX_CORPUS_ENTRIES, 'maxEntries');
     const maxBytes = bounded(limits.maxBytes, MAX_CORPUS_BYTES, MAX_CORPUS_BYTES, 'maxBytes');
     const db = await this.connection();
+    if (this.options!.workflow) return publications(db, this.options!, this.accessFilter, reader, maxEntries, maxBytes);
     return db.transaction().setIsolationLevel('serializable').execute(async transaction => {
       const sizes = await transaction.selectFrom('lumen_documents').where('corpus', '=', this.options!.corpusId)
         .select(({ fn }) => [fn.countAll().as('entries'), fn.sum('bytes').as('bytes')]).executeTakeFirstOrThrow();
@@ -277,14 +290,53 @@ export class LiveEditService extends EventEmitter {
   ): Promise<T> {
     const db = await this.connection();
     return new Store(db, {
-      corpus: this.options!.corpusId, path, author: actor?.userId,
+      corpus: this.options!.corpusId, path, author: actor?.userId, roles: actor?.roles, workflow: this.options!.workflow,
       postgres: this.database!.getDialect(this.options!.connectionName) === 'postgres',
       ...this.limits, seed: await this.seed(db, path, source),
       authorize: text => this.authorize(text, actor),
       resolveMentionTargets: this.options!.resolveMentionTargets,
-      canReadAs: (content, roles) =>
+      canReadAs: (content, roles) => this.canReadWorkflow(roles) &&
         this.accessFilter.canReadEntireDocument(content, [...roles], extractDocumentAccess(content)),
     });
+  }
+
+  async getPublishedDocument(docId: string, reader?: LiveEditActor): Promise<PublishedDocument | null> {
+    if (!this.options?.workflow || !validPath(docId)) return null;
+    const [snapshot] = await publications(await this.connection(), this.options, this.accessFilter, reader, 1, MAX_DOCUMENT_BYTES, docId);
+    if (!snapshot) return null;
+    const { revision, hash, content, publishedAt } = snapshot;
+    return { docId, revision, hash, content, publishedAt };
+  }
+
+  async getLiveWorkflow(input: LiveWorkflowKey, actor: LiveEditActor, seed?: Seed): Promise<LiveWorkflow | null> {
+    validateWorkflow(input, 'get');
+    if (!this.options?.workflow) return null;
+    return (await this.review(Workflow, input.docId, actor, seed)).get();
+  }
+
+  async listLiveWorkflow(input: LiveWorkflowCursor, actor: LiveEditActor, seed?: Seed): Promise<LiveWorkflowPage> {
+    validateWorkflow(input, 'list');
+    if (!this.options?.workflow) throw Errors.notFound('Workflow');
+    const request = { ...input };
+    return (await this.review(Workflow, request.docId, actor, seed)).list(request);
+  }
+
+  async writeLiveWorkflow(input: LiveWorkflowWrite, actor: LiveEditActor, seed?: Seed,
+    limits: { maxEntries?: number; maxBytes?: number } = {}): Promise<LiveWorkflowResult> {
+    validateWorkflow(input, 'write');
+    if (!this.options?.workflow) throw Errors.notFound('Workflow');
+    const request = { ...input };
+    const store = await this.review(Workflow, request.docId, actor, seed);
+    const { result, delivery } = await store.write(request, {
+      maxEntries: bounded(limits.maxEntries, MAX_CORPUS_ENTRIES, MAX_CORPUS_ENTRIES, 'maxEntries'),
+      maxBytes: bounded(limits.maxBytes, MAX_CORPUS_BYTES, MAX_CORPUS_BYTES, 'maxBytes'),
+    });
+    if (delivery) {
+      void this.signal({ origin: this.origin, type: 'workflow', document: sha256(request.docId) })
+        .catch(error => this.database!.logger.error({ error }, 'A committed Lumen workflow action could not publish its invalidation'));
+      for (const userId of delivery) void this.notifyAuthor(request.docId, userId);
+    }
+    return result;
   }
 
   async listLiveSuggestions(cursor: LiveSuggestionCursor, actor: LiveEditActor, seed?: Seed): Promise<LiveSuggestionPage> {
@@ -295,6 +347,8 @@ export class LiveEditService extends EventEmitter {
 
   async writeLiveSuggestion(input: LiveSuggestionWrite, actor: LiveEditActor, seed?: Seed): Promise<LiveSuggestionResult> {
     validateSuggestionWrite(input);
+    const rights = privileges(this.options?.workflow, actor?.roles);
+    if (!(input.action === 'propose' ? rights.comment : rights.author)) return { success: false, conflict: true };
     const request = { ...input };
     const store = await this.review(Suggestions, request.docId, actor, seed);
     const { result, changed, event } = await store.write(request, (tx, edit) => this.editTransaction(edit, actor)(tx));
@@ -318,6 +372,7 @@ export class LiveEditService extends EventEmitter {
 
   async writeLiveDiscussion(input: LiveDiscussionWrite, actor: LiveEditActor, seed?: Seed): Promise<LiveDiscussionResult> {
     validateDiscussionWrite(input);
+    if (!privileges(this.options?.workflow, actor?.roles).comment) return { success: false, conflict: true };
     const request = { ...input };
     if ((request.action === 'create' || request.action === 'reply') && request.mentions !== undefined) {
       const mentions = copyMentions(request.body, request.mentions);
@@ -341,6 +396,7 @@ export class LiveEditService extends EventEmitter {
 
   async listLiveMentionTargets(input: LiveMentionQuery, actor: LiveEditActor, seed?: Seed): Promise<LiveMentionPage> {
     validateInbox(input, 'targets');
+    if (!privileges(this.options?.workflow, actor?.roles).comment) throw Errors.notFound('Mention targets');
     const request = { ...input };
     return (await this.review(Notifications, request.docId, actor, seed)).targets(request);
   }
@@ -357,6 +413,51 @@ export class LiveEditService extends EventEmitter {
     const { success, changed } = await (await this.review(Notifications, request.docId, actor, seed)).mark(request);
     if (changed) await this.notifyAuthor(request.docId, actor.userId);
     return { success };
+  }
+
+  private async inbox(actor: LiveEditActor): Promise<Inbox> {
+    if (!actor || typeof actor.userId !== 'string' || !actor.userId || actor.userId.length > 256 ||
+      !Array.isArray(actor.roles) || actor.roles.some(role => typeof role !== 'string'))
+      throw Errors.unauthorized('An authenticated inbox owner is required');
+    const current = { userId: actor.userId, roles: [...actor.roles] };
+    if (!this.canReadWorkflow(current.roles)) throw Errors.forbidden('Inbox access ended');
+    const db = await this.connection();
+    return new Inbox(db, {
+      corpus: this.options!.corpusId, recipient: current.userId,
+      postgres: this.database!.getDialect(this.options!.connectionName) === 'postgres',
+      workflow: !!this.options!.workflow,
+      authorize: content => this.authorize(content, current),
+    });
+  }
+
+  async listLiveInbox(input: LiveInboxCursor, actor: LiveEditActor): Promise<LiveInboxPage> {
+    validateCenter(input, 'list');
+    const request = { ...input };
+    return (await this.inbox(actor)).list(request);
+  }
+
+  /** @internal Check a private invalidation without disclosing its path to the peer. */
+  async canReceiveInbox(documentHash: string, actor: LiveEditActor) {
+    return (await (await this.inbox(actor)).list({ documentHash, limit: 1 })).items.length > 0;
+  }
+
+  private async markInbox(input: LiveInboxKey | LiveInboxBoundary, actor: LiveEditActor) {
+    const recipient = actor?.userId;
+    const result = await (await this.inbox(actor)).mark(input);
+    await Promise.all(result.paths.map(path => this.notifyAuthor(path, recipient)));
+    return result;
+  }
+
+  async markLiveInboxRead(input: LiveInboxKey, actor: LiveEditActor): Promise<{ success: boolean }> {
+    validateCenter(input, 'read');
+    const { success } = await this.markInbox({ id: input.id }, actor);
+    return { success };
+  }
+
+  async markLiveInboxReadThrough(input: LiveInboxBoundary, actor: LiveEditActor): Promise<LiveInboxReceipt> {
+    validateCenter(input, 'through');
+    const { updated, next } = await this.markInbox({ boundary: input.boundary, before: input.before }, actor);
+    return { updated, ...(next && { next }) };
   }
 
   /** A page observes one snapshot. A missing DB document is handled by the
@@ -502,6 +603,11 @@ export class LiveEditService extends EventEmitter {
         return { success: false, revision: request.baseRevision, error: 'Source document exceeds ' + maxDocumentBytes + ' bytes' };
       if (!content.isWellFormed() || content.includes('\0')) throw Errors.badRequest('Document requires well-formed Unicode without NUL');
       const oldAccess = this.authorize(content, actor);
+      if (this.options!.workflow && request.baseRevision === (current?.revision ?? 0) &&
+        !await editable(transaction, this.options!.workflow, actor.roles, this.options!.corpusId,
+          request.docId, request.baseRevision, current?.hash ?? sha256(content)))
+        return { success: false, conflict: true, workflowBlocked: true, revision: request.baseRevision,
+          error: 'Editing is unavailable under the current document workflow' };
       let payload: LiveEditPayload, restoredFrom: number | undefined, restoredAccess: string | undefined;
       if (request.mode === 'restore') {
         if (!current) throw Errors.notFound('Document');

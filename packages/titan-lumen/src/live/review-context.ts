@@ -1,5 +1,5 @@
 import { Errors } from '@omnitron-dev/titan/errors';
-import type { LiveMentionResolver } from '../types.js';
+import type { LiveMentionResolver, LiveWorkflowOptions } from '../types.js';
 import type { Kysely, Transaction } from '@omnitron-dev/titan-database';
 import { sha256 } from './channels.js';
 import { asRevision, MAX_DOCUMENT_BYTES } from './revisions.js';
@@ -9,6 +9,8 @@ type Tx = Transaction<LumenAuthoringDatabase>;
 export type ReviewSource = { content: string; revision: number; hash: string; projected: boolean; stored: boolean };
 
 export interface ReviewSession {
+  roles: readonly string[];
+  workflow?: LiveWorkflowOptions;
   corpus: string;
   path: string;
   author: string;

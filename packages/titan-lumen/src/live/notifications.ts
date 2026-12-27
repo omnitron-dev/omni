@@ -4,6 +4,7 @@ import type {
   LiveMention, LiveMentionPage, LiveMentionQuery, LiveNotificationCursor, LiveNotificationKey, LiveNotificationPage,
 } from '../types.js';
 import { candidates, readableBy } from './mentions.js';
+import { indexDiscussionNotifications } from './notification-center.js';
 import { ReviewContext, type ReviewSession } from './review-context.js';
 import type { LumenAuthoringDatabase } from './schema.js';
 
@@ -30,12 +31,14 @@ export async function recordNotifications(
       tx.selectFrom('lumen_notifications').select('id')
         .where('corpus', '=', corpus).where('path', '=', path).where('recipient', '=', recipient)
         .orderBy('id', 'desc').limit(1).as('last_' + i))).executeTakeFirstOrThrow();
-    await tx.insertInto('lumen_notifications').values(recipients.map((recipient, i) => {
+    const deliveries = recipients.map((recipient, i) => {
       const id = (latest['last_' + i] ?? 0) + 1;
       if (id > 2_147_483_647) throw Errors.unavailable('Notification ID limit reached');
       return { corpus, path, recipient, id, thread_id: threadId, version, seen: 0,
         kind: mentioned.has(recipient) ? 'mention' as const : 'reply' as const };
-    })).execute();
+    });
+    await tx.insertInto('lumen_notifications').values(deliveries).execute();
+    await indexDiscussionNotifications(tx, corpus, path, deliveries);
     pending = true;
   }
   await insert([...direct]);

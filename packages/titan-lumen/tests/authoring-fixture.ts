@@ -10,6 +10,8 @@ import { LiveEditService } from '../src/live/live-edit.service.js';
 import { lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration } from '../src/live/migration.js';
 import { lumenSuggestionMigration } from '../src/live/suggestion-migration.js';
 import { lumenNotificationMigration } from '../src/live/notification-migration.js';
+import { lumenWorkflowMigration } from '../src/live/workflow-migration.js';
+import { lumenInboxMigration } from '../src/live/inbox-migration.js';
 import type { LumenAuthoringDatabase } from '../src/live/schema.js';
 import type { LiveEditActor, LiveEditServiceOptions } from '../src/types.js';
 
@@ -34,6 +36,7 @@ export async function openAuthoringDatabase(filename?: string, migrate = true): 
   await manager.init();
   if (migrate) await new MigrationRunner(await manager.getConnection<LumenAuthoringDatabase>(), [
     lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration, lumenSuggestionMigration, lumenNotificationMigration,
+    lumenWorkflowMigration, lumenInboxMigration,
   ], {
     useTransactions: true, advisoryLock: false, enforceChecksums: true,
   }).up();

@@ -9,6 +9,7 @@ import type {
   LiveSelectionResult, LiveSelectionUpdate, LumenEditableDocument,
 } from '../types.js';
 import type { LiveEditService } from './live-edit.service.js';
+import { InboxSubscriptions } from './inbox-subscriptions.js';
 import { sha256 } from './channels.js';
 import { parseSelection, sameVersion, SelectionIndex, type Version } from './selection.js';
 import { MAX_SELECTIONS, type SelectionBridge } from './selection-bridge.js';
@@ -21,6 +22,7 @@ const MAX_PER_PEER = 16;
 type Projections = Map<string, Promise<SelectionIndex | null>>;
 const REVIEW_METHOD = {
   discussions: 'listLiveDiscussions', suggestions: 'listLiveSuggestions', notifications: 'listLiveNotifications',
+  workflow: 'getLiveWorkflow',
 } as const;
 type ReviewSignal = keyof typeof REVIEW_METHOD;
 
@@ -64,6 +66,7 @@ function validId(id: unknown): id is string {
 /** Only authorized Netron peers receive snapshots. A trusted server bridge
  * may relay positions separately from edit and revocation signals. */
 export class LiveEditSubscriptions {
+  private readonly inbox: InboxSubscriptions;
   private readonly peers = new Map<RemotePeer, Map<string, Subscription>>();
   private readonly rooms = new Map<string, Room>();
   private count = 0;
@@ -80,6 +83,7 @@ export class LiveEditSubscriptions {
     private readonly read: (path: string, roles: readonly string[]) => Promise<LumenEditableDocument | null>,
     private readonly version: (path: string) => Promise<Version | null>,
   ) {
+    this.inbox = new InboxSubscriptions(netron, live);
     this.stop = live.observeLiveEdits(signal => this.detached(() => this.signal(signal)), available => {
       this.available = available;
       if (!available) this.closeAll();
@@ -100,6 +104,7 @@ export class LiveEditSubscriptions {
   }
 
   private readonly disconnected = (event: { peerId: string }) => {
+    this.inbox.disconnect(event.peerId);
     for (const [peer, entries] of this.peers) {
       if (peer.id === event.peerId && this.netron.peers.get(peer.id) !== peer)
         for (const sub of entries.values()) this.remove(sub);
@@ -117,6 +122,7 @@ export class LiveEditSubscriptions {
 
   private closeAll(): void {
     this.detached(() => {
+      this.inbox.close();
       for (const entries of this.peers.values())
         for (const sub of entries.values()) this.remove(sub, 'closed');
     });
@@ -128,6 +134,25 @@ export class LiveEditSubscriptions {
     if (!(peer instanceof RemotePeer) || peer.transportName !== 'websocket')
       throw Errors.badRequest('Live edit subscriptions require an authenticated Netron WebSocket');
     return peer;
+  }
+
+  private inboxId(input: LiveEditSubscription) {
+    if (!input || Object.keys(input).some(k => k !== 'subscriptionId') || !validId(input.subscriptionId))
+      throw Errors.badRequest('Expected an inbox subscription ID');
+    return input.subscriptionId;
+  }
+
+  async subscribeInbox(peerId: string | undefined, userId: string, input: LiveEditSubscription) {
+    if (!this.available) throw Errors.unavailable('Inbox notifications unavailable');
+    return this.inbox.subscribe(this.connection(peerId), userId, this.inboxId(input));
+  }
+
+  unsubscribeInbox(peerId: string | undefined, userId: string, input: LiveEditSubscription) {
+    this.inbox.unsubscribe(this.connection(peerId), userId, this.inboxId(input));
+  }
+
+  observeInbox(peerId: string, userId: string, documents: readonly string[]) {
+    this.inbox.observe(peerId, userId, documents);
   }
 
   async subscribe(
@@ -317,11 +342,12 @@ export class LiveEditSubscriptions {
   }
 
   private signal(signal: LiveEditSignal): void {
+    this.inbox.signal(signal);
     if (signal.type === 'changed') {
       this.invalidate(signal.document);
       return;
     }
-    if (signal.type === 'discussions' || signal.type === 'suggestions' || signal.type === 'notifications') {
+    if (signal.type === 'discussions' || signal.type === 'suggestions' || signal.type === 'notifications' || signal.type === 'workflow') {
       const projections: Projections = new Map();
       for (const sub of this.rooms.get(signal.document)?.members ?? []) {
         if (signal.type === 'notifications' && signal.author !== sub.author) continue;

@@ -10,6 +10,7 @@ import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 // Exercise the compiled package entry, including migration and public type exports.
 import {
   LiveEditService, lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration, lumenSuggestionMigration, lumenNotificationMigration,
+  lumenWorkflowMigration, lumenInboxMigration,
   type LumenAuthoringDatabase,
 } from '@omnitron-dev/titan-lumen';
 
@@ -63,6 +64,7 @@ beforeAll(async () => {
   await expect(new LiveEditService({ corpusId: 'before-migration' }, manager).getDocument('guide.pdx')).rejects.toThrow('lumen_documents');
   await new MigrationRunner(await manager.getConnection<LumenAuthoringDatabase>(), [
     lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration, lumenSuggestionMigration, lumenNotificationMigration,
+    lumenWorkflowMigration, lumenInboxMigration,
   ], {
     useTransactions: true, enforceChecksums: true,
   }).up();
@@ -85,7 +87,9 @@ describe('durable authoring on real PostgreSQL', () => {
     const db = await manager.getConnection<LumenAuthoringDatabase>();
     const settings = await sql<{ engine: string; fsync: string; sync: string }>`select version() as engine, current_setting('fsync') as fsync, current_setting('synchronous_commit') as sync`.execute(db);
     expect(settings.rows[0]).toMatchObject({ engine: expect.stringContaining('PostgreSQL 16.'), fsync: 'on', sync: 'on' });
-    await new MigrationRunner(db, [lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration, lumenSuggestionMigration, lumenNotificationMigration], {
+    await new MigrationRunner(db, [lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration, lumenSuggestionMigration, lumenNotificationMigration,
+      lumenWorkflowMigration, lumenInboxMigration,
+    ], {
       useTransactions: true, enforceChecksums: true,
     }).up();
     expect(await db.selectFrom('lumen_documents').selectAll().execute()).toEqual([]);
@@ -180,6 +184,86 @@ describe('durable authoring on real PostgreSQL', () => {
     ]);
     expect(await inbox(bob)).toMatchObject([{ id: 1, threadId: 1, version: 3, kind: 'reply', read: false }]);
     expect(await inbox(carol)).toEqual([]);
+    const page = await peers[0]!.listLiveInbox({}, alice);
+    expect(page.items).toMatchObject([{ version: 3, read: false }, { version: 2, read: true }]);
+    expect(await peers[1]!.markLiveInboxReadThrough({ boundary: page.boundary! }, alice)).toEqual({ updated: 1 });
+    expect(await peers[2]!.listLiveInbox({ unreadOnly: true }, alice)).toEqual({ items: [] });
+    expect(await inbox(bob)).toMatchObject([{ read: false }]);
+  });
+
+  it('serializes authoring, review, withdrawal and publication on the document lock across PostgreSQL sessions', async () => {
+    const reviewer = { userId: 'reader', roles: ['reviewer'] }, publisher = { userId: 'press', roles: ['publisher'] };
+    const workflow = { authorRoles: ['admin'], reviewerRoles: ['reviewer', 'admin'], publisherRoles: ['publisher'],
+      resolveRecipients: () => [reviewer, publisher] };
+    const peers = await Promise.all(Array.from({ length: 4 }, async (_, i) =>
+      new LiveEditService({ corpusId: 'workflow-race', workflow }, await connect({ coerceBigint: i % 2 === 0 }))));
+    const docId = 'proof.md', seed = 'Private 🔬';
+    const head = { docId, baseRevision: 0, baseHash: hash(seed) };
+    const submit = { ...head, version: 0, action: 'submit' as const, operationId: 'initial' };
+    const approve = { ...head, version: 1, action: 'approve' as const, operationId: 'approved' };
+    const publish = { ...head, version: 2, action: 'publish' as const, operationId: 'publish' };
+    const submitted = await Promise.all(peers.map(peer => peer.writeLiveWorkflow(submit, author, seed)));
+    for (const receipt of submitted) expect(receipt).toEqual({ success: true, version: 1, status: 'submitted' });
+    expect(await peers[1]!.writeLiveWorkflow(approve, author)).toEqual({ success: false, conflict: true });
+    const [approved, blocked] = await Promise.all([
+      peers[2]!.writeLiveWorkflow(approve, reviewer),
+      peers[3]!.applyEdit({ ...head, patch: 'blocked' }, author),
+    ]);
+    expect(approved).toMatchObject({ success: true, status: 'approved' });
+    expect(blocked).toMatchObject({ success: false, conflict: true, workflowBlocked: true });
+    const published = await Promise.all(peers.map(peer => peer.writeLiveWorkflow(publish, publisher)));
+    for (const receipt of published) expect(receipt).toEqual({ success: true, version: 3, status: 'published' });
+    const edit = await peers[1]!.applyEdit({ ...head, mode: 'replace', patch: 'unapproved' }, author);
+    expect(edit).toMatchObject({ success: true, revision: 1 });
+    expect(await peers[0]!.writeLiveWorkflow(publish, publisher)).toEqual(published[0]);
+    expect(await peers[2]!.getPublishedDocument(docId, author)).toMatchObject({ revision: 0, content: seed });
+    expect(await peers[1]!.readCorpus({}, reviewer)).toMatchObject([{ content: seed }]);
+    expect((await peers[3]!.listLiveInbox({}, reviewer)).items).toMatchObject([
+      { kind: 'workflow', action: 'publish', revision: 0 }, { kind: 'workflow', action: 'submit', revision: 0 },
+    ]);
+    const next = { docId, baseRevision: 1, baseHash: edit.hash! };
+    expect(await peers[2]!.writeLiveWorkflow({ ...next, version: 3, action: 'submit', operationId: 'again' }, author))
+      .toMatchObject({ success: true, version: 4 });
+    const race = await Promise.all([
+      peers[0]!.writeLiveWorkflow({ ...next, version: 4, action: 'withdraw', operationId: 'withdraw' }, author),
+      peers[1]!.writeLiveWorkflow({ ...next, version: 4, action: 'approve', operationId: 'approve' }, reviewer),
+    ]);
+    expect(race.filter(result => result.success)).toHaveLength(1);
+    expect((await peers[3]!.listLiveWorkflow({ docId }, publisher)).events.map(event => event.version)).toEqual([5, 4, 3, 2, 1]);
+    expect((await peers[2]!.getPublishedDocument(docId, reviewer))!.hash).toBe(head.baseHash);
+    const parallel = { ...head, docId: 'concurrent.md' };
+    const simultaneous = await Promise.all([
+      peers[2]!.writeLiveWorkflow({ ...submit, ...parallel }, author, seed),
+      peers[3]!.applyEdit({ ...parallel, patch: 'concurrent' }, author, seed),
+    ]);
+    expect(simultaneous.filter(result => result.success)).toHaveLength(1);
+  });
+
+  it('reserves a shared publication ID for exactly one document among simultaneous PostgreSQL submissions', async () => {
+    const reviewer = { userId: 'review', roles: ['reviewer'] };
+    const workflow = { authorRoles: ['admin'], reviewerRoles: ['reviewer'], publisherRoles: ['admin'], publicRead: true };
+    const peers = await Promise.all(Array.from({ length: 4 }, async (_, i) =>
+      new LiveEditService({ corpusId: 'index-race', workflow }, await connect({ coerceBigint: i % 2 === 0 }))));
+    const inputs = await Promise.all(peers.map(async (peer, i) => {
+      const text = '---\nid: shared\n---\nPaper ' + i;
+      const at = { docId: 'paper-' + i + '.md', baseHash: hash(text), baseRevision: 0 };
+      expect(await peer.writeLiveWorkflow({ ...at, version: 0, action: 'submit', operationId: 'submit' }, author, text))
+        .toMatchObject({ status: 'submitted' });
+      expect(await peer.writeLiveWorkflow({ ...at, version: 1, action: 'approve', operationId: 'approve' }, reviewer))
+        .toMatchObject({ status: 'approved' });
+      return { ...at, version: 2, action: 'publish' as const, operationId: 'publish' };
+    }));
+    const results = await Promise.all(peers.map((peer, i) => peer.writeLiveWorkflow(inputs[i]!, author)));
+    const winner = results.findIndex(r => r.success);
+    expect(results.filter(r => r.success)).toHaveLength(1);
+    for (const [i, result] of results.entries()) {
+      if (!result.success) {
+        expect(result).toEqual({ success: false, conflict: true, publicationBlocked: true });
+        expect(await peers[i]!.getLiveWorkflow({ docId: inputs[i]!.docId }, author))
+          .toMatchObject({ version: 2, status: 'approved' });
+      }
+    }
+    expect(await peers[0]!.readCorpus()).toMatchObject([{ docId: inputs[winner]!.docId, hash: inputs[winner]!.baseHash }]);
   });
 
   it('lets one independent connection win first ownership and each subsequent revision CAS', async () => {

@@ -140,6 +140,53 @@ export interface LiveRevisionRestore extends LiveRevisionKey {
   operationId: string;
 }
 
+export type LiveWorkflowAction = 'submit' | 'approve' | 'requestChanges' | 'withdraw' | 'publish';
+export type LiveWorkflowStatus = 'draft' | 'submitted' | 'approved' | 'changesRequested' | 'published';
+export interface LiveWorkflowOptions {
+  authorRoles: readonly string[];
+  reviewerRoles: readonly string[];
+  publisherRoles: readonly string[];
+  publicRead?: boolean;
+  resolveRecipients?: (event: {
+    corpusId: string; docId: string; action: LiveWorkflowAction; author: string;
+    revision: number; hash: string; version: number; limit: number;
+  }) => readonly LiveEditActor[] | Promise<readonly LiveEditActor[]>;
+}
+export interface LiveWorkflowKey { docId: string }
+export interface LiveWorkflow extends LiveWorkflowKey {
+  headRevision: number;
+  headHash: string;
+  version: number;
+  status: LiveWorkflowStatus;
+  submittedBy: string | null;
+  reviewedBy: string | null;
+  publishedRevision: number | null;
+  capabilities: Record<LiveWorkflowAction | 'edit' | 'suggest' | 'decide' | 'comment', boolean>;
+}
+export interface LiveWorkflowCursor extends LiveWorkflowKey { beforeVersion?: number; limit?: number }
+export interface LiveWorkflowEvent {
+  version: number;
+  action: LiveWorkflowAction;
+  revision: number;
+  hash: string;
+  author: string;
+  createdAt: number;
+  note: string | null;
+}
+export interface LiveWorkflowPage extends LiveWorkflowKey { events: LiveWorkflowEvent[]; more: boolean }
+export interface LiveWorkflowWrite extends LiveWorkflowKey {
+  baseRevision: number;
+  baseHash: string;
+  version: number;
+  operationId: string;
+  action: LiveWorkflowAction;
+  note?: string;
+}
+export type LiveWorkflowResult =
+  | { success: true; version: number; status: LiveWorkflowStatus }
+  | { success: false; conflict: true; publicationBlocked?: true };
+export interface PublishedDocument extends LiveWorkflowKey { revision: number; hash: string; content: string; publishedAt: number }
+
 export type LiveSuggestionStatus = 'open' | 'accepted' | 'rejected' | 'detached';
 
 export interface LiveSuggestionCursor {
@@ -272,6 +319,20 @@ export interface LiveNotification extends Omit<LiveReply, 'mentions'> {
 }
 export interface LiveNotificationPage extends DiscussionHead { notifications: LiveNotification[] }
 
+/** Corpus-wide delivery IDs and cursors are opaque and scoped to the caller. */
+export interface LiveInboxCursor { before?: string; limit?: number; unreadOnly?: boolean }
+export interface LiveInboxKey { id: string }
+export interface LiveInboxBoundary { boundary: string; before?: string }
+export interface LiveInboxReceipt { updated: number; next?: string }
+export type LiveInboxItem = LiveInboxKey & {
+  docId: string; author: string; createdAt: number; version: number; read: boolean;
+} & (
+  | { kind: 'mention' | 'reply'; threadId: number; body: string }
+  | { kind: 'workflow'; action: LiveWorkflowAction; revision: number }
+);
+export interface LiveInboxPage { items: LiveInboxItem[]; next?: string; boundary?: string }
+export type LiveInboxNotice = LiveEditSubscription & { type: 'notifications' | 'denied' | 'closed' };
+
 /** The host returns only accounts discoverable by this author in this corpus
  * and currently authorized for collaboration. Roles never go on the wire. */
 export type LiveMentionResolver = (input: {
@@ -300,13 +361,13 @@ export interface LiveSelectionUpdate extends LiveEditSubscription {
 export type LiveSelectionResult = { success: true } | { success: false; conflict: true };
 export type LiveSelectionPeer = LiveSelection & { id: string };
 export type LiveEditNotice = LiveEditSubscription & (
-  | { type: 'changed' | 'discussions' | 'suggestions' | 'notifications' | 'denied' | 'closed' }
+  | { type: 'changed' | 'discussions' | 'suggestions' | 'workflow' | 'notifications' | 'denied' | 'closed' }
   | { type: 'presence'; peers: readonly LiveSelectionPeer[] }
 );
 
 /** Cross-instance invalidations contain only opaque identifiers. */
 export type LiveEditSignal = { origin: string } & (
-  | { type: 'changed' | 'discussions' | 'suggestions'; document: string }
+  | { type: 'changed' | 'discussions' | 'suggestions' | 'workflow'; document: string }
   | { type: 'notifications'; document: string; author: string }
   | { type: 'denied'; author: string; document?: string }
 );
@@ -350,6 +411,7 @@ export interface LumenEditableDocument {
 }
 
 export interface LiveEditResult {
+  workflowBlocked?: boolean;
   success: boolean;
   revision: number;
   hash?: string;
@@ -371,6 +433,7 @@ export interface LiveEditEvent {
 }
 
 export interface LiveEditServiceOptions extends Partial<LiveEditLimits> {
+  workflow?: LiveWorkflowOptions;
   /** Stable identity shared by all instances serving the same document corpus. */
   corpusId: string;
   /** Connection owned by the application's TitanDatabaseModule. Defaults to default. */
@@ -416,6 +479,10 @@ export interface LumenServiceContract {
   listLiveRevisions(cursor: LiveRevisionCursor): Promise<LiveRevisionPage>;
   getLiveRevision(key: LiveRevisionKey): Promise<LiveRevision | null>;
   restoreLiveRevision(input: LiveRevisionRestore): Promise<LiveEditResult>;
+  getLiveWorkflow(input: LiveWorkflowKey): Promise<LiveWorkflow | null>;
+  listLiveWorkflow(input: LiveWorkflowCursor): Promise<LiveWorkflowPage>;
+  writeLiveWorkflow(input: LiveWorkflowWrite): Promise<LiveWorkflowResult>;
+  getPublishedDocument(docId: string): Promise<PublishedDocument | null>;
   listLiveSuggestions(cursor: LiveSuggestionCursor): Promise<LiveSuggestionPage>;
   writeLiveSuggestion(input: LiveSuggestionWrite): Promise<LiveSuggestionResult>;
   listLiveDiscussions(cursor: LiveDiscussionCursor): Promise<LiveDiscussionPage>;
@@ -424,6 +491,11 @@ export interface LumenServiceContract {
   listLiveMentionTargets(input: LiveMentionQuery): Promise<LiveMentionPage>;
   listLiveNotifications(input: LiveNotificationCursor): Promise<LiveNotificationPage>;
   markLiveNotificationRead(input: LiveNotificationKey): Promise<{ success: boolean }>;
+  listLiveInbox(input: LiveInboxCursor): Promise<LiveInboxPage>;
+  markLiveInboxRead(input: LiveInboxKey): Promise<{ success: boolean }>;
+  markLiveInboxReadThrough(input: LiveInboxBoundary): Promise<LiveInboxReceipt>;
+  subscribeLiveInbox(input: LiveEditSubscription): Promise<LiveEditSubscription>;
+  unsubscribeLiveInbox(input: LiveEditSubscription): Promise<{ success: true }>;
   subscribeLiveEdits(input: LiveEditSubscription & { docId: string }): Promise<LiveEditSubscription>;
   updateLiveSelection(input: LiveSelectionUpdate): Promise<LiveSelectionResult>;
   unsubscribeLiveEdits(input: LiveEditSubscription): Promise<{ success: true }>;

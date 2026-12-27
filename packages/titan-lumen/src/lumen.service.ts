@@ -16,6 +16,7 @@ import {
   extractDocumentMetadata,
 } from './access/access-filter.service.js';
 import { LiveEditService } from './live/live-edit.service.js';
+import { theoremIdentity } from './live/publication-index.js';
 import { resetPage } from './live/range.js';
 import { LiveEditSubscriptions } from './live/subscriptions.js';
 import type {
@@ -32,6 +33,11 @@ import type {
   LiveNotificationCursor,
   LiveNotificationKey,
   LiveNotificationPage,
+  LiveInboxBoundary,
+  LiveInboxCursor,
+  LiveInboxKey,
+  LiveInboxPage,
+  LiveInboxReceipt,
   LiveEditCursor,
   LiveEditPage,
   LiveEditPayload,
@@ -46,6 +52,13 @@ import type {
   LiveSuggestionPage,
   LiveSuggestionResult,
   LiveSuggestionWrite,
+  LiveWorkflow,
+  LiveWorkflowCursor,
+  LiveWorkflowKey,
+  LiveWorkflowPage,
+  LiveWorkflowResult,
+  LiveWorkflowWrite,
+  PublishedDocument,
   LiveSelectionUpdate,
   LiveSelectionResult,
   LumenEditableDocument,
@@ -293,7 +306,13 @@ export class LumenService implements LumenServiceContract {
   private requireAuthor(method: keyof LumenServiceContract) {
     const auth = this.requireMutation(method);
     if (!this.liveEdit.isEnabled()) throw Errors.badRequest('Durable authoring is not configured');
+    if (!this.liveEdit.canReadWorkflow(auth.roles ?? [])) throw Errors.forbidden('No access to the draft workflow');
     return { userId: auth.userId, roles: auth.roles ?? [] };
+  }
+
+  private reader() {
+    const auth = getCurrentInvocationContext()?.auth;
+    return auth && { userId: auth.userId, roles: auth.roles ?? [] };
   }
 
   private activeCorpusReads = 0;
@@ -312,11 +331,12 @@ export class LumenService implements LumenServiceContract {
   }
 
   private async readDocuments() {
-    const root = await this.corpusRoot(this.options.docsDir ?? DEFAULT_DOCS_DIR);
-    const stored = this.liveEdit.isEnabled() ? await this.liveEdit.readCorpus(this.options.corpusLimits) : [];
+    const inventory = this.liveEdit.isEnabled() ? await this.liveEdit.readCorpus(this.options.corpusLimits, this.reader()) : [];
+    const stored = this.liveEdit.workflowEnabled() ? inventory.filter(row => this.permitsPublication(row.content)) : inventory;
     const remainingBytes = (this.options.corpusLimits?.maxBytes ?? 64 * 1024 * 1024) -
       stored.reduce((bytes, document) => bytes + Buffer.byteLength(document.content), 0);
-    const files = await scanCorpusFiles(root, ALLOWED_DOC_EXTENSIONS, MAX_DOC_FILE_BYTES,
+    const files = this.liveEdit.workflowEnabled() ? [] : await scanCorpusFiles(
+      await this.corpusRoot(this.options.docsDir ?? DEFAULT_DOCS_DIR), ALLOWED_DOC_EXTENSIONS, MAX_DOC_FILE_BYTES,
       { ...this.options.corpusLimits, maxBytes: remainingBytes }, new Set(stored.map(document => document.docId)));
     files.push(...stored.map(document => ({ path: document.docId, content: document.content })));
     if (files.length > (this.options.corpusLimits?.maxEntries ?? 10_000)) throw new RangeError('Combined corpus entry budget exceeded');
@@ -355,7 +375,8 @@ export class LumenService implements LumenServiceContract {
       const seenIds = new Set<string>();
 
       // 1. Merge results from @omnitron-dev/kb KnowledgeBase when configured
-      if (this.options.knowledgeBase && this.accessFilter.isAllowed(effectiveRoles, this.options.knowledgeBaseAccess ?? 'internal')) {
+      if (!this.liveEdit.workflowEnabled() && this.options.knowledgeBase &&
+        this.accessFilter.isAllowed(effectiveRoles, this.options.knowledgeBaseAccess ?? 'internal')) {
         try {
           const kbResult = await this.options.knowledgeBase.query(trimmedQuery, { maxResults: limit });
           for (const entry of kbResult.entries ?? []) {
@@ -561,6 +582,11 @@ export class LumenService implements LumenServiceContract {
       const effectiveRoles = this.callerRoles();
       const candidates = extname(docPath) ? [docPath] : [`${docPath}.pdx`, `${docPath}.md`, `${docPath}.mdx`];
       for (const candidate of candidates) {
+        if (this.liveEdit.workflowEnabled()) {
+          const snapshot = await this.publication(candidate);
+          if (snapshot) return snapshot.content;
+          continue;
+        }
         const document = await this.readDocumentState(candidate);
         if (document) return this.accessFilter.filterRawMarkdownContent(document.content, effectiveRoles, document.access);
       }
@@ -590,6 +616,7 @@ export class LumenService implements LumenServiceContract {
   }
 
   private async editableState(path: string, roles: readonly string[]): Promise<LumenEditableDocument | null> {
+    if (!this.liveEdit.canReadWorkflow(roles)) throw Errors.forbidden('No access to the draft workflow');
     const document = await this.readDocumentState(path);
     if (!document) return null;
     if (!this.accessFilter.canReadEntireDocument(document.content, [...roles], document.access))
@@ -722,7 +749,7 @@ export class LumenService implements LumenServiceContract {
                 (typeof rec['of'] === 'string' ? rec['of'] : undefined) ??
                 (typeof attrs['of'] === 'string' ? attrs['of'] : undefined);
 
-              if (envKind !== 'proof' && id) {
+              if (theoremIdentity(node) && id) {
                 if (nodeIds.has(id)) throw new Error('Duplicate mathematical identity in the configured corpus');
                 nodeIds.add(id);
                 nodes.push({ id, type: normalizeTheoremType(envKind), title, status, path: docPath });
@@ -833,6 +860,39 @@ export class LumenService implements LumenServiceContract {
     return this.liveEdit.restoreLiveRevision(input, actor);
   }
 
+  private permitsPublication(content: string) {
+    // A manually injected authoring service may have different grants.
+    return this.accessFilter.canReadEntireDocument(content, this.callerRoles(), extractDocumentAccess(content));
+  }
+
+  private async publication(docId: string) {
+    const snapshot = await this.liveEdit.getPublishedDocument(docId, this.reader());
+    return snapshot && this.permitsPublication(snapshot.content) ? snapshot : null;
+  }
+
+  @Public({ auth: { allowAnonymous: true } })
+  async getPublishedDocument(docId: string): Promise<PublishedDocument | null> {
+    return this.withCorpusRead(() => this.publication(docId));
+  }
+
+  @Public({ auth: { permissions: ['lumen.documents.write'] } })
+  async getLiveWorkflow(input: LiveWorkflowKey): Promise<LiveWorkflow | null> {
+    const actor = this.requireAuthor('getLiveWorkflow');
+    return this.withCorpusRead(() => this.liveEdit.getLiveWorkflow(input, actor, path => this.readDiskSource(path)));
+  }
+
+  @Public({ auth: { permissions: ['lumen.documents.write'] } })
+  async listLiveWorkflow(input: LiveWorkflowCursor): Promise<LiveWorkflowPage> {
+    const actor = this.requireAuthor('listLiveWorkflow');
+    return this.withCorpusRead(() => this.liveEdit.listLiveWorkflow(input, actor, path => this.readDiskSource(path)));
+  }
+
+  @Public({ auth: { permissions: ['lumen.documents.write'] } })
+  async writeLiveWorkflow(input: LiveWorkflowWrite): Promise<LiveWorkflowResult> {
+    const actor = this.requireAuthor('writeLiveWorkflow');
+    return this.liveEdit.writeLiveWorkflow(input, actor, path => this.readDiskSource(path), this.options.corpusLimits);
+  }
+
   @Public({ auth: { permissions: ['lumen.documents.write'] } })
   async listLiveSuggestions(cursor: LiveSuggestionCursor): Promise<LiveSuggestionPage> {
     const actor = this.requireAuthor('listLiveSuggestions');
@@ -879,6 +939,42 @@ export class LumenService implements LumenServiceContract {
   async markLiveNotificationRead(input: LiveNotificationKey): Promise<{ success: boolean }> {
     const actor = this.requireAuthor('markLiveNotificationRead');
     return this.liveEdit.markLiveNotificationRead(input, actor, path => this.readDiskSource(path));
+  }
+
+  @Public({ auth: { permissions: ['lumen.documents.write'] } })
+  async listLiveInbox(input: LiveInboxCursor): Promise<LiveInboxPage> {
+    const actor = this.requireAuthor('listLiveInbox');
+    const peer = getCurrentInvocationContext()?.peerId;
+    const page = await this.withCorpusRead(() => this.liveEdit.listLiveInbox(input, actor));
+    if (peer) this.subscriptions?.observeInbox(peer, actor.userId, page.items.map(item => item.docId));
+    return page;
+  }
+
+  @Public({ auth: { permissions: ['lumen.documents.write'] } })
+  async markLiveInboxRead(input: LiveInboxKey): Promise<{ success: boolean }> {
+    const actor = this.requireAuthor('markLiveInboxRead');
+    return this.withCorpusRead(() => this.liveEdit.markLiveInboxRead(input, actor));
+  }
+
+  @Public({ auth: { permissions: ['lumen.documents.write'] } })
+  async markLiveInboxReadThrough(input: LiveInboxBoundary): Promise<LiveInboxReceipt> {
+    const actor = this.requireAuthor('markLiveInboxReadThrough');
+    return this.withCorpusRead(() => this.liveEdit.markLiveInboxReadThrough(input, actor));
+  }
+
+  @Public({ transports: ['websocket'], auth: { permissions: ['lumen.documents.write'] } })
+  async subscribeLiveInbox(input: LiveEditSubscription): Promise<LiveEditSubscription> {
+    const auth = this.requireMutation('subscribeLiveInbox');
+    if (!this.subscriptions) throw Errors.unavailable('Inbox notifications require Netron and durable authoring');
+    return this.subscriptions.subscribeInbox(getCurrentInvocationContext()?.peerId, auth.userId, input);
+  }
+
+  @Public({ transports: ['websocket'], auth: { permissions: ['lumen.documents.write'] } })
+  async unsubscribeLiveInbox(input: LiveEditSubscription): Promise<{ success: true }> {
+    const auth = this.requireMutation('unsubscribeLiveInbox');
+    if (!this.subscriptions) throw Errors.unavailable('Inbox notifications require Netron and durable authoring');
+    this.subscriptions.unsubscribeInbox(getCurrentInvocationContext()?.peerId, auth.userId, input);
+    return { success: true };
   }
 
   @Public({ auth: { permissions: ['lumen.documents.write'] } })

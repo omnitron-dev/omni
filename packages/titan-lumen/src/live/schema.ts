@@ -1,3 +1,21 @@
+import type { LiveWorkflowAction } from '../types.js';
+
+export interface WorkflowRow {
+  corpus: string;
+  path: string;
+  version: number;
+  revision: number;
+  hash: string;
+  action: LiveWorkflowAction;
+  author: string;
+  created_at: number;
+  operation_id: string;
+  request_hash: string;
+  note: string | null;
+  submitted_by: string | null;
+  reviewed_by: string | null;
+}
+
 export interface DocumentRow {
   corpus: string;
   path: string;
@@ -103,7 +121,25 @@ export interface NotificationRow {
   seen: number;
 }
 
+/** One durable pointer per delivery. Discussion read state stays in the
+ * original notification row and is shared with the document view. */
+export interface InboxRow {
+  corpus: string;
+  recipient: string;
+  position: number;
+  id: string;
+  path: string;
+  document_hash: string;
+  notification_id: number | null;
+  workflow_version: number | null;
+  workflow_seen: number | null;
+}
+
 export interface LumenAuthoringDatabase {
+  lumen_publication_locks: { corpus: string };
+  lumen_publications: { corpus: string; path: string; version: number; bytes: number };
+  lumen_publication_ids: { corpus: string; path: string; kind: 'document' | 'theorem'; id_hash: string };
+  lumen_workflow_events: WorkflowRow;
   lumen_documents: DocumentRow;
   lumen_document_revisions: RevisionRow;
   lumen_document_ranges: RangeRow;
@@ -112,4 +148,6 @@ export interface LumenAuthoringDatabase {
   lumen_discussions: DiscussionRow;
   lumen_discussion_actions: DiscussionActionRow;
   lumen_notifications: NotificationRow;
+  lumen_inbox: InboxRow;
+  lumen_inbox_heads: { corpus: string; recipient: string; position: number };
 }

@@ -17,7 +17,10 @@ export {
 export { lumenAuthoringMigration, lumenCollaborationMigration, lumenRevisionHistoryMigration, lumenDiscussionMigration } from './live/migration.js';
 export { lumenSuggestionMigration } from './live/suggestion-migration.js';
 export { LIVE_EDIT_TASK } from './live/subscriptions.js';
+export { LIVE_INBOX_TASK } from './live/inbox-subscriptions.js';
 export { lumenNotificationMigration } from './live/notification-migration.js';
+export { lumenWorkflowMigration } from './live/workflow-migration.js';
+export { lumenInboxMigration } from './live/inbox-migration.js';
 export { liveEditChannels } from './live/channels.js';
 export { createRedisLiveEditBus, type RedisLiveEditBus, type RedisLiveEditBusOptions } from './live/redis-bus.js';
 export type { LumenAuthoringDatabase } from './live/schema.js';

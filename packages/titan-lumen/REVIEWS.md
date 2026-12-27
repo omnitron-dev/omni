@@ -15,8 +15,11 @@ hashes and discussion anchors. Downgrade refuses to discard submissions.
 
 Use the existing authenticated Netron `Lumen` service. Both calls require
 `lumen.documents.write` and permission to read the entire current document.
-The server obtains identities from the invocation. A collaborator with
-these rights may propose and review, including reviewing their own work.
+The server obtains identities from the invocation. By default a collaborator
+with these rights may propose and decide on individual edits. When the host
+enables [editorial workflow](WORKFLOW.md), authors and reviewers can suggest
+edits. Authors can accept or reject them while the draft is editable.
+Approval of the whole revision requires an independent reviewer.
 Access to the original source, the proposed text and reviewed revisions is
 rechecked on reads and retries. An unavailable historical or proposed context
 returns 404 without page data. Losing current access ends the editing session.

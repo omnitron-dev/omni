@@ -155,7 +155,8 @@ describe('durable Lumen authoring through TitanDatabase', () => {
     await expect(live.getDocument('corrupt.pdx')).rejects.toThrow('integrity');
     await expect(live.readCorpus()).rejects.toThrow('integrity');
     await expect(live.applyEdit({ docId: 'corrupt.pdx', patch: 'next', baseRevision: 1, baseHash: first.hash! }, admin)).rejects.toThrow('integrity');
-    expect((await db.selectFrom('lumen_document_revisions').select('revision').execute()).map(row => row.revision)).toEqual([0, 1]);
+    const saved = await db.selectFrom('lumen_document_revisions').select('revision').orderBy('revision', 'asc').execute();
+    expect(saved.map(row => row.revision)).toEqual([0, 1]);
     await db.updateTable('lumen_documents').set({ content: 'seed' }).where('path', '=', 'corrupt.pdx').execute();
     await db.updateTable('lumen_document_revisions').set({ content: 'tampered' }).where('revision', '=', 0).execute();
     await expect(live.getHistory('corrupt.pdx', admin)).rejects.toThrow('integrity');

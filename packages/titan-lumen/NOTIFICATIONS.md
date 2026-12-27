@@ -6,9 +6,11 @@ The sender never receives their own notification. Repeating a mention, or
 mentioning a participant, produces one inbox entry with kind `mention`.
 Someone who was only mentioned receives later replies once they participate.
 
-Apply `lumenNotificationMigration` (006) after the [authoring migrations](README.md)
+Apply `lumenNotificationMigration` (006), `lumenWorkflowMigration` (007) and
+`lumenInboxMigration` (008) after the [authoring migrations](README.md)
 through `lumenSuggestionMigration` (005) before enabling these methods on any
-writer. Existing posts retain their text and operation receipts. Migration does
+writer. See the [corpus inbox](INBOX.md) for cross-document delivery and read
+boundaries. Existing posts retain their text and operation receipts. Migration does
 not scan old prose for handles or send retroactive notifications. Downgrade
 refuses to drop a nonempty inbox.
 

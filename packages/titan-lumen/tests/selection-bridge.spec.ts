@@ -9,7 +9,7 @@ import { WebSocketClient } from '../../netron-browser/src/client/ws-client.js';
 import { EventBusService } from '../../titan-events/src/event-bus.service.js';
 import { EnhancedEventEmitter } from '../../eventemitter/src/index.js';
 import {
-  createRedisLiveEditBus, liveEditChannels, LIVE_EDIT_TASK, LumenService, LiveEditService,
+  createRedisLiveEditBus, liveEditChannels, LIVE_EDIT_TASK, LIVE_INBOX_TASK, LumenService, LiveEditService,
   type LiveEditBus, type LiveEditNotice, type LiveSelection, type LiveSelectionSignal,
 } from '../src/index.js';
 import { SELECTION_LEASE_MS, SelectionBridge } from '../src/live/selection-bridge.js';
@@ -310,6 +310,49 @@ function redisFixture() {
 }
 
 describe('Redis transport between independent Titan Events buses', () => {
+  it('pushes a private corpus inbox across instances after the editor closes, including read and access changes', async () => {
+    const { attach } = redisFixture();
+    const a = await endpoint(await attach()), b = await endpoint(await attach(), a.filename);
+    const other = 'other.md';
+    await a.create();
+    await a.create(other);
+    const watch = async (instance: typeof a, user: string) => {
+      const client = await instance.connect(user);
+      await client.leave();
+      const key = { subscriptionId: crypto.randomUUID() };
+      const tasks: unknown[] = [];
+      client.socket.on('task', (name, event) => { if (name === LIVE_INBOX_TASK) tasks.push(event); });
+      const rpc = (method: string, input: unknown) => client.socket.invoke('Lumen', method, [input]);
+      expect(await rpc('subscribeLiveInbox', key)).toEqual(key);
+      return { tasks, rpc, key, wake: { ...key, type: 'notifications' } };
+    };
+    const alice = await watch(a, 'alice'), alice2 = await watch(b, 'alice'), observer = await watch(a, 'observer');
+    const owner = { userId: 'alice', roles: ['staff'] };
+    const message = { docId: other, action: 'create' as const, operationId: 'root', baseHash: hash(seed), baseRevision: 1,
+      from: 0, to: 7, quote: 'Private', body: 'First comment' };
+    await b.live.writeLiveDiscussion(message, owner);
+    await b.live.writeLiveDiscussion({ docId: other, action: 'reply', operationId: 'answer', id: 1,
+      version: 1, body: 'An answer' }, admin);
+    await vi.waitFor(() => {
+      expect(alice.tasks).toEqual([alice.wake]);
+      expect(alice2.tasks).toEqual([alice2.wake]);
+    });
+    const snapshot = await alice.rpc('listLiveInbox', {}) as { boundary: string };
+    expect(snapshot).toMatchObject({ items: [{ docId: other, body: 'An answer', kind: 'reply' }] });
+    expect(await alice.rpc('markLiveInboxReadThrough', { boundary: snapshot.boundary })).toEqual({ updated: 1 });
+    await vi.waitFor(() => expect(alice2.tasks).toEqual([alice2.wake, alice2.wake]));
+    expect(await alice2.rpc('listLiveInbox', { unreadOnly: true })).toEqual({ items: [] });
+    expect(await alice2.rpc('unsubscribeLiveInbox', alice2.key)).toEqual({ success: true });
+    await b.live.applyEdit({ docId: other, patch: '---\naccess: confidential\n---\n' + seed,
+      mode: 'replace', baseRevision: 1, baseHash: hash(seed) }, admin);
+    await vi.waitFor(() => expect(alice.tasks).toEqual([alice.wake, alice.wake, alice.wake]));
+    expect(await alice.rpc('listLiveInbox', {})).toEqual({ items: [] });
+    await b.live.revokeLiveEdits({ userId: 'alice', docId: other });
+    await vi.waitFor(() => expect(alice.tasks.at(-1)).toEqual({ ...alice.key, type: 'denied' }));
+    expect(alice2.tasks).toHaveLength(2);
+    expect(observer.tasks).toEqual([]);
+  });
+
   it('wakes only authorized recipient tabs across instances and refuses late private invalidations after revocation', async () => {
     const { redis, attach } = redisFixture();
     const a = await endpoint(await attach()), b = await endpoint(await attach(), a.filename);

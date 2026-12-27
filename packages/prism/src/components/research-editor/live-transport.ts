@@ -4,7 +4,15 @@ import type { ResearchEditTransport } from './collaboration.js';
 import type { ResearchLiveSelection, ResearchLivePeer } from './presence.js';
 
 export type ResearchSignal =
-  'ready' | 'changed' | 'denied' | 'disconnected' | 'discussions' | 'suggestions' | 'notifications' | 'workflow';
+  | 'ready'
+  | 'changed'
+  | 'denied'
+  | 'disconnected'
+  | 'discussions'
+  | 'suggestions'
+  | 'notifications'
+  | 'workflow'
+  | 'overview';
 
 export interface ResearchSubscription {
   select?(selection: ResearchLiveSelection | null): void;
@@ -57,6 +65,7 @@ export function createNetronResearchTransport(
       suggestLiveReviewers: (input) => call('suggestLiveReviewers', input),
       getLiveReviewAnalytics: (input) => call('getLiveReviewAnalytics', input),
       getLiveReviewOverview: (input) => call('getLiveReviewOverview', input),
+      watchReviewOverview: (signal) => subscribe('overview', signal),
       listLiveReviewers: (input) => call('listLiveReviewers', input),
       writeLiveWorkflow: (input) => call('writeLiveWorkflow', input),
       listLiveWorkflow: (input) => call('listLiveWorkflow', input),
@@ -66,18 +75,22 @@ export function createNetronResearchTransport(
       listLiveInbox: (input) => call('listLiveInbox', input),
       markLiveInboxRead: (input) => call('markLiveInboxRead', input),
       markLiveInboxReadThrough: (input) => call('markLiveInboxReadThrough', input),
-      watchInbox: (signal) => subscribe(undefined, signal),
+      watchInbox: (signal) => subscribe('inbox', signal),
     }),
-    watch: subscribe,
+    watch: (docId, signal, onPeers) => subscribe('document', signal, { docId, onPeers }),
   };
 
   function subscribe(
-    docId: string | undefined,
-    signal: (event: ResearchSignal) => void,
-    onPeers?: (peers: readonly ResearchLivePeer[]) => void
+    scope: 'document' | 'inbox' | 'overview',
+    signal: (event: ResearchSignal, subscriptionId?: string) => void,
+    document?: { docId: string; onPeers?: (peers: readonly ResearchLivePeer[]) => void }
   ): ResearchSubscription {
-    const personal = docId === undefined;
-    const taskName = personal ? 'lumen:live-inbox' : 'lumen:live-edit';
+    const personal = scope !== 'document';
+    const [taskName, channel] = {
+      document: ['lumen:live-edit', 'LiveEdits'],
+      inbox: ['lumen:live-inbox', 'LiveInbox'],
+      overview: ['lumen:review-overview', 'LiveReviewOverview'],
+    }[scope];
     subscriptions++;
     let current: string | undefined;
     let registered = false;
@@ -89,10 +102,7 @@ export function createNetronResearchTransport(
       stopSelections = select = undefined;
     };
     const release = (subscriptionId: string) => {
-      if (socket.isConnected())
-        void call(personal ? 'unsubscribeLiveInbox' : 'unsubscribeLiveEdits', { subscriptionId }).catch(
-          () => undefined
-        );
+      if (socket.isConnected()) void call('unsubscribe' + channel, { subscriptionId }).catch(() => undefined);
     };
     const disconnect = () => {
       resetSelections();
@@ -104,9 +114,17 @@ export function createNetronResearchTransport(
     const task = (name: unknown, event: unknown) => {
       if (closed || !current || name !== taskName || !event || typeof event !== 'object') return;
       if (!('subscriptionId' in event) || event.subscriptionId !== current || !('type' in event)) return;
-      if (personal && event.type !== 'closed' && event.type !== 'notifications' && event.type !== 'denied') return;
-      if (event.type === 'presence') {
-        if ('peers' in event) onPeers?.(event.peers as readonly ResearchLivePeer[]);
+      if (
+        personal &&
+        event.type !== 'closed' &&
+        event.type !== (scope === 'inbox' ? 'notifications' : 'overview') &&
+        event.type !== 'denied'
+      )
+        return;
+      if (event.type === 'overview') {
+        if (scope === 'overview') signal('overview');
+      } else if (event.type === 'presence') {
+        if ('peers' in event) document?.onPeers?.(event.peers as readonly ResearchLivePeer[]);
       } else if (
         event.type === 'changed' ||
         event.type === 'denied' ||
@@ -146,9 +164,10 @@ export function createNetronResearchTransport(
         }
         if (closed || id !== current) return;
         issued = true;
-        const receipt = personal
-          ? await call('subscribeLiveInbox', { subscriptionId: id })
-          : await call('subscribeLiveEdits', { docId, subscriptionId: id });
+        const receipt = await call('subscribe' + channel, {
+          ...(document && { docId: document.docId }),
+          subscriptionId: id,
+        });
         if (closed || id !== current) {
           release(id);
           return;
@@ -156,7 +175,8 @@ export function createNetronResearchTransport(
         if (receipt?.subscriptionId !== id) throw Error('Invalid subscription acknowledgement');
         registered = true;
         if (personal) {
-          signal('ready');
+          if (scope === 'overview') signal('ready', id);
+          else signal('ready');
           return;
         }
         const outbound = selectionSender(async (selection) => {

@@ -16,7 +16,13 @@ import {
 export type { ResearchReviewStage, ResearchReviewSlot, ResearchReviewTemplate } from './review-route.js';
 import { verifiedSize } from './revisions.js';
 import { validateReport, type ResearchReviewAnalytics } from './review-analytics.js';
-import { validateOverview, type ResearchReviewOverview } from './review-overview.js';
+import {
+  validateOverview,
+  overviewFilter,
+  type ResearchReviewOverview,
+  type ResearchReviewOverviewFilter,
+} from './review-overview.js';
+import type { ResearchSignal, ResearchSubscription } from './live-transport.js';
 import { branchOf, type ResearchReviewBranch, type ResearchWorkflowBranch } from './review-branch.js';
 import type { ResearchCollaborationState } from './collaboration.js';
 
@@ -151,7 +157,10 @@ export type ResearchReviewerProposal =
   | { success: false; conflict: true }
   | { success: false; unavailable: true };
 export interface ResearchWorkflowTransport {
-  getLiveReviewOverview?(input: Record<string, never>): Promise<ResearchReviewOverview>;
+  getLiveReviewOverview?(
+    input: ResearchReviewOverviewFilter & { subscriptionId?: string }
+  ): Promise<ResearchReviewOverview>;
+  watchReviewOverview?(signal: (event: ResearchSignal, subscriptionId?: string) => void): ResearchSubscription;
   getLiveReviewAnalytics?(input: { docId: string; beforeVersion?: number }): Promise<ResearchReviewAnalytics>;
   suggestLiveReviewers?(input: {
     docId: string;
@@ -380,14 +389,20 @@ export class ResearchWorkflow extends ReviewChannel<ResearchWorkflowTransport> {
   get supportsOverview() {
     return typeof this.rpc.getLiveReviewOverview === 'function';
   }
-  async overview(): Promise<ResearchReviewOverview> {
-    const { workflow: flow } = this.current();
+  watchOverview(signal: (event: ResearchSignal, subscriptionId?: string) => void) {
+    return this.rpc.watchReviewOverview?.(signal);
+  }
+  async overview(filter: ResearchReviewOverviewFilter = {}, subscriptionId?: string): Promise<ResearchReviewOverview> {
+    const { workflow: flow, workflowError } = this.current();
     const load = this.rpc.getLiveReviewOverview;
-    check(flow?.reviewTools?.overview && load);
-    const result = await this.request(() => load.call(this.rpc, {}));
+    check(flow?.reviewTools?.overview && !workflowError && load);
+    const query = overviewFilter(filter);
+    // Losing report access alone must not revoke the editing session. A
+    // different article's submission can also race this document's refresh.
+    const result = await load.call(this.rpc, { ...query, ...(subscriptionId !== undefined && { subscriptionId }) });
     const next = this.current();
-    check(next.workflow === flow && !next.workflowError);
-    return validateOverview(result);
+    check(next.workflow?.reviewTools?.overview && !next.workflowError);
+    return validateOverview(result, query);
   }
   get supportsAutoAssign() {
     return typeof this.rpc.suggestLiveReviewers === 'function';

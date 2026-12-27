@@ -1,8 +1,20 @@
-import { check, time } from './review-channel.js';
+import { check, operationId, time } from './review-channel.js';
 import { stageLabel } from './review-route.js';
+
+export interface ResearchReviewOverviewFilter {
+  /** Submission time in Unix milliseconds. The upper bound is exclusive. */
+  readonly from?: number;
+  readonly until?: number;
+  /** Omit for any route, use null for submissions without a named template. */
+  readonly templateId?: string | null;
+}
 
 export interface ResearchReviewOverview {
   readonly observedAt: number;
+  readonly filter: ResearchReviewOverviewFilter;
+  readonly templates: readonly { readonly id: string; readonly label: string }[];
+  readonly fixed: boolean;
+  readonly moreTemplates: boolean;
   readonly documents: number;
   readonly reviewedDocuments: number;
   readonly rounds: number;
@@ -30,7 +42,45 @@ export interface ResearchReviewOverview {
 }
 
 const count = (value: number) => Number.isSafeInteger(value) && value >= 0;
-export function validateOverview(view: ResearchReviewOverview) {
+export function overviewFilter(input: ResearchReviewOverviewFilter): ResearchReviewOverviewFilter {
+  check(
+    input &&
+      typeof input === 'object' &&
+      !Array.isArray(input) &&
+      Object.keys(input).every((key) => ['from', 'until', 'templateId'].includes(key))
+  );
+  const { from, until, templateId } = input;
+  check(
+    (from === undefined || time(from)) &&
+      (until === undefined || time(until)) &&
+      (from === undefined || until === undefined || from < until) &&
+      (templateId === undefined || templateId === null || operationId(templateId))
+  );
+  return Object.freeze({
+    ...(from !== undefined && { from }),
+    ...(until !== undefined && { until }),
+    ...(templateId !== undefined && { templateId }),
+  });
+}
+export function validateOverview(view: ResearchReviewOverview, requested?: ResearchReviewOverviewFilter) {
+  const filter = overviewFilter(view?.filter);
+  check(
+    !requested ||
+      (requested.from === filter.from && requested.until === filter.until && requested.templateId === filter.templateId)
+  );
+  check(
+    Array.isArray(view.templates) &&
+      view.templates.length <= 50 &&
+      typeof view.fixed === 'boolean' &&
+      typeof view.moreTemplates === 'boolean'
+  );
+  const routes = new Set<string>();
+  for (const item of view.templates) {
+    check(item && operationId(item.id) && stageLabel(item.label) && !routes.has(item.id));
+    routes.add(item.id);
+  }
+  if (view.rounds && filter.templateId !== undefined)
+    check(filter.templateId === null ? view.fixed : routes.has(filter.templateId));
   check(
     view &&
       time(view.observedAt) &&

@@ -281,24 +281,60 @@ approved rounds that a publisher can still process. **Work by stage**
 groups equal stage names across routes, largest open queue first. The
 orange part of each bar marks overdue reviews. Counts are also in text.
 
-The report refreshes on opening and after a workflow update to the open
-document. Choose **Refresh analytics** for changes to other documents.
-The timestamp identifies the snapshot. To render it outside the editor,
-load `await api.overview()` when `api.supportsOverview` and
-`reviewed.reviewTools?.overview` are both true. Clear the previous
-snapshot on logout, connection change or a failed authorization check.
+Open **Filter report**, choose **Approval route** and enter either or both submission dates,
+then **Apply filters**. Both calendar days are included in the browser's
+time zone. A submission on the last day still counts if the decision
+arrives later. The denominator is the full number of accessible documents.
+The numerator counts documents with a matching submission. **Clear filters**
+returns to the entire visible history. The selector includes archived
+routes recorded on accessible submissions. If more than 50 are available,
+use **Other template ID** to enter an exact ID.
+
+**Live updates** appears after the dedicated Netron subscription has been
+acknowledged and a fresh report has arrived. The panel follows accessible
+documents even when no tab has them open. A server notification invalidates
+the snapshot on a change or when a deadline passes. The client combines
+bursts during a read into one follow-up request. It never polls. Closing
+the panel releases this subscription without closing the editing socket.
+On disconnect the panel clears its data. A new handshake precedes the next
+read. **Refresh analytics** lets you retry a failed request.
+
+**Export CSV** and **Export JSON** recheck access and fetch a fresh snapshot
+of the applied filters. The file contains the server observation time,
+scope, aggregate counts and up to ten stages shown on screen. Changing
+filters, leaving the view or losing access cancels a pending download.
+CSV uses UTF-8, UTC timestamps and milliseconds for durations. Spreadsheet
+formulas in labels are escaped. JSON preserves the original labels and
+stores timestamps and durations as milliseconds. Neither file contains
+the template directory, revision history or individual reviewer identities.
+
+For a custom dashboard, use `api.overview(filter)` when `api.supportsOverview`
+and `reviewed.reviewTools?.overview` are both true. Direct reads are one-shot.
+Omit `templateId` for all routes or pass `null` for unnamed submissions.
+The interval starts at `from` (inclusive) and ends at `until` (exclusive).
+Clear displayed data on logout, connection changes and authorization errors.
 
 ```tsx
 import {
-  ResearchReviewDashboard, type ResearchReviewOverview,
+  ResearchReviewDashboard, exportReviewOverview,
+  type ResearchReviewOverview, type ResearchWorkflow,
 } from '@omnitron-dev/prism/components/research-editor';
 
 function WorkspaceReviews({ report }: { report: ResearchReviewOverview }) {
   return <ResearchReviewDashboard report={report} />;
 }
+
+async function januaryCsv(api: ResearchWorkflow) {
+  const report = await api.overview({
+    from: Date.UTC(2026, 0, 1), until: Date.UTC(2026, 1, 1),
+    templateId: 'journal',
+  });
+  return exportReviewOverview(report, 'csv'); // { name, mime, body }
+}
 ```
 
-See [report scope and timing rules](../../../../titan-lumen/WORKFLOW.md#compare-reviews-across-the-corpus).
+See [report scope and timing rules](../../../../titan-lumen/WORKFLOW.md#compare-reviews-across-the-corpus)
+and [Netron subscriptions](../../../../titan-lumen/OVERVIEW-PUSH.md).
 
 ## Connect the editor
 

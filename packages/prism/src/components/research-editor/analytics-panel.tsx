@@ -1,7 +1,11 @@
 'use client';
 
-import { useId, useState } from 'react';
+import { useId, useState, useMemo, useSyncExternalStore, useEffect } from 'react';
 import { Box, Button, Stack, ToggleButton, ToggleButtonGroup, Typography } from '@mui/material';
+import { ReviewOverviewFeed } from './review-overview-feed.js';
+import { ReviewFilters, reportLabels } from './review-filters.js';
+import { allReviews } from './review-period.js';
+import { downloadReport } from './review-export.js';
 import { branchLabels, branchSummary } from './review-branch.js';
 import { reviewMetrics, type ResearchReviewAnalytics } from './review-analytics.js';
 import { useReviewPage } from './use-review-page.js';
@@ -9,6 +13,7 @@ import type { ResearchReviewOverview } from './review-overview.js';
 import type { ResearchWorkflow } from './workflow.js';
 
 export const analyticsLabels = {
+  ...reportLabels,
   scope: 'Report scope',
   currentDocument: 'This document',
   collection: 'All documents',
@@ -20,8 +25,7 @@ export const analyticsLabels = {
   timingOmitted: (n: number) => 'Rounds excluded from timing due to clock differences · ' + n,
   groupHint: 'Up to ten stage names, ordered by open reviews, overdue reviews and average decision time.',
   stageAverage: (n: number, time: string) => n + ' decided · ' + time + ' avg.',
-  collectionHint:
-    'Snapshot of accessible documents saved in this workspace. Refresh to include changes to other documents.',
+  collectionHint: 'Only accessible documents in this workspace.',
   reviewInsights: 'Review analytics',
   roundsCaption: (count: number) => (count === 1 ? '1 round in this view' : count + ' rounds in this view'),
   averages: 'Average time to decision',
@@ -306,7 +310,7 @@ export function AnalyticsPanel({
               </ToggleButtonGroup>
             )}
             {overview && all ? (
-              <Overview api={api} labels={l} snapshot={snapshot} />
+              <Overview api={api} labels={l} />
             ) : (
               <Pages api={api} labels={l} snapshot={snapshot} key={snapshot} />
             )}
@@ -317,22 +321,64 @@ export function AnalyticsPanel({
   );
 }
 
-const loadOverview = (api: ResearchWorkflow) => api.overview();
-
-function Overview({ api, labels: l, snapshot }: { api: ResearchWorkflow; labels: Labels; snapshot: string }) {
-  const { page, failed, loading } = useReviewPage(api, undefined, snapshot, loadOverview);
+function Overview({ api, labels: l }: { api: ResearchWorkflow; labels: Labels }) {
+  const feed = useMemo(() => new ReviewOverviewFeed(api), [api]);
+  const { status, page, live } = useSyncExternalStore(feed.subscribe, feed.snapshot, feed.snapshot);
+  useEffect(() => feed.connect(), [feed]);
+  const [draft, setDraft] = useState(allReviews);
+  const [applied, setApplied] = useState(allReviews);
+  const busy = status === 'loading' || status === 'connecting' || status === 'exporting';
+  if (status === 'denied') return <Typography role="alert">{l.deniedReport}</Typography>;
   return (
-    <Stack spacing={1} aria-busy={loading}>
-      {failed ? (
-        <Typography role="alert">{l.unavailableReport}</Typography>
-      ) : !loading && page ? (
-        <ResearchReviewDashboard report={page} labels={l} />
-      ) : (
-        <span role="status">…</span>
+    <Stack role="region" aria-label={l.collection} spacing={1.25} sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+      <ReviewFilters
+        labels={l}
+        page={page}
+        draft={draft}
+        setDraft={(value) => {
+          feed.cancelExport();
+          setDraft(value);
+        }}
+        applied={applied}
+        apply={(value, query) => {
+          setApplied(value);
+          setDraft(value);
+          feed.apply(query);
+        }}
+      />
+      <Box role="status" aria-live="polite" sx={{ display: 'flex', alignItems: 'center', gap: 1, minHeight: 20 }}>
+        {live && <Box aria-hidden sx={{ borderRadius: '50%', width: 7, height: 7, bgcolor: 'success.main' }} />}
+        <Typography variant="caption" color="text.secondary">
+          {status === 'exporting' ? l.exportPending : busy ? l.loadingReport : live ? l.liveReport : ''}
+        </Typography>
+      </Box>
+      {(status === 'offline' || status === 'failed' || status === 'exportError') && (
+        <Typography role="alert">
+          {status === 'offline' ? l.reportOffline : status === 'exportError' ? l.exportFailed : l.unavailableReport}
+        </Typography>
       )}
-      <Button size="small" disabled={loading} onClick={() => api.invalidate()}>
-        {l.refreshReport}
-      </Button>
+      {page && draft === applied && (
+        <>
+          {!page.rounds && <Typography variant="body2">{l.noRounds}</Typography>}
+          <ResearchReviewDashboard report={page} labels={l} />
+        </>
+      )}
+      <Stack direction="row" useFlexGap sx={{ gap: 1, flexWrap: 'wrap' }}>
+        {(['csv', 'json'] as const).map((format) => (
+          <Button
+            key={format}
+            size="small"
+            variant="outlined"
+            disabled={!page || busy || draft !== applied}
+            onClick={() => feed.export(format, downloadReport)}
+          >
+            {format === 'csv' ? l.exportCsv : l.exportJson}
+          </Button>
+        ))}
+        <Button size="small" disabled={busy} onClick={feed.refresh}>
+          {l.refreshReport}
+        </Button>
+      </Stack>
     </Stack>
   );
 }

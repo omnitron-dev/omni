@@ -60,6 +60,10 @@ it('counts independent votes and avoids overdue claims with inconsistent clocks'
 it('verifies summary counts and timing denominators before rendering an overview', () => {
   const view: ResearchReviewOverview = {
     observedAt: 5000,
+    filter: {},
+    templates: [],
+    fixed: true,
+    moreTemplates: false,
     documents: 3,
     reviewedDocuments: 2,
     rounds: 2,

@@ -264,6 +264,63 @@ describe('Lumen push over native Netron WebSocket', () => {
         await pat.getByText('1 vote outstanding', { exact: true }).waitFor();
         const overview = pat.getByRole('dialog');
         expect(await overview.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+        await overview.getByText('Live updates', { exact: true }).waitFor();
+        // No tab has opened the second document. Its author acts on the other host.
+        const withdrawn = await a.live.writeLiveWorkflow(
+          {
+            ...busy,
+            action: 'withdraw',
+            version: 1,
+            baseRevision: 0,
+            baseHash: hash(seed),
+            operationId: 'withdraw-busy',
+          },
+          author,
+          seed
+        );
+        expect(withdrawn.success).toBe(true);
+        await overview.getByText(/Withdrawn 1/).waitFor();
+        await click(pat, 'Filter report');
+        const route = overview.getByRole('combobox', { name: 'Approval route', exact: true });
+        await route.selectOption('solo');
+        const from = overview.getByLabel('Submitted from', { exact: true });
+        const through = overview.getByLabel('Through', { exact: true });
+        await from.fill('2000-01-01');
+        await through.fill('1999-01-01');
+        expect(await overview.getByRole('button', { name: 'Apply filters' }).isDisabled()).toBe(true);
+        await through.fill('2099-12-31');
+        await click(pat, 'Apply filters');
+        await overview.getByText(/1 of 2 documents submitted/).waitFor();
+        const report = overview.getByRole('region', { name: 'All documents' });
+        expect(await report.getByText('Editorial review', { exact: true }).count()).toBe(0);
+        await report.getByText(/Withdrawn 1/).waitFor();
+        expect(await report.getByText('Proofreading', { exact: true }).count()).toBe(0);
+        expect(await overview.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+        for (const format of ['JSON', 'CSV']) {
+          const [download] = await Promise.all([pat.waitForEvent('download'), click(pat, 'Export ' + format)]);
+          expect(download.suggestedFilename()).toMatch(new RegExp('\\.' + format.toLowerCase() + '$'));
+          const chunks: Buffer[] = [];
+          for await (const chunk of await download.createReadStream()) chunks.push(chunk);
+          const file = Buffer.concat(chunks).toString();
+          expect(file).not.toMatch(/Scientific article|article\.md|another\.md|Editorial review/);
+          if (format === 'JSON')
+            expect(JSON.parse(file)).toMatchObject({
+              filter: { templateId: 'solo', from: expect.any(Number), until: expect.any(Number) },
+              routeLabel: 'Short report',
+              totals: { withdrawn: 1, rounds: 1, reviewedDocuments: 1 },
+            });
+          else expect(file).toContain('"total",,"withdrawn",1');
+        }
+        await click(pat, 'Filter report');
+        await through.fill('2000-01-01');
+        await click(pat, 'Apply filters');
+        await overview.getByText('No submissions match these filters.').waitFor();
+        await click(pat, 'Clear filters');
+        await overview.getByText(/2 of 2 documents submitted/).waitFor();
+        await a.live.revokeLiveEdits({ userId: 'pat', docId: busy.docId });
+        await overview.getByText('Access to the report was withdrawn.').waitFor();
+        expect(await overview.getByText(/2 of 2 documents submitted/).count()).toBe(0);
+        expect(await overview.getByRole('button', { name: 'Export CSV' }).count()).toBe(0);
         await click(pat, 'This document');
         await pat.getByText(/Revision 1 · #1 · Approved/).waitFor();
         expect(await panel.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);

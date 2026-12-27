@@ -68,7 +68,7 @@ async function editorFiles(origin: string) {
       minify: false,
       cssCodeSplit: false,
       target: 'esnext',
-      rolldownOptions: { input: entry, external: ['mermaid', 'mathlive'] },
+      rolldownOptions: { input: entry, external: ['mermaid'] },
     },
   });
   if (Array.isArray(result) || !('output' in result)) throw Error('Expected one in-memory browser build');

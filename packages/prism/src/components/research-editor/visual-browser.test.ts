@@ -73,6 +73,90 @@ describe.runIf(process.env.PRISM_CHROMIUM_PATH)('visual collaboration in Chromiu
     await browser?.close();
   });
 
+  it('edits a repeated equation across remote typing and protects the draft on a conflicting change', async () => {
+    const peer = second.getByRole('textbox', { name: 'Markdown source' });
+    await second.getByRole('button', { name: 'Edit source' }).click();
+    await peer.fill('Before $x$ and $x$ after.');
+    const equation = first.getByRole('button', { name: /^Equation:/ }).nth(1);
+    const dialog = first.getByRole('dialog');
+    const latex = dialog.getByRole('textbox', { name: 'LaTeX source' });
+    const apply = dialog.getByRole('button', { name: 'Apply' });
+    const edit = async () => {
+      await equation.click();
+      await first.getByRole('button', { name: 'Edit equation' }).click();
+      await dialog.locator('math-field').waitFor();
+    };
+    await edit();
+    await latex.fill('z^{2}');
+    await peer.press('ControlOrMeta+a');
+    await peer.press('ArrowLeft');
+    await second.keyboard.insertText('😀 ');
+    await first.getByText('Live · Revision 2 · Saved').waitFor();
+    expect(changes[1]).toMatchObject({ from: 0, to: 0, patch: '😀 ' });
+    await apply.click();
+    await expect.poll(() => peer.inputValue()).toBe('😀 Before $x$ and $z^{2}$ after.');
+    expect(changes[2]).toMatchObject({
+      from: '😀 Before $x$ and $'.length,
+      to: '😀 Before $x$ and $x'.length,
+      patch: 'z^{2}',
+    });
+    await edit();
+    await latex.fill('w+1');
+    const start = '😀 Before $x$ and $'.length;
+    await peer.evaluate((el: HTMLTextAreaElement, at) => el.setSelectionRange(at, at + 5), start);
+    await second.keyboard.insertText('q');
+    await dialog.getByRole('alert').waitFor();
+    expect(await latex.inputValue()).toBe('w+1');
+    expect(await apply.isDisabled()).toBe(true);
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    expect(content).toBe('😀 Before $x$ and $q$ after.');
+    expect(changes).toHaveLength(4);
+  }, 20000);
+
+  it('composes inline and display equations with MathLive and a narrow dark viewport', async () => {
+    await second.setViewportSize({ width: 360, height: 780 });
+    await field(second).press('Home');
+    await second.getByRole('button', { name: 'Inline equation' }).click();
+    const dialog = second.getByRole('dialog');
+    const latex = dialog.getByRole('textbox', { name: 'LaTeX source' });
+    const math = dialog.locator('math-field');
+    await math.click();
+    const templates = dialog.getByRole('toolbar', { name: 'Templates' }).getByRole('button');
+    const symbols = dialog.getByRole('toolbar', { name: 'Symbols' }).getByRole('button');
+    expect(await templates.count()).toBe(10);
+    expect(await symbols.count()).toBe(16);
+    for (const token of [...(await templates.all()), ...(await symbols.all())]) {
+      await latex.fill('');
+      await math.click();
+      await token.click();
+      await expect
+        .poll(() => dialog.getByRole('button', { name: 'Apply' }).isEnabled(), {
+          message: (await token.getAttribute('aria-label')) ?? 'template',
+        })
+        .toBe(true);
+      await dialog.locator('[aria-label="Equation preview"] .katex').waitFor();
+    }
+    await latex.fill('');
+    await math.click();
+    await dialog.getByRole('button', { name: 'Fraction' }).click();
+    await expect.poll(() => latex.inputValue()).toContain('\\frac');
+    await dialog.locator('[aria-label="Equation preview"] .katex').waitFor();
+    await latex.fill('x^{2}');
+    await latex.press('ControlOrMeta+Enter');
+    await expect.poll(() => content).toBe('$x^{2}$Alpha Beta');
+    await second.getByRole('button', { name: 'Display equation' }).click();
+    await math.waitFor();
+    await dialog.getByRole('button', { name: 'Matrix' }).click();
+    await dialog.locator('[aria-label="Equation preview"] .katex').waitFor();
+    expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    const matrix = await latex.inputValue();
+    expect(matrix).toContain('pmatrix');
+    await dialog.getByRole('button', { name: 'Apply' }).click();
+    await expect.poll(() => content).toBe('$x^{2}$Alpha Beta\n\n$$\n' + matrix + '\n$$');
+    await second.getByRole('button', { name: 'Undo', exact: true }).click();
+    await expect.poll(() => content).toBe('$x^{2}$Alpha Beta');
+  }, 20000);
+
   it('keeps another author’s insertion when the first author uses keyboard undo', async () => {
     await insert(first, 'start', 'New ');
     await expect.poll(() => field(second).textContent()).toBe('New Alpha Beta');

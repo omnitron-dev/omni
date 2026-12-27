@@ -3,10 +3,21 @@
 import type { ReactNode } from 'react';
 import { AddIcon } from '../../icons/controls.js';
 
-import { useEffect, useLayoutEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from 'react';
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+  type Ref,
+} from 'react';
 import { getSchema, type JSONContent } from '@tiptap/core';
 import { useEditor, EditorContent, useEditorState } from '@tiptap/react';
 import { TextSelection, NodeSelection } from '@tiptap/pm/state';
+import { closeHistory } from '@tiptap/pm/history';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
 import Dialog from '@mui/material/Dialog';
@@ -39,9 +50,18 @@ import { BlockControls } from './block-controls.js';
 import { EditorTableTools } from './table-tools.js';
 import { tableLabels } from './table-grid.js';
 import { ResearchMathContext, type ResearchMathOptions } from './math-node.js';
+import { FormulaDialog, formulaLabels } from './formula-dialog.js';
+import {
+  formulaTarget,
+  formulaTransaction,
+  rebaseFormula,
+  selectedFormula,
+  type FormulaTarget,
+} from './formula-transaction.js';
 import './editor.css';
 
 export const defaultResearchEditorLabels = {
+  ...formulaLabels,
   ...tableLabels,
   authors: 'Coauthors in this section',
   author: (number: number) => 'Author ' + number,
@@ -65,7 +85,7 @@ export const defaultResearchEditorLabels = {
   invalid: 'This source cannot be applied. Check the document limits and structure.',
   stale: 'The document changed while this dialog was open. Copy your input and reopen the dialog.',
   limit: 'Document exceeds the configured source limit.',
-  hint: 'Type / for a new block. Ctrl/⌘ + Shift + M inserts an equation. Arrow keys move between text and math.',
+  hint: 'Type / for a new block. Ctrl/⌘ + Shift + M opens the equation editor. Add Alt for a display equation.',
   paragraph: 'Text',
   heading: 'Heading',
   list: 'Bullet list',
@@ -139,6 +159,33 @@ function matchesWindow(source: string, fragment: string, offset?: number) {
 function shiftEdit(edit: ResearchEdit, by: number): ResearchEdit {
   return by ? { from: edit.from + by, to: edit.to + by, patch: edit.patch } : edit;
 }
+
+// Only the article frame survives an index rebuild. It must keep observing
+// edits even while no TipTap instance exists for the target fragment.
+export function useFormulaSession(session?: ResearchCollaboration) {
+  const [formula, setFormula] = useState<{ target: FormulaTarget; stale?: boolean }>();
+  useLayoutEffect(
+    () =>
+      session?.observeRemoteEdit((edit, old) => {
+        setFormula((previous) => {
+          if (!previous || previous.stale) return previous;
+          const target = rebaseFormula(previous.target, edit, old);
+          return target ? { target } : { ...previous, stale: true };
+        });
+      }),
+    [session]
+  );
+  return { formula, setFormula };
+}
+
+export const ArticleFormulaContext = createContext<
+  | (ReturnType<typeof useFormulaSession> & {
+      apply: { current: ((tex: string) => boolean) | null };
+      setReady: (ready: boolean) => void;
+    })
+  | null
+>(null);
+
 export function ResearchEditor({
   initialSource,
   collaboration,
@@ -191,6 +238,10 @@ export function ResearchEditor({
   const remote = useRef<ResearchEdit | undefined>(undefined);
   const staleDialog = useRef(false);
   notify.current = onChange;
+  const frame = useContext(ArticleFormulaContext);
+  const shared = sourceOffset !== undefined ? frame : null;
+  const local = useFormulaSession(shared ? undefined : collaboration);
+  const { formula, setFormula } = shared ?? local;
   const [palette, setPalette] = useState(false),
     [dialog, setDialog] = useState<{ kind: 'document' | 'block' | 'link'; text: string; pos?: number }>(),
     [invalid, setInvalid] = useState('');
@@ -242,7 +293,7 @@ export function ResearchEditor({
           event.key.toLowerCase() === 'm'
         ) {
           event.preventDefault();
-          insertInlineMath();
+          openFormula(event.altKey ? 'display' : selectedFormula(view.state) ? 'edit' : 'inline');
           return true;
         }
         if (
@@ -352,13 +403,15 @@ export function ResearchEditor({
     [editor, initial, initialSource]
   );
   // Changing editable must also stop the contenteditable surface; a disabled fieldset alone does not.
+  const setLocalFormula = local.setFormula;
   useEffect(() => {
     editor?.setEditable(!readOnly, false);
     if (readOnly) {
       setPalette(false);
+      setLocalFormula(undefined);
       setDialog(undefined);
     }
-  }, [editor, readOnly]);
+  }, [editor, readOnly, setLocalFormula]);
   const selection = useEditorState({
     editor,
     selector: ({ editor: e }) =>
@@ -370,6 +423,7 @@ export function ResearchEditor({
             blocks: e.state.doc.childCount,
             undo: e.can().undo(),
             redo: e.can().redo(),
+            math: !!selectedFormula(e.state),
           }
         : null,
   });
@@ -391,14 +445,47 @@ export function ResearchEditor({
     ],
     [labels, insertions]
   );
-  function insertInlineMath() {
-    if (!editor?.isEditable) return;
-    if (editor.state.selection instanceof NodeSelection && editor.state.selection.node.type.name === 'mathInline')
-      return;
-    const tr = editor.state.tr.replaceSelectionWith(editor.schema.nodes.mathInline!.create({ tex: '\\placeholder{}' }));
-    tr.setSelection(NodeSelection.create(tr.doc, tr.selection.from - 1));
-    editor.view.dispatch(tr.setMeta('prismMathEntry', 'start'));
+  function openFormula(mode: 'inline' | 'display' | 'edit') {
+    if (!editor?.isEditable || readOnly) return;
+    try {
+      const source = collaboration ? collaboration.getSnapshot().source : editorSource(editor.state.doc);
+      if (source === undefined) throw Error('stale_formula');
+      setFormula({ target: formulaTarget(editor.state, mode, source, windowRef.current.sourceOffset) });
+      setInvalid('');
+    } catch {
+      setInvalid(labels.formulaBoundary);
+    }
   }
+  function applyFormula(tex: string) {
+    if (!formula || formula.stale || readOnly || !editor?.isEditable) return false;
+    const { target } = formula;
+    const source = collaboration ? collaboration.getSnapshot().source : editorSource(editor.state.doc);
+    if (source !== target.source) {
+      setFormula({ ...formula, stale: true });
+      return false;
+    }
+    try {
+      const tr = formulaTransaction(editor.state, target, tex, windowRef.current.sourceOffset);
+      if (tr) {
+        editor.view.dispatch(tr);
+        if (!tr.doc.eq(editor.state.doc)) return false;
+        editor.view.dispatch(closeHistory(editor.state.tr));
+      }
+      setFormula(undefined);
+      editor.view.focus();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  const setReady = shared?.setReady;
+  useLayoutEffect(() => {
+    if (!setReady || !editor || readOnly) return undefined;
+    setReady(true);
+    return () => setReady(false);
+  }, [editor, readOnly, setReady]);
+  useImperativeHandle(shared?.apply ?? null, () => applyFormula);
+
   function applyDocument(source: string) {
     if (!editor) return;
     if (source.length > maxSourceLength) throw Error('document_limit');
@@ -413,6 +500,11 @@ export function ResearchEditor({
   }
   function insert(recipe: ResearchInsertion) {
     if (!editor?.isEditable) return;
+    if (recipe.id === 'equation') {
+      setPalette(false);
+      openFormula('display');
+      return;
+    }
     const selected = currentBlock(editor),
       old = selected && editor.state.doc.child(selected.index);
     const blocks = hydrateSource(recipe.source, editor.schema).content ?? [];
@@ -538,7 +630,10 @@ export function ResearchEditor({
           selection?.italic
         )}
         {button(labels.link, () => setDialog({ kind: 'link', text: String(editor?.getAttributes('link').href ?? '') }))}
-        {button(labels.inlineMath, insertInlineMath)}
+        {selection?.math
+          ? button(labels.editFormula, () => openFormula('edit'))
+          : button(labels.inlineMath, () => openFormula('inline'))}
+        {button(labels.displayMath, () => openFormula('display'))}
         {button(
           labels.undo,
           () => {
@@ -589,7 +684,7 @@ export function ResearchEditor({
         className={`prism-science__workspace${blockControls ? ' prism-science__workspace--controls' : ''}`}
       >
         <ResearchViewContext.Provider value={presentation}>
-          <ResearchMathContext.Provider value={{ ...math, readOnly }}>
+          <ResearchMathContext.Provider value={{ ...math, readOnly: readOnly || !!formula }}>
             <EditorContent editor={editor} className="prism-science__content" />
           </ResearchMathContext.Provider>
         </ResearchViewContext.Provider>
@@ -666,6 +761,19 @@ export function ResearchEditor({
           <Button onClick={() => setPalette(false)}>{labels.cancel}</Button>
         </DialogActions>
       </Dialog>
+      {formula && !readOnly && !shared && (
+        <FormulaDialog
+          target={formula.target}
+          math={math}
+          labels={labels}
+          stale={!!formula.stale}
+          onCancel={() => {
+            setFormula(undefined);
+            editor?.view.focus();
+          }}
+          onApply={applyFormula}
+        />
+      )}
       {dialog && (
         <SourceDialog
           key={`${dialog.kind}:${dialog.pos}`}

@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from 'react';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
 import TextField from '@mui/material/TextField';
@@ -61,12 +61,25 @@ function loadMathLive() {
 
 /** Controlled, local-only scientific input. Does not evaluate or certify mathematics. */
 export function MathInput(props: MathInputProps) {
+  return <MathInputSurface {...props} />;
+}
+
+/** Internal dialog controls. Read the live field before a deferred input event
+ * and keep template insertion in whichever surface the author last used. */
+export interface FormulaControl {
+  read(): string;
+  insert(before: string, seed: string, after: string): void;
+}
+export function MathInputSurface(props: MathInputProps & { control?: Ref<FormulaControl> }) {
   const labels = { ...defaultMathInputLabels, ...props.labels };
   const theme = useTheme();
   const host = useRef<HTMLSpanElement>(null),
     field = useRef<MathfieldElement | undefined>(undefined);
   const observedValue = useRef('');
   const editingSource = useRef(false);
+  const sourceActive = useRef(false);
+  const sourceElement = useRef<HTMLTextAreaElement>(null);
+  const pending = useRef<[number, number] | undefined>(undefined);
   const latest = useRef(props);
   latest.current = props;
   const [ready, setReady] = useState(false),
@@ -93,6 +106,42 @@ export function MathInput(props: MathInputProps) {
       observedValue.current = mf.value;
     }
   }, []);
+  useImperativeHandle(
+    props.control,
+    () => ({
+      read() {
+        const mf = field.current;
+        return mf && !sourceActive.current && mf.value !== observedValue.current ? mf.value : latest.current.value;
+      },
+      insert(before, seed, after) {
+        if (latest.current.readOnly) return;
+        const mf = field.current;
+        if (mf && !sourceActive.current) {
+          const chosen = seed && !mf.selectionIsCollapsed ? mf.getValue(mf.selection) : seed;
+          mf.insert(before + chosen + after, { format: 'latex', focus: true, selectionMode: 'after' });
+          publishField();
+          return;
+        }
+        const text = sourceElement.current;
+        if (!text) return;
+        const { selectionStart: a, selectionEnd: b, value } = text;
+        const chosen = seed && b > a ? value.slice(a, b) : seed;
+        const input = value.slice(0, a) + before + chosen + after + value.slice(b);
+        if (input === value || !accept(input)) return;
+        editingSource.current = true;
+        setIssue(undefined);
+        const start = a + before.length;
+        pending.current = [start, start + chosen.length];
+      },
+    }),
+    [publishField]
+  );
+  useLayoutEffect(() => {
+    if (!pending.current || !sourceElement.current) return;
+    sourceElement.current.focus();
+    sourceElement.current.setSelectionRange(...pending.current);
+    pending.current = undefined;
+  }, [props.value]);
   const leave = useCallback(
     (direction: MathExit) => {
       // MathLive schedules its input notification and can be unmounted before it fires.
@@ -121,6 +170,7 @@ export function MathInput(props: MathInputProps) {
         mf.setAttribute('aria-label', p.labels?.field ?? defaultMathInputLabels.field);
         mf.setValue(p.value, { silenceNotifications: true });
         const claimKeyboard = () => {
+          if (latest.current.control) sourceActive.current = false;
           keyboardOwner = mf;
         };
         mf.addEventListener('focusin', claimKeyboard, true);
@@ -272,15 +322,17 @@ export function MathInput(props: MathInputProps) {
       )}
       <span ref={host} className="prism-math-input__field" />
       <Box component="span" className="prism-math-input__tools">
-        <Button
-          type="button"
-          size="small"
-          aria-pressed={source}
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => setSource(!source)}
-        >
-          LaTeX
-        </Button>
+        {!props.control && (
+          <Button
+            type="button"
+            size="small"
+            aria-pressed={source}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setSource(!source)}
+          >
+            LaTeX
+          </Button>
+        )}
         <Tooltip title={labels.keyboard}>
           <span>
             <IconButton
@@ -307,8 +359,12 @@ export function MathInput(props: MathInputProps) {
           </Tooltip>
         )}
       </Box>
-      {(source || !ready) && (
+      {(source || !ready || !!props.control) && (
         <TextField
+          inputRef={sourceElement}
+          onFocus={() => {
+            if (props.control) sourceActive.current = true;
+          }}
           fullWidth
           autoFocus={!ready && props.autoFocus}
           size="small"
@@ -323,7 +379,7 @@ export function MathInput(props: MathInputProps) {
           }}
           slotProps={{ input: { readOnly: props.readOnly }, htmlInput: { spellCheck: false } }}
           onKeyDown={(event) => {
-            if (event.key === 'Escape') {
+            if (props.onExit && event.key === 'Escape') {
               event.stopPropagation();
               leave('forward');
             }

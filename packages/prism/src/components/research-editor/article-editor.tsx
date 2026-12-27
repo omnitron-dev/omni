@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { Box, Button, Typography } from '@mui/material';
 import { ErrorBoundary } from '../error-boundary/error-boundary.js';
 import { CursorPagination } from '../table/cursor-pagination.js';
@@ -22,7 +22,14 @@ import {
 } from './article-window.js';
 import type { ResearchCollaboration, ResearchEdit } from './collaboration.js';
 import type { CollaborativeResearchEditorProps } from './collaborative-editor.js';
-import { ResearchEditor, type ResearchEditorHandle } from './editor.js';
+import {
+  ArticleFormulaContext,
+  defaultResearchEditorLabels,
+  ResearchEditor,
+  useFormulaSession,
+  type ResearchEditorHandle,
+} from './editor.js';
+import { FormulaDialog } from './formula-dialog.js';
 import { Rows, TableUndo, defaultTableLabels, type TableHistory } from './table-editor.js';
 
 export const defaultWindowLabels = {
@@ -61,6 +68,10 @@ export function ArticleEditor({ source, session, readOnly, labels, editor, posit
   const [mount, setMount] = useState(0);
   const [visit, setVisit] = useState<{ anchor?: string; focus?: { offset: number; exact?: boolean } }>();
   const visual = useRef<ResearchEditorHandle>(null);
+  const draft = useFormulaSession(session);
+  const apply = useRef<((tex: string) => boolean) | null>(null);
+  const [editorReady, setEditorReady] = useState(false);
+  const draftOffset = draft.formula?.stale ? undefined : draft.formula?.target.from;
   const restoreCaret = useRef(false);
   const region = useRef<HTMLDivElement>(null);
   const outline = useRef<HTMLDivElement>(null);
@@ -89,7 +100,7 @@ export function ArticleEditor({ source, session, readOnly, labels, editor, posit
     void createResearchArticleAsync(source, { documentId: id, sourceProfile: profile, signal }).then(
       (article) => {
         if (!signal.aborted && session.getSnapshot().source === source) {
-          const indexed = articleBook(article, profile, position.current);
+          const indexed = articleBook(article, profile, draftOffset ?? position.current);
           setBook(indexed);
           if (restoreCaret.current) {
             restoreCaret.current = false;
@@ -102,7 +113,7 @@ export function ArticleEditor({ source, session, readOnly, labels, editor, posit
       }
     );
     return () => controller.abort();
-  }, [ready, source, id, session, profile, position]);
+  }, [ready, source, id, session, profile, position, draftOffset]);
 
   useLayoutEffect(() => {
     let incoming: ResearchEdit | undefined;
@@ -149,8 +160,41 @@ export function ArticleEditor({ source, session, readOnly, labels, editor, posit
     panel.scrollIntoView?.({ block: 'start' });
   }, [visit]);
 
-  if (error) return <p role="alert">{labels.visualError}</p>;
-  if (!book || !current) return <p role="status">{labels.loading}</p>;
+  function frame(content: ReactNode) {
+    const { formula, setFormula } = draft;
+    const target = formula?.target;
+    const indexing = !book || !current || book.source !== source;
+    const stale =
+      !!formula?.stale ||
+      error ||
+      !!(
+        target &&
+        !indexing &&
+        (target.source !== source || target.from < current.from || target.to > current.to || tablePage(book, book.page))
+      );
+    return (
+      <ArticleFormulaContext.Provider value={{ ...draft, apply, setReady: setEditorReady }}>
+        {content}
+        {target && (
+          <FormulaDialog
+            target={target}
+            labels={{ ...defaultResearchEditorLabels, ...editor?.labels }}
+            math={editor?.math}
+            stale={stale}
+            pending={indexing || readOnly || !editorReady}
+            onApply={(tex) => apply.current?.(tex) ?? false}
+            onCancel={() => {
+              setFormula(undefined);
+              visual.current?.focus();
+            }}
+          />
+        )}
+      </ArticleFormulaContext.Provider>
+    );
+  }
+
+  if (error) return frame(<p role="alert">{labels.visualError}</p>);
+  if (!book || !current) return frame(<p role="status">{labels.loading}</p>);
   const fragment = book.source.slice(current.from, current.to);
   const go = (target: number, anchor?: string) => {
     if (target !== book.page) setMount((n) => n + 1);
@@ -200,7 +244,7 @@ export function ArticleEditor({ source, session, readOnly, labels, editor, posit
       setBook(joined);
     },
   };
-  return (
+  return frame(
     <Box sx={{ minWidth: 0 }}>
       {book.headings.length > 0 && (
         <div ref={outline}>

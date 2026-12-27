@@ -7,6 +7,7 @@ import type { JSONContent } from '@tiptap/core';
 import type { Node as ProseNode } from '@tiptap/pm/model';
 import { prepareResearchSource, type Position } from '../research/parse.js';
 import { compareVersions } from './source-input.js';
+import { formulaEdit } from './formula-source.js';
 
 type Ast = {
   type: string;
@@ -180,7 +181,7 @@ function astNode(n: JSONContent): Ast {
 function leaves(content: JSONContent[]): JSONContent[] {
   const out: JSONContent[] = [];
   const visit = (item: JSONContent) => {
-    if (item.type === 'text') out.push(item);
+    if (item.type === 'text' || item.type === 'mathInline' || item.type === 'mathBlock') out.push(item);
     else item.content?.forEach(visit);
   };
   content.forEach(visit);
@@ -201,6 +202,32 @@ function editLiteral(raw: string, content: JSONContent[], schema: ProseNode['typ
     if (original.length !== changed.length) return undefined;
     let candidate: string | undefined;
     for (const [i, node] of original.entries()) {
+      if (node.type !== changed[i]!.type) return undefined;
+      if (node.type === 'mathInline' || node.type === 'mathBlock') {
+        const before = node.attrs?.tex,
+          after = changed[i]!.attrs?.tex;
+        if (before === after) continue;
+        const range = node.attrs?.source as Position | undefined;
+        const from = range?.start.offset,
+          to = range?.end.offset;
+        if (
+          from === undefined ||
+          to === undefined ||
+          candidate !== undefined ||
+          typeof after !== 'string' ||
+          typeof before !== 'string'
+        )
+          return undefined;
+        const edit = formulaEdit(
+          raw.slice(from, to),
+          before,
+          after,
+          node.type === 'mathBlock',
+          raw.match(/\r\n?|\n/)?.[0]
+        );
+        candidate = raw.slice(0, from + edit.from) + edit.patch + raw.slice(from + edit.to);
+        continue;
+      }
       const text = changed[i]!.text;
       if (text === node.text) continue;
       if (candidate !== undefined || !text) return undefined;

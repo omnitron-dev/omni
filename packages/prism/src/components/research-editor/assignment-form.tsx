@@ -1,6 +1,8 @@
 'use client';
 
-import { Box, Stack, TextField, Typography } from '@mui/material';
+import { useLayoutEffect, useRef, useState } from 'react';
+import { Box, Button, Stack, TextField, Typography } from '@mui/material';
+import { branchSummary, type branchLabels } from './review-branch.js';
 import { ReviewerPicker, StageTiming, stageLabels } from './review-stages.js';
 import { slotsOf, templateOf, threshold } from './review-route.js';
 import type {
@@ -19,6 +21,15 @@ export interface DecisionForm {
   readonly templateId?: string;
 }
 type Choices = ReadonlyMap<string, string>;
+export const assignmentLabels = {
+  autoAssign: 'Auto-assign reviewers',
+  replaceReviewers: 'Replace current selections',
+  assigning: 'Finding available reviewers…',
+  autoAssigned: 'Reviewers selected by workload. Check the names before confirming.',
+  noTeam: 'No complete team is available. Choose reviewers manually or change the route.',
+  autoFailed: 'Could not confirm availability. Try again or select reviewers manually.',
+  autoConflict: 'The review changed. Open it again before choosing reviewers.',
+};
 const slotKey = (stage: ResearchReviewStage, index: number) => stage.id + '/' + index;
 export function routeFor(selection: DecisionForm) {
   return templateOf(selection.flow, selection.templateId) ?? selection.flow;
@@ -55,7 +66,7 @@ export function AssignmentForm({
 }: {
   form: DecisionForm;
   api: ResearchWorkflow;
-  labels: typeof stageLabels & { retryDiscussion: string };
+  labels: typeof stageLabels & typeof assignmentLabels & typeof branchLabels & { retryDiscussion: string };
   choices: Choices;
   changeTemplate: (id: string) => void;
   choose: (value: Choices) => void;
@@ -65,6 +76,39 @@ export function AssignmentForm({
   const picking = stage ? [stage] : routeFor(form).stages;
   const assigned = stage ? flow.stages!.flatMap(slotsOf).map((s) => s.reviewerId!) : undefined;
   const templates = form.action === 'submit' ? flow.templates : undefined;
+  const branch = routeFor(form).branch;
+  const [progress, show] = useState<keyof typeof assignmentLabels>();
+  const latest = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    show(undefined);
+    return () => {
+      latest.current = null;
+    };
+  }, [form, api, disabled]);
+  const loading = progress === 'assigning';
+  async function assign() {
+    if (!picking || loading || disabled) return;
+    if (choices.size && progress !== 'replaceReviewers') {
+      show('replaceReviewers');
+      return;
+    }
+    const request = Symbol();
+    latest.current = request;
+    show('assigning');
+    try {
+      const result = await api.suggestReviewers(flow, templateId);
+      if (request !== latest.current) return;
+      if (!result.success) {
+        show('conflict' in result ? 'autoConflict' : 'noTeam');
+        return;
+      }
+      const keys = picking.flatMap((s) => slotsOf(s).map((_, i) => slotKey(s, i)));
+      choose(new Map(keys.map((k, i) => [k, result.reviewerIds[i]!])));
+      show('autoAssigned');
+    } catch {
+      if (request === latest.current) show('autoFailed');
+    }
+  }
   return (
     <>
       {templates && (
@@ -85,6 +129,23 @@ export function AssignmentForm({
             </option>
           ))}
         </TextField>
+      )}
+      {branch && !stage && (
+        <Typography variant="body2" role="status">
+          {branchSummary(branch, l)}
+        </Typography>
+      )}
+      {form.action === 'submit' && flow.reviewTools?.autoAssign && api.supportsAutoAssign && (
+        <Stack spacing={0.5}>
+          <Button variant="outlined" size="small" onClick={() => void assign()} disabled={disabled || loading}>
+            {progress === 'replaceReviewers' ? l.replaceReviewers : l.autoAssign}
+          </Button>
+          {progress && progress !== 'replaceReviewers' && (
+            <Typography variant="body2" role="status">
+              {l[progress]}
+            </Typography>
+          )}
+        </Stack>
       )}
       {form.action !== 'delegate' && (
         <Typography variant="body2" color="text.secondary">
@@ -131,6 +192,8 @@ export function AssignmentForm({
                   value={choices.get(key) ?? null}
                   exclude={assigned ?? [...choices].flatMap(([k, user]) => (k === key ? [] : [user]))}
                   onPick={(user) => {
+                    latest.current = null;
+                    show(undefined);
                     const next = new Map(choices);
                     if (user) next.set(key, user);
                     else next.delete(key);

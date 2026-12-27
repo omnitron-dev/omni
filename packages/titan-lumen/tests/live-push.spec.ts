@@ -191,6 +191,72 @@ async function reviewTabs(primary: number, peer: number, corpusId: string) {
 
 describe('Lumen push over native Netron WebSocket', () => {
   it.runIf(process.env.PRISM_CHROMIUM_PATH)(
+    'previews the selected branch, balances assignments and refreshes review analytics across hosts',
+    async () => {
+      const a = await room({ workflow: 'committee' });
+      const b = await room({ workflow: 'committee', peer: a });
+      const { alice, browser, click, tab, errors } = await reviewTabs(a.port, b.port, a.options.corpusId);
+      try {
+        const author = { userId: 'alice', roles: ['staff', 'author'] };
+        const busy = { docId: 'another.md' };
+        const current = (await a.live.getLiveWorkflow(busy, author, seed))!;
+        const receipt = await a.live.writeLiveWorkflow(
+          {
+            ...busy,
+            version: 0,
+            action: 'submit',
+            operationId: 'reserve-bob',
+            baseRevision: 0,
+            baseHash: hash(seed),
+            reviewPolicy: current.reviewPolicy!,
+            templateId: 'solo',
+            reviewerIds: ['bob'],
+          },
+          author,
+          seed
+        );
+        expect(receipt.success).toBe(true);
+        const charlie = await tab('charlie', b.port);
+        await alice.setViewportSize({ width: 1200, height: 880 });
+        await click(alice, 'Review & publication');
+        await click(alice, 'Design review route');
+        await alice.getByLabel('Template name').fill('Scientific article');
+        await alice.getByLabel('Stage name').fill('Mathematical review');
+        await click(alice, '+ Choose a path by document content');
+        await click(alice, 'Otherwise (1)');
+        await alice.getByLabel('Stage name').fill('Editorial review');
+        await alice.getByLabel('Set a deadline').check();
+        await alice.getByLabel('Time to review', { exact: true }).fill('2');
+        const panel = alice.getByRole('dialog');
+        await alice.setViewportSize({ width: 320, height: 740 });
+        expect(await panel.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+        await click(alice, 'Save template');
+        await alice.getByText(/^Template saved/).waitFor();
+        await alice.getByText('Formulas 0 < 1 · Otherwise', { exact: true }).waitFor();
+        await click(alice, 'Submit for review');
+        await click(alice, 'Auto-assign reviewers');
+        const picked = alice.getByRole('combobox', { name: 'Reviewer for Editorial review', exact: true });
+        await expect.poll(() => picked.inputValue()).toBe('charlie');
+        expect(await alice.getByRole('combobox', { name: /Mathematical review/ }).count()).toBe(0);
+        await click(alice, 'Confirm');
+        await alice.getByText('Decision recorded.').waitFor();
+        await click(alice, 'Review analytics');
+        await alice.getByText(/1 vote outstanding/).waitFor();
+        await click(charlie, 'Review & publication');
+        await click(charlie, 'Approve revision');
+        await click(charlie, 'Confirm');
+        await charlie.getByText('Decision recorded.').waitFor();
+        await alice.getByText(/Revision 1 · #1 · Approved/).waitFor();
+        expect(await panel.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+        expect(errors).toEqual([]);
+      } finally {
+        await browser.close();
+      }
+    },
+    60000
+  );
+
+  it.runIf(process.env.PRISM_CHROMIUM_PATH)(
     'designs a route, delegates a seat and escalates outstanding reviews on two Netron hosts',
     async () => {
       const a = await room({ workflow: 'committee' });

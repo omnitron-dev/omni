@@ -1,4 +1,5 @@
 import { check, operationId, positive, text, time } from './review-channel.js';
+import { branchOf, type ResearchWorkflowBranch } from './review-branch.js';
 import type { ResearchWorkflowState, ResearchWorkflowAction } from './workflow.js';
 
 export interface ResearchReviewSlot {
@@ -21,6 +22,7 @@ export interface ResearchReviewStage extends ResearchReviewSlot {
   readonly escalateAt?: number;
 }
 export interface ResearchReviewTemplate {
+  readonly branch?: ResearchWorkflowBranch;
   readonly id: string;
   readonly label: string;
   readonly stages: readonly ResearchReviewStage[];
@@ -177,7 +179,8 @@ export function templatesOf(items: readonly ResearchReviewTemplate[]) {
             slotsOf(stage).every((s) => s.reviewerId === null)
         )
       );
-      return Object.freeze({ ...item, stages });
+      const branch = branchOf(item.branch);
+      return Object.freeze({ ...item, stages, ...(branch && { branch }) });
     })
   );
 }

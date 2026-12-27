@@ -80,12 +80,56 @@ Pass the validated definition and its original catalogue version to
 `api.createTemplate(designer.version, route)`. Keep both until the server
 acknowledges the save or reports a conflict.
 
+### Choose between two paths
+
+Choose **+ Choose a path by document content** in the designer. For
+example, set **Measure** to **Formulas** and **At least** to 1. Under
+**If matched**, add a mathematical review. Switch to **Otherwise** and
+add the editorial check for articles without formulas. Each tab shows
+its own stage count and order. Save after both paths are valid.
+
+Each template supports one condition. Choose formulas, tables or source
+length in UTF-16 units. Each path allows up to eight stages and sixteen
+seats. Use distinct stage IDs across paths. For a custom designer with
+an existing primary route and an authorized copy editor role, supply
+the following definition.
+
+```ts
+const conditional = {
+  ...route,
+  branch: {
+    when: { metric: 'formulaCount', atLeast: 1 },
+    otherwise: [{ id: crypto.randomUUID(), label: 'Editorial review', roles: ['copy'] }],
+  },
+} as const;
+```
+
+[Lumen evaluates the saved source](../../../../titan-lumen/WORKFLOW.md#choose-a-review-path-from-the-saved-revision).
+The submission preview shows the measurement and selected path. Code
+examples do not count towards formula or table totals. Changing the text
+requires a new preview. After submission, the history retains the choice
+for that revision. For older hosts pass `branching={false}` to the
+standalone builder. The built-in dialog checks `reviewTools.branching`.
+
 ## Assign reviewers
 
 Open **Submit for review**. If the host offers templates, choose a route
 before selecting people. Changing the template clears previous selections.
 Check each stage's vote requirement and deadline. Use the arrow keys and
 Enter in each search field to assign a different eligible reviewer.
+
+Choose **Auto-assign reviewers** to fill the entire route using current
+and reserved work across the corpus. If you already picked someone,
+choose **Replace current selections** to approve replacing your choices.
+You can still change the proposed team before confirming the submission.
+Only confirmation reserves seats and sends the first assignments.
+
+The server checks up to 50 candidates per stage. If no complete match
+is available, existing choices remain and you can search manually.
+Headless clients can call `await api.suggestReviewers(reviewed, template.id)`
+and display the returned `reviewerIds` on success. Omit the second
+argument for a fixed route. See [directory and capacity rules](../../../../titan-lumen/REVIEWERS.md)
+to configure availability and assignment limits.
 
 For example, a journal may use **Research article** for a full submission
 and **Correction** for a single editorial check. In the article route,
@@ -160,10 +204,45 @@ permissions. If a completed reviewer is no longer eligible, withdraw
 and submit a fresh round. A request for changes also starts a new round
 on resubmission. Earlier approvals remain in the history.
 
+## Review analytics
+
+Choose **Review analytics** inside **Review & publication**. Compare
+time to decision with the wait from approval to publication. The stage
+bars show where time went and how many votes count towards quorum.
+Delegation and partial votes keep the original start time. The deadline
+ratio counts only decided stages with a deadline and reliable timestamps.
+The average excludes withdrawn, ongoing and clock-skewed rounds.
+
+The panel opens on the latest rounds for this document. Netron
+notifications refresh the open view without polling. **Older rounds**
+loads earlier decisions. Each summary describes the displayed page.
+The server [verifies access and history](../../../../titan-lumen/WORKFLOW.md#measure-review-time)
+before returning the report.
+
+```tsx
+import {
+  ResearchReviewInsights, researchReviewMetrics, type ResearchReviewAnalytics,
+} from '@omnitron-dev/prism/components/research-editor';
+
+// Load a page with await api.analytics() when the user opens the panel.
+function ReviewSummary({ report }: { report: ResearchReviewAnalytics }) {
+  const summary = researchReviewMetrics(report);
+  return (
+    <section aria-label="Review analytics">
+      <p>Votes still needed on the active stage: {summary.pendingVotes}</p>
+      <ResearchReviewInsights report={report} />
+    </section>
+  );
+}
+```
+
+Pass translated `labels` to customize the panel. When `report.more` is true,
+pass `report.rounds.at(-1)!.first` to `api.analytics` to load the next page.
+
 ## Connect the editor
 
 Follow the [Netron setup](../../../README.md#collaborative-tiptap-editing-over-netron).
-Use the same role policy and migrations 001–012 on every writer. The host
+Use the same role policy and migrations 001–013 on every writer. The host
 controls the directory, document permissions and authenticated socket.
 Without a configured workflow the panel stays hidden.
 

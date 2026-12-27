@@ -26,7 +26,7 @@ export function RouteBuilderDialog({
 }: {
   draft: RouteDraft;
   change: (draft: RouteDraft | undefined) => void;
-  flow: Pick<ResearchWorkflowState, 'designer' | 'templates'>;
+  flow: Pick<ResearchWorkflowState, 'designer' | 'templates' | 'reviewTools'>;
   api: Pick<ResearchWorkflow, 'createTemplate'>;
   labels: DesignLabels;
   disabled: boolean;
@@ -92,6 +92,7 @@ export function RouteBuilderDialog({
               </Typography>
             )}
             <ResearchRouteBuilder
+              branching={!!flow.reviewTools?.branching}
               designer={designer}
               labels={l}
               value={draft.value}

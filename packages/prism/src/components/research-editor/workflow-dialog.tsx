@@ -3,7 +3,9 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { Box, Button, Chip, Stack, TextField, Typography } from '@mui/material';
 import { ReviewDialog } from '../confirm-dialog/review-dialog.js';
-import { AssignmentForm, assignments, routeFor, type DecisionForm } from './assignment-form.js';
+import { AssignmentForm, assignments, assignmentLabels, routeFor, type DecisionForm } from './assignment-form.js';
+import { branchSummary } from './review-branch.js';
+import { AnalyticsPanel, analyticsLabels } from './analytics-panel.js';
 import { sameDecision, approvals, threshold, templateOf } from './review-route.js';
 import { ReviewStages, stageLabels } from './review-stages.js';
 import { designLabels, newRoute } from './route-design.js';
@@ -21,6 +23,8 @@ import { DeliveryError, type ReviewActionLabels } from './review-panel.js';
 import type { ResearchCollaborationState } from './collaboration.js';
 
 export const workflowLabels = {
+  ...assignmentLabels,
+  ...analyticsLabels,
   ...designLabels,
   ...stageLabels,
   approval: 'Review & publication',
@@ -120,6 +124,7 @@ export function WorkflowControl({
   const savedTemplate = flow.capabilities.submit ? templateOf(flow, savedId) : undefined;
   const previewStages = savedTemplate?.stages ?? flow.stages;
   const previewLabel = savedTemplate?.label ?? flow.templateLabel;
+  const previewBranch = savedTemplate ? savedTemplate.branch : flow.branch;
   const [selection, select] = useState<DecisionForm>();
   const [choices, choose] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [note, change] = useState('');
@@ -469,6 +474,11 @@ export function WorkflowControl({
                   {previewLabel}
                 </Typography>
               )}
+              {previewBranch && !picking && (
+                <Typography variant="body2" color="text.secondary">
+                  {branchSummary(previewBranch, l)}
+                </Typography>
+              )}
               {previewStages && !picking && (
                 <ReviewStages
                   stages={previewStages}
@@ -490,6 +500,12 @@ export function WorkflowControl({
                   disabled={blocked || !current}
                 />
               )}
+              {!active &&
+                flow.version > 0 &&
+                flow.reviewTools?.analytics &&
+                api.supportsAnalytics &&
+                current &&
+                key && <AnalyticsPanel api={api} labels={l} snapshot={key} />}
               <Box component="section" aria-label={l.approvalHistory}>
                 <Typography component="h3" variant="subtitle2">
                   {l.approvalHistory}
@@ -551,6 +567,7 @@ export function WorkflowControl({
                             {event.templateLabel}
                           </Typography>
                         )}
+                        {event.branch && <Typography variant="body2">{branchSummary(event.branch, l)}</Typography>}
                         <ReviewStages stages={event.stages} labels={l} history />
                       </Box>
                     )}

@@ -1,9 +1,11 @@
 import { stageLabel } from './review-route.js';
+import { branchLabels, validCondition } from './review-branch.js';
 import { stageLabels } from './review-stages.js';
 import { operationId, positive } from './review-channel.js';
 import type { ResearchRouteDefinition, ResearchRouteDesigner, ResearchRouteStage } from './workflow.js';
 
 export const designLabels = {
+  ...branchLabels,
   duration: stageLabels.duration,
   createRoute: 'Design review route',
   nameRoute: 'Template name',
@@ -81,33 +83,38 @@ export function designError(
     existing.some((name) => nameKey(name) === nameKey(value.label))
   )
     return l.invalidName;
-  const ids = new Set<string>(),
-    names = new Set<string>();
-  if (!value.stages.length || value.stages.length > 8 || seatCount(value) > 16) return l.invalidSeats;
-  for (const s of value.stages) {
-    if (!operationId(s.id) || !stageLabel(s.label.trim()) || ids.has(s.id) || names.has(nameKey(s.label)))
-      return l.invalidName;
-    ids.add(s.id);
-    names.add(nameKey(s.label));
-    const size = s.reviewers ?? 1,
-      quorum = s.quorum ?? size;
-    if (!positive(size) || size > 8 || !positive(quorum) || quorum > size) return l.invalidSeats;
-    if (!s.roles.length || s.roles.some((r) => !designer.reviewerRoles.includes(r))) return l.invalidPool;
-    if (
-      (s.dueInMs !== undefined && !duration(s.dueInMs)) ||
-      (s.remindBeforeMs !== undefined &&
-        (!designer.scheduling || !s.dueInMs || !duration(s.remindBeforeMs) || s.remindBeforeMs >= s.dueInMs)) ||
-      (s.escalateAfterMs !== undefined &&
-        (!designer.escalations || !s.dueInMs || (s.escalateAfterMs !== 0 && !duration(s.escalateAfterMs))))
-    )
-      return l.invalidDeadline;
+  const ids = new Set<string>();
+  if (value.branch && !validCondition(value.branch.when)) return l.invalidCondition;
+  for (const stages of value.branch ? [value.stages, value.branch.otherwise] : [value.stages]) {
+    const names = new Set<string>();
+    if (!stages.length || stages.length > 8 || seatCount({ ...value, stages }) > 16) return l.invalidSeats;
+    for (const s of stages) {
+      if (!operationId(s.id) || !stageLabel(s.label.trim()) || ids.has(s.id) || names.has(nameKey(s.label)))
+        return l.invalidName;
+      ids.add(s.id);
+      names.add(nameKey(s.label));
+      const size = s.reviewers ?? 1,
+        quorum = s.quorum ?? size;
+      if (!positive(size) || size > 8 || !positive(quorum) || quorum > size) return l.invalidSeats;
+      if (!s.roles.length || s.roles.some((r) => !designer.reviewerRoles.includes(r))) return l.invalidPool;
+      if (
+        (s.dueInMs !== undefined && !duration(s.dueInMs)) ||
+        (s.remindBeforeMs !== undefined &&
+          (!designer.scheduling || !s.dueInMs || !duration(s.remindBeforeMs) || s.remindBeforeMs >= s.dueInMs)) ||
+        (s.escalateAfterMs !== undefined &&
+          (!designer.escalations || !s.dueInMs || (s.escalateAfterMs !== 0 && !duration(s.escalateAfterMs))))
+      )
+        return l.invalidDeadline;
+    }
   }
   return undefined;
 }
 export function trimmedRoute(route: ResearchRouteDefinition): ResearchRouteDefinition {
+  const trim = (s: ResearchRouteStage) => ({ ...s, label: s.label.trim(), roles: [...s.roles] });
   return {
     ...route,
     label: route.label.trim(),
-    stages: route.stages.map((s) => ({ ...s, label: s.label.trim(), roles: [...s.roles] })),
+    stages: route.stages.map(trim),
+    ...(route.branch && { branch: { when: { ...route.branch.when }, otherwise: route.branch.otherwise.map(trim) } }),
   };
 }

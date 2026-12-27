@@ -1,6 +1,7 @@
 'use client';
 
 import { useId, useRef, useState } from 'react';
+import { BranchControl } from './branch-control.js';
 import { Autocomplete, Box, Button, ButtonBase, Stack, TextField, Typography } from '@mui/material';
 import { designError, designLabels, newStage, seatCount, type DesignLabels } from './route-design.js';
 import { RouteTiming } from './route-timing.js';
@@ -13,6 +14,7 @@ export interface ResearchRouteBuilderProps {
   existing?: readonly string[];
   labels?: Partial<DesignLabels>;
   disabled?: boolean;
+  branching?: boolean;
 }
 
 /** Ordered stages, parallel review inside each stage. Stage IDs survive edits and moves. */
@@ -23,9 +25,12 @@ export function ResearchRouteBuilder({
   existing = [],
   labels,
   disabled = false,
+  branching = true,
 }: ResearchRouteBuilderProps) {
   const l = { ...designLabels, ...labels };
   const [selected, select] = useState(value.stages[0]?.id);
+  const [other, showOther] = useState(false);
+  const alternate = value.branch !== undefined && other;
   // A late input event must not alter a save whose acknowledgement is pending.
   const onChange = (next: ResearchRouteDefinition) => {
     if (!disabled) commit(next);
@@ -34,17 +39,23 @@ export function ResearchRouteBuilder({
   const drag = useRef<string | null>(null);
   const buttons = useRef(new Map<string, HTMLButtonElement>());
   const name = useRef<HTMLInputElement>(null);
-  const stages = value.stages;
+  const stages = alternate ? value.branch!.otherwise : value.stages;
+  const updateStages = (next: readonly ResearchRouteStage[]) =>
+    onChange(alternate ? { ...value, branch: { ...value.branch!, otherwise: next } } : { ...value, stages: next });
   const index = Math.max(
     0,
     stages.findIndex((s) => s.id === selected)
   );
   const stage = stages[index];
   const size = stage?.reviewers ?? 1;
-  const count = seatCount(value);
+  const count = seatCount({ ...value, stages });
   const problem = designError(value, designer, existing, l);
-  const patch = (next: ResearchRouteStage) =>
-    onChange({ ...value, stages: stages.map((s) => (s.id === next.id ? next : s)) });
+  const otherProblem =
+    value.branch &&
+    problem &&
+    problem !== l.invalidCondition &&
+    !designError({ id: value.id, label: value.label, stages }, designer, existing, l);
+  const patch = (next: ResearchRouteStage) => updateStages(stages.map((s) => (s.id === next.id ? next : s)));
   const focus = (id: string) => {
     select(id);
     requestAnimationFrame(() => buttons.current.get(id)?.focus());
@@ -54,19 +65,19 @@ export function ResearchRouteBuilder({
     if (disabled || to < 0 || to >= stages.length || from < 0 || from === to) return;
     const order = [...stages];
     order.splice(to, 0, ...order.splice(from, 1));
-    onChange({ ...value, stages: order });
+    updateStages(order);
     focus(id);
   }
   function add() {
     const next = newStage(designer);
-    onChange({ ...value, stages: [...stages, next] });
+    updateStages([...stages, next]);
     select(next.id);
     requestAnimationFrame(() => name.current?.focus());
   }
   function remove() {
     const remaining = stages.filter((s) => s !== stage);
     if (!remaining.length) return;
-    onChange({ ...value, stages: remaining });
+    updateStages(remaining);
     focus(remaining[Math.min(remaining.length - 1, index)]!.id);
   }
   const duplicate = (label: string, pool: readonly string[]) =>
@@ -103,6 +114,23 @@ export function ResearchRouteBuilder({
         error={nameError}
         helperText={nameError ? l.invalidName : undefined}
       />
+      {(branching || value.branch) && (
+        <BranchControl
+          {...(value.branch && { branch: value.branch })}
+          primary={value.stages}
+          alternate={alternate}
+          select={showOther}
+          labels={l}
+          disabled={disabled}
+          designer={designer}
+          change={(branch) => {
+            const next = { ...value };
+            if (branch) next.branch = branch;
+            else delete next.branch;
+            onChange(next);
+          }}
+        />
+      )}
       <Box
         sx={{
           display: 'grid',
@@ -329,7 +357,7 @@ export function ResearchRouteBuilder({
       </Box>
       {problem && (problem !== l.invalidName || (!!value.label.trim() && stages.every((s) => s.label.trim()))) && (
         <Typography role="alert" variant="body2" color="error">
-          {problem}
+          {otherProblem ? l.invalidAlternate : problem}
         </Typography>
       )}
       <Typography variant="caption" color="text.secondary">

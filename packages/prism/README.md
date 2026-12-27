@@ -397,10 +397,14 @@ Enable Titan Lumen authoring and run `lumenAuthoringMigration`,
 `lumenCollaborationMigration`, `lumenRevisionHistoryMigration`, `lumenDiscussionMigration`,
 `lumenSuggestionMigration`, `lumenNotificationMigration`,
 `lumenWorkflowMigration`, `lumenInboxMigration`, `lumenStageMigration`,
-`lumenReminderMigration`, `lumenEscalationMigration` and `lumenRouteMigration` in that
+`lumenReminderMigration`, `lumenEscalationMigration`, `lumenRouteMigration`
+and [`lumenReviewerLoadMigration`](../titan-lumen/REVIEWERS.md) in that
 order through the application's normal migration
 workflow. Follow [Titan Lumen authoring](../titan-lumen/README.md#authorization-and-editing)
 to expose the service and configure revocation and delivery across hosts.
+The workflow guide covers [conditional routes](src/components/research-editor/WORKFLOW.md#choose-between-two-paths),
+[team selection](src/components/research-editor/WORKFLOW.md#assign-reviewers)
+and [review analytics](src/components/research-editor/WORKFLOW.md#review-analytics).
 
 ```tsx
 import { WebSocketClient } from '@omnitron-dev/netron-browser/client/websocket';

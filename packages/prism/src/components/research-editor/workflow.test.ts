@@ -41,6 +41,8 @@ async function setup(initial: ResearchWorkflowState = draft) {
   const published = vi.fn<ResearchWorkflowTransport['getPublishedDocument']>();
   const save = vi.fn<ResearchEditTransport['saveLiveEdit']>();
   const directory = vi.fn<NonNullable<ResearchWorkflowTransport['listLiveReviewers']>>();
+  const select = vi.fn<NonNullable<ResearchWorkflowTransport['suggestLiveReviewers']>>();
+  const insights = vi.fn<NonNullable<ResearchWorkflowTransport['getLiveReviewAnalytics']>>();
   const session = new ResearchCollaboration({
     docId,
     transport: {
@@ -48,6 +50,8 @@ async function setup(initial: ResearchWorkflowState = draft) {
       readLiveEdits: async () => ({ docId, more: false, changes: [] }),
       saveLiveEdit: save,
       listLiveReviewers: directory,
+      suggestLiveReviewers: select,
+      getLiveReviewAnalytics: insights,
       getLiveWorkflow: load,
       writeLiveWorkflow: write,
       getPublishedDocument: published,
@@ -55,13 +59,54 @@ async function setup(initial: ResearchWorkflowState = draft) {
     },
   });
   await session.synchronize();
-  return { session, api: session.workflow!, load, write, save, published, directory };
+  return { session, api: session.workflow!, load, write, save, published, directory, select, insights };
 }
 
 const science = { id: 'science', label: 'Peer review', reviewerId: null, status: 'pending', version: null } as const;
 const copy = { ...science, id: 'copy', label: 'Copy editing' };
 const reviewPolicy = 'a'.repeat(64);
 const staged = { ...draft, reviewPolicy, stages: [science, copy] };
+it('accepts complete proposals only for the reviewed revision and does not auto-submit', async () => {
+  const { session, api, select, write, load } = await setup(staged);
+  const flow = session.getSnapshot().workflow!;
+  select
+    .mockResolvedValueOnce({ success: true, reviewerIds: ['A'] })
+    .mockResolvedValueOnce({ success: true, reviewerIds: ['A', 'A'] })
+    .mockResolvedValueOnce({ success: true, reviewerIds: ['A', 'B'] });
+  await expect(api.suggestReviewers(flow)).rejects.toThrow();
+  await expect(api.suggestReviewers(flow)).rejects.toThrow();
+  await expect(api.suggestReviewers(flow)).resolves.toEqual({ success: true, reviewerIds: ['A', 'B'] });
+  expect(select).toHaveBeenCalledWith({ docId, version: 0, baseRevision: 1, baseHash: hash, reviewPolicy });
+  let finish!: (value: { success: true; reviewerIds: string[] }) => void;
+  select.mockReturnValueOnce(
+    new Promise((resolve) => {
+      finish = resolve;
+    })
+  );
+  const response = api.suggestReviewers(flow);
+  load.mockResolvedValue(locked);
+  await session.refreshWorkflow();
+  finish({ success: true, reviewerIds: ['A', 'B'] });
+  await expect(response).rejects.toThrow();
+  expect(write).not.toHaveBeenCalled();
+});
+it('rejects inconsistent branch evidence and stale analytics', async () => {
+  const { session, api, load, insights } = await setup(locked);
+  insights.mockResolvedValue({ docId, observedAt: 1000, rounds: [], more: false });
+  await expect(api.analytics()).rejects.toThrow();
+  const invalid = {
+    ...staged,
+    templateId: 'main',
+    templateLabel: 'Main',
+    branch: { when: { metric: 'tableCount' as const, atLeast: 1 }, actual: 0, selected: 'primary' as const },
+  };
+  load.mockResolvedValue({
+    ...invalid,
+    templates: [{ id: 'main', label: 'Main', stages: staged.stages, reviewPolicy, branch: invalid.branch }],
+  });
+  await expect(api.load()).rejects.toThrow();
+  expect(session.getSnapshot().workflow?.status).toBe('submitted');
+});
 const panel = {
   ...science,
   reviewers: Array.from({ length: 3 }, () => ({ reviewerId: null, status: 'pending', version: null }) as const),

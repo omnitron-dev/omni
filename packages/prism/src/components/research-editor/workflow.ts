@@ -15,6 +15,8 @@ import {
 } from './review-route.js';
 export type { ResearchReviewStage, ResearchReviewSlot, ResearchReviewTemplate } from './review-route.js';
 import { verifiedSize } from './revisions.js';
+import { validateReport, type ResearchReviewAnalytics } from './review-analytics.js';
+import { branchOf, type ResearchReviewBranch, type ResearchWorkflowBranch } from './review-branch.js';
 import type { ResearchCollaborationState } from './collaboration.js';
 
 export const workflowActions = [
@@ -41,6 +43,7 @@ export type ResearchReviewerAssignment =
   | { readonly reviewerIds: readonly string[]; readonly templateId?: string }
   | { readonly stageId: string; readonly reviewerId: string; readonly previousReviewerId?: string };
 interface NamedRoute {
+  readonly branch?: ResearchWorkflowBranch;
   readonly templateId?: string;
   readonly templateLabel?: string;
 }
@@ -73,12 +76,14 @@ export interface ResearchRouteStage {
   readonly escalateAfterMs?: number;
 }
 export interface ResearchRouteDefinition {
+  readonly branch?: ResearchReviewBranch;
   readonly id: string;
   readonly label: string;
   readonly stages: readonly ResearchRouteStage[];
 }
 export type ResearchRouteReceipt = { success: true; templateId: string } | { success: false; conflict: true };
 export interface ResearchWorkflowState extends NamedRoute {
+  readonly reviewTools?: { readonly analytics: true; readonly autoAssign?: true; readonly branching?: true };
   readonly designer?: ResearchRouteDesigner;
   readonly templates?: readonly ResearchReviewTemplate[];
   readonly docId: string;
@@ -134,7 +139,20 @@ export interface ResearchWorkflowCommand {
 export type ResearchWorkflowReceipt =
   | { success: true; version: number; status: ResearchWorkflowStatus }
   | { success: false; conflict: true; publicationBlocked?: true };
+export type ResearchReviewerProposal =
+  | { success: true; reviewerIds: readonly string[] }
+  | { success: false; conflict: true }
+  | { success: false; unavailable: true };
 export interface ResearchWorkflowTransport {
+  getLiveReviewAnalytics?(input: { docId: string; beforeVersion?: number }): Promise<ResearchReviewAnalytics>;
+  suggestLiveReviewers?(input: {
+    docId: string;
+    templateId?: string;
+    baseRevision: number;
+    baseHash: string;
+    version: number;
+    reviewPolicy: string;
+  }): Promise<ResearchReviewerProposal>;
   createLiveReviewTemplate?(input: {
     docId: string;
     expectedVersion: string;
@@ -286,6 +304,16 @@ export class ResearchWorkflow extends ReviewChannel<ResearchWorkflowTransport> {
         (item.status !== 'published' || item.publishedRevision === item.headRevision)
     );
     checkTemplateLabel(item);
+    const branch = branchOf(item.branch);
+    const tools = item.reviewTools;
+    if (tools !== undefined)
+      check(
+        tools &&
+          tools.analytics === true &&
+          (tools.autoAssign === undefined || tools.autoAssign === true) &&
+          (tools.branching === undefined || tools.branching === true)
+      );
+    if (branch) check(item.templateId && item.stages);
     const templates = item.templates === undefined ? undefined : templatesOf(item.templates);
     const { designer } = item;
     if (designer !== undefined)
@@ -323,6 +351,8 @@ export class ResearchWorkflow extends ReviewChannel<ResearchWorkflowTransport> {
     }
     return Object.freeze({
       ...item,
+      ...(branch && { branch }),
+      ...(tools && { reviewTools: Object.freeze({ ...tools }) }),
       ...(designer && {
         designer: Object.freeze({ ...designer, reviewerRoles: Object.freeze([...designer.reviewerRoles]) }),
       }),
@@ -333,6 +363,69 @@ export class ResearchWorkflow extends ReviewChannel<ResearchWorkflowTransport> {
   }
   get supportsDesigner() {
     return typeof this.rpc.createLiveReviewTemplate === 'function';
+  }
+  get supportsAnalytics() {
+    return typeof this.rpc.getLiveReviewAnalytics === 'function';
+  }
+  get supportsAutoAssign() {
+    return typeof this.rpc.suggestLiveReviewers === 'function';
+  }
+  async analytics(beforeVersion?: number): Promise<ResearchReviewAnalytics> {
+    const { workflow: flow } = this.current();
+    const load = this.rpc.getLiveReviewAnalytics;
+    check(flow && load && (beforeVersion === undefined || (positive(beforeVersion) && beforeVersion <= flow.version)));
+    const result = await this.request(() =>
+      load.call(this.rpc, {
+        docId: this.session.docId,
+        ...(beforeVersion !== undefined && { beforeVersion }),
+      })
+    );
+    const next = this.current();
+    check(next.workflow === flow && !next.workflowError);
+    return validateReport(result, flow, beforeVersion);
+  }
+  async suggestReviewers(flow: ResearchWorkflowState, templateId?: string): Promise<ResearchReviewerProposal> {
+    const state = this.current();
+    const select = this.rpc.suggestLiveReviewers;
+    const route = flow.templates ? templateOf(flow, templateId) : templateId === undefined ? flow : undefined;
+    check(
+      select &&
+        may(state, 'submit') &&
+        state.workflow &&
+        sameDecision(flow, state.workflow, 'submit') &&
+        route?.stages &&
+        route.reviewPolicy &&
+        route.reviewPolicy === (templateId ? templateOf(state.workflow, templateId) : state.workflow)?.reviewPolicy
+    );
+    const reviewPolicy = route.reviewPolicy;
+    const result = await this.request(() =>
+      select.call(this.rpc, {
+        docId: this.session.docId,
+        version: flow.version,
+        baseRevision: flow.headRevision,
+        baseHash: flow.headHash,
+        reviewPolicy,
+        ...(templateId && { templateId }),
+      })
+    );
+    const current = this.current();
+    check(current.workflow === state.workflow && !current.workflowError && may(current, 'submit') && result);
+    if (result.success === true) {
+      check(
+        Array.isArray(result.reviewerIds) &&
+          result.reviewerIds.length === route.stages.flatMap(slotsOf).length &&
+          result.reviewerIds.every(identity) &&
+          new Set(result.reviewerIds).size === result.reviewerIds.length
+      );
+      return { success: true, reviewerIds: Object.freeze([...result.reviewerIds]) };
+    }
+    check(result.success === false);
+    if ('conflict' in result && result.conflict === true) {
+      await this.session.refreshWorkflow();
+      return { success: false, conflict: true };
+    }
+    check('unavailable' in result && result.unavailable === true);
+    return { success: false, unavailable: true };
   }
   async createTemplate(expectedVersion: string, template: ResearchRouteDefinition) {
     const state = this.current();
@@ -465,6 +558,7 @@ export class ResearchWorkflow extends ReviewChannel<ResearchWorkflowTransport> {
           (item.note === null || validNote(item.note))
       );
       checkTemplateLabel(item);
+      if (branchOf(item.branch)) check(item.templateId && item.stages);
       if (item.action === 'delegate')
         check(
           item.stageId &&

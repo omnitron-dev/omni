@@ -91,6 +91,14 @@ export type { ResearchSelection, ResearchLiveSelection, ResearchPeerSelection, R
 
 export { ResearchNotificationCenter, type ResearchNotificationCenterProps } from './inbox.js';
 export { ResearchRouteBuilder, type ResearchRouteBuilderProps } from './route-builder.js';
+export { ResearchReviewInsights } from './analytics-panel.js';
+export type { ResearchReviewBranch, ResearchReviewCondition, ResearchWorkflowBranch } from './review-branch.js';
+export {
+  reviewMetrics as researchReviewMetrics,
+  type ResearchReviewAnalytics,
+  type ResearchReviewRound,
+  type ResearchReviewStageTiming,
+} from './review-analytics.js';
 export {
   newRoute as createResearchRoute,
   designError as researchRouteError,
@@ -116,6 +124,7 @@ export type {
   ResearchRouteReceipt,
   ResearchReviewTemplate,
   ResearchReviewerAssignment,
+  ResearchReviewerProposal,
   ResearchReviewers,
   ResearchWorkflowStatus,
   ResearchWorkflowEvent,

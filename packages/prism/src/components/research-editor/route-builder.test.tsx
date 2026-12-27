@@ -49,6 +49,32 @@ it('moves a stage by keyboard, preserves its deadlines and keeps focus on the sa
   expect(latest().stages.map((s) => s.id)).toEqual(['b']);
   expect(screen.queryByRole('button', { name: l.removeStage })).toBeNull();
 });
+it('preserves paths independently, validates the hidden path and confirms its removal', () => {
+  const latest = mounted();
+  const button = (name: string) => screen.getByRole('button', { name });
+  fireEvent.click(button('+ ' + l.addBranch));
+  expect(designError(latest(), designer)).toBe(l.invalidName);
+  expect(screen.getByRole('alert').textContent).toBe(l.invalidAlternate);
+  fireEvent.click(button('Otherwise (1)'));
+  fireEvent.change(screen.getByLabelText(l.nameStage), { target: { value: 'Correction' } });
+  fireEvent.change(screen.getByLabelText(l.metric), { target: { value: 'tableCount' } });
+  fireEvent.change(screen.getByLabelText(l.atLeast), { target: { value: '0' } });
+  expect(designError(latest(), designer)).toBe(l.invalidCondition);
+  fireEvent.change(screen.getByLabelText(l.atLeast), { target: { value: '4' } });
+  fireEvent.click(button('If matched (2)'));
+  expect(latest().stages).toEqual(route.stages);
+  expect(latest().branch).toMatchObject({
+    when: { metric: 'tableCount', atLeast: 4 },
+    otherwise: [{ label: 'Correction' }],
+  });
+  expect(designError(latest(), designer)).toBeUndefined();
+  fireEvent.click(button(l.removeCondition));
+  fireEvent.click(button(l.keepBoth));
+  expect(latest().branch).toBeDefined();
+  fireEvent.click(button(l.removeCondition));
+  fireEvent.click(button(l.removeCondition));
+  expect(latest()).toEqual(route);
+});
 it('edits the grace period and removes both timers when a deadline is disabled', () => {
   const latest = mounted();
   fireEvent.click(screen.getByRole('button', { name: l.delayed }));

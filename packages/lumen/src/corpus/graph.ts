@@ -1,8 +1,12 @@
 import { posix } from 'node:path';
+import { preparePublication, PublicationIndex } from './publications.js';
 import { corpusDocumentRoute, markdownMirrorPath } from './routes.js';
 import type {
   CorpusDocument,
+  CorpusMathClaim,
   CorpusMathObject,
+  CorpusMathOccurrence,
+  CorpusMathSupport,
   AnchorResolutionResult,
   LinkResolutionResult,
   OutdatedTranslation,
@@ -14,6 +18,13 @@ function normalizeSlashPath(p: string): string {
 
 function stripDocExtension(p: string): string {
   return p.replace(/\.(pdx|mdx?)$/, '');
+}
+
+function translationSourceId(doc: CorpusDocument): string {
+  const id = doc.frontmatter?.['canonicalId'];
+  if (typeof id === 'string') return id;
+  const prefix = `${doc.locale}/`;
+  return doc.id.startsWith(prefix) ? doc.id.slice(prefix.length) : doc.id;
 }
 
 function docContainsAnchor(doc: CorpusDocument, anchor: string): boolean {
@@ -71,73 +82,59 @@ export class CorpusGraph {
   private sources: ReturnType<typeof indexSources> | undefined;
   private routes: Map<string, CorpusDocument> | undefined;
   private readonly documents = new Map<string, CorpusDocument>();
-  private readonly mathObjects = new Map<string, CorpusMathObject>();
+  private readonly mathObjects = new Map<string, Map<string | undefined, CorpusMathObject>>();
+  private publications = new PublicationIndex();
   private readonly docMathObjects = new Map<string, Set<string>>();
   private readonly backlinksIndex = new Map<string, Set<string>>();
   private readonly docDependencies = new Map<string, Set<string>>();
   private readonly translations = new Map<string, Map<string, CorpusDocument>>();
 
   addDocument(doc: CorpusDocument): void {
-    // 0. Enforce unique math identity ownership within the same locale BEFORE mutating any internal state
-    if (Array.isArray(doc.mathObjects)) {
-      const seenIncomingIds = new Set<string>();
-      for (const math of doc.mathObjects) {
-        if (!math?.id) continue;
-        const existingOwner = this.mathObjects.get(math.id);
-        if (existingOwner && existingOwner.docId && existingOwner.docId !== doc.id) {
-          const existingOwnerDoc = this.documents.get(existingOwner.docId);
-          const isDistinctLocaleTranslation = Boolean(
-            existingOwnerDoc?.locale && doc.locale && existingOwnerDoc.locale !== doc.locale
-          );
-          if (!isDistinctLocaleTranslation) {
-            throw new Error(
-              `Duplicate math object ID "${math.id}" is already owned by document "${existingOwner.docId}"`
-            );
-          }
-        }
-        if (seenIncomingIds.has(math.id)) {
-          throw new Error(`Duplicate math object ID "${math.id}" declared multiple times in document "${doc.id}"`);
-        }
-        seenIncomingIds.add(math.id);
+    // Validate all declarations before detaching the previous revision.
+    const declarations = new Map<string, CorpusMathObject>();
+    const occurrences: CorpusMathOccurrence[] = [];
+    for (const math of doc.mathObjects ?? []) {
+      if (declarations.has(math.id)) {
+        throw new Error(`Duplicate math object ID "${math.id}" declared multiple times in document "${doc.id}"`);
+      }
+      const owners = this.mathObjects.get(math.id);
+      if (math.publication !== undefined) {
+        const occurrence = preparePublication(doc, math);
+        occurrences.push(occurrence);
+        declarations.set(math.id, Object.freeze({ ...math, docId: doc.id, publication: occurrence }));
+        // Publication anchors and legacy global IDs cannot share a bucket.
+        if (owners?.values().next().value?.publication) continue;
+      } else {
+        declarations.set(math.id, { ...math, docId: doc.id });
+      }
+      for (const [owner, other] of owners ?? []) {
+        if (owner === doc.id) continue;
+        const locale = owner && this.documents.get(owner)?.locale;
+        if (!other.publication && !math.publication && locale && doc.locale && locale !== doc.locale) continue;
+        throw new Error(`Duplicate math object ID "${math.id}" is already owned by document "${owner ?? 'unknown'}"`);
       }
     }
 
-    // 1. Purge old forward dependencies from backlinksIndex on overwrite
-    const oldDeps = this.docDependencies.get(doc.id);
-    if (oldDeps) {
-      for (const dep of oldDeps) {
-        this.backlinksIndex.get(dep)?.delete(doc.id);
-      }
+    // Audience projections re-index these documents. Keep their evidence on the
+    // same validated revision as the publication index while allowing AST edits.
+    if (occurrences.length) {
+      const mathObjects = Array.from(declarations.values(), (math) => Object.freeze(math));
+      doc = { ...doc, mathObjects };
+      Object.freeze(mathObjects);
+      Object.defineProperty(doc, 'mathObjects', { writable: false, configurable: false });
     }
-
-    // 2. Purge old math objects owned by this document ID on overwrite
-    const oldMathIds = this.docMathObjects.get(doc.id);
-    if (oldMathIds) {
-      for (const mathId of oldMathIds) {
-        if (this.mathObjects.get(mathId)?.docId === doc.id) {
-          this.mathObjects.delete(mathId);
-        }
-      }
-    }
-    // Both addMathObject and addDocument register ownership in docMathObjects.
+    const currentMathIds = new Set(declarations.keys());
+    this.detach(doc.id, currentMathIds);
     this.documents.set(doc.id, doc);
-    this.sources = undefined;
-    this.routes = undefined;
-
-    // 3. Register new math objects (preserving primary locale owner if already registered by another locale)
-    const currentMathIds = new Set<string>();
-    if (doc.mathObjects) {
-      for (const math of doc.mathObjects) {
-        const existing = this.mathObjects.get(math.id);
-        if (!existing || existing.docId === doc.id) {
-          this.mathObjects.set(math.id, { ...math, docId: doc.id });
-        }
-        currentMathIds.add(math.id);
-      }
+    this.publications.replace(doc.id, occurrences);
+    for (const math of declarations.values()) {
+      const owners = this.mathObjects.get(math.id) ?? new Map<string | undefined, CorpusMathObject>();
+      owners.set(doc.id, math);
+      this.mathObjects.set(math.id, owners);
     }
     this.docMathObjects.set(doc.id, currentMathIds);
 
-    // 4. Register forward dependencies and backlinks
+    // Register forward dependencies and backlinks.
     const currentDeps = new Set<string>();
     const registerDep = (depId: string) => {
       currentDeps.add(depId);
@@ -166,26 +163,56 @@ export class CorpusGraph {
 
     this.docDependencies.set(doc.id, currentDeps);
 
-    // 5. Track translations if locale present
     if (doc.locale) {
-      const canonicalId =
-        (doc.frontmatter?.['canonicalId'] as string | undefined) ?? doc.id.replace(new RegExp(`^${doc.locale}/`), '');
-      if (!this.translations.has(canonicalId)) {
-        this.translations.set(canonicalId, new Map());
-      }
-      this.translations.get(canonicalId)!.set(doc.locale, doc);
+      const canonical = translationSourceId(doc);
+      if (!this.translations.has(canonical)) this.translations.set(canonical, new Map());
+      this.translations.get(canonical)!.set(doc.id, doc);
     }
   }
 
+  private detach(id: string, retained?: Set<string>): void {
+    this.sources = undefined;
+    this.routes = undefined;
+    for (const dep of this.docDependencies.get(id) ?? []) {
+      const links = this.backlinksIndex.get(dep);
+      if (links?.delete(id) && !links.size) this.backlinksIndex.delete(dep);
+    }
+    this.docDependencies.delete(id);
+    for (const mathId of this.docMathObjects.get(id) ?? []) {
+      if (retained?.has(mathId)) continue;
+      const owners = this.mathObjects.get(mathId);
+      if (owners?.delete(id) && !owners.size) this.mathObjects.delete(mathId);
+    }
+    this.docMathObjects.delete(id);
+    const doc = this.documents.get(id);
+    if (doc?.locale) {
+      const canonical = translationSourceId(doc);
+      const translations = this.translations.get(canonical);
+      if (translations?.delete(id) && !translations.size) this.translations.delete(canonical);
+    }
+  }
+
+  /** Keep incoming references so a returning source can satisfy them again. */
+  removeDocument(id: string): boolean {
+    if (!this.documents.has(id)) return false;
+    this.detach(id);
+    this.publications.replace(id, []);
+    return this.documents.delete(id);
+  }
+
   addMathObject(math: CorpusMathObject): void {
-    const existing = this.mathObjects.get(math.id);
-    if (existing && (existing.docId || math.docId) && existing.docId !== math.docId) {
+    const owners = this.mathObjects.get(math.id) ?? new Map<string | undefined, CorpusMathObject>();
+    if (math.publication !== undefined || owners.get(math.docId)?.publication) {
+      throw new Error('Register math publications with addDocument');
+    }
+    if (owners.size && !owners.has(math.docId)) {
       throw new Error(
-        `Duplicate math object ID "${math.id}" is already owned by document "${existing.docId ?? 'unknown'}"`
+        `Duplicate math object ID "${math.id}" is already owned by document "${owners.keys().next().value ?? 'unknown'}"`
       );
     }
 
-    this.mathObjects.set(math.id, math);
+    owners.set(math.docId, math);
+    this.mathObjects.set(math.id, owners);
     if (math.docId) {
       let ids = this.docMathObjects.get(math.docId);
       if (!ids) {
@@ -208,8 +235,24 @@ export class CorpusGraph {
     return Array.from(this.backlinksIndex.get(id) ?? []);
   }
 
-  resolveMathRef(targetId: string): CorpusMathObject | undefined {
-    return this.mathObjects.get(targetId);
+  resolveMathRef(targetId: string, docId?: string): CorpusMathObject | undefined {
+    const owners = this.mathObjects.get(targetId);
+    if (!owners || docId !== undefined) return owners?.get(docId);
+    const first = owners.values().next().value;
+    return first?.publication && owners.size > 1 ? undefined : first;
+  }
+
+  /** A bare object ID enumerates all scopes and fingerprints. A claim selects just one. */
+  getMathOccurrences(target: string | CorpusMathClaim): CorpusMathOccurrence[] {
+    return this.publications.occurrences(target);
+  }
+
+  getMathDependents(premise: CorpusMathClaim): CorpusMathOccurrence[] {
+    return this.publications.citing(premise);
+  }
+
+  getMathSupport(claim: CorpusMathClaim): CorpusMathSupport {
+    return this.publications.support(claim);
   }
 
   /**
@@ -450,7 +493,7 @@ export class CorpusGraph {
       inStack.add(nodeId);
       stack.push(nodeId);
 
-      const mathObj = this.mathObjects.get(nodeId);
+      const mathObj = this.resolveMathRef(nodeId);
       const deps = mathObj?.dependsOn ?? [];
 
       for (const depId of deps) {
@@ -486,9 +529,13 @@ export class CorpusGraph {
       const canonicalDoc = this.documents.get(canonicalId);
       const canonicalSha = canonicalDoc?.hash;
 
-      for (const [locale, locDoc] of locMap.entries()) {
+      const reported = new Set<string>();
+      for (const locDoc of locMap.values()) {
+        const locale = locDoc.locale;
+        if (!locale || reported.has(locale)) continue;
         const locRefSha = (locDoc.frontmatter?.['canonicalSha256'] as string | undefined) ?? locDoc.hash;
         if (canonicalSha && locRefSha && canonicalSha !== locRefSha) {
+          reported.add(locale);
           outdated.push({ locale, canonicalId });
         }
       }
@@ -516,6 +563,9 @@ export class CorpusGraph {
   }
 
   clear(): void {
+    this.sources = undefined;
+    this.routes = undefined;
+    this.publications = new PublicationIndex();
     this.documents.clear();
     this.mathObjects.clear();
     this.docMathObjects.clear();

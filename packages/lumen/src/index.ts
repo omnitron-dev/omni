@@ -34,6 +34,11 @@ export {
 export type {
   CorpusDocument,
   CorpusMathObject,
+  CorpusMathClaim,
+  CorpusMathProof,
+  CorpusMathPublication,
+  CorpusMathOccurrence,
+  CorpusMathSupport,
   CorpusHeader,
   CorpusDocumentRelations,
   MathEnvType,

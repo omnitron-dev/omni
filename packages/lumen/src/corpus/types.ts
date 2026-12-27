@@ -1,4 +1,4 @@
-import type { LumenDocumentAst } from '@omnitron-dev/lumen-ast';
+import type { LumenDocumentAst, LumenTextRange } from '@omnitron-dev/lumen-ast';
 
 export type MathEnvType =
   | 'axiom'
@@ -12,6 +12,43 @@ export type MathEnvType =
   | 'example'
   | 'hypothesis';
 
+/** Reuse a fingerprint only for equivalent statements, including hypotheses. */
+export interface CorpusMathClaim {
+  readonly objectId: string;
+  readonly scope: string;
+  readonly fingerprint: string;
+}
+
+/** All premises are required in the conclusion's scope. An empty set declares a foundation. */
+export interface CorpusMathProof {
+  readonly id: string;
+  readonly premises: readonly CorpusMathClaim[];
+}
+
+export interface CorpusMathPublication {
+  readonly claim: CorpusMathClaim;
+  readonly edition: string;
+  readonly span: LumenTextRange;
+  readonly proofs: readonly CorpusMathProof[];
+}
+
+/** One publication at a document-local anchor. Its ID is independent of the source offsets. */
+export interface CorpusMathOccurrence extends CorpusMathPublication {
+  readonly id: string;
+  readonly docId: string;
+  readonly locale?: string;
+  readonly anchor: string;
+}
+
+export interface CorpusMathSupport {
+  readonly supported: boolean;
+  readonly alternatives: readonly {
+    readonly occurrenceId: string;
+    readonly proofId: string;
+    readonly missing: readonly CorpusMathClaim[];
+  }[];
+}
+
 export interface CorpusMathObject {
   id: string;
   type: MathEnvType | string;
@@ -21,6 +58,7 @@ export interface CorpusMathObject {
   status?: 'verified' | 'draft' | 'unverified';
   dependsOn?: string[];
   proves?: string[];
+  publication?: CorpusMathPublication;
 }
 
 export interface CorpusHeader {

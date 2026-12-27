@@ -99,6 +99,45 @@ Use `lumen pdf --outDir pdf` for PDF files, `lumen types --outDir generated` for
 
 `srcDir` (default `docs`) must exist and be a directory. An empty source directory is valid, including a site whose content comes only from `pagesDir`; explicitly configured `pagesDir` must also exist. `lumen build` always publishes its output. `lumen types` writes `never` unions for an empty public corpus. `lumen pdf` rejects an empty public selection and unknown `pdf.paperSections` entries, which select document IDs or source paths. Exported PDF names follow document IDs within the output directory; absolute paths and traversal are rejected. Parsing errors fail all exports.
 
+## Mathematical publications and proof alternatives
+
+Use `CorpusGraph.addDocument` for each source, with a distinct document ID for each edition and locale. A math object's `id` is a stable anchor within that document. Its display number may repeat across chapters. Adding `publication` opts the object into document-local anchor names and exact proof dependencies.
+
+```ts
+import { CorpusGraph, type CorpusMathClaim, type CorpusDocument } from '@omnitron-dev/lumen';
+
+const graph = new CorpusGraph();
+const bounded: CorpusMathClaim = { objectId: 'bounded', scope: 'real', fingerprint: 'closed-interval-v1' };
+const continuous = { objectId: 'continuous', scope: 'real', fingerprint: 'on-interval-v1' };
+const compact = { objectId: 'compact', scope: 'real', fingerprint: 'domain-v2' };
+const estimate = { objectId: 'estimate', scope: 'real', fingerprint: 'uniform-v1' };
+
+function indexChapter(source: CorpusDocument) {
+  graph.addDocument({
+    ...source,
+    mathObjects: [{
+      id: 'bound', type: 'theorem', number: '1',
+      publication: {
+        claim: bounded, edition: '2026', span: { from: 120, to: 260 },
+        proofs: [
+          { id: 'compactness', premises: [continuous, compact] },
+          { id: 'direct', premises: [estimate] },
+        ],
+      },
+    }],
+  });
+  return graph.getMathSupport(bounded);
+}
+```
+
+The caller supplies half-open UTF-16 spans and statement fingerprints. Include all hypotheses in the fingerprint. Reuse it across translations only after checking equivalence. The graph matches the exact triple of object ID, foundation scope and fingerprint. Each proof requires all its premises in the same scope. A declaration with `proofs: []` contributes no evidence. A proof with `premises: []` explicitly supplies a foundation. Support tracks reachability from those declarations. The caller remains responsible for the mathematical content.
+
+- `getMathOccurrences('bounded')` lists every version. `getMathOccurrences(bounded)` selects one exact claim. The occurrence ID follows the document ID and anchor through changes to offsets and line numbers. Use `resolveMathRef('bound', source.id)` when several documents share the anchor.
+- `getMathDependents(compact)` finds publications citing that exact premise. `getMathSupport(bounded)` reports overall support and the missing premises for each occurrence and proof. Changing the compactness premise leaves the direct proof available if the estimate still holds.
+- The graph takes a snapshot of publication declarations on registration. Replace a source with `addDocument` or withdraw it with `removeDocument(id)`. The next support query recomputes affected dependencies. Cycles lose support when their last independent foundation disappears. Reintroducing the source restores matching references.
+
+The index uses programmatically supplied publication metadata. The Markdown loader and the existing `dependsOn` cycle checks continue to use ordinary math references. For an audience-specific view, query the graph returned by `projectCorpus` so excluded sources cannot provide support.
+
 ## Server-rendered islands
 
 Document tabs (`:::tabs`), diagrams, widgets and code block copy controls activate through the default client. The shell loads the modules for its registered widgets when an island activates. The default layout omits the client script on plain Markdown pages, including pages with only inline code or code hidden by access rules. A custom `clientEntry` runs on every page. Mount `LumenShell` there to enable copying on the home page and across the site, and pass the page locale for localized feedback.

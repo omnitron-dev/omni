@@ -276,7 +276,7 @@ jobs:
             timeout: 55
           - suite: packages
             filter: '!@omnitron-dev/omnitron'
-            timeout: 35
+            timeout: 45
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.timeout }}
     env:
@@ -297,6 +297,85 @@ jobs:
       - name: Install the frozen workspace from Verdaccio
         run: node .github/registry.js
       - run: pnpm build
+      # Use the existing built runner. Never install a system cluster or
+      # expose the fixture binaries to the ordinary workspace suites.
+      - name: Stage a signed PostgreSQL 17 distribution for disposable clusters
+        if: matrix.suite == 'packages'
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/pg17"
+          cd "$RUNNER_TEMP/pg17"
+          mkdir -p lists/partial cache/archives/partial root
+          touch status
+          mkdir -m 700 gnupg
+          # https://www.postgresql.org/download/linux/ubuntu/
+          curl --fail --silent --show-error --retry 3 --max-time 30 \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc -o pgdg.asc
+          fingerprint=$(gpg --homedir "$PWD/gnupg" --batch --show-keys --with-colons pgdg.asc |
+            awk -F: '$1=="pub" { primary=1 } $1=="fpr" && primary { print $10; primary=0 }')
+          test "$fingerprint" = B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
+          cat > sources.list <<EOF
+          deb [arch=amd64 signed-by=$PWD/pgdg.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main
+          deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu noble main
+          deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu noble-updates main
+          EOF
+          apt=(apt-get -o Dir::Etc::SourceList="$PWD/sources.list" -o Dir::Etc::SourceParts=-
+            -o Dir::State::Lists="$PWD/lists" -o Dir::State::status="$PWD/status" -o Dir::Cache="$PWD/cache"
+            -o Acquire::Retries=3 -o Acquire::Languages=none -o APT::Update::Error-Mode=any)
+          "${apt[@]}" update
+          "${apt[@]}" download postgresql-17 postgresql-client-17 libpq5 libllvm19
+          for package in ./*.deb; do dpkg-deb -x "$package" root; done
+          export LD_LIBRARY_PATH="$PWD/root/usr/lib/x86_64-linux-gnu"
+          pg="$PWD/root/usr/lib/postgresql/17"
+          for binary in postgres initdb pg_ctl; do
+            version=$("$pg/bin/$binary" --version)
+            echo "$version"
+            [[ "$version" == *"(PostgreSQL) 17."* ]] || { echo "::error::Expected PostgreSQL 17 ($binary)"; exit 1; }
+          done
+          for file in "$pg"/bin/{postgres,initdb,pg_ctl} "$pg"/lib/{llvmjit,plpgsql}.so; do
+            libraries=$(ldd "$file")
+            if [[ "$libraries" == *"not found"* ]]; then
+              echo "::error::Missing PostgreSQL 17 dependency in $file"
+              echo "$libraries"
+              exit 1
+            fi
+          done
+      - name: Verify preserved migrations on private PostgreSQL 17 Unix sockets
+        if: matrix.suite == 'packages'
+        timeout-minutes: 6
+        shell: bash
+        env:
+          TITAN_TEST_PG_BIN: ${{ runner.temp }}/pg17/root/usr/lib/postgresql/17/bin
+          LD_LIBRARY_PATH: ${{ runner.temp }}/pg17/root/usr/lib/x86_64-linux-gnu
+        run: |
+          set -euo pipefail
+          unset TEST_DATABASE_URL DATABASE_URL PGHOST PGHOSTADDR PGPORT PGUSER PGDATABASE PGPASSWORD PGOPTIONS PGSERVICE
+          test -x "$TITAN_TEST_PG_BIN/initdb"
+          node --test scripts/ci/preserved-postgres-ci.test.js scripts/ci/recovery-probe.test.js
+          run_checks() {
+            local directory="$1" report="$RUNNER_TEMP/$2.json"
+            shift 2
+            pnpm --dir "$directory" exec vitest run --maxWorkers=1 --no-cache \
+              --reporter=default --reporter=json --outputFile="$report" "$@"
+            # A skipped suite can return exit code zero with no database.
+            jq -e --argjson count "$#" '
+              .success and (.testResults | length == $count) and
+              all(.testResults[]; .status == "passed" and
+                (.assertionResults | length > 0 and all(.[]; .status == "passed")))
+            ' "$report"
+          }
+          run_checks packages/titan-database titan-pg17 test/migration/cli-session.postgres.spec.ts
+          run_checks apps/omnitron omnitron-pg17 \
+            test/integration/preserved-data-owner.test.ts \
+            test/integration/preserved-migration-runner.test.ts \
+            test/integration/preserved-postgres-cluster.test.ts \
+            test/integration/preserved-postgres-fence.test.ts \
+            test/integration/preserved-postgres-owner.test.ts \
+            test/integration/preserved-postgres-partitions.test.ts \
+            test/integration/preserved-postgres.test.ts \
+            test/unit/registry-cli-graph.test.ts
       # Balance the long offline rehearsal across the existing runners. The
       # package runner has a full build and no concurrent application suite.
       - name: Verify offline application delivery and owner-bound launch receipts

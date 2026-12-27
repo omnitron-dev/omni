@@ -1,3 +1,4 @@
+import { resolve } from 'node:path';
 import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
@@ -43,6 +44,7 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': '/src',
+      '@omnitron-dev/netron-browser/middleware': resolve(import.meta.dirname, '../netron-browser/src/middleware/index.ts'),
     },
   },
 });

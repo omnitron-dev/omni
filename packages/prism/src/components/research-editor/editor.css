@@ -1,5 +1,26 @@
 @import 'mathlive/fonts.css';
 
+.prism-collaboration__source {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  height: clamp(14rem, 52vh, 46rem);
+  box-sizing: border-box;
+  resize: vertical;
+  background: transparent;
+  color: inherit;
+  border: 1px solid color-mix(in srgb, currentColor 32%, transparent);
+  border-radius: var(--prism-editor-radius, 4px);
+  padding: clamp(0.75rem, 3vw, 1.5rem);
+  font: 0.9375rem/1.65 ui-monospace, monospace;
+  tab-size: 2;
+  overflow-wrap: anywhere;
+}
+.prism-collaboration__source:focus-visible {
+  outline: 2px solid var(--prism-editor-accent, currentColor);
+  outline-offset: 2px;
+}
+
 .prism-science {
   border: var(--prism-border-width, 1px) solid var(--prism-editor-border);
   border-radius: var(--prism-editor-radius, 4px);

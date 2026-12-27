@@ -316,6 +316,81 @@ Documents cannot import code or grant permissions. Host applications register wi
 
 In the research editor, press the arrow key toward an adjacent inline equation to edit it from that side. Escape commits the latest formula edit and returns the caret to the text following the equation. Opening and closing a formula without an edit preserves its original TeX spelling. Editable previews use the rendered symbols in their accessible names and expose the original TeX as their accessible descriptions.
 
+### Reading a long article
+
+Give `createResearchArticleAsync` the Markdown the reader is authorized to see.
+It indexes headings and page boundaries, then `ResearchArticle` mounts one page at
+a time. Tables can span pages, with the original header repeated on each page.
+The index retains the source string and uses absolute UTF-16 offsets throughout.
+
+```tsx
+import { createResearchArticleAsync, ResearchArticle } from '@omnitron-dev/prism/components/research';
+import '@omnitron-dev/prism/components/research/styles.css';
+
+export async function openArticle(source: string, signal: AbortSignal) {
+  const article = await createResearchArticleAsync(source, {
+    documentId: 'analysis', sourceProfile: 'docusaurus', signal,
+  });
+  return <ResearchArticle article={article} initialAnchor="#gaps" />;
+}
+```
+
+Cancel obsolete requests and clear the index when the edition or audience
+changes. The index accepts up to 8,388,608 UTF-16 units. Each parse still
+has a 262,144-unit ceiling. An indivisible block over the limit fails explicitly.
+See [article navigation and limits](src/components/research/ARTICLES.md) for
+controlled pages, duplicate headings, link definitions and quote restoration.
+
+### Editing a shared Markdown document
+
+Use one `ResearchCollaboration` per open document and authenticated principal.
+Create the session in the host's document-open flow, outside the render loop.
+Pass the authorized Netron proxy for the Titan Lumen service. Enable durable
+authoring and apply `lumenAuthoringMigration` followed by
+`lumenCollaborationMigration` through the host's normal migration workflow.
+See [Titan Lumen authoring](../titan-lumen/README.md#authorization-and-editing).
+
+```tsx
+import {
+  CollaborativeResearchEditor, ResearchCollaboration, type ResearchEditTransport,
+} from '@omnitron-dev/prism/components/research-editor';
+import '@omnitron-dev/prism/components/research/styles.css';
+import '@omnitron-dev/prism/components/research-editor/styles.css';
+
+export function openDraft(lumen: ResearchEditTransport, docId: string) {
+  const session = new ResearchCollaboration({ docId, transport: lumen });
+  return {
+    editor: <CollaborativeResearchEditor session={session} />,
+    onAccessRevoked: session.revoke,
+    onRevisionAvailable: session.synchronize,
+  };
+}
+```
+
+- The editor opens the source, polls every 2.5 seconds and saves after a
+  500 ms typing pause. Pass `intervalMs={0}` for explicit sync after opening.
+  Supply translated controls through `labels`. Preview pages large articles
+  automatically. Editing operates on Markdown source, including embedded TeX.
+- Simultaneous insertions at the same position follow commit order. Disjoint
+  edits are rebased in source order. For overlaps or a lost revision chain,
+  compare the saved source with the proposed merge. A newer server revision
+  requires another review. A network failure leaves pending work in memory.
+  The mounted editor requests a browser warning before unloading unsaved
+  work. Guard in-app navigation in the host. Reloading loses the local queue.
+- Wire access revocation, logout and principal changes to `session.revoke()`.
+  This clears the draft and stops further sync immediately. A denied read or
+  write also closes the session. Authorization is enforced on the server.
+- Host editors can use `session.edit({ from, to, patch }, expectedSource)`
+  with half-open UTF-16 ranges. Check its boolean return and the snapshot's
+  `inputError`. The server advertises editing limits in UTF-8 bytes.
+  Documents beyond the writing budget open read-only. Oversized edits are
+  refused as a unit, even if the reader can display the entire article.
+- Use the committed snapshot's `revisionId` for source selections when
+  `pending === 0`. The optional `onCommit` callback receives an exact
+  `mapQuote` for the adjacent revisions. Invalidate quotes if the committed
+  chain breaks or the mapping returns `undefined`. Save only authorized
+  content. A secure browser context is required for Web Crypto.
+
 ### Reviewing changes to a research document
 
 Use `ResearchComparison` with the two source strings and the ordered edits

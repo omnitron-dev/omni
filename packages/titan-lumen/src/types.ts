@@ -330,16 +330,16 @@ export interface LiveReviewOverviewFilter {
   from?: number;
   until?: number;
   templateId?: string | null;
+  /** Two to 367 increasing Unix instants, e.g. the start of each local day and the exclusive end. */
+  boundaries?: readonly number[];
+  /** Another submission window on the same route, with its own optional series. */
+  compare?: { from: number; until: number; boundaries?: readonly number[] };
+}
+export interface LiveReviewOverviewRequest extends LiveReviewOverviewFilter {
+  details?: LiveReviewDetailsRequest;
 }
 /** Counts visible rounds once, independently of the number of votes. */
-export interface LiveReviewOverview {
-  observedAt: number;
-  filter: LiveReviewOverviewFilter;
-  /** Bounded choices from visible submissions, independently of the current filter. */
-  templates: { id: string; label: string }[];
-  fixed: boolean;
-  moreTemplates: boolean;
-  documents: number;
+export interface LiveReviewTotals {
   reviewedDocuments: number;
   rounds: number;
   active: number;
@@ -356,6 +356,23 @@ export interface LiveReviewOverview {
   clockSkew: number;
   averageDecisionMs: number | null;
   averagePublicationDelayMs: number | null;
+}
+export interface LiveReviewBucket extends LiveReviewTotals {
+  from: number;
+  until: number;
+}
+export interface LiveReviewOverview extends LiveReviewTotals {
+  observedAt: number;
+  filter: LiveReviewOverviewFilter;
+  /** Bounded choices from visible submissions, independently of the current filter. */
+  templates: { id: string; label: string }[];
+  fixed: boolean;
+  moreTemplates: boolean;
+  documents: number;
+  comparison?: LiveReviewTotals;
+  trend?: LiveReviewBucket[];
+  comparisonTrend?: LiveReviewBucket[];
+  details?: LiveReviewDetails;
   /** Stage labels with the largest open queues, then longest decision time. */
   stages: {
     label: string;
@@ -364,6 +381,35 @@ export interface LiveReviewOverview {
     decisions: number;
     averageDecisionMs: number | null;
   }[];
+}
+export interface LiveReviewDetailsRequest {
+  after?: string;
+  limit?: number;
+  period?: 'primary' | 'comparison';
+  /** Zero-based index of the interval between two successive boundaries. */
+  bucket?: number;
+  metric?: 'active' | 'overdue' | 'awaitingPublication' | 'approved' | 'published' | 'changesRequested' | 'withdrawn';
+}
+/** Counts cover the chosen time window. The link targets its newest matching decision. */
+export interface LiveReviewDetail extends LiveWorkflowKey {
+  headRevision: number;
+  rounds: number;
+  active: number;
+  overdue: number;
+  awaitingPublication: number;
+  published: number;
+  changesRequested: number;
+  withdrawn: number;
+  pendingVotes: number;
+  latest: Pick<LiveReviewRound, 'revision' | 'outcome' | 'startedAt' | 'templateLabel'> & {
+    version: number;
+    action: LiveWorkflowAction;
+  };
+}
+export interface LiveReviewDetails {
+  total: number;
+  items: LiveReviewDetail[];
+  next?: string;
 }
 export interface LiveWorkflow extends LiveWorkflowKey {
   reviewTools?: { analytics: true; autoAssign?: true; branching?: true; nestedBranching?: true; overview?: true };
@@ -724,7 +770,7 @@ export interface LumenServiceContract {
   restoreLiveRevision(input: LiveRevisionRestore): Promise<LiveEditResult>;
   getLiveWorkflow(input: LiveWorkflowKey): Promise<LiveWorkflow | null>;
   getLiveReviewAnalytics(input: LiveWorkflowKey & { beforeVersion?: number }): Promise<LiveReviewAnalytics>;
-  getLiveReviewOverview(input: LiveReviewOverviewFilter & Partial<LiveEditSubscription>): Promise<LiveReviewOverview>;
+  getLiveReviewOverview(input: LiveReviewOverviewRequest & Partial<LiveEditSubscription>): Promise<LiveReviewOverview>;
   subscribeLiveReviewOverview(input: LiveEditSubscription): Promise<LiveEditSubscription>;
   unsubscribeLiveReviewOverview(input: LiveEditSubscription): Promise<{ success: true }>;
   suggestLiveReviewers(input: LiveReviewerSelection): Promise<LiveReviewerProposal>;

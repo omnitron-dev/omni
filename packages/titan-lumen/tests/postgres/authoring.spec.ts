@@ -491,6 +491,16 @@ describe('durable authoring on real PostgreSQL', () => {
       rounds: 0, reviewedDocuments: 0, documents: 1,
     });
     expect(await observer.getLiveReviewOverview({ templateId: null }, author)).toMatchObject({ active: 1, withdrawn: 0 });
+    const bounds = [from - 1, from, from + 1];
+    expect(await observer.getLiveReviewOverview({ templateId: 'retired', boundaries: bounds,
+      compare: { from, until: from + 1, boundaries: bounds.slice(1) } }, author)).toMatchObject({
+      documents: 1, reviewedDocuments: 1, rounds: 1, active: 0, withdrawn: 1,
+      trend: [{ rounds: 0, reviewedDocuments: 0 }, { rounds: 1, reviewedDocuments: 1, withdrawn: 1 }],
+      comparison: { reviewedDocuments: 1, withdrawn: 1, active: 0 },
+      comparisonTrend: [{ from, until: from + 1, withdrawn: 1 }],
+    });
+    const both = await observer.getLiveReviewOverview({ compare: { from: 0, until: Date.now() + 60_000 } }, author);
+    expect(both.comparison).toMatchObject({ reviewedDocuments: 1, rounds: 2, active: 1, withdrawn: 1 });
   });
 
   it('rebalances a due review exactly once on independent workers and preserves its deadline', async () => {
@@ -710,6 +720,18 @@ describe('durable authoring on real PostgreSQL', () => {
     const view = await observer.getLiveReviewOverview({}, author);
     expect(view).toMatchObject({ documents: 2, reviewedDocuments: 2, active: 1, withdrawn: 1, pendingVotes: 1 });
     expect(JSON.stringify(view)).not.toMatch(/first\.md|second\.md|postgres-qualified-author/);
+    const first = await observer.getLiveReviewOverview({ details: { limit: 1 } }, author);
+    expect(first.details).toMatchObject({
+      total: 2, next: expect.any(String),
+      items: [{ docId: 'first.md', headRevision: 1, latest: { revision: 0, version: 2, action: 'withdraw' } }],
+    });
+    const next = { details: { after: first.details!.next } };
+    const second = await writer.getLiveReviewOverview(next, author);
+    expect(second.details).toMatchObject({ total: 2, items: [{ docId: 'second.md', active: 1, pendingVotes: 1 }] });
+    expect(second.details?.next).toBeUndefined();
+    expect(await writer.writeLiveWorkflow({ docId: 'second.md', baseHash: hash('second.md'), baseRevision: 0,
+      version: 1, operationId: 'back', action: 'withdraw' }, author)).toMatchObject({ success: true });
+    await expect(observer.getLiveReviewOverview(next, author)).rejects.toMatchObject({ code: 409 });
   });
 
   it('preserves source hash, history and exact Unicode after reopening the PostgreSQL server', async () => {

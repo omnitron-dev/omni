@@ -55,6 +55,13 @@ The next read schedules the next deadline. A one-off read without an
 ID leaves every subscription unchanged. The built-in Prism export uses
 the active view ID so the downloaded data and dashboard refresh together.
 
+For a comparison or [document list](REVIEW-DETAILS.md), send the complete
+filter with every subscribed read. Both periods and their chart intervals
+come from the same snapshot. The next successful read replaces that view's
+filter and deadline. After an invalidation, keep the selected period, bucket
+and metric and drop `details.after`. If a continuation returns 409, request
+the first page again. A failed read leaves the previous watch in place.
+
 ## Delivery and limits
 
 The server processes committed changes on the existing corpus edit

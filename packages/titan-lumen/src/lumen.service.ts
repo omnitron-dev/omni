@@ -16,6 +16,7 @@ import {
   extractDocumentMetadata,
 } from './access/access-filter.service.js';
 import { LiveEditService } from './live/live-edit.service.js';
+import { overviewFilter } from './live/review-overview.js';
 import { theoremIdentity } from './live/publication-index.js';
 import { resetPage } from './live/range.js';
 import { LiveEditSubscriptions } from './live/subscriptions.js';
@@ -58,7 +59,7 @@ import type {
   LiveReviewerProposal,
   LiveReviewAnalytics,
   LiveReviewOverview,
-  LiveReviewOverviewFilter,
+  LiveReviewOverviewRequest,
   LiveRouteCreate,
   LiveRouteReceipt,
   LiveReviewerQuery,
@@ -903,12 +904,15 @@ export class LumenService implements LumenServiceContract {
   }
 
   @Public({ auth: { permissions: ['lumen.documents.write'] } })
-  async getLiveReviewOverview(input: LiveReviewOverviewFilter & Partial<LiveEditSubscription>): Promise<LiveReviewOverview> {
+  async getLiveReviewOverview(input: LiveReviewOverviewRequest & Partial<LiveEditSubscription>): Promise<LiveReviewOverview> {
     const actor = this.requireAuthor('getLiveReviewOverview');
     if (!input || typeof input !== 'object' || !Object.hasOwn(input, 'subscriptionId'))
       return this.withCorpusRead(() => this.liveEdit.getLiveReviewOverview(input, actor, this.accessFilter));
     if (!this.subscriptions) throw Errors.unavailable('Review subscriptions require Netron and durable authoring');
-    const { subscriptionId, ...filter } = input;
+    const { subscriptionId, ...query } = input;
+    // A subscription may retry after its first snapshot. Keep the same
+    // validated calendar and drill-down scope across both attempts.
+    const filter = overviewFilter(query);
     const peer = getCurrentInvocationContext()?.peerId;
     return this.withCorpusRead(() => this.subscriptions!.observeOverview(peer, actor.userId, subscriptionId,
       (visible, deadline) => this.liveEdit.getLiveReviewOverview(filter, actor, this.accessFilter, visible, deadline)));

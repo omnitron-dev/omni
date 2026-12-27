@@ -14,7 +14,7 @@ import type {
   LiveSuggestionCursor, LiveSuggestionPage, LiveSuggestionResult, LiveSuggestionWrite,
   LiveWorkflow, LiveWorkflowCursor, LiveWorkflowKey, LiveWorkflowPage, LiveWorkflowResult, LiveWorkflowWrite, PublishedDocument,
   LiveReviewerQuery, LiveReviewerPage, LiveRouteCreate, LiveRouteReceipt, LiveWorkflowOptions,
-  LiveReviewerSelection, LiveReviewerProposal, LiveReviewAnalytics, LiveReviewOverviewFilter,
+  LiveReviewerSelection, LiveReviewerProposal, LiveReviewAnalytics, LiveReviewOverviewRequest,
 } from '../types.js';
 import type { DocumentRow, LumenAuthoringDatabase, RevisionRow } from './schema.js';
 import { advanceDiscussionAnchors, Discussions, validateDiscussionPage, validateDiscussionWrite } from './discussions.js';
@@ -501,15 +501,15 @@ export class LiveEditService extends EventEmitter {
     return selection.suggest(request);
   }
 
-  async getLiveReviewOverview(input: LiveReviewOverviewFilter, actor: LiveEditActor, hostFilter?: AccessFilterService,
+  async getLiveReviewOverview(input: LiveReviewOverviewRequest, actor: LiveEditActor, hostFilter?: AccessFilterService,
     onVisible?: (documentHash: string, path: string, revision: number, version: number) => void,
     onDeadline?: (dueAt: number) => void) {
     const filter = overviewFilter(input);
     this.checkActor(actor);
     if (!this.options?.workflow || !privileges(this.options.workflow, actor.roles).publisher)
       throw Errors.forbidden('A workflow publisher is required');
-    const roles = [...actor.roles];
-    return reviewOverview(await this.connection(), this.options.corpusId, await this.currentPolicy(), text =>
+    const roles = [...actor.roles], userId = actor.userId;
+    return reviewOverview(await this.connection(), this.options.corpusId, userId, await this.currentPolicy(), text =>
       this.permitsDocument(text, roles, extractDocumentAccess(text), hostFilter), this.stopping.signal, filter, onVisible, onDeadline);
   }
 

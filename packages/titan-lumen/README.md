@@ -112,6 +112,13 @@ that appear in readable review history. Check `moreTemplates` for truncation.
 The report echoes the applied `filter`. `documents` counts the readable corpus
 and `reviewedDocuments` counts distinct documents in the selection.
 
+Add [a comparison and time series](WORKFLOW.md#compare-periods-and-chart-submissions)
+to the same request. Set `compare` to a second period on the same route.
+Pass `boundaries` for the main chart or `compare.boundaries` for the other
+chart. Each list can contain up to 367 local calendar instants. The report
+can include [a page of matching documents](REVIEW-DETAILS.md) for either
+period or an individual chart interval. All results share one snapshot.
+
 See [the workflow guide](WORKFLOW.md) for reassignment, eligibility checks
 at publication and migration of existing submissions. Set `dueInMs` for a
 deadline. To schedule [personal reminders](INBOX.md#set-deadlines-and-deliver-a-reminder),

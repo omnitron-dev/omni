@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import { admin, createAuthoringFixture, hash } from './authoring-fixture.js';
-import { LiveEditService, type LumenAuthoringDatabase } from '../src/index.js';
+import { AccessFilterService, LiveEditService, type LumenAuthoringDatabase } from '../src/index.js';
 
 const peer = { userId: 'colleague', roles: ['peer'] };
 const editor = { userId: 'staff-editor', roles: ['staff'] };
@@ -64,6 +64,22 @@ it('aggregates by authorized round and separates wait, quorum and overdue times'
     const pending = live.getLiveReviewOverview(request, publisher);
     request.from = 0;
     expect(await pending).toEqual({ ...report, filter });
+    const periods = { boundaries: [0, 1000, 1001, 81000], compare: { from: 999, until: 1001, boundaries: [999, 1001] } };
+    const mutable = structuredClone(periods);
+    const timeline = live.getLiveReviewOverview(mutable, publisher);
+    mutable.boundaries.pop();
+    mutable.compare.until = 1000;
+    mutable.compare.boundaries[1] = 1000;
+    const measurements = { rounds: 4, reviewedDocuments: 4, active: 1, pendingVotes: 1, awaitingPublication: 1,
+      changesRequested: 1, published: 1, withdrawn: 0, averageDecisionMs: 30000, averagePublicationDelayMs: 2000,
+      overdue: 1, deadlines: 3, onTime: 2, delegations: 0, reassignments: 0, clockSkew: 0 };
+    const empty = { rounds: 0, reviewedDocuments: 0, averageDecisionMs: null, averagePublicationDelayMs: null };
+    const tracked = await timeline;
+    expect(tracked).toMatchObject({ filter: periods, comparison: measurements,
+      trend: [{ ...empty, from: 0, until: 1000 }, { ...measurements, from: 1000, until: 1001 },
+        { ...empty, from: 1001, until: 81000 }],
+    });
+    expect(tracked.comparisonTrend).toEqual([{ from: 999, until: 1001, ...measurements }]);
     for (const outside of [{ until: 1000 }, { from: 1001 }]) {
       expect(await live.getLiveReviewOverview(outside, publisher)).toMatchObject({
         filter: outside, documents: 4, rounds: 0, reviewedDocuments: 0, stages: [], averageDecisionMs: null,
@@ -74,6 +90,75 @@ it('aggregates by authorized round and separates wait, quorum and overdue times'
     await expect(live.getLiveReviewOverview({}, peer)).rejects.toMatchObject({ code: 403 });
     await expect(live.getLiveReviewOverview({ roles: ['admin'] } as never, publisher)).rejects.toMatchObject({ code: 400 });
   } finally { clock.mockRestore(); }
+});
+
+it('keeps all-time totals independent of a partial local calendar and splits one document across intervals', async () => {
+  const { live } = await createAuthoringFixture({ workflow });
+  const hour = 3_600_000, start = Date.UTC(2026, 2, 7, 5);
+  const change = start + 24 * hour, end = change + 23 * hour;
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+  try {
+    const base = { docId: 'several.md', baseHash: hash(source), baseRevision: 0 };
+    for (const [index, at] of [start - 1, start, start + 1, change, end].entries()) {
+      clock.mockReturnValue(at);
+      const version = 2 * index;
+      expect(await live.writeLiveWorkflow({ ...base, version, operationId: 'open-' + version, action: 'submit' }, editor, source))
+        .toMatchObject({ success: true });
+      if (at !== end) expect(await live.writeLiveWorkflow({ ...base, version: version + 1, operationId: 'stop-' + version,
+        action: 'withdraw' }, editor)).toMatchObject({ success: true });
+    }
+    const report = await live.getLiveReviewOverview({ boundaries: [start, change, end],
+      compare: { from: end, until: end + 1, boundaries: [end, end + 1] } }, publisher);
+    expect(report).toMatchObject({
+      rounds: 5, reviewedDocuments: 1, withdrawn: 4, active: 1, pendingVotes: 1,
+      trend: [{ from: start, until: change, rounds: 2, reviewedDocuments: 1, withdrawn: 2 },
+        { from: change, until: end, rounds: 1, reviewedDocuments: 1, active: 0 }],
+      comparison: { rounds: 1, reviewedDocuments: 1, pendingVotes: 1, active: 1, withdrawn: 0 },
+      comparisonTrend: [{ from: end, until: end + 1, reviewedDocuments: 1, rounds: 1, active: 1 }],
+    });
+    expect(await live.getLiveReviewOverview({ from: end, until: end + 1,
+      compare: { from: start, until: end } }, publisher)).toMatchObject({
+      rounds: 1, reviewedDocuments: 1, active: 1, withdrawn: 0,
+      comparison: { rounds: 3, reviewedDocuments: 1, withdrawn: 3, active: 0 },
+    });
+  } finally { clock.mockRestore(); }
+});
+
+it('excludes reversed clocks from durations and deadline comparisons in each matching period and bucket', async () => {
+  const { live } = await createAuthoringFixture({ workflow: { ...workflow,
+    stages: [{ id: 'read', label: 'Read', roles: ['peer'], dueInMs: 500 }], resolveReviewers: () => [peer] } });
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(2000);
+  try {
+    const base = { docId: 'skew.md', baseHash: hash(source), baseRevision: 0 };
+    const { reviewPolicy } = (await live.getLiveWorkflow({ docId: base.docId }, editor, source))!;
+    expect(await live.writeLiveWorkflow({ ...base, version: 0, action: 'submit', operationId: 'open',
+      reviewPolicy, reviewerIds: [peer.userId] }, editor, source)).toMatchObject({ success: true });
+    clock.mockReturnValue(1999);
+    expect(await live.writeLiveWorkflow({ ...base, version: 1, action: 'approve', operationId: 'confirm' }, peer))
+      .toMatchObject({ success: true });
+    const result = await live.getLiveReviewOverview({ boundaries: [2000, 2001],
+      compare: { from: 2000, until: 2001, boundaries: [2000, 2001] } }, publisher);
+    for (const point of [result, result.trend![0], result.comparison, result.comparisonTrend![0]]) {
+      expect(point).toMatchObject({ awaitingPublication: 1, clockSkew: 1, deadlines: 0, onTime: 0,
+        averageDecisionMs: null, averagePublicationDelayMs: null });
+    }
+  } finally { clock.mockRestore(); }
+});
+
+it('validates bounded date series independently, including missing edges and calendar overflows', async () => {
+  const { live } = await createAuthoringFixture({ workflow });
+  const boundaries = Array.from({ length: 367 }, (_, i) => i);
+  expect((await live.getLiveReviewOverview({ boundaries }, publisher)).trend).toHaveLength(366);
+  const bad = [null, [], [1], '1,2', [0, 0], [2, 1], [1, 2.5], [1, NaN], Array(3),
+    [0, 8640000000000001], [...boundaries, 367]];
+  for (const request of [
+    ...bad.map(times => ({ boundaries: times })), { from: 1, boundaries: [0, 1] }, { until: 5, boundaries: [4, 6] },
+    ...[null, [], {}, { from: 1 }, { until: 1 }, { from: 1, until: 1 }, { from: -1, until: 1 },
+      { from: 0, until: 1, templateId: 'other' }, { from: 1, until: 4, boundaries: [0, 1] },
+      { from: 0, until: 4, boundaries: [0, 4, 3] }].map(compare => ({ compare })),
+  ]) {
+    await expect(live.getLiveReviewOverview(request as never, publisher)).rejects.toMatchObject({ code: 400 });
+  }
 });
 
 it('validates both period bounds and route identifiers without accepting caller identity or arbitrary keys', async () => {
@@ -110,6 +195,11 @@ it('distinguishes a retired route named fixed from an independent round and hide
     expect(await live.getLiveReviewOverview({ templateId }, publisher)).toMatchObject({
       filter: { templateId }, templates: view.templates, fixed: true, rounds: 0, reviewedDocuments: 0, documents: 3,
     });
+    const until = Date.now() + 60_000;
+    const hidden = await live.getLiveReviewOverview({ templateId, boundaries: [0, until],
+      compare: { from: 0, until, boundaries: [0, until] } }, publisher);
+    expect(hidden).toMatchObject({ rounds: 0, reviewedDocuments: 0, templates: view.templates,
+      comparison: { rounds: 0, reviewedDocuments: 0 }, trend: [{ rounds: 0 }], comparisonTrend: [{ rounds: 0 }] });
   }
 });
 
@@ -126,10 +216,17 @@ it('reports one nearest matching deadline while retaining all visible heads for 
     expect(await report()).toMatchObject({ active: 2, overdue: 0 });
     expect(visible).toHaveBeenCalledTimes(3);
     for (const path of ['early.md', 'late.md', 'next.md']) expect(visible).toHaveBeenCalledWith(hash(path), path, 0, 1);
+    const compareDeadline = vi.fn();
+    const older = () => live.getLiveReviewOverview({ templateId: 'active', from: 1001,
+      compare: { from: 0, until: 1001, boundaries: [0, 1001] } }, publisher, undefined, undefined, compareDeadline);
+    expect(await older()).toMatchObject({ active: 0, stages: [], comparison: { active: 2, overdue: 0 } });
+    expect(compareDeadline).toHaveBeenCalledExactlyOnceWith(4000);
     clock.mockReturnValue(4000);
     expect(await report()).toMatchObject({ overdue: 0 });
     clock.mockReturnValue(4001);
     expect(await report()).toMatchObject({ overdue: 1 });
+    expect(await older()).toMatchObject({ overdue: 0, comparison: { overdue: 1 }, comparisonTrend: [{ overdue: 1 }] });
+    expect(compareDeadline).toHaveBeenLastCalledWith(6000);
     clock.mockReturnValue(6001);
     expect(await report()).toMatchObject({ overdue: 2 });
     expect(deadline.mock.calls).toEqual([[4000], [4000], [6000]]);
@@ -206,7 +303,14 @@ it('carries a split round across event pages and advances past a full document b
         .toMatchObject({ success: true });
     }
   }
-  expect(await live.getLiveReviewOverview({ templateId: null, from: 0 }, publisher)).toMatchObject({
+  const host = new AccessFilterService(), grant = vi.spyOn(host, 'canReadEntireDocument');
+  const until = Date.now() + 60_000;
+  expect(await live.getLiveReviewOverview({ templateId: null, from: 0, boundaries: [0, until],
+    compare: { from: 0, until, boundaries: [0, until] }, details: { period: 'comparison', bucket: 0 } },
+    publisher, host)).toMatchObject({
     documents: count, reviewedDocuments: count, active: 1, pendingVotes: 1, withdrawn: 128, rounds: 129,
+    trend: [{ rounds: 129, reviewedDocuments: count }], comparison: { reviewedDocuments: count },
+    comparisonTrend: [{ rounds: 129, reviewedDocuments: count }], details: { total: count },
   });
+  expect(grant).toHaveBeenCalledTimes(count);
 }, 20_000);

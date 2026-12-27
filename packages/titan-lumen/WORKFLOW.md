@@ -721,9 +721,55 @@ It verifies complete accessible rounds before applying the filter.
 It checks access to all sections of each current source and each reviewed
 revision against both the host and the authoring store. An inaccessible
 head excludes the document. A restricted past revision contributes no
-rounds or route choices to an otherwise accessible document. The response contains no
-paths, reviewer identities, comments or source text. Load it on demand.
-Use `observedAt` to show when the snapshot was taken.
+rounds or route choices to an otherwise accessible document. By default
+the response excludes paths. Request [document details](REVIEW-DETAILS.md)
+to identify the matching documents. Neither form returns reviewer identities,
+comments or source text. Use `observedAt` to show when the snapshot was taken.
+
+### Compare periods and chart submissions
+
+Use `compare` to measure two sets of submissions on the same route.
+The following request compares the first two weeks of January. Each
+chart shows one point per calendar day in the caller's local time zone.
+
+```ts
+const day = (date: number) => new Date(2026, 0, date).getTime();
+const edges = (start: number) =>
+  Array.from({ length: 8 }, (_, i) => day(start + i));
+
+const view = await lumen.getLiveReviewOverview({
+  from: day(8), until: day(15), boundaries: edges(8),
+  compare: { from: day(1), until: day(8), boundaries: edges(1) },
+});
+const changeInSubmissions = view.rounds - view.comparison!.rounds;
+const firstDayApprovals = view.trend![0]!.awaitingPublication + view.trend![0]!.published;
+```
+
+The server scans authorized history once. Primary totals, `comparison`,
+`trend` and `comparisonTrend` all use the same `observedAt`.
+Both periods select by the original submission time and include the
+latest outcome of each selected round, even when it arrived after the
+period closed. Overlapping periods count a shared round once in each.
+Both bounds are required in `compare`. The primary period can remain
+open. A subscription wakes on the earliest pending deadline across
+both periods, including rounds outside the plotted portion.
+
+Each optional list of `boundaries` creates its own series. Provide
+2–367 strictly increasing Unix millisecond values within that period.
+Adjacent pairs delimit half-open intervals. Construct local calendar
+edges individually so a 23-hour or 25-hour day falls in one interval.
+Series can have different lengths. With just `{ boundaries: edges(8) }`
+the totals cover all dates while the chart covers the second week.
+
+Each entry carries `from`, `until` and the same `LiveReviewTotals` as
+`comparison`. Empty intervals have zero counts and null averages.
+Distinct document counts are local to each interval. One article
+submitted twice on different days counts once on each day and once
+in the period total. Use the period totals for means and distinct counts.
+`documents`, route choices and the primary stage ranking remain at the
+top level. Unrequested series and comparison fields are omitted.
+The returned `filter` includes only the dates, route, comparison and
+calendar edges. It excludes subscription and document paging parameters.
 
 ## Refresh across servers
 

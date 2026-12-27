@@ -117,6 +117,8 @@ The application supplies the two index helpers. Check the exact table, index def
 
 ### Online work between committed migrations
 
+Both callbacks receive a borrowed Kysely instance as `context.db` and a parameterized SQL client as `context.client`. They share the locked session and the same read-only snapshot during inspection. Await every query before returning. Do not create a second pool, start a transaction, stream results or save a builder for later use. The CLI owns the connection and rejects queries from expired callbacks.
+
 Use `afterMigrationPrefix` when a later migration depends on an online operation. For example, `002_search` creates the column, the hook builds and verifies its index, and `003_enable_search` may proceed only once that index is ready. The exported `MigrationCliPrefix` type takes the exact registry name without its file extension and a `MigrationCliHook`.
 
 ```ts

@@ -23,6 +23,7 @@ export type {
   Migration, MigrationWithMeta, MigrationResult, MigrationStatus, MigrationInspection,
   MigrationHistory, MigrationHistoryOptions, MigrationRecord, MigrationSqlClient,
   MigrationRunnerOptions, HardenedMigration, HardenedRunnerOptions, MigrationCliOptions,
+  MigrationCliContext, MigrationCliHook, MigrationCliPrefix,
   MigrationRunner, MigrationPlugin, MigrationRunnerWithPluginsOptions, MigrationLockProvider,
 } from '@omnitron-dev/titan-database/migration';
 export { sql } from 'kysely';

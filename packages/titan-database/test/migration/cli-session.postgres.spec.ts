@@ -1,3 +1,4 @@
+import { sql, type Kysely } from 'kysely';
 import { Client } from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { migrationLockKey, type MigrationCliHook } from '../../src/exports/migration.js';
@@ -79,6 +80,19 @@ describe.skipIf(!bin)('CLI session on a disposable Unix-only PostgreSQL cluster'
     await unlock();
   });
 
+  it('shares the exact locked session with builders, even for read-only inspection, and expires borrowed handles', async () => {
+    let escaped: Kysely<unknown> | undefined;
+    const result = await invoke(['status'], { afterMigration: async ({ client, db }) => {
+      const pid = (await client.query('select pg_backend_pid() as pid')).rows[0]?.['pid'];
+      const query = sql`select pg_backend_pid() as pid, current_setting('transaction_read_only') as mode`;
+      expect((await query.execute(db)).rows).toEqual([{ pid, mode: 'on' }]);
+      await expect(db.transaction().execute(async () => {})).rejects.toThrow(/owns the migration transaction/);
+      escaped = db.withSchema('public');
+    } });
+    expect(result.code, result.logs).toBe(0);
+    await expect(sql`select 1`.execute(escaped!)).rejects.toThrow(/session has ended/);
+  });
+
   it('finishes four online indexes after 235 even when 236 aborts, then resumes without rebuilding them', async () => {
     await observer.query('create database prefix_fixture');
     const other = new Client({ ...connection, database: 'prefix_fixture' });
@@ -106,7 +120,7 @@ describe.skipIf(!bin)('CLI session on a disposable Unix-only PostgreSQL cluster'
         for (const field of ['title', 'body', 'summary', 'tags']) {
           const existing = await indexes();
           if (!existing.some(r => r.relname === 'articles_' + field))
-            await ctx.client.query('create index concurrently articles_' + field + ' on articles using gin (' + field + ')');
+            await sql`create index concurrently ${sql.id('articles_' + field)} on articles using gin (${sql.id(field)})`.execute(ctx.db);
           if (progress.length === 1 && field === 'body') throw Error('interrupted midway through online work');
         }
       };

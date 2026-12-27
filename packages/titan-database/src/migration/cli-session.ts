@@ -1,5 +1,7 @@
 import { MigrationRunner, MigrationLockError as EngineLockError } from '@kysera/migrations';
-import type { Kysely } from 'kysely';
+import {
+  Kysely, PostgresAdapter, PostgresIntrospector, PostgresQueryCompiler, type CompiledQuery, type DatabaseConnection,
+} from 'kysely';
 import { MigrationLockError, type HardenedStatus } from './hardened-runner.js';
 import { migrationSqlClient, type MigrationSqlClient } from './postgres.js';
 
@@ -19,6 +21,8 @@ export type MigrationCliResult = {
 /** A borrowed client, valid only until the callback settles. */
 export type MigrationCliContext = MigrationCliResult & {
   readonly client: MigrationSqlClient;
+  /** Query builders on the very same session. Valid only for the callback. */
+  readonly db: Kysely<unknown>;
   readonly advisoryLockKey: bigint;
 };
 
@@ -46,6 +50,36 @@ export class MigrationCliSession extends MigrationRunner<unknown> {
   }
 }
 
+// Do not hand the callback the runner itself. A borrowed builder, connection
+// or compiled query must not outlive the hook or take ownership of the lock.
+function borrowedDatabase(session: Kysely<unknown>, check: () => void) {
+  const connection: DatabaseConnection = {
+    async executeQuery<R>(query: CompiledQuery) {
+      check();
+      return session.getExecutor().provideConnection(async target => {
+        check();
+        return target.executeQuery<R>(query);
+      });
+    },
+    streamQuery() { throw Error('Migration callbacks cannot stream a borrowed session'); },
+  };
+  const transaction = async () => { throw Error('Titan owns the migration transaction'); };
+  return new Kysely<unknown>({ dialect: {
+    createAdapter: () => new PostgresAdapter(),
+    createQueryCompiler: () => new PostgresQueryCompiler(),
+    createIntrospector: db => new PostgresIntrospector(db),
+    createDriver: () => ({
+      async init() {},
+      async acquireConnection() { check(); return connection; },
+      async releaseConnection() {},
+      async destroy() {},
+      beginTransaction: transaction,
+      commitTransaction: transaction,
+      rollbackTransaction: transaction,
+    }),
+  } });
+}
+
 export async function invokeMigrationHook(
   db: Kysely<unknown>, hook: MigrationCliHook, context: MigrationCliResult & { advisoryLockKey: bigint },
   through?: string,
@@ -66,15 +100,13 @@ export async function invokeMigrationHook(
       throw Error('The migration session lost its advisory lock or transaction mode');
   };
   let active = true;
-  const client: MigrationSqlClient = {
-    async query(text, values) {
-      if (!active) throw Error('Migration callback session has ended');
-      return sql.query(text, values);
-    },
-  };
+  const borrowed = borrowedDatabase(db, () => {
+    if (!active) throw Error('Migration callback session has ended');
+  });
+  const client = migrationSqlClient(borrowed);
   try {
     await verifySession();
-    try { await hook({ ...context, client }); }
+    try { await hook({ ...context, client, db: borrowed }); }
     finally { active = false; }
     await verifySession();
   } catch (cause) {

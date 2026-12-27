@@ -323,7 +323,7 @@ export async function loadMigrationFiles(directory: string | URL): Promise<Harde
       return {
         name,
         up: mod.up as HardenedMigration['up'],
-        down: mod.down as HardenedMigration['down'],
+        down: mod.down as NonNullable<HardenedMigration['down']>,
         ...(mod.checksum === undefined ? {} : { checksum: mod.checksum }),
       };
     }),

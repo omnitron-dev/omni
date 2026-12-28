@@ -48,12 +48,13 @@ function testSession() {
       },
     },
   });
+  const version = vi.spyOn(session.suggestions!, 'getVersion');
   render(
     <TestWrapper>
       <CollaborativeResearchEditor session={session} initialMode="source" />
     </TestWrapper>
   );
-  return { list, read, save, write, signal: (event: ResearchSignal) => act(() => emit(event)) };
+  return { list, read, save, write, version, signal: (event: ResearchSignal) => act(() => emit(event)) };
 }
 async function begin(from: number, to: number) {
   const field = (await screen.findByRole('textbox', { name: 'Markdown source' })) as HTMLTextAreaElement;
@@ -69,6 +70,102 @@ async function begin(from: number, to: number) {
   fireEvent.click(button('Suggest edit'));
   return await screen.findByRole('textbox', { name: 'Proposed text' });
 }
+
+function holdPage(list: ReturnType<typeof testSession>['list'], fail = false) {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  list.mockImplementationOnce(async () => {
+    await gate;
+    if (fail) throw new Error('superseded read failed');
+    return { ...page, suggestions: [] };
+  });
+  return () => act(async () => release());
+}
+
+it.each([true, false])('folds a burst of suggestions into one trailing refresh (failure=%s)', async (fail) => {
+  const { signal, list } = testSession();
+  await screen.findByRole('textbox', { name: 'Markdown source' });
+  const releaseFirst = holdPage(list, !fail);
+  const releaseSecond = holdPage(list, fail);
+  fireEvent.click(button('Review'));
+  expect(list).toHaveBeenCalledOnce();
+  for (let i = 0; i < 20; i++) {
+    signal('suggestions');
+    await act(async () => {});
+  }
+  const beforeReply = list.mock.calls.length;
+  await releaseSecond();
+  await screen.findByText('No suggestions in this view.');
+  await releaseFirst();
+  expect(screen.queryByText('Could not load suggestions.')).toBeNull();
+  expect({ beforeReply, total: list.mock.calls.length }).toEqual({ beforeReply: 2, total: 3 });
+});
+
+it('stops reading suggestion versions while closed and reads a fresh page on reopen', async () => {
+  const { list, signal, version } = testSession();
+  await screen.findByRole('textbox', { name: 'Markdown source' });
+  fireEvent.click(button('Review'));
+  await screen.findByText('No suggestions in this view.');
+  fireEvent.click(button('Close review'));
+  version.mockClear();
+  for (let i = 0; i < 20; i++) signal('suggestions');
+  const readsWhileClosed = version.mock.calls.length;
+  fireEvent.click(button('Review'));
+  await screen.findByText('No suggestions in this view.');
+  expect(list).toHaveBeenCalledTimes(2);
+  expect(readsWhileClosed).toBe(0);
+});
+
+it('does not reuse the previous result while reopening a review on the same revision', async () => {
+  const { list } = testSession();
+  await screen.findByRole('textbox', { name: 'Markdown source' });
+  fireEvent.click(button('Review'));
+  await screen.findByText('No suggestions in this view.');
+  fireEvent.click(button('Close review'));
+  const release = holdPage(list);
+  fireEvent.click(button('Review'));
+  const loading = !!screen.queryByText('Loading suggestions…');
+  await release();
+  expect(loading).toBe(true);
+  await screen.findByText('No suggestions in this view.');
+  expect(list).toHaveBeenCalledTimes(2);
+});
+
+it('loads a different filter immediately and discards the old trailing refresh', async () => {
+  const { signal, list } = testSession();
+  await screen.findByRole('textbox', { name: 'Markdown source' });
+  const release = holdPage(list, true);
+  const releaseSecond = holdPage(list);
+  fireEvent.click(button('Review'));
+  signal('suggestions');
+  signal('suggestions');
+  fireEvent.click(button('Detached'));
+  await screen.findByText('No suggestions in this view.');
+  expect(list.mock.lastCall?.[0].status).toBe('detached');
+  await release();
+  await releaseSecond();
+  expect(list).toHaveBeenCalledTimes(3);
+  expect(screen.queryByText('Could not load suggestions.')).toBeNull();
+});
+
+it.each(['close', 'denied', 'unmount'])('drops a queued refresh after %s', async (action) => {
+  const { signal, list } = testSession();
+  await screen.findByRole('textbox', { name: 'Markdown source' });
+  const release = holdPage(list);
+  const releaseSecond = holdPage(list);
+  fireEvent.click(button('Review'));
+  signal('suggestions');
+  signal('suggestions');
+  if (action === 'close') fireEvent.click(button('Close review'));
+  else if (action === 'denied') signal('denied');
+  else cleanup();
+  await release();
+  await releaseSecond();
+  expect(list).toHaveBeenCalledTimes(2);
+  expect(screen.queryByText('No suggestions in this view.')).toBeNull();
+});
 
 it('keeps an insertion separate, preserves the draft on close, and reuses its exact ID after a lost response', async () => {
   const { write, save } = testSession();

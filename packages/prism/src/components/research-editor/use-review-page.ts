@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { ReviewChannel } from './review-channel.js';
 
 const idle = () => () => {};
@@ -13,21 +13,54 @@ export function useReviewPage<A extends Pick<ReviewChannel<unknown>, 'subscribe'
   revisionId: string | undefined,
   load: (api: A, query: Q) => Promise<P | null>
 ) {
-  const version = useSyncExternalStore(api?.subscribe ?? idle, api?.getVersion ?? zero, api?.getVersion ?? zero);
-  const [result, setResult] = useState<{ api: A; query: Q; revisionId: string; version: number; page: P | null }>();
+  // Closing and reopening even the same revision starts a distinct visit.
+  const visit = useMemo(
+    () => (api && revisionId ? { api, query, revisionId, load } : undefined),
+    [api, query, revisionId, load]
+  );
+  const channel = visit?.api;
+  const version = useSyncExternalStore(
+    channel?.subscribe ?? idle,
+    channel?.getVersion ?? zero,
+    channel?.getVersion ?? zero
+  );
+  type Visit = NonNullable<typeof visit>;
+  type Reads = { visit: Visit; running: number; next?: () => Promise<void> };
+  const pending = useRef<Reads | undefined>(undefined);
+  const [result, setResult] = useState<{ visit: Visit; version: number; page: P | null }>();
   useEffect(() => {
-    if (!api || !revisionId) return undefined;
+    if (!visit) {
+      pending.current = undefined;
+      return undefined;
+    }
+    if (pending.current?.visit !== visit) pending.current = { visit, running: 0 };
+    const reads = pending.current;
     let stale = false;
-    const receive = (page: P | null) => {
-      if (!stale) setResult({ api, query, revisionId, version, page });
+    const read = async () => {
+      if (stale) return;
+      reads.running++;
+      let page: P | null;
+      try {
+        page = await visit.load(visit.api, visit.query);
+      } catch {
+        page = null;
+      }
+      reads.running--;
+      if (!stale && visit.api.getVersion() === version) setResult({ visit, version, page });
+      const next = reads.next;
+      reads.next = undefined;
+      if (next) void next();
     };
-    void load(api, query).then(receive, () => receive(null));
+    // Let one refresh overtake a stalled read. Further pushes replace the
+    // trailing refresh until either slot opens, only within the same visit.
+    if (reads.running >= 2) reads.next = read;
+    else void read();
     return () => {
       stale = true;
+      if (reads.next === read) reads.next = undefined;
     };
-  }, [api, load, version, query, revisionId]);
-  const current =
-    result && result.api === api && result.query === query && result.revisionId === revisionId ? result : undefined;
+  }, [visit, version]);
+  const current = result?.visit === visit ? result : undefined;
   return {
     page: current?.page ?? undefined,
     failed: current?.page === null && current.version === version,

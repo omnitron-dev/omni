@@ -47,9 +47,14 @@ function addressKey(value: string | undefined): string | undefined {
 export class TransportRequestLimiter {
   private readonly config: RateLimitConfig;
   private readonly windows = new Map<string, WindowEntry>();
-  private readonly debits = new WeakMap<RateLimitResult, { key: string; client: WindowEntry; global: WindowEntry; cost: number }[]>();
-  private readonly checkedRequests = new WeakMap<Request, RateLimitResult>();
+  private debits = new WeakMap<RateLimitResult, { key: string; client: WindowEntry; global: WindowEntry; cost: number }[]>();
+  private checkedRequests = new WeakMap<Request, RateLimitResult>();
   private globalWindow?: WindowEntry;
+  // Costs and refusals across windows and listeners. No request labels.
+  private admitted = 0;
+  private refunded = 0;
+  private clientRefusals = 0;
+  private globalRefusals = 0;
   private readonly whitelist: Set<string>;
   private readonly windowMs: number;
   private readonly maxRequests: number;
@@ -103,12 +108,18 @@ export class TransportRequestLimiter {
     this.cleanup(now);
     const global = this.globalWindow ?? { count: 0, resetAt };
     const client = this.windows.get(key) ?? { count: 0, resetAt };
-    // Reject an exhausted client without spending anyone else's allowance.
-    for (const [window, limit] of [[client, this.maxRequests], [global, this.globalMaxRequests]] as const) {
-      if (cost > limit - window.count) {
-        return { allowed: false, message: this.message, remaining: 0, resetAt: window.resetAt, limit, retryAfter: Math.ceil((window.resetAt - now) / 1000) };
-      }
+    // A refusal spends neither budget. If both are full, a retry before
+    // the later reset would have no chance of admission.
+    const clientFull = cost > this.maxRequests - client.count;
+    const globalFull = cost > this.globalMaxRequests - global.count;
+    if (clientFull || globalFull) {
+      if (clientFull) this.clientRefusals++;
+      else this.globalRefusals++;
+      const retryAt = Math.max(clientFull ? client.resetAt : 0, globalFull ? global.resetAt : 0);
+      return { allowed: false, message: this.message, remaining: 0, resetAt: retryAt,
+        limit: clientFull ? this.maxRequests : this.globalMaxRequests, retryAfter: Math.ceil((retryAt - now) / 1000) };
     }
+    this.admitted += cost;
     client.count += cost;
     global.count += cost;
     this.windows.set(key, client);
@@ -128,6 +139,7 @@ export class TransportRequestLimiter {
     if (!charges) return;
     this.debits.delete(receipt);
     for (const { key, client, global, cost } of charges) {
+      this.refunded += cost;
       client.count -= cost;
       global.count -= cost;
       if (client.count === 0 && this.windows.get(key) === client) this.windows.delete(key);
@@ -163,6 +175,9 @@ export class TransportRequestLimiter {
   destroy(): void {
     this.windows.clear();
     this.globalWindow = undefined;
+    this.admitted = this.refunded = this.clientRefusals = this.globalRefusals = 0;
+    this.debits = new WeakMap();
+    this.checkedRequests = new WeakMap();
   }
 
   getStats() {
@@ -170,6 +185,8 @@ export class TransportRequestLimiter {
     return {
       enabled: this.enabled, activeClients: this.windows.size, globalCount: this.globalWindow?.count ?? 0,
       globalResetAt: this.globalWindow?.resetAt ?? null,
+      totals: { admitted: this.admitted, refunded: this.refunded,
+        clientRefusals: this.clientRefusals, globalRefusals: this.globalRefusals },
       config: { windowMs: this.windowMs, maxRequests: this.maxRequests, globalMaxRequests: this.globalMaxRequests },
     };
   }

@@ -42,6 +42,8 @@ By default, `start()` registers process signal and fatal error handlers. A host 
 
 Use `@Service` and `@Public` to describe the RPC surface, then expose the service through the application's Netron peer. Shared client contracts use `ServiceDescriptor` from `@omnitron-dev/netron-protocol`. Configure listeners and authentication in the host application.
 
+HTTP and WebSocket listeners can share a `TransportRequestLimiter` through their `requestLimiter` option. One instance enforces the client and global budgets inside one process. `getStats().totals` records admitted and refunded cost units plus counts of client and global refusals since creation or reset. An attempt over both limits counts once as a client refusal. Its retry window covers both limits. These counters contain no client keys or request data.
+
 Service and method transport restrictions intersect. Protected calls require a configured authentication provider and the declared permissions; a client-side TypeScript interface does not validate an untrusted payload. Keep validation and authorization at the server boundary.
 
 Logger destinations may be asynchronous. Await their flush during shutdown; network delivery and an application's own buffered output are not durable merely because a logging call returned.

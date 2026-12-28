@@ -116,7 +116,7 @@ describe('shared Netron admission over live HTTP and WebSocket listeners', () =>
   });
 
   it('charges each batch item before any handler runs and shares the global ceiling between clients', async () => {
-    const { service, batch, invoke } = await start(3, 6, true);
+    const { service, batch, invoke, requestLimiter } = await start(3, 6, true);
     const accepted = await batch(2);
     expect(accepted.body, JSON.stringify(accepted.body)).toMatchObject({ responses: [{ success: true }, { success: true }] });
     expect((await batch(2)).status).toBe(429);
@@ -124,18 +124,53 @@ describe('shared Netron admission over live HTTP and WebSocket listeners', () =>
     for (let i = 1; i <= 3; i++) expect((await invoke('198.51.100.' + i)).status).toBe(200);
     expect((await invoke('203.0.113.5')).status).toBe(429);
     expect(service.calls).toBe(5);
+    expect(requestLimiter.getStats().totals).toEqual({ admitted: 6, refunded: 0, clientRefusals: 1, globalRefusals: 1 });
   });
 
   it('applies the final HTTP status to every admitted batch item', async () => {
     const { requestLimiter, batch, invoke, httpUrl } = await start(2, 2, false, { skipSuccessfulRequests: true });
     expect((await batch(2)).status).toBe(200);
     expect(requestLimiter.getStats().globalCount).toBe(0);
+    expect(requestLimiter.getStats().totals).toMatchObject({ admitted: 2, refunded: 2 });
     const missing = await fetch(httpUrl + '/absent');
     expect(missing.status).toBe(404);
     await missing.text();
     expect((await invoke()).status).toBe(200);
     expect(requestLimiter.getStats().globalCount).toBe(1);
   });
+
+it('counts one refusal and waits for both budgets when the windows overlap', () => {
+  const limiter = new TransportRequestLimiter({ enabled: true, windowMs: 10_000, maxRequests: 2, globalMaxRequests: 2 });
+  const now = vi.spyOn(Date, 'now').mockReturnValue(1_000);
+  try {
+    limiter.consume('one');
+    now.mockReturnValue(6_000);
+    limiter.consume('two');
+    now.mockReturnValue(11_000);
+    limiter.consume('two');
+    limiter.consume('one');
+    expect(limiter.consume('two')).toMatchObject({ allowed: false, resetAt: 21_000, retryAfter: 10 });
+    expect(limiter.getStats().totals).toEqual({ admitted: 4, refunded: 0, clientRefusals: 1, globalRefusals: 0 });
+    expect(limiter.consume('another').allowed).toBe(false);
+    now.mockReturnValue(21_000);
+    expect(limiter.consume('two').allowed).toBe(true);
+    expect(limiter.getStats().totals.globalRefusals).toBe(1);
+  } finally {
+    now.mockRestore();
+    limiter.destroy();
+  }
+});
+
+it('keeps overload counters free of keys and bounds active windows by the global budget', () => {
+  const limiter = new TransportRequestLimiter({ enabled: true, windowMs: 60_000, maxRequests: 10, globalMaxRequests: 256 });
+  for (let i = 0; i < 10_000; i++) limiter.consume('private-key-' + i);
+  const stats = limiter.getStats();
+  expect(stats.activeClients).toBe(256);
+  expect(stats.totals).toEqual({ admitted: 256, refunded: 0, clientRefusals: 0, globalRefusals: 9744 });
+  expect(JSON.stringify(stats)).not.toContain('private-key');
+  limiter.destroy();
+  expect(limiter.getStats().totals).toEqual({ admitted: 0, refunded: 0, clientRefusals: 0, globalRefusals: 0 });
+});
 
   it('returns failed requests to the shared budget while successful requests still consume it', async () => {
     const { requestLimiter, batch, invoke } = await start(1, 1, false, { skipFailedRequests: true });

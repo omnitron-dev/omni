@@ -44,6 +44,20 @@ Use `@Service` and `@Public` to describe the RPC surface, then expose the servic
 
 HTTP and WebSocket listeners can share a `TransportRequestLimiter` through their `requestLimiter` option. One instance enforces the client and global budgets inside one process. `getStats().totals` records admitted and refunded cost units plus counts of client and global refusals since creation or reset. An attempt over both limits counts once as a client refusal. Its retry window covers both limits. These counters contain no client keys or request data.
 
+### Measuring HTTP admission under load
+
+Run [the loopback test](test/netron/http-load.spec.ts) from `packages/titan`. Its default run uses 256 distinct readers. This command exercises a million reader keys with up to 64 requests in flight and retains their rate-limit windows until the final assertions.
+
+```sh
+USE_MOCK_REDIS=true TITAN_RPC_LOAD_USERS=1000000 \
+  pnpm exec vitest run --silent=false --disableConsoleIntercept --no-cache \
+  --no-fsModuleCache --maxWorkers=1 test/netron/http-load.spec.ts
+```
+
+The test binds an ephemeral listener on 127.0.0.1. Its synthetic identity header is for the test fixture only. In a deployment, derive identity from the authenticated caller. Each request must return its own sequence number. The test checks that 32 repeat and 32 excess requests receive HTTP 429 with a retry delay, with no additional handler calls. It also checks that expiry releases the reader windows.
+
+Throughput and latency cover the initial successful requests, including HTTP serialization, dispatch and reading the response. The client and server share one test worker. The measurements exclude account authentication, database access, external networks and rendering. The [client load scenario](../netron-react/README.md#reproducing-the-scoped-read-load-test) measures session changes and read sharing separately.
+
 Service and method transport restrictions intersect. Protected calls require a configured authentication provider and the declared permissions; a client-side TypeScript interface does not validate an untrusted payload. Keep validation and authorization at the server boundary.
 
 Logger destinations may be asynchronous. Await their flush during shutdown; network delivery and an application's own buffered output are not durable merely because a logging call returned.

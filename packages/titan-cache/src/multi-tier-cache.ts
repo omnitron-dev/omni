@@ -116,6 +116,9 @@ export class MemoryL2Adapter implements IL2CacheAdapter {
   private store: Map<string, { value: Buffer | Uint8Array; expiresAt: number }> = new Map();
 
   async get(key: string): Promise<Buffer | Uint8Array | null> {
+    return this.readEntry(key);
+  }
+  private readEntry(key: string): Buffer | Uint8Array | null {
     const entry = this.store.get(key);
     if (!entry) return null;
     if (entry.expiresAt > 0 && Date.now() > entry.expiresAt) {
@@ -131,13 +134,7 @@ export class MemoryL2Adapter implements IL2CacheAdapter {
     return this.store.delete(key);
   }
   async exists(key: string): Promise<boolean> {
-    const entry = this.store.get(key);
-    if (!entry) return false;
-    if (entry.expiresAt > 0 && Date.now() > entry.expiresAt) {
-      this.store.delete(key);
-      return false;
-    }
-    return true;
+    return this.readEntry(key) !== null;
   }
   async keys(pattern: string): Promise<string[]> {
     const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
@@ -145,12 +142,19 @@ export class MemoryL2Adapter implements IL2CacheAdapter {
     return Array.from(this.store.keys()).filter((k) => regex.test(k));
   }
   async mget(keys: string[]): Promise<(Buffer | Uint8Array | null)[]> {
-    return Promise.all(keys.map((k) => this.get(k)));
+    if (this.get !== memoryGet) return Promise.all(keys.map((key) => this.get(key)));
+    return keys.map((key) => this.readEntry(key));
   }
   async mset(entries: Map<string, Buffer | Uint8Array>, ttlSeconds?: number): Promise<void> {
-    for (const [key, value] of entries) {
-      await this.set(key, value, ttlSeconds);
+    // Custom adapters can perform asynchronous work and reject a prefix.
+    if (this.set !== memorySet) {
+      for (const [key, value] of entries) await this.set(key, value, ttlSeconds);
+      return;
     }
+    // Commit an in-memory batch in one turn. Yielding per key lets the tail
+    // of an older batch overwrite a newer write or resurrect a deleted key.
+    const expiresAt = ttlSeconds ? Date.now() + ttlSeconds * 1000 : 0;
+    for (const [key, value] of entries) this.store.set(key, { value, expiresAt });
   }
   async expire(key: string, ttlSeconds: number): Promise<void> {
     const entry = this.store.get(key);
@@ -175,6 +179,9 @@ export class MemoryL2Adapter implements IL2CacheAdapter {
     }
   }
 }
+
+// Keep dispatch through overridden methods, including prototype instrumentation.
+const { get: memoryGet, set: memorySet } = MemoryL2Adapter.prototype;
 
 /** ISO 8601 date pattern for JSON reviver */
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;

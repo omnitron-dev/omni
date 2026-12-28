@@ -5,7 +5,7 @@
  * Tests L1/L2 promotion/demotion, write strategies, and tier statistics.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { MultiTierCache, MemoryL2Adapter } from '../src/multi-tier-cache.js';
 
 describe('MultiTierCache', () => {
@@ -675,15 +675,16 @@ describe('MultiTierCache', () => {
     });
 
     it('should handle serialization correctly', async () => {
-      cache = new MultiTierCache({
+      const typedCache = new MultiTierCache<{ data: string }>({
         l1: { maxSize: 100 },
         writeStrategy: 'through',
       });
-
-      const typedCache = cache as MultiTierCache<{ data: string }>;
-      await typedCache.set('key1', { data: 'value' });
-      const result = await typedCache.get('key1');
-      expect(result).toEqual({ data: 'value' });
+      try {
+        await typedCache.set('key1', { data: 'value' });
+        expect(await typedCache.getL2().get('key1')).toEqual({ data: 'value' });
+      } finally {
+        await typedCache.dispose();
+      }
     });
   });
 
@@ -713,28 +714,23 @@ describe('MultiTierCache', () => {
     it('should invoke l2Adapter.dispose() when present', async () => {
       let disposeCalls = 0;
       class TrackingAdapter extends MemoryL2Adapter {
-        override async dispose(): Promise<void> {
+        async dispose(): Promise<void> {
           disposeCalls++;
         }
       }
       const adapter = new TrackingAdapter();
       cache = new MultiTierCache({
         l1: { maxSize: 100 },
-        l2: { client: adapter as any },
+        l2: { client: adapter },
       });
       await cache.dispose();
       expect(disposeCalls).toBe(1);
     });
 
     it('should not throw when l2Adapter has no dispose method', async () => {
-      class NoDisposeAdapter extends MemoryL2Adapter {
-        // Intentionally omit `dispose` to mirror an in-memory
-        // adapter that holds no OS resources.
-        override dispose = undefined as unknown as () => Promise<void>;
-      }
       cache = new MultiTierCache({
         l1: { maxSize: 100 },
-        l2: { client: new NoDisposeAdapter() as any },
+        l2: { client: new MemoryL2Adapter() },
       });
       // Must not throw.
       await expect(cache.dispose()).resolves.toBeUndefined();
@@ -849,13 +845,13 @@ describe('MultiTierCache', () => {
     it('should be safe to call dispose() twice', async () => {
       let disposeCalls = 0;
       class TrackingAdapter extends MemoryL2Adapter {
-        override async dispose(): Promise<void> {
+        async dispose(): Promise<void> {
           disposeCalls++;
         }
       }
       cache = new MultiTierCache({
         l1: { maxSize: 100 },
-        l2: { client: new TrackingAdapter() as any },
+        l2: { client: new TrackingAdapter() },
         writeStrategy: 'back',
         syncInterval: 1000,
       });
@@ -873,6 +869,45 @@ describe('MultiTierCache', () => {
 
     beforeEach(() => {
       adapter = new MemoryL2Adapter();
+    });
+
+    it('publishes the built-in memory batch before a subsequent write and uses one TTL boundary', async () => {
+      const first = Buffer.from('first');
+      const updated = Buffer.from('updated');
+      const batch = new Map([['a', first], ['b', first], ['c', first]]);
+      const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
+      try {
+        const writing = adapter.mset(batch, 1);
+        now.mockReturnValue(1500);
+        await adapter.set('b', updated);
+        await writing;
+        expect(await adapter.mget(['b', 'a', 'missing', 'b'])).toEqual([updated, first, null, updated]);
+        now.mockReturnValue(2001);
+        expect(await adapter.mget(['a', 'b', 'c'])).toEqual([null, updated, null]);
+        expect(await adapter.keys('*')).toEqual(['b']);
+      } finally {
+        now.mockRestore();
+      }
+    });
+
+    it('respects async adapter overrides and stops at a rejected write', async () => {
+      const calls: string[] = [];
+      class Custom extends MemoryL2Adapter {
+        override async set(key: string, value: Uint8Array, ttl?: number) {
+          await Promise.resolve();
+          calls.push(key);
+          if (key === 'b') throw new Error('server offline');
+          await super.set('p:' + key, value, ttl);
+        }
+        override async get(key: string) {
+          return super.get('p:' + key);
+        }
+      }
+      const custom = new Custom();
+      const item = new Uint8Array([7]);
+      await expect(custom.mset(new Map([['a', item], ['b', item], ['c', item]]))).rejects.toThrow('server offline');
+      expect(calls).toEqual(['a', 'b']);
+      expect(await custom.mget(['c', 'a', 'a'])).toEqual([null, item, item]);
     });
 
     it('should get and set values', async () => {

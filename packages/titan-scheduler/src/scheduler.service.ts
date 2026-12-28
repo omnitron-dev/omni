@@ -38,7 +38,7 @@ import {
 } from './scheduler.interfaces.js';
 
 import { cronTimezone, type SchedulerRegistry } from './scheduler.registry.js';
-import { isCancellation, type SchedulerExecutor } from './scheduler.executor.js';
+import { isCancellation, type ScheduledFire, type SchedulerExecutor } from './scheduler.executor.js';
 import type { SchedulerDiscovery } from './scheduler.discovery.js';
 import type { SchedulerMetricsService } from './scheduler.metrics.js';
 import type { SchedulerPersistence } from './scheduler.persistence.js';
@@ -54,6 +54,7 @@ export class SchedulerService implements ILifecycle {
   private timeoutHandles = new Map<string, any>();
   private cronJobs = new Map<string, cron.ScheduledTask>();
   private activeFires = new WeakMap<IScheduledJob, number>();
+  private readonly pendingLocks = new WeakMap<IScheduledJob, unknown>();
 
   constructor(
     @Inject(SCHEDULER_REGISTRY_TOKEN) private readonly registry: SchedulerRegistry,
@@ -214,7 +215,16 @@ export class SchedulerService implements ILifecycle {
   /**
    * Schedule a job based on its type
    */
-  private scheduleJob(job: IScheduledJob): void {
+  private scheduleJob(job: IScheduledJob, restart = false): void {
+    if (this.registry.getJob(job.name) !== job) return;
+    const handle = job.instance;
+    if (this.ownsSchedule(job, handle)) {
+      this.executor.retireSchedule(job, handle);
+      // Abort and cancellation listeners can synchronously stop, rearm or replace the job.
+      if (job.instance !== handle || !this.ownsSchedule(job, handle)) return;
+    }
+    // An immediate fire can transition to RUNNING before scheduling returns.
+    if (restart) this.registry.updateJobStatus(job.name, JobStatus.PENDING);
     switch (job.type) {
       case 'cron':
         this.scheduleCronJob(job);
@@ -395,9 +405,17 @@ export class SchedulerService implements ILifecycle {
 
     const distributed = this.config?.distributed;
     if (distributed?.enabled && this.lockProvider) {
+      // Lock acquisition precedes executor admission. Bound it per protected
+      // registration without letting a stale acquisition block a new timer.
+      const exclusive = job.options.preventOverlap;
+      if (exclusive && (this.pendingLocks.get(job) === handle || this.executor.hasExclusiveExecution(job.name))) {
+        this.passOver(job);
+        return;
+      }
       const key = this.fireWindowKey(job, slot);
       const ttlMs = distributed.lockTTL ?? 30000;
       let lockId: string | null;
+      if (exclusive) this.pendingLocks.set(job, handle);
       try {
         lockId = await this.lockProvider.acquireLock(key, ttlMs);
       } catch {
@@ -406,6 +424,8 @@ export class SchedulerService implements ILifecycle {
         // responsible for logging the underlying store error.
         if (this.ownsSchedule(job, handle)) this.passOver(job);
         return;
+      } finally {
+        if (exclusive && this.pendingLocks.get(job) === handle) this.pendingLocks.delete(job);
       }
       // A retired fire cannot run or advance a newer schedule. Preserve the
       // full TTL even on a late win, as for any other distributed fire.
@@ -492,6 +512,7 @@ export class SchedulerService implements ILifecycle {
       return;
     }
     const instance = job.instance;
+    const fire: ScheduledFire = { handle: instance, phase: 'waiting', retired: false };
     this.registry.updateJobStatus(job.name, JobStatus.RUNNING);
     this.registry.markJobRunning(job.name, true);
     this.activeFires.set(job, (this.activeFires.get(job) ?? 0) + 1);
@@ -500,7 +521,10 @@ export class SchedulerService implements ILifecycle {
       let result: IJobExecutionResult | undefined;
       let failure: Error | undefined;
       try {
-        result = await this.executor.executeJob(job);
+        result = await this.executor.executeJob(job, undefined, fire);
+        // A revoked queue entry never reached the handler. Do not record it
+        // as an execution or persist a result after the registration was deleted.
+        if (fire.retired && fire.phase === 'waiting') return;
         if (result.status === 'failure' && !isCancellation(result.error)) {
           failure = result.error || new Error('Scheduled job failed without an error');
         }
@@ -541,6 +565,9 @@ export class SchedulerService implements ILifecycle {
       else {
         this.activeFires.delete(job);
         if (this.registry.getJob(job.name) === job) this.registry.markJobRunning(job.name, false);
+        // A caller can retain the original object returned by addTimeout even
+        // after deletion. Settle that object without touching its replacement.
+        else job.isRunning = false;
       }
     }
   }
@@ -683,8 +710,12 @@ export class SchedulerService implements ILifecycle {
     // on the next boot via loadAllJobs).
     const job = this.registry.getJob(name);
 
-    // Stop the job first
+    const handle = job?.instance;
     this.stopJob(name);
+    // A nested deletion already owns persistence. A nested restart of this
+    // same job also supersedes our request to remove the old registration.
+    if (this.registry.getJob(name) !== job) return true;
+    if (job?.instance !== handle) return false;
 
     // Remove from registry (emits JOB_REMOVED)
     const removed = this.registry.removeJob(name);
@@ -745,6 +776,7 @@ export class SchedulerService implements ILifecycle {
 
     // Update status
     this.registry.updateJobStatus(name, JobStatus.PAUSED);
+    this.executor.retireSchedule(job, job.instance);
   }
 
   /**
@@ -756,11 +788,7 @@ export class SchedulerService implements ILifecycle {
       throw Errors.notFound('Scheduled job', name);
     }
 
-    // Schedule the job
-    this.scheduleJob(job);
-
-    // Update status
-    this.registry.updateJobStatus(name, JobStatus.PENDING);
+    this.scheduleJob(job, true);
   }
 
   /**

@@ -30,6 +30,13 @@ export function isCancellation(error: unknown): boolean {
   );
 }
 
+/** Internal ownership of a timer fire. Explicit triggers have no schedule. */
+export interface ScheduledFire {
+  readonly handle: unknown;
+  phase: 'waiting' | 'running' | 'retry';
+  retired: boolean;
+}
+
 /**
  * Executes scheduled jobs with advanced features
  */
@@ -44,7 +51,11 @@ export class SchedulerExecutor {
    * was never invoked: cancellation aborted the signal and returned, and an
    * audit listener implementing the hook silently recorded nothing.
    */
-  private runningJobs: Map<string, { controller: AbortController; job: IScheduledJob }> = new Map();
+  private runningJobs = new Map<string, {
+    controller: AbortController;
+    job: IScheduledJob;
+    fire?: ScheduledFire;
+  }>();
 
   /** Reserve a protected name across queueing, retries and handler settlement. */
   private readonly runningJobNames = new Map<string, string>();
@@ -80,7 +91,11 @@ export class SchedulerExecutor {
   /**
    * Execute a job
    */
-  async executeJob(job: IScheduledJob, context?: Partial<IJobExecutionContext>): Promise<IJobExecutionResult> {
+  async executeJob(
+    job: IScheduledJob,
+    context?: Partial<IJobExecutionContext>,
+    fire?: ScheduledFire
+  ): Promise<IJobExecutionResult> {
     const executionId = this.generateExecutionId();
     if (this.hasExclusiveExecution(job.name)) {
       return this.createResult(job.id, executionId, 'cancelled', undefined,
@@ -101,7 +116,7 @@ export class SchedulerExecutor {
     };
 
     // Store abort controller for cancellation
-    this.runningJobs.set(executionId, { controller: abortController, job });
+    this.runningJobs.set(executionId, { controller: abortController, job, fire });
 
     try {
       return await this.runAttempt(job, fullContext);
@@ -159,6 +174,8 @@ export class SchedulerExecutor {
       // replay a successfully completed effect.
       let result: unknown;
       try {
+        const fire = this.runningJobs.get(executionId)?.fire;
+        if (fire) fire.phase = 'running';
         result = await this.executeWithTimeout(job, attempt, timeout, signal, handler);
       } catch (error: any) {
         return this.handleJobFailure(job, fullContext, error, executionId, replayAllowed && !handler.signal.aborted);
@@ -298,11 +315,13 @@ export class SchedulerExecutor {
     }
 
     // Even a handler that promptly honours the deadline may have committed an effect.
-    if (retryOptions && replayAllowed && !this.activeHandlers.has(executionId) &&
+    const fire = this.runningJobs.get(executionId)?.fire;
+    if (retryOptions && replayAllowed && !fire?.retired && !this.activeHandlers.has(executionId) &&
         context.attempt < (retryOptions.maxAttempts || 3)) {
       const shouldRetry = !retryOptions.retryIf || retryOptions.retryIf(error);
 
-      if (shouldRetry) {
+      if (shouldRetry && !fire?.retired) {
+        if (fire) fire.phase = 'retry';
         // Calculate retry delay
         const delay = this.calculateRetryDelay(retryOptions, context.attempt);
 
@@ -407,16 +426,31 @@ export class SchedulerExecutor {
     return this.createResult(job.id, context.executionId, 'failure', undefined, error, 0, context.attempt);
   }
 
+  /** Withdraw pending attempts, leaving a handler that already started in possession of its slot. */
+  retireSchedule(job: IScheduledJob, handle: unknown): void {
+    for (const [id, entry] of this.runningJobs) {
+      const { fire } = entry;
+      if (entry.job !== job || !fire || fire.handle !== handle || fire.retired) continue;
+      fire.retired = true;
+      if (fire.phase === 'running') continue;
+      this.cancelJob(id, 'schedule retired');
+    }
+  }
+
   /**
    * Cancel a running job
    */
   cancelJob(executionId: string, reason?: string): boolean {
     const entry = this.runningJobs.get(executionId);
     if (entry) {
-      entry.controller.abort();
       const queued = this.takeQueued(executionId);
       if (queued) queued.resolve(this.cancelledResult(entry.job, queued.context));
       this.runningJobs.delete(executionId);
+      // An abort listener may immediately rearm a pending, retired fire.
+      if (entry.fire?.retired && entry.fire.phase !== 'running') {
+        this.releaseSettledName(entry.job.name, executionId);
+      }
+      entry.controller.abort();
       void this.notifyJobCancelled(entry.job, reason);
       return true;
     }

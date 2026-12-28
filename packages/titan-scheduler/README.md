@@ -49,7 +49,9 @@ Each notification phase shares one `observerTimeout` deadline (5000 ms by defaul
 
 An executor admits at most `maxPendingObservers` unresolved lifecycle callbacks (default 100), including those still running after cancellation or a deadline. Inspect them with `getPendingObserverCount()`. When the deadline or limit is reached the executor skips the remaining callbacks in the phase and reports `reason` as `timeout` or `capacity` on the observer diagnostic. These limits exclude synchronous event delivery via `executor.on()`. Bound external I/O inside callbacks and avoid blocking the event loop.
 
-Distributed schedules check the active job and timer again after acquiring a fire lock. Stopping or replacing a schedule revokes its pending fires. A late grant expires on its original TTL, which prevents another node from immediately repeating the same fire. The lock provider must bound its own acquisition time.
+Stopping or replacing a schedule withdraws its queued fires and pending retries. A handler that already started can finish and keeps its slot. Explicit `triggerJob` calls are independent of the timer and still respect the executor's concurrency and overlap limits.
+
+Distributed schedules check the active job and timer again after acquiring a fire lock. With `preventOverlap: true`, each timer allows one pending acquisition and skips further ticks while it waits. Other timers can acquire their own locks. A late grant expires on its original TTL, which prevents another node from immediately repeating the same fire. The lock provider must bound its own acquisition time.
 
 ## Documentation
 

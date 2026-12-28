@@ -42,6 +42,10 @@ record in the same transaction and test both commit and rollback.
 
 ## Transaction boundaries
 
+Enabling `retry` on `runInTransaction` allows the whole outer callback to run again. A nested transaction on a different database can commit independently before that retry. Put the outgoing operation in the first database's transactional outbox and enforce a stable operation key in the second database.
+
+With a caller-supplied Kysely instance, keep logging callbacks non-throwing on both success and failure. Kysely may call a logger after the driver has committed. A logger rejecting with a retryable database code such as `40001` can make a committed operation look like a serialization failure. Disable automatic retries if these callbacks cannot preserve the driver's outcome.
+
 Inside `runInTransaction(db, work)`, obtain the executor with `getExecutor(db)` at the point of use. A captured root connection can open a second session that waits for a row locked by the first. A repository resolves the transaction for its own database even inside an unrelated nested call. Pass the database to `getCurrentTransaction(db)` or `isInTransactionContext(db)` for the same scoping. The argument-free forms describe the innermost ambient call.
 
 For a native PostgreSQL operation that must independently observe committed state, pass a physical `pg.Pool` to `withPostgresClientTransaction`. It checks out another client, so size the pool for both sessions. Keep reads and writes on the supplied client. Never call `release`, `BEGIN` or `COMMIT` inside the callback. A lock-only path can explicitly release locks with a rollback.

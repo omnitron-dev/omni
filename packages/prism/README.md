@@ -536,9 +536,15 @@ Use **seconds** throughout the calculation.
 ```
 
 The profile recognizes `note`, `tip`, `info`, `warning`, `caution` and `danger`.
-Code and formula examples keep the literal syntax. Only the body contributes
-selectable text inside a titled callout. The default research profile retains
-its original directive grammar.
+Titles may also be bracketed (`:::tip[Check the units]`), quoted after a space
+(`:::tip "Check the units"`) or supplied as `:::tip{title="Check the units"}`.
+For nested callouts, use more colons on the outer pair than on the inner pair.
+An unmatched opening line stays visible. The depth limit applies before
+flattening incomplete containers. Fences in code, formulas and raw HTML
+remain literal. A callout may immediately follow a complete HTML comment or
+a simple paired `div`. Separate complex HTML blocks with a blank line.
+Only the body contributes selectable text inside a titled callout.
+The default research profile retains its original directive grammar.
 
 To map one rendered text node to Markdown, supply a trusted projector and a revision key unique to the document and edition. This example uses the optional Lumen AST adapter.
 

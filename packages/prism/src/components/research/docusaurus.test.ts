@@ -1,5 +1,6 @@
+import { createResearchArticle } from './article.js';
 import { expect, it } from 'vitest';
-import { parseResearchMarkdown } from './parse.js';
+import { parseResearchMarkdown, researchLimits } from './parse.js';
 
 const parse = (s: string) => parseResearchMarkdown(s, 'doc', 'docusaurus').doc.content!;
 
@@ -63,4 +64,153 @@ it('resolves colliding explicit and generated IDs in source order', () => {
   expect(result.headings.map((h) => h.id)).toEqual(['doc-a', 'doc-a-2', 'doc-a-3', 'doc-a-4', 'doc-a-2-2']);
   expect(result.headings[3]!.title).toBe('Next');
   expect(result.diagnostics.map((d) => d.line)).toEqual([3, 4]);
+});
+
+it.each(['tip', 'note', 'info', 'warning', 'danger', 'caution'])(
+  'accepts complete %s titles without duplicating their text',
+  (kind) => {
+    for (const title of [
+      ' Статья 🌊',
+      '[Статья 🌊]',
+      ' [Статья 🌊]',
+      ' "Статья 🌊"',
+      " 'Статья 🌊'",
+      '{title="Статья 🌊"}',
+    ]) {
+      const source = '\uFEFF---\r\ntitle: X\r\n---\r\n:::' + kind + title + '\r\nBody\r\n:::\r\n\r\nNext';
+      const [callout, next] = parse(source);
+      expect(callout).toMatchObject({ type: 'admonition', attrs: { kind, title: 'Статья 🌊' } });
+      expect(callout!.content).toHaveLength(1);
+      expect(callout!.content![0]!.attrs!.source).toMatchObject({ start: { offset: source.indexOf('Body') } });
+      expect(next!.attrs!.source).toMatchObject({ start: { offset: source.indexOf('Next') } });
+    }
+  }
+);
+it('reserves real closers for nested containers and preserves literal examples', () => {
+  const source = '::::warning[Outer 🌊]\r\n:::tip "Inner"\r\n~~~\r\n:::\r\n~~~\r\n\r\n$$\r\n:::\r\n$$\r\n:::\r\n::::';
+  const result = parse(source);
+  expect(result).toHaveLength(1);
+  expect(result[0]).toMatchObject({
+    attrs: { title: 'Outer 🌊', source: { end: { offset: source.length } } },
+    content: [
+      {
+        attrs: { title: 'Inner' },
+        content: [
+          { type: 'codeBlock', content: [{ text: ':::' }] },
+          { type: 'mathBlock', attrs: { tex: ':::', source: { start: { offset: source.indexOf('$$') } } } },
+        ],
+      },
+    ],
+  });
+  expect(parse(':::tip[No closer]\nBody')[0]!.type).toBe('paragraph');
+  expect(parse(':::tip Missing\n~~~\n:::\n~~~')[0]!.type).toBe('paragraph');
+});
+
+it('keeps later headings and complete inner callouts after an unmatched title', () => {
+  for (const title of ['[outer]', '{title="outer"}']) {
+    const raw = '::::warning' + title;
+    const source = raw + '\n:::note Inner\nBody\n:::\n\n# Next';
+    expect(parse(source)).toMatchObject([
+      { type: 'paragraph', content: [{ text: raw }] },
+      { type: 'admonition', attrs: { title: 'Inner' } },
+      { type: 'heading', attrs: { source: { start: { offset: source.indexOf('# Next') } } } },
+    ]);
+  }
+});
+
+it('retains a full callout across page probes without moving subsequent UTF-16 ranges', () => {
+  const code = ':::tip Example\r\nBody\r\n:::';
+  const source =
+    '\uFEFF---\r\ntitle: text\r\n---\r\n# 🌊\r\n\r\n:::info[Пример]\r\n~~~\r\n' +
+    code +
+    '\r\n~~~\r\n:::\r\n\r\n## Next';
+  const article = createResearchArticle(source, { documentId: 'doc', sourceProfile: 'docusaurus', pageSize: 20 });
+  const blocks = article.pages.flatMap((_, i) => article.readPage(i).doc.content!);
+  expect(blocks).toMatchObject([
+    { type: 'heading' },
+    { type: 'admonition', attrs: { title: 'Пример' }, content: [{ type: 'codeBlock', content: [{ text: code }] }] },
+    { type: 'heading', attrs: { source: { start: { offset: source.indexOf('## Next') } } } },
+  ]);
+});
+
+it('preserves literal HTML fences and parses the next callout at its original UTF-16 boundary', () => {
+  for (const separator of ['\n', '\r\n']) {
+    for (const lines of [
+      ['<!--', ':::tip Literal -->'],
+      ['<!--', ':::tip Literal', ':::', '-->'],
+      ['<div class="example">', ':::tip Literal', ':::', '</div>'],
+    ]) {
+      const literal = lines.join(separator);
+      const source = ['\uFEFF::::info Outer 🌊', literal, ':::note Adjacent', 'Text', ':::', '::::'].join(separator);
+      const parsed = parse(source);
+      expect(parsed).toHaveLength(1);
+      expect(parsed[0]).toMatchObject({
+        type: 'admonition',
+        attrs: { title: 'Outer 🌊', source: { end: { offset: source.length } } },
+        content: [
+          { type: 'text', text: literal },
+          {
+            type: 'admonition',
+            attrs: { title: 'Adjacent', source: { start: { offset: source.indexOf(':::note') } } },
+            content: [{ type: 'paragraph', content: [{ text: 'Text' }] }],
+          },
+        ],
+      });
+      const article = createResearchArticle(source, { documentId: 'doc', sourceProfile: 'docusaurus', pageSize: 12 });
+      expect(article.pages.flatMap((_, i) => article.readPage(i).doc.content!)).toEqual(parsed);
+    }
+  }
+});
+
+it('checks the depth of open containers before flattening incomplete directives', () => {
+  const fences = Array.from({ length: researchLimits.depth + 1 }, (_, i) => ':'.repeat(i + 3));
+  for (const openers of [fences, [...fences].reverse()]) {
+    const start = openers.map((fence) => fence + 'tip Title').join('\n') + '\nBody';
+    expect(() => parse(start)).toThrow('structure_limit');
+    expect(() => parse(start + '\n' + [...openers].reverse().join('\n'))).toThrow('structure_limit');
+    const [code] = parse('~~~\n' + start + '\n~~~');
+    expect(code!.content![0]!.text).toBe(start);
+  }
+});
+
+it('keeps exactly the matched nested callouts across title kinds and line endings', () => {
+  const kinds = ['tip', 'note', 'info', 'warning', 'danger', 'caution'];
+  const endings = [[':::'], ['::::'], [':::', '::::']];
+  const pairs = kinds.flatMap((a) => kinds.map((b) => ({ a, b })));
+  const prefixes = ['\n', '\r\n'].flatMap((nl) => ['', '\uFEFF'].map((bom) => ({ nl, bom })));
+  const variants = prefixes.flatMap(({ nl, bom }) => endings.map((close) => ({ nl, bom, close })));
+  for (const { a, b } of pairs) {
+    for (const { nl, bom, close } of variants) {
+      const outer = '::::' + a + ' Внешняя 🌊';
+      const inner = ':::' + b + ' Внутренняя';
+      const source = bom + [outer, inner, 'Тело', ...close, '', '## Далее'].join(nl);
+      const nodes = parse(source);
+      const found: unknown[] = [];
+      let text = '';
+      const collect = (children: typeof nodes) => {
+        for (const child of children) {
+          if (child.type === 'admonition') found.push(child.attrs);
+          if (child.type === 'text') text += child.text;
+          if (child.content) collect(child.content);
+        }
+      };
+      collect(nodes);
+      const expected = [];
+      if (close.includes('::::')) {
+        expected.push({ kind: a, title: 'Внешняя 🌊', source: { start: { offset: source.indexOf(outer) } } });
+      }
+      if (close.includes(':::')) {
+        expected.push({ kind: b, title: 'Внутренняя', source: { start: { offset: source.indexOf(inner) } } });
+      }
+      expect(found).toMatchObject(expected);
+      expect(text.includes(inner)).toBe(!close.includes(':::'));
+      expect(text.includes(outer)).toBe(!close.includes('::::'));
+      expect(text.split('Тело')).toHaveLength(2);
+      if (close.length === 2) expect(nodes[0]!.content![0]!.type).toBe('admonition');
+      expect(nodes.at(-1)).toMatchObject({
+        type: 'heading',
+        attrs: { source: { start: { offset: source.indexOf('## Далее'), line: 5 + close.length } } },
+      });
+    }
+  }
 });

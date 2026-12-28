@@ -32,80 +32,165 @@ const plain = (n: Ast): string => str(n.value) || (n.children ?? []).map(plain).
 const admonitions = new Set(['note', 'tip', 'warning', 'danger', 'info', 'caution']);
 
 function researchTree(input: string, profile: 'research' | 'docusaurus', incomplete = false): Ast {
+  const legacy = profile === 'docusaurus' && input.includes(':::');
   const parse = (source: string) =>
     fromMarkdown(source, {
       extensions: [gfm(), directive(), math()],
-      mdastExtensions: [gfmFromMarkdown(), directiveFromMarkdown(), mathFromMarkdown()],
+      mdastExtensions: [gfmFromMarkdown(), directiveFromMarkdown({ verbose: legacy }), mathFromMarkdown()],
     }) as unknown as Ast;
-  if (profile !== 'docusaurus' || !input.includes(':::')) return parse(input);
+  if (!legacy) return parse(input);
 
-  // Micromark consumes one leading BOM before it starts counting offsets.
-  const bom = input.startsWith('\uFEFF') ? '\uFEFF' : '';
-  const body = input.slice(bom.length);
-  // Older Docusaurus sources put a plain title after a space. Preserve
-  // line breaks, tabs and UTF-16 coordinates. A title is inert text.
+  const visit = (root: Ast, apply: (node: Ast) => void) => {
+    const pending = [{ node: root, depth: 0 }];
+    let visited = 0;
+    while (pending.length) {
+      const { node: n, depth } = pending.pop()!;
+      if (++visited > researchLimits.nodes || depth > researchLimits.depth) throw new Error('structure_limit');
+      apply(n);
+      for (const child of n.children ?? []) pending.push({ node: child, depth: depth + 1 });
+    }
+  };
+
+  // Micromark skips one leading BOM. All masks below preserve UTF-16 length,
+  // tabs and line endings, including surrogate pairs in a title.
+  const body = input.slice(input.startsWith('\uFEFF') ? 1 : 0);
   const titles = new Map<number, string>();
-  const mask = (allowed?: Set<number>) =>
-    body.replace(
-      /^( {0,3})(:{3,})([a-z]+)([ \t]+)([^ \t\r\n][^\r\n]*)/gm,
+  const literals = new Map<number, Ast>();
+  // Raw blocks own their text even if a title-like line contains the
+  // terminating "-->". Protect these openers before masking any titles.
+  const protectedLines = new Set<number>();
+  const hiddenClosers = new Set<number>();
+  let guarded = body;
+  if (/(?:~{3,}|\x60{3,}|\${2,}|<)/.test(body)) {
+    const rawTree = (text: string) =>
+      fromMarkdown(text, {
+        extensions: [gfm(), math()],
+        mdastExtensions: [gfmFromMarkdown(), mathFromMarkdown()],
+      }) as unknown as Ast;
+    const bom = input.slice(0, input.length - body.length);
+    let raw = rawTree(input);
+    // CommonMark continues a <div> until a blank line. In Docusaurus a
+    // callout fence can follow the closing tag immediately. Project a
+    // simple, explicitly paired block to an opaque HTML comment with the
+    // very same extent. Rendering HTML always slices the original source.
+    if (/<\/div>[ \t]*\r?\n {0,3}:{3,}/i.test(body)) {
+      const spans: { start: number; end: number }[] = [];
+      visit(raw, (node) => {
+        if (node.type !== 'html') return;
+        const start = node.position?.start.offset,
+          end = node.position?.end.offset;
+        if (start === undefined || end === undefined) return;
+        const text = body.slice(start, end);
+        const open = /^<div(?:[ \t]+[^<>]*)?>/i.exec(text);
+        if (!open) return;
+        const rest = text.slice(open[0].length);
+        const close = /<\/div>(?=[ \t]*\r?\n {0,3}:{3,})/i.exec(rest);
+        if (!close || /<(?:!--|\/?div\b|script\b|style\b|pre\b|textarea\b)/i.test(rest.slice(0, close.index))) return;
+        spans.push({ start, end: start + open[0].length + close.index + close[0].length });
+      });
+      if (spans.length) {
+        const parts: string[] = [];
+        let cursor = 0;
+        for (const { start, end } of spans.sort((a, b) => a.start - b.start)) {
+          parts.push(body.slice(cursor, start), '<!--', body.slice(start + 4, end - 3).replace(/[^\t\r\n]/g, ' '), '-->');
+          cursor = end;
+        }
+        guarded = parts.join('') + body.slice(cursor);
+        raw = rawTree(bom + guarded);
+      }
+    }
+    visit(raw, (node) => {
+      if (node.type !== 'code' && node.type !== 'math' && node.type !== 'html') return;
+      const start = node.position?.start.offset,
+        end = node.position?.end.offset;
+      if (start === undefined || end === undefined) return;
+      for (const match of guarded.slice(start, end).matchAll(/^ {0,3}:{3,}[^\r\n]*/gm)) {
+        protectedLines.add(start + match.index);
+        if (!/^ {0,3}:{3,}[ \t]*$/.test(match[0])) continue;
+        hiddenClosers.add(start + match.index);
+        literals.set(start, node);
+      }
+    });
+    if (hiddenClosers.size) {
+      guarded = guarded.replace(/^ {0,3}:{3,}[ \t]*$/gm, (line, start) =>
+        hiddenClosers.has(start) ? line.replace(':', '.') : line
+      );
+    }
+  }
+
+  const read = (allowed?: Set<number>) => {
+    const masked = guarded.replace(
+      /^( {0,3})(:{3,})([a-z]+)([ \t]*)([^ \t\r\n][^\r\n]*)/gm,
       (line: string, indent: string, fence: string, kind: string, gap: string, rest: string, offset: number) => {
         const start = offset + indent.length;
-        if (
-          !admonitions.has(kind) ||
-          (allowed && !allowed.has(start)) ||
-          (rest.startsWith('{') && rest.trimEnd().endsWith('}'))
-        )
-          return line;
-        titles.set(start, rest.trimEnd());
+        if (!admonitions.has(kind) || protectedLines.has(offset) || (allowed && !allowed.has(start))) return line;
+        const raw = rest.trimEnd();
+        const bracket = raw.startsWith('[') && raw.endsWith(']');
+        if ((!gap && !bracket) || (raw.startsWith('{') && raw.endsWith('}'))) return line;
+        const quoted = (raw.startsWith('"') || raw.startsWith("'")) && raw.endsWith(raw[0]!);
+        const title = bracket || quoted ? raw.slice(1, -1).trim() : raw;
+        if (!title) return line;
+        titles.set(start, title);
         return indent + fence + kind + gap + rest.replace(/[^\t]/g, ' ');
       }
     );
-  const tree = parse(bom + mask());
-  if (!titles.size) return tree;
-  // A block boundary scan may stop before a titled admonition closes.
-  // Keep that last candidate intact until its closing fence is in view.
-  // Only a complete, reparsed page may be used for rendering.
-  if (incomplete) return tree;
-
-  // Only a closed container recognized by the Markdown grammar is eligible.
-  // Reparse from unmodified source if examples in code, math, HTML or
-  // malformed blocks also resembled openers. No mutation of those literals.
-  const attach = (root: Ast, allowed?: Set<number>) => {
+    const tree = parse(input.slice(0, input.length - body.length) + masked);
     const accepted = new Set<number>();
-    const pending = [root];
-    let visited = 0;
-    while (pending.length) {
-      const n = pending.pop()!;
-      if (++visited > researchLimits.nodes) throw new Error('structure_limit');
-      const start = n.position?.start.offset,
-        end = n.position?.end.offset;
-      if (
-        n.type === 'containerDirective' &&
-        start !== undefined &&
-        end !== undefined &&
-        titles.has(start) &&
-        (!allowed || allowed.has(start))
-      ) {
-        let last = end;
-        while (last > start && body[last - 1] !== '\n' && body[last - 1] !== '\r') last--;
-        if (
-          last > start &&
-          /^ {0,3}:{3,}[ \t]*$/.test(body.slice(last, end)) &&
-          (n.children ?? []).every((child) => (child.position?.end.offset ?? end) <= last)
-        ) {
-          accepted.add(start);
-          n.attributes = { title: titles.get(start) };
-        }
+    const parents: Ast[] = [];
+    visit(tree, (node) => {
+      if (node.children?.some((child) => child.type === 'containerDirective')) parents.push(node);
+      const start = node.position?.start.offset;
+      if (start === undefined) return;
+      const literal = literals.get(start);
+      if (literal && literal.type === node.type && literal.position?.end.offset === node.position?.end.offset) {
+        node.value = literal.value;
       }
-      for (const child of n.children ?? []) pending.push(child);
-    }
-    return accepted;
+      if (node.type !== 'containerDirective' || !titles.has(start)) return;
+      const info = node.data as { position?: { closing?: Position } } | undefined;
+      if (info?.position?.closing && (!allowed || allowed.has(start))) {
+        accepted.add(start);
+        node.attributes = { title: titles.get(start) };
+      }
+    });
+    // Markdown also accepts a directive ending at EOF. In a complete
+    // Docusaurus document keep its unmatched opener as text. Preserve the
+    // following blocks independently, including their original positions.
+    if (!incomplete)
+      for (const parent of parents.reverse()) {
+        parent.children = parent.children!.flatMap((node): Ast[] => {
+          if (node.type !== 'containerDirective' || !admonitions.has(str(node.name))) return [node];
+          const info = node.data as { position?: { opening?: Position; closing?: Position } } | undefined;
+          const opening = info?.position?.opening;
+          if (
+            info?.position?.closing ||
+            !opening ||
+            opening.start.offset === undefined ||
+            opening.end.offset === undefined
+          )
+            return [node];
+          const value = body.slice(opening.start.offset, opening.end.offset);
+          const literal: Ast = {
+            type: 'paragraph',
+            position: opening,
+            children: [{ type: 'text', value, position: opening }],
+          };
+          return [
+            literal,
+            ...(node.children ?? []).filter(
+              (child) => !(child.data as { directiveLabel?: boolean } | undefined)?.directiveLabel
+            ),
+          ];
+        });
+      }
+    return { tree, accepted };
   };
-  const accepted = attach(tree);
-  if (accepted.size === titles.size) return tree;
-  if (!accepted.size) return parse(input);
-  const restored = parse(bom + mask(accepted));
-  return attach(restored, accepted).size === accepted.size ? restored : parse(input);
+
+  const first = read();
+  // A page boundary probe can end inside an open callout. Only a complete
+  // page may discard candidates lacking a true closing token.
+  if (incomplete || first.accepted.size === titles.size) return first.tree;
+  const restored = read(first.accepted);
+  return restored.accepted.size === first.accepted.size ? restored.tree : parse(input);
 }
 
 function includeBom(point: Point): Point {

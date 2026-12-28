@@ -26,7 +26,8 @@
  *     rename, or a file dropped a level too high. That is the finding.
  *
  * Coverage is asked of the runners themselves — `vitest list` per config and
- * `playwright test --list` for configs and direct package scripts — rather than re-implementing their glob
+ * `playwright test --list` for configs and direct package scripts, plus exact
+ * file arguments to Node's test runner — rather than re-implementing their glob
  * semantics, because a scan that models a runner eventually disagrees with it,
  * and then it is measuring its own model.
  *
@@ -53,7 +54,7 @@
 
 import { completeScan } from './lib/scan-receipt.js';
 import { execSync, execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
 
@@ -174,11 +175,38 @@ function vitestCollects(pkg, config) {
   }
 }
 
+/** Node has no collection-only mode. Only explicit, package-local files
+ * have unambiguous coverage without running tests or resolving globs. */
+function nodeCollections(pkg, scripts) {
+  const results = [];
+  const cwd = realpathSync(join(ROOT, pkg));
+  for (const [name, command] of Object.entries(scripts)) {
+    if (typeof command !== 'string' || !/\bnode\s+--test(?:\s|$)/.test(command)) continue;
+    const label = 'package.json#scripts.' + name;
+    const args = command.trim().split(/[ \t]+/);
+    const targets = args.slice(2);
+    const literal = /^(?:\.\/)?(?:\w[\w.-]*\/)*\w[\w.-]*\.(?:test|spec)\.[cm]?[jt]s$/;
+    if (args[0] !== 'node' || args[1] !== '--test' || !targets.length || targets.some(file => !literal.test(file))) {
+      results.push({ label, error: 'Use a direct node --test command with literal package-relative test files' });
+      continue;
+    }
+    try {
+      for (const file of targets) {
+        const path = join(cwd, file);
+        if (!lstatSync(path).isFile() || realpathSync(path) !== path) throw Error('Expected a regular test file: ' + file);
+      }
+      results.push({ label, files: targets.map(file => join(pkg, file)) });
+    } catch (error) {
+      results.push({ label, error: collectionError(error) });
+    }
+  }
+  return results;
+}
+
 /** Direct argv commands only: shell programs are not safe collection requests. */
-function playwrightCommands(pkg, configs) {
+function playwrightCommands(scripts, configs) {
   const commands = configs.map(config => ({ label: config, args: ['--config', config] }));
-  const manifest = JSON.parse(readFileSync(join(ROOT, pkg, 'package.json'), 'utf8'));
-  for (const [name, command] of Object.entries(manifest.scripts ?? {})) {
+  for (const [name, command] of Object.entries(scripts)) {
     if (typeof command !== 'string' || !/\bplaywright\s+test(?:\s|$)/.test(command)) continue;
     const label = `package.json#scripts.${name}`;
     if (!/^\s*playwright\s+test(?:\s|$)/.test(command) || /[;&|$<>`'"~*?\[\]{}\\\r\n]/.test(command)) {
@@ -282,8 +310,10 @@ let packagesAsked = 0;
 for (const [pkg, files] of [...byPackage].sort()) {
   const vitestConfigs = configsIn(pkg, /^vitest.*\.config\.(ts|js|mts|mjs)$/);
   const pwConfigs = configsIn(pkg, /^playwright.*\.config\.(ts|js|mts|mjs)$/);
-  const pwCommands = playwrightCommands(pkg, pwConfigs);
-  const runnerNames = [...vitestConfigs, ...pwCommands.map(command => command.label)];
+  const scripts = JSON.parse(readFileSync(join(ROOT, pkg, 'package.json'), 'utf8')).scripts ?? {};
+  const pwCommands = playwrightCommands(scripts, pwConfigs);
+  const node = nodeCollections(pkg, scripts);
+  const runnerNames = [...vitestConfigs, ...pwCommands.map(command => command.label), ...node.map(item => item.label)];
   if (runnerNames.length === 0) {
     // No config of its own: vitest's default include collects every
     // `*.{test,spec}.*` under the package, so nothing can hide. Counted
@@ -318,7 +348,18 @@ for (const [pkg, files] of [...byPackage].sort()) {
     for (const f of got.files) covered.add(f);
   }
 
-  if (!anyAnswered || (covered.size === 0 && files.length > 0)) {
+  // A literal Node entry must not turn a failed or empty configured scan green.
+  const emptyConfigured = (vitestConfigs.length || pwCommands.length) && covered.size === 0;
+  for (const item of node) {
+    if (item.error) {
+      collectionFailed = true;
+      collectionFailures.push({ pkg, files: files.length, configs: [item.label], error: item.error });
+      continue;
+    }
+    anyAnswered = true;
+    for (const f of item.files) covered.add(f);
+  }
+  if (!anyAnswered || emptyConfigured || (covered.size === 0 && files.length > 0)) {
     if (!collectionFailed) collectionFailures.push({ pkg, files: files.length, configs: runnerNames });
     continue;
   }

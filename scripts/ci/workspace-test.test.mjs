@@ -45,6 +45,46 @@ const collectedTest = "import { test } from '@playwright/test';\n" +
   "test.beforeAll(() => { throw new Error('Collection must not start hooks or browsers'); });\n" +
   "test('declared test', async ({ page }) => { throw new Error('Collection must not run test bodies'); });\n";
 
+test('Node collection covers only literal test files without importing the built runtime', async t => {
+  const dist = "import '../dist/not-built.js';\n";
+  const fixture = await collectionFixture(t, {
+    'tests/distribution.test.js': dist,
+    'tests/other.spec.js': dist,
+  }, { 'test:dist': 'node --test tests/distribution.test.js' });
+  const filtered = fixture.scan();
+  assert.equal(filtered.status, 1);
+  assert.deepEqual(filtered.collectionFailures, []);
+  assert.deepEqual(filtered.orphans.map(value => value.file), ['packages/ui/tests/other.spec.js']);
+  await fixture.manifest({ 'test:dist': 'node --test ./tests/distribution.test.js tests/other.spec.js' });
+  assert.equal(fixture.scan().status, 0);
+  await symlink('distribution.test.js', join(fixture.pkg, 'tests/link.test.js'));
+  for (const command of [
+    'node --test tests/missing.test.js', 'node --test ../other.spec.js', 'node --test tests/*.test.js',
+    'node --test tests/link.test.js', 'node --test', 'CI=1 node --test tests/other.spec.js',
+    'node --test --test-only tests/other.spec.js', 'node --test tests/other.spec.js && echo extra',
+  ]) {
+    await fixture.manifest({ 'test:dist': command });
+    const refused = fixture.scan();
+    assert.equal(refused.status, 2, command);
+    assert.deepEqual(refused.collectionFailures[0].configs, ['package.json#scripts.test:dist']);
+  }
+});
+
+test('Node collection complements configured runners without masking their failures', async t => {
+  const fixture = await collectionFixture(t, {
+    'tests/browser/collected.spec.js': collectedTest,
+    'tests/distribution.test.js': "throw Error('must not execute this test');\n",
+  }, { 'test:browser': 'playwright test tests/browser', 'test:dist': 'node --test tests/distribution.test.js' });
+  assert.equal(fixture.scan().status, 0);
+  await fixture.manifest({ 'test:browser': 'playwright test tests/missing', 'test:dist': 'node --test tests/distribution.test.js' });
+  const failed = fixture.scan();
+  assert.equal(failed.status, 2);
+  assert.deepEqual(failed.collectionFailures[0].configs, ['package.json#scripts.test:browser']);
+  await fixture.manifest({ 'test:dist': 'node --test tests/distribution.test.js' });
+  await writeFile(join(fixture.pkg, 'vitest.config.js'), "export default { test: { include: ['never/*.test.js'] } };\n");
+  assert.equal(fixture.scan().status, 2, 'a literal Node entry must not hide an empty Vitest collection');
+});
+
 test('collection follows a direct Playwright script filter and refuses shell programs', async t => {
   const fixture = await collectionFixture(t, {
     'tests/browser/collected.spec.js': collectedTest,

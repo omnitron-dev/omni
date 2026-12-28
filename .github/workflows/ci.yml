@@ -254,6 +254,8 @@ jobs:
       # The Console uses Prism's browser packages. The flow tests open an in-memory SQLite ledger.
       - name: Build browser and flow test dependencies
         run: pnpm exec turbo run build --filter=@omnitron-dev/prism --filter=@omnitron-dev/titan-database
+      - name: Verify built Prism entry points and bundle boundaries
+        run: pnpm --dir packages/prism run test:dist
       - name: Console chart loading and topology in Chromium
         working-directory: apps/omnitron/webapp
         timeout-minutes: 10

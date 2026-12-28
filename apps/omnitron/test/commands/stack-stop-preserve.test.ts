@@ -33,6 +33,18 @@ it('binds the application stop to the current mode and resource review', async (
   expect(rpc.error).not.toHaveBeenCalled();
 });
 
+it('requires a separate explicit stop approval when a checkout has no runtime monitor', async () => {
+  rpc.reviewStackStop.mockResolvedValue({ keepInfrastructure: true, digest, targets: [
+    { node: 'local', containers: ['sample-dev-gateway'], coldGateway: true, inventorySha256: 'b'.repeat(64) },
+  ] });
+  await stackStopCommand('sample', 'dev', { keepInfrastructure: true, dryRun: true });
+  await stackStopCommand('sample', 'dev', { keepInfrastructure: true });
+  expect(rpc.stopStack).not.toHaveBeenCalled();
+  expect(rpc.error).toHaveBeenCalledOnce();
+  await stackStopCommand('sample', 'dev', { keepInfrastructure: true, review: digest });
+  expect(rpc.stopStack).toHaveBeenCalledExactlyOnceWith({ project: 'sample', stack: 'dev', keepInfrastructure: true, review: digest });
+});
+
 it('refuses a supplied review when its resource inventory changed', async () => {
   await stackStopCommand('sample', 'dev', { keepInfrastructure: true, review: 'b'.repeat(64) });
   expect(rpc.stopStack).not.toHaveBeenCalled();

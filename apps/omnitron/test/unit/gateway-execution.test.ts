@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ProcessInfoDto } from '../../src/config/types.js';
-import { gatewayExecution } from '../../src/project/gateway-execution.js';
+import { gatewayExecution, stoppedGatewayExecution } from '../../src/project/gateway-execution.js';
 import { NodeStackStop } from '../../src/project/node-stack-stop.js';
 import type { StackExecutionPlan } from '../../src/shared/dto/stack-execution.js';
 
@@ -34,6 +34,39 @@ function fixture() {
   const read = () => gatewayExecution(execution, scope, ['api']);
   return { owner, plan, app, watch, health, workers, execution, read };
 }
+
+describe('retained local gateway evidence', () => {
+  it('requires a durable stopped revision and a stable owner even without handles', async () => {
+    const f = fixture();
+    const execution = { ...f.execution, list: () => [], getWatchedApps: () => [] };
+    const read = () => stoppedGatewayExecution(execution, scope, ['api']);
+    f.plan.phase = 'stopped';
+    f.plan.apps = [];
+    expect(await read()).toMatchObject({ revision: 4, digest: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    execution.refreshObservation.mockImplementationOnce(async () => { f.owner.epoch++; });
+    await expect(read()).rejects.toThrow(/unchanged/);
+    f.plan.revision = 0;
+    await expect(read()).rejects.toThrow(/unchanged/);
+    expect(f.execution.getHealth).not.toHaveBeenCalled();
+  });
+  it('refuses a running plan, watch, online child, process or stale generation', async () => {
+    const { execution, app, plan } = fixture();
+    const read = () => stoppedGatewayExecution({ ...execution, list: () => [app] }, scope, ['api']);
+    await expect(read()).rejects.toThrow(/unchanged/);
+    plan.phase = 'stopped';
+    await expect(read()).rejects.toThrow(/unchanged/);
+    execution.getWatchedApps = () => [];
+    await expect(read()).rejects.toThrow(/unchanged/);
+    app.status = 'stopped';
+    app.pid = null;
+    await expect(read()).rejects.toThrow(/unchanged/);
+    app.processes = [];
+    execution.getHandle = () => ({ topologyPools: new Map() });
+    await expect(read()).resolves.toMatchObject({ revision: 4 });
+    app.generation = 'second';
+    await expect(read()).rejects.toThrow(/unchanged/);
+  });
+});
 
 describe('application evidence for a running gateway', () => {
   it('probes only the declared stack and excludes volatile counters and health timestamps', async () => {
@@ -112,10 +145,11 @@ describe('running gateway reservation', () => {
   it('excludes provisioning, stop and competing changes before the first await and releases on failure', async () => {
     const { service, execution } = reservation();
     const work = vi.fn(async () => 'ok');
-    const operation = service.withRunningGateway(scope, async () => {
+    const operation = service.withLocalGateway(scope, 'running', async () => {
       await expect(service.prepare({ ...scope, applications: true })).rejects.toThrow(/Gateway change/);
       await expect(service.execute({ ...scope, operationId: 'unrelated' })).rejects.toThrow(/Gateway change/);
-      await expect(service.withRunningGateway(scope, work)).rejects.toThrow(/gateway transition/);
+      await expect(service.withLocalGateway(scope, 'running', work)).rejects.toThrow(/gateway transition/);
+      await expect(service.withLocalGateway(scope, 'stopped', work)).rejects.toThrow(/gateway transition/);
       await expect(service.withStoppedGateway(scope, 'stop', 'id', 'inventory', work)).rejects.toThrow(/gateway transition/);
       throw Error('Lost reply');
     });
@@ -126,7 +160,7 @@ describe('running gateway reservation', () => {
     await expect(operation).rejects.toThrow('Lost reply');
     expect(service.busy).toBe(false);
     expect(work).not.toHaveBeenCalled();
-    await expect(service.withRunningGateway(scope, work)).resolves.toBe('ok');
+    await expect(service.withLocalGateway(scope, 'running', work)).resolves.toBe('ok');
     expect(execution.stopStackExecution).not.toHaveBeenCalled();
   });
 
@@ -134,12 +168,12 @@ describe('running gateway reservation', () => {
     const { service, plan } = reservation();
     const work = vi.fn(async () => 'ok');
     plan.phase = 'stopped';
-    await expect(service.withRunningGateway(scope, work)).rejects.toThrow(/running stack/);
+    await expect(service.withLocalGateway(scope, 'running', work)).rejects.toThrow(/running stack/);
     plan.phase = 'running';
     const review = service.prepare({ ...scope, applications: true });
-    await expect(service.withRunningGateway(scope, work)).rejects.toThrow(/stop review/);
+    await expect(service.withLocalGateway(scope, 'running', work)).rejects.toThrow(/stop review/);
     await review;
-    await expect(service.withRunningGateway(scope, work)).rejects.toThrow(/pending stop/);
+    await expect(service.withLocalGateway(scope, 'running', work)).rejects.toThrow(/pending stop/);
     expect(work).not.toHaveBeenCalled();
     expect(service.busy).toBe(false);
   });

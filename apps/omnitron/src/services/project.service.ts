@@ -1,9 +1,10 @@
 import { readColdBatch, reviewedColdStart, claimColdStart, type ColdStartPermit } from '../project/cold-stack-start.js';
 import { readRestartConfiguration, restartLaunchIntent } from '../project/runtime-restart.js';
 import { assertRenewalReceipt, preservedLaunchMaterial } from '../project/preservation-renewal.js';
-import { gatewayExecution } from '../project/gateway-execution.js';
+import { gatewayExecution, stoppedGatewayExecution } from '../project/gateway-execution.js';
 import { isCheckoutGatewayRequest, type CheckoutGatewayReport, type CheckoutGatewayRequest } from '../shared/dto/project.js';
 import type { CheckoutChange, CheckoutPlan } from '../infrastructure/gateway-checkout.js';
+import type { InfrastructureDefinition } from '../infrastructure/infrastructure-definition.js';
 import { assertAttemptedApplicationOwner, deferredRuntimeApplications, interruptedApplicationStack, type RuntimeApplicationResumeRequest } from '../project/deferred-runtime-apps.js';
 import type { RuntimeUpdateReceipt } from '../shared/dto/runtime-update.js';
 import type { HostStartupObservation, IOmnitronInfraService } from '../shared/dto/services.js';
@@ -41,7 +42,7 @@ import { diagnosisStatus, type StackDiagnosis, type StackDiagnosisCheck } from '
 import { buildInfraFromRequirements, requirementsFromDefinitions } from '../project/requirements-scanner.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { NodeStackStop, provisionedInventory, stackDefinitionFingerprint, type NodeStackStopExecution, type NodeStackStopRequest, type NodeStackStopPlan, type NodeStackStopInventory, type NodeStackStopReceipt } from '../project/node-stack-stop.js';
-import { stackStopReview, type StopReviewTarget } from '../project/stack-stop-review.js';
+import { coldGatewayDefinition, retainedGatewayDigest, stackStopReview, type StopReviewTarget } from '../project/stack-stop-review.js';
 import { retainedDatabaseBinding } from '../project/retained-database-backup.js';
 import type { StopPermit, StopRecipient } from '../cluster/stop-authority.js';
 import type { LeaderElection } from '../cluster/leader-election.js';
@@ -2429,6 +2430,8 @@ export class ProjectService extends EventEmitter {
           !ownsStackInfrastructure(declaration) || this.placement(project, stack) || this.localSelection(project, stack).read().release)
         throw Error('A checkout reload requires a registered local working tree with its own infrastructure');
       this.assertStartAuthority(runtime, declaration);
+      if (input.retainedStop)
+        return this.reloadStoppedCheckout(input, input.retainedStop, runtime, registration, config, declaration);
       const { registeredAt, path: root } = registration;
       const savedStart = this.infrastructurePolicy(project, stack, declaration)?.review;
       const owner = this.infraManager.getInstance(project, stack);
@@ -2478,7 +2481,7 @@ export class ProjectService extends EventEmitter {
       await verify();
       if (review !== undefined) {
         if (review !== digest) throw Error('Gateway checkout review changed. Request a fresh preview.');
-        await this.nodeStackStop.withRunningGateway(runtime, async () => {
+        await this.nodeStackStop.withLocalGateway(runtime, 'running', async () => {
           await this.drainHostedProvisioning(runtime);
           await this.infraManager.revalidatePreservation(runtime, owner, evidence.previous, evidence.current, () => {
             assertAuthority();
@@ -2490,6 +2493,87 @@ export class ProjectService extends EventEmitter {
       const containers = plan.observed.containers.map(({ name, id }) => ({ name, id, changed: changed.has(id) }));
       return { protocol: 1, ...evidence, containers, digest, applied: review !== undefined };
     });
+  }
+
+  /** A disabled local stack has no active monitor after a cold boot. Only
+   * an application-only stop that bound every native ID can stand in for it.
+   * Never convert its null preservation policy into startup authority. */
+  private async reloadStoppedCheckout(input: CheckoutGatewayRequest, retainedStop: string, runtime: RuntimeStackScope,
+    registration: ISeedProject, config: IEcosystemConfig, declaration: IStackConfig): Promise<CheckoutGatewayReport> {
+    const { project, stack } = runtime;
+    const scope = { project: input.project, stack: input.stack };
+    const commits = { sourceCommit: input.sourceCommit, targetCommit: input.targetCommit };
+    const readStop = () => this.daemonStateStore.kvGetSync<StackStopProgress>(`stack:${stackExecutionKey(runtime)}:last-stop`, { strict: true });
+    const stop = structuredClone(readStop());
+    const previous = stop?.retainedGatewaySha256 ?? stop?.retainedDatabaseSha256;
+    if (!stop || stop.id !== retainedStop || stop.phase !== 'stopped' || stop.keepInfrastructure !== true ||
+        stop.intentCommitted !== true || !stop.completedAt || stop.error || stop.supersededAt || stop.returnedFrom ||
+        stop.deploymentReview || stop.backupWindow || !Array.isArray(stop.nodes) || stop.nodes.length ||
+        !previous || !/^[0-9a-f]{64}$/.test(previous) ||
+        (stop.retainedGatewaySha256 !== undefined && stop.retainedDatabaseSha256 !== undefined) ||
+        isControlPlaneWorkspace(registration.path) || registration.enabledStacks?.includes(stack))
+      throw Error('A completed local application-only stop with retained container identities is required');
+    const registered = structuredClone(registration);
+    const selected = this.localSelection(project, stack).read();
+    const definitionHash = stackDefinitionFingerprint(declaration);
+    const applications = this.resolveStackApps(declaration, config).map(app => app.name);
+    const assertAuthority = () => {
+      this.migrations.assertIdle();
+      if (this.clusterStop || this.placement(project, stack) || !isDeepStrictEqual(this.registry.get(project), registered) ||
+          !isDeepStrictEqual(this.registry.resolveStack(scope), runtime) || this.getLoadedConfig(project) !== config ||
+          stackDefinitionFingerprint(this.resolveStack(config, project, stack) ?? null) !== definitionHash ||
+          selected.release || !isDeepStrictEqual(selected, this.localSelection(project, stack).read()) ||
+          this.infraManager.getInstance(project, stack) || this.infraManager.getPortAllocation(project, stack) ||
+          this.infrastructurePolicy(project, stack, declaration)?.review !== null || !isDeepStrictEqual(readStop(), stop))
+        throw Error('The retained stop, ownership or infrastructure policy changed');
+    };
+    assertAuthority();
+    const execution = await stoppedGatewayExecution(this.orchestrator, runtime, applications);
+    const verify = async () => {
+      await this.requireNoColdBatch();
+      if (!isDeepStrictEqual(execution, await stoppedGatewayExecution(this.orchestrator, runtime, applications)))
+        throw Error('Retained gateway execution changed');
+      assertAuthority();
+    };
+    const { reviewStoppedCheckout, applyStoppedCheckout } = await import('../infrastructure/gateway-checkout.js');
+    const projection: { result?: Awaited<ReturnType<typeof reviewStoppedCheckout>>; definition?: InfrastructureDefinition } = {};
+    const start = await this.reviewStackStartIntent(project, stack, { workingTree: true, infrastructure: 'preserve' }, {
+      stoppedCheckout: async definition => {
+        projection.definition = definition;
+        projection.result = await reviewStoppedCheckout(runtime, registered.path, commits, retainedStop, [...definition.containers],
+          inventory => {
+            const binding = stop.retainedGatewaySha256
+              ? retainedGatewayDigest(coldGatewayDefinition(runtime, registered, declaration), retainedStop, execution.revision, inventory)
+              : retainedDatabaseBinding(runtime, retainedStop, execution.revision, registered, definition, inventory)?.digest;
+            if (binding !== previous)
+              throw Error('The registration, execution revision or container IDs differ from the retained stop');
+          });
+        return projection.result.plan.observed;
+      },
+    });
+    const { result, definition } = projection;
+    if (!result || !definition || !start.digest || !result.plan.observed.digest || start.targets.length !== 1 ||
+        start.targets[0]?.node !== 'local' || start.targets[0].infrastructure !== result.plan.observed)
+      throw Error('Cannot prove the stopped checkout, complete retained inventory and proposed launch');
+    const { plan, change, revalidation } = result;
+    const evidence = { scope, runtime, ...commits, retainedStop, file: plan.binding.file, container: plan.group.id,
+      generation: plan.generation, operation: plan.operation, previous, current: result.plan.observed.digest, savedStart: null,
+      currentStart: start.digest, launch: 'separate-review-required', revalidation } as const;
+    const digest = stackDefinitionFingerprint(['omnitron/stopped-checkout-gateway/v1', stop, selected, execution, evidence]);
+    await verify();
+    const { review } = input;
+    if (review !== undefined) {
+      if (review !== digest) throw Error('Stopped gateway checkout review changed. Request a fresh preview.');
+      await this.nodeStackStop.withLocalGateway(runtime, 'stopped', async () => {
+        await this.drainHostedProvisioning(runtime);
+        await this.infraManager.withColdGateway(runtime, definition, async () => {
+          await verify();
+          await applyStoppedCheckout({ change, plan, review, verify });
+        });
+      });
+    }
+    const containers = plan.observed.containers.map(({ name, id }) => ({ name, id, changed: id === plan.group.id }));
+    return { protocol: 1, ...evidence, containers, digest, applied: review !== undefined };
   }
 
   private renewPreservedStart(scope: RuntimeStackScope, previous: string, current: string) {
@@ -2504,6 +2588,7 @@ export class ProjectService extends EventEmitter {
     retained?: RuntimeRestartStack | undefined; prepare?: boolean;
     prior?: { digest: string; start?: string };
     checkout?: (planned: CheckoutChange['planned']) => Promise<CheckoutPlan['observed']>;
+    stoppedCheckout?: (definition: InfrastructureDefinition) => Promise<CheckoutPlan['observed']>;
     remoteSource?: Awaited<ReturnType<ProjectService['preparedRemoteRelease']>>;
     gatewayPair?: GatewayPairReview;
     directPreview?: { serving: string; pair: import('../shared/dto/project.js').DirectGatewayPair };
@@ -2572,7 +2657,9 @@ export class ProjectService extends EventEmitter {
         report.targets.push({ node: 'local', applicationOnly: true });
       } else if (stack.type === 'local') {
         const directory = this.registry.get(project)!.path;
-        const infrastructure = context.checkout
+        const infrastructure = context.stoppedCheckout
+          ? await context.stoppedCheckout(await this.infraManager.planStackDefinition(project, stackName, stack, effective ?? {}, definitions, directory))
+          : context.checkout
           ? await context.checkout(await this.infraManager.planStack(project, stackName, stack, effective ?? {}, definitions, directory))
           : await this.infraManager.reviewPreservation(project, stackName, stack, effective ?? {}, definitions, directory);
         report.targets.push({ node: 'local', infrastructure });
@@ -2630,7 +2717,7 @@ export class ProjectService extends EventEmitter {
       }
     } catch (error) {
       // Source errors may contain credential values. Evidence contains only reviewed fingerprints and controlled diagnostics.
-      if (context.checkout && error instanceof (await import('../infrastructure/existing-containers.js')).GatewayReviewRefused)
+      if ((context.checkout || context.stoppedCheckout) && error instanceof (await import('../infrastructure/existing-containers.js')).GatewayReviewRefused)
         throw error;
       if (error instanceof DeclarationRefreshRequired) {
         report.targets.push({ node: 'preflight', reason: error.message, refreshDeclarations: candidate ? { release: candidate } : {} });
@@ -3235,6 +3322,26 @@ export class ProjectService extends EventEmitter {
   }
 
   private async localStopInventory(scope: StackExecutionScope, stack: IStackConfig, execution: StackExecutionPlan, keepInfrastructure = false): Promise<NodeStackStopInventory> {
+    // A cold application-only stop has no monitor to enumerate its containers.
+    // Inspect the complete label-scoped inventory. Never feed it to teardown.
+    if (keepInfrastructure && stack.type === 'local' && !stack.managedOrigin && ownsStackInfrastructure(stack) &&
+        !this.infraManager.getInstance(scope.project, scope.stack)) {
+      const config = this.getLoadedConfig(scope.project);
+      const infrastructure = config && mergeInfrastructure(config, stack);
+      if (infrastructure?.gateway || infrastructure?.services?.['gateway']) {
+        const { existingContainerProbes } = await import('../infrastructure/existing-containers.js');
+        const inventory = await existingContainerProbes.inventory(scope);
+        if (inventory.retained || this.infraManager.getPortAllocation(scope.project, scope.stack) ||
+            this.infraManager.getInstance(scope.project, scope.stack))
+          throw Error('Cold checkout stop requires independent stable infrastructure ownership');
+        if (inventory.containers.length) {
+          if (!provisionedInventory(inventory.containers)) throw Error('Incomplete cold gateway container inventory');
+          const definition = coldGatewayDefinition(scope, this.registry.get(scope.project), stack);
+          return { ...scope, protocol: 1, applications: true, execution, definition, containers: inventory.containers,
+            keepInfrastructure: true, coldGateway: true };
+        }
+      }
+    }
     const containers = await this.infraManager.inspectStopContainers(scope.project, scope.stack);
     return { ...scope, protocol: 1, applications: true, execution, definition: stackDefinitionFingerprint(stack),
       containers, ...(keepInfrastructure && { keepInfrastructure: true }) };
@@ -3319,12 +3426,24 @@ export class ProjectService extends EventEmitter {
       ...(deployment && { deploymentReview: deployment }),
       ...(keepInfrastructure && { keepInfrastructure: true }),
     };
-    const persist = () => this.daemonStateStore.kvUpdateSync(`stack:${key}:last-stop`, () => {
-      if (progress.phase === 'stopped' && !keepInfrastructure)
-        this.daemonStateStore.kvDeleteSync(this.infrastructurePolicyKey(projectName, stackName));
-      return progress;
-    });
-    persist();
+    const stopKey = `stack:${key}:last-stop`;
+    // Until local admission passes, a stale retry must not erase the only
+    // receipt able to authorize a retained checkout, including its return.
+    const prior = keepInfrastructure && !deployment && !admitMaintenance && !this.clusterStop &&
+      stackConfig.type === 'local' && !stackConfig.managedOrigin && !this.infraManager.getInstance(projectName, stackName)
+      ? structuredClone(this.daemonStateStore.kvGetSync<StackStopProgress>(stopKey, { strict: true })) : null;
+    let recorded = false;
+    const persist = () => {
+      this.daemonStateStore.kvUpdateSync<StackStopProgress>(stopKey, current => {
+        if (!recorded && prior && !isDeepStrictEqual(current, prior))
+          throw Error('The previous retained stop changed during review');
+        if (progress.phase === 'stopped' && !keepInfrastructure)
+          this.daemonStateStore.kvDeleteSync(this.infrastructurePolicyKey(projectName, stackName));
+        return progress;
+      });
+      recorded = true;
+    };
+    if (prior?.phase !== 'stopped' || !prior.keepInfrastructure || prior.nodes?.length) persist();
     try {
       // Complete every read-only admission check before sending any stop.
       const prepared: Array<{ host: string; port: number; nodeId?: string; plan: NodeStackStopPlan; permit: StopPermit | undefined }> = [];
@@ -3345,8 +3464,11 @@ export class ProjectService extends EventEmitter {
       }
       const scope = { project: projectName, stack: stackName };
       const localInventory = localPlan ? await this.localStopInventory(scope, stackConfig, localPlan, keepInfrastructure) : null;
+      if (localInventory?.coldGateway && review === undefined)
+        throw Error('A cold checkout gateway requires explicit review of the complete retained inventory');
       const declared = this.declaredStopTargets(stackConfig, config);
       const targetJournal = new StackTargets(this.daemonStateStore);
+      if (!recorded && declared.length) persist();
       if (declared.length) targetJournal.remember({ project: projectName, stack: stackName }, declared);
       const targets = targetJournal.inspect({ project: projectName, stack: stackName });
       if (stackConfig.type !== 'local' && targets.nodes.length === 0) throw new Error('No remote allocation inventory is available; stop cannot be confirmed');
@@ -3383,6 +3505,7 @@ export class ProjectService extends EventEmitter {
         if (stackStopReview(scope, actual, keepInfrastructure).digest !== review) throw new Error('Stack changed since review; inspect the current footprint before stopping');
       }
       // Losing this durable write refuses the operation before any effect.
+      if (!recorded) persist();
       if (cluster) await cluster.election!.confirmStopAuthority();
       if (admitMaintenance) {
         if (!localPlan || prepared.length || cluster) throw Error('A local runtime update window requires a host-local application stack');
@@ -3405,7 +3528,10 @@ export class ProjectService extends EventEmitter {
         const owner = keepInfrastructure ? this.infraManager.getInstance(projectName, stackName) : null;
         const registration = owner ? this.registry.get(projectName) : null;
         const verifyRetained = async () => {
-          const retained = await this.infraManager.inspectStopContainers(projectName, stackName);
+          const cold = localInventory.coldGateway && await this.localStopInventory(scope, stackConfig, localPlan, true);
+          if (cold && (!cold.coldGateway || cold.definition !== localInventory.definition))
+            throw Error('Retained gateway ownership changed during stop');
+          const retained = cold ? cold.containers : await this.infraManager.inspectStopContainers(projectName, stackName);
           if (!isDeepStrictEqual([...retained].sort((a, b) => a.id.localeCompare(b.id)),
             [...localInventory.containers].sort((a, b) => a.id.localeCompare(b.id))))
             throw new Error('Retained stack infrastructure changed; inspect before confirming this application stop');
@@ -3417,6 +3543,13 @@ export class ProjectService extends EventEmitter {
         const stopped = await this.orchestrator.stopStackExecution({ operationId: progress.id, plan: localPlan });
         if (keepInfrastructure) {
           await verifyRetained();
+          if (localInventory.coldGateway && !prepared.length && !owner && !deployment && !admitMaintenance) {
+            if (stopped?.operationId !== progress.id || stopped.project !== scope.project || stopped.stack !== scope.stack ||
+                stopped.revision !== localPlan.revision + 1)
+              throw Error('Unconfirmed application ownership after the cold gateway stop');
+            progress.retainedGatewaySha256 = retainedGatewayDigest(localInventory.definition, progress.id,
+              stopped.revision, localInventory.containers);
+          }
           if (!prepared.length && owner && registration && stopped?.operationId === progress.id &&
               stopped.project === scope.project && stopped.stack === scope.stack) {
             try {
@@ -3476,7 +3609,9 @@ export class ProjectService extends EventEmitter {
       this.emit('stack:stopped', projectName, stackName, 'manual');
       return this.toStackInfo(projectName, stackName, stackConfig);
     } catch (error) {
-      progress.phase = 'failed'; progress.error = describeFailure(error); persist();
+      if (recorded) {
+        progress.phase = 'failed'; progress.error = describeFailure(error); persist();
+      }
       if (progress.intentCommitted) state.status = 'error';
       this.emit('stack:error', projectName, stackName, String(error));
       throw error;

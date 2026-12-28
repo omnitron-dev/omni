@@ -698,6 +698,7 @@ stack
   .requiredOption('--from <sha>', 'Full commit ID of the approved gateway configuration')
   .requiredOption('--to <sha>', 'Full commit ID matching the mounted gateway configuration')
   .option('--revalidate', 'Review the full preserved inventory and current start times with the gateway change')
+  .option('--retained-stop <uuid>', 'Review all original container IDs after a local --keep-infrastructure stop without launching applications')
   .option('--review <sha256>', 'Apply the exact reviewed gateway operation after a fresh inspection')
   .structuredAction(async (projectName, stackName, options) => {
     const { stackReloadGatewayCommand } = await import('../commands/stack.js');

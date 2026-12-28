@@ -231,12 +231,13 @@ export async function stackRevalidateCommand(project: string, stack: string, opt
 }
 
 export async function stackReloadGatewayCommand(project: string, stack: string, options: {
-  from: string; to: string; review?: string; revalidate?: true;
+  from: string; to: string; review?: string; revalidate?: true; retainedStop?: string;
 }): Promise<void> {
   const { from: sourceCommit, to: targetCommit, review, revalidate } = options;
-  const request = { project, stack, sourceCommit, targetCommit, ...('revalidate' in options && { revalidate }), ...(review !== undefined && { review }) };
+  const request = { project, stack, sourceCommit, targetCommit, ...('revalidate' in options && { revalidate }),
+    ...('retainedStop' in options && { retainedStop: options.retainedStop }), ...(review !== undefined && { review }) };
   if (!isCheckoutGatewayRequest(request)) {
-    emitError('Supply a project, stack and distinct full lowercase commit IDs for --from and --to. Use --revalidate without a value and --review with a lowercase SHA-256.');
+    emitError('Supply a project, stack and distinct full lowercase commit IDs for --from and --to. Use at most one of --revalidate or --retained-stop <uuid> and supply a lowercase SHA-256 for --review.');
     process.exitCode = 1;
     return;
   }
@@ -252,11 +253,13 @@ export async function stackReloadGatewayCommand(project: string, stack: string, 
     if (emitJson(report)) return;
     emitInfo(`Gateway ${report.operation} · ${report.file} · container ${report.container}`);
     emitInfo(`${sourceCommit} → ${targetCommit} · generation ${report.generation}`);
-    if (report.revalidation) emitInfo(`Infrastructure ${report.previous} → ${report.current} · launch ${report.launch}`);
+    if (report.retainedStop) emitInfo(`Retained stop ${report.retainedStop} · applications remain stopped · infrastructure ${report.current}`);
+    else if (report.revalidation) emitInfo(`Infrastructure ${report.previous} → ${report.current} · launch ${report.launch}`);
     for (const item of report.revalidation ?? [])
       emitInfo(`Container ${item.name} · ${item.id} · started ${item.startedAt}`);
     if (report.launch === 'separate-review-required') emitInfo('Application startup needs a separate review.');
     if (report.applied) emitSuccess('Gateway operation confirmed · ' + report.digest);
+    else if (report.retainedStop) emitInfo('Preview only. Confirm with the same commits, --retained-stop ' + report.retainedStop + ' and --review ' + report.digest + '.');
     else if (revalidate) emitInfo('Preview only. Keep the same commits and confirm with --revalidate --review ' + report.digest + '.');
     else emitInfo('Preview only. Run the same command with --review ' + report.digest + ' to confirm.');
   } catch (error) {
@@ -265,7 +268,7 @@ export async function stackReloadGatewayCommand(project: string, stack: string, 
       emitError('The connected backend does not support checkout gateway reloads.');
     else if (review !== undefined && (isRequestTimeout(error) || isLostRpcAcknowledgement(error)))
       emitError('Gateway confirmation was lost. Inspect the gateway and request a fresh preview ' +
-        (revalidate ? 'with --revalidate and ' : '') + 'without --review.', { outcome: 'unknown' });
+        (revalidate ? 'with --revalidate and ' : options.retainedStop ? 'with the same --retained-stop and ' : '') + 'without --review.', { outcome: 'unknown' });
     else emitError(message || 'Gateway operation unavailable.');
     process.exitCode = 1;
   } finally { await client.disconnect(); }
@@ -901,6 +904,8 @@ export async function stackStopCommand(projectName: string, stackName: string, o
     const report = options.dryRun || options.keepInfrastructure ? await svc.reviewStackStop(scope) : null;
     if (options.keepInfrastructure && report?.keepInfrastructure !== true)
       throw new Error('The controller did not confirm infrastructure preservation; no stop was requested. Update the controller before using --keep-infrastructure.');
+    if (!options.dryRun && report?.targets?.some(item => item.coldGateway) && !options.review)
+      throw Error('A cold gateway stop requires --dry-run, independent confirmation of the retained inventory and an explicit --review.');
     if (!options.dryRun && options.keepInfrastructure && (!report?.digest || (options.review !== undefined && options.review !== report.digest)))
       throw new Error('The current application-only stop could not be confirmed against the reviewed footprint; no stop was requested. Inspect the stack again.');
     let infrastructure;
@@ -917,6 +922,8 @@ export async function stackStopCommand(projectName: string, stackName: string, o
       if (emitJson(target ? { ...report, backupWindow: { target, minutes, infrastructure } } : report)) return;
       if (infrastructure) emitInfo(`Cold-start preview confirmed ${infrastructure.containers.length} retained containers for runtime ${target}`);
       if (target) emitInfo(`Host backups will be held for runtime ${target} for up to ${minutes} minutes after admission`);
+      for (const item of report.targets) if (item.coldGateway)
+        emitInfo('Cold gateway inventory ' + item.inventorySha256 + '. Check the full container inventory against the prior allocation before --review.');
       for (const item of report.targets) {
         emitInfo(item.reason ? `${item.node} · ${item.reason}` :
           `${item.node} · ${item.runtime ? `${item.runtime.project}/${item.runtime.stack}` : 'infrastructure only'} · applications: ${item.applications?.join(', ') || 'none'} · containers ${options.keepInfrastructure ? 'kept' : 'removed'}: ${item.containers?.join(', ') || 'none'}`);

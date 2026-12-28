@@ -233,6 +233,8 @@ export interface CheckoutGatewayRequest extends RuntimeStackScope {
   targetCommit: string;
   /** Explicitly include new native start times in this review. */
   revalidate?: true;
+  /** A completed local application-only stop. Cannot renew a running launch. */
+  retainedStop?: string;
   review?: string;
 }
 
@@ -246,15 +248,20 @@ export function isCheckoutGatewayRequest(value: unknown): value is CheckoutGatew
   const fields = ['project', 'stack', 'sourceCommit', 'targetCommit'];
   if ('review' in value) fields.push('review');
   if ('revalidate' in value) fields.push('revalidate');
+  if ('retainedStop' in value) fields.push('retainedStop');
   const input = value as Partial<CheckoutGatewayRequest>;
   return hasGatewayFields(value, fields) && (!('revalidate' in input) || input.revalidate === true) &&
+    (!('retainedStop' in input) || !input.revalidate && typeof input.retainedStop === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(input.retainedStop)) &&
     typeof input.project === 'string' && !!input.project.trim() && typeof input.stack === 'string' && !!input.stack.trim() &&
     typeof input.sourceCommit === 'string' && /^[0-9a-f]{40}$/.test(input.sourceCommit) &&
     typeof input.targetCommit === 'string' && /^[0-9a-f]{40}$/.test(input.targetCommit) && input.sourceCommit !== input.targetCommit &&
     (!('review' in input) || typeof input.review === 'string' && /^[0-9a-f]{64}$/.test(input.review));
 }
 
-export interface CheckoutGatewayReport extends StackRevalidation {
+export interface CheckoutGatewayReport extends Omit<StackRevalidation, 'savedStart'> {
+  savedStart: string | null;
+  retainedStop?: string;
   sourceCommit: string;
   targetCommit: string;
   file: string;
@@ -277,7 +284,8 @@ export function isCheckoutGatewayStartedAt(value: unknown): value is string {
 export function matchesCheckoutGatewayReport(request: CheckoutGatewayRequest, report: CheckoutGatewayReport): boolean {
   const fields = ['protocol', 'scope', 'runtime', 'previous', 'current', 'savedStart', 'currentStart', 'launch', 'containers',
     'digest', 'applied', 'sourceCommit', 'targetCommit', 'file', 'container', 'generation', 'operation'];
-  if (request.revalidate) fields.push('revalidation');
+  if (request.revalidate || request.retainedStop) fields.push('revalidation');
+  if (request.retainedStop) fields.push('retainedStop');
   const sha256 = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
   if (!hasGatewayFields(report, fields) || report.protocol !== 1 ||
       !hasGatewayFields(report.scope, ['project', 'stack']) || report.scope.project !== request.project || report.scope.stack !== request.stack ||
@@ -285,7 +293,9 @@ export function matchesCheckoutGatewayReport(request: CheckoutGatewayRequest, re
       typeof report.runtime.stack !== 'string' || !report.runtime.stack.trim() ||
       report.sourceCommit !== request.sourceCommit || report.targetCommit !== request.targetCommit ||
       (report.operation !== 'reload' && report.operation !== 'adopt') || typeof report.file !== 'string' ||
-      ![report.digest, report.container, report.generation, report.previous, report.current, report.savedStart, report.currentStart].every(sha256) ||
+      ![report.digest, report.container, report.generation, report.previous, report.current, report.currentStart].every(sha256) ||
+      (request.retainedStop ? report.retainedStop !== request.retainedStop || report.savedStart !== null ||
+        report.launch !== 'separate-review-required' : !sha256(report.savedStart)) ||
       report.previous === report.current || !['unchanged', 'renew', 'separate-review-required'].includes(report.launch) ||
       (report.launch === 'unchanged') !== (report.savedStart === report.currentStart) ||
       report.applied !== (request.review !== undefined) || (request.review !== undefined && report.digest !== request.review) ||
@@ -300,7 +310,12 @@ export function matchesCheckoutGatewayReport(request: CheckoutGatewayRequest, re
     if (item.changed) changed.set(item.id, item.name);
   }
   if (!changed.has(report.container)) return false;
-  if (!request.revalidate) return !('revalidation' in report) && changed.size === 1;
+  if (request.retainedStop) {
+    // The stop binds IDs but has no prior timestamps. Show every current
+    // generation. Only the gateway has an established declaration change.
+    if (changed.size !== 1) return false;
+    for (const item of report.containers) changed.set(item.id, item.name);
+  } else if (!request.revalidate) return !('revalidation' in report) && changed.size === 1;
   if (!Array.isArray(report.revalidation) || report.revalidation.length !== changed.size) return false;
   for (const item of report.revalidation) {
     if (!hasGatewayFields(item, ['name', 'id', 'startedAt']) || !changed.has(item.id) || changed.get(item.id) !== item.name ||
@@ -391,6 +406,7 @@ export interface StackStopReview {
     runtime?: RuntimeStackScope & { revision?: number; phase?: import('./stack-execution.js').StackExecutionPlan['phase'] };
     definitionSha256?: string;
     inventorySha256?: string;
+    coldGateway?: true;
     applications?: string[];
     containers?: string[];
     reason?: string;
@@ -418,6 +434,8 @@ export interface StackStopProgress {
   deploymentReview?: string;
   /** Binds this local stop to its registration, PostgreSQL databases and retained native container identities. */
   retainedDatabaseSha256?: string;
+  /** A cold gateway stop binds only the registered definition and container IDs, never database access. */
+  retainedGatewaySha256?: string;
   backupWindow?: { id: string; target: string; expiresAt: string };
   keepInfrastructure?: true;
   intentCommitted?: boolean;

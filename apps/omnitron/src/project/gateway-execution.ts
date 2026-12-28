@@ -11,6 +11,36 @@ type Execution = Pick<OrchestratorControl, 'getExecutionOwnerRuntime' | 'getExec
     getHandle(name: string): Pick<AppExecutionView, 'topologyPools'> | undefined;
   };
 
+/** A cold owner may have no app handles. Its durable, positive revision
+ * must be bound to the original local stop by the caller. */
+export async function stoppedGatewayExecution(execution: Execution & Pick<OrchestratorControl, 'list'>,
+  scope: StackExecutionScope, applications: readonly string[]) {
+  const key = stackExecutionKey(scope);
+  const expected = new Set(applications.map(application => executionScopeKey({ ...scope, application })));
+  if (!expected.size || expected.size !== applications.length) throw Error('Gateway review requires distinct declared applications');
+  const owner = await execution.getExecutionOwnerRuntime?.();
+  assertResidentApplicationRuntime(owner);
+  const resident = owner.execution;
+  if (!resident?.lifetime || !execution.refreshObservation) throw Error('Gateway review requires fresh resident owner evidence');
+  assertExecutionCapabilities(execution.getExecutionCapabilities(), REQUIRED_OWNER_CAPABILITIES, 'Gateway review');
+  const plan = await execution.inspectStackExecution(scope);
+  await execution.refreshObservation();
+  const apps = execution.list().filter(item => item.name.startsWith(key + '/'));
+  if (plan.phase !== 'stopped' || stackExecutionKey(plan) !== key || !Number.isSafeInteger(plan.revision) || plan.revision <= 0 ||
+      execution.getExecutionOwnerPid?.() !== resident.pid || execution.getWatchedApps().some(w => w.name.startsWith(key + '/')) ||
+      new Set(plan.apps.map(app => app.name)).size !== plan.apps.length || apps.length !== plan.apps.length ||
+      plan.apps.some(({ name, generation }) => {
+        const matches = apps.filter(item => item.name === name);
+        const app = matches[0];
+        return !expected.has(name) || typeof generation !== 'string' || !generation.trim() || matches.length !== 1 ||
+          !app || app.generation !== generation || app.status !== 'stopped' || app.pid !== null ||
+          app.processes?.some(child => child.pid !== null || child.status !== 'stopped') || execution.getHandle(name)?.topologyPools.size;
+      }) || !isDeepStrictEqual(plan, await execution.inspectStackExecution(scope)) ||
+      !isDeepStrictEqual(owner, await execution.getExecutionOwnerRuntime?.()))
+    throw Error('The retained gateway requires an unchanged application stop with no live processes or watches');
+  return { revision: plan.revision, digest: stackDefinitionFingerprint(['omnitron/stopped-gateway-execution/v1', key, owner, plan]) };
+}
+
 /** The process row carries only one representative PID, even for a pool. */
 function childIdentity(execution: Execution, app: string, child: SubProcessInfoDto) {
   const { name, pid, restarts, instances, declaredInstances } = child;

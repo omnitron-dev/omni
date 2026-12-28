@@ -158,10 +158,34 @@ export class StackInfrastructureManager {
     definitions?: Map<string, import('../config/types.js').IAppDefinition>, directory?: string,
   ): Promise<import('./types.js').ResolvedContainer[]> {
     if (!ownsStackInfrastructure(config)) return [];
-    return withInfrastructureScope(project, stack, async () => {
+    return [...(await this.planStackDefinition(project, stack, config, infrastructure, definitions, directory)).containers];
+  }
+
+  async planStackDefinition(
+    project: string, stack: string, config: IStackConfig, infrastructure: InfrastructureConfig,
+    definitions?: Map<string, import('../config/types.js').IAppDefinition>, directory?: string,
+  ): Promise<InfrastructureDefinition> {
+    if (!ownsStackInfrastructure(config)) throw Error('This stack does not own infrastructure provisioning');
+    return withInfrastructureScope(project, stack, () => {
       const allocation = this.computePortAllocation(project, stack, config.settings, infrastructure);
-      const service = await this.resolveStackDefinition(project, stack, config, infrastructure, allocation, definitions, directory);
-      return [...service.containers];
+      return this.resolveStackDefinition(project, stack, config, infrastructure, allocation, definitions, directory);
+    });
+  }
+
+  /** Reserve the complete cold allocation without granting a monitor or a start. */
+  @RecoveryMutation()
+  async withColdGateway<T>(scope: { project: string; stack: string }, definition: InfrastructureDefinition, work: () => Promise<T>) {
+    const key = scope.project + '/' + scope.stack;
+    return this.mutateStack(key, async () => {
+      if (this.getInstance(scope.project, scope.stack) || this.getPortAllocation(scope.project, scope.stack))
+        throw Error('The retained stack has a live infrastructure owner');
+      for (const [owner, service] of this.instances) this.checkClaims(key, definition, owner, service.getDesiredContainers());
+      for (const [owner, pending] of this.mutations) if (owner !== key) {
+        if (!pending) throw Error('Another stack is changing infrastructure ownership');
+        this.checkClaims(key, definition, owner, pending.containers);
+      }
+      this.mutations.set(key, definition);
+      return work();
     });
   }
 

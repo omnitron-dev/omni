@@ -608,6 +608,47 @@ For rollback, first restore the approved A content through the project's
 normal Git workflow. Use B as the source and the resulting HEAD as the target.
 Preview and review the return independently, then repeat the preserve dry run.
 
+### Reviewing a retained gateway after a cold boot
+
+When a local checkout has no active infrastructure monitor, first confirm
+that the controller is idle. Check the owner's intent as well as the process
+list. An empty list can coexist with an automatic start in progress. Both
+the CLI and the running backend must support `--retained-stop`.
+
+```sh
+omnitron --json stack stop acme dev --keep-infrastructure --dry-run
+```
+
+For a cold stop, require `coldGateway: true` in the local target. Compare
+`inventorySha256` with an independently recorded inventory of every retained
+container ID and name. Check the checkout, applications and execution
+revision before submitting the stop digest. This operation disables
+automatic launch and can stop listed applications.
+
+```sh
+omnitron stack stop acme dev --keep-infrastructure --review "$STOP_DIGEST"
+omnitron --json stack status acme dev
+omnitron stack reload-gateway acme dev --from "$A" --to "$B" --retained-stop "$STOP_ID"
+```
+
+Use the UUID of the completed stop. Check that its intent was committed
+and that it has not been superseded. A cold gateway receipt binds the
+registration, declaration, execution revision and retained inventory.
+It grants no database, backup or SDK migration authority. A changed owner,
+missing peer, unhealthy container or mismatch in either Git tree blocks
+the gateway review. Check each current start time, the old and new Lua
+hashes and the proposed operation before confirming it separately.
+
+```sh
+omnitron stack reload-gateway acme dev --from "$A" --to "$B" --retained-stop "$STOP_ID" --review "$GATEWAY_DIGEST"
+omnitron stack start acme dev --working-tree --infrastructure preserve --dry-run
+```
+
+The stack stays disabled until a separate start. For a return, follow the
+Git procedure above and review the reverse change against the same valid
+stop. If the confirmed worker group or native generation changed again,
+halt and reconcile the gateway before requesting a new review.
+
 ### When Docker restarted while the checkout changed
 
 If the gateway and its peers have the same container IDs but new native

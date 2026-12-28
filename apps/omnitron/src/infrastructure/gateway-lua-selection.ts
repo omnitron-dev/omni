@@ -74,7 +74,7 @@ async function checkPublicationParents(root: string, paths: string[]) {
   for (const parent of new Set(paths.map(file => dirname(join(root, file))))) await writableDirectory(parent);
 }
 
-export async function readGatewayTree(root: string) {
+export async function readGatewayTree(root: string, contents: 'all' | 'binds' = 'all') {
   let entries = 0, bytesLeft = MAX_PAYLOAD_BYTES;
   let expected: Awaited<ReturnType<typeof fs.lstat>> | undefined;
   const tree = await readConfigDirectory(root, {
@@ -83,7 +83,12 @@ export async function readGatewayTree(root: string) {
       const children = await fs.readdir(dir, { withFileTypes: true });
       entries += children.length;
       if (entries > 1024) throw Error('Too many gateway configuration entries');
-      return children;
+      if (dir !== root || contents === 'all') return children;
+      // Do not read unmounted tests or untracked files outside the four binds.
+      const mounts = children.filter(entry => entry.name === 'lua' ? entry.isDirectory()
+        : ['nginx.conf', 'docker-entrypoint.sh', 'maintenance.html'].includes(entry.name) && entry.isFile());
+      if (mounts.length !== 4) throw Error('Missing or unsafe gateway mount');
+      return mounts;
     },
     stat: async path => {
       const st = await fs.lstat(path);
@@ -142,7 +147,14 @@ export async function attestGatewayModule(scope: Scope, declaration: ResolvedCon
     const { attestCheckoutGateway } = await import('./gateway-checkout.js');
     return attestCheckoutGateway(scope, declaration, id, native, label);
   }
-  if (!await readGatewayReceipt<Receipt>(record)) return false;
+  if (!await readGatewayReceipt<Receipt>(record)) {
+    if (declaration.volumes.some(v => v.target === '/etc/nginx/templates/nginx.conf') &&
+        declaration.volumes.some(v => v.target === '/docker-entrypoint.sh')) {
+      const { verifyInitialGatewayMount } = await import('./gateway-checkout.js');
+      await verifyInitialGatewayMount(declaration);
+    }
+    return false;
+  }
   const files = await readGatewayTree(root);
   const receipt = await accepted(scope, id, files, native);
   if (!receipt || gatewayMount(files) !== declaration.configDigest ||

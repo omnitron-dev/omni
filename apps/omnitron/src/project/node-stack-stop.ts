@@ -39,6 +39,8 @@ export interface StoppedReleaseEvidence {
   apps: Array<{ name: string; generation: string; artifactSha256: string }>;
 }
 export type NodeStackStopInventory = Omit<NodeStackStopPlan, 'expiresAt' | 'operationId'> & {
+  /** Local, label-scoped inventory for a checkout with no in-memory monitor. */
+  coldGateway?: true;
   provisioned?: ProvisionedPlacement;
   stoppedRelease?: StoppedReleaseEvidence;
 };
@@ -119,17 +121,17 @@ export class NodeStackStop {
     finally { this.gatewayChanges.delete(key); }
   }
 
-  /** Reserve a running local allocation before draining earlier provisioning.
+  /** Reserve an independent local allocation before draining earlier provisioning.
    * The caller must recheck the owner generations around the native effect. */
-  withRunningGateway<T>(scope: StackExecutionScope, work: () => Promise<T>) {
+  withLocalGateway<T>(scope: StackExecutionScope, phase: 'running' | 'stopped', work: () => Promise<T>) {
     return this.withGateway(scope, async key => {
       const record = this.records()[key];
       if (this.recipient || (record?.phase === 'prepared' &&
           (!Number.isSafeInteger(record.plan.expiresAt) || record.plan.expiresAt >= Date.now())))
         throw Error('A local gateway requires independent ownership without a pending stop');
       const execution = await this.ports.execution.inspectStackExecution(scope);
-      if (execution.phase !== 'running' || stackExecutionKey(execution) !== key || !execution.apps.length)
-        throw Error('A local gateway requires the running stack');
+      if (execution.phase !== phase || stackExecutionKey(execution) !== key || phase === 'running' && !execution.apps.length)
+        throw Error('A local gateway requires the ' + phase + ' stack');
       return work();
     });
   }

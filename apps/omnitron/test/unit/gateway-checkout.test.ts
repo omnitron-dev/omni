@@ -9,6 +9,7 @@ import { ProjectService } from '../../src/services/project.service.js';
 import { ProjectRpcService } from '../../src/services/project.rpc-service.js';
 import { gatewayExecution } from '../../src/project/gateway-execution.js';
 import { NodeStackStop } from '../../src/project/node-stack-stop.js';
+import { retainedDatabaseBinding } from '../../src/project/retained-database-backup.js';
 import { StackInfrastructureManager } from '../../src/infrastructure/stack-infra-manager.js';
 import { InfrastructureService } from '../../src/infrastructure/infrastructure.service.js';
 import { containerSpecHash } from '../../src/infrastructure/container-runtime.js';
@@ -19,7 +20,9 @@ import { mountedConfigDigest } from '../../src/infrastructure/service-resolver.j
 import type { ResolvedContainer } from '../../src/infrastructure/types.js';
 import { resetEnvCache, setEnvOverride } from '../../src/shared/env-config.js';
 
-vi.mock('../../src/project/gateway-execution.js', () => ({ gatewayExecution: vi.fn() }));
+vi.mock('../../src/project/gateway-execution.js', async original => ({
+  ...await original<typeof import('../../src/project/gateway-execution.js')>(), gatewayExecution: vi.fn(),
+}));
 vi.mock('../../src/infrastructure/gateway-reload.js', () => ({ observeGateway: vi.fn(), reloadMountedGateway: vi.fn() }));
 
 const scope = { project: 'sample', stack: 'dev' };
@@ -154,8 +157,184 @@ async function fixture() {
     git('checkout', '-q', commit);
     fs.chmodSync(join(directory, file), 0o644);
   };
-  return { rpc, owner, service, start, policy, saved, forward, reverse, native, db, state, script, journal, checkout, write, logger };
+  return { commit, rpc, owner, service, start, policy, saved, forward, reverse, native, db, state, script, journal,
+    checkout, write, logger, manager, values, database, desired };
 }
+
+const retainedStop = '12345678-abcd-4123-bdef-123456789012';
+async function coldFixture() {
+  const f = await fixture();
+  const { db, service, database, manager } = f;
+  database.labels['omnitron.service'] = 'postgres';
+  database.environment = { POSTGRES_USER: 'tester', POSTGRES_PASSWORD: 'fixture-password' };
+  database.ports = [{ host: 15432, container: 5432, bindHost: '127.0.0.1' }];
+  Object.assign(db.Config, { Env: Object.entries(database.environment).map(pair => pair.join('=')),
+    Labels: { ...database.labels, 'omnitron.spec-hash': containerSpecHash(database) } });
+  const ports = { '5432/tcp': [{ HostIp: '127.0.0.1', HostPort: '15432' }] };
+  Object.assign(db.HostConfig, { PortBindings: ports });
+  db.NetworkSettings.Ports = ports;
+  const registration = { ...service.registry.get(), name: scope.project, enabledStacks: [] as string[] };
+  service.registry.get = () => registration;
+  const execution = { ...scope, revision: 7, apps: [], phase: 'stopped' };
+  Object.assign(service.orchestrator, {
+    inspectStackExecution: async () => structuredClone(execution),
+    getExecutionOwnerRuntime: async () => ({ root: '/runtime', executable: '/runtime/node', commit: 'a'.repeat(40),
+      execution: { mode: 'resident', protocol: 1, ownerId: 'owner', pid: 44, epoch: 3, lifetime: 'birth' } }),
+    getExecutionOwnerPid: () => 44, getExecutionCapabilities: () => ({ stackControl: 1 }),
+    refreshObservation: async () => {}, list: () => [], getWatchedApps: () => [],
+  });
+  vi.mocked(manager.getInstance).mockReturnValue(undefined as never);
+  vi.mocked(manager.getPortAllocation).mockReturnValue(undefined as never);
+  const definition = () => ({ config: {}, normalizedServices: {
+    postgres: { _preset: 'postgres', _presetConfig: { databases: { catalog: {} } } },
+  }, containers: [f.desired(), database] });
+  vi.spyOn(manager, 'planStackDefinition').mockImplementation(async () => definition() as never);
+  service.setInfrastructurePolicy(scope.project, scope.stack, null);
+  const inventory = f.saved.targets[0].infrastructure.containers;
+  const binding = retainedDatabaseBinding(scope, retainedStop, execution.revision, registration, definition() as never, inventory)!;
+  const stop = { id: retainedStop, phase: 'stopped', keepInfrastructure: true, intentCommitted: true,
+    startedAt: '2026-11-02T00:00:00Z', completedAt: '2026-11-02T00:00:01Z', nodes: [], retainedDatabaseSha256: binding.digest };
+  f.values.set('stack:sample/dev:last-stop', stop);
+  f.db.State.StartedAt = '2026-11-06T00:00:00Z';
+  f.native.State.StartedAt = '2026-11-06T00:00:01Z';
+  return { ...f, registration, execution, stop, request: { ...f.forward, retainedStop } };
+}
+
+async function coldEnabled() {
+  const f = await coldFixture();
+  const { service, execution, registration } = f;
+  Object.assign(f.stop, { supersededAt: '2026-11-03T00:00:00Z' });
+  execution.phase = 'running';
+  registration.enabledStacks.push('dev', 'other');
+  const config = service.getLoadedConfig();
+  config.stacks.dev.infrastructure.gateway = { configDir: './infra/nginx' };
+  service.loadProjectConfig = async () => config;
+  service.registry.setStackEnabled = (_project: string, stack: string, enabled: boolean) => {
+    expect(enabled).toBe(false);
+    registration.enabledStacks = registration.enabledStacks.filter(s => s !== stack);
+  };
+  service.emit = vi.fn();
+  service.toStackInfo = () => ({ status: 'stopped', stopOperation: f.values.get('stack:sample/dev:last-stop') });
+  service.orchestrator.stopStackExecution = vi.fn(async ({ operationId }: { operationId: string }) => {
+    execution.phase = 'stopped';
+    return { ...scope, operationId, revision: ++execution.revision, stopped: [] };
+  });
+  return f;
+}
+
+it('requires a newly reviewed cold stop with real IDs after an earlier stop was superseded', async () => {
+  const f = await coldEnabled();
+  await expect(f.rpc.reloadCheckoutGateway(f.request)).rejects.toThrow(/completed local/);
+  const preview = await f.rpc.reviewStackStop({ ...scope, keepInfrastructure: true });
+  expect(preview.targets).toMatchObject([{ coldGateway: true, inventorySha256: expect.stringMatching(/^[a-f0-9]{64}$/),
+    containers: ['sample-dev-gateway', 'sample-dev-db'] }]);
+  expect(f.registration.enabledStacks).toEqual(['dev', 'other']);
+  expect(f.service.orchestrator.stopStackExecution).not.toHaveBeenCalled();
+  const result = await f.service.stopStack(scope.project, scope.stack, preview.digest, true);
+  const fresh = result.stopOperation;
+  expect(fresh.id).not.toBe(retainedStop);
+  expect(fresh.retainedDatabaseSha256).toBeUndefined();
+  expect(fresh.retainedGatewaySha256).toMatch(/^[0-9a-f]{64}$/);
+  expect(f.registration.enabledStacks).toEqual(['other']);
+  const confirmed = structuredClone(fresh);
+  const write = vi.spyOn(f.service.daemonStateStore, 'kvUpdateSync');
+  await expect(f.service.stopStack(scope.project, scope.stack, preview.digest, true)).rejects.toThrow(/changed since review/);
+  await expect(f.service.stopStack(scope.project, scope.stack, undefined, true)).rejects.toThrow(/explicit review/);
+  expect(write).not.toHaveBeenCalled();
+  expect(f.values.get('stack:sample/dev:last-stop')).toEqual(confirmed);
+  const request = { ...f.request, retainedStop: fresh.id };
+  const plan = await f.rpc.reloadCheckoutGateway(request);
+  await f.rpc.reloadCheckoutGateway({ ...request, review: plan.digest });
+  expect(reloadMountedGateway).toHaveBeenCalledOnce();
+  expect(f.service.orchestrator.stopStackExecution).toHaveBeenCalledOnce();
+  expect(f.policy()).toBeNull();
+  expect(f.execution.phase).toBe('stopped');
+  expect((await f.start()).digest).toBe(plan.currentStart);
+});
+
+it('will not act on a cold review after an ID changed, or from a new unreviewed inventory', async () => {
+  const f = await coldEnabled();
+  const reviewed = await f.rpc.reviewStackStop({ ...scope, keepInfrastructure: true });
+  f.db.Id = '2'.repeat(64);
+  await expect(f.service.stopStack(scope.project, scope.stack, reviewed.digest, true)).rejects.toThrow(/changed since review/);
+  await expect(f.service.stopStack(scope.project, scope.stack, undefined, true)).rejects.toThrow(/explicit review/);
+  expect(f.registration.enabledStacks).toEqual(['dev', 'other']);
+  expect(f.service.orchestrator.stopStackExecution).not.toHaveBeenCalled();
+  expect(reloadMountedGateway).not.toHaveBeenCalled();
+});
+
+it('reviews a cold checkout across a retained stop, adopts a confirmed reload and returns without granting a launch', async () => {
+  const f = await coldFixture();
+  const stop = structuredClone(f.stop);
+  const preview = await f.rpc.reloadCheckoutGateway(f.request);
+  expect(preview).toMatchObject({ retainedStop, savedStart: null, applied: false, launch: 'separate-review-required', operation: 'reload' });
+  expect(preview.revalidation).toHaveLength(2);
+  expect(JSON.stringify(preview)).not.toContain('fixture-password');
+  expect((await f.start()).digest).toBeNull();
+  expect(reloadMountedGateway).not.toHaveBeenCalled();
+  await f.rpc.reloadCheckoutGateway({ ...f.request, review: preview.digest });
+  expect((await f.start()).digest).toBe(preview.currentStart);
+  expect(f.policy()).toBeNull();
+  const adopt = await f.rpc.reloadCheckoutGateway(f.request);
+  expect(adopt.operation).toBe('adopt');
+  await f.rpc.reloadCheckoutGateway({ ...f.request, review: adopt.digest });
+  expect(reloadMountedGateway).toHaveBeenCalledOnce();
+  f.checkout(f.forward.sourceCommit);
+  const reverse = { ...f.reverse, retainedStop };
+  const back = await f.rpc.reloadCheckoutGateway(reverse);
+  await f.rpc.reloadCheckoutGateway({ ...reverse, review: back.digest });
+  expect(reloadMountedGateway).toHaveBeenCalledTimes(2);
+  expect((await f.start()).digest).toBe(back.currentStart);
+  expect(f.stop).toEqual(stop);
+  expect(f.policy()).toBeNull();
+  expect(f.manager.getInstance(scope.project, scope.stack)).toBeFalsy();
+});
+
+it('refuses stale or superseded stop receipts, a running owner and a changed ID even with identical labels', async () => {
+  const f = await coldFixture();
+  const preview = () => f.rpc.reloadCheckoutGateway(f.request);
+  Object.assign(f.stop, { supersededAt: '2026-11-03T00:00:00Z' });
+  await expect(preview()).rejects.toThrow(/completed local/);
+  Reflect.deleteProperty(f.stop, 'supersededAt');
+  f.execution.phase = 'running';
+  await expect(preview()).rejects.toThrow(/unchanged/);
+  f.execution.phase = 'stopped';
+  f.execution.revision++;
+  await expect(preview()).rejects.toThrow(/Cannot prove/);
+  f.execution.revision--;
+  f.registration.enabledStacks.push('dev');
+  await expect(preview()).rejects.toThrow(/completed local/);
+  f.registration.enabledStacks.pop();
+  f.db.Id = '4'.repeat(64);
+  await expect(preview()).rejects.toThrow(/Cannot prove/);
+  expect(reloadMountedGateway).not.toHaveBeenCalled();
+});
+
+it('refuses a new generation at apply and a concurrent owner change before the signal', async () => {
+  const f = await coldFixture();
+  const preview = await f.rpc.reloadCheckoutGateway(f.request);
+  f.db.State.StartedAt = '2026-11-07T00:00:00Z';
+  await expect(f.rpc.reloadCheckoutGateway({ ...f.request, review: preview.digest })).rejects.toThrow(/review changed/);
+  expect(reloadMountedGateway).not.toHaveBeenCalled();
+  const fresh = await f.rpc.reloadCheckoutGateway(f.request);
+  f.state.beforeVerify = () => { f.execution.revision++; };
+  await expect(f.rpc.reloadCheckoutGateway({ ...f.request, review: fresh.digest })).rejects.toThrow(/execution changed/);
+  expect(fs.existsSync(f.journal)).toBe(false);
+  expect(f.state.worker).toBe(10);
+  expect(f.policy()).toBeNull();
+});
+
+it('keeps an uncertain cold dispatch locked if a neighbour changed before confirmation', async () => {
+  const f = await coldFixture();
+  const preview = await f.rpc.reloadCheckoutGateway(f.request);
+  f.state.afterSignal = () => { f.db.State.StartedAt = '2026-11-08T00:00:00Z'; };
+  await expect(f.rpc.reloadCheckoutGateway({ ...f.request, review: preview.digest })).rejects.toThrow(/inventory/);
+  expect(JSON.parse(fs.readFileSync(f.journal, 'utf8')).phase).toBe('requested');
+  await expect(f.rpc.reloadCheckoutGateway(f.request)).rejects.toThrow(/reconciliation/);
+  expect((await f.start()).digest).toBeNull();
+  expect(reloadMountedGateway).toHaveBeenCalledOnce();
+  expect(f.policy()).toBeNull();
+});
 
 it('requires explicit review in each direction, preserves the label and does not grant ordinary starts early', async () => {
   const f = await fixture();
@@ -391,4 +570,89 @@ it('requires a later gateway start and the same rendered config if returning aft
   await expect(f.rpc.reloadCheckoutGateway({ ...request, review: preview.digest })).rejects.toThrow(/lost acknowledgement/);
   await expect(f.rpc.reloadCheckoutGateway(request)).rejects.toThrow(/reconciliation/);
   expect(reloadMountedGateway).toHaveBeenCalledTimes(2);
+});
+
+it('blocks the ordinary renewal when the actual checkout and native generation changed together', async () => {
+  const f = await fixture();
+  f.native.State.StartedAt = '2026-11-11T00:00:00Z';
+  f.db.State.StartedAt = '2026-11-11T00:00:01Z';
+  expect((await f.start()).digest).toBeNull();
+  await expect(f.rpc.revalidateStack(scope)).rejects.toThrow(/Cannot verify/);
+  await expect(f.owner.prepareHandoff()).rejects.toThrow(/Preserved infrastructure/);
+  expect(f.policy()).toBe(f.saved.digest);
+  expect(fs.existsSync(f.journal)).toBe(false);
+  expect(reloadMountedGateway).not.toHaveBeenCalled();
+});
+
+it('can renew the original declaration only after a real committed source return and fresh peer review', async () => {
+  const f = await fixture();
+  f.native.State.StartedAt = '2026-11-11T00:00:00Z';
+  const committedReturn = f.commit('A');
+  expect(committedReturn).not.toBe(f.forward.sourceCommit);
+  const stale = await f.rpc.revalidateStack(scope);
+  expect(stale.containers.filter(c => c.changed)).toHaveLength(1);
+  f.db.State.StartedAt = '2026-11-11T00:00:01Z';
+  await expect(f.rpc.revalidateStack({ ...scope, review: stale.digest })).rejects.toThrow(/changed after review/);
+  const refreshed = await f.rpc.revalidateStack(scope);
+  expect(refreshed.containers.filter(c => c.changed)).toHaveLength(2);
+  expect(refreshed.applied).toBe(false);
+  expect(refreshed.launch).toBe('renew');
+  await f.rpc.revalidateStack({ ...scope, review: refreshed.digest });
+  expect(f.policy()).toBe((await f.start()).digest);
+  const handoff = await f.owner.prepareHandoff();
+  await expect(InfrastructureService.validateHandoff(handoff)).resolves.toMatchObject({ state: { ready: true } });
+  f.owner.resumeAfterHandoff();
+  expect(fs.existsSync(f.journal)).toBe(false);
+  expect(reloadMountedGateway).not.toHaveBeenCalled();
+  const next = f.commit('B');
+  const preview = await f.rpc.reloadCheckoutGateway({ ...scope, sourceCommit: committedReturn, targetCommit: next });
+  expect(preview.operation).toBe('reload');
+  expect(preview.applied).toBe(false);
+  expect(reloadMountedGateway).not.toHaveBeenCalled();
+});
+
+it('rejects a stale retained monitor at adoption when the creation label still matches the original files', async () => {
+  const f = await fixture();
+  const record = f.owner.captureRecoveryState();
+  await expect(InfrastructureService.validateHandoff(record)).rejects.toThrow(/Preserved infrastructure/);
+  expect(f.policy()).toBe(f.saved.digest);
+  expect(reloadMountedGateway).not.toHaveBeenCalled();
+});
+
+it('checks file permissions and ignores files outside the four OpenResty binds', async () => {
+  const f = await fixture();
+  f.commit('A');
+  const record = f.owner.captureRecoveryState();
+  const lua = record.containers[0]!.volumes.find(v => v.target === '/etc/nginx/lua')!.source;
+  fs.symlinkSync('/nonexistent', join(lua, '..', 'unmounted'));
+  await expect(InfrastructureService.validateHandoff(record)).resolves.toMatchObject({ state: { ready: true } });
+  fs.chmodSync(join(lua, 'rule.lua'), 0o755);
+  await expect(InfrastructureService.validateHandoff(record)).rejects.toThrow(/Preserved infrastructure/);
+  expect(reloadMountedGateway).not.toHaveBeenCalled();
+});
+
+it('requires a complete accessible mounted tree before a handoff', async () => {
+  const f = await fixture();
+  f.commit('A');
+  const record = f.owner.captureRecoveryState();
+  const lua = record.containers[0]!.volumes.find(v => v.target === '/etc/nginx/lua')!.source;
+  fs.renameSync(join(lua, 'rule.lua'), join(lua, '..', 'previous'));
+  fs.symlinkSync('../previous', join(lua, 'rule.lua'));
+  await expect(InfrastructureService.validateHandoff(record)).rejects.toThrow(/Preserved infrastructure/);
+  expect(reloadMountedGateway).not.toHaveBeenCalled();
+});
+
+it('rejects a module change after ordinary review but before the monitor commits its new generation', async () => {
+  const f = await fixture();
+  f.commit('A');
+  f.native.State.StartedAt = '2026-11-11T00:00:00Z';
+  const fresh = await f.rpc.revalidateStack(scope);
+  vi.mocked(existingContainerProbes.inspect).mockResolvedValueOnce([f.native, f.db]).mockImplementationOnce(async () => {
+    f.write('lua/rule.lua', 'return "uncommitted"');
+    return [f.native, f.db];
+  });
+  await expect(f.rpc.revalidateStack({ ...scope, review: fresh.digest })).rejects.toThrow(/changed during revalidation/);
+  expect(f.policy()).toBe(f.saved.digest);
+  expect(f.owner.reviewRevalidation(scope).digest).toBe(f.saved.targets[0].infrastructure.digest);
+  expect(reloadMountedGateway).not.toHaveBeenCalled();
 });

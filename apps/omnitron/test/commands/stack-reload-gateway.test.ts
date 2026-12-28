@@ -106,6 +106,8 @@ it.each(['reload', 'adopt'] as const)('binds %s and every changed native start t
 
 it('rejects extra inputs, absent fields, ambiguous commits and malformed reviews at the RPC boundary', async () => {
   for (const change of [
+    { retainedStop: '' }, { retainedStop: 'not-a-stop' }, { retainedStop: undefined }, { retainedStop: ['uuid'] },
+    { retainedStop: '12345678-abcd-4123-bdef-123456789012', revalidate: true },
     { project: ' ' }, { stack: 1 }, { file: 'lua/check.lua' }, { operation: 'adopt' }, { force: true }, { target: [] },
     { sourceCommit: 'HEAD' }, { sourceCommit: options.from.toUpperCase() }, { targetCommit: options.from },
     { targetCommit: [options.to] }, { targetCommit: options.to + '1' }, { review: null }, { review: '' },
@@ -115,6 +117,22 @@ it('rejects extra inputs, absent fields, ambiguous commits and malformed reviews
   ]) await expect(rpc.reloadCheckoutGateway({ ...request, ...change } as never)).rejects.toThrow(/exact gateway review/);
   await expect(rpc.reloadCheckoutGateway(scope as never)).rejects.toThrow(/exact gateway review/);
   expect(project.reloadCheckoutGateway).not.toHaveBeenCalled();
+  expect(audit.record).not.toHaveBeenCalled();
+});
+
+it('binds stopped evidence to one explicit stop, all current lifetimes and a separate start review', async () => {
+  const retainedStop = '12345678-abcd-4123-bdef-123456789012';
+  const result = { ...renewed, savedStart: null, retainedStop,
+    containers: [preview.containers[0], { name: cache.name, id: cache.id, changed: false }] };
+  project.reloadCheckoutGateway.mockResolvedValueOnce(result);
+  await stackReloadGatewayCommand(scope.project, scope.stack, { ...options, retainedStop });
+  expect(project.reloadCheckoutGateway).toHaveBeenCalledWith({ ...request, retainedStop });
+  expect(output.emitJson).toHaveBeenCalledWith(result);
+  for (const change of [{ retainedStop: 'bad' }, { savedStart: preview.savedStart }, { launch: 'renew' },
+    { revalidation: [gateway] }, { revalidation: [gateway, gateway] }, { containers: renewed.containers }]) {
+    project.reloadCheckoutGateway.mockResolvedValueOnce({ ...result, ...change, applied: true });
+    await expect(rpc.reloadCheckoutGateway({ ...request, retainedStop, review: digest })).rejects.toThrow(/gateway receipt/);
+  }
   expect(audit.record).not.toHaveBeenCalled();
 });
 

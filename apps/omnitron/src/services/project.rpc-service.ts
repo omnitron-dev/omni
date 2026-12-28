@@ -283,11 +283,12 @@ export class ProjectRpcService {
   @Public({ auth: { roles: ADMIN_ROLES } })
   async reloadCheckoutGateway(data: CheckoutGatewayRequest): Promise<CheckoutGatewayReport> {
     if (!isCheckoutGatewayRequest(data))
-      throw Errors.badRequest('Supply a project, stack, two distinct full commit IDs and optionally revalidate=true and the exact gateway review digest');
+      throw Errors.badRequest('Supply a project, stack, two distinct full commit IDs, at most one of revalidate=true or retainedStop, and optionally the exact gateway review digest');
     const { protocol, scope, runtime, applied, digest, operation, sourceCommit, targetCommit, file, container, generation,
-      previous, current, launch, savedStart, currentStart, containers, revalidation } = await this.projectService.reloadCheckoutGateway(data);
+      previous, current, launch, savedStart, currentStart, containers, revalidation, retainedStop } = await this.projectService.reloadCheckoutGateway(data);
     // Keep local Git paths, file contents and worker observations off the wire and out of the audit trail.
     const evidence = { operation, sourceCommit, targetCommit, file, container, generation, previous, current, launch,
+      ...(retainedStop !== undefined && { retainedStop }),
       ...(revalidation !== undefined && { revalidation: revalidation.map(({ name, id, startedAt }) => ({ name, id, startedAt })) }) };
     const report = {
       protocol, applied, digest, ...evidence, savedStart, currentStart,

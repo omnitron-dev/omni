@@ -321,17 +321,29 @@ export function reviewPreservedInventory(scope: { project: string; stack: string
 /** Only controlled, path-free diagnostics may cross the start review boundary. */
 export class GatewayReviewRefused extends Error {}
 
+/** Verify the creation spec. This is independent of the currently loaded
+ * module and may only be used as input to a separate checkout review. */
+export async function inspectGatewayCreation(desired: readonly ResolvedContainer[],
+  scope: { project: string; stack: string }, created: string) {
+  if (!/^[0-9a-f]{16}$/.test(created) || desired.filter(c => c.labels['omnitron.service'] === 'gateway').length !== 1)
+    throw Error('Missing retained gateway declaration');
+  const original = desired.map(c => c.labels['omnitron.service'] === 'gateway' ? { ...c, configDigest: created } : c);
+  const { review, state } = await inspectInventory(original, existingContainerProbes, scope, undefined, true);
+  if (!state.ready || !review.digest)
+    throw new GatewayReviewRefused('Gateway creation label, native inventory or health changed');
+  const startedAt = new Map(review.containers.map(({ name, id }) => [id, state.services[name]?.startedAt]));
+  return { review, startedAt };
+}
+
 /** A checkout already exposes the next bytes. Verify only identity, health and
  * the immutable creation labels against the incumbent inventory here. This
  * observation cannot issue a preservation receipt for the new declaration. */
 export async function verifyGatewayCreation(desired: readonly ResolvedContainer[], baseline: ExistingInfrastructureReview,
   created: string, revalidate = false) {
-  if (!baseline.scope || !baseline.digest || baseline.digest !== preservationDigest(desired, baseline) ||
-      !/^[0-9a-f]{16}$/.test(created) || desired.filter(c => c.labels['omnitron.service'] === 'gateway').length !== 1)
+  if (!baseline.scope || !baseline.digest || baseline.digest !== preservationDigest(desired, baseline))
     throw Error('Missing retained gateway declaration');
-  const original = desired.map(c => c.labels['omnitron.service'] === 'gateway' ? { ...c, configDigest: created } : c);
-  const { review, state } = await inspectInventory(original, existingContainerProbes, baseline.scope, undefined, true);
-  if (!state.ready || !review.digest || (!revalidate && preservationDigest(desired, review) !== baseline.digest))
+  const { review, startedAt } = await inspectGatewayCreation(desired, baseline.scope, created);
+  if (!revalidate && preservationDigest(desired, review) !== baseline.digest)
     throw new GatewayReviewRefused('Gateway creation label, native inventory or health changed');
   // Revalidation uses exactly the same complete inventory and identity tests
   // as stack revalidate, with only the immutable creation label projected back.
@@ -340,7 +352,6 @@ export async function verifyGatewayCreation(desired: readonly ResolvedContainer[
   } catch {
     throw new GatewayReviewRefused('Preserved container identities, ownership or ingress could not be verified');
   }
-  const startedAt = new Map(review.containers.map(({ name, id }) => [id, state.services[name]?.startedAt]));
   return { containers: review.containers, startedAt };
 }
 

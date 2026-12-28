@@ -65,11 +65,13 @@ export function isInTransactionContext<DB>(db?: Kysely<DB>): boolean {
 }
 
 export function getCurrentTransaction<DB = unknown>(db?: Kysely<DB>): Transaction<DB> | undefined {
-  if (db === undefined) return transactionStorage.getStore()?.transaction as Transaction<DB> | undefined;
-  const ctx = contextFor(db as Kysely<unknown>);
+  const ctx = db === undefined ? transactionStorage.getStore() : contextFor(db as Kysely<unknown>);
   if (!ctx) return undefined;
   const trx = ctx.transaction as Transaction<DB>;
-  if (db === trx || db === ctx.database) return trx;
+  // Returning a handle permits writes. Check the owning transaction before
+  // deriving a schema or plugin view, which has a different object identity.
+  joinedTransaction(trx);
+  if (db === undefined || db === trx || db === ctx.database) return trx;
   return transactionView(db, trx);
 }
 
@@ -141,7 +143,12 @@ function transactionView<DB>(db: Kysely<DB>, trx: Transaction<DB>): Transaction<
 }
 
 export function getExecutor<DB>(db: Kysely<DB> | Transaction<DB>): Kysely<DB> | Transaction<DB> {
-  return getCurrentTransaction(db) ?? db;
+  const current = getCurrentTransaction(db);
+  if (current) return current;
+  // A root executor can autocommit outside the attempt. A transaction passed
+  // directly by withTransactionRetry is safe only for that exact attempt.
+  joinedTransaction(db);
+  return db;
 }
 
 // ============================================================================

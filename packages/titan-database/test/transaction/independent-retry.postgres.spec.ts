@@ -1,7 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Kysely, PostgresDialect, sql } from 'kysely';
 import { Pool } from 'pg';
-import { getExecutor, runInTransaction, withPostgresClientTransaction, withTransactionRetry } from '../../src/index.js';
+import {
+  getExecutor, runInTransaction, TransactionAwareRepository, withPostgresClientTransaction, withTransactionRetry,
+} from '../../src/index.js';
 import { privatePostgres } from '../migration/private-postgres.js';
 
 const bin = process.env['TITAN_TEST_PG_BIN'];
@@ -10,8 +12,10 @@ const bin = process.env['TITAN_TEST_PG_BIN'];
 // cluster with no TCP listener. Single-client pools own distinct sessions.
 describe.skipIf(!bin)('independent transaction retry boundary', () => {
   const cluster = privatePostgres(bin!);
-  let first: Kysely<unknown>;
-  let second: Kysely<unknown>;
+  type Ledger = { mutations: { note: string; reject_at_commit: boolean } };
+  class LedgerRepository extends TransactionAwareRepository<Ledger, 'mutations'> {}
+  let first: Kysely<Ledger>;
+  let second: Kysely<Ledger>;
   let native: Pool;
   let observedDatabase: Kysely<unknown>;
   const failure = Object.assign(new Error('audit sink failed'), { code: '40001' });
@@ -47,6 +51,36 @@ describe.skipIf(!bin)('independent transaction retry boundary', () => {
   async function rows(label: string) {
     return (await sql<{ note: string }>`SELECT note FROM mutations WHERE note = ${label}`.execute(first)).rows;
   }
+
+  it.each(['inherited', 'autocommit'])('does not replay a repository write through an %s connection', async mode => {
+    const note = 'repository-' + mode;
+    const other = new LedgerRepository(second, 'mutations');
+    let attempts = 0;
+    const run = async () => {
+      await expect(runInTransaction(first, async () => {
+        await other.create({ note, reject_at_commit: false });
+        await sql`INSERT INTO mutations VALUES (${'parent-' + note}, ${++attempts === 1})`.execute(getExecutor(first));
+      }, { retry: 2 })).rejects.toMatchObject({ code: '40001' });
+    };
+    // Catch the failure before leaving the inherited transaction so its
+    // independent effect commits and remains observable from the first pool.
+    if (mode === 'inherited') await runInTransaction(second, run);
+    else await run();
+    expect(await rows(note)).toHaveLength(1);
+    expect(await rows('parent-' + note)).toHaveLength(0);
+    expect(attempts).toBe(1);
+  });
+
+  it('retries a repository mutation through a local schema view', async () => {
+    const note = 'repository-local';
+    const own = new LedgerRepository(first.withSchema('public'), 'mutations');
+    let attempts = 0;
+    await runInTransaction(first, async () => {
+      await own.create({ note, reject_at_commit: ++attempts === 1 });
+    }, { retry: 2 });
+    expect(attempts).toBe(2);
+    expect(await rows(note)).toHaveLength(1);
+  });
 
   it.each(['kysely', 'savepoint', 'native'] as const)('does not replay a committed %s sibling', async kind => {
     let calls = 0;

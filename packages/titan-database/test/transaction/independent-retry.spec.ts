@@ -6,7 +6,9 @@ import {
 import { DatabaseError, type Pool } from 'pg';
 import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { withTransactionRetry } from '../../src/index.js';
-import { getExecutor, runInTransaction, runWithTransaction, withPostgresClientTransaction } from '../../src/exports/transaction.js';
+import {
+  getCurrentTransaction, getExecutor, runInTransaction, runWithTransaction, withPostgresClientTransaction,
+} from '../../src/exports/transaction.js';
 
 const conflict = () => Object.assign(new DatabaseError('serialization failure', 0, 'error'), { code: '40001' });
 
@@ -18,14 +20,18 @@ function session(fault?: { abort?: Error; lost?: Error; rollback?: Error; before
     async end() {},
     async connect() {
       let writes = 0;
+      let inTransaction = false;
       const first = ++counts.opened === 1;
       if (!first) await fault?.beforeRetryBegin?.();
       return {
         release() { counts.released++; },
         async query(text: string) {
           const command = text.split(' ')[0]!.toUpperCase();
-          if (command === 'INSERT') writes++;
-          else if (command === 'COMMIT') {
+          if (command === 'BEGIN') inTransaction = true;
+          else if (command === 'INSERT') {
+            if (inTransaction) writes++;
+            else counts.writes++;
+          } else if (command === 'COMMIT') {
             if (first && fault?.abort) throw fault.abort;
             counts.committed++;
             counts.writes += writes;
@@ -33,7 +39,7 @@ function session(fault?: { abort?: Error; lost?: Error; rollback?: Error; before
           } else if (command === 'ROLLBACK') {
             if (fault?.rollback) throw fault.rollback;
             writes = 0;
-          } else if (!['BEGIN', 'SAVEPOINT', 'RELEASE'].includes(command)) throw Error(text);
+          } else if (!['SAVEPOINT', 'RELEASE'].includes(command)) throw Error(text);
           return { command, rows: [], rowCount: 1 };
         },
       };
@@ -153,6 +159,51 @@ describe('automatic replay across independent Titan transactions', () => {
     const a = session({ abort: conflict() });
     await runInTransaction(a.db, () => runInTransaction(a.db.withSchema('tenant'), () => write(a.db)), { retry: 2 });
     expect(a.counts).toEqual({ opened: 2, committed: 1, writes: 1, released: 2 });
+  });
+
+  it.each(['inherited', 'autocommit'])('does not replay SQL sent to an %s executor', async mode => {
+    const error = conflict();
+    const a = session({ abort: error }), b = session();
+    const perform = vi.fn(() => write(b.db));
+    const attempt = async () => {
+      await expect(runInTransaction(a.db, perform, { retry: 2 })).rejects.toBe(error);
+    };
+    if (mode === 'inherited') await runInTransaction(b.db, attempt);
+    else await attempt();
+    expect(perform).toHaveBeenCalledTimes(1);
+    expect(a.counts).toEqual({ opened: 1, committed: 0, writes: 0, released: 1 });
+    expect(b.counts).toEqual({ opened: 1, committed: mode === 'inherited' ? 1 : 0, writes: 1, released: 1 });
+  });
+
+  it.each(['implicit', 'explicit', 'root'])('blocks replay on %s foreign access even without SQL', async mode => {
+    const error = conflict(), onRetry = vi.fn();
+    const a = session({ abort: error }), b = session(), other = session();
+    await runInTransaction(b.db, async () => {
+      await expect(withTransactionRetry(a.db, async () => {
+        const foreign = mode === 'root' ? getExecutor(other.db)
+          : mode === 'implicit' ? getCurrentTransaction() : getCurrentTransaction(b.db);
+        expect(foreign).toBeDefined();
+      }, { ...policy, onRetry })).rejects.toBe(error);
+    });
+    expect(onRetry).not.toHaveBeenCalled();
+    expect(a.counts.opened).toBe(1);
+    expect(other.counts.opened).toBe(0);
+  });
+
+  it('keeps retries for local schema and plugin views and missing ambient transactions', async () => {
+    const a = session({ abort: conflict() }), b = session();
+    const view = a.db.withSchema('tenant').withPlugin({
+      transformQuery: ({ node }) => node,
+      transformResult: async ({ result }) => result,
+    });
+    await runInTransaction(a.db, async () => {
+      expect(getCurrentTransaction(b.db)).toBeUndefined();
+      expect(getCurrentTransaction()).toBe(getExecutor(a.db));
+      expect(getExecutor(view)).not.toBe(getCurrentTransaction());
+      await write(view);
+    }, { retry: 2 });
+    expect(a.counts).toEqual({ opened: 2, committed: 1, writes: 1, released: 2 });
+    expect(b.counts.opened).toBe(0);
   });
 
   it('preserves retries for runWithTransaction bound to the exact current attempt', async () => {

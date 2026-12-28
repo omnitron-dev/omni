@@ -12,6 +12,7 @@ export type {
   QueryKey,
   QueryStatus,
   QueryOptions,
+  SensitiveQueryOptions,
   QueryResult,
 
   // Mutation

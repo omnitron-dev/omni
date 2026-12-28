@@ -12,6 +12,7 @@
 export {
   // Data fetching
   useQuery as useNetronQuery,
+  useSensitiveQuery as useNetronSensitiveQuery,
   useInfiniteQuery as useNetronInfiniteQuery,
   useMutation as useNetronMutation,
   useSubscription as useNetronSubscription,

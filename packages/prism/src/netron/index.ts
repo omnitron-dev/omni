@@ -46,6 +46,7 @@ export type {
   QueryKey,
   QueryStatus,
   QueryOptions,
+  SensitiveQueryOptions,
   QueryResult,
   MutationStatus,
   MutationOptions,
@@ -169,6 +170,7 @@ export {
 // Hooks
 export {
   useNetronQuery,
+  useNetronSensitiveQuery,
   useNetronInfiniteQuery,
   useNetronMutation,
   useNetronSubscription,

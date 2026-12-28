@@ -75,6 +75,8 @@ a bell, unread count, filterable list and navigation. The host supplies
 authorized items and handles read receipts separately from domain actions.
 For a document workspace, [use the Netron adapter](src/components/research-editor/WORKFLOW.md#one-inbox-for-many-documents).
 
+For client-only data that must disappear when the page is hidden, import `useNetronSensitiveQuery` and `type SensitiveQueryOptions` from `@omnitron-dev/prism/netron`. Pass the query's `signal` to the RPC and use `isSessionActive` to check current access. Rotate the provider's `cacheScope` or call `resetQueryScope()` when access changes. The hook clears its private result on hide and shares one fresh read per active cache and key when the page becomes visible again, even with `staleTime: Infinity`.
+
 Use `ThemeModeIcon` from `@omnitron-dev/prism/icons` for the selected `light`, `dark` or `system` preference. The semantic `themeLight`, `themeDark` and `themeSystem` slots can be customized through `PrismIconProvider`. Give the surrounding button an accessible action label and use Prism settings to persist the preference.
 
 `LoadingScreen` accepts a branded progress indicator through `slots.progress`. Its existing layout and motion behavior allow applications to share the loading component while supplying their own identity. Use `EmptyContent` for an empty result with a title, description and optional action.

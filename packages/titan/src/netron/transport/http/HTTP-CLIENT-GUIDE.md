@@ -3389,26 +3389,12 @@ async function toggleTodo(id: string) {
 
 ##### 4. Retry-After Header Support
 
-Respects server rate limits by honoring `Retry-After` headers:
+The default policy requires `idempotent: true` before retrying a 429. A handler may already have committed a change before it reports a limit. For a safe read, the client honours the longer of the local delay and `Retry-After`. If the server requests a wait beyond `maxDelay`, the current call fails with the original error.
 
 ```typescript
-const retryManager = new RetryManager({
-  defaultOptions: {
-    attempts: 5,
-    backoff: 'exponential'
-  }
-});
-
-// When server returns 429 with Retry-After header:
-// HTTP/1.1 429 Too Many Requests
-// Retry-After: 60
-//
-// RetryManager will wait 60 seconds before retrying,
-// overriding the exponential backoff delay
-
-const result = await interface
-  .call('rateLimitedOperation')
-  .retry(5)
+const result = await query
+  .method('listProducts')
+  .retry({ attempts: 2, idempotent: true, maxDelay: 60_000 })
   .execute();
 ```
 

@@ -25,8 +25,25 @@ describe('retry eligibility', () => {
     expect(write).toHaveBeenCalledTimes(1);
     const rejected = new TitanError(decodeHttpError(429, {}));
     const retry = vi.fn().mockRejectedValueOnce(rejected).mockResolvedValue('accepted');
-    await expect(new RetryManager().execute(retry, policy)).resolves.toBe('accepted');
+    await expect(new RetryManager().execute(retry, { ...policy, idempotent: true })).resolves.toBe('accepted');
     expect(retry).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['HTTP', new TitanError(decodeHttpError(429, {}, { 'Retry-After': '0' }))],
+    ['transport', { status: 429 }],
+    ['RPC', new TitanError({ code: 429, message: 'Quota reached after append' })],
+  ] as const)('preserves the original %s refusal after a mutation without duplicating its effect', async (_, error) => {
+    const effects: number[] = [];
+    const write = async () => {
+      effects.push(1);
+      throw error;
+    };
+    const onRetry = vi.fn();
+    const manager = new RetryManager();
+    await expect(manager.execute(write, { ...policy, attempts: 2, onRetry })).rejects.toBe(error);
+    expect(effects).toEqual([1]);
+    expect(onRetry).not.toHaveBeenCalled();
   });
 
   it.each([true, false])('captures idempotency before invoking the operation, per-call option=%s', async perCall => {
@@ -51,7 +68,7 @@ describe('retry observation', () => {
     manager.once('retry-success', async () => fail());
     manager.on('retry-success', fail);
     manager.on('retry-success', function record(this: typeof context) { this.events++; }, context);
-    await expect(manager.execute(writes, { ...policy, onRetry: fail })).resolves.toBe('committed');
+    await expect(manager.execute(writes, { ...policy, idempotent: true, onRetry: fail })).resolves.toBe('committed');
     expect(writes).toHaveBeenCalledTimes(2);
     expect(context.events).toBe(1);
     expect(manager.listenerCount('retry-success')).toBe(2);

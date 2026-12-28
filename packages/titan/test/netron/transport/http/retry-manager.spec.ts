@@ -2,7 +2,7 @@
  * Tests for Retry Manager
  */
 
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi, type MockInstance } from 'vitest';
 import { RetryManager } from '../../../../src/netron/transport/http/fluent-interface/index.js';
 import { TitanError, ErrorCode } from '../../../../src/errors/index.js';
 
@@ -625,7 +625,7 @@ describe('RetryManager', () => {
   });
 
   describe('Debug Logging', () => {
-    let stderrSpy: vi.SpyInstance;
+    let stderrSpy: MockInstance<typeof console.log>;
 
     /** Helper: check that console.log received a debug line containing `substring`.
      * SHARED-HTTP-CORE: the retry manager's neutral debug fallback is console.log. */
@@ -743,7 +743,7 @@ describe('RetryManager', () => {
       expect(fn).toHaveBeenCalledTimes(1); // Should not retry
     });
 
-    it('should retry HTTP 429 (Rate Limit) errors', async () => {
+    it('retries HTTP 429 for an idempotent operation', async () => {
       let attemptCount = 0;
       const fn = vi.fn(async () => {
         attemptCount++;
@@ -757,6 +757,7 @@ describe('RetryManager', () => {
 
       const result = await retryManager.execute(fn, {
         attempts: 3,
+        idempotent: true,
         initialDelay: 10,
       });
 
@@ -789,7 +790,7 @@ describe('RetryManager', () => {
       let attemptCount = 0;
       const fn = vi.fn(async () => {
         attemptCount++;
-        const error = new TitanError('Unknown error', 'UNKNOWN_CODE' as any);
+        const error = new TitanError({ code: 599, message: 'Unknown error' });
         if (attemptCount < 2) {
           throw error;
         }
@@ -828,7 +829,7 @@ describe('RetryManager', () => {
 
   describe('Circuit Breaker - Advanced', () => {
     let cbManager: RetryManager;
-    let stderrSpy: vi.SpyInstance;
+    let stderrSpy: MockInstance<typeof console.log>;
 
     /** Helper: check that console.log received a debug line containing `substring`.
      * SHARED-HTTP-CORE: the retry manager's neutral debug fallback is console.log. */
@@ -843,7 +844,6 @@ describe('RetryManager', () => {
       cbManager = new RetryManager({
         debug: true,
         circuitBreaker: {
-          enabled: true,
           threshold: 3,
           cooldownTime: 50,
           windowTime: 100,
@@ -1010,7 +1010,6 @@ describe('RetryManager', () => {
     it('should clean up old failures outside window time', async () => {
       const fastCbManager = new RetryManager({
         circuitBreaker: {
-          enabled: true,
           threshold: 3,
           cooldownTime: 10,
           windowTime: 30, // Very short window
@@ -1112,7 +1111,7 @@ describe('RetryManager', () => {
       expect(fn).toHaveBeenCalledTimes(3);
     });
 
-    it('retries never-reached (ECONNREFUSED) and explicit 429 regardless of idempotency', async () => {
+    it('distinguishes connection refusal from a 429 that may follow a write', async () => {
       const refused = vi.fn(async () => {
         throw err({ code: 'ECONNREFUSED' });
       });
@@ -1123,7 +1122,7 @@ describe('RetryManager', () => {
         throw err({ status: 429 });
       });
       await expect(gate().execute(tooMany, { attempts: 1, initialDelay: 1, jitter: 0 })).rejects.toThrow();
-      expect(tooMany).toHaveBeenCalledTimes(2);
+      expect(tooMany).toHaveBeenCalledTimes(1);
     });
 
     it('honors a custom shouldRetry, bypassing the gate', async () => {

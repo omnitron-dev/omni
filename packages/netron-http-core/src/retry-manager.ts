@@ -41,16 +41,10 @@ export interface RetryOptions {
   /** Factor for exponential backoff */
   factor?: number;
   /**
-   * NB-5: mark the operation idempotent (safe to execute more than once).
-   *
-   * The default retry condition only retries AMBIGUOUS failures — where the
-   * request may already have been processed server-side (connection reset /
-   * timeout, HTTP 5xx / 408) — when this is `true`, so a non-idempotent RPC
-   * (e.g. a mutation) can't be double-executed by an automatic retry. Failures
-   * that prove the request never reached the server (connection refused / DNS)
-   * and an explicit 429 are retried regardless. A custom `shouldRetry` bypasses
-   * this gate entirely. Default: `false`. (Kept in lockstep with the
-   * netron-browser RetryManager — NB-5.)
+   * Set to true only if repeating the operation after a possible commit is safe.
+   * The default policy requires this for resets, timeouts, HTTP 408, 429 and 5xx.
+   * Pre-connection failures such as DNS lookup failure can be retried either way.
+   * A custom shouldRetry takes responsibility for this decision. Defaults to false.
    */
   idempotent?: boolean;
 }
@@ -336,12 +330,12 @@ export class RetryManager extends EventEmitter {
     }
 
     if (error == null) return false;
-    // The transport status wins over a decoded body code, including one
-    // nested in a successful HTTP batch. Only a wire 429 rules out a write.
+    // A handler or post-invocation hook can return 429 after committing a write.
+    // Retry-After only controls timing. The transport status takes precedence
+    // over a decoded error code, including one nested in a successful batch.
     const status = error.responseStatus ?? error.status;
     if (status !== undefined) {
-      if (status === 429) return true;
-      if (status >= 500 || status === 408) return idempotent;
+      if (status >= 500 || status === 408 || status === 429) return idempotent;
       if (!idempotent || (status >= 400 && status < 500)) return false;
     }
 
@@ -360,15 +354,13 @@ export class RetryManager extends EventEmitter {
     // TitanError-based retry logic
     if (error instanceof TitanError) {
       switch (error.code) {
-        case ErrorCode.TOO_MANY_REQUESTS:
-          // Explicit rate-limit retry invitation — safe regardless of idempotency.
-          return true;
         case ErrorCode.INVALID_ARGUMENT:
         case ErrorCode.NOT_FOUND:
         case ErrorCode.UNAUTHORIZED:
         case ErrorCode.FORBIDDEN:
         case ErrorCode.CONFLICT:
           return false;
+        case ErrorCode.TOO_MANY_REQUESTS:
         case ErrorCode.SERVICE_UNAVAILABLE:
         case ErrorCode.REQUEST_TIMEOUT:
         case ErrorCode.INTERNAL_ERROR:

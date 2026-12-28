@@ -40,11 +40,12 @@ export default defineConfig({
     ],
     testTimeout: 120_000, // 2 minutes for Docker-based tests
     hookTimeout: 120_000,
-    maxConcurrency: process.env.TEST_DATABASE ? 1 : 3,
+    maxConcurrency: process.env['TEST_DATABASE'] ? 1 : 3,
     clearMocks: true,
     globalSetup: ['./globalSetup.ts'],
     setupFiles: ['./vitest.setup.ts'],
     alias: [
+      { find: /^@omnitron-dev\/netron-http-core$/, replacement: resolve(import.meta.dirname, '../netron-http-core/src/index.ts') },
       { find: /^@omnitron-dev\/netron-protocol$/, replacement: resolve(import.meta.dirname, '../netron-protocol/src/index.ts') },
       // Order matters — more specific paths first
       { find: /^@omnitron-dev\/testing\/titan$/, replacement: resolve(import.meta.dirname, '../testing/src/titan/index.ts') },

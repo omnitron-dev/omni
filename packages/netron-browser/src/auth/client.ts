@@ -253,7 +253,7 @@ export class AuthenticationClient {
     // undefined, cookie mode included, which is the only condition worth
     // testing.
     const token = this.extractTokenValue(result);
-    const refreshToken = result.metadata?.refreshToken as string | undefined;
+    const refreshToken = result.metadata?.['refreshToken'] as string | undefined;
 
     // Create or update session metadata
     const sameUser = this.state.context?.userId === result.context.userId;
@@ -273,8 +273,8 @@ export class AuthenticationClient {
       token,
       expiresAt: result.context.token?.expiresAt ? new Date(result.context.token.expiresAt) : undefined,
       refreshToken,
-      refreshTokenExpiresAt: result.metadata?.refreshTokenExpiresAt
-        ? new Date(result.metadata.refreshTokenExpiresAt as any)
+      refreshTokenExpiresAt: result.metadata?.['refreshTokenExpiresAt']
+        ? new Date(result.metadata['refreshTokenExpiresAt'] as any)
         : undefined,
       sessionMetadata,
     };
@@ -337,7 +337,7 @@ export class AuthenticationClient {
 
         // Include access token if requested
         if (config.includeToken !== false && this.state.token) {
-          headers.Authorization = `Bearer ${this.state.token}`;
+          headers['Authorization'] = `Bearer ${this.state.token}`;
         }
 
         const response = await fetch(config.endpoint, {
@@ -751,9 +751,9 @@ export class AuthenticationClient {
     // cookie mode the server sends NEITHER (the token is an HttpOnly cookie),
     // so this correctly returns undefined and the client relies on cookies.
     return (
-      (result.metadata?.accessToken as string | undefined) ??
-      (result.metadata?.token as string | undefined) ??
-      (result.context?.metadata?.token as string | undefined)
+      (result.metadata?.['accessToken'] as string | undefined) ??
+      (result.metadata?.['token'] as string | undefined) ??
+      (result.context?.metadata?.['token'] as string | undefined)
     );
   }
 

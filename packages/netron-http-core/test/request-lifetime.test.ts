@@ -193,7 +193,7 @@ describe('write ownership', () => {
         const q = new QueryBuilder(t, 'Catalog', cache, retry).method('save').dedupe('intent');
         if (mode !== 'dedupe') q.cache(100);
         if (mode === 'optimistic') q.optimistic(() => 'draft');
-        return q.retry({ attempts: 1, initialDelay: 2, jitter: 0, onRetry: () => q.cancel() });
+        return q.retry({ attempts: 1, idempotent: true, initialDelay: 2, jitter: 0, onRetry: () => q.cancel() });
       };
       const a = create().execute().catch(err => err.message);
       const b = shared && create().execute();
@@ -261,12 +261,12 @@ describe('shared retry policy', () => {
     vi.useFakeTimers();
     const manager = new RetryManager();
     const fn = vi.fn().mockRejectedValueOnce({ status: 429 }).mockResolvedValue('ok');
-    const result = manager.execute(fn, { attempts: 1, initialDelay: 999, maxDelay: 5, jitter: 0 });
+    const result = manager.execute(fn, { attempts: 1, idempotent: true, initialDelay: 999, maxDelay: 5, jitter: 0 });
     await vi.advanceTimersByTimeAsync(5);
     expect(fn).toHaveBeenCalledTimes(2);
     expect(await result).toBe('ok');
     const refuse = vi.fn().mockRejectedValue({ status: 429, headers: { 'Retry-After': '1' } });
-    await expect(manager.execute(refuse, { attempts: 2, maxDelay: 0 })).rejects.toMatchObject({ status: 429 });
+    await expect(manager.execute(refuse, { attempts: 2, idempotent: true, maxDelay: 0 })).rejects.toMatchObject({ status: 429 });
     await expect(manager.execute(refuse, { attempts: 2, attemptTimeout: 2 ** 31 })).rejects.toThrow(RangeError);
     expect(refuse).toHaveBeenCalledTimes(1);
   });
@@ -276,7 +276,7 @@ describe('shared retry policy', () => {
     const manager = new RetryManager();
     const run = (seconds: string) => {
       const fn = vi.fn().mockRejectedValueOnce({ status: 429, headers: { 'Retry-After': seconds } }).mockResolvedValue('ok');
-      const promise = manager.execute(fn, { attempts: 1, initialDelay: 10, jitter: 0 });
+      const promise = manager.execute(fn, { attempts: 1, idempotent: true, initialDelay: 10, jitter: 0 });
       return { promise, fn };
     };
     const a = run('3');
@@ -324,7 +324,7 @@ describe('retry admission', () => {
     const manager = new RetryManager();
     const error = new TitanError(decodeHttpError(status, { details: { retryAfter: 2 } }, { 'Retry-After': '3' }));
     const work = vi.fn().mockRejectedValueOnce(error).mockResolvedValue('ok');
-    const reply = manager.execute(work, { attempts: 1, initialDelay: 10, jitter: 0, idempotent: status === 503 });
+    const reply = manager.execute(work, { attempts: 1, initialDelay: 10, jitter: 0, idempotent: true });
     await vi.advanceTimersByTimeAsync(2999);
     expect(work).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);

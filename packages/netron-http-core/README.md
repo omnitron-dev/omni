@@ -41,7 +41,9 @@ For transport integrations, `getShared(key, fetcher, options, onEntry?, signal?)
 
 Positive `maxEntries` and `maxSizeBytes` limits apply together. Eviction follows write order. A single oversized response bypasses storage and removes an older value at its key without evicting unrelated entries. `getStats().sizeBytes` estimates retained payloads. It excludes keys, tags, timers, requests and runtime overhead. The estimate counts each object or backing store once per entry, with two bytes per UTF-16 code unit, eight per number, four per boolean or nullish value and a base of 16 per array or object. Entries cost at least one byte. The estimate is recorded at insertion with a byte limit, or on first measurement without one. In-place mutations are not remeasured.
 
-`attempts` counts additional tries. Only mark a method `idempotent` if repeating it after an ambiguous failure is safe. A custom `shouldRetry` owns that decision. The default policy distinguishes a refused connection or explicit HTTP 429 from a timeout or HTTP 5xx. It keeps the longer of the server retry windows and the local delay. If the server requires more than `maxDelay`, the original error is returned. Use structured-cloneable inputs for retries and periodic refreshes. Keep a separate circuit breaker for each failure domain.
+`attempts` counts additional tries. The default policy may retry a refused connection. Timeouts, connection resets, HTTP 408, 429 and 5xx require `idempotent: true`. A handler can return 429 after committing a write. Only opt in for safe reads or operations with repeatable effects, such as mutations with durable server-side deduplication by a stable operation ID. A custom `shouldRetry` takes responsibility for that decision.
+
+For eligible retries the client waits for the longer of the server retry windows and the local delay. If the server requires more than `maxDelay`, the original error is returned. Use structured-cloneable inputs for retries and periodic refreshes. Keep a separate circuit breaker for each failure domain.
 
 ## Documentation
 

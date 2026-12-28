@@ -3,7 +3,7 @@ import type { BuildRequest } from '../shared/dto/releases.js';
 import { readReleaseGraph } from './layout.js';
 import { validateProducerGates } from './origin.js';
 import type { ReleaseTestPlan } from './manifest.js';
-import { packageGateNames } from './package-gates.js';
+import { parsePackageGates } from './package-gates.js';
 import { packageGateSelection, prepareReleaseTests, readTestCatalog, validateTestSelection } from './test-selection.js';
 import { readLocalGit, releaseLocation, releaseWorkspaceDirectory } from './workspace-source.js';
 
@@ -43,7 +43,7 @@ export async function previewReleaseTests(projectPath: string, options: PreviewO
   const blob = (name: string) => git(['cat-file', 'blob', projectCommit + ':' + name]);
   const graph = readReleaseGraph(await blob(path.posix.join(workspace, 'pnpm-lock.yaml')));
   const manifest = JSON.parse(await blob(packageFile));
-  const scripts = packageGateNames(manifest, available.has(runner));
+  const scripts = parsePackageGates(manifest, available.has(runner))?.names;
   if (!scripts && !available.has(runner)) throw Error('No release gate definition at ' + projectCommit);
   const catalog = manifest.omnitron?.release?.testSelection;
   const shallow = await git(['rev-parse', '--is-shallow-repository']) === 'true';

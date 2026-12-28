@@ -8,12 +8,12 @@ describe('declared package release gates', () => {
   let root: string;
   beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'package-gates-')); });
   afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
-  const write = (gates: unknown) => fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({
-    scripts: { build: 'tsc', 'test:unit': 'vitest run' }, omnitron: { release: { gates } },
+  const write = (gates: unknown, gateTimeoutMinutes?: unknown) => fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({
+    scripts: { build: 'tsc', 'test:unit': 'vitest run' }, omnitron: { release: { gates, gateTimeoutMinutes } },
   }));
   it('preserves script order and rejects conflicting authorities', () => {
     write(['test:unit', 'build']);
-    expect(readPackageGates(root)).toEqual(['test:unit', 'build']);
+    expect(readPackageGates(root)?.names).toEqual(['test:unit', 'build']);
     fs.mkdirSync(path.join(root, 'scripts'));
     fs.writeFileSync(path.join(root, 'scripts/gates.mjs'), '');
     expect(() => readPackageGates(root)).toThrow(/Choose one/);
@@ -22,6 +22,26 @@ describe('declared package release gates', () => {
   });
   it.each([[], ['missing'], ['build','build'], ['--if-present'], ['../build'], ['build; true'], ['__proto__']])('rejects invalid declarations', (...gates) => {
     write(gates); expect(() => readPackageGates(root)).toThrow();
+  });
+  it('uses the committed limit by name after selection and records what the runner received', async () => {
+    write(['test:unit', 'build'], { build: 300 });
+    const policy = readPackageGates(root)!;
+    const observed: number[] = [];
+    const gates = await runPackageGates(['build', 'test:unit'], async (_, index, ms) => {
+      observed.push(ms);
+      return { code: 0, timedOut: index === 0 };
+    }, undefined, policy.timeoutMs);
+    expect(observed).toEqual([18_000_000, 7_200_000]);
+    expect(gates.map(gate => gate.timeoutMs)).toEqual(observed);
+    expect(gates.map(gate => gate.status)).toEqual(['timed-out', 'passed']);
+  });
+  it('rejects unbound, misspelled and unbounded deadlines before running any script', () => {
+    for (const value of [null, [], true, 5, { typo: 1 }, ...[0, -1, 0.5, '5', null, 1441].map(build => ({ build }))]) {
+      write(['build'], value);
+      expect(() => readPackageGates(root)).toThrow(/gateTimeoutMinutes/);
+    }
+    write(undefined, { build: 5 });
+    expect(() => readPackageGates(root)).toThrow(/requires package/);
   });
   it('keeps killed, timed-out and never-started work separate from success', async () => {
     const states = await runPackageGates(['build','unit','integration','bundle'], async (_name, index) => ({

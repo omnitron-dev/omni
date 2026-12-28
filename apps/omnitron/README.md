@@ -341,6 +341,13 @@ equivalence under this rule. Check the two Git histories separately.
 
 ### Follow the build
 
+For package scripts listed in `omnitron.release.gates`, commit an optional
+`omnitron.release.gateTimeoutMinutes` map in the same package.json. For instance,
+`{"build": 300}` gives the build script five hours. Other scripts keep 120 minutes.
+Preview and execution reject unknown names and values outside 1–1440 whole minutes.
+Each package outcome records its effective `timeoutMs`. Required checks, cancellation
+and the independent `scripts/gates.mjs` runner keep their existing rules.
+
 To watch a build on this controller, submit `omnitron release build <project> --for <stack> --detach`.
 For an enrolled Linux issuer with the project registered there, submit its pinned revisions to the controller.
 

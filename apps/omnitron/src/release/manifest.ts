@@ -136,6 +136,8 @@ export interface ReleaseArtifact {
  */
 export interface GateOutcome {
   readonly name: string;
+  /** Deadline taken from the committed script policy, in milliseconds. */
+  readonly timeoutMs?: number;
   /**
    * `killed` is the machine as well: a signal from outside — the OS
    * reclaiming memory — ended the gate before it answered. `gates.mjs`

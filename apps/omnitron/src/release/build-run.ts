@@ -715,7 +715,8 @@ async function buildRelease(
   if (testPlan) say(`Tests ${mode}: ${testPlan.selected.length} gates selected, ${testPlan.omitted.length} omitted` +
     (testPlan.base ? ' from ' + testPlan.base : ''), 49, { testPlan });
   const loadAtGateStart = os.loadavg() as [number, number, number];
-  const declaredGates = readPackageGates(plan.projectDir);
+  const gatePolicy = readPackageGates(plan.projectDir);
+  const declaredGates = gatePolicy?.names;
   const packageGates = declaredGates && testPlan ? packageGateSelection(declaredGates, testPlan) : declaredGates;
   let gates: GateOutcome[];
   if (options.skipGates) {
@@ -723,12 +724,12 @@ async function buildRelease(
     say('gates skipped — recorded as not-run', 80, { gates });
   } else if (packageGates) {
     say('running the workspace release gates', 50);
-    gates = await runPackageGates(packageGates, (name, index) => {
-      say(`Gate ${index + 1} of ${packageGates.length}: ${name}`, 50 + Math.floor(30 * index / packageGates.length));
+    gates = await runPackageGates(packageGates, (name, index, timeoutMs) => {
+      say(`Gate ${index + 1} of ${packageGates.length}: ${name} (${timeoutMs / MINUTE} min limit)`, 50 + Math.floor(30 * index / packageGates.length));
       return step('pnpm', ['run', name], {
-        cwd: plan.projectDir, logFile: path.join(logs, 'gate-' + index + '-' + name.replaceAll(':','_') + '.log'), timeoutMs: 120 * MINUTE,
+        cwd: plan.projectDir, logFile: path.join(logs, 'gate-' + index + '-' + name.replaceAll(':','_') + '.log'), timeoutMs,
       });
-    }, signal);
+    }, signal, gatePolicy?.timeoutMs);
     say(`gates: ${gates.filter(g => g.status === 'passed').length} of ${gates.length} passed`, 80, { gates });
   } else if (!fs.existsSync(path.join(plan.projectDir, 'scripts', 'gates.mjs'))) {
     gates = [{ name: 'gates', status: 'not-run', detail: `scripts/gates.mjs does not exist at ${projectSha.slice(0, 8)}` }];

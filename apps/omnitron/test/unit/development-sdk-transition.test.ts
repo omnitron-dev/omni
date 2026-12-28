@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { getEventListeners } from 'node:events';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { prepareSdkTransition, checkPreparedSdkTransition, readPreparedSdkTransition, beginSdkTransition, finishSdkTransition,
   recoverSdkTransition, sdkTransitionStatus, acknowledgeSdkLaunch, fenceSdkLaunch, saveSdkBuildCheckpoint, sdkAdoptionTransition,
@@ -546,9 +547,113 @@ it('retains the existing depth-first digest for small, empty and streamed files'
   expect(transition.proof.entries[0]?.before.digest).toBe(digest(JSON.stringify(rows)));
 });
 
+it('keeps the SDK tree digest byte-compatible across chunk boundaries, modes and verbatim links', async () => {
+  const digest = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
+  const large = Buffer.alloc(1024 * 1024 + 17, 0x5a);
+  large.fill(0x89, 1024 * 1024);
+  const exact = large.subarray(0, 1024 * 1024);
+  const native = 'old native bytes';
+  await fs.chmod(modules, 0o700);
+  await fs.chmod(path.join(modules, '.bin'), 0o700);
+  await fs.mkdir(path.join(modules, '.pnpm'), { mode: 0o700 });
+  await fs.chmod(path.join(modules, 'native.node'), 0o600);
+  await fs.writeFile(path.join(modules, '.bin/empty'), '', { mode: 0o600 });
+  await fs.writeFile(path.join(modules, '.bin-extra'), exact, { mode: 0o600 });
+  await fs.writeFile(path.join(modules, 'large.node'), large, { mode: 0o600 });
+  await fs.chmod(path.join(modules, 'large.node'), 0o755);
+  await fs.symlink('./native.node', path.join(modules, 'alias'));
+  const rows = [
+    ['', 'directory', 0o700], ['.bin', 'directory', 0o700],
+    [path.join('.bin', 'empty'), 'file', 0o600, 0, digest('')],
+    [path.join('.bin', 'tool'), 'link', '../../../../source/dist/tool'],
+    ['.bin-extra', 'file', 0o600, exact.length, digest(exact)],
+    ['.pnpm', 'directory', 0o700],
+    ['alias', 'link', './native.node'],
+    ['large.node', 'file', 0o755, large.length, digest(large)],
+    ['native.node', 'file', 0o600, native.length, digest(native)],
+  ];
+  const expected = { digest: digest(JSON.stringify(rows)), bytes: large.length + exact.length + native.length, absent: false };
+  const transition = await prepare();
+  expect(transition.proof.entries[1]?.before).toEqual(expected);
+  await beginSdkTransition(transition);
+  await finishSdkTransition(transition, true);
+  const verify = () => verifySdkInstallation(root, transition.journal.id);
+  await verify();
+  large[large.length - 1] = 0x8a;
+  await fs.writeFile(path.join(modules, 'large.node'), large);
+  await expect(verify()).rejects.toThrow('installed SDK tree');
+});
+
+it.each(['retarget', 'replace'])('rejects SDK module link drift even for equivalent contents (%s)', async change => {
+  const alias = path.join(modules, 'alias');
+  await fs.mkdir(path.join(modules, '.pnpm'));
+  await fs.symlink('./native.node', alias);
+  const transition = await prepare();
+  await fs.unlink(alias);
+  if (change === 'retarget') await fs.symlink('native.node', alias);
+  else await fs.copyFile(path.join(modules, 'native.node'), alias);
+  await expect(beginSdkTransition(transition)).rejects.toThrow('files changed');
+  expect(await fs.readFile(alias, 'utf8')).toBe('old native bytes');
+  expect((await sdkTransitionStatus(root))?.phase).toBe('prepared');
+});
+
+it('rejects substitution of the measured root between inventory and worker admission', async () => {
+  await fs.mkdir(path.join(modules, '.pnpm'));
+  const original = modules + '-original';
+  const opendir = fs.opendir;
+  vi.spyOn(fs, 'opendir').mockImplementation(async (file, options) => {
+    if (file === modules) {
+      await fs.rename(modules, original);
+      await fs.symlink(original, modules);
+    }
+    return opendir(file, options);
+  });
+  await expect(prepare()).rejects.toThrow('SDK directory changed before measurement');
+  expect(await sdkTransitionStatus(root)).toBeNull();
+  expect(await fs.readlink(modules)).toBe(original);
+  expect(await fs.readFile(path.join(original, 'native.node'), 'utf8')).toBe('old native bytes');
+});
+
+it('cancels an admitted node_modules scan without retaining files, listeners or an installation receipt', async () => {
+  await fs.mkdir(path.join(modules, '.pnpm'));
+  const controller = new AbortController(), { signal } = controller;
+  const reason = Error('SDK measurement cancelled');
+  const listen = signal.addEventListener.bind(signal);
+  // Cancel after the scan subscribes, without a timing race against the file system.
+  vi.spyOn(signal, 'addEventListener').mockImplementationOnce((...args) => {
+    listen(...args);
+    queueMicrotask(() => controller.abort(reason));
+  });
+  const cp = vi.spyOn(fs, 'cp');
+  const scan = () => prepareSdkTransition({ root, source, paths: [modules], guards: [], signal });
+  await expect(scan()).rejects.toBe(reason);
+  await expect(scan()).rejects.toBe(reason);
+  expect(cp).not.toHaveBeenCalled();
+  expect(getEventListeners(signal, 'abort')).toHaveLength(0);
+  expect(await sdkTransitionStatus(root)).toBeNull();
+  expect(await present(path.join(cache, 'sdk-transitions'))).toBe(false);
+});
+
+it('bounds simultaneous SDK tree measurements and releases each subscription before returning', async () => {
+  const trees = Array.from({ length: 9 }, (_, i) => path.join(source, 'pkg-' + i, 'node_modules'));
+  await Promise.all(trees.map(tree => fs.mkdir(path.join(tree, '.pnpm'), { recursive: true })));
+  const { signal } = new AbortController();
+  const listen = signal.addEventListener.bind(signal);
+  let peak = 0;
+  vi.spyOn(signal, 'addEventListener').mockImplementation((...args) => {
+    listen(...args);
+    peak = Math.max(peak, getEventListeners(signal, 'abort').length);
+  });
+  // Guard verification allows more concurrent paths than the tree worker limit.
+  await prepareSdkTransition({ root, source, paths: [output], guards: trees, signal });
+  expect(peak).toBeGreaterThan(1);
+  expect(peak).toBeLessThanOrEqual(4);
+  expect(getEventListeners(signal, 'abort')).toHaveLength(0);
+});
+
 it('bounds parallel file readers and closes every descriptor before completing', async () => {
-  for (let index = 0; index < 48; index++)
-    await fs.writeFile(path.join(output, `part-${index}`), Buffer.alloc(2048, index));
+  const files = Array.from({ length: 48 }, (_, index) => path.join(source, `part-${index}`));
+  for (const [index, file] of files.entries()) await fs.writeFile(file, Buffer.alloc(2048, index));
   const open = fs.open;
   let active = 0, peak = 0;
   vi.spyOn(fs, 'open').mockImplementation(async (...args: Parameters<typeof fs.open>) => {
@@ -558,7 +663,7 @@ it('bounds parallel file readers and closes every descriptor before completing',
     handle.close = async () => { try { await close(); } finally { active--; } };
     return handle;
   });
-  await prepare();
+  await prepareSdkTransition({ root, source, paths: [output], guards: files });
   expect(peak).toBeGreaterThan(1);
   expect(peak).toBeLessThanOrEqual(16);
   expect(active).toBe(0);

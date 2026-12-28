@@ -6,7 +6,9 @@ import path from 'node:path';
 import os from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { Worker } from 'node:worker_threads';
 import { pLimit } from '@omnitron-dev/common';
+import { measureEntry } from './sdk-measure.js';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const inside = (root, file) => file === root || file.startsWith(root + path.sep);
@@ -17,8 +19,8 @@ const identity = value => ({ device: String(value.dev), inode: String(value.ino)
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 const TREE_CONCURRENCY = 4;
 const FILE_CONCURRENCY = 16;
-const readFile = pLimit(FILE_CONCURRENCY);
-const SMALL_FILE_BYTES = 256n * 1024n;
+const measureFile = pLimit(FILE_CONCURRENCY);
+const measureTree = pLimit(TREE_CONCURRENCY);
 
 // Drain every admitted operation before reporting a failure. The caller may
 // remove its private staging directory only after all writers have finished.
@@ -68,56 +70,50 @@ async function physical(directory) {
   if (await fs.realpath(directory) !== directory || !(await fs.lstat(directory)).isDirectory())
     throw Error('SDK transition requires a physical directory: ' + directory);
 }
-async function measure(file, signal) {
-  const rows = [], pending = []; let bytes = 0, failure;
-  async function drain() {
-    await Promise.all(pending.splice(0));
-    if (failure) throw failure;
-  }
-  const unchanged = (before, after) => ['dev', 'ino', 'mode', 'size', 'mtimeNs', 'ctimeNs'].every(key => before[key] === after[key]);
-  async function visit(current, relative) {
+// Pay worker startup only for nontrivial trees, including retained copies
+// whose original directory names have been replaced by numeric indices.
+async function needsWorker(file, signal) {
+  let count = 0;
+  for await (const entry of await fs.opendir(file)) {
     signal?.throwIfAborted();
-    const before = await stat(current);
-    if (!before) { rows.push([relative, 'absent']); return; }
-    const mode = Number(before.mode) & 0o7777;
-    if (before.isSymbolicLink()) rows.push([relative, 'link', await fs.readlink(current)]);
-    else if (before.isDirectory()) {
-      rows.push([relative, 'directory', mode]);
-      for (const name of (await fs.readdir(current)).sort()) await visit(path.join(current, name), path.join(relative, name));
-    } else if (before.isFile()) {
-      // Reserve depth-first order before asynchronous reads. Existing snapshot
-      // digests remain identical regardless of filesystem completion order.
-      const index = rows.length; rows.push(null);
-      pending.push(readFile(async () => {
-        signal?.throwIfAborted();
-        const fd = await fs.open(current, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-        try {
-          if (!unchanged(before, await fd.stat({ bigint: true }))) throw Error('SDK file changed while opening: ' + current);
-          const digest = createHash('sha256'); let length = 0;
-          if (before.size <= SMALL_FILE_BYTES) {
-            const buffer = Buffer.allocUnsafe(Number(before.size));
-            while (length < buffer.length) {
-              const { bytesRead } = await fd.read(buffer, length, buffer.length - length, null);
-              if (!bytesRead) break;
-              length += bytesRead;
-            }
-            digest.update(buffer.subarray(0, length));
-          } else {
-            for await (const chunk of fd.createReadStream({ autoClose: false, highWaterMark: 1024 * 1024,
-              end: Number(before.size) - 1 })) { signal?.throwIfAborted(); digest.update(chunk); length += chunk.length; }
-          }
-          if (BigInt(length) !== before.size || !unchanged(before, await fd.stat({ bigint: true })) ||
-              !unchanged(before, await fs.lstat(current, { bigint: true })))
-            throw Error('SDK file changed while measuring: ' + current);
-          rows[index] = [relative, 'file', mode, Number(before.size), digest.digest('hex')]; bytes += Number(before.size);
-        } finally { await fd.close(); }
-      }).catch(error => { failure ??= error; }));
-      // Bound both open descriptors and queued work, including a very wide tree.
-      if (pending.length >= 32) await drain();
-    } else throw Error('Unsupported SDK transition entry: ' + current);
+    if (++count >= 8 || entry.isDirectory() && entry.name !== '.bin') return true;
   }
-  try { await visit(file, ''); } finally { await drain(); }
-  return { digest: hash(JSON.stringify(rows)), bytes, absent: rows[0][1] === 'absent' };
+  return false;
+}
+
+const measureWorker = new URL('./sdk-measure.js', import.meta.url);
+async function measure(file, signal) {
+  signal?.throwIfAborted();
+  const before = await stat(file);
+  if (!before?.isDirectory() || !await needsWorker(file, signal))
+    return measureFile(() => measureEntry(file, before, signal));
+  return measureTree(async () => {
+    signal?.throwIfAborted();
+    const shared = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+    const abort = () => Atomics.store(shared, 0, 1);
+    const worker = new Worker(measureWorker, {
+      workerData: { kind: 'sdk-measure', file, shared, before }, execArgv: [],
+    });
+    let result, failure;
+    const exited = new Promise(resolve => {
+      worker.once('message', value => { result = value; });
+      worker.once('error', error => { failure = error; });
+      worker.once('exit', resolve);
+    });
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) abort();
+    try {
+      // A result or error can arrive before the worker has dropped all
+      // handles. Keep the concurrency slot until it has actually exited.
+      const code = await exited;
+      signal?.throwIfAborted();
+      if (failure) throw failure;
+      if (code !== 0 || !result) throw Error('SDK measurement stopped without a result: ' + file);
+      return result;
+    } finally {
+      signal?.removeEventListener('abort', abort);
+    }
+  });
 }
 async function space(directory, bytes) {
   const available = await fs.statfs(directory);

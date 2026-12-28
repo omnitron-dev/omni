@@ -200,6 +200,7 @@
     "OWNER-ACCESS-RECOVERY.md",
     "bin/sdk.js",
     "bin/sdk-transition.js",
+    "bin/sdk-measure.js",
     "bin/sdk-operation.js",
     "bin/sdk-operation.d.ts",
     "bin/sdk.d.ts",

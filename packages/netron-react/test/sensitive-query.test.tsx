@@ -59,6 +59,72 @@ function tree({ count = 1, extra = false, enabled = true, scope = 'first' } = {}
 }
 
 const reply = async (i: number, data: string) => act(async () => { calls[i]!.reply(data); });
+
+it('retires pending reads once per access signal and preserves each observer projection', async () => {
+  const views: QueryResult<string>[] = [];
+  function Watch({ id }: { id: number }) {
+    const result = useSensitiveQuery<string>({
+      queryKey, staleTime: Infinity, select: data => data + id,
+      queryFn: ({ signal }) => new Promise(resolve => calls.push({ signal, reply: resolve })),
+    });
+    views[id] = result;
+    return <output>{result.data ?? '-'}</output>;
+  }
+  const view = render(
+    <MultiBackendProvider client={client} cacheScope="first" autoConnect={false}>
+      <Ordinary /><Watch id={0} /><Watch id={1} />
+    </MultiBackendProvider>,
+  );
+  expect(calls).toHaveLength(1);
+  let refresh!: Promise<QueryResult<string>[]>;
+  act(() => { refresh = Promise.all(views.map(observer => observer.refetch())); });
+  expect(calls).toHaveLength(2);
+  expect(calls[0]!.signal.aborted).toBe(true);
+  await reply(1, 'new');
+  expect((await refresh).map(query => query.data)).toEqual(['new0', 'new1']);
+  await reply(0, 'old');
+  expect(view.container.textContent).toBe('ordinarynew0new1');
+  act(() => {
+    refresh = Promise.all(views.map(observer => observer.refetch()));
+    expect(view.container.textContent).toBe('ordinary--');
+  });
+  expect(calls).toHaveLength(3);
+  await reply(2, 'fresh');
+  await refresh;
+  expect(view.container.textContent).toBe('ordinaryfresh0fresh1');
+  let single!: Promise<QueryResult<string>>;
+  act(() => { single = views[0]!.refetch(); });
+  expect(views.map(observer => observer.status)).toEqual(['loading', 'loading']);
+  await reply(3, 'last');
+  await single;
+  expect(view.container.textContent).toBe('ordinarylast0last1');
+  expect(regular).toHaveBeenCalledTimes(1);
+});
+
+it('removes data before an explicit refresh and does not restore it after a missing resource', async () => {
+  const missing = Object.assign(new Error('missing'), { status: 404 });
+  const read = vi.fn().mockResolvedValueOnce('first').mockRejectedValueOnce(missing);
+  function Watch() {
+    latest = useSensitiveQuery<string>({ queryKey, queryFn: read, staleTime: Infinity });
+    return <output>{latest.data ?? '-'}</output>;
+  }
+  const view = render(
+    <MultiBackendProvider client={client} cacheScope="first" autoConnect={false}>
+      <Watch /><Watch />
+    </MultiBackendProvider>,
+  );
+  await act(async () => {});
+  expect(view.container.textContent).toBe('firstfirst');
+  await act(async () => {
+    const task = latest.refetch();
+    expect(view.container.textContent).toBe('--');
+    const next = await task;
+    expect(next.data).toBeUndefined();
+    expect(next.error).toBe(missing);
+  });
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(view.container.textContent).toBe('--');
+});
 function visibility(show: boolean) {
   visible = show;
   document.dispatchEvent(new Event('visibilitychange'));

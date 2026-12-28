@@ -67,9 +67,13 @@ function Summary({ account, sessionActive }: { account: string; sessionActive: (
 }
 ```
 
-The hook returns an idle result during server rendering, while disabled and while the page is hidden. On `pagehide` or a hidden `visibilitychange` it clears the mounted view synchronously, removes its private cache entries and signals cancellation. A late reply cannot repopulate them. The first visible return through `pageshow`, `visibilitychange` or focus starts one read per active provider cache and key, even with infinite freshness. Subsequent events in that same return do nothing. Focus alone on an already visible page does not trigger a refresh.
+The hook returns an idle result during server rendering, while disabled and while the page is hidden. On `pagehide` or a hidden `visibilitychange` it clears the mounted view synchronously, removes its private cache entries and signals cancellation. A late reply cannot repopulate them. After `pagehide`, reads wait for `pageshow` even if a focus event arrives first.
 
-Observers share the provider's concurrency budget. Sensitive results stay separate from ordinary entries with the same public key, are excluded from dehydration and expire when their last observer leaves. Use `refetch()` for a manual refresh. This hook has no polling, automatic query retries, placeholder data or mutation replay.
+Set `clearOnWindowBlur: true` to require window focus as well as visibility. This also clears a visible window when someone switches to another window. The default policy keeps visible data on blur. Each policy has its own private entry. Use the same policy for all views of one resource. When a view becomes eligible again, the first event starts one fresh read per cache, policy and key regardless of `staleTime`. Additional focus and visibility events in the same return share it.
+
+Call `refetch()` from a refresh action or an access-change event to withdraw the current private result from all its observers and cancel the previous request before reading again. Synchronous calls for the same entry in one notification share the replacement while retaining each observer's own `select` projection. A failed refresh leaves the result empty. To remove every variant of a key without starting a read, use `client.getQueryCache().remove(queryKey)`.
+
+Observers share the provider's concurrency budget. Sensitive results stay separate from ordinary entries with the same public key, are excluded from dehydration and expire when their last observer leaves. This hook has no polling, automatic query retries, placeholder data or mutation replay.
 
 Use a synchronous, side-effect-free `isSessionActive` guard to check current access before dispatch and at completion. Pass `enabled={false}` through the options when a view loses access. On a session or permission change, also rotate `cacheScope` or call `resetQueryScope()` as described below. Keep the key specific to the resource and all result-affecting arguments. Forward `signal` to the transport and keep sensitive values out of other state and server snapshots.
 
@@ -83,7 +87,7 @@ A later `setQueryData` or invalidation supersedes an unfinished read for the aff
 
 ### Access changes during a read
 
-After the transport finishes any token refresh, a final 401 or 403 clears both forms of the exact query key, including retained pages and cursors. Observers also drop any copy they were showing through `keepPreviousData`. A transient outage can leave the last successful response visible. If access was already refused, a later outage keeps the result empty.
+After the transport finishes any token refresh, a final 401 or 403 clears all forms of the exact query key, including retained pages and cursors. Observers also drop any copy they were showing through `keepPreviousData`. A transient outage can leave the last successful ordinary response visible. If access was already refused, a later outage keeps the result empty.
 
 When the server sends an access-revoked event before the next read, mark the affected key immediately.
 
@@ -93,6 +97,8 @@ client.getQueryCache().setError(key, { code: 'FORBIDDEN' });
 ```
 
 The cache cancels pending reads for this key. A late response cannot repopulate it. While the refusal is cached, observers ignore `initialData` and `placeholderData` until a successful read or an explicit data write for that shape. Refetch after access is granted again. Include the workspace and user scope in query keys, handle related keys such as listings separately and replace the provider on a session change. Keep private data out of placeholders and server snapshots from older sessions.
+
+With the same public key, `cache.remove(key)` clears regular, infinite and sensitive entries together. `cache.invalidate(key)` keeps their last results visible and marks them stale. Both operations detach every old request for that key before invoking abort listeners, so an immediate replacement starts fresh. An explicit access refusal through `cache.setError(key, error)` or a final 401/403 from any variant withdraws all three. For other failures, including 404, only the failed sensitive read drops its previous value. Hiding a sensitive view leaves ordinary reads alone.
 
 Both clients support `removeQueries(filters)` and `clear()`. Removing results resets mounted observers to idle and keeps them subscribed to later writes. An enabled Suspense query with no data can start a fresh read during render. Clearing the caches also removes mutation records. It does not disconnect the transport or roll back a mutation on the server.
 

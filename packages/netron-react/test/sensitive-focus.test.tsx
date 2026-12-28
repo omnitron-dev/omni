@@ -1,0 +1,158 @@
+import { StrictMode } from 'react';
+import { act, cleanup, render } from '@testing-library/react';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { MultiBackendClient } from '@omnitron-dev/netron-browser';
+import { MultiBackendProvider, useSensitiveQuery } from '../src/index.js';
+
+let client: MultiBackendClient;
+let visible: boolean;
+const reads: { signal: AbortSignal; resolve: (value: string) => void }[] = [];
+
+beforeEach(() => {
+  reads.length = 0;
+  visible = true;
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  vi.spyOn(document, 'hidden', 'get').mockImplementation(() => !visible);
+  vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visible ? 'visible' : 'hidden');
+  client = new MultiBackendClient({ baseUrl: 'https://example.invalid', backends: { site: { path: '/' } } });
+});
+
+afterEach(async () => {
+  cleanup();
+  await client.destroy();
+  vi.restoreAllMocks();
+});
+
+function Reader({ strict }: { strict: boolean }) {
+  const result = useSensitiveQuery<string>({
+    queryKey: ['seat'],
+    ...(strict ? { clearOnWindowBlur: true } : {}),
+    staleTime: Infinity,
+    queryFn: ({ signal }) => new Promise(resolve => reads.push({ signal, resolve })),
+  });
+  return <output>{result.data ?? '-'}</output>;
+}
+
+function mount(strict = true) {
+  return render(
+    <StrictMode>
+      <MultiBackendProvider client={client} autoConnect={false}>
+        <Reader strict={strict} />
+        <Reader strict={strict} />
+      </MultiBackendProvider>
+    </StrictMode>
+  ).container;
+}
+
+function focusWindow(focused: boolean) {
+  vi.mocked(document.hasFocus).mockReturnValue(focused);
+  window.dispatchEvent(new Event(focused ? 'focus' : 'blur'));
+}
+
+function visibility(show: boolean) {
+  visible = show;
+  document.dispatchEvent(new Event('visibilitychange'));
+}
+
+function pageShow() {
+  window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+}
+
+it('clears both readers before blur returns and reads once per focused lifetime', async () => {
+  const dom = mount();
+  expect(reads).toHaveLength(1);
+  await act(async () => { reads[0]!.resolve('old'); });
+  expect(dom.textContent).toBe('oldold');
+  act(() => {
+    focusWindow(false);
+    expect(dom.textContent).toBe('--');
+  });
+  await act(async () => { focusWindow(true); });
+  expect(reads).toHaveLength(2);
+  expect(dom.textContent).toBe('--');
+  await act(async () => { reads[1]!.resolve('new'); });
+  await act(async () => { pageShow(); visibility(true); focusWindow(true); });
+  expect(dom.textContent).toBe('newnew');
+  expect(reads).toHaveLength(2);
+});
+
+it.each(['focus', 'visibility'])('requires both visibility and focus when %s returns first', async (first) => {
+  const dom = mount();
+  act(() => {
+    focusWindow(false);
+    expect(reads[0]!.signal.aborted).toBe(true);
+    visibility(false);
+  });
+  await act(async () => {
+    if (first === 'focus') focusWindow(true);
+    else visibility(true);
+    pageShow();
+  });
+  expect(reads).toHaveLength(1);
+  await act(async () => {
+    if (first === 'focus') visibility(true);
+    else focusWindow(true);
+  });
+  expect(reads).toHaveLength(2);
+  await act(async () => { reads[1]!.resolve('current'); });
+  await act(async () => { reads[0]!.resolve('obsolete'); });
+  expect(dom.textContent).toBe('currentcurrent');
+});
+
+it('leaves pending reads and rendered results alone on window blur by default', async () => {
+  const dom = mount(false);
+  act(() => { focusWindow(false); });
+  expect(reads[0]!.signal.aborted).toBe(false);
+  await act(async () => { reads[0]!.resolve('kept'); });
+  await act(async () => { focusWindow(true); focusWindow(false); });
+  expect(dom.textContent).toBe('keptkept');
+  expect(reads).toHaveLength(1);
+});
+
+it('does not read a visible page that starts unfocused until its first focus', async () => {
+  vi.mocked(document.hasFocus).mockReturnValue(false);
+  const dom = mount();
+  await act(async () => { pageShow(); visibility(true); });
+  expect(dom.textContent).toBe('--');
+  expect(reads).toHaveLength(0);
+  await act(async () => { focusWindow(true); });
+  expect(reads).toHaveLength(1);
+  await act(async () => { reads[0]!.resolve('first'); });
+  expect(dom.textContent).toBe('firstfirst');
+});
+
+it('does not reopen a suspended but visible page on focus before pageshow', async () => {
+  const dom = mount();
+  await act(async () => { reads[0]!.resolve('private'); });
+  expect(document.hidden).toBe(false);
+  act(() => {
+    window.dispatchEvent(Object.assign(new Event('pagehide'), { persisted: true }));
+    expect(dom.textContent).toBe('--');
+  });
+  await act(async () => { focusWindow(false); focusWindow(true); visibility(true); });
+  expect(dom.textContent).toBe('--');
+  expect(reads).toHaveLength(1);
+  await act(async () => { pageShow(); });
+  expect(reads).toHaveLength(2);
+  await act(async () => { reads[1]!.resolve('fresh'); });
+  expect(dom.textContent).toBe('freshfresh');
+});
+
+it('separates readers of the same key with different window-focus policies', async () => {
+  const { container } = render(
+    <MultiBackendProvider client={client} autoConnect={false}>
+      <Reader strict={false} />
+      <Reader strict />
+    </MultiBackendProvider>
+  );
+  expect(reads).toHaveLength(2);
+  act(() => { focusWindow(false); });
+  const active = reads.filter(({ signal }) => !signal.aborted);
+  expect(active).toHaveLength(1);
+  await act(async () => { active[0]!.resolve('visible'); });
+  expect(container.textContent).toBe('visible-');
+  await act(async () => { focusWindow(true); });
+  expect(reads).toHaveLength(3);
+  await act(async () => { reads[2]!.resolve('focused'); });
+  expect(container.textContent).toBe('visiblefocused');
+});

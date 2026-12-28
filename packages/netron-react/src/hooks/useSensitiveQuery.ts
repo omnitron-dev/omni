@@ -12,52 +12,88 @@ export type SensitiveQueryOptions<TData = unknown, TError = NetronError> = Pick<
 > & {
   /** Synchronous guard for the current session. Update cacheScope when the principal or grants change. */
   isSessionActive?: () => boolean;
+  /** Also withdraw on window blur, even if the tab is still visible. */
+  clearOnWindowBlur?: boolean;
 };
 
 type Listener = (closedGeneration?: number) => void;
-const readers = new Set<Listener>();
-let generation = 1;
 const serverSnapshot = () => 0;
 const hidden = () => document.hidden || document.visibilityState === 'hidden';
-const snapshot = () => readers.size === 0 && hidden() ? 0 : generation;
+let nextGeneration = 0;
 
-function closePage() {
-  if (!generation) return;
-  const closed = generation;
-  generation = 0;
-  // A page may be frozen before a normal React update can commit.
-  flushSync(() => { for (const reader of [...readers]) reader(closed); });
-}
+// All readers of the same policy share one listener set. A stricter reader
+// must never join a still-visible read that survived losing window focus.
+function pageLifetime(requireFocus: boolean) {
+  const readers = new Set<Listener>();
+  let generation = ++nextGeneration;
+  let suspended = false;
+  let blurred = false;
+  const blocked = () => suspended || hidden() ||
+    (requireFocus && (readers.size ? blurred : !document.hasFocus()));
+  const snapshot = () => readers.size === 0 && blocked() ? 0 : generation;
 
-let nextGeneration = 1;
-function openPage() {
-  if (generation || hidden()) return;
-  generation = ++nextGeneration;
-  for (const reader of [...readers]) reader();
-}
-
-function visibilityChanged() {
-  if (hidden()) closePage();
-  else openPage();
-}
-
-function observePage(reader: Listener) {
-  if (!readers.size) {
-    generation = hidden() ? 0 : nextGeneration;
-    window.addEventListener('pagehide', closePage);
-    window.addEventListener('pageshow', openPage);
-    window.addEventListener('focus', openPage);
-    document.addEventListener('visibilitychange', visibilityChanged);
+  function update() {
+    if (blocked()) {
+      if (!generation) return;
+      const closed = generation;
+      generation = 0;
+      // A page may freeze before a normal React update can commit.
+      flushSync(() => { for (const reader of [...readers]) reader(closed); });
+    } else if (!generation) {
+      generation = ++nextGeneration;
+      for (const reader of [...readers]) reader();
+    }
   }
-  readers.add(reader);
-  return () => {
-    readers.delete(reader);
-    if (readers.size) return;
-    window.removeEventListener('pagehide', closePage);
-    window.removeEventListener('pageshow', openPage);
-    window.removeEventListener('focus', openPage);
-    document.removeEventListener('visibilitychange', visibilityChanged);
-  };
+
+  // A focus notification can precede pageshow while the document is still
+  // reported visible. Only pageshow may reopen a pagehide suspension.
+  const hide = () => { suspended = true; update(); };
+  const show = () => { suspended = false; update(); };
+  const focus = () => { blurred = false; update(); };
+  const blur = () => { blurred = true; update(); };
+
+  function observe(reader: Listener) {
+    if (!readers.size) {
+      blurred = requireFocus && !document.hasFocus();
+      generation = blocked() ? 0 : generation || ++nextGeneration;
+      window.addEventListener('pagehide', hide);
+      window.addEventListener('pageshow', show);
+      window.addEventListener('focus', focus);
+      if (requireFocus) window.addEventListener('blur', blur);
+      document.addEventListener('visibilitychange', update);
+    }
+    readers.add(reader);
+    return () => {
+      readers.delete(reader);
+      if (readers.size) return;
+      window.removeEventListener('pagehide', hide);
+      window.removeEventListener('pageshow', show);
+      window.removeEventListener('focus', focus);
+      if (requireFocus) window.removeEventListener('blur', blur);
+      document.removeEventListener('visibilitychange', update);
+      suspended = false;
+    };
+  }
+  return { observe, snapshot, current: (page: number) => !!page && page === generation && !blocked() };
+}
+
+const visiblePage = pageLifetime(false);
+const focusedPage = pageLifetime(true);
+
+// Refetch handlers for a single synchronous notification can belong to
+// multiple observers with different projections. Retire the old read once,
+// then let QueryCache share the replacement without sharing projections.
+const refreshing = new WeakMap<object, Set<string>>();
+function beginRefresh(cache: object, hash: string) {
+  let active = refreshing.get(cache);
+  if (!active) {
+    active = new Set();
+    refreshing.set(cache, active);
+  }
+  if (active.has(hash)) return false;
+  active.add(hash);
+  queueMicrotask(() => active.delete(hash));
+  return true;
 }
 
 function idle<TData, TError>(): QueryResult<TData, TError> {
@@ -78,17 +114,19 @@ export function useSensitiveQuery<TData = unknown, TError = NetronError>(
   const client = useNetronClient();
   const cache = client.getQueryCache();
   const scope = client.getQueryScopeRevision();
+  const lifetime = options.clearOnWindowBlur ? focusedPage : visiblePage;
   const withdraw = useCommittedCallback((closed: number) => cache.remove(sensitiveKey(queryKey, closed)));
-  const subscribe = useCallback((notify: () => void) => observePage(closed => {
+  const subscribe = useCallback((notify: () => void) => lifetime.observe(closed => {
     if (closed) withdraw(closed);
     notify();
-  }), [withdraw]);
-  const page = useSyncExternalStore(subscribe, snapshot, serverSnapshot);
-  const current = () => enabled && !!page && page === generation && !hidden() &&
+  }), [lifetime, withdraw]);
+  const page = useSyncExternalStore(subscribe, lifetime.snapshot, serverSnapshot);
+  const current = () => enabled && lifetime.current(page) &&
     client.getQueryScopeRevision() === scope && (isSessionActive?.() ?? true);
   const active = current();
   const key = useMemo(() => sensitiveKey(queryKey, active ? page : 0), [queryKey, active, page]);
-  const mounted = useActiveObserver(client, cacheKeyHash(key));
+  const hash = cacheKeyHash(key);
+  const mounted = useActiveObserver(client, hash);
   const result = useQuery<TData, TError>({
     queryKey: key, enabled: active, staleTime, select, retry: false,
     refetchOnWindowFocus: false, refetchOnReconnect: false,
@@ -111,6 +149,10 @@ export function useSensitiveQuery<TData = unknown, TError = NetronError>(
   if (!active) return idle();
   const refetch = async (): Promise<QueryResult<TData, TError>> => {
     if (!mounted() || !current()) return idle();
+    if (beginRefresh(cache, hash)) {
+      flushSync(() => cache.remove(key));
+      if (!mounted() || !current()) return idle();
+    }
     const next = await result.refetch();
     return mounted() && current() ? { ...next, refetch } : idle();
   };

@@ -6,7 +6,7 @@ import type { NetronError } from '@omnitron-dev/netron-browser';
 import { isAuthError } from '@omnitron-dev/netron-browser/middleware';
 import type { QueryKey, QueryStatus, QueryFilters, Query } from '../core/types.js';
 import { matchQueryFilters, timeUtils } from './utils.js';
-import { cacheKeyHash as hashQueryKey, isSensitiveKey } from './sensitive-key.js';
+import { cacheKeyHash as hashQueryKey, isSensitiveKey, publicCacheHash } from './sensitive-key.js';
 import { QueryScheduler, type QueryLimits } from './query-scheduler.js';
 
 /**
@@ -94,6 +94,7 @@ export class QueryCache {
   private readonly scheduler: QueryScheduler;
   private scopeRevision = 0;
   private readonly cache = new Map<string, QueryState>();
+  private readonly sensitiveVariants = new Map<string, Set<string>>();
   // Removing data must leave mounted subscribers attached to future writes.
   private readonly observers = new Map<string, { listeners: Set<() => void>; readers: number }>();
   private readonly intervals = new Map<string, {
@@ -126,6 +127,35 @@ export class QueryCache {
   private resolveHash(queryKey: QueryKey, isInfinite = false): string {
     const hash = hashQueryKey(queryKey);
     return isInfinite ? hash + INFINITE_MARKER : hash;
+  }
+
+  // Index only private entries. Public operations must not scan unrelated
+  // resources, and disposing of an entry must also dispose of its index.
+  private storeEntry(hash: string, state: QueryState): void {
+    this.cache.set(hash, state);
+    if (!isSensitiveKey(state.queryKey)) return;
+    const base = publicCacheHash(hash);
+    const group = this.sensitiveVariants.get(base) ?? new Set<string>();
+    group.add(hash);
+    this.sensitiveVariants.set(base, group);
+  }
+
+  private forgetEntry(hash: string, state: QueryState): void {
+    this.cache.delete(hash);
+    if (!isSensitiveKey(state.queryKey)) return;
+    const base = publicCacheHash(hash);
+    const group = this.sensitiveVariants.get(base);
+    if (group?.delete(hash) && !group.size) this.sensitiveVariants.delete(base);
+  }
+
+  private variants(queryKey: QueryKey): string[] {
+    // Page lifecycle actions hold a private key and must not disturb siblings.
+    const hash = hashQueryKey(queryKey);
+    return isSensitiveKey(queryKey) ? [hash] : this.publicVariants(hash);
+  }
+
+  private publicVariants(base: string): string[] {
+    return [base, base + INFINITE_MARKER, ...(this.sensitiveVariants.get(base) ?? [])];
   }
 
   // ============================================================================
@@ -189,7 +219,7 @@ export class QueryCache {
       fetchStatus: 'idle',
     };
 
-    this.cache.set(hash, state as QueryState);
+    this.storeEntry(hash, state as QueryState);
     if (existing?.gcTimeout) clearTimeout(existing.gcTimeout);
     existing?.abortController?.abort();
     this.notifyObservers(hash);
@@ -211,32 +241,33 @@ export class QueryCache {
     const state: QueryState = {
       queryKey,
       queryHash: hash,
-      data: existing?.data,
+      data: isSensitiveKey(queryKey) ? undefined : existing?.data,
       readDenied: existing?.readDenied,
       error,
       status: 'error',
-      dataUpdatedAt: existing?.dataUpdatedAt ?? 0,
+      dataUpdatedAt: isSensitiveKey(queryKey) ? 0 : existing?.dataUpdatedAt ?? 0,
       errorUpdatedAt: timeUtils.now(),
       isInvalidated: !!existing?.readDenied,
       fetchStatus: 'idle',
     };
 
-    this.cache.set(hash, state);
+    this.storeEntry(hash, state);
     if (existing?.gcTimeout) clearTimeout(existing.gcTimeout);
     existing?.abortController?.abort();
     this.notifyObservers(hash);
     this.ensureGcScheduled(); // NR-2: lazy-start periodic GC now that an entry exists
   }
 
-  /** A denial applies to the public resource key. Revoke ownership of both
-   * its page window and regular read before any observer or abort callback
+  /** A denial applies to the public resource key. Revoke ownership of all
+   * its active variants before any observer or abort callback
    * can run. Only the request delivering this error keeps its callbacks. */
   private denyRead(queryKey: QueryKey, error: unknown, source?: QueryState): void {
-    const base = source ? source.queryHash.split(INFINITE_MARKER)[0]! : hashQueryKey(queryKey);
+    const resource = isSensitiveKey(queryKey) ? [...queryKey] : queryKey;
+    const base = source ? publicCacheHash(source.queryHash.split(INFINITE_MARKER)[0]!) : hashQueryKey(resource);
     const cancelled: AbortController[] = [];
     const affected: string[] = [];
     const errorUpdatedAt = timeUtils.now();
-    for (const hash of isSensitiveKey(queryKey) ? [base] : [base, base + INFINITE_MARKER]) {
+    for (const hash of this.publicVariants(base)) {
       const previous = this.cache.get(hash);
       const ownFailure = source && previous === source;
       if (previous?.abortController && !ownFailure) cancelled.push(previous.abortController);
@@ -244,13 +275,13 @@ export class QueryCache {
       // Publish the refusal for both shapes and preserve the object captured
       // by any pending GC timer for an unmounted observer.
       const denied: QueryState = {
-        queryKey, queryHash: hash, data: undefined, dataUpdatedAt: 0, error, errorUpdatedAt,
+        queryKey: previous?.queryKey ?? resource, queryHash: hash, data: undefined, dataUpdatedAt: 0, error, errorUpdatedAt,
         isInvalidated: true, status: 'error', fetchStatus: 'idle',
         readDenied: true, pending: undefined, abortController: undefined,
         fetchId: ownFailure ? source.fetchId : undefined,
       };
       if (previous) Object.assign(previous, denied);
-      else this.cache.set(hash, denied);
+      else this.storeEntry(hash, denied);
       affected.push(hash);
     }
     for (const controller of cancelled) controller.abort(error);
@@ -270,6 +301,10 @@ export class QueryCache {
 
     if (existing && !existing.readDenied) {
       Object.assign(existing, updater);
+      if (isSensitiveKey(queryKey) && updater.error != null) {
+        existing.data = undefined;
+        existing.dataUpdatedAt = 0;
+      }
       this.notifyObservers(hash);
     }
   }
@@ -294,38 +329,26 @@ export class QueryCache {
    * Invalidate query
    */
   invalidate(queryKey: QueryKey): void {
-    // NR-3b: a public key may have a regular AND an infinite entry — invalidate
-    // both so `invalidate(['k'])` still reaches an infinite query stored at ['k'].
-    const base = hashQueryKey(queryKey);
-    for (const hash of [base, base + INFINITE_MARKER]) this.invalidateEntry(hash);
+    this.withdraw(this.variants(queryKey), 'invalidate');
   }
 
   /** Apply filters once per matching variant, even when both share a public key. */
   invalidateAll(filters?: QueryFilters): number {
     const queries = this.findAll(filters);
-    for (const query of queries) this.invalidateEntry(query.queryHash);
+    this.withdraw(queries.map(query => query.queryHash), 'invalidate');
     return queries.length;
-  }
-
-  private invalidateEntry(hash: string): void {
-    const state = this.cache.get(hash);
-    if (!state) return;
-
-    state.isInvalidated = true;
-    this.detachFetch(state);
-    this.notifyObservers(hash);
   }
 
   // Release ownership before aborting. A new observer can start a fresh read
   // immediately even when the previous transport ignores cancellation.
-  private detachFetch(state: QueryState): void {
+  private detachFetch(state: QueryState): AbortController | undefined {
     const controller = state.abortController;
     state.pending = undefined;
     state.fetchId = undefined;
     state.abortController = undefined;
     state.fetchStatus = 'idle';
     if (state.status === 'loading') state.status = 'idle';
-    controller?.abort();
+    return controller;
   }
 
   /** A prefetch has no observer waiting for an overload error. Avoid creating
@@ -345,21 +368,31 @@ export class QueryCache {
    * Remove query from cache
    */
   remove(queryKey: QueryKey): void {
-    const base = hashQueryKey(queryKey);
-    for (const hash of [base, base + INFINITE_MARKER]) this.removeEntry(hash);
+    this.withdraw(this.variants(queryKey), 'remove');
   }
 
   removeAll(filters?: QueryFilters): void {
-    for (const query of this.findAll(filters)) this.removeEntry(query.queryHash);
+    this.withdraw(this.findAll(filters).map(query => query.queryHash), 'remove');
   }
 
-  private removeEntry(hash: string): void {
-    const state = this.cache.get(hash);
-    if (!state) return;
-    this.cache.delete(hash);
-    if (state.gcTimeout) clearTimeout(state.gcTimeout);
-    state.abortController?.abort();
-    this.notifyObservers(hash);
+  private withdraw(hashes: string[], action: 'remove' | 'invalidate' | 'cancel'): void {
+    // Abort listeners can immediately read the same key again. Detach every
+    // old variant first so the replacement cannot join or be cancelled by it.
+    const cancelled: AbortController[] = [];
+    const affected: string[] = [];
+    for (const hash of hashes) {
+      const state = this.cache.get(hash);
+      if (!state || (action === 'cancel' && !state.abortController)) continue;
+      if (action === 'remove') {
+        this.forgetEntry(hash, state);
+        if (state.gcTimeout) clearTimeout(state.gcTimeout);
+      } else if (action === 'invalidate') state.isInvalidated = true;
+      const controller = this.detachFetch(state);
+      if (controller) cancelled.push(controller);
+      affected.push(hash);
+    }
+    for (const controller of cancelled) controller.abort();
+    for (const hash of affected) this.notifyObservers(hash);
   }
 
   /** A scope change also invalidates results held by old imperative callers. */
@@ -383,7 +416,7 @@ export class QueryCache {
       clearTimeout(this.gcTimer);
       this.gcTimer = undefined;
     }
-    for (const hash of [...this.cache.keys()]) this.removeEntry(hash);
+    this.withdraw([...this.cache.keys()], 'remove');
   }
 
   // ============================================================================
@@ -425,14 +458,7 @@ export class QueryCache {
    * Cancel all queries matching filters
    */
   cancelAll(filters?: QueryFilters): void {
-    const queries = this.findAll(filters);
-    for (const query of queries) {
-      const state = this.cache.get(query.queryHash);
-      if (state?.abortController) {
-        this.detachFetch(state);
-        this.notifyObservers(query.queryHash);
-      }
-    }
+    this.withdraw(this.findAll(filters).map(query => query.queryHash), 'cancel');
   }
 
   // ============================================================================
@@ -512,7 +538,7 @@ export class QueryCache {
       if (pending) queueMicrotask(() => {
         const current = this.cache.get(hash);
         if (current?.pending === pending && !pending.retained && !this.observers.get(hash)?.readers) {
-          this.detachFetch(current);
+          this.detachFetch(current)?.abort();
           this.notifyObservers(hash);
         }
       });
@@ -624,7 +650,7 @@ export class QueryCache {
         this.scheduler.join();
         return state.pending as QueryFetch<T>;
       }
-      this.detachFetch(state);
+      this.detachFetch(state)?.abort();
     }
 
     // Create state if it doesn't exist
@@ -640,7 +666,7 @@ export class QueryCache {
         isInvalidated: false,
         fetchStatus: 'fetching',
       };
-      this.cache.set(hash, state);
+      this.storeEntry(hash, state);
     } else {
       // Update existing state to fetching
       state.fetchStatus = 'fetching';
@@ -693,6 +719,10 @@ export class QueryCache {
         if (currentState?.fetchId === fetchId) {
           if (isAuthError(error)) this.denyRead(queryKey, error, currentState);
           else {
+            if (isSensitiveKey(currentState.queryKey)) {
+              currentState.data = undefined;
+              currentState.dataUpdatedAt = 0;
+            }
             currentState.error = error;
             currentState.status = 'error';
             currentState.errorUpdatedAt = timeUtils.now();
@@ -744,7 +774,7 @@ export class QueryCache {
     // its replacement first, including when a manual refetch is outstanding.
     if (isSensitiveKey(state.queryKey)) {
       queueMicrotask(() => {
-        if (!this.observers.has(hash) && this.cache.get(hash) === state) this.removeEntry(hash);
+        if (!this.observers.has(hash) && this.cache.get(hash) === state) this.withdraw([hash], 'remove');
       });
       return;
     }
@@ -764,7 +794,7 @@ export class QueryCache {
         void state.pending.promise.then(expire, expire);
         return;
       }
-      this.cache.delete(hash);
+      this.forgetEntry(hash, state);
     };
     const timer = setTimeout(expire, delay);
     state.gcTimeout = timer;
@@ -807,7 +837,7 @@ export class QueryCache {
       // Remove if cache time expired
       const lastUpdate = Math.max(state.dataUpdatedAt, state.errorUpdatedAt);
       if (timeUtils.isExpired(lastUpdate, this.config.defaultCacheTime)) {
-        this.cache.delete(hash);
+        this.forgetEntry(hash, state);
       }
     }
   }
@@ -832,7 +862,7 @@ export class QueryCache {
     for (let i = 0; i < toRemove && i < entries.length; i++) {
       const [hash, state] = entries[i]!;
       if (state.gcTimeout) clearTimeout(state.gcTimeout);
-      this.cache.delete(hash);
+      this.forgetEntry(hash, state);
     }
   }
 

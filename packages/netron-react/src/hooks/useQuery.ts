@@ -9,7 +9,7 @@ import { fetchWithRetry } from './fetchWithRetry.js';
 import { useNetronClient, useDefaults, useHydration } from '../core/context.js';
 import type { QueryOptions, QueryResult } from '../core/types.js';
 import { projectQueryData, timeUtils, replaceEqualDeep } from '../cache/utils.js';
-import { cacheKeyHash } from '../cache/sensitive-key.js';
+import { cacheKeyHash, isSensitiveKey } from '../cache/sensitive-key.js';
 
 /** @internal Shared by useQuery and useQueries so a busy slot cannot restart a sibling's timer. */
 export function useQueryIntervals(
@@ -301,6 +301,9 @@ export function useQuery<TData = unknown, TError = NetronError>(
           previousDataRef.current = { data: undefined, dataUpdatedAt: 0 };
         }
         if (s.status === 'loading' && s.data === undefined) {
+          // A private refresh cleared every observer, including those that
+          // did not start the replacement request.
+          if (isSensitiveKey(queryKey)) setStatus('loading');
           // Retain placeholder or previous-key data until this read settles.
           setIsFetching(true);
           return;

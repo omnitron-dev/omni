@@ -245,7 +245,7 @@ export class LifecycleService {
    * Uses prototype-based method detection (hasRealMethod) to avoid
    * false positives from JS Proxy catch-all get traps.
    */
-  private async disposeInstance(token: InjectionToken<any>, instance: any, scoped = false): Promise<void> {
+  async disposeInstance(token: InjectionToken<any>, instance: any, scoped = false): Promise<void> {
     // Skip if not an object (WeakSet only accepts objects)
     if (!instance || typeof instance !== 'object') {
       return;

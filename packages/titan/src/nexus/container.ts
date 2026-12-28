@@ -94,7 +94,12 @@ export class Container implements IContainer {
   private disposePromise: Promise<void> | null = null;
   private initialized = false;
   private initializableInstances = new Set<unknown>();
-  private disposableInstances = new Set<unknown>();
+  private disposableInstances = new Map<unknown, InjectionToken<unknown>>();
+  private cacheGeneration = 0;
+  private lifetime = 0;
+  private closingInstances = false;
+  private resourceLifetimes?: WeakMap<object, number>;
+  private failedReclaims?: WeakSet<object>;
   private modules = new Map<string, IModule>();
   private moduleProviders?: Map<string, Map<string, ModuleProviderInfo>>;
   private _pendingEagerInit?: Array<{ moduleName: string; tokens: InjectionToken<unknown>[] }>;
@@ -697,7 +702,8 @@ export class Container implements IContainer {
           this.lifecycleService.isDisposable(instance) ||
           this.lifecycleService.hasPreDestroy(instance))
       ) {
-        this.disposableInstances.add(instance);
+        this.disposableInstances.set(instance, registration.token);
+        this.claimAfterRestart(instance);
       }
 
       // Emit instance created event
@@ -1085,8 +1091,10 @@ export class Container implements IContainer {
       return this.resolveAsyncInternalCreate<T>(token, registration, currentContext);
     }
 
+    const generation = this.cacheGeneration;
     const creationPromise = this.resolveAsyncInternalCreate<T>(token, registration, currentContext);
-    this.pendingPromises.set(token, creationPromise);
+    // A dependency can synchronously invalidate the cache during creation.
+    if (generation === this.cacheGeneration) this.pendingPromises.set(token, creationPromise);
     try {
       return await creationPromise;
     } finally {
@@ -1094,7 +1102,16 @@ export class Container implements IContainer {
       // `this.instances` / `this.scopedInstances`, so subsequent callers
       // hit the scope-cache directly. On error, the pending promise
       // already rejected, so dropping it lets the next caller retry.
-      this.pendingPromises.delete(token);
+      if (this.pendingPromises.get(token) === creationPromise) this.pendingPromises.delete(token);
+    }
+  }
+
+  // First-lifetime containers have no prior teardown to race. Do not add
+  // a per-resource index to the ordinary request/child-container path.
+  private claimAfterRestart(instance: unknown): void {
+    if (this.lifetime > 0 && instance && typeof instance === 'object') {
+      (this.resourceLifetimes ??= new WeakMap()).set(instance, this.lifetime);
+      this.failedReclaims?.delete(instance);
     }
   }
 
@@ -1103,8 +1120,12 @@ export class Container implements IContainer {
     registration: Registration,
     currentContext: ResolutionContext
   ): Promise<T> {
+    const generation = this.cacheGeneration;
+    const lifetime = this.lifetime;
+    if (this.closingInstances || this.disposed) throw new ContainerDisposedError();
     // Resolve dependencies
     const dependencies = await this.asyncResolutionService.resolveAsyncDependencies(registration, currentContext);
+    if (lifetime !== this.lifetime) throw new ContainerDisposedError();
 
     // Create instance with timeout and retry support
     let instance: T;
@@ -1118,11 +1139,13 @@ export class Container implements IContainer {
         // Apply retry logic if specified
         if (asyncProvider.retry) {
           const operationWithTimeout = async () => {
+            if (lifetime !== this.lifetime) throw new ContainerDisposedError();
             // Re-resolve dependencies on each retry attempt
             const freshDependencies = await this.asyncResolutionService.resolveAsyncDependencies(
               registration,
               currentContext
             );
+            if (lifetime !== this.lifetime) throw new ContainerDisposedError();
             this.validateConstructorArity(registration, freshDependencies);
             let result = registration.factory!(...freshDependencies);
 
@@ -1151,14 +1174,16 @@ export class Container implements IContainer {
           instance = await factoryResult;
         }
       } else {
-        // Synchronous factory
+        // A non-async function can still return a promise. Settle a factory
+        // before publishing its instance, so clearCache can detach it too.
         this.validateConstructorArity(registration, dependencies);
-        instance = registration.factory!(...dependencies);
+        const result = registration.factory!(...dependencies);
+        instance = 'useFactory' in registration.provider && result instanceof Promise ? await result : result;
       }
 
       // Apply property injections to async-built class instances. Mirrors
       // the sync path in createInstance().
-      if (instance && registration.provider && 'useClass' in registration.provider) {
+      if (lifetime === this.lifetime && instance && registration.provider && 'useClass' in registration.provider) {
         this.applyPropertyInjections(instance, registration.provider.useClass as Constructor);
       }
     } catch (error: unknown) {
@@ -1176,6 +1201,75 @@ export class Container implements IContainer {
       throw wrappedError;
     }
 
+    // clearCache detaches a creation but its original caller may still use
+    // the result. Teardown ends that lifetime, even if a restart intervenes.
+    const ownsLifecycle = !Object.is(instance, this);
+    try {
+      if (lifetime !== this.lifetime) throw new ContainerDisposedError();
+      if (ownsLifecycle) {
+        // A restarted factory can return the same resource. Claim it before
+        // the first await, not only after its initialization has finished.
+        this.claimAfterRestart(instance);
+        await this.initializeResolvedInstance(token, instance, lifetime);
+      }
+      if (lifetime !== this.lifetime) throw new ContainerDisposedError();
+    } catch (error) {
+      if (ownsLifecycle && instance && typeof instance === 'object') {
+        const owner = this.resourceLifetimes?.get(instance) ?? 0;
+        if (lifetime === this.lifetime) {
+          // A failed restart does not publish its instance. Remember this
+          // weakly in case a retired factory returns it after the next stop.
+          if (owner > 0 && !this.disposableInstances.has(instance)) {
+            (this.failedReclaims ??= new WeakSet()).add(instance);
+          }
+        } else if (owner === this.lifetime) {
+          // Transfer the retired claim even if the new hook has not yet
+          // succeeded. Its eventual failure must not orphan the resource.
+          this.failedReclaims?.delete(instance);
+          if (registration.scope !== Scope.Transient) this.disposableInstances.set(instance, token);
+        } else if (owner <= lifetime || this.failedReclaims?.delete(instance)) {
+          await this.lifecycleService.disposeInstance(token, instance, registration.scope !== Scope.Singleton);
+        }
+      }
+      throw error;
+    }
+
+    // Do not add async instances to initializableInstances: the hooks have
+    // just run. Keep disposal ownership even for a detached generation.
+    if (
+      ownsLifecycle && registration.scope !== Scope.Transient && instance &&
+      (this.lifecycleService.hasRealMethod(instance, 'onDestroy') ||
+        this.lifecycleService.isDisposable(instance) ||
+        this.lifecycleService.hasPreDestroy(instance))
+    ) {
+      this.disposableInstances.set(instance, token);
+    }
+    if (generation !== this.cacheGeneration) return instance;
+
+    switch (registration.scope) {
+      case Scope.Singleton:
+        registration.instance = instance;
+        this.instances.set(token, instance);
+        break;
+
+      case Scope.Scoped:
+      case Scope.Request: {
+        const scopeId = currentContext.metadata?.['scopeId'] || 'default';
+        if (!this.scopedInstances.has(scopeId)) {
+          this.scopedInstances.set(scopeId, new Map());
+        }
+        this.scopedInstances.get(scopeId)!.set(token, instance);
+        break;
+      }
+
+      default:
+        // Transient instances are caller-owned.
+        break;
+    }
+    return instance;
+  }
+
+  private async initializeResolvedInstance<T>(token: InjectionToken<T>, instance: T, lifetime: number): Promise<void> {
     // Handle lifecycle hooks: @PostConstruct > onInit > initialize
     //
     // Lifecycle detection uses prototype-based method checking (hasRealMethod)
@@ -1185,12 +1279,12 @@ export class Container implements IContainer {
     // - useValue with real class instances (e.g., ConfigService): lifecycle methods called
     // - useValue with JS Proxy (e.g., TopologyProxy): safely skipped (no real methods)
     // The container is injectable. Its own startup and teardown belong to Application.
-    const ownsLifecycle = !Object.is(instance, this);
-    const postConstructMethods = ownsLifecycle ? this.lifecycleService.getPostConstructMethods(instance) : [];
+    const postConstructMethods = this.lifecycleService.getPostConstructMethods(instance);
     if (postConstructMethods.length > 0) {
       type InstanceWithMethod = { [key: string]: (() => unknown) | undefined };
       const instanceWithMethod = instance as InstanceWithMethod;
       for (const methodName of postConstructMethods) {
+        if (lifetime !== this.lifetime) throw new ContainerDisposedError();
         try {
           const method = instanceWithMethod[methodName];
           if (typeof method === 'function') {
@@ -1214,7 +1308,7 @@ export class Container implements IContainer {
           throw wrappedError;
         }
       }
-    } else if (ownsLifecycle && this.lifecycleService.isAsyncInitializable(instance)) {
+    } else if (this.lifecycleService.isAsyncInitializable(instance)) {
       try {
         await instance.onInit();
       } catch (error: unknown) {
@@ -1233,59 +1327,10 @@ export class Container implements IContainer {
 
     // Initialize if needed (sync initialization)
     // Skip if @PostConstruct already called the same method (e.g., @PostConstruct on initialize())
-    if (ownsLifecycle && this.lifecycleService.isInitializable(instance) && !postConstructMethods.includes('initialize')) {
+    if (lifetime !== this.lifetime) throw new ContainerDisposedError();
+    if (this.lifecycleService.isInitializable(instance) && !postConstructMethods.includes('initialize')) {
       await instance.initialize();
     }
-
-    // Track instances for lifecycle management
-    // Only track singleton and scoped instances to prevent memory leak for transient instances
-    const shouldTrackLifecycle = ownsLifecycle && registration.scope !== Scope.Transient;
-
-    // NOTE: Do NOT add to initializableInstances here — lifecycle methods
-    // (@PostConstruct / onInit) were already called above during async resolution.
-    // Adding to initializableInstances would cause container.initialize() to call
-    // onInit() a second time, leading to duplicate job registration, duplicate
-    // subscriptions, and other double-initialization bugs.
-
-    // Track for disposal: onDestroy, dispose(), or @PreDestroy
-    if (
-      shouldTrackLifecycle &&
-      instance &&
-      (this.lifecycleService.hasRealMethod(instance, 'onDestroy') ||
-        this.lifecycleService.isDisposable(instance) ||
-        this.lifecycleService.hasPreDestroy(instance))
-    ) {
-      this.disposableInstances.add(instance);
-    }
-
-    // Cache based on scope
-    switch (registration.scope) {
-      case Scope.Singleton:
-        registration.instance = instance;
-        this.instances.set(token, instance);
-        break;
-
-      case Scope.Scoped:
-      case Scope.Request: {
-        // Cache in scoped instances map
-        const scopeId = currentContext.metadata?.['scopeId'] || 'default';
-        if (!this.scopedInstances.has(scopeId)) {
-          this.scopedInstances.set(scopeId, new Map());
-        }
-        this.scopedInstances.get(scopeId)!.set(token, instance);
-        break;
-      }
-
-      case Scope.Transient:
-        // Don't cache transient instances
-        break;
-
-      default:
-        // Unknown scope, no caching
-        break;
-    }
-
-    return instance;
   }
 
   /**
@@ -2039,6 +2084,8 @@ export class Container implements IContainer {
    */
   clearCache(): void {
     this.checkDisposed();
+    this.cacheGeneration++;
+    this.initializableInstances.clear();
 
     // Clear singleton instances except values
     for (const [, registration] of this.registrations) {
@@ -2088,6 +2135,12 @@ export class Container implements IContainer {
     // `@PostConstruct` again is alive again, so the mark saying it was torn
     // down must go. On a first start the set is empty and this is a no-op.
     this.lifecycleService.resetDisposalMarks();
+    if (this.lifetime > 0) {
+      for (const instance of this.instances.values()) this.claimAfterRestart(instance);
+      for (const scope of this.scopedInstances.values()) {
+        for (const instance of scope.values()) this.claimAfterRestart(instance);
+      }
+    }
 
     await this.lifecycleService.initializeInstances(this.initializableInstances);
 
@@ -2139,12 +2192,30 @@ export class Container implements IContainer {
    * `restart()` starts the same container again.
    */
   async destroyInstances(): Promise<void> {
-    await this.lifecycleService.disposeInstances(this.instancesExceptSelf(), this.scopedInstances);
+    await this.disposeOwnedInstances(false);
 
     // A subsequent start() must run @PostConstruct again — the instances it
     // would otherwise reuse have had their timers cleared and their
     // connections closed.
     this.initialized = false;
+  }
+
+  private async disposeOwnedInstances(final: boolean): Promise<void> {
+    this.closingInstances = true;
+    this.lifetime++;
+    this.cacheGeneration++;
+    this.pendingPromises.clear();
+    try {
+      await this.lifecycleService.disposeInstances(this.instancesExceptSelf(), this.scopedInstances);
+      // An older generation can own resources that no longer occur in the
+      // lookup maps. The lifecycle service deduplicates aliases by identity.
+      for (const [instance, token] of Array.from(this.disposableInstances).reverse()) {
+        if (instance !== this) await this.lifecycleService.disposeInstance(token, instance);
+      }
+      this.disposableInstances.clear();
+    } finally {
+      if (!final) this.closingInstances = false;
+    }
   }
 
   /**
@@ -2185,10 +2256,11 @@ export class Container implements IContainer {
     await this.lifecycleService.disposeModules(this.modules, moduleDisposeOrder);
 
     // Dispose instances (lifecycle detection uses prototype-based checks, safe for Proxy values)
-    await this.lifecycleService.disposeInstances(this.instancesExceptSelf(), this.scopedInstances);
+    await this.disposeOwnedInstances(true);
 
     // Clear all caches
     this.registrations.clear();
+    this.initializableInstances.clear();
     this.instances.clear();
     this.scopedInstances.clear();
     this.modules.clear();

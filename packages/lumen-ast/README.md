@@ -54,6 +54,29 @@ Island props reject cycles, accessors, BigInt and other values JSON cannot prese
 
 Twoslash uses actual default libraries from the exact TypeScript dependency. Browser execution reads the embedded library set without filesystem or network access. Ordinary package modules are emitted as native ESM with declarations. Only the math tokenizer is bundled separately, excluding its unused legacy KaTeX renderer; bundled third-party notices are included in `licenses`.
 
+## Compose MCP tools on Node.js
+
+`createLumenMcpServer(corpus, identity)` creates a standalone server with a limit of 128 input elements for every tool, including tools added later. When the application needs a different budget, register Lumen on its own `McpServer` before connecting the transport.
+
+```ts
+import { McpServer } from '@modelcontextprotocol/server';
+import { registerLumenMcp, type LumenMcpCorpus } from '@omnitron-dev/lumen-ast/mcp';
+import { z } from 'zod';
+
+export function createReader(admitted: LumenMcpCorpus) {
+  const server = new McpServer({ name: 'reader', version: '1.0.0' }, { maxToolInputElements: 2049 });
+  const row = z.strictObject({ id: z.string(), left: z.string(), right: z.string() });
+  server.registerTool('row_count', {
+    inputSchema: z.strictObject({ rows: z.array(row).max(512) }),
+  }, ({ rows }) => ({ content: [{ type: 'text', text: String(rows.length) }] }));
+  return registerLumenMcp(server, admitted);
+}
+```
+
+The SDK counts object members and array items across the entire argument tree. The example allows one `rows` member, 512 array items and 1,536 row members. The SDK applies the host limit first. Each Lumen tool also enforces its own 128-element limit before strict schema validation. Set transport byte limits separately.
+
+`registerLumenMcp` returns the same server. The application owns authentication, transport and shutdown. Supply one authorized projection per server and keep the same access boundary for search, document reads and resource listings. Use the SDK's high-level registration methods and reserve `search_corpus`, `get_document`, `lumen_inspect_ast`, the `corpus` resource template and the `lumen://corpus/` namespace for Lumen. If a registration name conflicts, Lumen removes the entries added by that call and reports the conflict.
+
 ## Editing source
 
 `toCleanMarkdown` is a read/export representation, not a lossless editing format. It can simplify presentation constructs. The authoring path is `LumenService.getEditableDocument` → Prism `ResearchEditor.initialSource` → snapshot `getSource()` → `saveLiveEdit` with the original revision and hash. Do not overwrite the original document with an audience projection.

@@ -12,6 +12,7 @@
  * @module titan/modules/cache
  */
 
+import { revoked } from './promotion.js';
 import type {
   ICache,
   ICacheEntry,
@@ -227,6 +228,7 @@ export class LFUCache<T = unknown> implements ICache<T> {
 
     if (this.compressionAlgorithm !== 'none' && originalSize >= this.compressionThreshold) {
       const compressedValue = await compressValue(value, this.compressionAlgorithm);
+      if (revoked(options)) return;
       if (compressedValue.length < originalSize * 0.9) {
         storedValue = compressedValue as unknown as T;
         compressed = true;

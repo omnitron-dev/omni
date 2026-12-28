@@ -24,6 +24,7 @@ import type {
 import { LRUCache, type LRUCacheOptions } from './lru-cache.js';
 import { LFUCache, type LFUCacheOptions } from './lfu-cache.js';
 import { joinFlight } from './cache-flight.js';
+import { canPromote, type Promotion } from './promotion.js';
 
 type BufferedWrite<T> = { readonly value: T; readonly ttl: number };
 
@@ -210,6 +211,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   private flushing?: { token: symbol; done: Promise<void> };
   private syncTimer?: NodeJS.Timeout;
   private accessCounts: Map<string, number> = new Map();
+  private promotions?: Map<string, Promotion>;
   /**
    * Single-flight registry for `getOrSet` so concurrent callers
    * on the same key collapse to one factory invocation. Lazy —
@@ -221,6 +223,12 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   private inflightTags?: WeakMap<Promise<T>, readonly string[]>;
 
   private forgetTaggedLoads(tags: string[]): void {
+    if (this.promotions?.size || this.accessCounts.size) {
+      for (const tag of tags) {
+        const keys = this.l2TagIndex.get(tag);
+        if (keys) for (const key of keys) this.revokePromotion(key);
+      }
+    }
     if (!this.inflightTags || !this.inflight?.size || !tags.length) return;
     const removed = new Set(tags);
     for (const [key, load] of this.inflight) {
@@ -387,7 +395,49 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     return value;
   }
 
+  private retainPromotion(key: string): Promotion {
+    const tokens = (this.promotions ??= new Map<string, Promotion>());
+    let token = tokens.get(key);
+    if (!token) {
+      token = { [canPromote]: true, readers: 0 };
+      tokens.set(key, token);
+    }
+    token.readers++;
+    return token;
+  }
+
+  private releasePromotion(key: string, token: Promotion): void {
+    if (--token.readers === 0 && token[canPromote]) this.promotions!.delete(key);
+  }
+
+  private revokePromotion(key: string): void {
+    const token = this.promotions?.get(key);
+    if (token) {
+      token[canPromote] = false;
+      this.promotions!.delete(key);
+    }
+    if (this.accessCounts.size) this.accessCounts.delete(key);
+  }
+
+  private revokePromotions(): void {
+    if (this.promotions?.size) {
+      for (const token of this.promotions.values()) token[canPromote] = false;
+      this.promotions.clear();
+    }
+    this.accessCounts.clear();
+  }
+
   private async readL2(key: string, current?: () => boolean): Promise<T | undefined> {
+    if (!this.autoPromote) return this.fetchL2(key);
+    const token = this.retainPromotion(key);
+    try {
+      return await this.fetchL2(key, token, current);
+    } finally {
+      this.releasePromotion(key, token);
+    }
+  }
+
+  private async fetchL2(key: string, token?: Promotion, current?: () => boolean): Promise<T | undefined> {
     let l2Data: Buffer | Uint8Array | null;
     try {
       l2Data = await this.l2Adapter.get(this.getL2Key(key));
@@ -409,12 +459,12 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     }
     const value = this.serializer.deserialize<T>(l2Data);
 
-    if (this.autoPromote && (!current || current())) {
+    if (token?.[canPromote] && (!current || current())) {
       const accessCount = (this.accessCounts.get(key) ?? 0) + 1;
       this.accessCounts.set(key, accessCount);
       if (accessCount >= this.promotionThreshold) {
-        await this.l1Cache.set(key, value);
         this.accessCounts.delete(key);
+        await this.l1Cache.set(key, value, token);
       }
       // Amortized cleanup — pre-fix this map could grow without
       // bound when `syncInterval` was 0 (no timer) or when the
@@ -434,6 +484,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   }
 
   private async store(key: string, value: T, options?: ICacheSetOptions): Promise<void> {
+    this.revokePromotion(key);
     const ttl = options?.ttl ?? this.defaultTtl;
 
     // L1 is ALWAYS written unconditionally (skipL2 only affects L2)
@@ -527,6 +578,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   }
   async delete(key: string): Promise<boolean> {
     this.inflight?.delete(key);
+    this.revokePromotion(key);
     const l1Del = await this.l1Cache.delete(key);
     let l2Del = false;
     try {
@@ -535,7 +587,6 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
       // L2 failure during delete is non-critical
     }
     this.writeBackBuffer.delete(key);
-    this.accessCounts.delete(key);
     // Clean up key from l2TagIndex
     if (this.trackL2Tags) {
       for (const [, keySet] of this.l2TagIndex) {
@@ -550,6 +601,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     // L1 patterns and L2 glob matching can differ. Do not let any pending
     // factory repopulate an entry this clear could remove in either tier.
     this.inflight?.clear();
+    this.revokePromotions();
     await this.l1Cache.clear(pattern);
     try {
       // For RegExp patterns, match L2 keys directly; for strings, use glob pattern
@@ -568,7 +620,6 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
       // L2 failure during clear is non-critical
     }
     this.writeBackBuffer.clear();
-    this.accessCounts.clear();
     if (this.trackL2Tags) {
       this.l2TagIndex.clear();
     }
@@ -598,7 +649,10 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
       }
 
       // Delete from L2 adapter
-      for (const key of keysToDelete) this.inflight?.delete(key);
+      for (const key of keysToDelete) {
+        this.inflight?.delete(key);
+        this.revokePromotion(key);
+      }
       for (const key of keysToDelete) {
         let deleted = false;
         try {
@@ -654,40 +708,51 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     }
 
     if (l2Keys.length > 0) {
-      let l2Results: (Buffer | Uint8Array | null)[];
+      const tokens: (Promotion | undefined)[] | undefined = this.autoPromote
+        ? l2Keys.map((key) => this.retainPromotion(keyMapping.get(key)!))
+        : undefined;
       try {
-        l2Results = await this.l2Adapter.mget(l2Keys);
-      } catch {
-        // L2 failure: treat all remaining keys as misses
-        for (const l2Key of l2Keys) {
-          results.set(keyMapping.get(l2Key)!, undefined);
+        let l2Results: (Buffer | Uint8Array | null)[];
+        try {
+          l2Results = await this.l2Adapter.mget(l2Keys);
+        } catch {
+          for (const key of l2Keys) results.set(keyMapping.get(key)!, undefined);
+          return results;
         }
-        return results;
-      }
-      const promotionPromises: Promise<void>[] = [];
-
-      for (let i = 0; i < l2Keys.length; i++) {
-        const originalKey = keyMapping.get(l2Keys[i]!)!;
-        const data = l2Results[i];
-        if (data !== null && data !== undefined) {
-          const value = this.serializer.deserialize<T>(data);
-          results.set(originalKey, value);
-          if (this.autoPromote) {
-            promotionPromises.push(this.l1Cache.set(originalKey, value));
+        for (let i = 0; i < l2Keys.length; i++) {
+          const key = keyMapping.get(l2Keys[i]!)!;
+          const data = l2Results[i];
+          if (data == null) {
+            results.set(key, undefined);
+            continue;
           }
-        } else {
-          results.set(originalKey, undefined);
+          const value = this.serializer.deserialize<T>(data);
+          results.set(key, value);
+          const token = tokens?.[i];
+          if (tokens && token?.[canPromote]) {
+            tokens[i] = undefined;
+            void this.promoteBatchEntry(key, value, token);
+          }
         }
-      }
-
-      // Fire-and-forget L1 promotions for better throughput
-      if (promotionPromises.length > 0) {
-        Promise.all(promotionPromises).catch(() => {
-          // Promotion failures are non-critical, silently continue
+      } finally {
+        // Misses, revoked reads and errors have no outstanding L1 write.
+        tokens?.forEach((token, i) => {
+          if (token) this.releasePromotion(keyMapping.get(l2Keys[i]!)!, token);
         });
       }
     }
     return results;
+  }
+
+  private async promoteBatchEntry(key: string, value: T, token: Promotion): Promise<void> {
+    try {
+      await this.l1Cache.set(key, value, token);
+    } catch {
+      // A failed promotion cannot change the L2 value already returned.
+    } finally {
+      // One slow compression must not retain the rest of the batch.
+      this.releasePromotion(key, token);
+    }
   }
 
   setMany(entries: Map<string, T>, options?: ICacheSetOptions): Promise<void> {
@@ -695,7 +760,12 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   }
 
   private async storeMany(entries: Map<string, T>, options?: ICacheSetOptions): Promise<void> {
-    if (this.inflight?.size) for (const key of entries.keys()) this.inflight.delete(key);
+    if (this.inflight?.size || this.promotions?.size || this.accessCounts.size) {
+      for (const key of entries.keys()) {
+        this.inflight?.delete(key);
+        this.revokePromotion(key);
+      }
+    }
     const ttl = options?.ttl ?? this.defaultTtl;
     await this.l1Cache.setMany(entries, options);
     if (this.writeStrategy === 'through') {
@@ -782,6 +852,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   async dispose(): Promise<void> {
     this.assertOutsideFlush();
     this.inflight?.clear();
+    this.revokePromotions();
     if (this.syncTimer) {
       clearInterval(this.syncTimer);
       // Defensive: drop the timer ref so a double-dispose doesn't
@@ -1078,6 +1149,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     try {
       if (payload.c === true) {
         this.inflight?.clear();
+        this.revokePromotions();
         await this.l1Cache.clear();
         this.l2TagIndex.clear();
         return;
@@ -1087,7 +1159,11 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
       const tags = Array.isArray(payload.t) && payload.t.every((x) => typeof x === 'string') ? payload.t : undefined;
       if (tags) this.forgetTaggedLoads(tags);
       if (Array.isArray(keys)) {
-        for (const key of keys) if (typeof key === 'string') this.inflight?.delete(key);
+        for (const key of keys) {
+          if (typeof key !== 'string') continue;
+          this.inflight?.delete(key);
+          this.revokePromotion(key);
+        }
         for (const key of keys) {
           if (typeof key !== 'string') continue;
           await this.l1Cache.delete(key);

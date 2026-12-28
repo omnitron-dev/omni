@@ -71,6 +71,8 @@ The hook returns an idle result during server rendering, while disabled and whil
 
 Set `clearOnWindowBlur: true` to require window focus as well as visibility. This also clears a visible window when someone switches to another window. The default policy keeps visible data on blur. Each policy has its own private entry. Use the same policy for all views of one resource. When a view becomes eligible again, the first event starts one fresh read per cache, policy and key regardless of `staleTime`. Additional focus and visibility events in the same return share it.
 
+Keep browser lifecycle events available to the hook. If an earlier listener intercepts `blur`, strict readers also check `document.hasFocus()` when rendering, resuming and handling replies. A reader that commits while unfocused clears its siblings before paint. If an application suppresses all relevant events, the hook cannot detect the loss immediately. A complete loss and return of focus between checks may go unnoticed.
+
 Call `refetch()` from a refresh action or an access-change event to withdraw the current private result from all its observers and cancel the previous request before reading again. Synchronous calls for the same entry in one notification share the replacement while retaining each observer's own `select` projection. A failed refresh leaves the result empty. To remove every variant of a key without starting a read, use `client.getQueryCache().remove(queryKey)`.
 
 When the last observer leaves, its completed result expires immediately. A new sensitive observer starts empty. It may reuse a live sibling's fresh data after subscribing. Pending reads have one microtask of grace so React StrictMode can reconnect the same observers.

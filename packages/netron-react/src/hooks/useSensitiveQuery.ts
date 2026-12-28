@@ -4,7 +4,7 @@ import type { NetronError } from '@omnitron-dev/netron-browser';
 import { cacheKeyHash, sensitiveKey } from '../cache/sensitive-key.js';
 import { useNetronClient } from '../core/context.js';
 import type { QueryOptions, QueryResult } from '../core/types.js';
-import { useActiveObserver, useCommittedCallback } from './useCommittedCallback.js';
+import { useActiveObserver, useCommitEffect, useCommittedCallback } from './useCommittedCallback.js';
 import { useQuery } from './useQuery.js';
 
 export type SensitiveQueryOptions<TData = unknown, TError = NetronError> = Pick<QueryOptions<TData, TError>,
@@ -36,17 +36,29 @@ function pageLifetime(requireFocus: boolean) {
   const readers = new Set<Listener>();
   let generation = ++nextGeneration;
   let blurred = false;
+  // A previous listener can intercept blur. In particular, a parent may take
+  // focus while an embedded document is being restored from the back/forward cache.
   const blocked = () => suspendedDocuments.has(document) || hidden() ||
-    (requireFocus && (readers.size ? blurred : !document.hasFocus()));
-  const snapshot = () => readers.size === 0 && blocked() ? 0 : generation;
+    (requireFocus && ((readers.size > 0 && blurred) || !document.hasFocus()));
+  const snapshot = () => (requireFocus || !readers.size) && blocked() ? 0 : generation;
+
+  function close() {
+    const closed = generation;
+    generation = 0;
+    for (const reader of [...readers]) reader(closed);
+  }
+
+  function reconcileFocus() {
+    // A single reader may have rendered without focus while its siblings
+    // still hold completed data. Retire the shared generation before paint.
+    // This runs inside a React commit, so it must not call flushSync.
+    if (requireFocus && generation && blocked()) close();
+  }
 
   function update() {
     if (blocked()) {
-      if (!generation) return;
-      const closed = generation;
-      generation = 0;
       // A page may freeze before a normal React update can commit.
-      flushSync(() => { for (const reader of [...readers]) reader(closed); });
+      if (generation) flushSync(close);
     } else if (!generation) {
       generation = ++nextGeneration;
       for (const reader of [...readers]) reader();
@@ -58,7 +70,7 @@ function pageLifetime(requireFocus: boolean) {
 
   function observe(reader: Listener) {
     if (!readers.size) {
-      blurred = requireFocus && !document.hasFocus();
+      blurred = false;
       generation = blocked() ? 0 : generation || ++nextGeneration;
       // The DOM deduplicates the two document-lifetime listeners by identity.
       window.addEventListener('pagehide', suspendDocument, true);
@@ -80,7 +92,7 @@ function pageLifetime(requireFocus: boolean) {
       document.removeEventListener('visibilitychange', update);
     };
   }
-  return { observe, snapshot, current: (page: number) => !!page && page === generation && !blocked() };
+  return { observe, snapshot, reconcileFocus, current: (page: number) => !!page && page === generation && !blocked() };
 }
 
 const visiblePage = pageLifetime(false);
@@ -128,6 +140,9 @@ export function useSensitiveQuery<TData = unknown, TError = NetronError>(
     notify();
   }), [lifetime, withdraw]);
   const page = useSyncExternalStore(subscribe, lifetime.snapshot, serverSnapshot);
+  useCommitEffect(() => {
+    if (!page) lifetime.reconcileFocus();
+  }, [lifetime, page]);
   const current = () => enabled && lifetime.current(page) &&
     client.getQueryScopeRevision() === scope && (isSessionActive?.() ?? true);
   const active = current();

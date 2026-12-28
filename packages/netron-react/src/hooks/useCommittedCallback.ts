@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 
-const useCommitEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect;
+export const useCommitEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect;
 
 /** Let an observer react to a logical key while reading options from the latest committed render. */
 export function useCommittedCallback<Args extends unknown[], Result>(callback: (...args: Args) => Result) {

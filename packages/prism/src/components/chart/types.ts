@@ -107,7 +107,12 @@ export interface ChartOptions {
 export type ChartSeries =
   | Array<{
       name?: string;
-      data: number[] | number[][] | Array<{ x: string | number; y: number | null }>;
+      /** A null observation denotes a gap. Range charts use [start, end] pairs. */
+      data:
+        | Array<number | null>
+        | number[][]
+        | Array<{ x: string | number; y: number | null }>
+        | Array<{ x: string | number; y: [number, number] | null }>;
       type?: string;
       [key: string]: unknown;
     }>

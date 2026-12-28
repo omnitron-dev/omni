@@ -13,7 +13,7 @@
 
 import { useState } from 'react';
 import type { ReactNode } from 'react';
-import { Marker, Popup } from 'react-map-gl/maplibre';
+import { Marker, Popup, type MarkerInstance } from 'react-map-gl/maplibre';
 import { useTheme } from '@mui/material/styles';
 
 export interface MapMarkerProps {
@@ -27,13 +27,40 @@ export interface MapMarkerProps {
   popup?: ReactNode;
   /** Anchor side. Defaults to bottom (pin tip at coordinate). */
   anchor?: 'center' | 'top' | 'bottom' | 'left' | 'right';
+  /** Set false for a decorative label. Passes pointer input through and excludes the subtree from focus. */
+  interactive?: boolean;
   /** Click-through handler. */
   onClick?: () => void;
 }
 
-export function MapMarker({ longitude, latitude, color, children, popup, anchor = 'bottom', onClick }: MapMarkerProps) {
+// react-map-gl portals the children into its own host. Disable that host
+// as well as descendants that explicitly set pointer-events: auto.
+function decorativeMarker(marker: MarkerInstance | null) {
+  if (!marker) return undefined;
+  const host = marker.getElement();
+  const previous = host.style.pointerEvents;
+  const inert = host.hasAttribute('inert');
+  host.style.pointerEvents = 'none';
+  host.setAttribute('inert', '');
+  return () => {
+    host.style.pointerEvents = previous;
+    host.toggleAttribute('inert', inert);
+  };
+}
+
+export function MapMarker({
+  longitude,
+  latitude,
+  color,
+  children,
+  popup,
+  anchor = 'bottom',
+  interactive = true,
+  onClick,
+}: MapMarkerProps) {
   const theme = useTheme();
   const [open, setOpen] = useState(false);
+  if (!interactive && open) setOpen(false);
   const fill = color ?? theme.palette.primary.main;
 
   const handleClick = (e: { originalEvent?: { stopPropagation?: () => void } }) => {
@@ -44,7 +71,13 @@ export function MapMarker({ longitude, latitude, color, children, popup, anchor 
 
   return (
     <>
-      <Marker longitude={longitude} latitude={latitude} anchor={anchor} onClick={handleClick}>
+      <Marker
+        ref={interactive ? undefined : decorativeMarker}
+        longitude={longitude}
+        latitude={latitude}
+        anchor={anchor}
+        onClick={interactive ? handleClick : undefined}
+      >
         {children ?? (
           <svg width="24" height="32" viewBox="0 0 24 32" aria-hidden style={{ display: 'block' }}>
             <path d="M12 0C5.4 0 0 5.4 0 12c0 9 12 20 12 20s12-11 12-20C24 5.4 18.6 0 12 0z" fill={fill} />
@@ -52,7 +85,7 @@ export function MapMarker({ longitude, latitude, color, children, popup, anchor 
           </svg>
         )}
       </Marker>
-      {popup && open && (
+      {interactive && popup && open && (
         <Popup
           longitude={longitude}
           latitude={latitude}

@@ -340,6 +340,22 @@ configured map loads the default MapLibre engine and registers PMTiles
 before reading its style. When supplying your own `mapLib`, register
 the protocols you use on that engine before mounting the map.
 
+`MapMarker` is interactive by default. For a decorative label that overlaps
+a selectable point, set `interactive={false}` on the marker itself. This lets
+clicks and taps reach the point below it. It also removes the marker and
+its children from keyboard navigation and the accessibility tree. Keep the
+place name available on the interactive point or in a list. Switching to a
+decorative label closes any open popup and disables the marker's `onClick`.
+
+```tsx
+import { MapMarker } from '@omnitron-dev/prism/components/map';
+
+// Inside a configured Map
+<MapMarker longitude={13.405} latitude={52.52} interactive={false}>
+  <span>Berlin</span>
+</MapMarker>
+```
+
 ## Rich text fields
 
 For forms that need code blocks without a syntax highlighter, import

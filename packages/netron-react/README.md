@@ -67,7 +67,7 @@ function Summary({ account, sessionActive }: { account: string; sessionActive: (
 }
 ```
 
-The hook returns an idle result during server rendering, while disabled and while the page is hidden. On `pagehide` or a hidden `visibilitychange` it clears the mounted view synchronously, removes its private cache entries and signals cancellation. A late reply cannot repopulate them. After `pagehide`, reads wait for `pageshow` even if a focus event arrives first.
+The hook returns an idle result during server rendering, while disabled and while the page is hidden. On `pagehide` or a hidden `visibilitychange` it clears the mounted view synchronously, removes its private cache entries and signals cancellation. A late reply cannot repopulate them. After `pagehide`, reads wait for `pageshow` even if a focus event arrives first. Once the first reader has subscribed, the document remembers this pause across unmounts, new visits and changes of focus policy.
 
 Set `clearOnWindowBlur: true` to require window focus as well as visibility. This also clears a visible window when someone switches to another window. The default policy keeps visible data on blur. Each policy has its own private entry. Use the same policy for all views of one resource. When a view becomes eligible again, the first event starts one fresh read per cache, policy and key regardless of `staleTime`. Additional focus and visibility events in the same return share it.
 

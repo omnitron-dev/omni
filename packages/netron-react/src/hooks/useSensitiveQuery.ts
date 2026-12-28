@@ -23,14 +23,20 @@ const serverSnapshot = () => 0;
 const hidden = () => document.hidden || document.visibilityState === 'hidden';
 let nextGeneration = 0;
 
+// The document can outlive every observer and even switch focus policy
+// between pagehide and pageshow. Keep only the page phase across those gaps.
+// These stable capture listeners hold no client, key, query or reader.
+const suspendedDocuments = new WeakSet<Document>();
+const suspendDocument = () => { suspendedDocuments.add(document); };
+const resumeDocument = () => { suspendedDocuments.delete(document); };
+
 // All readers of the same policy share one listener set. A stricter reader
 // must never join a still-visible read that survived losing window focus.
 function pageLifetime(requireFocus: boolean) {
   const readers = new Set<Listener>();
   let generation = ++nextGeneration;
-  let suspended = false;
   let blurred = false;
-  const blocked = () => suspended || hidden() ||
+  const blocked = () => suspendedDocuments.has(document) || hidden() ||
     (requireFocus && (readers.size ? blurred : !document.hasFocus()));
   const snapshot = () => readers.size === 0 && blocked() ? 0 : generation;
 
@@ -47,10 +53,6 @@ function pageLifetime(requireFocus: boolean) {
     }
   }
 
-  // A focus notification can precede pageshow while the document is still
-  // reported visible. Only pageshow may reopen a pagehide suspension.
-  const hide = () => { suspended = true; update(); };
-  const show = () => { suspended = false; update(); };
   const focus = () => { blurred = false; update(); };
   const blur = () => { blurred = true; update(); };
 
@@ -58,8 +60,11 @@ function pageLifetime(requireFocus: boolean) {
     if (!readers.size) {
       blurred = requireFocus && !document.hasFocus();
       generation = blocked() ? 0 : generation || ++nextGeneration;
-      window.addEventListener('pagehide', hide);
-      window.addEventListener('pageshow', show);
+      // The DOM deduplicates the two document-lifetime listeners by identity.
+      window.addEventListener('pagehide', suspendDocument, true);
+      window.addEventListener('pageshow', resumeDocument, true);
+      window.addEventListener('pagehide', update);
+      window.addEventListener('pageshow', update);
       window.addEventListener('focus', focus);
       if (requireFocus) window.addEventListener('blur', blur);
       document.addEventListener('visibilitychange', update);
@@ -68,12 +73,11 @@ function pageLifetime(requireFocus: boolean) {
     return () => {
       readers.delete(reader);
       if (readers.size) return;
-      window.removeEventListener('pagehide', hide);
-      window.removeEventListener('pageshow', show);
+      window.removeEventListener('pagehide', update);
+      window.removeEventListener('pageshow', update);
       window.removeEventListener('focus', focus);
       if (requireFocus) window.removeEventListener('blur', blur);
       document.removeEventListener('visibilitychange', update);
-      suspended = false;
     };
   }
   return { observe, snapshot, current: (page: number) => !!page && page === generation && !blocked() };

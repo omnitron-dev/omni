@@ -23,9 +23,10 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-function Reader({ strict }: { strict: boolean }) {
+function Reader({ strict, visitKey }: { strict: boolean; visitKey?: string }) {
   const result = useSensitiveQuery<string>({
     queryKey: ['seat'],
+    visitKey,
     ...(strict ? { clearOnWindowBlur: true } : {}),
     staleTime: Infinity,
     queryFn: ({ signal }) => new Promise(resolve => reads.push({ signal, resolve })),
@@ -136,6 +137,49 @@ it('does not reopen a suspended but visible page on focus before pageshow', asyn
   expect(reads).toHaveLength(2);
   await act(async () => { reads[1]!.resolve('fresh'); });
   expect(dom.textContent).toBe('freshfresh');
+});
+
+it.each([false, true])('keeps the document suspended across an observer gap, clearOnWindowBlur=%s', async strict => {
+  const tree = (visit?: string) => (
+    <StrictMode>
+      <MultiBackendProvider client={client} autoConnect={false}>
+        {visit && <Reader strict={strict} visitKey={visit} />}
+        {visit && <Reader strict={strict} visitKey={visit} />}
+      </MultiBackendProvider>
+    </StrictMode>
+  );
+  const view = render(tree('first'));
+  await act(async () => { reads[0]!.resolve('A'); });
+  expect(view.container.textContent).toBe('AA');
+  act(() => {
+    window.dispatchEvent(Object.assign(new Event('pagehide'), { persisted: true }));
+    focusWindow(false);
+  });
+  view.rerender(tree());
+  view.rerender(tree('next'));
+  await act(async () => { focusWindow(true); visibility(true); });
+  expect(view.container.textContent).toBe('--');
+  expect(reads).toHaveLength(1);
+  await act(async () => { pageShow(); focusWindow(true); });
+  expect(reads).toHaveLength(2);
+  await act(async () => { reads[1]!.resolve('B'); });
+  expect(view.container.textContent).toBe('BB');
+});
+
+it('keeps a pagehide barrier across a direct policy and React key replacement', async () => {
+  const tree = (strict: boolean) => (
+    <MultiBackendProvider client={client} autoConnect={false}>
+      <Reader key={String(strict)} strict={strict} />
+    </MultiBackendProvider>
+  );
+  const view = render(tree(false));
+  act(() => { window.dispatchEvent(new Event('pagehide')); });
+  view.rerender(tree(true));
+  await act(async () => { focusWindow(true); visibility(true); });
+  expect(reads).toHaveLength(1);
+  expect(reads[0]!.signal.aborted).toBe(true);
+  await act(async () => { pageShow(); });
+  expect(reads).toHaveLength(2);
 });
 
 it('separates readers of the same key with different window-focus policies', async () => {

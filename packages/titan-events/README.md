@@ -26,6 +26,10 @@ Add this dynamic module to the `imports` of an existing Titan application.
 
 Use `await events.emitAcknowledged(topic, payload, { metadata: { id: row.id } })` before marking a row processed. This waits for immediate listeners in priority order, including matching decorators and wildcard subscriptions. At least one consumer must accept the event. A rejected listener fails the delivery after the remaining listeners settle. Deferred, timed and bubbling delivery cannot provide this acknowledgement.
 
+The immediate listener set is captured after asynchronous before hooks. Replacement during a hook takes effect in that delivery. Changes during listener execution apply to the next delivery. Install Titan Events and EventEmitter from the same release together. A custom emitter must preserve the acknowledgement implementation and its delivery metadata.
+
+Cancelling a scheduled job prevents pending attempts. A running listener may already have committed its effect. Scheduler completion reports dispatch, while `emitAcknowledged` waits for the consumers. A retry after partial delivery can invoke an already successful listener again.
+
 Keep the row lock, database effects and conditional acknowledgement in one transaction. Check that exactly one row changed. Retain the same ID for retries and deduplicate external effects by that ID. A crash after an external call can still cause another attempt. Configure `history: { enabled: true, metadataOnly: true }` for sensitive payloads. This history retains the topic, ID, timing and failure status and cannot be replayed.
 
 Await `emitAsync` when the producer must observe handler failures. Regular and wildcard handlers propagate failures; multiple failed groups use `AggregateError`. Handler error policies still apply. Event delivery is not a transaction and cannot undo completed side effects.

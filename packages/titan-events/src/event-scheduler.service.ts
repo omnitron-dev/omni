@@ -20,7 +20,8 @@ import type { ILogger } from '@omnitron-dev/titan/module/logger';
 @Injectable()
 export class EventSchedulerService {
   private jobs: Map<string, IEventSchedulerJob> = new Map();
-  private timers: Map<string, NodeJS.Timeout> = new Map();
+  // Several cron occurrences may be waiting to retry under the same owner.
+  private timers = new Map<string, Set<NodeJS.Timeout>>();
   private intervals: Map<string, NodeJS.Timeout> = new Map();
   /** Real node-cron tasks for recurring (cron) jobs (EV-1). */
   private cronTasks: Map<string, cron.ScheduledTask> = new Map();
@@ -75,7 +76,7 @@ export class EventSchedulerService {
         runningJobs: stats.running,
         completedJobs: stats.completed,
         failedJobs: stats.failed,
-        activeTimers: this.timers.size,
+        activeTimers: Array.from(this.timers.values()).reduce((count, timers) => count + timers.size, 0),
         activeIntervals: this.intervals.size,
       },
     };
@@ -144,6 +145,7 @@ export class EventSchedulerService {
           };
         }
   ): string {
+    if (this.destroyed) throw Errors.badRequest('Event scheduler has been destroyed');
     const options = typeof delayOrOptions === 'number' ? { delay: delayOrOptions } : delayOrOptions;
     const jobId = this.generateJobId();
     const scheduledAt = options.at || new Date(Date.now() + (options.delay || 0));
@@ -176,12 +178,8 @@ export class EventSchedulerService {
     const job = this.jobs.get(jobId);
     if (!job) return false;
 
-    // Clear timer/interval
-    const timer = this.timers.get(jobId);
-    if (timer) {
-      clearTimeout(timer);
-      this.timers.delete(jobId);
-    }
+    job.status = 'cancelled';
+    this.clearTimers(jobId);
 
     const interval = this.intervals.get(jobId);
     if (interval) {
@@ -195,9 +193,6 @@ export class EventSchedulerService {
       cronTask.stop();
       this.cronTasks.delete(jobId);
     }
-
-    // Update job status
-    job.status = 'cancelled';
 
     return true;
   }
@@ -310,8 +305,16 @@ export class EventSchedulerService {
     if (!job) {
       throw Errors.notFound('Job', jobId);
     }
-
-    await this.runJob(job);
+    if (job.status === 'cancelled' || job.status === 'running') {
+      throw Errors.badRequest(`Cannot execute a ${job.status} job`);
+    }
+    if (job.cron) {
+      await this.runCronOccurrence(job);
+    } else {
+      // Executing early consumes the pending one-shot timer (including a retry).
+      this.clearTimers(jobId);
+      await this.runJob(job);
+    }
   }
 
   /**
@@ -345,16 +348,30 @@ export class EventSchedulerService {
 
     if (delay <= 0) {
       // Execute immediately
-      this.runJob(job);
+      void this.runJob(job);
     } else {
-      // Schedule for later
-      const timer = setTimeout(() => {
-        this.runJob(job);
-        this.timers.delete(job.id);
-      }, delay);
-
-      this.timers.set(job.id, timer);
+      this.scheduleTimer(job, job, delay);
     }
+  }
+
+  private clearTimers(jobId: string): void {
+    const timers = this.timers.get(jobId);
+    if (!timers) return;
+    this.timers.delete(jobId);
+    for (const timer of timers) clearTimeout(timer);
+  }
+
+  private scheduleTimer(job: IEventSchedulerJob, owner: IEventSchedulerJob, delay: number): void {
+    const timers = this.timers.get(owner.id) ?? new Set<NodeJS.Timeout>();
+    const timer = setTimeout(() => {
+      // Detach before invoking listeners. A synchronous failure can schedule
+      // another timer for the same owner, which must remain cancellable.
+      if (this.timers.get(owner.id) !== timers || !timers.delete(timer)) return;
+      if (!timers.size) this.timers.delete(owner.id);
+      void this.runJob(job, owner);
+    }, delay);
+    timers.add(timer);
+    this.timers.set(owner.id, timers);
   }
 
   /**
@@ -373,25 +390,33 @@ export class EventSchedulerService {
     }
 
     const task = cron.schedule(job.cron, () => {
-      this.runJob({ ...job, id: `${job.id}_${Date.now()}` });
+      void this.runCronOccurrence(job);
     });
     task.start(); // idempotent in node-cron v4 (no-op if already running)
 
     this.cronTasks.set(job.id, task);
   }
 
-  /**
-   * Run a job
-   */
-  private async runJob(job: IEventSchedulerJob): Promise<void> {
+  private runCronOccurrence(job: IEventSchedulerJob): Promise<void> {
+    return this.runJob({ ...job, id: `${job.id}_${Date.now()}` }, job);
+  }
+
+  private ownsJob(owner: IEventSchedulerJob): boolean {
+    return !this.destroyed && owner.status !== 'cancelled' && this.jobs.get(owner.id) === owner;
+  }
+
+  private async runJob(job: IEventSchedulerJob, owner = job): Promise<void> {
+    if (!this.ownsJob(owner)) return;
     job.status = 'running';
 
     try {
-      // Emit the event - use plain emit for backward compatibility
+      // Ordinary dispatch is synchronous. Retrying later promise rejections
+      // would replay listeners that may already have committed their work.
       this.emitter.emit(job.event, job.data);
-
-      job.status = 'completed';
+      if (this.ownsJob(owner)) job.status = 'completed';
     } catch (error) {
+      // A listener may cancel its own job or dispose the service before throwing.
+      if (!this.ownsJob(owner)) return;
       job.status = 'failed';
 
       if (job.retry && job.retry.currentAttempt < job.retry.attempts) {
@@ -400,20 +425,11 @@ export class EventSchedulerService {
         job.retry.lastError = error as Error;
         job.status = 'pending';
 
-        // Schedule retry
-        setTimeout(
-          () => {
-            this.runJob(job);
-          },
-          job.retry.delay * Math.pow(2, job.retry.currentAttempt - 1)
-        );
+        this.scheduleTimer(job, owner, job.retry.delay * Math.pow(2, job.retry.currentAttempt - 1));
       }
     }
   }
 
-  /**
-   * Parse cron expression to interval
-   */
   /**
    * Generate unique job ID
    */
@@ -427,10 +443,7 @@ export class EventSchedulerService {
    */
   dispose(): void {
     // Clear all timers
-    for (const timer of this.timers.values()) {
-      clearTimeout(timer);
-    }
-    this.timers.clear();
+    for (const id of this.timers.keys()) this.clearTimers(id);
 
     // Clear all intervals
     for (const interval of this.intervals.values()) {

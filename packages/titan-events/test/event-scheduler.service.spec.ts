@@ -4,6 +4,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 import 'reflect-metadata';
+import { EnhancedEventEmitter } from '@omnitron-dev/eventemitter';
 import { EventSchedulerService } from '../src/event-scheduler.service';
 
 // EV-1: mock node-cron so we can verify the cron EXPRESSION that gets scheduled
@@ -157,5 +158,70 @@ describe('EventSchedulerService', () => {
     const updatedJobs = schedulerService.getActiveJobs();
     expect(updatedJobs).not.toContain(job1);
     expect(updatedJobs).toContain(job2);
+  });
+
+  it.each(['cancel', 'dispose', 'destroy'])('revokes a pending retry on %s', async action => {
+    const scheduler = new EventSchedulerService(new EnhancedEventEmitter());
+    const handler = vi.fn().mockImplementationOnce(() => { throw new Error('retry'); });
+    scheduler.onScheduledEvent('write', handler);
+    const id = scheduler.scheduleEvent('write', {}, { delay: 5, retry: { attempts: 1, delay: 50 } });
+    vi.advanceTimersByTime(5);
+    expect(scheduler.getJob(id)?.status).toBe('pending');
+    expect((await scheduler.health()).details.activeTimers).toBe(1);
+    if (action === 'cancel') {
+      expect(scheduler.cancelJob(id)).toBe(true);
+      await expect(scheduler.executeJob(id)).rejects.toThrow('cancelled');
+    } else if (action === 'dispose') scheduler.dispose();
+    else {
+      await scheduler.onDestroy();
+      expect(() => scheduler.schedule('write', {}, 0)).toThrow('destroyed');
+    }
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(500);
+    expect(handler).toHaveBeenCalledOnce();
+    if (action === 'cancel') expect(scheduler.getJob(id)?.status).toBe('cancelled');
+    await scheduler.onDestroy();
+  });
+
+  it('preserves cancellation by the listener even if that listener throws', () => {
+    const handler = vi.fn(() => {
+      schedulerService.cancelJob(id);
+      throw new Error('cancelled in handler');
+    });
+    schedulerService.onScheduledEvent('write', handler);
+    const id = schedulerService.scheduleEvent('write', {}, { delay: 5, retry: { attempts: 1, delay: 10 } });
+    vi.advanceTimersByTime(100);
+    expect(handler).toHaveBeenCalledOnce();
+    expect(schedulerService.getJob(id)?.status).toBe('cancelled');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('cancels all pending cron retries and ignores an already queued cron tick', async () => {
+    const handler = vi.fn(() => { throw new Error('retry'); });
+    schedulerService.onScheduledEvent('cron', handler);
+    const id = schedulerService.scheduleEvent('cron', {}, { cron: '* * * * *', retry: { attempts: 2, delay: 50 } });
+    const tick = cronState.tasks[0]!.fn;
+    tick();
+    tick();
+    expect((await schedulerService.health()).details.activeTimers).toBe(2);
+    schedulerService.cancelJob(id);
+    tick();
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(500);
+    expect(handler).toHaveBeenCalledTimes(2);
+    expect(schedulerService.getJob(id)?.status).toBe('cancelled');
+  });
+
+  it('consumes a pending timer on manual execution and retains the ordinary retry budget', async () => {
+    const handler = vi.fn().mockImplementationOnce(() => { throw new Error('retry'); });
+    schedulerService.onScheduledEvent('write', handler);
+    const id = schedulerService.scheduleEvent('write', {}, { delay: 100, retry: { attempts: 1, delay: 10 } });
+    await schedulerService.executeJob(id);
+    expect(handler).toHaveBeenCalledOnce();
+    vi.advanceTimersByTime(10);
+    expect(schedulerService.getJob(id)?.status).toBe('completed');
+    vi.advanceTimersByTime(100);
+    expect(handler).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

@@ -26,6 +26,8 @@ import type {
   ErrorHandlingOptions,
 } from './types.js';
 
+type DeliverySubscriptions = ReadonlyArray<{ handler: ListenerLike; priority: number }>;
+
 /** One timer and one detachable buffer per batch destination. */
 class EventBatch<T> {
   private items: T[] = [];
@@ -231,6 +233,14 @@ export class EnhancedEventEmitter<TEventMap extends EventMap = EventMap> extends
   private static readonly deliveries = new WeakSet<EventMetadata>();
   static readonly filtered = Symbol('event filtered');
 
+  static {
+    // Bind the delivery protocol to the implementation that owns the WeakSet.
+    // Different module copies share only the lookup key, never delivery state.
+    Object.defineProperty(this.prototype.emitAcknowledged, Symbol.for('@omnitron-dev/eventemitter/ack-owner/v2'), {
+      value: this,
+    });
+  }
+
   protected override skippedOnce(metadata: EventMetadata): unknown {
     return EnhancedEventEmitter.isAcknowledgedDelivery(metadata) ? EnhancedEventEmitter.filtered : undefined;
   }
@@ -242,13 +252,15 @@ export class EnhancedEventEmitter<TEventMap extends EventMap = EventMap> extends
   /**
    * Resolve only after all immediate consumers settle, with at least one delivery.
    * Services can supply prioritized subscriptions in addition to emitter listeners.
+   * A supplier is read once after all before hooks, in the same synchronous
+   * snapshot as the emitter's listeners. Changes during delivery apply next time.
    * The same installed wrapper in both lists is one registration.
    */
   async emitAcknowledged(
     event: string,
     data: unknown,
     input?: Partial<EventMetadata>,
-    subscriptions: ReadonlyArray<{ handler: ListenerLike; priority: number }> = []
+    subscriptions: DeliverySubscriptions | (() => DeliverySubscriptions) = []
   ): Promise<void> {
     const startTime = Date.now();
     const metadata = this.createMetadata({ ...input, event });
@@ -272,8 +284,8 @@ export class EnhancedEventEmitter<TEventMap extends EventMap = EventMap> extends
           this.batches.has(event) || [...this.batchSubscriptions.values()].some(key => keys.includes(key))) {
         throw new Error(`Cannot acknowledge deferred delivery of ${event}`);
       }
-      const listeners = [...subscriptions];
-      const installed = new Set(subscriptions.map(entry => entry.handler));
+      const listeners = [...(typeof subscriptions === 'function' ? subscriptions() : subscriptions)];
+      const installed = new Set(listeners.map(entry => entry.handler));
       for (const key of keys) {
         for (const { fn, context, once } of this.deliveryListeners(key)) {
           if (installed.has(fn)) continue;

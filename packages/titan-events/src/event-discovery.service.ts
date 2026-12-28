@@ -9,6 +9,7 @@ import { Container, LifecycleEvent } from '@omnitron-dev/titan/nexus';
 import { Inject, Injectable, Optional } from '@omnitron-dev/titan/decorators';
 
 import { EventMetadataService } from './event-metadata.service.js';
+import { acknowledgementOwner } from './events.service.js';
 import { EVENT_EMITTER_TOKEN, EVENT_METADATA_SERVICE_TOKEN, LOGGER_TOKEN } from './tokens.js';
 
 import type { ILogger } from '@omnitron-dev/titan/module/logger';
@@ -28,6 +29,7 @@ export const EVENT_EMITTER_METADATA = Symbol.for('event:emitter');
  */
 @Injectable()
 export class EventDiscoveryService {
+  private readonly delivery?: typeof EnhancedEventEmitter;
   private discoveredHandlers: Map<string, IEventHandlerMetadata[]> = new Map();
   private registeredHandlers = new Map<any, Map<string, { event: string; detach: () => void }>>();
   private initialized = false;
@@ -45,6 +47,7 @@ export class EventDiscoveryService {
     @Inject(EVENT_METADATA_SERVICE_TOKEN) private readonly metadataService: EventMetadataService,
     @Optional() @Inject(LOGGER_TOKEN) logger?: ILogger | null
   ) {
+    this.delivery = acknowledgementOwner(emitter);
     this.logger = logger ?? null;
   }
 
@@ -307,7 +310,7 @@ export class EventDiscoveryService {
       // delivery must leave the ordinary timed observer intact.
       let fired = false;
       detach = this.emitter.subscribe(event, (data, meta) => {
-        if (EnhancedEventEmitter.isAcknowledgedDelivery(meta)) throw new Error('Cannot acknowledge timed listeners');
+        if (this.delivery?.isAcknowledgedDelivery(meta)) throw new Error('Cannot acknowledge timed listeners');
         if (fired) return undefined;
         fired = true;
         detach();
@@ -408,7 +411,7 @@ export class EventDiscoveryService {
       try {
         // Apply filter if specified
         if (options?.filter && !options.filter(data, metadata)) {
-          return EnhancedEventEmitter.isAcknowledgedDelivery(metadata) ? EnhancedEventEmitter.filtered : undefined;
+          return this.delivery?.isAcknowledgedDelivery(metadata) ? this.delivery.filtered : undefined;
         }
 
         // Apply transformation if specified
@@ -431,7 +434,7 @@ export class EventDiscoveryService {
       } catch (error) {
         // A discovered boundary is already wrapped by subscribeEnhanced. Let
         // that boundary report the rejection once and then propagate it.
-        if (EnhancedEventEmitter.isAcknowledgedDelivery(metadata) && options?.errorBoundary) throw error;
+        if (this.delivery?.isAcknowledgedDelivery(metadata) && options?.errorBoundary) throw error;
         // Handle error based on options
         if (options?.onError) {
           options.onError(error as Error, data, metadata);
@@ -440,7 +443,7 @@ export class EventDiscoveryService {
         } else if (options?.errorHandling === 'log') {
           this.logger?.error(`Error in event handler ${target.constructor.name}.${method}:`, error);
         }
-        if (EnhancedEventEmitter.isAcknowledgedDelivery(metadata)) throw error;
+        if (this.delivery?.isAcknowledgedDelivery(metadata)) throw error;
         // 'ignore' does nothing
         return undefined;
       }

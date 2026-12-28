@@ -48,11 +48,25 @@ interface WildcardCache {
   originalHandler: (...args: any[]) => any;
 }
 
+/** @internal Only an emitter that owns the active delivery can interpret its metadata. */
+export function acknowledgementOwner(emitter: EnhancedEventEmitter): typeof EnhancedEventEmitter | undefined {
+  const method = emitter.emitAcknowledged;
+  if (typeof method !== 'function') return undefined;
+  const owner = Reflect.get(method, Symbol.for('@omnitron-dev/eventemitter/ack-owner/v2'));
+  if (typeof owner !== 'function' || !(emitter instanceof owner) || owner.prototype.emitAcknowledged !== method ||
+      typeof owner.isAcknowledgedDelivery !== 'function' || typeof owner.filtered !== 'symbol') {
+    throw new TypeError('Incompatible EventEmitter acknowledgement protocol');
+  }
+  return owner;
+}
+
 /**
  * Core service for event handling
  */
 @Injectable()
 export class EventsService implements ILifecycle {
+  private readonly delivery?: typeof EnhancedEventEmitter;
+
   /** Main subscription storage with lazy priority sorting */
   private subscriptions: Map<string, SubscriptionEntry[]> = new Map();
 
@@ -89,6 +103,7 @@ export class EventsService implements ILifecycle {
     @Inject(EVENT_METADATA_SERVICE_TOKEN) private readonly metadataService: EventMetadataService,
     @Optional() @Inject(LOGGER_TOKEN) logger?: ILogger | null
   ) {
+    this.delivery = acknowledgementOwner(emitter);
     // EV-2: wire the logger so this service's 14 error/warn log calls are not
     // silently swallowed (the `logger` field was declared but never assigned).
     this.logger = logger ?? null;
@@ -333,15 +348,22 @@ export class EventsService implements ILifecycle {
     const started = Date.now();
     try {
       if (this.bubblingEnabled && event.includes('.')) throw new Error('Cannot acknowledge bubbling events');
-      const subscriptions = [];
-      for (const [key, entries] of this.subscriptions) {
-        if (key !== event && (!key.includes('*') || !this.compileWildcardPattern(key).test(event))) continue;
-        for (const { subscription, priority } of entries) {
-          const handler = subscription.wrappedHandler;
-          if (handler) subscriptions.push({ handler, priority });
-        }
+      if (!this.delivery || acknowledgementOwner(this.emitter) !== this.delivery) {
+        throw new TypeError('Incompatible EventEmitter acknowledgement protocol');
       }
-      await this.emitter.emitAcknowledged(event, data, this.createMetadataLazy(options), subscriptions);
+      await this.emitter.emitAcknowledged(event, data, this.createMetadataLazy(options), () => {
+        // Registration can change while async interceptors run. Read both lists
+        // together so a replacement and its old wrapper cannot both be invoked.
+        const subscriptions = [];
+        for (const [key, entries] of this.subscriptions) {
+          if (key !== event && (!key.includes('*') || !this.compileWildcardPattern(key).test(event))) continue;
+          for (const { subscription, priority } of entries) {
+            const handler = subscription.wrappedHandler;
+            if (handler) subscriptions.push({ handler, priority });
+          }
+        }
+        return subscriptions;
+      });
       this.updateStats(event, true, Date.now() - started);
     } catch (error) {
       this.updateStats(event, false, Date.now() - started, error as Error);
@@ -640,7 +662,7 @@ export class EventsService implements ILifecycle {
     let unsubscribe: () => void;
 
     const onceWrapper = (...args: any[]) => {
-      if (options?.timeout && EnhancedEventEmitter.isAcknowledgedDelivery(args[1])) {
+      if (options?.timeout && this.delivery?.isAcknowledgedDelivery(args[1])) {
         throw new Error('Cannot acknowledge timed listeners');
       }
       if (!executed) {
@@ -651,7 +673,7 @@ export class EventsService implements ILifecycle {
         this.removeFromHandlerSet(event, handler);
         return wrappedHandler(...args);
       }
-      return EnhancedEventEmitter.isAcknowledgedDelivery(args[1]) ? EnhancedEventEmitter.filtered : undefined;
+      return this.delivery?.isAcknowledgedDelivery(args[1]) ? this.delivery.filtered : undefined;
     };
 
     // Register with emitter for async operations support
@@ -894,7 +916,7 @@ export class EventsService implements ILifecycle {
 
       const unsubscribe = this.emitter.subscribe(event, (data: T, metadata: EventMetadata) => {
         // Observers do not own delivery and must never acknowledge an outbox row.
-        if (EnhancedEventEmitter.isAcknowledgedDelivery(metadata)) return EnhancedEventEmitter.filtered;
+        if (this.delivery?.isAcknowledgedDelivery(metadata)) return this.delivery.filtered;
         if (!filter || filter(data)) {
           if (timer) clearTimeout(timer);
           unsubscribe();
@@ -1097,12 +1119,12 @@ export class EventsService implements ILifecycle {
       // Extract data (first argument) - for compatibility with standard EventEmitter pattern
       const [initialData, metadata, ...restArgs] = args;
       let data = initialData;
-      const acknowledged = EnhancedEventEmitter.isAcknowledgedDelivery(metadata);
+      const acknowledged = this.delivery?.isAcknowledgedDelivery(metadata);
       if (acknowledged && options.timeout) throw new Error('Cannot acknowledge timed listeners');
 
       // Apply filter if specified
       if (options?.filter && !options.filter(data, metadata)) {
-        return acknowledged ? EnhancedEventEmitter.filtered : undefined;
+        return acknowledged ? this.delivery?.filtered : undefined;
       }
 
       // Apply transformation if specified

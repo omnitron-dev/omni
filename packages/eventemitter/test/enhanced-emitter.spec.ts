@@ -29,6 +29,24 @@ describe('EnhancedEventEmitter', () => {
   });
 
   describe('Basic Functionality', () => {
+    it('reads the subscription supplier once after before hooks and retains array support', async () => {
+      const gate = Promise.withResolvers<number>();
+      const writer = vi.fn();
+      const subscriptions = [{ handler: writer, priority: 1 }];
+      const snapshot = vi.fn(() => subscriptions);
+      emitter.addInterceptor({ before: () => gate.promise });
+      const pending = emitter.emitAcknowledged('write', 0, { id: 'first' }, snapshot);
+      expect(snapshot).not.toHaveBeenCalled();
+      emitter.on('write', writer);
+      gate.resolve(1);
+      await pending;
+      expect(snapshot).toHaveBeenCalledOnce();
+      expect(writer).toHaveBeenCalledOnce();
+      expect(writer).toHaveBeenCalledWith(1, expect.objectContaining({ id: 'first' }));
+      await emitter.emitAcknowledged('write', 0, { id: 'second' }, subscriptions);
+      expect(writer).toHaveBeenCalledTimes(2);
+    });
+
     it('should emit and listen to basic events', () => {
       const listener = vi.fn();
       emitter.on('test', listener);

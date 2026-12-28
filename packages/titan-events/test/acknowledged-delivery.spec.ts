@@ -103,6 +103,58 @@ describe('buffered local delivery', () => {
 });
 
 describe('acknowledged local delivery', () => {
+  it('uses the injected emitter copy for retries, filters, observers and discovered handlers', async () => {
+    vi.resetModules();
+    const { EnhancedEventEmitter: OtherEmitter } = await import('@omnitron-dev/eventemitter');
+    expect(OtherEmitter).not.toBe(EnhancedEventEmitter);
+    const emitter = new OtherEmitter();
+    const metadata = new EventMetadataService();
+    const events = new EventsService(emitter, metadata);
+    const discovery = new EventDiscoveryService(null, emitter, metadata);
+    class Consumer {
+      @OnEvent({ event: 'filtered', filter: () => false })
+      filtered() { throw new Error('unexpected delivery'); }
+
+      @OnEvent({ event: 'failed' })
+      failed() { throw new Error('discovered failure'); }
+    }
+    await discovery.registerAllHandlers(discovery.discoverHandlers(new Consumer()));
+    const write = vi.fn().mockRejectedValueOnce(new Error('write failed'));
+    events.subscribe('write', write, { retry: { attempts: 2, delay: 1 } });
+    events.subscribe('filtered', vi.fn(), { filter: () => false });
+    const observed = events.waitFor('notice', 1000);
+    try {
+      await expect(events.emitAcknowledged('filtered', 1)).rejects.toThrow('No consumer');
+      await expect(events.emitAcknowledged('failed', 1)).rejects.toThrow('discovered failure');
+      await expect(events.emitAcknowledged('write', 1)).rejects.toThrow('write failed');
+      expect(write).toHaveBeenCalledOnce();
+      await expect(events.emitAcknowledged('notice', 1)).rejects.toThrow('No consumer');
+      events.emit('notice', 2);
+      await expect(observed).resolves.toBe(2);
+    } finally {
+      await discovery.onDestroy();
+      await events.onDestroy();
+    }
+  });
+
+  it('refuses a mismatched delivery implementation before any interceptor or writer runs', async () => {
+    const metadata = new EventMetadataService();
+    const emitter = new EnhancedEventEmitter();
+    const events = new EventsService(emitter, metadata);
+    const writer = vi.fn();
+    const before = vi.fn();
+    emitter.addInterceptor({ before });
+    events.subscribe('item', writer);
+    emitter.emitAcknowledged = vi.fn(async () => {});
+    expect(() => new EventsService(emitter, metadata)).toThrow('Incompatible EventEmitter');
+    expect(() => new EventDiscoveryService(null, emitter, metadata)).toThrow('Incompatible EventEmitter');
+    await expect(events.emitAcknowledged('item', 1)).rejects.toThrow('Incompatible EventEmitter');
+    expect(emitter.emitAcknowledged).not.toHaveBeenCalled();
+    expect(before).not.toHaveBeenCalled();
+    expect(writer).not.toHaveBeenCalled();
+    await events.onDestroy();
+  });
+
   it('awaits the entire interceptor chain and protects the id across listeners', async () => {
     const emitter = new EnhancedEventEmitter().enableHistory();
     const gate = Promise.withResolvers<number>();
@@ -135,6 +187,53 @@ describe('acknowledged local delivery', () => {
     gate.resolve();
     await expect(pending).rejects.toThrow('deferred delivery');
     detach();
+  });
+
+  it('takes one subscription snapshot after the last before hook, including a reinstalled writer', async () => {
+    const emitter = new EnhancedEventEmitter();
+    const events = new EventsService(emitter, new EventMetadataService());
+    const gate = Promise.withResolvers<number>();
+    const entered = Promise.withResolvers<void>();
+    emitter.addInterceptor({ before: async () => 1 });
+    emitter.addInterceptor('item.saved', { before: () => { entered.resolve(); return gate.promise; } });
+    const calls: string[] = [];
+    const writer = (value: number, metadata: { id: string }) => calls.push(`writer:${metadata.id}:${value}`);
+    const old = events.subscribe('item.saved', writer);
+    const pending = events.emitAcknowledged('item.saved', 0, { metadata: { id: 'one' } });
+    await entered.promise;
+    old.unsubscribe();
+    const replacement = events.subscribe('item.saved', writer);
+    events.subscribe('item.*', () => {
+      calls.push('wildcard');
+      // Delivery has started. This removal is for the next event.
+      replacement.unsubscribe();
+    }, { priority: 1 });
+    gate.resolve(2);
+    await pending;
+    expect(calls).toEqual(['wildcard', 'writer:one:2']);
+    await events.emitAcknowledged('item.saved', 3);
+    expect(calls).toEqual(['wildcard', 'writer:one:2', 'wildcard']);
+    await events.onDestroy();
+  });
+
+  it.each(['unsubscribe', 'destroy'])('rejects a removed writer after %s during a before hook', async action => {
+    const emitter = new EnhancedEventEmitter();
+    const events = new EventsService(emitter, new EventMetadataService());
+    const gate = Promise.withResolvers<number>();
+    emitter.addInterceptor({ before: () => gate.promise });
+    const writer = vi.fn();
+    const active = events.subscribe('item', writer);
+    const prioritized = events.subscribe('item', writer, { priority: 1 });
+    const pending = events.emitAcknowledged('item', 1);
+    if (action === 'destroy') await events.onDestroy();
+    else {
+      active.unsubscribe();
+      prioritized.unsubscribe();
+    }
+    gate.resolve(1);
+    await expect(pending).rejects.toThrow('No consumer');
+    expect(writer).not.toHaveBeenCalled();
+    await events.onDestroy();
   });
 
   it('awaits every wildcard, discovered and priority subscriber once with a stable id', async () => {

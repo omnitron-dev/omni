@@ -7,18 +7,27 @@ import { privatePostgres } from '../migration/private-postgres.js';
 const bin = process.env['TITAN_TEST_PG_BIN'];
 
 // Deliberately ignore TEST_DATABASE_URL. This suite creates a private temporary
-// cluster with no TCP listener. Two one-client pools own distinct sessions.
+// cluster with no TCP listener. Single-client pools own distinct sessions.
 describe.skipIf(!bin)('independent transaction retry boundary', () => {
   const cluster = privatePostgres(bin!);
   let first: Kysely<unknown>;
   let second: Kysely<unknown>;
   let native: Pool;
+  let observedDatabase: Kysely<unknown>;
+  const failure = Object.assign(new Error('audit sink failed'), { code: '40001' });
+  let observed = 0;
 
   beforeAll(async () => {
     const config = { ...await cluster.start(), max: 1, connectionTimeoutMillis: 2000 };
     first = new Kysely({ dialect: new PostgresDialect({ pool: new Pool(config) }) });
     native = new Pool(config);
     second = new Kysely({ dialect: new PostgresDialect({ pool: native }) });
+    observedDatabase = new Kysely({
+      dialect: new PostgresDialect({ pool: new Pool(config) }),
+      log(event) {
+        if (event.level === 'query' && event.query.sql === 'commit' && ++observed === 1) throw failure;
+      },
+    });
     await sql`CREATE TABLE mutations (note text NOT NULL, reject_at_commit boolean NOT NULL)`.execute(first);
     await sql`CREATE FUNCTION reject_write() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
@@ -31,7 +40,7 @@ describe.skipIf(!bin)('independent transaction retry boundary', () => {
   });
 
   afterAll(async () => {
-    try { await Promise.all([first?.destroy(), second?.destroy()]); }
+    try { await Promise.all([first?.destroy(), second?.destroy(), observedDatabase?.destroy()]); }
     finally { await cluster.stop(); }
   });
 
@@ -74,6 +83,14 @@ describe.skipIf(!bin)('independent transaction retry boundary', () => {
     expect([outer, inner, retries]).toEqual([1, 2, 0]);
     expect(await rows('nested')).toHaveLength(1);
     expect(await rows('direct')).toHaveLength(0);
+  });
+
+  it('does not mistake a logging error after COMMIT for a server serialization failure', async () => {
+    await expect(runInTransaction(observedDatabase, async () => {
+      await sql`INSERT INTO mutations VALUES ('observed', false)`.execute(getExecutor(observedDatabase));
+    }, { retry: 2 })).rejects.toBe(failure);
+    expect(observed).toBe(1);
+    expect(await rows('observed')).toHaveLength(1);
   });
 
   it('still retries a server 40001 at COMMIT for one database with a savepoint', async () => {

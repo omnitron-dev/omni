@@ -1,11 +1,11 @@
 import { withTransactionRetry as kyseraRetry } from '@kysera/infra';
 import { Kysely, PostgresDialect, sql } from 'kysely';
-import type { Pool } from 'pg';
+import { DatabaseError, type Pool } from 'pg';
 import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { withTransactionRetry } from '../../src/index.js';
 import { getExecutor, runInTransaction, runWithTransaction, withPostgresClientTransaction } from '../../src/exports/transaction.js';
 
-const conflict = () => Object.assign(new Error('serialization failure'), { code: '40001' });
+const conflict = () => Object.assign(new DatabaseError('serialization failure', 0, 'error'), { code: '40001' });
 
 // Only the transport is synthetic. Kysely owns the SQL, COMMIT, rollback and
 // client release. Rejected commits and commits with a lost reply differ.
@@ -44,6 +44,18 @@ const write = (db: Kysely<unknown>) => sql`insert into audit values (1)`.execute
 const policy = { maxAttempts: 2, delayMs: 0 };
 
 describe('automatic replay across independent Titan transactions', () => {
+  it.each([
+    Object.assign(new Error('log failed'), { code: '40001' }),
+    new Error('wrapped after commit', { cause: conflict() }),
+    Object.assign(new Error('reply lost'), { code: 'ECONNRESET' }),
+  ])('does not use a custom predicate to replay an uncertain COMMIT: %s', async lost => {
+    const a = session({ lost });
+    const shouldRetry = vi.fn(() => true);
+    await expect(withTransactionRetry(a.db, tx => write(tx), { ...policy, shouldRetry })).rejects.toBe(lost);
+    expect(shouldRetry).not.toHaveBeenCalled();
+    expect(a.counts).toEqual({ opened: 1, committed: 1, writes: 1, released: 1 });
+  });
+
   it('preserves the public Kysera type and infers the transaction and return types', async () => {
     expectTypeOf(withTransactionRetry).toEqualTypeOf<typeof kyseraRetry>();
     const { db } = session();

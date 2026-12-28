@@ -26,7 +26,7 @@ import { planBuildRoot, readFrameworkLayout, readReleaseGraph, resolveCheckouts 
 import { checkGateCoverage, packageGateSelection, prepareReleaseTests, requestedTests, validateTestSelection } from './test-selection.js';
 import { assertReleaseId, releasesRoot } from './load.js';
 import { releaseTestScope, releaseWorkspaceDirectory } from './workspace-source.js';
-import { readPackageGates, runPackageGates } from './package-gates.js';
+import { parsePackageGates, runPackageGates, verifyPackageGates } from './package-gates.js';
 import { must, runStep, uncertainBuildStep } from './build-step.js';
 import { resolveRegistryFramework } from './registry-framework.js';
 import { readRegistryBundle, selectRegistryBundle, type RegistryBundle, type RegistryBundleOptions } from './registry-bundle.js';
@@ -468,6 +468,11 @@ async function buildRelease(
     throw Error('--registry-bundle requires a registry lockfile, incompatible with linked or vendored framework packages');
   const workspaceManifest = JSON.parse(await git(['show', `${projectSha}:${path.posix.join(workspace, 'package.json')}`], repositoryPath));
   assertFrameworkInput(workspaceManifest, layout.kind);
+  const runnerPath = path.posix.join(workspace, 'scripts/gates.mjs');
+  const runnerEntry = await git(['--literal-pathspecs', 'ls-tree', '--full-tree', projectSha, '--', runnerPath], repositoryPath);
+  if (runnerEntry && !/^100(?:644|755) blob /.test(runnerEntry)) throw Error('Expected a regular gate runner in Git');
+  const hasRunner = !!runnerEntry;
+  const gatePolicy = parsePackageGates(workspaceManifest, hasRunner);
   const mode = requestedTests(options);
   const selectTests = mode === 'affected' || mode === 'none' ? await prepareReleaseTests({
     mode, base: options.testBase, head: projectSha, workspace, graph,
@@ -715,7 +720,7 @@ async function buildRelease(
   if (testPlan) say(`Tests ${mode}: ${testPlan.selected.length} gates selected, ${testPlan.omitted.length} omitted` +
     (testPlan.base ? ' from ' + testPlan.base : ''), 49, { testPlan });
   const loadAtGateStart = os.loadavg() as [number, number, number];
-  const gatePolicy = readPackageGates(plan.projectDir);
+  verifyPackageGates(plan.projectDir, gatePolicy, hasRunner);
   const declaredGates = gatePolicy?.names;
   const packageGates = declaredGates && testPlan ? packageGateSelection(declaredGates, testPlan) : declaredGates;
   let gates: GateOutcome[];
@@ -725,13 +730,14 @@ async function buildRelease(
   } else if (packageGates) {
     say('running the workspace release gates', 50);
     gates = await runPackageGates(packageGates, (name, index, timeoutMs) => {
+      verifyPackageGates(plan.projectDir, gatePolicy, hasRunner);
       say(`Gate ${index + 1} of ${packageGates.length}: ${name} (${timeoutMs / MINUTE} min limit)`, 50 + Math.floor(30 * index / packageGates.length));
       return step('pnpm', ['run', name], {
         cwd: plan.projectDir, logFile: path.join(logs, 'gate-' + index + '-' + name.replaceAll(':','_') + '.log'), timeoutMs,
       });
     }, signal, gatePolicy?.timeoutMs);
     say(`gates: ${gates.filter(g => g.status === 'passed').length} of ${gates.length} passed`, 80, { gates });
-  } else if (!fs.existsSync(path.join(plan.projectDir, 'scripts', 'gates.mjs'))) {
+  } else if (!hasRunner) {
     gates = [{ name: 'gates', status: 'not-run', detail: `scripts/gates.mjs does not exist at ${projectSha.slice(0, 8)}` }];
     say('no gates script at this commit — recorded as not-run', 80, { gates });
   } else {

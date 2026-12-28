@@ -126,9 +126,9 @@ export async function secretGetCommand(key: string): Promise<void> {
 }
 
 export async function secretSyncProbeNetrcCommand(name: string, key: string): Promise<void> {
-  const { OMNITRON_HOME } = await import('../config/defaults.js');
+  const { OMNITRON_HOME, instanceLifecycleSocket } = await import('../config/defaults.js');
   const { syncProbeNetrc } = await import('./probe-netrc.js');
-  const client = createDaemonClient();
+  const client = createDaemonClient(instanceLifecycleSocket());
   try {
     const directory = await syncProbeNetrc(OMNITRON_HOME, name, async () => {
       try {

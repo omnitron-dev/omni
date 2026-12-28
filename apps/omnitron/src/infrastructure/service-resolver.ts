@@ -561,7 +561,8 @@ function boundedRpcProbe(rpc: NonNullable<IServiceHealthCheck['jsonrpc']>,
   // Neither the body nor a parse diagnostic belongs in argv or health logs.
   const valid = 'length == 3 and .[2] == 0 and .[1] == 200 and ' +
     '(.[0] | type == "object" and .jsonrpc == "2.0" and .id == "health" and ' +
-    '(has("error") | not) and has("result") and .result != null)';
+    '(has("error") | not) and has("result") and .result != null and ' +
+    'all(.. | numbers; isfinite and (isnan | not)))';
   return '{ ' + command + '; printf \'\\n%s\\n\' "$?"; } | jq -es ' + shellEscape(valid) + ' >/dev/null 2>&1';
 }
 

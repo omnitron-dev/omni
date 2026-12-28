@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { readPackageGates, runPackageGates } from '../../src/release/package-gates.js';
+import { readPackageGates, runPackageGates, verifyPackageGates } from '../../src/release/package-gates.js';
 
 describe('declared package release gates', () => {
   let root: string;
@@ -34,6 +34,20 @@ describe('declared package release gates', () => {
     expect(observed).toEqual([18_000_000, 7_200_000]);
     expect(gates.map(gate => gate.timeoutMs)).toEqual(observed);
     expect(gates.map(gate => gate.status)).toEqual(['timed-out', 'passed']);
+  });
+  it('rejects a changed policy, script or runner after install and between gates', () => {
+    write(['build'], { build: 300 });
+    const committed = readPackageGates(root);
+    expect(() => verifyPackageGates(root, committed, false)).not.toThrow();
+    write(['build'], { build: 301 });
+    expect(() => verifyPackageGates(root, committed, false)).toThrow(/changed/);
+    write(['build'], { build: 300 });
+    const file = path.join(root, 'package.json');
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('tsc', 'echo'));
+    expect(() => verifyPackageGates(root, committed, false)).toThrow(/changed/);
+    write(undefined);
+    expect(() => verifyPackageGates(root, committed, false)).toThrow(/changed/);
+    expect(() => verifyPackageGates(root, undefined, true)).toThrow(/changed/);
   });
   it('rejects unbound, misspelled and unbounded deadlines before running any script', () => {
     for (const value of [null, [], true, 5, { typo: 1 }, ...[0, -1, 0.5, '5', null, 1441].map(build => ({ build }))]) {

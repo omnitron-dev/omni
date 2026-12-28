@@ -79,6 +79,8 @@ describe.skipIf(!supported)('bounded JSON-RPC container health check', () => {
         [JSON.stringify({ jsonrpc: '2.0', id: 'health', error: { code: -1 } }), false],
         [JSON.stringify({ ...good, id: 'other' }), false], [JSON.stringify({ ...good, jsonrpc: '1.0' }), false],
         ['{}', false], ['private', false], ['', false], [body + '\n' + body, false],
+        ['{"jsonrpc":"2.0","id":"health","result":NaN}', false],
+        ['{"jsonrpc":"2.0","id":"health","result":{"nested":[Infinity]}}', false],
         [body, false, 200, true], [body, false, 302], [body, false, 500], [body + ' '.repeat(65536), false],
       ];
       let reply = cases[0]!;

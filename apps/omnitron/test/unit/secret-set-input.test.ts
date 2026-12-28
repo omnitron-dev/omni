@@ -18,10 +18,19 @@ vi.mock('@xec-sh/kit', () => ({
   log: { success: rpc.success, warn: rpc.warn, error: rpc.error },
 }));
 
-import { secretSetCommand } from '../../src/commands/secret.js';
+import { secretSetCommand, secretSyncProbeNetrcCommand } from '../../src/commands/secret.js';
 
 const stdin = Object.getOwnPropertyDescriptor(process, 'stdin')!;
 const previousExitCode = process.exitCode;
+it('refuses to provision a probe from a different controller before contacting the vault', async () => {
+  vi.stubEnv('OMNITRON_SOCKET', '/unrelated/example.sock');
+  try {
+    await expect(secretSyncProbeNetrcCommand('sample', 'key')).rejects.toThrow(/OMNITRON_SOCKET/);
+    expect(rpc.create).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
 function pipe(value: string): void {
   Object.defineProperty(process, 'stdin', { value: Readable.from([value]), configurable: true });
 }

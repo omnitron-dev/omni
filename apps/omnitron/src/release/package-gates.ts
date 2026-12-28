@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 import type { GateOutcome } from './manifest.js';
 
@@ -7,12 +8,22 @@ const DEFAULT_TIMEOUT_MS = 120 * 60_000;
 interface PackageGates {
   names: string[];
   timeoutMs: ReadonlyMap<string, number>;
+  scripts: Record<string, unknown>;
 }
 
 /** Read the package scripts declared as release gates from the checked-out workspace. */
 export function readPackageGates(workspace: string): PackageGates | undefined {
-  const manifest = JSON.parse(fs.readFileSync(path.join(workspace, 'package.json'), 'utf8'));
+  const file = path.join(workspace, 'package.json');
+  if (!fs.lstatSync(file).isFile()) throw Error('Expected a regular workspace manifest');
+  const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
   return parsePackageGates(manifest, fs.existsSync(path.join(workspace, 'scripts/gates.mjs')));
+}
+
+/** Lifecycle scripts can modify the checkout between installation and any subsequent gate. */
+export function verifyPackageGates(workspace: string, committed: PackageGates | undefined, hasRunner: boolean): void {
+  const runner = fs.lstatSync(path.join(workspace, 'scripts/gates.mjs'), { throwIfNoEntry: false });
+  if (!!runner !== hasRunner || (runner && !runner.isFile()) || !isDeepStrictEqual(readPackageGates(workspace), committed))
+    throw Error('Release gate policy or scripts changed after checkout');
 }
 
 /** The local preview and the isolated build use the same script declaration. */
@@ -48,7 +59,7 @@ export function parsePackageGates(
       timeoutMs.set(name, minutes * 60_000);
     }
   }
-  return { names: [...seen], timeoutMs };
+  return { names: [...seen], timeoutMs, scripts: manifest.scripts! };
 }
 
 /** The build's step runner owns its process group, deadline, cwd and logs. */

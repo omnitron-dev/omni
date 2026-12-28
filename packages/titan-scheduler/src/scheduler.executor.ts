@@ -47,14 +47,15 @@ export class SchedulerExecutor {
 
   /** Reserve a protected name across queueing, retries and handler settlement. */
   private readonly runningJobNames = new Map<string, string>();
-  private readonly pendingExclusiveHandlers = new Set<string>();
-  private activeHandlers = 0;
-  private jobQueue: Array<{
+  /** A detached handler still owns its slot after its caller has timed out or cancelled. */
+  private readonly activeHandlers = new Map<string, 'running' | 'detached'>();
+  private readonly jobQueue = new Map<string, {
     job: IScheduledJob;
     context: IJobExecutionContext;
     resolve: (result: IJobExecutionResult) => void;
     reject: (error: Error) => void;
-  }> = [];
+    timer: ReturnType<typeof setTimeout>;
+  }>();
   private eventEmitter = new EventEmitter();
   private concurrentJobs = 0;
 
@@ -103,7 +104,7 @@ export class SchedulerExecutor {
 
   private releaseSettledName(name: string, executionId: string): void {
     if (this.runningJobNames.get(name) === executionId &&
-        !this.runningJobs.has(executionId) && !this.pendingExclusiveHandlers.has(executionId)) {
+        !this.runningJobs.has(executionId) && !this.activeHandlers.has(executionId)) {
       this.runningJobNames.delete(name);
     }
   }
@@ -113,7 +114,7 @@ export class SchedulerExecutor {
     const signal = fullContext.signal!;
     if (signal.aborted) return this.cancelledResult(job, fullContext);
     if (this.concurrentJobs >= (this.config?.maxConcurrent ?? 10)) {
-      if (this.jobQueue.length >= (this.config?.queueSize ?? 100)) {
+      if (this.jobQueue.size >= (this.config?.queueSize ?? 100)) {
         throw Errors.conflict('Scheduler queue is full', { jobId: job.id });
       }
       return this.queueJob(job, fullContext);
@@ -133,8 +134,17 @@ export class SchedulerExecutor {
       // Execute with timeout
       const startTime = Date.now();
       const timeout = job.options.timeout || this.config?.shutdownTimeout || 30000;
+      const handler = new AbortController();
+      const attempt = { ...fullContext, executionId, signal: handler.signal };
 
-      const result = await this.executeWithTimeout(job, fullContext, timeout, signal);
+      // Only the attempt can trigger a retry. Observer failures must never
+      // replay a successfully completed effect.
+      let result: unknown;
+      try {
+        result = await this.executeWithTimeout(job, attempt, timeout, signal, handler);
+      } catch (error: any) {
+        return this.handleJobFailure(job, fullContext, error, executionId, handler.signal.aborted);
+      }
 
       const duration = Date.now() - startTime;
 
@@ -153,13 +163,17 @@ export class SchedulerExecutor {
       await this.notifyJobComplete(job, executionResult);
 
       return executionResult;
-    } catch (error: any) {
-      // Handle job failure
-      return this.handleJobFailure(job, fullContext, error, executionId);
     } finally {
-      this.concurrentJobs--;
-      this.processQueue();
+      // The first side to finish hands the slot to the other side. Do not
+      // keep the caller waiting for a handler that ignores cancellation.
+      if (this.activeHandlers.has(executionId)) this.activeHandlers.set(executionId, 'detached');
+      else this.releaseSlot();
     }
+  }
+
+  private releaseSlot(): void {
+    this.concurrentJobs--;
+    this.processQueue();
   }
 
   /**
@@ -169,8 +183,11 @@ export class SchedulerExecutor {
     job: IScheduledJob,
     context: IJobExecutionContext,
     timeout: number,
-    signal: AbortSignal
+    signal: AbortSignal,
+    handler: AbortController
   ): Promise<any> {
+    // The handler can mutate its context. Keep the original slot key.
+    const { executionId } = context;
     return new Promise((resolve, reject) => {
       let completed = false;
 
@@ -178,35 +195,30 @@ export class SchedulerExecutor {
       const timeoutId = setTimeout(() => {
         if (!completed) {
           completed = true;
-          reject(Errors.timeout('scheduled job: ' + job.name + ' (' + job.id + ')', timeout));
+          signal.removeEventListener('abort', onAbort);
+          const error = Errors.timeout('scheduled job: ' + job.name + ' (' + job.id + ')', timeout);
+          reject(error);
+          // Interrupt just this handler. A deadline is not an operator cancellation.
+          handler.abort(error);
         }
       }, timeout);
 
-      // Setup abort signal
-      signal.addEventListener(
-        'abort',
-        () => {
-          if (!completed) {
-            completed = true;
-            clearTimeout(timeoutId);
-            reject(
-              new TitanError({
-                code: ErrorCode.INTERNAL_ERROR,
-                message: 'Job execution cancelled',
-                // `cancelled` is what handleJobFailure keys off to stop the
-                // retry chain. Matching on the message would break the moment
-                // someone rewords it.
-                details: { jobId: job.id, cancelled: true },
-              })
-            );
-          }
-        },
-        { once: true }
-      );
+      const onAbort = () => {
+        if (completed) return;
+        completed = true;
+        clearTimeout(timeoutId);
+        reject(
+          new TitanError({
+            code: ErrorCode.INTERNAL_ERROR,
+            message: 'Job execution cancelled',
+            details: { jobId: job.id, cancelled: true },
+          })
+        );
+        handler.abort(signal.reason);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
 
-      // An expired deadline can settle the caller while the underlying I/O is still active.
-      const exclusive = this.runningJobNames.get(job.name) === context.executionId;
-      if (exclusive) this.pendingExclusiveHandlers.add(context.executionId);
+      this.activeHandlers.set(executionId, 'running');
       const executeAsync = async () => {
         try {
           const instance = job.target;
@@ -231,15 +243,14 @@ export class SchedulerExecutor {
             reject(error);
           }
         } finally {
-          this.activeHandlers--;
-          if (exclusive) {
-            this.pendingExclusiveHandlers.delete(context.executionId);
-            this.releaseSettledName(job.name, context.executionId);
-          }
+          signal.removeEventListener('abort', onAbort);
+          const detached = this.activeHandlers.get(executionId) === 'detached';
+          this.activeHandlers.delete(executionId);
+          this.releaseSettledName(job.name, executionId);
+          if (detached) this.releaseSlot();
         }
       };
 
-      this.activeHandlers++;
       void executeAsync();
     });
   }
@@ -251,7 +262,8 @@ export class SchedulerExecutor {
     job: IScheduledJob,
     context: IJobExecutionContext,
     error: Error,
-    executionId: string
+    executionId: string,
+    interrupted: boolean
   ): Promise<IJobExecutionResult> {
     const retryOptions = job.options.retry || this.config?.retry;
 
@@ -267,8 +279,8 @@ export class SchedulerExecutor {
       return this.createResult(job.id, executionId, 'failure', undefined, error, 0, context.attempt);
     }
 
-    // Check if we should retry
-    if (retryOptions && !this.pendingExclusiveHandlers.has(executionId) &&
+    // Even a handler that promptly honours the deadline may have committed an effect.
+    if (retryOptions && !interrupted && !this.activeHandlers.has(executionId) &&
         context.attempt < (retryOptions.maxAttempts || 3)) {
       const shouldRetry = !retryOptions.retryIf || retryOptions.retryIf(error);
 
@@ -290,6 +302,7 @@ export class SchedulerExecutor {
         // Retry execution
         return this.runAttempt(job, {
           ...context,
+          executionId,
           attempt: context.attempt + 1,
         });
       }
@@ -322,7 +335,7 @@ export class SchedulerExecutor {
       try {
         await job.options.onError(error);
       } catch (handlerError) {
-        this.eventEmitter.emit(SCHEDULER_EVENTS.SCHEDULER_ERROR, {
+        this.notifySubscribers(SCHEDULER_EVENTS.SCHEDULER_ERROR, {
           scope: 'onError-handler',
           jobId: job.id,
           jobName: job.name,
@@ -356,52 +369,40 @@ export class SchedulerExecutor {
   /**
    * Queue a job for later execution
    */
-  private async queueJob(job: IScheduledJob, context: IJobExecutionContext): Promise<IJobExecutionResult> {
+  private queueJob(job: IScheduledJob, context: IJobExecutionContext): Promise<IJobExecutionResult> {
     return new Promise((resolve, reject) => {
-      // Add job to queue with resolve/reject callbacks
-      this.jobQueue.push({
+      const { executionId } = context;
+      const queueTimeout = this.config?.queueTimeout || 60000;
+      const timer = setTimeout(() => {
+        // Retries share executionId. This timer belongs only to this wait.
+        if (this.jobQueue.get(executionId)?.timer !== timer) return;
+        this.jobQueue.delete(executionId);
+        reject(Errors.timeout(`Queued job: ${job.name} (${job.id})`, queueTimeout));
+      }, queueTimeout);
+
+      this.jobQueue.set(executionId, {
         job,
         context: { ...context, metadata: { ...context.metadata, queued: true } },
         resolve,
         reject,
+        timer,
       });
-
-      // Setup timeout for queued job
-      const queueTimeout = this.config?.queueTimeout || 60000; // Default 60s timeout
-      const timeoutId = setTimeout(() => {
-        // Find and remove the job from queue if still present
-        const index = this.jobQueue.findIndex((q) => q.context.executionId === context.executionId);
-        if (index !== -1) {
-          this.jobQueue.splice(index, 1);
-          reject(Errors.timeout(`Queued job: ${job.name} (${job.id})`, queueTimeout));
-        }
-      }, queueTimeout);
-
-      // Clear timeout if job is processed before timeout
-      const originalResolve = resolve;
-      const originalReject = reject;
-
-      // Find the queued job and update its resolve/reject to clear timeout
-      const queuedJob = this.jobQueue[this.jobQueue.length - 1];
-      if (queuedJob) {
-        queuedJob.resolve = (result: IJobExecutionResult) => {
-          clearTimeout(timeoutId);
-          originalResolve(result);
-        };
-        queuedJob.reject = (error: Error) => {
-          clearTimeout(timeoutId);
-          originalReject(error);
-        };
-      }
     });
   }
 
-  /**
-   * Process job queue
-   */
+  private takeQueued(executionId: string) {
+    const item = this.jobQueue.get(executionId);
+    if (item) {
+      this.jobQueue.delete(executionId);
+      clearTimeout(item.timer);
+    }
+    return item;
+  }
+
   private processQueue(): void {
-    while (this.jobQueue.length && this.concurrentJobs < (this.config?.maxConcurrent ?? 10)) {
-      const next = this.jobQueue.shift()!;
+    for (const [id, next] of this.jobQueue) {
+      if (this.concurrentJobs >= (this.config?.maxConcurrent ?? 10)) break;
+      this.takeQueued(id);
       void this.runAttempt(next.job, next.context).then(next.resolve, next.reject);
     }
   }
@@ -419,11 +420,8 @@ export class SchedulerExecutor {
     const entry = this.runningJobs.get(executionId);
     if (entry) {
       entry.controller.abort();
-      const queued = this.jobQueue.findIndex(item => item.context.executionId === executionId);
-      if (queued >= 0) {
-        const [item] = this.jobQueue.splice(queued, 1);
-        item!.resolve(this.cancelledResult(entry.job, item!.context));
-      }
+      const queued = this.takeQueued(executionId);
+      if (queued) queued.resolve(this.cancelledResult(entry.job, queued.context));
       this.runningJobs.delete(executionId);
       void this.notifyJobCancelled(entry.job, reason);
       return true;
@@ -449,7 +447,7 @@ export class SchedulerExecutor {
    * Get queued job count
    */
   getQueuedJobCount(): number {
-    return this.jobQueue.length;
+    return this.jobQueue.size;
   }
 
   /**
@@ -463,11 +461,12 @@ export class SchedulerExecutor {
       details: { reason: 'Queue was cleared manually' },
     });
 
-    for (const queuedJob of this.jobQueue) {
+    for (const queuedJob of this.jobQueue.values()) {
+      clearTimeout(queuedJob.timer);
       queuedJob.reject(cancelledError);
     }
 
-    this.jobQueue = [];
+    this.jobQueue.clear();
   }
 
   /**
@@ -503,23 +502,43 @@ export class SchedulerExecutor {
 
   /** Includes handlers that have received cancellation but are still unwinding. */
   getActiveHandlerCount(): number {
-    return this.activeHandlers;
+    return this.activeHandlers.size;
+  }
+
+  /** Preserve synchronous delivery without awaiting promises returned by event subscribers. */
+  private notifySubscribers(event: string, data: unknown): void {
+    if (!this.eventEmitter.listenerCount(event)) return;
+    for (const subscriber of this.eventEmitter.listeners(event)) {
+      try {
+        const pending = subscriber.call(this.eventEmitter, data);
+        if (pending != null && typeof pending.then === 'function') {
+          void Promise.resolve(pending).catch(() => this.observerFailed(event, 'subscriber'));
+        }
+      } catch {
+        this.observerFailed(event, 'subscriber');
+      }
+    }
+  }
+
+  private observerFailed(event: string, source: 'subscriber' | 'listener' | 'onSuccess'): void {
+    // Never recurse if a diagnostic subscriber fails. Send no payload or exception details.
+    if (event !== SCHEDULER_EVENTS.SCHEDULER_ERROR) {
+      this.notifySubscribers(SCHEDULER_EVENTS.SCHEDULER_ERROR, { scope: 'job-observer', event, source });
+    }
   }
 
   /**
    * Notify job start
    */
   private async notifyJobStart(job: IScheduledJob, context: IJobExecutionContext): Promise<void> {
-    this.eventEmitter.emit(SCHEDULER_EVENTS.JOB_STARTED, { job, context });
+    this.notifySubscribers(SCHEDULER_EVENTS.JOB_STARTED, { job, context });
 
     if (this.listeners) {
       for (const listener of this.listeners) {
-        if (listener.onJobStart) {
-          try {
-            await listener.onJobStart(job, context);
-          } catch {
-            // Error in job start listener
-          }
+        try {
+          if (listener.onJobStart) await listener.onJobStart(job, context);
+        } catch {
+          this.observerFailed(SCHEDULER_EVENTS.JOB_STARTED, 'listener');
         }
       }
     }
@@ -529,27 +548,22 @@ export class SchedulerExecutor {
    * Notify job complete
    */
   private async notifyJobComplete(job: IScheduledJob, result: IJobExecutionResult): Promise<void> {
-    this.eventEmitter.emit(SCHEDULER_EVENTS.JOB_COMPLETED, { job, result });
+    this.notifySubscribers(SCHEDULER_EVENTS.JOB_COMPLETED, { job, result });
 
     if (this.listeners) {
       for (const listener of this.listeners) {
-        if (listener.onJobComplete) {
-          try {
-            await listener.onJobComplete(job, result);
-          } catch {
-            // Error in job complete listener
-          }
+        try {
+          if (listener.onJobComplete) await listener.onJobComplete(job, result);
+        } catch {
+          this.observerFailed(SCHEDULER_EVENTS.JOB_COMPLETED, 'listener');
         }
       }
     }
 
-    // Call success handler
-    if (job.options.onSuccess) {
-      try {
-        await job.options.onSuccess(result.result);
-      } catch {
-        // Error in job success handler
-      }
+    try {
+      if (job.options.onSuccess) await job.options.onSuccess(result.result);
+    } catch {
+      this.observerFailed(SCHEDULER_EVENTS.JOB_COMPLETED, 'onSuccess');
     }
   }
 
@@ -557,16 +571,14 @@ export class SchedulerExecutor {
    * Notify job error
    */
   private async notifyJobError(job: IScheduledJob, error: Error, context: IJobExecutionContext): Promise<void> {
-    this.eventEmitter.emit(SCHEDULER_EVENTS.JOB_FAILED, { job, error, context });
+    this.notifySubscribers(SCHEDULER_EVENTS.JOB_FAILED, { job, error, context });
 
     if (this.listeners) {
       for (const listener of this.listeners) {
-        if (listener.onJobError) {
-          try {
-            await listener.onJobError(job, error, context);
-          } catch {
-            // Error in job error listener
-          }
+        try {
+          if (listener.onJobError) await listener.onJobError(job, error, context);
+        } catch {
+          this.observerFailed(SCHEDULER_EVENTS.JOB_FAILED, 'listener');
         }
       }
     }
@@ -576,16 +588,14 @@ export class SchedulerExecutor {
    * Notify job retry
    */
   private async notifyJobRetry(job: IScheduledJob, attempt: number, error: Error): Promise<void> {
-    this.eventEmitter.emit(SCHEDULER_EVENTS.JOB_RETRYING, { job, attempt, error });
+    this.notifySubscribers(SCHEDULER_EVENTS.JOB_RETRYING, { job, attempt, error });
 
     if (this.listeners) {
       for (const listener of this.listeners) {
-        if (listener.onJobRetry) {
-          try {
-            await listener.onJobRetry(job, attempt, error);
-          } catch {
-            // Error in job retry listener
-          }
+        try {
+          if (listener.onJobRetry) await listener.onJobRetry(job, attempt, error);
+        } catch {
+          this.observerFailed(SCHEDULER_EVENTS.JOB_RETRYING, 'listener');
         }
       }
     }
@@ -601,16 +611,14 @@ export class SchedulerExecutor {
    * trails — recorded every cancellation as silence.
    */
   private async notifyJobCancelled(job: IScheduledJob, reason?: string): Promise<void> {
-    this.eventEmitter.emit(SCHEDULER_EVENTS.JOB_CANCELLED, { job, reason });
+    this.notifySubscribers(SCHEDULER_EVENTS.JOB_CANCELLED, { job, reason });
 
     if (this.listeners) {
       for (const listener of this.listeners) {
-        if (listener.onJobCancelled) {
-          try {
-            await listener.onJobCancelled(job, reason);
-          } catch {
-            // Error in job cancelled listener
-          }
+        try {
+          if (listener.onJobCancelled) await listener.onJobCancelled(job, reason);
+        } catch {
+          this.observerFailed(SCHEDULER_EVENTS.JOB_CANCELLED, 'listener');
         }
       }
     }

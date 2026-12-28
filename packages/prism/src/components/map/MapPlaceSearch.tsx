@@ -1,6 +1,7 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
+import useEnhancedEffect from '@mui/utils/useEnhancedEffect';
 import { Alert, Autocomplete, Box, Button, CircularProgress, TextField } from '@mui/material';
 import { isMapPoint } from './coordinates.js';
 import type { MapPointPickerValue } from './coordinates.js';
@@ -32,6 +33,21 @@ const defaults: MapPlaceSearchLabels = {
 export interface MapPlaceSearchProps<T extends MapPlace = MapPlace> {
   /** Supply a Netron/API adapter. Prism makes no requests to a provider itself. */
   search: (query: string, options: { signal: AbortSignal; limit: number }) => Promise<readonly T[]>;
+  /**
+   * Stable identifier for the provider, locale and access scope. Change it to
+   * invalidate suggestions while preserving the text. A new search function
+   * alone does not invalidate a request or restart the debounce.
+   */
+  searchKey?: string | number;
+  /** Controlled draft. The owner should update this value in onInputChange. */
+  inputValue?: string;
+  /** Editing or clearing draft text does not revoke a previously accepted place. */
+  onInputChange?: (value: string, reason: 'input' | 'clear' | 'selectOption') => void;
+  /**
+   * Request removal of a selected result via Clear or Escape with the list closed.
+   * Editing the draft, closing the list and changing searchKey never invoke this.
+   */
+  onClearSelection?: (place: T) => void;
   onSelect: (place: T) => void;
   /** Explicit submission works with every geocoder; autocomplete must be provider-supported. */
   mode?: 'submit' | 'autocomplete';
@@ -43,6 +59,10 @@ export interface MapPlaceSearchProps<T extends MapPlace = MapPlace> {
 }
 export function MapPlaceSearch<T extends MapPlace>({
   search,
+  searchKey,
+  inputValue,
+  onInputChange,
+  onClearSelection,
   onSelect,
   mode = 'submit',
   debounceMs = 300,
@@ -52,7 +72,10 @@ export function MapPlaceSearch<T extends MapPlace>({
   labels,
 }: MapPlaceSearchProps<T>) {
   const copy = { ...defaults, ...labels };
-  const [query, setQuery] = useState('');
+  const [draft, setDraft] = useState('');
+  const query = inputValue ?? draft;
+  const [engaged, setEngaged] = useState(false);
+  const [composing, setComposing] = useState(false);
   const [results, setResults] = useState<T[]>([]);
   const [selected, setSelected] = useState<T | null>(null);
   const [loading, setLoading] = useState(false);
@@ -63,19 +86,50 @@ export function MapPlaceSearch<T extends MapPlace>({
     active = useRef<AbortController | null>(null);
   const highlighted = useRef<T | null>(null);
   const provider = useRef(search);
-  provider.current = search;
+  const debounce = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEnhancedEffect(() => {
+    provider.current = search;
+  }, [search]);
   const validQuery = query.trim().length >= minLength && query.length <= 200;
   const cancel = useCallback(() => {
     generation.current++;
+    clearTimeout(debounce.current);
+    debounce.current = undefined;
     active.current?.abort();
     active.current = null;
+    highlighted.current = null;
   }, []);
-  const run = useCallback(async () => {
+  const reset = useCallback(() => {
     cancel();
-    if (!validQuery || disabled) return;
+    setResults((previous) => (previous.length ? [] : previous));
+    setLoading(false);
+    setError(false);
+    setSearched(false);
+  }, [cancel]);
+  // Revoke before paint even if the user returns to the same key and text.
+  useEnhancedEffect(() => {
+    reset();
+    setOpen(false);
+    if (disabled) {
+      setComposing(false);
+      setEngaged(false);
+    }
+    return cancel;
+  }, [searchKey, mode, disabled, minLength, limit, reset, cancel]);
+  useEnhancedEffect(() => {
+    setSelected(null);
+  }, [searchKey]);
+  useEnhancedEffect(() => {
+    reset();
+    setSelected((place) => (place?.label === query ? place : null));
+  }, [query, reset]);
+  const run = useCallback(async () => {
+    if (!validQuery || disabled || composing || active.current) return;
+    cancel();
     const id = generation.current;
     const controller = new AbortController();
     active.current = controller;
+    setResults([]);
     setLoading(true);
     setError(false);
     setSearched(true);
@@ -102,31 +156,20 @@ export function MapPlaceSearch<T extends MapPlace>({
         setOpen(false);
       }
     } finally {
-      if (id === generation.current) setLoading(false);
+      if (id === generation.current) {
+        active.current = null;
+        setLoading(false);
+      }
     }
-  }, [cancel, validQuery, disabled, query, limit]);
-  useEffect(() => {
-    if (mode !== 'autocomplete' || !validQuery || disabled || selected) return undefined;
-    const timer = setTimeout(() => void run(), debounceMs);
-    return () => clearTimeout(timer);
-  }, [run, validQuery, mode, debounceMs, disabled, selected]);
-  useEffect(() => {
-    if (disabled) {
-      cancel();
-      setLoading(false);
-      setOpen(false);
-    }
-  }, [disabled, cancel]);
-  useEffect(() => () => cancel(), [cancel]);
-  function input(value: string) {
-    cancel();
-    setQuery(value);
-    setSelected(null);
-    setResults([]);
-    setError(false);
-    setLoading(false);
-    setSearched(false);
-    highlighted.current = null;
+  }, [cancel, validQuery, disabled, composing, query, limit]);
+  useEnhancedEffect(() => {
+    if (mode !== 'autocomplete' || !engaged || !validQuery || disabled || composing || selected) return undefined;
+    debounce.current = setTimeout(() => void run(), debounceMs);
+    return () => clearTimeout(debounce.current);
+  }, [run, validQuery, minLength, mode, debounceMs, disabled, composing, selected, searchKey, engaged]);
+  function updateText(value: string, reason: 'input' | 'clear' | 'selectOption') {
+    if (inputValue === undefined) setDraft(value);
+    onInputChange?.(value, reason);
   }
   return (
     <Box sx={{ display: 'grid', gap: 1 }}>
@@ -138,17 +181,37 @@ export function MapPlaceSearch<T extends MapPlace>({
           value={selected}
           inputValue={query}
           open={open}
+          onFocus={() => setEngaged(true)}
+          onBlur={() => {
+            // MUI skips onClose when the list was already closed (e.g. on a scope change).
+            setEngaged(false);
+            if (mode === 'autocomplete') reset();
+          }}
           onOpen={() => setOpen(true)}
-          onClose={() => setOpen(false)}
+          onClose={(_, reason) => {
+            highlighted.current = null;
+            setOpen(false);
+            if (reason === 'escape') reset();
+          }}
+          clearOnEscape={selected ? Boolean(onClearSelection) : Boolean(onInputChange)}
+          onCompositionStart={() => {
+            reset();
+            setComposing(true);
+          }}
+          onCompositionEnd={() => setComposing(false)}
           onInputChange={(_, value, reason) => {
-            if (reason === 'input' || reason === 'clear') input(value);
+            if (reason !== 'input' && reason !== 'clear') return;
+            if (reason === 'input') setEngaged(true);
+            reset();
+            setSelected(null);
+            updateText(value, reason);
+            if (reason === 'clear' && selected) onClearSelection?.(selected);
           }}
           onChange={(_, place) => {
-            if (place) {
-              cancel();
-              setLoading(false);
+            if (place && !disabled && results.includes(place)) {
+              reset();
               setSelected(place);
-              setQuery(place.label);
+              updateText(place.label, 'selectOption');
               setOpen(false);
               onSelect(place);
             }
@@ -157,9 +220,19 @@ export function MapPlaceSearch<T extends MapPlace>({
             highlighted.current = option;
           }}
           onKeyDown={(event) => {
+            if (
+              disabled ||
+              composing ||
+              event.nativeEvent.isComposing ||
+              event.keyCode === 229 ||
+              event.nativeEvent.which === 229
+            ) {
+              (event as typeof event & { defaultMuiPrevented: boolean }).defaultMuiPrevented = true;
+              return;
+            }
             if (event.key !== 'Enter') return;
             event.preventDefault();
-            if (!highlighted.current) {
+            if (!open || !highlighted.current) {
               (event as typeof event & { defaultMuiPrevented: boolean }).defaultMuiPrevented = true;
               void run();
             }
@@ -184,7 +257,7 @@ export function MapPlaceSearch<T extends MapPlace>({
                   ...params.slotProps.input,
                   endAdornment: (
                     <>
-                      {loading && <CircularProgress color="inherit" size={18} />}
+                      {loading && <CircularProgress aria-hidden="true" color="inherit" size={18} />}
                       {params.slotProps.input.endAdornment}
                     </>
                   ),
@@ -197,7 +270,7 @@ export function MapPlaceSearch<T extends MapPlace>({
           <Button
             type="button"
             variant="outlined"
-            disabled={disabled || loading || !validQuery}
+            disabled={disabled || loading || composing || !validQuery}
             onClick={() => void run()}
             sx={{ minHeight: 40 }}
           >

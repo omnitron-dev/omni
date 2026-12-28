@@ -358,6 +358,35 @@ import { MapMarker } from '@omnitron-dev/prism/components/map';
 </MapMarker>
 ```
 
+`MapPlaceSearch` accepts an optional string or numeric `searchKey`. Change it
+when switching search providers, languages or access scopes. This cancels
+pending work and discards previous suggestions while keeping the draft.
+Forward `signal` to the search adapter. Late replies are ignored even if
+the user returns to the same provider and text.
+
+Use `inputValue` and `onInputChange(value, reason)` together to control the
+draft. The reasons are `input`, `clear` and `selectOption`. Keep the chosen
+place in your application via `onSelect`. Supply `onClearSelection(place)`
+to remove an explicit selection on Clear or Escape with the list closed.
+Editing the draft or changing the context does not call that callback.
+
+## Chart intervals and gaps
+
+Import `Chart` and `type ChartSeries` from
+`@omnitron-dev/prism/components/chart`. Use axis series for ranges and
+missing observations. The top-level array for pie and donut charts
+remains numeric.
+
+```tsx
+const intervals: ChartSeries = [{
+  data: [{ x: 'Morning', y: [540, 585] }, { x: 'Evening', y: null }],
+}];
+const samples: ChartSeries = [{ data: [3, null, 5] }];
+```
+
+Pass `intervals` to a `rangeBar` or `rangeArea` chart. A line chart using
+`samples` leaves a gap at the second observation and preserves actual zeros.
+
 ## Rich text fields
 
 For forms that need code blocks without a syntax highlighter, import

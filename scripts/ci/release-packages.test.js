@@ -61,6 +61,44 @@ test('consumer export inspection reads the supplied real archive and never repac
   assert.deepEqual(await fs.readFile(artifact.file), bytes);
 });
 
+test('Prism archive keeps utilities server-safe and React entry points client-only', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'prism-boundaries-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const source = path.join(root, 'packages/prism');
+  await fs.mkdir(path.join(source, 'test/runtime'), { recursive: true });
+  await fs.mkdir(path.join(root, 'apps'));
+  const { name, version, exports: declared } = JSON.parse(
+    await fs.readFile(new URL('../../packages/prism/package.json', import.meta.url), 'utf8'));
+  const server = ['./http', './update-monitor', './utils/format-crypto', './cli'];
+  const client = ['.', './core/ltr'];
+  const entries = [...server, ...client];
+  const exports = Object.fromEntries(entries.map(key => [key, declared[key].import]));
+  const metadata = JSON.stringify({ name, version, type: 'module', exports });
+  await fs.writeFile(path.join(source, 'package.json'), metadata);
+  await fs.writeFile(path.join(source, 'test/runtime/bundle-consumer.mjs'), `
+    import { pathToFileURL } from 'node:url';
+    for (const file of ${JSON.stringify(Object.values(exports))})
+      await import(new URL(file, pathToFileURL(process.argv[2] + '/')));
+  `);
+  const file = path.join(root, 'prism.tgz');
+  async function check(clientEntries) {
+    for (const key of entries) {
+      const target = path.join(root, 'package', exports[key]);
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await fs.writeFile(target, (clientEntries.includes(key) ? "'use client';\n" : '') + 'export const value = 1;\n');
+    }
+    await fs.writeFile(path.join(root, 'package/package.json'), metadata);
+    await releaseCommand(root, 'tar', ['-czf', file, 'package']);
+    await checkPackageArchives(root, [{ name, version, file, integrity: artifactIntegrity(await fs.readFile(file)) }]);
+  }
+  await check(client);
+  await assert.rejects(check(server), error => {
+    assert.deepEqual(error.message.split('\n'), entries.map(key =>
+      name + key.slice(1) + ': incorrect React boundary in ' + exports[key]));
+    return true;
+  });
+});
+
 test('Prism imports its entire SDK chain from verified archives even when visited first', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'prism-archive-check-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));

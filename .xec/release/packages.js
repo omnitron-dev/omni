@@ -159,7 +159,7 @@ export async function checkPackageArchives(root, artifacts, { consumer, reader, 
         for (const [subpath, conditions] of Object.entries(manifest.exports)) {
           const client = manifest.name === '@omnitron-dev/netron-react'
             ? ['.', './hooks', './auth', './test'].includes(subpath)
-            : !['./http', './cli'].includes(subpath);
+            : !['./http', './update-monitor', './utils/format-crypto', './cli'].includes(subpath);
           for (const target of strings(conditions).filter(file => /\.(?:cjs|mjs|js)$/.test(file))) {
             const source = await execute(root, 'tar', ['-xOf', packed.filename, 'package/' + target.slice(2)]);
             const hasDirective = /^(?:['"]use strict['"];\s*)?['"]use client['"];/.test(source.trimStart());

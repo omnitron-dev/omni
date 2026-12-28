@@ -102,6 +102,7 @@ export class BackendClient implements IBackendClient {
   private defaultTimeout: number;
   private defaultHeaders: Record<string, string>;
   private connected = false;
+  private generation = 0;
   /** Own emitter that re-emits the underlying transport's lifecycle events (NB-8). */
   private readonly events = new EventEmitter();
 
@@ -120,10 +121,11 @@ export class BackendClient implements IBackendClient {
     };
   }
 
-  /**
-   * Initialize the transport client
-   */
-  private async initializeClient(): Promise<HttpClient | WebSocketClient> {
+  private assertCurrent(generation: number): void {
+    if (generation !== this.generation) throw new DOMException('Backend disconnected', 'AbortError');
+  }
+
+  private async initializeClient(generation: number, signal?: AbortSignal): Promise<HttpClient | WebSocketClient> {
     if (this.client) {
       return this.client;
     }
@@ -132,6 +134,8 @@ export class BackendClient implements IBackendClient {
     // created this backend's client while the module was loading.
     if (this.transportType === 'websocket') {
       const { WebSocketClient } = await import('./ws-client.js');
+      signal?.throwIfAborted();
+      this.assertCurrent(generation);
       if (this.client) return this.client;
       const authTransport = this.auth?.getTransport();
       this.client = new WebSocketClient({
@@ -150,6 +154,8 @@ export class BackendClient implements IBackendClient {
       this.forwardTransportEvents(this.client);
     } else {
       const { HttpClient } = await import('./http-client.js');
+      signal?.throwIfAborted();
+      this.assertCurrent(generation);
       if (this.client) return this.client;
       this.client = new HttpClient({
         url: this.fullUrl,
@@ -170,8 +176,11 @@ export class BackendClient implements IBackendClient {
    * Connect to the backend
    */
   async connect(): Promise<void> {
-    const client = await this.initializeClient();
+    const generation = this.generation;
+    const client = await this.initializeClient(generation);
+    this.assertCurrent(generation);
     await client.connect();
+    this.assertCurrent(generation);
     this.connected = true;
   }
 
@@ -208,11 +217,18 @@ export class BackendClient implements IBackendClient {
   /**
    * Disconnect from the backend
    */
-  async disconnect(): Promise<void> {
-    if (this.client) {
-      await this.client.disconnect();
-      this.connected = false;
-    }
+  disconnect(): Promise<void> {
+    return this.stop(false);
+  }
+
+  private async stop(destroy: boolean): Promise<void> {
+    // Invalidate pending imports even when there is no client yet. Publish
+    // all state before yielding so a new connect owns its own lifetime.
+    this.generation++;
+    this.connected = false;
+    const client = this.client;
+    if (destroy) this.client = null;
+    if (client) await client.disconnect();
   }
 
   /**
@@ -246,8 +262,10 @@ export class BackendClient implements IBackendClient {
    */
   async invoke<R = any>(service: string, method: string, args: any[] = [], options?: InvokeOptions): Promise<R> {
     options?.signal?.throwIfAborted();
-    const client = await abortable(() => this.initializeClient(), options?.signal);
+    const generation = this.generation;
+    const client = await abortable(() => this.initializeClient(generation, options?.signal), options?.signal);
     options?.signal?.throwIfAborted();
+    this.assertCurrent(generation);
     return await client.invoke(service, method, args, options);
   }
 
@@ -328,10 +346,7 @@ export class BackendClient implements IBackendClient {
   /**
    * Destroy the backend client and release resources
    */
-  async destroy(): Promise<void> {
-    if (this.client) {
-      await this.disconnect();
-      this.client = null;
-    }
+  destroy(): Promise<void> {
+    return this.stop(true);
   }
 }

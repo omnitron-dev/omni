@@ -271,7 +271,9 @@ export class WebSocketClient extends EventEmitter {
       this.reconnectTimeout = undefined;
     }
 
-    this.connecting = new Promise<void>((resolve, reject) => {
+    // A CLOSING socket can be superseded before its close event arrives.
+    if (this.ws) this.rejectConnectionWork();
+    const connecting = new Promise<void>((resolve, reject) => {
       try {
         this.isManualDisconnect = false;
         this.handshakeComplete = false;
@@ -324,7 +326,7 @@ export class WebSocketClient extends EventEmitter {
           if (isResolved) return;
           isResolved = true;
           clearTimeout(handshakeTimer);
-          this.connectSettle = undefined;
+          if (this.connectSettle === settle) this.connectSettle = undefined;
           if (error) reject(error);
           else resolve();
         };
@@ -339,6 +341,7 @@ export class WebSocketClient extends EventEmitter {
 
         // Handle connection open
         ws.addEventListener('open', () => {
+          if (this.ws !== ws) return;
           this.state = 'connected' as ConnectionState;
           this.connectedAt = Date.now();
           // The attempt counter is NOT reset here. A socket that opens is
@@ -377,11 +380,13 @@ export class WebSocketClient extends EventEmitter {
 
         // Handle incoming messages
         ws.addEventListener('message', (event: MessageEvent) => {
+          if (this.ws !== ws) return;
           this.handleMessage(event.data);
         });
 
         // Handle errors
         ws.addEventListener('error', (_event) => {
+          if (this.ws !== ws) return;
           const error = new ConnectionError('WebSocket error');
           this.state = 'failed' as ConnectionState;
           this.emit('error', error);
@@ -390,18 +395,10 @@ export class WebSocketClient extends EventEmitter {
 
         // Handle close
         ws.addEventListener('close', (event: CloseEvent) => {
+          if (this.ws !== ws) return;
+          this.ws = null;
           this.disconnectedAt = Date.now();
-          // A socket that closes before the handshake has to end the connect
-          // too. Previously `close` settled nothing, which was harmless only
-          // because `open` had already resolved.
-          settle(new ConnectionError('Connection closed before the Netron handshake completed'));
-
-          // Reject all pending requests
-          for (const pending of this.pendingRequests.values()) {
-            pending.reject(new ConnectionError('Connection closed'));
-            clearTimeout(pending.timeout);
-          }
-          this.pendingRequests.clear();
+          this.rejectConnectionWork();
 
           // The server said it is restarting. That is the one close code
           // that carries information about what happens NEXT — every other
@@ -428,7 +425,7 @@ export class WebSocketClient extends EventEmitter {
             // so listeners know reconnection will follow
             this.state = 'reconnecting' as ConnectionState;
             this.emit('disconnect', event.reason);
-            this.attemptReconnect();
+            if (!this.ws && !this.isManualDisconnect) this.attemptReconnect();
           } else {
             this.state = 'disconnected' as ConnectionState;
             this.emit('disconnect', event.reason);
@@ -440,11 +437,21 @@ export class WebSocketClient extends EventEmitter {
       }
     });
 
+    this.connecting = connecting;
     try {
-      await this.connecting;
+      await connecting;
     } finally {
-      this.connecting = undefined;
+      if (this.connecting === connecting) this.connecting = undefined;
     }
+  }
+
+  private rejectConnectionWork(): void {
+    this.connectSettle?.(new ConnectionError('Connection closed before the Netron handshake completed'));
+    for (const pending of this.pendingRequests.values()) {
+      pending.reject(new ConnectionError('Connection closed'));
+      clearTimeout(pending.timeout);
+    }
+    this.pendingRequests.clear();
   }
 
   /**
@@ -850,18 +857,17 @@ export class WebSocketClient extends EventEmitter {
       this.reconnectTimeout = undefined;
     }
 
-    if (this.ws) {
-      if (
-        this.ws.readyState === 1 || // OPEN
-        this.ws.readyState === 0 // CONNECTING
-      ) {
-        this.ws.close(1000, 'Manual disconnect');
-      }
-      this.ws = null;
-    }
-
+    // Retire the socket before close(), which can invoke handlers immediately
+    // or after another connect has installed a replacement.
+    const ws = this.ws;
+    this.ws = null;
     this.state = 'disconnected' as ConnectionState;
     this.disconnectedAt = Date.now();
+    if (ws) {
+      this.rejectConnectionWork();
+      if (ws.readyState === 0 || ws.readyState === 1) ws.close(1000, 'Manual disconnect');
+      this.emit('disconnect', 'Manual disconnect');
+    }
   }
 
   /**
@@ -915,6 +921,7 @@ export class WebSocketClient extends EventEmitter {
       announced,
     });
 
+    if (this.isManualDisconnect || this.ws) return;
     this.reconnectTimeout = setTimeout(async () => {
       try {
         await this.connect();

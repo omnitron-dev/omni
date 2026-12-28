@@ -6,6 +6,8 @@
  * @module titan/modules/cache
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
+
 import type {
   ICache,
   IMultiTierCache,
@@ -22,6 +24,12 @@ import type {
 import { LRUCache, type LRUCacheOptions } from './lru-cache.js';
 import { LFUCache, type LFUCacheOptions } from './lfu-cache.js';
 import { joinFlight } from './cache-flight.js';
+
+type BufferedWrite<T> = { readonly value: T; readonly ttl: number };
+
+// Only a callback in the active flush chain would wait on itself. Other
+// callers can request a barrier while the callback awaits I/O.
+const flushChain = new AsyncLocalStorage<ReadonlySet<symbol>>();
 
 export interface MultiTierCacheOptions {
   l1?: IL1CacheOptions & { type?: 'lru' | 'lfu' };
@@ -197,7 +205,9 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   private readonly name: string;
   private readonly keyPrefix: string;
   private readonly defaultTtl: number;
-  private writeBackBuffer: Map<string, { value: T; options?: ICacheSetOptions }> = new Map();
+  private readonly writeBackBuffer = new Map<string, BufferedWrite<T>>();
+  private staging?: Set<Promise<void>>;
+  private flushing?: { token: symbol; done: Promise<void> };
   private syncTimer?: NodeJS.Timeout;
   private accessCounts: Map<string, number> = new Map();
   /**
@@ -288,17 +298,10 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     if (options.syncInterval) {
       this.syncTimer = setInterval(() => {
         if (this.writeStrategy === 'back') {
-          // The promise gets a handler, the way the recovery path below
-          // already does. `flushWriteBackBuffer` has no try/catch of its own
-          // and awaits both the caller's `onWriteBackFlush` durability
-          // callback and every `l2Adapter.mset`, so an L2 outage rejected it
-          // on every tick — unhandled, which Node ends the process on.
-          //
-          // No data is lost when it fails: `writeBackBuffer.clear()` runs only
-          // after the last mset resolves, so the entries stay buffered and the
-          // next tick retries them. What was missing is any way to know, which
-          // is the part that matters for a write-back cache.
-          void this.flushWriteBackBuffer().catch((err) => {
+          // Skip ticks while busy: even joining a stuck flush on every tick
+          // would keep attaching listeners for as long as L2 is unavailable.
+          if (this.flushing || !this.writeBackBuffer.size) return;
+          void this.flushBatch().catch((err) => {
             console.warn(`[${this.name}] Write-back buffer flush failed:`, err);
           });
         } else {
@@ -425,9 +428,9 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     return value;
   }
 
-  async set(key: string, value: T, options?: ICacheSetOptions): Promise<void> {
+  set(key: string, value: T, options?: ICacheSetOptions): Promise<void> {
     this.inflight?.delete(key);
-    return this.store(key, value, options);
+    return this.trackWrite(this.store(key, value, options));
   }
 
   private async store(key: string, value: T, options?: ICacheSetOptions): Promise<void> {
@@ -452,7 +455,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
           }
         }
       } else {
-        this.writeBackBuffer.set(key, { value, options: { ...options, ttl } });
+        this.writeBackBuffer.set(key, { value, ttl });
       }
 
       // Track L2 tags for invalidation
@@ -509,7 +512,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
         if (fresh !== undefined) return fresh;
       }
       const value = await factory();
-      if (current()) await this.store(key, value, options);
+      if (current()) await this.trackWrite(this.store(key, value, options));
       return value;
     });
   }
@@ -687,7 +690,11 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     return results;
   }
 
-  async setMany(entries: Map<string, T>, options?: ICacheSetOptions): Promise<void> {
+  setMany(entries: Map<string, T>, options?: ICacheSetOptions): Promise<void> {
+    return this.trackWrite(this.storeMany(entries, options));
+  }
+
+  private async storeMany(entries: Map<string, T>, options?: ICacheSetOptions): Promise<void> {
     if (this.inflight?.size) for (const key of entries.keys()) this.inflight.delete(key);
     const ttl = options?.ttl ?? this.defaultTtl;
     await this.l1Cache.setMany(entries, options);
@@ -699,7 +706,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
       await this.l2Adapter.mset(l2Entries, ttl);
     } else {
       for (const [key, value] of entries) {
-        this.writeBackBuffer.set(key, { value, options });
+        this.writeBackBuffer.set(key, { value, ttl });
       }
     }
   }
@@ -773,6 +780,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   }
 
   async dispose(): Promise<void> {
+    this.assertOutsideFlush();
     this.inflight?.clear();
     if (this.syncTimer) {
       clearInterval(this.syncTimer);
@@ -881,41 +889,78 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   }
 
   async sync(): Promise<void> {
+    this.assertOutsideFlush();
     await this.flushWriteBackBuffer();
   }
   getTierStats(tier: CacheTier): ICacheStats {
     return tier === 'l1' ? this.l1Cache.getStats() : this.l2Stats;
   }
 
-  private async flushWriteBackBuffer(): Promise<void> {
-    if (this.writeBackBuffer.size === 0) return;
+  private trackWrite(operation: Promise<void>): Promise<void> {
+    if (this.writeStrategy !== 'back') return operation;
+    const staging = (this.staging ??= new Set());
+    staging.add(operation);
+    return operation.finally(() => {
+      staging.delete(operation);
+    });
+  }
 
-    // Notify durability callback before flushing (for persistence)
+  private assertOutsideFlush(): void {
+    if (this.flushing && flushChain.getStore()?.has(this.flushing.token)) {
+      throw new Error('Cannot sync or dispose a cache from its own write-back callback');
+    }
+  }
+
+  private async flushWriteBackBuffer(): Promise<void> {
+    // L1 compression may still be in progress. Wait only for writes already
+    // started, then join the active batch and flush any intervening entries.
+    if (this.staging?.size) await Promise.all([this.flushing?.done, ...this.staging]);
+    if (this.flushing) await this.flushing.done;
+    if (this.writeBackBuffer.size) await this.flushBatch();
+  }
+
+  private flushBatch(): Promise<void> {
+    if (this.flushing) return this.flushing.done;
+    const snapshot = new Map(this.writeBackBuffer);
+    const token = Symbol();
+    const chain = new Set(flushChain.getStore()).add(token);
+    // Publish ownership before invoking the durability hook or L2 adapter.
+    const done = Promise.resolve()
+      .then(() => flushChain.run(chain, () => this.writeSnapshot(snapshot)))
+      .finally(() => {
+        this.flushing = undefined;
+      });
+    this.flushing = { token, done };
+    return done;
+  }
+
+  private async writeSnapshot(snapshot: ReadonlyMap<string, BufferedWrite<T>>): Promise<void> {
     if (this.onWriteBackFlush) {
       const rawEntries = new Map<string, unknown>();
-      for (const [key, { value }] of this.writeBackBuffer) {
-        rawEntries.set(key, value);
-      }
+      for (const [key, { value }] of snapshot) rawEntries.set(key, value);
       await this.onWriteBackFlush(rawEntries);
     }
 
-    // Group entries by TTL so we can batch mset for entries sharing the same TTL
-    const ttlGroups = new Map<number, Map<string, Buffer | Uint8Array>>();
-    for (const [key, { value, options }] of this.writeBackBuffer) {
-      const ttl = options?.ttl ?? this.defaultTtl;
-      let group = ttlGroups.get(ttl);
-      if (!group) {
-        group = new Map();
-        ttlGroups.set(ttl, group);
+    const ttlGroups = new Map<number, string[]>();
+    for (const [key, { ttl }] of snapshot) {
+      const group = ttlGroups.get(ttl);
+      if (group) group.push(key);
+      else ttlGroups.set(ttl, [key]);
+    }
+    for (const [ttl, keys] of ttlGroups) {
+      const entries = new Map<string, Buffer | Uint8Array>();
+      for (const key of keys) {
+        if (!this.writeBackBuffer.has(key)) continue;
+        entries.set(this.getL2Key(key), this.serializer.serialize(snapshot.get(key)!.value));
       }
-      group.set(this.getL2Key(key), this.serializer.serialize(value));
+      if (entries.size) await this.l2Adapter.mset(entries, ttl);
     }
 
-    // Flush each TTL group with its proper TTL
-    for (const [ttl, entries] of ttlGroups) {
-      await this.l2Adapter.mset(entries, ttl);
+    // A failed batch remains retryable. A replacement, even with identical
+    // value and TTL, belongs to a later batch and needs its own acknowledgement.
+    for (const [key, entry] of snapshot) {
+      if (this.writeBackBuffer.get(key) === entry) this.writeBackBuffer.delete(key);
     }
-    this.writeBackBuffer.clear();
 
     // Issue 4: Clean up accessCounts for promoted keys during periodic sync
     this.cleanupAccessCounts();

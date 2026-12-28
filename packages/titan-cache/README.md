@@ -28,6 +28,26 @@ Add this dynamic module to the `imports` of an existing Titan application.
 
 Configure the second-tier client explicitly when sharing cache state between processes. Cache entries are derived data; applications own invalidation and access-sensitive cache keys.
 
+## Tag capacity
+
+With `trackL2Tags: true`, each `MultiTierCache` keeps at most 50,000 distinct tag/key pairs
+including space reserved for pending writes. `getL2TagStats()` reports `pairs`, `reserved`,
+`limit` and the cumulative number of `l1OnlyWrites` caused by capacity pressure. Explicit
+`skipL2` writes leave shared data untouched and do not increment that counter.
+
+If an entry cannot fit, `set` and `setMany` first remove its previous L2 value and verify
+absence on a negative deletion result. They then cache that entry only in L1. An unavailable
+adapter, an unconfirmed removal or a conflicting pending write rejects this fallback before
+publishing the new local values. Finish pending writes with `sync()` before retrying.
+Batches are not atomic across keys. `demote` returns false when it cannot reserve the tags.
+At capacity, each write or batch checks at most one other key for expiry. A timer alone
+never authorizes dropping live tags. Failed or ambiguous deliveries may retain both old
+and new tags until a later successful replacement or removal.
+
+The index covers writes through this instance. Direct adapter calls, other writers and
+data retained across a restart need separate coordination. For shared, access-sensitive
+state, verify permissions independently of local cache invalidation.
+
 ## Deferred writes
 
 With `new MultiTierCache({ writeStrategy: 'back' })`, await `sync()` to send buffered entries to L2.

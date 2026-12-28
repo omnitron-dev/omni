@@ -187,6 +187,32 @@ describe('MultiTierCache write-back ordering', () => {
     }
   );
 
+  it.each(['delete', 'tags', 'clear'])('a replacement cannot restore a snapshot invalidated by %s before dispatch', async action => {
+    const { store, writes, started, release } = pauseFirstBatch();
+    const cache = new MultiTierCache<string>({ writeStrategy: 'back', l2: { client: store }, trackL2Tags: true });
+    try {
+      await cache.set('a', 'first', { ttl: 60 });
+      await cache.set('b', 'old', { ttl: 90, tags: ['old'] });
+      const sending = cache.sync();
+      await started;
+      if (action === 'delete') await cache.delete('b');
+      else if (action === 'tags') await cache.invalidateByTags(['old']);
+      else await cache.clear(/^b$/);
+      await cache.set('b', 'new', { tags: ['new'] });
+      release.resolve();
+      await sending;
+      expect(writes).toHaveBeenCalledTimes(1);
+      expect(await cache.getL2().get('b')).toBeUndefined();
+      await cache.sync();
+      expect(await cache.getL2().get('b')).toBe('new');
+      await cache.invalidateByTags(['new']);
+      expect(await cache.get('b')).toBeUndefined();
+    } finally {
+      release.resolve();
+      await cache.dispose();
+    }
+  });
+
   it('does not send entries removed before a later TTL group is dispatched', async () => {
     const { store, writes, started, release } = pauseFirstBatch();
     const cache = new MultiTierCache<string>({ writeStrategy: 'back', l2: { client: store } });

@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Omnitron can verify a retained development gateway and both backend artifacts during handoff. A reviewed local restart can attest an unchanged registry SDK against the current project revision and the new application generations.
+- Container health reports include the last completed native probe for the current run. New JSON-RPC checks can budget their own transfer, verify the response envelope and use a read-only directory with an atomically refreshed probe account.
+- Projects can commit individual package script deadlines in `omnitron.release.gateTimeoutMinutes`. Release outcomes record the effective limit.
+- Netron React supports sensitive reads scoped to a visit, with revocation and a shared refresh after page restoration. Lumen corpus tools can register on an application MCP server with their own input limits.
+- Prism provides icon focus indicators, shared-range comparisons, decorative map labels, typed chart intervals and a fixed left-to-right provider at `@omnitron-dev/prism/core/ltr`.
+
+### Changed
+
+- SDK retention copies independent entries concurrently, reports completed files and bytes, and verifies the resulting trees before switching. Registry inspection streams hashes in bounded workers.
+- Titan Cache reduces tag bookkeeping and batches in-memory writes. Netron sends small JSON responses directly. Lumen stops obsolete indexing and reuses anchor counters when rendering document fragments.
+- Prism loads date pickers on demand, preserves virtual list measurements and avoids parsing superseded reviews. Docusaurus callouts retain nested titles, literals and source coordinates.
+
+### Fixed
+
+- Titan Cache prevents late fills, decorator results and buffered writes from reviving invalidated values. Queued entries keep their original expiry. LFU eviction and weak entries now respect their own lifetimes.
+- Titan Health shares outstanding database and Redis checks after a timeout. Process health results belong to the current generation. The scheduler bounds outstanding work, retires queued fires and lets handlers stop retries before irreversible effects.
+- Titan Database separates commit outcomes from hook failures and blocks unsafe transaction replay across independent effects. Titan releases resolved deadline timers and discards retired dependencies.
+- Netron binds connection deadlines, cancellation and replies to the originating request and socket. Ambiguous writes and failures after response handling no longer trigger automatic replay.
+- Prism discards obsolete file selections and search results, releases upload previews, preserves input on rejected edits and keeps unavailable editor controls out of keyboard navigation.
+
 ## [0.4.42] - 2026-12-28
 
 ### Added

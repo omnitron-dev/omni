@@ -731,7 +731,7 @@ async function buildRelease(
     say('running the workspace release gates', 50);
     gates = await runPackageGates(packageGates, (name, index, timeoutMs) => {
       verifyPackageGates(plan.projectDir, gatePolicy, hasRunner);
-      say(`Gate ${index + 1} of ${packageGates.length}: ${name} (${timeoutMs / MINUTE} min limit)`, 50 + Math.floor(30 * index / packageGates.length));
+      say(`Gate ${index + 1} of ${packageGates.length}: ${name}`, 50 + Math.floor(30 * index / packageGates.length));
       return step('pnpm', ['run', name], {
         cwd: plan.projectDir, logFile: path.join(logs, 'gate-' + index + '-' + name.replaceAll(':','_') + '.log'), timeoutMs,
       });

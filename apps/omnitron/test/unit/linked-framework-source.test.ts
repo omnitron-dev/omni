@@ -39,7 +39,8 @@ it('builds from declared and explicit sources when the nominal developer SDK is 
   await fs.writeFile(path.join(project, 'package.json'), JSON.stringify({ name: 'consumer', private: true,
     dependencies: { '@omnitron-dev/omnitron': 'link:../missing-framework/apps/omnitron' },
     scripts: { 'test:release': 'node -e "process.exit(process.env.REJECT_RELEASE === \'1\' ? 1 : 0)"' },
-    omnitron: { framework: { repository: '../selected-origin', ref: 'refs/heads/stable' }, release: { gates: ['test:release'] } } }));
+    omnitron: { framework: { repository: '../selected-origin', ref: 'refs/heads/stable' },
+      release: { gates: ['test:release'], gateTimeoutMinutes: { 'test:release': 300 } } } }));
   await fs.writeFile(path.join(project, 'pnpm-workspace.yaml'), "packages: ['services/*/*']\n");
   await fs.writeFile(path.join(project, 'services/regional/worker/package.json'), JSON.stringify({ name: 'worker', version: '1.0.0',
     dependencies: { '@omnitron-dev/titan': 'link:../../../../missing-framework/packages/titan' }, scripts: { build: 'node build.mjs' } }));
@@ -89,6 +90,7 @@ it('builds from declared and explicit sources when the nominal developer SDK is 
     expect(progress.some(phase => phase.releaseId === report.releaseId && phase.percent === 100)).toBe(true);
   } finally { stdout.mockRestore(); stderr.mockRestore(); }
   const override = await loadRelease(report.releaseId);
+  expect(override.manifest.gates[0]?.timeoutMs).toBe(18_000_000);
   expect(report).toMatchObject({ protocol: 1, project: 'consumer', stack: 'production', omniCommit: selectedSha, manifestSha256: override.manifestSha256 });
   expect(override.manifest.omni).toMatchObject({ repo: '../override-origin', ref: 'refs/heads/stable', commit: selectedSha, onRemote: false });
   expect(override.manifest.artifactFailures).toBeUndefined();

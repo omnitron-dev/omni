@@ -540,26 +540,23 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
           this.writeBackBuffer.set(key, { value, ttl });
         }
 
-        // Track L2 tags for invalidation
-        if (this.trackL2Tags && options?.tags) {
-          for (const tag of options.tags) {
-            if (!this.l2TagIndex.has(tag)) {
-              this.l2TagIndex.set(tag, new Set());
-            }
-            this.l2TagIndex.get(tag)!.add(key);
-          }
-          // Amortized cap enforcement at the growth site, mirroring
-          // the accessCounts pattern. The actual cleanup work runs
-          // only when crossing the cap; the steady-state cost is a
-          // single map-size compare per write that uses tags.
-          if (this.l2TagIndex.size > MultiTierCache.MAX_L2_TAG_ENTRIES) {
-            this.cleanupL2TagIndex();
-          }
-        }
+        if (this.trackL2Tags && options?.tags?.length) this.indexL2Tags(key, options.tags);
       }
     } finally {
       this.finishMutation(key);
     }
+  }
+
+  private indexL2Tags(key: string, tags: readonly string[]): void {
+    for (const tag of tags) {
+      let keys = this.l2TagIndex.get(tag);
+      if (!keys) {
+        keys = new Set<string>();
+        this.l2TagIndex.set(tag, keys);
+      }
+      keys.add(key);
+    }
+    if (this.l2TagIndex.size > MultiTierCache.MAX_L2_TAG_ENTRIES) this.cleanupL2TagIndex();
   }
 
   /**
@@ -852,6 +849,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     try {
       const ttl = options?.ttl ?? this.defaultTtl;
       await this.l1Cache.setMany(batch, options);
+      if (options?.skipL2) return;
       if (this.writeStrategy === 'through') {
         const l2Entries = new Map<string, Buffer | Uint8Array>();
         for (const [key, value] of batch) {
@@ -862,6 +860,9 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
         for (const [key, value] of batch) {
           this.writeBackBuffer.set(key, { value, ttl });
         }
+      }
+      if (this.trackL2Tags && options?.tags?.length) {
+        for (const key of batch.keys()) this.indexL2Tags(key, options.tags);
       }
     } finally {
       for (const key of batch.keys()) this.finishMutation(key);

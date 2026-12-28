@@ -54,6 +54,50 @@ function build(trackL2Tags: boolean) {
   return { cache: cache!, l2 };
 }
 
+describe.each(['lru', 'lfu'] as const)('tagged batch writes with %s', type => {
+  it.each(['through', 'before-sync', 'after-sync'] as const)('invalidates all batch entries in both tiers (%s)', async mode => {
+    const c = new MultiTierCache<string>({
+      l1: { type },
+      l2: { client: new MemoryL2Adapter(), prefix: 'fixture:' },
+      writeStrategy: mode === 'through' ? 'through' : 'back',
+      trackL2Tags: true,
+      promotionThreshold: 1,
+    });
+    cache = c;
+    await c.set('other', 'unrelated', { tags: ['tenant:B'] });
+    await c.setMany(new Map([['first', 'previous'], ['second', 'previous']]), { tags: ['team', 'tenant:A'] });
+    if (mode === 'after-sync') await c.sync();
+    await c.invalidateByTags(['tenant:A']);
+    if (mode === 'before-sync') await c.sync();
+    for (const key of ['first', 'second']) {
+      expect(await c.getL1().get(key)).toBeUndefined();
+      expect(await c.getL2().get(key)).toBeUndefined();
+      expect(await c.getOrSet(key, () => 'current')).toBe('current');
+      expect(await c.get(key)).toBe('current');
+    }
+    expect(await c.get('other')).toBe('unrelated');
+    expect(await c.getL2().get('other')).toBe('unrelated');
+  });
+});
+
+it.each(['through', 'back'] as const)('keeps skipL2 batch writes local just like single writes (%s)', async writeStrategy => {
+  const c = new MultiTierCache<string>({ writeStrategy, trackL2Tags: true });
+  cache = c;
+  const options = { skipL2: true, tags: ['local'] };
+  const keys = ['single', 'batch'];
+  for (const key of keys) await c.getL2().set(key, 'shared');
+  await c.set('single', 'local', options);
+  await c.setMany(new Map([['batch', 'local']]), options);
+  expect(c.getWriteBackBufferSize()).toBe(0);
+  await c.sync();
+  for (const key of keys) {
+    expect(await c.get(key)).toBe('local');
+    expect(await c.getL2().get(key)).toBe('shared');
+  }
+  await c.invalidateByTags(['local']);
+  for (const key of keys) expect(await c.get(key)).toBe('shared');
+});
+
 describe('a tagged entry written through both tiers', () => {
   it('survives its own flush when the L2 tag index is off — the default', async () => {
     const { cache: c } = build(false);

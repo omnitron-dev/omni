@@ -12,7 +12,7 @@ import { RedisHealthIndicator } from '@omnitron-dev/titan-health';
 import { register } from 'tsx/esm/api';
 const loader = register({ namespace: 'runtime-update-test' });
 const { runRuntimeUpdate, readRuntimeUpdateReceipt, readPreparedRuntimeUpdate, runtimeUpdateHealthRegression } = await loader.import('../../src/daemon/runtime-update.ts', import.meta.url);
-const { assertRetiringOwnerExited, assertLocalIdle, assertLocalReview, assertReviewedBoot, assertSameSavedSelection, assertLocalServiceTargets, assertRetainedRuntimeInfrastructure, assertRollbackStackScope, withServingRollbackAdmission } = await loader.import('../../src/daemon/runtime-update-host.ts', import.meta.url);
+const { assertRetiringOwnerExited, assertLocalIdle, assertLocalReview, assertReviewedBoot, assertSameSavedSelection, assertRegistryScope, assertLocalServiceTargets, assertRetainedRuntimeInfrastructure, assertRollbackStackScope, withServingRollbackAdmission } = await loader.import('../../src/daemon/runtime-update-host.ts', import.meta.url);
 const { readRetiringRuntimeProcesses } = await loader.import('../../src/daemon/runtime-update-processes.ts', import.meta.url);
 const { assertReviewableBackendActivity, retainReviewedBackups } = await loader.import('../../src/shared/backup-admission.ts', import.meta.url);
 const { RuntimeObservationPending, RuntimeObservationTimeout, RuntimeObservationUnconfirmed } = await loader.import('../../src/daemon/runtime-observation.ts', import.meta.url);
@@ -275,9 +275,32 @@ test('an in-flight operation must be clear before a review can stop the private 
   assert.equal((await runRuntimeUpdate({ ...config, operation: 'prepare' })).digest, digest);
 });
 
+test('SDK inspection remains bound to the live project, saved selection, scope and retained stop', () => {
+  const path = '/workspace/registered';
+  const scope = { project: 'sample', stack: 'dev' };
+  const stop = randomUUID(), review = 'd'.repeat(64);
+  const current = { ...scope, path, runtimeScope: scope, selection: { kind: 'unreported' }, enabled: true,
+    infrastructureMode: 'preserve', infrastructureReview: review };
+  const prior = { ...current, startReview: review, savedSelection: current.selection, selection: { kind: 'working-tree' },
+    registrySdk: { registeredPath: path, stop } };
+  assert.doesNotThrow(() => assertRegistryScope(prior, current, stop));
+  for (const change of [{ enabled: false }, { path: '/workspace/another-link' }, { runtimeScope: { ...scope, stack: 'other' } },
+    { project: 'different' }, { infrastructureMode: 'reconcile' }, { infrastructureReview: 'c'.repeat(64) },
+    { selection: { kind: 'working-tree' } }])
+    assert.throws(() => assertRegistryScope(prior, { ...current, ...change }, stop), /changed/);
+  assert.throws(() => assertRegistryScope(prior, undefined, stop), /changed/);
+  assert.throws(() => assertRegistryScope(prior, current, randomUUID()), /changed/);
+  assert.throws(() => assertRegistryScope(prior, current, undefined), /changed/);
+});
+
 test('only a current SDK launch can require registry evidence from historical attempts', async t => {
   const { inspectRuntimeRegistrySdk } = await import('../../bin/sdk.js');
-  const root = await fs.realpath(await privateInstance(t));
+  const directory = await fs.realpath(await privateInstance(t));
+  const root = path.join(directory, 'project'), alias = path.join(directory, 'registered');
+  await assert.rejects(inspectRuntimeRegistrySdk(root, {}, undefined, AbortSignal.abort()), { name: 'AbortError' });
+  await assert.rejects(inspectRuntimeRegistrySdk('./relative', {}), /absolute registered project/);
+  await fs.mkdir(root, { mode: 0o700 });
+  await fs.symlink(root, alias, 'dir');
   const sourceRoot = path.join(root, 'old'), id = randomUUID(), snapshot = path.join(root, 'sdk-transitions', id);
   const state = path.join(root, '.omnitron', 'dev-sdk'), target = { project: 'sample', stack: 'dev' };
   for (const dir of [snapshot, state]) await fs.mkdir(dir, { recursive: true, mode: 0o700 });
@@ -288,16 +311,26 @@ test('only a current SDK launch can require registry evidence from historical at
     proof: createHash('sha256').update(JSON.stringify(proof)).digest('hex') };
   const journal = path.join(state, 'transition.json');
   await write(path.join(state, 'start-attempts.json'), { 'sample/dev': { mode: 'registry', transition: randomUUID() } });
+  for (const registeredPath of [root, alias]) {
+    const inspect = () => inspectRuntimeRegistrySdk(registeredPath, { ...target, path: registeredPath });
+    await write(journal, transition);
+    assert.equal(await inspect(), undefined);
+    await write(path.join(state, 'active.json'), { schema: 1, root, source: sourceRoot });
+    assert.equal(await inspect(), undefined);
+    await write(journal, { ...transition, launch: { target } });
+    await assert.rejects(inspect(), /conflicts with the launch/);
+    await fs.unlink(path.join(state, 'active.json'));
+    await assert.rejects(inspect(), /no matching distribution/);
+    await write(journal, { ...transition, phase: 'mutating' });
+    await assert.rejects(inspect(), /unfinished/);
+  }
   await write(journal, transition);
-  assert.equal(await inspectRuntimeRegistrySdk(root, target), undefined);
-  await write(path.join(state, 'active.json'), { schema: 1, root, source: sourceRoot });
-  assert.equal(await inspectRuntimeRegistrySdk(root, target), undefined);
-  await write(journal, { ...transition, launch: { target } });
-  await assert.rejects(inspectRuntimeRegistrySdk(root, target), /conflicts with the launch/);
-  await fs.unlink(path.join(state, 'active.json'));
-  await assert.rejects(inspectRuntimeRegistrySdk(root, target), /no matching distribution/);
-  await write(journal, { ...transition, phase: 'mutating' });
-  await assert.rejects(inspectRuntimeRegistrySdk(root, target), /unfinished/);
+  const moved = path.join(directory, 'redirected-state');
+  await fs.rename(state, moved);
+  await fs.symlink(moved, state, 'dir');
+  for (const registeredPath of [root, alias]) {
+    await assert.rejects(inspectRuntimeRegistrySdk(registeredPath, { ...target, path: registeredPath }), /owned, protected path/);
+  }
 });
 
 test('registry review rejects degraded apps and recovery rechecks the checkout before recording any launch', { skip: !native }, async t => {

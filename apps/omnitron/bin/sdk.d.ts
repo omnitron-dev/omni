@@ -33,6 +33,8 @@ export { releaseTerminalMigrationSdk } from './sdk-operation.js';
 export function inspectMigrationSdk(projectDirectory: string): Promise<MigrationSdkInspection>;
 export interface RuntimeRegistrySdk {
   protocol: 1;
+  registeredPath: string;
+  root: string;
   revision: string;
   tree: string;
   stop: string;
@@ -49,12 +51,12 @@ export function retainedStopId(stop?: {
   id: string; phase: string; intentCommitted?: boolean; keepInfrastructure?: true; supersededAt?: string;
   startedAt: string; completedAt?: string; error?: string;
 }): string | undefined;
-export function inspectRuntimeRegistrySdk(root: string, target: {
+export function inspectRuntimeRegistrySdk(registeredPath: string, target: {
   project: string; stack: string; runtimeScope: { project: string; stack: string };
   startReview: string; infrastructureReview: string | null; infrastructureMode: string | null;
   selection: { kind: string }; savedSelection: { kind: string }; preservationRenewal?: unknown;
   apps: readonly { handleKey: string; name: string }[];
-}, stopId?: string): Promise<RuntimeRegistrySdk | undefined>;
+}, stopId?: string, signal?: AbortSignal): Promise<RuntimeRegistrySdk | undefined>;
 export function withMigrationSdk<T>(projectDirectory: string, reference: import('./sdk-operation.js').MigrationSdkReference,
   body: (hold: import('./sdk-operation.js').MigrationSdkHold) => Promise<T>): Promise<T>;
 export function sdkCommand(args: string[]): Promise<void>;

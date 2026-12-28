@@ -115,7 +115,7 @@ it('accepts a pool without a representative PID and scopes owner observations to
 
 type Evidence = ReturnType<typeof fixture>;
 
-function newReview() {
+function newReview(registeredPath = root) {
   // A separate ordinary stop/start and a newer checkout. No retrospective
   // chain to the installed SDK generations can be claimed.
   const f = fixture(true);
@@ -124,8 +124,10 @@ function newReview() {
     lock: digest('lock'), inputs: digest('inputs'), release: { sha256: digest('release') }, imports: 4,
   } });
   f.live.stopOperation.id = randomUUID();
+  f.receipt.plan.stacks[0]!.path = registeredPath;
   const binding = {
-    protocol: 1 as const, revision: digest('new commit').slice(0, 40), tree: digest('source tree').slice(0, 40),
+    protocol: 1 as const, registeredPath, root,
+    revision: digest('new commit').slice(0, 40), tree: digest('source tree').slice(0, 40),
     transition: attempt.transition, stop: f.live.stopOperation.id, attemptSha256: digest(attempt), review: attempt.review,
     framework: attempt.distribution.framework, inputs: attempt.distribution.inputs, release: attempt.distribution.release.sha256,
     lock: attempt.distribution.lock, imports: 4,
@@ -169,7 +171,25 @@ it('confirms only a newly reviewed registry checkout with independent file and o
   expect(acceptsRuntimeLaunch({ ...input, binding: undefined })).toBe(false);
 });
 
-it.each(['revision', 'tree', 'framework', 'lock', 'inputs', 'release', 'review', 'attemptSha256', 'transition', 'stop', 'imports'] as const)(
+it('accepts a registered project alias with the canonical SDK root', () => {
+  const input = newReview('/fixture/registered');
+  expect(input.binding.registeredPath).not.toBe(input.attempt.profile.root);
+  expect(acceptsRuntimeLaunch(input)).toBe(true);
+});
+
+it.each(['registeredPath', 'root'] as const)('checks %s even when the plan and acceptance agree', key => {
+  const input = newReview('/fixture/registered');
+  input.receipt.plan.stacks[0]!.registrySdk![key] = '/fixture/substituted';
+  input.receipt.acceptance.stacks[0]!.registrySdk![key] = '/fixture/substituted';
+  input.receipt.digest = digest(input.receipt.plan);
+  input.status.execution.consoleStartup.review.digest = input.receipt.digest;
+  expect(acceptsRuntimeLaunch(input)).toBe(false);
+  // Even three matching claims must agree with the plan path and original SDK root.
+  input.binding[key] = '/fixture/substituted';
+  expect(acceptsRuntimeLaunch(input)).toBe(false);
+});
+
+it.each(['registeredPath', 'root', 'revision', 'tree', 'framework', 'lock', 'inputs', 'release', 'review', 'attemptSha256', 'transition', 'stop', 'imports'] as const)(
   'rejects a different %s at any registry review boundary', key => {
     for (const step of ['plan', 'acceptance', 'live']) {
       const input = newReview();

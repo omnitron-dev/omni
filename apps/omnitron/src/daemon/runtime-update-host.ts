@@ -252,6 +252,15 @@ export function assertSameSavedSelection(prior: ReviewedRuntimeUpdateStack, now:
   if (!isDeepStrictEqual(prior.savedSelection, now.selection)) throw new RuntimeObservationConflict('Saved launch selection changed for ' + projectKey(prior));
 }
 
+export function assertRegistryScope(prior: ReviewedRuntimeUpdateStack, current: RuntimeUpdateStack | undefined, stop: string | undefined) {
+  if (!current?.enabled || !stop || prior.registrySdk?.stop !== stop || prior.registrySdk.registeredPath !== prior.path ||
+      current.path !== prior.path || projectKey(current) !== projectKey(prior) ||
+      !isDeepStrictEqual(current.runtimeScope, prior.runtimeScope) || current.infrastructureMode !== 'preserve' ||
+      current.infrastructureReview !== prior.startReview)
+    throw Error('Registry SDK registration or retained stop changed for ' + projectKey(prior));
+  assertSameSavedSelection(prior, current);
+}
+
 /** A failed boot may have started only some reviewed applications. It cannot authorize a different stack or application. */
 export function assertRollbackStackScope(plan: RuntimeUpdatePlan, current: LocalRuntimeInventory) {
   const reviewed = new Map(plan.stacks.map(stack => [projectKey(stack), stack]));
@@ -472,19 +481,33 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
     const stacks = localStackInventory(projects, rows, status);
     const stopFor = (target: RuntimeUpdateStack) => rows.find(row => row.project === target.project)
       ?.stacks.find(stack => stack.name === target.stack)?.stopOperation;
-    return { ...stacks, stopFor };
+    return { ...stacks, stopFor, ownerId: status.execution?.owner?.id };
   };
-  const checkRegistry = async (plan: RuntimeUpdatePlan, live?: Awaited<ReturnType<typeof inventory>>) => {
+  const checkRegistry = async (plan: RuntimeUpdatePlan, live?: Awaited<ReturnType<typeof inventory>>, observation?: RuntimeObservation) => {
+    if (!plan.stacks.some(stack => stack.registrySdk)) return;
+    const { inspectRuntimeRegistrySdk, retainedStopId } = await import('../../bin/sdk.js');
+    const verifyScope = (snapshot: NonNullable<typeof live>, stack: ReviewedRuntimeUpdateStack) => {
+      const current = snapshot.targets.find(item => projectKey(item) === projectKey(stack));
+      assertRegistryScope(stack, current, retainedStopId(snapshot.stopFor(stack)));
+    };
     for (const stack of plan.stacks) {
       if (!stack.registrySdk) continue;
-      const { inspectRuntimeRegistrySdk, retainedStopId } = await import('../../bin/sdk.js');
       // Between retirement and startup only the approved stop ID is available.
       // The new owner must independently confirm it again before acceptance.
-      const stop = live ? retainedStopId(live.stopFor(stack)) : stack.registrySdk.stop;
-      const measured = await inspectRuntimeRegistrySdk(stack.path, stack, stop);
+      if (live) verifyScope(live, stack);
+      progress('Verifying installed registry SDK for ' + projectKey(stack));
+      const measured = await inspectRuntimeRegistrySdk(stack.path, stack, stack.registrySdk.stop, observation?.signal);
       if (!isDeepStrictEqual(stack.registrySdk, measured))
         throw Error('Registry SDK evidence changed for ' + projectKey(stack));
     }
+    if (!live) return;
+    // The byte scan can outlast an owner or a worker. Never publish the old
+    // observation as evidence for a registration or generation that moved.
+    const status = await observeCall<RuntimeUpdateStatusObservation>(['status'], observation);
+    const fresh = await inventory(status, observation);
+    if (!live.ownerId || live.ownerId !== fresh.ownerId || !isDeepStrictEqual(live.targets, fresh.targets) ||
+        !isDeepStrictEqual(live.excluded, fresh.excluded)) throw Error('Local execution changed during registry SDK review');
+    for (const stack of plan.stacks) if (stack.registrySdk) verifyScope(fresh, stack);
   };
   const watches = async (stacks: RuntimeUpdateStack[], observation?: RuntimeObservation) => {
     const client = createDaemonClient(undefined, observation?.remaining());
@@ -704,7 +727,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       observation?.remaining();
       const retained = await listManagedContainers({ orThrow: true, checkNames: new Set(plan.infrastructure.containers.map(container => container.name)) });
       assertRetainedRuntimeInfrastructure(plan.infrastructure, actual, retained);
-      await checkRegistry(plan, stacks);
+      await checkRegistry(plan, stacks, observation);
       observation?.remaining();
       return { backend: roles.backend, owner: roles.owner, guardian: roles.guardian, ownerId: roles.ownerId, console: web, stacks: results, watches: watching };
     };
@@ -845,7 +868,8 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       await selected.releaseCanonical();
     },
     async admit(plan, planDigest) {
-      await checkRegistry(plan);
+      if (plan.stacks.some(stack => stack.registrySdk))
+        await checkRegistry(plan, await inventory(await call<RuntimeUpdateStatusObservation>(['status'])));
       if (!plan.configuration) throw Error('Runtime update admission requires retained next-start intent');
       const web = await consoleState(undefined, Boolean(plan.consolePublication));
       if (web.artifact !== plan.before.console || web.commit !== plan.before.consoleCommit || !isDeepStrictEqual(web.publication, plan.consolePublication))

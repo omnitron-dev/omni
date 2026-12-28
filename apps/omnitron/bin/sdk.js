@@ -1842,7 +1842,7 @@ export function acceptsRuntimeLaunch({ attempt, receipt, history, status, live, 
     const accepted = reviewedStack(receipt.acceptance.stacks, target);
     const generations = new Map(accepted.apps.map(a => [a.handleKey, a.generation]));
     if (binding && (!matchesRegistryAnchor(attempt, binding, retainedStopId(live.stopOperation)) ||
-        reviewedStack(receipt.plan.stacks, target)?.path !== attempt.profile.root)) return false;
+        reviewedStack(receipt.plan.stacks, target)?.path !== binding.registeredPath)) return false;
     assertLaunchedStack(live, { ...launch, stop: binding?.stop ?? launch.stop, applications: new Map(launch.applications), generations });
     const prefix = launch.scope.project + '/' + launch.scope.stack + '/';
     const processes = apps.filter(a => a.name.startsWith(prefix));
@@ -1865,7 +1865,7 @@ async function runtimeLaunchEvidence(root, attempt, live, client, previous, inst
   if (receipt?.phase !== 'accepted' || receipt.plan.instance !== home) return null;
   const planned = reviewedStack(receipt.plan.stacks, attempt.target);
   const binding = planned?.registrySdk
-    ? await registryAnchor(root, attempt, installed, retainedStopId(live.stopOperation)) : undefined;
+    ? await registryAnchor(planned.path, root, attempt, installed, retainedStopId(live.stopOperation)) : undefined;
   if (!binding && installed.projectCommit !== attempt.distribution.revision) return null;
   const history = [];
   if (previous) {
@@ -1925,8 +1925,13 @@ export function retainedStopId(stop) {
     Date.parse(stop.supersededAt) <= Date.now() ? stop.id : undefined;
 }
 
+function isProjectPath(value) {
+  return typeof value === 'string' && path.isAbsolute(value) && path.resolve(value) === value;
+}
+
 function matchesRegistryAnchor(attempt, anchor, stop) {
-  return anchor.protocol === 1 && anchor.transition === attempt.transition && anchor.review === attempt.review &&
+  return anchor.protocol === 1 && isProjectPath(anchor.registeredPath) && isProjectPath(anchor.root) &&
+    anchor.root === attempt.profile.root && anchor.transition === attempt.transition && anchor.review === attempt.review &&
     anchor.lock === attempt.distribution.lock && anchor.framework === attempt.distribution.framework &&
     anchor.inputs === attempt.distribution.inputs && anchor.imports === attempt.distribution.imports &&
     anchor.release === attempt.distribution.release.sha256 && anchor.imports > 0 &&
@@ -1936,11 +1941,11 @@ function matchesRegistryAnchor(attempt, anchor, stop) {
     anchor.stop === stop && typeof stop === 'string' && stop.length > 0;
 }
 
-async function registryAnchor(root, attempt, installed, stop) {
+async function registryAnchor(registeredPath, root, attempt, installed, stop) {
   const revision = installed.projectCommit;
   if (!/^[a-f0-9]{40}$/.test(revision)) throw Error('Registry SDK review requires a Git commit');
   const { stdout } = await exec('git', ['--no-replace-objects', 'rev-parse', '--verify', revision + '^{tree}'], { cwd: root });
-  const anchor = { protocol: 1, revision, tree: stdout.trim(), stop,
+  const anchor = { protocol: 1, registeredPath, root, revision, tree: stdout.trim(), stop,
     transition: attempt.transition, review: attempt.review, attemptSha256: sha256(JSON.stringify(attempt)),
     lock: attempt.distribution.lock, inputs: attempt.distribution.inputs, release: installed.release?.sha256,
     framework: installed.frameworkCommit, imports: installed.verifiedImports };
@@ -1951,7 +1956,19 @@ async function registryAnchor(root, attempt, installed, stop) {
 
 /** Only a new, fully reviewed local update can endorse the current checkout.
  * This never changes installation receipts or authorizes a consumer mutation. */
-export async function inspectRuntimeRegistrySdk(root, target, stop) {
+export async function inspectRuntimeRegistrySdk(registeredPath, target, stop, signal) {
+  // Registration can point at a linked checkout. Resolve only that boundary.
+  // Receipts and SDK state below it still require symlink-free paths.
+  signal?.throwIfAborted();
+  if (!isProjectPath(registeredPath)) throw Error('Expected an absolute registered project path');
+  const root = await fs.realpath(registeredPath);
+  const proof = await inspectRegistryCheckout(registeredPath, root, target, stop, signal);
+  signal?.throwIfAborted();
+  if (await fs.realpath(registeredPath) !== root) throw Error('Registered project changed during SDK review');
+  return proof;
+}
+
+async function inspectRegistryCheckout(registeredPath, root, target, stop, signal) {
   // A released launch leaves the historical attempt on disk. Only a current
   // selection with a live launch can make that attempt authoritative.
   const selection = await sdkTransitionStatus(root);
@@ -1976,8 +1993,8 @@ export async function inspectRuntimeRegistrySdk(root, target, stop) {
       [...launch.applications].some(([key, [name]]) => applications.get(key) !== name) ||
       await fs.realpath(root) !== root) throw Error('Registry SDK launch does not match the reviewed stack');
   await assertSourceAvailable(attempt.profile.source);
-  const installed = await verifyDistributionFiles(root, attempt, launch, undefined, true);
-  const anchor = await registryAnchor(root, attempt, installed, stop);
+  const installed = await verifyDistributionFiles(root, attempt, launch, signal, true);
+  const anchor = await registryAnchor(registeredPath, root, attempt, installed, stop);
   assertDistributionReceipt(root, await sdkTransitionStatus(root), attempt, launch);
   if ((await startAttempt(root, target.stack)).sha256 !== record.sha256) throw Error('Registry SDK evidence changed during local review');
   return anchor;
@@ -2005,7 +2022,14 @@ async function verifyDistributionAcceptance(root, attempt, launch, service, sign
     }
     return info;
   }, 90_000, () => {});
-  if (evidence?.registrySdk) await verifyDistributionCheckout(root, installed.projectCommit);
+  if (evidence?.registrySdk) {
+    await verifyDistributionCheckout(root, installed.projectCommit);
+    const { configurationPath } = await import('../dist/project/local-stack-inventory.js');
+    const registrations = (await service.listProjects()).filter(entry => entry.name === project);
+    const { registeredPath } = evidence.registrySdk;
+    if (registrations.length !== 1 || configurationPath(registrations[0], current, launch.scope) !== registeredPath ||
+        await fs.realpath(registeredPath) !== root) throw Error('Registry SDK project registration changed');
+  }
   assertDistributionReceipt(root, await sdkTransitionStatus(root), attempt, launch);
   return { current, installed, evidence };
 }

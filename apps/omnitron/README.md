@@ -1542,7 +1542,10 @@ Changing an SDK selection retains the affected dependency directories, generated
 
 For a confirmed registry installation, a reviewed local update can attest a new clean consumer
 revision on the same SDK after a separate retained stop and working-tree start. Check the
-stack's `registrySdk` in the prepared plan. It binds the project commit and tree, retained
+stack's `registrySdk` in the prepared plan. Its `registeredPath` may point to a linked checkout.
+The CLI resolves that boundary to the recorded physical `root` before examining SDK state
+and checks the link again after the scan. Paths within the SDK state must stay physical.
+The proof binds both paths, the project commit and tree, retained
 stop, original SDK review and transition, distribution lock, release, framework and inputs.
 The local update rechecks them before shutdown and startup, then compares the target owner's
 observations with the plan. Only an accepted target with matching generations, watches and

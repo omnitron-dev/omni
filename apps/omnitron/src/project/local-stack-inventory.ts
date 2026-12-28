@@ -26,7 +26,7 @@ function index<T extends object>(rows: T[] | undefined, field: keyof T, label: s
   return result;
 }
 
-function configurationPath(project: IProjectInfo, stack: IStackInfo, runtimeScope: RuntimeStackScope): string {
+export function configurationPath(project: IProjectInfo, stack: IStackInfo, runtimeScope: RuntimeStackScope): string {
   const sources = project.configurations;
   // Older catalogues only expose the primary project directory. Never use it
   // for an import whose public and runtime identities differ.

@@ -60,6 +60,8 @@ export const DEFAULT_SCHEDULER_CONFIG: ISchedulerConfig = {
   },
   maxConcurrent: 10,
   queueSize: 100,
+  observerTimeout: 5000,
+  maxPendingObservers: 100,
   debug: false,
   shutdownTimeout: 30000,
   healthCheck: {

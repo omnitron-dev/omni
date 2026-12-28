@@ -32,6 +32,12 @@ Set `preventOverlap: true` for periodic work that updates one resource. An execu
 
 Job lifecycle subscribers registered with `executor.on()` run synchronously. The executor handles rejected promises without waiting for the subscriber. If a subscriber, configured job listener or `onSuccess` callback fails, the job keeps its result and retry policy. The executor reports `scheduler:error` with `scope: 'job-observer'`, the event name and the source only. Failures of diagnostic subscribers do not emit another diagnostic.
 
+Each notification phase shares one `observerTimeout` deadline (5000 ms by default) among its configured listeners and the job's `onSuccess` or `onError` callback. Cancellation ends the wait. The handler's own timeout starts after the start notification. A listener can still be executing when the handler starts or another job takes the slot. Keep required side effects and admission checks inside the handler.
+
+An executor admits at most `maxPendingObservers` unresolved lifecycle callbacks (default 100), including those still running after cancellation or a deadline. Inspect them with `getPendingObserverCount()`. When the deadline or limit is reached the executor skips the remaining callbacks in the phase and reports `reason` as `timeout` or `capacity` on the observer diagnostic. These limits exclude synchronous event delivery via `executor.on()`. Bound external I/O inside callbacks and avoid blocking the event loop.
+
+Distributed schedules check the active job and timer again after acquiring a fire lock. Stopping or replacing a schedule revokes its pending fires. A late grant expires on its original TTL, which prevents another node from immediately repeating the same fire. The lock provider must bound its own acquisition time.
+
 ## Documentation
 
 [Public API](src/index.ts) · [Package exports](package.json) · [Omni](../../README.md)

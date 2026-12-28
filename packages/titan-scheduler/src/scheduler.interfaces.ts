@@ -465,6 +465,12 @@ export interface ISchedulerConfig {
    */
   queueTimeout?: number;
 
+  /** Shared deadline in ms for the listeners and callback of each lifecycle event. Default 5000. */
+  observerTimeout?: number;
+
+  /** Per-executor limit on unresolved lifecycle callbacks, including timed-out ones. Default 100. */
+  maxPendingObservers?: number;
+
   /**
    * Enable debug logging
    *

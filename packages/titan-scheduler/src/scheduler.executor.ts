@@ -10,6 +10,7 @@ import { Inject, Optional, Injectable } from '@omnitron-dev/titan/decorators';
 import { Errors, TitanError, ErrorCode } from '@omnitron-dev/titan/errors';
 import { computeBackoff } from '@omnitron-dev/titan/utils';
 
+import { ObserverBudget } from './observer-budget.js';
 import { SCHEDULER_EVENTS, SCHEDULER_CONFIG_TOKEN, SCHEDULER_LISTENERS_TOKEN } from './scheduler.constants.js';
 
 import type {
@@ -58,11 +59,19 @@ export class SchedulerExecutor {
   }>();
   private eventEmitter = new EventEmitter();
   private concurrentJobs = 0;
+  private readonly observers: ObserverBudget;
 
   constructor(
     @Optional() @Inject(SCHEDULER_CONFIG_TOKEN) private readonly config?: ISchedulerConfig,
     @Optional() @Inject(SCHEDULER_LISTENERS_TOKEN) private readonly listeners?: IJobListener[]
-  ) {}
+  ) {
+    this.observers = new ObserverBudget(config);
+  }
+
+  /** Lifecycle callbacks still pending, including those whose wait has expired. */
+  getPendingObserverCount(): number {
+    return this.observers.pending;
+  }
 
   hasExclusiveExecution(name: string): boolean {
     return this.runningJobNames.has(name);
@@ -123,7 +132,8 @@ export class SchedulerExecutor {
 
     try {
       // Emit start event
-      await this.notifyJobStart(job, fullContext);
+      // An observer may outlive its deadline. Keep ownership fields private.
+      await this.notifyJobStart(job, { ...fullContext });
 
       // Check if job is disabled
       if (signal.aborted) return this.cancelledResult(job, fullContext);
@@ -160,7 +170,7 @@ export class SchedulerExecutor {
       );
 
       // Notify success
-      await this.notifyJobComplete(job, executionResult);
+      await this.notifyJobComplete(job, { ...executionResult }, signal);
 
       return executionResult;
     } finally {
@@ -289,7 +299,7 @@ export class SchedulerExecutor {
         const delay = this.calculateRetryDelay(retryOptions, context.attempt);
 
         // Notify retry
-        await this.notifyJobRetry(job, context.attempt, error);
+        await this.notifyJobRetry(job, context.attempt, error, context.signal);
 
         // Wait before retry
         try {
@@ -320,31 +330,7 @@ export class SchedulerExecutor {
       context.attempt
     );
 
-    // Notify failure
-    await this.notifyJobError(job, error, context);
-
-    // Call error handler if provided. The handler itself may
-    // throw — pre-fix that was swallowed silently with a comment
-    // ("Error in job error handler") that meant the bug NEVER
-    // surfaced. Now we route handler failures through
-    // `scheduler:error` so subscribers (including the
-    // scheduler service's own logger) see both errors with full
-    // context: the original failure the handler was reacting to,
-    // and the secondary failure the handler itself caused.
-    if (job.options.onError) {
-      try {
-        await job.options.onError(error);
-      } catch (handlerError) {
-        this.notifySubscribers(SCHEDULER_EVENTS.SCHEDULER_ERROR, {
-          scope: 'onError-handler',
-          jobId: job.id,
-          jobName: job.name,
-          executionId,
-          originalError: error,
-          handlerError,
-        });
-      }
-    }
+    await this.notifyJobError(job, error, { ...context });
 
     return executionResult;
   }
@@ -527,101 +513,82 @@ export class SchedulerExecutor {
     }
   }
 
-  /**
-   * Notify job start
-   */
-  private async notifyJobStart(job: IScheduledJob, context: IJobExecutionContext): Promise<void> {
-    this.notifySubscribers(SCHEDULER_EVENTS.JOB_STARTED, { job, context });
-
-    if (this.listeners) {
-      for (const listener of this.listeners) {
-        try {
-          if (listener.onJobStart) await listener.onJobStart(job, context);
-        } catch {
-          this.observerFailed(SCHEDULER_EVENTS.JOB_STARTED, 'listener');
-        }
+  /** An exhausted phase skips the rest of its observers. A rejected observer
+   * reports a diagnostic but leaves the remaining budget to its peers. */
+  private async notifyObservers(
+    event: string,
+    hook: keyof IJobListener,
+    invoke: (listener: IJobListener) => void | Promise<void>,
+    signal?: AbortSignal,
+    last?: { source: 'onSuccess' | 'onError'; invoke: () => void | Promise<void>; failed?: (cause: unknown) => void }
+  ): Promise<void> {
+    if (!this.listeners?.length && !last) return;
+    const deadline = performance.now() + this.observers.timeout;
+    const deliver = async (source: 'listener' | 'onSuccess' | 'onError', callback: () => void | Promise<void>) => {
+      const outcome = await this.observers.invoke(callback, deadline, signal);
+      if (outcome === 'done') return true;
+      if (typeof outcome === 'object') {
+        if (source === 'onError') last?.failed?.(outcome.error);
+        else this.observerFailed(event, source);
+        return true;
       }
+      if (outcome !== 'cancelled') {
+        this.notifySubscribers(SCHEDULER_EVENTS.SCHEDULER_ERROR, {
+          scope: 'job-observer', event, source, reason: outcome,
+        });
+      }
+      return false;
+    };
+    for (const listener of this.listeners ?? []) {
+      // Accessors run inside the protected call, just like the method itself.
+      if (hook in listener && !(await deliver('listener', () => invoke(listener)))) return;
     }
+    if (last) await deliver(last.source, last.invoke);
   }
 
-  /**
-   * Notify job complete
-   */
-  private async notifyJobComplete(job: IScheduledJob, result: IJobExecutionResult): Promise<void> {
-    this.notifySubscribers(SCHEDULER_EVENTS.JOB_COMPLETED, { job, result });
-
-    if (this.listeners) {
-      for (const listener of this.listeners) {
-        try {
-          if (listener.onJobComplete) await listener.onJobComplete(job, result);
-        } catch {
-          this.observerFailed(SCHEDULER_EVENTS.JOB_COMPLETED, 'listener');
-        }
-      }
-    }
-
-    try {
-      if (job.options.onSuccess) await job.options.onSuccess(result.result);
-    } catch {
-      this.observerFailed(SCHEDULER_EVENTS.JOB_COMPLETED, 'onSuccess');
-    }
+  private notifyJobStart(job: IScheduledJob, context: IJobExecutionContext): Promise<void> {
+    const event = SCHEDULER_EVENTS.JOB_STARTED;
+    this.notifySubscribers(event, { job, context });
+    return this.notifyObservers(event, 'onJobStart', l => l.onJobStart?.(job, context), context.signal);
   }
 
-  /**
-   * Notify job error
-   */
-  private async notifyJobError(job: IScheduledJob, error: Error, context: IJobExecutionContext): Promise<void> {
-    this.notifySubscribers(SCHEDULER_EVENTS.JOB_FAILED, { job, error, context });
-
-    if (this.listeners) {
-      for (const listener of this.listeners) {
-        try {
-          if (listener.onJobError) await listener.onJobError(job, error, context);
-        } catch {
-          this.observerFailed(SCHEDULER_EVENTS.JOB_FAILED, 'listener');
-        }
-      }
-    }
+  private notifyJobComplete(job: IScheduledJob, result: IJobExecutionResult, signal: AbortSignal): Promise<void> {
+    const event = SCHEDULER_EVENTS.JOB_COMPLETED;
+    this.notifySubscribers(event, { job, result });
+    return this.notifyObservers(event, 'onJobComplete', l => l.onJobComplete?.(job, result), signal,
+      'onSuccess' in job.options ? { source: 'onSuccess', invoke: () => job.options.onSuccess?.(result.result) } : undefined);
   }
 
-  /**
-   * Notify job retry
-   */
-  private async notifyJobRetry(job: IScheduledJob, attempt: number, error: Error): Promise<void> {
-    this.notifySubscribers(SCHEDULER_EVENTS.JOB_RETRYING, { job, attempt, error });
-
-    if (this.listeners) {
-      for (const listener of this.listeners) {
-        try {
-          if (listener.onJobRetry) await listener.onJobRetry(job, attempt, error);
-        } catch {
-          this.observerFailed(SCHEDULER_EVENTS.JOB_RETRYING, 'listener');
-        }
-      }
-    }
+  private notifyJobError(job: IScheduledJob, error: Error, context: IJobExecutionContext): Promise<void> {
+    const event = SCHEDULER_EVENTS.JOB_FAILED;
+    this.notifySubscribers(event, { job, error, context });
+    return this.notifyObservers(event, 'onJobError', l => l.onJobError?.(job, error, context), context.signal,
+      'onError' in job.options ? {
+        source: 'onError',
+        invoke: () => job.options.onError?.(error),
+        // Preserve the existing explicit error-handler diagnostic contract.
+        failed: handlerError => this.notifySubscribers(SCHEDULER_EVENTS.SCHEDULER_ERROR, {
+          scope: 'onError-handler',
+          jobId: job.id,
+          jobName: job.name,
+          executionId: context.executionId,
+          originalError: error,
+          handlerError,
+        }),
+      } : undefined);
   }
 
-  /**
-   * Notify job cancelled.
-   *
-   * `SCHEDULER_EVENTS.JOB_CANCELLED` and `IJobListener.onJobCancelled` both
-   * existed and neither was ever reached: `cancelJob`/`cancelAllJobs` aborted
-   * the signal and returned. So a subscriber to the event saw nothing, and a
-   * listener implementing the hook — the shape the docs give for audit
-   * trails — recorded every cancellation as silence.
-   */
-  private async notifyJobCancelled(job: IScheduledJob, reason?: string): Promise<void> {
-    this.notifySubscribers(SCHEDULER_EVENTS.JOB_CANCELLED, { job, reason });
+  private notifyJobRetry(job: IScheduledJob, attempt: number, error: Error, signal?: AbortSignal): Promise<void> {
+    const event = SCHEDULER_EVENTS.JOB_RETRYING;
+    this.notifySubscribers(event, { job, attempt, error });
+    return this.notifyObservers(event, 'onJobRetry', l => l.onJobRetry?.(job, attempt, error), signal);
+  }
 
-    if (this.listeners) {
-      for (const listener of this.listeners) {
-        try {
-          if (listener.onJobCancelled) await listener.onJobCancelled(job, reason);
-        } catch {
-          this.observerFailed(SCHEDULER_EVENTS.JOB_CANCELLED, 'listener');
-        }
-      }
-    }
+  private notifyJobCancelled(job: IScheduledJob, reason?: string): Promise<void> {
+    const event = SCHEDULER_EVENTS.JOB_CANCELLED;
+    this.notifySubscribers(event, { job, reason });
+    // The originating signal has already aborted. Give this phase its own budget.
+    return this.notifyObservers(event, 'onJobCancelled', l => l.onJobCancelled?.(job, reason));
   }
 
   /**

@@ -3,13 +3,14 @@
  * Verifies that cache hints from server responses are properly stored
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { HttpCacheManager } from '../../../src/netron/transport/http/fluent-interface/cache-manager.js';
 
 describe('HTTP Transport - Cache Storage', () => {
   let cacheManager: HttpCacheManager;
 
   beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'], now: 0 });
     cacheManager = new HttpCacheManager({
       maxEntries: 100,
       maxSizeBytes: 1024 * 1024, // 1MB
@@ -17,11 +18,9 @@ describe('HTTP Transport - Cache Storage', () => {
     });
   });
 
-  afterEach(async () => {
-    // Clear cache and wait for any pending operations
+  afterEach(() => {
+    vi.useRealTimers();
     cacheManager.clear();
-    // Wait for any pending timers/promises to settle
-    await new Promise((resolve) => setTimeout(resolve, 10));
   });
 
   describe('Cache Storage Basics', () => {
@@ -83,8 +82,7 @@ describe('HTTP Transport - Cache Storage', () => {
       });
       expect(callCount).toBe(1);
 
-      // Wait for expiration with buffer
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      vi.setSystemTime(50);
 
       // Should fetch again after expiration
       await cacheManager.get('test-key', fetcher, {
@@ -231,41 +229,45 @@ describe('HTTP Transport - Cache Storage', () => {
     });
   });
 
+  async function startRevalidation() {
+    const refresh = Promise.withResolvers<{ value: number }>();
+    const fetcher = vi.fn(async () => ({ value: 3 }))
+      .mockResolvedValueOnce({ value: 1 })
+      .mockReturnValueOnce(refresh.promise);
+    const read = () => cacheManager.get('test-key', fetcher, { maxAge: 50, staleWhileRevalidate: 100 });
+    expect((await read()).value).toBe(1);
+    vi.setSystemTime(100);
+    const committed = new Promise<void>((resolve) => cacheManager.once('cache-revalidated', () => resolve()));
+    // This read must complete while the refresh is still blocked.
+    expect((await read()).value).toBe(1);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    const finish = () => {
+      refresh.resolve({ value: 2 });
+      return committed;
+    };
+    return { read, fetcher, finish };
+  }
+
   describe('Stale-While-Revalidate', () => {
     it('should serve stale content while revalidating', async () => {
-      let callCount = 0;
-      const fetcher = async () => {
-        callCount++;
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        return { value: callCount };
-      };
+      const { read, fetcher, finish } = await startRevalidation();
+      vi.setSystemTime(150);
+      await finish();
 
-      // Initial fetch
-      const result1 = await cacheManager.get('test-key', fetcher, {
-        maxAge: 50,
-        staleWhileRevalidate: 100,
-      });
-      expect(result1.value).toBe(1);
+      // Freshness starts at the commit, not at the start of the request.
+      vi.setSystemTime(199);
+      expect((await read()).value).toBe(2);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    }, 10000);
 
-      // Wait for maxAge to expire but within staleWhileRevalidate window
-      await new Promise((resolve) => setTimeout(resolve, 100));
-
-      // Should return stale data immediately and revalidate in background
-      const result2 = await cacheManager.get('test-key', fetcher, {
-        maxAge: 50,
-        staleWhileRevalidate: 100,
-      });
-      expect(result2.value).toBe(1); // Stale data
-
-      // Wait for background revalidation with buffer
-      await new Promise((resolve) => setTimeout(resolve, 150));
-
-      // Next fetch should have new data
-      const result3 = await cacheManager.get('test-key', fetcher, {
-        maxAge: 50,
-        staleWhileRevalidate: 100,
-      });
-      expect(result3.value).toBe(2);
+    it.each([[149, 2], [150, 3]] as const)('returns the right value at refreshed age %i ms', async (age, value) => {
+      const { read, fetcher, finish } = await startRevalidation();
+      vi.setSystemTime(150);
+      await finish();
+      // The third fetch runs in the background only before maxAge + staleWhileRevalidate.
+      vi.setSystemTime(150 + age);
+      expect((await read()).value).toBe(value);
+      expect(fetcher).toHaveBeenCalledTimes(3);
     }, 10000);
   });
 
@@ -286,8 +288,7 @@ describe('HTTP Transport - Cache Storage', () => {
       });
       expect(result1.value).toBe('success');
 
-      // Wait for expiration with buffer
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      vi.setSystemTime(50);
 
       // Now fetcher will fail, but should return stale data
       shouldFail = true;
@@ -340,36 +341,13 @@ describe('HTTP Transport - Cache Storage', () => {
     });
 
     it('should track active revalidations', async () => {
-      let shouldDelay = false;
-      const fetcher = async () => {
-        if (shouldDelay) {
-          await new Promise((resolve) => setTimeout(resolve, 100));
-        }
-        return { value: 'test' };
-      };
-
-      // Initial fetch
-      await cacheManager.get('test-key', fetcher, {
-        maxAge: 50,
-        staleWhileRevalidate: 100,
-      });
-
-      // Wait for maxAge with buffer
-      await new Promise((resolve) => setTimeout(resolve, 100));
-
-      // Trigger background revalidation
-      shouldDelay = true;
-      const promise = cacheManager.get('test-key', fetcher, {
-        maxAge: 50,
-        staleWhileRevalidate: 100,
-      });
-
-      // Check stats while revalidating
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      const stats = cacheManager.getStats();
-      expect(stats.activeRevalidations).toBeGreaterThan(0);
-
-      await promise;
+      const { read, fetcher, finish } = await startRevalidation();
+      expect(cacheManager.getStats().activeRevalidations).toBe(1);
+      expect((await read()).value).toBe(1);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(cacheManager.getStats().activeRevalidations).toBe(1);
+      await finish();
+      expect(cacheManager.getStats().activeRevalidations).toBe(0);
     }, 10000);
   });
 

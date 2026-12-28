@@ -312,12 +312,34 @@ describe('AdminDataTable', () => {
     expect(consoleError).not.toHaveBeenCalled();
   });
 
+  it('localizes the page checkbox, row names and bulk selection count', async () => {
+    const user = userEvent.setup();
+    const onSelectionChange = vi.fn();
+    renderTable({
+      selectable: true,
+      selectedKeys: new Set(['a']),
+      onSelectionChange,
+      selectionLabels: {
+        selectAllOnPage: 'Выбрать все строки на странице',
+        selectRow: (row, index) => `Выбрать ${index + 1}. ${row.name}`,
+        selectedCount: count => `Выбрано строк — ${count}`,
+      },
+      bulkActions: () => <button type="button">Экспорт</button>,
+    });
+    expect(screen.getByText('Выбрано строк — 1')).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: 'Выбрать все строки на странице' })).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: 'Выбрать 1. Alpha' })).toBeChecked();
+    await user.click(screen.getByRole('checkbox', { name: 'Выбрать 2. Beta' }));
+    expect(onSelectionChange).toHaveBeenCalledWith(new Set(['a', 'b']));
+  });
+
   it('toggles every row on the page from the header checkbox', async () => {
     const user = userEvent.setup();
     const onSelectionChange = vi.fn();
     renderTable({ selectable: true, selectedKeys: new Set<string>(), onSelectionChange });
 
-    await user.click(screen.getAllByRole('checkbox')[0]!);
+    expect(screen.getAllByRole('checkbox', { name: 'select row' })).toHaveLength(rows.length);
+    await user.click(screen.getByRole('checkbox', { name: 'select all rows on page' }));
 
     expect([...onSelectionChange.mock.calls[0]![0]].sort()).toEqual(['a', 'b', 'c']);
   });

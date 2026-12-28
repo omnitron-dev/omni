@@ -23,7 +23,7 @@ export function ToolbarItem({ sx, icon, label, active, disabled, ...other }: Edi
 }
 
 const ItemRoot = styled(ButtonBase, {
-  shouldForwardProp: (prop: string) => !['active', 'disabled', 'sx'].includes(prop),
+  shouldForwardProp: (prop: string) => !['active', 'sx'].includes(prop),
 })<Pick<EditorToolbarItemProps, 'active'>>(({ theme }) => ({
   ...theme.typography.body2,
   width: 28,

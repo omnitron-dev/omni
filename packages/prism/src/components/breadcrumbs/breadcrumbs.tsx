@@ -195,6 +195,13 @@ function ArrowBackIcon() {
 // SUB-COMPONENTS
 // =============================================================================
 
+const linkTarget = {
+  display: 'inline-flex',
+  minWidth: 24,
+  minHeight: 24,
+  alignItems: 'center',
+} as const;
+
 /** Back link with arrow icon for navigation. */
 function BackLink({
   href,
@@ -215,9 +222,8 @@ function BackLink({
       underline="none"
       sx={[
         (theme) => ({
+          ...linkTarget,
           verticalAlign: 'middle',
-          display: 'inline-flex',
-          alignItems: 'center',
           '& .PrismBackLinkIcon': {
             verticalAlign: 'inherit',
             transform: 'translateY(-1px)',
@@ -261,7 +267,7 @@ function BreadcrumbLink({
     const linkProps = linkComponent ? { component: linkComponent, to: href } : { href };
 
     return (
-      <Link color="inherit" sx={{ display: 'inline-flex', maxWidth: '100%' }} {...linkProps}>
+      <Link color="inherit" sx={{ ...linkTarget, maxWidth: '100%' }} {...linkProps}>
         {content}
       </Link>
     );
@@ -298,7 +304,8 @@ function MoreLinks({ links, sx, ...other }: MoreLinksProps) {
     <MoreLinksRoot sx={sx} {...other}>
       {links?.filter(isSafeExternalLink).map((href) => (
         <li key={href}>
-          <Link href={href} variant="body2" target="_blank" rel="noopener noreferrer">
+          <Link href={href} variant="body2" target="_blank" rel="noopener noreferrer"
+            sx={{ ...linkTarget, overflowWrap: 'anywhere' }}>
             {href}
           </Link>
         </li>

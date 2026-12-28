@@ -14,6 +14,24 @@ import { createTheme, ThemeProvider } from '@mui/material/styles';
 import { Breadcrumbs } from './breadcrumbs.js';
 
 describe('Breadcrumbs', () => {
+  it('keeps a 24px minimum target on the actual links, including short routed crumbs', () => {
+    const RouterLink = ({ to, ...props }: { to: string } & React.ComponentProps<'a'>) => <a {...props} href={to} />;
+    const { rerender } = render(
+      <Breadcrumbs heading="Edit" backHref="/" links={[{ name: 'A', href: '/a' }, { name: 'B' }]} moreLinks={['/x']} />
+    );
+    const verify = (link: HTMLElement) => {
+      const style = getComputedStyle(link);
+      expect(style.minHeight).toBe('24px');
+      expect(style.minWidth).toBe('24px');
+      expect(style.display).toBe('inline-flex');
+    };
+    verify(screen.getByRole('link', { name: 'A' }));
+    verify(screen.getByRole('link', { name: 'Edit' }));
+    verify(screen.getByRole('link', { name: '/x' }));
+    rerender(<Breadcrumbs activeLast links={[{ name: 'B', href: '/b' }]} linkComponent={RouterLink} />);
+    verify(screen.getByRole('link', { name: 'B' }));
+  });
+
   it('renders the heading and the trail', () => {
     render(
       <Breadcrumbs

@@ -177,6 +177,13 @@ export interface AdminDataTableProps<T> {
    * state is controlled: pass `selectedKeys` and `onSelectionChange`.
    */
   selectable?: boolean;
+  /** Localized checkbox names and selected count. Defaults to English. */
+  selectionLabels?: {
+    selectAllOnPage?: string;
+    /** The callback receives the row and its zero-based index on this page. */
+    selectRow?: string | ((row: T, index: number) => string);
+    selectedCount?: (count: number) => string;
+  };
   /** Currently-selected row keys (matched against `rowKey(row)`). */
   selectedKeys?: ReadonlySet<string>;
   /** Selection change handler. The new set is rebuilt every change. */
@@ -300,6 +307,7 @@ export function AdminDataTable<T>({
   paginationLabels,
   sx,
   selectable = false,
+  selectionLabels,
   selectedKeys,
   onSelectionChange,
   bulkActions,
@@ -332,6 +340,7 @@ export function AdminDataTable<T>({
   // creating a fresh Set every render (which would defeat memoisation
   // downstream).
   const selection = selectedKeys ?? EMPTY_SELECTION;
+  const selectRow = selectionLabels?.selectRow ?? 'select row';
 
   const pageRowKeys = useMemo(
     () => (selectable ? data.map((row, index) => getRowKey(row, index)) : []),
@@ -517,7 +526,7 @@ export function AdminDataTable<T>({
               fontWeight: 600,
             }}
           >
-            {selection.size} selected
+            {selectionLabels?.selectedCount?.(selection.size) ?? `${selection.size} selected`}
           </Typography>
           <Box sx={{ flex: 1 }} />
           {bulkActions(selection)}
@@ -536,7 +545,7 @@ export function AdminDataTable<T>({
                     disabled={loading || pageRowKeys.length === 0}
                     onChange={toggleAllOnPage}
                     slotProps={{
-                      input: { 'aria-label': 'select all rows on page' },
+                      input: { 'aria-label': selectionLabels?.selectAllOnPage ?? 'select all rows on page' },
                     }}
                   />
                 </TableCell>
@@ -596,7 +605,7 @@ export function AdminDataTable<T>({
                             checked={isSelected}
                             onChange={() => toggleRow(key)}
                             slotProps={{
-                              input: { 'aria-label': 'select row' },
+                              input: { 'aria-label': typeof selectRow === 'function' ? selectRow(row, index) : selectRow },
                             }}
                           />
                         </TableCell>

@@ -67,6 +67,38 @@ describe('invocation lifetime', () => {
     controller.abort(); await expect(call).rejects.toMatchObject({ name: 'AbortError' });
     release(); await Promise.resolve(); expect(fetch).not.toHaveBeenCalled();
   });
+  it.each(['timeout', 'disconnect'])('retires a suspended HTTP command on %s before dispatch', async reason => {
+    vi.useFakeTimers();
+    const fetch = scriptedResponse(id => ({ id, success: true }));
+    const client = new HttpClient({ url: 'https://example.test', timeout: 20 });
+    let release!: () => void;
+    client.use(async () => new Promise<void>(resolve => { release = resolve; }));
+    const call = client.invoke('S', 'append', []);
+    const rejected = expect(call).rejects.toMatchObject(reason === 'timeout' ? { code: 'TIMEOUT' } : { name: 'AbortError' });
+    if (reason === 'timeout') await vi.advanceTimersByTimeAsync(20);
+    else { await client.disconnect(); await client.connect(); }
+    await rejected;
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('charges elapsed middleware time against a reduced budget', async () => {
+    vi.useFakeTimers();
+    const fetch = scriptedResponse(id => ({ id, success: true }));
+    const client = new HttpClient({ url: 'https://example.test', timeout: 50 });
+    client.use(async ctx => {
+      await new Promise(resolve => setTimeout(resolve, 25));
+      ctx.request!.timeout = 20;
+    });
+    const rejected = expect(client.invoke('S', 'append', [])).rejects.toMatchObject({ code: 'TIMEOUT' });
+    await vi.advanceTimersByTimeAsync(25);
+    await rejected;
+    expect(fetch).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('never refreshes authentication or retries after cancellation', async () => {
     const controller = new AbortController();
     vi.stubGlobal('fetch', vi.fn(async () => { controller.abort(); throw new TypeError('socket closed'); }));

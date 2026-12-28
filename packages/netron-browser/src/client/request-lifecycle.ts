@@ -45,23 +45,57 @@ export function abortable<T>(operation: () => Promise<T>, signal?: AbortSignal):
   });
 }
 
-/** One deadline covers all transport attempts, body decoding and response middleware. */
-export function invocationScope(timeout: number, timeoutError: Error, parent?: AbortSignal) {
-  parent?.throwIfAborted();
+function validateTimeout(timeout: number): void {
   if (!Number.isFinite(timeout) || timeout <= 0 || timeout > 2 ** 31 - 1) {
     throw new RangeError('Invocation timeout must be between 0 and 2147483647 milliseconds');
   }
-  const controller = new AbortController();
-  const onAbort = () => controller.abort(parent?.reason);
-  parent?.addEventListener('abort', onAbort, { once: true });
-  const timer = setTimeout(() => controller.abort(timeoutError), timeout);
-  return {
-    signal: controller.signal,
-    dispose() {
-      clearTimeout(timer);
-      parent?.removeEventListener('abort', onAbort);
-    },
-  };
+}
+
+/** Own calls from middleware entry until settlement, even before a packet exists. */
+export class InvocationGroup {
+  private active = new Set<AbortController>();
+
+  cancel(reason: Error): void {
+    // Synchronous abort listeners may open a fresh connection.
+    const previous = this.active;
+    this.active = new Set();
+    for (const controller of previous) controller.abort(reason);
+  }
+
+  begin(timeout: number, timeoutError: (limit: number) => Error, parent?: AbortSignal) {
+    parent?.throwIfAborted();
+    validateTimeout(timeout);
+    const controller = new AbortController();
+    const active = this.active;
+    active.add(controller);
+    const onAbort = () => controller.abort(parent?.reason);
+    parent?.addEventListener('abort', onAbort, { once: true });
+    const start = performance.now();
+    const expire = () => controller.abort(timeoutError(timeout));
+    let timer = setTimeout(expire, timeout);
+    return {
+      signal: controller.signal,
+      // A middleware may tighten the total budget. It cannot restart the clock.
+      check(limit = timeout) {
+        controller.signal.throwIfAborted();
+        validateTimeout(limit);
+        const elapsed = performance.now() - start;
+        if (limit < timeout) {
+          clearTimeout(timer);
+          timeout = limit;
+          timer = setTimeout(expire, Math.max(1, Math.ceil(timeout - elapsed)));
+        }
+        if (elapsed >= timeout) expire();
+        controller.signal.throwIfAborted();
+        return timeout;
+      },
+      dispose() {
+        active.delete(controller);
+        clearTimeout(timer);
+        parent?.removeEventListener('abort', onAbort);
+      },
+    };
+  }
 }
 
 export function abortableDelay(milliseconds: number, signal: AbortSignal): Promise<void> {

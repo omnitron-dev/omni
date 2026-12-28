@@ -569,6 +569,89 @@ describe('WebSocketClient — transparent service discovery', () => {
     });
   });
 
+  it('invalidates a suspected stale definition without replaying an ambiguous command', async () => {
+    activeServer = new MockServer({
+      defineService: () => makeDefinition('svc', 'same'),
+      call: ({ method }) => {
+        if (method === 'append') throw new Error('optional record missing');
+        return 'ok';
+      },
+    });
+    const client = makeClient({ enableServiceDiscovery: true });
+    await client.connect();
+    await expect(client.invoke('svc', 'append', [])).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(activeServer.taskCalls).toHaveLength(1);
+    expect(activeServer.callCalls).toHaveLength(1);
+    await expect(client.invoke('svc', 'read', [])).resolves.toBe('ok');
+    expect(activeServer.taskCalls).toHaveLength(2);
+    expect(activeServer.callCalls.map(call => call.method)).toEqual(['append', 'read']);
+    await client.disconnect();
+  });
+
+  it('retires an open socket that never identifies itself and waits for a fresh handshake', async () => {
+    vi.useFakeTimers();
+    activeServer = new MockServer({ defineService: () => null });
+    handshakeDelayMs = 50;
+    const client = makeClient({ timeout: 25 });
+    const ready = vi.fn();
+    client.on('connect', ready);
+    const failed = expect(client.connect()).rejects.toThrow(/handshake/);
+    await vi.advanceTimersByTimeAsync(25);
+    await failed;
+    expect(ready).not.toHaveBeenCalled();
+    expect(client.isConnected()).toBe(false);
+    await expect(client.invoke('svc', 'append', [])).rejects.toThrow(/not connected/);
+    expect(activeServer.callCalls).toHaveLength(0);
+    const retired = lastSocket;
+    handshakeDelayMs = 0;
+    activeServer = new MockServer({ defineService: () => null });
+    await client.connect();
+    await vi.advanceTimersByTimeAsync(25); // Late identity frame from the retired socket.
+    expect(lastSocket).not.toBe(retired);
+    expect(ready).toHaveBeenCalledTimes(1);
+    expect(client.isConnected()).toBe(true);
+    await client.disconnect();
+  });
+
+  it.each(['timeout', 'disconnect'])('retires a suspended WS command on %s before dispatch', async reason => {
+    vi.useFakeTimers();
+    activeServer = new MockServer({ defineService: () => null });
+    const client = makeClient({ timeout: 25 });
+    await client.connect();
+    let release!: () => void;
+    client.use(async () => new Promise<void>(resolve => { release = resolve; }));
+    const call = client.invoke('svc', 'append', []);
+    const rejected = expect(call).rejects.toThrow(reason === 'timeout' ? /timeout/ : /closed/);
+    if (reason === 'timeout') await vi.advanceTimersByTimeAsync(25);
+    else { lastSocket!.close(1006); await Promise.resolve(); await client.connect(); }
+    await rejected;
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(activeServer.callCalls).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+    await client.disconnect();
+  });
+
+  it('does not deliver an incoming task response to a replacement socket', async () => {
+    activeServer = new MockServer({ defineService: () => null });
+    const client = makeClient({});
+    await client.connect();
+    let release!: (value: string) => void;
+    client.onTask('lookup', () => new Promise<string>(resolve => { release = resolve; }));
+    const request = new Packet(Packet.nextId());
+    request.setType(TYPE_TASK);
+    request.setImpulse(1);
+    request.data = ['lookup'];
+    lastSocket!.dispatchEvent(new MessageEvent('message', { data: new Uint8Array(encodePacket(request)).buffer }));
+    await client.disconnect();
+    await client.connect();
+    const send = vi.spyOn(lastSocket!, 'send');
+    release('result');
+    await Promise.resolve();
+    expect(send).not.toHaveBeenCalled();
+    await client.disconnect();
+  });
+
   it('refreshes a stale defId on Definition-not-found and retries once', async () => {
     let live = 'def-stale';
     activeServer = new MockServer({
@@ -590,7 +673,7 @@ describe('WebSocketClient — transparent service discovery', () => {
     // Server "rotates" the definition out of band; the cache still has
     // def-stale. The next call must hit the retry path and succeed.
     live = 'def-fresh';
-    expect((await client.invoke('svc@1', 'm', [])) as any).toEqual({ defId: 'def-fresh' });
+    expect((await client.invoke('svc@1', 'm', [], { idempotent: true })) as any).toEqual({ defId: 'def-fresh' });
     // One initial + one re-discovery.
     expect(activeServer.taskCalls).toHaveLength(2);
     await client.disconnect();

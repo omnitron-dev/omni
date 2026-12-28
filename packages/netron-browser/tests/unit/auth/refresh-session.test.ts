@@ -163,6 +163,36 @@ it.each([false, true])('refuses a late HTTP 401 before refreshing the replacemen
   expect(client.getToken()).toBe('second');
 });
 
+it.each(['observer', 'rpc', 'empty', 'truncated', 'conflicting'])('does not replay a command after a %s failure', async kind => {
+  const http = new HttpClient({ url: 'https://example.test', auth: client, retry: false });
+  http.use(createAuthErrorMiddleware({ authClient: client }), {}, MiddlewareStage.ERROR);
+  if (kind === 'observer') {
+    http.use(async () => { throw Object.assign(new Error('observer'), { status: 401 }); }, {}, MiddlewareStage.POST_RESPONSE);
+  }
+  request.mockImplementationOnce(async (_url, init) => {
+    const { id } = JSON.parse(String(init?.body));
+    if (kind === 'observer') return Response.json({ id, success: true, data: 'committed' });
+    if (kind === 'rpc') return Response.json({ id, success: false, error: { code: 'UNAUTHORIZED', message: 'in handler' } });
+    if (kind === 'conflicting') return Response.json({ error: true, code: 500, message: 'unknown' }, { status: 401 });
+    return new Response(kind === 'empty' ? null : '{"id":', { status: 401 });
+  }).mockResolvedValueOnce(Response.json(session('first')));
+  await expect(http.invoke('example', 'append', [])).rejects.toThrow();
+  // An independent refresh still runs. No second invocation may follow it.
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(String(request.mock.calls[1]?.[0])).toContain('/refresh');
+});
+
+it('permits one retry on an explicit pre-admission authentication refusal', async () => {
+  const http = new HttpClient({ url: 'https://example.test', auth: client });
+  http.use(createAuthErrorMiddleware({ authClient: client }), {}, MiddlewareStage.ERROR);
+  request.mockResolvedValueOnce(Response.json({ error: true, code: 401, message: 'refused' }, { status: 401 }))
+    .mockResolvedValueOnce(Response.json(session('first')))
+    .mockImplementationOnce(async (_url, init) =>
+      Response.json({ id: JSON.parse(String(init?.body)).id, success: true, data: 'ok' }));
+  await expect(http.invoke('example', 'append', [])).resolves.toBe('ok');
+  expect(request).toHaveBeenCalledTimes(3);
+});
+
 it.each([false, true])('rechecks the session at the HTTP retry boundary (changed: %s)', async (changed) => {
   const http = new HttpClient({ url: 'https://example.test', auth: client });
   const guard = createAuthErrorMiddleware({ authClient: client });
@@ -178,7 +208,7 @@ it.each([false, true])('rechecks the session at the HTTP retry boundary (changed
       return Response.json({ id, success: true, data: 'ok' });
     });
 
-  const call = http.invoke('example', 'read', []);
+  const call = http.invoke('example', 'read', [], { idempotent: true });
   if (changed) {
     await expect(call).rejects.toMatchObject({ status: 401 });
     expect(request).toHaveBeenCalledTimes(2);

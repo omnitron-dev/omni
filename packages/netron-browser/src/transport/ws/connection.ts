@@ -127,6 +127,8 @@ export class WebSocketConnection extends EventEmitter {
   readonly options: Required<WebSocketConnectionOptions>;
 
   private ws?: WebSocket;
+  private connecting?: Promise<void>;
+  private rejectConnect?: (reason: Error) => void;
   private _state: ConnectionState = ConnectionState.DISCONNECTED;
   private reconnectAttempts = 0;
   private reconnectTimeout?: ReturnType<typeof setTimeout>;
@@ -191,30 +193,34 @@ export class WebSocketConnection extends EventEmitter {
    * Connect to WebSocket server
    */
   async connect(): Promise<void> {
-    return new Promise((resolve, reject) => {
-      if (this.isConnected) {
-        resolve();
-        return;
-      }
-
+    if (this.isConnected) return;
+    if (this.connecting && this._state === ConnectionState.CONNECTING) {
+      await this.connecting;
+      return;
+    }
+    this.clearTimers();
+    const connecting = new Promise<void>((resolve, reject) => {
+      this.rejectConnect = reject;
       this.isManualClose = false;
       this._state = ConnectionState.CONNECTING;
 
       try {
         // Create WebSocket connection
-        this.ws = new WebSocket(this.url, this.options.protocols);
-        this.ws.binaryType = 'arraybuffer';
+        const socket = new WebSocket(this.url, this.options.protocols);
+        this.ws = socket;
+        socket.binaryType = 'arraybuffer';
 
         // Setup timeout for connection
         this.connectTimeout = setTimeout(() => {
-          if (this._state === ConnectionState.CONNECTING) {
-            this.ws?.close();
+          if (this.ws === socket && this._state === ConnectionState.CONNECTING) {
+            this._state = ConnectionState.ERROR;
             reject(NetronErrors.connectionTimeout('websocket', this.url));
+            socket.close();
           }
         }, this.options.connectTimeout);
 
-        // Handle connection open
-        this.ws.addEventListener('open', () => {
+        socket.addEventListener('open', () => {
+          if (this.ws !== socket || this._state !== ConnectionState.CONNECTING) return;
           if (this.connectTimeout) {
             clearTimeout(this.connectTimeout);
             this.connectTimeout = undefined;
@@ -233,43 +239,52 @@ export class WebSocketConnection extends EventEmitter {
           // Send queued messages
           this.flushMessageQueue();
 
-          this.emit('connect');
           resolve();
+          this.emit('connect');
         });
 
         // Handle incoming messages
-        this.ws.addEventListener('message', (event: MessageEvent) => {
-          this.handleMessage(event.data);
+        socket.addEventListener('message', (event: MessageEvent) => {
+          if (this.ws === socket && this.isConnected) this.handleMessage(event.data);
         });
 
         // Handle errors
-        this.ws.addEventListener('error', () => {
+        socket.addEventListener('error', () => {
+          if (this.ws !== socket) return;
           const error = NetronErrors.connectionFailed('websocket', this.url, new Error('WebSocket error'));
           this._state = ConnectionState.ERROR;
-          this.emit('error', error);
 
           if (this.connectTimeout) {
             clearTimeout(this.connectTimeout);
             this.connectTimeout = undefined;
             reject(error);
           }
+          this.emit('error', error);
         });
 
         // Handle close
-        this.ws.addEventListener('close', (event: CloseEvent) => {
-          this.handleDisconnect(event.code, event.reason);
-
-          if (this.connectTimeout) {
-            clearTimeout(this.connectTimeout);
-            this.connectTimeout = undefined;
+        socket.addEventListener('close', (event: CloseEvent) => {
+          if (this.ws !== socket) return;
+          if (this._state === ConnectionState.CONNECTING) {
             reject(NetronErrors.connectionClosed('websocket', event.reason));
           }
+          this.ws = undefined;
+          this.handleDisconnect(event.code, event.reason);
         });
       } catch (error) {
         this._state = ConnectionState.ERROR;
         reject(error);
       }
     });
+    this.connecting = connecting;
+    try {
+      await connecting;
+    } finally {
+      if (this.connecting === connecting) {
+        this.connecting = undefined;
+        this.rejectConnect = undefined;
+      }
+    }
   }
 
   /**
@@ -307,7 +322,7 @@ export class WebSocketConnection extends EventEmitter {
     this.emit('disconnect', { code, reason });
 
     // Attempt reconnection if enabled and not manually closed
-    if (this.options.reconnect && !this.isManualClose) {
+    if (this.options.reconnect && !this.isManualClose && !this.ws) {
       this.attemptReconnect();
     }
   }
@@ -332,6 +347,7 @@ export class WebSocketConnection extends EventEmitter {
 
     this.emit('reconnecting', { attempt: this.reconnectAttempts, delay });
 
+    if (this.isManualClose || this.ws) return;
     this.reconnectTimeout = setTimeout(async () => {
       try {
         this.metrics.reconnectCount++;
@@ -467,6 +483,9 @@ export class WebSocketConnection extends EventEmitter {
   async close(code = 1000, reason = 'Normal closure'): Promise<void> {
     return new Promise((resolve) => {
       this.isManualClose = true;
+      this.clearTimers();
+      this.messageQueue = [];
+      this.rejectConnect?.(NetronErrors.connectionClosed('websocket', reason));
 
       if (this._state === ConnectionState.DISCONNECTED) {
         resolve();
@@ -475,29 +494,23 @@ export class WebSocketConnection extends EventEmitter {
 
       this._state = ConnectionState.DISCONNECTING;
 
-      // Clear timers
-      this.clearTimers();
-
-      // Clear message queue
-      this.messageQueue = [];
-
       if (this.ws) {
         if (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) {
+          const socket = this.ws;
           const closeHandler = () => {
-            this.ws?.removeEventListener('close', closeHandler);
+            clearTimeout(timer);
+            socket.removeEventListener('close', closeHandler);
             resolve();
           };
-
-          this.ws.addEventListener('close', closeHandler);
-          this.ws.close(code, reason);
-
-          // Force close after timeout
-          setTimeout(() => {
-            if (this._state !== ConnectionState.DISCONNECTED) {
-              this._state = ConnectionState.DISCONNECTED;
-              resolve();
+          const timer = setTimeout(() => {
+            if (this.ws === socket) {
+              this.ws = undefined;
+              this.handleDisconnect(code, reason);
             }
+            closeHandler();
           }, 5000);
+          socket.addEventListener('close', closeHandler);
+          socket.close(code, reason);
         } else {
           this._state = ConnectionState.DISCONNECTED;
           resolve();

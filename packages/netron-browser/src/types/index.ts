@@ -157,8 +157,9 @@ export interface InvocationOptions {
    */
   signal?: AbortSignal;
   /**
-   * Caller assertion that replay after an ambiguous network failure is safe.
-   * HTTP retries require this AND the client's retry option. Defaults to false.
+   * Caller assertion that replay of an admitted RPC is safe. Defaults to false.
+   * WebSocket discovery and HTTP authentication recovery only replay such a
+   * call with this flag. HTTP network retries additionally require client retry.
    * This is not a server-side deduplication or exactly-once guarantee.
    */
   idempotent?: boolean;

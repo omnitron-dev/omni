@@ -22,7 +22,7 @@ import {
   type MiddlewareFunction,
   type MiddlewareConfig,
 } from '../middleware/index.js';
-import { abortable, abortableDelay, captureSession, invocationScope } from './request-lifecycle.js';
+import { abortable, abortableDelay, captureSession, InvocationGroup } from './request-lifecycle.js';
 
 /**
  * HTTP client options
@@ -76,7 +76,7 @@ export interface HttpClientOptions {
  * The envelope has no field for the status, and a caller that has no word for
  * a business code can still tell «wait» (429) from «refused» (403) by it.
  */
-type Answer = HttpResponseMessage & { httpStatus?: number; retryAfterMs?: number };
+type Answer = HttpResponseMessage & { httpStatus?: number; retryAfterMs?: number; preRpc401?: boolean };
 
 /** What a failed call throws. */
 type RefusalError = Error & { code?: unknown; details?: unknown; status?: number; retryAfterMs?: number };
@@ -137,7 +137,11 @@ function parseAnswer(value: unknown, requestId: string, response: Response): Ans
   const status = response.ok ? undefined : response.status;
   // Titan's pre-RPC transport errors have no RPC id and cannot carry a result.
   if (!response.ok && isRecord(value) && value.error === true && isErrorBody(value)) {
-    return { id: requestId, success: false, error: value, httpStatus: status };
+    return {
+      id: requestId, success: false, error: value, httpStatus: status,
+      preRpc401: status === 401 && (value.code === 401 || value.code === '401' || value.code === 'UNAUTHORIZED') &&
+        !('id' in value) && !('success' in value) && !('data' in value),
+    };
   }
   if (value === undefined && !response.ok) {
     return { id: requestId, success: false, error: {
@@ -159,6 +163,7 @@ function parseAnswer(value: unknown, requestId: string, response: Response): Ans
  * HTTP Transport Client implementation
  */
 export class HttpClient {
+  private readonly calls = new InvocationGroup();
   private baseUrl: string;
   private timeout: number;
   private headers: Record<string, string>;
@@ -212,27 +217,31 @@ export class HttpClient {
       transport: 'http',
     };
     const sessionCurrent = captureSession(ctx, this.auth, this.middleware);
-    await abortable(() => this.middleware.execute(ctx, MiddlewareStage.PRE_REQUEST), options?.signal);
-    if (ctx.skipRemaining) return ctx.response?.data;
-    if (!sessionCurrent()) throw new DOMException('Session changed', 'AbortError');
-
-    const timeout = ctx.request?.timeout ?? this.timeout;
-    const timeoutError = Object.assign(new Error(`Request timeout after ${timeout}ms`), { code: 'TIMEOUT' });
-    const scope = invocationScope(timeout, timeoutError, options?.signal);
+    const idempotent = options?.idempotent === true;
+    const scope = this.calls.begin(ctx.request?.timeout ?? this.timeout, limit =>
+      Object.assign(new Error(`Request timeout after ${limit}ms`), { code: 'TIMEOUT' }), options?.signal);
     try {
+      await abortable(() => this.middleware.execute(ctx, MiddlewareStage.PRE_REQUEST), scope.signal);
+      const timeout = scope.check(ctx.request?.timeout);
+      if (ctx.skipRemaining) return ctx.response?.data;
+      if (!sessionCurrent()) throw new DOMException('Session changed', 'AbortError');
       // A refresh middleware can request one re-invocation after authentication
       // was refused. Cancellation or deadline expiry never enters that path.
       for (let attempt = 0; ; attempt++) {
+        let mayRetry = false;
         try {
-          scope.signal.throwIfAborted();
           const message = createRequestMessage(service, method, args, {
             context: ctx.request?.metadata,
             hints: { ...options?.hints, timeout },
           });
           const credentials = ctx.request?.credentials ?? this.auth?.getRequestCredentials();
-          const response = await this.sendRequest(message, scope.signal, options?.idempotent === true,
+          const response = await this.sendRequest(message, scope, idempotent, sessionCurrent,
             ctx.request?.headers, options?.skipAuth ?? false, credentials);
-          if (!response.success) throw refusal(response);
+          if (!response.success) {
+            // Never replay a successful RPC because a post-response observer failed.
+            mayRetry = response.preRpc401 === true || idempotent;
+            throw refusal(response);
+          }
           ctx.response = { data: response.data, headers: {}, metadata: {} };
           await abortable(() => this.middleware.execute(ctx, MiddlewareStage.POST_RESPONSE), scope.signal);
           return ctx.response.data;
@@ -246,7 +255,7 @@ export class HttpClient {
             // Preserve the original failure, except when the caller/deadline ended the invocation.
           }
           scope.signal.throwIfAborted();
-          if (attempt < 1 && ctx.metadata.get('auth:retry') && sessionCurrent()) {
+          if (mayRetry && attempt < 1 && ctx.metadata.get('auth:retry') && sessionCurrent()) {
             ctx.metadata.delete('auth:retry');
             ctx.error = undefined;
             continue;
@@ -261,12 +270,14 @@ export class HttpClient {
 
   private async sendRequest(
     message: HttpRequestMessage,
-    signal: AbortSignal,
+    scope: ReturnType<InvocationGroup['begin']>,
     idempotent: boolean,
+    sessionCurrent: () => boolean,
     customHeaders?: Record<string, string>,
     skipAuth = false,
     credentials?: RequestCredentials
   ): Promise<Answer> {
+    const { signal } = scope;
     const url = `${this.baseUrl}/netron/invoke`;
     const headers = new Headers({
       'Content-Type': 'application/json', Accept: 'application/json',
@@ -280,7 +291,8 @@ export class HttpClient {
     }
     const body = JSON.stringify(message);
     for (let attempt = 0; ; attempt++) {
-      signal.throwIfAborted();
+      scope.check();
+      if (!sessionCurrent()) throw new DOMException('Session changed', 'AbortError');
       const start = performance.now();
       try {
         this.metrics.requestsSent++;
@@ -328,6 +340,7 @@ export class HttpClient {
    */
   async disconnect(): Promise<void> {
     this.state = 'disconnected' as ConnectionState;
+    this.calls.cancel(new DOMException('HTTP client disconnected', 'AbortError'));
   }
 
   /**

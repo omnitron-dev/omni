@@ -73,9 +73,13 @@ A logout or a replacement session supersedes an unfinished token refresh. An ear
 
 On HTTP 429 and 503, a valid `Retry-After` header is exposed as `retryAfterMs` on the thrown error. The RPC body's `details.retryAfter` remains in seconds. The React query layer waits for the longer delay. The default HTTP RetryManager policy requires `idempotent: true` before retrying either status, since a handler may already have performed the operation.
 
-`invoke` accepts a local `signal` and `timeout`. HTTP cancellation aborts Fetch; WebSocket cancellation releases the local pending call and ignores a late reply. Neither can undo work already admitted by the server.
+`invoke` accepts a local `signal` and `timeout`. The transport deadline starts before request middleware and covers discovery, retries, backoff, body consumption and response middleware. Middleware can shorten this budget. A disconnect cancels pending invocations, including those still waiting to send. They cannot resume over a replacement connection. HTTP cancellation aborts Fetch. WebSocket cancellation releases the pending call and ignores a late reply. Neither can undo work already admitted by the server.
 
-HTTP retries require both configured retry policy and an invocation marked `idempotent: true`. A timeout covers attempts, backoff, body consumption and response middleware. The client validates the RPC envelope and request identity; it does not infer a schema for arbitrary result data.
+Await `WebSocketClient.connect()` before invoking a method. The client emits `connect` and reports readiness after the Netron identity exchange. With service discovery enabled, a possible stale definition invalidates the cached ID. Only an invocation marked `idempotent: true` can automatically look it up and try again.
+
+HTTP network retries require both configured retry policy and `idempotent: true`. Authentication middleware may request one retry on an explicit Titan authentication rejection before RPC dispatch. An empty HTTP 401 or an RPC failure requires the idempotency flag for replay. A failure in response middleware cannot replay a successful RPC. The client validates the RPC envelope and request identity. It does not infer a schema for arbitrary result data.
+
+Mark only operations safe to repeat. For example, an application using automatic recovery for a read can call `client.invoke('Catalog', 'list', [], { idempotent: true })`. Commands with side effects need server-side deduplication or reconciliation before retrying an unknown outcome.
 
 ## Documentation
 

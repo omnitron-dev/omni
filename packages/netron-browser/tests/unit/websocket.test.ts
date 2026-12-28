@@ -135,6 +135,39 @@ describe('WebSocketConnection', () => {
     expect(connectHandler).toHaveBeenCalledTimes(1);
   });
 
+  it('rejects both callers when the socket closes before opening', async () => {
+    const first = connection.connect();
+    const socket = (connection as unknown as { ws: MockWebSocket }).ws;
+    const second = connection.connect();
+    expect((connection as unknown as { ws: MockWebSocket }).ws).toBe(socket);
+    socket.readyState = MockWebSocket.CLOSED;
+    socket.dispatchEvent(new CloseEvent('close', { code: 1006 }));
+    await expect(first).rejects.toThrow();
+    await expect(second).rejects.toThrow();
+    expect(connection.state).toBe(ConnectionState.DISCONNECTED);
+  });
+
+  it('keeps a replacement connection after a manual close and its old deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const pending = connection.connect();
+      const rejected = expect(pending).rejects.toThrow();
+      const closing = connection.close();
+      const fresh = connection.connect();
+      await vi.advanceTimersByTimeAsync(10);
+      await Promise.all([rejected, closing, fresh]);
+      expect(connection.isConnected).toBe(true);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(connection.isConnected).toBe(true);
+      const finished = connection.close();
+      await vi.advanceTimersByTimeAsync(10);
+      await finished;
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('should send packets', async () => {
     await connection.connect();
 
@@ -252,6 +285,7 @@ describe('WebSocket Reconnection', () => {
     expect(metrics.queuedMessages).toBeGreaterThan(0);
 
     await connection.close();
+    expect(connection.getMetrics().queuedMessages).toBe(0);
   });
 
   it('should respect connection timeout', async () => {

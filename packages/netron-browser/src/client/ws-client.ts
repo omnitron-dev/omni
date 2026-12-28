@@ -8,7 +8,7 @@ import { EventEmitter } from '@omnitron-dev/eventemitter';
 import type { ConnectionMetrics, ConnectionState, InvocationOptions } from '../types/index.js';
 import type { AuthenticationClient } from '../auth/client.js';
 import { calculateBackoff, httpToWsUrl } from '../utils/index.js';
-import { abortable, captureSession, invocationScope } from './request-lifecycle.js';
+import { abortable, captureSession, InvocationGroup } from './request-lifecycle.js';
 import { ConnectionError, TimeoutError } from '../errors/index.js';
 import {
   MiddlewarePipeline,
@@ -98,6 +98,8 @@ export interface WebSocketClientOptions {
    * peers that match by qualified name. With auto-discovery off,
    * applications either provide an explicit `serviceDefinitions` map or
    * call {@link WebSocketClient.discoverServices} ahead of time.
+   * A possible stale definition invalidates its cache entry. Only calls
+   * marked `idempotent: true` may rediscover and retry in the same invocation.
    *
    * Why opt-in: probing the catalog of an arbitrary remote endpoint is a
    * deliberate trust decision. Browser clients in particular often want
@@ -173,6 +175,7 @@ const RESTART_RETRY_MS: readonly [number, number] = [1_000, 3_000];
 
 export class WebSocketClient extends EventEmitter {
   private ws: WebSocket | null = null;
+  private readonly calls = new InvocationGroup();
   private wsUrl: string;
   private protocols?: string | string[];
   private timeout: number;
@@ -260,7 +263,7 @@ export class WebSocketClient extends EventEmitter {
     // Returning bare `undefined` here made the second caller believe the
     // connection was ready while the first was still mid-handshake — the same
     // window this method now exists to close. Await the one in flight.
-    if (this.ws && (this.ws.readyState === 0 /* CONNECTING */ || this.ws.readyState === 1) /* OPEN */) {
+    if (this.ws && (this.connecting || this.handshakeComplete) && this.ws.readyState <= 1) {
       if (this.connecting) await this.connecting;
       return;
     }
@@ -277,6 +280,7 @@ export class WebSocketClient extends EventEmitter {
       try {
         this.isManualDisconnect = false;
         this.handshakeComplete = false;
+        this.connectedAt = undefined;
         this.serverId = null;
         // defIds are minted per-server-process. Always start a fresh
         // discovery cache for each (re)connection so a server restart
@@ -336,13 +340,13 @@ export class WebSocketClient extends EventEmitter {
         // `connectSettle` is set below, so the timer always exists by then.
         const handshakeTimer = setTimeout(() => {
           settle(new ConnectionError(`Netron handshake did not complete within ${this.timeout}ms`));
+          if (this.ws === ws) ws.close();
         }, this.timeout);
         this.connectSettle = settle;
 
         // Handle connection open
         ws.addEventListener('open', () => {
           if (this.ws !== ws) return;
-          this.state = 'connected' as ConnectionState;
           this.connectedAt = Date.now();
           // The attempt counter is NOT reset here. A socket that opens is
           // not yet a connection that works: a gateway in front of a dead
@@ -358,7 +362,6 @@ export class WebSocketClient extends EventEmitter {
           // lasted (see STABLE_CONNECTION_MS). `getReconnectAttempts()`
           // still answers 0 while connected, which is its documented
           // contract.
-          this.emit('connect');
           // NOT resolved here. The comment above says it for the reconnect
           // counter — "a socket that opens is not yet a connection that
           // works" — and it is just as true of this promise. Netron's
@@ -381,7 +384,13 @@ export class WebSocketClient extends EventEmitter {
         // Handle incoming messages
         ws.addEventListener('message', (event: MessageEvent) => {
           if (this.ws !== ws) return;
+          if (isResolved && !this.handshakeComplete) return;
+          const ready = this.handshakeComplete;
           this.handleMessage(event.data);
+          if (!ready && this.handshakeComplete && this.ws === ws) {
+            this.state = 'connected' as ConnectionState;
+            this.emit('connect');
+          }
         });
 
         // Handle errors
@@ -389,8 +398,8 @@ export class WebSocketClient extends EventEmitter {
           if (this.ws !== ws) return;
           const error = new ConnectionError('WebSocket error');
           this.state = 'failed' as ConnectionState;
-          this.emit('error', error);
           settle(error);
+          this.emit('error', error);
         });
 
         // Handle close
@@ -446,6 +455,7 @@ export class WebSocketClient extends EventEmitter {
   }
 
   private rejectConnectionWork(): void {
+    this.calls.cancel(new ConnectionError('Connection closed'));
     this.connectSettle?.(new ConnectionError('Connection closed before the Netron handshake completed'));
     for (const pending of this.pendingRequests.values()) {
       pending.reject(new ConnectionError('Connection closed'));
@@ -492,9 +502,12 @@ export class WebSocketClient extends EventEmitter {
       }
 
       // Decode MessagePack packet
+      const socket = this.ws;
+      if (!socket || !this.handshakeComplete) return;
       const packet = decodePacket(data instanceof ArrayBuffer ? data : new TextEncoder().encode(data));
 
       this.emit('packet', packet);
+      if (this.ws !== socket) return;
 
       const isRequest = packet.getImpulse() === 1;
       const isResponse = packet.getImpulse() === 0;
@@ -522,7 +535,7 @@ export class WebSocketClient extends EventEmitter {
       if (isRequest) {
         const packetType = packet.getType();
         if (packetType === TYPE_TASK || packetType === TYPE_CALL) {
-          this.handleIncomingTask(packet);
+          void this.handleIncomingTask(packet, socket);
         }
       }
     } catch (error) {
@@ -535,7 +548,7 @@ export class WebSocketClient extends EventEmitter {
    * Extracts the task name and arguments, invokes the registered handler,
    * and sends back a response packet.
    */
-  private async handleIncomingTask(packet: Packet): Promise<void> {
+  private async handleIncomingTask(packet: Packet, socket: WebSocket): Promise<void> {
     const data = Array.isArray(packet.data) ? packet.data : [packet.data];
     const [taskName, ...args] = data;
 
@@ -544,14 +557,14 @@ export class WebSocketClient extends EventEmitter {
     if (handler) {
       try {
         const result = await handler(...args);
-        this.sendResponse(packet.id, result ?? null, false);
+        if (this.ws === socket) this.sendResponse(packet.id, result ?? null, false);
       } catch (error: any) {
-        this.sendResponse(packet.id, { message: error?.message ?? 'Task handler error' }, true);
+        if (this.ws === socket) this.sendResponse(packet.id, { message: error?.message ?? 'Task handler error' }, true);
       }
     } else {
       // Emit for generic handling; send empty ack so server doesn't hang
       this.emit('task', taskName, ...args);
-      this.sendResponse(packet.id, null, false);
+      if (this.ws === socket) this.sendResponse(packet.id, null, false);
     }
   }
 
@@ -588,15 +601,20 @@ export class WebSocketClient extends EventEmitter {
       metadata: new Map(), transport: 'websocket',
     };
     const sessionCurrent = captureSession(ctx, this.auth, this.middleware);
-    await abortable(() => this.middleware.execute(ctx, MiddlewareStage.PRE_REQUEST), options?.signal);
-    if (ctx.skipRemaining) return ctx.response?.data;
-    const timeout = ctx.request?.timeout ?? this.timeout;
-    const scope = invocationScope(timeout, new TimeoutError(`Request timeout after ${timeout}ms`), options?.signal);
+    const idempotent = options?.idempotent === true;
+    const scope = this.calls.begin(ctx.request?.timeout ?? this.timeout,
+      limit => new TimeoutError(`Request timeout after ${limit}ms`), options?.signal);
+    let prepared = false;
     try {
+      await abortable(() => this.middleware.execute(ctx, MiddlewareStage.PRE_REQUEST), scope.signal);
+      scope.check(ctx.request?.timeout);
+      if (ctx.skipRemaining) return ctx.response?.data;
+      prepared = true;
       // Discovery is shared by concurrent callers. A cancelled caller stops
       // waiting but cannot cancel another caller's lookup or send its own call.
       let defId = await abortable(() => this.resolveDefinitionId(service), scope.signal);
       const sendCall = (id: string) => {
+        scope.check();
         if (!sessionCurrent()) throw new DOMException('Session changed', 'AbortError');
         const packet = new Packet(Packet.nextId());
         packet.setType(TYPE_CALL);
@@ -614,6 +632,8 @@ export class WebSocketClient extends EventEmitter {
           isLikelyDefinitionNotFoundError(error) && !this.serviceDefinitions?.has(service);
         if (!staleDefinition) throw error;
         this.discoveredDefinitions.delete(service);
+        // The failure can also come from application code after a side effect.
+        if (!idempotent) throw error;
         defId = await abortable(() => this.resolveDefinitionId(service), scope.signal);
         data = await sendCall(defId);
       }
@@ -622,6 +642,7 @@ export class WebSocketClient extends EventEmitter {
       return ctx.response.data;
     } catch (error) {
       scope.signal.throwIfAborted();
+      if (!prepared) throw error;
       ctx.error = error as Error;
       try { await abortable(() => this.middleware.execute(ctx, MiddlewareStage.ERROR), scope.signal); } catch { /* preserve call error */ }
       scope.signal.throwIfAborted();
@@ -874,7 +895,7 @@ export class WebSocketClient extends EventEmitter {
    * Check if connected
    */
   isConnected(): boolean {
-    return this.ws !== null && this.ws.readyState === 1; // OPEN state
+    return this.handshakeComplete && this.ws !== null && this.ws.readyState === 1; // OPEN state
   }
 
   /**
@@ -941,7 +962,7 @@ export class WebSocketClient extends EventEmitter {
    * it for and what this docblock has always promised.
    */
   getReconnectAttempts(): number {
-    return this.state === ('connected' as ConnectionState) ? 0 : this.reconnectAttempts;
+    return this.ws?.readyState === 1 ? 0 : this.reconnectAttempts;
   }
 
   /**
@@ -999,8 +1020,8 @@ export class WebSocketClient extends EventEmitter {
  * The server reports such failures through several shapes depending on the
  * codepath (Errors.notFound builds a TitanError, the bare RPC layer can
  * also send a plain string). We look for the canonical payload first,
- * then fall back to substring matching as a last resort — better to retry
- * than to fail on a false negative when discovery is the recovery path.
+ * then fall back to substring matching. This only invalidates discovery.
+ * Replaying the call also requires an explicit idempotency assertion.
  */
 function isLikelyDefinitionNotFoundError(err: unknown): boolean {
   if (!err) return false;

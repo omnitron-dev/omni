@@ -15,6 +15,14 @@
       "types": "./dist/client/index.d.ts",
       "default": "./dist/client/index.js"
     },
+    "./client/backend": {
+      "types": "./dist/client/backend-client.d.ts",
+      "default": "./dist/client/backend-client.js"
+    },
+    "./client/multi-backend": {
+      "types": "./dist/client/multi-backend-client.d.ts",
+      "default": "./dist/client/multi-backend-client.js"
+    },
     "./client/http": {
       "types": "./dist/client/http-client.d.ts",
       "default": "./dist/client/http-client.js"

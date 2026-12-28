@@ -34,6 +34,35 @@ await client.disconnect();
 
 The server must publish the named service. Use an exact version such as `Calculator@1.0.0` when the caller requires that publication. Generics check local code; validate application data at the server boundary.
 
+### A backend with a configurable transport
+
+Use `@omnitron-dev/netron-browser/client/backend` when the application chooses
+one transport at runtime. The first `connect()` or `invoke()` imports only
+the configured client. The main package and `/client` also expose both
+transport implementations synchronously, so importing them on the same
+page can bring both into the initial bundle.
+
+For routed services import `MultiBackendClient` or `createMultiBackendClient`
+from `@omnitron-dev/netron-browser/client/multi-backend`. Each backend loads
+its own transport on first use. Connecting all configured backends up front
+loads each transport they use.
+
+```ts
+import { BackendClient } from '@omnitron-dev/netron-browser/client/backend';
+
+const backend = new BackendClient({
+  name: 'core',
+  baseUrl: 'https://api.example.com',
+  config: { path: '/core', transport: 'websocket' },
+});
+await backend.connect();
+try {
+  console.log(await backend.invoke('Calculator', 'add', [2, 3]));
+} finally {
+  await backend.destroy();
+}
+```
+
 For a fixed HTTP endpoint, import `HttpClient` from `@omnitron-dev/netron-browser/client/http`. Set `redirect: 'error'` when a redirect must not forward the call elsewhere.
 
 ## Invocation lifetime

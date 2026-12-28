@@ -4,6 +4,8 @@ export default defineConfig({
   entry: {
     index: 'src/index.ts',
     'client/index': 'src/client/index.ts',
+    'client/backend-client': 'src/client/backend-client.ts',
+    'client/multi-backend-client': 'src/client/multi-backend-client.ts',
     'client/http-client': 'src/client/http-client.ts',
     'client/ws-client': 'src/client/ws-client.ts',
     'types/index': 'src/types/index.ts',

@@ -128,11 +128,11 @@ export class BackendClient implements IBackendClient {
       return this.client;
     }
 
-    // Lazy import to avoid circular dependencies
-    const { HttpClient } = await import('./http-client.js');
-    const { WebSocketClient } = await import('./ws-client.js');
-
+    // Load only the selected transport. Another first call may have already
+    // created this backend's client while the module was loading.
     if (this.transportType === 'websocket') {
+      const { WebSocketClient } = await import('./ws-client.js');
+      if (this.client) return this.client;
       const authTransport = this.auth?.getTransport();
       this.client = new WebSocketClient({
         url: this.fullUrl,
@@ -149,6 +149,8 @@ export class BackendClient implements IBackendClient {
       // consumers can subscribe via BackendClient.on(...).
       this.forwardTransportEvents(this.client);
     } else {
+      const { HttpClient } = await import('./http-client.js');
+      if (this.client) return this.client;
       this.client = new HttpClient({
         url: this.fullUrl,
         timeout: this.defaultTimeout,

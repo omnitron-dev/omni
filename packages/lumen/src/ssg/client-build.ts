@@ -80,6 +80,10 @@ export async function buildClientAssets(
         },
         input: config.externalSsrStyles ? bootstrap : entry,
         output: {
+          // An extracted shared dependency runs before the entry's own body.
+          // Keep the handoff and its static graph together so even a cache
+          // shared with a lazy example sees the server styles already adopted.
+          ...(config.externalSsrStyles ? { codeSplitting: { groups: [{ name: 'initial', tags: ['$initial'] }] } } : {}),
           entryFileNames: 'assets/client.[hash].js',
           chunkFileNames: 'assets/[name].[hash].js',
           assetFileNames: 'assets/[name].[hash][extname]',

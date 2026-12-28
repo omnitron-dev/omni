@@ -2,15 +2,49 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createElement } from 'react';
 import { expect, it } from 'vitest';
 import { parseDocument } from '@omnitron-dev/lumen-ast';
 import { defineLumenConfig } from '../config/define.js';
 import { CorpusGraph } from '../corpus/graph.js';
 import { prepareHtmlPage } from './assemble-html.js';
-import { adjacentClientStyle } from './client-build.js';
+import { adjacentClientStyle, buildClientAssets } from './client-build.js';
 import { buildStaticSite } from './ssg-engine.js';
+
+it('runs the SSR style handoff before shared initial modules and keeps examples lazy', async () => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'lumen-startup-'));
+  try {
+    // Each lazy example shares a different part of the actual initial UI.
+    // A fixture without these imports would never split out Emotion's cache.
+    const ui = JSON.stringify(fileURLToPath(import.meta.resolve('@omnitron-dev/prism/ui')));
+    const widgets = ['Box', 'Stack', 'TextField', 'Button', 'Accordion', 'IconButton'];
+    for (const widget of widgets) {
+      writeFileSync(join(rootDir, `later-${widget}.js`),
+        `export { ${widget} } from ${ui}; export const example = 'lazy-body-${widget}'`);
+    }
+    writeFileSync(join(rootDir, 'client.js'),
+      `import { ${widgets.join(',')} } from ${ui}; window.register(${widgets.join(',')});` +
+      "window.catalog = () => import('./catalog.js');");
+    writeFileSync(join(rootDir, 'catalog.js'),
+      "export const items = import.meta.glob('./later-*.js');");
+    const config = defineLumenConfig({ title: 'Fixture', clientEntry: 'client.js', externalSsrStyles: true });
+    const { scripts, preloads, assets } = await buildClientAssets(rootDir, config);
+    expect(scripts).toHaveLength(1);
+    const initial = [...preloads, ...scripts].map(name => String(assets.get(name)));
+    const handoff = initial.find(code => code.includes('style[data-lumen-ssr]')) ?? '';
+    const start = handoff.indexOf('style[data-lumen-ssr]');
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(handoff.indexOf('style[data-emotion^=')).toBeGreaterThan(start);
+    for (const widget of widgets) {
+      expect(initial.some(code => code.includes('lazy-body-' + widget))).toBe(false);
+      expect([...assets.values()].some(code => String(code).includes('lazy-body-' + widget))).toBe(true);
+    }
+    expect(preloads.length).toBeLessThanOrEqual(1);
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
 
 it('publishes adjacent site styles once without breaking lazy imports, base paths or integrity', async () => {
   const rootDir = mkdtempSync(join(tmpdir(), 'lumen-adjacent-'));

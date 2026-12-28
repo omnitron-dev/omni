@@ -9,7 +9,7 @@
  */
 
 import type { ReactNode, ImgHTMLAttributes, Ref } from 'react';
-import { useState, useCallback } from 'react';
+import { useState, useRef } from 'react';
 import Box from '@mui/material/Box';
 import { styled, alpha } from '@mui/material/styles';
 import type { SxProps, Theme, Breakpoint } from '@mui/material/styles';
@@ -158,6 +158,12 @@ const FallbackBox = styled(Box)(({ theme }) => ({
 // COMPONENT
 // =============================================================================
 
+interface ImageRequest extends Pick<ImageProps, 'src' | 'srcSet' | 'sizes' | 'crossOrigin' | 'referrerPolicy'> {
+  generation: number;
+  backup?: string;
+  status: 'loading' | 'loaded' | 'failed';
+}
+
 /**
  * Image - Enhanced image component with lazy loading and fallback.
  *
@@ -191,39 +197,48 @@ const FallbackBox = styled(Box)(({ theme }) => ({
  * />
  * ```
  */
-export function Image({src,
-    alt,
-    ratio,
-    fallback,
-    fallbackSrc,
-    disableLazy = false,
-    objectFit = 'cover',
-    placeholder = true,
-    overlay,
-    sx,
-    imgSx,
-    onLoad,
-    onError,
-    ref,
-    ...imgProps
-  }: ImageProps & { ref?: Ref<HTMLDivElement> }) {
-  const [isLoaded, setIsLoaded] = useState(false);
-  const [hasError, setHasError] = useState(false);
-  const [currentSrc, setCurrentSrc] = useState(src);
+export function Image({
+  src,
+  srcSet,
+  sizes,
+  alt,
+  ratio,
+  fallback,
+  fallbackSrc,
+  disableLazy = false,
+  objectFit = 'cover',
+  placeholder = true,
+  overlay,
+  sx,
+  imgSx,
+  onLoad,
+  onError,
+  ref,
+  ...imgProps
+}: ImageProps & { ref?: Ref<HTMLDivElement> }) {
+  const image = useRef<HTMLImageElement>(null);
+  const { crossOrigin, referrerPolicy } = imgProps;
+  const source = { src, srcSet, sizes, crossOrigin, referrerPolicy };
+  const [request, setRequest] = useState<ImageRequest>({ ...source, generation: 0, status: 'loading' });
+  const sameSource = request.src === src && request.srcSet === srcSet && request.sizes === sizes
+    && request.crossOrigin === crossOrigin && request.referrerPolicy === referrerPolicy;
+  const fallbackUrl = fallbackSrc && (srcSet || fallbackSrc !== src) ? fallbackSrc : undefined;
+  const primaryFailed = sameSource && (request.status === 'failed' || !!request.backup);
+  const backup = primaryFailed ? fallbackUrl : undefined;
 
-  const handleLoad = useCallback(() => {
-    setIsLoaded(true);
-    onLoad?.();
-  }, [onLoad]);
+  // Reset before React commits children. An effect would briefly pair the
+  // new description with old pixels, even on a quick A -> B -> A change.
+  if (!sameSource || request.backup !== backup) {
+    setRequest({
+      ...source,
+      generation: request.generation + 1,
+      backup,
+      status: primaryFailed && !backup ? 'failed' : 'loading',
+    });
+  }
 
-  const handleError = useCallback(() => {
-    if (fallbackSrc && currentSrc !== fallbackSrc) {
-      setCurrentSrc(fallbackSrc);
-    } else {
-      setHasError(true);
-    }
-    onError?.();
-  }, [fallbackSrc, currentSrc, onError]);
+  const hasError = request.status === 'failed';
+  const isLoaded = request.status === 'loaded';
 
   const ownerState = {
     ratio,
@@ -246,11 +261,27 @@ export function Image({src,
 
       {/* Main image */}
       <StyledImg
-        src={currentSrc}
+        key={request.generation}
+        ref={image}
+        src={hasError ? undefined : backup ?? src}
+        srcSet={backup || hasError ? undefined : srcSet}
+        sizes={backup || hasError ? undefined : sizes}
         alt={alt}
         loading={disableLazy ? 'eager' : 'lazy'}
-        onLoad={handleLoad}
-        onError={handleError}
+        onLoad={(event) => {
+          if (event.currentTarget !== image.current || hasError) return;
+          setRequest({ ...request, status: 'loaded' });
+          onLoad?.();
+        }}
+        onError={(event) => {
+          if (event.currentTarget !== image.current || hasError) return;
+          setRequest(
+            backup || !fallbackUrl
+              ? { ...request, status: 'failed' }
+              : { ...request, generation: request.generation + 1, backup: fallbackUrl, status: 'loading' },
+          );
+          onError?.();
+        }}
         sx={[
           {
             objectFit,

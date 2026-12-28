@@ -9,8 +9,8 @@
  * @module components/field
  */
 
-import type { ReactNode } from 'react';
-import { useState, useCallback, useMemo } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
+import { useState, useCallback, useMemo, useRef } from 'react';
 import { Controller, useFormContext } from 'react-hook-form';
 import { useDropzone } from 'react-dropzone';
 import type { DropzoneOptions, FileRejection } from 'react-dropzone';
@@ -23,6 +23,7 @@ import Avatar from '@mui/material/Avatar';
 import { alpha, useTheme } from '@mui/material/styles';
 import type { BoxProps } from '@mui/material/Box';
 import type { SxProps, Theme } from '@mui/material/styles';
+import { useIsomorphicLayoutEffect } from '../../hooks/use-isomorphic-layout-effect.js';
 
 // =============================================================================
 // TYPES
@@ -101,15 +102,52 @@ function formatFileSize(bytes: number): string {
   return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
 }
 
-/**
- * Get preview URL for a file
- */
-function getPreviewUrl(file: FileValue): string | null {
-  if (typeof file === 'string') return file;
-  if (file instanceof File && file.type.startsWith('image/')) {
-    return URL.createObjectURL(file);
-  }
-  return null;
+/** Own one URL per visible File identity. String URLs belong to the caller. */
+function usePreviewUrls(value: UploadValue) {
+  const owned = useRef(new Map<File, string>());
+  const [urls, setUrls] = useState<ReadonlyMap<File, string> | null>(null);
+
+  useIsomorphicLayoutEffect(() => {
+    const live = owned.current;
+    return () => {
+      for (const url of live.values()) URL.revokeObjectURL(url);
+      live.clear();
+    };
+  }, []);
+
+  useIsomorphicLayoutEffect(() => {
+    const live = owned.current;
+    const images = new Set<File>();
+    for (const file of Array.isArray(value) ? value : [value]) {
+      if (typeof File !== 'undefined' && file instanceof File && file.type.startsWith('image/')) images.add(file);
+    }
+
+    let changed = false;
+    for (const [file, url] of live) {
+      if (images.has(file)) continue;
+      URL.revokeObjectURL(url);
+      live.delete(file);
+      changed = true;
+    }
+    for (const file of images) {
+      if (live.has(file)) continue;
+      live.set(file, URL.createObjectURL(file));
+      changed = true;
+    }
+    // Publish an immutable snapshot before paint, including after StrictMode replays setup.
+    if (live.size === 0) setUrls(null);
+    else if (changed) setUrls(new Map(live));
+  }, [value]);
+
+  return (file: FileValue | null) => {
+    if (!file) return null;
+    return typeof file === 'string' ? file : (urls?.get(file) ?? null);
+  };
+}
+
+function usePreviewUrl(value: FileValue | null) {
+  const getPreviewUrl = usePreviewUrls(value);
+  return getPreviewUrl(value);
 }
 
 /**
@@ -187,6 +225,7 @@ interface FilePreviewProps {
 }
 
 function FilePreview({ files, thumbnail, onRemove }: FilePreviewProps): ReactNode {
+  const getPreviewUrl = usePreviewUrls(thumbnail ? files : null);
   if (files.length === 0) return null;
 
   return (
@@ -194,7 +233,7 @@ function FilePreview({ files, thumbnail, onRemove }: FilePreviewProps): ReactNod
       {files.map((file, index) => {
         const previewUrl = thumbnail ? getPreviewUrl(file) : null;
         const fileName = getFileName(file);
-        const fileSize = file instanceof File ? formatFileSize(file.size) : '';
+        const fileSize = typeof File !== 'undefined' && file instanceof File ? formatFileSize(file.size) : '';
 
         return (
           <Box
@@ -556,7 +595,7 @@ function FieldUploadBoxInner({
     onDrop,
   });
 
-  const previewUrl = value ? getPreviewUrl(value) : null;
+  const previewUrl = usePreviewUrl(value);
   const hasError = !!error;
 
   return (
@@ -574,7 +613,7 @@ function FieldUploadBoxInner({
           border: '1px dashed',
           borderColor: hasError ? 'error.main' : isDragActive ? 'primary.main' : 'divider',
           bgcolor: isDragActive ? alpha(theme.palette.primary.main, 0.08) : 'background.paper',
-          backgroundImage: previewUrl ? `url(${previewUrl})` : 'none',
+          backgroundImage: previewUrl ? 'var(--prism-upload-preview)' : 'none',
           backgroundSize: 'cover',
           backgroundPosition: 'center',
           transition: theme.transitions.create(['border-color', 'background-color']),
@@ -583,6 +622,8 @@ function FieldUploadBoxInner({
           },
           ...sx,
         }}
+        // Keep ephemeral blob URLs out of Emotion's permanent stylesheet cache.
+        style={previewUrl ? ({ '--prism-upload-preview': `url(${previewUrl})` } as CSSProperties) : undefined}
       >
         <input {...getInputProps()} />
         {!previewUrl && (
@@ -699,7 +740,7 @@ function FieldUploadAvatarInner({
     onDrop,
   });
 
-  const previewUrl = value ? getPreviewUrl(value) : null;
+  const previewUrl = usePreviewUrl(value);
   const hasError = !!error;
 
   return (

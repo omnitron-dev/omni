@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readdir, realpath } from 'node:fs/promises';
 import { infrastructureIntent, type BackendHandoffState } from './backend-handoff-types.js';
 import type { InfrastructureHandoffState } from '../infrastructure/infrastructure.service.js';
-import type { ResolvedContainer } from '../infrastructure/types.js';
+import type { ContainerState, ResolvedContainer } from '../infrastructure/types.js';
 import { isDeepStrictEqual } from 'node:util';
 import { gatewayRedisDb } from '../infrastructure/gateway-redis-db.js';
 
@@ -97,10 +97,71 @@ async function receiverBindings(snapshot: InfrastructureHandoffState, project?: 
   return { roots, mounts: { staticLinkRoots, redis: receiverGatewayRedis(gatewayRedisDb(redis?.databases), redis?.password) } };
 }
 
+function checkoutMounts(container: ResolvedContainer) {
+  return container.volumes.some(volume => volume.target === '/etc/nginx/templates/nginx.conf') &&
+    container.volumes.some(volume => volume.target === '/docker-entrypoint.sh');
+}
+
+/** Only the project checkout has an immutable creation label across module reloads.
+ * Bind the head before reviewing the other containers, then attest the full group. */
+async function checkoutProof(snapshot: InfrastructureHandoffState, gateway: ResolvedContainer, id: string, initial: ContainerState) {
+  const project = gateway.labels['omnitron.project'], stack = gateway.labels['omnitron.stack'];
+  if (!project || !stack || snapshot.preservationPending ||
+      snapshot.containers.filter(c => c.labels['omnitron.service'] === 'gateway').length !== 1)
+    throw Error('Ambiguous preserved checkout scope');
+  const scope = { project, stack };
+  const { reviewPreservedInventory } = await import('../infrastructure/existing-containers.js');
+  const approved = reviewPreservedInventory(scope, snapshot.containers, snapshot.preservation);
+  if (!approved.containers.some(member => member.name === gateway.name && member.id === id))
+    throw Error('The gateway identity differs from the preserved inventory');
+  const { gatewayLocation, readGatewayReceipt } = await import('../infrastructure/gateway-lua-selection.js');
+  const { checkout, record, state: directory } = gatewayLocation(scope, id);
+  const receipt = await readGatewayReceipt(checkout);
+  if (await readGatewayReceipt(record)) throw Error('Unexpected managed gateway receipt');
+  if (!receipt) {
+    // Returning to the creation bytes archives the prior head. Do not mistake loss for first boot.
+    const history = await readdir(directory).catch(error => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
+    if (history.some(file => /^checkout-[0-9a-f]{64}\.json$/.test(file))) throw Error('Incomplete checkout history');
+    const { verifyInitialGatewayMount } = await import('../infrastructure/gateway-checkout.js');
+    await verifyInitialGatewayMount(gateway);
+    if (await readGatewayReceipt(checkout) || await readGatewayReceipt(record))
+      throw Error('Gateway receipt changed during mount inspection');
+    // Only a confirmed reload can explain a changed label. Even an unchanged
+    // label still needs the group and lifetime checks below.
+    const { planContainerAction } = await import('../infrastructure/container-runtime.js');
+    if (planContainerAction(gateway, initial).type !== 'noop') return undefined;
+  }
+  return async (observations: ReadonlyMap<string, ContainerState>) => {
+    const { InfrastructureService } = await import('../infrastructure/infrastructure.service.js');
+    const { SPEC_HASH_SCHEMA_LABEL } = await import('../infrastructure/container-runtime.js');
+    const { isCheckoutGatewayStartedAt } = await import('../shared/dto/project.js');
+    const schema = observations.get(gateway.name)?.labels?.[SPEC_HASH_SCHEMA_LABEL];
+    if (schema !== undefined && schema !== '2') throw Error('Unknown gateway label schema');
+    // Handoff checks the creation label, mounts, traffic, peers, checkout contents and active workers.
+    const { state } = await InfrastructureService.validateHandoff(snapshot);
+    if (!state.ready || observations.size !== approved.containers.length)
+      throw Error('Incomplete native observations');
+    for (const member of approved.containers) {
+      const actual = observations.get(member.name), live = state.services[member.name], saved = snapshot.state.services[member.name];
+      if (!actual || !live || !saved || !isCheckoutGatewayStartedAt(live.startedAt) ||
+          [actual, live, saved].some(c => c.containerId !== member.id || c.status !== 'running' ||
+            c.startedAt !== live.startedAt || c.health !== live.health || c.specHash !== live.specHash) ||
+          !isDeepStrictEqual(actual.resources, live.resources) || actual.networkAttached !== live.networkAttached ||
+          actual.image !== live.image || actual.stopTimeoutSeconds !== live.stopTimeoutSeconds)
+        throw Error('Container identity or configuration changed during gateway inspection');
+    }
+    if (!isDeepStrictEqual(receipt, await readGatewayReceipt(checkout)) || await readGatewayReceipt(record))
+      throw Error('The gateway receipt changed during validation');
+  };
+}
+
 /** Re-expand the candidate's presets. Preserve the captured gateway and application bindings separately. */
 export async function previewColdInfrastructure(input: Buffer): Promise<ColdInfrastructurePreview> {
   const { infrastructure, managedDatabase } = parseInfrastructure(input);
-  const { resolveInfrastructure, withInfrastructureScope } = await import('../infrastructure/service-resolver.js');
+  const { resolveInfrastructure, withInfrastructureScope, usesGatewayTemplate } = await import('../infrastructure/service-resolver.js');
   const { normalizeInfraConfig } = await import('../infrastructure/config-normalizer.js');
   const { createDefaultRegistry } = await import('../infrastructure/presets/index.js');
   const { getContainerState, hasLegacyContainerSpec, planContainerAction, containerSpecHash, containerSpecHashMatches } = await import('../infrastructure/container-runtime.js');
@@ -120,6 +181,9 @@ export async function previewColdInfrastructure(input: Buffer): Promise<ColdInfr
       const previouslyResolved = resolve(snapshot.normalizedServices);
       const next = resolve(Object.fromEntries(Object.keys(snapshot.normalizedServices)
         .filter(key => fresh[key]).map(key => [key, fresh[key]!])));
+      const observed = new Map<string, ContainerState>();
+      let checkout: { entry: ColdInfrastructurePreview['containers'][number];
+        verify: (observations: ReadonlyMap<string, ContainerState>) => Promise<void> } | undefined;
       for (const prior of retained) {
         const original = previouslyResolved.find(c => c.name === prior.name);
         const desired = original ? next.find(c => c.name === prior.name) : prior;
@@ -134,6 +198,22 @@ export async function previewColdInfrastructure(input: Buffer): Promise<ColdInfr
           const actual = await getContainerState(desired.name, { orThrow: true, fullId: true });
           if (!actual) { containers.push({ ...metadata, action: 'create' }); continue; }
           const id = ownedContainerId(desired, actual);
+          observed.set(prior.name, actual);
+          // Only project gateways are extra containers. Receiver bindings
+          // and applications named gateway follow the usual spec check.
+          if (!original && !bindings?.mounts && snapshot.preservation && prior.labels['omnitron.service'] === 'gateway' &&
+              prior.labels['omnitron.app'] === undefined && (usesGatewayTemplate(fresh['gateway']) || checkoutMounts(prior))) {
+            if (!prior.configDigest || !checkoutMounts(prior) || snapshot.normalizedServices['gateway'] ||
+                (fresh['gateway'] && !usesGatewayTemplate(fresh['gateway'])) ||
+                next.some(c => c.name === prior.name || c.labels['omnitron.service'] === 'gateway'))
+              throw Error('Ambiguous project gateway declaration');
+            const verify = await checkoutProof(snapshot, prior, id, actual);
+            if (verify) {
+              checkout = { entry: { ...metadata, id, action: 'unknown' }, verify };
+              containers.push(checkout.entry);
+              continue;
+            }
+          }
           if (actual.status === 'running' && hasLegacyContainerSpec(desired, actual) && !containerSpecHashMatches(desired, actual)) {
             const plan = await planLegacyContainer(desired, id);
             containers.push({ ...metadata, id, action: plan.args.length ? 'update-limits' : 'retain' });
@@ -149,6 +229,14 @@ export async function previewColdInfrastructure(input: Buffer): Promise<ColdInfr
           else throw Error('Unexpected existing container action');
         } catch {
           containers.push({ ...metadata, action: 'unknown', reason: 'Current native settings or ownership could not be verified' });
+        }
+      }
+      if (checkout) {
+        try {
+          await checkout.verify(observed);
+          checkout.entry.action = 'retain';
+        } catch {
+          checkout.entry.reason = 'Preserved checkout or native generation could not be verified';
         }
       }
     });

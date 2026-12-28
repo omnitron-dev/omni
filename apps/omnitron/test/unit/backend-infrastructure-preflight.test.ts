@@ -21,10 +21,26 @@ import { normalizeInfraConfig } from '../../src/infrastructure/config-normalizer
 import { withInfrastructureScope } from '../../src/infrastructure/service-resolver.js';
 import { containerResources, containerSpecHash, planContainerAction } from '../../src/infrastructure/container-runtime.js';
 import { nodeConfigRoot } from '../../src/infrastructure/config-payload.js';
+import { preservationDigest } from '../../src/infrastructure/existing-containers.js';
+import type { InfrastructureHandoffState } from '../../src/infrastructure/infrastructure.service.js';
 import { resetEnvCache, setEnvOverride } from '../../src/shared/env-config.js';
 import { GATEWAY_STATIC_ROOT } from '../../src/services/static-carry-forward.js';
 
 beforeEach(() => vi.clearAllMocks());
+
+function preserve(snapshot: InfrastructureHandoffState, ids: string[]) {
+  const { labels } = snapshot.containers[0]!;
+  const review: NonNullable<InfrastructureHandoffState['preservation']> = {
+    protocol: 1, mode: 'preserve', digest: null,
+    scope: { project: labels['omnitron.project']!, stack: labels['omnitron.stack']! },
+    checks: snapshot.containers.map(({ name }) => ({
+      code: 'infrastructure.preserved', state: 'pass', resource: name, message: 'Verified',
+    })),
+    containers: snapshot.containers.map(({ name }, i) => ({ name, id: ids[i]!, fingerprint: 'a'.repeat(64) })),
+  };
+  review.digest = preservationDigest(snapshot.containers, review);
+  snapshot.preservation = review;
+}
 
 it('replays the receiver bindings for shipped services and the gateway before consulting Docker', async () => {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'receiver-preview-')));
@@ -52,7 +68,6 @@ it('replays the receiver bindings for shipped services and the gateway before co
       }));
       try { return service.captureRecoveryState(); } finally { service.dispose(); }
     });
-    const input = Buffer.from(JSON.stringify({ protocol: 1, infrastructure: [snapshot] }));
     const inspect = (name: string) => {
       const spec = snapshot.containers.find(c => c.name === name)!;
       return { name, status: 'running', image: spec.image, labels: { ...spec.labels, 'omnitron.spec-hash-schema': '2' },
@@ -60,6 +75,8 @@ it('replays the receiver bindings for shipped services and the gateway before co
         mounts: spec.volumes.map(v => ({ type: 'bind', source: v.source, target: v.target, readOnly: v.readonly })),
         resources: { ...containerResources(spec), cpuQuota: 0, cpuPeriod: 0 } };
     };
+    preserve(snapshot, snapshot.containers.map(({ name }) => inspect(name).containerId));
+    const input = Buffer.from(JSON.stringify({ protocol: 1, infrastructure: [snapshot] }));
     runtime.inspect.mockImplementation(async (name: string) => inspect(name));
     const actions = async () => Object.fromEntries((await previewColdInfrastructure(input)).containers.map(c => [c.name, c.action]));
     const retained = { 'sample-dev-redis': 'retain', 'sample-dev-tiles': 'retain', 'sample-dev-gateway': 'retain' };
@@ -105,6 +122,24 @@ function fixture(name: string, image = 'postgres:17') {
   service.dispose();
   return { snapshot, observed };
 }
+
+it.each(['service', 'single mount', 'application'])('checks an unrelated gateway %s against its actual spec', async kind => {
+  const { snapshot, observed } = fixture('gateway', 'custom-proxy:1');
+  const retained = snapshot.containers[0]!;
+  const targets = ['/etc/nginx/templates/nginx.conf', '/docker-entrypoint.sh'];
+  if (kind === 'application') retained.labels['omnitron.app'] = 'gateway';
+  retained.volumes = targets.slice(0, kind === 'application' ? 2 : kind === 'service' ? 0 : 1)
+    .map(target => ({ source: '/custom' + target, target, readonly: true }));
+  observed.labels = { ...retained.labels, 'omnitron.spec-hash-schema': '2' };
+  observed.mounts = retained.volumes.map(({ source, target }) => ({ source, target, type: 'bind', readOnly: true }));
+  observed.specHash = containerSpecHash(retained);
+  preserve(snapshot, [observed.containerId!]);
+  const input = Buffer.from(JSON.stringify({ protocol: 1, infrastructure: [snapshot] }));
+  runtime.inspect.mockResolvedValue(observed);
+  expect((await previewColdInfrastructure(input)).containers).toMatchObject([{ action: 'retain' }]);
+  runtime.inspect.mockResolvedValue({ ...observed, specHash: containerSpecHash({ ...retained, image: 'custom-proxy:2' }) });
+  expect((await previewColdInfrastructure(input)).containers).toMatchObject([{ action: 'replace' }]);
+});
 
 it('predicts replacement from a retained gateway declaration even when the running gateway matches the current stack spec', async () => {
   const { snapshot, observed } = fixture('sample-dev-gateway', 'nginx:stable');

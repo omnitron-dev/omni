@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { ProjectService } from '../../src/services/project.service.js';
 import { ProjectRpcService } from '../../src/services/project.rpc-service.js';
+import { previewColdInfrastructure } from '../../src/daemon/backend-infrastructure-preflight.js';
 import { gatewayExecution } from '../../src/project/gateway-execution.js';
 import { NodeStackStop } from '../../src/project/node-stack-stop.js';
 import { retainedDatabaseBinding } from '../../src/project/retained-database-backup.js';
@@ -334,6 +335,141 @@ it('keeps an uncertain cold dispatch locked if a neighbour changed before confir
   expect((await f.start()).digest).toBeNull();
   expect(reloadMountedGateway).toHaveBeenCalledOnce();
   expect(f.policy()).toBeNull();
+});
+
+it('previews a preserved checkout across a reload and a return only with live evidence for this generation', async () => {
+  const f = await fixture();
+  const runtime = await import('../../src/infrastructure/container-runtime.js');
+  let changedId = false, restarted = false, degraded = false;
+  const observations = vi.spyOn(runtime, 'getContainerState').mockImplementation(async name => {
+    const native = [f.native, f.db].find(item => item.Name === '/' + name);
+    if (changedId && native === f.db) return runtime.containerObservation({ ...f.db, Id: '1'.repeat(64) }, name, true);
+    if (native === f.db && (restarted || degraded)) {
+      const peer = runtime.containerObservation(f.db, name, true);
+      if (restarted) peer.startedAt = '2026-11-01T00:01:00Z';
+      if (degraded) peer.health = 'unhealthy';
+      return peer;
+    }
+    return native ? runtime.containerObservation(native, name, true) : null;
+  });
+  const preview = async (snapshot = f.owner.captureRecoveryState()) => {
+    const input = Buffer.from(JSON.stringify({ protocol: 1, infrastructure: [snapshot] }));
+    const result = await previewColdInfrastructure(input);
+    return result.containers.find(c => c.name === f.native.Name.slice(1));
+  };
+  const apply = async (request: typeof f.forward) => {
+    const plan = await f.rpc.reloadCheckoutGateway(request);
+    await f.rpc.reloadCheckoutGateway({ ...request, review: plan.digest });
+  };
+  const { normalizeInfraConfig } = await import('../../src/infrastructure/config-normalizer.js');
+  const { createDefaultRegistry } = await import('../../src/infrastructure/presets/index.js');
+  const { usesGatewayTemplate } = await import('../../src/infrastructure/service-resolver.js');
+  const expanded = () => {
+    const result = f.owner.captureRecoveryState();
+    result.config = { services: {
+      db: { ports: {}, env: {}, docker: { image: f.database.image } },
+      gateway: { preset: 'openresty', config: { configDir: 'infra/nginx' } },
+    } };
+    const services = normalizeInfraConfig(result.config, createDefaultRegistry());
+    expect(usesGatewayTemplate(services['gateway'])).toBe(true);
+    delete services['gateway'];
+    result.normalizedServices = services;
+    expect(Object.keys(services)).toEqual(['db']);
+    return result;
+  };
+  expect(fs.existsSync(f.journal)).toBe(false);
+  expect(await preview(expanded())).toMatchObject({ action: 'unknown' });
+  f.checkout(f.forward.sourceCommit);
+  expect(await preview(expanded())).toMatchObject({ id, action: 'retain' });
+  const requireSameLifetime = async () => {
+    const snapshot = expanded();
+    const original = f.native.Id, start = f.native.State.StartedAt;
+    f.native.Id = '7'.repeat(64);
+    expect(await preview(snapshot)).toMatchObject({ action: 'unknown' });
+    f.native.Id = original;
+    f.native.State.StartedAt = '2026-11-01T00:02:00Z';
+    expect(await preview(snapshot)).toMatchObject({ action: 'unknown' });
+    f.native.State.StartedAt = start;
+    expect(await preview(snapshot)).toMatchObject({ id, action: 'retain' });
+  };
+  await requireSameLifetime();
+  const untouched = f.owner.captureRecoveryState();
+  untouched.preservationPending = true;
+  expect(await preview(untouched)).toMatchObject({ action: 'unknown' });
+  f.checkout(f.forward.targetCommit);
+  await apply(f.forward);
+  const extra = expanded();
+  const results = await previewColdInfrastructure(Buffer.from(JSON.stringify({ protocol: 1, infrastructure: [extra] })));
+  expect(results.containers).toEqual([
+    expect.objectContaining({ name: f.native.Name.slice(1), id, action: 'retain' }),
+    expect.objectContaining({ name: f.database.name, id: f.db.Id, action: 'retain' }),
+  ]);
+  const conflict = structuredClone(extra);
+  conflict.config.services!['gateway'] = { ports: {}, env: {}, docker: { image: 'competing:1' } };
+  expect(await preview(conflict)).toMatchObject({ action: 'unknown' });
+  const duplicate = structuredClone(extra);
+  duplicate.normalizedServices['gateway'] = { ports: {}, env: {} };
+  expect(await preview(duplicate)).toMatchObject({ action: 'unknown' });
+  const snapshot = f.owner.captureRecoveryState();
+  expect(snapshot.normalizedServices).toEqual({});
+  expect(await preview()).toMatchObject({ id, action: 'retain' });
+  expect(observations).toHaveBeenCalledWith(f.database.name, { orThrow: true, fullId: true });
+  changedId = true;
+  expect(await preview()).toMatchObject({ action: 'unknown' });
+  changedId = false;
+  restarted = true;
+  expect(await preview()).toMatchObject({ action: 'unknown' });
+  restarted = false;
+  degraded = true;
+  expect(await preview()).toMatchObject({ action: 'unknown' });
+  degraded = false;
+  const unreviewed = structuredClone(snapshot);
+  delete unreviewed.preservation;
+  expect(await preview(unreviewed)).toMatchObject({ action: 'replace' });
+  const pending = structuredClone(snapshot);
+  pending.preservationPending = true;
+  expect(await preview(pending)).toMatchObject({ action: 'unknown' });
+  const stale = structuredClone(snapshot);
+  stale.preservation!.digest = '0'.repeat(64);
+  expect(await preview(stale)).toMatchObject({ action: 'unknown' });
+
+  const record = fs.readFileSync(f.journal);
+  fs.renameSync(f.journal, f.journal + '.saved');
+  expect(await preview()).toMatchObject({ action: 'replace' });
+  fs.renameSync(f.journal + '.saved', f.journal);
+  fs.writeFileSync(f.journal, JSON.stringify({ ...JSON.parse(record.toString()), phase: 'requested' }));
+  expect(await preview()).toMatchObject({ action: 'unknown' });
+  fs.writeFileSync(f.journal, record);
+  const label = f.native.Config.Labels['omnitron.spec-hash'];
+  f.native.Config.Labels['omnitron.spec-hash'] = containerSpecHash(f.desired());
+  expect(await preview()).toMatchObject({ action: 'unknown' });
+  f.native.Config.Labels['omnitron.spec-hash'] = label;
+  const started = f.native.State.StartedAt;
+  f.native.State.StartedAt = '2026-11-01T00:01:00Z';
+  expect(await preview()).toMatchObject({ action: 'unknown' });
+  f.native.State.StartedAt = started;
+  const peer = f.db.Id;
+  f.db.Id = '9'.repeat(64);
+  expect(await preview()).toMatchObject({ action: 'unknown' });
+  f.db.Id = peer;
+  f.native.HostConfig.Memory = 128 * 1024 * 1024;
+  expect(await preview()).toMatchObject({ action: 'unknown' });
+  f.native.HostConfig.Memory = 0;
+  f.native.Mounts[0]!.RW = true;
+  expect(await preview()).toMatchObject({ action: 'unknown' });
+  f.native.Mounts[0]!.RW = false;
+  expect(await preview()).toMatchObject({ id, action: 'retain' });
+
+  f.checkout(f.forward.sourceCommit);
+  expect(await preview()).toMatchObject({ action: 'unknown' });
+  await apply(f.reverse);
+  expect(await preview()).toMatchObject({ id, action: 'retain' });
+  await requireSameLifetime();
+  f.state.worker++;
+  expect(await preview()).toMatchObject({ action: 'unknown' });
+  fs.renameSync(f.journal, f.journal + '.saved');
+  expect(await preview()).toMatchObject({ action: 'unknown' });
+  expect(reloadMountedGateway).toHaveBeenCalledTimes(2);
 });
 
 it('requires explicit review in each direction, preserves the label and does not grant ordinary starts early', async () => {

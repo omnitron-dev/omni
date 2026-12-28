@@ -66,7 +66,7 @@ afterEach(async () => {
   for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true });
 });
 
-async function fixture(restoreReady = true, candidateReady = false) {
+async function fixture(restoreReady = true, candidateReady = false, retained = false) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'backend-failure-')));
   roots.push(root);
   const home = path.join(root, 'home'), execution = path.join(home, 'execution');
@@ -104,6 +104,15 @@ async function fixture(restoreReady = true, candidateReady = false) {
     previousEntry: previous.entry, previousPid: 999999, createdAt: owner.startedAt, cwd: home,
     environment: { OMNITRON_HOME: home, PATH: process.env['PATH'] ?? '', TMPDIR: os.tmpdir() },
   };
+  if (retained) {
+    const controlPlaneContainer = { name: 'omnitron-pg', image: 'postgres', ports: [], environment: {}, volumes: [],
+      labels: {}, restart: 'unless-stopped' };
+    record.state.infrastructure = { config: {}, normalizedServices: {}, containers: [controlPlaneContainer],
+      state: { ready: true, services: {} }, usingGlobalOmnitronPg: false, needsControlPlaneDatabase: false,
+      monitoring: true, janitorNetworks: [], controlPlaneContainer, nativeState: { protocol: 1 },
+      unhealthyTicks: [], restartBackoff: [], preservation: { protocol: 1, mode: 'preserve', digest: 'e'.repeat(64),
+        checks: [], containers: [{ name: 'omnitron-pg', id: '1'.repeat(64), fingerprint: 'f'.repeat(64) }] } };
+  }
   const registryDigest = 'a'.repeat(64);
   record.configuration = { registryDigest, sha256: backendConfigurationDigest(record, registryDigest) };
   const admission = { backend: { pid: record.previousPid, controller: ticket.from }, backups: [], configuration: record.configuration };
@@ -240,6 +249,24 @@ it('reports a refused OS spawn without admitting a nonexistent backend or starti
   expect(spawned).not.toHaveBeenCalled();
   expect(mocks.children).toHaveLength(1);
   expect(mocks.children[0]!.child.pid).toBeUndefined();
+});
+
+it('aborts before retirement when only the retained rollback artifact refuses the frozen checkpoint', async () => {
+  const target = await fixture(true, true, true);
+  mocks.adoption.mockImplementation(async (artifact: BackendArtifact, record: BackendBootRecord) => {
+    if (artifact.runtimeHash === target.previous.runtimeHash && record.state.ticket) throw new Error('Frozen rollback refused');
+  });
+  await expect(replaceBackend(target.candidate.directory)).rejects.toThrow('Frozen rollback refused');
+  const calls = mocks.adoption.mock.calls;
+  expect(calls.map(call => call[0].runtimeHash)).toEqual([
+    target.candidate.runtimeHash, target.previous.runtimeHash, target.candidate.runtimeHash, target.previous.runtimeHash,
+  ]);
+  expect(calls[0]![1]).toBe(calls[1]![1]);
+  expect(calls[2]![1]).toBe(calls[3]![1]);
+  expect(calls[2]![1].state.ticket).toEqual(target.record.state.ticket);
+  expect(target.abort).toHaveBeenCalledExactlyOnceWith({ ticketId: target.record.state.ticket.id });
+  expect(target.retire).not.toHaveBeenCalled(); expect(target.beginActivation).not.toHaveBeenCalled();
+  expect(mocks.children).toHaveLength(0);
 });
 
 it('checks the frozen checkpoint again and aborts before retirement when adoption changes during drain', async () => {

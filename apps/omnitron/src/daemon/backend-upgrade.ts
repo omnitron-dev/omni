@@ -267,7 +267,23 @@ export async function replaceBackend(directory: string, options: {
       admission.backups = await retainReviewedBackups(reviewed.admission.backups, expected?.backups, async id =>
         (await reader.service<IOmnitronBackupsService>('OmnitronBackups')).getOperation({ id }));
     } finally { await reader.disconnect(); }
+    const { state } = reviewed.record;
+    const retained = state.infrastructure?.preservation !== undefined ||
+      state.projects.infrastructure.some(item => item.infrastructure.preservation !== undefined);
+    const reviewArtifacts = async () => {
+      await checkBackendAdoption(artifact, reviewed.record);
+      progress('Validating candidate and rollback artifacts');
+      const prior = path.dirname(path.dirname(previous.entry));
+      const rollback = retained ? await checkBackendCandidate(prior, undefined, reviewed.record.runtimeHash)
+        : await checkBackendCandidate(prior);
+      if (reviewed.record.runtimeHash !== rollback.runtimeHash) throw Error('Reviewed backend differs from its verified rollback artifact');
+      if (retained) await checkBackendAdoption(rollback, reviewed.record);
+      return rollback;
+    };
     if (managed && !supervisesBackendChildren()) {
+      // An existing guardian may only check the candidate. This read-only
+      // review does not certify the later checkpoint held by that guardian.
+      if (retained) await reviewArtifacts();
       const compatibility = options.schemaPlan ? null : await assertBackendMigrationsCompatible(
         path.dirname(path.dirname(previous.entry)), artifact.directory, previous.schemaScope === 'node' || previous.schemaScope === 'enrolled-node' ? previous.schemaScope : 'all');
       const supervisor = await privateControlClient<BackendSupervisorService>(managedSupervisorSocket(managed), 'OmnitronSupervisor', 600_000, observationTimeout);
@@ -316,10 +332,7 @@ export async function replaceBackend(directory: string, options: {
       }
       finally { await supervisor.close(); }
     }
-    await checkBackendAdoption(artifact, reviewed.record);
-    progress('Validating candidate and rollback artifacts');
-    const rollback = await checkBackendCandidate(path.dirname(path.dirname(previous.entry)));
-    if (reviewed.record.runtimeHash !== rollback.runtimeHash) throw Error('Reviewed backend differs from its verified rollback artifact');
+    const rollback = await reviewArtifacts();
     const validateSchema = async () => {
       if (!options.schemaPlan) {
         // Older private peers did not attest their database scope.
@@ -369,7 +382,10 @@ export async function replaceBackend(directory: string, options: {
             record.state.executionInventory !== fence.appsDigest)) throw Error('Prepared application inventory differs from the kernel rollout plan');
         // The certificate may change while requests drain. Check the exact
         // frozen checkpoint again while the existing abort path is available.
+        if (retained && (installedCandidate.runtimeHash !== artifact.runtimeHash || installedRollback.runtimeHash !== reviewed.record.runtimeHash))
+          throw Error('Installed backend pair differs from the reviewed handoff');
         await checkBackendAdoption(installedCandidate, record);
+        if (retained) await checkBackendAdoption(installedRollback, record);
         await (await import('../execution/operation-journal.js')).assertOperationJournalCompatibility(previous.instanceHome, installedCandidate.directory);
         record.previousEntry = installedRollback.entry;
         await writePrivateRecord(prepared.file, record);

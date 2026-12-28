@@ -284,7 +284,41 @@ it('delegates to the selected managed instance and never the ambient instance', 
   });
   expect(mocks.control.mock.calls.map(call => call[0])).toEqual([target.control, path.join(target.execution, 'supervisor.sock')]);
   expect(mocks.candidate).toHaveBeenCalledWith('/candidate', undefined, undefined);
+  expect(mocks.adoption).not.toHaveBeenCalled();
   expect(mocks.installation).not.toHaveBeenCalled();
+});
+
+async function retainedInstance(previousHash = 'a'.repeat(64)) {
+  const target = await fixture(true);
+  const record = target.observedRecord;
+  record.state.projects.infrastructure.push({ key: 'one/dev', allocation: { servicePorts: {}, postgresPort: 5432,
+    redisPort: 6379, minioPort: 9000, minioConsolePort: 9001, redisDbStart: 0, redisDbEnd: 4, containerPrefix: 'one-dev' },
+    infrastructure: { ...observedInfrastructure(), preservation: { protocol: 1, mode: 'preserve', digest: 'e'.repeat(64),
+      checks: [], containers: [{ name: 'database', id: '1'.repeat(64), fingerprint: 'f'.repeat(64) }] } } });
+  target.admission.configuration.sha256 = backendConfigurationDigest(record, record.registryDigest);
+  const candidate = { directory: '/candidate', runtimeHash: 'c'.repeat(64), build: { commit: 'target' } };
+  const previous = { directory: '/prior/packages/0/dist', runtimeHash: previousHash };
+  mocks.candidate.mockResolvedValueOnce(candidate).mockResolvedValueOnce(previous);
+  return { ...target, candidate, previous };
+}
+
+it.each([true, false])('refuses retained rollback adoption before guardian delegation (checkOnly=%s)', async checkOnly => {
+  const target = await retainedInstance();
+  mocks.adoption.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('Rollback refused'));
+  await expect(replaceBackend('/candidate', { socket: target.socket, checkOnly })).rejects.toThrow('Rollback refused');
+  expect(target.handoffReview).toHaveBeenCalledTimes(1);
+  expect(mocks.candidate).toHaveBeenCalledWith(target.previous.directory, undefined, target.observedRecord.runtimeHash);
+  expect(mocks.adoption.mock.calls.map(call => call[0])).toEqual([target.candidate, target.previous]);
+  expect(mocks.adoption.mock.calls[0]![1]).toBe(mocks.adoption.mock.calls[1]![1]);
+  expect(target.upgrade).not.toHaveBeenCalled();
+  expect(target.prepare).not.toHaveBeenCalled();
+});
+
+it('binds the retained rollback artifact to the running backend before guardian delegation', async () => {
+  const target = await retainedInstance('f'.repeat(64));
+  await expect(replaceBackend('/candidate', { socket: target.socket, checkOnly: true })).rejects.toThrow('verified rollback artifact');
+  expect(mocks.adoption).toHaveBeenCalledTimes(1);
+  expect(target.upgrade).not.toHaveBeenCalled();
 });
 
 it('refuses a managed candidate whose runtime hash differs from the review', async () => {
@@ -520,8 +554,7 @@ it('refuses a new or revised active backup after review without installing or pr
 });
 
 
-it('binds infrastructure declarations and native identities while allowing new health observations', async () => {
-  const target = await fixture();
+function observedInfrastructure() {
   // A desired container and its last native observation are separate facts.
   // The candidate must inspect native resources again after the freeze.
   const desired = { name: 'database', image: 'postgres', ports: [], environment: {}, volumes: [],
@@ -532,7 +565,12 @@ it('binds infrastructure declarations and native identities while allowing new h
     usingGlobalOmnitronPg: false, needsControlPlaneDatabase: false, monitoring: true, janitorNetworks: [],
     controlPlaneContainer: { ...desired, name: 'omnitron-pg' },
     nativeState: { protocol: 1 as const }, unhealthyTicks: [], restartBackoff: [] };
-  target.observedRecord.state.infrastructure = infrastructure;
+  return infrastructure;
+}
+
+it('binds infrastructure declarations and native identities while allowing new health observations', async () => {
+  const target = await fixture();
+  target.observedRecord.state.infrastructure = observedInfrastructure();
   const original = backendConfigurationDigest(target.observedRecord, target.observedRecord.registryDigest);
   const frozen = structuredClone(target.observedRecord);
   frozen.state.infrastructure!.state.services['database']!.healthCheck!.completedAt = '2026-01-01T00:00:05Z';

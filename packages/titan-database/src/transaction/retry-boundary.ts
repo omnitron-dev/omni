@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { detectDialect } from '@kysera/core';
 import { isSerializationError, withTransactionRetry as retry } from '@kysera/infra';
-import { Kysely, PostgresAdapter } from 'kysely';
+import { PostgresAdapter, type Transaction } from 'kysely';
 import type { RetryableTransactionSource, TransactionRetryOptions } from '@kysera/infra';
 
 // Share the boundary across copies of the package, as with transactionStorage.
@@ -31,6 +32,25 @@ export function joinedTransaction(trx: unknown): void {
   }
 }
 
+// Inspect only failed finalization. A consumer can supply its own copy of
+// Kysely. Its Transaction and PostgresAdapter have distinct constructors.
+function completingPostgres(trx: unknown): boolean {
+  if (!trx || typeof trx !== 'object') return false;
+  try {
+    const tx = trx as Transaction<unknown>;
+    if (tx.isTransaction !== true || typeof tx.getExecutor !== 'function') return false;
+    const { adapter } = tx.getExecutor();
+    if (adapter instanceof PostgresAdapter || adapter?.constructor?.name === 'PostgresAdapter') return true;
+    // Only probe plausible PostgreSQL adapters. Kysera defaults to postgres
+    // on an unknown dialect. Standard SQLite, MySQL and MSSQL fail this pair.
+    return adapter?.supportsTransactionalDdl === true && adapter.supportsReturning === true &&
+      detectDialect(tx) === 'postgres';
+  } catch {
+    // An unreadable transaction cannot authorize replay or mask the failure.
+    return true;
+  }
+}
+
 // Once the callback has succeeded, an error may also come from a log hook
 // or the release of an already committed connection. A code on an arbitrary
 // Error is insufficient here. Load the optional pg driver only on failure.
@@ -53,7 +73,7 @@ export function withTransactionRetry<TRX, T>(
   independentTransaction();
   const guard = { barriers: 0 };
   const eligible = options.shouldRetry ?? isSerializationError;
-  let completingPostgres = false;
+  let completed: TRX | undefined;
   let previous: { error: unknown } | undefined;
   const assertReplayable = () => {
     // A hook or a concurrent child may start independent work during backoff
@@ -63,15 +83,16 @@ export function withTransactionRetry<TRX, T>(
   return storage.run({ guard }, () => retry<TRX, T>({
     transaction() {
       assertReplayable();
-      completingPostgres = false;
       const builder = db.transaction();
       return {
         async execute<R>(callback: (trx: TRX) => Promise<R>) {
           try {
             return await builder.execute(callback);
           } catch (error) {
-            if (completingPostgres && !guard.barriers && !await postgresAbort(error)) guard.barriers++;
+            if (completingPostgres(completed) && !await postgresAbort(error)) guard.barriers++;
             throw error;
+          } finally {
+            completed = undefined;
           }
         },
       };
@@ -82,7 +103,7 @@ export function withTransactionRetry<TRX, T>(
     return storage.run(attempt, async () => {
       try {
         const result = await fn(trx);
-        completingPostgres = trx instanceof Kysely && trx.getExecutor().adapter instanceof PostgresAdapter;
+        completed = trx;
         return result;
       } finally {
         delete attempt.transaction;

@@ -1,5 +1,8 @@
 import { withTransactionRetry as kyseraRetry } from '@kysera/infra';
-import { Kysely, PostgresDialect, sql } from 'kysely';
+import {
+  DummyDriver, Kysely, MssqlAdapter, MssqlQueryCompiler, MysqlAdapter, MysqlQueryCompiler,
+  PostgresAdapter, PostgresDialect, sql, SqliteAdapter, SqliteQueryCompiler,
+} from 'kysely';
 import { DatabaseError, type Pool } from 'pg';
 import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { withTransactionRetry } from '../../src/index.js';
@@ -44,6 +47,68 @@ const write = (db: Kysely<unknown>) => sql`insert into audit values (1)`.execute
 const policy = { maxAttempts: 2, delayMs: 0 };
 
 describe('automatic replay across independent Titan transactions', () => {
+  it.each(['logger', 'bundled', 'abort'])('checks COMMIT on an independent Kysely copy (%s)', async kind => {
+    vi.resetModules();
+    // Vitest can externalize Kysely. Separate module URLs also force fresh
+    // constructor identities in the native ESM cache.
+    const entry = import.meta.resolve('kysely');
+    const other: Pick<typeof import('kysely'), 'Kysely'> = await import(
+      /* @vite-ignore */ new URL('./kysely.js?second-copy', entry).href
+    );
+    const dialect: Pick<typeof import('kysely'), 'PostgresAdapter'> = await import(
+      /* @vite-ignore */ new URL('./dialect/postgres/postgres-adapter.js?second-copy', entry).href
+    );
+    expect(other.Kysely).not.toBe(Kysely);
+    expect(dialect.PostgresAdapter).not.toBe(PostgresAdapter);
+    const a = session(kind === 'abort' ? { abort: conflict() } : undefined);
+    const error = Object.assign(new Error('logger failed'), { code: '40001' });
+    const pg = new PostgresDialect({ pool: a.pool });
+    class Bundled extends dialect.PostgresAdapter {}
+    pg.createAdapter = () => kind === 'bundled' ? new Bundled() : new dialect.PostgresAdapter();
+    const db = new other.Kysely<unknown>({
+      dialect: pg,
+      log(event) {
+        if (kind !== 'abort' && event.level === 'query' && event.query.sql === 'commit' && a.counts.committed === 1) throw error;
+      },
+    });
+    const onRetry = vi.fn();
+    const result = withTransactionRetry(db, tx => write(tx), { ...policy, onRetry });
+    if (kind === 'abort') {
+      await result;
+      expect(onRetry).toHaveBeenCalledTimes(1);
+      expect(a.counts).toEqual({ opened: 2, committed: 1, writes: 1, released: 2 });
+      return;
+    }
+    await expect(result).rejects.toBe(error);
+    expect(onRetry).not.toHaveBeenCalled();
+    expect(a.counts).toEqual({ opened: 1, committed: 1, writes: 1, released: 1 });
+  });
+
+  it.each([
+    [MysqlAdapter, MysqlQueryCompiler, { code: 'ER_LOCK_DEADLOCK' }],
+    [SqliteAdapter, SqliteQueryCompiler, { code: 'SQLITE_BUSY' }],
+    [MssqlAdapter, MssqlQueryCompiler, { number: 1205 }],
+  ] as const)('keeps Kysera retry classification for %s', async (Adapter, Compiler, code) => {
+    const driver = new DummyDriver();
+    const commit = vi.spyOn(driver, 'commitTransaction').mockRejectedValueOnce(Object.assign(Error('retry'), code));
+    const db = new Kysely<unknown>({ dialect: {
+      createDriver: () => driver,
+      createAdapter: () => new Adapter(),
+      createQueryCompiler: () => new Compiler(),
+      createIntrospector: () => { throw Error('not used'); },
+    } });
+    await withTransactionRetry(db, async () => undefined, policy);
+    expect(commit).toHaveBeenCalledTimes(2);
+  });
+
+  it('never probes transaction properties after a successful operation', async () => {
+    const read = vi.fn(() => { throw Error('unexpected access'); });
+    const transaction = Object.defineProperty({}, 'isTransaction', { get: read });
+    const source = { transaction: () => ({ execute: <T>(fn: (tx: object) => Promise<T>) => fn(transaction) }) };
+    await expect(withTransactionRetry(source, async () => 1, policy)).resolves.toBe(1);
+    expect(read).not.toHaveBeenCalled();
+  });
+
   it.each([
     Object.assign(new Error('log failed'), { code: '40001' }),
     new Error('wrapped after commit', { cause: conflict() }),

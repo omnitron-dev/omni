@@ -212,6 +212,9 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   private syncTimer?: NodeJS.Timeout;
   private accessCounts: Map<string, number> = new Map();
   private promotions?: Map<string, Promotion>;
+  // Only active mutations are tracked. Readers never wait for an L2 write.
+  private mutations?: Map<string, number>;
+  private clearing?: Set<(key: string) => boolean>;
   /**
    * Single-flight registry for `getOrSet` so concurrent callers
    * on the same key collapse to one factory invocation. Lazy —
@@ -395,7 +398,33 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     return value;
   }
 
-  private retainPromotion(key: string): Promotion {
+  private beginMutation(key: string): void {
+    const pending = (this.mutations ??= new Map<string, number>());
+    pending.set(key, (pending.get(key) ?? 0) + 1);
+    this.revokePromotion(key);
+  }
+
+  private finishMutation(key: string): void {
+    const pending = this.mutations!;
+    const count = pending.get(key)!;
+    if (count === 1) pending.delete(key);
+    else pending.set(key, count - 1);
+    // A getOrSet started between the local change and the remote ACK can
+    // finish for its original callers, but no later caller can join it.
+    this.inflight?.delete(key);
+  }
+
+  private changing(key: string): boolean {
+    if (this.mutations?.has(key)) return true;
+    if (this.writeStrategy === 'back' && this.writeBackBuffer.has(key)) return true;
+    if (this.clearing?.size) {
+      for (const matches of this.clearing) if (matches(key)) return true;
+    }
+    return false;
+  }
+
+  private retainPromotion(key: string): Promotion | undefined {
+    if (this.changing(key)) return undefined;
     const tokens = (this.promotions ??= new Map<string, Promotion>());
     let token = tokens.get(key);
     if (!token) {
@@ -430,6 +459,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   private async readL2(key: string, current?: () => boolean): Promise<T | undefined> {
     if (!this.autoPromote) return this.fetchL2(key);
     const token = this.retainPromotion(key);
+    if (!token) return this.fetchL2(key);
     try {
       return await this.fetchL2(key, token, current);
     } finally {
@@ -484,47 +514,51 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   }
 
   private async store(key: string, value: T, options?: ICacheSetOptions): Promise<void> {
-    this.revokePromotion(key);
-    const ttl = options?.ttl ?? this.defaultTtl;
+    this.beginMutation(key);
+    try {
+      const ttl = options?.ttl ?? this.defaultTtl;
 
-    // L1 is ALWAYS written unconditionally (skipL2 only affects L2)
-    await this.l1Cache.set(key, value, options);
+      // L1 is ALWAYS written unconditionally (skipL2 only affects L2)
+      await this.l1Cache.set(key, value, options);
 
-    if (!options?.skipL2) {
-      if (this.writeStrategy === 'through') {
-        // Write-through: write to L2 immediately, wrap in try/catch for resilience
-        // L1-leads policy: L1 is already written above; if L2 fails, L1 has the data
-        // and L2 will eventually be consistent on next write
-        try {
-          const serialized = this.serializer.serialize(value);
-          await this.l2Adapter.set(this.getL2Key(key), serialized, ttl);
-        } catch (err) {
-          // Issue 1: L2 failure should not crash the caller
-          this.l2Stats.evictions++; // Increment error counter for monitoring via stats
-          if (process.env['NODE_ENV'] !== 'test') {
-            console.warn(`[${this.name}] L2 write failed for key "${key}", L1-leads policy active:`, err);
+      if (!options?.skipL2) {
+        if (this.writeStrategy === 'through') {
+          // Write-through: write to L2 immediately, wrap in try/catch for resilience
+          // L1-leads policy: L1 is already written above; if L2 fails, L1 has the data
+          // and L2 will eventually be consistent on next write
+          try {
+            const serialized = this.serializer.serialize(value);
+            await this.l2Adapter.set(this.getL2Key(key), serialized, ttl);
+          } catch (err) {
+            // Issue 1: L2 failure should not crash the caller
+            this.l2Stats.evictions++; // Increment error counter for monitoring via stats
+            if (process.env['NODE_ENV'] !== 'test') {
+              console.warn(`[${this.name}] L2 write failed for key "${key}", L1-leads policy active:`, err);
+            }
+          }
+        } else {
+          this.writeBackBuffer.set(key, { value, ttl });
+        }
+
+        // Track L2 tags for invalidation
+        if (this.trackL2Tags && options?.tags) {
+          for (const tag of options.tags) {
+            if (!this.l2TagIndex.has(tag)) {
+              this.l2TagIndex.set(tag, new Set());
+            }
+            this.l2TagIndex.get(tag)!.add(key);
+          }
+          // Amortized cap enforcement at the growth site, mirroring
+          // the accessCounts pattern. The actual cleanup work runs
+          // only when crossing the cap; the steady-state cost is a
+          // single map-size compare per write that uses tags.
+          if (this.l2TagIndex.size > MultiTierCache.MAX_L2_TAG_ENTRIES) {
+            this.cleanupL2TagIndex();
           }
         }
-      } else {
-        this.writeBackBuffer.set(key, { value, ttl });
       }
-
-      // Track L2 tags for invalidation
-      if (this.trackL2Tags && options?.tags) {
-        for (const tag of options.tags) {
-          if (!this.l2TagIndex.has(tag)) {
-            this.l2TagIndex.set(tag, new Set());
-          }
-          this.l2TagIndex.get(tag)!.add(key);
-        }
-        // Amortized cap enforcement at the growth site, mirroring
-        // the accessCounts pattern. The actual cleanup work runs
-        // only when crossing the cap; the steady-state cost is a
-        // single map-size compare per write that uses tags.
-        if (this.l2TagIndex.size > MultiTierCache.MAX_L2_TAG_ENTRIES) {
-          this.cleanupL2TagIndex();
-        }
-      }
+    } finally {
+      this.finishMutation(key);
     }
   }
 
@@ -551,6 +585,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     // overhead on caches that never call getOrSet.
     const inflight = (this.inflight ??= new Map<string, Promise<T>>());
     return joinFlight(inflight, key, async current => {
+      const canFill = !this.changing(key);
       if (options?.tags?.length) {
         (this.inflightTags ??= new WeakMap()).set(inflight.get(key)!, options.tags);
       }
@@ -563,7 +598,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
         if (fresh !== undefined) return fresh;
       }
       const value = await factory();
-      if (current()) await this.trackWrite(this.store(key, value, options));
+      if (canFill && current()) await this.trackWrite(this.store(key, value, options));
       return value;
     });
   }
@@ -578,63 +613,101 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   }
   async delete(key: string): Promise<boolean> {
     this.inflight?.delete(key);
-    this.revokePromotion(key);
-    const l1Del = await this.l1Cache.delete(key);
-    let l2Del = false;
+    this.beginMutation(key);
     try {
-      l2Del = await this.l2Adapter.delete(this.getL2Key(key));
-    } catch {
-      // L2 failure during delete is non-critical
-    }
-    this.writeBackBuffer.delete(key);
-    // Clean up key from l2TagIndex
-    if (this.trackL2Tags) {
-      for (const [, keySet] of this.l2TagIndex) {
-        keySet.delete(key);
+      this.writeBackBuffer.delete(key);
+      const l1Del = await this.l1Cache.delete(key);
+      let l2Del = false;
+      try {
+        l2Del = await this.l2Adapter.delete(this.getL2Key(key));
+      } catch {
+        // L2 failure during delete is non-critical
       }
+      // Clean up key from l2TagIndex
+      if (this.trackL2Tags) {
+        for (const [, keySet] of this.l2TagIndex) {
+          keySet.delete(key);
+        }
+      }
+      await this.broadcast({ k: key });
+      return l1Del || l2Del;
+    } finally {
+      this.finishMutation(key);
     }
-    await this.broadcast({ k: key });
-    return l1Del || l2Del;
+  }
+
+  private clearMask(pattern?: string | RegExp): (key: string) => boolean {
+    if (!pattern) return () => true;
+    if (pattern instanceof RegExp) {
+      const re = new RegExp(pattern);
+      return key => {
+        re.lastIndex = 0;
+        return re.test(key);
+      };
+    }
+    // L1 accepts a regular expression string, L2 uses a glob.
+    const local = new RegExp(pattern);
+    const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+    const remote = new RegExp(`^${escaped}$`);
+    return key => local.test(key) || remote.test(key);
   }
 
   async clear(pattern?: string | RegExp): Promise<void> {
-    // L1 patterns and L2 glob matching can differ. Do not let any pending
-    // factory repopulate an entry this clear could remove in either tier.
-    this.inflight?.clear();
-    this.revokePromotions();
-    await this.l1Cache.clear(pattern);
+    const matches = this.clearMask(pattern);
+    const clearing = (this.clearing ??= new Set());
+    clearing.add(matches);
     try {
-      // For RegExp patterns, match L2 keys directly; for strings, use glob pattern
-      if (pattern instanceof RegExp) {
-        const allKeys = await this.l2Adapter.keys(this.keyPrefix + '*');
-        for (const k of allKeys) {
-          const shortKey = k.startsWith(this.keyPrefix) ? k.slice(this.keyPrefix.length) : k;
-          if (pattern.test(shortKey)) {
-            await this.l2Adapter.delete(k);
-          }
+      // L1 patterns and L2 glob matching can differ. Do not let any pending
+      // factory repopulate an entry this clear could remove in either tier.
+      // Drop only queued writes already present at the invalidation boundary.
+      // A slow flush must not discard a new write or an unrelated tag.
+      if (pattern) {
+        if (this.inflight?.size) {
+          for (const key of this.inflight.keys()) if (matches(key)) this.inflight.delete(key);
+        }
+        for (const key of this.writeBackBuffer.keys()) if (matches(key)) this.writeBackBuffer.delete(key);
+        for (const [tag, keys] of this.l2TagIndex) {
+          for (const key of keys) if (matches(key)) keys.delete(key);
+          if (!keys.size) this.l2TagIndex.delete(tag);
         }
       } else {
-        await this.l2Adapter.flush(this.keyPrefix + (pattern ?? '*'));
+        this.inflight?.clear();
+        this.writeBackBuffer.clear();
+        this.l2TagIndex.clear();
       }
-    } catch {
-      // L2 failure during clear is non-critical
+      this.revokePromotions();
+      await this.l1Cache.clear(pattern);
+      try {
+        // For RegExp patterns, match L2 keys directly; for strings, use glob pattern
+        if (pattern instanceof RegExp) {
+          const allKeys = await this.l2Adapter.keys(this.keyPrefix + '*');
+          for (const k of allKeys) {
+            const shortKey = k.startsWith(this.keyPrefix) ? k.slice(this.keyPrefix.length) : k;
+            if (matches(shortKey)) {
+              await this.l2Adapter.delete(k);
+            }
+          }
+        } else {
+          await this.l2Adapter.flush(this.keyPrefix + (pattern ?? '*'));
+        }
+      } catch {
+        // L2 failure during clear is non-critical
+      }
+      // A pattern is not carried: the subscriber clears its whole L1 rather
+      // than re-deriving which keys matched. Over-dropping costs a re-read;
+      // under-dropping is the defect this exists to close.
+      await this.broadcast({ c: true });
+    } finally {
+      clearing.delete(matches);
+      if (this.inflight?.size) {
+        for (const key of this.inflight.keys()) if (matches(key)) this.inflight.delete(key);
+      }
     }
-    this.writeBackBuffer.clear();
-    if (this.trackL2Tags) {
-      this.l2TagIndex.clear();
-    }
-    // A pattern is not carried: the subscriber clears its whole L1 rather
-    // than re-deriving which keys matched. Over-dropping costs a re-read;
-    // under-dropping is the defect this exists to close.
-    await this.broadcast({ c: true });
   }
 
   async invalidateByTags(tags: string[]): Promise<number> {
     this.forgetTaggedLoads(tags);
-    // Invalidate L1
-    const l1Count = await this.l1Cache.invalidateByTags(tags);
-
-    // Invalidate L2 using our tag index
+    // Fence the entire affected set before the first asynchronous L1 eviction.
     let l2Count = 0;
     const keysToDelete = new Set<string>();
     if (this.trackL2Tags) {
@@ -647,11 +720,19 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
           this.l2TagIndex.delete(tag);
         }
       }
+    }
 
-      // Delete from L2 adapter
+    for (const key of keysToDelete) {
+      this.inflight?.delete(key);
+      this.writeBackBuffer.delete(key);
+      this.beginMutation(key);
+    }
+    try {
+      let l1Count = await this.l1Cache.invalidateByTags(tags);
+      // A value already promoted out of L2 carries no tags. Evict it by
+      // the indexed key as well, before waiting for the remote adapter.
       for (const key of keysToDelete) {
-        this.inflight?.delete(key);
-        this.revokePromotion(key);
+        if (await this.l1Cache.delete(key)) l1Count++;
       }
       for (const key of keysToDelete) {
         let deleted = false;
@@ -667,19 +748,21 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
           keySet.delete(key);
         }
       }
+
+      // BOTH, and neither alone is enough.
+      //
+      // Tags do not survive the trip through L2: the store holds the serialised
+      // value and nothing else, so an entry another process PROMOTED out of L2
+      // sits in its L1 untagged, and a tag flush there finds nothing. The keys
+      // cover those. And the tags cover what that process wrote itself, which
+      // does carry them and may not be in this process's index at all — the
+      // index only knows what THIS process cached.
+      await this.broadcast({ t: tags, k: [...keysToDelete] });
+
+      return l1Count + l2Count;
+    } finally {
+      for (const key of keysToDelete) this.finishMutation(key);
     }
-
-    // BOTH, and neither alone is enough.
-    //
-    // Tags do not survive the trip through L2: the store holds the serialised
-    // value and nothing else, so an entry another process PROMOTED out of L2
-    // sits in its L1 untagged, and a tag flush there finds nothing. The keys
-    // cover those. And the tags cover what that process wrote itself, which
-    // does carry them and may not be in this process's index at all — the
-    // index only knows what THIS process cached.
-    await this.broadcast({ t: tags, k: [...keysToDelete] });
-
-    return l1Count + l2Count;
   }
 
   async getMany(keys: string[]): Promise<Map<string, T | undefined>> {
@@ -760,24 +843,28 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   }
 
   private async storeMany(entries: Map<string, T>, options?: ICacheSetOptions): Promise<void> {
-    if (this.inflight?.size || this.promotions?.size || this.accessCounts.size) {
-      for (const key of entries.keys()) {
-        this.inflight?.delete(key);
-        this.revokePromotion(key);
-      }
+    // The caller may reuse its map before the adapter responds.
+    const batch = new Map(entries);
+    for (const key of batch.keys()) {
+      this.inflight?.delete(key);
+      this.beginMutation(key);
     }
-    const ttl = options?.ttl ?? this.defaultTtl;
-    await this.l1Cache.setMany(entries, options);
-    if (this.writeStrategy === 'through') {
-      const l2Entries = new Map<string, Buffer | Uint8Array>();
-      for (const [key, value] of entries) {
-        l2Entries.set(this.getL2Key(key), this.serializer.serialize(value));
+    try {
+      const ttl = options?.ttl ?? this.defaultTtl;
+      await this.l1Cache.setMany(batch, options);
+      if (this.writeStrategy === 'through') {
+        const l2Entries = new Map<string, Buffer | Uint8Array>();
+        for (const [key, value] of batch) {
+          l2Entries.set(this.getL2Key(key), this.serializer.serialize(value));
+        }
+        await this.l2Adapter.mset(l2Entries, ttl);
+      } else {
+        for (const [key, value] of batch) {
+          this.writeBackBuffer.set(key, { value, ttl });
+        }
       }
-      await this.l2Adapter.mset(l2Entries, ttl);
-    } else {
-      for (const [key, value] of entries) {
-        this.writeBackBuffer.set(key, { value, ttl });
-      }
+    } finally {
+      for (const key of batch.keys()) this.finishMutation(key);
     }
   }
 
@@ -1030,7 +1117,10 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     // A failed batch remains retryable. A replacement, even with identical
     // value and TTL, belongs to a later batch and needs its own acknowledgement.
     for (const [key, entry] of snapshot) {
-      if (this.writeBackBuffer.get(key) === entry) this.writeBackBuffer.delete(key);
+      if (this.writeBackBuffer.get(key) === entry) {
+        this.writeBackBuffer.delete(key);
+        this.inflight?.delete(key);
+      }
     }
 
     // Issue 4: Clean up accessCounts for promoted keys during periodic sync

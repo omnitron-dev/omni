@@ -39,6 +39,7 @@ async function bundle(source, { app = false } = {}) {
   return {
     bytes: chunks.reduce((size, chunk) => size + Buffer.byteLength(chunk.code), 0),
     imports: [...new Set(chunks.flatMap((chunk) => chunk.imports))].sort(),
+    dynamicImports: [...new Set(chunks.flatMap((chunk) => chunk.dynamicImports))].sort(),
     assets: output.filter((item) => item.type === 'asset'),
     css: output.filter((item) => item.type === 'asset' && item.fileName.endsWith('.css')),
   };
@@ -81,9 +82,14 @@ try {
   assert.equal(typeof KnowledgeGraph, 'function');
   assert.equal(typeof ResearchComparison, 'function');
   const map = await bundle(`export { Map } from ${target('./components/map')};`);
-  assert.ok(map.imports.includes('maplibre-gl'), 'Selected map engine was removed');
-  assert.ok(map.imports.includes('pmtiles'), 'Selected map protocol was removed');
   const mapApp = await bundle(`export { MapPointPicker } from ${target('./components/map')};`, { app: true });
+  // Both the library and the app must retain the default engine without loading it before mount.
+  for (const [name, result] of [['Map', map], ['MapPointPicker', mapApp]]) {
+    for (const peer of ['maplibre-gl', 'pmtiles']) {
+      assert.ok(!result.imports.includes(peer), name + ' imports ' + peer + ' eagerly');
+      assert.ok(result.dynamicImports.includes(peer), name + ' lost the dynamic import of ' + peer);
+    }
+  }
   const engineWorker = await readFile(new URL(import.meta.resolve('maplibre-gl/dist/maplibre-gl-worker.mjs')));
   assert.ok(mapApp.assets.some(asset => asset.fileName.endsWith('.mjs') && Buffer.from(asset.source).equals(engineWorker)),
     'Map consumers must emit the complete module worker from the installed engine');

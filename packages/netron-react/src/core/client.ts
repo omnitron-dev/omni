@@ -85,8 +85,8 @@ export class NetronReactClient {
       const owner = new WeakRef(this);
       const stop = watchAuthScope(this.authClient, () => {
         const client = owner.deref();
-        if (!client) return stop();
-        client.resetQueryScope();
+        if (client) client.resetQueryScope();
+        else stop();
       });
     }
   }

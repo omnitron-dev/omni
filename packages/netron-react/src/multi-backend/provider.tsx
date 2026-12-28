@@ -79,7 +79,10 @@ export function MultiBackendProvider<T extends BackendSchema = BackendSchema>({
   }));
   // Transport connections belong to the client. A new cache scope must not
   // create a second connection or abandon an already pending connection.
-  const pendingConnections = useMemo(() => new Map<string, Promise<void>>(), [client]);
+  const { pendingConnections } = useMemo(() => ({
+    client,
+    pendingConnections: new Map<string, Promise<void>>(),
+  }), [client]);
   const activeClient = useRef<typeof client | null>(client);
   const activeEngine = useRef<MultiBackendQueryEngine<T> | null>(null);
   const reportConnected = useCommittedCallback((name: string) => onConnect?.(name));
@@ -96,11 +99,13 @@ export function MultiBackendProvider<T extends BackendSchema = BackendSchema>({
   const snapshot = useCallback(() => client.getQueryScopeRevision?.() ?? 0, [client]);
   const revision = useSyncExternalStore(subscribe, snapshot, snapshot);
   const [manualRevision, setManualRevision] = useState(0);
-  const engine = useMemo(() => {
+  // Cache ownership is narrower than transport ownership. Even when the
+  // client stays connected, each access or reset revision owns a fresh engine.
+  const { engine } = useMemo(() => {
     const current = new MultiBackendQueryEngine<T>(client, cacheConfig, () => {
       if (activeEngine.current === current) setManualRevision(previous => previous + 1);
     });
-    return current;
+    return { cacheScope, revision, manualRevision, engine: current };
   }, [client, cacheConfig, cacheScope, revision, manualRevision]);
 
   useCommitEffect(() => {

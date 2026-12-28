@@ -1540,6 +1540,17 @@ Changing an SDK selection retains the affected dependency directories, generated
 
 `sdk status` reports whether the installed SDK build is current and whether the consumer's package manifests or effective pnpm settings have changed. In JSON, `consumerProfileChanged` is `true` for a changed profile and `null` for an older selection that never recorded its inputs. A project can need a rebind while its installed build and distribution lock are both current.
 
+For a confirmed registry installation, a reviewed local update can attest a new clean consumer
+revision on the same SDK after a separate retained stop and working-tree start. Check the
+stack's `registrySdk` in the prepared plan. It binds the project commit and tree, retained
+stop, original SDK review and transition, distribution lock, release, framework and inputs.
+The local update rechecks them before shutdown and startup, then compares the target owner's
+observations with the plan. Only an accepted target with matching generations, watches and
+live health can supply `refresh.evidence.registrySdk` to `sdk status --stack`.
+This is a new baseline for inspection. The intervening start remains unverified.
+An aborted plan, rollback, plain stop/start or changed checkout cannot issue this evidence.
+SDK selection, recovery, reconciliation and migration use their original authorization rules.
+
 Before stopping any consumers, check the exact SDK checkout that the next `sdk dev --no-watch` or reviewed `--start-stopped` will use.
 
 ```sh

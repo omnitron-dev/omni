@@ -1760,7 +1760,7 @@ function reviewedStack(stacks, target) {
   return matches.length === 1 ? matches[0] : null;
 }
 
-function runtimeChain(attempt, receipt, history) {
+function runtimeChain(attempt, receipt, history, binding) {
   const { target, digest, generations } = attempt;
   const initial = new Map(generations), chain = [], owners = new Set();
   if (receipt?.phase !== 'accepted' || !initial.size || initial.size !== generations.length) return null;
@@ -1803,6 +1803,17 @@ function runtimeChain(attempt, receipt, history) {
           !isDeepStrictEqual(new Map(after.apps.map(a => [a.handleKey, a.generation])),
             new Map(reviewedStack(next.plan.stacks, target).apps.map(a => [a.handleKey, a.generation])))) return null;
     }
+    // A reviewed cold restart can establish a new read-only baseline. Its
+    // project snapshot must be present in both the plan and target acceptance.
+    // Never splice an unobserved stop into the original installation history.
+    if (prior.registrySdk || after.registrySdk || binding) {
+      if (!binding || rollback || current !== receipt || !prior.registrySdk ||
+          after.apps.some(app => initial.get(app.handleKey) === app.generation) ||
+          !isDeepStrictEqual(prior.registrySdk, binding) || !isDeepStrictEqual(after.registrySdk, binding) ||
+          new Set([...previous.values(), ...after.apps.map(a => a.generation)]).size !== 2 * initial.size ||
+          prior.preservationRenewal || !plan.configuration?.sha256) return null;
+      return [current];
+    }
     chain.push(current);
     if (prior.apps.every(a => initial.get(a.handleKey) === a.generation)) return chain;
     const links = history.filter(r => r.acceptance?.ownerId === before.ownerId);
@@ -1811,14 +1822,14 @@ function runtimeChain(attempt, receipt, history) {
   }
 }
 
-export function acceptsRuntimeLaunch({ attempt, receipt, history, status, live }) {
+export function acceptsRuntimeLaunch({ attempt, receipt, history, status, live, binding }) {
   try {
     const { target, launch } = attempt;
     const { execution, apps } = status;
     const startup = execution.consoleStartup;
     if (attempt.protocol !== 1 || attempt.mode !== 'registry' || attempt.state !== 'confirmed' ||
         !target.workingTree || target.infrastructure !== 'preserve' || attempt.stopIntent ||
-        !runtimeChain(attempt, receipt, history) ||
+        !runtimeChain(attempt, receipt, history, binding) ||
         execution.mode !== 'resident' || execution.phase !== 'active' || execution.connection?.status !== 'connected' ||
         execution.supervision?.type !== 'independent' || execution.recovery?.status !== 'ready' ||
         execution.owner?.id !== receipt.acceptance.ownerId || !Number.isSafeInteger(execution.epoch) || execution.epoch < 1 ||
@@ -1830,7 +1841,9 @@ export function acceptsRuntimeLaunch({ attempt, receipt, history, status, live }
           build?.commit !== receipt.plan.target.commit || build.dirty !== false)) return false;
     const accepted = reviewedStack(receipt.acceptance.stacks, target);
     const generations = new Map(accepted.apps.map(a => [a.handleKey, a.generation]));
-    assertLaunchedStack(live, { ...launch, applications: new Map(launch.applications), generations });
+    if (binding && (!matchesRegistryAnchor(attempt, binding, retainedStopId(live.stopOperation)) ||
+        reviewedStack(receipt.plan.stacks, target)?.path !== attempt.profile.root)) return false;
+    assertLaunchedStack(live, { ...launch, stop: binding?.stop ?? launch.stop, applications: new Map(launch.applications), generations });
     const prefix = launch.scope.project + '/' + launch.scope.stack + '/';
     const processes = apps.filter(a => a.name.startsWith(prefix));
     const byName = new Map(processes.map(a => [a.name, a]));
@@ -1844,12 +1857,16 @@ export function acceptsRuntimeLaunch({ attempt, receipt, history, status, live }
   } catch { return false; }
 }
 
-async function runtimeLaunchEvidence(root, attempt, live, client, previous) {
+async function runtimeLaunchEvidence(root, attempt, live, client, previous, installed) {
   const { readRuntimeUpdateReceipt } = await import('../dist/daemon/runtime-update.js');
   const home = path.resolve(process.env.OMNITRON_HOME ?? path.join(os.homedir(), '.omnitron'));
   const directory = path.join(home, 'runtime/local-updates');
   const receipt = await readRuntimeUpdateReceipt(directory);
   if (receipt?.phase !== 'accepted' || receipt.plan.instance !== home) return null;
+  const planned = reviewedStack(receipt.plan.stacks, attempt.target);
+  const binding = planned?.registrySdk
+    ? await registryAnchor(root, attempt, installed, retainedStopId(live.stopOperation)) : undefined;
+  if (!binding && installed.projectCommit !== attempt.distribution.revision) return null;
   const history = [];
   if (previous) {
     for (const digest of previous.updates.slice(0, -1)) {
@@ -1857,7 +1874,7 @@ async function runtimeLaunchEvidence(root, attempt, live, client, previous) {
       if (!prior) return null;
       history.push(prior);
     }
-  } else if (!runtimeChain(attempt, receipt, history)) {
+  } else if (!binding && !runtimeChain(attempt, receipt, history)) {
     for (const file of await fs.readdir(directory)) {
       if (!/^[a-f0-9]{64}\.json$/.test(file) || file === receipt.digest + '.json') continue;
       const prior = await readRuntimeUpdateReceipt(directory, file.slice(0, -5));
@@ -1865,8 +1882,8 @@ async function runtimeLaunchEvidence(root, attempt, live, client, previous) {
     }
   }
   const status = await client.status();
-  if (!acceptsRuntimeLaunch({ attempt, receipt, history, status, live })) return null;
-  const chain = runtimeChain(attempt, receipt, history);
+  if (!acceptsRuntimeLaunch({ attempt, receipt, history, status, live, binding })) return null;
+  const chain = runtimeChain(attempt, receipt, history, binding);
   for (const link of chain) {
     if (await fs.realpath(reviewedStack(link.plan.stacks, attempt.target).path) !== root) return null;
   }
@@ -1879,32 +1896,105 @@ async function runtimeLaunchEvidence(root, attempt, live, client, previous) {
         receipt.acceptance.watches.filter(w => generations.has(w.name))) ||
       !isDeepStrictEqual(receipt, await readRuntimeUpdateReceipt(directory))) return null;
   return { kind: 'local-sync', ownerId: receipt.acceptance.ownerId, epoch: status.execution.epoch,
+    ...(binding && { registrySdk: binding }),
     chainSha256: sha256(JSON.stringify(chain)),
     updates: chain.map(r => r.digest).reverse() };
 }
 
-async function verifyDistributionAcceptance(root, attempt, launch, service, signal, confirmHealth, statusClient) {
-  const { waitForStackHealth } = await import('../dist/commands/stack-readiness.js');
-  const { project, stack } = attempt.target;
+async function verifyDistributionFiles(root, attempt, launch, signal, allowReviewedRevision) {
   const expected = attempt.distribution;
   const transition = await sdkTransitionStatus(root);
   assertDistributionReceipt(root, transition, attempt, launch);
   const installed = await inspectSdkBindings(root, undefined, { registryArtifacts: expected.release?.directory });
   if (installed.mode !== attempt.mode || !isDeepStrictEqual(installed.release, expected.release) ||
-      installed.projectCommit !== expected.revision ||
+      (!allowReviewedRevision && installed.projectCommit !== expected.revision) ||
       installed.frameworkCommit !== expected.framework || installed.verifiedImports !== expected.imports ||
       lockIdentity(await distributionLock(root)) !== expected.lock || await consumerInputDigest(root, await inventory(root)) !== expected.inputs)
     throw Error('Vendored distribution differs from the acknowledged start');
   await verifySdkInstallation(root, transition.id, signal);
-  await verifyDistributionCheckout(root, expected.revision);
+  await verifyDistributionCheckout(root, installed.projectCommit);
   await verifyDistributionCheckout(transition.source, attempt.previousRevision);
+  return installed;
+}
+
+export function retainedStopId(stop) {
+  if (stop?.phase !== 'stopped' || stop.intentCommitted !== true || stop.keepInfrastructure !== true ||
+      stop.error !== undefined || ![stop.startedAt, stop.completedAt, stop.supersededAt].every(value =>
+        typeof value === 'string' && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value)) return undefined;
+  return stop.startedAt <= stop.completedAt && stop.completedAt <= stop.supersededAt &&
+    Date.parse(stop.supersededAt) <= Date.now() ? stop.id : undefined;
+}
+
+function matchesRegistryAnchor(attempt, anchor, stop) {
+  return anchor.protocol === 1 && anchor.transition === attempt.transition && anchor.review === attempt.review &&
+    anchor.lock === attempt.distribution.lock && anchor.framework === attempt.distribution.framework &&
+    anchor.inputs === attempt.distribution.inputs && anchor.imports === attempt.distribution.imports &&
+    anchor.release === attempt.distribution.release.sha256 && anchor.imports > 0 &&
+    [anchor.review, anchor.lock, anchor.inputs, anchor.release, anchor.attemptSha256].every(h => /^[a-f0-9]{64}$/.test(h)) &&
+    [anchor.framework, anchor.revision, anchor.tree].every(h => /^[a-f0-9]{40}$/.test(h)) &&
+    anchor.attemptSha256 === sha256(JSON.stringify(attempt)) &&
+    anchor.stop === stop && typeof stop === 'string' && stop.length > 0;
+}
+
+async function registryAnchor(root, attempt, installed, stop) {
+  const revision = installed.projectCommit;
+  if (!/^[a-f0-9]{40}$/.test(revision)) throw Error('Registry SDK review requires a Git commit');
+  const { stdout } = await exec('git', ['--no-replace-objects', 'rev-parse', '--verify', revision + '^{tree}'], { cwd: root });
+  const anchor = { protocol: 1, revision, tree: stdout.trim(), stop,
+    transition: attempt.transition, review: attempt.review, attemptSha256: sha256(JSON.stringify(attempt)),
+    lock: attempt.distribution.lock, inputs: attempt.distribution.inputs, release: installed.release?.sha256,
+    framework: installed.frameworkCommit, imports: installed.verifiedImports };
+  if (!matchesRegistryAnchor(attempt, anchor, stop)) throw Error('Registry SDK or retained stop is not eligible for local review');
+  await verifyDistributionCheckout(root, revision);
+  return anchor;
+}
+
+/** Only a new, fully reviewed local update can endorse the current checkout.
+ * This never changes installation receipts or authorizes a consumer mutation. */
+export async function inspectRuntimeRegistrySdk(root, target, stop) {
+  // A released launch leaves the historical attempt on disk. Only a current
+  // selection with a live launch can make that attempt authoritative.
+  const selection = await sdkTransitionStatus(root);
+  if (selection && !sdkTransitionSettled(selection.phase)) throw Error('SDK transition is unfinished');
+  if (!selection?.launch || selection.launch.target.stack !== target.stack) return undefined;
+  if (selection.phase !== 'committed' || await profileStatus(root))
+    throw Error('Active SDK selection conflicts with the launch receipt');
+  const record = await startAttempt(root, target.stack);
+  const { attempt, scope } = record;
+  if (!isDistributionAttempt(attempt) || attempt.transition !== selection.id)
+    throw Error('Active SDK launch has no matching distribution attempt');
+  const launch = acknowledgedLaunch(root, target.stack, scope, attempt);
+  assertDistributionReceipt(root, selection, attempt, launch);
+  if (attempt.mode !== 'registry') return undefined;
+  const applications = new Map(target.apps.map(app => [app.handleKey, app.name]));
+  if (attempt.state !== 'confirmed' || target.project !== attempt.target.project ||
+      !isDeepStrictEqual(target.runtimeScope, launch.scope) ||
+      target.startReview !== attempt.digest || target.infrastructureReview !== attempt.digest ||
+      target.selection?.kind !== 'working-tree' || target.savedSelection?.kind !== 'unreported' ||
+      target.infrastructureMode !== 'preserve' || target.preservationRenewal ||
+      applications.size !== target.apps.length || applications.size !== launch.applications.size ||
+      [...launch.applications].some(([key, [name]]) => applications.get(key) !== name) ||
+      await fs.realpath(root) !== root) throw Error('Registry SDK launch does not match the reviewed stack');
+  await assertSourceAvailable(attempt.profile.source);
+  const installed = await verifyDistributionFiles(root, attempt, launch, undefined, true);
+  const anchor = await registryAnchor(root, attempt, installed, stop);
+  assertDistributionReceipt(root, await sdkTransitionStatus(root), attempt, launch);
+  if ((await startAttempt(root, target.stack)).sha256 !== record.sha256) throw Error('Registry SDK evidence changed during local review');
+  return anchor;
+}
+
+async function verifyDistributionAcceptance(root, attempt, launch, service, signal, confirmHealth, statusClient) {
+  const { waitForStackHealth } = await import('../dist/commands/stack-readiness.js');
+  const { project, stack } = attempt.target;
+  const installed = await verifyDistributionFiles(root, attempt, launch, signal, Boolean(statusClient));
   await verifyLaunchReview(service, attempt.target, attempt.digest);
   let evidence, original = false;
   const current = confirmHealth ? await confirmHealth() : await waitForStackHealth(async () => {
     signal?.throwIfAborted();
     const info = await service.getStack({ project, stack });
-    if (statusClient && info.apps.some(a => launch.generations.get(a.handleKey) !== a.generation)) {
-      const proof = await runtimeLaunchEvidence(root, attempt, info, statusClient, evidence);
+    if (statusClient && (installed.projectCommit !== attempt.distribution.revision ||
+        info.apps.some(a => launch.generations.get(a.handleKey) !== a.generation))) {
+      const proof = await runtimeLaunchEvidence(root, attempt, info, statusClient, evidence, installed);
       if (original || !proof || evidence && !isDeepStrictEqual(evidence, proof))
         throw Error('The accepted local update does not prove the current SDK generations');
       evidence = proof;
@@ -1915,6 +2005,7 @@ async function verifyDistributionAcceptance(root, attempt, launch, service, sign
     }
     return info;
   }, 90_000, () => {});
+  if (evidence?.registrySdk) await verifyDistributionCheckout(root, installed.projectCommit);
   assertDistributionReceipt(root, await sdkTransitionStatus(root), attempt, launch);
   return { current, installed, evidence };
 }

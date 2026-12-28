@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
@@ -272,6 +273,52 @@ test('an in-flight operation must be clear before a review can stop the private 
   await assert.rejects(runRuntimeUpdate({ ...config, operation: 'apply', digest }), /omitted required activity counters: backupOperations$/);
   blockers.backupOperations = 0;
   assert.equal((await runRuntimeUpdate({ ...config, operation: 'prepare' })).digest, digest);
+});
+
+test('only a current SDK launch can require registry evidence from historical attempts', async t => {
+  const { inspectRuntimeRegistrySdk } = await import('../../bin/sdk.js');
+  const root = await fs.realpath(await privateInstance(t));
+  const sourceRoot = path.join(root, 'old'), id = randomUUID(), snapshot = path.join(root, 'sdk-transitions', id);
+  const state = path.join(root, '.omnitron', 'dev-sdk'), target = { project: 'sample', stack: 'dev' };
+  for (const dir of [snapshot, state]) await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+  const write = (file, data) => fs.writeFile(file, JSON.stringify(data), { mode: 0o600 });
+  const proof = { schema: 1, root, source: sourceRoot, id, roots: [{ path: root }, { path: sourceRoot }], entries: [], guards: [] };
+  await write(path.join(snapshot, 'proof.json'), proof);
+  const transition = { schema: 1, root, id, cache: root, snapshot, source: sourceRoot, phase: 'committed',
+    proof: createHash('sha256').update(JSON.stringify(proof)).digest('hex') };
+  const journal = path.join(state, 'transition.json');
+  await write(path.join(state, 'start-attempts.json'), { 'sample/dev': { mode: 'registry', transition: randomUUID() } });
+  await write(journal, transition);
+  assert.equal(await inspectRuntimeRegistrySdk(root, target), undefined);
+  await write(path.join(state, 'active.json'), { schema: 1, root, source: sourceRoot });
+  assert.equal(await inspectRuntimeRegistrySdk(root, target), undefined);
+  await write(journal, { ...transition, launch: { target } });
+  await assert.rejects(inspectRuntimeRegistrySdk(root, target), /conflicts with the launch/);
+  await fs.unlink(path.join(state, 'active.json'));
+  await assert.rejects(inspectRuntimeRegistrySdk(root, target), /no matching distribution/);
+  await write(journal, { ...transition, phase: 'mutating' });
+  await assert.rejects(inspectRuntimeRegistrySdk(root, target), /unfinished/);
+});
+
+test('registry review rejects degraded apps and recovery rechecks the checkout before recording any launch', { skip: !native }, async t => {
+  const directory = await privateInstance(t);
+  const plan = planFor(directory, { pid: process.pid, generation: 'fixture-owner' });
+  const app = { handleKey: 'sample/dev/worker', status: 'online', health: 'degraded', generation: 'first', pid: process.pid };
+  plan.stacks.push({ project: 'sample', stack: 'dev', registrySdk: { protocol: 1 }, apps: [app] });
+  let checks = 0;
+  const actions = { async prepare() { return plan; }, async canRestore() { return true; },
+    async validateRestore() { if (++checks > 1) throw Error('Registry SDK drift'); },
+    async start() { assert.fail('must not start a changed checkout'); } };
+  await assert.rejects(runRuntimeUpdate({ actions, directory, operation: 'prepare' }), /healthy online generations/);
+  app.health = 'healthy';
+  const prepared = await runRuntimeUpdate({ actions, directory, operation: 'prepare' });
+  await fs.writeFile(path.join(directory, 'current.json'), JSON.stringify({ ...prepared, phase: 'failed',
+    updatedAt: new Date().toISOString() }), { mode: 0o600 });
+  await assert.rejects(runRuntimeUpdate({ actions, directory, operation: 'recover', digest: prepared.digest }), /Registry SDK drift/);
+  const receipt = await readRuntimeUpdateReceipt(directory);
+  assert.equal(receipt.phase, 'recovery-required');
+  assert.equal(receipt.restoreAttempted, undefined);
+  assert.equal(receipt.acceptance, undefined);
 });
 
 test('recovery checks an older cold controller before any candidate retirement or new start', { skip: !native }, async t => {

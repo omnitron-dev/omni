@@ -468,7 +468,23 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
   const inventory = async (status: RuntimeUpdateStatusObservation, observation?: RuntimeObservation) => {
     const projects = await observeCall<RuntimeUpdateProjectObservation>(['project', 'list'], observation);
     if (projects?.online !== true) throw Error('A live project catalogue is required');
-    return localStackInventory(projects, projects.projects.length ? await observeCall<RuntimeUpdateStackObservation[]>(['stack', 'list'], observation) : [], status);
+    const rows = projects.projects.length ? await observeCall<RuntimeUpdateStackObservation[]>(['stack', 'list'], observation) : [];
+    const stacks = localStackInventory(projects, rows, status);
+    const stopFor = (target: RuntimeUpdateStack) => rows.find(row => row.project === target.project)
+      ?.stacks.find(stack => stack.name === target.stack)?.stopOperation;
+    return { ...stacks, stopFor };
+  };
+  const checkRegistry = async (plan: RuntimeUpdatePlan, live?: Awaited<ReturnType<typeof inventory>>) => {
+    for (const stack of plan.stacks) {
+      if (!stack.registrySdk) continue;
+      const { inspectRuntimeRegistrySdk, retainedStopId } = await import('../../bin/sdk.js');
+      // Between retirement and startup only the approved stop ID is available.
+      // The new owner must independently confirm it again before acceptance.
+      const stop = live ? retainedStopId(live.stopFor(stack)) : stack.registrySdk.stop;
+      const measured = await inspectRuntimeRegistrySdk(stack.path, stack, stop);
+      if (!isDeepStrictEqual(stack.registrySdk, measured))
+        throw Error('Registry SDK evidence changed for ' + projectKey(stack));
+    }
   };
   const watches = async (stacks: RuntimeUpdateStack[], observation?: RuntimeObservation) => {
     const client = createDaemonClient(undefined, observation?.remaining());
@@ -652,13 +668,17 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
           const current = now.apps.find(v => v.handleKey === app.handleKey);
           if (current?.status !== 'online' || !current.generation || current.generation === app.generation)
             throw new RuntimeObservationPending('applications', 'Waiting for a verified new generation of ' + app.handleKey);
+          if (prior.registrySdk && current.health !== 'healthy')
+            throw new RuntimeObservationPending('health', 'Waiting for a healthy registry SDK generation of ' + app.handleKey);
           if ((app.release && !isDeepStrictEqual(current.release, app.release)) || (prior.selection.kind === 'release' &&
               (current.release?.id !== prior.selection.id || current.release?.manifestSha256 !== prior.selection.manifestSha256)))
             throw new RuntimeObservationConflict('Running release differs from the plan: ' + app.handleKey);
           const regression = runtimeUpdateHealthRegression(app, current);
           if (regression) throw new RuntimeObservationPending('health', regression);
         }
-        return { project: now.project, stack: now.stack, selection: prior.selection, apps: now.apps.map(({ handleKey, generation, health, release }) => ({ handleKey, generation, health, release })) };
+        return { project: now.project, stack: now.stack, selection: prior.selection,
+          ...(target && prior.registrySdk && { registrySdk: prior.registrySdk }),
+          apps: now.apps.map(({ handleKey, generation, health, release }) => ({ handleKey, generation, health, release })) };
       });
       const watching = await watches(stacks.targets, observation);
       if (!isDeepStrictEqual(watching, plan.watches)) throw new RuntimeObservationConflict('The development stack has not restored its original source watches');
@@ -684,6 +704,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       observation?.remaining();
       const retained = await listManagedContainers({ orThrow: true, checkNames: new Set(plan.infrastructure.containers.map(container => container.name)) });
       assertRetainedRuntimeInfrastructure(plan.infrastructure, actual, retained);
+      await checkRegistry(plan, stacks);
       observation?.remaining();
       return { backend: roles.backend, owner: roles.owner, guardian: roles.guardian, ownerId: roles.ownerId, console: web, stacks: results, watches: watching };
     };
@@ -768,10 +789,15 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
         if (!retained?.review.digest || retained.path !== stack.path) throw Error('Retained stack review is incomplete');
         const selection: RuntimeUpdateSelection = retained.selection ? { kind: 'release', ...retained.selection } : { kind: 'working-tree' };
         const renewal = renewals.get(projectKey(stack.runtimeScope));
-        const target = { ...stack, savedSelection: stack.selection, selection, startReview: retained.review.digest,
+        const target: ReviewedRuntimeUpdateStack = { ...stack, savedSelection: stack.selection, selection, startReview: retained.review.digest,
           ...(renewal && { preservationRenewal: renewal }) };
         if (renewal) assertRenewalAuthority(target, target.startReview, renewal, infrastructure);
         else assertReviewedBoot(stack, target.startReview, protocol);
+        if (protocol === 1 && !renewal && selection.kind === 'working-tree' && stack.infrastructureMode === 'preserve') {
+          const { inspectRuntimeRegistrySdk, retainedStopId } = await import('../../bin/sdk.js');
+          const proof = await inspectRuntimeRegistrySdk(stack.path, target, retainedStopId(stacks.stopFor(stack)));
+          if (proof) target.registrySdk = proof;
+        }
         targets.push(target);
       }
       const watching = await watches(stacks.targets);
@@ -819,6 +845,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       await selected.releaseCanonical();
     },
     async admit(plan, planDigest) {
+      await checkRegistry(plan);
       if (!plan.configuration) throw Error('Runtime update admission requires retained next-start intent');
       const web = await consoleState(undefined, Boolean(plan.consolePublication));
       if (web.artifact !== plan.before.console || web.commit !== plan.before.consoleCommit || !isDeepStrictEqual(web.publication, plan.consolePublication))
@@ -871,8 +898,9 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
         if (!isDeepStrictEqual(infra, plan.infrastructure)) throw Error('Cold-start infrastructure changed before shutdown');
       }
       const status = await call<RuntimeUpdateStatusObservation>(['status']);
-      if (plan?.stacks.some(stack => stack.preservationRenewal)) {
+      if (plan?.stacks.some(stack => stack.preservationRenewal || stack.registrySdk)) {
         const observed = await inventory(status);
+        await checkRegistry(plan, observed);
         for (const prior of plan.stacks.filter(stack => stack.preservationRenewal)) {
           const current = observed.targets.find(item => projectKey(item) === projectKey(prior));
           if (!current?.enabled || current.infrastructureMode !== 'preserve' || current.infrastructureReview !== prior.infrastructureReview ||
@@ -902,6 +930,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
     assertStopped: previous => observeRuntimeUntil(() => stopped(previous), 90_000, 'Clean shutdown could not be confirmed', 2000, progress),
     async canRestore(previous) { try { await stopped(previous); return true; } catch { return false; } },
     async validateRestore(plan) {
+      await checkRegistry(plan);
       const starter = plan.configuration ? plan.target.artifact : plan.before.backend;
       await checkRestorationJournals(plan);
       const retained = reviewedRuntimeConsole(plan, 'previous');
@@ -938,6 +967,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
     async start(destination, plan, restoration) {
       assertLocalServiceTargets(await readManagedRuntime(home));
       const restoring = !('artifact' in destination);
+      await checkRegistry(plan);
       if (restoring && plan.configuration && !restoration) throw Error('Runtime restoration requires its durable receipt');
       const backend = 'artifact' in destination ? destination.artifact : plan.configuration ? plan.target.artifact : destination.backend;
       const owner = 'artifact' in destination ? destination.artifact : destination.owner;

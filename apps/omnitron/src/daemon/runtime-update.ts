@@ -31,6 +31,31 @@ export function runtimeUpdateHealthRegression(previous: Pick<RuntimeUpdateApplic
   return undefined;
 }
 
+/** Reusing an accepted update requires the same live processes, not just the
+ * same source inputs. Always compare against the post-start generations. */
+export function sameRegistryGenerations(plan: RuntimeUpdatePlan, accepted?: RuntimeUpdateAcceptance, observed?: RuntimeUpdateAcceptance): boolean {
+  return plan.stacks.every(stack => {
+    if (!stack.registrySdk) return true;
+    const rows = accepted?.stacks.filter(s => s.project === stack.project && s.stack === stack.stack);
+    const live = observed?.stacks.filter(s => s.project === stack.project && s.stack === stack.stack) ?? [stack];
+    if (rows?.length !== 1 || live.length !== 1 || (observed ? observed.ownerId : plan.before.ownerId) !== accepted?.ownerId ||
+        !isDeepStrictEqual(stack.registrySdk, live[0]!.registrySdk) ||
+        !isDeepStrictEqual(stack.registrySdk, rows[0]!.registrySdk)) return false;
+    const current = new Map(live[0]!.apps.map(app => [app.handleKey, app.generation]));
+    const apps = rows[0]!.apps;
+    return current.size > 0 && current.size === stack.apps.length && current.size === live[0]!.apps.length &&
+      stack.apps.every(a => current.has(a.handleKey)) && live[0]!.apps.every(a => a.health === 'healthy') && current.size === apps.length &&
+      new Set(apps.map(a => a.handleKey)).size === apps.length &&
+      apps.every(a => a.generation && current.get(a.handleKey) === a.generation && a.health === 'healthy');
+  });
+}
+
+function confirmedReceipt(record: RuntimeUpdateReceipt, current: RuntimeUpdateAcceptance) {
+  if (!sameRegistryGenerations(record.plan, record.acceptance, current))
+    throw Error('Registry SDK owner or generations changed since acceptance');
+  return record;
+}
+
 function retainReviewedHealth(observed: RuntimeUpdatePlan, reviewed: RuntimeUpdatePlan,
   preflightHealth: NonNullable<RuntimeUpdateReceipt['preflightHealth']>): RuntimeUpdatePlan {
   return { ...observed, stacks: observed.stacks.map(stack => {
@@ -283,6 +308,7 @@ export async function runRuntimeUpdate({ actions, directory, operation, digest: 
           await actions.withRollbackAdmission(plan, live, stop);
           await actions.assertStopped(live);
         }
+        if (plan.stacks.some(stack => stack.registrySdk)) await actions.validateRestore(plan);
         if (plan.consolePublication) await actions.retireConsole(plan, 'previous');
         await save('restoring', { restoreAttempted: true });
         await actions.start(plan.before, plan, restoration);
@@ -307,7 +333,7 @@ export async function runRuntimeUpdate({ actions, directory, operation, digest: 
       // Observation cannot stop, start, release admission or replay a failed
       // action. Accept only the exact serving roles, stacks and infrastructure.
       const acceptance = await actions.accept(record.plan, 'target', true);
-      if (record.phase === 'accepted') return record;
+      if (record.phase === 'accepted') return confirmedReceipt(record, acceptance);
       delete record.recoveryError;
       return save('accepted', { acceptance });
     }
@@ -349,8 +375,7 @@ export async function runRuntimeUpdate({ actions, directory, operation, digest: 
       return reservations.reserve(actions.consoleReservation, plan, pending, new Set(retired.keys()));
     }
     if (record?.phase === 'accepted' && review === record.digest) {
-      await actions.accept(record.plan, 'target', true);
-      return record;
+      return confirmedReceipt(record, await actions.accept(record.plan, 'target', true));
     }
     if (review && record?.phase === 'rolled-back' && review === record.digest) throw Error('This attempt was rolled back. Prepare a fresh plan');
     let prepared: PreparedRuntimeUpdate | null = null;
@@ -361,6 +386,10 @@ export async function runRuntimeUpdate({ actions, directory, operation, digest: 
         throw Error('The interrupted Console review changed. Recover the original local update');
     }
     const observed = await actions.prepare(prepared?.plan);
+    for (const stack of observed.stacks) {
+      if (stack.registrySdk && (!stack.apps.length || stack.apps.some(a => !a.generation || a.health !== 'healthy' || a.status !== 'online')))
+        throw Error('Registry SDK review requires healthy online generations for ' + stack.project + '/' + stack.stack);
+    }
     const preflightHealth: NonNullable<RuntimeUpdateReceipt['preflightHealth']> = [];
     let plan = reservations.attach(prepared ? retainReviewedHealth(observed, prepared.plan, preflightHealth) : observed, pending);
     // A repeated review of unchanged inputs must never reuse a retired Docker name.
@@ -377,11 +406,12 @@ export async function runRuntimeUpdate({ actions, directory, operation, digest: 
     }
     if (operation === 'prepare' && record?.phase === 'accepted' && record.plan.target.artifact === plan.target.artifact &&
         plan.before.backend === plan.target.artifact && plan.before.owner === plan.target.artifact && plan.before.guardian === plan.target.artifact) {
-      const declarations = (snapshot: RuntimeUpdatePlan) => snapshot.stacks.map(({ project, stack, enabled, startReview, selection, savedSelection }) =>
-        [project, stack, enabled, startReview, selection, savedSelection]);
-      if (JSON.stringify(declarations(plan)) === JSON.stringify(declarations(record.plan)) &&
+      const declarations = (snapshot: RuntimeUpdatePlan) => snapshot.stacks.map(({ project, stack, enabled, startReview, selection, savedSelection, registrySdk }) =>
+        [project, stack, enabled, startReview, selection, savedSelection, registrySdk]);
+      if (sameRegistryGenerations(plan, record.acceptance) && JSON.stringify(declarations(plan)) === JSON.stringify(declarations(record.plan)) &&
           JSON.stringify(plan.excluded) === JSON.stringify(record.plan.excluded)) {
-        await actions.accept(record.plan, 'target', true);
+        const current = await actions.accept(record.plan, 'target', true);
+        if (!sameRegistryGenerations(plan, current)) throw Error('Registry SDK generations changed during local inspection');
         return record;
       }
     }

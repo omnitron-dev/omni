@@ -82,9 +82,13 @@ export interface RuntimeUpdateStack extends StackExecutionScope {
 export interface ReviewedRuntimeUpdateStack extends RuntimeUpdateStack {
   savedSelection: RuntimeUpdateSelection;
   startReview: string;
+  /** A new checkout measurement for read-only SDK status, never launch authority. */
+  registrySdk?: RuntimeRegistrySdk;
   /** Only a native generation changed. Both launch digests are explicitly reviewed. */
   preservationRenewal?: RuntimePreservationRenewal;
 }
+
+export type RuntimeRegistrySdk = import('../../../bin/sdk.js').RuntimeRegistrySdk;
 
 export type RuntimePreservationRenewal = Pick<StackRevalidation, 'previous' | 'current' | 'savedStart' | 'currentStart' | 'containers'> & {
   /** Controller wait policy only. Both native receipts still include their original declarations. */
@@ -286,6 +290,7 @@ export interface RuntimeUpdateAcceptance {
   console: { artifact: string | null; commit: string | null };
   stacks: Array<StackExecutionScope & {
     selection: RuntimeUpdateSelection;
+    registrySdk?: RuntimeRegistrySdk;
     apps: Array<Pick<RuntimeUpdateApplication, 'handleKey' | 'generation' | 'health' | 'release'>>;
   }>;
   watches: RuntimeUpdateWatch[];

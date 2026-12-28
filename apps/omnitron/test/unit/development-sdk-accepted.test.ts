@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import * as sdk from '../../bin/sdk.js';
+import { sameRegistryGenerations } from '../../src/daemon/runtime-update.js';
 import type { RuntimeUpdatePlan, RuntimeUpdateReceipt } from '../../src/shared/dto/runtime-update.js';
 
 // Internal reader. It does not extend the public SDK command API.
@@ -87,7 +88,8 @@ function fixture(afterRollback = false) {
   };
   const live = {
     name: scope.stack, type: 'local', runtimeScope: { ...scope }, status: 'running', config: { type: 'local', watch: true },
-    stopOperation: { id: stop, keepInfrastructure: true, phase: 'stopped', intentCommitted: true, supersededAt: time(0) },
+    stopOperation: { id: stop, keepInfrastructure: true, phase: 'stopped', intentCommitted: true,
+      startedAt: time(-2), completedAt: time(-1), supersededAt: time(0) },
     infrastructureMode: 'preserve', infrastructureReview: review, health: { status: 'healthy' },
     apps: current.apps.map(app => ({ ...app, release: { state: 'unreported', reason: 'Working tree' } })),
   };
@@ -112,6 +114,111 @@ it('accepts a pool without a representative PID and scopes owner observations to
 });
 
 type Evidence = ReturnType<typeof fixture>;
+
+function newReview() {
+  // A separate ordinary stop/start and a newer checkout. No retrospective
+  // chain to the installed SDK generations can be claimed.
+  const f = fixture(true);
+  const attempt = Object.assign(f.attempt, { review: digest('selection'), distribution: {
+    revision: digest('earlier project').slice(0, 40), framework: digest('framework').slice(0, 40),
+    lock: digest('lock'), inputs: digest('inputs'), release: { sha256: digest('release') }, imports: 4,
+  } });
+  f.live.stopOperation.id = randomUUID();
+  const binding = {
+    protocol: 1 as const, revision: digest('new commit').slice(0, 40), tree: digest('source tree').slice(0, 40),
+    transition: attempt.transition, stop: f.live.stopOperation.id, attemptSha256: digest(attempt), review: attempt.review,
+    framework: attempt.distribution.framework, inputs: attempt.distribution.inputs, release: attempt.distribution.release.sha256,
+    lock: attempt.distribution.lock, imports: 4,
+  };
+  f.receipt.plan.stacks[0]!.registrySdk = { ...binding };
+  const acceptance: NonNullable<RuntimeUpdateReceipt['acceptance']> = f.receipt.acceptance;
+  acceptance.stacks[0]!.registrySdk = { ...binding };
+  f.receipt.digest = digest(f.receipt.plan);
+  f.status.execution.consoleStartup.review.digest = f.receipt.digest;
+  return { ...f, receipt: { ...f.receipt, acceptance }, attempt, history: [], binding };
+}
+
+it('reuses only the same accepted owner and healthy post-start generations in prepare, review and reconcile', () => {
+  const { plan, acceptance } = newReview().receipt;
+  const stack = plan.stacks[0]!;
+  const live = structuredClone(acceptance);
+  expect(sameRegistryGenerations(plan, acceptance)).toBe(false);
+  plan.before.ownerId = acceptance.ownerId;
+  for (const app of stack.apps) app.generation = acceptance.stacks[0]!.apps.find(a => a.handleKey === app.handleKey)!.generation;
+  stack.apps.reverse();
+  expect(sameRegistryGenerations(plan, acceptance)).toBe(true);
+  stack.apps[0]!.health = 'degraded';
+  expect(sameRegistryGenerations(plan, acceptance)).toBe(false);
+  stack.apps[0]!.health = 'healthy';
+  stack.apps[0]!.generation = randomUUID();
+  expect(sameRegistryGenerations(plan, acceptance)).toBe(false);
+  live.stacks[0]!.apps.reverse();
+  expect(sameRegistryGenerations(plan, acceptance, live)).toBe(true);
+  expect(sameRegistryGenerations(plan, acceptance, { ...live, ownerId: randomUUID() })).toBe(false);
+  live.stacks[0]!.apps[0]!.generation = randomUUID();
+  expect(sameRegistryGenerations(plan, acceptance, live)).toBe(false);
+  delete stack.registrySdk;
+  expect(sameRegistryGenerations(plan)).toBe(true);
+});
+
+it('confirms only a newly reviewed registry checkout with independent file and owner evidence', () => {
+  const input = newReview();
+  const prior = structuredClone(input);
+  expect(acceptsRuntimeLaunch(input)).toBe(true);
+  expect(input).toEqual(prior);
+  expect(acceptsRuntimeLaunch({ ...input, binding: undefined })).toBe(false);
+});
+
+it.each(['revision', 'tree', 'framework', 'lock', 'inputs', 'release', 'review', 'attemptSha256', 'transition', 'stop', 'imports'] as const)(
+  'rejects a different %s at any registry review boundary', key => {
+    for (const step of ['plan', 'acceptance', 'live']) {
+      const input = newReview();
+      const proof = step === 'live' ? input.binding : step === 'plan'
+        ? input.receipt.plan.stacks[0]!.registrySdk! : input.receipt.acceptance.stacks[0]!.registrySdk!;
+      Object.assign(proof, { [key]: key === 'imports' ? 9 : digest('another value').slice(0, String(proof[key]).length) });
+      input.receipt.digest = digest(input.receipt.plan);
+      input.status.execution.consoleStartup.review.digest = input.receipt.digest;
+      expect(acceptsRuntimeLaunch(input)).toBe(false);
+    }
+  },
+);
+
+it('requires the current retained stop, complete owner response and a new generation for every member', () => {
+  const changes: Array<(f: ReturnType<typeof newReview>) => void> = [
+    f => { delete f.receipt.plan.stacks[0]!.registrySdk; },
+    f => { delete f.receipt.acceptance.stacks[0]!.registrySdk; },
+    f => { f.live.stopOperation.intentCommitted = false; },
+    f => { f.live.stopOperation.keepInfrastructure = false; },
+    f => { f.live.stopOperation.supersededAt = ''; },
+    f => { f.live.stopOperation.completedAt = 'invalid'; },
+    f => { f.live.stopOperation.supersededAt = time(-3); },
+    f => { f.live.stopOperation.supersededAt = new Date(Date.now() + 60_000).toISOString(); },
+    f => { Object.assign(f.live.stopOperation, { error: 'failed' }); },
+    f => {
+      const app = f.receipt.acceptance.stacks[0]!.apps[0]!;
+      const first = f.attempt.generations.find(([key]) => key === app.handleKey)![1]!;
+      app.generation = first;
+      Object.assign(f.live.apps[0]!, { generation: first });
+      Object.assign(f.status.apps[0]!, { generation: first });
+    },
+    f => { f.live.stopOperation.id = f.attempt.stop; },
+    f => { f.receipt.plan.stacks[0]!.path += '-other'; },
+    f => { f.receipt.acceptance.stacks[0]!.apps.pop(); },
+    f => { f.status.execution.owner.id = randomUUID(); },
+    f => { f.receipt.plan.stacks[0]!.apps[1]!.generation = f.live.apps[0]!.generation; },
+    f => { f.receipt.plan.watches[0]!.directory += '-other'; },
+    f => { f.receipt.acceptance.stacks[0]!.apps[0]!.health = 'degraded'; },
+    f => { f.receipt.phase = 'rolled-back'; },
+  ];
+  for (const change of changes) {
+    const input = newReview();
+    change(input);
+    input.receipt.digest = digest(input.receipt.plan);
+    input.status.execution.consoleStartup.review.digest = input.receipt.digest;
+    expect(acceptsRuntimeLaunch(input)).toBe(false);
+  }
+});
+
 it('follows a rollback and two different accepted builds only with the exact intermediate owner and generations', () => {
   const input = fixture(true);
   const middle = input.receipt;

@@ -12,6 +12,7 @@ import type { DateRangePickerTranslations } from './date-range-picker.js';
 
 import { useState, useCallback, useMemo } from 'react';
 import dayjs from 'dayjs';
+import useEnhancedEffect from '@mui/utils/useEnhancedEffect';
 
 import TextField from '@mui/material/TextField';
 import InputAdornment from '@mui/material/InputAdornment';
@@ -162,8 +163,8 @@ export function DateRangeInput({
   pickerTranslations,
 }: DateRangeInputProps) {
   const [open, setOpen] = useState(false);
-  const [tempStart, setTempStart] = useState<DateRangeValue>(toDayjs(startDate));
-  const [tempEnd, setTempEnd] = useState<DateRangeValue>(toDayjs(endDate));
+  const [tempStart, setTempStart] = useState<DateRangeValue>(null);
+  const [tempEnd, setTempEnd] = useState<DateRangeValue>(null);
 
   const txPlaceholder = translations?.placeholder ?? 'Select dates...';
   const txFrom = translations?.from ?? 'From';
@@ -176,11 +177,14 @@ export function DateRangeInput({
   );
   const hasValue = !!startDate || !!endDate;
 
-  const handleOpen = useCallback(() => {
+  // Re-read on every opening and if an external reset arrives while loading.
+  useEnhancedEffect(() => {
+    if (!open) return;
     setTempStart(toDayjs(startDate));
     setTempEnd(toDayjs(endDate));
-    setOpen(true);
-  }, [startDate, endDate]);
+  }, [open, startDate, endDate]);
+
+  const handleOpen = useCallback(() => setOpen(true), []);
 
   const handleClose = useCallback(() => {
     setOpen(false);
@@ -210,6 +214,15 @@ export function DateRangeInput({
         placeholder={txPlaceholder}
         onClick={handleOpen}
         slotProps={{
+          htmlInput: {
+            'aria-haspopup': 'dialog',
+            'aria-expanded': open,
+            onKeyDown: (event: React.KeyboardEvent<HTMLInputElement>) => {
+              if (event.nativeEvent.isComposing || (event.key !== 'Enter' && event.key !== ' ')) return;
+              event.preventDefault();
+              handleOpen();
+            },
+          },
           input: {
             readOnly: true,
             sx: { cursor: 'pointer' },

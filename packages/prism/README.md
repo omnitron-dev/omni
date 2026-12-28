@@ -372,6 +372,16 @@ place in your application via `onSelect`. Supply `onClearSelection(place)`
 to remove an explicit selection on Clear or Escape with the list closed.
 Editing the draft or changing the context does not call that callback.
 
+## Date range controls
+
+`DateRangeInput` and `FilterToolbar` load the MUI date controls when the
+dialog first opens. Press Enter or Space on the field to open it. Escape
+and Cancel remain available during loading. Apply becomes available when
+the fields are ready and the range is valid. Provide `loading`, `loadError`
+and `retry` in the picker translations to localize the loading and error
+states. Retry requests the same module again. If a deployment removed
+that module, the application may need to offer a page reload.
+
 ## Chart intervals and gaps
 
 Import `Chart` and `type ChartSeries` from

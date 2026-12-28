@@ -12,7 +12,8 @@ import type { Theme } from '@mui/material/styles';
 import type { PaperProps } from '@mui/material/Paper';
 import type { UseDateRangePickerReturn } from './use-date-range-picker.js';
 
-import { useCallback } from 'react';
+import { useCallback, useState } from 'react';
+import useEnhancedEffect from '@mui/utils/useEnhancedEffect';
 
 import Button from '@mui/material/Button';
 import Dialog from '@mui/material/Dialog';
@@ -21,8 +22,6 @@ import DialogActions from '@mui/material/DialogActions';
 import DialogContent from '@mui/material/DialogContent';
 import useMediaQuery from '@mui/material/useMediaQuery';
 import FormHelperText from '@mui/material/FormHelperText';
-import { DatePicker } from '@mui/x-date-pickers/DatePicker';
-import { DateCalendar, dateCalendarClasses } from '@mui/x-date-pickers/DateCalendar';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -49,6 +48,12 @@ export interface DateRangePickerTranslations {
   cancel?: string;
   /** Apply button — "Apply" */
   apply?: string;
+  /** Loading status while the date controls are fetched. */
+  loading?: string;
+  /** The date controls could not be loaded. */
+  loadError?: string;
+  /** Retry the failed module load. */
+  retry?: string;
 }
 
 export type DateRangePickerProps = DialogProps &
@@ -99,6 +104,30 @@ export function DateRangePicker({
   const mdUp = useMediaQuery((theme: Theme) => theme.breakpoints.up('md'));
   const isCalendarView = mdUp && variant === 'calendar';
 
+  // Both MUI picker variants import DateCalendar. Keep the dialog shell and
+  // its cancellation controls available while loading that graph on demand.
+  const [fields, setFields] = useState<typeof import('./date-range-fields.js') | 'failed'>();
+  const Fields = fields && fields !== 'failed' ? fields.DateRangeFields : undefined;
+  useEnhancedEffect(() => {
+    if (!open) {
+      if (fields === 'failed') setFields(undefined);
+      return undefined;
+    }
+    if (fields) return undefined;
+    let current = true;
+    void import('./date-range-fields.js').then(
+      (loaded) => {
+        if (current) setFields(loaded);
+      },
+      () => {
+        if (current) setFields('failed');
+      }
+    );
+    return () => {
+      current = false;
+    };
+  }, [open, fields]);
+
   const handleSubmit = useCallback(() => {
     onClose({}, 'backdropClick');
     onSubmit?.();
@@ -131,29 +160,31 @@ export function DateRangePicker({
       <DialogTitle>{txTitle}</DialogTitle>
 
       <DialogContent
-        sx={[
-          (theme) => ({
-            gap: 3,
-            display: 'flex',
-            overflow: 'unset',
-            flexDirection: isCalendarView ? 'row' : 'column',
-            [`& .${dateCalendarClasses.root}`]: {
-              borderRadius: 2,
-              border: `dashed 1px ${theme.palette.divider}`,
-            },
-          }),
-        ]}
+        sx={{
+          gap: 3,
+          display: 'flex',
+          overflow: 'unset',
+          flexDirection: isCalendarView ? 'row' : 'column',
+          ...(!Fields && { minHeight: isCalendarView ? 360 : 156, alignItems: 'center', justifyContent: 'center' }),
+        }}
       >
-        {isCalendarView ? (
+        {Fields ? (
+          <Fields
+            isCalendarView={isCalendarView}
+            startDate={startDate}
+            endDate={endDate}
+            onChangeStartDate={onChangeStartDate}
+            onChangeEndDate={onChangeEndDate}
+            startLabel={txStart}
+            endLabel={txEnd}
+          />
+        ) : fields === 'failed' ? (
           <>
-            <DateCalendar value={startDate} onChange={onChangeStartDate} />
-            <DateCalendar value={endDate} onChange={onChangeEndDate} />
+            <span role="alert">{translations?.loadError ?? 'Could not load dates.'}</span>
+            <Button onClick={() => setFields(undefined)}>{translations?.retry ?? 'Retry'}</Button>
           </>
         ) : (
-          <>
-            <DatePicker label={txStart} value={startDate} onChange={onChangeStartDate} />
-            <DatePicker label={txEnd} value={endDate} onChange={onChangeEndDate} />
-          </>
+          open && <span role="status">{translations?.loading ?? 'Loading dates…'}</span>
         )}
 
         {error && (
@@ -167,7 +198,7 @@ export function DateRangePicker({
         <Button variant="outlined" color="inherit" onClick={handleClose}>
           {txCancel}
         </Button>
-        <Button disabled={error} variant="contained" onClick={handleSubmit}>
+        <Button disabled={!Fields || error} variant="contained" onClick={handleSubmit}>
           {txApply}
         </Button>
       </DialogActions>

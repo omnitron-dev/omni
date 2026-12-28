@@ -64,7 +64,7 @@ const field = () => screen.getByRole('textbox');
  */
 async function type(label: string, digits: string): Promise<void> {
   const user = userEvent.setup();
-  await user.click(screen.getByRole('group', { name: label }));
+  await user.click(await screen.findByRole('group', { name: label }));
   await user.keyboard(digits);
 }
 

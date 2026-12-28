@@ -300,13 +300,34 @@ test('registry review reports the phase and exact drift without disclosing compa
 test('registry admission rejects a moved application and a degraded stack before scanning the SDK', () => {
   const app = { handleKey: 'sample/dev/app', generation: 'one', pid: null, status: 'online', health: 'healthy', release: null };
   const prior = { project: 'sample', stack: 'dev', status: 'running', apps: [app] };
-  assert.doesNotThrow(() => assertRegistryServing(prior, structuredClone(prior)));
-  assert.throws(() => assertRegistryServing(prior, { ...prior, status: 'degraded' }), /not running/);
-  assert.throws(() => assertRegistryServing(prior, { ...prior, apps: [] }), /membership/);
+  assert.doesNotThrow(() => assertRegistryServing(prior, structuredClone(prior), 'admit'));
+  assert.throws(() => assertRegistryServing(prior, { ...prior, status: 'degraded' }, 'admit'), /not running/);
+  assert.throws(() => assertRegistryServing(prior, { ...prior, apps: [] }, 'admit'), /membership/);
   for (const patch of [{ handleKey: 'other' }, { pid: 100 }, { generation: null }, { generation: 'two' }, { release: {} }])
-    assert.throws(() => assertRegistryServing(prior, { ...prior, apps: [{ ...app, ...patch }] }), /identity/);
+    assert.throws(() => assertRegistryServing(prior, { ...prior, apps: [{ ...app, ...patch }] }, 'admit'), /identity/);
   for (const patch of [{ status: 'stopped' }, { health: 'unknown' }, { health: 'degraded' }])
-    assert.throws(() => assertRegistryServing(prior, { ...prior, apps: [{ ...app, ...patch }] }), /not healthy/);
+    assert.throws(() => assertRegistryServing(prior, { ...prior, apps: [{ ...app, ...patch }] }, 'admit'), /not healthy/);
+});
+
+test('registry serving reports the phase and bounded status and health without other observation data', () => {
+  const app = { handleKey: 'sample/dev/app', generation: 'private-generation', pid: 42, status: 'online', health: 'healthy', release: null };
+  const prior = { project: 'sample', stack: 'dev', status: 'running', apps: [app] };
+  const refused = (phase, status, health, detail) => {
+    const observed = { ...app, status, health, checks: [{ message: 'private-detail' }] };
+    assert.throws(() => assertRegistryServing(prior, { ...prior, apps: [observed] }, phase), {
+      message: 'Registry SDK application is not healthy and online: "sample/dev/app" (' + detail + ')',
+    });
+  };
+  for (const phase of ['prepare', 'admit', 'shutdown']) {
+    assert.doesNotThrow(() => assertRegistryServing(prior, prior, phase));
+    for (const health of ['absent', 'unknown', 'degraded', 'unhealthy'])
+      refused(phase, 'online', health, 'phase=' + phase + ', status=online, health=' + health);
+    for (const status of ['stopped', 'crashed', 'errored'])
+      refused(phase, status, 'healthy', 'phase=' + phase + ', status=' + status + ', health=healthy');
+  }
+  const unsafe = { toString() { throw Error('do not coerce diagnostic fields'); } };
+  refused('private-phase', 'private-status', 'private-health', 'phase=unknown, status=unknown, health=unknown');
+  refused(unsafe, null, unsafe, 'phase=unknown, status=unknown, health=unknown');
 });
 
 test('SDK inspection remains bound to the live project, saved selection, scope and retained stop', () => {

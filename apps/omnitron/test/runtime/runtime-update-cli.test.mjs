@@ -12,7 +12,7 @@ import { tsImport } from 'tsx/esm/api';
 import { openSqliteDatabase } from '@omnitron-dev/titan-database/sqlite';
 
 const { runtimeUpdatePlanDigest } = await tsImport('../../src/daemon/runtime-update.ts', import.meta.url);
-const { runtimeUpdateActions, verifyRuntimeUpdateTarget } = await tsImport('../../src/daemon/runtime-update-host.ts', import.meta.url);
+const { reviewRuntimeInfrastructure, runtimeUpdateActions, verifyRuntimeUpdateTarget } = await tsImport('../../src/daemon/runtime-update-host.ts', import.meta.url);
 const execute = promisify(execFile);
 const root = fileURLToPath(new URL('../../../../', import.meta.url));
 const cli = fileURLToPath(new URL('../../src/cli/omnitron.ts', import.meta.url));
@@ -104,7 +104,7 @@ test('offline cold recovery checks both the final backend and interim starter ag
   const actions = await runtimeUpdateActions({ instance: home, runtime: await verifyRuntimeUpdateTarget(current.directory),
     call: () => assert.fail('offline admission may not depend on a serving controller'),
     run: () => assert.fail('must not touch services') });
-  const plan = { configuration: { basis: 'retained-next-start' }, before: { backend: legacy.artifact, console: null, consoleCommit: null },
+  const plan = { stacks: [], configuration: { basis: 'retained-next-start' }, before: { backend: legacy.artifact, console: null, consoleCommit: null },
     target: { artifact: current.artifact } };
   await fs.mkdir(path.join(home, 'data'));
   const db = openSqliteDatabase(path.join(home, 'data/daemon-state.db')); t.after(() => db.close());
@@ -128,7 +128,7 @@ for (const capable of [false, true]) test('offline recovery checks the sealed co
   const actions = await runtimeUpdateActions({ instance: home, runtime: await verifyRuntimeUpdateTarget(fixture.directory),
     call: () => assert.fail('an unavailable serving backend cannot be needed for restore preflight'),
     run: () => assert.fail('the preflight must not change native services') });
-  const plan = { stackAdmissionProtocol: 1, configuration: { sha256: 'a'.repeat(64), basis: 'retained-next-start' },
+  const plan = { stacks: [], stackAdmissionProtocol: 1, configuration: { sha256: 'a'.repeat(64), basis: 'retained-next-start' },
     target: { artifact: fixture.artifact, commit }, before: { backend: 'a'.repeat(64), console: null, consoleCommit: null } };
   await actions.validateRestore(plan);
   await assert.rejects(fs.access(fixture.called));
@@ -179,6 +179,27 @@ test('native shutdown admission names each resource the cold candidate would cha
     }, run: () => assert.fail('cold preview must not operate native services') });
   await assert.rejects(actions.validateStop({ backendPid: 123 }, { target: { artifact: runtime.artifact } }),
     /sample-dev-gateway: replace, Control-plane PostgreSQL: move-network/);
+});
+
+test('cold admission distinguishes incomplete peer evidence without echoing native errors', async () => {
+  const artifact = 'a'.repeat(64);
+  for (const [issue, peer] of [['unhealthy', 'peer-unhealthy'], ['inspection-unavailable', 'peer-unverified']]) {
+    const call = async () => ({ checked: true, candidate: artifact, infrastructure: {
+      coverage: 'reviewed-declarations', intentDigest: 'd'.repeat(64),
+      containers: [
+        { name: 'sample-db', action: 'unknown', issue, reason: 'private diagnostic' },
+        { name: 'sample-proxy', action: 'unknown', issue: peer },
+        { name: 'sample-cache', action: 'unknown', issue: 'private diagnostic' },
+        { name: 'sample-index', action: 'unknown', issue: { toString() { throw Error('unexpected coercion'); } } },
+        { name: 'sample-extra', action: 'unknown' },
+      ],
+    } });
+    await assert.rejects(reviewRuntimeInfrastructure(artifact, call), {
+      message: 'Cold start requires retained infrastructure. sample-db: unknown (' + issue +
+        '), sample-proxy: unknown (' + peer + '), sample-cache: unknown, sample-index: unknown, sample-extra: unknown. ' +
+        'Inspect omnitron backend select ' + artifact + ' --check',
+    });
+  }
 });
 
 test('host preparation retains its live proof without rereading candidate bytes', async t => {

@@ -51,7 +51,7 @@ interface ColdStartObservation {
     coverage: string;
     reason?: string;
     intentDigest?: string;
-    containers?: Array<{ name: string; id?: string; action: string }>;
+    containers?: Array<{ name: string; id?: string; action: string; issue?: string }>;
     controlPlaneDatabase?: { id?: string; action: string };
   };
 }
@@ -63,6 +63,10 @@ const cleanBuild = (stamp: Pick<BuildStamp, 'dirty' | 'commit'> | null | undefin
 const projectKey = (stack: { project: string; stack: string }) => JSON.stringify([stack.project, stack.stack]);
 const cliDist = 'packages/0/dist';
 const runtimeInspections = new WeakMap<VerifiedRuntimeReference, Awaited<ReturnType<typeof inspectRuntimeArtifact>>>();
+
+// Candidate output can include native error details. Only known observations
+// belong in the durable refusal, and none of them authorizes retention.
+const previewIssues = new Set(['inspection-unavailable', 'ownership-unverified', 'unhealthy', 'peer-unverified', 'peer-unhealthy']);
 
 /** Both the foreground stack stop and native restart use the candidate's own cold-start prediction. */
 export async function reviewRuntimeInfrastructure(artifact: string, call: RuntimeUpdateCall,
@@ -81,7 +85,12 @@ export async function reviewRuntimeInfrastructure(artifact: string, call: Runtim
   const database = infra.controlPlaneDatabase;
   const resources = database ? [...infra.containers, { ...database, name: 'Control-plane PostgreSQL' }] : infra.containers;
   const changes = resources.filter(item => item.action !== 'retain' || !item.id || !hash.test(item.id))
-    .map(item => `${item.name}: ${item.action === 'retain' ? 'retain (unverified container ID)' : item.action}`);
+    .map(item => {
+      if (item.action === 'retain') return `${item.name}: retain (unverified container ID)`;
+      if (item.action === 'unknown' && 'issue' in item && typeof item.issue === 'string' && previewIssues.has(item.issue))
+        return `${item.name}: unknown (${item.issue})`;
+      return `${item.name}: ${item.action}`;
+    });
   if (changes.length) throw Error(`Cold start requires retained infrastructure. ${changes.join(', ')}. ${inspect}`);
   return {
     current: response.current,
@@ -289,7 +298,8 @@ export function assertRegistryInventory(phase: RegistryPhase, before: RegistryIn
 /** A running registry consumer can drift while Console is being allocated.
  * Reject it before walking the installed trees. Never match new processes
  * against pre-restart PIDs on acceptance or restoration. */
-export function assertRegistryServing(prior: ReviewedRuntimeUpdateStack, current: RuntimeUpdateStack) {
+export function assertRegistryServing(prior: ReviewedRuntimeUpdateStack, current: RuntimeUpdateStack,
+  phase: 'prepare' | 'admit' | 'shutdown') {
   if (current.status !== 'running') throw Error('Registry SDK stack is not running: ' + projectKey(prior));
   if (!current.apps.length || prior.apps.length !== current.apps.length)
     throw Error('Registry SDK application membership changed for ' + projectKey(prior));
@@ -298,8 +308,17 @@ export function assertRegistryServing(prior: ReviewedRuntimeUpdateStack, current
     if (!app.generation || app.handleKey !== reviewed.handleKey || app.generation !== reviewed.generation ||
         app.pid !== reviewed.pid || !isDeepStrictEqual(app.release, reviewed.release))
       throw Error('Registry SDK application identity changed for ' + JSON.stringify(app.handleKey));
-    if (app.status !== 'online' || app.health !== 'healthy')
-      throw Error('Registry SDK application is not healthy and online: ' + JSON.stringify(app.handleKey));
+    if (app.status !== 'online' || app.health !== 'healthy') {
+      // Persist only known verdicts, never untrusted probe text or extra application fields.
+      const observed = <T extends string>(value: T, allowed: readonly NoInfer<T>[]) =>
+        allowed.includes(value) ? value : 'unknown';
+      const stage = observed(phase, ['prepare', 'admit', 'shutdown']);
+      // localStackInventory admits only these stable process states.
+      const status = observed(app.status, ['online', 'stopped', 'crashed', 'errored']);
+      const health = observed(app.health, ['healthy', 'degraded', 'unhealthy', 'absent', 'unknown']);
+      throw Error('Registry SDK application is not healthy and online: ' + JSON.stringify(app.handleKey) +
+        ' (phase=' + stage + ', status=' + status + ', health=' + health + ')');
+    }
   }
 }
 
@@ -542,7 +561,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       assertRegistryScope(stack, current, retainedStopId(snapshot.stopFor(stack)));
       if (phase === 'admit' || phase === 'shutdown') {
         if (snapshot.ownerId !== plan.before.ownerId) throw Error('Registry SDK owner changed before ' + phase);
-        assertRegistryServing(stack, current);
+        assertRegistryServing(stack, current, phase);
       }
     };
     if (live) for (const stack of plan.stacks) if (stack.registrySdk) verifyScope(live, stack);
@@ -892,7 +911,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
           if (!stack.registrySdk) continue;
           const current = latest.targets.find(item => projectKey(item) === projectKey(stack));
           assertRegistryScope(stack, current, retainedStopId(latest.stopFor(stack)));
-          assertRegistryServing(stack, current);
+          assertRegistryServing(stack, current, 'prepare');
         }
       }
       const after = await observeIdentity(finalStatus);

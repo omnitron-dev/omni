@@ -340,9 +340,10 @@ it('keeps an uncertain cold dispatch locked if a neighbour changed before confir
 it('previews a preserved checkout across a reload and a return only with live evidence for this generation', async () => {
   const f = await fixture();
   const runtime = await import('../../src/infrastructure/container-runtime.js');
-  let changedId = false, restarted = false, degraded = false;
+  let changedId = false, restarted = false, degraded = false, unreadable = false;
   const observations = vi.spyOn(runtime, 'getContainerState').mockImplementation(async name => {
     const native = [f.native, f.db].find(item => item.Name === '/' + name);
+    if (native === f.db && unreadable) throw Error('private inspection output');
     if (changedId && native === f.db) return runtime.containerObservation({ ...f.db, Id: '1'.repeat(64) }, name, true);
     if (native === f.db && (restarted || degraded)) {
       const peer = runtime.containerObservation(f.db, name, true);
@@ -421,8 +422,17 @@ it('previews a preserved checkout across a reload and a return only with live ev
   expect(await preview()).toMatchObject({ action: 'unknown' });
   restarted = false;
   degraded = true;
-  expect(await preview()).toMatchObject({ action: 'unknown' });
+  expect(await preview()).toMatchObject({ action: 'unknown', issue: 'peer-unhealthy' });
   degraded = false;
+  unreadable = true;
+  const incomplete = await previewColdInfrastructure(Buffer.from(JSON.stringify({ protocol: 1, infrastructure: [snapshot] })));
+  expect(incomplete.containers).toEqual([
+    expect.objectContaining({ name: f.native.Name.slice(1), action: 'unknown', issue: 'peer-unverified' }),
+    expect.objectContaining({ name: f.database.name, action: 'unknown', issue: 'inspection-unavailable' }),
+  ]);
+  expect(JSON.stringify(incomplete)).not.toContain('private inspection output');
+  unreadable = false;
+  expect(await preview()).toEqual({ name: f.native.Name.slice(1), id, action: 'retain' });
   const unreviewed = structuredClone(snapshot);
   delete unreviewed.preservation;
   expect(await preview(unreviewed)).toMatchObject({ action: 'replace' });

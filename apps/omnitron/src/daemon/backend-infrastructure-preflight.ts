@@ -61,7 +61,8 @@ export interface ColdInfrastructurePreview {
   digest: string;
   controlPlaneDatabase?: Awaited<ReturnType<typeof import('./control-plane-database.js').inspectControlPlaneDatabase>>;
   containers: Array<{ name: string; action: 'retain' | 'create' | 'start' | 'replace' | 'update-limits' | 'unknown';
-    id?: string; changed?: string[]; reason?: string }>;
+    id?: string; changed?: string[]; reason?: string;
+    issue?: 'inspection-unavailable' | 'ownership-unverified' | 'unhealthy' | 'peer-unverified' | 'peer-unhealthy' }>;
 }
 
 /** Only canonical receiver directories can restore a binding. The container
@@ -194,9 +195,11 @@ export async function previewColdInfrastructure(input: Buffer): Promise<ColdInfr
         const changed = (Object.keys({ ...prior, ...desired }) as Array<keyof ResolvedContainer>)
           .filter(key => !isDeepStrictEqual(prior[key], desired[key]));
         const metadata = { name: desired.name, ...(changed.length ? { changed } : {}) };
+        let inspected = false;
         try {
           const actual = await getContainerState(desired.name, { orThrow: true, fullId: true });
           if (!actual) { containers.push({ ...metadata, action: 'create' }); continue; }
+          inspected = true;
           const id = ownedContainerId(desired, actual);
           observed.set(prior.name, actual);
           // Only project gateways are extra containers. Receiver bindings
@@ -228,15 +231,26 @@ export async function previewColdInfrastructure(input: Buffer): Promise<ColdInfr
           else if (action.type === 'noop' || action.type === 'start') containers.push({ ...metadata, id, action: action.type === 'noop' ? 'retain' : 'start' });
           else throw Error('Unexpected existing container action');
         } catch {
-          containers.push({ ...metadata, action: 'unknown', reason: 'Current native settings or ownership could not be verified' });
+          // Only report health for an identified member of this allocation.
+          const member = observed.get(prior.name);
+          const issue = !inspected ? 'inspection-unavailable' : !member ? 'ownership-unverified' :
+            member.health === 'unhealthy' ? 'unhealthy' : undefined;
+          containers.push({ ...metadata, action: 'unknown', ...(issue && { issue }),
+            reason: 'Current native settings or ownership could not be verified' });
         }
       }
       if (checkout) {
+        const { entry } = checkout;
         try {
           await checkout.verify(observed);
-          checkout.entry.action = 'retain';
+          entry.action = 'retain';
         } catch {
-          checkout.entry.reason = 'Preserved checkout or native generation could not be verified';
+          entry.reason = 'Preserved checkout or native generation could not be verified';
+          // The gateway proof spans the group. Report missing or unhealthy peers
+          // without attributing a peer's health to the gateway itself.
+          if (retained.some(member => !observed.has(member.name))) entry.issue = 'peer-unverified';
+          else if (retained.some(member => member.name !== entry.name && observed.get(member.name)?.health === 'unhealthy'))
+            entry.issue = 'peer-unhealthy';
         }
       }
     });

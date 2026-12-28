@@ -153,6 +153,29 @@ it('predicts replacement from a retained gateway declaration even when the runni
   expect(runtime.start).not.toHaveBeenCalled(); expect(runtime.create).not.toHaveBeenCalled(); expect(runtime.remove).not.toHaveBeenCalled();
 });
 
+it('reports native health only after ownership has been verified and never forwards probe output', async () => {
+  const { snapshot, observed } = fixture('postgres');
+  const { legacyContainerSpecHash } = await import('../../src/infrastructure/container-runtime.js');
+  const existing = await import('../../src/infrastructure/existing-containers.js');
+  const plan = vi.spyOn(existing, 'planLegacyContainer').mockRejectedValue(Error('private diagnostic'));
+  const input = Buffer.from(JSON.stringify({ protocol: 1, infrastructure: [snapshot] }));
+  const peer = { ...observed, specHash: legacyContainerSpecHash(snapshot.containers[0]!), health: 'unhealthy' };
+  try {
+    runtime.inspect.mockResolvedValueOnce({ ...peer, labels: {} });
+    expect((await previewColdInfrastructure(input)).containers).toMatchObject([{ action: 'unknown', issue: 'ownership-unverified' }]);
+    expect(plan).not.toHaveBeenCalled();
+    runtime.inspect.mockResolvedValueOnce(peer);
+    const refused = await previewColdInfrastructure(input);
+    expect(plan).toHaveBeenCalledOnce();
+    expect(refused.containers).toMatchObject([{ action: 'unknown', issue: 'unhealthy' }]);
+    expect(JSON.stringify(refused)).not.toContain('private diagnostic');
+    runtime.inspect.mockResolvedValueOnce({ ...peer, health: 'healthy' });
+    expect((await previewColdInfrastructure(input)).containers[0]).not.toHaveProperty('issue');
+  } finally {
+    plan.mockRestore();
+  }
+});
+
 it('separates exact snapshot evidence from stable intent while health observations advance', async () => {
   const { snapshot, observed } = fixture('postgres');
   observed.specHash = containerSpecHash(snapshot.containers[0]!);

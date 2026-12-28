@@ -1,4 +1,5 @@
 import { WebSocket } from 'ws';
+import { HttpClient as BrowserClient } from '../../../netron-browser/src/client/http-client.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Public, Service } from '../../src/decorators/core.js';
 import { ErrorCode } from '../../src/errors/index.js';
@@ -60,6 +61,23 @@ describe('shared Netron admission over live HTTP and WebSocket listeners', () =>
       batch: (length: number) => post('batch', { id: crypto.randomUUID(), requests: Array.from({ length }, call) }),
     };
   }
+
+  it('delivers the refusal and retry window to the browser client over HTTP without a second dispatch', async () => {
+    const { httpUrl, service, requestLimiter } = await start(1, 10);
+    const browser = new BrowserClient({ url: httpUrl, timeout: 5000 });
+    await browser.connect();
+    try {
+      expect(await browser.invoke(name, 'record', [])).toBe(1);
+      const refused = await browser.invoke(name, 'record', []).catch(error => error);
+      expect(refused).toMatchObject({ code: '429', status: 429, details: { remaining: 0, limit: 1 } });
+      expect(refused.retryAfterMs).toBeGreaterThan(0);
+      expect(refused.retryAfterMs).toBe(refused.details.retryAfter * 1000);
+      expect(requestLimiter.getStats().totals).toMatchObject({ admitted: 1, clientRefusals: 1 });
+      expect(service.calls).toBe(1);
+    } finally {
+      await browser.disconnect();
+    }
+  });
 
   it('applies the remaining IP budget across both transports and ignores spoofed forwarding headers', async () => {
     const limit = 12;

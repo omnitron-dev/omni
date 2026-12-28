@@ -4,6 +4,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { MultiBackendClient } from '@omnitron-dev/netron-browser';
 import {
   MultiBackendProvider,
+  useBackend,
+  useBackendService,
   useBackendQuery,
   useMultiBackend,
   useMultiBackendConnectionState,
@@ -45,6 +47,26 @@ function Workspace() {
     </>
   );
 }
+
+it.each(['backend', 'service'])('does not loop on a refused %s hook auto-connection', async mode => {
+  const client = pool('refused');
+  const connect = vi.spyOn(client, 'connect').mockRejectedValueOnce(new Error('offline'));
+  const wrapper = ({ children }: { children: React.ReactNode }) =>
+    <MultiBackendProvider client={client} autoConnect={false}>{children}</MultiBackendProvider>;
+  const view = renderHook(() => {
+    const backend = useBackend('catalog' as never, { autoConnect: mode === 'backend' });
+    useBackendService('catalog', 'Catalog', { autoConnect: mode === 'service' });
+    return backend;
+  }, { wrapper });
+  await act(async () => {});
+  expect(connect).toHaveBeenCalledOnce();
+  expect(view.result.current.error?.message).toBe('offline');
+  await act(async () => { await view.result.current.connect(); });
+  expect(connect).toHaveBeenCalledTimes(2);
+  expect(view.result.current.isConnected).toBe(true);
+  view.unmount();
+  await client.destroy();
+});
 
 it('connects once under StrictMode, shares a query across navigation and reads the replacement pool', async () => {
   const original = pool('first'),

@@ -89,14 +89,15 @@ export function useBackend<T extends BackendSchema, K extends keyof T>(
   // Get the backend client
   const client = useMemo(() => multiClient.backend(name), [multiClient, name]);
 
-  // Auto-connect effect
+  // A failed attempt updates the connection state. That update is not a
+  // request to try again. Leave retry to the caller's explicit connect().
   useEffect(() => {
-    if (options?.autoConnect && !backendState?.isConnected && !backendState?.isConnecting) {
+    if (options?.autoConnect && !backendState?.error && !backendState?.isConnected && !backendState?.isConnecting) {
       multiConnect(name as string).catch(() => {
         // Error is tracked in connection state
       });
     }
-  }, [options?.autoConnect, backendState?.isConnected, backendState?.isConnecting, multiConnect, name]);
+  }, [options?.autoConnect, backendState?.error, backendState?.isConnected, backendState?.isConnecting, multiConnect, name]);
 
   // Connection functions
   const connect = useCallback(() => multiConnect(name as string), [multiConnect, name]);
@@ -160,7 +161,7 @@ export function useBackendService<TService>(
   // Auto-connect if requested
   useEffect(() => {
     const backendState = connectionState.backends.get(backendName);
-    if (options?.autoConnect && !backendState?.isConnected && !backendState?.isConnecting) {
+    if (options?.autoConnect && !backendState?.error && !backendState?.isConnected && !backendState?.isConnecting) {
       // Swallowed here only: a failed connect lands on the backend's own
       // `BackendConnectionState.error` and fires the context `onError`
       // callback. This guards the floating promise, nothing else.

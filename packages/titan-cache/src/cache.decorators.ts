@@ -22,7 +22,7 @@
 import 'reflect-metadata';
 import type { ICache, ICacheSetOptions, ICacheService } from './cache.types.js';
 import { CACHE_SERVICE_TOKEN } from './cache.tokens.js';
-import { Singleflight } from './cache.utils.js';
+import { loadDecorated, mutateDecorated } from './decorator-flight.js';
 import type { ILogger } from '@omnitron-dev/titan/module/logger';
 
 /**
@@ -349,7 +349,7 @@ export function Cacheable(options: CacheableOptions = {}): MethodDecorator {
 
     // The decorator lives on a shared prototype. Two independent containers
     // can use the same method and key without sharing the underlying cache.
-    const flights = new WeakMap<ICache<unknown>, Singleflight<unknown>>();
+    const method = Symbol(methodName);
 
     // Store metadata for inspection
     Reflect.defineMetadata(CACHE_METADATA_KEY, { type: 'cacheable', options } as CacheMetadata, target, propertyKey);
@@ -394,9 +394,8 @@ export function Cacheable(options: CacheableOptions = {}): MethodDecorator {
       // all miss and all run originalMethod, hammering the backing store on
       // hot-key expiry. Dedupe concurrent misses for the same key so exactly
       // one call executes the method + populates the cache; the rest await it.
-      let singleflight = flights.get(cache);
-      if (!singleflight) flights.set(cache, singleflight = new Singleflight<unknown>());
-      return singleflight.do(cacheKey, async () => {
+      const tags = typeof options.tags === 'function' ? 'dynamic' : options.tags;
+      return loadDecorated(cache, method, cacheKey, tags, async read => {
         // Re-check inside the flight: a previous flight may have populated the
         // key between our get above and entering the flight.
         const fresh = await cache.get(cacheKey);
@@ -430,7 +429,10 @@ export function Cacheable(options: CacheableOptions = {}): MethodDecorator {
         }
 
         // Store in cache
-        await cache.set(cacheKey, result, cacheOptions);
+        if (read.active) {
+          read.writing = true;
+          await cache.set(cacheKey, result, cacheOptions);
+        }
 
         return result;
       });
@@ -478,25 +480,29 @@ export function CacheInvalidate(options: CacheInvalidateOptions = {}): MethodDec
         // Tag-based invalidation
         if (options.tags) {
           const tags = typeof options.tags === 'function' ? options.tags(...args) : options.tags;
-          await cache.invalidateByTags(tags);
+          const removed = new Set(tags);
+          await mutateDecorated(cache, (_, pending) => removed.size > 0 && (pending === 'dynamic' ||
+            !!pending?.some(tag => removed.has(tag))), () => cache.invalidateByTags(tags));
         }
 
         // Clear all entries
         if (options.allEntries) {
-          await cache.clear();
+          await mutateDecorated(cache, () => true, () => cache.clear());
           return;
         }
 
         // Pattern-based invalidation
         if (options.keyPattern) {
           const pattern = substitutePattern(options.keyPattern, args);
-          await cache.clear(pattern);
+          const local = new RegExp(pattern);
+          const glob = new RegExp('^' + pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$');
+          await mutateDecorated(cache, key => local.test(key) || glob.test(key), () => cache.clear(pattern));
         }
 
         // Custom key generator
         if (options.keyGenerator) {
           const keys = options.keyGenerator(...args);
-          await Promise.all(keys.map((key) => cache.delete(key)));
+          await Promise.all(keys.map(key => mutateDecorated(cache, key, () => cache.delete(key))));
         }
       };
 
@@ -610,7 +616,7 @@ export function CachePut(options: CachePutOptions = {}): MethodDecorator {
       }
 
       // Store in cache
-      await cache.set(cacheKey, result, cacheOptions);
+      await mutateDecorated(cache, cacheKey, () => cache.set(cacheKey, result, cacheOptions));
 
       return result;
     };

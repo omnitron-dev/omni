@@ -16,6 +16,24 @@ export interface CodeBlockProps {
   labels?: CodeCopyLabels & { highlightUnavailable?: string };
 }
 
+function renderSource(code: string, source?: HighlightedSource): React.ReactNode {
+  if (!source?.highlighted) return code;
+  // Shiki bounds its work on long inputs. Keep the remaining literal lines
+  // in one text node, including the original UTF-16 units and line endings.
+  let end = source.lines.length;
+  let tail = code.length;
+  while (end > 0) {
+    const line = source.lines[end - 1]!;
+    const token = line.tokens[0];
+    if (!token || line.tokens.length !== 1 || (token.style && Object.keys(token.style).length)) break;
+    tail -= token.content.length + line.ending.length;
+    end--;
+  }
+  return <>{source.lines.slice(0, end).map((line, lineIndex) => <React.Fragment key={lineIndex}>
+    {line.tokens.map((token, tokenIndex) => <span key={tokenIndex} style={token.style}>{token.content}</span>)}{line.ending}
+  </React.Fragment>)}{code.slice(tail)}</>;
+}
+
 /** Literal SSR source, progressively highlighted with one lazily loaded grammar. */
 export function CodeBlock({ code = '', language = 'ts', locale, copyable = true, className, labels }: CodeBlockProps): React.JSX.Element {
   const { ref, isIntersecting } = useIntersectionObserver({ triggerOnce: true });
@@ -38,6 +56,7 @@ export function CodeBlock({ code = '', language = 'ts', locale, copyable = true,
   const active = result?.code === code && result.language === language ? result : undefined;
   const source = active?.source;
   const highlighted = source?.highlighted;
+  const content = React.useMemo(() => renderSource(code, source), [code, source]);
   return <Box className="lumen-code-frame" sx={{
     position: 'relative', minWidth: 0, maxWidth: '100%', border: 1, borderColor: 'divider', borderRadius: 1, bgcolor: 'background.neutral',
   }}>
@@ -58,10 +77,7 @@ export function CodeBlock({ code = '', language = 'ts', locale, copyable = true,
         '& > code': { font: 'inherit', background: 'transparent', padding: 0, border: 0 },
         '& > code span[style]': syntaxHighlightStyles(theme),
       })}>
-      <code className={clsx(highlighted && 'shiki', `language-${language}`)}>{source
-        ? source.lines.map((line, lineIndex) => <React.Fragment key={lineIndex}>
-          {line.tokens.map((token, tokenIndex) => <span key={tokenIndex} style={token.style}>{token.content}</span>)}{line.ending}
-        </React.Fragment>) : code}</code>
+      <code className={clsx(highlighted && 'shiki', `language-${language}`)}>{content}</code>
     </Box>
     {active?.failed && <Box component="span" role="status" sx={theme => ({ display: 'block', fontSize: '0.75rem', mt: 0.5,
       color: `var(--lumen-muted, ${(theme.vars ?? theme).palette.text.secondary})` })}>

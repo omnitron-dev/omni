@@ -2,6 +2,7 @@ import { createRef } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { screen, render, fireEvent, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import * as parser from './parse.js';
 import {
   createResearchArticle,
   createResearchArticleAsync,
@@ -141,6 +142,32 @@ describe('Indexed research articles', () => {
     expect(article.headingForAnchor('result')).toMatchObject({ line: 1306, from: source.indexOf('## End') });
   });
 
+  it('skips the first parse for editions discarded in the same turn and snapshots the current options', async () => {
+    const parse = vi.spyOn(parser, 'prepareResearchSource');
+    try {
+      const discarded = Array.from({ length: 12 }, (_, revision) => {
+        const controller = new AbortController();
+        const reason = new Error('replaced edition');
+        const pending = createResearchArticleAsync('# Old ' + revision, { ...options, signal: controller.signal });
+        controller.abort(reason);
+        return expect(pending).rejects.toBe(reason);
+      });
+      await Promise.all(discarded);
+      const obsoleteWindows = parse.mock.calls.length;
+      parse.mockClear();
+      const settings = { ...options, documentId: 'current', signal: new AbortController().signal };
+      const pending = createResearchArticleAsync('# Result', settings);
+      settings.documentId = 'next';
+      const article = await pending;
+      expect(article.documentId).toBe('current');
+      expect(article.headings[0]?.title).toBe('Result');
+      expect(parse).toHaveBeenCalled();
+      expect({ obsoleteWindows }).toEqual({ obsoleteWindows: 0 });
+    } finally {
+      parse.mockRestore();
+    }
+  });
+
   it('releases pending article windows on abort without waiting for background timers', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
@@ -150,6 +177,7 @@ describe('Indexed research articles', () => {
         const controller = new AbortController();
         const reason = new Error('replaced edition');
         const pending = createResearchArticleAsync(source + revision, { ...options, signal: controller.signal });
+        await Promise.resolve();
         expect(vi.getTimerCount()).toBe(before + 1);
         const rejected = expect(pending).rejects.toBe(reason);
         controller.abort(reason);

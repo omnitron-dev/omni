@@ -371,7 +371,12 @@ export async function createResearchArticleAsync(
   options: ResearchArticleOptions & { signal?: AbortSignal }
 ): Promise<ResearchArticleIndex> {
   const { signal } = options;
-  const steps = indexArticle(source, options);
+  signal?.throwIfAborted();
+  const { documentId, pageSize, sourceProfile } = options;
+  const steps = indexArticle(source, { documentId, pageSize, sourceProfile });
+  // Capture this edition's settings now, but let a same-turn replacement
+  // cancel it before the first synchronous parse, even in a background tab.
+  if (signal) await Promise.resolve();
   for (;;) {
     signal?.throwIfAborted();
     const step = steps.next();

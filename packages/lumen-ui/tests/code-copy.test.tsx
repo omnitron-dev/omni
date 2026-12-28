@@ -66,6 +66,48 @@ it('enhances a static layout and a live example once and cleans up after repeate
   expect(page.querySelector('button, [data-lumen-copy-host]')).toBeNull();
 });
 
+it('keeps a literal tail compact across example changes without normalizing Unicode or line endings', async () => {
+  vi.stubGlobal('IntersectionObserver', undefined);
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  const mount = document.createElement('div');
+  document.body.append(mount);
+  const root = createRoot(mount);
+  const render = async (code: string, language: string) => {
+    await act(async () => root.render(
+      <ComponentExample title="Demo" code={code} language={language}><div /></ComponentExample>
+    ));
+    mount.querySelector('details')!.open = true;
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const element = mount.querySelector('pre code')!;
+    expect(element.textContent).toBe(code);
+    await act(async () => mount.querySelector<HTMLButtonElement>('details button')!.click());
+    expect(writeText).toHaveBeenLastCalledWith(code);
+    return element;
+  };
+  try {
+    const endings = ['\n', '\r\n', '\r'];
+    const snippet = Array.from({ length: 2600 }, (_, i) =>
+      (i < 400 ? 'const value' + i + ' = ' + i + ';' : '// хвост 🌐 ' + i) + (i === 2599 ? '' : endings[i % 3])
+    ).join('');
+    const highlighted = await render(snippet, 'ts');
+    expect(highlighted.closest('pre')?.dataset.highlight).toBe('ready');
+    expect(highlighted.querySelector('span[style]')).toBeTruthy();
+    const tail = snippet.slice(snippet.indexOf('// хвост'));
+    expect(highlighted.lastChild?.nodeValue).toBe(tail);
+    const tailSpans = Array.from(highlighted.children).filter(el => el.textContent?.includes('хвост')).length;
+    const plain = await render('⟨π⟩\r\nПривет 🌐\n\t<raw>\r', 'custom-language');
+    expect(plain.closest('pre')?.dataset.highlight).toBe('plain');
+    expect({ tailSpans, plainElements: plain.childElementCount }).toEqual({ tailSpans: 0, plainElements: 0 });
+    expect(plain.childNodes).toHaveLength(1);
+    const restored = await render(snippet, 'ts');
+    expect(restored.querySelector('span[style]')).toBeTruthy();
+    expect(restored.lastChild?.nodeValue).toBe(tail);
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
 it('ignores a delayed clipboard result after replacing the example', async () => {
   let resolve!: () => void;
   const writeText = vi.fn().mockImplementationOnce(() => new Promise<void>(done => { resolve = done; }));

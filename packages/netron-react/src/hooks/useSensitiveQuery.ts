@@ -14,6 +14,8 @@ export type SensitiveQueryOptions<TData = unknown, TError = NetronError> = Pick<
   isSessionActive?: () => boolean;
   /** Also withdraw on window blur, even if the tab is still visible. */
   clearOnWindowBlur?: boolean;
+  /** Share one non-secret ID per visit. Rotate it when replacing a still-mounted view. */
+  visitKey?: string | number;
 };
 
 type Listener = (closedGeneration?: number) => void;
@@ -115,7 +117,8 @@ export function useSensitiveQuery<TData = unknown, TError = NetronError>(
   const cache = client.getQueryCache();
   const scope = client.getQueryScopeRevision();
   const lifetime = options.clearOnWindowBlur ? focusedPage : visiblePage;
-  const withdraw = useCommittedCallback((closed: number) => cache.remove(sensitiveKey(queryKey, closed)));
+  const { visitKey } = options;
+  const withdraw = useCommittedCallback((closed: number) => cache.remove(sensitiveKey(queryKey, closed, visitKey)));
   const subscribe = useCallback((notify: () => void) => lifetime.observe(closed => {
     if (closed) withdraw(closed);
     notify();
@@ -124,7 +127,7 @@ export function useSensitiveQuery<TData = unknown, TError = NetronError>(
   const current = () => enabled && lifetime.current(page) &&
     client.getQueryScopeRevision() === scope && (isSessionActive?.() ?? true);
   const active = current();
-  const key = useMemo(() => sensitiveKey(queryKey, active ? page : 0), [queryKey, active, page]);
+  const key = useMemo(() => sensitiveKey(queryKey, active ? page : 0, visitKey), [queryKey, active, page, visitKey]);
   const hash = cacheKeyHash(key);
   const mounted = useActiveObserver(client, hash);
   const result = useQuery<TData, TError>({

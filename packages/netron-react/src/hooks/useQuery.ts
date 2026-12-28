@@ -104,7 +104,12 @@ export function useQuery<TData = unknown, TError = NetronError>(
   // a refetch. Before this, `dataUpdatedAt` started at 0 on every
   // mount and `isStale` always evaluated true → tab-switch remounts
   // round-tripped to the network even when the cache was warm.
-  const cachedQueryOnInit = client.getQueryCache().getQuery<TData, TError>(queryKey);
+  // During a replacement render the previous view is still subscribed.
+  // A new private observer may project shared data only after subscription,
+  // once React has run the previous view's cleanup.
+  const cachedQueryOnInit = isSensitiveKey(queryKey)
+    ? undefined
+    : client.getQueryCache().getQuery<TData, TError>(queryKey);
   const readInitialData = () => {
     const cached = cachedQueryOnInit?.state;
     if (cached?.readDenied) return { data: undefined, error: cached.error };
@@ -271,6 +276,7 @@ export function useQuery<TData = unknown, TError = NetronError>(
       // Sync from cache (NR-3: project the raw shared entry through this observer's select).
       const selected = projectData(cached);
       setValue(selected);
+      setDataUpdatedAt(cache.getQuery(queryKey)?.state.dataUpdatedAt ?? 0);
       setStatus(selected.error !== null ? 'error' : 'success');
       dataKeyRef.current = queryKeyHash;
     }

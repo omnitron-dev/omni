@@ -73,7 +73,11 @@ Set `clearOnWindowBlur: true` to require window focus as well as visibility. Thi
 
 Call `refetch()` from a refresh action or an access-change event to withdraw the current private result from all its observers and cancel the previous request before reading again. Synchronous calls for the same entry in one notification share the replacement while retaining each observer's own `select` projection. A failed refresh leaves the result empty. To remove every variant of a key without starting a read, use `client.getQueryCache().remove(queryKey)`.
 
-Observers share the provider's concurrency budget. Sensitive results stay separate from ordinary entries with the same public key, are excluded from dehydration and expire when their last observer leaves. This hook has no polling, automatic query retries, placeholder data or mutation replay.
+When the last observer leaves, its completed result expires immediately. A new sensitive observer starts empty. It may reuse a live sibling's fresh data after subscribing. Pending reads have one microtask of grace so React StrictMode can reconnect the same observers.
+
+For a new visit that must never join an earlier pending read, pass a new `visitKey` (a non-secret string or number) on every opening. This also works when the screen stays mounted. Allocate the ID at the navigation or open action and share it across the visit's readers. A resource ID alone repeats across visits. Keep the public `queryKey` stable for the same resource so one access revocation still reaches every visit.
+
+Observers share the provider's concurrency budget. Sensitive results stay separate from ordinary entries with the same public key and are excluded from dehydration. This hook has no polling, automatic query retries, placeholder data or mutation replay.
 
 Use a synchronous, side-effect-free `isSessionActive` guard to check current access before dispatch and at completion. Pass `enabled={false}` through the options when a view loses access. On a session or permission change, also rotate `cacheScope` or call `resetQueryScope()` as described below. Keep the key specific to the resource and all result-affecting arguments. Forward `signal` to the transport and keep sensitive values out of other state and server snapshots.
 

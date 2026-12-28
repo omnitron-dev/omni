@@ -60,6 +60,55 @@ function tree({ count = 1, extra = false, enabled = true, scope = 'first' } = {}
 
 const reply = async (i: number, data: string) => act(async () => { calls[i]!.reply(data); });
 
+function Visit({ id }: { id: string | number }) {
+  cache = useNetronClient().getQueryCache();
+  const result = useSensitiveQuery<string>({
+    queryKey, visitKey: id, staleTime: Infinity, onSuccess: success,
+    queryFn: context => {
+      expect(context.queryKey).toEqual(queryKey);
+      return new Promise(resolve => calls.push({ signal: context.signal, reply: resolve }));
+    },
+  });
+  return <output>{result.data ?? '-'}</output>;
+}
+
+it('shares one read per visit and drops late replies after changing visits without unmounting', async () => {
+  const route = (id: string | number) => (
+    <StrictMode><MultiBackendProvider client={client} autoConnect={false}>
+      <Visit id={id} /><Visit id={id} />
+    </MultiBackendProvider></StrictMode>
+  );
+  const view = render(route(1));
+  await act(async () => { view.rerender(route('1')); });
+  expect(calls).toHaveLength(2);
+  expect(calls[0]!.signal.aborted).toBe(true);
+  await reply(1, 'new');
+  await reply(0, 'obsolete');
+  expect(view.container.textContent).toBe('newnew');
+  expect(success.mock.calls.flat()).toEqual(['new', 'new']);
+  view.rerender(route('next'));
+  expect(view.container.textContent).toBe('--');
+  expect(calls).toHaveLength(3);
+  await reply(2, 'latest');
+  expect(view.container.textContent).toBe('latestlatest');
+});
+
+it('withdraws all visits by their unmodified public resource key', async () => {
+  const view = render(
+    <MultiBackendProvider client={client} autoConnect={false}>
+      <Visit id="one" /><Visit id={'x:\0infinite:\0y'} />
+    </MultiBackendProvider>,
+  );
+  expect(calls).toHaveLength(2);
+  await reply(0, 'A');
+  expect(view.container.textContent).toBe('A-');
+  act(() => cache.remove(queryKey));
+  expect(calls[1]!.signal.aborted).toBe(true);
+  await reply(1, 'late');
+  expect(view.container.textContent).toBe('--');
+  expect(cache.getStats().size).toBe(0);
+});
+
 it('retires pending reads once per access signal and preserves each observer projection', async () => {
   const views: QueryResult<string>[] = [];
   function Watch({ id }: { id: number }) {

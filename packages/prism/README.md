@@ -75,7 +75,9 @@ a bell, unread count, filterable list and navigation. The host supplies
 authorized items and handles read receipts separately from domain actions.
 For a document workspace, [use the Netron adapter](src/components/research-editor/WORKFLOW.md#one-inbox-for-many-documents).
 
-For client-only data that must disappear when the page is hidden, import `useNetronSensitiveQuery` and `type SensitiveQueryOptions` from `@omnitron-dev/prism/netron`. Pass the query's `signal` to the RPC and use `isSessionActive` to check current access. Rotate the provider's `cacheScope` or call `resetQueryScope()` when access changes. The hook clears its private result on hide and shares one fresh read per active cache and key when the page becomes visible again, even with `staleTime: Infinity`.
+For client-only data that must disappear when the page is hidden, import `useNetronSensitiveQuery` and `type SensitiveQueryOptions` from `@omnitron-dev/prism/netron`. Pass the query's `signal` to the RPC and use `isSessionActive` to check current access. Rotate the provider's `cacheScope` or call `resetQueryScope()` when access changes.
+
+Set `clearOnWindowBlur: true` for views that require focus. To isolate a new visit from an unfinished read, give its observers the same fresh `visitKey` at opening. Keep that ID stable throughout the visit. Readers sharing a cache, resource, policy and visit share one fresh read on return, even with `staleTime: Infinity`. See the [sensitive read lifecycle](../netron-react/README.md#reads-that-must-disappear-when-the-page-is-hidden).
 
 Use `ThemeModeIcon` from `@omnitron-dev/prism/icons` for the selected `light`, `dark` or `system` preference. The semantic `themeLight`, `themeDark` and `themeSystem` slots can be customized through `PrismIconProvider`. Give the surrounding button an accessible action label and use Prism settings to persist the preference.
 

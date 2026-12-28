@@ -770,9 +770,13 @@ export class QueryCache {
   private scheduleGC(hash: string, cacheTime?: number): void {
     const state = this.cache.get(hash);
     if (!state || this.observers.has(hash)) return;
-    // A private view must not outlive its last reader. Let StrictMode commit
-    // its replacement first, including when a manual refetch is outstanding.
+    // A completed private result expires immediately with its last reader.
+    // Only an in-flight request needs a grace period for StrictMode replay.
     if (isSensitiveKey(state.queryKey)) {
+      if (!state.pending) {
+        this.withdraw([hash], 'remove');
+        return;
+      }
       queueMicrotask(() => {
         if (!this.observers.has(hash) && this.cache.get(hash) === state) this.withdraw([hash], 'remove');
       });

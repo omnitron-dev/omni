@@ -44,7 +44,7 @@ export interface PollRunnerOptions<T> {
   readonly describeError?: (err: unknown) => string;
 }
 
-const defaultDescribeError = (err: unknown): string =>
+export const defaultDescribeError = (err: unknown): string =>
   (err as { message?: string })?.message ?? 'Request failed';
 
 /**

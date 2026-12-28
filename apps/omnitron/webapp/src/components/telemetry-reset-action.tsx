@@ -56,7 +56,7 @@ function ResetAction({ initialScope, onReset }: Props) {
 
   useEffect(() => {
     if (finished) closeButton.current?.focus();
-    if (review?.phase !== 'ready') return;
+    if (review?.phase !== 'ready') return undefined;
     const timer = window.setTimeout(() => {
       setReview(current => current === review ? { phase: 'expired' } : current);
     }, Date.parse(review.preview.expiresAt) - Date.now());

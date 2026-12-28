@@ -39,6 +39,17 @@ for (const [suffix, names] of [
 
 // Use public package resolution from both kinds of consumer. The CJS hook
 // build requires the same ESM browser client that an ESM app imports.
+// Its retry policy also requires the shared protocol directly. The browser's
+// ESM re-exports must retain the very same constructors and retry table.
+const protocol = require('@omnitron-dev/netron-protocol');
+const browserErrors = require('@omnitron-dev/netron-browser/errors');
+for (const name of ['TitanError', 'ErrorCode', 'isRetryableError']) {
+  assert.ok(protocol[name], 'Missing protocol export: ' + name);
+  assert.equal(protocol[name], browserErrors[name], 'Shared protocol export: ' + name);
+}
+assert.equal(protocol.isRetryableError(protocol.ErrorCode.TOO_MANY_REQUESTS), true);
+assert.equal(protocol.isRetryableError(protocol.ErrorCode.FORBIDDEN), false);
+
 for (const suffix of ['', '/hooks', '/auth', '/cache', '/devtools', '/test']) {
   assert.ok(Object.keys(require('@omnitron-dev/netron-react' + suffix)).length);
 }

@@ -211,7 +211,7 @@ async function coldEnabled() {
   service.loadProjectConfig = async () => config;
   service.registry.setStackEnabled = (_project: string, stack: string, enabled: boolean) => {
     expect(enabled).toBe(false);
-    registration.enabledStacks = registration.enabledStacks.filter(s => s !== stack);
+    registration.enabledStacks = registration.enabledStacks.filter((name: string) => name !== stack);
   };
   service.emit = vi.fn();
   service.toStackInfo = () => ({ status: 'stopped', stopOperation: f.values.get('stack:sample/dev:last-stop') });

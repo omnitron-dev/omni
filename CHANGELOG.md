@@ -18,7 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Lumen keeps the initial client dependencies together when handing off server-rendered styles. Shared components see the existing styles before their caches start, while interactive examples still load on demand.
-- The Console suspends background polling for hidden views. Netron isolates refreshes and retries across browser sessions and stops reconnecting when access is refused.
+- The Console registers inventory permissions before the first read, suspends background polling for hidden views and uses the current error formatter.
+- Netron isolates refreshes and retries across browser sessions and stops reconnecting when access is refused. CommonJS consumers of Netron React can load the same protocol exports as ES modules.
 - Prism cards fit narrow columns, date filters honor the selected locale, and declaration files preserve the required types without importing bundled CSS. Lumen UI keeps focus on the preview when its replacement is hidden from assistive technology.
 
 ## [0.4.41] - 2026-12-27

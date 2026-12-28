@@ -108,6 +108,13 @@ function sourceFiles(): string[] {
 
 const cliSrc = fs.readFileSync(CLI, 'utf8');
 const registered = registeredCommands(cliSrc);
+// Some groups live in their own module. Include only registrars that the
+// entry point actually imports and invokes with the root program.
+for (const [, name, file] of cliSrc.matchAll(/^import \{ (register\w+) \} from '(\.\.\/commands\/[\w-]+)\.js';/gm)) {
+  if (!cliSrc.split('\n').includes(`${name}(program);`)) continue;
+  const source = fs.readFileSync(path.resolve(path.dirname(CLI), `${file}.ts`), 'utf8');
+  for (const command of registeredCommands(source)) registered.add(command);
+}
 
 describe('commands the product prescribes', () => {
   it('extracted a command surface worth checking against', () => {
@@ -116,6 +123,8 @@ describe('commands the product prescribes', () => {
     // the exact failure this file is about, one level up.
     expect(registered, 'top-level').toContain('doctor');
     expect(registered, 'nested').toContain('infra migrate');
+    expect(registered, 'imported group').toContain('telemetry reset');
+    expect(registered, 'imported group').toContain('retained-bindings identity');
     expect(registered, 'alias').toContain('ls');
     expect(registered.size).toBeGreaterThan(20);
     expect(sourceFiles().length).toBeGreaterThan(200);

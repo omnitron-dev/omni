@@ -14,7 +14,7 @@
 
 import { useCallback, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 
-import { PollRunner, type PollState } from 'src/utils/poll-runner';
+import { defaultDescribeError, PollRunner, type PollState } from 'src/utils/poll-runner';
 
 export interface UsePolledResourceOptions {
   /** Milliseconds between polls, or null for one initial read plus explicit invalidations. */
@@ -138,7 +138,7 @@ export function usePolledResource<T>(
       fetcher: previous => fetcherRef.current(previous),
       discardSuperseded,
       onState: () => notify?.(),
-      ...(describeError && { describeError: (err) => (describeRef.current ?? describeError)(err) }),
+      describeError: err => (describeRef.current ?? defaultDescribeError)(err),
     });
     return {
       key: resourceKey,

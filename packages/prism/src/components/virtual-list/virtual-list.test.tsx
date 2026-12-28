@@ -1,56 +1,130 @@
-import { describe, it, expect } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { VirtualList } from './virtual-list.js';
 
-// Notes on test scope:
-//
-// `@tanstack/react-virtual` relies on `ResizeObserver` and real layout
-// metrics (clientHeight, scrollTop, getBoundingClientRect) which
-// happy-dom does not implement. Tests here cover the wrapper contract
-// — mounting, key plumbing, and the empty-list path — without trying
-// to exercise scroll-driven measurement, which is the virtualizer's
-// own concern and is covered by its upstream tests.
-describe('VirtualList', () => {
-  it('mounts and renders provided items', () => {
-    const items = Array.from({ length: 5 }, (_, i) => ({ id: `item-${i}`, label: `Row ${i}` }));
-    render(
-      <VirtualList items={items} getKey={(entry) => entry.id} estimateSize={40} maxHeight={200}>
-        {(item) => <div data-testid="row">{item.label}</div>}
-      </VirtualList>,
-    );
-    // We don't assert exact count — virtualizer in headless DOM may
-    // render 0 to N rows depending on measurement availability.
-    // The contract is "the wrapper doesn't throw and surfaces the
-    // child renderer", so a smoke test is appropriate.
-    expect(screen.queryAllByTestId('row').length).toBeGreaterThanOrEqual(0);
-  });
+// Supply only the geometry missing from happy-dom. Keep the real virtualizer,
+// row measurements and scroll notifications in the path under test.
+function viewport() {
+  vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(240);
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(320);
+  vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(48);
+}
 
-  it('handles empty items without crashing', () => {
-    render(
-      <VirtualList items={[]} getKey={(_, i) => i} estimateSize={40} maxHeight={200}>
-        {(item) => <div>{String(item)}</div>}
-      </VirtualList>,
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe('VirtualList', () => {
+  it('renders a short list and clears all rows when access changes', () => {
+    viewport();
+    const rows = ['first', 'second', 'third'];
+    const view = (items: string[]) => (
+      <VirtualList items={items} getKey={(item) => item} maxHeight={240}>
+        {(item) => <div data-testid="row">{item}</div>}
+      </VirtualList>
     );
+    const { rerender } = render(view(rows));
+    expect(screen.getAllByTestId('row').map((row) => row.textContent)).toEqual(rows);
+    rerender(view([]));
     expect(screen.queryAllByTestId('row')).toHaveLength(0);
   });
 
-  it('respects custom getKey for stable identity', () => {
-    const items = [{ id: 'a' }, { id: 'b' }];
-    // We render and rerender with reordered items; if getKey wasn't
-    // honored, React would warn about duplicate keys (caught by
-    // testing-library's strict mode patches in CI).
-    const { rerender } = render(
-      <VirtualList items={items} getKey={(entry) => entry.id} estimateSize={40} maxHeight={200}>
-        {(item) => <div data-testid={`row-${item.id}`}>{item.id}</div>}
-      </VirtualList>,
+  it('limits key lookups to the visible window when scrolling through a large stable list', () => {
+    viewport();
+    const items = Array.from({ length: 10_000 }, (_, i) => i);
+    let keys = 0;
+    const getKey = (id: number) => {
+      keys++;
+      return id;
+    };
+    const view = (label: string, data = items) => (
+      <VirtualList items={data} getKey={getKey} maxHeight={240}>
+        {(id) => (
+          <div data-testid="row">
+            {label} {id}
+          </div>
+        )}
+      </VirtualList>
     );
+    const { container, rerender } = render(view('first'));
+    const scroller = container.firstElementChild!;
+    const mount = keys;
+    rerender(view('second'));
+    const update = keys - mount;
+    expect(screen.getByText('second 0')).toBeInTheDocument();
+    for (let page = 1; page <= 10; page++) {
+      fireEvent.scroll(scroller, { target: { scrollTop: page * 100 * 48 } });
+      expect(screen.getByText('second ' + page * 100)).toBeInTheDocument();
+    }
+    const scroll = keys - mount - update;
+    expect(screen.getAllByTestId('row').length).toBeLessThanOrEqual(15);
+    const beforeReplacement = keys;
     rerender(
-      <VirtualList items={[items[1]!, items[0]!]} getKey={(entry) => entry.id} estimateSize={40} maxHeight={200}>
-        {(item) => <div data-testid={`row-${item.id}`}>{item.id}</div>}
-      </VirtualList>,
+      view(
+        'replacement',
+        items.map((id) => id + items.length)
+      )
     );
-    // No assertion on visible nodes (see suite header) — the rerender
-    // not throwing is the contract being tested.
-    expect(true).toBe(true);
+    const replacement = keys - beforeReplacement;
+    if (process.env.PRISM_MEASURE_LIST) console.info({ mount, update, scroll, replacement });
+    expect(screen.getByText('replacement 11000')).toBeInTheDocument();
+    expect(screen.queryByText('second 1000')).not.toBeInTheDocument();
+    expect(mount).toBeLessThan(2 * items.length);
+    expect(update).toBeLessThan(100);
+    expect(scroll).toBeLessThan(1000);
+    expect(replacement).toBeLessThan(2 * items.length);
+  });
+
+  it('retains DOM identity on reorder and invalidates stale keys and estimates', () => {
+    viewport();
+    const items = Array.from({ length: 100 }, (_, i) => i);
+    const getKey = (id: number) => 'a-' + id;
+    const list = (data: number[], key = getKey, estimateSize = 48) => (
+      <VirtualList items={data} getKey={key} estimateSize={estimateSize} maxHeight={240}>
+        {(id) => <span>Row {id}</span>}
+      </VirtualList>
+    );
+    const { container, rerender } = render(list(items));
+    const first = screen.getByText('Row 0');
+    const reordered = [1, 0, ...items.slice(2)];
+    rerender(list(reordered));
+    expect(screen.getByText('Row 0')).toBe(first);
+    expect(first.parentElement).toHaveAttribute('data-index', '1');
+    const newScope = (id: number) => 'b-' + id;
+    rerender(list(reordered, newScope));
+    expect(first).not.toBeInTheDocument();
+    const sizer = container.firstElementChild!.firstElementChild!;
+    const initialHeight = getComputedStyle(sizer).height;
+    rerender(list(reordered, newScope, 80));
+    expect(getComputedStyle(sizer).height).not.toBe(initialHeight);
+  });
+
+  it('checks the pixel threshold with padding and rearms for a new tail, not an inline callback', () => {
+    viewport();
+    const reached = vi.fn();
+    const items = Array.from({ length: 20 }, (_, i) => i);
+    const view = (data: number[]) => (
+      <VirtualList items={data} getKey={(id) => id} maxHeight={240} paddingY={16} onEndReached={() => reached()}>
+        {(id) => <div>Row {id}</div>}
+      </VirtualList>
+    );
+    const { container, rerender } = render(view([]));
+    rerender(view(items));
+    const scroll = (distance: number) =>
+      fireEvent.scroll(container.firstElementChild!, {
+        target: { scrollTop: 20 * 48 + 2 * 16 - 240 - distance },
+      });
+    scroll(201);
+    expect(reached).not.toHaveBeenCalled();
+    scroll(200);
+    scroll(150);
+    rerender(view([...items]));
+    expect(reached).toHaveBeenCalledTimes(1);
+    rerender(view([...items, 20]));
+    expect(reached).toHaveBeenCalledTimes(2);
+    rerender(view([...items, 21]));
+    expect(reached).toHaveBeenCalledTimes(3);
+    rerender(view([]));
+    expect(reached).toHaveBeenCalledTimes(3);
   });
 });

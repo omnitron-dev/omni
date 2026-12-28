@@ -14,9 +14,10 @@
  *
  * @example
  * ```tsx
+ * const tradeKey = (trade: Trade) => trade.id;
  * <VirtualList
  *   items={trades}
- *   getKey={(t) => t.id}
+ *   getKey={tradeKey}
  *   estimateSize={48}
  *   maxHeight={500}
  *   onEndReached={() => fetchNextPage()}
@@ -25,14 +26,14 @@
  * </VirtualList>
  * ```
  */
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, type ReactNode } from 'react';
 import Box, { type BoxProps } from '@mui/material/Box';
 import { useVirtualizer } from '@tanstack/react-virtual';
 
 export interface VirtualListProps<T> {
-  /** Source items, in render order. */
+  /** Source items, in render order. Replace the array when reordering rows. */
   items: readonly T[];
-  /** Stable key for each row — needed for reorders and dynamic measurement. */
+  /** Stable key for each row. Keep the callback stable to reuse measurements across parent renders. */
   getKey: (item: T, index: number) => string | number;
   /** Render a single row. */
   children: (item: T, index: number) => ReactNode;
@@ -53,7 +54,7 @@ export interface VirtualListProps<T> {
    * (e.g. inside a Dialog without `fullHeight`).
    */
   maxHeight?: number | string;
-  /** Fires when the user scrolls within `loadMoreThreshold` of the bottom. */
+  /** Fires once per visit within the threshold, or again when a new tail is already in range. */
   onEndReached?: () => void;
   /** Distance from the bottom (px) at which `onEndReached` fires. Default 200. */
   loadMoreThreshold?: number;
@@ -77,43 +78,57 @@ export function VirtualList<T>({
 }: VirtualListProps<T>): ReactNode {
   const parentRef = useRef<HTMLDivElement | null>(null);
 
+  // TanStack keys its entire layout by getItemKey, but not by estimateSize.
+  // Invalidate both together on data, key or estimate changes, not on scroll.
+  const measurements = useMemo(
+    () => ({
+      estimateSize: () => estimateSize,
+      getItemKey: (index: number) => {
+        const item = items[index];
+        return item === undefined ? index : getKey(item, index);
+      },
+    }),
+    [items, getKey, estimateSize]
+  );
+
   const virtualizer = useVirtualizer({
     count: items.length,
     getScrollElement: () => parentRef.current,
-    estimateSize: () => estimateSize,
+    ...measurements,
     overscan,
-    getItemKey: (index) => {
-      const item = items[index];
-      return item === undefined ? index : getKey(item, index);
-    },
+    paddingStart: paddingY,
+    paddingEnd: paddingY,
   });
 
-  // Fire onEndReached when the last virtual item is within the
-  // threshold of the visible area. We sample every render — cheap,
-  // since virtualizer.getVirtualItems is already memoized.
   const virtualItems = virtualizer.getVirtualItems();
-  const lastItem = virtualItems[virtualItems.length - 1];
-  useEffect(() => {
-    if (!onEndReached || !lastItem) return;
-    if (lastItem.index >= items.length - 1) {
-      // Already at the actual end — nothing more to load yet.
+  const total = virtualizer.getTotalSize();
+  const height = virtualizer.scrollRect?.height ?? 0;
+  const reached = useRef<{ count: number; key: string | number } | null>(null);
+  // Overscan can already include the last row on both sides of the threshold.
+  // Check actual scroll events as well as layout changes and appends.
+  const checkEnd = useCallback(() => {
+    if (!onEndReached && !reached.current) return;
+    const viewport = parentRef.current;
+    if (!viewport || !height || !items.length || total - viewport.scrollTop - height > loadMoreThreshold) {
+      reached.current = null;
       return;
     }
-    const scrollEl = parentRef.current;
-    if (!scrollEl) return;
-    const distanceToBottom =
-      virtualizer.getTotalSize() - (scrollEl.scrollTop + scrollEl.clientHeight);
-    if (distanceToBottom <= loadMoreThreshold) {
-      onEndReached();
-    }
-  }, [lastItem, virtualizer, items.length, loadMoreThreshold, onEndReached]);
+    if (!onEndReached) return;
+    const key = measurements.getItemKey(items.length - 1);
+    if (reached.current?.count === items.length && reached.current.key === key) return;
+    reached.current = { count: items.length, key };
+    onEndReached();
+  }, [height, items.length, loadMoreThreshold, measurements, onEndReached, total]);
+  useEffect(checkEnd, [checkEnd]);
 
   return (
     <Box
       ref={parentRef}
+      onScroll={onEndReached ? checkEnd : undefined}
       sx={{
         overflow: 'auto',
-        contain: 'strict',
+        // Size containment collapses an auto-height viewport with only a maxHeight.
+        contain: maxHeight === undefined ? 'strict' : 'content',
         maxHeight,
         height: maxHeight === undefined ? '100%' : undefined,
         ...sx,
@@ -121,7 +136,7 @@ export function VirtualList<T>({
     >
       <Box
         sx={{
-          height: virtualizer.getTotalSize() + paddingY * 2,
+          height: total,
           width: '100%',
           position: 'relative',
         }}
@@ -139,7 +154,7 @@ export function VirtualList<T>({
                 top: 0,
                 left: 0,
                 width: '100%',
-                transform: `translateY(${virtualRow.start + paddingY}px)`,
+                transform: `translateY(${virtualRow.start}px)`,
               }}
             >
               {children(item, virtualRow.index)}

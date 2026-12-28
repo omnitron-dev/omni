@@ -311,7 +311,43 @@ in the host application to reproduce the typography. The grid uses
 Check the first and last buttons at 320, 360 and 390 CSS pixels with Tab,
 then tap the same button and resume keyboard interaction.
 
+### Displaying reactions without the picker
+
+Import the renderer from its own entry and mount the picker on demand.
+The original `components/emoji-picker` entry still exports both components
+and loads its search data when the module is evaluated.
+
+```tsx
+import { lazy } from 'react';
+import { Emoji } from '@omnitron-dev/prism/components/emoji';
+
+const EmojiPicker = lazy(() =>
+  import('@omnitron-dev/prism/components/emoji-picker').then(({ EmojiPicker }) => ({ default: EmojiPicker }))
+);
+
+<Emoji native="👍🏽" set="native" alt="Like" />
+```
+
+Render `EmojiPicker` inside a `Suspense` boundary only while the panel is
+open. Native rendering uses the system font. The default Twitter mode
+requests an SVG from jsDelivr and falls back to the native glyph on error.
+
+## Map startup
+
+Import `Map` from `@omnitron-dev/prism/components/map` and load
+`@omnitron-dev/prism/components/map/styles.css` in the view. A mounted,
+configured map loads the default MapLibre engine and registers PMTiles
+before reading its style. When supplying your own `mapLib`, register
+the protocols you use on that engine before mounting the map.
+
 ## Rich text fields
+
+For forms that need code blocks without a syntax highlighter, import
+`Editor` and `EditorProps` from `@omnitron-dev/prism/components/editor/plain`.
+Use the same toolbar presets. This entry renders editable code blocks
+without a language picker or bundled highlighting grammars. Continue using
+the full entry for interactive language selection. For display only, use
+`TipTapRenderer` or `MarkdownView` and avoid mounting an editor.
 
 `@omnitron-dev/prism/components/editor` uses `value` as the current HTML or stringified TipTap JSON document. A changed external value replaces the document, including clearing it. Echo the value returned by `onChange` to retain the current selection and undo history. External replacements do not emit `onChange`. Changing `editable` updates the live editor, so an inherited read-only field can become editable without remounting it.
 

@@ -83,3 +83,23 @@ test('RPC, read-only documents and table controls stay independent', () => {
   assert.doesNotMatch(table.imports.join(' '), /@mui\/x-date-pickers|dayjs/);
   assert.deepEqual(table.imports.filter(name => name.startsWith('@mui/icons-material/')), ['@mui/icons-material/InboxOutlined']);
 });
+
+test('reaction display does not load the picker catalogue', () => {
+  const reaction = graph('components/emoji');
+  assert.ok(reaction.bytes < 8000, 'Emoji loaded ' + reaction.bytes + ' bytes');
+  assert.deepEqual(reaction.imports, ['@mui/material/Box', 'react', 'react/jsx-runtime']);
+});
+
+test('only the full editor imports syntax highlighting', () => {
+  const plain = graph('components/editor/plain');
+  assert.ok(plain.imports.includes('@tiptap/starter-kit'));
+  assert.doesNotMatch(plain.imports.join(' '), /lowlight|highlight\.js/);
+  assert.ok(graph('components/editor').imports.includes('lowlight'));
+});
+
+test('the map entry defers the rendering engine and archive protocol', () => {
+  const { imports } = graph('components/map');
+  assert.ok(!imports.includes('maplibre-gl'));
+  assert.ok(!imports.includes('pmtiles'));
+  assert.ok(statSync(resolve(dist, 'maplibre-gl-worker.mjs')).isFile());
+});

@@ -66,9 +66,9 @@ export default defineConfig([
       'components/research-editor/index': 'src/components/research-editor/index.ts',
       'components/knowledge-graph/index': 'src/components/knowledge-graph/index.ts',
       'components/editor/index': 'src/components/editor/index.ts',
-      // EmojiPicker — independent subpath entry so apps can lazy-load
-      // it as its own chunk (the dataset adds ~260 KiB raw / ~80 KiB
-      // gzipped that we never want on the critical path).
+      'components/editor/plain': 'src/components/editor/plain.tsx',
+      // Keep reaction displays independent of picker data, search and virtualization.
+      'components/emoji/index': 'src/components/emoji/index.ts',
       'components/emoji-picker/index': 'src/components/emoji-picker/index.ts',
     },
     loader: {

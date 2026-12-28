@@ -67,6 +67,14 @@
       "types": "./dist/components/editor/index.d.ts",
       "import": "./dist/components/editor/index.js"
     },
+    "./components/editor/plain": {
+      "types": "./dist/components/editor/plain.d.ts",
+      "import": "./dist/components/editor/plain.js"
+    },
+    "./components/emoji": {
+      "types": "./dist/components/emoji/index.d.ts",
+      "import": "./dist/components/emoji/index.js"
+    },
     "./components/emoji-picker": {
       "types": "./dist/components/emoji-picker/index.d.ts",
       "import": "./dist/components/emoji-picker/index.js"

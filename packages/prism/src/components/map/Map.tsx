@@ -8,15 +8,57 @@ import { Alert, Box, LinearProgress } from '@mui/material';
 import { useTheme } from '@mui/material/styles';
 import { Map as ReactMapGL, NavigationControl, ScaleControl } from 'react-map-gl/maplibre';
 import type { MapProps as EngineProps, MapRef } from 'react-map-gl/maplibre';
-import { addProtocol } from 'maplibre-gl';
 import type { StyleSpecification } from 'maplibre-gl';
-import { Protocol } from 'pmtiles';
 
-// Register before creating a map; style loading can begin before parent effects.
-// PMTiles maintains its own bounded archive/directory cache. Map instances do not
-// remove this shared protocol when another instance might still be using it.
-const protocol = new Protocol();
-addProtocol('pmtiles', protocol.tile);
+// Start the default engine only for a mounted map, and register PMTiles
+// before react-map-gl can load styles. Map instances share the protocol.
+let defaultEngine: Promise<typeof import('maplibre-gl')> | undefined;
+
+function loadDefaultEngine() {
+  if (defaultEngine) return defaultEngine;
+  const pending = Promise.all([import('maplibre-gl'), import('pmtiles')]).then(([library, { Protocol }]) => {
+    library.addProtocol('pmtiles', new Protocol().tile);
+    return library;
+  });
+  defaultEngine = pending;
+  // Keep passing the original rejection to react-map-gl's onError, but
+  // observe it even if the last requesting view unmounted before commit.
+  void pending.catch(() => {
+    if (defaultEngine === pending) defaultEngine = undefined;
+  });
+  return pending;
+}
+
+const DefaultMapEngine = forwardRef<MapRef, EngineProps>(function DefaultEngineView(props, ref) {
+  const [library, setLibrary] = useState<EngineProps['mapLib']>();
+  const mounted = useRef(false);
+  const reported = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    setLibrary(loadDefaultEngine());
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  if (!library) return null;
+  return (
+    <ReactMapGL
+      {...props}
+      mapLib={library}
+      ref={ref}
+      onError={(event) => {
+        // react-map-gl reports startup failures with a null target even
+        // after unmount or twice when StrictMode replays its effect.
+        if (!mounted.current) return;
+        if (!event.target) {
+          if (reported.current) return;
+          reported.current = true;
+        }
+        props.onError?.(event);
+      }}
+    />
+  );
+});
 
 export interface MapViewport {
   longitude: number;
@@ -82,6 +124,7 @@ export const Map = forwardRef<MapRef, MapProps>(function MapView(
   const legacyStyle =
     typeof window !== 'undefined' ? (window as Window & { __MAP_STYLE_URL__?: string }).__MAP_STYLE_URL__ : undefined;
   const mapStyle = styleUrl ?? styles?.[theme.palette.mode] ?? legacyStyle;
+  const MapEngine = engine.mapLib ? ReactMapGL : DefaultMapEngine;
   const initial = { ...world, ...initialViewport };
   const host = useRef<HTMLDivElement>(null);
   const map = useRef<MapRef | null>(null);
@@ -144,7 +187,7 @@ export const Map = forwardRef<MapRef, MapProps>(function MapView(
         </Alert>
       ) : (
         <>
-          <ReactMapGL
+          <MapEngine
             {...engine}
             workerUrl={engine.workerUrl ?? new URL('./maplibre-gl-worker.mjs', import.meta.url).href}
             ref={setMap}
@@ -178,7 +221,7 @@ export const Map = forwardRef<MapRef, MapProps>(function MapView(
             {showNavigation && <NavigationControl position="top-right" />}
             {showScale && <ScaleControl position="bottom-left" />}
             {children}
-          </ReactMapGL>
+          </MapEngine>
           {readyStyle !== mapStyle && !error && (
             <LinearProgress aria-label={copy.loading} sx={{ position: 'absolute', top: 0, left: 0, right: 0 }} />
           )}

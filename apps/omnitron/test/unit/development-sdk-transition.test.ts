@@ -528,6 +528,144 @@ it('does not publish a partial before-image or permit a build after failed copyi
   expect(await fs.readFile(path.join(output, 'index.js'), 'utf8')).toBe('old executable bytes');
 });
 
+const largeTree = async (directory = modules) => {
+  const nested = path.join(directory, '.pnpm/example');
+  await fs.mkdir(nested, { recursive: true });
+  for (let index = 0; index < 32; index++)
+    await fs.writeFile(path.join(nested, String(index)), Buffer.alloc(64, index));
+  await fs.chmod(path.join(nested, '0'), 0o555);
+  await fs.chmod(nested, 0o750);
+  await fs.symlink('../missing', path.join(nested, 'link'));
+  await fs.symlink('.', path.join(nested, 'loop'));
+  return nested;
+};
+
+it('reports bounded, path-free copy work and restores a large tree from the original proof format', async () => {
+  const nested = await largeTree();
+  const timestamp = new Date('2023-01-01T12:34:56.789Z');
+  await fs.utimes(path.join(nested, '0'), timestamp, timestamp);
+  await fs.utimes(nested, timestamp, timestamp);
+  const events: { phase: string; at: number; copiedBytes?: number; copiedFiles?: number; copiedLinks?: number }[] = [];
+  let now = 0;
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+  const copyFile = fs.copyFile;
+  const copying = vi.spyOn(fs, 'copyFile').mockImplementation(async (...args) => {
+    await copyFile(...args);
+    now += 300;
+  });
+  const selection = await prepareSdkTransition({ root, source, paths: [modules], guards: [],
+    progress: event => events.push({ ...event, at: now }) });
+  copying.mockRestore();
+  clock.mockRestore();
+  const updates = events.filter(event => event.phase === 'retain' && event.copiedFiles !== undefined);
+  expect(updates.length).toBeGreaterThan(0);
+  for (const [index, event] of updates.entries()) {
+    expect(event.at - (updates[index - 1]?.at ?? 0)).toBeGreaterThanOrEqual(2000);
+    expect(event.copiedFiles).toBeGreaterThanOrEqual(updates[index - 1]?.copiedFiles ?? 0);
+    expect(event.copiedBytes).toBeGreaterThanOrEqual(updates[index - 1]?.copiedBytes ?? 0);
+  }
+  expect(events.find(event => event.phase === 'verify')).toMatchObject({
+    copiedFiles: 33, copiedLinks: 3, copiedBytes: 32 * 64 + Buffer.byteLength('old native bytes'),
+  });
+  expect(JSON.stringify(events)).not.toMatch(/node_modules|example|\.pnpm|native\.node|[/\\]/);
+  expect(JSON.stringify(await json(path.join(selection.journal.snapshot, 'proof.json')))).not.toContain('copiedFiles');
+  const target = path.join(selection.journal.snapshot, '0/.pnpm/example');
+  expect((await fs.stat(target)).mode & 0o777).toBe(0o750);
+  expect(Math.round((await fs.stat(target)).mtimeMs)).toBe(timestamp.getTime());
+  expect(Math.round((await fs.stat(path.join(target, '0'))).mtimeMs)).toBe(timestamp.getTime());
+  expect(await fs.readlink(path.join(target, 'loop'))).toBe('.');
+  await beginSdkTransition(selection);
+  await fs.unlink(path.join(nested, '0'));
+  await fs.writeFile(path.join(nested, '1'), 'changed');
+  await finishSdkTransition(selection, false);
+  await recoverSdkTransition(root);
+  expect(await fs.readFile(path.join(nested, '1'))).toEqual(Buffer.alloc(64, 1));
+  expect((await fs.stat(path.join(nested, '0'))).mode & 0o777).toBe(0o555);
+  expect(await fs.readlink(path.join(nested, 'link'))).toBe('../missing');
+  expect((await sdkTransitionStatus(root))?.phase).toBe('restored');
+});
+
+it('bounds simultaneous copies across trees and drains all writes before abort cleanup', async () => {
+  const paths = Array.from({ length: 5 }, (_, i) => path.join(source, 'tree-' + i));
+  for (const tree of paths) await largeTree(tree);
+  const controller = new AbortController(), reason = Error('cancel retention');
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let active = 0, peak = 0, started = 0, finished = 0, settled = false;
+  const copyFile = fs.copyFile;
+  vi.spyOn(fs, 'copyFile').mockImplementation(async (...args) => {
+    started++;
+    peak = Math.max(peak, ++active);
+    try { await held; await copyFile(...args); finished++; } finally { active--; }
+  });
+  const attempt = prepareSdkTransition({ root, source, paths, guards: [], signal: controller.signal })
+    .finally(() => { settled = true; });
+  const rejected = expect(attempt).rejects.toBe(reason);
+  try {
+    await vi.waitFor(() => expect(active).toBeGreaterThan(4));
+    controller.abort(reason);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(settled).toBe(false);
+  } finally {
+    release();
+    await rejected;
+  }
+  expect(peak).toBeLessThanOrEqual(16);
+  expect(active).toBe(0);
+  expect(finished).toBe(started);
+  expect(await fs.readdir(path.join(cache, 'sdk-transitions'))).toEqual([]);
+  expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+  expect(await sdkTransitionStatus(root)).toBeNull();
+});
+
+it.each(['copy error', 'corruption', 'changed source'] as const)('refuses large retain on %s', async fault => {
+  const nested = await largeTree();
+  const copyFile = fs.copyFile;
+  vi.spyOn(fs, 'copyFile').mockImplementation(async (from, to, flags) => {
+    await copyFile(from, to, flags);
+    if (String(from) !== path.join(nested, '1')) return;
+    if (fault === 'copy error') throw Error('copy interrupted');
+    await fs.writeFile(fault === 'corruption' ? to : from, 'other');
+  });
+  await expect(prepare()).rejects.toThrow(
+    fault === 'copy error' ? /copy interrupted/ : fault === 'corruption' ? /verification failed/ : /changed while retaining/);
+  expect(await fs.readdir(path.join(cache, 'sdk-transitions'))).toEqual([]);
+  expect(await sdkTransitionStatus(root)).toBeNull();
+  if (fault === 'changed source') expect(await fs.readFile(path.join(nested, '1'), 'utf8')).toBe('other');
+});
+
+it('refuses a substituted destination without following the link or changing its target', async () => {
+  const nested = await largeTree();
+  const protectedFile = path.join(temporary, 'untouched');
+  await fs.writeFile(protectedFile, 'preserve', { mode: 0o600 });
+  const copyFile = fs.copyFile;
+  vi.spyOn(fs, 'copyFile').mockImplementation(async (from, to, flags) => {
+    if (String(from) === path.join(nested, '1')) await fs.symlink(protectedFile, String(to));
+    await copyFile(from, to, flags);
+  });
+  await expect(prepare()).rejects.toMatchObject({ code: 'EEXIST' });
+  expect(await fs.readFile(protectedFile, 'utf8')).toBe('preserve');
+  expect((await fs.stat(protectedFile)).mode & 0o777).toBe(0o600);
+  expect(await fs.readdir(path.join(cache, 'sdk-transitions'))).toEqual([]);
+  expect(await sdkTransitionStatus(root)).toBeNull();
+});
+
+it('counts discarded copy work independently when a large retained tree is damaged', async () => {
+  await largeTree();
+  const options = { root, source, paths: [modules], guards: [] };
+  const first = await prepareSdkTransition(options);
+  await beginSdkTransition(first);
+  await finishSdkTransition(first, true);
+  const damaged = path.join(first.journal.snapshot, '0/.pnpm/example/1');
+  await fs.writeFile(damaged, Buffer.alloc(64, 99));
+  const progress = vi.fn();
+  const second = await prepareSdkTransition({ ...options, progress });
+  expect(progress).toHaveBeenCalledWith(expect.objectContaining({ phase: 'verify',
+    copiedFiles: 66, copiedLinks: 6, copiedBytes: 2 * first.proof.entries[0]!.before.bytes }));
+  expect(await fs.readFile(path.join(second.journal.snapshot, '0/.pnpm/example/1'))).toEqual(Buffer.alloc(64, 1));
+  expect(await fs.readFile(damaged)).toEqual(Buffer.alloc(64, 99));
+});
+
 it('retains the existing depth-first digest for small, empty and streamed files', async () => {
   const large = Buffer.alloc(300 * 1024, 0x5a);
   await fs.chmod(output, 0o700);

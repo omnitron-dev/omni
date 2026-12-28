@@ -1306,12 +1306,18 @@ async function changeSelection(root, source, stack, profile, signal, operation, 
       ? { root, source, ...await selectionInventory(root, source, undefined, signal, archiveChange), intent: archiveChange.digest }
       : await preparationInputs(root, source, profile, signal, stack);
     const selection = prepared === undefined ? await prepareSdkTransition({ ...evidence, detached: true, signal,
-      progress: ({ phase, paths, bytes }) => {
+      progress: ({ phase, paths, bytes, copiedFiles, copiedLinks, copiedBytes }) => {
         const now = performance.now();
         const elapsed = ((now - retentionStarted) / 1000).toFixed(1);
         const duration = ((now - phaseStarted) / 1000).toFixed(1);
         const size = bytes === undefined ? '' : `, ${(bytes / 1024 ** 2).toFixed(1)} MiB`;
-        console.log(`SDK recovery snapshot: ${phase} (${paths} paths${size}, ${previousPhase} took ${duration}s, ${elapsed}s total)`);
+        const copied = copiedBytes === undefined ? '' :
+          `, copied ${copiedFiles} files, ${copiedLinks} links, ${(copiedBytes / 1024 ** 2).toFixed(1)} MiB`;
+        if (phase === 'retain' && phase === previousPhase) {
+          console.log(`SDK recovery snapshot: retain (${paths} paths${size}${copied}, ${duration}s retaining, ${elapsed}s total)`);
+          return;
+        }
+        console.log(`SDK recovery snapshot: ${phase} (${paths} paths${size}${copied}, ${previousPhase} took ${duration}s, ${elapsed}s total)`);
         phaseStarted = now;
         previousPhase = phase;
       },

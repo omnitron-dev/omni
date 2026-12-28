@@ -51,7 +51,7 @@ async function owned(file, directory, privateMode = true) {
         (Number(info.mode) & (privateMode ? 0o077 : 0o022)))) throw Error('SDK transition requires an owned, protected path: ' + file);
   if (await fs.realpath(file) !== file) throw Error('SDK transition path has a symbolic-link prefix: ' + file);
 }
-const copy = (from, to) => fs.cp(from, to, { recursive: true, force: false, errorOnExist: true,
+const copy = (from, to, filter) => fs.cp(from, to, { recursive: true, force: false, errorOnExist: true, filter,
   verbatimSymlinks: true, preserveTimestamps: true, mode: constants.COPYFILE_FICLONE });
 async function sync(file) {
   const fd = await fs.open(file, 'r');
@@ -72,11 +72,12 @@ async function physical(directory) {
 }
 // Pay worker startup only for nontrivial trees, including retained copies
 // whose original directory names have been replaced by numeric indices.
-async function needsWorker(file, signal) {
+async function needsWorker(file, signal, checkBin = false) {
   let count = 0;
   for await (const entry of await fs.opendir(file)) {
     signal?.throwIfAborted();
     if (++count >= 8 || entry.isDirectory() && entry.name !== '.bin') return true;
+    if (checkBin && entry.isDirectory() && await needsWorker(path.join(file, entry.name), signal)) return true;
   }
   return false;
 }
@@ -403,16 +404,90 @@ async function predecessor(root, stopped, serving = undefined) {
 }
 const receiptDigest = prior => prior === null ? null : hash(prior.raw);
 
+// Keep the clone-capable fast path for single entries and small, flat trees.
+// One large dependency tree would otherwise occupy a single serial fs.cp lane.
+async function retainCopy(from, to, pool) {
+  const { signal, completed } = pool;
+  const initial = await fs.lstat(from);
+  signal?.throwIfAborted();
+  if (!initial.isDirectory() || !await needsWorker(from, signal, true)) {
+    let bytes = 0, files = 0, links = 0;
+    await copy(from, to, signal || completed ? async file => {
+      signal?.throwIfAborted();
+      if (completed) {
+        const info = file === from ? initial : await fs.lstat(file);
+        if (info.isFile()) { bytes += info.size; files++; }
+        if (info.isSymbolicLink()) links++;
+      }
+      return true;
+    } : undefined);
+    signal?.throwIfAborted();
+    completed?.(bytes, files, links);
+    return;
+  }
+
+  // Reserve one lane for the walker. Siblings borrow idle lanes and return
+  // them on completion, even in a single deep .pnpm subtree. Never queue a
+  // promise per file. Four concurrent roots share at most 16 active lanes.
+  let failure;
+  const failed = error => { failure ??= { error }; };
+  const check = () => {
+    signal?.throwIfAborted();
+    if (failure) throw failure.error;
+  };
+  async function visit(source, destination, info) {
+    check();
+    info ??= await fs.lstat(source);
+    check();
+    if (info.isSymbolicLink()) {
+      const target = await fs.readlink(source);
+      check();
+      await fs.symlink(target, destination);
+      await fs.lutimes(destination, info.atime, info.mtime);
+      completed?.(0, 0, 1);
+      return;
+    }
+    if (info.isDirectory()) {
+      await fs.mkdir(destination, { mode: 0o700 });
+      const pending = new Set();
+      try {
+        for await (const { name } of await fs.opendir(source, { bufferSize: 128 })) {
+          check();
+          const src = path.join(source, name), dst = path.join(destination, name);
+          if (!pool.available) { await visit(src, dst); continue; }
+          pool.available--;
+          const task = visit(src, dst).catch(failed).finally(() => {
+            pool.available++;
+            pending.delete(task);
+          });
+          pending.add(task);
+        }
+      } catch (error) { failed(error); }
+      // Cancellation and errors must drain all writers before staging cleanup.
+      await Promise.all(pending);
+      check();
+    } else if (info.isFile()) {
+      await fs.copyFile(source, destination, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+    } else throw Error('Unsupported SDK transition entry: ' + source);
+    await fs.utimes(destination, info.atime, info.mtime);
+    await fs.chmod(destination, info.mode & 0o7777);
+    if (info.isFile()) completed?.(info.size, 1, 0);
+  }
+  await visit(from, to, initial);
+  check();
+}
+
 // A cross-volume copy cannot share blocks. Use the last settled snapshot on the
 // cache volume as the clone source for unchanged dependencies. Each snapshot
 // still has its own inodes, links and complete, independently checked contents.
-async function retainEntry(entry, destination, previous, signal) {
+async function retainEntry(entry, destination, previous, pool) {
+  const { signal } = pool;
   if (previous && path.basename(entry.path) === 'node_modules' && !entry.before.absent) {
     const index = previous.proof.entries.findIndex(item => item.path === entry.path && same(item.before, entry.before));
     if (index >= 0) {
       const cached = path.join(previous.journal.snapshot, String(index));
       if ((await stat(cached))?.isDirectory()) {
-        await copy(cached, destination);
+        await retainCopy(cached, destination, pool);
         if (same(await measure(destination, signal), entry.before)) return;
         // A previous tree may have changed independently of its inventory.
         // Only discard our uncommitted copy, then verify against the live source.
@@ -421,12 +496,16 @@ async function retainEntry(entry, destination, previous, signal) {
       }
     }
   }
-  if (!entry.before.absent) await copy(entry.path, destination);
+  if (!entry.before.absent) await retainCopy(entry.path, destination, pool);
   if (!same(await measure(destination, signal), entry.before)) throw Error('SDK before-image copy verification failed: ' + entry.path);
 }
 /**
+ * @typedef {{ phase: 'inventory' | 'retain' | 'verify' | 'prepared', paths: number, bytes?: number,
+ * copiedFiles?: number, copiedLinks?: number, copiedBytes?: number }} SdkSnapshotProgress
+ */
+/**
  * @param {{ root: string, source: string, paths: string[], guards: string[], detached?: boolean, intent?: string, signal?: AbortSignal, stopped?: object, serving?: object,
- * validate?: () => Promise<void>, progress?: (event: { phase: 'inventory' | 'retain' | 'verify' | 'prepared', paths: number, bytes?: number }) => void }} options
+ * validate?: () => Promise<void>, progress?: (event: SdkSnapshotProgress) => void }} options
  */
 export async function prepareSdkTransition({ root, source, paths, guards, progress, detached = false, intent, signal, stopped, serving, validate }) {
   signal?.throwIfAborted();
@@ -467,14 +546,30 @@ export async function prepareSdkTransition({ root, source, paths, guards, progre
   await fs.mkdir(temporary, { mode: 0o700 });
   try {
     progress?.({ phase: 'retain', paths: entries.length, bytes });
+    // Logical copy work, including discarded cache candidates. Never add
+    // counters, timestamps or progress messages to the durable proof.
+    const copied = { copiedBytes: 0, copiedFiles: 0, copiedLinks: 0 };
+    let reportAt = performance.now() + 2000;
+    const completed = progress && ((size, files, links) => {
+      if (signal?.aborted) return;
+      copied.copiedBytes += size;
+      copied.copiedFiles += files;
+      copied.copiedLinks += links;
+      const now = performance.now();
+      if (now < reportAt) return;
+      reportAt = now + 2000;
+      progress({ phase: 'retain', paths: entries.length, bytes, ...copied });
+    });
+    const pool = { signal, completed, available: FILE_CONCURRENCY - TREE_CONCURRENCY };
     await settledMap(entries, TREE_CONCURRENCY, async (entry, index) => {
       signal?.throwIfAborted();
       // The proof checkout changes for every release. Only reuse verified
       // consumer paths, never a different checkout's dependency tree.
       const prior = previous?.journal.cache === cache && inside(root, entry.path) ? previous : null;
-      await retainEntry(entry, path.join(temporary, String(index)), prior, signal);
+      await retainEntry(entry, path.join(temporary, String(index)), prior, pool);
     });
-    progress?.({ phase: 'verify', paths: entries.length, bytes });
+    signal?.throwIfAborted();
+    progress?.({ phase: 'verify', paths: entries.length, bytes, ...copied });
     await verifyGuards(proof, signal);
     if (!same(await measurements(proof, signal), entries.map(entry => entry.before))) throw Error('SDK files changed while retaining the before-image');
     await validate?.();

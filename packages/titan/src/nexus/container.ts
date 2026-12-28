@@ -1135,16 +1135,23 @@ export class Container implements IContainer {
         registration.isAsync ||
         (asyncProvider.useFactory && asyncProvider.useFactory.constructor.name === 'AsyncFunction');
 
-      if (isAsync) {
+      // A plain function can return a Promise without being declared async.
+      // Honor an explicit resolution policy here without changing how the
+      // synchronous resolve() path classifies the provider.
+      const hasFactoryPolicy =
+        'useFactory' in registration.provider && (asyncProvider.retry || (asyncProvider.timeout ?? 0) > 0);
+      if (isAsync || hasFactoryPolicy) {
         // Apply retry logic if specified
         if (asyncProvider.retry) {
+          let firstAttempt = true;
           const operationWithTimeout = async () => {
             if (lifetime !== this.lifetime) throw new ContainerDisposedError();
-            // Re-resolve dependencies on each retry attempt
-            const freshDependencies = await this.asyncResolutionService.resolveAsyncDependencies(
-              registration,
-              currentContext
-            );
+            // Reuse the dependencies resolved above for the first attempt.
+            // Only a subsequent attempt needs a fresh set of transients.
+            const freshDependencies = firstAttempt
+              ? dependencies
+              : await this.asyncResolutionService.resolveAsyncDependencies(registration, currentContext);
+            firstAttempt = false;
             if (lifetime !== this.lifetime) throw new ContainerDisposedError();
             this.validateConstructorArity(registration, freshDependencies);
             let result = registration.factory!(...freshDependencies);

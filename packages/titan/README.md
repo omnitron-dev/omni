@@ -44,6 +44,19 @@ Use `@Service` and `@Public` to describe the RPC surface, then expose the servic
 
 HTTP and WebSocket listeners can share a `TransportRequestLimiter` through their `requestLimiter` option. One instance enforces the client and global budgets inside one process. `getStats().totals` records admitted and refunded cost units plus counts of client and global refusals since creation or reset. An attempt over both limits counts once as a client refusal. Its retry window covers both limits. These counters contain no client keys or request data.
 
+### Factory deadlines
+
+With `resolveAsync`, a factory's positive `timeout` bounds each attempt,
+including a plain function that returns a promise. Dependencies are resolved
+before the timer starts and initialization follows a successful attempt.
+Each retry resolves fresh transient dependencies. A subscriber's batch
+deadline only bounds its own wait.
+
+A timeout cannot stop a pending factory. Enable retries only for work that
+can safely overlap a previous attempt. The provider owns cancellation and
+cleanup of unpublished results. Another attempt can return the same object.
+Use `async: true` on a wrapped async factory to prevent synchronous resolution.
+
 ### Measuring HTTP admission under load
 
 Run [the loopback test](test/netron/http-load.spec.ts) from `packages/titan`. Its default run uses 256 distinct readers. This command exercises a million reader keys with up to 64 requests in flight and retains their rate-limit windows until the final assertions.

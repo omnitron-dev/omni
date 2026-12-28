@@ -13,6 +13,7 @@ import { math } from './math-syntax.js';
 
 import type { LumenDiagnostic } from '../ast/diagnostics.js';
 import { createDiagnostic } from '../ast/diagnostics.js';
+import { DocumentAnchors } from '../ast/document-anchors.js';
 import { parseSafeFrontmatter } from '../ast/frontmatter.js';
 import type {
   LumenCodeBlockNode,
@@ -26,7 +27,6 @@ import type {
   LumenParagraphNode,
   LumenRootNode,
 } from '../ast/types.js';
-import { generateMathAnchor } from '../math/anchors.js';
 import type { MathEnvType } from '../math/environments.js';
 import { isFormalMathEnv } from '../math/environments.js';
 import { MathNumberingEngine } from '../math/numbering.js';
@@ -57,7 +57,7 @@ interface ParseContext {
   source: SourceText;
   diagnostics: LumenDiagnostic[];
   numberingEngine: MathNumberingEngine;
-  existingAnchors: Set<string>;
+  anchors: DocumentAnchors;
   mathIndexRef: { value: number };
   headingIndexRef: { value: number };
 }
@@ -68,7 +68,7 @@ function parseMarkdownFragmentSync(
     filePath?: string;
     diagnostics: LumenDiagnostic[];
     numberingEngine: MathNumberingEngine;
-    existingAnchors: Set<string>;
+    anchors: DocumentAnchors;
     mathIndexRef: { value: number };
     headingIndexRef: { value: number };
   },
@@ -109,7 +109,7 @@ function parseMarkdownFragmentSync(
     source: parsedSource.value.startsWith('\uFEFF') ? parsedSource.slice(1) : parsedSource,
     diagnostics: shared.diagnostics,
     numberingEngine: shared.numberingEngine,
-    existingAnchors: shared.existingAnchors,
+    anchors: shared.anchors,
     mathIndexRef: shared.mathIndexRef,
     headingIndexRef: shared.headingIndexRef,
   };
@@ -138,7 +138,7 @@ registerJsxFragmentParser((markdown, filePath, source) => {
       filePath,
       diagnostics: localDiagnostics,
       numberingEngine: new MathNumberingEngine(),
-      existingAnchors: new Set<string>(),
+      anchors: new DocumentAnchors(),
       mathIndexRef: { value: 0 },
       headingIndexRef: { value: 0 },
     },
@@ -177,7 +177,7 @@ export function parseDocumentSync(content: string, filePath?: string): LumenDocu
       filePath,
       diagnostics,
       numberingEngine: new MathNumberingEngine(),
-      existingAnchors: new Set<string>(),
+      anchors: new DocumentAnchors(),
       mathIndexRef: { value: 0 },
       headingIndexRef: { value: 0 },
     },
@@ -242,23 +242,19 @@ function transformNode(rawNode: Record<string, unknown>, context: ParseContext):
       const fullText = serializeHeadingInlineText(children);
       const meta = extractHeadingMetadata(fullText, context.headingIndexRef.value);
       const cleanedChildren = meta.hasTrailingAttrBlock ? stripTrailingHeadingAttrFromChildren(children) : children;
-      let headingId = meta.id;
-      if (meta.hasTrailingAttrBlock && context.existingAnchors.has(headingId)) {
+      const headingId = context.anchors.heading(meta.id, meta.hasTrailingAttrBlock);
+      if (headingId === undefined) {
         context.diagnostics.push({
           code: 'LUMEN_DUPLICATE_ANCHOR',
-          message: `Duplicate heading anchor: ${headingId}`,
+          message: `Duplicate heading anchor: ${meta.id}`,
           severity: 'error',
         });
-      } else {
-        let suffix = 1;
-        while (context.existingAnchors.has(headingId)) headingId = `${meta.id}-${suffix++}`;
       }
-      context.existingAnchors.add(headingId);
 
       return {
         type: 'heading',
         depth,
-        id: headingId,
+        id: headingId ?? meta.id,
         ...(meta.access !== undefined ? { access: meta.access } : {}),
         ...(meta.attributes !== undefined ? { attributes: meta.attributes } : {}),
         children: cleanedChildren,
@@ -359,12 +355,7 @@ function transformNode(rawNode: Record<string, unknown>, context: ParseContext):
 
         // Auto assign anchor if not explicit
         if (!resolvedAttrs['id']) {
-          resolvedAttrs['id'] = generateMathAnchor(
-            mathEnvKind,
-            resolvedAttrs,
-            context.mathIndexRef.value,
-            context.existingAnchors
-          );
+          resolvedAttrs['id'] = context.anchors.math(mathEnvKind, resolvedAttrs, context.mathIndexRef.value);
         }
 
         return { ...createMathEnvironmentNode(mathEnvKind, resolvedAttrs, children), position: node['position'] };
@@ -419,7 +410,7 @@ function transformNode(rawNode: Record<string, unknown>, context: ParseContext):
               filePath: fp ?? context.filePath,
               diagnostics: innerDiag,
               numberingEngine: context.numberingEngine,
-              existingAnchors: context.existingAnchors,
+              anchors: context.anchors,
               mathIndexRef: context.mathIndexRef,
               headingIndexRef: context.headingIndexRef,
             },

@@ -119,3 +119,105 @@ it('preserves surviving thumbnails, including duplicate file references, across 
   expect(live.size).toBe(0);
   expect(revoke).toHaveBeenCalledTimes(create.mock.calls.length);
 });
+
+function deferredFiles() {
+  let complete!: (files: File[]) => void;
+  const pending = new Promise<File[]>((resolve) => {
+    complete = resolve;
+  });
+  return { complete, pending };
+}
+
+it.each([
+  { name: 'Box', Field: FieldUploadBox },
+  { name: 'Avatar', Field: FieldUploadAvatar },
+])('discards a delayed selection after a reset in Upload$name', async ({ Field }) => {
+  const { live } = trackUrls();
+  const { result } = renderHook(() => useUpload(null));
+  const { complete, pending } = deferredFiles();
+  const { container } = render(
+    <FormProvider {...result.current}>
+      <Field name="picture" getFilesFromEvent={() => pending} />
+    </FormProvider>
+  );
+  const a = image('a.png');
+  fireEvent.change(container.querySelector('input')!, { target: { files: [a] } });
+  act(() => result.current.reset({ picture: 'saved.png' }));
+  await act(async () => complete([a]));
+  expect(result.current.getValues('picture')).toBe('saved.png');
+  expect(live.size).toBe(0);
+});
+
+it('does not bring back a removed file after a delayed drop', async () => {
+  const { live } = trackUrls();
+  const { result } = renderHook(() => useUpload([image('old.png')]));
+  const { complete, pending } = deferredFiles();
+  const { container, getByRole } = render(
+    <FormProvider {...result.current}>
+      <FieldUpload name="picture" multiple thumbnail getFilesFromEvent={() => pending} />
+    </FormProvider>
+  );
+  const a = image('a.png');
+  fireEvent.change(container.querySelector('input')!, { target: { files: [a] } });
+  fireEvent.click(getByRole('button', { name: 'Remove old.png' }));
+  expect(live.size).toBe(0);
+  await act(async () => complete([a]));
+  expect(result.current.getValues('picture')).toEqual([]);
+  expect(live.size).toBe(0);
+});
+
+it('checks RHF even when a reset occurs in the same turn as a native selection', async () => {
+  const { result } = renderHook(() => useUpload(null));
+  const { container } = render(
+    <FormProvider {...result.current}>
+      <FieldUploadBox name="picture" />
+    </FormProvider>
+  );
+  await act(async () => {
+    fireEvent.change(container.querySelector('input')!, { target: { files: [image('a.png')] } });
+    result.current.reset({ picture: 'saved.png' });
+  });
+  expect(result.current.getValues('picture')).toBe('saved.png');
+});
+
+it('retains existing files on a valid drop after an ordinary rerender', async () => {
+  const { live } = trackUrls();
+  const first = image('old.png');
+  const second = image('a.png');
+  const { result } = renderHook(() => useUpload([first]));
+  const { complete, pending } = deferredFiles();
+  const view = () => (
+    <FormProvider {...result.current}>
+      <FieldUpload name="picture" multiple thumbnail getFilesFromEvent={() => pending} />
+    </FormProvider>
+  );
+  const { container, rerender, unmount } = render(view());
+  fireEvent.change(container.querySelector('input')!, { target: { files: [second] } });
+  rerender(view());
+  await act(async () => complete([second]));
+  expect(result.current.getValues('picture')).toEqual([first, second]);
+  expect([...live.values()]).toEqual([first, second]);
+  unmount();
+  expect(live.size).toBe(0);
+});
+
+it.each(['renamed', 'disabled'])('invalidates an outstanding file selection when %s and restored', async (change) => {
+  const { result } = renderHook(() => useUpload(null));
+  const { complete, pending } = deferredFiles();
+  const view = (changed = false) => (
+    <FormProvider {...result.current}>
+      <FieldUploadBox
+        name={changed && change === 'renamed' ? 'other' : 'picture'}
+        disabled={changed && change === 'disabled'}
+        getFilesFromEvent={() => pending}
+      />
+    </FormProvider>
+  );
+  const { container, rerender } = render(view());
+  const a = image('a.png');
+  fireEvent.change(container.querySelector('input')!, { target: { files: [a] } });
+  rerender(view(true));
+  rerender(view());
+  await act(async () => complete([a]));
+  expect(result.current.getValues('picture')).toBeNull();
+});

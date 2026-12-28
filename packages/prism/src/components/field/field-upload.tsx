@@ -102,6 +102,36 @@ function formatFileSize(bytes: number): string {
   return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
 }
 
+/**
+ * A file read may finish after the form changes. Keep an identity for each
+ * committed target, including a move away and back to the same field.
+ */
+function useDropGuard(name: string, value: UploadValue, disabled = false, multiple = false) {
+  const { control, getValues } = useFormContext();
+  const target = useMemo(
+    () => ({ control, name, value: Array.isArray(value) ? [...value] : value, disabled, multiple }),
+    [control, name, value, disabled, multiple]
+  );
+  const active = useRef<typeof target | null>(null);
+  useIsomorphicLayoutEffect(() => {
+    active.current = target;
+    return () => {
+      active.current = null;
+    };
+  }, [target]);
+
+  return useCallback(() => {
+    if (active.current !== target || target.disabled) return false;
+    // RHF may already hold a new value before React commits the next render.
+    const actual: unknown = getValues(target.name);
+    const expected = target.value;
+    if (!Array.isArray(expected)) return actual === expected;
+    return (
+      Array.isArray(actual) && actual.length === expected.length && expected.every((file, i) => actual[i] === file)
+    );
+  }, [getValues, target]);
+}
+
 /** Own one URL per visible File identity. String URLs belong to the caller. */
 function usePreviewUrls(value: UploadValue) {
   const owned = useRef(new Map<File, string>());
@@ -382,8 +412,10 @@ function FieldUploadInner({
     return Array.isArray(value) ? value : [value];
   }, [value]);
 
+  const isCurrentDrop = useDropGuard(name, value, disabled, multiple);
   const onDrop = useCallback(
     (acceptedFiles: File[], fileRejections: FileRejection[]) => {
+      if (!isCurrentDrop()) return;
       setRejections(fileRejections);
 
       if (acceptedFiles.length === 0) return;
@@ -394,7 +426,7 @@ function FieldUploadInner({
         setValue(name, acceptedFiles[0], { shouldValidate: true });
       }
     },
-    [files, multiple, name, setValue]
+    [files, isCurrentDrop, multiple, name, setValue]
   );
 
   const handleRemove = useCallback(
@@ -579,13 +611,14 @@ function FieldUploadBoxInner({
 }: FieldUploadBoxInnerProps): ReactNode {
   const theme = useTheme();
 
+  const isCurrentDrop = useDropGuard(name, value, disabled);
   const onDrop = useCallback(
     (acceptedFiles: File[]) => {
-      if (acceptedFiles.length > 0) {
+      if (acceptedFiles.length > 0 && isCurrentDrop()) {
         setValue(name, acceptedFiles[0], { shouldValidate: true });
       }
     },
-    [name, setValue]
+    [isCurrentDrop, name, setValue]
   );
 
   const { getRootProps, getInputProps, isDragActive } = useDropzone({
@@ -723,13 +756,14 @@ function FieldUploadAvatarInner({
 }: FieldUploadAvatarInnerProps): ReactNode {
   const theme = useTheme();
 
+  const isCurrentDrop = useDropGuard(name, value, disabled);
   const onDrop = useCallback(
     (acceptedFiles: File[]) => {
-      if (acceptedFiles.length > 0) {
+      if (acceptedFiles.length > 0 && isCurrentDrop()) {
         setValue(name, acceptedFiles[0], { shouldValidate: true });
       }
     },
-    [name, setValue]
+    [isCurrentDrop, name, setValue]
   );
 
   const { getRootProps, getInputProps, isDragActive } = useDropzone({

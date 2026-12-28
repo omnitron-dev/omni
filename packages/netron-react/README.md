@@ -93,7 +93,9 @@ Use a common provider and a stable query key that identifies the resource and al
 
 Each cache defaults to 16 active reads and 256 additional distinct reads in FIFO order. A full queue rejects excess work with `QueryCapacityError`. Set `maxQueued: 0` for immediate refusal when all slots are busy. Retries occupy the same slot, default to three and stop at ten. The server's retry window takes precedence over a shorter delay. An invalid or out-of-budget delay ends the read.
 
-Pass the query function's `signal` through to the transport. The final enabled observer leaving cancels a background read. An explicit refetch or prefetch can keep it alive. A transport ignoring cancellation holds its slot until completion. Interval reads skip hidden tabs unless `refetchIntervalInBackground: true` is set. They also skip in-flight reads.
+Pass the query function's `signal` through to the transport. The final enabled observer leaving cancels a background read. An explicit refetch or prefetch can keep it alive. A transport ignoring cancellation holds its slot until completion.
+
+Within one client and access scope, `useQuery` and `useQueries` share a timer for the same query key and `refetchInterval`. Each tick starts at most one read, using the first eligible observer. All subscribers receive its cached result. Ticks skip pending reads. In hidden tabs only observers with `refetchIntervalInBackground: true` can start a read.
 
 `client.prefetchQuery(key, signal => load(signal))` can join a pending read even when the queue is full. Excess speculative reads resolve without allocating cache entries. The rejection counter includes this skipped work.
 

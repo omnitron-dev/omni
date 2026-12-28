@@ -90,6 +90,70 @@ describe.each([
   });
 });
 
+it('shares one read per tick across twenty staggered single and grouped observers', async () => {
+  let value = 0;
+  const read = vi.fn(async () => ++value);
+  const query = { queryKey: ['counter'], queryFn: read, refetchInterval: 100, staleTime: 60_000 };
+  const leader = renderHook(() => useQuery(query), { wrapper });
+  await advance(20);
+  const followers = renderHook(() => useQueries({ queries: Array.from({ length: 19 }, () => query) }), { wrapper });
+  await advance(310);
+  expect(read).toHaveBeenCalledTimes(4);
+  expect(leader.result.current.data).toBe(4);
+  expect(followers.result.current.map(result => result.data)).toEqual(Array(19).fill(4));
+  leader.unmount();
+  await advance(70);
+  expect(read).toHaveBeenCalledTimes(5);
+  followers.unmount();
+  await advance(500);
+  expect(read).toHaveBeenCalledTimes(5);
+});
+
+it('lets only an opted-in reader run a shared tick in a hidden tab', async () => {
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+  const first = vi.fn(async () => 'foreground');
+  const second = vi.fn(async () => 'background');
+  const query = { queryKey: ['notices'], refetchInterval: 100, staleTime: 60_000 };
+  const view = renderHook((allow: boolean) => {
+    const leader = useQuery({ ...query, queryFn: first });
+    useQueries({ queries: [{ ...query, queryFn: second, refetchIntervalInBackground: allow }] });
+    return leader;
+  }, { wrapper, initialProps: true });
+  await advance(150);
+  expect(view.result.current.data).toBe('background');
+  view.rerender(false);
+  await advance(100);
+  expect(first).toHaveBeenCalledTimes(1);
+  expect(second).toHaveBeenCalledTimes(1);
+  visibility.mockReturnValue('visible');
+  await advance(50);
+  expect(first).toHaveBeenCalledTimes(2);
+  expect(second).toHaveBeenCalledTimes(1);
+});
+
+it('keeps equal keys on separate client clocks and retires the old timer immediately on scope change', async () => {
+  const other = new NetronReactClient({ url: 'https://example.test' });
+  const first = vi.fn(async () => client.getQueryScopeRevision());
+  const second = vi.fn(async () => 'other');
+  const query = { queryKey: ['workspace'], refetchInterval: 100, staleTime: 60_000 };
+  const view = renderHook(() => useQuery({ ...query, queryFn: first }), { wrapper });
+  const isolated = renderHook(() => useQuery({ ...query, queryFn: second }), {
+    wrapper: ({ children }) => <NetronProvider client={other} autoConnect={false}>{children}</NetronProvider>,
+  });
+  await advance(50);
+  act(() => client.resetQueryScope());
+  await advance(50);
+  expect(first).toHaveBeenCalledTimes(2); // Initial reads only, the first scope's tick was cancelled.
+  expect(second).toHaveBeenCalledTimes(2);
+  expect(view.result.current.data).toBe(1);
+  expect(isolated.result.current.data).toBe('other');
+  await advance(50);
+  expect(first).toHaveBeenCalledTimes(3);
+  expect(second).toHaveBeenCalledTimes(2);
+  isolated.unmount();
+  other.clear();
+});
+
 it('maintains independent cadences across sibling results and uses the latest committed query function', async () => {
   const fast = vi.fn(async () => 'fast');
   const slow = vi.fn(async () => 'slow');

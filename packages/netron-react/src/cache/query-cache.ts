@@ -95,6 +95,10 @@ export class QueryCache {
   private readonly cache = new Map<string, QueryState>();
   // Removing data must leave mounted subscribers attached to future writes.
   private readonly observers = new Map<string, { listeners: Set<() => void>; readers: number }>();
+  private readonly intervals = new Map<string, {
+    timer: ReturnType<typeof setInterval>;
+    readers: Set<() => boolean>;
+  }>();
   private gcTimer?: ReturnType<typeof setTimeout>;
 
   constructor(config?: QueryCacheConfig) {
@@ -364,6 +368,11 @@ export class QueryCache {
 
   resetScope(): void {
     this.scopeRevision++;
+    for (const { timer, readers } of this.intervals.values()) {
+      clearInterval(timer);
+      readers.clear();
+    }
+    this.intervals.clear();
     this.clear();
   }
 
@@ -436,6 +445,31 @@ export class QueryCache {
     // A parent layout effect may revoke access between render and subscribe.
     if (this.cache.get(hash)?.readDenied) observer();
     return unsubscribe;
+  }
+
+  /** @internal One clock per key and cadence. A fast read can finish between two observers' timer callbacks. */
+  subscribeInterval(queryKey: QueryKey, delay: number, tryRead: () => boolean): () => void {
+    const hash = this.resolveHash(queryKey);
+    const key = `${delay}:${hash}`;
+    let group = this.intervals.get(key);
+    if (!group) {
+      const readers = new Set<() => boolean>();
+      const timer = setInterval(() => {
+        // Includes queued work and the wait between retries.
+        if (this.cache.get(hash)?.fetchStatus === 'fetching') return;
+        for (const read of readers) {
+          if (read()) break;
+        }
+      }, delay);
+      group = { timer, readers };
+      this.intervals.set(key, group);
+    }
+    group.readers.add(tryRead);
+    return () => {
+      if (!group.readers.delete(tryRead) || group.readers.size) return;
+      clearInterval(group.timer);
+      this.intervals.delete(key);
+    };
   }
 
   /** @internal Observe the source only while a hook carries its previous data. */

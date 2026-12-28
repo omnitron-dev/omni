@@ -1,5 +1,5 @@
 import { errorStatus, isAuthError } from '@omnitron-dev/netron-browser/middleware';
-import { ErrorCode, isRetryableError } from '@omnitron-dev/netron-protocol';
+import { ErrorCode, isRetryableError, retryDelayFloorMs } from '@omnitron-dev/netron-protocol';
 import type { QueryOptions, RetryConfig } from '../core/types.js';
 import { calculateRetryDelay } from '../cache/utils.js';
 
@@ -29,21 +29,6 @@ function canRetry(error: unknown): boolean {
 function validDelay(value: unknown): value is number {
   // Browsers and Node can turn an overflowing timeout into an immediate retry.
   return typeof value === 'number' && value >= 0 && value <= 2_147_483_647;
-}
-
-// Netron reports the server's retry window in seconds. An invalid or
-// unrepresentable delay must never turn into an immediate retry.
-function minimumDelay(error: unknown): number {
-  if (!error || typeof error !== 'object') return 0;
-  try {
-    const { retryAfterMs = 0, details } = error as { retryAfterMs?: unknown; details?: { retryAfter?: unknown } };
-    if (!validDelay(retryAfterMs)) return Infinity;
-    const seconds = details?.retryAfter;
-    if (seconds === undefined) return retryAfterMs;
-    if (typeof seconds === 'number' && seconds >= 0) return Math.max(retryAfterMs, Math.ceil(seconds * 1000));
-    if (typeof seconds === 'string' && /^\d+$/.test(seconds)) return Math.max(retryAfterMs, Number(seconds) * 1000);
-  } catch { /* preserve the original failure */ }
-  return Infinity;
 }
 
 /**
@@ -85,7 +70,7 @@ export async function fetchWithRetry<TData, TError>(
       const delay = typeof retryDelay === 'function'
         ? retryDelay(attempt, err as TError)
         : retryDelay === undefined ? calculateRetryDelay(attempt + 1, config) : retryDelay;
-      const minimum = minimumDelay(err);
+      const minimum = retryDelayFloorMs(err);
       if (!validDelay(delay) || !validDelay(minimum) || (config.maxDelay !== undefined && minimum > config.maxDelay)) throw err;
       await new Promise<void>(resolve => {
         if (signal.aborted) {

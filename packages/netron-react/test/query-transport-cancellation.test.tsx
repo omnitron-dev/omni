@@ -104,6 +104,39 @@ describe('query cancellation owns the transport invocation', () => {
     }
   });
 
+  it('keeps a shared interval request alive when its initiator leaves and aborts it after the last reader', async () => {
+    vi.useFakeTimers();
+    const { client, pending, cache, tree } = readerPool();
+    function Counter() {
+      useBackendQuery('site', {
+        service: 'Inbox', method: 'count', queryKey: ['count'], refetchInterval: 100, staleTime: 60_000,
+      });
+      return null;
+    }
+    const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    const root = render(tree([<Counter key="first" />]));
+    try {
+      await tick(0);
+      await act(async () => pending[0]!.reply('initial'));
+      await tick(25);
+      root.rerender(tree([<Counter key="first" />, <Counter key="second" />]));
+      await tick(75);
+      expect(pending).toHaveLength(2);
+      root.rerender(tree([<Counter key="second" />]));
+      await tick(300);
+      expect(pending).toHaveLength(2);
+      expect(pending[1]!.signal.aborted).toBe(false);
+      root.rerender(tree(null));
+      await tick(300);
+      expect(pending[1]!.signal.aborted).toBe(true);
+      expect(cache.current!.getReadStats()).toMatchObject({ active: 0, started: 2, joined: 0, cancelled: 1 });
+    } finally {
+      root.unmount();
+      vi.useRealTimers();
+      await client.destroy();
+    }
+  });
+
   it('shares one HTTP request across 100 components until the final observer leaves a live provider', async () => {
     const { client, pending, cache, tree } = readerPool();
     const readers = Array.from({ length: 100 }, (_, i) => <Reader key={i} id="shared" />);

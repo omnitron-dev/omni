@@ -21,23 +21,26 @@ export function useQueryIntervals(
     // Invalid and overflowing delays can otherwise turn into immediate timers.
     enabled !== false && typeof ms === 'number' && ms >= 1 && ms <= 2_147_483_647 ? Math.trunc(ms) : 0);
   const cadence = delays.join(',');
-  const poll = useCommittedCallback((index: number) => {
+  const active = useActiveObserver(client, identity);
+  const poll = useCommittedCallback((index: number, delay: number) => {
     const query = queries[index];
-    if (!query || !delays[index]) return;
+    if (!query || delays[index] !== delay) return false;
     if (query.refetchIntervalInBackground !== true && typeof document !== 'undefined' &&
-        (document.hidden || document.visibilityState === 'hidden')) return;
-    // Includes reads waiting for admission and those sleeping between retries.
-    if (client.getQueryCache().isFetching(query.queryKey)) return;
+        (document.hidden || document.visibilityState === 'hidden')) return false;
     fetchQuery(index).catch(() => {}); // The observer already records the error.
+    return true;
   });
   const schedule = useCommittedCallback(() => {
-    const timers: ReturnType<typeof setInterval>[] = [];
+    if (!active()) return undefined;
+    const unsubscribe: Array<() => void> = [];
     delays.forEach((delay, index) => {
-      if (delay) timers.push(setInterval(() => poll(index), delay));
+      if (delay) unsubscribe.push(client.getQueryCache().subscribeInterval(
+        queries[index]!.queryKey, delay, () => active() && poll(index, delay),
+      ));
     });
-    return () => timers.forEach(timer => clearInterval(timer));
+    return () => unsubscribe.forEach(stop => stop());
   });
-  useEffect(schedule, [client, identity, cadence, schedule]);
+  useEffect(schedule, [active, cadence, schedule]);
 }
 
 /**

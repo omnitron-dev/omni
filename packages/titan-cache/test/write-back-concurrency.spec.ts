@@ -21,6 +21,7 @@ describe('MultiTierCache write-back ordering', () => {
   });
 
   it('retains replacements and new keys while an earlier mset is pending', async () => {
+    vi.useFakeTimers(); // Both replacement writes have the same absolute deadline.
     const { store, writes, started, release } = pauseFirstBatch();
     const cache = new MultiTierCache<string>({ writeStrategy: 'back', l2: { client: store } });
     try {
@@ -116,6 +117,7 @@ describe('MultiTierCache write-back ordering', () => {
   });
 
   it('uses the same snapshot for the durability hook and L2, even across multiple TTL groups', async () => {
+    vi.useFakeTimers(); // Assert exact seconds without spending real time in the hook.
     const store = new MemoryL2Adapter();
     const writes = vi.spyOn(store, 'mset');
     const started = Promise.withResolvers<void>();

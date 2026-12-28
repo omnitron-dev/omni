@@ -27,8 +27,15 @@ import { L2TagIndex, type TagPublication } from './l2-tag-index.js';
 import { joinFlight } from './cache-flight.js';
 import { canPromote, TimedPromotion, type Promotion } from './promotion.js';
 
-type BufferedWrite<T> = { readonly value: T; readonly ttl: number; readonly tags?: TagPublication };
+type BufferedWrite<T> = { readonly value: T; readonly deadline: number; readonly tags?: TagPublication };
 type PendingBatch<T> = { entries: Map<string, T> | undefined; tags: readonly string[] | undefined };
+type PendingWrite = { key: string; tags: readonly string[] | undefined; active: boolean };
+
+// Keep the closure out of the common uncompressed set path.
+function guardedWrite(write: PendingWrite, options?: ICacheSetOptions, current?: () => boolean) {
+  return { ...options, get [canPromote]() { return write.active && (!current || current()); } };
+}
+
 type TagAdmission = {
   tags: TagPublication;
   reserved: string[];
@@ -72,7 +79,9 @@ export interface IL2CacheAdapter {
   exists(key: string): Promise<boolean>;
   keys(pattern: string): Promise<string[]>;
   mget(keys: string[]): Promise<(Buffer | Uint8Array | null)[]>;
-  mset(entries: Map<string, Buffer | Uint8Array>, ttlSeconds?: number): Promise<void>;
+  /** Write-back can supply the remaining fractional seconds and the original
+   * Unix deadline in ms. Use the deadline to include time spent in transit. */
+  mset(entries: Map<string, Buffer | Uint8Array>, ttlSeconds?: number, deadlineMs?: number): Promise<void>;
   expire(key: string, ttlSeconds: number): Promise<void>;
   ttl(key: string): Promise<number>;
   /**
@@ -119,6 +128,8 @@ export interface IL2CacheAdapter {
   subscribeInvalidation?(handler: (message: string) => void): Promise<() => Promise<void>>;
 }
 
+const commitMemory = Symbol('commitMemory');
+
 export class MemoryL2Adapter implements IL2CacheAdapter {
   private store: Map<string, { value: Buffer | Uint8Array; expiresAt: number }> = new Map();
 
@@ -140,6 +151,9 @@ export class MemoryL2Adapter implements IL2CacheAdapter {
     return entry;
   }
   async set(key: string, value: Buffer | Uint8Array, ttlSeconds?: number): Promise<void> {
+    this[commitMemory](key, value, ttlSeconds);
+  }
+  [commitMemory](key: string, value: Buffer | Uint8Array, ttlSeconds?: number): void {
     this.store.set(key, { value, expiresAt: ttlSeconds ? Date.now() + ttlSeconds * 1000 : 0 });
   }
   async delete(key: string): Promise<boolean> {
@@ -157,15 +171,23 @@ export class MemoryL2Adapter implements IL2CacheAdapter {
     if (this.get !== memoryGet) return Promise.all(keys.map((key) => this.get(key)));
     return keys.map((key) => this.readEntry(key)?.value ?? null);
   }
-  async mset(entries: Map<string, Buffer | Uint8Array>, ttlSeconds?: number): Promise<void> {
+  async mset(entries: Map<string, Buffer | Uint8Array>, ttlSeconds?: number, deadlineMs?: number): Promise<void> {
     // Custom adapters can perform asynchronous work and reject a prefix.
     if (this.set !== memorySet) {
-      for (const [key, value] of entries) await this.set(key, value, ttlSeconds);
+      for (const [key, value] of entries) {
+        const ttl = deadlineMs ? (deadlineMs - Date.now()) / 1000 : ttlSeconds;
+        if (deadlineMs && ttl !== undefined && ttl <= 0) await this.delete(key);
+        else await this.set(key, value, ttl);
+      }
       return;
     }
     // Commit an in-memory batch in one turn. Yielding per key lets the tail
     // of an older batch overwrite a newer write or resurrect a deleted key.
-    const expiresAt = ttlSeconds ? Date.now() + ttlSeconds * 1000 : 0;
+    if (deadlineMs && deadlineMs <= Date.now()) {
+      for (const key of entries.keys()) this.store.delete(key);
+      return;
+    }
+    const expiresAt = deadlineMs ?? (ttlSeconds ? Date.now() + ttlSeconds * 1000 : 0);
     for (const [key, value] of entries) this.store.set(key, { value, expiresAt });
   }
   async expire(key: string, ttlSeconds: number): Promise<void> {
@@ -247,6 +269,8 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   // another map to retain O(1) lookup when a later mutation supersedes a key.
   private firstBatch?: PendingBatch<T> | undefined;
   private batches?: Map<string, PendingBatch<T>>;
+  private firstWrite?: PendingWrite | undefined;
+  private writes?: Map<string, PendingWrite>;
   private readonly compressesL1: boolean;
   private mutations?: Map<string, number>;
   private clearing?: Set<(key: string) => boolean>;
@@ -434,6 +458,16 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     return value;
   }
 
+  private revokeWrite(key: string): void {
+    const write = this.firstWrite?.key === key ? this.firstWrite : this.writes?.get(key);
+    if (write) write.active = false;
+  }
+
+  private revokeMatchingWrites(matches: (write: PendingWrite) => boolean): void {
+    if (this.firstWrite && matches(this.firstWrite)) this.firstWrite.active = false;
+    if (this.writes?.size) for (const write of this.writes.values()) if (matches(write)) write.active = false;
+  }
+
   private revokeBatchKey(key: string): void {
     this.firstBatch?.entries?.delete(key);
     this.batches?.get(key)?.entries?.delete(key);
@@ -442,7 +476,10 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   private beginMutation(key: string, supersedeBatch = true): void {
     // An older batch can still be waiting for L1 or preparing its wire data.
     // Only revoke unsent work. Once sent, its ACK must still be reconciled.
-    if (supersedeBatch) this.revokeBatchKey(key);
+    if (supersedeBatch) {
+      this.revokeBatchKey(key);
+      this.revokeWrite(key);
+    }
     if (this.activeKey === key || (this.activeKey === undefined && !this.mutations?.size)) {
       this.activeKey = key;
       this.activeCount++;
@@ -521,6 +558,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   }
 
   private async fetchL2(key: string, token?: Promotion, current?: () => boolean): Promise<T | undefined> {
+    if (this.expiredBuffered(key)) return undefined;
     let l2Data: Buffer | Uint8Array | null;
     try {
       l2Data = await this.l2Adapter.get(this.getL2Key(key));
@@ -566,12 +604,14 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     return this.trackWrite(this.store(key, value, options));
   }
 
-  private async store(key: string, value: T, options?: ICacheSetOptions): Promise<void> {
+  private async store(key: string, value: T, options?: ICacheSetOptions, current?: () => boolean): Promise<void> {
     this.beginMutation(key, false);
     let reserved: TagPublication | undefined;
-    let local = false;
+    let local: Set<string> | undefined;
+    const write: PendingWrite = { key, tags: options?.tags, active: true };
     try {
       const ttl = options?.ttl ?? this.defaultTtl;
+      const deadline = this.writeStrategy === 'back' && ttl > 0 ? Date.now() + ttl * 1000 : 0;
       const predecessor = this.trackL2Tags && !options?.tags?.length ? this.tagLedger.current(key) : undefined;
       if (this.trackL2Tags && !options?.skipL2) {
         if (this.overflowing?.has(key)) throw Error('L2 tag overflow removal in progress');
@@ -579,17 +619,25 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
           const tags = this.tagLedger.snapshot(options.tags, key);
           if (this.tagLedger.reserve(key, tags)) reserved = tags;
           else {
-            local = true;
+            local = new Set([key]);
             (this.overflowing ??= new Set()).add(key);
-            const keys = new Set([key]);
-            this.checkLocalOnly(keys);
-            await this.prepareLocalOnly(keys);
+            this.checkLocalOnly(local);
           }
         }
       }
-      if (!local) this.revokeBatchKey(key);
-      await this.l1Cache.set(key, value, options);
-      if (options?.skipL2) return;
+      // Only admitted writes can displace an older owner. Compression and
+      // capacity checks can yield before either tier receives the value.
+      this.revokeWrite(key);
+      this.revokeBatchKey(key);
+      if (this.firstWrite?.key === key || (!this.firstWrite && !this.writes?.size)) this.firstWrite = write;
+      else (this.writes ??= new Map()).set(key, write);
+      if (local) {
+        await this.prepareLocalOnly(local);
+        if (!write.active || (current && !current())) return;
+      }
+      const guarded = this.compressesL1 ? guardedWrite(write, options, current) : options;
+      await this.l1Cache.set(key, value, guarded);
+      if (!write.active || options?.skipL2 || (current && !current())) return;
       if (local) {
         this.l1OnlyWrites++;
         return;
@@ -597,7 +645,14 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
 
       if (this.writeStrategy === 'through') {
         try {
-          await this.l2Adapter.set(this.getL2Key(key), this.serializer.serialize(value), ttl);
+          const bytes = this.serializer.serialize(value);
+          if (!write.active) return;
+          // Memory commits synchronously. Publish its tags in the same turn,
+          // preserving async dispatch for instrumented and custom adapters.
+          const shared = this.getL2Key(key);
+          if (this.l2Adapter instanceof MemoryL2Adapter && this.l2Adapter.set === memorySet)
+            this.l2Adapter[commitMemory](shared, bytes, ttl);
+          else await this.l2Adapter.set(shared, bytes, ttl);
         } catch (err) {
           // A missing acknowledgement does not prove which version survived.
           if (reserved) this.tagLedger.publish(key, reserved, true);
@@ -608,11 +663,13 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
           return;
         }
       } else {
-        this.writeBackBuffer.set(key, { value, ttl, tags: reserved });
+        this.writeBackBuffer.set(key, { value, deadline, tags: reserved });
       }
       if (reserved) this.tagLedger.publish(key, reserved, this.writeStrategy === 'back');
       else if (this.writeStrategy === 'through') this.tagLedger.forgetIfUnchanged(key, predecessor);
     } finally {
+      if (this.firstWrite === write) this.firstWrite = undefined;
+      else if (this.writes?.get(key) === write) this.writes.delete(key);
       if (reserved) this.tagLedger.release(key);
       if (local) this.overflowing!.delete(key);
       this.finishMutation(key);
@@ -717,19 +774,28 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
         if (fresh !== undefined) return fresh;
       }
       const value = await factory();
-      if (canFill && current()) await this.trackWrite(this.store(key, value, options));
+      if (canFill && current()) await this.trackWrite(this.store(key, value, options, current));
       return value;
     });
   }
 
   async has(key: string): Promise<boolean> {
     if (await this.l1Cache.has(key)) return true;
+    if (this.expiredBuffered(key)) return false;
     try {
       return await this.l2Adapter.exists(this.getL2Key(key));
     } catch {
       return false; // L2 failure treated as miss
     }
   }
+  // Until the buffer is acknowledged, a miss in L1 must not uncover an
+  // older L2 value when the replacement's original lifetime has ended.
+  private expiredBuffered(key: string): boolean {
+    if (this.writeStrategy !== 'back') return false;
+    const deadline = this.writeBackBuffer.get(key)?.deadline;
+    return !!deadline && deadline <= Date.now();
+  }
+
   private discardBuffered(key: string): void {
     // A later write of this key cannot re-authorize an invalidated snapshot.
     this.flushing?.snapshot.delete(key);
@@ -775,6 +841,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
 
   async clear(pattern?: string | RegExp): Promise<void> {
     const matches = this.clearMask(pattern);
+    this.revokeMatchingWrites(write => matches(write.key));
     const first = this.firstBatch?.entries;
     if (first) for (const key of first.keys()) if (matches(key)) first.delete(key);
     if (this.batches?.size) {
@@ -831,8 +898,9 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
 
   async invalidateByTags(tags: string[]): Promise<number> {
     this.forgetTaggedLoads(tags);
-    if (tags.length && (this.firstBatch?.entries || this.batches?.size)) {
+    if (tags.length && (this.firstBatch?.entries || this.batches?.size || this.firstWrite || this.writes?.size)) {
       const removed = new Set(tags);
+      this.revokeMatchingWrites(write => !!write.tags?.some(tag => removed.has(tag)));
       const owners = new Set(this.batches?.values());
       if (this.firstBatch) owners.add(this.firstBatch);
       for (const owner of owners) {
@@ -906,7 +974,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     const keyMapping = new Map<string, string>();
 
     for (const [key, value] of l1Results) {
-      if (value !== undefined) {
+      if (value !== undefined || this.expiredBuffered(key)) {
         results.set(key, value);
       } else {
         const l2Key = this.getL2Key(key);
@@ -1013,6 +1081,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     }
     try {
       const ttl = options?.ttl ?? this.defaultTtl;
+      const deadline = this.writeStrategy === 'back' && ttl > 0 ? Date.now() + ttl * 1000 : 0;
       if (this.trackL2Tags && !options?.skipL2) {
         if (this.overflowing?.size) {
           for (const key of batch.keys()) if (this.overflowing.has(key)) throw Error('L2 tag overflow removal in progress');
@@ -1022,6 +1091,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
       }
       // Do not revoke admitted work when a conflicting replacement is
       // refused at capacity. Install ownership before the first await.
+      if (this.firstWrite || this.writes?.size) for (const key of keys) this.revokeWrite(key);
       if (!this.firstBatch?.entries && !this.batches?.size) {
         this.firstBatch = owner;
       } else {
@@ -1072,7 +1142,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
         }
       } else {
         for (const [key, value] of batch) {
-          if (!admission?.local?.has(key)) this.writeBackBuffer.set(key, { value, ttl, tags: admission?.tags });
+          if (!admission?.local?.has(key)) this.writeBackBuffer.set(key, { value, deadline, tags: admission?.tags });
         }
       }
       if (admission) {
@@ -1122,6 +1192,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   async getEntry(key: string): Promise<ICacheEntry<T> | undefined> {
     const l1Entry = await this.l1Cache.getEntry(key);
     if (l1Entry) return l1Entry;
+    if (this.expiredBuffered(key)) return undefined;
     try {
       const l2Data = await this.l2Adapter.get(this.getL2Key(key));
       if (l2Data === null) return undefined;
@@ -1344,19 +1415,51 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
       await this.onWriteBackFlush(rawEntries);
     }
 
-    const ttlGroups = new Map<number, string[]>();
-    for (const [key, { ttl }] of snapshot) {
-      const group = ttlGroups.get(ttl);
-      if (group) group.push(key);
-      else ttlGroups.set(ttl, [key]);
-    }
-    for (const [ttl, keys] of ttlGroups) {
-      const entries = new Map<string, Buffer | Uint8Array>();
-      for (const key of keys) {
-        const item = snapshot.get(key);
-        if (item) entries.set(this.getL2Key(key), this.serializer.serialize(item.value));
+    // Keep a single deadline batch in its existing snapshot. Only mixed
+    // lifetimes need a second key index.
+    const groups = new Map<number, string[] | undefined>();
+    let first: number | undefined;
+    for (const [key, { deadline }] of snapshot) {
+      if (first === undefined) {
+        first = deadline;
+        groups.set(first, undefined);
       }
-      if (entries.size) await this.l2Adapter.mset(entries, ttl);
+      if (first === deadline) continue;
+      const group = groups.get(deadline);
+      if (group) group.push(key);
+      else groups.set(deadline, [key]);
+    }
+    let expired: Set<number> | undefined;
+    for (const [deadline, keys] of groups) {
+      const entries = new Map<string, Buffer | Uint8Array>();
+      if (!deadline || deadline > Date.now()) {
+        const before = snapshot.size;
+        if (!keys) {
+          for (const [key, item] of snapshot) {
+            if (item.deadline === deadline) entries.set(this.getL2Key(key), this.serializer.serialize(item.value));
+          }
+        } else {
+          for (const key of keys) {
+            const item = snapshot.get(key);
+            if (item) entries.set(this.getL2Key(key), this.serializer.serialize(item.value));
+          }
+        }
+        // User serialization can invalidate even an earlier key in this group.
+        if (snapshot.size !== before) {
+          for (const key of entries.keys()) if (!snapshot.has(key.slice(this.keyPrefix.length))) entries.delete(key);
+        }
+      }
+      const ttl = deadline ? (deadline - Date.now()) / 1000 : 0;
+      if (deadline && ttl <= 0) {
+        // A zero TTL would make the stale write immortal. Remove the older
+        // shared copy instead, preserving retries if deletion fails.
+        (expired ??= new Set()).add(deadline);
+        for (const key of keys ?? snapshot.keys()) {
+          if (snapshot.get(key)?.deadline === deadline) await this.deleteShared(this.getL2Key(key));
+        }
+      } else if (entries.size) {
+        await this.l2Adapter.mset(entries, ttl, deadline);
+      }
     }
 
     // A failed batch remains retryable. A replacement, even with identical
@@ -1364,7 +1467,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     for (const [key, entry] of snapshot) {
       if (this.writeBackBuffer.get(key) === entry) {
         this.writeBackBuffer.delete(key);
-        if (this.trackL2Tags) this.tagLedger.publish(key, entry.tags);
+        if (this.trackL2Tags) this.tagLedger.publish(key, expired?.has(entry.deadline) ? undefined : entry.tags);
         this.inflight?.delete(key);
       }
     }

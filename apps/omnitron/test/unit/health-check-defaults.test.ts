@@ -57,7 +57,8 @@ describe('bounded JSON-RPC probes', () => {
     const auth = { type: 'digest' as const, user: 'fixture-user', password: 'fixture-value' };
     const probeNetrcFile = '/run/secrets/health.netrc';
     for (const request of [{ auth }, { auth, probeNetrcFile: 'relative' }, { probeNetrcFile },
-      { auth: { type: 'cookie' as const, file: '/tmp/fixture' }, probeNetrcFile }, { probeNetrcFile, boundedProbe: false }]) {
+      { auth: { type: 'cookie' as const, file: '/tmp/fixture' }, probeNetrcFile }, { probeNetrcFile, boundedProbe: false },
+      { requireResult: true, boundedProbe: false }, { requireResult: 'true' as unknown as boolean }]) {
       expect(() => probe('3s', request)).toThrow(/JSON-RPC/);
     }
     const command = probe('3s', { auth, probeNetrcFile, path: '' }).test[1]!;

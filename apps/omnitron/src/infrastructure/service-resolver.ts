@@ -536,12 +536,22 @@ function boundedRpcProbe(rpc: NonNullable<IServiceHealthCheck['jsonrpc']>,
   if (rpc.auth ? typeof file !== 'string' || !file.startsWith('/') || /[\r\n\0]/.test(file) : file !== undefined)
     throw Error('Bounded authenticated JSON-RPC health checks require a container netrc path');
   const body = JSON.stringify({ jsonrpc: '2.0', id: 'health', method: rpc.method });
-  return [
-    'exec curl -q -sf --globoff --noproxy', "'*'", '--output /dev/null',
+  const command = [
+    'curl -q -sf --globoff --noproxy', "'*'",
+    rpc.requireResult ? "--max-filesize 65536 --write-out '\\n%{http_code}\\n'" : '--output /dev/null',
     '--connect-timeout', String(connectMs / 1000), '--max-time', String(totalMs / 1000),
     ...(file ? ['--netrc-file', shellEscape(file), rpc.auth?.type === 'digest' ? '--digest' : '--basic'] : []),
     '-X POST', shellEscape('http://localhost:' + port + route), "-H 'Content-Type: application/json'", '-d', shellEscape(body),
   ].join(' ');
+  if (!rpc.requireResult) return 'exec ' + command;
+
+  // A POSIX pipeline returns only the last exit code. Send the transport
+  // status after the response and HTTP code, even for truncated transfers.
+  // Neither the body nor a parse diagnostic belongs in argv or health logs.
+  const valid = 'length == 3 and .[2] == 0 and .[1] == 200 and ' +
+    '(.[0] | type == "object" and .jsonrpc == "2.0" and .id == "health" and ' +
+    '(has("error") | not) and has("result") and .result != null)';
+  return '{ ' + command + '; printf \'\\n%s\\n\' "$?"; } | jq -es ' + shellEscape(valid) + ' >/dev/null 2>&1';
 }
 
 /** Convert IServiceHealthCheck to Docker ContainerHealthCheck */
@@ -593,6 +603,8 @@ function convertHealthCheck(
         throw Error('JSON-RPC boundedProbe must be a boolean');
       if (rpc?.probeNetrcFile !== undefined && !rpc.boundedProbe)
         throw Error('JSON-RPC probeNetrcFile requires boundedProbe');
+      if (rpc?.requireResult !== undefined && (typeof rpc.requireResult !== 'boolean' || !rpc.boundedProbe))
+        throw Error('JSON-RPC requireResult must be a boolean on a boundedProbe');
       const timeout = deadlineDefault(check.timeout);
       const timing = {
         interval: everyDefault(check.interval), timeout,

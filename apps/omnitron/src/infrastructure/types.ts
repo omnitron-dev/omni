@@ -691,6 +691,8 @@ export interface IServiceHealthCheck {
     method: string;
     /** Bound curl inside the Docker check deadline. Changes the immutable health-check command. */
     boundedProbe?: boolean;
+    /** Also verify HTTP 200 and the JSON-RPC 2.0 response envelope. Requires boundedProbe and jq. */
+    requireResult?: boolean;
     /** Absolute path inside the container to a read-only netrc for localhost. Required for bounded Basic/Digest probes. */
     probeNetrcFile?: string;
     /** URL path for JSON-RPC endpoint. Default '/json_rpc' (Monero). Set '' for root '/' (some daemons). */

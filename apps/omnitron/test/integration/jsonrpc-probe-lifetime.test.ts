@@ -20,6 +20,51 @@ function signalGroup(pid: number, signal: 0 | 'SIGKILL'): boolean {
 }
 
 describe.skipIf(!supported)('bounded JSON-RPC container health check', () => {
+  it.skipIf(spawnSync('jq', ['--version'], { env }).status !== 0)(
+    'validates both transport completion and a single matching JSON-RPC reply without logging responses', async () => {
+      const good = { jsonrpc: '2.0', id: 'health', result: { sample: 'private' } };
+      const body = JSON.stringify(good);
+      const cases: [string, boolean, number?, boolean?][] = [
+        [body, true], [JSON.stringify({ ...good, result: false }), true],
+        [JSON.stringify({ ...good, result: 0 }), true], [JSON.stringify({ ...good, result: null }), false],
+        [JSON.stringify({ ...good, error: { code: 1 } }), false],
+        [JSON.stringify({ jsonrpc: '2.0', id: 'health', error: { code: -1 } }), false],
+        [JSON.stringify({ ...good, id: 'other' }), false], [JSON.stringify({ ...good, jsonrpc: '1.0' }), false],
+        ['{}', false], ['private', false], ['', false], [body + '\n' + body, false],
+        [body, false, 200, true], [body, false, 302], [body, false, 500], [body + ' '.repeat(65536), false],
+      ];
+      let reply = cases[0]!;
+      const server = createServer((request, response) => {
+        request.resume();
+        const [data, , code = 200, partial] = reply;
+        response.writeHead(code, { 'Content-Length': Buffer.byteLength(data) + Number(!!partial), Connection: 'close' });
+        response.end(data);
+      });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      try {
+        const address = server.address();
+        if (!address || typeof address === 'string') throw Error('Expected a loopback port');
+        const command = resolveServiceRequirement('fixture', {
+          ports: { rpc: address.port }, env: {}, docker: { image: 'fixture' },
+          healthCheck: { type: 'jsonrpc', timeout: '3s', target: 'ready',
+            jsonrpc: { port: 'rpc', method: 'ready', boundedProbe: true, requireResult: true } },
+        })!.healthCheck!.test[1]!;
+        for (const row of cases) {
+          reply = row;
+          const child = spawn('/bin/sh', ['-c', command], { env });
+          const output: Buffer[] = [];
+          for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => output.push(chunk));
+          const [code] = await once(child, 'close');
+          expect(code === 0, 'case ' + cases.indexOf(row)).toBe(row[1]);
+          expect(Buffer.concat(output).length).toBe(0);
+        }
+      } finally {
+        server.closeAllConnections();
+        server.close();
+      }
+    }, 15_000);
+
   it.each([
     { reply: 'stall', code: 28, signal: null },
     { reply: 'interrupt', code: null, signal: 'SIGKILL' },

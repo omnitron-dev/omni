@@ -705,7 +705,9 @@ For new services, set `healthCheck.jsonrpc.boundedProbe` to `true` to make curl 
 }
 ```
 
-The check uses 80% of the Docker timeout for the whole transfer, rounded down to milliseconds. Connection setup can use half that budget, up to two seconds. A ten-second check therefore allows two seconds to connect and eight seconds in total. The minimum supported outer timeout is two milliseconds. The probe disables curl configuration files, proxying and URL globbing. It discards response bodies and uses curl's HTTP failure status. Applications that need to inspect the JSON result must supply their own check.
+The check uses 80% of the Docker timeout for the whole transfer, rounded down to milliseconds. Connection setup can use half that budget, up to two seconds. A ten-second check therefore allows two seconds to connect and eight seconds in total. The minimum supported outer timeout is two milliseconds. The probe disables curl configuration files, proxying and URL globbing. By default it discards response bodies and uses curl's HTTP failure status.
+
+For an image with curl 8.4+ and jq, add `"requireResult": true` to `jsonrpc` to check the reply as well. This mode pipes a bounded transfer to jq and requires curl success, HTTP 200 and one JSON-RPC 2.0 object with ID `health`, no error field and a non-null result. Both `false` and `0` are valid results. A missing parser fails the check. Keep replies within 64 KiB and budget for parser startup. Service-specific readiness conditions still require a custom check.
 
 For Basic or Digest, set `healthCheck.jsonrpc.probeNetrcFile` to the absolute path of a netrc file already mounted read-only inside the container. Configure its `localhost` entry to match the declared account. The generated command contains the file path and authentication scheme. It never copies the declared username and password. The operator supplies and rotates the file. Cookie authentication requires a custom check. An explicit `docker.healthCheck` always takes precedence.
 

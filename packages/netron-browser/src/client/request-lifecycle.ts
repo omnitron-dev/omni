@@ -1,3 +1,30 @@
+import type { AuthenticationClient } from '../auth/client.js';
+import { MiddlewareStage, type ClientMiddlewareContext, type IMiddlewareManager } from '../middleware/types.js';
+
+/** The auth client can be supplied solely to the error middleware. Capture
+ * its revision before the first await, even in that registration mode. */
+export function captureSession(
+  ctx: ClientMiddlewareContext,
+  auth: AuthenticationClient | undefined,
+  pipeline: IMiddlewareManager,
+): () => boolean {
+  let read: (() => number) | undefined;
+  if (auth) {
+    read = () => auth.getSessionRevision();
+  } else {
+    for (const { middleware } of pipeline.getMiddleware(ctx.service, ctx.method, MiddlewareStage.ERROR)) {
+      if ('getSessionRevision' in middleware && typeof middleware.getSessionRevision === 'function') {
+        read = middleware.getSessionRevision as () => number;
+        break;
+      }
+    }
+  }
+  if (!read) return () => true;
+  const revision = read();
+  ctx.metadata.set('auth:revision', revision);
+  return () => read() === revision;
+}
+
 /** Await an operation without retaining the abort listener after settlement. */
 export function abortable<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return operation();

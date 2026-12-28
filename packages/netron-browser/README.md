@@ -40,6 +40,10 @@ For a fixed HTTP endpoint, import `HttpClient` from `@omnitron-dev/netron-browse
 
 Each `AuthenticationClient` owns its default in-memory token storage. Pass an explicit storage adapter to share session storage intentionally. A `storageKey` without an adapter opts into browser local storage.
 
+A logout or a replacement session supersedes an unfinished token refresh. An earlier HTTP 401 cannot clear the new session or request a retry with its credentials. `watchAuthScope(auth, onChange)` observes authorization changes and returns an unsubscribe function. An application that changes its active organization outside Netron must also rotate its query cache scope.
+
+On HTTP 429 and 503, a valid `Retry-After` header is exposed as `retryAfterMs` on the thrown error. The RPC body's `details.retryAfter` remains in seconds. The React query layer waits for the longer delay.
+
 `invoke` accepts a local `signal` and `timeout`. HTTP cancellation aborts Fetch; WebSocket cancellation releases the local pending call and ignores a late reply. Neither can undo work already admitted by the server.
 
 HTTP retries require both configured retry policy and an invocation marked `idempotent: true`. A timeout covers attempts, backoff, body consumption and response middleware. The client validates the RPC envelope and request identity; it does not infer a schema for arbitrary result data.

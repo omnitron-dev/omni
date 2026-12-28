@@ -392,6 +392,9 @@ export interface IBackendClient<T = unknown> {
  * Multi-backend client interface
  */
 export interface IMultiBackendClient<T extends BackendSchema = BackendSchema> {
+  /** Local generation only. Never exposes an identity, token or permission list. */
+  getQueryScopeRevision?(): number;
+  onQueryScopeChange?(listener: () => void): () => void;
   /**
    * Get a specific backend client
    *

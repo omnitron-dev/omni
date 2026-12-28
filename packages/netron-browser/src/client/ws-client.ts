@@ -8,7 +8,7 @@ import { EventEmitter } from '@omnitron-dev/eventemitter';
 import type { ConnectionMetrics, ConnectionState, InvocationOptions } from '../types/index.js';
 import type { AuthenticationClient } from '../auth/client.js';
 import { calculateBackoff, httpToWsUrl } from '../utils/index.js';
-import { abortable, invocationScope } from './request-lifecycle.js';
+import { abortable, captureSession, invocationScope } from './request-lifecycle.js';
 import { ConnectionError, TimeoutError } from '../errors/index.js';
 import {
   MiddlewarePipeline,
@@ -580,6 +580,7 @@ export class WebSocketClient extends EventEmitter {
       timing: { start: performance.now(), middlewareTimes: new Map() },
       metadata: new Map(), transport: 'websocket',
     };
+    const sessionCurrent = captureSession(ctx, this.auth, this.middleware);
     await abortable(() => this.middleware.execute(ctx, MiddlewareStage.PRE_REQUEST), options?.signal);
     if (ctx.skipRemaining) return ctx.response?.data;
     const timeout = ctx.request?.timeout ?? this.timeout;
@@ -589,6 +590,7 @@ export class WebSocketClient extends EventEmitter {
       // waiting but cannot cancel another caller's lookup or send its own call.
       let defId = await abortable(() => this.resolveDefinitionId(service), scope.signal);
       const sendCall = (id: string) => {
+        if (!sessionCurrent()) throw new DOMException('Session changed', 'AbortError');
         const packet = new Packet(Packet.nextId());
         packet.setType(TYPE_CALL);
         packet.setImpulse(1);

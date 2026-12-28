@@ -28,6 +28,7 @@ function makeCtx(): ClientMiddlewareContext {
 function makeAuthClient(overrides: Record<string, unknown> = {}) {
   return {
     refreshToken: vi.fn(async () => ({ success: true })),
+    getSessionRevision: () => 1,
     clearAuth: vi.fn(),
     getAuthHeaders: vi.fn(() => ({ Authorization: 'Bearer NEW' })),
     getContext: vi.fn(() => ({ userId: 'u1' })),

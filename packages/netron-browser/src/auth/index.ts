@@ -19,6 +19,7 @@ export type {
 
 // Client
 export { AuthenticationClient } from './client.js';
+export { watchAuthScope } from './access-scope.js';
 export type { AuthEventType, AuthEventHandler } from './client.js';
 
 // Storage implementations

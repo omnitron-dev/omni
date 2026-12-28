@@ -205,7 +205,12 @@ export function createAuthErrorMiddleware(options: AuthErrorMiddlewareOptions): 
     return false;
   }
 
-  return async (ctx, next) => {
+  const middleware: MiddlewareFunction = async (ctx, next) => {
+    // Transports capture this before sending. In wrapper mode next() itself
+    // issues the request, so take the snapshot here.
+    if (!ctx.metadata.has('auth:revision')) {
+      ctx.metadata.set('auth:revision', authClient.getSessionRevision());
+    }
     try {
       await next();
     } catch (error: any) {
@@ -228,11 +233,14 @@ export function createAuthErrorMiddleware(options: AuthErrorMiddlewareOptions): 
       await dispatch(ctx, ctx.error);
     }
   };
+  return Object.assign(middleware, { getSessionRevision: () => authClient.getSessionRevision() });
 
   /**
    * Handle 401 Unauthorized errors
    */
   async function handleUnauthorized(ctx: ClientMiddlewareContext, error: Error): Promise<void> {
+    const revision = ctx.metadata.get('auth:revision');
+    if (revision !== authClient.getSessionRevision()) throw error;
     // Check if we should retry
     const attempts = retryAttempts.get(ctx) || 0;
 
@@ -258,29 +266,27 @@ export function createAuthErrorMiddleware(options: AuthErrorMiddlewareOptions): 
     // Increment retry count
     retryAttempts.set(ctx, attempts + 1);
 
-    try {
-      // Attempt to refresh token
-      const refreshed = await attemptTokenRefresh();
+    const refreshed = await attemptTokenRefresh();
+    // Refresh listeners may have already replaced the session. Discard
+    // the old failure before clearing auth or attaching retry credentials.
+    if (revision !== authClient.getSessionRevision()) throw error;
 
-      if (!refreshed) {
-        // Refresh failed, clear auth and notify
-        authClient.clearAuth();
+    if (!refreshed) {
+      authClient.clearAuth();
 
-        if (emitEvents) {
-          emitAuthEvent('session-expired', {
-            service: ctx.service,
-            method: ctx.method,
-            reason: 'refresh_failed',
-          });
-        }
-
-        if (onSessionExpired) {
-          onSessionExpired();
-        }
-
-        throw error;
+      if (emitEvents) {
+        emitAuthEvent('session-expired', {
+          service: ctx.service,
+          method: ctx.method,
+          reason: 'refresh_failed',
+        });
       }
 
+      onSessionExpired?.();
+      throw error;
+    }
+
+    try {
       // Refresh succeeded, update auth headers and retry
       if (ctx.request?.headers) {
         const authHeaders = authClient.getAuthHeaders();

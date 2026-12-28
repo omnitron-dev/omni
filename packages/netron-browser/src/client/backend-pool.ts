@@ -14,6 +14,7 @@ import { BackendClient, type BackendClientOptions } from './backend-client.js';
 import type { BackendConfig, BackendPoolEntry, MultiBackendMetrics } from '../types/multi-backend.js';
 import { ConnectionState, type ConnectionMetrics } from '../types/index.js';
 import { AuthenticationClient } from '../auth/client.js';
+import { watchAuthScope } from '../auth/access-scope.js';
 import type { AuthOptions } from '../auth/types.js';
 import type { IMiddlewareManager } from '../middleware/types.js';
 
@@ -96,6 +97,45 @@ export interface BackendPoolOptions {
  * ```
  */
 export class BackendPool {
+  private scopeRevision = 0;
+  private readonly scopeListeners = new Set<() => void>();
+  private readonly authSubscriptions = new Map<AuthenticationClient, () => void>();
+  private readonly resolvedAuth = new Map<string, AuthenticationClient>();
+
+  getQueryScopeRevision(): number { return this.scopeRevision; }
+
+  onQueryScopeChange(listener: () => void): () => void {
+    this.scopeListeners.add(listener);
+    return () => { this.scopeListeners.delete(listener); };
+  }
+
+  private readonly changeScope = () => {
+    this.scopeRevision++;
+    for (const listener of this.scopeListeners) listener();
+  };
+
+  // One subscription even if many services share the same auth client. Keep
+  // transport creation lazy when a backend only supplies authentication options.
+  private trackAuth(name: string, auth: AuthenticationClient | undefined) {
+    if (!auth) return;
+    this.resolvedAuth.set(name, auth);
+    if (!this.authSubscriptions.has(auth))
+      this.authSubscriptions.set(auth, watchAuthScope(auth, this.changeScope));
+  }
+
+  private forgetAuth(name: string) {
+    const auth = this.resolvedAuth.get(name);
+    this.resolvedAuth.delete(name);
+    if (auth && ![...this.resolvedAuth.values()].includes(auth)) {
+      this.authSubscriptions.get(auth)?.();
+      this.authSubscriptions.delete(auth);
+    }
+  }
+
+  private trackConfiguredAuth(name: string, config: BackendConfig) {
+    if (!config.auth) this.trackAuth(name, this.auth);
+    else if (config.auth instanceof AuthenticationClient) this.trackAuth(name, config.auth);
+  }
   private baseUrl: string;
   private backendConfigs: Map<string, BackendConfig>;
   private backendClients: Map<string, BackendClient>;
@@ -122,6 +162,7 @@ export class BackendPool {
 
     // Initialize pool entries
     for (const [name, config] of this.backendConfigs) {
+      this.trackConfiguredAuth(name, config);
       this.poolEntries.set(name, {
         name,
         config,
@@ -167,6 +208,7 @@ export class BackendPool {
           : new AuthenticationClient(config.auth as AuthOptions);
     }
 
+    this.trackAuth(name, backendAuth || this.auth);
     // Create new client
     const options: BackendClientOptions = {
       name,
@@ -462,6 +504,7 @@ export class BackendPool {
     }
 
     this.backendConfigs.set(name, config);
+    this.trackConfiguredAuth(name, config);
     this.poolEntries.set(name, {
       name,
       config,
@@ -485,6 +528,8 @@ export class BackendPool {
 
     this.backendConfigs.delete(name);
     this.poolEntries.delete(name);
+    this.forgetAuth(name);
+    this.changeScope();
   }
 
   /**
@@ -507,18 +552,25 @@ export class BackendPool {
 
     // Update config
     this.backendConfigs.set(name, config);
+    this.forgetAuth(name);
+    this.trackConfiguredAuth(name, config);
     this.poolEntries.set(name, {
       name,
       config,
       connected: false,
       healthy: true,
     });
+    this.changeScope();
   }
 
   /**
    * Destroy all backends and release resources
    */
   async destroy(): Promise<void> {
+    for (const unsubscribe of this.authSubscriptions.values()) unsubscribe();
+    this.authSubscriptions.clear();
+    this.resolvedAuth.clear();
+    this.scopeListeners.clear();
     // Stop health checks
     this.stopHealthChecks();
 

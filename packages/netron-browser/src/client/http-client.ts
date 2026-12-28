@@ -21,7 +21,7 @@ import {
   type MiddlewareFunction,
   type MiddlewareConfig,
 } from '../middleware/index.js';
-import { abortable, abortableDelay, invocationScope } from './request-lifecycle.js';
+import { abortable, abortableDelay, captureSession, invocationScope } from './request-lifecycle.js';
 
 /**
  * HTTP client options
@@ -75,10 +75,22 @@ export interface HttpClientOptions {
  * The envelope has no field for the status, and a caller that has no word for
  * a business code can still tell «wait» (429) from «refused» (403) by it.
  */
-type Answer = HttpResponseMessage & { httpStatus?: number };
+type Answer = HttpResponseMessage & { httpStatus?: number; retryAfterMs?: number };
 
 /** What a failed call throws. */
-type RefusalError = Error & { code?: unknown; details?: unknown; status?: number };
+type RefusalError = Error & { code?: unknown; details?: unknown; status?: number; retryAfterMs?: number };
+
+// A proxy can refuse work before Netron sees the request. Its Retry-After
+// remains independent of the application's structured error details.
+function retryWindow(response: Response): number | undefined {
+  if (response.status !== 429 && response.status !== 503) return undefined;
+  const value = response.headers?.get?.('Retry-After')?.trim();
+  if (!value) return undefined;
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime()) || date.toUTCString() !== value) return undefined;
+  return Math.max(0, date.getTime() - Date.now());
+}
 
 /**
  * The error a failed call throws: the server's code, and what it said with it.
@@ -102,6 +114,7 @@ function refusal(answer: Answer): RefusalError {
   error.code = answer.error?.code;
   if (answer.error?.details !== undefined) error.details = answer.error.details;
   if (answer.httpStatus !== undefined) error.status = answer.httpStatus;
+  if (answer.retryAfterMs !== undefined) error.retryAfterMs = answer.retryAfterMs;
   return error;
 }
 
@@ -202,8 +215,10 @@ export class HttpClient {
       metadata: new Map(),
       transport: 'http',
     };
+    const sessionCurrent = captureSession(ctx, this.auth, this.middleware);
     await abortable(() => this.middleware.execute(ctx, MiddlewareStage.PRE_REQUEST), options?.signal);
     if (ctx.skipRemaining) return ctx.response?.data;
+    if (!sessionCurrent()) throw new DOMException('Session changed', 'AbortError');
 
     const timeout = ctx.request?.timeout ?? this.timeout;
     const timeoutError = Object.assign(new Error(`Request timeout after ${timeout}ms`), { code: 'TIMEOUT' });
@@ -235,7 +250,7 @@ export class HttpClient {
             // Preserve the original failure, except when the caller/deadline ended the invocation.
           }
           scope.signal.throwIfAborted();
-          if (attempt < 1 && ctx.metadata.get('auth:retry')) {
+          if (attempt < 1 && ctx.metadata.get('auth:retry') && sessionCurrent()) {
             ctx.metadata.delete('auth:retry');
             ctx.error = undefined;
             continue;
@@ -289,7 +304,11 @@ export class HttpClient {
         this.metrics.responsesReceived++;
         this.metrics.avgLatency += (performance.now() - start - this.metrics.avgLatency) / this.metrics.responsesReceived;
         const answer = parseAnswer(value, message.id, response);
-        if (!answer.success) this.metrics.errors++;
+        if (!answer.success) {
+          this.metrics.errors++;
+          const delay = retryWindow(response);
+          if (delay !== undefined) answer.retryAfterMs = delay;
+        }
         return answer;
       } catch (error) {
         this.metrics.errors++;

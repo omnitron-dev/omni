@@ -120,6 +120,14 @@ export class MultiBackendClient<T extends BackendSchema = BackendSchema> impleme
     this.router = new ServiceRouter(options.routing || {}, this.defaultBackend, this.backendNames);
   }
 
+  getQueryScopeRevision(): number {
+    return this.pool.getQueryScopeRevision();
+  }
+
+  onQueryScopeChange(listener: () => void): () => void {
+    return this.pool.onQueryScopeChange(listener);
+  }
+
   /**
    * Get a specific backend client
    *

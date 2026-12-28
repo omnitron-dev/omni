@@ -53,6 +53,17 @@ export type AuthEventType =
  */
 export type AuthEventHandler = (data: any) => void;
 
+interface PendingRefresh {
+  token: string;
+  controller: AbortController;
+  promise?: Promise<AuthResult>;
+}
+
+const SUPERSEDED_REFRESH: AuthResult = Object.freeze({
+  success: false,
+  error: 'Token refresh superseded',
+});
+
 /**
  * Serializable auth state for storage
  */
@@ -98,7 +109,8 @@ export class AuthenticationClient {
   private inactivityTimer?: () => void;
   private lastActivity: number = Date.now();
   private eventHandlers = new Map<AuthEventType, Set<AuthEventHandler>>();
-  private refreshPromise?: Promise<AuthResult>;
+  private pendingRefresh?: PendingRefresh;
+  private sessionRevision = 0;
   private storageListener?: (event: StorageEvent) => void;
   private activityListener?: () => void;
   /** Optional client-side token-transport strategy (T#176). */
@@ -152,6 +164,11 @@ export class AuthenticationClient {
    */
   getState(): Readonly<AuthState> {
     return { ...this.state };
+  }
+
+  /** Local request boundary. An ordinary refresh keeps the revision stable. */
+  getSessionRevision(): number {
+    return this.sessionRevision;
   }
 
   /**
@@ -209,8 +226,15 @@ export class AuthenticationClient {
    * Set authentication context and token
    */
   setAuth(result: AuthResult): void {
+    this.applyAuth(result, false);
+  }
+
+  private applyAuth(result: AuthResult, refreshed: boolean): void {
     if (!result.success || !result.context) {
       return;
+    }
+    if (!refreshed || (this.state.context && this.state.context.userId !== result.context.userId)) {
+      this.invalidateSession();
     }
 
     // Extract unconditionally. This used to run only when
@@ -232,7 +256,8 @@ export class AuthenticationClient {
     const refreshToken = result.metadata?.refreshToken as string | undefined;
 
     // Create or update session metadata
-    const sessionMetadata: SessionMetadata = this.state.sessionMetadata || {
+    const sameUser = this.state.context?.userId === result.context.userId;
+    const sessionMetadata: SessionMetadata = (sameUser && this.state.sessionMetadata) || {
       sessionId: this.generateSessionId(),
       loginTime: new Date(),
       deviceInfo: {
@@ -271,6 +296,7 @@ export class AuthenticationClient {
    * Set refresh token
    */
   setRefreshToken(refreshToken: string, expiresAt?: Date): void {
+    if (refreshToken !== this.state.refreshToken) this.invalidateSession();
     this.state.refreshToken = refreshToken;
     this.state.refreshTokenExpiresAt = expiresAt;
     this.persistToStorage();
@@ -280,6 +306,11 @@ export class AuthenticationClient {
    * Clear authentication
    */
   clearAuth(): void {
+    this.invalidateSession();
+    this.clearAuthState();
+  }
+
+  private clearAuthState(): void {
     this.state = {
       authenticated: false,
     };
@@ -349,25 +380,24 @@ export class AuthenticationClient {
       return result;
     }
 
-    // Coalesce concurrent refresh requests
-    if (this.refreshPromise) {
-      return this.refreshPromise;
-    }
+    const active = this.pendingRefresh;
+    if (active?.promise && active.token === tokenToUse) return active.promise;
 
-    this.refreshPromise = this.performTokenRefresh(tokenToUse);
-
+    if (active) this.invalidateSession();
+    const request: PendingRefresh = { token: tokenToUse, controller: new AbortController() };
+    this.pendingRefresh = request;
     try {
-      const result = await this.refreshPromise;
-      return result;
+      request.promise = this.performTokenRefresh(tokenToUse, request.controller.signal);
+      return await request.promise;
     } finally {
-      this.refreshPromise = undefined;
+      if (this.pendingRefresh === request) this.pendingRefresh = undefined;
     }
   }
 
   /**
    * Perform actual token refresh call to server
    */
-  private async performTokenRefresh(refreshToken: string): Promise<AuthResult> {
+  private async performTokenRefresh(refreshToken: string, signal: AbortSignal): Promise<AuthResult> {
     const config = this.options.refreshConfig!;
 
     try {
@@ -387,11 +417,14 @@ export class AuthenticationClient {
         method: config.method || 'POST',
         headers,
         body: JSON.stringify(body),
+        signal,
       });
+      if (signal.aborted) return SUPERSEDED_REFRESH;
 
       if (!response.ok) {
         // If refresh fails, clear auth
-        this.clearAuth();
+        this.pendingRefresh = undefined;
+        this.clearAuthState();
 
         const result: AuthResult = {
           success: false,
@@ -403,20 +436,24 @@ export class AuthenticationClient {
       }
 
       const data = await response.json();
+      if (signal.aborted) return SUPERSEDED_REFRESH;
 
       // Expect server to return AuthResult format
       const result: AuthResult = data;
 
       if (result.success && result.context) {
         // Update auth state with new tokens
-        this.setAuth(result);
+        this.pendingRefresh = undefined;
+        this.applyAuth(result, true);
         this.emit('token-refreshed', { context: result.context });
       }
 
       return result;
     } catch (error) {
+      if (signal.aborted) return SUPERSEDED_REFRESH;
       // On error, clear auth
-      this.clearAuth();
+      this.pendingRefresh = undefined;
+      this.clearAuthState();
 
       const result: AuthResult = {
         success: false,
@@ -443,14 +480,20 @@ export class AuthenticationClient {
       return;
     }
 
+    const previous = this.state.context;
+    // A replacement opaque token supplies no proof of account continuity.
+    const changedUser = this.state.authenticated && (
+      previous?.userId !== context?.userId || (!context?.userId && token !== this.state.token)
+    );
+    this.invalidateSession();
     this.state = {
       authenticated: true,
       context,
       token,
       expiresAt: context?.token?.expiresAt,
-      refreshToken: this.state.refreshToken, // Preserve existing refresh token
-      refreshTokenExpiresAt: this.state.refreshTokenExpiresAt,
-      sessionMetadata: this.state.sessionMetadata || {
+      refreshToken: changedUser ? undefined : this.state.refreshToken,
+      refreshTokenExpiresAt: changedUser ? undefined : this.state.refreshTokenExpiresAt,
+      sessionMetadata: (!changedUser && this.state.sessionMetadata) || {
         sessionId: this.generateSessionId(),
         loginTime: new Date(),
         deviceInfo: {
@@ -572,8 +615,10 @@ export class AuthenticationClient {
           const syncData = JSON.parse(event.newValue);
 
           if (syncData.type === 'authenticated' || syncData.type === 'unauthenticated') {
-            // Restore state from storage
+            // The notification may be older than a subsequent sign-in. Read
+            // the current shared state, including an empty store after logout.
             this.restoreFromStorage();
+            this.resetInactivityTimer();
             this.emit('cross-tab-sync', { type: syncData.type, timestamp: syncData.timestamp });
           }
         } catch (error) {
@@ -716,7 +761,9 @@ export class AuthenticationClient {
    * Restore auth state from storage
    */
   private restoreFromStorage(): void {
+    this.invalidateSession();
     this.cancelRefresh();
+    this.state = { authenticated: false };
     try {
       // Try to restore full context
       const contextJson = this.options.storage.getValue(`${this.options.storageKey}_context`);
@@ -846,9 +893,14 @@ export class AuthenticationClient {
     }, refreshAt);
   }
 
-  /**
-   * Cancel scheduled refresh
-   */
+  private invalidateSession(): void {
+    this.sessionRevision++;
+    const request = this.pendingRefresh;
+    this.pendingRefresh = undefined;
+    request?.controller.abort();
+  }
+
+  /** Cancel scheduled refresh. */
   private cancelRefresh(): void {
     if (this.refreshTimer !== undefined) {
       this.refreshTimer();
@@ -867,6 +919,7 @@ export class AuthenticationClient {
    * Clean up resources
    */
   destroy(): void {
+    this.invalidateSession();
     this.cancelRefresh();
     this.cancelInactivityTimer();
     this.disableCrossTabSync();

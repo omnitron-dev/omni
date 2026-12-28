@@ -191,6 +191,7 @@ export { Uid } from './utils/uid.js';
 // Authentication exports
 export {
   AuthenticationClient,
+  watchAuthScope,
   LocalTokenStorage,
   SessionTokenStorage,
   MemoryTokenStorage,

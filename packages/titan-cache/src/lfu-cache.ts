@@ -128,6 +128,7 @@ export class LFUCache<T = unknown> implements ICache<T> {
 
   constructor(options: LFUCacheOptions = {}) {
     this.maxSize = options.maxSize ?? 1000;
+    if (!(this.maxSize > 0)) throw new RangeError('maxSize must be positive');
     this.defaultTtl = options.ttl ?? 0;
     this.compressionThreshold = options.compressionThreshold ?? 1024;
     this.compressionAlgorithm = options.compressionAlgorithm ?? 'none';
@@ -249,13 +250,21 @@ export class LFUCache<T = unknown> implements ICache<T> {
       metadata: options?.metadata,
     };
 
-    const existingNode = this.keyMap.get(key);
+    // An eviction listener can throw or synchronously insert the replacement.
+    // Do not reserve resources or spin on a full cache after such a callback.
+    let existingNode = this.keyMap.get(key);
+    if (!existingNode && this.keyMap.size >= this.maxSize) {
+      this.evictLFU();
+      existingNode = this.keyMap.get(key);
+      if (!existingNode && this.keyMap.size >= this.maxSize) throw new Error('Eviction did not release cache capacity');
+    }
 
     if (existingNode) {
       // Subtract old size before overwriting to prevent memoryUsage drift
       if (this.enableStats) {
         this.stats.memoryUsage -= existingNode.meta.size;
       }
+      if (!expiresAt && existingNode.meta.expiresAt) this.wheelTimer.cancel(key);
       existingNode.value = storedValue;
       existingNode.meta = meta;
       this.incrementFrequency(existingNode);
@@ -263,10 +272,6 @@ export class LFUCache<T = unknown> implements ICache<T> {
         this.wheelTimer.scheduleAt(key, expiresAt);
       }
     } else {
-      while (this.keyMap.size >= this.maxSize) {
-        this.evictLFU();
-      }
-
       const node = new LFUNode(key, storedValue, meta);
       node.frequency = 1;
       this.keyMap.set(key, node);
@@ -372,7 +377,7 @@ export class LFUCache<T = unknown> implements ICache<T> {
   }
 
   resetStats(): void {
-    this.stats = this.createEmptyStats();
+    this.stats = { ...this.createEmptyStats(), memoryUsage: this.stats.memoryUsage };
     // Reset circular buffers
     this.getLatencies = new Float64Array(this.maxLatencySamples);
     this.setLatencies = new Float64Array(this.maxLatencySamples);
@@ -389,11 +394,13 @@ export class LFUCache<T = unknown> implements ICache<T> {
       await this.delete(key);
       return undefined;
     }
+    // An overwrite can change this node during decompression.
+    const meta = { ...node.meta };
     let value = node.value;
-    if (node.meta.compressed) {
-      value = (await decompressValue(value as unknown as Buffer, node.meta.compressionAlgorithm!)) as T;
+    if (meta.compressed) {
+      value = (await decompressValue(value as unknown as Buffer, meta.compressionAlgorithm!)) as T;
     }
-    return { key, value, meta: { ...node.meta } };
+    return { key, value, meta };
   }
 
   async keys(pattern?: string | RegExp): Promise<string[]> {
@@ -501,26 +508,23 @@ export class LFUCache<T = unknown> implements ICache<T> {
   }
 
   private evictLFU(): void {
-    while (this.minFrequency <= this.frequencyMap.size) {
-      const list = this.frequencyMap.get(this.minFrequency);
-      if (list && !list.isEmpty()) {
-        const node = list.removeTail();
-        if (node) {
-          this.keyMap.delete(node.key);
-          this.wheelTimer.cancel(node.key);
-          if (list.isEmpty()) {
-            this.frequencyMap.delete(this.minFrequency);
-          }
-          if (this.enableStats) {
-            this.stats.evictions++;
-            this.stats.memoryUsage -= node.meta.size;
-          }
-          this.onEvict?.(node.key, node.value, 'capacity');
-          return;
-        }
-      }
-      this.minFrequency++;
+    // A frequency counts accesses, not buckets. A single hot entry can
+    // have a frequency well above the total number of buckets.
+    let list = this.frequencyMap.get(this.minFrequency);
+    if (!list) {
+      this.refreshMinimum();
+      list = this.frequencyMap.get(this.minFrequency);
     }
+    const node = list?.removeTail();
+    if (!list || !node) throw new Error('Missing least-frequent cache entry');
+    this.keyMap.delete(node.key);
+    this.wheelTimer.cancel(node.key);
+    if (list.isEmpty()) this.frequencyMap.delete(this.minFrequency);
+    if (this.enableStats) {
+      this.stats.evictions++;
+      this.stats.memoryUsage -= node.meta.size;
+    }
+    this.onEvict?.(node.key, node.value, 'capacity');
   }
 
   private handleExpiration(key: string): void {
@@ -547,7 +551,10 @@ export class LFUCache<T = unknown> implements ICache<T> {
         this.getOrCreateFrequencyList(newFreq).addToFront(node);
       }
     }
-    // Find minimum frequency by iterating actual frequency map keys
+    this.refreshMinimum();
+  }
+
+  private refreshMinimum(): void {
     let newMin = Infinity;
     for (const [freq, list] of this.frequencyMap) {
       if (!list.isEmpty() && freq < newMin) {

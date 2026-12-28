@@ -107,12 +107,21 @@ class DoublyLinkedList<T> {
   }
 }
 
-/**
- * LRU Cache Options
- */
+// The registry holds this token, never the original value or the list node.
+// Each write owns a distinct token even when it reuses a key or object.
+class WeakEntry {
+  readonly ref: WeakRef<object>;
+
+  constructor(readonly key: string, value: object, readonly compressed?: Buffer) {
+    this.ref = new WeakRef(value);
+  }
+}
+
+/** LRU Cache Options */
 export interface LRUCacheOptions {
   maxSize?: number;
   ttl?: number;
+  /** Object entries can disappear once external references are released. */
   useWeakRef?: boolean;
   compressionThreshold?: number;
   compressionAlgorithm?: CompressionAlgorithm;
@@ -127,20 +136,18 @@ export interface LRUCacheOptions {
  * High-performance LRU Cache with O(1) operations
  */
 export class LRUCache<T = unknown> implements ICache<T> {
-  private readonly map: Map<string, LRUNode<T>> = new Map();
-  private readonly list: DoublyLinkedList<T> = new DoublyLinkedList();
+  private readonly map = new Map<string, LRUNode<T | WeakEntry>>();
+  private readonly list = new DoublyLinkedList<T | WeakEntry>();
   private readonly wheelTimer: WheelTimer<string>;
   private readonly maxSize: number;
   private readonly defaultTtl: number;
   private readonly compressionThreshold: number;
   private readonly compressionAlgorithm: CompressionAlgorithm;
-  private readonly useWeakRef: boolean;
   private readonly enableStats: boolean;
   private readonly onEvict?: (key: string, value: unknown, reason: 'capacity' | 'ttl' | 'manual') => void;
   private readonly name: string;
 
-  private readonly weakRefs: Map<string, WeakRef<object>> = new Map();
-  private readonly finalizationRegistry?: FinalizationRegistry<string>;
+  private readonly finalizationRegistry?: FinalizationRegistry<WeakEntry>;
 
   private stats: ICacheStats;
   // Use circular buffers for O(1) latency recording instead of O(n) array.shift()
@@ -154,10 +161,10 @@ export class LRUCache<T = unknown> implements ICache<T> {
 
   constructor(options: LRUCacheOptions = {}) {
     this.maxSize = options.maxSize ?? 1000;
+    if (!(this.maxSize > 0)) throw new RangeError('maxSize must be positive');
     this.defaultTtl = options.ttl ?? 0;
     this.compressionThreshold = options.compressionThreshold ?? 1024;
     this.compressionAlgorithm = options.compressionAlgorithm ?? 'none';
-    this.useWeakRef = options.useWeakRef ?? false;
     this.enableStats = options.enableStats ?? true;
     this.onEvict = options.onEvict;
     this.name = options.name ?? 'lru-cache';
@@ -174,12 +181,35 @@ export class LRUCache<T = unknown> implements ICache<T> {
     this.getLatencies = new Float64Array(this.maxLatencySamples);
     this.setLatencies = new Float64Array(this.maxLatencySamples);
 
-    if (this.useWeakRef && typeof FinalizationRegistry !== 'undefined') {
-      this.finalizationRegistry = new FinalizationRegistry((key: string) => {
-        this.map.delete(key);
-        this.stats.evictions++;
+    if (options.useWeakRef && typeof FinalizationRegistry !== 'undefined' && typeof WeakRef !== 'undefined') {
+      this.finalizationRegistry = new FinalizationRegistry((entry) => {
+        const node = this.map.get(entry.key);
+        if (node?.value === entry) this.collect(node);
       });
     }
+  }
+
+  private collect(node: LRUNode<T | WeakEntry>): void {
+    this.unlink(node);
+    if (this.enableStats) this.stats.evictions++;
+  }
+
+  private liveNode(key: string): LRUNode<T | WeakEntry> | undefined {
+    const node = this.map.get(key);
+    if (this.finalizationRegistry && node?.value instanceof WeakEntry && !node.value.ref.deref()) {
+      // Collection can precede its notification. A successful deref keeps
+      // the target alive until the end of this synchronous job.
+      this.collect(node);
+      return undefined;
+    }
+    return node;
+  }
+
+  private storedValue(node: LRUNode<T | WeakEntry>): T {
+    const value = node.value;
+    return (this.finalizationRegistry && value instanceof WeakEntry
+      ? value.compressed ?? value.ref.deref()
+      : value) as T;
   }
 
   private createEmptyStats(): ICacheStats {
@@ -201,7 +231,7 @@ export class LRUCache<T = unknown> implements ICache<T> {
   async get(key: string, options?: ICacheGetOptions): Promise<T | undefined> {
     const startTime = this.enableStats ? performance.now() : 0;
 
-    const node = this.map.get(key);
+    const node = this.liveNode(key);
 
     if (!node) {
       if (this.enableStats) {
@@ -227,7 +257,7 @@ export class LRUCache<T = unknown> implements ICache<T> {
       this.list.moveToFront(node);
     }
 
-    let value = node.value;
+    let value = this.storedValue(node);
     if (node.meta.compressed) {
       value = (await decompressValue(value as unknown as Buffer, node.meta.compressionAlgorithm!)) as T;
     }
@@ -277,14 +307,30 @@ export class LRUCache<T = unknown> implements ICache<T> {
       metadata: options?.metadata,
     };
 
-    const existingNode = this.map.get(key);
+    // An eviction listener can throw or synchronously insert the replacement.
+    // Do not reserve resources or spin on a full cache after such a callback.
+    let existingNode = this.map.get(key);
+    if (!existingNode && this.map.size >= this.maxSize) {
+      this.evictLRU();
+      existingNode = this.map.get(key);
+      if (!existingNode && this.map.size >= this.maxSize) throw new Error('Eviction did not release cache capacity');
+    }
+    let entry: T | WeakEntry = storedValue;
+    if (this.finalizationRegistry && typeof value === 'object' && value !== null) {
+      const weak = new WeakEntry(key, value, compressed ? (storedValue as unknown as Buffer) : undefined);
+      this.finalizationRegistry.register(value, weak, weak);
+      entry = weak;
+    }
 
     if (existingNode) {
       // Subtract old size before overwriting to prevent memoryUsage drift
       if (this.enableStats) {
         this.stats.memoryUsage -= existingNode.meta.size;
       }
-      existingNode.value = storedValue;
+      if (this.finalizationRegistry && existingNode.value instanceof WeakEntry)
+        this.finalizationRegistry.unregister(existingNode.value);
+      if (!expiresAt && existingNode.meta.expiresAt) this.wheelTimer.cancel(key);
+      existingNode.value = entry;
       existingNode.meta = meta;
       this.list.moveToFront(existingNode);
 
@@ -292,22 +338,12 @@ export class LRUCache<T = unknown> implements ICache<T> {
         this.wheelTimer.scheduleAt(key, expiresAt);
       }
     } else {
-      while (this.map.size >= this.maxSize) {
-        this.evictLRU();
-      }
-
-      const node = new LRUNode(key, storedValue, meta);
+      const node = new LRUNode<T | WeakEntry>(key, entry, meta);
       this.map.set(key, node);
       this.list.addToFront(node);
 
       if (expiresAt > 0) {
         this.wheelTimer.scheduleAt(key, expiresAt);
-      }
-
-      if (this.useWeakRef && typeof value === 'object' && value !== null) {
-        const weakRef = new WeakRef(value as object);
-        this.weakRefs.set(key, weakRef);
-        this.finalizationRegistry?.register(value as object, key);
       }
     }
 
@@ -319,7 +355,7 @@ export class LRUCache<T = unknown> implements ICache<T> {
   }
 
   async has(key: string): Promise<boolean> {
-    const node = this.map.get(key);
+    const node = this.liveNode(key);
     if (!node) return false;
     if (node.meta.expiresAt > 0 && Date.now() > node.meta.expiresAt) {
       await this.delete(key);
@@ -331,29 +367,35 @@ export class LRUCache<T = unknown> implements ICache<T> {
   async delete(key: string): Promise<boolean> {
     const node = this.map.get(key);
     if (!node) return false;
+    this.unlink(node);
+    return true;
+  }
 
-    this.map.delete(key);
+  private unlink(node: LRUNode<T | WeakEntry>): void {
+    this.map.delete(node.key);
     this.list.remove(node);
-    this.wheelTimer.cancel(key);
-    this.weakRefs.delete(key);
+    this.wheelTimer.cancel(node.key);
+    if (this.finalizationRegistry && node.value instanceof WeakEntry) this.finalizationRegistry.unregister(node.value);
 
     if (this.enableStats) {
       this.stats.size = this.map.size;
       this.stats.memoryUsage -= node.meta.size;
     }
-
-    return true;
   }
 
   async clear(pattern?: string | RegExp): Promise<void> {
     if (!pattern) {
       for (const [key, node] of this.map) {
-        this.onEvict?.(key, node.value, 'manual');
+        this.onEvict?.(key, this.storedValue(node), 'manual');
+      }
+      if (this.finalizationRegistry) {
+        for (const node of this.map.values()) {
+          if (node.value instanceof WeakEntry) this.finalizationRegistry.unregister(node.value);
+        }
       }
       this.map.clear();
       this.list.clear();
       this.wheelTimer.clear();
-      this.weakRefs.clear();
       this.stats = this.createEmptyStats();
     } else {
       // Global and sticky tests advance lastIndex. Each key is an independent
@@ -410,7 +452,7 @@ export class LRUCache<T = unknown> implements ICache<T> {
   }
 
   resetStats(): void {
-    this.stats = this.createEmptyStats();
+    this.stats = { ...this.createEmptyStats(), memoryUsage: this.stats.memoryUsage };
     // Reset circular buffers
     this.getLatencies = new Float64Array(this.maxLatencySamples);
     this.setLatencies = new Float64Array(this.maxLatencySamples);
@@ -421,7 +463,7 @@ export class LRUCache<T = unknown> implements ICache<T> {
   }
 
   async getEntry(key: string): Promise<ICacheEntry<T> | undefined> {
-    const node = this.map.get(key);
+    const node = this.liveNode(key);
     if (!node) return undefined;
 
     if (node.meta.expiresAt > 0 && Date.now() > node.meta.expiresAt) {
@@ -429,12 +471,14 @@ export class LRUCache<T = unknown> implements ICache<T> {
       return undefined;
     }
 
-    let value = node.value;
-    if (node.meta.compressed) {
-      value = (await decompressValue(value as unknown as Buffer, node.meta.compressionAlgorithm!)) as T;
-    }
 
-    return { key, value, meta: { ...node.meta } };
+    // An overwrite can change this node during decompression.
+    const meta = { ...node.meta };
+    let value = this.storedValue(node);
+    if (meta.compressed) {
+      value = (await decompressValue(value as unknown as Buffer, meta.compressionAlgorithm!)) as T;
+    }
+    return { key, value, meta };
   }
 
   async keys(pattern?: string | RegExp): Promise<string[]> {
@@ -515,31 +559,23 @@ export class LRUCache<T = unknown> implements ICache<T> {
     if (node) {
       this.map.delete(node.key);
       this.wheelTimer.cancel(node.key);
-      this.weakRefs.delete(node.key);
+      if (this.finalizationRegistry && node.value instanceof WeakEntry) this.finalizationRegistry.unregister(node.value);
 
       if (this.enableStats) {
         this.stats.evictions++;
         this.stats.memoryUsage -= node.meta.size;
       }
 
-      this.onEvict?.(node.key, node.value, 'capacity');
+      this.onEvict?.(node.key, this.storedValue(node), 'capacity');
     }
   }
 
   private handleExpiration(key: string): void {
     const node = this.map.get(key);
     if (node) {
-      this.map.delete(key);
-      this.list.remove(node);
-      this.weakRefs.delete(key);
-
-      if (this.enableStats) {
-        this.stats.expirations++;
-        this.stats.memoryUsage -= node.meta.size;
-        this.stats.size = this.map.size;
-      }
-
-      this.onEvict?.(key, node.value, 'ttl');
+      this.unlink(node);
+      if (this.enableStats) this.stats.expirations++;
+      this.onEvict?.(key, this.storedValue(node), 'ttl');
     }
   }
 

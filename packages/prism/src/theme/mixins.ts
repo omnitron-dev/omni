@@ -608,6 +608,60 @@ export const focusRingMixin = {
   },
 };
 
+export interface IconFocusRingOptions {
+  /** Descendant selector for a visible, square icon wrapper. Defaults to [data-prism-focus-icon]. */
+  iconSelector?: string;
+  /** Ring color in normal contrast mode. Defaults to currentColor. */
+  color?: string;
+  /** Distance from the icon in CSS pixels. Defaults to 2. */
+  offset?: number;
+}
+
+const pointerFocusAttribute = 'data-prism-pointer-focus';
+
+function clearPointerFocus({ currentTarget }: { currentTarget: Element }) {
+  currentTarget.removeAttribute(pointerFocusAttribute);
+}
+
+/**
+ * Spread onto a focusable control to move its keyboard focus indicator to
+ * one visible, square descendant icon. Missing icons and browsers without
+ * :has() keep the normal indicator. The selector also matches hidden nodes.
+ * When hiding the icon at a breakpoint, remove its marker or omit these
+ * props so keyboard users keep a visible indicator on the control.
+ * Capture handlers leave focus, events and actions intact.
+ */
+export function iconFocusRingProps({
+  iconSelector = '[data-prism-focus-icon]',
+  color = 'currentColor',
+  offset = 2,
+}: IconFocusRingOptions = {}) {
+  const slot = `:is(${iconSelector})`;
+  const root = `&:has(${slot})`;
+  return {
+    sx: {
+      [`${root}:focus-visible, ${root}.Mui-focusVisible`]: {
+        outline: 'none',
+        boxShadow: 'none',
+        [`& ${slot}`]: {
+          borderRadius: '50%',
+          outline: `2px solid ${color}`,
+          outlineOffset: `${offset}px`,
+          '@media (forced-colors: active)': { outlineColor: 'Highlight' },
+        },
+        [`&[${pointerFocusAttribute}] ${slot}`]: { outline: 'none' },
+      },
+    },
+    // Clicking a keyboard-focused button can leave *both* :focus-visible
+    // and Mui-focusVisible set. Only mark an already-focused control.
+    onPointerDownCapture({ currentTarget }: { currentTarget: Element }) {
+      if (currentTarget.matches(':focus')) currentTarget.setAttribute(pointerFocusAttribute, '');
+    },
+    onKeyDownCapture: clearPointerFocus,
+    onBlurCapture: clearPointerFocus,
+  };
+}
+
 /**
  * Glass/blur background mixin.
  */

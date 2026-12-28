@@ -15,3 +15,4 @@ export {
 } from './table.js';
 export { TableViewport, type TableViewportProps } from './table-viewport.js';
 export { CursorPagination, type CursorPaginationProps } from './cursor-pagination.js';
+export { ComparisonScale, type ComparisonScaleProps, type ComparisonScaleRow } from './comparison-scale.js';

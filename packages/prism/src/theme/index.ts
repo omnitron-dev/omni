@@ -99,6 +99,8 @@ export {
   textEllipsisMixin,
   multiLineEllipsisMixin,
   focusRingMixin,
+  iconFocusRingProps,
+  type IconFocusRingOptions,
   glassMixin,
 } from './mixins.js';
 

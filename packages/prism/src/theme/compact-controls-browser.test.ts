@@ -1,0 +1,256 @@
+// @vitest-environment node
+import type { Locator, Page } from '@playwright/test';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { launchCompactBrowser } from '../../tests/fixtures/compact-browser.js';
+
+async function checkCaptions(page: Page) {
+  const bar = page.getByTestId('compact-actions');
+  const labels = bar.getByTestId(/^compact-label-/);
+  expect(await labels.count()).toBe(6);
+  const metrics = await labels.evaluateAll((nodes) =>
+    nodes.map((node) => {
+      const action = node.closest('button')!;
+      const box = action.getBoundingClientRect();
+      const text = document.createRange();
+      text.selectNodeContents(node);
+      const ink = text.getBoundingClientRect();
+      return {
+        label: node.textContent,
+        clipped: node.scrollWidth > node.clientWidth || ink.left < box.left - 0.5 || ink.right > box.right + 0.5,
+        outside: box.left < -0.5 || box.right > innerWidth + 0.5 || box.bottom > innerHeight + 0.5,
+        family: getComputedStyle(node).fontFamily,
+      };
+    })
+  );
+  expect(metrics.filter((m) => m.clipped || m.outside || !m.label?.trim())).toEqual([]);
+  if (process.env.PRISM_MANROPE_DIR) {
+    expect(metrics.every((m) => m.family.startsWith('Manrope'))).toBe(true);
+    expect(
+      await page.evaluate(() => [...document.fonts].some((f) => f.family === 'Manrope' && f.status === 'loaded'))
+    ).toBe(true);
+  }
+  // Client widths alone do not reveal clipped ascenders, descenders or overhangs.
+  const still = '.MuiTouchRipple-root { display:none !important }';
+  // The browser's own tap highlight can still be fading in forced colors.
+  await expect
+    .poll(
+      async () => {
+        const original = await bar.screenshot({ animations: 'disabled', style: still });
+        const unclipped = await bar.screenshot({
+          animations: 'disabled',
+          style:
+            still + '[data-testid^="compact-label-"] { overflow: visible !important; text-overflow: clip !important }',
+        });
+        return original.equals(unclipped);
+      },
+      { timeout: 2500, message: 'caption pixels changed after disabling clipping' }
+    )
+    .toBe(true);
+}
+
+async function checkKeyboard(action: Locator, forced: boolean) {
+  const result = await action.evaluate((node) => {
+    const root = getComputedStyle(node);
+    const icon = node.querySelector('[data-prism-focus-icon]')!;
+    const ring = getComputedStyle(icon);
+    const rect = icon.getBoundingClientRect();
+    const pad = parseFloat(ring.outlineWidth) + parseFloat(ring.outlineOffset);
+    const box = node.getBoundingClientRect();
+    const swatch = document.createElement('span');
+    swatch.style.cssText = 'color: Highlight; forced-color-adjust: none';
+    document.body.append(swatch);
+    const highlight = getComputedStyle(swatch).color;
+    swatch.remove();
+    return {
+      focused: node === document.activeElement && node.matches(':focus-visible, .Mui-focusVisible'),
+      root: [root.outlineStyle, root.boxShadow],
+      ring: [ring.outlineStyle, ring.outlineWidth, ring.borderRadius],
+      color: ring.outlineColor,
+      highlight,
+      square: rect.width === rect.height && rect.width > 0,
+      fits:
+        rect.left - pad >= Math.max(box.left, 0) - 0.5 &&
+        rect.right + pad <= Math.min(box.right, innerWidth) + 0.5 &&
+        rect.top - pad >= box.top - 0.5 &&
+        rect.bottom + pad <= box.bottom + 0.5,
+    };
+  });
+  expect(result, action.toString()).toMatchObject({
+    focused: true,
+    root: ['none', 'none'],
+    ring: ['solid', '2px', '50%'],
+    square: true,
+    fits: true,
+  });
+  if (forced) expect(result.color).toBe(result.highlight);
+}
+
+async function checkPointer(action: Locator, tap: boolean) {
+  if (tap) await action.tap();
+  else await action.click();
+  const state = await action.evaluate((node) => ({
+    control: node.getAttribute('data-testid'),
+    native: node.matches(':focus-visible'),
+    mui: node.classList.contains('Mui-focusVisible'),
+    active: node === document.activeElement,
+    root: getComputedStyle(node).outlineStyle,
+    ring: getComputedStyle(node.querySelector('[data-prism-focus-icon]')!).outlineStyle,
+  }));
+  expect(state, JSON.stringify({ tap, ...state })).toMatchObject({ root: 'none', ring: 'none', active: true });
+}
+
+describe.runIf(process.env.PRISM_CHROMIUM_PATH)('compact controls', () => {
+  let test: Awaited<ReturnType<typeof launchCompactBrowser>>;
+
+  beforeAll(async () => {
+    test = await launchCompactBrowser();
+  }, 20_000);
+  afterAll(async () => {
+    await test?.browser.close();
+  });
+
+  it('keeps the focus ring on the icon and captions readable at narrow widths', async () => {
+    const { open, page } = test;
+    for (const width of [320, 360, 390]) {
+      for (const locale of ['ru', 'en']) {
+        for (const appearance of width === 320 ? ['light', 'dark', 'forced'] : ['light', 'dark']) {
+          const forced = appearance === 'forced';
+          const mode = appearance === 'light' ? 'light' : 'dark';
+          await page.emulateMedia({ forcedColors: forced ? 'active' : 'none', colorScheme: mode });
+          await open(width, locale, mode);
+          await checkCaptions(page);
+          const summary = page.getByTestId('compact-summary');
+          await page.keyboard.press('Tab');
+          await checkKeyboard(summary, forced);
+          await checkPointer(summary, locale === 'ru');
+          expect(await summary.getAttribute('aria-expanded')).toBe('true');
+          for (let i = 0; i < 6; i++) {
+            const action = page.getByTestId(`compact-action-${i}`);
+            await page.keyboard.press('Tab');
+            await checkKeyboard(action, forced);
+            await checkPointer(action, i % 2 === 0);
+            expect(await action.getAttribute('aria-pressed')).toBe('true');
+            if (i === 0) {
+              await page.keyboard.press('Space');
+              await checkKeyboard(action, forced);
+              expect(await action.getAttribute('aria-pressed')).toBe('false');
+              await page.keyboard.press('Space');
+            }
+          }
+          await page.keyboard.press('Tab');
+          const fallback = page.getByTestId('no-icon');
+          expect(
+            await fallback.evaluate(
+              (node) => node === document.activeElement && getComputedStyle(node).outlineStyle === 'solid'
+            )
+          ).toBe(true);
+          await checkCaptions(page);
+        }
+      }
+    }
+  }, 45_000);
+
+  it('keeps one row of equally spaced position marks without creating extra tab stops', async () => {
+    const { open, page } = test;
+    for (const locale of ['en', 'ru']) {
+      for (const forcedColors of ['none', 'active'] as const) {
+        await page.emulateMedia({ forcedColors });
+        await open(320, locale, 'light');
+        const strips = page.getByTestId('position-strip');
+        expect(await strips.count()).toBe(5);
+        expect(await strips.locator('button, a, [tabindex]').count()).toBe(0);
+        for (const [index, count] of [1, 18, 19, 24, 25].entries()) {
+          const strip = strips.nth(index);
+          const value = Math.ceil(count / 2);
+          const label =
+            count === 18
+              ? locale === 'ru'
+                ? 'Всего 18'
+                : 'Total 18'
+              : `${value} ${locale === 'ru' ? 'из' : 'of'} ${count}`;
+          expect(await strip.getByTestId('position-label').innerText()).toBe(label);
+          const marks = await strip
+            .getByTestId('position-track')
+            .locator('> span')
+            .evaluateAll((nodes) =>
+              nodes.map((node) => {
+                const rect = node.getBoundingClientRect();
+                return {
+                  current: node.hasAttribute('data-current'),
+                  color: getComputedStyle(node).backgroundColor,
+                  x: rect.left + rect.width / 2,
+                  y: rect.top + rect.height / 2,
+                  height: rect.height,
+                };
+              })
+            );
+          expect(marks).toHaveLength(count > 24 ? 0 : count);
+          for (const [i, mark] of marks.entries()) {
+            expect(mark.current).toBe(count !== 18 && i === value - 1);
+            expect(mark.height).toBe(mark.current ? 8 : 4);
+            expect(mark.y).toBe(marks[0]!.y);
+            expect(mark.x).toBeGreaterThan(0);
+            expect(mark.x).toBeLessThan(320);
+            if (count > 1) {
+              expect(mark.color === marks[0]!.color).toBe(!mark.current);
+              const step = (marks[count - 1]!.x - marks[0]!.x) / (count - 1);
+              expect(step).toBeGreaterThan(8);
+              expect(Math.abs(mark.x - marks[0]!.x - i * step)).toBeLessThan(0.5);
+            }
+          }
+        }
+      }
+    }
+  }, 15_000);
+
+  it('aligns equal values, endpoints and missing data after reordering long labels', async () => {
+    const { open, page } = test;
+    const shapes = ['circle', 'square', 'diamond', 'triangle', null];
+    for (const width of [320, 390, 1280]) {
+      for (const locale of ['ru', 'en']) {
+        for (const mode of ['light', 'dark'] as const) {
+          await page.emulateMedia({ forcedColors: 'none', colorScheme: mode });
+          await open(width, locale, mode);
+          expect(await page.locator('caption').innerText()).toContain(locale === 'ru' ? '0–24 мс' : '0–24 ms');
+          const values = ['0', '12', '12', '24', locale === 'ru' ? 'Нет данных' : 'No data'];
+          const read = () =>
+            page.getByRole('row').evaluateAll((rows) =>
+              rows.map((row) => {
+                const track = row.querySelector('[aria-hidden=true][data-prism-scale-track]')!.getBoundingClientRect();
+                const marker = row.querySelector('[data-prism-scale-marker]');
+                const rect = marker?.getBoundingClientRect();
+                const header = row.querySelector('th[scope=row]')!;
+                const result = row.querySelector('bdi')!;
+                return {
+                  label: header.textContent,
+                  value: result.textContent,
+                  overflow: Math.max(
+                    header.scrollWidth - header.clientWidth,
+                    document.documentElement.scrollWidth - innerWidth
+                  ),
+                  start: track.left,
+                  width: track.width,
+                  center: rect ? rect.left + rect.width / 2 : null,
+                  shape: marker?.getAttribute('data-prism-scale-marker') ?? null,
+                };
+              })
+            );
+          const rows = await read();
+          expect(rows.map((row) => row.shape)).toEqual(shapes);
+          expect(rows.map((row) => row.value)).toEqual(values);
+          for (const row of rows) {
+            expect(row.overflow).toBeLessThanOrEqual(1);
+            expect(row.start).toBe(rows[0]!.start);
+            expect(row.width).toBe(rows[0]!.width);
+            expect(row.width).toBeGreaterThan(0);
+            if (row.center !== null) {
+              expect(Math.abs(row.center - row.start - (row.width * Number(row.value)) / 24)).toBeLessThan(0.5);
+            }
+          }
+          await page.getByRole('button', { name: 'Reverse' }).click();
+          expect(await read()).toEqual(rows.reverse());
+        }
+      }
+    }
+  }, 20_000);
+});

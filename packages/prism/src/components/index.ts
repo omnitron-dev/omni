@@ -205,6 +205,9 @@ export { SvgColor, createIconComponent, type SvgColorProps, type IconProps } fro
 
 // Table
 export {
+  ComparisonScale,
+  type ComparisonScaleProps,
+  type ComparisonScaleRow,
   CursorPagination,
   type CursorPaginationProps,
   Table,

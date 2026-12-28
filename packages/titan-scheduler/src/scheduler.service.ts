@@ -38,7 +38,7 @@ import {
 } from './scheduler.interfaces.js';
 
 import { cronTimezone, type SchedulerRegistry } from './scheduler.registry.js';
-import type { SchedulerExecutor } from './scheduler.executor.js';
+import { isCancellation, type SchedulerExecutor } from './scheduler.executor.js';
 import type { SchedulerDiscovery } from './scheduler.discovery.js';
 import type { SchedulerMetricsService } from './scheduler.metrics.js';
 import type { SchedulerPersistence } from './scheduler.persistence.js';
@@ -53,6 +53,7 @@ export class SchedulerService implements ILifecycle {
   private intervalHandles = new Map<string, any>();
   private timeoutHandles = new Map<string, any>();
   private cronJobs = new Map<string, cron.ScheduledTask>();
+  private activeFires = new WeakMap<IScheduledJob, number>();
 
   constructor(
     @Inject(SCHEDULER_REGISTRY_TOKEN) private readonly registry: SchedulerRegistry,
@@ -334,8 +335,9 @@ export class SchedulerService implements ILifecycle {
       if (!this.ownsSchedule(job, handle)) return;
       // Remove from active timeouts
       this.timeoutHandles.delete(job.name);
-      // Update job status
-      this.registry.updateJobStatus(job.name, JobStatus.COMPLETED);
+      // runJob owns the outcome. A skipped fire (e.g. another node won
+      // the lock) exhausted its timer without running a local handler.
+      if (job.status === JobStatus.PENDING) this.registry.updateJobStatus(job.name, JobStatus.CANCELLED);
     }, timeout);
 
     // Store the handle
@@ -489,46 +491,57 @@ export class SchedulerService implements ILifecycle {
       this.passOver(job);
       return;
     }
-    // Update job status
+    const instance = job.instance;
     this.registry.updateJobStatus(job.name, JobStatus.RUNNING);
     this.registry.markJobRunning(job.name, true);
+    this.activeFires.set(job, (this.activeFires.get(job) ?? 0) + 1);
 
     try {
-      // Execute through executor
-      const result = await this.executor.executeJob(job);
-
-      // Update job info
-      this.registry.updateJobExecution(job.name, {
-        lastExecution: new Date(),
-        lastResult: result.result,
-        executionTime: result.duration,
-      });
-
-      // Update status based on result
-      if (result.status === 'success') {
-        this.registry.updateJobStatus(job.name, JobStatus.COMPLETED);
-      } else if (result.status === 'failure') {
-        this.registry.updateJobStatus(job.name, JobStatus.FAILED);
+      let result: IJobExecutionResult | undefined;
+      let failure: Error | undefined;
+      try {
+        result = await this.executor.executeJob(job);
+        if (result.status === 'failure' && !isCancellation(result.error)) {
+          failure = result.error || new Error('Scheduled job failed without an error');
+        }
+      } catch (cause) {
+        // E.g. the executor rejected admission to its queue.
+        failure = cause instanceof Error ? cause : new Error('Scheduled job execution failed', { cause });
       }
 
-      // Persist execution result
-      if (this.persistence) {
-        await this.persistence.saveExecutionResult(result);
+      // A handler can outlive its registration. Never charge its failure to
+      // a new job with the same name or overwrite a replacement timer.
+      if (this.registry.getJob(job.name) === job && job.instance === instance) {
+        this.registry.updateJobExecution(job.name, {
+          lastExecution: new Date(),
+          lastResult: result?.result,
+          lastError: failure,
+          executionTime: result?.duration,
+        });
+        if (job.status !== JobStatus.PAUSED) {
+          const status = failure ? JobStatus.FAILED
+            : result?.status === 'success' ? JobStatus.COMPLETED : JobStatus.CANCELLED;
+          this.registry.updateJobStatus(job.name, status);
+          if (job.type === 'cron' || job.type === 'interval') this.updateNextExecution(job);
+        }
       }
 
-      // Calculate next execution for cron and interval jobs
-      if (job.type === 'cron' || job.type === 'interval') {
-        this.updateNextExecution(job);
+      if (result && this.persistence) {
+        try {
+          await this.persistence.saveExecutionResult(result);
+        } catch (error) {
+          // A history write cannot turn one execution into a second failure.
+          this.logger?.warn({ error, jobId: job.id }, 'Scheduler: failed to persist execution result');
+        }
       }
-    } catch (error: any) {
-      // Update job error info
-      this.registry.updateJobExecution(job.name, {
-        lastExecution: new Date(),
-        lastError: error,
-      });
-      this.registry.updateJobStatus(job.name, JobStatus.FAILED);
     } finally {
-      this.registry.markJobRunning(job.name, false);
+      // The same registration can fire again while an earlier call settles.
+      const remaining = this.activeFires.get(job)! - 1;
+      if (remaining) this.activeFires.set(job, remaining);
+      else {
+        this.activeFires.delete(job);
+        if (this.registry.getJob(job.name) === job) this.registry.markJobRunning(job.name, false);
+      }
     }
   }
 

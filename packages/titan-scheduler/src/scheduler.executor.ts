@@ -23,7 +23,7 @@ import type {
 } from './scheduler.interfaces.js';
 
 /** Did this failure come from cancelJob()/cancelAllJobs() rather than the job itself? */
-function isCancellation(error: unknown): boolean {
+export function isCancellation(error: unknown): boolean {
   return (
     error instanceof TitanError &&
     (error.details as { cancelled?: boolean } | undefined)?.cancelled === true

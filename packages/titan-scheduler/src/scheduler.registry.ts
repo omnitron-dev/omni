@@ -171,13 +171,15 @@ export class SchedulerRegistry {
       job.nextExecution = execution.nextExecution;
     }
 
-    if (execution.lastResult !== undefined) {
+    // A terminal result replaces the previous outcome. A schedule-only
+    // update (nextExecution) must leave it intact.
+    if (isExecution || execution.lastResult !== undefined) {
       job.lastResult = execution.lastResult;
     }
 
-    if (execution.lastError) {
+    if (isExecution) {
       job.lastError = execution.lastError;
-      job.failureCount++;
+      if (execution.lastError) job.failureCount++;
     }
 
     if (execution.executionTime) {

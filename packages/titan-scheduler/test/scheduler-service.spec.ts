@@ -531,21 +531,6 @@ describe('Scheduler Service', () => {
       expect(job?.lastResult).toBe('test result');
     });
 
-    it('should handle job errors', async () => {
-      const handler = vi.fn(() => {
-        throw new Error('Test error');
-      });
-      scheduler.addTimeout('error-test', 50, handler);
-
-      await scheduler.onStart();
-      await new Promise((resolve) => setTimeout(resolve, 150));
-
-      const job = registry.getJob('error-test');
-      // Job executed (timeout jobs complete even with errors)
-      expect(handler).toHaveBeenCalled();
-      expect(job?.status).toBe(JobStatus.COMPLETED);
-    });
-
     it('should manually trigger job execution', async () => {
       const handler = vi.fn(() => 'manual trigger result');
       scheduler.addInterval('manual-trigger', 60000, handler);
@@ -581,6 +566,93 @@ describe('Scheduler Service', () => {
         await scheduler.onStop();
         vi.useRealTimers();
       }
+    });
+  });
+
+  describe('Scheduled outcomes', () => {
+    beforeEach(async () => {
+      vi.useFakeTimers();
+      await scheduler.onStart();
+    });
+
+    afterEach(async () => {
+      await scheduler.onStop();
+      vi.useRealTimers();
+    });
+
+    it.each(['saved', 'unavailable'])('keeps the original timeout failure when history is %s', async history => {
+      const error = new Error('logging failed');
+      const save = vi.spyOn(persistence, 'saveExecutionResult');
+      if (history === 'unavailable') save.mockRejectedValueOnce(new Error('history unavailable'));
+      const job = scheduler.addTimeout('error-test', 20, async () => { throw error; });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(job).toMatchObject({ status: JobStatus.FAILED, executionCount: 1, failureCount: 1, isRunning: false });
+      expect(job.lastError).toBe(error);
+      expect(save).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: 'failure', error }));
+    });
+
+    it('counts a failed interval once per fire and clears the last error on recovery', async () => {
+      const error = new Error('unavailable');
+      const handler = vi.fn().mockRejectedValueOnce(error).mockResolvedValueOnce('ready').mockRejectedValueOnce(error);
+      const job = scheduler.addInterval('recovering', 20, handler);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(job).toMatchObject({ status: JobStatus.FAILED, executionCount: 1, failureCount: 1 });
+      expect(job.lastError).toBe(error);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(job).toMatchObject({ status: JobStatus.COMPLETED, executionCount: 2, failureCount: 1, lastResult: 'ready' });
+      expect(job.lastError).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(job).toMatchObject({ status: JobStatus.FAILED, executionCount: 3, failureCount: 2 });
+      expect(job.lastResult).toBeUndefined();
+    });
+
+    it('records operator cancellation separately from an execution deadline', async () => {
+      let id = '';
+      for (const name of ['cancel', 'deadline']) {
+        scheduler.addTimeout(name, 20, ({ executionId, signal }) => new Promise<void>(resolve => {
+          if (name === 'cancel') id = executionId;
+          signal!.addEventListener('abort', () => resolve(), { once: true });
+        }), { timeout: 40, retry: { maxAttempts: 2 } });
+      }
+      await vi.advanceTimersByTimeAsync(20);
+      expect(executor.cancelJob(id, 'operator')).toBe(true);
+      await vi.advanceTimersByTimeAsync(100);
+      const cancelled = scheduler.getJob('cancel');
+      expect(cancelled).toMatchObject({ status: JobStatus.CANCELLED, executionCount: 1, failureCount: 0 });
+      expect(cancelled?.lastError).toBeUndefined();
+      expect(scheduler.getJob('deadline')).toMatchObject({
+        status: JobStatus.FAILED, executionCount: 1, failureCount: 1, lastError: expect.any(Error),
+      });
+    });
+
+    it('never attributes a late failure to a replacement timer under the same name', async () => {
+      const late = Promise.withResolvers<void>();
+      scheduler.addTimeout('replace', 20, () => late.promise);
+      await vi.advanceTimersByTimeAsync(20);
+      scheduler.deleteJob('replace');
+      const next = scheduler.addTimeout('replace', 20, vi.fn());
+      late.reject(new Error('old handler'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(next).toMatchObject({ status: JobStatus.PENDING, executionCount: 0, failureCount: 0 });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(next).toMatchObject({ status: JobStatus.COMPLETED, executionCount: 1, failureCount: 0 });
+    });
+
+    it('keeps a rearmed timeout running when its previous handler rejects', async () => {
+      const first = Promise.withResolvers<void>();
+      const second = Promise.withResolvers<void>();
+      const handler = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+      const job = scheduler.addTimeout('rearm', 20, handler);
+      await vi.advanceTimersByTimeAsync(20);
+      scheduler.stopJob('rearm');
+      scheduler.startJob('rearm');
+      await vi.advanceTimersByTimeAsync(20);
+      first.reject(new Error('previous handler'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(job).toMatchObject({ status: JobStatus.RUNNING, isRunning: true, executionCount: 0, failureCount: 0 });
+      second.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(job).toMatchObject({ status: JobStatus.COMPLETED, isRunning: false, executionCount: 1, failureCount: 0 });
     });
   });
 

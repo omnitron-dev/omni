@@ -8,7 +8,7 @@ import { EventBusService } from '../../titan-events/src/event-bus.service.js';
 import { EnhancedEventEmitter } from '../../eventemitter/src/index.js';
 import {
   LIVE_REVIEW_OVERVIEW_TASK, LumenService, LiveEditService, liveEditChannels,
-  type LiveEditBus, type LiveReviewOverviewNotice, type LiveReviewOverview,
+  type LiveEditBus, type LiveReviewOverviewNotice, type LiveReviewOverview, type LumenAuthoringDatabase,
 } from '../src/index.js';
 import { OverviewSubscriptions } from '../src/live/overview-subscriptions.js';
 import { admin, hash, openAuthoringDatabase } from './authoring-fixture.js';
@@ -81,8 +81,50 @@ async function fixture() {
     expect(await other.applyEdit({ docId, baseHash: row?.hash ?? hash(''), baseRevision: row?.revision ?? 0,
       patch, mode: 'replace' }, admin)).toMatchObject({ success: true });
   }
-  return { live, other, events, blocked, connection, connect, save };
+  return { live, other, events, blocked, connection, connect, save, manager };
 }
+
+it('stops a cancelled snapshot at the outstanding query and permits a new view with the same ID', async () => {
+  const { connect, save, manager } = await fixture();
+  await save('paper.md', 'Review');
+  const db = await manager.getConnection<LumenAuthoringDatabase>();
+  const paper = await db.selectFrom('lumen_documents').selectAll().executeTakeFirstOrThrow();
+  await db.insertInto('lumen_documents').values(Array.from({ length: 128 }, (_, i) =>
+    ({ ...paper, path: 'paper-' + i + '.md' }))).execute();
+
+  const reader = await connect('publisher');
+  await reader.subscribe('dashboard');
+  const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  let selects = 0;
+  const measured = db.withPlugin({
+    transformQuery({ node }) {
+      if (node.kind === 'SelectQueryNode') selects++;
+      return node;
+    },
+    async transformResult({ result }) {
+      if (selects === 1) {
+        started.resolve();
+        await release.promise;
+      }
+      return result;
+    },
+  });
+  vi.spyOn(manager, 'getConnection').mockResolvedValue(measured);
+  let settled = false;
+  const first = expect(reader.read('dashboard').finally(() => { settled = true; })).rejects.toThrow();
+  try {
+    await started.promise;
+    await reader.unsubscribe('dashboard');
+    await reader.subscribe('dashboard');
+    // Keep the active corpus slot until the outstanding SQL actually returns.
+    expect(settled).toBe(false);
+  } finally { release.resolve(); }
+  await first;
+  const cancelled = selects;
+  expect(await reader.read('dashboard')).toMatchObject({ documents: 129, rounds: 0 });
+  expect({ cancelled, fresh: selects - cancelled }).toEqual({ cancelled: 1, fresh: 9 });
+  expect(reader.notices).toEqual([]);
+});
 
 it('delivers only visible changes across instances, coalescing duplicates on each authenticated view', async () => {
   const { other, events, connect, save, live } = await fixture();

@@ -251,13 +251,17 @@ function* batches(rows: Snapshot[]) {
   if (start < rows.length) yield rows.slice(start);
 }
 
-async function readHeads(tx: Tx, corpus: string, paths: Snapshot[], allowed: Access) {
+// Await each SQL statement before unwinding the transaction. A cancelled
+// report must neither start a new batch nor parse the one still in flight.
+async function readHeads(tx: Tx, corpus: string, paths: Snapshot[], allowed: Access, signal: AbortSignal) {
   const heads: Visible = new Map();
   for (const page of batches(paths)) {
+    signal.throwIfAborted();
     const rows = await tx.selectFrom('lumen_documents').selectAll().where('corpus', '=', corpus)
       .where('path', 'in', page.map(r => r.path)).execute();
     if (rows.length !== page.length) throw Error('Incomplete document inventory');
     for (const row of rows) {
+      signal.throwIfAborted();
       const { content, revision, hash } = asRevision(row);
       if (allowed(content)) heads.set(row.path, { revision, hash });
     }
@@ -266,7 +270,7 @@ async function readHeads(tx: Tx, corpus: string, paths: Snapshot[], allowed: Acc
 }
 
 const key = (row: { path: string; revision: number }) => row.revision + '/' + row.path;
-async function readHistory(tx: Tx, corpus: string, refs: WorkflowRow[], allowed: Access) {
+async function readHistory(tx: Tx, corpus: string, refs: WorkflowRow[], allowed: Access, signal: AbortSignal) {
   const hashes = new Map<string, string>();
   if (!refs.length) return hashes;
   const history = (items: Snapshot[] | WorkflowRow[]) => tx.selectFrom('lumen_document_revisions')
@@ -275,9 +279,11 @@ async function readHistory(tx: Tx, corpus: string, refs: WorkflowRow[], allowed:
   const sizes = await history(refs).select(['path', 'revision', 'bytes']).execute();
   if (sizes.length !== refs.length) throw Error('Missing reviewed revision');
   for (const page of batches(sizes)) {
+    signal.throwIfAborted();
     const sources = await history(page).selectAll().execute();
     if (sources.length !== page.length) throw Error('Missing review source');
     for (const row of sources) {
+      signal.throwIfAborted();
       const { content, hash } = asRevision(row);
       if (allowed(content)) hashes.set(key(row), hash);
     }
@@ -300,6 +306,7 @@ async function scan(tx: Tx, corpus: string, heads: Visible, policy: LiveWorkflow
     const cursor: WorkflowRow | undefined = last;
     const page: WorkflowRow[] = await (cursor ? events.where(eb => eb.or([eb('path', '>', cursor.path),
       eb.and([eb('path', '=', cursor.path), eb('version', '<', cursor.version)])])) : events).execute();
+    signal.throwIfAborted();
     const groups: WorkflowRow[][] = [];
     const historical = new Map<string, WorkflowRow>();
     for (const row of page) {
@@ -320,7 +327,8 @@ async function scan(tx: Tx, corpus: string, heads: Visible, policy: LiveWorkflow
       groups.push(carry);
       carry = [];
     }
-    const history = await readHistory(tx, corpus, [...historical.values()], allowed);
+    const history = await readHistory(tx, corpus, [...historical.values()], allowed, signal);
+    signal.throwIfAborted();
     for (const group of groups) {
       const row = group.at(-1)!;
       const current = heads.get(row.path)!;
@@ -346,6 +354,7 @@ async function scan(tx: Tx, corpus: string, heads: Visible, policy: LiveWorkflow
 export function reviewOverview(db: Kysely<LumenAuthoringDatabase>, corpus: string, userId: string, policy: LiveWorkflowOptions,
   allowed: Access, signal: AbortSignal, filter: LiveReviewOverviewRequest,
   onVisible?: VisibleDocument, onDeadline?: (dueAt: number) => void): Promise<LiveReviewOverview> {
+  signal.throwIfAborted();
   return db.transaction().setIsolationLevel('serializable').execute(async tx => {
     const result = aggregate(filter, corpus, userId);
     const docs = tx.selectFrom('lumen_documents').where('corpus', '=', corpus)
@@ -354,12 +363,13 @@ export function reviewOverview(db: Kysely<LumenAuthoringDatabase>, corpus: strin
     for (;;) {
       signal.throwIfAborted();
       const rows: Snapshot[] = await (after ? docs.where('path', '>', after) : docs).execute();
-      const heads = await readHeads(tx, corpus, rows, allowed);
+      const heads = await readHeads(tx, corpus, rows, allowed, signal);
       result.totals.documents += heads.size;
       await scan(tx, corpus, heads, policy, allowed, result, signal, onVisible);
       if (rows.length < DOCUMENT_BATCH) break;
       after = rows.at(-1)!.path;
     }
+    signal.throwIfAborted();
     return result.finish(onDeadline);
   });
 }

@@ -503,14 +503,18 @@ export class LiveEditService extends EventEmitter {
 
   async getLiveReviewOverview(input: LiveReviewOverviewRequest, actor: LiveEditActor, hostFilter?: AccessFilterService,
     onVisible?: (documentHash: string, path: string, revision: number, version: number) => void,
-    onDeadline?: (dueAt: number) => void) {
+    onDeadline?: (dueAt: number) => void, readSignal?: AbortSignal) {
     const filter = overviewFilter(input);
     this.checkActor(actor);
     if (!this.options?.workflow || !privileges(this.options.workflow, actor.roles).publisher)
       throw Errors.forbidden('A workflow publisher is required');
     const roles = [...actor.roles], userId = actor.userId;
-    return reviewOverview(await this.connection(), this.options.corpusId, userId, await this.currentPolicy(), text =>
-      this.permitsDocument(text, roles, extractDocumentAccess(text), hostFilter), this.stopping.signal, filter, onVisible, onDeadline);
+    const signal = readSignal ? AbortSignal.any([this.stopping.signal, readSignal]) : this.stopping.signal;
+    signal.throwIfAborted();
+    const db = await this.connection();
+    signal.throwIfAborted();
+    return reviewOverview(db, this.options.corpusId, userId, await this.currentPolicy(), text =>
+      this.permitsDocument(text, roles, extractDocumentAccess(text), hostFilter), signal, filter, onVisible, onDeadline);
   }
 
   async getLiveReviewAnalytics(input: LiveWorkflowKey & { beforeVersion?: number }, actor: LiveEditActor, seed?: Seed,

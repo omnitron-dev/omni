@@ -915,7 +915,7 @@ export class LumenService implements LumenServiceContract {
     const filter = overviewFilter(query);
     const peer = getCurrentInvocationContext()?.peerId;
     return this.withCorpusRead(() => this.subscriptions!.observeOverview(peer, actor.userId, subscriptionId,
-      (visible, deadline) => this.liveEdit.getLiveReviewOverview(filter, actor, this.accessFilter, visible, deadline)));
+      (visible, deadline, signal) => this.liveEdit.getLiveReviewOverview(filter, actor, this.accessFilter, visible, deadline, signal)));
   }
 
   @Public({ transports: ['websocket'], auth: { permissions: ['lumen.documents.write'] } })

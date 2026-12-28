@@ -15,6 +15,7 @@ const MAX_TIMEOUT = 2_147_483_647;
 export type OverviewRead = (
   visible: (hash: string, path: string, revision: number, version: number) => void,
   deadline: (dueAt: number) => void,
+  signal: AbortSignal,
 ) => Promise<LiveReviewOverview>;
 
 type Stamp = NonNullable<Awaited<ReturnType<LiveEditService['reviewOverviewStamp']>>>;
@@ -26,6 +27,7 @@ interface Change {
 }
 interface Observation {
   changed: Set<string>;
+  cancel: AbortController;
 }
 interface View {
   peer: RemotePeer;
@@ -106,7 +108,7 @@ export class OverviewSubscriptions {
     const view = this.find(peer, userId, id);
     if (!view) throw Errors.forbidden('An active report subscription is required');
     if (view.reading) throw Errors.conflict('A read is in progress for this report');
-    const capture: Observation = { changed: new Set() };
+    const capture: Observation = { changed: new Set(), cancel: new AbortController() };
     view.reading = capture;
     try {
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -115,10 +117,12 @@ export class OverviewSubscriptions {
         const visible = new Map<string, Stamp>();
         let deadline: number | undefined;
         const report = await read((hash, path, revision, version) => {
+          capture.cancel.signal.throwIfAborted();
+          if (view.revoked.has(hash)) throw Errors.forbidden('Review access ended');
           if (visible.size >= MAX_DOCUMENTS) throw Errors.tooManyRequests(1);
           this.remember(hash, path);
           visible.set(hash, { revision, version });
-        }, dueAt => { deadline = dueAt; });
+        }, dueAt => { deadline = dueAt; }, capture.cancel.signal);
         // Delivery may lag the transaction. A duplicate signal or one the
         // snapshot already reflects must not force a second corpus read.
         const checked = new Map<string, Change>();
@@ -310,6 +314,8 @@ export class OverviewSubscriptions {
   private remove(view: View, type?: 'denied' | 'closed') {
     const notify = type && this.current(view);
     if (!this.views.delete(view)) return;
+    // Cancel only this observation. A later view can reuse the same public ID.
+    view.reading?.cancel.abort(Errors.unauthorized('Report subscription ended'));
     clearTimeout(view.scheduled);
     clearTimeout(view.expiry);
     clearTimeout(view.deadline);

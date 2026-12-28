@@ -163,11 +163,38 @@ it('validates bounded date series independently, including missing edges and cal
 
 it('validates both period bounds and route identifiers without accepting caller identity or arbitrary keys', async () => {
   const { live } = await createAuthoringFixture({ workflow });
-  for (const request of [null, [], new Date(), { docId: 'a.md' }, { from: 1, until: 1 }, { from: 2, until: 1 },
+  for (const request of [null, [], new Date(), { docId: 'a.md' }, { signal: {} }, { from: 1, until: 1 }, { from: 2, until: 1 },
     { until: 8640000000000001 }, { from: -1 }, { from: NaN }, { until: 1.5 }, { until: '100' },
     { templateId: false }, { templateId: '@bad' }, { templateId: 'x'.repeat(129) }, { templateId: '' }]) {
     await expect(live.getLiveReviewOverview(request as never, publisher)).rejects.toMatchObject({ code: 400 });
   }
+});
+
+it.each(['shutdown', 'view'])('stops historical projections on %s without serving a partial report', async kind => {
+  const { live, submit } = await namedFixture();
+  for (const path of ['first.md', 'second.md']) {
+    const { writer, base } = await submit(path, 'history', 'Review');
+    expect(await writer.writeLiveWorkflow({ ...base, version: 1, operationId: 'close', action: 'withdraw' }, editor))
+      .toMatchObject({ success: true });
+    expect(await writer.applyEdit({ ...base, mode: 'replace', patch: 'New' }, editor)).toMatchObject({ success: true });
+  }
+  const host = new AccessFilterService(), controller = new AbortController();
+  const visible = vi.fn(), deadline = vi.fn();
+  let historical = 0;
+  vi.spyOn(host, 'canReadEntireDocument').mockImplementation(content => {
+    if (content === source) {
+      historical++;
+      if (kind === 'shutdown') void live.onDestroy();
+      else controller.abort();
+    }
+    return true;
+  });
+  await expect(live.getLiveReviewOverview({}, publisher, host, visible, deadline, controller.signal))
+    .rejects.toMatchObject({ name: 'AbortError' });
+  expect(historical).toBe(1);
+  expect(visible).not.toHaveBeenCalled();
+  expect(deadline).not.toHaveBeenCalled();
+  if (kind === 'view') expect(await live.getLiveReviewOverview({}, publisher)).toMatchObject({ documents: 2, withdrawn: 2 });
 });
 
 it('distinguishes a retired route named fixed from an independent round and hides inaccessible historical choices', async () => {

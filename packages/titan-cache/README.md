@@ -28,6 +28,28 @@ Add this dynamic module to the `imports` of an existing Titan application.
 
 Configure the second-tier client explicitly when sharing cache state between processes. Cache entries are derived data; applications own invalidation and access-sensitive cache keys.
 
+## Promotion lifetime
+
+Manual and automatic promotions share revocation when a newer local mutation
+arrives. A pending read can still return its snapshot to the caller. The
+in-memory adapter checks that the same byte object is current and caps the
+promoted entry at the earlier of the L1 deadline and the original L2 deadline.
+Treat stored bytes as immutable.
+
+Adapters can provide synchronous `expiresAt(key, expected)` metadata tied to
+the exact bytes returned by `get` or `mget`. Return Unix milliseconds, zero for
+a persistent entry, or −1 for an absent or replaced value. Without that method
+a single promotion uses `ttl(key)` in seconds (−1 for a persistent entry).
+Zero, a missing key or a failed TTL lookup skips promotion. A separate remote
+TTL lookup cannot detect a replacement by another writer. Use invalidation
+messages or snapshot metadata when sharing a second tier.
+
+Batch reads without snapshot metadata still return the values from one
+`mget` and skip promotion to avoid an extra remote request per key.
+For writes through the same instance, a later admitted write or invalidation
+can supersede individual keys in a pending `setMany` before dispatch to L2.
+Already dispatched requests follow the adapter's ordering guarantees.
+
 ## Tag capacity
 
 With `trackL2Tags: true`, each `MultiTierCache` keeps at most 50,000 distinct tag/key pairs

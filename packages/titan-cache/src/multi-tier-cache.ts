@@ -25,9 +25,10 @@ import { LRUCache, type LRUCacheOptions } from './lru-cache.js';
 import { LFUCache, type LFUCacheOptions } from './lfu-cache.js';
 import { L2TagIndex, type TagPublication } from './l2-tag-index.js';
 import { joinFlight } from './cache-flight.js';
-import { canPromote, type Promotion } from './promotion.js';
+import { canPromote, TimedPromotion, type Promotion } from './promotion.js';
 
 type BufferedWrite<T> = { readonly value: T; readonly ttl: number; readonly tags?: TagPublication };
+type PendingBatch<T> = { entries: Map<string, T> | undefined; tags: readonly string[] | undefined };
 type TagAdmission = {
   tags: TagPublication;
   reserved: string[];
@@ -74,6 +75,12 @@ export interface IL2CacheAdapter {
   mset(entries: Map<string, Buffer | Uint8Array>, ttlSeconds?: number): Promise<void>;
   expire(key: string, ttlSeconds: number): Promise<void>;
   ttl(key: string): Promise<number>;
+  /**
+   * Exact synchronous deadline in epoch milliseconds, or 0 for no expiry.
+   * Return -1 if absent or if the entry no longer holds the exact object
+   * returned by get/mget when the caller supplies it as expected.
+   */
+  expiresAt?(key: string, expected?: Buffer | Uint8Array): number;
   flush(pattern?: string): Promise<void>;
   /**
    * Optional cleanup hook. Adapters that hold OS resources
@@ -116,16 +123,21 @@ export class MemoryL2Adapter implements IL2CacheAdapter {
   private store: Map<string, { value: Buffer | Uint8Array; expiresAt: number }> = new Map();
 
   async get(key: string): Promise<Buffer | Uint8Array | null> {
-    return this.readEntry(key);
+    return this.readEntry(key)?.value ?? null;
   }
-  private readEntry(key: string): Buffer | Uint8Array | null {
+  expiresAt(key: string, expected?: Buffer | Uint8Array): number {
+    const entry = this.readEntry(key);
+    if (!entry || (expected !== undefined && entry.value !== expected)) return -1;
+    return entry.expiresAt;
+  }
+  private readEntry(key: string) {
     const entry = this.store.get(key);
     if (!entry) return null;
     if (entry.expiresAt > 0 && Date.now() > entry.expiresAt) {
       this.store.delete(key);
       return null;
     }
-    return entry.value;
+    return entry;
   }
   async set(key: string, value: Buffer | Uint8Array, ttlSeconds?: number): Promise<void> {
     this.store.set(key, { value, expiresAt: ttlSeconds ? Date.now() + ttlSeconds * 1000 : 0 });
@@ -143,7 +155,7 @@ export class MemoryL2Adapter implements IL2CacheAdapter {
   }
   async mget(keys: string[]): Promise<(Buffer | Uint8Array | null)[]> {
     if (this.get !== memoryGet) return Promise.all(keys.map((key) => this.get(key)));
-    return keys.map((key) => this.readEntry(key));
+    return keys.map((key) => this.readEntry(key)?.value ?? null);
   }
   async mset(entries: Map<string, Buffer | Uint8Array>, ttlSeconds?: number): Promise<void> {
     // Custom adapters can perform asynchronous work and reject a prefix.
@@ -231,6 +243,8 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   // A single outstanding key needs no map insertion or tombstone.
   private activeKey?: string | undefined;
   private activeCount = 0;
+  private batches?: Map<string, PendingBatch<T>>;
+  private readonly compressesL1: boolean;
   private mutations?: Map<string, number>;
   private clearing?: Set<(key: string) => boolean>;
   /**
@@ -300,6 +314,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
       name: this.name + ':l1',
     };
 
+    this.compressesL1 = l1Options.compressionAlgorithm !== 'none';
     if (options.l1?.type === 'lfu') {
       this.l1Cache = new LFUCache<T>(l1Options) as ICache<T>;
     } else {
@@ -416,7 +431,10 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     return value;
   }
 
-  private beginMutation(key: string): void {
+  private beginMutation(key: string, supersedeBatch = true): void {
+    // An older batch can still be waiting for L1 or preparing its wire data.
+    // Only revoke unsent work. Once sent, its ACK must still be reconciled.
+    if (supersedeBatch) this.batches?.get(key)?.entries?.delete(key);
     if (this.activeKey === key || (this.activeKey === undefined && !this.mutations?.size)) {
       this.activeKey = key;
       this.activeCount++;
@@ -521,7 +539,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
       this.accessCounts.set(key, accessCount);
       if (accessCount >= this.promotionThreshold) {
         this.accessCounts.delete(key);
-        await this.l1Cache.set(key, value, token);
+        await this.copyToL1(key, value, l2Data, token);
       }
       // Amortized cleanup — pre-fix this map could grow without
       // bound when `syncInterval` was 0 (no timer) or when the
@@ -541,7 +559,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   }
 
   private async store(key: string, value: T, options?: ICacheSetOptions): Promise<void> {
-    this.beginMutation(key);
+    this.beginMutation(key, false);
     let reserved: TagPublication | undefined;
     let local = false;
     try {
@@ -555,10 +573,13 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
           else {
             local = true;
             (this.overflowing ??= new Set()).add(key);
-            await this.prepareLocalOnly(new Set([key]));
+            const keys = new Set([key]);
+            this.checkLocalOnly(keys);
+            await this.prepareLocalOnly(keys);
           }
         }
       }
+      if (!local) this.batches?.get(key)?.entries?.delete(key);
       await this.l1Cache.set(key, value, options);
       if (options?.skipL2) return;
       if (local) {
@@ -609,7 +630,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     if (admission.local) for (const key of admission.local) this.overflowing!.delete(key);
   }
 
-  private async prepareLocalOnly(keys: Set<string>): Promise<void> {
+  private checkLocalOnly(keys: Set<string>): void {
     // No speculative eviction. L1-only writes are safe only after removing
     // any preceding shared value for these exact keys.
     for (const key of keys) {
@@ -617,6 +638,9 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
       if (pending !== 1 || this.writeBackBuffer.has(key))
         throw Error('L2 tag capacity reached during a pending write; finish the write and retry');
     }
+  }
+
+  private async prepareLocalOnly(keys: Set<string>): Promise<void> {
     for (const key of keys) {
       await this.deleteShared(this.getL2Key(key));
       this.tagLedger.publish(key);
@@ -743,6 +767,9 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
 
   async clear(pattern?: string | RegExp): Promise<void> {
     const matches = this.clearMask(pattern);
+    if (this.batches?.size) {
+      for (const [key, owner] of this.batches) if (matches(key)) owner.entries?.delete(key);
+    }
     const clearing = (this.clearing ??= new Set());
     clearing.add(matches);
     try {
@@ -794,6 +821,12 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
 
   async invalidateByTags(tags: string[]): Promise<number> {
     this.forgetTaggedLoads(tags);
+    if (tags.length && this.batches?.size) {
+      const removed = new Set(tags);
+      for (const owner of new Set(this.batches.values())) {
+        if (owner.entries && owner.tags?.some(tag => removed.has(tag))) owner.entries.clear();
+      }
+    }
     // Fence the entire affected set before the first asynchronous L1 eviction.
     let l2Count = 0;
     const keysToDelete = new Map<string, TagPublication | undefined>();
@@ -871,7 +904,9 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     }
 
     if (l2Keys.length > 0) {
-      const tokens: (Promotion | undefined)[] | undefined = this.autoPromote
+      // Never turn an MGET into one TTL round trip per key. Without
+      // snapshot metadata the values can still be returned to the caller.
+      const tokens: (Promotion | undefined)[] | undefined = this.autoPromote && this.l2Adapter.expiresAt
         ? l2Keys.map((key) => this.retainPromotion(keyMapping.get(key)!))
         : undefined;
       try {
@@ -894,7 +929,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
           const token = tokens?.[i];
           if (tokens && token?.[canPromote]) {
             tokens[i] = undefined;
-            void this.promoteBatchEntry(key, value, token);
+            void this.promoteBatchEntry(key, value, data, token);
           }
         }
       } finally {
@@ -907,9 +942,34 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     return results;
   }
 
-  private async promoteBatchEntry(key: string, value: T, token: Promotion): Promise<void> {
+  private async copyToL1(key: string, value: T, bytes: Uint8Array, token: Promotion): Promise<boolean> {
+    if (!token[canPromote]) return false;
+    const shared = this.getL2Key(key);
+    let deadline: number;
     try {
-      await this.l1Cache.set(key, value, token);
+      if (this.l2Adapter.expiresAt) {
+        deadline = this.l2Adapter.expiresAt(shared, bytes);
+      } else {
+        // A remote TTL is relative to the read, not to arrival of its reply.
+        const requested = Date.now();
+        const ttl = await this.l2Adapter.ttl(shared);
+        if (ttl === -1) deadline = 0;
+        else if (ttl > 0) deadline = requested + ttl * 1000;
+        else return false;
+      }
+    } catch {
+      // Reading the data succeeded but we cannot justify caching it.
+      return false;
+    }
+    if (!token[canPromote] || !Number.isFinite(deadline) || (deadline !== 0 && deadline <= Date.now())) return false;
+    const write = deadline ? new TimedPromotion(token, deadline, this.defaultTtl) : token;
+    await this.l1Cache.set(key, value, write);
+    return write[canPromote];
+  }
+
+  private async promoteBatchEntry(key: string, value: T, bytes: Uint8Array, token: Promotion): Promise<void> {
+    try {
+      await this.copyToL1(key, value, bytes, token);
     } catch {
       // A failed promotion cannot change the L2 value already returned.
     } finally {
@@ -925,11 +985,15 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   private async storeMany(entries: Map<string, T>, options?: ICacheSetOptions): Promise<void> {
     // The caller may reuse its map before the adapter responds.
     const batch = new Map(entries);
+    const keys = Array.from(batch.keys());
+    const pending = (this.batches ??= new Map<string, PendingBatch<T>>());
+    if (options?.tags) options = { ...options, tags: options.tags.slice() };
+    const owner: PendingBatch<T> = { entries: batch, tags: options?.tags };
     let admission: TagAdmission | undefined;
     let previous: Map<string, TagPublication> | undefined;
-    for (const key of batch.keys()) {
+    for (const key of keys) {
       this.inflight?.delete(key);
-      this.beginMutation(key);
+      this.beginMutation(key, false);
       if (this.trackL2Tags && this.writeStrategy === 'through' && !options?.skipL2 && !options?.tags?.length) {
         const known = this.tagLedger.current(key);
         if (known) (previous ??= new Map()).set(key, known);
@@ -941,24 +1005,52 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
         if (this.overflowing?.size) {
           for (const key of batch.keys()) if (this.overflowing.has(key)) throw Error('L2 tag overflow removal in progress');
         }
-        if (options?.tags?.length) admission = this.reserveTags(batch.keys(), options.tags, batch.keys().next().value);
-        if (admission?.local) await this.prepareLocalOnly(admission.local);
+        if (options?.tags?.length) admission = this.reserveTags(keys, options.tags, keys[0]);
+        if (admission?.local) this.checkLocalOnly(admission.local);
       }
-      await this.l1Cache.setMany(batch, options);
+      // Do not revoke admitted work when a conflicting replacement is
+      // refused at capacity. Install ownership before the first await.
+      for (const key of keys) {
+        pending.get(key)?.entries?.delete(key);
+        pending.set(key, owner);
+      }
+      if (admission?.local) await this.prepareLocalOnly(admission.local);
+      if (this.compressesL1) {
+        // Compression can yield independently for each key. Reuse the L1
+        // commit guard without allocating per-key options on the common path.
+        await Promise.all(Array.from(batch, ([key, value]) => {
+          const guarded = {
+            ...options,
+            get [canPromote]() { return owner.entries?.has(key) === true; },
+          };
+          return this.l1Cache.set(key, value, guarded);
+        }));
+      } else {
+        await this.l1Cache.setMany(batch, options);
+      }
       if (options?.skipL2) return;
       if (admission?.local) {
-        this.l1OnlyWrites += admission.local.size;
+        for (const key of admission.local) if (batch.has(key)) this.l1OnlyWrites++;
       }
       if (this.writeStrategy === 'through') {
         const l2Entries = new Map<string, Buffer | Uint8Array>();
         for (const [key, value] of batch) {
           if (!admission?.local?.has(key)) l2Entries.set(this.getL2Key(key), this.serializer.serialize(value));
         }
+        // A user serializer can itself issue a newer write while encoding.
+        if (batch.size !== keys.length) {
+          for (const key of keys) if (!batch.has(key)) l2Entries.delete(this.getL2Key(key));
+        }
+        owner.entries = undefined;
         try {
           if (l2Entries.size) await this.l2Adapter.mset(l2Entries, ttl);
         } catch (error) {
           // An adapter can acknowledge only a prefix of a batch.
-          if (admission) for (const key of admission.reserved) this.tagLedger.publish(key, admission.tags, true);
+          if (admission) {
+            for (const key of admission.reserved) {
+              if (batch.has(key)) this.tagLedger.publish(key, admission.tags, true);
+            }
+          }
           throw error;
         }
       } else {
@@ -967,13 +1059,20 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
         }
       }
       if (admission) {
-        for (const key of admission.reserved) this.tagLedger.publish(key, admission.tags, this.writeStrategy === 'back');
+        for (const key of admission.reserved) {
+          if (batch.has(key)) this.tagLedger.publish(key, admission.tags, this.writeStrategy === 'back');
+        }
       } else if (previous) {
-        for (const [key, prior] of previous) this.tagLedger.forgetIfUnchanged(key, prior);
+        for (const [key, prior] of previous) if (batch.has(key)) this.tagLedger.forgetIfUnchanged(key, prior);
       }
     } finally {
+      // Promise.all may reject while a sibling is still compressing.
+      owner.entries = undefined;
       if (admission) this.releaseTags(admission);
-      for (const key of batch.keys()) this.finishMutation(key);
+      for (const key of keys) {
+        if (pending.get(key) === owner) pending.delete(key);
+        this.finishMutation(key);
+      }
     }
   }
 
@@ -1137,12 +1236,15 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   }
 
   async promote(key: string): Promise<boolean> {
-    const l2Data = await this.l2Adapter.get(this.getL2Key(key));
-    if (l2Data === null) return false;
-    const value = this.serializer.deserialize<T>(l2Data);
-    const ttl = await this.l2Adapter.ttl(this.getL2Key(key));
-    await this.l1Cache.set(key, value, { ttl: ttl > 0 ? ttl : undefined });
-    return true;
+    const token = this.retainPromotion(key);
+    if (!token) return false;
+    try {
+      const data = await this.l2Adapter.get(this.getL2Key(key));
+      if (data === null || !token[canPromote]) return false;
+      return await this.copyToL1(key, this.serializer.deserialize<T>(data), data, token);
+    } finally {
+      this.releasePromotion(key, token);
+    }
   }
 
   async demote(key: string): Promise<boolean> {

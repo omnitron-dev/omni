@@ -12,7 +12,7 @@
  * @module titan/modules/cache
  */
 
-import { revoked } from './promotion.js';
+import { revoked, writeExpiry } from './promotion.js';
 import type {
   ICache,
   ICacheEntry,
@@ -219,8 +219,7 @@ export class LFUCache<T = unknown> implements ICache<T> {
   async set(key: string, value: T, options?: ICacheSetOptions): Promise<void> {
     const startTime = this.enableStats ? performance.now() : 0;
     const now = Date.now();
-    const ttl = options?.ttl ?? this.defaultTtl;
-    const expiresAt = ttl > 0 ? now + ttl * 1000 : 0;
+    const expiresAt = writeExpiry(now, this.defaultTtl, options);
 
     let storedValue = value;
     let compressed = false;
@@ -255,6 +254,7 @@ export class LFUCache<T = unknown> implements ICache<T> {
     let existingNode = this.keyMap.get(key);
     if (!existingNode && this.keyMap.size >= this.maxSize) {
       this.evictLFU();
+      if (revoked(options)) return;
       existingNode = this.keyMap.get(key);
       if (!existingNode && this.keyMap.size >= this.maxSize) throw new Error('Eviction did not release cache capacity');
     }

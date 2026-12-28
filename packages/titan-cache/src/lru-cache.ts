@@ -17,7 +17,7 @@
  * @module titan/modules/cache
  */
 
-import { revoked } from './promotion.js';
+import { revoked, writeExpiry } from './promotion.js';
 import type {
   ICache,
   ICacheEntry,
@@ -276,8 +276,7 @@ export class LRUCache<T = unknown> implements ICache<T> {
     const startTime = this.enableStats ? performance.now() : 0;
 
     const now = Date.now();
-    const ttl = options?.ttl ?? this.defaultTtl;
-    const expiresAt = ttl > 0 ? now + ttl * 1000 : 0;
+    const expiresAt = writeExpiry(now, this.defaultTtl, options);
 
     let storedValue = value;
     let compressed = false;
@@ -312,6 +311,7 @@ export class LRUCache<T = unknown> implements ICache<T> {
     let existingNode = this.map.get(key);
     if (!existingNode && this.map.size >= this.maxSize) {
       this.evictLRU();
+      if (revoked(options)) return;
       existingNode = this.map.get(key);
       if (!existingNode && this.map.size >= this.maxSize) throw new Error('Eviction did not release cache capacity');
     }

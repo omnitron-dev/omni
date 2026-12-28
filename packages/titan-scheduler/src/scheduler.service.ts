@@ -261,7 +261,7 @@ export class SchedulerService implements ILifecycle {
         if (!job.options.disabled) {
           // `context.date` is the slot node-cron fired for — the instant the
           // distributed lock must be keyed by (see `fireWindowKey`).
-          await this.executeJob(job, context?.date);
+          await this.executeJob(job, context?.date, task);
         }
       },
       {
@@ -285,11 +285,6 @@ export class SchedulerService implements ILifecycle {
     const interval = job.pattern as number;
     const options = job.options as IIntervalOptions;
 
-    // Execute immediately if configured
-    if (options.immediate) {
-      this.executeJob(job);
-    }
-
     // SC-8 (interval variant): clear any existing interval for this job before
     // replacing it, or the old setInterval keeps firing on its own timer after
     // a re-schedule — a leak that double-runs the handler every tick.
@@ -302,7 +297,7 @@ export class SchedulerService implements ILifecycle {
     // Create interval
     const handle = setInterval(async () => {
       if (!job.options.disabled) {
-        await this.executeJob(job);
+        await this.executeJob(job, undefined, handle);
       }
     }, interval);
 
@@ -314,6 +309,8 @@ export class SchedulerService implements ILifecycle {
     this.registry.updateJobExecution(job.name, {
       nextExecution: new Date(Date.now() + interval),
     });
+    // Even an immediate fire belongs to this specific interval registration.
+    if (options.immediate) void this.executeJob(job);
   }
 
   /**
@@ -332,7 +329,9 @@ export class SchedulerService implements ILifecycle {
 
     // Create timeout
     const handle = setTimeout(async () => {
-      await this.executeJob(job);
+      await this.executeJob(job, undefined, handle);
+      // A replacement timeout under the same name must remain cancellable.
+      if (!this.ownsSchedule(job, handle)) return;
       // Remove from active timeouts
       this.timeoutHandles.delete(job.name);
       // Update job status
@@ -349,12 +348,15 @@ export class SchedulerService implements ILifecycle {
     });
   }
 
-  /**
-   * Execute a scheduled fire. In distributed mode (SC-1), coordinates through a
-   * per-fire-window lock so a given fire runs on exactly ONE node; other nodes
-   * skip it. Manual `triggerJob()` bypasses this entirely (it calls the executor
-   * directly) — an explicit per-node action that should always run locally.
-   */
+  // A pending lock acquisition is outside the executor's cancellation scope.
+  // The same job object can be armed again, so also compare the actual handle.
+  private ownsSchedule(job: IScheduledJob, handle: unknown): boolean {
+    if (!this.isStarted || handle == null || this.registry.getJob(job.name) !== job) return false;
+    if (job.type === 'cron') return this.cronJobs.get(job.name) === handle;
+    if (job.type === 'interval') return this.intervalHandles.get(job.name) === handle;
+    return this.timeoutHandles.get(job.name) === handle;
+  }
+
   /**
    * A job's configured window, if any.
    *
@@ -385,8 +387,9 @@ export class SchedulerService implements ILifecycle {
     return true;
   }
 
-  private async executeJob(job: IScheduledJob, slot?: Date): Promise<void> {
-    if (!this.isWithinWindow(job)) return;
+  // Manual triggerJob goes straight to the executor and bypasses scheduled fires.
+  private async executeJob(job: IScheduledJob, slot?: Date, handle: unknown = job.instance): Promise<void> {
+    if (!this.ownsSchedule(job, handle) || !this.isWithinWindow(job)) return;
 
     const distributed = this.config?.distributed;
     if (distributed?.enabled && this.lockProvider) {
@@ -399,9 +402,12 @@ export class SchedulerService implements ILifecycle {
         // Lock store unreachable: fail CLOSED (skip this fire) rather than risk
         // a duplicate run on every node. The next fire retries; the provider is
         // responsible for logging the underlying store error.
-        this.passOver(job);
+        if (this.ownsSchedule(job, handle)) this.passOver(job);
         return;
       }
+      // A retired fire cannot run or advance a newer schedule. Preserve the
+      // full TTL even on a late win, as for any other distributed fire.
+      if (!this.ownsSchedule(job, handle)) return;
       // `null` = another node already owns this fire window → skip. This is
       // normal contention, not an error: every non-winning node skips every
       // fire, so it is intentionally silent.

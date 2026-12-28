@@ -13,6 +13,7 @@ import Card from '@mui/material/Card';
 import CardHeader from '@mui/material/CardHeader';
 
 import { DashboardBlock, useDashboardBlock } from '../../../src/blocks';
+import { StatCard } from '../../../src/components/card';
 
 function DashboardBlockWithContent({
   loading = false,
@@ -83,6 +84,30 @@ export function DashboardBlockTestPage() {
   const footer = searchParams.get('footer') === 'true';
   const useHook = searchParams.get('useHook') === 'true';
   const retryCount = parseInt(searchParams.get('retry') || '0', 10);
+
+  if (searchParams.has('stats')) {
+    return (
+      <Box dir={searchParams.get('dir') === 'rtl' ? 'rtl' : 'ltr'} sx={{ p: 2 }}>
+        <Box sx={{ display: 'grid', gap: 1, gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', maxWidth: 360 }}>
+          <StatCard
+            data-testid="compact-stat"
+            label="Durchschnittsgeschwindigkeit"
+            value="123456789012345678.90"
+            subtitle="Auswertungsgeschwindigkeit"
+            change={12.5}
+            icon={<span data-testid="compact-symbol">★</span>}
+          />
+          <StatCard label="Pending" value={0} loading />
+        </Box>
+        <StatCard
+          data-testid="full-stat"
+          label="Durchschnittsgeschwindigkeit"
+          value="123456789012345678.90"
+          icon={<span data-testid="full-symbol">★</span>}
+        />
+      </Box>
+    );
+  }
 
   if (searchParams.has('headers')) {
     const title = 'Application resource distribution over time';

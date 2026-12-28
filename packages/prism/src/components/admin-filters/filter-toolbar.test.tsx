@@ -8,8 +8,12 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { createTheme, ThemeProvider } from '@mui/material/styles';
+import { LocalizationProvider } from '@mui/x-date-pickers/LocalizationProvider';
+import { AdapterDayjs } from '@mui/x-date-pickers/AdapterDayjs';
 
 import { FilterToolbar } from './filter-toolbar.js';
 import type { FilterConfig, FilterValues } from './filter-toolbar.js';
@@ -143,5 +147,59 @@ describe('FilterToolbar', () => {
   it('accepts a localized reset label', () => {
     renderToolbar({ search: 'x' }, vi.fn(), { resetLabel: 'Сбросить' });
     expect(screen.getByRole('button', { name: 'Сбросить' })).toBeInTheDocument();
+  });
+});
+
+describe('FilterToolbar date ranges', () => {
+  const filter: FilterConfig = { key: 'date', type: 'date-range', label: 'Дата' };
+  const theme = createTheme();
+
+  it('prefers the individual placeholder over the shared or default text on the server', () => {
+    const html = (placeholder?: string) =>
+      renderToStaticMarkup(
+        <ThemeProvider theme={theme}>
+          <FilterToolbar
+            filters={[filter, { ...filter, key: 'delivery', label: 'Доставка', placeholder: 'Период доставки' }]}
+            values={{}}
+            onChange={vi.fn()}
+            dateRangeTranslations={{ placeholder }}
+          />
+        </ThemeProvider>
+      );
+    const localized = html('Выберите даты');
+    expect(localized).toContain('placeholder="Выберите даты"');
+    expect(localized).toContain('placeholder="Период доставки"');
+    expect(localized).not.toContain('Select dates...');
+    expect(html()).toContain('placeholder="Select dates..."');
+  });
+
+  it('updates field and dialog translations without changing the applied dates', async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    const props = { filters: [filter], values: { dateFrom: '2026-01-12' }, onChange };
+    const { rerender } = render(<FilterToolbar {...props} />, {
+      wrapper: ({ children }) => (
+        <ThemeProvider theme={theme}>
+          <LocalizationProvider dateAdapter={AdapterDayjs}>{children}</LocalizationProvider>
+        </ThemeProvider>
+      ),
+    });
+    const field = screen.getByRole('textbox', { name: 'Дата' });
+    expect(field).toHaveValue('From 12 Jan 2026');
+    rerender(
+      <FilterToolbar
+        {...props}
+        dateRangeTranslations={{ placeholder: 'Выберите даты', from: 'С', clear: 'Очистить даты' }}
+        dateRangePickerTranslations={{ title: 'Период', cancel: 'Отмена', apply: 'Применить' }}
+      />
+    );
+    expect(field).toHaveAttribute('placeholder', 'Выберите даты');
+    expect(screen.getByDisplayValue(/^С 12 /)).toBe(field);
+    expect(screen.getByRole('button', { name: 'Очистить даты' })).toBeInTheDocument();
+    await user.click(field);
+    expect(screen.getByRole('dialog', { name: 'Период' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Применить' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Отмена' }));
+    expect(onChange).not.toHaveBeenCalled();
   });
 });

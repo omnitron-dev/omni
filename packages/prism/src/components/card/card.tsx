@@ -229,7 +229,7 @@ export interface StatCardProps extends Omit<CardProps, 'children'> {
   value: string | number;
   /** Change percentage */
   change?: number;
-  /** Icon */
+  /** Non-interactive decorative icon. Hidden from assistive technology and in narrow cards. */
   icon?: ReactNode;
   /** Color theme */
   color?: 'primary' | 'secondary' | 'success' | 'warning' | 'error' | 'info';
@@ -270,12 +270,24 @@ export function StatCard({
 
   return (
     <Card variant={variant} contentSx={{ p: 2, '&:last-child': { pb: 2 } }} sx={sx} {...other}>
-      <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-        <Box>
+      <Box
+        sx={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'flex-start',
+          gap: 1,
+          ...(icon && {
+            containerType: 'inline-size',
+            // Keep a useful preferred width in auto-sized flex and grid tracks.
+            containIntrinsicInlineSize: '12rem',
+          }),
+        }}
+      >
+        <Box sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>
           {loading ? (
             <>
-              <Skeleton width={80} height={16} />
-              <Skeleton width={50} height={32} sx={{ mt: 0.5 }} />
+              <Skeleton width={80} height={16} sx={{ maxWidth: '100%' }} />
+              <Skeleton width={50} height={32} sx={{ mt: 0.5, maxWidth: '100%' }} />
             </>
           ) : (
             <>
@@ -321,7 +333,18 @@ export function StatCard({
             </>
           )}
         </Box>
-        {icon && !loading && <Box sx={{ color: `${color}.main` }}>{icon}</Box>}
+        {icon && !loading && (
+          <Box
+            aria-hidden="true"
+            sx={{
+              color: `${color}.main`,
+              flexShrink: 0,
+              '@container (max-width: 10rem)': { display: 'none' },
+            }}
+          >
+            {icon}
+          </Box>
+        )}
       </Box>
     </Card>
   );

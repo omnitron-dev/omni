@@ -25,7 +25,7 @@ import Badge from '@mui/material/Badge';
 import { alpha } from '@mui/material/styles';
 import type { SxProps, Theme } from '@mui/material/styles';
 
-import { DateRangeInput } from '../date-range-picker/date-range-input.js';
+import { DateRangeInput, type DateRangeInputProps } from '../date-range-picker/date-range-input.js';
 import { SearchInput } from '../search-input/search-input.js';
 
 // =============================================================================
@@ -47,7 +47,7 @@ export interface FilterConfig {
   type: FilterType;
   /** Display label */
   label: string;
-  /** Placeholder text */
+  /** Placeholder for search or date range. Overrides the shared date range placeholder. */
   placeholder?: string;
   /** Options for select / multi-select filters */
   options?: FilterOption[];
@@ -87,6 +87,10 @@ export interface FilterToolbarProps {
    * the host app to translate.
    */
   resetLabel?: string;
+  /** Translated field text shared by all date ranges, including the clear button's accessible name. */
+  dateRangeTranslations?: DateRangeInputProps['translations'];
+  /** Translated labels and actions for the date range dialogs. */
+  dateRangePickerTranslations?: DateRangeInputProps['pickerTranslations'];
   /**
    * Formatter for the "N results" counter below the toolbar.
    * Defaults to English pluralisation. Pass a function from the host
@@ -179,6 +183,8 @@ export function FilterToolbar({
   compact = false,
   sx,
   resetLabel = 'Reset',
+  dateRangeTranslations,
+  dateRangePickerTranslations,
   resultsLabel,
 }: FilterToolbarProps): ReactNode {
   const [, startTransition] = useTransition();
@@ -389,6 +395,10 @@ export function FilterToolbar({
             <DateRangeInput
               key={key}
               label={label}
+              translations={
+                placeholder === undefined ? dateRangeTranslations : { ...dateRangeTranslations, placeholder }
+              }
+              pickerTranslations={dateRangePickerTranslations}
               startDate={(values[`${key}From`] as string) ?? ''}
               endDate={(values[`${key}To`] as string) ?? ''}
               onChange={(from, to) => {
@@ -463,7 +473,7 @@ export function FilterToolbar({
           return null;
       }
     },
-    [localSearch, values, handleChange, onChange]
+    [localSearch, values, handleChange, onChange, dateRangeTranslations, dateRangePickerTranslations]
   );
 
   return (

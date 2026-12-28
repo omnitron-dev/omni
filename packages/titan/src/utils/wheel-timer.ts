@@ -243,7 +243,9 @@ export class WheelTimer<K = unknown> {
     // Calculate which slot this timeout belongs in
     const ticks = Math.max(1, Math.ceil(delayMs / this.resolution));
     const targetSlot = (this.currentSlot + ticks) % this.wheelSize;
-    const rounds = Math.floor(ticks / this.wheelSize);
+    // Count only earlier visits to the target slot. For an exact rotation
+    // the first visit is already the deadline, not a round to skip.
+    const rounds = Math.floor((ticks - 1) / this.wheelSize);
 
     const entry: WheelEntry<K> = {
       key,
@@ -468,7 +470,7 @@ export class WheelTimer<K = unknown> {
     const now = Date.now();
 
     // Collect items to fire
-    const toFire: Array<{ key: K; callback?: () => void }> = [];
+    const toFire: WheelEntry<K>[] = [];
     // ...and items that landed in this slot a hair early (see below).
     const toDefer: Array<[K, WheelEntry<K>]> = [];
 
@@ -478,7 +480,7 @@ export class WheelTimer<K = unknown> {
         entry.rounds--;
       } else if (entry.expiresAt <= now) {
         // Entry has expired
-        toFire.push({ key, callback: entry.callback });
+        toFire.push(entry);
       } else {
         // Not expired yet. This is not a rare rounding artefact: `schedule()`
         // picks the slot with `ceil(delayMs / resolution)` ticks ahead of the
@@ -516,7 +518,11 @@ export class WheelTimer<K = unknown> {
     }
 
     // Fire callbacks outside the iteration to avoid mutation issues
-    for (const { key, callback } of toFire) {
+    for (const entry of toFire) {
+      const { key, callback } = entry;
+      // An earlier callback may cancel, clear, or replace a due sibling,
+      // including with the same key and callback in this very slot.
+      if (slot.get(key) !== entry) continue;
       // Remove from wheel and keyToSlot before firing
       slot.delete(key);
       this.keyToSlot.delete(key);

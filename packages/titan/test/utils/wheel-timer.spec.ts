@@ -3,7 +3,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { WheelTimer } from '../../src/utils/wheel-timer.js';
+import { createCacheWheelTimer, HierarchicalWheelTimer, WheelTimer } from '../../src/utils/wheel-timer.js';
 
 import { after, eventually } from '../async-assert.js';
 
@@ -429,6 +429,85 @@ describe('WheelTimer', () => {
   describe('slot arithmetic', () => {
     afterEach(() => {
       vi.useRealTimers();
+    });
+
+    it.each(['cancel', 'clear'] as const)('honours %s inside an earlier callback from the same slot', (action) => {
+      vi.useFakeTimers();
+      const expired: number[] = [];
+      const stale = vi.fn();
+      timer = new WheelTimer({ resolution: 10, wheelSize: 4, onExpire: (key) => expired.push(key) });
+      timer.schedule(1, 10, () => {
+        if (action === 'cancel') timer.cancel(2);
+        else timer.clear();
+      });
+      timer.schedule(2, 10, stale);
+      vi.advanceTimersByTime(100);
+      expect(stale).not.toHaveBeenCalled();
+      expect(expired).toEqual([1]);
+      expect(timer.getStats()).toMatchObject({
+        size: 0,
+        isRunning: false,
+        totalFired: 1,
+        totalCancelled: action === 'cancel' ? 1 : 0,
+      });
+    });
+
+    it.each([20, 40])('preserves a due sibling rescheduled for %i ms later', (delay) => {
+      vi.useFakeTimers();
+      const expired: number[] = [];
+      const callback = vi.fn();
+      timer = new WheelTimer({ resolution: 10, wheelSize: 4, onExpire: (key) => expired.push(key) });
+      // 20 ms targets a different slot. 40 ms reuses the same slot, key
+      // and callback, so only entry identity distinguishes the replacement.
+      timer.schedule(1, 10, () => timer.schedule(2, delay, callback));
+      timer.schedule(2, 10, callback);
+      vi.advanceTimersByTime(10);
+      expect(timer.has(2)).toBe(true);
+      expect(timer.getStats()).toMatchObject({ size: 1, isRunning: true, totalFired: 1, totalCancelled: 1 });
+      vi.advanceTimersByTime(delay - 1);
+      expect(callback).not.toHaveBeenCalled();
+      expect(expired).toEqual([1]);
+      vi.advanceTimersByTime(1);
+      expect(callback).toHaveBeenCalledOnce();
+      expect(expired).toEqual([1, 2]);
+      expect(timer.getStats()).toMatchObject({ size: 0, isRunning: false, totalFired: 2 });
+    });
+
+    it.each([1, 2])('fires exactly at the end of %i full rotations', (rotations) => {
+      vi.useFakeTimers();
+      timer = new WheelTimer({ resolution: 10, wheelSize: 4 });
+      const callback = vi.fn();
+      timer.schedule(1, rotations * 40, callback);
+      vi.advanceTimersByTime(rotations * 40 - 1);
+      expect(callback).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(callback).toHaveBeenCalledOnce();
+    });
+
+    it.each(['cache', 'hierarchical'])('keeps a refreshed %s TTL when a sibling expires', (kind) => {
+      vi.useFakeTimers();
+      const expired: string[] = [];
+      const onExpire = (key: string) => {
+        expired.push(key);
+        if (key === 'a') schedule('b', 60_000);
+      };
+      const ttl = kind === 'cache' ? createCacheWheelTimer({ onExpire }) : new HierarchicalWheelTimer({ onExpire });
+      function schedule(key: string, delay: number) {
+        if (ttl instanceof HierarchicalWheelTimer) ttl.scheduleDelay(key, delay);
+        else ttl.schedule(key, delay);
+      }
+      try {
+        schedule('a', 1000);
+        schedule('b', 1000);
+        vi.advanceTimersByTime(60_999);
+        expect(expired).toEqual(['a']);
+        expect(ttl.has('b')).toBe(true);
+        vi.advanceTimersByTime(1);
+        expect(expired).toEqual(['a', 'b']);
+        expect(ttl.size).toBe(0);
+      } finally {
+        ttl.destroy();
+      }
     });
 
     /**

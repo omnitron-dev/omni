@@ -100,6 +100,20 @@ test('mobile sidebar keeps both scroll offsets and its focused link across boot'
   expect(await page.locator('nav').evaluate(node => [node.scrollLeft, node.scrollTop])).toEqual([140, 60]);
 });
 
+test('a collapsed client sidebar cannot take focus from its visible server link', async ({ page, url }) => {
+  const boot = await beforeRuntime(page, `${url}?collapsed`);
+  const link = page.locator('[data-preview="menu"] nav a');
+  await link.focus();
+  await boot();
+  await expect(link).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page).toHaveURL(/#index$/);
+  await page.locator('#outside').focus();
+  await expect(link).toHaveCount(0);
+  await expect(page.locator('[data-live] nav')).toHaveAttribute('aria-hidden', 'true');
+  await expect(page.locator('#outside')).toBeFocused();
+});
+
 test('mobile drawer does not discard a focused link with no visible counterpart', async ({ page, url }) => {
   await page.setViewportSize({ width: 320, height: 610 });
   const boot = await beforeRuntime(page, url);

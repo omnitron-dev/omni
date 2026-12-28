@@ -92,6 +92,17 @@ function index(host: HTMLElement, roots: readonly Node[]) {
   return { focus, scroll, disclosure };
 }
 
+// aria-hidden can leave a control focusable but absent from the accessibility
+// tree. A descendant with aria-hidden="false" cannot undo a hidden ancestor.
+function unavailableForFocus(target: HTMLElement): boolean {
+  if (target.matches(':disabled')) return true;
+  for (let node: Element | null = target; node; node = node.parentElement) {
+    if (node.hasAttribute('hidden') || node.hasAttribute('inert') ||
+        node.getAttribute('aria-hidden')?.toLowerCase() === 'true') return true;
+  }
+  return false;
+}
+
 export function replacePreview(host: HTMLElement, previous: readonly Node[]): boolean {
   const old = new Set(previous);
   const before = index(host, previous);
@@ -109,7 +120,7 @@ export function replacePreview(host: HTMLElement, previous: readonly Node[]): bo
   if (focused && previous.some(node => node.contains(focused))) {
     const key = focused.getAttribute('data-lumen-focus');
     if (key !== null) nextFocus = before.focus.get(key) === focused ? after.focus.get(key) ?? undefined : undefined;
-    if (!nextFocus || nextFocus.closest('[hidden], [inert]') || nextFocus.matches(':disabled')) return false;
+    if (!nextFocus || unavailableForFocus(nextFocus)) return false;
     // Transfer while the original is still present. If the replacement
     // cannot take focus, leave the reader on the native control.
     nextFocus.focus({ preventScroll: true });

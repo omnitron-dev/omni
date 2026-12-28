@@ -79,7 +79,7 @@ it('transfers explicit focus without scrolling, and both offsets before the prev
   const { host, activate } = await fixture(
     '<div data-lumen-scroll="grid"><a data-lumen-focus="chapter" href="#x">Chapter</a></div>',
     '<a data-lumen-focus="another" href="#x">Same route</a>' +
-    '<div data-lumen-scroll="grid"><a data-lumen-focus="chapter" href="#x">Live</a></div>',
+    '<div data-lumen-scroll="grid" aria-hidden="false"><a data-lumen-focus="chapter" href="#x">Live</a></div>',
   );
   const source = host.querySelector('div')!;
   Object.defineProperties(source, {
@@ -136,6 +136,9 @@ it.each([
   [row, nested],
   [row, row.replace('<button', '<button disabled')],
   [row, row.replace('<button', '<button hidden')],
+  [row, row.replace('<button', '<button aria-hidden="true"')],
+  [row, `<nav aria-hidden="true">${row}</nav>`],
+  [row, `<nav aria-hidden="TRUE"><div aria-hidden="false">${row}</div></nav>`],
 ])('never steals focus for duplicate, nested, or unavailable targets (%#)', async (server, client) => {
   const { host, activate, container } = await fixture(server, client);
   const original = host.querySelector('button')!;

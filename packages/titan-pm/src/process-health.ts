@@ -14,15 +14,11 @@ import { Errors } from '@omnitron-dev/titan/errors';
  * Health checker for processes
  */
 export class ProcessHealthChecker extends EventEmitter {
-  private checkers = new Map<string, NodeJS.Timeout>();
+  private checkers = new Map<string, { timer: NodeJS.Timeout; controller: AbortController }>();
   private healthHistory = new Map<string, IHealthStatus[]>();
   private failureCounts = new Map<string, number>();
-  /**
-   * Per-process re-entrancy guard for the interval body. `setInterval`
-   * doesn't await the previous tick; a slow health check would cause
-   * concurrent in-flight checks against the same proxy (T#71).
-   */
-  private checkInProgress = new Set<string>();
+  // A previous monitor's finally must never release a replacement's guard.
+  private checkInProgress = new Set<AbortSignal>();
   /**
    * Track whether `health:critical` has already fired for a given
    * process. Pre-T#71 the event fired on EVERY tick once
@@ -51,19 +47,21 @@ export class ProcessHealthChecker extends EventEmitter {
     this.healthHistory.set(processId, []);
     this.failureCounts.set(processId, 0);
 
-    // Setup health check interval.
-    //
-    // T#71: re-entrancy guard. If a health check takes longer than the
-    // interval (slow proxy, retry backoff, network blip), `setInterval`
-    // would fire concurrent ticks against the same proxy — each running
-    // its own retry loop and racing to write `healthHistory`.
-    const checker = setInterval(async () => {
-      if (this.checkInProgress.has(processId)) return;
-      this.checkInProgress.add(processId);
+    // One generation owns its first check, interval and retries.
+    const controller = new AbortController();
+    const { signal } = controller;
+    const probe = async (initial: boolean) => {
+      if (signal.aborted || this.checkInProgress.has(signal)) return;
+      this.checkInProgress.add(signal);
       try {
-        const health = await this.checkHealth(proxy, timeout, retries);
-        this.recordHealth(processId, health);
+        const health = await this.checkHealth(proxy, timeout, retries, signal);
+        this.recordHealth(processId, health, signal);
       } catch (error) {
+        if (signal.aborted) return;
+        if (initial) {
+          this.logger.warn({ error, processId }, 'Initial health check failed');
+          return;
+        }
         this.logger.error({ error, processId }, 'Health check failed');
 
         this.recordHealth(processId, {
@@ -76,16 +74,15 @@ export class ProcessHealthChecker extends EventEmitter {
             },
           ],
           timestamp: Date.now(),
-        });
+        }, signal);
       } finally {
-        this.checkInProgress.delete(processId);
+        this.checkInProgress.delete(signal);
       }
-    }, interval);
+    };
 
-    this.checkers.set(processId, checker);
-
-    // Perform initial health check immediately
-    this.performHealthCheck(processId, proxy, timeout, retries);
+    const timer = setInterval(() => void probe(false), interval);
+    this.checkers.set(processId, { timer, controller });
+    void probe(true);
   }
 
   /**
@@ -94,12 +91,13 @@ export class ProcessHealthChecker extends EventEmitter {
   stopMonitoring(processId: string): void {
     const checker = this.checkers.get(processId);
     if (checker) {
-      clearInterval(checker);
+      clearInterval(checker.timer);
+      checker.controller.abort();
       this.checkers.delete(processId);
       this.healthHistory.delete(processId);
       this.failureCounts.delete(processId);
       // T#71: clean up the new per-process tracking sets too.
-      this.checkInProgress.delete(processId);
+      this.checkInProgress.delete(checker.controller.signal);
       this.criticalEmitted.delete(processId);
 
       this.logger.debug({ processId }, 'Stopped health monitoring');
@@ -111,7 +109,8 @@ export class ProcessHealthChecker extends EventEmitter {
    */
   public destroy(): void {
     for (const checker of this.checkers.values()) {
-      clearInterval(checker);
+      clearInterval(checker.timer);
+      checker.controller.abort();
     }
     this.checkers.clear();
     this.healthHistory.clear();
@@ -152,43 +151,29 @@ export class ProcessHealthChecker extends EventEmitter {
   // Private Methods
   // ============================================================================
 
-  /**
-   * Perform a health check
-   */
-  private async performHealthCheck(
-    processId: string,
+  /** Check process health with exponential backoff. */
+  private async checkHealth(
     proxy: ServiceProxy<any>,
     timeout: number,
-    retries: number
-  ): Promise<void> {
-    try {
-      const health = await this.checkHealth(proxy, timeout, retries);
-      this.recordHealth(processId, health);
-    } catch (error) {
-      this.logger.warn({ error, processId }, 'Initial health check failed');
-    }
-  }
-
-  /**
-   * Check process health with exponential backoff
-   * Implements progressive retry delays to reduce load on failing processes
-   * Expected improvement: 25-35% reduction in unnecessary health check traffic
-   */
-  private async checkHealth(proxy: ServiceProxy<any>, timeout: number, retries: number): Promise<IHealthStatus> {
+    retries: number,
+    signal: AbortSignal
+  ): Promise<IHealthStatus> {
     let lastError: Error | undefined;
     const BASE_DELAY = 500; // Start with 500ms
     const MAX_DELAY = 5000; // Cap at 5 seconds
 
     for (let attempt = 0; attempt < retries; attempt++) {
+      signal.throwIfAborted();
       try {
         // Try to get health from the process
         if ('__getHealth' in proxy) {
-          return await this.withTimeout(proxy.__getHealth(), timeout);
+          return await this.withTimeout(proxy.__getHealth(), timeout, signal);
         }
 
         // Fallback to basic connectivity check
-        return await this.basicHealthCheck(proxy, timeout);
+        return await this.basicHealthCheck(proxy, timeout, signal);
       } catch (error) {
+        signal.throwIfAborted();
         lastError = error as Error;
         this.logger.debug({ error, attempt, retries }, 'Health check attempt failed');
 
@@ -197,7 +182,8 @@ export class ProcessHealthChecker extends EventEmitter {
           // thundering herd when N parallel health checks all
           // fall through to the retry path at once.
           await this.delay(
-            computeBackoff({ attempt, baseMs: BASE_DELAY, maxMs: MAX_DELAY, jitter: 0.3 })
+            computeBackoff({ attempt, baseMs: BASE_DELAY, maxMs: MAX_DELAY, jitter: 0.3 }),
+            signal
           );
         }
       }
@@ -209,7 +195,7 @@ export class ProcessHealthChecker extends EventEmitter {
   /**
    * Perform basic health check
    */
-  private async basicHealthCheck(proxy: ServiceProxy<any>, timeout: number): Promise<IHealthStatus> {
+  private async basicHealthCheck(proxy: ServiceProxy<any>, timeout: number, signal: AbortSignal): Promise<IHealthStatus> {
     try {
       // `__getMetrics` is used here as a liveness ping — the question is
       // whether anything at all can be called on this process, not what the
@@ -236,7 +222,7 @@ export class ProcessHealthChecker extends EventEmitter {
         };
       }
 
-      await this.withTimeout(probe.call(proxy), timeout);
+      await this.withTimeout(probe.call(proxy), timeout, signal);
 
       return {
         status: 'healthy',
@@ -276,7 +262,8 @@ export class ProcessHealthChecker extends EventEmitter {
   /**
    * Record health status
    */
-  private recordHealth(processId: string, health: IHealthStatus): void {
+  private recordHealth(processId: string, health: IHealthStatus, signal?: AbortSignal): void {
+    if (signal?.aborted) return;
     const history = this.healthHistory.get(processId) || [];
     const previousHealth = history[history.length - 1];
 
@@ -303,6 +290,9 @@ export class ProcessHealthChecker extends EventEmitter {
         'Process health status changed'
       );
     }
+
+    // A synchronous health:change subscriber can stop or replace the process.
+    if (signal?.aborted) return;
 
     // Update failure count.
     //
@@ -335,35 +325,36 @@ export class ProcessHealthChecker extends EventEmitter {
     // `degraded`: leave counters alone.
   }
 
-  /**
-   * Execute with timeout.
-   *
-   * T#71: clear the timer on the winning-promise path. Pre-T#71 the
-   * setTimeout kept the event loop alive for the full timeout window
-   * even after the promise resolved early — multiplied across every
-   * health check on every process, this kept thousands of dead timers
-   * pending and (more importantly) blocked clean test shutdown.
-   */
-  private async withTimeout<T>(promise: Promise<T>, timeout: number): Promise<T> {
-    let timer: NodeJS.Timeout | null = null;
-    const timeoutPromise = new Promise<T>((_, reject) => {
-      timer = setTimeout(
-        () => reject(Errors.timeout('health check', timeout)),
-        timeout,
-      );
-    });
+  private async withTimeout<T>(promise: Promise<T>, timeout: number, signal?: AbortSignal): Promise<T> {
+    // The proxy owns its RPC. Cancel only the monitor's local wait and keep
+    // observing the promise in case the RPC eventually rejects.
+    const deadline = Promise.withResolvers<never>();
+    const timer = setTimeout(() => deadline.reject(Errors.timeout('health check', timeout)), timeout);
+    const cancel = () => {
+      clearTimeout(timer);
+      deadline.reject(signal?.reason);
+    };
+    if (signal?.aborted) cancel();
+    else signal?.addEventListener('abort', cancel, { once: true });
     try {
-      return await Promise.race([promise, timeoutPromise]);
+      return await Promise.race([promise, deadline.promise]);
     } finally {
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', cancel);
     }
   }
 
-  /**
-   * Delay helper
-   */
-  private delay(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+  private delay(ms: number, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      signal.addEventListener('abort', done, { once: true });
+    });
   }
 
   /**

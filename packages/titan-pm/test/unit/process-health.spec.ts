@@ -47,6 +47,136 @@ describe('ProcessHealthChecker', () => {
     vi.useRealTimers();
   });
 
+  describe('Monitor lifetime', () => {
+    const options = { interval: 1_000, timeout: 5_000, retries: 3 };
+    const healthy: IHealthStatus = { status: 'healthy', checks: [], timestamp: 1 };
+    const failed: IHealthStatus = { status: 'unhealthy', checks: [], timestamp: 2 };
+
+    it('keeps the first pending probe inside the interval guard', async () => {
+      const pending = Promise.withResolvers<IHealthStatus>();
+      const proxy = createMockProxy();
+      vi.mocked(proxy.__getHealth).mockReturnValueOnce(pending.promise);
+      checker.startMonitoring('http', proxy, options);
+      await vi.advanceTimersByTimeAsync(3_500);
+      expect(proxy.__getHealth).toHaveBeenCalledTimes(1);
+      pending.resolve(healthy);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(proxy.__getHealth).toHaveBeenCalledTimes(2);
+      expect(checker.getHealthHistory('http')).toHaveLength(2);
+    });
+
+    it.each(['stop', 'destroy'])('releases a pending deadline on %s and ignores a late answer', async (action) => {
+      const pending = Promise.withResolvers<IHealthStatus>();
+      const proxy = createMockProxy();
+      vi.mocked(proxy.__getHealth).mockReturnValueOnce(pending.promise);
+      checker.startMonitoring('http', proxy, options);
+      if (action === 'stop') checker.stopMonitoring('http');
+      else checker.destroy();
+      expect(vi.getTimerCount()).toBe(0);
+      pending.resolve(failed);
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(proxy.__getHealth).toHaveBeenCalledTimes(1);
+      expect(checker.getHealthHistory('http')).toEqual([]);
+    });
+
+    it('retires the old interval without releasing or writing to a replacement with the same ID', async () => {
+      const old = createMockProxy();
+      const next = createMockProxy();
+      const previous = Promise.withResolvers<IHealthStatus>();
+      const current = Promise.withResolvers<IHealthStatus>();
+      vi.mocked(old.__getHealth).mockResolvedValueOnce(healthy).mockReturnValueOnce(previous.promise);
+      vi.mocked(next.__getHealth).mockReturnValueOnce(current.promise);
+      const changed = vi.fn();
+      checker.on('health:change', changed);
+      checker.startMonitoring('http', old, options);
+      await vi.advanceTimersByTimeAsync(1_000);
+      checker.stopMonitoring('http');
+      checker.startMonitoring('http', next, options);
+      previous.resolve(failed);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(checker.getHealth('http')).toBeNull();
+      expect(next.__getHealth).toHaveBeenCalledTimes(1);
+      current.resolve(healthy);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(checker.getHealthHistory('http')).toEqual([healthy]);
+      expect(changed).not.toHaveBeenCalled();
+    });
+
+    it('stops a retry in backoff after a synchronous proxy failure', async () => {
+      const proxy = createMockProxy();
+      vi.mocked(proxy.__getHealth).mockImplementationOnce(() => {
+        throw new Error('offline');
+      });
+      checker.startMonitoring('http', proxy, options);
+      await vi.advanceTimersByTimeAsync(1);
+      checker.stopMonitoring('http');
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(proxy.__getHealth).toHaveBeenCalledTimes(1);
+      expect(checker.getHealth('http')).toBeNull();
+    });
+
+    it('does not retry when the proxy itself stops the monitor and throws', async () => {
+      const proxy = createMockProxy();
+      vi.mocked(proxy.__getHealth).mockImplementationOnce(() => {
+        checker.stopMonitoring('http');
+        throw new Error('retired');
+      });
+      checker.startMonitoring('http', proxy, options);
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(proxy.__getHealth).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(checker.getHealth('http')).toBeNull();
+    });
+
+    it('observes a late rejection when the proxy retires before returning its promise', async () => {
+      const pending = Promise.withResolvers<IHealthStatus>();
+      const proxy = createMockProxy();
+      vi.mocked(proxy.__getHealth).mockImplementationOnce(() => {
+        checker.stopMonitoring('http');
+        return pending.promise;
+      });
+      checker.startMonitoring('http', proxy, options);
+      expect(vi.getTimerCount()).toBe(0);
+      pending.reject(new Error('late'));
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(proxy.__getHealth).toHaveBeenCalledTimes(1);
+      expect(checker.getHealth('http')).toBeNull();
+    });
+
+    it('cancels the metrics fallback without publishing a failure in the replacement', async () => {
+      const pending = Promise.withResolvers<unknown>();
+      const fallback = { __getMetrics: () => pending.promise };
+      checker.startMonitoring('http', fallback as never, options);
+      checker.stopMonitoring('http');
+      expect(vi.getTimerCount()).toBe(0);
+      checker.startMonitoring('http', createMockProxy(), options);
+      await vi.advanceTimersByTimeAsync(0);
+      pending.reject(new Error('old connection'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(checker.getHealthHistory('http')).toHaveLength(1);
+      expect(checker.isHealthy('http')).toBe(true);
+    });
+
+    it('does not carry a failure count across a replacement inside a health listener', async () => {
+      const first = createMockProxy('unhealthy');
+      vi.mocked(first.__getHealth).mockResolvedValueOnce(healthy);
+      const second = createMockProxy('unhealthy');
+      const critical = vi.fn();
+      checker.on('health:critical', critical);
+      checker.once('health:change', () => {
+        checker.stopMonitoring('http');
+        checker.startMonitoring('http', second, options);
+      });
+      checker.startMonitoring('http', first, options);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(second.__getHealth).toHaveBeenCalledTimes(5);
+      expect(critical).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(critical).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe('Start Monitoring', () => {
     it('should start health monitoring for a process', async () => {
       const proxy = createMockProxy();

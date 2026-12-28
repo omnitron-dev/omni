@@ -52,6 +52,19 @@ describe('Scheduler capacity during cancellation, deadlines and retries', () => 
     expect(executor.getActiveHandlerCount()).toBe(0);
   });
 
+  it('keeps handler capabilities out of context payloads sent to a worker', async () => {
+    const { service } = scheduler({ retry: { maxAttempts: 1 } });
+    service.addTimeout('transfer', 60_000, async context => {
+      expect(typeof context.preventRetry).toBe('function');
+      const { signal, ...payload } = context;
+      expect(signal).toBeInstanceOf(AbortSignal);
+      expect(payload).not.toHaveProperty('preventRetry');
+      expect(structuredClone(payload)).toStrictEqual(payload);
+      expect(structuredClone(context)).not.toHaveProperty('preventRetry');
+    });
+    expect(await service.triggerJob('transfer')).toMatchObject({ status: 'success' });
+  });
+
   it('isolates the retry decision across concurrent handlers and later triggers of the same job', async () => {
     const { service } = scheduler({ retry: { maxAttempts: 2, delay: 1 } });
     const release = Promise.withResolvers<void>();

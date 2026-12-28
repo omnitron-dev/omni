@@ -148,9 +148,12 @@ export class SchedulerExecutor {
       // Only the handler can close this attempt's retry window. Keep the
       // decision out of mutable context fields and observer snapshots.
       let replayAllowed = true;
-      const attempt = { ...fullContext, executionId, signal: handler.signal,
-        preventRetry() { replayAllowed = false; },
-      };
+      const attempt = { ...fullContext, executionId, signal: handler.signal };
+      // Keep payloads built with object spread or structuredClone transferable.
+      Object.defineProperty(attempt, 'preventRetry', {
+        configurable: true,
+        value() { replayAllowed = false; },
+      });
 
       // Only the attempt can trigger a retry. Observer failures must never
       // replay a successfully completed effect.

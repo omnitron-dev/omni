@@ -141,6 +141,8 @@ export {
 
   // Cache
   QueryCache,
+  QueryCapacityError,
+  type QueryLimits,
   MutationCache,
   hashQueryKey,
   matchQueryKey,

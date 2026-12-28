@@ -3,6 +3,7 @@
  */
 
 import type { AuthenticationClient, NetronError } from '@omnitron-dev/netron-browser';
+import type { QueryLimits } from '../cache/query-scheduler.js';
 
 // ============================================================================
 // Query Types
@@ -59,6 +60,8 @@ export interface QueryOptions<TData = unknown, TError = NetronError> {
   refetchOnReconnect?: boolean;
   /** Refetch interval in ms */
   refetchInterval?: number | false;
+  /** Keep interval refetches running while the document is hidden. Defaults to false. */
+  refetchIntervalInBackground?: boolean;
   /** Retry configuration */
   retry?: number | boolean | RetryConfig;
   /** Retry delay function */
@@ -434,7 +437,7 @@ export type TransportType = 'auto' | 'http' | 'websocket';
 /**
  * Cache configuration
  */
-export interface CacheConfig {
+export interface CacheConfig extends QueryLimits {
   /** Default stale time in ms */
   staleTime?: number;
   /** Default cache time in ms */

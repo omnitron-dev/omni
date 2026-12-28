@@ -2,7 +2,7 @@
  * NetronProvider - Root provider component for netron-react
  */
 
-import React, { useEffect, useState, useMemo, useCallback, useRef, type ReactNode } from 'react';
+import React, { useEffect, useState, useMemo, useCallback, useRef, useSyncExternalStore, type ReactNode } from 'react';
 
 import type { ConnectionState } from '@omnitron-dev/netron-browser';
 import type { NetronReactClient } from './client.js';
@@ -63,6 +63,12 @@ export function NetronProvider({
   onDisconnect,
   onError,
 }: NetronProviderProps): React.JSX.Element {
+  // Start new observers after an account or access change. Keep transport
+  // ownership here, outside the keyed subtree, so no reconnection is needed.
+  const subscribeScope = useCallback((notify: () => void) => client.on('queryScopeChange', notify), [client]);
+  const readScope = useCallback(() => client.getQueryScopeRevision(), [client]);
+  const queryScope = useSyncExternalStore(subscribeScope, readScope, readScope);
+
   // Connection state
   const [connectionState, setConnectionState] = useState<ConnectionState>(client.getConnectionState());
   const [connectionError, setConnectionError] = useState<Error | null>(null);
@@ -70,6 +76,7 @@ export function NetronProvider({
   // Hydration state
   const [isHydrating, setIsHydrating] = useState(!!dehydratedState);
   const hasHydrated = useRef(false);
+  const initialScope = useRef({ client, queryScope });
 
   // Track mount state to prevent state updates after unmount
   const isMounted = useRef(true);
@@ -77,7 +84,10 @@ export function NetronProvider({
   // Hydrate from SSR state
   useEffect(() => {
     if (dehydratedState && !hasHydrated.current) {
-      client.hydrate(dehydratedState);
+      // An auth change between render and this effect invalidates the original snapshot.
+      if (initialScope.current.client === client && initialScope.current.queryScope === client.getQueryScopeRevision()) {
+        client.hydrate(dehydratedState);
+      }
       hasHydrated.current = true;
       setIsHydrating(false);
     }
@@ -244,7 +254,7 @@ export function NetronProvider({
   );
 
   return (
-    <NetronContext.Provider value={client}>
+    <NetronContext.Provider key={queryScope} value={client}>
       <ConnectionContext.Provider value={connectionValue}>
         <DefaultsContext.Provider value={defaultsValue}>
           <HydrationContext.Provider value={hydrationValue}>{children}</HydrationContext.Provider>

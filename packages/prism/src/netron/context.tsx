@@ -59,7 +59,14 @@ export {
 } from '@omnitron-dev/netron-react/auth';
 
 // Re-export cache utilities
-export { QueryCache, MutationCache, hashQueryKey, matchQueryKey } from '@omnitron-dev/netron-react/cache';
+export {
+  QueryCache,
+  QueryCapacityError,
+  type QueryLimits,
+  MutationCache,
+  hashQueryKey,
+  matchQueryKey,
+} from '@omnitron-dev/netron-react/cache';
 
 // Re-export multi-backend support
 export {

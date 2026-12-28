@@ -277,6 +277,33 @@ describe('MultiBackendProvider', () => {
   });
 
   describe('auto-connect behavior', () => {
+    it('does not retry a refused connection on callback churn and reports manual retries to the latest handler', async () => {
+      const client = createMockMultiBackendClient(['core']);
+      const failure = new Error('unavailable');
+      vi.mocked(client.connect).mockRejectedValue(failure);
+      const reports: number[] = [];
+      let retry!: () => Promise<void>;
+      function Retry() {
+        const { connect } = useMultiBackendContext();
+        retry = () => connect('core');
+        return null;
+      }
+      const tree = (revision: number) => (
+        <MultiBackendProvider client={client} onError={() => reports.push(revision)}>
+          <Retry />
+        </MultiBackendProvider>
+      );
+      const view = render(tree(0));
+      await act(async () => { await vi.runAllTimersAsync(); });
+      for (let i = 1; i <= 10; i++) {
+        await act(async () => { view.rerender(tree(i)); });
+      }
+      expect(client.connect).toHaveBeenCalledTimes(1);
+      await act(async () => { await expect(retry()).rejects.toBe(failure); });
+      expect(client.connect).toHaveBeenCalledTimes(2);
+      expect(reports).toEqual([0, 10]);
+    });
+
     it('should auto-connect when autoConnect=true (default)', async () => {
       render(
         <MultiBackendProvider client={mockClient as unknown as IMultiBackendClient}>

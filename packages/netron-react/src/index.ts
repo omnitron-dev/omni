@@ -117,7 +117,7 @@ export type {
 // Cache (for advanced usage)
 // ============================================================================
 
-export { QueryCache, MutationCache, hashQueryKey, matchQueryKey } from './cache/index.js';
+export { QueryCache, QueryCapacityError, type QueryLimits, MutationCache, hashQueryKey, matchQueryKey } from './cache/index.js';
 
 // ============================================================================
 // Multi-Backend Support

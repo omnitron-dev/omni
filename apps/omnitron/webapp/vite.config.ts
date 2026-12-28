@@ -75,8 +75,6 @@ export default defineConfig({
       // react-apexcharts imports /client. Register the renderers and accessible
       // interactions this Console uses, while keeping chart loading lazy.
       'apexcharts/client': path.resolve(here, 'src/charts.ts'),
-      // Middleware is matched first by the shared Console aliases.
-      '@omnitron-dev/netron-browser': path.resolve(here, '../../../packages/netron-browser/dist/index.js'),
       // Omnitron DTO
       '@omnitron-dev/omnitron/dto/services': path.resolve(here, '../src/shared/dto/services.ts'),
       // A value (`DAEMON_EVENT_TASK`), not only types: the package's `default`

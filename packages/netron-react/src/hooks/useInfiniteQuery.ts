@@ -165,7 +165,7 @@ export function useInfiniteQuery<TData = unknown, TError = NetronError, TPagePar
       const pages: TData[] = [];
       for (const param of params) {
         const pageParam = param as TPageParam;
-        pages.push(await fetchWithRetry(() => queryFn({ queryKey, pageParam, signal }), signal, retry));
+        pages.push(await fetchWithRetry(() => queryFn({ queryKey, pageParam, signal }), signal, retry, undefined, cache.recordRetry));
       }
       if (!cached || direction === 'refresh') return { pages, pageParams: params };
 
@@ -256,11 +256,12 @@ export function useInfiniteQuery<TData = unknown, TError = NetronError, TPagePar
       },
       cacheTime,
       true, // NR-3b: subscribe to the infinite-query variant
+      enabled,
     );
 
     return unsubscribe;
   });
-  useEffect(subscribeObserver, [client, queryKeyHash, cacheTime, subscribeObserver]);
+  useEffect(subscribeObserver, [client, queryKeyHash, cacheTime, enabled, subscribeObserver]);
   // Subscribe first so a synchronous write inside queryFn is also observed.
   useEffect(activateObserver, [client, queryKeyHash, enabled, isHydrating, activateObserver]);
 
@@ -321,7 +322,7 @@ export function useInfiniteQuery<TData = unknown, TError = NetronError, TPagePar
   if (suspense && error === null && data === undefined && enabled && !isHydrating) {
     throw client.getQueryCache().getOrCreateFetch(queryKey, async signal => {
       const page = await fetchWithRetry(
-        () => queryFn({ queryKey, pageParam: initialPageParam, signal }), signal, retry,
+        () => queryFn({ queryKey, pageParam: initialPageParam, signal }), signal, retry, undefined, client.getQueryCache().recordRetry,
       );
       return { pages: [page], pageParams: [initialPageParam] };
     }, staleTime, true);

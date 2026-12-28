@@ -159,16 +159,23 @@ export function AuthProvider({
       setToken(authClient.getToken() ?? null);
     };
 
+    const handleCrossTabSync = () => {
+      if (authClient.isAuthenticated()) handleAuthenticated({ context: authClient.getContext() });
+      else handleUnauthenticated();
+    };
+
     authClient.on('authenticated', handleAuthenticated);
     authClient.on('unauthenticated', handleUnauthenticated);
     authClient.on('error', handleError);
     authClient.on('token-refreshed', handleTokenRefreshed);
+    authClient.on('cross-tab-sync', handleCrossTabSync);
 
     return () => {
       authClient.off('authenticated', handleAuthenticated);
       authClient.off('unauthenticated', handleUnauthenticated);
       authClient.off('error', handleError);
       authClient.off('token-refreshed', handleTokenRefreshed);
+      authClient.off('cross-tab-sync', handleCrossTabSync);
     };
   }, [authClient, onAuthenticated, onLogout, onError]);
 
@@ -355,8 +362,8 @@ function extractUser(context?: NetronAuthContext): User | null {
     id: context.userId ?? 'unknown',
     email: context.metadata?.email as string | undefined,
     name: context.metadata?.name as string | undefined,
-    roles: context.metadata?.roles as string[] | undefined,
-    permissions: context.metadata?.permissions as string[] | undefined,
+    roles: Array.isArray(context.roles) ? context.roles : undefined,
+    permissions: Array.isArray(context.permissions) ? context.permissions : undefined,
     metadata: context.metadata,
   };
 }

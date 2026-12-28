@@ -7,11 +7,12 @@
  * @module multi-backend/provider
  */
 
-import { useEffect, useLayoutEffect, useState, useMemo, useCallback, useRef } from 'react';
+import { useEffect, useLayoutEffect, useState, useMemo, useCallback, useRef, useSyncExternalStore } from 'react';
 import type { BackendSchema, IBackendClient } from '@omnitron-dev/netron-browser';
 import { MultiBackendContext, MultiBackendConnectionContext } from './context.js';
 import { NetronContext, DefaultsContext, type DefaultsContextValue } from '../core/context.js';
 import { MultiBackendQueryEngine, asNetronReactClient } from './query-engine.js';
+import { useCommittedCallback } from '../hooks/useCommittedCallback.js';
 import type {
   MultiBackendProviderProps,
   MultiBackendContextValue,
@@ -68,29 +69,56 @@ export function MultiBackendProvider<T extends BackendSchema = BackendSchema>({
   onError,
   defaultOptions,
   cacheOptions,
+  cacheScope,
 }: MultiBackendProviderProps<T>): React.JSX.Element {
   const [cacheConfig] = useState(() => ({
+    maxConcurrent: cacheOptions?.maxConcurrent,
+    maxQueued: cacheOptions?.maxQueued,
     maxEntries: cacheOptions?.maxEntries,
     defaultCacheTime: cacheOptions?.defaultCacheTime,
   }));
-  const { engine, pendingConnections } = useMemo(
-    () => ({
-      engine: new MultiBackendQueryEngine<T>(client, cacheConfig),
-      pendingConnections: new Map<string, Promise<void>>(),
-    }),
-    [client, cacheConfig]
-  );
-  const activeEngine = useRef<MultiBackendQueryEngine<T> | null>(engine);
+  // Transport connections belong to the client. A new cache scope must not
+  // create a second connection or abandon an already pending connection.
+  const pendingConnections = useMemo(() => new Map<string, Promise<void>>(), [client]);
+  const activeClient = useRef<typeof client | null>(client);
+  const activeEngine = useRef<MultiBackendQueryEngine<T> | null>(null);
+  const reportConnected = useCommittedCallback((name: string) => onConnect?.(name));
+  const reportDisconnected = useCommittedCallback((name: string) => onDisconnect?.(name));
+  const reportError = useCommittedCallback((name: string, error: Error) => onError?.(name, error));
+  const subscribe = useCallback((notify: () => void) => client.onQueryScopeChange?.(() => {
+    // Stop queued requests synchronously, before React commits the next scope.
+    if (activeClient.current === client) {
+      activeEngine.current?.getQueryCache().resetScope();
+      activeEngine.current?.getMutationCache().clear();
+    }
+    notify();
+  }) ?? (() => {}), [client]);
+  const snapshot = useCallback(() => client.getQueryScopeRevision?.() ?? 0, [client]);
+  const revision = useSyncExternalStore(subscribe, snapshot, snapshot);
+  const [manualRevision, setManualRevision] = useState(0);
+  const engine = useMemo(() => {
+    const current = new MultiBackendQueryEngine<T>(client, cacheConfig, () => {
+      if (activeEngine.current === current) setManualRevision(previous => previous + 1);
+    });
+    return current;
+  }, [client, cacheConfig, cacheScope, revision, manualRevision]);
+
   useCommitEffect(() => {
+    // Invalidate queued work before a stale transport completion can free a slot.
+    if (activeEngine.current !== engine) activeEngine.current?.destroy();
+    activeClient.current = client;
     activeEngine.current = engine;
     return () => {
-      activeEngine.current = null;
+      activeClient.current = null;
       // StrictMode reconnects effects in this commit. Keep its live cache through the replay.
       queueMicrotask(() => {
-        if (activeEngine.current !== engine) engine.destroy();
+        if (activeClient.current === null && activeEngine.current === engine) {
+          activeEngine.current = null;
+          engine.destroy();
+        }
       });
     };
-  }, [engine]);
+  }, [engine, client]);
 
   // Defaults context value — mirrors `<NetronProvider defaultOptions>`
   // so a multi-backend app gets the same staleTime/cacheTime knobs
@@ -142,7 +170,7 @@ export function MultiBackendProvider<T extends BackendSchema = BackendSchema>({
 
   // Update connection state for a specific backend
   const updateBackendState = useCallback((backend: string, update: Partial<BackendConnectionState>) => {
-    if (activeEngine.current !== engine) return;
+    if (activeClient.current !== client) return;
 
     setConnectionStates((prev: Map<string, BackendConnectionState>) => {
       const newStates = new Map(prev);
@@ -155,7 +183,7 @@ export function MultiBackendProvider<T extends BackendSchema = BackendSchema>({
       newStates.set(backend, { ...current, ...update });
       return newStates;
     });
-  }, [engine]);
+  }, [client]);
 
   // Connect to a specific backend with timeout
   const connectBackend = useCallback(
@@ -171,16 +199,16 @@ export function MultiBackendProvider<T extends BackendSchema = BackendSchema>({
         client.connect(backend).then(resolve, reject);
       })
         .then(() => {
-          if (activeEngine.current === engine) {
+          if (activeClient.current === client) {
             updateBackendState(backend, { isConnected: true, isConnecting: false });
-            onConnect?.(backend);
+            reportConnected(backend);
           }
         })
         .catch((error: unknown) => {
-          if (activeEngine.current === engine) {
+          if (activeClient.current === client) {
             const err = error as Error;
             updateBackendState(backend, { isConnected: false, isConnecting: false, error: err });
-            onError?.(backend, err);
+            reportError(backend, err);
           }
           throw error;
         })
@@ -191,7 +219,7 @@ export function MultiBackendProvider<T extends BackendSchema = BackendSchema>({
       pendingConnections.set(backend, request);
       return request;
     },
-    [client, engine, pendingConnections, connectTimeout, updateBackendState, onConnect, onError]
+    [client, pendingConnections, connectTimeout, updateBackendState, reportConnected, reportError]
   );
 
   // Disconnect from a specific backend
@@ -200,20 +228,20 @@ export function MultiBackendProvider<T extends BackendSchema = BackendSchema>({
       try {
         await client.disconnect(backend);
 
-        if (activeEngine.current === engine) {
+        if (activeClient.current === client) {
           updateBackendState(backend, { isConnected: false, isConnecting: false });
-          onDisconnect?.(backend);
+          reportDisconnected(backend);
         }
       } catch (error) {
-        if (activeEngine.current === engine) {
+        if (activeClient.current === client) {
           const err = error as Error;
           updateBackendState(backend, { error: err });
-          onError?.(backend, err);
+          reportError(backend, err);
         }
         throw error;
       }
     },
-    [client, engine, updateBackendState, onDisconnect, onError]
+    [client, updateBackendState, reportDisconnected, reportError]
   );
 
   // Connect/disconnect wrapper that handles single or all backends
@@ -226,13 +254,13 @@ export function MultiBackendProvider<T extends BackendSchema = BackendSchema>({
         const connectPromises = backendNames.map((name: string) =>
           connectBackend(name).catch((error: Error) => {
             // Don't throw, just log - we want to try all backends
-            if (activeEngine.current === engine) console.error(`Failed to connect to backend '${name}':`, error);
+            if (activeClient.current === client) console.error(`Failed to connect to backend '${name}':`, error);
           })
         );
         await Promise.all(connectPromises);
       }
     },
-    [backendNames, connectBackend, engine]
+    [backendNames, connectBackend, client]
   );
 
   const disconnect = useCallback(
@@ -243,13 +271,13 @@ export function MultiBackendProvider<T extends BackendSchema = BackendSchema>({
         // Disconnect all backends in parallel
         const disconnectPromises = backendNames.map((name: string) =>
           disconnectBackend(name).catch((error: Error) => {
-            if (activeEngine.current === engine) console.error(`Failed to disconnect from backend '${name}':`, error);
+            if (activeClient.current === client) console.error(`Failed to disconnect from backend '${name}':`, error);
           })
         );
         await Promise.all(disconnectPromises);
       }
     },
-    [backendNames, disconnectBackend, engine]
+    [backendNames, disconnectBackend, client]
   );
 
   // Check connection status
@@ -270,17 +298,15 @@ export function MultiBackendProvider<T extends BackendSchema = BackendSchema>({
   useEffect(() => {
     if (!autoConnect) return;
 
-    // Check if already connected
-    const needsConnect = backendNames.some((name) => !client.isConnected(name));
-
-    if (needsConnect) {
-      connect().catch((error) => {
-        if (activeEngine.current === engine) {
-          setGlobalError(error as Error);
-        }
+    // Auto-connect should never reconnect a ready backend just because a
+    // sibling is pending. Explicit connect() still targets the full pool.
+    for (const name of backendNames) {
+      if (client.isConnected(name) || pendingConnections.has(name)) continue;
+      connectBackend(name).catch((error) => {
+        if (activeClient.current === client) setGlobalError(error as Error);
       });
     }
-  }, [autoConnect, backendNames, client, connect, engine]);
+  }, [autoConnect, backendNames, client, connectBackend, pendingConnections]);
 
   // Compute aggregated connection state
   const connectionState = useMemo<MultiBackendConnectionState>(() => {

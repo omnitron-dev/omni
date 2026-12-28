@@ -1,6 +1,13 @@
 {
   "extends": ["./tsconfig.json", "../../tsconfig.vitest.json"],
-  "compilerOptions": { "noEmit": true },
+  "compilerOptions": {
+    "noEmit": true,
+    "paths": {
+      "@/*": ["./src/*"],
+      "@omnitron-dev/netron-browser": ["../netron-browser/src/index.ts"],
+      "@omnitron-dev/netron-browser/middleware": ["../netron-browser/src/middleware/index.ts"]
+    }
+  },
   "include": ["src/**/*", "test/**/*.types.ts"],
   "exclude": ["node_modules", "dist", "**/*.test.ts", "**/*.test.tsx"]
 }

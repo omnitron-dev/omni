@@ -6,11 +6,12 @@ import type { NetronError } from '@omnitron-dev/netron-browser';
 import { isAuthError } from '@omnitron-dev/netron-browser/middleware';
 import type { QueryKey, QueryStatus, QueryFilters, Query } from '../core/types.js';
 import { hashQueryKey, matchQueryFilters, timeUtils } from './utils.js';
+import { QueryScheduler, type QueryLimits } from './query-scheduler.js';
 
 /**
  * Query cache configuration
  */
-export interface QueryCacheConfig {
+export interface QueryCacheConfig extends QueryLimits {
   /** Maximum number of entries */
   maxEntries?: number;
   /** Default cache time in ms */
@@ -52,13 +53,14 @@ interface QueryState<TData = unknown, TError = unknown> {
 interface QueryFetch<TData> {
   promise: Promise<TData>;
   partial: boolean;
+  retained: boolean;
   isCurrent(): boolean;
 }
 
 /**
  * Default configuration
  */
-const DEFAULT_CONFIG: Required<QueryCacheConfig> = {
+const DEFAULT_CONFIG = {
   maxEntries: 1000,
   defaultCacheTime: 5 * 60 * 1000, // 5 minutes
   gcEnabled: true,
@@ -87,14 +89,22 @@ const INFINITE_MARKER = '\u0000infinite';
  * observer management, and cache invalidation.
  */
 export class QueryCache {
-  private config: Required<QueryCacheConfig>;
+  private config: typeof DEFAULT_CONFIG;
+  private readonly scheduler: QueryScheduler;
+  private scopeRevision = 0;
   private readonly cache = new Map<string, QueryState>();
   // Removing data must leave mounted subscribers attached to future writes.
-  private readonly observers = new Map<string, Set<() => void>>();
+  private readonly observers = new Map<string, { listeners: Set<() => void>; readers: number }>();
   private gcTimer?: ReturnType<typeof setTimeout>;
 
   constructor(config?: QueryCacheConfig) {
-    this.config = { ...DEFAULT_CONFIG, ...config };
+    this.scheduler = new QueryScheduler(config);
+    this.config = {
+      maxEntries: config?.maxEntries ?? DEFAULT_CONFIG.maxEntries,
+      defaultCacheTime: config?.defaultCacheTime ?? DEFAULT_CONFIG.defaultCacheTime,
+      gcEnabled: config?.gcEnabled ?? DEFAULT_CONFIG.gcEnabled,
+      gcInterval: config?.gcInterval ?? DEFAULT_CONFIG.gcInterval,
+    };
     // NR-2: GC is started LAZILY (on the first cached entry) rather than here,
     // and stops itself once the cache drains — see `ensureGcScheduled`. A cache
     // that never holds an entry (e.g. a multi-backend provider used only for
@@ -313,6 +323,19 @@ export class QueryCache {
     controller?.abort();
   }
 
+  /** A prefetch has no observer waiting for an overload error. Avoid creating
+   * thousands of transient entries or evicting useful data on a full queue. */
+  async prefetch<T>(queryKey: QueryKey, fetcher: (signal: AbortSignal) => Promise<T>, staleTime?: number): Promise<void> {
+    const existing = this.cache.get(hashQueryKey(queryKey));
+    if (existing?.data !== undefined && !this.isStale(queryKey, staleTime)) return;
+    if (!existing?.pending && this.scheduler.rejectIfFull()) return;
+    try {
+      await this.getOrCreateFetch(queryKey, fetcher, staleTime);
+    } catch {
+      // Admitted reads publish errors through the query state.
+    }
+  }
+
   /**
    * Remove query from cache
    */
@@ -332,6 +355,16 @@ export class QueryCache {
     if (state.gcTimeout) clearTimeout(state.gcTimeout);
     state.abortController?.abort();
     this.notifyObservers(hash);
+  }
+
+  /** A scope change also invalidates results held by old imperative callers. */
+  getScopeRevision(): number {
+    return this.scopeRevision;
+  }
+
+  resetScope(): void {
+    this.scopeRevision++;
+    this.clear();
   }
 
   /** Clear data and pending requests. Mounted observers can receive later writes. */
@@ -397,9 +430,9 @@ export class QueryCache {
   // ============================================================================
 
   /** Subscribe independently of the cached data, including before SSR hydration. */
-  subscribe(queryKey: QueryKey, observer: () => void, cacheTime?: number, isInfinite = false): () => void {
+  subscribe(queryKey: QueryKey, observer: () => void, cacheTime?: number, isInfinite = false, enabled = true): () => void {
     const hash = this.resolveHash(queryKey, isInfinite);
-    const unsubscribe = this.subscribeHash(hash, observer, cacheTime);
+    const unsubscribe = this.subscribeHash(hash, observer, cacheTime, enabled);
     // A parent layout effect may revoke access between render and subscribe.
     if (this.cache.get(hash)?.readDenied) observer();
     return unsubscribe;
@@ -416,10 +449,12 @@ export class QueryCache {
     return unsubscribe;
   }
 
-  private subscribeHash(hash: string, observer: () => void, cacheTime?: number): () => void {
-    const listeners = this.observers.get(hash) ?? new Set<() => void>();
-    listeners.add(observer);
-    this.observers.set(hash, listeners);
+  private subscribeHash(hash: string, observer: () => void, cacheTime?: number, enabled = false): () => void {
+    const group = this.observers.get(hash) ?? { listeners: new Set<() => void>(), readers: 0 };
+    const notify = () => observer();
+    group.listeners.add(notify);
+    if (enabled) group.readers++;
+    this.observers.set(hash, group);
 
     const state = this.cache.get(hash);
     if (state) {
@@ -429,16 +464,23 @@ export class QueryCache {
     }
 
     return () => {
-      if (!listeners.delete(observer) || listeners.size || this.observers.get(hash) !== listeners) return;
-      this.observers.delete(hash);
-      // Give StrictMode a chance to re-subscribe before cancelling the last
-      // observer's page read. Other mounted observers still own a shared read.
-      const pending = hash.endsWith(INFINITE_MARKER) && this.cache.get(hash)?.pending;
+      if (!group.listeners.delete(notify) || this.observers.get(hash) !== group) return;
+      if (enabled) group.readers--;
+      if (!group.listeners.size) {
+        this.observers.delete(hash);
+        this.scheduleGC(hash, cacheTime);
+      }
+      // Disabled subscribers still observe writes but don't own background
+      // work. Allow StrictMode and sibling readers to re-subscribe first.
+      if (!enabled || group.readers) return;
+      const pending = this.cache.get(hash)?.pending;
       if (pending) queueMicrotask(() => {
         const current = this.cache.get(hash);
-        if (current?.pending === pending && !this.observers.has(hash)) this.detachFetch(current);
+        if (current?.pending === pending && !pending.retained && !this.observers.get(hash)?.readers) {
+          this.detachFetch(current);
+          this.notifyObservers(hash);
+        }
       });
-      this.scheduleGC(hash, cacheTime);
     };
   }
 
@@ -446,7 +488,7 @@ export class QueryCache {
    * Notify all observers of a query
    */
   private notifyObservers(hash: string): void {
-    this.observers.get(hash)?.forEach((observer) => {
+    this.observers.get(hash)?.listeners.forEach((observer) => {
       try {
         observer();
       } catch (error) {
@@ -523,7 +565,10 @@ export class QueryCache {
     staleTime?: number,
     isInfinite = false
   ): Promise<T> {
-    return this.observeFetch(queryKey, fetchFn, staleTime, isInfinite ? 'infinite' : 'query').promise;
+    // Suspense and imperative prefetch can own work before any effect subscribes.
+    const read = this.observeFetch(queryKey, fetchFn, staleTime, isInfinite ? 'infinite' : 'query');
+    read.retained = true;
+    return read.promise;
   }
 
   /**
@@ -540,7 +585,10 @@ export class QueryCache {
     let state = this.cache.get(hash);
     if (state?.pending) {
       // A page append cannot satisfy a refresh of the whole retained window.
-      if (kind !== 'infinite' || !state.pending.partial) return state.pending as QueryFetch<T>;
+      if (kind !== 'infinite' || !state.pending.partial) {
+        this.scheduler.join();
+        return state.pending as QueryFetch<T>;
+      }
       this.detachFetch(state);
     }
 
@@ -576,12 +624,18 @@ export class QueryCache {
     state.abortController = controller;
 
     const fetchId = Symbol();
+    const scope = this.scopeRevision;
     state.fetchId = fetchId;
     const isCurrent = () => this.cache.get(hash)?.fetchId === fetchId;
-    // Convert synchronous throws to rejections without delaying the request.
-    const invoke = async () => fetchFn(controller.signal);
-    const promise = invoke()
+    // Publish ownership before synchronous dispatch, including reentrant observers.
+    let dispatch!: () => void;
+    const promise = new Promise<T>((resolve, reject) => {
+      dispatch = () => {
+        this.scheduler.run(controller.signal, () => fetchFn(controller.signal)).then(resolve, reject);
+      };
+    })
       .then((data) => {
+        if (scope !== this.scopeRevision) throw new DOMException('Query scope changed', 'AbortError');
         if (controller.signal.aborted && isAuthError(controller.signal.reason)) throw controller.signal.reason;
         // Only update if this is still the current fetch (not aborted/replaced)
         const currentState = this.cache.get(hash);
@@ -613,9 +667,10 @@ export class QueryCache {
         throw error;
       });
 
-    const request = { promise, isCurrent, partial: kind === 'page' };
+    const request = { promise, isCurrent, partial: kind === 'page', retained: false };
+    state.pending = request;
+    dispatch();
     if (isCurrent()) {
-      state.pending = request;
       this.notifyObservers(hash);
     }
     return request;
@@ -658,9 +713,18 @@ export class QueryCache {
       state.retainIndefinitely = true;
       return;
     }
-    state.gcTimeout = setTimeout(() => {
-      if (!this.observers.has(hash) && this.cache.get(hash) === state) this.cache.delete(hash);
-    }, delay);
+    // An explicit refetch can outlive all observers. Keep it reachable by
+    // cancel/clear even if its entire cache lifetime elapses in the queue.
+    const expire = () => {
+      if (state.gcTimeout !== timer || this.observers.has(hash) || this.cache.get(hash) !== state) return;
+      if (state.pending) {
+        void state.pending.promise.then(expire, expire);
+        return;
+      }
+      this.cache.delete(hash);
+    };
+    const timer = setTimeout(expire, delay);
+    state.gcTimeout = timer;
   }
 
   /**
@@ -787,12 +851,18 @@ export class QueryCache {
    */
   destroy(): void {
     this.observers.clear();
-    this.clear();
+    this.resetScope();
   }
 
-  /**
-   * Get cache statistics
-   */
+  /** @internal Counts attempts at the time a retry is actually dispatched. */
+  readonly recordRetry = () => { this.scheduler.onRetry(); };
+
+  /** Aggregate read counters for this cache. No request contents are collected. */
+  getReadStats() {
+    return this.scheduler.stats();
+  }
+
+  /** Get cache statistics. */
   getStats(): {
     size: number;
     maxEntries: number;
@@ -802,7 +872,7 @@ export class QueryCache {
     let observerCount = 0;
     let fetchingCount = 0;
 
-    for (const listeners of this.observers.values()) observerCount += listeners.size;
+    for (const group of this.observers.values()) observerCount += group.listeners.size;
     for (const state of this.cache.values()) {
       if (state.fetchStatus === 'fetching') fetchingCount++;
     }

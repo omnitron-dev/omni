@@ -7,6 +7,7 @@ import {
   NetronClient,
   HttpClient,
   WebSocketClient,
+  watchAuthScope,
   type AuthenticationClient,
   ConnectionState,
   type ConnectionMetrics,
@@ -69,6 +70,8 @@ export class NetronReactClient {
     this.config = this.mergeConfig(config);
     this.queryCache = new QueryCache({
       maxEntries: this.config.cache?.maxEntries,
+      maxConcurrent: this.config.cache?.maxConcurrent,
+      maxQueued: this.config.cache?.maxQueued,
       defaultCacheTime: this.config.defaults.cacheTime,
     });
     this.mutationCache = new MutationCache();
@@ -77,6 +80,14 @@ export class NetronReactClient {
     // Initialize auth client if configured
     if (this.config.auth) {
       this.authClient = resolveAuthClient(this.config.auth);
+      // A shared auth client can outlive both a provider and its transport.
+      // Observe even while disconnected, without retaining an abandoned cache.
+      const owner = new WeakRef(this);
+      const stop = watchAuthScope(this.authClient, () => {
+        const client = owner.deref();
+        if (!client) return stop();
+        client.resetQueryScope();
+      });
     }
   }
 
@@ -236,6 +247,18 @@ export class NetronReactClient {
   // Query Cache Operations
   // ============================================================================
 
+  /** Opaque revision for mounted consumers. No credentials are part of the key. */
+  getQueryScopeRevision(): number {
+    return this.queryCache.getScopeRevision();
+  }
+
+  /** Call when the application changes an authorization boundary outside the transport. */
+  resetQueryScope(): void {
+    this.queryCache.resetScope();
+    this.mutationCache.clear();
+    this.emit('queryScopeChange');
+  }
+
   /**
    * Get query data from cache
    */
@@ -283,32 +306,10 @@ export class NetronReactClient {
    */
   async prefetchQuery<T>(
     queryKey: QueryKey,
-    fetcher: () => Promise<T>,
+    fetcher: (signal: AbortSignal) => Promise<T>,
     options?: { staleTime?: number }
   ): Promise<void> {
-    const existing = this.queryCache.get<T>(queryKey);
-    if (existing !== undefined && !this.queryCache.isStale(queryKey, options?.staleTime)) {
-      return;
-    }
-
-    // Check if there's already an in-flight request
-    const inFlight = this.queryCache.getInFlightPromise<T>(queryKey);
-    if (inFlight) {
-      try {
-        await inFlight;
-      } catch {
-        // Prefetch errors are silent
-      }
-      return;
-    }
-
-    try {
-      // Use deduplication - the fetcher doesn't use signal for prefetch
-      await this.queryCache.getOrCreateFetch(queryKey, async () => fetcher(), options?.staleTime);
-    } catch (error) {
-      // Prefetch errors are silent
-      console.warn('Prefetch failed:', error);
-    }
+    return this.queryCache.prefetch(queryKey, fetcher, options?.staleTime);
   }
 
   /**

@@ -44,7 +44,12 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': '/src',
+      // Resolve subpaths before package roots so the hook, provider and error use the same source.
       '@omnitron-dev/netron-browser/middleware': resolve(import.meta.dirname, '../netron-browser/src/middleware/index.ts'),
+      '@omnitron-dev/netron-browser': resolve(import.meta.dirname, '../netron-browser/src/index.ts'),
+      '@omnitron-dev/netron-react/auth': resolve(import.meta.dirname, '../netron-react/src/auth/index.ts'),
+      '@omnitron-dev/netron-react/cache': resolve(import.meta.dirname, '../netron-react/src/cache/index.ts'),
+      '@omnitron-dev/netron-react': resolve(import.meta.dirname, '../netron-react/src/index.ts'),
     },
   },
 });

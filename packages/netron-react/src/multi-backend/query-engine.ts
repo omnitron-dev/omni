@@ -34,12 +34,13 @@
  */
 
 import { QueryCache } from '../cache/query-cache.js';
+import type { QueryLimits } from '../cache/query-scheduler.js';
 import { MutationCache } from '../cache/mutation-cache.js';
-import type { QueryFilters } from '../core/types.js';
+import type { QueryFilters, QueryKey } from '../core/types.js';
 import type { IMultiBackendClient, BackendSchema } from '@omnitron-dev/netron-browser';
 import type { NetronReactClient } from '../core/client.js';
 
-export interface MultiBackendQueryEngineConfig {
+export interface MultiBackendQueryEngineConfig extends QueryLimits {
   /** Soft cap on cached entries before LRU eviction kicks in. */
   maxEntries?: number;
   /** Default GC duration for un-observed entries, in ms. */
@@ -65,9 +66,12 @@ export class MultiBackendQueryEngine<T extends BackendSchema = BackendSchema> {
   private readonly listeners = new Map<EngineEvent, Set<EventHandler>>();
   private readonly transportUnsubs: Array<() => void> = [];
 
-  constructor(multiClient: IMultiBackendClient<T>, config: MultiBackendQueryEngineConfig = {}) {
+  constructor(multiClient: IMultiBackendClient<T>, config: MultiBackendQueryEngineConfig = {},
+    private readonly onScopeReset?: () => void) {
     this.multiClient = multiClient;
     this.queryCache = new QueryCache({
+      maxConcurrent: config.maxConcurrent,
+      maxQueued: config.maxQueued,
       maxEntries: config.maxEntries ?? 1000,
       defaultCacheTime: config.defaultCacheTime ?? 5 * 60 * 1000,
     });
@@ -80,6 +84,21 @@ export class MultiBackendQueryEngine<T extends BackendSchema = BackendSchema> {
 
   getQueryCache(): QueryCache {
     return this.queryCache;
+  }
+
+  prefetchQuery<TData>(queryKey: QueryKey, fetcher: (signal: AbortSignal) => Promise<TData>,
+    options?: { staleTime?: number }): Promise<void> {
+    return this.queryCache.prefetch(queryKey, fetcher, options?.staleTime);
+  }
+
+  getQueryScopeRevision(): number {
+    return this.queryCache.getScopeRevision();
+  }
+
+  resetQueryScope(): void {
+    this.queryCache.resetScope();
+    this.mutationCache.clear();
+    this.onScopeReset?.();
   }
 
   getMutationCache(): MutationCache {

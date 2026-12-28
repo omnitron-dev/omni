@@ -22,7 +22,11 @@
     "paths": {
       "@/*": ["./src/*"],
       // Match Vitest and Console when checking edits across packages.
-      "@omnitron-dev/netron-browser/middleware": ["../netron-browser/src/middleware/index.ts"]
+      "@omnitron-dev/netron-browser": ["../netron-browser/src/index.ts"],
+      "@omnitron-dev/netron-browser/middleware": ["../netron-browser/src/middleware/index.ts"],
+      "@omnitron-dev/netron-react": ["../netron-react/src/index.ts"],
+      "@omnitron-dev/netron-react/auth": ["../netron-react/src/auth/index.ts"],
+      "@omnitron-dev/netron-react/cache": ["../netron-react/src/cache/index.ts"]
     },
 
     "types": ["node"]

@@ -8,6 +8,7 @@
  */
 
 import type { ReactNode } from 'react';
+import type { MultiBackendQueryEngineConfig } from './query-engine.js';
 import type {
   IMultiBackendClient,
   IBackendClient,
@@ -60,10 +61,9 @@ export interface MultiBackendProviderProps<T extends BackendSchema = BackendSche
    * eviction threshold) and the default GC duration for queries
    * that lose their last observer.
    */
-  cacheOptions?: {
-    maxEntries?: number;
-    defaultCacheTime?: number;
-  };
+  cacheOptions?: MultiBackendQueryEngineConfig;
+  /** Opaque session / authorization revision. Change on tenant, organization or permission changes. Never pass credentials. */
+  cacheScope?: string | number;
 }
 
 // ============================================================================

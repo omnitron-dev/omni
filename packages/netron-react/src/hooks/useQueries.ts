@@ -5,6 +5,7 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import type { NetronError } from '@omnitron-dev/netron-browser';
 import { useCommittedCallback } from './useCommittedCallback.js';
+import { useQueryIntervals } from './useQuery.js';
 import { fetchWithRetry } from './fetchWithRetry.js';
 import { useNetronClient, useDefaults, useHydration } from '../core/context.js';
 import type { QueryOptions, QueryResult } from '../core/types.js';
@@ -126,6 +127,7 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
 ): TCombinedResult {
   const { queries, combine } = options;
   const client = useNetronClient();
+  const scope = client.getQueryScopeRevision();
   const defaults = useDefaults();
   const { isHydrating } = useHydration();
 
@@ -196,9 +198,9 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
 
   // Fetch function for a single query
   const fetchQuery = useCallback(
-    async (index: number): Promise<void> => {
+    async (index: number, explicit = false): Promise<void> => {
       const query = currentQuery(index, slots[index]!);
-      if (!query || !isMounted.current) return;
+      if (!query || !isMounted.current || scope !== client.getQueryScopeRevision()) return;
 
       fetchCounts.current[index] = (fetchCounts.current[index] ?? 0) + 1;
       const currentFetch = fetchCounts.current[index];
@@ -218,9 +220,11 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
           signal,
           query.retry ?? defaults.retry,
           query.retryDelay,
+          queryCache.recordRetry,
         ),
         query.staleTime ?? defaults.staleTime,
       );
+      if (explicit) request.retained = true;
       const observer = () => isMounted.current && currentFetch === fetchCounts.current[index] && request.isCurrent()
         ? currentQuery(index, slots[index]!)
         : undefined;
@@ -241,27 +245,27 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
         active.onSettled?.(undefined, err as never);
       }
     },
-    [client, defaults.retry, defaults.staleTime, slots, states, updateState, currentQuery]
+    [client, defaults.retry, defaults.staleTime, slots, states, updateState, currentQuery, scope]
   );
 
   // Remove function for a single query
   const createRemove = useCallback(
     (index: number) => () => {
       const query = isMounted.current && currentQuery(index, slots[index]!);
-      if (query) client.getQueryCache().remove(query.queryKey);
+      if (query && scope === client.getQueryScopeRevision()) client.getQueryCache().remove(query.queryKey);
     },
-    [client, currentQuery, slots]
+    [client, currentQuery, slots, scope]
   );
 
   // Refetch function for a single query - defined after createRemove to avoid circular dependency
   const createRefetch = useCallback(
     (index: number) => async (): Promise<QueryResult<unknown, unknown>> => {
-      await fetchQuery(index);
+      await fetchQuery(index, true);
       // NR-6: read the FRESH result from the cache — the source of truth that
       // fetchQuery just wrote. The `states` array captured in this closure is a
       // stale snapshot after the await (the updateState fetchQuery triggered has
       // not been committed yet), so the returned result used to be pre-fetch.
-      const query = queries[index];
+      const query = scope === client.getQueryScopeRevision() ? queries[index] : undefined;
       const cached = query ? client.getQueryCache().getQuery(query.queryKey) : undefined;
       const s = cached?.state;
       const selected = projectQueryData(s?.data, query?.select);
@@ -291,7 +295,7 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
         remove: createRemove(index),
       };
     },
-    [fetchQuery, queries, client, createRemove, defaults.staleTime]
+    [fetchQuery, queries, client, createRemove, defaults.staleTime, scope]
   );
 
   // suspense: a render-safe cold-load fetch for a single query. Writes the
@@ -385,7 +389,7 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
   const subscribeObservers = useCommittedCallback(() => {
     const unsubscribers = queries.map((query, index) => {
       const slot = slots[index]!;
-      return client.getQueryCache().subscribe(query.queryKey, () => syncObserver(index, slot), query.cacheTime);
+      return client.getQueryCache().subscribe(query.queryKey, () => syncObserver(index, slot), query.cacheTime, false, query.enabled);
     });
     return () => { unsubscribers.forEach(unsubscribe => unsubscribe()); };
   });
@@ -406,29 +410,7 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
   useEffect(watchPrevious, [client, previousKeysId, watchPrevious]);
   useEffect(activateObservers, [client, activation, isHydrating, activateObservers]);
 
-  // Refetch intervals
-  useEffect(() => {
-    const intervals: ReturnType<typeof setInterval>[] = [];
-
-    queries.forEach((query, index) => {
-      const enabled = query.enabled ?? true;
-      const refetchInterval = query.refetchInterval;
-
-      if (enabled && refetchInterval && refetchInterval > 0) {
-        const intervalId = setInterval(() => {
-          // Swallowed here only: `fetchQuery` records the failure as
-          // `status: 'error'` on the query state, which is where a consumer
-          // reads it. This guards the floating promise, nothing else.
-          fetchQuery(index).catch(() => {});
-        }, refetchInterval);
-        intervals.push(intervalId);
-      }
-    });
-
-    return () => {
-      intervals.forEach((id) => clearInterval(id));
-    };
-  }, [queries, fetchQuery]);
+  useQueryIntervals(client, activation, queries, fetchQuery);
 
   // Window focus refetch
   useEffect(() => {

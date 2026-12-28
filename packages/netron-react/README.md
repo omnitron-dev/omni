@@ -73,7 +73,31 @@ Both clients support `removeQueries(filters)` and `clear()`. Removing results re
 
 ### Switching accounts
 
-Invalidation leaves the old value available. Include the account and permission scope in query keys and disable `keepPreviousData` across access boundaries. For a clean cache, supply a fresh `NetronReactClient` to `NetronProvider` or remount `MultiBackendProvider` with a new React `key`. Changing authentication on an existing transport alone does not partition the cache. Check the active session before copying a promise result into other application state.
+Netron observes authentication, logout and cross-tab changes reported by its authentication client. A change of session, subject or known grants clears old reads, including queued requests and retained pages. A refresh with the same verified session and grants can keep cached data. Opaque credentials or custom claims cause a conservative reset.
+
+Supply an application-owned revision for cookie sessions, the active organization and permission changes that the transport cannot observe. Change it together with the active access context. Never pass a token. For a single backend, call `client.resetQueryScope()` before exposing the new context. This remounts observers under `NetronProvider`. Keep server snapshots and initial data scoped to the current session.
+
+```tsx
+<MultiBackendProvider
+  client={client}
+  cacheScope={accessRevision}
+  cacheOptions={{ maxConcurrent: 8, maxQueued: 64 }}
+>
+  <Workspace />
+</MultiBackendProvider>
+```
+
+### Bounded reads
+
+Use a common provider and a stable query key that identifies the resource and all result-affecting arguments. Observers of an identical in-flight query share one request and retry budget. Mutations and direct RPC calls operate independently. With one backend, configure `cache: { maxConcurrent, maxQueued }` on `NetronReactClient`. Set multi-backend limits when mounting the provider.
+
+Each cache defaults to 16 active reads and 256 additional distinct reads in FIFO order. A full queue rejects excess work with `QueryCapacityError`. Set `maxQueued: 0` for immediate refusal when all slots are busy. Retries occupy the same slot, default to three and stop at ten. The server's retry window takes precedence over a shorter delay. An invalid or out-of-budget delay ends the read.
+
+Pass the query function's `signal` through to the transport. The final enabled observer leaving cancels a background read. An explicit refetch or prefetch can keep it alive. A transport ignoring cancellation holds its slot until completion. Interval reads skip hidden tabs unless `refetchIntervalInBackground: true` is set. They also skip in-flight reads.
+
+`client.prefetchQuery(key, signal => load(signal))` can join a pending read even when the queue is full. Excess speculative reads resolve without allocating cache entries. The rejection counter includes this skipped work.
+
+`useNetronClient().getQueryCache().getReadStats()` returns current and peak occupancy (`active`, `queued`, `peak`, `peakQueued`) and aggregate counts (`started`, `joined`, `retries`, `cancelled`, `rejected`). These are local to the cache and contain no keys, user identifiers or request bodies.
 
 ## Documentation
 

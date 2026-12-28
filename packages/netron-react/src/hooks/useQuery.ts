@@ -10,6 +10,36 @@ import { useNetronClient, useDefaults, useHydration } from '../core/context.js';
 import type { QueryOptions, QueryResult } from '../core/types.js';
 import { hashQueryKey, projectQueryData, timeUtils, replaceEqualDeep } from '../cache/utils.js';
 
+/** @internal Shared by useQuery and useQueries so a busy slot cannot restart a sibling's timer. */
+export function useQueryIntervals(
+  client: ReturnType<typeof useNetronClient>,
+  identity: string,
+  queries: readonly Pick<QueryOptions, 'queryKey' | 'enabled' | 'refetchInterval' | 'refetchIntervalInBackground'>[],
+  fetchQuery: (index: number) => Promise<void>,
+) {
+  const delays = queries.map(({ enabled, refetchInterval: ms }) =>
+    // Invalid and overflowing delays can otherwise turn into immediate timers.
+    enabled !== false && typeof ms === 'number' && ms >= 1 && ms <= 2_147_483_647 ? Math.trunc(ms) : 0);
+  const cadence = delays.join(',');
+  const poll = useCommittedCallback((index: number) => {
+    const query = queries[index];
+    if (!query || !delays[index]) return;
+    if (query.refetchIntervalInBackground !== true && typeof document !== 'undefined' &&
+        (document.hidden || document.visibilityState === 'hidden')) return;
+    // Includes reads waiting for admission and those sleeping between retries.
+    if (client.getQueryCache().isFetching(query.queryKey)) return;
+    fetchQuery(index).catch(() => {}); // The observer already records the error.
+  });
+  const schedule = useCommittedCallback(() => {
+    const timers: ReturnType<typeof setInterval>[] = [];
+    delays.forEach((delay, index) => {
+      if (delay) timers.push(setInterval(() => poll(index), delay));
+    });
+    return () => timers.forEach(timer => clearInterval(timer));
+  });
+  useEffect(schedule, [client, identity, cadence, schedule]);
+}
+
 /**
  * useQuery hook
  *
@@ -28,6 +58,7 @@ export function useQuery<TData = unknown, TError = NetronError>(
   options: QueryOptions<TData, TError>
 ): QueryResult<TData, TError> {
   const client = useNetronClient();
+  const scope = client.getQueryScopeRevision();
   const defaults = useDefaults();
   const { isHydrating } = useHydration();
 
@@ -40,7 +71,6 @@ export function useQuery<TData = unknown, TError = NetronError>(
     enabled = true,
     refetchOnWindowFocus = defaults.refetchOnWindowFocus,
     refetchOnReconnect = defaults.refetchOnReconnect,
-    refetchInterval = false,
     retry = defaults.retry,
     retryDelay,
     onSuccess,
@@ -150,13 +180,13 @@ export function useQuery<TData = unknown, TError = NetronError>(
   const isStale = invalidated || staleTime === 0 || timeUtils.isExpired(dataUpdatedAt, staleTime);
 
   const executeFetch = useCallback(
-    (signal: AbortSignal) => fetchWithRetry(() => queryFn({ queryKey, signal }), signal, retry, retryDelay),
-    [queryKey, queryFn, retry, retryDelay]
+    (signal: AbortSignal) => fetchWithRetry(() => queryFn({ queryKey, signal }), signal, retry, retryDelay, client.getQueryCache().recordRetry),
+    [queryKey, queryFn, retry, retryDelay, client]
   );
 
   // The transport may resolve or reject after a write, invalidation, or key
   // change. Only the observer of the current cache request owns its callbacks.
-  const fetchData = useCallback(async (): Promise<void> => {
+  const fetchData = useCallback(async (explicit = false): Promise<void> => {
     if (!isActive()) return;
     const currentFetch = ++fetchCount.current;
     const cache = client.getQueryCache();
@@ -164,6 +194,7 @@ export function useQuery<TData = unknown, TError = NetronError>(
     if (statusRef.current === 'idle') setStatus('loading');
 
     const request = cache.observeFetch(queryKey, executeFetch, staleTime);
+    if (explicit) request.retained = true;
     const isCurrent = () => isActive() && currentFetch === fetchCount.current && request.isCurrent();
     try {
       const raw = await request.promise;
@@ -192,13 +223,14 @@ export function useQuery<TData = unknown, TError = NetronError>(
   // A newer write can win even between promise resolution and this continuation.
   // Return the committed snapshot, including this observer's projection.
   const refetch = useCallback(async (): Promise<QueryResult<TData, TError>> => {
-    await fetchData();
+    await fetchData(true);
     const cache = client.getQueryCache();
-    const state = cache.getQuery<TData, TError>(queryKey)?.state;
+    const sameScope = scope === client.getQueryScopeRevision();
+    const state = sameScope ? cache.getQuery<TData, TError>(queryKey)?.state : undefined;
     // A late refetch belongs to the original key and its original selector.
     const selected = projectQueryData<TData, TError>(state?.data, select);
     const currentStatus = selected.error !== null ? 'error' : state?.status ?? 'idle';
-    const fetching = cache.isFetching(queryKey);
+    const fetching = sameScope && cache.isFetching(queryKey);
     return {
       data: selected.data,
       error: selected.error ?? state?.error ?? null,
@@ -209,14 +241,14 @@ export function useQuery<TData = unknown, TError = NetronError>(
       isIdle: currentStatus === 'idle',
       isFetching: fetching,
       isRefetching: fetching && currentStatus !== 'loading',
-      isStale: cache.isStale(queryKey, staleTime),
+      isStale: !sameScope || cache.isStale(queryKey, staleTime),
       isPreviousData: false,
       dataUpdatedAt: state?.dataUpdatedAt ?? 0,
       errorUpdatedAt: selected.error !== null ? Date.now() : state?.errorUpdatedAt ?? 0,
       refetch,
       remove,
     };
-  }, [client, fetchData, queryKey, remove, select, staleTime]);
+  }, [client, fetchData, queryKey, remove, select, staleTime, scope]);
 
   // Initial fetch effect
   const activateObserver = useCommittedCallback(() => {
@@ -285,27 +317,17 @@ export function useQuery<TData = unknown, TError = NetronError>(
         setErrorUpdatedAt(selected.error !== null ? Date.now() : s.errorUpdatedAt);
       },
       cacheTime,
+      false,
+      enabled,
     );
 
     return unsubscribe;
   });
-  useEffect(subscribeObserver, [client, queryKeyHash, cacheTime, subscribeObserver]);
+  useEffect(subscribeObserver, [client, queryKeyHash, cacheTime, enabled, subscribeObserver]);
   // Subscribe first so a synchronous write inside queryFn is also observed.
   useEffect(activateObserver, [client, queryKeyHash, enabled, isHydrating, activateObserver]);
 
-  // Refetch interval
-  useEffect(() => {
-    if (!enabled || !refetchInterval || refetchInterval <= 0) return undefined;
-
-    const intervalId = setInterval(() => {
-      // Swallowed here only: `fetchData` records the failure as
-      // `status: 'error'` on the query state, which is where a consumer
-      // reads it. This guards the floating promise, nothing else.
-      fetchData().catch(() => {});
-    }, refetchInterval);
-
-    return () => clearInterval(intervalId);
-  }, [enabled, refetchInterval, fetchData]);
+  useQueryIntervals(client, queryKeyHash, [options], () => fetchData());
 
   // Window focus refetch
   useEffect(() => {

@@ -10,12 +10,13 @@ export function useCommittedCallback<Args extends unknown[], Result>(callback: (
 }
 
 /** Old event handlers must not start work on a newly committed client or key. */
-export function useActiveObserver(client: object, key: string) {
-  const identity = useMemo(() => ({ client, key }), [client, key]);
+export function useActiveObserver(client: { getQueryScopeRevision(): number }, key: string) {
+  const revision = client.getQueryScopeRevision();
+  const identity = useMemo(() => ({ client, key, revision }), [client, key, revision]);
   const active = useRef<typeof identity | null>(null);
   useCommitEffect(() => {
     active.current = identity;
     return () => { active.current = null; };
   }, [identity]);
-  return useCallback(() => active.current === identity, [identity]);
+  return useCallback(() => active.current === identity && identity.client.getQueryScopeRevision() === identity.revision, [identity]);
 }

@@ -356,9 +356,12 @@ export class LRUCache<T = unknown> implements ICache<T> {
       this.weakRefs.clear();
       this.stats = this.createEmptyStats();
     } else {
-      const regex = typeof pattern === 'string' ? new RegExp(pattern) : pattern;
+      // Global and sticky tests advance lastIndex. Each key is an independent
+      // input, and the caller may be using the original expression elsewhere.
+      const regex = new RegExp(pattern);
       const keysToDelete: string[] = [];
       for (const key of this.map.keys()) {
+        regex.lastIndex = 0;
         if (regex.test(key)) {
           keysToDelete.push(key);
         }

@@ -322,9 +322,12 @@ export class LFUCache<T = unknown> implements ICache<T> {
       this.minFrequency = 1;
       this.stats = this.createEmptyStats();
     } else {
-      const regex = typeof pattern === 'string' ? new RegExp(pattern) : pattern;
+      // Global and sticky tests advance lastIndex. Each key is an independent
+      // input, and the caller may be using the original expression elsewhere.
+      const regex = new RegExp(pattern);
       const keysToDelete: string[] = [];
       for (const key of this.keyMap.keys()) {
+        regex.lastIndex = 0;
         if (regex.test(key)) keysToDelete.push(key);
       }
       for (const key of keysToDelete) {

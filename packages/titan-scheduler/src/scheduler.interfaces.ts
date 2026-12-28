@@ -309,6 +309,13 @@ export interface IJobExecutionContext {
   attempt: number;
 
   /**
+   * Call synchronously before issuing an effect whose outcome may be unknown.
+   * Prevents automatic replay of this handler if the attempt later fails.
+   * Available to the handler only. Other triggers keep their own retry policy.
+   */
+  preventRetry?(): void;
+
+  /**
    * Job metadata
    */
   metadata?: Record<string, any>;

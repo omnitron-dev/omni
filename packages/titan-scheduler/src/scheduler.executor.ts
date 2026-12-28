@@ -145,7 +145,12 @@ export class SchedulerExecutor {
       const startTime = Date.now();
       const timeout = job.options.timeout || this.config?.shutdownTimeout || 30000;
       const handler = new AbortController();
-      const attempt = { ...fullContext, executionId, signal: handler.signal };
+      // Only the handler can close this attempt's retry window. Keep the
+      // decision out of mutable context fields and observer snapshots.
+      let replayAllowed = true;
+      const attempt = { ...fullContext, executionId, signal: handler.signal,
+        preventRetry() { replayAllowed = false; },
+      };
 
       // Only the attempt can trigger a retry. Observer failures must never
       // replay a successfully completed effect.
@@ -153,7 +158,7 @@ export class SchedulerExecutor {
       try {
         result = await this.executeWithTimeout(job, attempt, timeout, signal, handler);
       } catch (error: any) {
-        return this.handleJobFailure(job, fullContext, error, executionId, handler.signal.aborted);
+        return this.handleJobFailure(job, fullContext, error, executionId, replayAllowed && !handler.signal.aborted);
       }
 
       const duration = Date.now() - startTime;
@@ -273,7 +278,7 @@ export class SchedulerExecutor {
     context: IJobExecutionContext,
     error: Error,
     executionId: string,
-    interrupted: boolean
+    replayAllowed: boolean
   ): Promise<IJobExecutionResult> {
     const retryOptions = job.options.retry || this.config?.retry;
 
@@ -290,7 +295,7 @@ export class SchedulerExecutor {
     }
 
     // Even a handler that promptly honours the deadline may have committed an effect.
-    if (retryOptions && !interrupted && !this.activeHandlers.has(executionId) &&
+    if (retryOptions && replayAllowed && !this.activeHandlers.has(executionId) &&
         context.attempt < (retryOptions.maxAttempts || 3)) {
       const shouldRetry = !retryOptions.retryIf || retryOptions.retryIf(error);
 

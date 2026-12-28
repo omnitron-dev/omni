@@ -18,6 +18,63 @@ describe('Scheduler capacity during cancellation, deadlines and retries', () => 
     vi.useRealTimers();
   });
 
+  it('retries preparation but preserves an uncertain outcome once the handler closes replay', async () => {
+    const retryIf = vi.fn(() => true);
+    const onJobRetry = vi.fn();
+    const onJobError = vi.fn();
+    const onJobStart = vi.fn();
+    const { service, executor } = scheduler(
+      { retry: { maxAttempts: 3, delay: 1, retryIf } }, [{ onJobRetry, onJobError, onJobStart }]
+    );
+    const preflight = new Error('unavailable');
+    const lost = Object.freeze(Object.assign(new Error('post-commit logging failed'), { code: '40001' }));
+    let writes = 0;
+    service.addTimeout('effect', 60_000, async context => {
+      if (context.attempt === 1) throw preflight;
+      if (!context.preventRetry) throw new Error('missing preventRetry');
+      const close = context.preventRetry;
+      close();
+      close();
+      delete context.preventRetry;
+      writes++;
+      throw lost;
+    });
+    const result = await service.triggerJob('effect');
+    expect(result).toMatchObject({ status: 'failure', attempt: 2 });
+    expect(result.error).toBe(lost);
+    expect(writes).toBe(1);
+    expect(retryIf).toHaveBeenCalledExactlyOnceWith(preflight);
+    expect(onJobRetry).toHaveBeenCalledTimes(1);
+    expect(onJobError).toHaveBeenCalledTimes(1);
+    expect(onJobError.mock.calls[0]![1]).toBe(lost);
+    for (const [, context] of onJobStart.mock.calls) expect(context).not.toHaveProperty('preventRetry');
+    expect(onJobError.mock.calls[0]![2]).not.toHaveProperty('preventRetry');
+    expect(executor.getActiveHandlerCount()).toBe(0);
+  });
+
+  it('isolates the retry decision across concurrent handlers and later triggers of the same job', async () => {
+    const { service } = scheduler({ retry: { maxAttempts: 2, delay: 1 } });
+    const release = Promise.withResolvers<void>();
+    const closed = Promise.withResolvers<void>();
+    let first = true;
+    service.addTimeout('publish', 60_000, async context => {
+      if (first) {
+        first = false;
+        context.preventRetry?.();
+        closed.resolve();
+        await release.promise;
+        throw new Error('outcome unknown');
+      }
+      if (context.attempt === 1) throw new Error('transient read error');
+    });
+    const pending = service.triggerJob('publish');
+    await closed.promise;
+    expect(await service.triggerJob('publish')).toMatchObject({ status: 'success', attempt: 2 });
+    release.resolve();
+    expect(await pending).toMatchObject({ status: 'failure', attempt: 1 });
+    expect(await service.triggerJob('publish')).toMatchObject({ status: 'success', attempt: 2 });
+  });
+
   it('bounds live work across independent timeouts, then admits the queue in FIFO order', async () => {
     vi.useFakeTimers();
     const { service, executor } = scheduler({ maxConcurrent: 2, queueSize: 30, queueTimeout: 1_000 });

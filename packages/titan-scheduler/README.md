@@ -26,6 +26,19 @@ Register schedulable providers with the application and configure persistence wh
 
 Each executor limits active handlers with `maxConcurrent`. A timeout or cancellation settles the caller and aborts the handler's `context.signal`. On timeout, `signal.reason` contains the timeout error. The executor skips automatic retries after either interruption because the handler may have committed an effect. Ordinary failures remain eligible for retry. Use bounded I/O and honour the signal so blocked handlers can release capacity.
 
+To retry preparation but stop automatic replay before a write, call `context.preventRetry()` inside the handler. This call is synchronous and irreversible for that execution. The original failure reaches the caller and error listeners without invoking `retryIf` again. Each new trigger gets a fresh policy. Use a durable operation key to handle another trigger, a restart, or an uncertain external acknowledgement.
+
+```ts
+scheduler.addTimeout('publish', 1000, async context => {
+  const message = await prepareMessage();
+  if (!context.preventRetry) throw new Error('This handler requires preventRetry support');
+  context.preventRetry();
+  await publishOnce(message.operationId, message.body);
+}, { retry: { maxAttempts: 3 } });
+```
+
+Lifecycle observers receive a snapshot without this method. For handlers running on older executors, set `retry: { maxAttempts: 1 }` before deploying a non-repeatable operation.
+
 A handler that ignores the signal keeps its slot until it finishes. Once all slots are occupied, up to `queueSize` attempts wait in arrival order. Their `queueTimeout` ends when they leave the queue.
 
 Set `preventOverlap: true` for periodic work that updates one resource. An executor reserves the job name as soon as it accepts a run, including time spent in its queue or retry backoff. A handler that is still working after its deadline or cancellation retains the reservation until it settles. During that interval another trigger reports `cancelled`. Other jobs can use available slots. Coordinate effects shared by multiple processes at the resource itself.

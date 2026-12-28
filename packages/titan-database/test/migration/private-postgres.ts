@@ -28,8 +28,10 @@ export function privatePostgres(bin: string) {
     },
     async stop() {
       if (!socket) return;
-      // A failed stop must keep the directory intact for diagnosis.
-      if (issued) await run(join(bin, 'pg_ctl'), ['-D', join(socket, 'data'), '-m', 'fast', '-w', 'stop']);
+      // pg-pool can resolve end() while idle clients are still closing their
+      // sockets. Let them disconnect before shutting down the private cluster.
+      // A leaked connection fails the fixture and keeps its data for diagnosis.
+      if (issued) await run(join(bin, 'pg_ctl'), ['-D', join(socket, 'data'), '-m', 'smart', '-w', '-t', '10', 'stop']);
       await rm(socket, { recursive: true, force: true });
       socket = undefined;
       issued = false;

@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { isDeepStrictEqual } from 'node:util';
 import { mountSourceMatches } from './owned-container.js';
+import { healthDurationNs as duration } from './container-lifecycle.js';
 import { containerObservation, containerResources, containerSpecHash, inspectStackContainerOwnership } from './container-runtime.js';
 import { DEFAULT_PORT_BIND_HOST, type ContainerState, type InfrastructureState, type ResolvedContainer } from './types.js';
 import { stackDefinitionFingerprint } from '../project/node-stack-stop.js';
@@ -46,15 +47,6 @@ const environment = (values: unknown): Record<string, string> => {
   const entries = values.map(value => [value.slice(0, value.indexOf('=')), value.slice(value.indexOf('=') + 1)]);
   if (new Set(entries.map(([key]) => key)).size !== entries.length) throw Error('Duplicate native environment');
   return Object.fromEntries(entries);
-};
-const duration = (value: string | undefined): number | undefined => {
-  if (value === undefined) return undefined;
-  const units: Record<string, number> = { ns: 1, us: 1e3, ms: 1e6, s: 1e9, m: 60e9, h: 3600e9 };
-  const parts = [...value.matchAll(/(\d+(?:\.\d+)?)(ns|us|ms|s|m|h)/g)];
-  const n = parts.reduce((sum, part) => sum + Number(part[1]) * units[part[2]!]!, 0);
-  if (!parts.length || parts.map(part => part[0]).join('') !== value || !Number.isSafeInteger(n))
-    throw Error('Health-check duration is not representable');
-  return n;
 };
 const host = (value: unknown) => value === '' || value === undefined || value === '0.0.0.0' ? '*' : value;
 

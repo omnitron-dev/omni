@@ -685,6 +685,25 @@ If either blocks the handoff, preserve the running installation and receipts.
 Changing a label, editing a receipt or manually signalling the gateway cannot
 establish a reviewed transition.
 
+## Bounded Docker JSON-RPC probes
+
+For new services, set `healthCheck.jsonrpc.boundedProbe` to `true` to make curl the health-check process. The following example expects an existing port binding named `rpc`.
+
+```json
+{
+  "type": "jsonrpc",
+  "target": "ready",
+  "timeout": "10s",
+  "jsonrpc": { "port": "rpc", "method": "ready", "boundedProbe": true }
+}
+```
+
+The check uses 80% of the Docker timeout for the whole transfer, rounded down to milliseconds. Connection setup can use half that budget, up to two seconds. A ten-second check therefore allows two seconds to connect and eight seconds in total. The minimum supported outer timeout is two milliseconds. The probe disables curl configuration files, proxying and URL globbing. It discards response bodies and uses curl's HTTP failure status. Applications that need to inspect the JSON result must supply their own check.
+
+For Basic or Digest, set `healthCheck.jsonrpc.probeNetrcFile` to the absolute path of a netrc file already mounted read-only inside the container. Configure its `localhost` entry to match the declared account. The generated command contains the file path and authentication scheme. It never copies the declared username and password. The operator supplies and rotates the file. Cookie authentication requires a custom check. An explicit `docker.healthCheck` always takes precedence.
+
+Existing declarations keep their original commands. Enabling or disabling this option changes the immutable Docker health check. Both directions require a reviewed replacement of the affected container. The preserve workflow refuses a mismatching check.
+
 ## Starting with existing infrastructure
 
 For a newly built or previously published release on an independently owned local

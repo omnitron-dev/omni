@@ -14,7 +14,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 import { configFilesHash, type ConfigFile } from './config-payload.js';
 import { assertArtifactVolumesBound } from './config-normalizer.js';
-import { startupBudget, stopGrace } from './container-lifecycle.js';
+import { healthDurationNs, startupBudget, stopGrace } from './container-lifecycle.js';
+import { shellEscape } from '../shared/shell-escape.js';
 import { gatewayStaticLinkName } from '../services/static-carry-forward.js';
 import { CONFIG_ROOT_PREFIX, shippedMountPath } from './shipped-config.js';
 import { bindService } from './service-binding.js';
@@ -26,6 +27,7 @@ import type {
   InfrastructureConfig,
   GatewayServiceConfig,
   ResolvedContainer,
+  IServiceHealthCheck,
   IServiceRequirement,
   IDockerServiceConfig,
   IServiceOverride,
@@ -514,6 +516,34 @@ export function resolveAppInfrastructure(
   return containers;
 }
 
+/** Docker times out the shell. Replace it with the probe and budget for
+ * startup and teardown. curl treats a timeout of zero as unlimited. */
+function boundedRpcProbe(rpc: NonNullable<IServiceHealthCheck['jsonrpc']>,
+  port: string | number, timeout: string): string {
+  const ns = healthDurationNs(timeout);
+  if (!ns || ns < 2_000_000) throw Error('Bounded JSON-RPC health checks require a timeout of at least 2ms');
+  const totalMs = Math.floor(ns / 1e6 * 0.8);
+  const connectMs = Math.min(2000, Math.max(1, Math.floor(totalMs / 2)));
+  if (!/^\d{1,5}$/.test(String(port)) || Number(port) < 1 || Number(port) > 65535)
+    throw Error('Bounded JSON-RPC health checks require a resolved container port');
+  const route = rpc.path ?? '/json_rpc';
+  if (typeof route !== 'string' || (route && !route.startsWith('/')) || /[\r\n\0]/.test(route) ||
+      typeof rpc.method !== 'string' || !rpc.method.length)
+    throw Error('Invalid bounded JSON-RPC health check endpoint');
+  const file = rpc.probeNetrcFile;
+  if (rpc.auth?.type !== undefined && rpc.auth.type !== 'basic' && rpc.auth.type !== 'digest')
+    throw Error('Bounded JSON-RPC health checks support Basic or Digest authentication');
+  if (rpc.auth ? typeof file !== 'string' || !file.startsWith('/') || /[\r\n\0]/.test(file) : file !== undefined)
+    throw Error('Bounded authenticated JSON-RPC health checks require a container netrc path');
+  const body = JSON.stringify({ jsonrpc: '2.0', id: 'health', method: rpc.method });
+  return [
+    'exec curl -q -sf --globoff --noproxy', "'*'", '--output /dev/null',
+    '--connect-timeout', String(connectMs / 1000), '--max-time', String(totalMs / 1000),
+    ...(file ? ['--netrc-file', shellEscape(file), rpc.auth?.type === 'digest' ? '--digest' : '--basic'] : []),
+    '-X POST', shellEscape('http://localhost:' + port + route), "-H 'Content-Type: application/json'", '-d', shellEscape(body),
+  ].join(' ');
+}
+
 /** Convert IServiceHealthCheck to Docker ContainerHealthCheck */
 function convertHealthCheck(
   check?: IServiceRequirement['healthCheck'],
@@ -558,6 +588,18 @@ function convertHealthCheck(
     case 'jsonrpc': {
       const portName = check.jsonrpc?.port ?? 'rpc';
       const port = ports?.[portName] ?? portName;
+      const rpc = check.jsonrpc;
+      if (rpc?.boundedProbe !== undefined && typeof rpc.boundedProbe !== 'boolean')
+        throw Error('JSON-RPC boundedProbe must be a boolean');
+      if (rpc?.probeNetrcFile !== undefined && !rpc.boundedProbe)
+        throw Error('JSON-RPC probeNetrcFile requires boundedProbe');
+      const timeout = deadlineDefault(check.timeout);
+      const timing = {
+        interval: everyDefault(check.interval), timeout,
+        retries: check.retries ?? 5, startPeriod: everyDefault(check.startPeriod),
+      };
+      if (rpc?.boundedProbe) return { test: ['CMD-SHELL', boundedRpcProbe(rpc, port, timeout)], ...timing };
+      // These exact bytes are part of the existing container's immutable spec.
       const method = check.jsonrpc?.method ?? check.target;
       const auth = check.jsonrpc?.auth;
       const authStr =
@@ -570,10 +612,7 @@ function convertHealthCheck(
           'CMD-SHELL',
           `curl -sf ${authStr} -X POST http://localhost:${port}${rpcPath} -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":"health","method":"${method}"}' || exit 1`,
         ],
-        interval: everyDefault(check.interval),
-        timeout: deadlineDefault(check.timeout),
-        retries: check.retries ?? 5,
-        startPeriod: everyDefault(check.startPeriod),
+        ...timing,
       };
     }
     default:

@@ -115,6 +115,27 @@ async function warm(cache: MultiTierCache<string>, key: string): Promise<void> {
 }
 
 describe('two processes over one store', () => {
+  it.each(['write', 'batch', 'delete', 'tag', 'remote-tag', 'remote-delete', 'remote-clear'])('drops a late factory after %s', async action => {
+    const { a, b } = pair(true);
+    await settle();
+    const ready = Promise.withResolvers<void>(), stale = Promise.withResolvers<string>();
+    const previous = b.getOrSet('key', () => { ready.resolve(); return stale.promise; }, { tags: ['users'] });
+    await ready.promise;
+    if (action === 'write') await b.set('key', 'new');
+    if (action === 'batch') await b.setMany(new Map([['key', 'new']]));
+    if (action === 'delete') await b.delete('key');
+    if (action === 'tag') await b.invalidateByTags(['users']);
+    if (action === 'remote-tag') await a.invalidateByTags(['users']);
+    if (action === 'remote-delete') await a.delete('key');
+    if (action === 'remote-clear') await a.clear();
+    await settle();
+    stale.resolve('old');
+    expect(await previous).toBe('old');
+    const expected = action === 'write' || action === 'batch' ? 'new' : undefined;
+    expect(await b.getL1().get('key')).toBe(expected);
+    expect(await a.getL2().get('key')).toBe(expected);
+  });
+
   it('without the broadcast, B keeps serving what A deleted', async () => {
     const { a, b } = pair(false);
     await a.set('user:1', 'old', { tags: ['role:manager'] });

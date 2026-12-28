@@ -347,10 +347,9 @@ export function Cacheable(options: CacheableOptions = {}): MethodDecorator {
     const originalMethod = descriptor.value;
     const methodName = String(propertyKey);
 
-    // CA-1: one Singleflight per decorated method, shared across all calls so
-    // concurrent misses for the SAME cache key are deduplicated (stampede
-    // protection). Keyed by the computed cacheKey (which encodes the args).
-    const singleflight = new Singleflight<unknown>();
+    // The decorator lives on a shared prototype. Two independent containers
+    // can use the same method and key without sharing the underlying cache.
+    const flights = new WeakMap<ICache<unknown>, Singleflight<unknown>>();
 
     // Store metadata for inspection
     Reflect.defineMetadata(CACHE_METADATA_KEY, { type: 'cacheable', options } as CacheMetadata, target, propertyKey);
@@ -395,6 +394,8 @@ export function Cacheable(options: CacheableOptions = {}): MethodDecorator {
       // all miss and all run originalMethod, hammering the backing store on
       // hot-key expiry. Dedupe concurrent misses for the same key so exactly
       // one call executes the method + populates the cache; the rest await it.
+      let singleflight = flights.get(cache);
+      if (!singleflight) flights.set(cache, singleflight = new Singleflight<unknown>());
       return singleflight.do(cacheKey, async () => {
         // Re-check inside the flight: a previous flight may have populated the
         // key between our get above and entering the flight.

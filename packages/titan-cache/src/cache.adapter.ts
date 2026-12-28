@@ -15,8 +15,12 @@ import { LOGGER_TOKEN } from '@omnitron-dev/titan/module/logger';
 import type { ILogger } from '@omnitron-dev/titan/types';
 import type { ICache, ICacheService } from './cache.types.js';
 import { CACHE_SERVICE_TOKEN } from './cache.tokens.js';
-import { Singleflight, createTtlCalculator } from './cache.utils.js';
+import { createTtlCalculator } from './cache.utils.js';
+import { joinFlight } from './cache-flight.js';
 import { CACHE_ADAPTER_OPTIONS_TOKEN } from './cache.tokens.js';
+
+// Adapters sharing the same named cache must see each other's invalidations.
+const loads = new WeakMap<ICache<unknown>, Map<string, Promise<unknown>>>();
 
 /**
  * Cache adapter statistics
@@ -66,8 +70,7 @@ export interface ICacheAdapterOptions {
 @Injectable()
 export class CacheAdapter {
   private readonly cache: ICache<unknown>;
-  private readonly singleflight = new Singleflight<unknown>();
-  private readonly ttlCalculators: Map<number, () => number> = new Map();
+  private readonly inflight: Map<string, Promise<unknown>>;
   private internalStats = { sets: 0, deletes: 0, errors: 0 };
 
   constructor(
@@ -81,16 +84,8 @@ export class CacheAdapter {
       evictionPolicy: 'lru',
       enableStats: true,
     });
-  }
-
-  /**
-   * Get TTL with jitter to prevent cache stampede on expiration.
-   */
-  private getTtlWithJitter(baseTtl: number, jitterPercent: number = 10): number {
-    if (!this.ttlCalculators.has(baseTtl)) {
-      this.ttlCalculators.set(baseTtl, createTtlCalculator(baseTtl, jitterPercent));
-    }
-    return this.ttlCalculators.get(baseTtl)!();
+    this.inflight = loads.get(this.cache) ?? new Map();
+    loads.set(this.cache, this.inflight);
   }
 
   /**
@@ -112,6 +107,7 @@ export class CacheAdapter {
    */
   async set<T>(key: string, value: T, ttlSeconds?: number): Promise<void> {
     try {
+      this.inflight.delete(key);
       await this.cache.set(key, value, ttlSeconds !== undefined ? { ttl: ttlSeconds } : {});
       this.internalStats.sets++;
     } catch (error) {
@@ -124,8 +120,8 @@ export class CacheAdapter {
   /**
    * Get or set a cached value with stampede protection and TTL jitter.
    *
-   * Uses Singleflight to deduplicate concurrent factory calls for the same key.
-   * Double-checked locking ensures cache consistency.
+   * Concurrent callers share a factory per backing cache and key. A newer
+   * mutation detaches that factory so its result only reaches existing callers.
    */
   async getOrSet<T>(key: string, factory: () => Promise<T>, ttlSeconds: number): Promise<T> {
     try {
@@ -134,7 +130,7 @@ export class CacheAdapter {
         return cached as T;
       }
 
-      const value = await this.singleflight.do(key, async () => {
+      const value = await joinFlight(this.inflight, key, async current => {
         // Double-check cache
         const cached2 = await this.cache.get(key);
         if (cached2 !== undefined) {
@@ -142,7 +138,8 @@ export class CacheAdapter {
         }
 
         const result = await factory();
-        const ttlWithJitter = this.getTtlWithJitter(ttlSeconds);
+        if (!current()) return result;
+        const ttlWithJitter = createTtlCalculator(ttlSeconds)();
         await this.cache.set(key, result, { ttl: ttlWithJitter });
         this.internalStats.sets++;
         return result;
@@ -161,6 +158,7 @@ export class CacheAdapter {
    */
   async del(key: string): Promise<void> {
     try {
+      this.inflight.delete(key);
       await this.cache.delete(key);
       this.internalStats.deletes++;
     } catch (error) {
@@ -194,6 +192,8 @@ export class CacheAdapter {
   async invalidatePattern(pattern: string): Promise<void> {
     try {
       const regexPattern = `^${pattern.split('*').map(escapeRegExp).join('.*')}$`;
+      const matches = new RegExp(regexPattern);
+      for (const key of this.inflight.keys()) if (matches.test(key)) this.inflight.delete(key);
       await this.cache.clear(regexPattern);
       this.logger.debug({ pattern }, '[CacheAdapter] Invalidated keys');
     } catch (error) {
@@ -221,7 +221,7 @@ export class CacheAdapter {
    * Get current in-flight singleflight request count.
    */
   getInflightCount(): number {
-    return this.singleflight.size;
+    return this.inflight.size;
   }
 
   /**

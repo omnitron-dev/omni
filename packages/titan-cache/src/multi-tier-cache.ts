@@ -21,6 +21,7 @@ import type {
 } from './cache.types.js';
 import { LRUCache, type LRUCacheOptions } from './lru-cache.js';
 import { LFUCache, type LFUCacheOptions } from './lfu-cache.js';
+import { joinFlight } from './cache-flight.js';
 
 export interface MultiTierCacheOptions {
   l1?: IL1CacheOptions & { type?: 'lru' | 'lfu' };
@@ -207,6 +208,15 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
    * single-flight at zero.
    */
   private inflight?: Map<string, Promise<T>>;
+  private inflightTags?: WeakMap<Promise<T>, readonly string[]>;
+
+  private forgetTaggedLoads(tags: string[]): void {
+    if (!this.inflightTags || !this.inflight?.size || !tags.length) return;
+    const removed = new Set(tags);
+    for (const [key, load] of this.inflight) {
+      if (this.inflightTags.get(load)?.some(tag => removed.has(tag))) this.inflight.delete(key);
+    }
+  }
   private l1Stats: ICacheStats;
   private l2Stats: ICacheStats;
   /** Tag-to-keys mapping for L2 (since L2 adapters don't support tags natively) */
@@ -356,20 +366,25 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   }
 
   async get(key: string, options?: ICacheGetOptions): Promise<T | undefined> {
-    if (!options?.skipL1) {
-      const l1Value = await this.l1Cache.get(key, options);
-      if (l1Value !== undefined) {
-        if (this.enableStats) {
-          this.l1Stats.hits++;
-          this.l1Stats.lastAccessAt = new Date();
-        }
-        return l1Value;
-      }
-      if (this.enableStats) {
+    const local = await this.readL1(key, options);
+    return local === undefined ? this.readL2(key) : local;
+  }
+
+  private async readL1(key: string, options?: ICacheGetOptions): Promise<T | undefined> {
+    if (options?.skipL1) return undefined;
+    const value = await this.l1Cache.get(key, options);
+    if (this.enableStats) {
+      if (value === undefined) {
         this.l1Stats.misses++;
+      } else {
+        this.l1Stats.hits++;
+        this.l1Stats.lastAccessAt = new Date();
       }
     }
+    return value;
+  }
 
+  private async readL2(key: string, current?: () => boolean): Promise<T | undefined> {
     let l2Data: Buffer | Uint8Array | null;
     try {
       l2Data = await this.l2Adapter.get(this.getL2Key(key));
@@ -391,7 +406,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     }
     const value = this.serializer.deserialize<T>(l2Data);
 
-    if (this.autoPromote) {
+    if (this.autoPromote && (!current || current())) {
       const accessCount = (this.accessCounts.get(key) ?? 0) + 1;
       this.accessCounts.set(key, accessCount);
       if (accessCount >= this.promotionThreshold) {
@@ -411,6 +426,11 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   }
 
   async set(key: string, value: T, options?: ICacheSetOptions): Promise<void> {
+    this.inflight?.delete(key);
+    return this.store(key, value, options);
+  }
+
+  private async store(key: string, value: T, options?: ICacheSetOptions): Promise<void> {
     const ttl = options?.ttl ?? this.defaultTtl;
 
     // L1 is ALWAYS written unconditionally (skipL2 only affects L2)
@@ -468,24 +488,30 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     factory: () => Promise<T> | T,
     options?: ICacheSetOptions
   ): Promise<T> {
-    const cached = await this.get(key, options as ICacheGetOptions | undefined);
-    if (cached !== undefined) return cached;
+    // Check L1 per caller (including skipL1), then coalesce the remote
+    // read itself. A mutation can detach the flight while L2 is pending.
+    const readOptions = options as ICacheGetOptions | undefined;
+    const local = await this.readL1(key, readOptions);
+    if (local !== undefined) return local;
     // In-flight registry — created lazily to avoid the field
     // overhead on caches that never call getOrSet.
     const inflight = (this.inflight ??= new Map<string, Promise<T>>());
-    const existing = inflight.get(key);
-    if (existing) return existing;
-    const promise = (async () => {
-      try {
-        const value = await factory();
-        await this.set(key, value, options);
-        return value;
-      } finally {
-        inflight.delete(key);
+    return joinFlight(inflight, key, async current => {
+      if (options?.tags?.length) {
+        (this.inflightTags ??= new WeakMap()).set(inflight.get(key)!, options.tags);
       }
-    })();
-    inflight.set(key, promise);
-    return promise;
+      const cached = await this.readL2(key, current);
+      if (cached !== undefined) return cached;
+      if (!current()) {
+        // Prefer a concurrent write over reloading the origin. After a
+        // delete we still owe existing waiters a result, but cannot store it.
+        const fresh = readOptions?.skipL1 ? await this.readL2(key, current) : await this.readL1(key, readOptions);
+        if (fresh !== undefined) return fresh;
+      }
+      const value = await factory();
+      if (current()) await this.store(key, value, options);
+      return value;
+    });
   }
 
   async has(key: string): Promise<boolean> {
@@ -497,6 +523,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     }
   }
   async delete(key: string): Promise<boolean> {
+    this.inflight?.delete(key);
     const l1Del = await this.l1Cache.delete(key);
     let l2Del = false;
     try {
@@ -517,6 +544,9 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   }
 
   async clear(pattern?: string | RegExp): Promise<void> {
+    // L1 patterns and L2 glob matching can differ. Do not let any pending
+    // factory repopulate an entry this clear could remove in either tier.
+    this.inflight?.clear();
     await this.l1Cache.clear(pattern);
     try {
       // For RegExp patterns, match L2 keys directly; for strings, use glob pattern
@@ -546,6 +576,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   }
 
   async invalidateByTags(tags: string[]): Promise<number> {
+    this.forgetTaggedLoads(tags);
     // Invalidate L1
     const l1Count = await this.l1Cache.invalidateByTags(tags);
 
@@ -564,6 +595,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
       }
 
       // Delete from L2 adapter
+      for (const key of keysToDelete) this.inflight?.delete(key);
       for (const key of keysToDelete) {
         let deleted = false;
         try {
@@ -656,6 +688,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   }
 
   async setMany(entries: Map<string, T>, options?: ICacheSetOptions): Promise<void> {
+    if (this.inflight?.size) for (const key of entries.keys()) this.inflight.delete(key);
     const ttl = options?.ttl ?? this.defaultTtl;
     await this.l1Cache.setMany(entries, options);
     if (this.writeStrategy === 'through') {
@@ -740,6 +773,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   }
 
   async dispose(): Promise<void> {
+    this.inflight?.clear();
     if (this.syncTimer) {
       clearInterval(this.syncTimer);
       // Defensive: drop the timer ref so a double-dispose doesn't
@@ -998,22 +1032,26 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
 
     try {
       if (payload.c === true) {
+        this.inflight?.clear();
         await this.l1Cache.clear();
         this.l2TagIndex.clear();
         return;
       }
       // Keys first: they are the half that reaches a promoted, untagged entry.
       const keys = typeof payload.k === 'string' ? [payload.k] : payload.k;
+      const tags = Array.isArray(payload.t) && payload.t.every((x) => typeof x === 'string') ? payload.t : undefined;
+      if (tags) this.forgetTaggedLoads(tags);
       if (Array.isArray(keys)) {
+        for (const key of keys) if (typeof key === 'string') this.inflight?.delete(key);
         for (const key of keys) {
           if (typeof key !== 'string') continue;
           await this.l1Cache.delete(key);
           for (const [, keySet] of this.l2TagIndex) keySet.delete(key);
         }
       }
-      if (Array.isArray(payload.t) && payload.t.every((x) => typeof x === 'string')) {
-        await this.l1Cache.invalidateByTags(payload.t as string[]);
-        for (const tag of payload.t as string[]) this.l2TagIndex.delete(tag);
+      if (tags) {
+        await this.l1Cache.invalidateByTags(tags);
+        for (const tag of tags) this.l2TagIndex.delete(tag);
       }
     } catch {
       // A malformed or unapplicable message must not take down the listener.

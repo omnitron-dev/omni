@@ -9,6 +9,7 @@
 import { promisify } from 'node:util';
 import { gzip, gunzip, deflate, inflate } from 'node:zlib';
 import type { CompressionAlgorithm } from './cache.types.js';
+import { joinFlight } from './cache-flight.js';
 
 const gzipAsync = promisify(gzip);
 const gunzipAsync = promisify(gunzip);
@@ -399,20 +400,7 @@ export class Singleflight<T = unknown> {
    * @returns Promise resolving to the function result
    */
   async do(key: string, fn: () => Promise<T>): Promise<T> {
-    // Check if there's already an inflight request for this key
-    const existing = this.inflight.get(key);
-    if (existing) {
-      return existing;
-    }
-
-    // Create new promise and store it
-    const promise = fn().finally(() => {
-      // Clean up after completion (success or failure)
-      this.inflight.delete(key);
-    });
-
-    this.inflight.set(key, promise);
-    return promise;
+    return joinFlight(this.inflight, key, () => fn());
   }
 
   /**

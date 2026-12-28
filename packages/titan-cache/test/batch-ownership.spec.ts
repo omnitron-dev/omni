@@ -46,6 +46,62 @@ describe.each(['through', 'back'] as const)('%s batch before dispatch', (writeSt
     }
   );
 
+  it('indexes only overlapping batches and retires each owner independently', async () => {
+    const cache = new MultiTierCache<string>({
+      writeStrategy,
+      trackL2Tags: true,
+      l1: { compressionAlgorithm: 'gzip', compressionThreshold: 32 },
+    });
+    type Owner = { entries?: Map<string, string> };
+    const owners = cache as unknown as { firstBatch?: Owner; batches?: Map<string, Owner> };
+    const first = 'first'.repeat(100);
+    const second = 'second'.repeat(100);
+    const third = 'third'.repeat(100);
+    try {
+      const one = cache.setMany(
+        new Map([
+          ['a', first],
+          ['win', first],
+          ['cancel-one', first],
+        ]),
+        { tags: ['one'] }
+      );
+      expect(owners.firstBatch?.entries?.has('win')).toBe(true);
+      expect(owners.batches).toBeUndefined();
+      const two = cache.setMany(
+        new Map([
+          ['b', second],
+          ['win', second],
+          ['cancel-two', second],
+        ]),
+        { tags: ['two'] }
+      );
+      const three = cache.setMany(
+        new Map([
+          ['d', third],
+          ['win', third],
+        ]),
+        { tags: ['three'] }
+      );
+      expect(owners.batches?.get('win')?.entries?.get('win')).toBe(third);
+      await Promise.all([one, two, three, cache.clear(/^cancel-/), cache.invalidateByTags(['two'])]);
+      await cache.sync();
+      expect(owners.firstBatch).toBeUndefined();
+      expect(owners.batches?.size).toBe(0);
+      expect(cache.getL2TagStats()).toMatchObject({ pairs: 3, reserved: 0 });
+      for (const tier of [cache.getL1(), cache.getL2()]) {
+        expect(await tier.get('a')).toBe(first);
+        expect(await tier.get('b')).toBeUndefined();
+        expect(await tier.get('d')).toBe(third);
+        expect(await tier.get('win')).toBe(third);
+        expect(await tier.get('cancel-one')).toBeUndefined();
+        expect(await tier.get('cancel-two')).toBeUndefined();
+      }
+    } finally {
+      await cache.dispose();
+    }
+  });
+
   it.each(['lru', 'lfu'] as const)('also cancels compressed %s entries still entering L1', async (type) => {
     const cache = new MultiTierCache<string>({
       writeStrategy,

@@ -113,6 +113,16 @@ describe('Cache Utils', () => {
   });
 
   describe('estimateSize() — cycles and depth', () => {
+    it('counts aliases and cycles across the inline slots and the fallback set', () => {
+      const a = {};
+      const b = {};
+      const c = {};
+      const graph: object[] = [a, a, b, b, c, c];
+      graph.push(graph);
+      // Array header and slots, three distinct objects, four repeated references.
+      expect(estimateSize(graph)).toBe(24 + 7 * 8 + 3 * 16 + 4 * 8);
+    });
+
     // Every other test in this suite passes a tree. None passed a graph, which
     // is why `const a = {}; a.self = a` answered RangeError for as long as the
     // function existed. `LruCache.set` and `LfuCache.set` call it, and most

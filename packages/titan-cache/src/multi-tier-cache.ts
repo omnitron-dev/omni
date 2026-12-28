@@ -243,6 +243,9 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   // A single outstanding key needs no map insertion or tombstone.
   private activeKey?: string | undefined;
   private activeCount = 0;
+  // A single batch is already indexed by key. Only overlapping batches need
+  // another map to retain O(1) lookup when a later mutation supersedes a key.
+  private firstBatch?: PendingBatch<T> | undefined;
   private batches?: Map<string, PendingBatch<T>>;
   private readonly compressesL1: boolean;
   private mutations?: Map<string, number>;
@@ -431,10 +434,15 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     return value;
   }
 
+  private revokeBatchKey(key: string): void {
+    this.firstBatch?.entries?.delete(key);
+    this.batches?.get(key)?.entries?.delete(key);
+  }
+
   private beginMutation(key: string, supersedeBatch = true): void {
     // An older batch can still be waiting for L1 or preparing its wire data.
     // Only revoke unsent work. Once sent, its ACK must still be reconciled.
-    if (supersedeBatch) this.batches?.get(key)?.entries?.delete(key);
+    if (supersedeBatch) this.revokeBatchKey(key);
     if (this.activeKey === key || (this.activeKey === undefined && !this.mutations?.size)) {
       this.activeKey = key;
       this.activeCount++;
@@ -579,7 +587,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
           }
         }
       }
-      if (!local) this.batches?.get(key)?.entries?.delete(key);
+      if (!local) this.revokeBatchKey(key);
       await this.l1Cache.set(key, value, options);
       if (options?.skipL2) return;
       if (local) {
@@ -767,6 +775,8 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
 
   async clear(pattern?: string | RegExp): Promise<void> {
     const matches = this.clearMask(pattern);
+    const first = this.firstBatch?.entries;
+    if (first) for (const key of first.keys()) if (matches(key)) first.delete(key);
     if (this.batches?.size) {
       for (const [key, owner] of this.batches) if (matches(key)) owner.entries?.delete(key);
     }
@@ -821,9 +831,11 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
 
   async invalidateByTags(tags: string[]): Promise<number> {
     this.forgetTaggedLoads(tags);
-    if (tags.length && this.batches?.size) {
+    if (tags.length && (this.firstBatch?.entries || this.batches?.size)) {
       const removed = new Set(tags);
-      for (const owner of new Set(this.batches.values())) {
+      const owners = new Set(this.batches?.values());
+      if (this.firstBatch) owners.add(this.firstBatch);
+      for (const owner of owners) {
         if (owner.entries && owner.tags?.some(tag => removed.has(tag))) owner.entries.clear();
       }
     }
@@ -986,7 +998,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     // The caller may reuse its map before the adapter responds.
     const batch = new Map(entries);
     const keys = Array.from(batch.keys());
-    const pending = (this.batches ??= new Map<string, PendingBatch<T>>());
+    let pending: Map<string, PendingBatch<T>> | undefined;
     if (options?.tags) options = { ...options, tags: options.tags.slice() };
     const owner: PendingBatch<T> = { entries: batch, tags: options?.tags };
     let admission: TagAdmission | undefined;
@@ -1010,9 +1022,14 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
       }
       // Do not revoke admitted work when a conflicting replacement is
       // refused at capacity. Install ownership before the first await.
-      for (const key of keys) {
-        pending.get(key)?.entries?.delete(key);
-        pending.set(key, owner);
+      if (!this.firstBatch?.entries && !this.batches?.size) {
+        this.firstBatch = owner;
+      } else {
+        pending = (this.batches ??= new Map<string, PendingBatch<T>>());
+        for (const key of keys) {
+          this.revokeBatchKey(key);
+          pending.set(key, owner);
+        }
       }
       if (admission?.local) await this.prepareLocalOnly(admission.local);
       if (this.compressesL1) {
@@ -1069,8 +1086,9 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
       // Promise.all may reject while a sibling is still compressing.
       owner.entries = undefined;
       if (admission) this.releaseTags(admission);
+      if (this.firstBatch === owner) this.firstBatch = undefined;
       for (const key of keys) {
-        if (pending.get(key) === owner) pending.delete(key);
+        if (pending?.get(key) === owner) pending.delete(key);
         this.finishMutation(key);
       }
     }

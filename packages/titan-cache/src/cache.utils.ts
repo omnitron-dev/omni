@@ -109,16 +109,29 @@ export function estimateSize(value: unknown): number {
   return estimateSizeInner(value, undefined, 0);
 }
 
-function estimateSizeInner(value: unknown, seen: Set<object> | undefined, depth: number): number {
+// Avoid allocating a hash table for shallow values. Keep the same identity
+// checks for cycles and repeated references, including sibling properties.
+interface SeenObjects {
+  first: object;
+  second?: object;
+  rest?: Set<object>;
+}
+
+function estimateSizeInner(value: unknown, seen: SeenObjects | undefined, depth: number): number {
   if (value === null || value === undefined) {
     return 8;
   }
 
   if (typeof value === 'object') {
-    seen ??= new Set<object>();
-    if (seen.has(value)) return REFERENCE_SIZE;
     if (depth >= MAX_DEPTH) return REFERENCE_SIZE;
-    seen.add(value);
+    if (!seen) seen = { first: value };
+    else if (seen.first === value || seen.second === value) return REFERENCE_SIZE;
+    else if (seen.second === undefined) seen.second = value;
+    else {
+      const rest = (seen.rest ??= new Set<object>());
+      if (rest.has(value)) return REFERENCE_SIZE;
+      rest.add(value);
+    }
   }
 
   switch (typeof value) {

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.43] - 2026-12-28
+
 ### Added
 
 - Omnitron can verify a retained development gateway and both backend artifacts during handoff. A reviewed local restart can attest an unchanged registry SDK against the current project revision and the new application generations.

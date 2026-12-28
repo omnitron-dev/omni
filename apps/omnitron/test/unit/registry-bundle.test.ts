@@ -83,7 +83,7 @@ describe('foreground issuer with a prepared registry bundle', () => {
       await fs.writeFile(receipt, bytes);
       return { projectCommit, omniCommit, registryBundle, registryBundleSha256: hash(bytes), tests: 'all' as const };
     };
-    const state = { actualPnpm: pnpm, tamper: false, lock };
+    const state = { actualPnpm: pnpm, tamper: false, lock, hasRunner: false };
     const steps: string[][] = [];
     vi.spyOn(ProjectRegistry, 'open').mockReturnValue({
       get: () => ({ path: project }), resolveStack: (target: unknown) => target,
@@ -91,7 +91,22 @@ describe('foreground issuer with a prepared registry bundle', () => {
     mocks.command.mockImplementation(async (cwd, command, args, options) => {
       if (command === 'git') {
         if (args[0] === 'rev-parse') return args.includes('--show-toplevel') ? repository : projectCommit;
-        if (args.includes('ls-tree')) return '100644 blob ' + 'd'.repeat(40) + '\t' + path.posix.join(workspace, 'pnpm-lock.yaml') + '\0';
+        if (args.includes('ls-tree')) {
+          // Git omits absent literal paths, including a runner alongside package gates.
+          const separator = args.indexOf('--');
+          expect(separator).toBeGreaterThan(0);
+          expect(args[separator - 1]).toBe(projectCommit);
+          const paths: string[] = args.slice(separator + 1);
+          const lockPath = path.posix.join(workspace, 'pnpm-lock.yaml');
+          const runnerPath = path.posix.join(workspace, 'scripts/gates.mjs');
+          const terminator = args.includes('-z') ? '\0' : '\n';
+          return paths.map(file => {
+            if (file === lockPath) return '100644 blob ' + 'd'.repeat(40) + '\t' + file + terminator;
+            if (file === runnerPath) return state.hasRunner ? '100644 blob ' + 'e'.repeat(40) + '\t' + file + terminator : '';
+            if (file.endsWith('/pnpm-lock.yaml') || file === 'pnpm-lock.yaml') return '';
+            throw Error('Unexpected Git path ' + file);
+          }).join('');
+        }
         if (args[0] === 'show') return args.includes('-s') ? '1' : args[1].endsWith('package.json') ? manifest : state.lock.trim();
         if (args[0] === 'clone') { await fs.mkdir(args.at(-1)); return ''; }
         if (args[0] === 'checkout') {
@@ -130,6 +145,13 @@ describe('foreground issuer with a prepared registry bundle', () => {
       path.join(options.registryBundle, 'store')], ['run', 'check']]);
     expect(mocks.json).toHaveBeenCalledWith(expect.objectContaining({ protocol: 1, projectCommit, omniCommit,
       registryBundleSha256: options.registryBundleSha256, manifestSha256: expect.stringMatching(/^[0-9a-f]{64}$/) }));
+  });
+
+  it('rejects a committed gate runner alongside package gates before invoking pnpm', async () => {
+    const { options, state, steps } = await fixture('work/app');
+    state.hasRunner = true;
+    await expect(runReleaseBuild('sample', options)).rejects.toThrow(/Choose one release gate definition/);
+    expect(steps).toEqual([]);
   });
 
   it('pins exact receipt bytes, revisions, lockfile, target, package set and pnpm before installation', async () => {

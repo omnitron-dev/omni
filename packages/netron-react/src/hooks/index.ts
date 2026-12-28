@@ -4,6 +4,7 @@
 
 // Core hooks
 export { useQuery, default as useQueryDefault } from './useQuery.js';
+export { useSensitiveQuery, type SensitiveQueryOptions } from './useSensitiveQuery.js';
 export { useQueries, default as useQueriesDefault } from './useQueries.js';
 export { useMutation, default as useMutationDefault } from './useMutation.js';
 export { useSubscription, default as useSubscriptionDefault } from './useSubscription.js';

@@ -8,7 +8,8 @@ import { useActiveObserver, useCommittedCallback } from './useCommittedCallback.
 import { fetchWithRetry } from './fetchWithRetry.js';
 import { useNetronClient, useDefaults, useHydration } from '../core/context.js';
 import type { QueryOptions, QueryResult } from '../core/types.js';
-import { hashQueryKey, projectQueryData, timeUtils, replaceEqualDeep } from '../cache/utils.js';
+import { projectQueryData, timeUtils, replaceEqualDeep } from '../cache/utils.js';
+import { cacheKeyHash } from '../cache/sensitive-key.js';
 
 /** @internal Shared by useQuery and useQueries so a busy slot cannot restart a sibling's timer. */
 export function useQueryIntervals(
@@ -148,7 +149,7 @@ export function useQuery<TData = unknown, TError = NetronError>(
   });
 
   // Refs for stable callbacks
-  const queryKeyHash = useMemo(() => hashQueryKey(queryKey), [queryKey]);
+  const queryKeyHash = useMemo(() => cacheKeyHash(queryKey), [queryKey]);
   const isActive = useActiveObserver(client, queryKeyHash);
   const fetchCount = useRef(0);
   // NR-5: mirror `status` into a ref so `fetchData` can read the latest value

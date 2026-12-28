@@ -5,7 +5,8 @@
 import type { NetronError } from '@omnitron-dev/netron-browser';
 import { isAuthError } from '@omnitron-dev/netron-browser/middleware';
 import type { QueryKey, QueryStatus, QueryFilters, Query } from '../core/types.js';
-import { hashQueryKey, matchQueryFilters, timeUtils } from './utils.js';
+import { matchQueryFilters, timeUtils } from './utils.js';
+import { cacheKeyHash as hashQueryKey, isSensitiveKey } from './sensitive-key.js';
 import { QueryScheduler, type QueryLimits } from './query-scheduler.js';
 
 /**
@@ -235,7 +236,7 @@ export class QueryCache {
     const cancelled: AbortController[] = [];
     const affected: string[] = [];
     const errorUpdatedAt = timeUtils.now();
-    for (const hash of [base, base + INFINITE_MARKER]) {
+    for (const hash of isSensitiveKey(queryKey) ? [base] : [base, base + INFINITE_MARKER]) {
       const previous = this.cache.get(hash);
       const ownFailure = source && previous === source;
       if (previous?.abortController && !ownFailure) cancelled.push(previous.abortController);
@@ -737,9 +738,17 @@ export class QueryCache {
 
   /** Keep a detached entry for at least the last observer's requested lifetime. */
   private scheduleGC(hash: string, cacheTime?: number): void {
-    if (!this.config.gcEnabled) return;
     const state = this.cache.get(hash);
     if (!state || this.observers.has(hash)) return;
+    // A private view must not outlive its last reader. Let StrictMode commit
+    // its replacement first, including when a manual refetch is outstanding.
+    if (isSensitiveKey(state.queryKey)) {
+      queueMicrotask(() => {
+        if (!this.observers.has(hash) && this.cache.get(hash) === state) this.removeEntry(hash);
+      });
+      return;
+    }
+    if (!this.config.gcEnabled) return;
     if (state.gcTimeout) clearTimeout(state.gcTimeout);
     const delay = Math.max(this.config.defaultCacheTime, cacheTime ?? 0);
     // Browsers and Node clamp infinite timeouts to a short delay.
@@ -836,7 +845,7 @@ export class QueryCache {
    */
   dehydrate(): Array<{ queryKey: QueryKey; queryHash: string; state: Query['state'] }> {
     return Array.from(this.cache.values())
-      .filter((state) => state.status === 'success')
+      .filter((state) => state.status === 'success' && !isSensitiveKey(state.queryKey))
       .map((state) => ({
         queryKey: state.queryKey,
         queryHash: state.queryHash,

@@ -43,6 +43,8 @@ export {
 export {
   // Data fetching
   useQuery,
+  useSensitiveQuery,
+  type SensitiveQueryOptions,
   useQueries, // NR-10: was exported from ./hooks but omitted from the public barrel
   useInfiniteQuery,
   useMutation,

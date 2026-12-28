@@ -1,0 +1,199 @@
+import { StrictMode } from 'react';
+import { renderToString } from 'react-dom/server';
+import { act, cleanup, render } from '@testing-library/react';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { MultiBackendClient } from '@omnitron-dev/netron-browser';
+import { MultiBackendProvider, useNetronClient, useQuery, useSensitiveQuery, type QueryCache, type QueryResult } from '../src/index.js';
+import { useSensitiveQuery as useSensitiveHook } from '../src/hooks/index.js';
+
+const queryKey = ['seat'];
+const calls: { signal: AbortSignal; reply: (value: string) => void }[] = [];
+const success = vi.fn();
+const regular = vi.fn(async () => 'ordinary');
+let client: MultiBackendClient;
+let cache: QueryCache;
+let latest: QueryResult<string>;
+let visible: boolean;
+let authorized: boolean;
+
+beforeEach(() => {
+  calls.length = 0;
+  success.mockClear();
+  regular.mockClear();
+  visible = true;
+  authorized = true;
+  vi.spyOn(document, 'hidden', 'get').mockImplementation(() => !visible);
+  vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visible ? 'visible' : 'hidden');
+  client = new MultiBackendClient({ baseUrl: 'https://example.invalid', backends: { site: { path: '/' } } });
+});
+afterEach(async () => {
+  cleanup();
+  await client.destroy();
+  vi.restoreAllMocks();
+});
+
+function Private({ enabled = true, resource = 'seat' }: { enabled?: boolean; resource?: string }) {
+  cache = useNetronClient().getQueryCache();
+  const result = useSensitiveQuery<string>({
+    queryKey: [resource], enabled, isSessionActive: () => authorized, staleTime: Infinity,
+    queryFn: context => {
+      expect(context.queryKey).toEqual([resource]);
+      return new Promise(resolve => calls.push({ signal: context.signal, reply: resolve }));
+    },
+    onSuccess: success,
+  });
+  latest = result;
+  return <output>{result.data ?? '-'}</output>;
+}
+
+function Ordinary() {
+  const result = useQuery({ queryKey, queryFn: regular, staleTime: Infinity });
+  return <output>{result.data}</output>;
+}
+
+function tree({ count = 1, extra = false, enabled = true, scope = 'first' } = {}) {
+  return <StrictMode><MultiBackendProvider client={client} cacheScope={scope} autoConnect={false}>
+    {extra && <Ordinary />}
+    {Array.from({ length: count }, (_, i) => <Private key={i} enabled={enabled} />)}
+  </MultiBackendProvider></StrictMode>;
+}
+
+const reply = async (i: number, data: string) => act(async () => { calls[i]!.reply(data); });
+function visibility(show: boolean) {
+  visible = show;
+  document.dispatchEvent(new Event('visibilitychange'));
+}
+const page = (name: 'pagehide' | 'pageshow' | 'focus') =>
+  window.dispatchEvent(Object.assign(new Event(name), { persisted: true }));
+
+it('withdraws before pagehide returns, leaves ordinary data intact and reads once across all restore events', async () => {
+  expect(useSensitiveHook).toBe(useSensitiveQuery);
+  const view = render(tree({ count: 3, extra: true }));
+  await reply(0, 'private');
+  expect(view.container.textContent).toBe('ordinaryprivateprivateprivate');
+  expect(cache.get(queryKey)).toBe('ordinary');
+  expect(cache.dehydrate().map(query => query.state.data)).toEqual(['ordinary']);
+  act(() => {
+    page('pagehide');
+    expect(view.container.textContent).toBe('ordinary---');
+    visibility(false);
+    page('focus');
+    page('pageshow');
+  });
+  expect(calls).toHaveLength(1);
+  await act(async () => { visibility(true); });
+  await reply(1, 'fresh');
+  await act(async () => { page('pageshow'); visibility(true); page('focus'); });
+  expect(calls).toHaveLength(2);
+  expect(regular).toHaveBeenCalledTimes(1);
+  expect(view.container.textContent).toBe('ordinaryfreshfreshfresh');
+  await act(async () => { view.rerender(tree({ count: 0, extra: true })); });
+  expect(cache.get(queryKey)).toBe('ordinary');
+  expect(cache.getStats().size).toBe(1);
+});
+
+it('drops a late reply, including callbacks, on a background tab switch with no page transition', async () => {
+  const view = render(tree());
+  act(() => { visibility(false); });
+  expect(calls[0]!.signal.aborted).toBe(true);
+  await act(async () => { visibility(true); });
+  await reply(1, 'active');
+  await reply(0, 'obsolete');
+  expect(view.container.textContent).toBe('active');
+  expect(success.mock.calls).toEqual([['active']]);
+});
+
+it('avoids disabled, hidden, expired-session and unmounted reads', async () => {
+  visible = false;
+  const view = render(tree());
+  await act(async () => { view.rerender(tree({ enabled: false })); });
+  await act(async () => { visibility(true); page('focus'); });
+  expect(calls).toHaveLength(0);
+  await act(async () => { view.rerender(tree()); });
+  expect(calls).toHaveLength(1);
+  act(() => { page('pagehide'); });
+  authorized = false;
+  await act(async () => { page('pageshow'); page('focus'); });
+  expect(calls).toHaveLength(1);
+  authorized = true;
+  await act(async () => { view.rerender(tree({ scope: 'next' })); });
+  expect(calls).toHaveLength(2);
+  await act(async () => { view.unmount(); });
+  expect(calls[1]!.signal.aborted).toBe(true);
+  await act(async () => { visibility(false); visibility(true); });
+  expect(calls).toHaveLength(2);
+});
+
+it('uses the current scope on resume and does not retain a withdrawn session', async () => {
+  const view = render(tree());
+  act(() => { page('pagehide'); });
+  await act(async () => { view.rerender(tree({ scope: 'second' })); });
+  expect(calls).toHaveLength(1);
+  await act(async () => { page('pageshow'); });
+  await reply(1, 'current');
+  await reply(0, 'withdrawn');
+  expect(view.container.textContent).toBe('current');
+  expect(success.mock.calls).toEqual([['current']]);
+});
+
+it('does not publish a response after the current session expires during the read', async () => {
+  const view = render(tree());
+  authorized = false;
+  await reply(0, 'private');
+  expect(view.container.textContent).toBe('-');
+  expect(cache.dehydrate()).toEqual([]);
+  expect(success).not.toHaveBeenCalled();
+});
+
+it('neither reads nor renders sensitive values during server rendering', async () => {
+  const html = renderToString(tree());
+  expect(html).toContain('<output>-</output>');
+  expect(calls).toHaveLength(0);
+});
+
+it('does not restart an old imperative refetch or reuse its result after the page returns', async () => {
+  const view = render(tree());
+  await reply(0, 'first');
+  const old = latest.refetch;
+  let pending!: Promise<QueryResult<string>>;
+  act(() => { pending = old(); });
+  expect(calls).toHaveLength(2);
+  act(() => { page('pagehide'); });
+  expect(calls[1]!.signal.aborted).toBe(true);
+  await act(async () => { page('pageshow'); });
+  await reply(2, 'second');
+  await reply(1, 'late');
+  expect((await pending).isIdle).toBe(true);
+  expect((await old()).isIdle).toBe(true);
+  expect(calls).toHaveLength(3);
+  expect(view.container.textContent).toBe('second');
+});
+
+it('cancels a queued key and shares one request per distinct key when a page returns', async () => {
+  const view = render(
+    <MultiBackendProvider client={client} autoConnect={false} cacheOptions={{ maxConcurrent: 1 }}>
+      <Private /><Private resource="other" /><Private resource="other" />
+    </MultiBackendProvider>
+  );
+  expect(cache.getReadStats()).toMatchObject({ active: 1, queued: 1 });
+  act(() => { visibility(false); });
+  expect(cache.getReadStats()).toMatchObject({ queued: 0, cancelled: 2 });
+  await reply(0, 'discarded');
+  expect(calls).toHaveLength(1);
+  await act(async () => { visibility(true); page('focus'); page('pageshow'); });
+  await reply(1, 'A');
+  await reply(2, 'B');
+  expect(view.container.textContent).toBe('ABB');
+  expect(calls).toHaveLength(3);
+});
+
+it('keeps a pending read for the remaining enabled reader only', async () => {
+  const view = render(tree({ count: 2 }));
+  await act(async () => { view.rerender(tree({ count: 1 })); });
+  expect(calls[0]!.signal.aborted).toBe(false);
+  await act(async () => { view.rerender(tree({ enabled: false })); });
+  expect(calls[0]!.signal.aborted).toBe(true);
+  await reply(0, 'late');
+  expect(success).not.toHaveBeenCalled();
+  expect(view.container.textContent).toBe('-');
+});

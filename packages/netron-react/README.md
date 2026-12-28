@@ -48,6 +48,31 @@ The endpoint must publish the `Users` service. Keep the client stable across ren
 
 Query callbacks run for the mounted observer and its current request. Pass query cancellation signals to RPC calls. Mutations are not automatically cancelled on unmount, and local cancellation does not roll back server work.
 
+## Reads that must disappear when the page is hidden
+
+Use `useSensitiveQuery` for client-only reads such as an account summary. It is available from both the package root and `@omnitron-dev/netron-react/hooks`. Under `MultiBackendProvider`, use the pool's `invoke` and forward the abort signal.
+
+```tsx
+import { useMultiBackend, useSensitiveQuery } from '@omnitron-dev/netron-react';
+
+function Summary({ account, sessionActive }: { account: string; sessionActive: () => boolean }) {
+  const { client } = useMultiBackend();
+  const summary = useSensitiveQuery<{ label: string }>({
+    queryKey: ['accounts', 'summary', account],
+    queryFn: ({ signal }) => client.invoke('core', 'Accounts', 'summary', [account], { signal }),
+    isSessionActive: sessionActive,
+    staleTime: Infinity,
+  });
+  return <output>{summary.data?.label ?? '—'}</output>;
+}
+```
+
+The hook returns an idle result during server rendering, while disabled and while the page is hidden. On `pagehide` or a hidden `visibilitychange` it clears the mounted view synchronously, removes its private cache entries and signals cancellation. A late reply cannot repopulate them. The first visible return through `pageshow`, `visibilitychange` or focus starts one read per active provider cache and key, even with infinite freshness. Subsequent events in that same return do nothing. Focus alone on an already visible page does not trigger a refresh.
+
+Observers share the provider's concurrency budget. Sensitive results stay separate from ordinary entries with the same public key, are excluded from dehydration and expire when their last observer leaves. Use `refetch()` for a manual refresh. This hook has no polling, automatic query retries, placeholder data or mutation replay.
+
+Use a synchronous, side-effect-free `isSessionActive` guard to check current access before dispatch and at completion. Pass `enabled={false}` through the options when a view loses access. On a session or permission change, also rotate `cacheScope` or call `resetQueryScope()` as described below. Keep the key specific to the resource and all result-affecting arguments. Forward `signal` to the transport and keep sensitive values out of other state and server snapshots.
+
 ## Refreshing cached data
 
 Both providers keep cached results visible when you call `await client.invalidateQueries({ queryKey })`. The promise confirms that matching entries were marked stale. An enabled observer reads them again when it mounts or becomes enabled, even with `staleTime: Infinity`. For an immediate refresh of a mounted view, await its `refetch()` after invalidation.

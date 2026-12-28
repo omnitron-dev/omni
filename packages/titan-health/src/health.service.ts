@@ -30,9 +30,10 @@ const DEFAULT_OPTIONS: Required<Pick<HealthModuleOptions, 'timeout' | 'enableCac
 /**
  * Cache entry structure
  */
-interface CacheEntry {
-  result: HealthCheckResult;
-  expiresAt: number;
+interface CheckCache {
+  completed?: { result: HealthCheckResult; expiresAt: number };
+  report?: Promise<HealthCheckResult>;
+  reads: Map<IHealthIndicator, Promise<HealthIndicatorResult>>;
 }
 
 /**
@@ -62,7 +63,7 @@ interface CacheEntry {
 export class HealthService implements IHealthService {
   private indicators: Map<string, IHealthIndicator> = new Map();
   private options: Required<Pick<HealthModuleOptions, 'timeout' | 'enableCaching' | 'cacheTtl'>>;
-  private cache: CacheEntry | null = null;
+  private cache: CheckCache | null = null;
   private startTime: number;
   private logger?: ILogger;
 
@@ -109,15 +110,30 @@ export class HealthService implements IHealthService {
     return result;
   }
 
-  /**
-   * Run all health checks
-   */
-  async check(): Promise<HealthCheckResult> {
-    // Check cache first
-    if (this.options.enableCaching && this.cache && Date.now() < this.cache.expiresAt) {
-      return this.cache.result;
-    }
+  // An invalidation detaches the whole generation, including active reads.
+  // Existing callers still receive their result, but later callers cannot
+  // join an old probe, even if the same indicator is registered again.
+  private checkCache(): CheckCache | null {
+    if (!this.options.enableCaching || !(this.options.cacheTtl > 0)) return null;
+    return this.cache ??= { reads: new Map() };
+  }
 
+  /** Run all health checks. */
+  async check(): Promise<HealthCheckResult> {
+    const cache = this.checkCache();
+    if (!cache) return this.collect(null);
+    if (cache.completed && Date.now() < cache.completed.expiresAt) return cache.completed.result;
+    if (cache.report) return cache.report;
+
+    // Install ownership before invoking user code, which can synchronously
+    // register another indicator or invalidate the current snapshot.
+    const pending = Promise.withResolvers<HealthCheckResult>();
+    cache.report = pending.promise.finally(() => { delete cache.report; });
+    pending.resolve(this.collect(cache));
+    return cache.report;
+  }
+
+  private async collect(cache: CheckCache | null): Promise<HealthCheckResult> {
     const start = Date.now();
     const indicators: Record<string, HealthIndicatorResult> = {};
     const statuses: HealthStatus[] = [];
@@ -127,19 +143,18 @@ export class HealthService implements IHealthService {
     const results = await Promise.allSettled(
       indicatorEntries.map(async ([name, indicator]) => ({
         name,
-        result: await this.runWithTimeout(indicator),
+        result: await this.readIndicator(indicator, cache),
       }))
     );
 
     // Process results
-    for (const result of results) {
+    for (const [index, result] of results.entries()) {
       if (result.status === 'fulfilled') {
         const { name, result: indicatorResult } = result.value;
         indicators[name] = indicatorResult;
         statuses.push(indicatorResult.status);
       } else {
         // Find the indicator name from the error context
-        const index = results.indexOf(result);
         const name = indicatorEntries[index]?.[0] || 'unknown';
         indicators[name] = {
           status: 'unhealthy',
@@ -165,9 +180,8 @@ export class HealthService implements IHealthService {
       uptime: Date.now() - this.startTime,
     };
 
-    // Cache the result
-    if (this.options.enableCaching) {
-      this.cache = {
+    if (cache && cache === this.cache) {
+      cache.completed = {
         result: checkResult,
         expiresAt: Date.now() + this.options.cacheTtl,
       };
@@ -192,12 +206,26 @@ export class HealthService implements IHealthService {
       throw Errors.notFound('Health indicator', name);
     }
 
-    if (this.options.enableCaching && this.cache && Date.now() < this.cache.expiresAt) {
-      const cached = this.cache.result.indicators[name];
+    const cache = this.checkCache();
+    if (cache?.completed && Date.now() < cache.completed.expiresAt) {
+      const cached = cache.completed.result.indicators[name];
       if (cached) return cached;
     }
 
-    return this.runWithTimeout(indicator);
+    return this.readIndicator(indicator, cache);
+  }
+
+  // A targeted check may share its indicator with a report without waiting
+  // for unrelated indicators. It never populates the completed report cache.
+  private readIndicator(indicator: IHealthIndicator, cache: CheckCache | null): Promise<HealthIndicatorResult> {
+    if (!cache) return this.runWithTimeout(indicator);
+    const current = cache.reads.get(indicator);
+    if (current) return current;
+    const pending = Promise.withResolvers<HealthIndicatorResult>();
+    const read = pending.promise.finally(() => { cache.reads.delete(indicator); });
+    cache.reads.set(indicator, read);
+    pending.resolve(this.runWithTimeout(indicator));
+    return read;
   }
 
   /**
@@ -288,7 +316,7 @@ export class HealthService implements IHealthService {
    * promise-state assertion in tests can rely on a single resolve).
    */
   private async runWithTimeout(indicator: IHealthIndicator): Promise<HealthIndicatorResult> {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       const controller = new AbortController();
       let settled = false;
       const finish = (result: HealthIndicatorResult) => {
@@ -307,8 +335,16 @@ export class HealthService implements IHealthService {
         controller.abort();
       }, this.options.timeout);
 
-      indicator
-        .check(controller.signal)
+      let read: Promise<HealthIndicatorResult>;
+      try {
+        read = indicator.check(controller.signal);
+      } catch (error) {
+        // Keep the existing exception semantics for a synchronous throw.
+        clearTimeout(timer);
+        reject(error);
+        return;
+      }
+      read
         .then((result) => finish(result))
         .catch((error) => {
           finish({

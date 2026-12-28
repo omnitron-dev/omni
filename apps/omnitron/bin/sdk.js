@@ -1753,7 +1753,137 @@ function assertDistributionReceipt(root, transition, attempt, launch) {
     throw Error('The vendored start no longer names the installed SDK transition');
 }
 
-async function verifyDistributionAcceptance(root, attempt, launch, service, signal, confirmHealth) {
+// The SDK receipt remains bound to the original generations. A later local
+// update can attest their successors for status only, never for a mutation.
+function reviewedStack(stacks, target) {
+  const matches = stacks.filter(s => s.project === target.project && s.stack === target.stack);
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function runtimeChain(attempt, receipt, history) {
+  const { target, digest, generations } = attempt;
+  const initial = new Map(generations), chain = [], owners = new Set();
+  if (receipt?.phase !== 'accepted' || !initial.size || initial.size !== generations.length) return null;
+  let current = receipt;
+  for (;;) {
+    const { plan, acceptance, phase } = current;
+    const rollback = phase === 'rolled-back';
+    if (current.protocol !== 1 || plan.protocol !== 1 || plan.stackAdmissionProtocol !== 1 ||
+        plan.instance !== receipt.plan.instance || sha256(JSON.stringify(plan)) !== current.digest ||
+        !Number.isFinite(Date.parse(current.updatedAt)) ||
+        (rollback ? current.restoreAttempted !== true : phase !== 'accepted' || current.restoreAttempted) ||
+        !acceptance.ownerId || !plan.before.ownerId || owners.has(acceptance.ownerId) ||
+        acceptance.ownerId === plan.before.ownerId || !Array.isArray(plan.watches) ||
+        !isDeepStrictEqual(acceptance.watches, plan.watches)) return null;
+    owners.add(acceptance.ownerId);
+    const { before, target: build } = plan;
+    const roles = ['owner', 'backend', 'guardian'];
+    if (roles.some(role => !acceptance[role] || acceptance[role] !== (rollback ? before[role] : build.artifact)) ||
+        acceptance.console?.artifact !== (rollback ? before.console : build.artifact) ||
+        acceptance.console?.commit !== (rollback ? before.consoleCommit : build.commit)) return null;
+    const prior = reviewedStack(plan.stacks, target), after = reviewedStack(acceptance.stacks, target);
+    if (!prior || !after || prior.status !== 'running' || prior.enabled !== true ||
+        prior.infrastructureMode !== 'preserve' || prior.infrastructureReview !== digest || prior.startReview !== digest ||
+        !isDeepStrictEqual(prior.runtimeScope, attempt.launch.scope) ||
+        !isDeepStrictEqual(prior.selection, { kind: 'working-tree' }) || prior.savedSelection?.kind !== 'unreported' ||
+        !isDeepStrictEqual(after.selection, prior.selection) ||
+        [prior.apps, after.apps].some(apps => apps.length !== initial.size ||
+          new Set(apps.map(app => app.handleKey)).size !== initial.size ||
+          apps.some(app => !initial.has(app.handleKey) || !app.generation || app.health !== 'healthy' || app.release !== null)) ||
+        prior.apps.some(app => app.status !== 'online' ||
+          app.handleKey !== prior.runtimeScope.project + '/' + prior.runtimeScope.stack + '/' + app.name)) return null;
+    const previous = new Map(prior.apps.map(app => [app.handleKey, app.generation]));
+    if (after.apps.some(app => previous.get(app.handleKey) === app.generation)) return null;
+    const next = chain.at(-1);
+    if (next) {
+      const successor = next.plan.before;
+      if (Date.parse(current.updatedAt) >= Date.parse(next.updatedAt) ||
+          roles.some(role => acceptance[role] !== successor[role]) || acceptance.console.artifact !== successor.console ||
+          acceptance.console.commit !== successor.consoleCommit ||
+          !isDeepStrictEqual(new Map(after.apps.map(a => [a.handleKey, a.generation])),
+            new Map(reviewedStack(next.plan.stacks, target).apps.map(a => [a.handleKey, a.generation])))) return null;
+    }
+    chain.push(current);
+    if (prior.apps.every(a => initial.get(a.handleKey) === a.generation)) return chain;
+    const links = history.filter(r => r.acceptance?.ownerId === before.ownerId);
+    if (links.length !== 1) return null;
+    current = links[0];
+  }
+}
+
+export function acceptsRuntimeLaunch({ attempt, receipt, history, status, live }) {
+  try {
+    const { target, launch } = attempt;
+    const { execution, apps } = status;
+    const startup = execution.consoleStartup;
+    if (attempt.protocol !== 1 || attempt.mode !== 'registry' || attempt.state !== 'confirmed' ||
+        !target.workingTree || target.infrastructure !== 'preserve' || attempt.stopIntent ||
+        !runtimeChain(attempt, receipt, history) ||
+        execution.mode !== 'resident' || execution.phase !== 'active' || execution.connection?.status !== 'connected' ||
+        execution.supervision?.type !== 'independent' || execution.recovery?.status !== 'ready' ||
+        execution.owner?.id !== receipt.acceptance.ownerId || !Number.isSafeInteger(execution.epoch) || execution.epoch < 1 ||
+        !Number.isFinite(execution.observedAgeMs) || execution.observedAgeMs < 0 || execution.observedAgeMs > 5000 ||
+        startup?.state !== 'ready' || startup.required !== true || startup.review?.direction !== 'target' ||
+        startup.review.digest !== receipt.digest || live.infrastructureReview !== attempt.digest ||
+        live.health?.status !== 'healthy' ||
+        [status.build, execution.ownerBuild, execution.supervision.guardianBuild].some(build =>
+          build?.commit !== receipt.plan.target.commit || build.dirty !== false)) return false;
+    const accepted = reviewedStack(receipt.acceptance.stacks, target);
+    const generations = new Map(accepted.apps.map(a => [a.handleKey, a.generation]));
+    assertLaunchedStack(live, { ...launch, applications: new Map(launch.applications), generations });
+    const prefix = launch.scope.project + '/' + launch.scope.stack + '/';
+    const processes = apps.filter(a => a.name.startsWith(prefix));
+    const byName = new Map(processes.map(a => [a.name, a]));
+    return processes.length === generations.size && byName.size === generations.size && live.apps.every(app => {
+      const process = byName.get(app.handleKey);
+      return app.health === 'healthy' && process?.status === 'online' &&
+        [app, process].every(row => row.release == null || row.release.state === 'unreported') &&
+        (app.pid === null || Number.isSafeInteger(app.pid) && app.pid > 0) &&
+        process.pid === app.pid && process.generation === app.generation;
+    });
+  } catch { return false; }
+}
+
+async function runtimeLaunchEvidence(root, attempt, live, client, previous) {
+  const { readRuntimeUpdateReceipt } = await import('../dist/daemon/runtime-update.js');
+  const home = path.resolve(process.env.OMNITRON_HOME ?? path.join(os.homedir(), '.omnitron'));
+  const directory = path.join(home, 'runtime/local-updates');
+  const receipt = await readRuntimeUpdateReceipt(directory);
+  if (receipt?.phase !== 'accepted' || receipt.plan.instance !== home) return null;
+  const history = [];
+  if (previous) {
+    for (const digest of previous.updates.slice(0, -1)) {
+      const prior = await readRuntimeUpdateReceipt(directory, digest);
+      if (!prior) return null;
+      history.push(prior);
+    }
+  } else if (!runtimeChain(attempt, receipt, history)) {
+    for (const file of await fs.readdir(directory)) {
+      if (!/^[a-f0-9]{64}\.json$/.test(file) || file === receipt.digest + '.json') continue;
+      const prior = await readRuntimeUpdateReceipt(directory, file.slice(0, -5));
+      if (prior?.acceptance) history.push(prior);
+    }
+  }
+  const status = await client.status();
+  if (!acceptsRuntimeLaunch({ attempt, receipt, history, status, live })) return null;
+  const chain = runtimeChain(attempt, receipt, history);
+  for (const link of chain) {
+    if (await fs.realpath(reviewedStack(link.plan.stacks, attempt.target).path) !== root) return null;
+  }
+  const view = await client.getWatchStatus();
+  const generations = new Map(live.apps.map(a => [a.handleKey, a.generation]));
+  const watches = view.apps.filter(w => generations.has(w.name));
+  if (watches.length && (!view.enabled || !view.watching) ||
+      watches.some(w => w.generation !== generations.get(w.name)) ||
+      !isDeepStrictEqual(watches.map(({ name, directory }) => ({ name, directory })).sort((a, b) => a.name.localeCompare(b.name)),
+        receipt.acceptance.watches.filter(w => generations.has(w.name))) ||
+      !isDeepStrictEqual(receipt, await readRuntimeUpdateReceipt(directory))) return null;
+  return { kind: 'local-sync', ownerId: receipt.acceptance.ownerId, epoch: status.execution.epoch,
+    chainSha256: sha256(JSON.stringify(chain)),
+    updates: chain.map(r => r.digest).reverse() };
+}
+
+async function verifyDistributionAcceptance(root, attempt, launch, service, signal, confirmHealth, statusClient) {
   const { waitForStackHealth } = await import('../dist/commands/stack-readiness.js');
   const { project, stack } = attempt.target;
   const expected = attempt.distribution;
@@ -1769,14 +1899,24 @@ async function verifyDistributionAcceptance(root, attempt, launch, service, sign
   await verifyDistributionCheckout(root, expected.revision);
   await verifyDistributionCheckout(transition.source, attempt.previousRevision);
   await verifyLaunchReview(service, attempt.target, attempt.digest);
+  let evidence, original = false;
   const current = confirmHealth ? await confirmHealth() : await waitForStackHealth(async () => {
     signal?.throwIfAborted();
     const info = await service.getStack({ project, stack });
-    assertLaunchedStack(info, launch);
+    if (statusClient && info.apps.some(a => launch.generations.get(a.handleKey) !== a.generation)) {
+      const proof = await runtimeLaunchEvidence(root, attempt, info, statusClient, evidence);
+      if (original || !proof || evidence && !isDeepStrictEqual(evidence, proof))
+        throw Error('The accepted local update does not prove the current SDK generations');
+      evidence = proof;
+    } else {
+      if (evidence) throw Error('The serving generation changed during SDK inspection');
+      assertLaunchedStack(info, launch);
+      original = true;
+    }
     return info;
   }, 90_000, () => {});
   assertDistributionReceipt(root, await sdkTransitionStatus(root), attempt, launch);
-  return { current, installed };
+  return { current, installed, evidence };
 }
 
 // File selection has its own durable receipt. Only an acknowledged launch
@@ -2310,7 +2450,7 @@ async function inspectSdkBindings(projectDirectory, stack, options) {
         throw Error('No confirmed vendored SDK launch for this stack. Inspect sdk reconcile --stack ' + stack + ' --check.');
       // Reuse the read-only reconciliation path. Checking the installation
       // alone cannot prove which generations are serving these bytes.
-      const { installed, refresh } = await observeAcknowledgedLaunch(root, stack, record, false);
+      const { installed, refresh } = await observeAcknowledgedLaunch(root, stack, record, false, true);
       return { ...installed, refresh };
     }
     const consumers = await inventory(root);
@@ -2373,7 +2513,7 @@ function acknowledgedLaunch(root, stack, scope, attempt) {
   return launch;
 }
 
-async function observeAcknowledgedLaunch(root, stack, record, persist) {
+async function observeAcknowledgedLaunch(root, stack, record, persist, statusOnly = false) {
   const { attempt, scope } = record;
   const launch = acknowledgedLaunch(root, stack, scope, attempt), profile = attempt.profile;
   const transition = await sdkTransitionStatus(root);
@@ -2386,10 +2526,12 @@ async function observeAcknowledgedLaunch(root, stack, record, persist) {
     try {
       if (project !== attempt.target.project) throw Error('Vendored project registration changed');
       const service = await client.service('OmnitronProject');
-      const { current, installed } = await verifyDistributionAcceptance(root, attempt, launch, service);
+      const statusClient = statusOnly && !persist && attempt.mode === 'registry' && attempt.state === 'confirmed' ? client : undefined;
+      const { current, installed, evidence } = await verifyDistributionAcceptance(root, attempt, launch, service, undefined, undefined, statusClient);
       if ((await startAttempt(root, stack)).sha256 !== record.sha256) throw Error('The launch record changed');
       if (persist) await atomic(record.file, JSON.stringify({ ...record.attempts, [scope]: { ...attempt, state: 'confirmed' } }) + '\n', true);
-      return { installed, refresh: { stack: scope, confirmed: current.apps.map(app => app.name), inactive: [], unaffected: [], optedOut: [] } };
+      return { installed, refresh: { stack: scope, confirmed: current.apps.map(app => app.name), inactive: [], unaffected: [], optedOut: [],
+        ...(evidence && { evidence }) } };
     } finally { await client.disconnect(); }
   }
   await verifySelectedProfile(profile);

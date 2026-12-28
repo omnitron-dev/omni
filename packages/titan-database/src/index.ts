@@ -217,9 +217,9 @@ export {
 // @kysera/infra - Resilience
 // ============================================================================
 
+export { withTransactionRetry } from './transaction/retry-boundary.js';
 export {
   withRetry,
-  withTransactionRetry,
   CircuitBreaker,
   isTransientError,
   isSerializationError,

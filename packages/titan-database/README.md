@@ -42,7 +42,15 @@ record in the same transaction and test both commit and rollback.
 
 ## Transaction boundaries
 
-Enabling `retry` on `runInTransaction` allows the whole outer callback to run again. A nested transaction on a different database can commit independently before that retry. Put the outgoing operation in the first database's transactional outbox and enforce a stable operation key in the second database.
+Enabling `retry` on `runInTransaction` allows the whole callback to run again after a serialization conflict. A nested call on the same database uses a savepoint and preserves this retry policy. Use `getExecutor(db)` for reads and writes that belong to the same transaction.
+
+Starting an independent Titan transaction inside `runInTransaction` or Titan's `withTransactionRetry` blocks automatic replay of the enclosing callback. An independent commit can survive the outer rollback. The original error reaches the caller even if a custom retry predicate would accept it. A nested retry loop still controls its own attempts. Await all nested work.
+
+Titan treats an independent Kysely transaction as potentially writing, including one that only ran a query. For a separate lock-only PostgreSQL check, `withPostgresClientTransaction` with `finish: 'release-locks'` permits the enclosing retry once the client confirms rollback. A pending operation or missing commit acknowledgement blocks replay.
+
+Only the exact transaction supplied to the current retry attempt can be passed to `runWithTransaction` without blocking a retry. Sharing an adapter or connection name does not prove that identity. A savepoint in a different, inherited transaction also blocks replay.
+
+This protection covers independent calls through Titan's `runInTransaction`, `runWithTransaction`, `@AutoTransactional`, `withTransactionRetry` and `withPostgresClientTransaction`. It cannot track work performed directly on caller-owned transactions outside these helpers, direct driver or Kysera calls, external services or retries by the caller. For effects across databases, put the outgoing operation in the first database's transactional outbox and enforce a stable operation key in the second database.
 
 With a caller-supplied Kysely instance, keep logging callbacks non-throwing on both success and failure. Kysely may call a logger after the driver has committed. A logger rejecting with a retryable database code such as `40001` can make a committed operation look like a serialization failure. Disable automatic retries if these callbacks cannot preserve the driver's outcome.
 

@@ -366,7 +366,9 @@ jobs:
                 (.assertionResults | length > 0 and all(.[]; .status == "passed")))
             ' "$report"
           }
-          run_checks packages/titan-database titan-pg17 test/migration/cli-session.postgres.spec.ts
+          run_checks packages/titan-database titan-pg17 \
+            test/migration/cli-session.postgres.spec.ts \
+            test/transaction/independent-retry.postgres.spec.ts
           run_checks apps/omnitron omnitron-pg17 \
             test/integration/preserved-data-owner.test.ts \
             test/integration/preserved-migration-runner.test.ts \

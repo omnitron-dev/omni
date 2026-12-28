@@ -1,0 +1,90 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { Kysely, PostgresDialect, sql } from 'kysely';
+import { Pool } from 'pg';
+import { getExecutor, runInTransaction, withPostgresClientTransaction, withTransactionRetry } from '../../src/index.js';
+import { privatePostgres } from '../migration/private-postgres.js';
+
+const bin = process.env['TITAN_TEST_PG_BIN'];
+
+// Deliberately ignore TEST_DATABASE_URL. This suite creates a private temporary
+// cluster with no TCP listener. Two one-client pools own distinct sessions.
+describe.skipIf(!bin)('independent transaction retry boundary', () => {
+  const cluster = privatePostgres(bin!);
+  let first: Kysely<unknown>;
+  let second: Kysely<unknown>;
+  let native: Pool;
+
+  beforeAll(async () => {
+    const config = { ...await cluster.start(), max: 1, connectionTimeoutMillis: 2000 };
+    first = new Kysely({ dialect: new PostgresDialect({ pool: new Pool(config) }) });
+    native = new Pool(config);
+    second = new Kysely({ dialect: new PostgresDialect({ pool: native }) });
+    await sql`CREATE TABLE mutations (note text NOT NULL, reject_at_commit boolean NOT NULL)`.execute(first);
+    await sql`CREATE FUNCTION reject_write() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        RAISE EXCEPTION 'synthetic conflict at COMMIT' USING ERRCODE = '40001';
+      END;
+    $$`.execute(first);
+    await sql`CREATE CONSTRAINT TRIGGER defer_conflict AFTER INSERT ON mutations
+      DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.reject_at_commit)
+      EXECUTE FUNCTION reject_write()`.execute(first);
+  });
+
+  afterAll(async () => {
+    try { await Promise.all([first?.destroy(), second?.destroy()]); }
+    finally { await cluster.stop(); }
+  });
+
+  async function rows(label: string) {
+    return (await sql<{ note: string }>`SELECT note FROM mutations WHERE note = ${label}`.execute(first)).rows;
+  }
+
+  it.each(['kysely', 'savepoint', 'native'] as const)('does not replay a committed %s sibling', async kind => {
+    let calls = 0;
+    const independent = async () => runInTransaction(second, async () => {
+      await sql`INSERT INTO mutations VALUES (${kind}, false)`.execute(getExecutor(second));
+    });
+    await expect(runInTransaction(first, async () => {
+      calls++;
+      if (kind === 'native') {
+        await withPostgresClientTransaction(native, async client => {
+          await client.query('INSERT INTO mutations VALUES ($1, false)', [kind]);
+        });
+      } else if (kind === 'savepoint') {
+        await runInTransaction(first.withSchema('public'), independent);
+      } else await independent();
+      await sql`INSERT INTO mutations VALUES (${'parent-' + kind}, ${calls === 1})`.execute(getExecutor(first));
+    }, { retry: 2 })).rejects.toMatchObject({ code: '40001' });
+    expect(calls).toBe(1);
+    expect(await rows(kind)).toHaveLength(1);
+    expect(await rows('parent-' + kind)).toHaveLength(0);
+  });
+
+  it('vetoes a custom policy only in the enclosing retry scope', async () => {
+    let outer = 0, inner = 0, retries = 0;
+    await expect(withTransactionRetry(first, async tx => {
+      outer++;
+      await withTransactionRetry(second, async other => {
+        inner++;
+        await sql`INSERT INTO mutations VALUES ('nested', ${inner === 1})`.execute(other);
+      }, { maxAttempts: 2, delayMs: 0 });
+      await sql`INSERT INTO mutations VALUES ('direct', ${outer === 1})`.execute(tx);
+    }, { maxAttempts: 2, delayMs: 0, shouldRetry: () => true, onRetry: () => { retries++; } }))
+      .rejects.toMatchObject({ code: '40001' });
+    expect([outer, inner, retries]).toEqual([1, 2, 0]);
+    expect(await rows('nested')).toHaveLength(1);
+    expect(await rows('direct')).toHaveLength(0);
+  });
+
+  it('still retries a server 40001 at COMMIT for one database with a savepoint', async () => {
+    let calls = 0;
+    await runInTransaction(first, async () => {
+      calls++;
+      await runInTransaction(first.withSchema('public'), async () => {
+        await sql`INSERT INTO mutations VALUES ('safe', ${calls === 1})`.execute(getExecutor(first));
+      });
+    }, { retry: 2 });
+    expect(calls).toBe(2);
+    expect(await rows('safe')).toHaveLength(1);
+  });
+});

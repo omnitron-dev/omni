@@ -34,7 +34,7 @@ test('only the built packages runner stages signed PostgreSQL 17 in a private di
   assert.match(verify.run, /unset TEST_DATABASE_URL DATABASE_URL/);
 });
 
-test('the Unix-socket suite covers every preserved integration file and the CLI, graph and probe tests', () => {
+test('the Unix-socket suite covers preserved integrations, Titan PostgreSQL specs, the graph and probe', () => {
   const fixture = read('packages/titan-database/test/migration/private-postgres.ts');
   for (const option of ["listen_addresses = ''", 'unix_socket_permissions = 0700', '--auth-host=reject']) {
     assert.ok(fixture.includes(option), option);
@@ -43,7 +43,12 @@ test('the Unix-socket suite covers every preserved integration file and the CLI,
   const cases = readdirSync(new URL(integration, root)).filter(file => /^preserved-.*\.test\.ts$/.test(file))
     .map(file => integration + file);
   assert.ok(cases.length >= 5);
-  cases.push('packages/titan-database/test/migration/cli-session.postgres.spec.ts');
+  const titan = 'packages/titan-database/test/';
+  const specs = readdirSync(new URL(titan, root), { recursive: true })
+    .filter(file => file.endsWith('.postgres.spec.ts'));
+  assert.ok(specs.includes('migration/cli-session.postgres.spec.ts'));
+  assert.ok(specs.includes('transaction/independent-retry.postgres.spec.ts'));
+  cases.push(...specs.map(file => titan + file));
   for (const path of cases) {
     const source = read(path);
     assert.match(source, /privatePostgres\(/, path);

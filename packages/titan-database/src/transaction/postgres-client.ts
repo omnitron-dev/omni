@@ -1,4 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
+import { independentTransaction } from './retry-boundary.js';
 import type { TransactionIsolationLevel } from '../database.types.js';
 
 type Finish = 'commit' | 'release-locks';
@@ -29,7 +30,14 @@ export async function withPostgresClientTransaction<T>(
   if (isolationLevel !== undefined && !Object.hasOwn(beginSql, isolationLevel)) {
     throw new TypeError('Invalid PostgreSQL isolation level');
   }
-  const client = await pool.connect();
+  const noEffects = independentTransaction();
+  let client: PoolClient;
+  try {
+    client = await pool.connect();
+  } catch (error) {
+    noEffects?.();
+    throw error;
+  }
   let reusable = false;
   const confirm = async (command: 'BEGIN' | 'COMMIT' | 'ROLLBACK', text: string = command) => {
     const reply = await client.query(text);
@@ -46,6 +54,7 @@ export async function withPostgresClientTransaction<T>(
     } catch (error) {
       try {
         await confirm('ROLLBACK');
+        noEffects?.();
         reusable = true;
       } catch (rollbackError) {
         throw new AggregateError([error, rollbackError], 'PostgreSQL transaction and rollback failed', { cause: rollbackError });
@@ -54,6 +63,7 @@ export async function withPostgresClientTransaction<T>(
     }
     // PostgreSQL answers COMMIT with ROLLBACK after a swallowed statement error.
     await confirm(action === 'commit' ? 'COMMIT' : 'ROLLBACK');
+    if (action === 'release-locks') noEffects?.();
     reusable = true;
     return result;
   } finally {

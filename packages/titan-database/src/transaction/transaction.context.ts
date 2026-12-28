@@ -12,6 +12,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { detectDialect } from '@kysera/core';
 import { getPlugins, isKyseraExecutor, wrapTransaction } from '@kysera/executor';
 import { WithSchemaPlugin } from 'kysely';
+import { independentTransaction, joinedTransaction, withTransactionRetry } from './retry-boundary.js';
 import type { TransactionIsolationLevel } from '../database.types.js';
 import type { Transaction, Kysely } from 'kysely';
 
@@ -161,7 +162,8 @@ export interface RunInTransactionOptions {
    * (pg 40001/40P01, mysql 1213/1205, mssql 1205, SQLITE_BUSY) via
    * @kysera/infra withTransactionRetry. Number = maxAttempts (true = 3).
    * Applies only when this call STARTS the transaction — a nested call
-   * joins the outer transaction and cannot retry it in isolation.
+   * on the same database uses a savepoint. Starting an independent Titan
+   * transaction suppresses retries of the enclosing callback.
    */
   retry?: boolean | number;
 }
@@ -181,6 +183,7 @@ export async function runInTransaction<DB, T>(
     if (options?.isolationLevel !== undefined && options.isolationLevel !== existingCtx.isolationLevel) {
       throw new Error('Cannot change or certify a different isolation level inside an existing transaction');
     }
+    joinedTransaction(existingCtx.transaction);
     const { withTransaction } = await import('@kysera/dal');
     return withTransaction(existingCtx.transaction, () => transactionStorage.run({
       ...existingCtx,
@@ -215,10 +218,10 @@ export async function runInTransaction<DB, T>(
   }, fn);
 
   if (options?.retry) {
-    const { withTransactionRetry } = await import('@kysera/infra');
     const maxAttempts = typeof options.retry === 'number' ? options.retry : 3;
     return withTransactionRetry({ transaction: begin }, inContext, { maxAttempts });
   }
+  independentTransaction();
   return begin().execute(inContext);
 }
 
@@ -230,6 +233,7 @@ export async function runWithTransaction<DB, T>(
   fn: () => Promise<T>,
   options?: { name?: string; connectionName?: string; database?: Kysely<DB> }
 ): Promise<T> {
+  joinedTransaction(trx);
   const existingCtx = transactionStorage.getStore();
   let knownTransaction = existingCtx;
   while (knownTransaction && !Object.is(knownTransaction.transaction, trx)) knownTransaction = knownTransaction.parent;

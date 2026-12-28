@@ -8,6 +8,9 @@ const toolbar = '[data-lumen-copy-slot]';
 const frame = '.lumen-code-frame, .lumen-diagram-source';
 const blocks = 'pre.lumen-code-block[data-code], .lumen-doc pre, pre[data-lumen-copy]';
 const candidate = `${blocks}, ${toolbar}`;
+// In a moved subtree the qualifying .lumen-doc can be outside the search root.
+// The final candidate and exclusions are checked against the connected node in source().
+const subtree = `pre, ${toolbar}`;
 const tools = '[data-lumen-copy-host]';
 const excluded = '[data-lumen-copy="false"], [contenteditable="true"]';
 const outside = `:is(${excluded}, ${frame}, .lumen-diagram)`;
@@ -31,7 +34,10 @@ const styles = {
 
 function source(target: HTMLElement) {
   if (!target.isConnected || !target.matches(candidate) || target.closest(excluded)) return '';
-  if (target.matches(toolbar)) return target.closest(frame)?.querySelector(':scope > pre > code')?.textContent ?? '';
+  if (target.matches(toolbar)) {
+    const code = target.closest(frame)?.querySelector(':scope > pre > code');
+    return code && !code.closest(excluded) ? code.textContent ?? '' : '';
+  }
   if (target.closest(frame + ', .lumen-diagram')) return '';
   const code = target.querySelector(':scope > code');
   if (!code) return '';
@@ -47,6 +53,7 @@ export function DocumentCode(): React.ReactNode {
   useEffect(() => {
     if (typeof document === 'undefined') return undefined;
     const attached = new Map<HTMLElement, Slot>();
+    const owners = new WeakMap<Element, HTMLElement>();
     let sequence = 0;
     function sync(target: HTMLElement) {
       const previous = attached.get(target);
@@ -58,6 +65,7 @@ export function DocumentCode(): React.ReactNode {
       }
       if (previous) {
         attached.delete(target);
+        owners.delete(previous.host);
         previous.host.remove();
       }
       if (!code || target.querySelector(tools + ', .lumen-code-copy')) return Boolean(previous);
@@ -66,6 +74,7 @@ export function DocumentCode(): React.ReactNode {
       host.setAttribute('data-pagefind-ignore', '');
       if (target.matches(toolbar)) host.style.display = 'contents';
       target.prepend(host);
+      owners.set(host, target);
       attached.set(target, { host, code, key: ++sequence, toolbar: target.matches(toolbar) ? target.dataset : undefined });
       return true;
     }
@@ -74,31 +83,43 @@ export function DocumentCode(): React.ReactNode {
 
     const observer = typeof MutationObserver === 'undefined' ? undefined : new MutationObserver(records => {
       const changed = new Set<HTMLElement>();
-      let removed = false;
+      const removedHost = (node: Element) => {
+        const owner = owners.get(node);
+        if (owner) changed.add(owner);
+      };
       for (const record of records) {
         const target = record.target instanceof Element ? record.target : record.target.parentElement;
         if (target?.closest(tools)) continue;
         const parent = target?.closest('pre');
         if (parent) changed.add(parent.closest(frame)?.querySelector<HTMLElement>(toolbar) ?? parent);
-        if (record.type === 'attributes' && record.attributeName === 'data-lumen-copy')
-          target?.querySelectorAll<HTMLElement>(candidate).forEach(item => changed.add(item));
+        // Replacing a whole pre mutates its frame, not the original pre.
+        if (target?.matches(frame)) {
+          const slot = target.querySelector<HTMLElement>(toolbar);
+          if (slot) changed.add(slot);
+        }
+        if (record.type === 'attributes' && target && record.attributeName !== 'data-code') {
+          if (target instanceof HTMLElement && target.matches(toolbar)) changed.add(target);
+          target.querySelectorAll<HTMLElement>(subtree).forEach(item => changed.add(item));
+        }
         for (const node of record.addedNodes) {
           if (!(node instanceof HTMLElement)) continue;
           if (node.matches(candidate)) changed.add(node);
-          node.querySelectorAll<HTMLElement>(candidate).forEach(item => changed.add(item));
+          node.querySelectorAll<HTMLElement>(subtree).forEach(item => changed.add(item));
         }
-        if (record.removedNodes.length) removed = true;
-      }
-      if (removed) {
-        for (const [element, { host }] of attached)
-          if (!element.isConnected || host.parentElement !== element) changed.add(element);
+        // Visit only removed subtrees. A moved block may already be reattached
+        // when this batch arrives, so sync its current placement before retiring it.
+        for (const node of record.removedNodes) {
+          if (!(node instanceof Element) || !attached.size) continue;
+          removedHost(node);
+          node.querySelectorAll(tools).forEach(removedHost);
+        }
       }
       let update = false;
       for (const element of changed) if (sync(element)) update = true;
       if (update) setSlots([...attached.values()]);
     });
     observer?.observe(document.body, { childList: true, subtree: true, characterData: true,
-      attributes: true, attributeFilter: ['data-code', 'data-lumen-copy'] });
+      attributes: true, attributeFilter: ['data-code', 'data-lumen-copy', 'contenteditable'] });
     return () => {
       observer?.disconnect();
       for (const { host } of attached.values()) host.remove();

@@ -29,7 +29,9 @@ export function useToolbarState(editor: Editor): UseToolbarStateReturn {
   return useEditorState({
     editor,
     selector: (ctx) => {
-      const canRun = ctx.editor.can().chain().focus();
+      // A chain accumulates each command's result. Check history directions
+      // separately so an empty undo stack does not disable a valid redo.
+      const can = ctx.editor.can();
 
       return {
         isBold: ctx.editor.isActive('bold'),
@@ -47,8 +49,8 @@ export function useToolbarState(editor: Editor): UseToolbarStateReturn {
         isTextTransform: (value: TextTransformValue) => ctx.editor.isActive('textTransform', { textTransform: value }),
         isTextLevel: (value: TextHeadingLevel) =>
           value ? ctx.editor.isActive('heading', { level: value }) : ctx.editor.isActive('paragraph'),
-        canUndo: canRun.undo().run(),
-        canRedo: canRun.redo().run(),
+        canUndo: can.undo(),
+        canRedo: can.redo(),
       };
     },
   });

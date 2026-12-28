@@ -1,4 +1,4 @@
-import { act, cleanup, render, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useState } from 'react';
 import type { Editor as TiptapEditor } from '@tiptap/core';
@@ -10,6 +10,40 @@ const doc = (text: string) =>
   JSON.stringify({ type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text }] }] });
 
 describe('Editor value synchronization', () => {
+  it('enables Redo when the only edit has been undone, independently of Undo', async () => {
+    let engine: TiptapEditor | undefined;
+    const { getByRole } = render(
+      <TestWrapper>
+        <Editor
+          toolbar={{ items: ['undo', 'redo'] }}
+          labels={{ undo: 'Undo', redo: 'Redo' }}
+          onCreate={({ editor }) => {
+            engine = editor;
+          }}
+        />
+      </TestWrapper>
+    );
+    await waitFor(() => expect(engine).toBeDefined());
+    const undo = getByRole('button', { name: 'Undo' });
+    const redo = getByRole('button', { name: 'Redo' });
+    expect(undo).toBeDisabled();
+    expect(redo).toBeDisabled();
+    act(() => {
+      engine!.commands.insertContent('First edit');
+    });
+    expect(undo).toBeEnabled();
+    expect(redo).toBeDisabled();
+    fireEvent.click(undo);
+    expect(engine!.getText()).toBe('');
+    expect(engine!.can().redo()).toBe(true);
+    expect(undo).toBeDisabled();
+    expect(redo).toBeEnabled();
+    fireEvent.click(redo);
+    expect(engine!.getText()).toBe('First edit');
+    expect(undo).toBeEnabled();
+    expect(redo).toBeDisabled();
+  });
+
   for (const format of ['json', 'html'] as const) {
     it(`replaces non-empty ${format} values and clears without reporting a user edit`, async () => {
       const changed = vi.fn();

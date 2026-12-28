@@ -106,15 +106,16 @@ const REFERENCE_SIZE = 8;
  * Cycle-safe and depth-bounded: never throws, for any input.
  */
 export function estimateSize(value: unknown): number {
-  return estimateSizeInner(value, new WeakSet<object>(), 0);
+  return estimateSizeInner(value, undefined, 0);
 }
 
-function estimateSizeInner(value: unknown, seen: WeakSet<object>, depth: number): number {
+function estimateSizeInner(value: unknown, seen: Set<object> | undefined, depth: number): number {
   if (value === null || value === undefined) {
     return 8;
   }
 
   if (typeof value === 'object') {
+    seen ??= new Set<object>();
     if (seen.has(value)) return REFERENCE_SIZE;
     if (depth >= MAX_DEPTH) return REFERENCE_SIZE;
     seen.add(value);

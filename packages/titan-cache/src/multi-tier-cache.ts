@@ -23,13 +23,13 @@ import type {
 } from './cache.types.js';
 import { LRUCache, type LRUCacheOptions } from './lru-cache.js';
 import { LFUCache, type LFUCacheOptions } from './lfu-cache.js';
-import { L2TagIndex } from './l2-tag-index.js';
+import { L2TagIndex, type TagPublication } from './l2-tag-index.js';
 import { joinFlight } from './cache-flight.js';
 import { canPromote, type Promotion } from './promotion.js';
 
-type BufferedWrite<T> = { readonly value: T; readonly ttl: number; readonly tags?: ReadonlySet<string> };
+type BufferedWrite<T> = { readonly value: T; readonly ttl: number; readonly tags?: TagPublication };
 type TagAdmission = {
-  tags: ReadonlySet<string>;
+  tags: TagPublication;
   reserved: string[];
   local?: Set<string>;
 };
@@ -179,14 +179,16 @@ export class MemoryL2Adapter implements IL2CacheAdapter {
 /** ISO 8601 date pattern for JSON reviver */
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 
+function encodeBigInt(_key: string, value: unknown): unknown {
+  return typeof value === 'bigint' ? { __bigint: value.toString() } : value;
+}
+
 const defaultSerializer: ICacheSerializer = {
-  serialize: (value: unknown) =>
-    Buffer.from(
-      JSON.stringify(value, (_key, val) => {
-        if (typeof val === 'bigint') return { __bigint: val.toString() };
-        return val;
-      })
-    ),
+  serialize: (value: unknown) => {
+    // Scalar JSON values cannot contain a nested bigint.
+    const scalar = typeof value === 'number' || typeof value === 'string' || typeof value === 'boolean';
+    return Buffer.from(scalar ? JSON.stringify(value) : JSON.stringify(value, encodeBigInt));
+  },
   deserialize: <T>(data: Buffer | Uint8Array) =>
     JSON.parse(Buffer.from(data).toString(), (_key, val) => {
       // Restore BigInt values
@@ -219,6 +221,9 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   private accessCounts: Map<string, number> = new Map();
   private promotions?: Map<string, Promotion>;
   // Only active mutations are tracked. Readers never wait for an L2 write.
+  // A single outstanding key needs no map insertion or tombstone.
+  private activeKey?: string | undefined;
+  private activeCount = 0;
   private mutations?: Map<string, number>;
   private clearing?: Set<(key: string) => boolean>;
   /**
@@ -234,8 +239,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   private forgetTaggedLoads(tags: string[]): void {
     if (this.promotions?.size || this.accessCounts.size) {
       for (const tag of tags) {
-        const keys = this.l2TagIndex.get(tag);
-        if (keys) for (const key of keys) this.revokePromotion(key);
+        for (const key of this.tagLedger.keysFor(tag)) this.revokePromotion(key);
       }
     }
     if (!this.inflightTags || !this.inflight?.size || !tags.length) return;
@@ -248,7 +252,6 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   private l2Stats: ICacheStats;
   /** Tag-to-keys mapping for L2 (since L2 adapters don't support tags natively) */
   private readonly tagLedger = new L2TagIndex();
-  private readonly l2TagIndex = this.tagLedger.keys;
   private l1OnlyWrites = 0;
   private overflowing?: Set<string>;
   private checkingExpiry = false;
@@ -407,23 +410,32 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
   }
 
   private beginMutation(key: string): void {
-    const pending = (this.mutations ??= new Map<string, number>());
-    pending.set(key, (pending.get(key) ?? 0) + 1);
+    if (this.activeKey === key || (this.activeKey === undefined && !this.mutations?.size)) {
+      this.activeKey = key;
+      this.activeCount++;
+    } else {
+      const pending = (this.mutations ??= new Map<string, number>());
+      pending.set(key, (pending.get(key) ?? 0) + 1);
+    }
     this.revokePromotion(key);
   }
 
   private finishMutation(key: string): void {
-    const pending = this.mutations!;
-    const count = pending.get(key)!;
-    if (count === 1) pending.delete(key);
-    else pending.set(key, count - 1);
+    if (this.activeKey === key) {
+      if (--this.activeCount === 0) this.activeKey = undefined;
+    } else {
+      const pending = this.mutations!;
+      const count = pending.get(key)!;
+      if (count === 1) pending.delete(key);
+      else pending.set(key, count - 1);
+    }
     // A getOrSet started between the local change and the remote ACK can
     // finish for its original callers, but no later caller can join it.
     this.inflight?.delete(key);
   }
 
   private changing(key: string): boolean {
-    if (this.mutations?.has(key)) return true;
+    if (this.activeKey === key || this.mutations?.has(key)) return true;
     if (this.writeStrategy === 'back' && this.writeBackBuffer.has(key)) return true;
     if (this.clearing?.size) {
       for (const matches of this.clearing) if (matches(key)) return true;
@@ -523,18 +535,26 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
 
   private async store(key: string, value: T, options?: ICacheSetOptions): Promise<void> {
     this.beginMutation(key);
-    let admission: TagAdmission | undefined;
+    let reserved: TagPublication | undefined;
+    let local = false;
     try {
       const ttl = options?.ttl ?? this.defaultTtl;
       const predecessor = this.trackL2Tags && !options?.tags?.length ? this.tagLedger.current(key) : undefined;
       if (this.trackL2Tags && !options?.skipL2) {
         if (this.overflowing?.has(key)) throw Error('L2 tag overflow removal in progress');
-        if (options?.tags?.length) admission = this.reserveTags([key], options.tags);
-        if (admission?.local) await this.prepareLocalOnly(admission.local);
+        if (options?.tags?.length) {
+          const tags = this.tagLedger.snapshot(options.tags, key);
+          if (this.tagLedger.reserve(key, tags)) reserved = tags;
+          else {
+            local = true;
+            (this.overflowing ??= new Set()).add(key);
+            await this.prepareLocalOnly(new Set([key]));
+          }
+        }
       }
       await this.l1Cache.set(key, value, options);
       if (options?.skipL2) return;
-      if (admission?.local) {
+      if (local) {
         this.l1OnlyWrites++;
         return;
       }
@@ -544,7 +564,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
           await this.l2Adapter.set(this.getL2Key(key), this.serializer.serialize(value), ttl);
         } catch (err) {
           // A missing acknowledgement does not prove which version survived.
-          if (admission) this.tagLedger.publish(key, admission.tags, true);
+          if (reserved) this.tagLedger.publish(key, reserved, true);
           this.l2Stats.evictions++;
           if (process.env['NODE_ENV'] !== 'test') {
             console.warn(`[${this.name}] L2 write failed for key "${key}", L1-leads policy active:`, err);
@@ -552,22 +572,19 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
           return;
         }
       } else {
-        this.writeBackBuffer.set(key, { value, ttl, tags: admission?.tags });
+        this.writeBackBuffer.set(key, { value, ttl, tags: reserved });
       }
-      if (admission) this.tagLedger.publish(key, admission.tags, this.writeStrategy === 'back');
+      if (reserved) this.tagLedger.publish(key, reserved, this.writeStrategy === 'back');
       else if (this.writeStrategy === 'through') this.tagLedger.forgetIfUnchanged(key, predecessor);
     } finally {
-      if (admission) this.releaseTags(admission);
+      if (reserved) this.tagLedger.release(key);
+      if (local) this.overflowing!.delete(key);
       this.finishMutation(key);
     }
   }
 
-  private reserveTags(keys: Iterable<string>, input: string[]): TagAdmission {
-    const tags = new Set<string>();
-    for (const tag of input) {
-      tags.add(tag);
-      if (tags.size > this.tagLedger.limit) break;
-    }
+  private reserveTags(keys: Iterable<string>, input: string[], firstKey?: string): TagAdmission {
+    const tags = this.tagLedger.snapshot(input, firstKey);
     const admission: TagAdmission = { tags, reserved: [] };
     for (const key of keys) {
       if (this.tagLedger.reserve(key, tags)) {
@@ -589,7 +606,8 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     // No speculative eviction. L1-only writes are safe only after removing
     // any preceding shared value for these exact keys.
     for (const key of keys) {
-      if (this.mutations?.get(key) !== 1 || this.writeBackBuffer.has(key))
+      const pending = this.activeKey === key ? this.activeCount : this.mutations?.get(key);
+      if (pending !== 1 || this.writeBackBuffer.has(key))
         throw Error('L2 tag capacity reached during a pending write; finish the write and retry');
     }
     for (const key of keys) {
@@ -771,14 +789,11 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     this.forgetTaggedLoads(tags);
     // Fence the entire affected set before the first asynchronous L1 eviction.
     let l2Count = 0;
-    const keysToDelete = new Map<string, ReadonlySet<string> | undefined>();
+    const keysToDelete = new Map<string, TagPublication | undefined>();
     if (this.trackL2Tags) {
       for (const tag of tags) {
-        const keys = this.l2TagIndex.get(tag);
-        if (keys) {
-          for (const key of keys) {
-            keysToDelete.set(key, this.tagLedger.current(key));
-          }
+        for (const key of this.tagLedger.keysFor(tag)) {
+          keysToDelete.set(key, this.tagLedger.current(key));
         }
       }
     }
@@ -904,7 +919,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
     // The caller may reuse its map before the adapter responds.
     const batch = new Map(entries);
     let admission: TagAdmission | undefined;
-    let previous: Map<string, ReadonlySet<string>> | undefined;
+    let previous: Map<string, TagPublication> | undefined;
     for (const key of batch.keys()) {
       this.inflight?.delete(key);
       this.beginMutation(key);
@@ -919,7 +934,7 @@ export class MultiTierCache<T = unknown> implements IMultiTierCache<T> {
         if (this.overflowing?.size) {
           for (const key of batch.keys()) if (this.overflowing.has(key)) throw Error('L2 tag overflow removal in progress');
         }
-        if (options?.tags?.length) admission = this.reserveTags(batch.keys(), options.tags);
+        if (options?.tags?.length) admission = this.reserveTags(batch.keys(), options.tags, batch.keys().next().value);
         if (admission?.local) await this.prepareLocalOnly(admission.local);
       }
       await this.l1Cache.setMany(batch, options);

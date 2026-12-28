@@ -218,14 +218,14 @@ export function parseHttpError(status: number, body: any, headers?: Record<strin
 
   // Special handling for rate limit errors
   if (status === 429 || code === ErrorCode.TOO_MANY_REQUESTS) {
-    const retryAfter = headers?.['retry-after'] || headers?.['Retry-After'];
     const limit = headers?.['x-ratelimit-limit'] || headers?.['X-RateLimit-Limit'];
     const remaining = headers?.['x-ratelimit-remaining'] || headers?.['X-RateLimit-Remaining'];
     const reset = headers?.['x-ratelimit-reset'] || headers?.['X-RateLimit-Reset'];
 
     return new RateLimitError(message, details, {
       ...diagnostics,
-      retryAfter: retryAfter ? parseInt(retryAfter) : undefined,
+      // decodeHttpError preserves the longer of the body and header windows.
+      retryAfter: details?.retryAfter,
       limit: limit ? parseInt(limit) : undefined,
       remaining: remaining ? parseInt(remaining) : undefined,
       resetTime: reset ? new Date(parseInt(reset) * 1000) : undefined,

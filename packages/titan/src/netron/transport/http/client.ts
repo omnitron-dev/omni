@@ -115,7 +115,14 @@ export class HttpTransportClient {
 
     const response = await this.sendRequest(message);
 
-    if (!response.success) throw parseHttpError(500, response);
+    // Only local failures reach here. They have no HTTP response status.
+    if (!response.success) {
+      throw new TitanError({
+        code: response.error?.code === getErrorName(ErrorCode.REQUEST_TIMEOUT)
+          ? ErrorCode.REQUEST_TIMEOUT : ErrorCode.INTERNAL_ERROR,
+        message: response.error?.message ?? 'HTTP request failed',
+      });
+    }
 
     return response.data;
   }
@@ -143,20 +150,19 @@ export class HttpTransportClient {
         signal: AbortSignal.any([controller.signal, this.lifetime.signal]),
       });
 
-
-      if (!response.ok) {
-        const headers: Record<string, string> = {};
-        response.headers.forEach((value, key) => { headers[key] = value; });
-        let body: unknown;
-        try { body = await response.json(); }
-        catch (error) {
-          if (error instanceof Error && error.name === 'AbortError') throw error;
-          body = { message: `HTTP ${response.status}: ${response.statusText}` };
-        }
-        throw parseHttpError(response.status, body, headers);
+      let body: unknown;
+      try {
+        const reply: HttpResponseMessage = await response.json();
+        if (response.ok && reply?.success) return reply;
+        body = reply;
+      } catch (error) {
+        if (response.ok || (error instanceof Error && error.name === 'AbortError')) throw error;
+        body = { message: `HTTP ${response.status}: ${response.statusText}` };
       }
 
-      return await response.json();
+      const headers: Record<string, string> = {};
+      response.headers.forEach((value, key) => { headers[key] = value; });
+      throw parseHttpError(response.status, body, headers);
     } catch (error: unknown) {
       if (this.lifetime.signal.aborted) throw NetronErrors.connectionClosed('http', 'HTTP client closed');
       if (error instanceof TitanError) throw error;

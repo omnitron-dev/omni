@@ -15,8 +15,8 @@
  */
 
 import { EventEmitter } from '@omnitron-dev/eventemitter';
-import { TitanError, ErrorCode } from '@omnitron-dev/netron-protocol';
-import type { HttpCoreLogger } from './logger.js';
+import { TitanError, ErrorCode, parseRetryAfterMs, retryDelayFloorMs } from '@omnitron-dev/netron-protocol';
+import { observe, type HttpCoreLogger } from './logger.js';
 
 /**
  * Retry options
@@ -93,21 +93,23 @@ export class RetryManager extends EventEmitter {
     totalAttempts: 0,
     successfulRetries: 0,
     failedRetries: 0,
-    retryDelays: [] as number[],
+    delaySum: 0,
+    delayCount: 0,
   };
+
+  // A response or a delayed retry from an older circuit must not decide recovery.
+  private circuitRevision = 0;
+  private probeActive = false;
 
   // Circuit breaker state
   private circuitBreaker?: {
     state: 'closed' | 'open' | 'half-open';
-    failures: number;
+    failureTimes: number[];
+    nextFailure: number;
     successes: number;
-    lastFailureTime: number;
     nextAttemptTime: number;
     options: CircuitBreakerOptions;
   };
-
-  // Store Retry-After header delay
-  private retryAfterDelay?: number;
 
   constructor(
     private options: {
@@ -127,11 +129,11 @@ export class RetryManager extends EventEmitter {
     if (options.circuitBreaker) {
       this.circuitBreaker = {
         state: 'closed',
-        failures: 0,
+        failureTimes: [],
+        nextFailure: 0,
         successes: 0,
-        lastFailureTime: 0,
         nextAttemptTime: 0,
-        options: options.circuitBreaker,
+        options: { ...options.circuitBreaker },
       };
     }
   }
@@ -140,34 +142,39 @@ export class RetryManager extends EventEmitter {
    * Execute function with retry logic
    */
   async execute<T>(fn: () => Promise<T>, options: RetryOptions): Promise<T> {
-    // Merge with default options
+    if (!Number.isSafeInteger(options.attempts) || options.attempts < 0) {
+      throw new RangeError('Retry attempts must be a non-negative safe integer');
+    }
+    // Caller-owned options can be reused or changed while a request is pending.
+    const idempotent = (options.idempotent ?? this.options.defaultOptions?.idempotent) === true;
     const retryOptions: Required<RetryOptions> = {
       attempts: options.attempts,
       backoff: options.backoff || this.options.defaultOptions?.backoff || 'exponential',
-      initialDelay: options.initialDelay || this.options.defaultOptions?.initialDelay || 1000,
-      maxDelay: options.maxDelay || this.options.defaultOptions?.maxDelay || 30000,
+      initialDelay: options.initialDelay ?? this.options.defaultOptions?.initialDelay ?? 1000,
+      maxDelay: options.maxDelay ?? this.options.defaultOptions?.maxDelay ?? 30000,
       jitter: options.jitter ?? this.options.defaultOptions?.jitter ?? 0.1,
       // NB-5: a CUSTOM shouldRetry bypasses the idempotency gate (caller owns the
       // decision); the default gate consults `idempotent` for ambiguous failures.
       shouldRetry:
         options.shouldRetry ||
         this.options.defaultOptions?.shouldRetry ||
-        ((error: any, attempt: number) =>
-          this.defaultShouldRetry(
-            error,
-            attempt,
-            options.idempotent ?? this.options.defaultOptions?.idempotent ?? false
-          )),
+        ((error: any, attempt: number) => this.defaultShouldRetry(error, attempt, idempotent)),
       onRetry: options.onRetry || this.options.defaultOptions?.onRetry || (() => {}),
-      attemptTimeout: options.attemptTimeout || this.options.defaultOptions?.attemptTimeout || 0,
+      attemptTimeout: options.attemptTimeout ?? this.options.defaultOptions?.attemptTimeout ?? 0,
       factor: options.factor || this.options.defaultOptions?.factor || 2,
-      idempotent: options.idempotent ?? this.options.defaultOptions?.idempotent ?? false,
+      idempotent,
     };
+
+    const { initialDelay, maxDelay, attemptTimeout } = retryOptions;
+    if (![initialDelay, maxDelay, attemptTimeout].every(Number.isFinite) ||
+        initialDelay < 0 || maxDelay < 0 || attemptTimeout > 2_147_483_647) {
+      throw new RangeError('Invalid retry timer duration');
+    }
 
     // Check circuit breaker
     if (this.circuitBreaker) {
       this.checkCircuitBreaker();
-      if (this.circuitBreaker.state === 'open') {
+      if (this.circuitBreaker.state === 'open' || this.probeActive) {
         throw new TitanError({
           code: ErrorCode.SERVICE_UNAVAILABLE,
           message: 'Circuit breaker is open',
@@ -178,11 +185,24 @@ export class RetryManager extends EventEmitter {
       }
     }
 
+    const revision = this.circuitRevision;
+    const probe = this.circuitBreaker?.state === 'half-open';
+    if (probe) this.probeActive = true;
+    try {
+      return await this.attempt(fn, retryOptions, revision);
+    } finally {
+      if (probe && revision === this.circuitRevision) this.probeActive = false;
+    }
+  }
+
+  private async attempt<T>(fn: () => Promise<T>, retryOptions: Required<RetryOptions>, revision: number): Promise<T> {
     let lastError: any;
     let delay = retryOptions.initialDelay;
 
     // attempts = number of retries, so we try initial + retries
     for (let attempt = 0; attempt <= retryOptions.attempts; attempt++) {
+      if (revision !== this.circuitRevision) throw lastError;
+      let result: T;
       try {
         if (this.options.debug || this.options.logger) {
           const data = { attempt: attempt + 1, maxAttempts: retryOptions.attempts + 1 };
@@ -190,31 +210,22 @@ export class RetryManager extends EventEmitter {
         }
 
         // Execute with timeout if specified
-        const result = await this.executeWithTimeout(fn, retryOptions.attemptTimeout);
-
-        // Record success
-        if (attempt > 0) {
-          this.stats.successfulRetries++;
-          this.emit('retry-success', { attempt, delay });
-        }
-
-        // Update circuit breaker on success
-        if (this.circuitBreaker) {
-          this.onCircuitBreakerSuccess();
-        }
-
-        return result;
+        result = await this.executeWithTimeout(fn, retryOptions.attemptTimeout);
       } catch (error: any) {
         lastError = error;
         this.stats.totalAttempts++;
 
         // Check if we should retry
+        // Cancellation ends the operation, regardless of idempotency. Do not
+        // count a caller stopping work as a failure of the remote service.
+        if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') throw error;
+        if (revision !== this.circuitRevision) throw error;
         const shouldRetry = await retryOptions.shouldRetry(error, attempt);
+        if (revision !== this.circuitRevision) throw error;
 
         if (!shouldRetry) {
           if (this.options.debug || this.options.logger) {
-            const data = { err: error };
-            this.debugLog('Error not retryable', data, { error: error.message });
+            this.debugLog('Error not retryable', { attempt: attempt + 1 });
           }
           this.stats.failedRetries++;
           this.updateCircuitBreakerOnFailure();
@@ -222,31 +233,30 @@ export class RetryManager extends EventEmitter {
         }
 
         if (attempt < retryOptions.attempts) {
-          // Use Retry-After delay if set, otherwise calculate with jitter
-          let actualDelay: number;
-
-          if (this.retryAfterDelay !== undefined) {
-            actualDelay = this.retryAfterDelay;
-            this.options.logger?.debug({ delayMs: actualDelay }, 'Using Retry-After delay');
-            // Clear the retry-after delay after using it
-            this.retryAfterDelay = undefined;
-          } else {
-            actualDelay = this.addJitter(delay, retryOptions.jitter);
+          // Many executions share this manager. A retry window belongs to
+          // this response alone, even if shouldRetry awaited another operation.
+          const window = this.retryWindow(error);
+          const backoff = Math.min(retryOptions.maxDelay, this.addJitter(delay, retryOptions.jitter));
+          const actualDelay = Math.max(window, backoff);
+          if (window > retryOptions.maxDelay || !Number.isFinite(actualDelay) || actualDelay > 2_147_483_647) {
+            // Native timers can turn overflow into a nearly immediate retry.
+            this.stats.failedRetries++;
+            this.updateCircuitBreakerOnFailure();
+            throw error;
           }
-
-          this.stats.retryDelays.push(actualDelay);
+          this.stats.delaySum += actualDelay;
+          this.stats.delayCount++;
           if (this.options.debug || this.options.logger) {
-            const data = { attempt: attempt + 1, delayMs: actualDelay, error: error.message };
-            this.debugLog('Attempt failed, retrying', { ...data, err: error }, data);
+            this.debugLog('Attempt failed, retrying', { attempt: attempt + 1, delayMs: actualDelay });
           }
 
           // Call retry callback
-          retryOptions.onRetry(attempt + 1, error);
+          observe(() => retryOptions.onRetry(attempt + 1, error));
 
           // Emit retry event
-          this.emit('retry', {
+          this.notify('retry', {
             attempt: attempt + 1,
-            error: error.message,
+            error: error?.message,
             delay: actualDelay,
           });
 
@@ -254,7 +264,7 @@ export class RetryManager extends EventEmitter {
           await this.delay(actualDelay);
 
           // Calculate next delay based on backoff strategy (only if not using Retry-After)
-          if (this.retryAfterDelay === undefined) {
+          if (!window) {
             delay = this.calculateNextDelay(
               delay,
               retryOptions.backoff,
@@ -272,12 +282,21 @@ export class RetryManager extends EventEmitter {
             this.debugLog('Max retry attempts exceeded', data);
           }
 
-          this.emit('retry-exhausted', {
+          this.notify('retry-exhausted', {
             attempts: retryOptions.attempts + 1,
-            error: error.message,
+            error: error?.message,
           });
         }
+        continue;
       }
+
+      // A failure in a success observer must never replay a committed call.
+      if (revision === this.circuitRevision) this.onCircuitBreakerSuccess();
+      if (attempt > 0) {
+        this.stats.successfulRetries++;
+        this.notify('retry-success', { attempt, delay });
+      }
+      return result;
     }
 
     throw lastError;
@@ -291,19 +310,20 @@ export class RetryManager extends EventEmitter {
       return fn();
     }
 
-    return Promise.race([
-      fn(),
-      new Promise<never>((_, reject) => {
-        setTimeout(() => {
-          reject(
-            new TitanError({
-              code: ErrorCode.REQUEST_TIMEOUT,
-              message: `Request timeout after ${timeout}ms`,
-            })
-          );
-        }, timeout);
-      }),
-    ]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        fn(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new TitanError({
+            code: ErrorCode.REQUEST_TIMEOUT,
+            message: `Request timeout after ${timeout}ms`,
+          })), timeout);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 
   /**
@@ -315,8 +335,17 @@ export class RetryManager extends EventEmitter {
       return false;
     }
 
-    // NB-5: connection NEVER established → the request provably did not reach the
-    // server, so retrying is safe even for a non-idempotent call.
+    if (error == null) return false;
+    // The transport status wins over a decoded body code, including one
+    // nested in a successful HTTP batch. Only a wire 429 rules out a write.
+    const status = error.responseStatus ?? error.status;
+    if (status !== undefined) {
+      if (status === 429) return true;
+      if (status >= 500 || status === 408) return idempotent;
+      if (!idempotent || (status >= 400 && status < 500)) return false;
+    }
+
+    // NB-5: the connection was never established, so even a write can retry.
     if (error.code === 'ECONNREFUSED' || error.code === 'ENOTFOUND' || error.code === 'ENETUNREACH') {
       return true;
     }
@@ -328,33 +357,11 @@ export class RetryManager extends EventEmitter {
       return idempotent;
     }
 
-    // HTTP status-based retry logic
-    if (error.status) {
-      // 429 (Rate Limit): server REJECTED the request WITHOUT processing it and
-      // explicitly asks us to retry — safe regardless of idempotency.
-      if (error.status === 429) {
-        this.extractRetryAfter(error);
-        return true;
-      }
-
-      // 5xx / 408: the server may have partially processed the request
-      // (ambiguous) — retry only when idempotent (NB-5).
-      if (error.status >= 500 || error.status === 408) {
-        return idempotent;
-      }
-
-      // Other 4xx are deterministic client errors — never retry.
-      if (error.status >= 400 && error.status < 500) {
-        return false;
-      }
-    }
-
     // TitanError-based retry logic
     if (error instanceof TitanError) {
       switch (error.code) {
         case ErrorCode.TOO_MANY_REQUESTS:
           // Explicit rate-limit retry invitation — safe regardless of idempotency.
-          this.extractRetryAfter(error);
           return true;
         case ErrorCode.INVALID_ARGUMENT:
         case ErrorCode.NOT_FOUND:
@@ -377,47 +384,14 @@ export class RetryManager extends EventEmitter {
     return idempotent;
   }
 
-  /**
-   * Extract Retry-After header from error
-   */
-  private extractRetryAfter(error: any): void {
-    // Clear previous value
-    this.retryAfterDelay = undefined;
-
-    // Check for Retry-After in headers
-    const retryAfter = error.headers?.['retry-after'] || error.headers?.['Retry-After'];
-
-    if (retryAfter) {
-      // Parse Retry-After (can be seconds or HTTP date)
-      const retryAfterNumber = Number(retryAfter);
-
-      if (!Number.isNaN(retryAfterNumber)) {
-        // It's a number (seconds)
-        this.retryAfterDelay = retryAfterNumber * 1000;
-        this.options.logger?.debug({ retryAfterSeconds: retryAfterNumber }, 'Retry-After header (seconds)');
-      } else {
-        // It's an HTTP date
-        try {
-          const retryAfterDate = new Date(retryAfter);
-          const delayMs = retryAfterDate.getTime() - Date.now();
-
-          if (delayMs > 0) {
-            this.retryAfterDelay = delayMs;
-            this.options.logger?.debug({ retryAfter, delayMs }, 'Retry-After header (date)');
-          }
-        } catch (err) {
-          this.options.logger?.warn({ retryAfter, err }, 'Failed to parse Retry-After header');
-        }
-      }
-    }
-
-    // Also check TitanError details for retryAfter
-    if (error instanceof TitanError && error.details?.retryAfter) {
-      const errorRetryAfter = error.details.retryAfter;
-
-      if (typeof errorRetryAfter === 'number') {
-        this.retryAfterDelay = errorRetryAfter;
-      }
+  private retryWindow(error: any): number {
+    const floor = retryDelayFloorMs(error);
+    try {
+      const headers = error?.headers;
+      const raw = headers?.['retry-after'] ?? headers?.['Retry-After'] ?? headers?.get?.('retry-after');
+      return Math.max(floor, parseRetryAfterMs(raw) ?? 0);
+    } catch {
+      return Infinity;
     }
   }
 
@@ -462,34 +436,24 @@ export class RetryManager extends EventEmitter {
     return Math.max(0, Math.round(jittered));
   }
 
-  /**
-   * Environment-neutral debug fallback used when no logger is injected.
-   */
-  /**
-   * One debug line, through whichever sink exists.
-   *
-   * Eight call sites wrote this as `logger ? logger.debug(obj, msg) :
-   * fallbackLog(msg, obj)` — a ternary used as a statement, with the two
-   * arguments in opposite orders on each side, and in two places a DIFFERENT
-   * payload for the two sinks. Saying it once removes the chance of the two
-   * branches drifting apart, which two of them already had.
-   *
-   * `fallbackPayload` exists only for the sites that deliberately gave the
-   * console a smaller object than the structured logger.
-   */
-  private debugLog(message: string, data?: object, fallbackPayload?: object): void {
-    if (this.options.logger) {
-      this.options.logger.debug(data ?? {}, message);
-      return;
-    }
-    this.fallbackLog(message, fallbackPayload ?? data);
+  private debugLog(message: string, data: object = {}): void {
+    const { logger, debug } = this.options;
+    if (logger) observe(() => logger.debug(data, message));
+    else if (debug) observe(() => console.log(message, data));
   }
 
-  private fallbackLog(message: string, data?: object): void {
-    if (this.options.debug) {
-       
-      console.log(message, data ?? '');
+  // Run listeners synchronously with their original context, but isolate
+  // each one so an error cannot silence the remaining observers.
+  private notify(event: string, ...args: unknown[]): void {
+    for (const { fn, context, once } of this.deliveryListeners(event)) {
+      if (once) this.removeListener(event, fn);
+      observe(() => fn.apply(context, args));
     }
+  }
+
+  private advanceCircuit(): void {
+    this.probeActive = false;
+    this.circuitRevision++;
   }
 
   /**
@@ -511,15 +475,10 @@ export class RetryManager extends EventEmitter {
     if (this.circuitBreaker.state === 'open' && now >= this.circuitBreaker.nextAttemptTime) {
       this.circuitBreaker.state = 'half-open';
       this.circuitBreaker.successes = 0;
-      this.emit('circuit-breaker-half-open');
+      this.notify('circuit-breaker-half-open');
       if (this.options.debug || this.options.logger) {
         this.debugLog('CircuitBreaker transitioned to HALF-OPEN');
       }
-    }
-
-    // Clean up old failures outside the window
-    if (now - this.circuitBreaker.lastFailureTime > this.circuitBreaker.options.windowTime) {
-      this.circuitBreaker.failures = 0;
     }
   }
 
@@ -534,10 +493,12 @@ export class RetryManager extends EventEmitter {
 
       const threshold = this.circuitBreaker.options.successThreshold || 3;
       if (this.circuitBreaker.successes >= threshold) {
+        this.advanceCircuit();
         this.circuitBreaker.state = 'closed';
-        this.circuitBreaker.failures = 0;
+        this.circuitBreaker.failureTimes.length = 0;
+        this.circuitBreaker.nextFailure = 0;
         this.circuitBreaker.successes = 0;
-        this.emit('circuit-breaker-closed');
+        this.notify('circuit-breaker-closed');
         if (this.options.debug || this.options.logger) {
           this.debugLog('CircuitBreaker transitioned to CLOSED');
         }
@@ -549,45 +510,36 @@ export class RetryManager extends EventEmitter {
    * Update circuit breaker on failure
    */
   private updateCircuitBreakerOnFailure(): void {
-    if (!this.circuitBreaker) return;
+    const circuit = this.circuitBreaker;
+    if (!circuit || circuit.state === 'open') return;
 
     const now = Date.now();
-    this.circuitBreaker.failures++;
-    this.circuitBreaker.lastFailureTime = now;
-
-    // If in half-open state, go back to open (check this first)
-    if (this.circuitBreaker.state === 'half-open') {
-      this.circuitBreaker.state = 'open';
-      this.circuitBreaker.nextAttemptTime = now + this.circuitBreaker.options.cooldownTime;
-      this.emit('circuit-breaker-open', { nextAttemptTime: this.circuitBreaker.nextAttemptTime });
-      if (this.options.debug || this.options.logger) {
-        this.debugLog('CircuitBreaker transitioned back to OPEN from HALF-OPEN');
-      }
-      return; // Early return to avoid duplicate processing
+    const { threshold, windowTime, cooldownTime } = circuit.options;
+    const probe = circuit.state === 'half-open';
+    if (!probe) {
+      // The most recent threshold failures fit in this rolling window iff
+      // the oldest one is still in it. Count at settlement, even for requests
+      // which started inside the window but ran longer than windowTime.
+      if (!Number.isFinite(threshold)) return;
+      const size = Math.max(1, Math.ceil(threshold));
+      circuit.failureTimes[circuit.nextFailure] = now;
+      circuit.nextFailure = (circuit.nextFailure + 1) % size;
+      const oldest = circuit.failureTimes[circuit.nextFailure];
+      if (oldest === undefined || now - oldest > windowTime) return;
     }
 
-    // Check if we should open the circuit from closed state
-    if (
-      this.circuitBreaker.state === 'closed' &&
-      this.circuitBreaker.failures >= this.circuitBreaker.options.threshold
-    ) {
-      this.circuitBreaker.state = 'open';
-      this.circuitBreaker.nextAttemptTime = now + this.circuitBreaker.options.cooldownTime;
-      this.emit('circuit-breaker-open', { nextAttemptTime: this.circuitBreaker.nextAttemptTime });
-      if (this.options.debug || this.options.logger) {
-        this.debugLog('CircuitBreaker transitioned to OPEN');
-      }
-    }
+    this.advanceCircuit();
+    circuit.state = 'open';
+    circuit.nextAttemptTime = now + cooldownTime;
+    this.notify('circuit-breaker-open', { nextAttemptTime: circuit.nextAttemptTime });
+    this.debugLog(probe ? 'CircuitBreaker transitioned back to OPEN from HALF-OPEN' : 'CircuitBreaker transitioned to OPEN');
   }
 
   /**
    * Get retry statistics
    */
   getStats(): RetryStats {
-    const avgRetryDelay =
-      this.stats.retryDelays.length > 0
-        ? this.stats.retryDelays.reduce((a, b) => a + b, 0) / this.stats.retryDelays.length
-        : 0;
+    const avgRetryDelay = this.stats.delayCount ? this.stats.delaySum / this.stats.delayCount : 0;
 
     return {
       totalAttempts: this.stats.totalAttempts,
@@ -606,18 +558,20 @@ export class RetryManager extends EventEmitter {
       totalAttempts: 0,
       successfulRetries: 0,
       failedRetries: 0,
-      retryDelays: [],
+      delaySum: 0,
+      delayCount: 0,
     };
 
     if (this.circuitBreaker) {
+      this.advanceCircuit();
       this.circuitBreaker.state = 'closed';
-      this.circuitBreaker.failures = 0;
+      this.circuitBreaker.failureTimes.length = 0;
+      this.circuitBreaker.nextFailure = 0;
       this.circuitBreaker.successes = 0;
-      this.circuitBreaker.lastFailureTime = 0;
       this.circuitBreaker.nextAttemptTime = 0;
     }
 
-    this.emit('stats-reset');
+    this.notify('stats-reset');
   }
 
   /**
@@ -633,10 +587,11 @@ export class RetryManager extends EventEmitter {
   tripCircuitBreaker(): void {
     if (!this.circuitBreaker) return;
 
+    this.advanceCircuit();
     this.circuitBreaker.state = 'open';
     this.circuitBreaker.nextAttemptTime = Date.now() + this.circuitBreaker.options.cooldownTime;
-    this.emit('circuit-breaker-tripped');
-    this.options.logger?.debug({}, 'CircuitBreaker manually tripped to OPEN');
+    this.notify('circuit-breaker-tripped');
+    this.debugLog('CircuitBreaker manually tripped to OPEN');
   }
 
   /**
@@ -645,12 +600,13 @@ export class RetryManager extends EventEmitter {
   resetCircuitBreaker(): void {
     if (!this.circuitBreaker) return;
 
+    this.advanceCircuit();
     this.circuitBreaker.state = 'closed';
-    this.circuitBreaker.failures = 0;
+    this.circuitBreaker.failureTimes.length = 0;
+    this.circuitBreaker.nextFailure = 0;
     this.circuitBreaker.successes = 0;
-    this.circuitBreaker.lastFailureTime = 0;
     this.circuitBreaker.nextAttemptTime = 0;
-    this.emit('circuit-breaker-reset');
-    this.options.logger?.debug({}, 'CircuitBreaker manually reset to CLOSED');
+    this.notify('circuit-breaker-reset');
+    this.debugLog('CircuitBreaker manually reset to CLOSED');
   }
 }

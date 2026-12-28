@@ -458,7 +458,7 @@ export function isRateLimitError(error: unknown): boolean {
 }
 
 const statusPaths = [
-  ['status'], ['statusCode'], ['httpStatus'], ['response', 'status'], ['code'],
+  ['responseStatus'], ['status'], ['statusCode'], ['httpStatus'], ['response', 'status'], ['code'],
   ['details', 'code'], ['data', 'code'], ['details', 'error', 'code'], ['data', 'error', 'code'],
 ] as const;
 

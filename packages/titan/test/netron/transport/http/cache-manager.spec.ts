@@ -443,11 +443,12 @@ describe('HttpCacheManager', () => {
 
       // Cache miss - should log
       await cache.get('debug-key', fetcher, { maxAge: 1000 });
-      expectLoggedMsg(logSpy, '[Cache] MISS: debug-key');
+      expect(logSpy).toHaveBeenCalledWith('[Cache] MISS');
 
       // Cache hit - should log
       await cache.get('debug-key', fetcher, { maxAge: 1000 });
-      expectLoggedMsg(logSpy, '[Cache] HIT: debug-key');
+      expect(logSpy).toHaveBeenCalledWith('[Cache] HIT');
+      expect(JSON.stringify(logSpy.mock.calls)).not.toContain('debug-key');
 
       logSpy.mockRestore();
       cache.clear();
@@ -470,7 +471,8 @@ describe('HttpCacheManager', () => {
 
       // Access stale cache
       await cache.get('stale-key', fetcher, { maxAge: 50, staleWhileRevalidate: 100 });
-      expectLoggedMsg(logSpy, '[Cache] STALE: stale-key');
+      expect(logSpy).toHaveBeenCalledWith('[Cache] STALE');
+      expect(JSON.stringify(logSpy.mock.calls)).not.toContain('stale-key');
 
       logSpy.mockRestore();
       cache.clear();
@@ -689,7 +691,8 @@ describe('HttpCacheManager', () => {
       await cacheManager.get('key2', fetcher, { maxAge: 1000 });
       await cacheManager.get('key3', fetcher, { maxAge: 1000 }); // Should evict key1
 
-      expectLoggedMsg(logSpy, '[Cache] EVICTED:');
+      expect(logSpy).toHaveBeenCalledWith('[Cache] EVICTED');
+      expect(JSON.stringify(logSpy.mock.calls)).not.toContain('key1');
 
       logSpy.mockRestore();
     });

@@ -12,6 +12,7 @@
 
 import { HttpCacheManager, type CacheOptions } from './cache-manager.js';
 import { RetryManager, type RetryOptions } from './retry-manager.js';
+import { observe } from './logger.js';
 import type {
   HttpRequestContext,
   HttpRequestHints,
@@ -68,6 +69,13 @@ export interface QueryOptions {
   metrics?: (timing: { duration: number; cacheHit?: boolean }) => void;
 }
 
+interface SharedOperation {
+  promise: Promise<unknown>;
+  readers: Set<AbortSignal>;
+  canContinue: () => boolean;
+  ownsEntry?: () => boolean;
+}
+
 /**
  * Query builder for chainable API
  */
@@ -77,11 +85,14 @@ export class QueryBuilder<TService = any, TMethod extends keyof TService = keyof
   private methodInput?: any;
   private abortController: AbortController;
 
-  // Shared deduplication map across all QueryBuilder instances
-  private static inFlightRequests = new Map<string, Promise<any>>();
-
-  // Background refetch intervals
-  private static backgroundIntervals = new Map<string, ReturnType<typeof setInterval>>();
+  // Only raw operations may be shared. Transforms, validation, metrics and
+  // fallback are caller-specific, even when the caller chose an identical key.
+  private static readonly flights = new WeakMap<
+    IHttpRequestExecutor,
+    WeakMap<object, Map<string, SharedOperation>>
+  >();
+  private static readonly jobs = new WeakMap<HttpCacheManager, Map<string, () => void>>();
+  private static readonly activeJobs = new Set<() => void>();
 
   constructor(
     private transport: IHttpRequestExecutor,
@@ -161,6 +172,9 @@ export class QueryBuilder<TService = any, TMethod extends keyof TService = keyof
    * Configure background refetch
    */
   background(interval: number): this {
+    if (!Number.isInteger(interval) || interval < 0 || interval > 2_147_483_647) {
+      throw new RangeError('Background interval must be a valid timer duration in milliseconds');
+    }
     this.options.backgroundRefetch = interval;
     return this;
   }
@@ -228,41 +242,118 @@ export class QueryBuilder<TService = any, TMethod extends keyof TService = keyof
       throw Errors.badRequest('Method name not specified');
     }
 
-    // Check for deduplication
-    const dedupeKey = this.options.dedupeKey || (this.options.cache ? this.getCacheKey() : undefined);
+    if (this.options.optimisticUpdate && this.options.backgroundRefetch) {
+      throw Errors.badRequest('An optimistic write cannot run as a background refresh');
+    }
 
-    if (dedupeKey) {
-      const inFlight = QueryBuilder.inFlightRequests.get(dedupeKey);
-      if (inFlight) {
-        // Request already in flight, return the existing promise
-        return inFlight;
+    // Fluent builders may be reused. Later changes must not retarget an
+    // already dispatched retry, optimistic operation or refresh.
+    const call = new QueryBuilder<TService, TMethod>(
+      this.transport, this.serviceName, this.cacheManager, this.retryManager
+    );
+    call.methodName = this.methodName;
+    const { cache, retry, backgroundRefetch } = this.options;
+    // Snapshot replayable payloads before handing control to user callbacks.
+    // One-shot RPCs can still use transport-specific, non-cloneable inputs.
+    call.methodInput = (retry?.attempts || backgroundRefetch) && typeof this.methodInput === 'object'
+      ? structuredClone(this.methodInput) : this.methodInput;
+    call.options = {
+      ...this.options,
+      cache: cache && { ...cache, tags: cache.tags?.slice() },
+      retry: retry && { ...retry },
+      invalidateTags: this.options.invalidateTags?.slice(),
+    };
+    if (call.options.cache && !call.options.optimisticUpdate && call.options.invalidateTags?.length) {
+      call.options.cache.tags = [...new Set([...(cache?.tags ?? []), ...call.options.invalidateTags])];
+    }
+    call.abortController = this.abortController;
+    return call.executeInternal();
+  }
+
+  private fetch(canContinue?: () => boolean): Promise<unknown> {
+    const { retry, cache, optimisticUpdate, invalidateTags } = this.options;
+    const manager = this.cacheManager;
+    const scope = manager?.scope;
+    // A coalesced request belongs to all its readers, not its first caller.
+    const invoke = () => {
+      if (manager?.scope !== scope || (canContinue ? !canContinue() : this.abortController.signal.aborted)) {
+        throw new DOMException('Query cancelled', 'AbortError');
       }
+      return this.executeRequest();
+    };
+    const result = retry && this.retryManager ? this.retryManager.execute(invoke, retry) : invoke();
+    if (!manager || !invalidateTags?.length || (cache && !optimisticUpdate)) return result;
+    // Invalidate once per acknowledged operation even if its caller has
+    // detached. A late reply cannot invalidate another session's views.
+    return result.then(data => {
+      if (manager.scope === scope) observe(() => manager.invalidate(invalidateTags));
+      return data;
+    });
+  }
+
+  private sharedOperation(key: string, optimistic = false): SharedOperation {
+    const scope = this.cacheManager?.scope ?? this.transport;
+    let scopes = QueryBuilder.flights.get(this.transport);
+    if (!scopes) QueryBuilder.flights.set(this.transport, (scopes = new WeakMap()));
+    let pending = scopes.get(scope);
+    if (!pending) scopes.set(scope, (pending = new Map()));
+
+    // The cache key only identifies a view. Two independent mutations of the
+    // same row must execute separately. Conversely, evicting the view cannot
+    // release an explicit in-flight intent and dispatch the same write twice.
+    const intent = optimistic ? this.options.dedupeKey : key;
+    const id = intent && JSON.stringify([this.serviceName, this.methodName, intent, optimistic]);
+    const signal = this.abortController.signal;
+    const existing = id && pending.get(id);
+    if (existing) {
+      existing.readers.add(signal);
+      return existing;
     }
 
-    // Create the promise and store it for deduplication
-    const promise = this.executeInternal();
+    // Publish the operation before user callbacks can re-enter the builder.
+    let start!: () => void;
+    const promise = new Promise<unknown>(resolve => {
+      start = () => resolve(optimistic ? this.applyOptimistic(key, operation) : this.fetch(operation.canContinue));
+    });
+    const manager = this.cacheManager;
+    const readers = new Set([signal]);
+    const operation: SharedOperation = {
+      readers,
+      canContinue() {
+        if (manager && manager.scope !== scope) return false;
+        for (const reader of readers) if (!reader.aborted) return true;
+        return false;
+      },
+      promise: promise.finally(() => {
+        readers.clear();
+        if (id && pending.get(id) === operation) pending.delete(id);
+      }),
+    };
+    if (id) pending.set(id, operation);
+    start();
+    return operation;
+  }
 
-    if (dedupeKey) {
-      QueryBuilder.inFlightRequests.set(dedupeKey, promise);
-    }
-
+  private async applyOptimistic(key: string, operation: SharedOperation): Promise<unknown> {
+    const manager = this.cacheManager!;
+    const cache = this.options.cache!;
+    const optimistic = this.options.optimisticUpdate!(manager.getRaw(key));
+    const capture = (owns: () => boolean) => { operation.ownsEntry = owns; };
+    manager.set(key, optimistic, { ...cache, tags: [...(cache.tags ?? []), '__optimistic__'] }, capture);
     try {
-      const result = await promise;
-      return result;
-    } finally {
-      // Clean up
-      if (dedupeKey) {
-        QueryBuilder.inFlightRequests.delete(dedupeKey);
-      }
+      const data = await this.fetch(operation.canContinue);
+      if (operation.ownsEntry?.()) observe(() => manager.set(key, data, cache, capture));
+      return data;
+    } catch (error) {
+      if (operation.ownsEntry?.()) manager.delete(key);
+      throw error;
     }
   }
 
-  /**
-   * Internal execution logic
-   */
   private async executeInternal(): Promise<any> {
     const startTime = performance.now();
     let cacheHit = false;
+    let ownsEntry: () => boolean = () => false;
     let result: any;
 
     try {
@@ -273,73 +364,19 @@ export class QueryBuilder<TService = any, TMethod extends keyof TService = keyof
 
       // Handle optimistic updates separately
       if (this.options.optimisticUpdate && this.cacheManager && this.options.cache) {
-        const cacheKey = this.getCacheKey();
-        const current = this.cacheManager.getRaw(cacheKey);
-        const optimistic = this.options.optimisticUpdate(current);
-
-        // Apply optimistic update immediately
-        this.cacheManager.set(cacheKey, optimistic, {
-          ...this.options.cache,
-          tags: [...(this.options.cache.tags || []), '__optimistic__'],
-        });
-
-        // Execute the actual request in background
-        try {
-          const fetcher =
-            this.options.retry && this.retryManager
-              ? () => this.retryManager!.execute(() => this.executeRequest(), this.options.retry!)
-              : () => this.executeRequest();
-
-          result = await fetcher();
-
-          // Replace optimistic value with real result
-          this.cacheManager.set(cacheKey, result, this.options.cache);
-        } catch (error) {
-          // Rollback optimistic update on error
-          this.cacheManager.invalidate(cacheKey);
-          throw error;
-        }
+        const operation = this.sharedOperation(this.getCacheKey(), true);
+        result = await operation.promise;
+        if (operation.ownsEntry) ownsEntry = operation.ownsEntry;
+      } else if (this.options.cache && this.cacheManager) {
+        // The cache owns coalescing here so invalidation also ends the flight.
+        const key = this.getCacheKey();
+        result = await this.cacheManager.getShared(key, active => this.fetch(active), this.options.cache, owns => {
+          ownsEntry = owns;
+        }, this.abortController.signal);
+        cacheHit = this.cacheManager.isCacheHit(key);
       } else {
-        // Check abort again before making request
-        if (this.abortController.signal.aborted) {
-          throw Errors.internal('Query cancelled');
-        }
-
-        // Check if we should use cache
-        if (this.options.cache && this.cacheManager) {
-          const cacheKey = this.getCacheKey();
-
-          // Create fetcher with retry support if both cache and retry are specified
-          const fetcher =
-            this.options.retry && this.retryManager
-              ? () => this.retryManager!.execute(() => this.executeRequest(), this.options.retry!)
-              : () => this.executeRequest();
-
-          result = await this.cacheManager.get(cacheKey, fetcher, this.options.cache);
-
-          cacheHit = this.cacheManager.isCacheHit(cacheKey);
-
-          // Check if cancelled after cache operation
-          if (this.abortController.signal.aborted) {
-            throw Errors.internal('Query cancelled');
-          }
-        } else if (this.options.retry && this.retryManager) {
-          // Use retry manager
-          result = await this.retryManager.execute(() => this.executeRequest(), this.options.retry);
-
-          // Check if cancelled after retry
-          if (this.abortController.signal.aborted) {
-            throw Errors.internal('Query cancelled');
-          }
-        } else {
-          // Direct execution
-          result = await this.executeRequest();
-
-          // Check if cancelled after request
-          if (this.abortController.signal.aborted) {
-            throw Errors.internal('Query cancelled');
-          }
-        }
+        const key = this.options.dedupeKey || (this.options.cache && this.getCacheKey());
+        result = await (key ? this.sharedOperation(key).promise : this.fetch());
       }
 
       // Check abort before post-processing
@@ -360,21 +397,24 @@ export class QueryBuilder<TService = any, TMethod extends keyof TService = keyof
         }
       }
 
+      if (this.abortController.signal.aborted) throw Errors.internal('Query cancelled');
+
       // Track metrics
-      if (this.options.metrics) {
+      const metrics = this.options.metrics;
+      if (metrics) {
         const duration = performance.now() - startTime;
-        this.options.metrics({ duration, cacheHit });
+        observe(() => metrics({ duration, cacheHit }));
       }
 
       // Setup background refetch if configured
       if (this.options.backgroundRefetch && this.options.cache && this.cacheManager) {
-        this.setupBackgroundRefetch();
+        this.setupBackgroundRefetch(ownsEntry);
       }
 
       return result;
     } catch (error) {
       // Handle abort error
-      if ((error as Error).name === 'AbortError' || (error as Error).message === 'Query cancelled') {
+      if (this.abortController.signal.aborted || (error as Error)?.name === 'AbortError' || (error as Error)?.message === 'Query cancelled') {
         throw Errors.internal('Query cancelled');
       }
 
@@ -427,78 +467,70 @@ export class QueryBuilder<TService = any, TMethod extends keyof TService = keyof
    * Generate cache key
    */
   private getCacheKey(): string {
+    // An explicit cache key addresses the caller's cache directly. A dedupe
+    // hint coalesces only calls to the same service method.
+    if (this.options.cache?.key) return this.options.cache.key;
     if (this.options.dedupeKey) {
-      return this.options.dedupeKey;
+      return JSON.stringify([this.serviceName, this.methodName, this.options.dedupeKey]);
     }
 
     return `${this.serviceName}.${String(this.methodName)}:${JSON.stringify(this.methodInput)}`;
   }
 
-  /**
-   * Setup background refetch interval
-   */
-  private setupBackgroundRefetch(): void {
-    if (!this.options.backgroundRefetch || !this.cacheManager) {
-      return;
-    }
+  private setupBackgroundRefetch(current: () => boolean): void {
+    const { cache, backgroundRefetch: period } = this.options;
+    const manager = this.cacheManager;
+    const signal = this.abortController.signal;
+    if (!cache || !manager || !period || signal.aborted) return;
 
-    const cacheKey = this.getCacheKey();
+    const key = this.getCacheKey();
+    if (!current()) return;
+    let jobs = QueryBuilder.jobs.get(manager);
+    if (!jobs) QueryBuilder.jobs.set(manager, (jobs = new Map()));
+    jobs.get(key)?.();
 
-    // Clear existing interval if any
-    this.stopBackgroundRefetch(cacheKey);
-
-    // Start new interval
-    const interval = setInterval(async () => {
-      try {
-        // Silently refetch and update cache
-        const result = await this.executeRequest();
-
-        // Apply transform if specified
-        let transformedResult = result;
-        if (this.options.transform) {
-          transformedResult = this.options.transform(result);
-        }
-
-        // Update cache with fresh data
-        if (this.options.cache && this.cacheManager) {
-          this.cacheManager.set(cacheKey, transformedResult, this.options.cache);
-        }
-      } catch (_error) {
-        // Silent failure - don't throw errors during background refetch
-        // Optionally could log or emit event
+    // Cancellation, cache invalidation and replacement of the job all revoke
+    // the right to write back an already running request.
+    let inFlight = false;
+    const stop = () => {
+      clearInterval(timer);
+      signal.removeEventListener('abort', stop);
+      if (jobs.get(key) === stop) jobs.delete(key);
+      QueryBuilder.activeJobs.delete(stop);
+    };
+    const timer = setInterval(async () => {
+      if (!current()) {
+        stop();
+        return;
       }
-    }, this.options.backgroundRefetch);
-
-    // Store interval for cleanup
-    QueryBuilder.backgroundIntervals.set(cacheKey, interval);
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const data = await this.executeRequest();
+        if (jobs.get(key) !== stop || !current()) {
+          stop();
+          return;
+        }
+        // Cache raw data just as for a foreground read. Each caller supplies
+        // its own transform and validator.
+        manager.set(key, data, cache, owns => { current = owns; });
+      } catch {
+        // A refresh failure must not discard a still-valid cached value.
+      } finally {
+        inFlight = false;
+      }
+    }, period);
+    signal.addEventListener('abort', stop, { once: true });
+    jobs.set(key, stop);
+    QueryBuilder.activeJobs.add(stop);
   }
 
-  /**
-   * Stop background refetch for a specific cache key
-   */
-  private stopBackgroundRefetch(cacheKey: string): void {
-    const interval = QueryBuilder.backgroundIntervals.get(cacheKey);
-    if (interval) {
-      clearInterval(interval);
-      QueryBuilder.backgroundIntervals.delete(cacheKey);
-    }
-  }
-
-  /**
-   * Stop all background refetch intervals
-   * Useful for cleanup when shutting down
-   */
+  /** Stop every scheduled refresh and fence off late responses. */
   static stopAllBackgroundRefetch(): void {
-    for (const interval of QueryBuilder.backgroundIntervals.values()) {
-      clearInterval(interval);
-    }
-    QueryBuilder.backgroundIntervals.clear();
+    for (const stop of QueryBuilder.activeJobs) stop();
   }
 
-  /**
-   * Get active background refetch count (for debugging/testing)
-   */
   static getActiveBackgroundRefetchCount(): number {
-    return QueryBuilder.backgroundIntervals.size;
+    return QueryBuilder.activeJobs.size;
   }
 }

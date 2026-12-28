@@ -12,3 +12,14 @@ export interface HttpCoreLogger {
   warn(obj: object, msg?: string, ...args: any[]): void;
   warn(msg: string, ...args: any[]): void;
 }
+
+// Observers cannot change a committed result or turn a refusal into another
+// request. In particular a void callback can still be an async function.
+export function observe(callback: () => unknown): void {
+  try {
+    const result = callback();
+    if (result != null) void Promise.resolve(result).catch(() => {});
+  } catch {
+    // Diagnostics must not change request delivery.
+  }
+}

@@ -27,6 +27,12 @@ Keep the interface and descriptor in an application contract module shared by cl
 
 The concrete stream implementations and transport-specific serializer registrations remain with their runtimes. Error handling should branch on codes and structured details, not message text.
 
+## HTTP error metadata
+
+`decodeHttpError` records the actual transport status in `responseStatus`. The application code and its mapped `httpStatus` can differ. In particular, a rate-limit code in an HTTP 503 body cannot establish that a write was refused before execution. Local response status is not part of the serialized RPC envelope.
+
+`parseRetryAfterMs` converts delay seconds or an HTTP date into milliseconds. `retryDelayFloorMs` combines `retryAfterMs` in milliseconds and `details.retryAfter` in seconds. Reject a retry when the floor exceeds the caller's budget or the platform timer limit. An invalid structured delay yields `Infinity`.
+
 ## Documentation
 
 [Public API](src/index.ts) · [Package exports](package.json) · [Omni](../../README.md)

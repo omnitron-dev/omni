@@ -3,7 +3,8 @@
  * Ensures browser client errors are compatible with Titan server
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { retryDelayFloorMs } from '@omnitron-dev/netron-protocol';
 import {
   TitanError,
   ErrorCode,
@@ -177,6 +178,44 @@ describe('Error Serialization', () => {
   });
 
   describe('HTTP Error Parsing', () => {
+    it.each([
+      { status: 503, code: 'TOO_MANY_REQUESTS', mapped: 429 },
+      { status: 408, code: 429, mapped: 429 },
+      { status: 403, code: '429', mapped: 429 },
+      { status: 502, code: 'UNAUTHORIZED', mapped: 401 },
+      { status: 500, code: 'NOT_FOUND', mapped: 404 },
+    ])('preserves the actual HTTP $status when the body reports $code', ({ status, code, mapped }) => {
+      const error = parseHttpError(status, { error: { code, message: 'Refusal' } });
+      expect(error.responseStatus).toBe(status);
+      expect(error.httpStatus).toBe(mapped);
+    });
+
+    describe.each([429, 503])('HTTP %i retry windows', status => {
+      it.each([
+        { header: '3', body: 1, seconds: 3 },
+        { header: '3', body: '7', seconds: 7 },
+        { header: 'Thu, 01 Jan 2026 00:00:05 GMT', body: 1, seconds: 5 },
+        { header: 'Thu, 01 Jan 2026 00:00:05 GMT', body: 9, seconds: 9 },
+      ])('uses the longer of Retry-After $header and $body seconds', ({ header, body, seconds }) => {
+        // A date 4.75 seconds ahead must not be rounded down to four seconds.
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.UTC(2026, 0, 1, 0, 0, 0, 250));
+        try {
+          const error = parseHttpError(
+            status,
+            { error: { message: 'Busy', details: { retryAfter: body, reason: 'quota' } } },
+            { 'rEtRy-AfTeR': header }
+          );
+          expect(error.code).toBe(status);
+          expect(error.responseStatus).toBe(status);
+          expect(error.details).toMatchObject({ retryAfter: seconds, reason: 'quota' });
+          expect(retryDelayFloorMs(error)).toBe(seconds * 1000);
+          expect(error.getRetryStrategy().delay).toBe(seconds * 1000);
+        } finally {
+          clock.mockRestore();
+        }
+      });
+    });
+
     it('should parse HTTP error response', () => {
       const body = {
         error: {

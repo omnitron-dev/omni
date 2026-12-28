@@ -5,7 +5,7 @@
 import { TitanError, type ErrorOptions } from './core.js';
 import { ErrorCode } from './codes.js';
 
-type HttpErrorDiagnostics = Pick<ErrorOptions, 'requestId' | 'correlationId' | 'traceId' | 'spanId'>;
+type HttpErrorDiagnostics = Pick<ErrorOptions, 'responseStatus' | 'requestId' | 'correlationId' | 'traceId' | 'spanId'>;
 
 /**
  * HTTP error class for custom HTTP status codes

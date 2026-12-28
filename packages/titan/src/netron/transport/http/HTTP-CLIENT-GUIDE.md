@@ -405,11 +405,10 @@ await service
 
 ##### `.invalidateOn(tags: string[]): ConfigurableProxy`
 
-Set cache invalidation tags for this request.
+Use a cached read to associate tags with a response. Use an uncached write or an optimistic update to invalidate tagged responses after success.
 
 ```typescript
 await service
-  .cache(60000)
   .invalidateOn(['users', 'profile'])
   .updateUser('123', data);
 ```

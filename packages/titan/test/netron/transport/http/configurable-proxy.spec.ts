@@ -164,12 +164,14 @@ describe('ConfigurableProxy', () => {
     it('should apply accumulated cache option to request', async () => {
       const proxy = new ConfigurableProxy<ITestService>(transport, serviceName, cacheManager, retryManager) as any;
 
-      const getSpy = vi.spyOn(cacheManager, 'get').mockResolvedValue({ id: '123', name: 'Test' });
+      const invoke = vi.spyOn(transport, 'invoke').mockResolvedValue({ id: '123', name: 'Test' });
 
       proxy.cache(60000);
       await proxy.getUser('123');
 
-      expect(getSpy).toHaveBeenCalled();
+      expect(await proxy.getUser('123')).toEqual({ id: '123', name: 'Test' });
+      expect(invoke).toHaveBeenCalledTimes(1);
+      expect(cacheManager.getStats()).toMatchObject({ hits: 1, misses: 1 });
     });
 
     it('should apply accumulated retry option to request', async () => {
@@ -186,12 +188,20 @@ describe('ConfigurableProxy', () => {
     it('should apply multiple accumulated options to request', async () => {
       const proxy = new ConfigurableProxy<ITestService>(transport, serviceName, cacheManager, retryManager) as any;
 
-      const getSpy = vi.spyOn(cacheManager, 'get').mockResolvedValue({ id: '123', name: 'Test' });
+      const invoke = vi.spyOn(transport, 'invoke').mockResolvedValue({ id: '123', name: 'Test' });
 
       proxy.cache(60000).retry(3).timeout(5000);
       await proxy.getUser('123');
 
-      expect(getSpy).toHaveBeenCalled();
+      await proxy.getUser('123');
+      expect(invoke).toHaveBeenCalledTimes(1);
+      expect(invoke).toHaveBeenCalledWith(serviceName, 'getUser', ['123'], expect.objectContaining({
+        hints: expect.objectContaining({
+          cache: expect.objectContaining({ maxAge: 60000 }),
+          retry: expect.objectContaining({ attempts: 3 }),
+          timeout: 5000,
+        }),
+      }));
     });
   });
 

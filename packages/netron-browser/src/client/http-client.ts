@@ -4,6 +4,7 @@
  * Provides HTTP-based RPC communication with the Netron server
  */
 
+import { parseRetryAfterMs } from '@omnitron-dev/netron-protocol';
 import type {
   HttpRequestMessage,
   HttpResponseMessage,
@@ -84,12 +85,7 @@ type RefusalError = Error & { code?: unknown; details?: unknown; status?: number
 // remains independent of the application's structured error details.
 function retryWindow(response: Response): number | undefined {
   if (response.status !== 429 && response.status !== 503) return undefined;
-  const value = response.headers?.get?.('Retry-After')?.trim();
-  if (!value) return undefined;
-  if (/^\d+$/.test(value)) return Number(value) * 1000;
-  const date = new Date(value);
-  if (!Number.isFinite(date.getTime()) || date.toUTCString() !== value) return undefined;
-  return Math.max(0, date.getTime() - Date.now());
+  return parseRetryAfterMs(response.headers?.get?.('Retry-After'));
 }
 
 /**

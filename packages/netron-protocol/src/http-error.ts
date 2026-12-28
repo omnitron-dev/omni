@@ -1,6 +1,35 @@
 import { ErrorCode } from './error-codes.js';
 import type { ErrorOptions } from './error.js';
 
+/** Convert HTTP delay-seconds or an IMF-fixdate to milliseconds. */
+export function parseRetryAfterMs(value: unknown, now = Date.now()): number | undefined {
+  if (typeof value !== 'string' && typeof value !== 'number') return undefined;
+  const raw = String(value).trim();
+  if (/^\d+$/.test(raw)) return Number(raw) * 1000;
+  const date = new Date(raw);
+  if (!Number.isFinite(date.getTime()) || date.toUTCString() !== raw) return undefined;
+  return Math.max(0, date.getTime() - now);
+}
+
+/**
+ * A gateway and an application can specify independent limits. Any invalid
+ * structured duration prevents automatic retries. Never pass Infinity or a
+ * delay above 2^31 - 1 directly to a JavaScript timer.
+ */
+export function retryDelayFloorMs(error: unknown): number {
+  if (!error || typeof error !== 'object') return 0;
+  try {
+    const { retryAfterMs = 0, details } = error as { retryAfterMs?: unknown; details?: { retryAfter?: unknown } };
+    if (typeof retryAfterMs !== 'number' || !(retryAfterMs >= 0)) return Infinity;
+    const seconds = details?.retryAfter;
+    if (seconds === undefined) return Math.ceil(retryAfterMs);
+    if ((typeof seconds === 'number' && seconds >= 0) || (typeof seconds === 'string' && /^\d+$/.test(seconds))) {
+      return Math.ceil(Math.max(retryAfterMs, Number(seconds) * 1000));
+    }
+  } catch { /* A failed property read must preserve the original refusal. */ }
+  return Infinity;
+}
+
 /** Decode numeric codes, decimal strings and the shared symbolic taxonomy. */
 function numericCode(raw: unknown): number | undefined {
   if (typeof raw === 'number') return Number.isSafeInteger(raw) && raw > 0 ? raw : undefined;
@@ -36,7 +65,17 @@ export function decodeHttpError(
     if (!Object.hasOwn(fields, 'errorCode')) details = { ...fields, errorCode: payload.code };
   }
   const normalizedHeaders = Object.fromEntries(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value]));
+  if (status === 429 || status === 503) {
+    const retryAfterMs = parseRetryAfterMs(normalizedHeaders['retry-after']);
+    if (retryAfterMs !== undefined) {
+      const delay = retryDelayFloorMs({ retryAfterMs, details });
+      const fields = details && typeof details === 'object' ? details : {};
+      // RateLimitError also serializes this field into the HTTP header.
+      details = { ...fields, retryAfter: Math.ceil(delay / 1000) };
+    }
+  }
   return {
+    responseStatus: status,
     code: decoded ?? fallback,
     message: typeof payload.message === 'string' && payload.message ? payload.message : `HTTP ${status}`,
     details,

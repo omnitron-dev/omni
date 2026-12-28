@@ -27,6 +27,7 @@ import {
   isRetryableError,
   toHttpStatus,
 } from './error-codes.js';
+import { retryDelayFloorMs } from './http-error.js';
 
 /**
  * The set of numeric ErrorCode enum members, computed once at module load.
@@ -62,6 +63,8 @@ export interface RetryStrategy {
 
 /** Error creation options. */
 export interface ErrorOptions {
+  /** Actual response status supplied by the local transport, independent of the RPC code. */
+  responseStatus?: number;
   code: ErrorCode | number;
   message?: string;
   details?: any;
@@ -111,6 +114,7 @@ export class TitanError extends Error {
   public readonly code: ErrorCode | number;
   public readonly category: ErrorCategory;
   public readonly httpStatus: number;
+  public readonly responseStatus?: number;
   public readonly details: any;
   public readonly context: ErrorContext;
   public readonly timestamp: number;
@@ -139,6 +143,7 @@ export class TitanError extends Error {
 
     this.name = 'TitanError';
     this.code = options.code;
+    this.responseStatus = options.responseStatus;
     this.category = getErrorCategory(options.code);
     this.httpStatus = toHttpStatus(options.code); // XC-3: custom 600/601 → 500 (valid HTTP)
     this.details = options.details || {};
@@ -277,6 +282,7 @@ export class TitanError extends Error {
 
   /** Check if this error is retryable. */
   isRetryable(): boolean {
+    if (this.responseStatus !== undefined && this.responseStatus >= 400 && !isRetryableError(this.responseStatus)) return false;
     return isRetryableError(this.code);
   }
 
@@ -286,12 +292,14 @@ export class TitanError extends Error {
       return { shouldRetry: false, delay: 0, maxAttempts: 0 };
     }
 
-    // Special handling for rate limit errors
+    const minimum = retryDelayFloorMs(this);
+    if (minimum > 2_147_483_647) {
+      return { shouldRetry: false, delay: 0, maxAttempts: 0 };
+    }
     if (this.code === ErrorCode.TOO_MANY_REQUESTS) {
-      const retryAfter = this.details?.retryAfter || 60;
       return {
         shouldRetry: true,
-        delay: retryAfter * 1000,
+        delay: minimum || 60_000,
         maxAttempts: 3,
       };
     }
@@ -299,7 +307,7 @@ export class TitanError extends Error {
     // Default exponential backoff for other retryable errors
     return {
       shouldRetry: true,
-      delay: 1000, // Start with 1 second
+      delay: Math.max(1000, minimum),
       maxAttempts: 3,
       backoffFactor: 2,
     };
@@ -416,6 +424,7 @@ export class ErrorPool {
       // Reset the error by modifying its properties
       const titanError = error as any;
       titanError.code = code;
+      titanError.responseStatus = undefined;
       titanError.httpStatus = toHttpStatus(code); // XC-3
       titanError.message = message || getDefaultMessage(code);
       titanError.category = getErrorCategory(code);

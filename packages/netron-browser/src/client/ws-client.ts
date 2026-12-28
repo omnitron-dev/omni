@@ -97,7 +97,7 @@ export interface WebSocketClientOptions {
    * qualified service name as the wire defId; this only works against
    * peers that match by qualified name. With auto-discovery off,
    * applications either provide an explicit `serviceDefinitions` map or
-   * call {@link WebSocketClient.discoverService} ahead of time.
+   * call {@link WebSocketClient.discoverServices} ahead of time.
    *
    * Why opt-in: probing the catalog of an arbitrary remote endpoint is a
    * deliberate trust decision. Browser clients in particular often want
@@ -200,8 +200,8 @@ export class WebSocketClient extends EventEmitter {
    */
   private discoveredDefinitions = new Map<string, string>();
   /**
-   * Coalesces concurrent `invoke()` calls for the same service so we issue
-   * exactly one `query_interface` round-trip per service per connection.
+   * Prefetches and automatic lookups share one in-flight `query_interface`
+   * per service on this connection, until the discovery cache is cleared.
    */
   private pendingDiscoveries = new Map<string, Promise<string>>();
   private state: ConnectionState = 'disconnected' as ConnectionState;
@@ -741,23 +741,31 @@ export class WebSocketClient extends EventEmitter {
 
     if (!this.enableServiceDiscovery) return Promise.resolve(service);
 
+    return this.lookupDefinition(service);
+  }
+
+  private lookupDefinition(service: string): Promise<string> {
     const inFlight = this.pendingDiscoveries.get(service);
     if (inFlight) return inFlight;
 
-    const promise = (async () => {
-      // The server-side query_interface task returns a Definition (decoded
-      // by the registered msgpack handler on the netron-browser serializer).
-      const def = (await this.runTask<{ id?: string } | null>('query_interface', service)) ?? null;
-      if (!def || typeof def.id !== 'string') {
-        throw new ConnectionError(
-          `query_interface('${service}') returned an unexpected payload — server did not yield a definition id.`
-        );
-      }
-      this.discoveredDefinitions.set(service, def.id);
-      return def.id;
-    })().finally(() => {
-      this.pendingDiscoveries.delete(service);
-    });
+    const promise = this.runTask<{ id?: string } | null>('query_interface', service)
+      .then((def) => {
+        // A reconnect or an explicit clear retires both the cached IDs and
+        // the lookups that could repopulate them. Never dispatch via a retired ID.
+        if (this.pendingDiscoveries.get(service) !== promise) {
+          throw new ConnectionError(`Discovery for '${service}' was invalidated`);
+        }
+        if (!def || typeof def.id !== 'string') {
+          throw new ConnectionError(
+            `query_interface('${service}') returned an unexpected payload — server did not yield a definition id.`
+          );
+        }
+        this.discoveredDefinitions.set(service, def.id);
+        return def.id;
+      })
+      .finally(() => {
+        if (this.pendingDiscoveries.get(service) === promise) this.pendingDiscoveries.delete(service);
+      });
 
     this.pendingDiscoveries.set(service, promise);
     return promise;
@@ -777,7 +785,7 @@ export class WebSocketClient extends EventEmitter {
   async discoverServices(serviceNames: string[]): Promise<Map<string, string>> {
     const resolved = new Map<string, string>();
     await Promise.all(
-      serviceNames.map(async (name) => {
+      [...new Set(serviceNames)].map(async (name) => {
         if (this.serviceDefinitions?.has(name)) {
           resolved.set(name, this.serviceDefinitions.get(name)!);
           return;
@@ -787,14 +795,7 @@ export class WebSocketClient extends EventEmitter {
           resolved.set(name, cached);
           return;
         }
-        const def = (await this.runTask<{ id?: string } | null>('query_interface', name)) ?? null;
-        if (!def || typeof def.id !== 'string') {
-          throw new ConnectionError(
-            `query_interface('${name}') returned an unexpected payload — server did not yield a definition id.`
-          );
-        }
-        this.discoveredDefinitions.set(name, def.id);
-        resolved.set(name, def.id);
+        resolved.set(name, await this.lookupDefinition(name));
       })
     );
     return resolved;
@@ -803,6 +804,8 @@ export class WebSocketClient extends EventEmitter {
   /**
    * Drop every cached `serviceName -> defId` entry so the next `invoke()`
    * for each service re-issues a `query_interface` round-trip.
+   * Pending lookups reject a late success with ConnectionError. Calls
+   * already dispatched to a service are unaffected.
    *
    * Useful when the server has been restarted out-of-band, or when the
    * application knows that exposed services have changed shape (and the

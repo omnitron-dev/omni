@@ -10,7 +10,7 @@
  * Definitions, and answers TYPE_TASK / TYPE_CALL the same shape the real
  * server does.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 import { WebSocketClient } from '../../src/client/ws-client.js';
 import {
@@ -238,6 +238,7 @@ describe('WebSocketClient — transparent service discovery', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     activeServer = null;
     handshakeDelayMs = 0;
     responseDelayMs = 0;
@@ -394,6 +395,119 @@ describe('WebSocketClient — transparent service discovery', () => {
     const r = await client.invoke('a@1', 'm', []);
     expect(r).toEqual({ defId: 'def-a' });
     expect(activeServer.taskCalls).toHaveLength(0);
+    await client.disconnect();
+  });
+
+  it('shares one query per service across repeated prefetches and concurrent invokes', async () => {
+    vi.useFakeTimers();
+    responseDelayMs = 5;
+    activeServer = new MockServer({
+      defineService: (name) => makeDefinition(name, 'def-' + name),
+      call: ({ defId, args }) => [defId, ...args],
+    });
+    const client = makeClient({ enableServiceDiscovery: true });
+    await client.connect();
+
+    const prefetches = Array.from({ length: 20 }, () =>
+      client.discoverServices(['svc', 'svc', 'svc', 'svc', 'svc'])
+    );
+    const calls = Array.from({ length: 4 }, (_, i) => client.invoke('svc', 'read', [i]));
+    await vi.advanceTimersByTimeAsync(20);
+
+    const maps = await Promise.all(prefetches);
+    expect(maps.every((map) => map.size === 1 && map.get('svc') === 'def-svc')).toBe(true);
+    expect(await Promise.all(calls)).toEqual([0, 1, 2, 3].map((i) => ['def-svc', i]));
+    expect(activeServer.callCalls).toHaveLength(4);
+    expect(activeServer.taskCalls).toHaveLength(1);
+    await client.disconnect();
+  });
+
+  it('coalesces explicit prefetch even with discovery off, without enabling other lookups', async () => {
+    activeServer = new MockServer({
+      defineService: (name) => makeDefinition(name, 'def-' + name),
+      call: ({ defId }) => defId,
+    });
+    const client = makeClient({ serviceDefinitions: new Map([['fixed', 'manual']]) });
+    await client.connect();
+    const results = await Promise.all([
+      client.discoverServices(['fixed', 'svc', 'svc', 'other']),
+      client.discoverServices(['svc', 'other']),
+    ]);
+    expect(results[0]?.get('fixed')).toBe('manual');
+    expect(results[1]?.get('other')).toBe('def-other');
+    expect(await client.invoke('svc', 'read', [])).toBe('def-svc');
+    expect(await client.invoke('untouched', 'read', [])).toBe('untouched');
+    expect(activeServer.taskCalls.map((task) => task.args[0])).toEqual(['svc', 'other']);
+    await client.disconnect();
+  });
+
+  it('releases a failed shared lookup so the next request can retry', async () => {
+    let available = false;
+    activeServer = new MockServer({
+      defineService: (name) => (available ? makeDefinition(name, 'found') : null),
+    });
+    const client = makeClient({ enableServiceDiscovery: true });
+    await client.connect();
+    const failed = await Promise.allSettled([client.discoverServices(['svc']), client.discoverServices(['svc'])]);
+    expect(failed.map((entry) => entry.status)).toEqual(['rejected', 'rejected']);
+    available = true;
+    expect((await client.discoverServices(['svc'])).get('svc')).toBe('found');
+    expect(activeServer.taskCalls).toHaveLength(2);
+    await client.disconnect();
+  });
+
+  it('keeps a slow prefetch alive for other callers without blocking a different service', async () => {
+    vi.useFakeTimers();
+    activeServer = new MockServer({
+      defineService: (name) => makeDefinition(name, 'def-' + name),
+      call: ({ defId }) => defId,
+    });
+    const client = makeClient({ enableServiceDiscovery: true });
+    await client.connect();
+    responseDelayMs = 80;
+    const prefetch = client.discoverServices(['slow']);
+    const controller = new AbortController();
+    const cancelled = client.invoke('slow', 'cancelled', [], { signal: controller.signal });
+    await vi.advanceTimersByTimeAsync(1);
+    controller.abort();
+    await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' });
+
+    responseDelayMs = 5;
+    const fast = client.invoke('fast', 'read', []);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(await fast).toBe('def-fast');
+    expect(activeServer.taskCalls.map((task) => task.args[0])).toEqual(['slow', 'fast']);
+    expect(activeServer.callCalls.map((request) => request.method)).toEqual(['read']);
+    await vi.advanceTimersByTimeAsync(69);
+    expect((await prefetch).get('slow')).toBe('def-slow');
+    await client.disconnect();
+  });
+
+  it.each([5, 25])('fences a discovery cleared before its reply at %i ms', async (oldDelay) => {
+    vi.useFakeTimers();
+    let live = 'old';
+    activeServer = new MockServer({
+      defineService: (name) => makeDefinition(name, live),
+      call: ({ defId }) => defId,
+    });
+    const client = makeClient({ enableServiceDiscovery: true });
+    await client.connect();
+    responseDelayMs = oldDelay;
+    const stale = Promise.allSettled([client.invoke('svc', 'old-call', [])]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(activeServer.taskCalls).toHaveLength(1);
+    client.clearDiscoveryCache();
+    live = 'fresh';
+    responseDelayMs = 15;
+    const fresh = client.invoke('svc', 'fresh-call', []);
+    await vi.advanceTimersByTimeAsync(oldDelay + 1);
+    // Once while the new lookup is still pending, once after it has been cached.
+    const follow = client.invoke('svc', 'follow', []);
+    await vi.advanceTimersByTimeAsync(60);
+    expect(await Promise.all([fresh, follow])).toEqual(['fresh', 'fresh']);
+    expect((await stale)[0]).toMatchObject({ status: 'rejected', reason: { name: 'ConnectionError' } });
+    expect(activeServer.callCalls.map((request) => request.method)).toEqual(['fresh-call', 'follow']);
+    expect(activeServer.taskCalls).toHaveLength(2);
     await client.disconnect();
   });
 

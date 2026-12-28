@@ -11,10 +11,10 @@
  * most.
  */
 
-import { StrictMode, type ReactNode } from 'react';
+import { StrictMode, Suspense, startTransition, useState, type ReactNode } from 'react';
 
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen, waitFor, act } from '@testing-library/react';
+import { render, renderHook, screen, waitFor, act } from '@testing-library/react';
 // Imported here rather than from a package-wide setup file: the other ten
 // suites in this package run under the `node` environment and have no DOM to
 // match against.
@@ -91,6 +91,99 @@ describe('usePolledResource under StrictMode', () => {
 });
 
 describe('usePolledResource', () => {
+  it('never lets a suspended render publish a disabled fetcher to the committed timer', async () => {
+    const allowed = vi.fn(async () => 'allowed');
+    const disabled = vi.fn(async () => 'disabled');
+    const pending = new Promise<never>(() => {});
+    let disable!: () => void;
+    function Reader() {
+      const [enabled, setEnabled] = useState(true);
+      disable = () => setEnabled(false);
+      const state = usePolledResource(enabled ? allowed : disabled, { enabled, intervalMs: 40 });
+      if (!enabled) throw pending;
+      return <span>{state.data}</span>;
+    }
+    vi.useFakeTimers();
+    try {
+      const view = render(<Suspense fallback="switching"><Reader /></Suspense>);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      await act(async () => { startTransition(disable); });
+      expect(screen.getByText('allowed')).toBeVisible();
+      await act(async () => { await vi.advanceTimersByTimeAsync(40); });
+      expect(disabled).not.toHaveBeenCalled();
+      expect(allowed).toHaveBeenCalledTimes(2);
+      view.unmount();
+      await vi.advanceTimersByTimeAsync(400);
+      expect(allowed).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('retires a queued invalidation and its timer when Suspense hides the page', async () => {
+    const pending = new Promise<never>(() => {});
+    let settle!: (value: string) => void;
+    const fetcher = vi.fn(() => new Promise<string>(resolve => { settle = resolve; }));
+    function Reader({ hidden }: { hidden: boolean }) {
+      const { refresh } = usePolledResource(fetcher, { intervalMs: 40 });
+      if (hidden) throw pending;
+      return <button onClick={() => void refresh()}>Request update</button>;
+    }
+    const page = (hidden: boolean) => <Suspense fallback="switching"><Reader hidden={hidden} /></Suspense>;
+    vi.useFakeTimers();
+    try {
+      const view = render(page(false));
+      const button = screen.getByRole('button', { name: 'Request update' });
+      act(() => { button.click(); button.click(); });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      view.rerender(page(true));
+      expect(screen.getByText('switching')).toBeVisible();
+      await act(async () => { settle('old'); await vi.advanceTimersByTimeAsync(400); });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      view.rerender(page(false));
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      view.unmount();
+      await act(async () => { settle('late'); await vi.advanceTimersByTimeAsync(400); });
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('coalesces overlapping refreshes, forgets denied cursors and reads once on returning to the tab', async () => {
+    let settle!: (value: string) => void;
+    const fetcher = vi.fn().mockImplementationOnce(() => new Promise<string>(resolve => { settle = resolve; }))
+      .mockRejectedValueOnce(Object.assign(new Error('Access denied'), { status: 403 }))
+      .mockResolvedValue('new snapshot');
+    const visibility = vi.spyOn(document, 'visibilityState', 'get');
+    const show = (state: 'hidden' | 'visible') => {
+      visibility.mockReturnValue(state);
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+    vi.useFakeTimers();
+    try {
+      const view = renderHook(() => usePolledResource<string>(fetcher, { intervalMs: 40 }));
+      const requests = Array.from({ length: 100 }, () => view.result.current.refresh());
+      await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      await act(async () => { settle('old cursor'); await Promise.all(requests); });
+      expect(fetcher.mock.calls).toEqual([[null], ['old cursor']]);
+      expect(view.result.current.data).toBeNull();
+      await act(async () => { show('hidden'); await vi.advanceTimersByTimeAsync(400); });
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      await act(async () => { show('visible'); show('visible'); });
+      expect(fetcher.mock.calls).toEqual([[null], ['old cursor'], [null]]);
+      expect(view.result.current.data).toBe('new snapshot');
+      view.unmount();
+      show('hidden'); show('visible');
+      await vi.advanceTimersByTimeAsync(400);
+      expect(fetcher).toHaveBeenCalledTimes(3);
+    } finally {
+      visibility.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it('retires a disabled reader and its pending refresh even when the selected key stays the same', async () => {
     let answer!: (value: string) => void;
     const fetcher = vi.fn().mockResolvedValueOnce('old')

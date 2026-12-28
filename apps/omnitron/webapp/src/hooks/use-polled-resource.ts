@@ -12,7 +12,7 @@
  * background tab is load nobody asked for and nobody sees.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 
 import { PollRunner, type PollState } from 'src/utils/poll-runner';
 
@@ -68,17 +68,20 @@ export function usePollingEffect(
   }: Pick<UsePolledResourceOptions, 'intervalMs' | 'enabled' | 'pauseWhileHidden' | 'resourceKey'>
 ): void {
   const tickRef = useRef(tick);
-  tickRef.current = tick;
+  // Only a committed render can replace the visible page's timer callback.
+  useLayoutEffect(() => { tickRef.current = tick; }, [tick]);
 
-  useEffect(() => {
+  // Suspense disconnects layout effects while it hides a page, even if
+  // passive effects remain mounted. Stop the timer and listener with it.
+  useLayoutEffect(() => {
     if (!enabled || intervalMs === null) return undefined;
 
     let timer: ReturnType<typeof setInterval> | null = null;
 
     const start = () => {
       if (timer !== null) return;
-      tickRef.current();
       timer = setInterval(() => tickRef.current(), intervalMs);
+      tickRef.current();
     };
 
     const stop = () => {
@@ -121,10 +124,11 @@ export function usePolledResource<T>(
   // inline arrow would otherwise re-arm the timer on every render, which is
   // the other way this pattern goes wrong.
   const fetcherRef = useRef(fetcher);
-  fetcherRef.current = fetcher;
-
   const describeRef = useRef(describeError);
-  describeRef.current = describeError;
+  useLayoutEffect(() => {
+    fetcherRef.current = fetcher;
+    describeRef.current = describeError;
+  }, [fetcher, describeError]);
 
   // A disabled reader can outlive its authorization. Retire its value, cursor
   // and any pending response. Pausing the timer alone keeps the current view.
@@ -134,7 +138,7 @@ export function usePolledResource<T>(
       fetcher: previous => fetcherRef.current(previous),
       discardSuperseded,
       onState: () => notify?.(),
-      ...(describeRef.current && { describeError: (err) => describeRef.current!(err) }),
+      ...(describeError && { describeError: (err) => (describeRef.current ?? describeError)(err) }),
     });
     return {
       key: resourceKey,
@@ -153,13 +157,13 @@ export function usePolledResource<T>(
   // Paired, not one-way: see `PollRunner.resume`. A cleanup runs on every
   // `StrictMode` remount, not only at unmount, so a runner stopped here has
   // to be usable again.
-  useEffect(() => {
+  useLayoutEffect(() => {
     runner.resume();
     return () => runner.stop();
   }, [runner]);
 
   usePollingEffect(() => void runner.tick(), { intervalMs, enabled: resource.enabled && !paused, pauseWhileHidden, resourceKey: resource.key });
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (enabled && (paused || intervalMs === null) && runner.current.loading) void runner.tick();
   }, [runner, enabled, paused, intervalMs]);
 

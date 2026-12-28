@@ -18,8 +18,8 @@ import { createDaemonClient } from './daemon-client.js';
 import type { BackendRpcService } from './backend.rpc-service.js';
 import type { BackendControlService } from './backend-control.js';
 import type { BackendSupervisorService } from './backend-supervisor.js';
-import { checkBackendCandidate, type BackendArtifact } from './backend-candidate.js';
-import { assertBackendHandoffReview, checkpointInstanceHome, readBackendBootRecord, type BackendHandoffAdmission } from './backend-handoff-types.js';
+import { assertBackendArtifactUnchanged, checkBackendAdoption, checkBackendCandidate, type BackendArtifact } from './backend-candidate.js';
+import { assertBackendHandoffReview, backendConfigurationDigest, checkpointInstanceHome, readBackendBootRecord, type BackendHandoffAdmission } from './backend-handoff-types.js';
 import { readRuntimeUpdateReceipt } from './runtime-update.js';
 import { missingJournalDestination, sourceControllerJournalCheck } from './controller-journal-compatibility.js';
 import { readPrivateRecord, writePrivateRecord } from './execution-journal.js';
@@ -49,11 +49,19 @@ export interface SupervisorTransition {
   checkpoint?: string;
   /** Persisted before dispatch. An ambiguous full-admission request can never be replayed as a legacy refusal. */
   prepareAdmission?: 'verified-destination';
+  /** Pin the live grant and configuration across a lost prepare response. No private snapshot is stored here. */
+  prepareBinding?: string;
   recovery?: ReviewedBackendRecoveryFence;
   result?: { backendPid: number; guardianPid: number; ownerPid: number };
 }
 
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+function prepareBinding(plan: SupervisorTransition, grant: BackendHandoffAdmission['backend']['controller'],
+  configuration: BackendHandoffAdmission['configuration']) {
+  return hash([plan.id, plan.backend.runtime, plan.backend.pid, plan.selectionRevision, grant.ownerId, grant.controllerId,
+    grant.epoch, configuration.registryDigest, configuration.sha256]);
+}
+
 /** All authority-bearing fields are sealed; progress and the observed result
  * can advance without changing the operator's reviewed intent. */
 export function supervisorTransitionIntentDigest(plan: SupervisorTransition): string {
@@ -192,6 +200,7 @@ export async function readSupervisorTransition(file: string): Promise<Supervisor
       (plan.selectionRevision !== undefined && (!Number.isSafeInteger(plan.selectionRevision) || plan.selectionRevision < 1)) ||
       (plan.checkpoint !== undefined && !path.isAbsolute(plan.checkpoint)) ||
       (plan.prepareAdmission !== undefined && plan.prepareAdmission !== 'verified-destination') ||
+      (plan.prepareBinding !== undefined && (plan.prepareAdmission !== 'verified-destination' || !/^[a-f0-9]{64}$/.test(plan.prepareBinding))) ||
       hash({ ...plan.before, backend: plan.after.backend }) !== hash(plan.after) ||
       plan.before.backend.label !== plan.after.backend.label || plan.before.backend.unit !== plan.after.backend.unit) {
     throw new Error('Invalid supervisor transition record');
@@ -529,7 +538,8 @@ export async function applySupervisorTransition(file: string, options: { checkOn
               throw Error('Serving backend address changed since guardian preparation');
             if (state.backendHandoffReviewProtocol === 1) {
               const entry = path.join(installation.releasePath(plan.backend.runtime), 'packages/0/dist/daemon/daemon-entry.js');
-              if (state.entry !== entry) throw Error('The serving backend entry differs from its selected installation');
+              if (state.entry !== entry || backend.entry !== entry || backend.runtimeHash !== plan.backend.runtime)
+                throw Error('The serving backend entry differs from its selected installation');
               const review = await control.service.handoffReview();
               assertBackendHandoffReview(review, { pid: plan.backend.pid, entry, instanceHome: plan.before.instanceHome,
                 ownerId: plan.owner.id, epoch: state.runtime.epoch, inventory: plan.owner.inventory, runtimeHash: plan.backend.runtime });
@@ -537,7 +547,12 @@ export async function applySupervisorTransition(file: string, options: { checkOn
                 throw Error('The resident owner and serving backend disagree on the active controller grant');
               admission = { ...review.admission, targetRuntimeHash: plan.backend.runtime,
                 backups: await guardianBackups(plan.backend.socket, review.admission.backups, plan.backupOperations) };
+              // A guardian-only transition boots the same selected backend in both
+              // directions. Neither guardian executable is an adoption target.
+              await checkBackendAdoption(backend, review.record);
+              await assertBackendArtifactUnchanged(backend);
             } else {
+              if (plan.prepareAdmission) throw Error('The serving backend can no longer review this guardian transition');
               await guardianBackupReview(control.service, plan.owner, plan.backend.socket, plan.backupOperations);
             }
             await sourceControllerJournalCheck(plan.before.instanceHome, admission?.targetRuntimeHash)();
@@ -558,7 +573,11 @@ export async function applySupervisorTransition(file: string, options: { checkOn
             plan.phase = 'retired';
             await writePrivateRecord(file, plan);
           } else if (control && state) {
-            if (admission) plan.prepareAdmission = 'verified-destination';
+            if (admission) {
+              if (!isDeepStrictEqual(installation.selection(), selected)) throw Error('Backend selection changed before guardian handoff');
+              plan.prepareAdmission = 'verified-destination';
+              plan.prepareBinding = prepareBinding(plan, admission.backend.controller, admission.configuration);
+            }
             plan.phase = 'preparing'; await writePrivateRecord(file, plan);
             const prepared = state.ticketId ? { ticketId: state.ticketId, file: path.join(plan.before.directory, `handoff-${state.ticketId}.json`) }
               : await control.service.prepare({ candidateId: plan.id, ...(admission ? { admission } : { backups: plan.backupOperations! }) });
@@ -576,6 +595,20 @@ export async function applySupervisorTransition(file: string, options: { checkOn
               if (activation && (activation.checkpoint !== prepared.file || activation.candidate !== plan.backend.runtime || activation.previous !== plan.backend.runtime)) {
                 throw Error('Another runtime activation is in progress');
               }
+              if (plan.prepareAdmission || state.backendHandoffReviewProtocol === 1) {
+                const expected = path.join(installation.releasePath(plan.backend.runtime), 'packages/0/dist/daemon/daemon-entry.js');
+                if (backend.runtimeHash !== plan.backend.runtime || backend.entry !== expected || state.entry !== expected ||
+                    record.previousEntry !== backend.entry || checkpointInstanceHome(record) !== plan.before.instanceHome ||
+                    !record.configuration || prepareBinding(plan, ticket.from, record.configuration) !== plan.prepareBinding ||
+                    backendConfigurationDigest(record, record.configuration.registryDigest) !== record.configuration.sha256)
+                  throw Error('Frozen backend checkpoint differs from the reviewed guardian admission');
+                await checkBackendAdoption(backend, record);
+                await assertBackendArtifactUnchanged(backend);
+                if (!isDeepStrictEqual(await readBackendBootRecord(prepared.file), record) ||
+                    !isDeepStrictEqual(await readSupervisorTransition(file), plan) ||
+                    !isDeepStrictEqual(installation.selection(), selected) || !isDeepStrictEqual(installation.activation(), activation))
+                  throw Error('Guardian checkpoint or selection changed during adoption');
+              }
               // The drain can outlive a child process or a change in cgroup membership.
               assertSameOwner(plan, await inventory(plan.before));
               if (process.platform === 'linux') await verifyStopBoundary(plan, false);
@@ -587,7 +620,7 @@ export async function applySupervisorTransition(file: string, options: { checkOn
                 try {
                   if (installation.activation()) throw Error('Installation intent requires reconciliation', { cause: refusal });
                   await control.service.abort({ ticketId: prepared.ticketId });
-                  plan.phase = 'prepared'; delete plan.checkpoint;
+                  plan.phase = 'prepared'; delete plan.checkpoint; delete plan.prepareBinding;
                   await writePrivateRecord(file, plan);
                 } catch (recovery) {
                   throw new AggregateError([refusal, recovery], 'Guardian preflight failed after drain; reconcile the checkpoint before continuing', { cause: recovery });

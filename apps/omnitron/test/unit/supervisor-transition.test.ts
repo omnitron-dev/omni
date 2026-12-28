@@ -5,7 +5,8 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 const fake = vi.hoisted(() => ({ config: null as any, selection: null as any, activation: null as any, snapshot: null as any,
-  lifetime: vi.fn(), prepareReview: vi.fn(), adoption: vi.fn(), backendStatus: vi.fn(), launchctl: vi.fn(), supervision: vi.fn(),
+  lifetime: vi.fn(), prepareReview: vi.fn(), adoption: vi.fn(), accepting: vi.fn(), unchanged: vi.fn(),
+  backendStatus: vi.fn(), launchctl: vi.fn(), supervision: vi.fn(),
   control: vi.fn(), opened: vi.fn(), job: vi.fn(), stopFence: vi.fn(), stopped: vi.fn(), readBoot: vi.fn(), recoveryCheck: vi.fn(), hold: vi.fn(),
   native: vi.fn(), isolation: vi.fn(), candidate: vi.fn(), ping: vi.fn(), publicService: vi.fn() }));
 vi.mock('node:child_process', async original => ({
@@ -21,6 +22,7 @@ vi.mock('../../src/daemon/daemon-client.js', () => ({ createDaemonClient: () => 
 }) }));
 vi.mock('../../src/daemon/backend-candidate.js', async original => ({
   ...await original<typeof import('../../src/daemon/backend-candidate.js')>(), checkBackendCandidate: fake.candidate,
+  checkBackendAdoption: fake.accepting, assertBackendArtifactUnchanged: fake.unchanged,
 }));
 vi.mock('../../src/daemon/reviewed-backend-recovery.js', async original => ({
   ...await original<typeof import('../../src/daemon/reviewed-backend-recovery.js')>(),
@@ -195,15 +197,17 @@ it('cannot let an older unreviewed plan cancel current backups', async () => {
   expect(control.prepare).not.toHaveBeenCalled(); expect(control.retire).not.toHaveBeenCalled();
 });
 
-it('resumes only a proven legacy refusal and pins the serving backend when installing a different guardian', async () => {
+async function reviewedGuardianFixture() {
   const { file, plan, state, control } = await backupFixture();
   const home = plan.before.instanceHome;
-  plan.phase = 'preparing';
   Object.assign(plan, { selectionRevision: 7 });
   fake.selection.revision = 7;
   const installation = await fake.opened();
   installation.releasePath = (hash: string) => path.join(home, 'runtime/releases', hash);
   state.entry = path.join(installation.releasePath(plan.backend.runtime), 'packages/0/dist/daemon/daemon-entry.js');
+  const backend = { entry: state.entry, runtimeHash: plan.backend.runtime };
+  installation.artifact.mockImplementation(async (id: string) => id === plan.backend.runtime ? backend : { runtimeHash: id });
+  installation.beginActivation = vi.fn();
   const grant = { ownerId: plan.owner.id, controllerId: 'serving-controller', epoch: 5 };
   Object.assign(state, { backendHandoffReviewProtocol: 1 });
   Object.assign(state.runtime, { epoch: grant.epoch });
@@ -217,6 +221,103 @@ it('resumes only a proven legacy refusal and pins the serving backend when insta
     sha256: backendConfigurationDigest(record, record.registryDigest), registryDigest: record.registryDigest } };
   const review = vi.fn(async () => ({ record, admission }));
   Object.assign(control, { handoffReview: review });
+  const ticket = { id: randomUUID(), ownerId: plan.owner.id, from: { ...grant },
+    to: { ownerId: plan.owner.id, controllerId: plan.id, epoch: grant.epoch + 1 } };
+  const checkpoint = path.join(plan.before.directory, 'handoff-' + ticket.id + '.json');
+  const frozen = { previousPid: record.previousPid, previousEntry: record.previousEntry, protocol: record.protocol,
+    daemonConfig: record.daemonConfig, environment: record.environment, cwd: home, createdAt: record.createdAt,
+    configuration: { ...admission.configuration }, state: { ...record.state, ticket } };
+  fake.readBoot.mockImplementation(async () => structuredClone(frozen));
+  control.prepare.mockResolvedValue({ file: checkpoint, ticketId: ticket.id });
+  control.retire.mockRejectedValue(Error('Stop before native commands'));
+  await writePrivateRecord(file, plan);
+  return { file, plan, state, control, home, grant, record, admission, review, backend, installation, ticket, checkpoint, frozen };
+}
+
+it('attests only the backend that will boot, even with two different guardian artifacts', async () => {
+  const { file, plan, review, record, backend, control, installation, frozen, ticket, checkpoint } = await reviewedGuardianFixture();
+  plan.before.backend.artifact = 'e'.repeat(64);
+  await writePrivateRecord(file, plan);
+  const original = await fs.readFile(file);
+  await expect(applySupervisorTransition(file, { checkOnly: true })).resolves.toMatchObject({ checked: true });
+  expect(review).toHaveBeenCalledOnce();
+  expect(fake.accepting).toHaveBeenCalledExactlyOnceWith(backend, record);
+  expect(control.prepare).not.toHaveBeenCalled();
+  expect(await fs.readFile(file)).toEqual(original);
+  fake.accepting.mockClear();
+  await expect(applySupervisorTransition(file)).rejects.toThrow('Stop before native commands');
+  expect(review).toHaveBeenCalledTimes(2);
+  expect(fake.accepting.mock.calls).toEqual([[backend, record], [backend, frozen]]);
+  expect(fake.accepting.mock.invocationCallOrder[1]).toBeLessThan(installation.beginActivation.mock.invocationCallOrder[0]);
+  expect(installation.beginActivation).toHaveBeenCalledExactlyOnceWith(plan.backend.runtime, plan.backend.runtime, checkpoint);
+  expect(control.retire).toHaveBeenCalledExactlyOnceWith({ ticketId: ticket.id });
+  expect(control.abort).not.toHaveBeenCalled();
+  expect(fake.native).not.toHaveBeenCalled();
+});
+
+it.each([true, false])('rejects live backend adoption before a guardian drain (checkOnly=%s)', async checkOnly => {
+  const { file, control, installation } = await reviewedGuardianFixture();
+  const original = await fs.readFile(file);
+  fake.accepting.mockRejectedValueOnce(Error('Native generation changed'));
+  await expect(applySupervisorTransition(file, { checkOnly })).rejects.toThrow('Native generation changed');
+  expect(await fs.readFile(file)).toEqual(original);
+  expect(control.prepare).not.toHaveBeenCalled(); expect(control.abort).not.toHaveBeenCalled();
+  expect(installation.beginActivation).not.toHaveBeenCalled(); expect(control.retire).not.toHaveBeenCalled();
+});
+
+it.each(['entry', 'controller', 'digest', 'configuration', 'activation', 'checkpoint', 'selection', 'adoption', 'abort'])
+  ('fences a guardian before retirement on frozen %s drift', async fault => {
+    const { file, control, installation, ticket, frozen } = await reviewedGuardianFixture();
+    if (fault === 'entry') frozen.previousEntry = '/other/daemon-entry.js';
+    if (fault === 'controller') ticket.from.controllerId = 'foreign';
+    if (fault === 'digest') frozen.configuration.sha256 = '0'.repeat(64);
+    if (fault === 'configuration') frozen.cwd += '/changed';
+    if (fault === 'abort') control.abort.mockRejectedValueOnce(Error('Abort acknowledgement lost'));
+    fake.accepting.mockResolvedValueOnce(undefined).mockImplementationOnce(async () => {
+      if (fault === 'selection') fake.selection = { ...fake.selection, revision: 9 };
+      if (fault === 'activation') fake.activation = { checkpoint: '/foreign' };
+      if (fault === 'checkpoint') frozen.cwd += '/changed';
+      if (fault === 'adoption' || fault === 'abort') throw Error('Native resources changed after drain');
+    });
+    const failed = fault === 'abort' || fault === 'activation';
+    await expect(applySupervisorTransition(file)).rejects.toThrow(failed ? /reconcile/ : /Frozen backend|after drain|during adoption/);
+    if (fault === 'activation') expect(control.abort).not.toHaveBeenCalled();
+    else expect(control.abort).toHaveBeenCalledExactlyOnceWith({ ticketId: ticket.id });
+    expect(installation.beginActivation).not.toHaveBeenCalled(); expect(control.retire).not.toHaveBeenCalled();
+    expect(fake.native).not.toHaveBeenCalled();
+    const saved = await readSupervisorTransition(file);
+    expect(saved.phase).toBe(failed ? 'preparing' : 'prepared');
+    expect(Boolean(saved.checkpoint)).toBe(failed);
+    expect(Boolean(saved.prepareBinding)).toBe(failed);
+  });
+
+it('resumes only the exact frozen ticket after a lost prepare reply', async () => {
+  const { file, state, control, review, ticket, frozen, backend } = await reviewedGuardianFixture();
+  control.prepare.mockRejectedValueOnce(Error('Lost reply'));
+  await expect(applySupervisorTransition(file)).rejects.toThrow('Lost reply');
+  state.ticketId = ticket.id;
+  await expect(applySupervisorTransition(file)).rejects.toThrow('Stop before native commands');
+  expect(review).toHaveBeenCalledOnce(); expect(control.prepare).toHaveBeenCalledOnce();
+  expect(fake.accepting).toHaveBeenLastCalledWith(backend, frozen);
+  expect(control.retire).toHaveBeenCalledExactlyOnceWith({ ticketId: ticket.id });
+  expect(control.abort).not.toHaveBeenCalled(); expect(fake.native).not.toHaveBeenCalled();
+});
+
+it('checks the persisted grant after a lost prepare reply without replaying or aborting the ticket', async () => {
+  const { file, state, control, installation, ticket, frozen } = await reviewedGuardianFixture();
+  control.prepare.mockRejectedValueOnce(Error('Lost reply'));
+  await expect(applySupervisorTransition(file)).rejects.toThrow('Lost reply');
+  state.ticketId = ticket.id;
+  frozen.configuration.registryDigest = '3'.repeat(64);
+  frozen.configuration.sha256 = backendConfigurationDigest(frozen, frozen.configuration.registryDigest);
+  await expect(applySupervisorTransition(file)).rejects.toThrow('Frozen backend checkpoint');
+  expect(control.prepare).toHaveBeenCalledOnce(); expect(control.abort).not.toHaveBeenCalled();
+  expect(installation.beginActivation).not.toHaveBeenCalled(); expect(control.retire).not.toHaveBeenCalled();
+});
+
+it('resumes only a proven legacy refusal and pins the serving backend when installing a different guardian', async () => {
+  const { file, plan, control, home, grant, admission, review } = await reviewedGuardianFixture();
+  plan.phase = 'preparing';
   const cold = { protocol: 1, instance: home, configuration: {}, target: { artifact: plan.before.backend.artifact },
     before: { guardian: plan.after.backend.artifact, backend: plan.backend.runtime, owner: plan.before.owner.artifact, ownerId: 'retired-owner' } } as RuntimeUpdatePlan;
   const parent = { protocol: 1, updatedAt: new Date().toISOString(), plan: cold, digest: runtimeUpdatePlanDigest(cold), phase: 'recovery-required',

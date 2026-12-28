@@ -11,6 +11,7 @@
  */
 
 import { EventEmitter } from '@omnitron-dev/eventemitter';
+import { raceWithDeadline } from './promise-deadline.js';
 import { calculateStrategyDelay, addJitter, type RetryStrategyType } from './retry.js';
 
 /**
@@ -315,13 +316,8 @@ export class CircuitBreaker extends EventEmitter {
   /**
    * Execute function with timeout
    */
-  private async executeWithTimeout<T>(fn: () => Promise<T>, timeout: number): Promise<T> {
-    return Promise.race([
-      fn(),
-      new Promise<T>((_, reject) =>
-        setTimeout(() => reject(new Error(`Operation timed out after ${timeout}ms`)), timeout)
-      ),
-    ]);
+  private executeWithTimeout<T>(fn: () => Promise<T>, timeout: number): Promise<T> {
+    return raceWithDeadline(fn(), timeout, () => new Error(`Operation timed out after ${timeout}ms`));
   }
 
   /**
@@ -503,21 +499,11 @@ export async function withTimeout<T>(
       ? timeout.errorMessage
       : errorMessage || `Operation timed out after ${timeoutMs}ms`;
 
-  let timeoutId: NodeJS.Timeout;
-
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    timeoutId = setTimeout(() => {
-      const error = new Error(message);
-      error.name = 'TimeoutError';
-      reject(error);
-    }, timeoutMs);
+  return raceWithDeadline(promise, timeoutMs, () => {
+    const error = new Error(message);
+    error.name = 'TimeoutError';
+    return error;
   });
-
-  try {
-    return await Promise.race([promise, timeoutPromise]);
-  } finally {
-    clearTimeout(timeoutId!);
-  }
 }
 
 /**

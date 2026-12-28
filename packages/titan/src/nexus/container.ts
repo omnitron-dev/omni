@@ -1434,16 +1434,10 @@ export class Container implements IContainer {
       const tokenArray = keys.map((key) => tokensAsMap[key]!);
 
       const resolvePromise = Promise.allSettled(
-        tokenArray.map((token) =>
-          timeout > 0
-            ? Promise.race([
-                this.resolveAsync(token!),
-                new Promise<never>((_, reject) =>
-                  setTimeout(() => reject(Errors.timeout('operation', timeout)), timeout)
-                ),
-              ])
-            : this.resolveAsync(token!)
-        )
+        tokenArray.map((token) => {
+          const resolution = this.resolveAsync(token);
+          return timeout > 0 ? this.asyncResolutionService.applyTimeout(resolution, timeout, 'operation') : resolution;
+        })
       ).then((results) => {
         type ResultMap = Record<string, unknown>;
         const resultObj: ResultMap = {};
@@ -1477,15 +1471,9 @@ export class Container implements IContainer {
       ? unknown[]
       : { [K in keyof T]: T[K] extends InjectionToken<infer V> ? V | undefined : never };
 
-    if (timeout > 0) {
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        setTimeout(() => reject(Errors.timeout('batch resolution', timeout)), timeout);
-      });
-
-      return Promise.race([resolvePromise, timeoutPromise]) as unknown as BatchResult;
-    }
-
-    return resolvePromise as unknown as BatchResult;
+    return (timeout > 0
+      ? this.asyncResolutionService.applyTimeout(resolvePromise, timeout, 'batch resolution')
+      : resolvePromise) as unknown as BatchResult;
   }
 
   /**

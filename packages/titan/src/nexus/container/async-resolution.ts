@@ -10,6 +10,7 @@
 
 import { CircularDependencyError } from '../errors.js';
 import { Errors, toTitanError } from '../../errors/factories.js';
+import { raceWithDeadline } from '../../utils/promise-deadline.js';
 import { InjectionToken, ResolutionContext } from '../types.js';
 import type { Dependency } from './injection-plan.js';
 import type { Registration } from './types.js';
@@ -234,10 +235,7 @@ export class AsyncResolutionService {
   /**
    * Apply timeout to a promise
    */
-  async applyTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      setTimeout(() => reject(Errors.timeout('async resolution', timeoutMs)), timeoutMs);
-    });
-    return Promise.race([promise, timeoutPromise]);
+  applyTimeout<T>(promise: Promise<T>, timeoutMs: number, operation = 'async resolution'): Promise<T> {
+    return raceWithDeadline(promise, timeoutMs, () => Errors.timeout(operation, timeoutMs));
   }
 }

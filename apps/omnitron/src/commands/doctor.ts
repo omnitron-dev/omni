@@ -388,6 +388,22 @@ export function looksBloated(bytes: number, live: number): boolean {
   return bytes >= TABLE_WARN_BYTES && bytesPerLiveRow(bytes, live) > BLOAT_BYTES_PER_ROW;
 }
 
+/** Only offer a read-only preview for tables the controller can actually reset. */
+export function tableGrowthAdvice(table: string, bloated: boolean): string {
+  const scope = table === 'metrics_samples' ? 'metrics' : table === 'logs' ? 'logs' : null;
+  const detail = bloated
+    ? 'Verify the live row estimate before scheduling maintenance. PostgreSQL can reuse empty pages. ' +
+      'A full table rewrite requires additional disk space and an exclusive lock.'
+    : scope === 'metrics'
+      ? 'Check the metrics retention window, pending writes and maintenance failures with `omnitron metrics --local-postgres-waits`.'
+      : scope === 'logs'
+        ? 'Check the oldest log against `logging.databaseRetentionDays` (default 14, zero disables pruning). ' +
+          'File rotation settings apply only to log files.'
+        : 'Check the growth and retention requirements of the largest table before changing any settings.';
+  return scope ? detail + ' To review the size and scope of a permanent reset across all projects, run ' +
+    '`omnitron telemetry reset --scope ' + scope + ' --dry-run`. The preview preserves all history.' : detail;
+}
+
 /**
  * How much disk the database is holding, and whether the rows justify it.
  *
@@ -449,19 +465,13 @@ async function checkTableGrowth(findings: Findings, db: unknown, target: string)
     findings.add({
       id: 'db.bloated',
       severity: 'warning',
-      title: `Table "${biggest.relname}" occupies ${gib(bytes)} for ${live.toLocaleString('en-US')} live row(s)`,
+      title: `Table "${biggest.relname}" occupies ${gib(bytes)} for an estimated ${live.toLocaleString('en-US')} live row(s)`,
       evidence: [
         `target: ${target}`,
-        `${(perRow / 1024).toFixed(0)} KiB per live row — the rows are a few hundred bytes`,
+        live > 0 ? `${(perRow / 1024).toFixed(0)} KiB per estimated live row` : 'No live rows reported by PostgreSQL statistics',
         ...(disk ? [`${gib(disk.free)} free on the filesystem holding ${OMNITRON_HOME}`] : []),
       ],
-      remedy:
-        'Retention is doing its job; the space it frees is not being returned. `DELETE` leaves the pages inside ' +
-        'the file, and plain `VACUUM` only makes them reusable — the file shrinks only when the free pages ' +
-        `happen to be at the end. Reclaim it with \`VACUUM FULL ${biggest.relname}\` (an ACCESS EXCLUSIVE lock ` +
-        'for the duration, so schedule it) or `pg_repack` (no long lock, needs the extension). Until then this ' +
-        'space is unavailable to anything else on the disk, and a full disk on this host has been diagnosed ' +
-        'once as an auth fault and once as a Docker networking fault.',
+      remedy: tableGrowthAdvice(biggest.relname, true),
     });
     return;
   }
@@ -471,33 +481,28 @@ async function checkTableGrowth(findings: Findings, db: unknown, target: string)
     `largest: ${sizes.rows.map((r) => `${r.relname} ${gib(Number(r.bytes))}`).join(', ')}`,
   ];
 
-  // The age of the oldest surviving row answers "is pruning happening",
-  // which the size alone does not: a large table inside its window is a busy
-  // platform, the same size outside it is a retention pass that is not running.
-  try {
-    const oldest = await sql<{ oldest: Date | null }>`
-      SELECT min(timestamp) AS oldest FROM logs
-    `.execute(db as never);
-    const at = oldest.rows[0]?.oldest;
-    if (at) {
-      const days = (Date.now() - new Date(at).getTime()) / 86_400_000;
-      evidence.push(`oldest surviving log row is ${days < 1 ? '<1' : days.toFixed(0)} day(s) old`);
+  // Log timestamps are timestamptz. Metrics timestamps are epoch milliseconds.
+  if (biggest.relname === 'logs' || biggest.relname === 'metrics_samples') {
+    try {
+      const oldest = biggest.relname === 'logs'
+        ? await sql<{ ms: string | null }>`SELECT extract(epoch from min(timestamp)) * 1000 AS ms FROM public.logs`.execute(db as never)
+        : await sql<{ ms: string | null }>`SELECT min(timestamp) AS ms FROM public.metrics_samples`.execute(db as never);
+      const ms = oldest.rows[0]?.ms;
+      if (ms != null && Number.isFinite(Number(ms))) {
+        const days = (Date.now() - Number(ms)) / 86_400_000;
+        evidence.push(`oldest ${biggest.relname} row is ${days < 1 ? '<1' : days.toFixed(0)} day(s) old`);
+      }
+    } catch {
+      // Table sizes are still useful when the timestamp column is unavailable.
     }
-  } catch {
-    // No `logs` table, or no `timestamp` column on it. The size finding
-    // stands on its own.
   }
 
   findings.add({
     id: total >= ERROR_BYTES ? 'db.oversized' : 'db.growing',
     severity: total >= ERROR_BYTES ? 'error' : 'warning',
-    title: `The Omnitron database occupies ${gib(total)}`,
+    title: `Omnitron public tables and indexes occupy ${gib(total)}`,
     evidence,
-    remedy:
-      'Compare the oldest row above against `logging.databaseRetentionDays` in the ecosystem config (14 by default, ' +
-      '0 disables pruning entirely). History older than that window means the retention pass is not running — it is ' +
-      'armed by the log collector at daemon start, so a daemon that failed to arm it prunes nothing and says nothing. ' +
-      'Note that `logging.maxSize` and `logging.maxFiles` govern the rotated FILES and have no effect on the table.',
+    remedy: tableGrowthAdvice(biggest.relname, false),
   });
 }
 

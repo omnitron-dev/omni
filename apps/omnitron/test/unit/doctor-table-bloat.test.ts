@@ -14,7 +14,25 @@
 
 import { describe, it, expect } from 'vitest';
 
-import { looksBloated, bytesPerLiveRow } from '../../src/commands/doctor.js';
+import { looksBloated, bytesPerLiveRow, tableGrowthAdvice } from '../../src/commands/doctor.js';
+
+describe('table growth guidance', () => {
+  it.each([true, false])('offers only the matching preview, bloat = %s', bloated => {
+    for (const [name, scope] of [['logs', 'logs'], ['metrics_samples', 'metrics']] as const) {
+      const advice = tableGrowthAdvice(name, bloated);
+      expect(advice).toContain(`omnitron telemetry reset --scope ${scope} --dry-run`);
+      expect(advice).not.toMatch(/--review|--scope both/);
+    }
+    for (const name of ['omnitron_audit_log', 'sync_ingested', 'logs_archive'])
+      expect(tableGrowthAdvice(name, bloated)).not.toMatch(/telemetry reset|databaseRetentionDays/);
+  });
+
+  it('keeps metrics retention independent of file and log retention', () => {
+    expect(tableGrowthAdvice('metrics_samples', false)).toContain('--local-postgres-waits');
+    expect(tableGrowthAdvice('metrics_samples', false)).not.toContain('databaseRetentionDays');
+    expect(tableGrowthAdvice('logs', false)).toContain('databaseRetentionDays');
+  });
+});
 
 const GIB = 1024 ** 3;
 

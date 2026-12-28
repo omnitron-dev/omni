@@ -43,6 +43,7 @@ import type {
   IOmnitronAuditService,
   IOmnitronNodesService,
   IOmnitronMetricsService,
+  ITelemetryResetService,
   IProjectRpcService,
   IOmnitronReleaseService,
 } from '@omnitron-dev/omnitron/dto/services';
@@ -68,6 +69,7 @@ export interface OmnitronConsoleSchema extends BackendSchema {
     OmnitronFleet: IOmnitronFleetService;
     OmnitronAlerts: IOmnitronAlertsService;
     OmnitronMetrics: IOmnitronMetricsService;
+    OmnitronTelemetry: ITelemetryResetService;
     OmnitronInfra: IOmnitronInfraService;
     OmnitronDeploy: IOmnitronDeployService;
     OmnitronPipelines: IOmnitronPipelinesService;
@@ -161,6 +163,9 @@ export const alerts = daemonClient.daemon.OmnitronAlerts;
 
 /** Prometheus metrics + time-series */
 export const metrics = daemonClient.daemon.OmnitronMetrics;
+
+/** Reviewed, controller-wide operations on stored metrics and logs. */
+export const telemetry = daemonClient.daemon.OmnitronTelemetry;
 
 /** Infrastructure containers */
 export const infra = daemonClient.daemon.OmnitronInfra;

@@ -1747,6 +1747,27 @@ A full pass reports a failed storage entry for a bucket with enabled or suspende
 
 ## Logs and operations
 
+### Reset stored metrics or logs
+
+An administrator can open **Metrics → Reset history** or **Logs → Reset history** on a PostgreSQL controller. Choose metrics, logs or both. Check the controller, database and table sizes, then type the requested phrase and select the delete action. This permanently clears the selected history for **all projects and time periods**, including synchronized copies. Screen filters do not narrow the operation.
+
+The CLI previews the same operation by default. Choose `metrics`, `logs` or `both` and keep the same scope throughout.
+
+```sh
+omnitron telemetry reset --scope both --dry-run
+omnitron telemetry reset --scope both --review <review-uuid>
+```
+
+The preview expires in two minutes and is bound to the administrator, session, controller and reviewed tables. Each confirmation can be used once. The controller locks only the selected history tables for reset and records `telemetry.reset` in the same transaction. If the tables are busy, their identity changes or the audit write fails, the reset fails without clearing history.
+
+If the reply is lost, choose **Check audit record** or use the original review ID to look up the committed result. Do not issue a second reset. A missing receipt means the outcome is still unknown.
+
+```sh
+omnitron telemetry reset --scope both --receipt <review-uuid>
+```
+
+The displayed sizes include table indexes. It can take longer for a virtual disk to release space on the host. This operation preserves audit records, synchronization receipts, log files, backups and remote databases. Ingestion continues, so queued entries and new samples can appear immediately.
+
 ### Storage hardware alerts
 
 On Linux, **Linux storage degraded** opens a critical alert when the kernel reports a failed NVMe controller, a zero-capacity NVMe namespace or a degraded software RAID array. The alert can fire while applications are serving and filesystems still have space. The daemon samples its own host through sysfs on the monitoring interval.

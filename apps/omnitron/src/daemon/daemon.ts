@@ -1710,8 +1710,17 @@ export class OmnitronDaemon {
     // Every node answers the same diagnostic contract. Workers use the durable
     // Sync outbox; absence of the controller's local relay is not a broken RPC.
     const { TelemetryRpcService: TelemetryRpc } = await import('../services/telemetry.rpc-service.js');
+    let history: import('../services/telemetry-history.js').TelemetryHistory | undefined;
+    if (!isSlave && audit?.available) {
+      const { TelemetryHistory } = await import('../services/telemetry-history.js');
+      history = new TelemetryHistory(
+        await container.resolveAsync(OMNITRON_DB_TOKEN),
+        await container.resolveAsync<AuthService>(AUTH_SERVICE_TOKEN),
+        audit, os.hostname(),
+      );
+    }
     const telemetryRpcService = new TelemetryRpc(isSlave ? null
-      : await container.resolveAsync<TelemetryRelayService>(TELEMETRY_RELAY_TOKEN));
+      : await container.resolveAsync<TelemetryRelayService>(TELEMETRY_RELAY_TOKEN), history);
     this.nodeManagerRpcService?.setTelemetryRelay(telemetryRpcService);
     await this.app.netron.peer.exposeService(telemetryRpcService);
 

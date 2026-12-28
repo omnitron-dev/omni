@@ -12,6 +12,7 @@ import type { BackendRecoveryOptions } from '../commands/backend.js';
 import { CLI_VERSION } from '../config/defaults.js';
 import { exitAfterOutput } from './exit-after-output.js';
 import { registerRetainedBindings } from '../commands/retained-bindings.js';
+import { registerTelemetryReset } from '../commands/telemetry-reset.js';
 
 const program = new OutputCommand();
 registerRetainedBindings(program);
@@ -1093,6 +1094,8 @@ program
     const { metricsCommand } = await import('../commands/metrics.js');
     await metricsCommand(app, opts);
   });
+
+registerTelemetryReset(program);
 
 // ============================================================================
 // Scaling

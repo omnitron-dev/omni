@@ -9,6 +9,7 @@ import { readLogIngestion } from '../../../src/shared/log-ingestion-reading';
 import { isQueryLogLevel } from '../../../src/shared/log-levels';
 import { RefreshIcon, PlayIcon, StopIcon } from 'src/assets/icons';
 import { Breadcrumbs } from 'src/components/page-breadcrumbs';
+import { TelemetryResetAction } from 'src/components/telemetry-reset-action';
 import { LogResults } from 'src/components/log-results';
 import { logLevelColor } from 'src/components/log-entry-row';
 import { readLogTail, type LogTail } from 'src/utils/log-tail';
@@ -128,9 +129,11 @@ function LogsReader() {
 
   const isLive = !trace && timeRangeKey === 'live';
   const [paused, setPaused] = useState(false);
+  // A reset invalidates the inclusive tail cursor as well as retained history pages.
+  const [revision, setRevision] = useState(0);
   // Grouping the entire store is only needed at entry and on explicit refresh.
   const stats = usePolledResource(async () => (await logs.getLogStats()).byApp.map(item => item.app), {
-    enabled: canStats, paused: true, intervalMs: 15_000, resourceKey: Number(canStats),
+    enabled: canStats, paused: true, intervalMs: 15_000, resourceKey: revision,
   });
   const loggedApps = stats.data;
 
@@ -174,7 +177,7 @@ function LogsReader() {
     ...(!trace && debouncedSearch && { search: debouncedSearch }),
     ...(!trace && labels && { labels }),
   };
-  const key = ready ? JSON.stringify([filter, trace, timeRangeKey, customFrom, customTo]) : null;
+  const key = ready ? JSON.stringify([filter, trace, timeRangeKey, customFrom, customTo, revision]) : null;
   const live = usePolledResource<LogTail>(previous => readLogTail({ ...filter, tail: 100 }, previous), {
     intervalMs: STREAM_INTERVAL, enabled: ready && isLive, paused, resourceKey: isLive ? key : null,
   });
@@ -298,7 +301,10 @@ function LogsReader() {
           <span><IconButton data-console-command="refresh" aria-label="Refresh logs" disabled={!ready || loadingMore}
             onClick={refreshAll}><RefreshIcon /></IconButton></span>
         </Tooltip>
-        {!trace && hasActiveFilters && <Button size="small" aria-label="Clear all filters" onClick={clearFilters}>Reset</Button>}
+        {!trace && hasActiveFilters && <Button size="small" aria-label="Clear all filters" onClick={clearFilters}>Clear filters</Button>}
+        <TelemetryResetAction initialScope="logs" onReset={scope => {
+          if (scope !== 'metrics') setRevision(value => value + 1);
+        }} />
       </Stack>}
     />
 

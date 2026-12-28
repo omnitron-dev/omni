@@ -18,6 +18,7 @@ import { metricsStorageReading } from '@omnitron-dev/omnitron/metrics-storage-re
 import { StatCard } from '@omnitron-dev/prism/components/card';
 import { ComparisonBars } from 'src/components/comparison-bars';
 import { Breadcrumbs } from 'src/components/page-breadcrumbs';
+import { TelemetryResetAction } from 'src/components/telemetry-reset-action';
 import { MetricComparison } from 'src/components/metric-comparison';
 import { RefreshIcon } from 'src/assets/icons';
 import { daemon, metrics, project, logs, nodes } from 'src/netron/client';
@@ -79,10 +80,11 @@ function MetricsReader({
   const canIngestion = can('OmnitronLogs.getIngestionStats');
   const [includeProcesses, setIncludeProcesses] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [revision, setRevision] = useState(0);
   const readSnapshot = !activeProject && !canInventory && !canSeries && can('OmnitronMetrics.getSnapshot');
   const hasLive = canSeries || canInventory || canIngestion || canStorage || readSnapshot;
   const period = METRIC_WINDOWS[window];
-  const storage = usePolledResource(() => metrics.getStorageStatus(), { intervalMs: 10_000, paused: !autoRefresh, enabled: canStorage, resourceKey: window });
+  const storage = usePolledResource(() => metrics.getStorageStatus(), { intervalMs: 10_000, paused: !autoRefresh, enabled: canStorage, resourceKey: JSON.stringify([window, revision]) });
   const storageReading = metricsStorageReading(storage.error ? null : storage.data);
 
   const inventory = usePolledResource(
@@ -136,7 +138,7 @@ function MetricsReader({
         scope: activeProject ? metricScope(activeProject, activeStack, stacks, registry) : undefined,
       };
     },
-    { intervalMs: 10_000, paused: !autoRefresh, enabled: canSeries, resourceKey: JSON.stringify([window, canStacks, canNodes]) }
+    { intervalMs: 10_000, paused: !autoRefresh, enabled: canSeries, resourceKey: JSON.stringify([window, canStacks, canNodes, revision]) }
   );
 
   const ingestion = usePolledResource<{ total: number; at: number; rate: number | null }>(
@@ -163,7 +165,7 @@ function MetricsReader({
 
   const from = history.data?.from ?? Date.now() - period.duration;
   const to = history.data?.to ?? Date.now();
-  const historyKey = JSON.stringify([canStacks, canNodes]);
+  const historyKey = JSON.stringify([canStacks, canNodes, revision]);
   const sources = useMemo(() => {
     const group = history.data;
     if (!group) return [];
@@ -199,6 +201,7 @@ function MetricsReader({
             <IconButton data-console-command="refresh" size="small" aria-label="Refresh metrics" disabled={refreshing} onClick={refresh}>
               <RefreshIcon />
             </IconButton>
+            <TelemetryResetAction initialScope="metrics" onReset={() => setRevision(value => value + 1)} />
           </Stack>
         }
       />
@@ -280,15 +283,15 @@ function MetricsReader({
         CPU can exceed 100%. Gaps mark missing samples. Child processes already contribute to application totals.
       </Typography>
       </>}
-      {can('OmnitronLogs.getLogStats') && <LogStoreSummary />}
+      {can('OmnitronLogs.getLogStats') && <LogStoreSummary revision={revision} />}
     </Stack>
   );
 }
 
 /** An expensive cumulative store scan is opt-in, never part of the live metrics poll. */
-function LogStoreSummary() {
+function LogStoreSummary({ revision }: { revision: number }) {
   const [open, setOpen] = useState(false);
-  const stats = usePolledResource(() => logs.getLogStats(), { intervalMs: 60_000, enabled: open });
+  const stats = usePolledResource(() => logs.getLogStats(), { intervalMs: 60_000, enabled: open, resourceKey: revision });
   const levels = stats.data?.byLevel ?? [];
   return (
     <Accordion

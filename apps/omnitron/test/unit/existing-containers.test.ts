@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { existingContainerMismatch, existingContainerProbes, inspectExistingInfrastructure, nativeFingerprint, preservationDigest,
   preservationIssues, reconcileLegacyContainer, reviewExistingContainers, verifyGatewayCreation } from '../../src/infrastructure/existing-containers.js';
 import { InfrastructureService } from '../../src/infrastructure/infrastructure.service.js';
+import { stackServiceObservation } from '../../src/infrastructure/provisioning-outcome.js';
 import { stackDefinitionFingerprint } from '../../src/project/node-stack-stop.js';
 import type { ResolvedContainer } from '../../src/infrastructure/types.js';
 import { containerSpecHash } from '../../src/infrastructure/container-runtime.js';
@@ -60,6 +61,45 @@ it.each(['starting', 'unhealthy'])('verifies a %s container identity separately 
 });
 
 describe('preservation from actual Docker resources', () => {
+  it('drops an earlier success after a restart even within the same millisecond', async () => {
+    const { desired, native, probes } = fixture();
+    const completedAt = '2026-11-10T03:00:00.123456788+03:00';
+    native.State.StartedAt = '2026-11-10T00:00:00.123456787Z';
+    Object.assign(native.State.Health, { Log: [{ End: completedAt, ExitCode: 0 }] });
+    const initial = await inspectExistingInfrastructure([desired], probes);
+    const state = initial.state.services[desired.name]!;
+    expect(stackServiceObservation(state)).toMatchObject({ startedAt: native.State.StartedAt, healthCheck: { completedAt, exitCode: 0 } });
+    native.State.StartedAt = '2026-11-10T00:00:00.123456789Z';
+    expect(Date.parse(native.State.StartedAt)).toBe(Date.parse(completedAt));
+    const restarted = await inspectExistingInfrastructure([desired], probes);
+    expect(restarted.state.services[desired.name]!.healthCheck).toBeUndefined();
+    native.State.Health.Status = 'unhealthy';
+    const refused = await inspectExistingInfrastructure([desired], probes);
+    expect(refused.review.digest).toBeNull();
+    expect(refused.state.services[desired.name]!.healthCheck).toBeUndefined();
+    // A remote observation can carry the previous result even when this reader is current.
+    expect(stackServiceObservation({ ...state, startedAt: native.State.StartedAt })).not.toHaveProperty('healthCheck');
+    expect(stackServiceObservation({ ...state, status: 'exited' })).not.toHaveProperty('healthCheck');
+  });
+
+  it('reports the latest Docker completion separately from the aggregate verdict and review digest', async () => {
+    const { desired, native, probes } = fixture();
+    const baseline = await reviewExistingContainers([desired], probes);
+    const completedAt = '2026-11-10T00:00:10.000000001Z';
+    const log = [{ End: completedAt, ExitCode: -1, Output: 'private response' }];
+    Object.assign(native.State.Health, { Log: log });
+    const { review, state } = await inspectExistingInfrastructure([desired], probes);
+    expect(review).toEqual(baseline);
+    const observed = state.services[desired.name]!;
+    expect(observed.health).toBe('healthy');
+    expect(stackServiceObservation(observed).healthCheck).toEqual({ completedAt, exitCode: -1 });
+    native.State.Health.Status = 'unhealthy';
+    log.push({ End: 'invalid', ExitCode: 1, Output: 'private' });
+    const invalid = await inspectExistingInfrastructure([desired], probes);
+    expect(invalid.review.digest).toBeNull();
+    expect(invalid.state.services[desired.name]!.healthCheck).toBeUndefined();
+  });
+
   it('uses one inspected generation for both the preservation receipt and monitoring state', async () => {
     const { desired, native, probes } = fixture();
     const first = await inspectExistingInfrastructure([desired], probes);
@@ -181,6 +221,32 @@ describe('preservation from actual Docker resources', () => {
       inspect.mockClear();
       return { snapshot, approved, canonical, inspect, primary, replica, logger };
     }
+
+    it('retains only the last completed probe in a refused health sweep and stack status', async () => {
+      const { snapshot, primary, logger } = await handoff();
+      const service = await InfrastructureService.adoptHandoff(logger, snapshot);
+      try {
+        service.resumeAfterHandoff();
+        const completedAt = '2026-11-10T00:00:40.000001Z';
+        Object.assign(primary.native.State.Health, { Status: 'unhealthy', Log: [
+          { End: '2026-11-10T00:00:01Z', ExitCode: 0 },
+          { End: completedAt, ExitCode: -1, Output: 'private probe response' },
+        ] });
+        await service['healthSweep']();
+        const status = service.getState();
+        expect(status.ready).toBe(false);
+        const failed = status.services[primary.desired.name]!;
+        expect(failed.healthCheck).toEqual({ completedAt, exitCode: -1 });
+        expect(stackServiceObservation(failed)).toMatchObject({
+          status: 'error', nativeStatus: 'running', health: 'unhealthy', startedAt: primary.native.State.StartedAt,
+          healthCheck: { completedAt, exitCode: -1 },
+        });
+        expect(JSON.stringify(status)).not.toContain('private probe response');
+        await service['healthSweep']();
+        expect(service.getState().services[primary.desired.name]!.healthCheck).toEqual(failed.healthCheck);
+        await expect(service.verifyPreservation()).rejects.toThrow('Preserved native infrastructure changed');
+      } finally { service.dispose(); }
+    });
 
     it('verifies one complete old observation and keeps the original approval during monitoring', async () => {
       const { snapshot, approved, canonical, inspect, primary, logger } = await handoff();

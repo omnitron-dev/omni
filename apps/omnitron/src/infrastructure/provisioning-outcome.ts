@@ -41,6 +41,7 @@ import { LONG_REQUEST_TIMEOUT, type IOmnitronInfraService, type ProvisioningServ
 import type { StackExecutionScope } from '../shared/dto/stack-execution.js';
 
 import { DEFAULT_STARTUP_MS, MAX_STARTUP_MS } from './container-lifecycle.js';
+import { currentInstanceProbe } from './health-recovery.js';
 
 /** A recipient may return while a background container is still running its first native probe. */
 export async function waitForProvisionedContainers(
@@ -182,6 +183,7 @@ export function observeProvisioning(actual: readonly ContainerState[], observati
 
 /** Local and remote stack views use the same readiness and evidence. */
 export function stackServiceObservation(state: ContainerState): IStackInfraStatus['services'][string] {
+  const healthCheck = currentInstanceProbe(state);
   return {
     status: state.error || state.provisioning === 'failed' ? 'error' : state.status === 'running' ? 'running' : 'stopped',
     nativeStatus: state.status,
@@ -192,6 +194,7 @@ export function stackServiceObservation(state: ContainerState): IStackInfraStatu
     ...(state.ports !== undefined && { ports: state.ports }),
     ...(state.app !== undefined && { app: state.app }),
     health: state.status === 'running' ? state.health ?? 'none' : 'none',
+    ...(healthCheck && state.startedAt && { startedAt: state.startedAt, healthCheck }),
     ...(state.provisioning !== undefined && { provisioning: state.provisioning }),
     ...(state.error !== undefined && { error: state.error }),
   };

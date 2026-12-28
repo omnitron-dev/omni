@@ -23,6 +23,25 @@ export function nativeHealthCheck(value: unknown): ContainerState['healthCheck']
   return { completedAt: last.End, exitCode: last.ExitCode as number };
 }
 
+// Date.parse loses the sub-millisecond boundary between two Docker incarnations.
+function dockerInstant(value: string | undefined): bigint | undefined {
+  if (typeof value !== 'string') return undefined;
+  const parts = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)$/.exec(value);
+  if (!parts) return undefined;
+  const second = Date.parse(parts[1]! + parts[3]!);
+  if (!Number.isFinite(second)) return undefined;
+  return BigInt(second) * 1_000_000n + BigInt((parts[2] ?? '').padEnd(9, '0'));
+}
+
+/** Diagnostics only. A completed probe is neither a fresh observation nor a readiness verdict. */
+export function currentInstanceProbe(state: ContainerState): ContainerState['healthCheck'] {
+  if (state.status !== 'running' || !state.healthCheck) return undefined;
+  const { completedAt, exitCode } = state.healthCheck;
+  const start = dockerInstant(state.startedAt), end = dockerInstant(completedAt);
+  if (start === undefined || end === undefined || end < start || !Number.isSafeInteger(exitCode)) return undefined;
+  return { completedAt, exitCode };
+}
+
 /** Unknown, stale or repeated probes cannot authorize a destructive recovery. */
 export function observeUnhealthy(previous: UnhealthyEvidence | undefined, actual: ContainerState, now: number): {
   evidence?: UnhealthyEvidence;

@@ -3,6 +3,7 @@ import { promisify } from 'node:util';
 import { isDeepStrictEqual } from 'node:util';
 import { mountSourceMatches } from './owned-container.js';
 import { healthDurationNs as duration } from './container-lifecycle.js';
+import { currentInstanceProbe } from './health-recovery.js';
 import { containerObservation, containerResources, containerSpecHash, inspectStackContainerOwnership } from './container-runtime.js';
 import { DEFAULT_PORT_BIND_HOST, type ContainerState, type InfrastructureState, type ResolvedContainer } from './types.js';
 import { stackDefinitionFingerprint } from '../project/node-stack-stop.js';
@@ -410,12 +411,17 @@ async function inspectInventory(desired: readonly ResolvedContainer[], probes: E
         service.error = mismatch;
         const labels = native?.['Config']?.Labels;
         if (native && labels?.['omnitron.project'] === project && labels?.['omnitron.stack'] === stack) {
-          const { status, health, containerId, startedAt } = containerObservation(native, declaration.name, true);
+          const observation = containerObservation(native, declaration.name, true);
+          const { status, health, containerId, startedAt } = observation;
           Object.assign(service, { status, health, containerId, startedAt });
+          const probe = currentInstanceProbe(observation);
+          if (probe) service.healthCheck = probe;
         }
       } else if (native) {
         review.containers.push({ name: declaration.name, id: native['Id'], fingerprint: nativeFingerprint(native) });
-        state.services[declaration.name] = containerObservation(native, declaration.name, true);
+        const service = containerObservation(native, declaration.name, true);
+        service.healthCheck = currentInstanceProbe(service);
+        state.services[declaration.name] = service;
       }
     }
     if (review.checks.every(check => check.state === 'pass')) {

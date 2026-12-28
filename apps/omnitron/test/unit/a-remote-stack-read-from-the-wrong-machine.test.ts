@@ -115,6 +115,26 @@ describe('a remote stack\'s infrastructure is on its nodes too', () => {
     expect(out.infrastructure.services['postgres']!.containerName).toBe('sample-test-postgres');
   });
 
+  it('projects only the current native probe fields from a node into stack status', async () => {
+    const raw = nodeInfra();
+    const startedAt = '2026-11-10T00:00:00Z', completedAt = '2026-11-10T00:00:05.789456123Z';
+    Object.assign(raw.services['sample-test-postgres'], {
+      startedAt, health: 'unhealthy', healthCheck: { completedAt, exitCode: -1, Output: 'private response' },
+    });
+    Object.assign(raw.services['sample-test-tor'], {
+      startedAt, health: 'starting', healthCheck: { completedAt: '2026-11-09T20:00:00Z', exitCode: 0 },
+    });
+    const svc = service(async (_h, _p, service_, method) =>
+      service_ === 'OmnitronInfra' && method === 'getState' ? raw : nodeStatus([]),
+    );
+    const result = await svc.withRemoteAppStatuses('sample', info('remote'));
+    expect(result).toMatchObject({ infrastructure: { ready: false, services: {
+      postgres: { health: 'unhealthy', startedAt, healthCheck: { completedAt, exitCode: -1 } },
+    } } });
+    expect(result).not.toHaveProperty('infrastructure.services.tor.healthCheck');
+    expect(JSON.stringify(result)).not.toContain('private response');
+  });
+
   it('reads the containers when the node\'s state is gone', async () => {
     // A node's infra state is in memory: after its daemon restarts it
     // answers `null` until a master provisions the stack again, while the

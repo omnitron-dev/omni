@@ -1002,6 +1002,10 @@ export interface IStackInfraStatus {
       containerId?: string;
       image?: string;
       health?: 'healthy' | 'unhealthy' | 'starting' | 'none';
+      /** Docker's start of this container incarnation, when reporting a completed probe. */
+      startedAt?: string;
+      /** Last observed completion. It can differ from aggregate health and be repeated across polls. */
+      healthCheck?: { completedAt: string; exitCode: number };
       provisioning?: 'pending' | 'ready' | 'failed';
       error?: string;
       ports?: Record<string, number>;

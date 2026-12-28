@@ -23,14 +23,17 @@ export function CodeBlock({ code = '', language = 'ts', locale, copyable = true,
     code: string; language: string; source?: HighlightedSource; failed?: boolean;
   }>();
   React.useEffect(() => {
-    let current = true;
-    if (code && isIntersecting) {
-      void import('@omnitron-dev/lumen-ast/highlight')
-        .then(({ highlightCode }) => highlightCode(code, language))
-        .then(source => { if (current) setResult({ code, language, source }); })
-        .catch(() => { if (current) setResult({ code, language, failed: true }); });
-    }
-    return () => { current = false; };
+    if (!code || !isIntersecting) return undefined;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void import('@omnitron-dev/lumen-ast/highlight')
+      .then(async ({ highlightCode }) => {
+        if (signal.aborted) return;
+        const source = await highlightCode(code, language, { signal });
+        if (!signal.aborted) setResult({ code, language, source });
+      })
+      .catch(() => { if (!signal.aborted) setResult({ code, language, failed: true }); });
+    return () => controller.abort();
   }, [code, language, isIntersecting]);
   const active = result?.code === code && result.language === language ? result : undefined;
   const source = active?.source;

@@ -129,7 +129,9 @@ export function tokenizeCode(code: string, language: string): HighlightedSource 
 }
 
 /** Browser-safe highlighting: no AST compiler, Twoslash or eager grammar bundle. */
-export async function highlightCode(code: string, language = 'text'): Promise<HighlightedSource> {
+export async function highlightCode(code: string, language = 'text', options?: { signal?: AbortSignal }): Promise<HighlightedSource> {
+  const signal = options?.signal;
+  signal?.throwIfAborted();
   const lang = resolveHighlightLanguage(language);
   if (code && Object.hasOwn(languages, lang)) {
     let pending = loading.get(lang);
@@ -142,7 +144,9 @@ export async function highlightCode(code: string, language = 'text'): Promise<Hi
       });
       loading.set(lang, pending);
     }
+    // The grammar is shared. Only the requesting block can cancel its tokenization.
     await pending;
+    signal?.throwIfAborted();
   }
   return tokenizeCode(code, lang);
 }

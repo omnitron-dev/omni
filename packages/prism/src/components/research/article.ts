@@ -376,6 +376,19 @@ export async function createResearchArticleAsync(
     signal?.throwIfAborted();
     const step = steps.next();
     if (step.done) return step.value;
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    signal?.throwIfAborted();
+    // In a background tab even a zero-delay timer can be suspended. Release
+    // the cancelled edition immediately and let throwIfAborted report its reason.
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', cancel);
+        resolve();
+      }, 0);
+      function cancel() {
+        clearTimeout(timer);
+        resolve();
+      }
+      signal?.addEventListener('abort', cancel, { once: true });
+    });
   }
 }

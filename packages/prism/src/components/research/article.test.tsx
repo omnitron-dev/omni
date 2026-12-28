@@ -141,6 +141,35 @@ describe('Indexed research articles', () => {
     expect(article.headingForAnchor('result')).toMatchObject({ line: 1306, from: source.indexOf('## End') });
   });
 
+  it('releases pending article windows on abort without waiting for background timers', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const source = '## A\n\n' + 'Line\n\n'.repeat(50);
+      const before = vi.getTimerCount();
+      for (let revision = 0; revision < 12; revision++) {
+        const controller = new AbortController();
+        const reason = new Error('replaced edition');
+        const pending = createResearchArticleAsync(source + revision, { ...options, signal: controller.signal });
+        expect(vi.getTimerCount()).toBe(before + 1);
+        const rejected = expect(pending).rejects.toBe(reason);
+        controller.abort(reason);
+        expect(vi.getTimerCount()).toBe(before);
+        await rejected;
+      }
+      const controller = new AbortController();
+      const remove = vi.spyOn(controller.signal, 'removeEventListener');
+      const add = vi.spyOn(controller.signal, 'addEventListener');
+      const current = createResearchArticleAsync(source, { ...options, signal: controller.signal });
+      await vi.runAllTimersAsync();
+      expect((await current).headings).toHaveLength(1);
+      expect(remove.mock.calls.map(([, listener]) => listener)).toEqual(add.mock.calls.map(([, listener]) => listener));
+      expect(vi.getTimerCount()).toBe(before);
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps immutable indices, checks limits and supports cooperative cancellation', async () => {
     const source = '## A\n\n' + 'Line\n\n'.repeat(100);
     const asyncIndex = await createResearchArticleAsync(source, options);

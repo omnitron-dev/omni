@@ -24,6 +24,30 @@ describe('literal source highlighting', () => {
     expect(highlighted.lines.flatMap(line => line.tokens).every(token => token.style['--shiki-dark'])).toBe(true);
   });
 
+  it('shares grammar loading while skipping tokenization of a superseded block', async () => {
+    const controller = new AbortController();
+    const engine = getCodeTokenizer();
+    const calls = vi.spyOn(engine, 'codeToTokens');
+    const loads = vi.spyOn(engine, 'loadLanguageSync');
+    try {
+      const pending = highlightCode('discarded: true', 'yaml', { signal: controller.signal });
+      const active = highlightCode('active: true', 'yaml');
+      const reason = new Error('replaced snippet');
+      controller.abort(reason);
+      await expect(pending).rejects.toBe(reason);
+      expect((await active).highlighted).toBe(true);
+      expect(calls).toHaveBeenCalledTimes(1);
+      expect(calls.mock.calls[0]?.[0]).toBe('active: true');
+      await expect(highlightCode('another: true', 'yaml', { signal: controller.signal })).rejects.toBe(reason);
+      expect((await highlightCode('next: true', 'yaml')).highlighted).toBe(true);
+      expect(loads).toHaveBeenCalledTimes(1);
+      expect(calls).toHaveBeenCalledTimes(2);
+    } finally {
+      loads.mockRestore();
+      calls.mockRestore();
+    }
+  });
+
   it('keeps comments legible against the background emitted for each color scheme', async () => {
     const source = '// Explanatory text';
     const result = await highlightCode(source, 'ts');

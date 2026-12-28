@@ -55,6 +55,7 @@ import { ResearchMathContext, type ResearchMathOptions } from './math-node.js';
 import { FormulaDialog, formulaLabels } from './formula-dialog.js';
 import { formulaTarget, formulaTransaction, selectedFormula, type FormulaTarget } from './formula-transaction.js';
 import type { FormulaState } from './formula-source.js';
+/** @internal */
 import './editor.css';
 
 export const defaultResearchEditorLabels = {

@@ -29,4 +29,5 @@ export type {
 } from './types.js';
 
 // Import styles for side effects
+/** @internal */
 import './styles.css';

@@ -32,6 +32,7 @@ import { may } from './workflow.js';
 import type { ResearchNotificationLink } from './research-inbox.js';
 import { Inbox, inboxLabels, ResearchNotificationCenter, type DiscussionLink } from './inbox.js';
 import { available } from './review-channel.js';
+/** @internal */
 import './editor.css';
 
 const defaults = {

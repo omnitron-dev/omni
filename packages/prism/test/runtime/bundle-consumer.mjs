@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'vite';
+import { checkDeclarations } from './check-declarations.mjs';
 
 const packageRoot = path.resolve(process.argv[2] ?? fileURLToPath(new URL('../..', import.meta.url)));
 const manifest = JSON.parse(await readFile(path.join(packageRoot, 'package.json'), 'utf8'));
@@ -44,6 +45,8 @@ async function bundle(source, { app = false } = {}) {
 }
 
 try {
+  await checkDeclarations(packageRoot, manifest);
+
   const direct = await bundle(`export { Card } from ${target('./components/card')};`);
   const results = [];
   for (const entry of ['.', './components']) {

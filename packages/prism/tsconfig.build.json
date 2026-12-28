@@ -14,6 +14,8 @@
     "emitDeclarationOnly": true,
     "declaration": true,
     "declarationMap": true,
+    // tsup bundles styles. Consumers of the types do not have our source CSS.
+    "stripInternal": true,
     // Declaration output belongs to Prism alone. Use the dependency's
     // published types instead of emitting its source under our rootDir.
     "paths": { "@/*": ["./src/*"] },

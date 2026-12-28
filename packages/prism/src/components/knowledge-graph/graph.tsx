@@ -38,6 +38,7 @@ import {
   type KnowledgeRelation,
   type KnowledgeBadge,
 } from './model.js';
+/** @internal */
 import './graph.css';
 import { EdgeLabels, EdgeLabelsContext, useEdgeLabel, type CanvasCommands } from './edge-labels.js';
 import { EdgeLabelStore } from './label-store.js';

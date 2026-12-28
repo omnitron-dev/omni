@@ -1,5 +1,6 @@
 'use client';
 
+/** @internal */
 import './map.css';
 import { forwardRef, useCallback, useEffect, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';

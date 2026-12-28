@@ -1,5 +1,6 @@
 'use client';
 
+/** @internal */
 import './code-highlight.css';
 
 import type { Options } from 'react-markdown';

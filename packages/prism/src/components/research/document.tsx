@@ -24,6 +24,7 @@ import {
   type ResearchSelectionOptions,
 } from './selection.js';
 import { ResearchDiagram } from './diagram.js';
+/** @internal */
 import './research.css';
 
 export interface ResearchWidget {

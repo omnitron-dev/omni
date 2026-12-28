@@ -12,6 +12,9 @@
 import { create, type StateCreator, type StoreApi, type UseBoundStore } from 'zustand';
 import { devtools, persist, type PersistOptions, type DevtoolsOptions } from 'zustand/middleware';
 import { immer } from 'zustand/middleware/immer';
+// The named import only survives in JS. Consumers of StateCreator also
+// need the module augmentation that registers the 'zustand/immer' key.
+import 'zustand/middleware/immer';
 
 /**
  * Options for creating a Prism store.

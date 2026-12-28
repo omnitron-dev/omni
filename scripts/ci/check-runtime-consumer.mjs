@@ -25,6 +25,8 @@ assert.equal(version, manifest.version);
 const browserClient = require('@omnitron-dev/netron-browser');
 for (const [suffix, names] of [
   ['/client', ['NetronClient', 'HttpClient', 'WebSocketClient']],
+  ['/client/backend', ['BackendClient']],
+  ['/client/multi-backend', ['MultiBackendClient']],
   ['/client/websocket', ['WebSocketClient']],
   ['/client/http', ['HttpClient']],
   ['/middleware', ['MiddlewarePipeline']],

@@ -8,6 +8,7 @@
  */
 
 import { HealthIndicator } from '../health.indicator.js';
+import { PROBE_PENDING, PROBE_CANCELLED, runProbe } from '../probe-deadline.js';
 import type { HealthIndicatorResult } from '../health.types.js';
 
 /**
@@ -95,6 +96,7 @@ export class DatabaseHealthIndicator extends HealthIndicator {
 
   private readonly options: Required<DatabaseHealthOptions>;
   private connection?: IDatabaseConnection;
+  private readonly abandoned = new WeakMap<IDatabaseConnection, number>();
 
   constructor(connection?: IDatabaseConnection, options: DatabaseHealthOptions = {}) {
     super();
@@ -115,14 +117,17 @@ export class DatabaseHealthIndicator extends HealthIndicator {
   /**
    * Perform database health check
    */
-  async check(): Promise<HealthIndicatorResult> {
-    if (!this.connection) {
+  async check(signal?: AbortSignal): Promise<HealthIndicatorResult> {
+    const client = this.connection;
+    if (!client) {
       return this.unhealthy('Database connection not configured');
     }
 
     try {
       const start = Date.now();
-      await this.withTimeout(() => this.executeHealthQuery(), this.options.timeout);
+      await runProbe(() => this.executeHealthQuery(client), this.options.timeout, undefined, signal, {
+        client, abandoned: this.abandoned,
+      });
       const latency = Date.now() - start;
 
       const details = {
@@ -143,6 +148,8 @@ export class DatabaseHealthIndicator extends HealthIndicator {
 
       return this.healthy(`Database responding in ${latency}ms`, details);
     } catch (error) {
+      if (error === PROBE_PENDING) return this.unhealthy(PROBE_PENDING.message);
+      if (error === PROBE_CANCELLED) return this.unhealthy(PROBE_CANCELLED.message);
       const errorMessage = error instanceof Error ? error.message : String(error);
       return this.unhealthy(
         `Database check failed: ${errorMessage}`,
@@ -155,9 +162,7 @@ export class DatabaseHealthIndicator extends HealthIndicator {
   /**
    * Execute health check query
    */
-  private async executeHealthQuery(): Promise<void> {
-    const conn = this.connection!;
-
+  private async executeHealthQuery(conn: IDatabaseConnection): Promise<void> {
     // Knex pattern: raw().execute(). NOT Kysely — a Kysely instance has none
     // of the three methods below (only `executeQuery`, which takes a compiled
     // query, not a string), so passing one here reaches the throw at the end.

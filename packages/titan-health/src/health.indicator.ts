@@ -8,6 +8,7 @@
  */
 
 import type { HealthStatus, HealthIndicatorResult, IHealthIndicator } from './health.types.js';
+import { runProbe } from './probe-deadline.js';
 
 /**
  * Abstract base class for health indicators
@@ -121,22 +122,7 @@ export abstract class HealthIndicator implements IHealthIndicator {
     timeoutMs: number,
     timeoutMessage: string | Error = 'Health check timed out'
   ): Promise<T> {
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        reject(typeof timeoutMessage === 'string' ? new Error(timeoutMessage) : timeoutMessage);
-      }, timeoutMs);
-
-      Promise.resolve()
-        .then(operation)
-        .then((result) => {
-          clearTimeout(timer);
-          resolve(result);
-        })
-        .catch((error) => {
-          clearTimeout(timer);
-          reject(error);
-        });
-    });
+    return runProbe(operation, timeoutMs, timeoutMessage);
   }
 
   /**

@@ -8,6 +8,7 @@
  */
 
 import { HealthIndicator } from '../health.indicator.js';
+import { PROBE_PENDING, PROBE_CANCELLED, runProbe } from '../probe-deadline.js';
 import type { HealthIndicatorResult, IRedisClient, RedisIndicatorOptions } from '../health.types.js';
 
 /**
@@ -67,6 +68,8 @@ export class RedisHealthIndicator extends HealthIndicator {
 
   private readonly options: Required<RedisIndicatorOptions>;
   private client?: IRedisClient;
+  private readonly abandonedPings = new WeakMap<IRedisClient, number>();
+  private readonly abandonedInfo = new WeakMap<IRedisClient, number>();
 
   constructor(client?: IRedisClient, options: RedisIndicatorOptions = {}) {
     super();
@@ -87,7 +90,7 @@ export class RedisHealthIndicator extends HealthIndicator {
   /**
    * Perform Redis health check
    */
-  async check(): Promise<HealthIndicatorResult> {
+  async check(signal?: AbortSignal): Promise<HealthIndicatorResult> {
     const client = this.client;
     if (!client) return this.unhealthy('Redis client not configured');
 
@@ -100,7 +103,9 @@ export class RedisHealthIndicator extends HealthIndicator {
       if (isReady !== undefined && isReady !== true) return this.unhealthy('Redis not ready');
 
       const start = performance.now();
-      const reply = await this.withTimeout(() => client.ping(), this.options.timeout, PING_TIMEOUT);
+      const reply = await runProbe(() => client.ping(), this.options.timeout, PING_TIMEOUT, signal, {
+        client, abandoned: this.abandonedPings,
+      });
       const pingLatency = Math.floor(performance.now() - start);
       if (reply !== 'PONG') return this.unhealthy('Redis PING returned an unexpected reply');
 
@@ -118,7 +123,9 @@ export class RedisHealthIndicator extends HealthIndicator {
         try {
           const remaining = this.options.timeout - (performance.now() - start);
           if (remaining <= 0) throw new Error('Redis INFO timed out');
-          const info = await this.withTimeout(() => client.info!('memory'), remaining);
+          const info = await runProbe(() => client.info!('memory'), remaining, undefined, signal, {
+            client, abandoned: this.abandonedInfo,
+          });
           const memoryInfo = parseMemoryInfo(info);
           details['memory'] = memoryInfo;
 
@@ -128,6 +135,7 @@ export class RedisHealthIndicator extends HealthIndicator {
             memoryStatus = 'degraded';
           }
         } catch {
+          if (signal?.aborted) return this.unhealthy('Redis check cancelled');
           // Memory info is optional, don't fail health check
           details['memory'] = { error: 'Failed to retrieve memory info' };
         }
@@ -146,6 +154,8 @@ export class RedisHealthIndicator extends HealthIndicator {
       return this.healthy(`Redis responding in ${pingLatency}ms`, details);
     } catch (error) {
       // Driver messages and errors may contain connection or request data.
+      if (error === PROBE_PENDING) return this.unhealthy(PROBE_PENDING.message);
+      if (error === PROBE_CANCELLED) return this.unhealthy(PROBE_CANCELLED.message);
       return this.unhealthy(error === PING_TIMEOUT ? 'Redis PING timed out' : 'Redis PING failed');
     }
   }

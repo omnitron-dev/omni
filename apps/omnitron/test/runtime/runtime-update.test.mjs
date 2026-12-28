@@ -12,7 +12,7 @@ import { RedisHealthIndicator } from '@omnitron-dev/titan-health';
 import { register } from 'tsx/esm/api';
 const loader = register({ namespace: 'runtime-update-test' });
 const { runRuntimeUpdate, readRuntimeUpdateReceipt, readPreparedRuntimeUpdate, runtimeUpdateHealthRegression } = await loader.import('../../src/daemon/runtime-update.ts', import.meta.url);
-const { assertRetiringOwnerExited, assertLocalIdle, assertLocalReview, assertReviewedBoot, assertSameSavedSelection, assertRegistryScope, assertLocalServiceTargets, assertRetainedRuntimeInfrastructure, assertRollbackStackScope, withServingRollbackAdmission } = await loader.import('../../src/daemon/runtime-update-host.ts', import.meta.url);
+const { assertRetiringOwnerExited, assertLocalIdle, assertLocalReview, assertReviewedBoot, assertSameSavedSelection, assertRegistryScope, assertRegistryInventory, assertRegistryServing, assertLocalServiceTargets, assertRetainedRuntimeInfrastructure, assertRollbackStackScope, withServingRollbackAdmission } = await loader.import('../../src/daemon/runtime-update-host.ts', import.meta.url);
 const { readRetiringRuntimeProcesses } = await loader.import('../../src/daemon/runtime-update-processes.ts', import.meta.url);
 const { assertReviewableBackendActivity, retainReviewedBackups } = await loader.import('../../src/shared/backup-admission.ts', import.meta.url);
 const { RuntimeObservationPending, RuntimeObservationTimeout, RuntimeObservationUnconfirmed } = await loader.import('../../src/daemon/runtime-observation.ts', import.meta.url);
@@ -273,6 +273,40 @@ test('an in-flight operation must be clear before a review can stop the private 
   await assert.rejects(runRuntimeUpdate({ ...config, operation: 'apply', digest }), /omitted required activity counters: backupOperations$/);
   blockers.backupOperations = 0;
   assert.equal((await runRuntimeUpdate({ ...config, operation: 'prepare' })).digest, digest);
+});
+
+test('registry review reports the phase and exact drift without disclosing compared values', () => {
+  const active = { name: 'web', handleKey: 'sample/dev/web', pid: 10, generation: 'original', health: 'healthy', status: 'online', release: null };
+  const target = { project: 'sample', stack: 'dev', status: 'running', apps: [active], path: '/private/checkout' };
+  const before = { ownerId: 'owner', targets: [target], excluded: [] };
+  const changed = (after, field) => {
+    assert.throws(() => assertRegistryInventory('shutdown', before, { ...before, ...after }),
+      error => error.message.includes('(shutdown)') && error.message.endsWith(field) && !error.message.includes('private'));
+  };
+  assert.doesNotThrow(() => assertRegistryInventory('admit', before, structuredClone(before)));
+  changed({ ownerId: 'private-owner' }, 'owner');
+  changed({ excluded: [{ project: 'private' }] }, 'excluded stacks');
+  changed({ targets: [] }, 'stack membership');
+  changed({ targets: [{ ...target, status: 'degraded' }] }, '["sample","dev"] status');
+  changed({ targets: [{ ...target, path: '/private/replaced' }] }, '["sample","dev"] path');
+  changed({ targets: [{ ...target, apps: [] }] }, 'application membership');
+  for (const [patch, expected] of [
+    [{ generation: 'private-token', pid: 22, health: 'unknown' }, 'generation, pid, health'],
+    [{ health: 'degraded' }, 'health'], [{ release: 'private-release' }, 'release'],
+    [{ unexpected: 'private-future-field' }, 'metadata'],
+  ]) changed({ targets: [{ ...target, apps: [{ ...active, ...patch }] }] }, 'application "web" ' + expected);
+});
+
+test('registry admission rejects a moved application and a degraded stack before scanning the SDK', () => {
+  const app = { handleKey: 'sample/dev/app', generation: 'one', pid: null, status: 'online', health: 'healthy', release: null };
+  const prior = { project: 'sample', stack: 'dev', status: 'running', apps: [app] };
+  assert.doesNotThrow(() => assertRegistryServing(prior, structuredClone(prior)));
+  assert.throws(() => assertRegistryServing(prior, { ...prior, status: 'degraded' }), /not running/);
+  assert.throws(() => assertRegistryServing(prior, { ...prior, apps: [] }), /membership/);
+  for (const patch of [{ handleKey: 'other' }, { pid: 100 }, { generation: null }, { generation: 'two' }, { release: {} }])
+    assert.throws(() => assertRegistryServing(prior, { ...prior, apps: [{ ...app, ...patch }] }), /identity/);
+  for (const patch of [{ status: 'stopped' }, { health: 'unknown' }, { health: 'degraded' }])
+    assert.throws(() => assertRegistryServing(prior, { ...prior, apps: [{ ...app, ...patch }] }), /not healthy/);
 });
 
 test('SDK inspection remains bound to the live project, saved selection, scope and retained stop', () => {

@@ -132,6 +132,35 @@ it('opens neighboring pages explicitly without queuing any edit and can return t
   expect(session.getSnapshot().pending).toBe(0);
 }, 12000);
 
+it('keeps rejected page source available for correction without changing adjacent pages', async () => {
+  const { session, rpc } = open(filler);
+  await editor();
+  fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+  await editor();
+  const region = screen.getByRole('region', { name: /Page 2 of/ });
+  const from = Number(region.dataset.sourceFrom);
+  const to = Number(region.dataset.sourceTo);
+  fireEvent.click(screen.getByRole('button', { name: 'Page source' }));
+  const input = await screen.findByRole('textbox', { name: 'Page source' });
+  const draft = 'Revised proof for $x^2$.';
+  fireEvent.change(input, { target: { value: draft } });
+  fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+  expect(session.getSnapshot().source === filler).toBe(true);
+  expect(session.getSnapshot().pending).toBe(0);
+  expect(screen.getByRole('textbox', { name: 'Page source' })).toHaveValue(draft);
+  expect(screen.getByRole('alert')).toBeVisible();
+
+  const corrected = draft + '\n\n';
+  fireEvent.change(input, { target: { value: corrected } });
+  fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  const expected = filler.slice(0, from) + corrected + filler.slice(to);
+  expect(session.getSnapshot().source === expected).toBe(true);
+  await act(() => session.synchronize());
+  expect(rpc.saveLiveEdit).toHaveBeenCalledTimes(1);
+  expect(session.getSnapshot().source === expected).toBe(true);
+}, 12000);
+
 it('retains an active TipTap page through remote edits before the window and saves original offsets', async () => {
   const source = '\uFEFF# Intro 😀\r\n\r\n' + filler + '## Last\r\n\r\nEnd $x$.';
   const { session, change, rpc } = open(source);

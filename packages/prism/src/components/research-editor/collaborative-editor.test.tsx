@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import type { Editor } from '@tiptap/core';
 import { TestWrapper } from '../../../tests/fixtures/test-utils.js';
 import { CollaborativeResearchEditor, ResearchCollaboration, type ResearchEditTransport } from './index.js';
 import { fieldEdit, fieldValue } from './source-input.js';
@@ -171,6 +172,36 @@ describe('CollaborativeResearchEditor', () => {
     expect(screen.getByRole('heading', { name: 'Ё' })).toBeVisible();
     expect(rpc.saveLiveEdit).not.toHaveBeenCalled();
   });
+
+  it.each(['Block source', 'Document source', 'Link'])(
+    'keeps %s input after a session rejects the patch',
+    async (name) => {
+      const { session, rpc } = sessionFor('x', { maxDocumentBytes: 200, maxPatchBytes: 32 });
+      render(
+        <TestWrapper>
+          <CollaborativeResearchEditor session={session} autoSave={false} />
+        </TestWrapper>
+      );
+      const field = await screen.findByRole('textbox', { name: 'Research document' });
+      const { editor } = field as HTMLElement & { editor: Editor };
+      act(() => {
+        editor.commands.setTextSelection({ from: 2, to: 3 });
+      });
+      fireEvent.click(screen.getByRole('button', { name }));
+      const input = await screen.findByRole('textbox', { name });
+      const url = 'https://example.org';
+      const draft = url + '/' + '😀'.repeat(5);
+      fireEvent.change(input, { target: { value: draft } });
+      fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+      expect(session.getSnapshot()).toMatchObject({ source: 'x', pending: 0, inputError: 'patchLimit' });
+      expect(screen.getByRole('textbox', { name })).toHaveValue(draft);
+      expect(rpc.saveLiveEdit).not.toHaveBeenCalled();
+      fireEvent.change(input, { target: { value: url } });
+      fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(session.getSnapshot()).toMatchObject({ source: name === 'Link' ? '[x](' + url + ')' : url, pending: 1 });
+    }
+  );
 
   it('leaves a rejected large merge in the review field and permits a smaller correction', async () => {
     const { session, rpc, remote } = sessionFor('x', { maxDocumentBytes: 6, maxPatchBytes: 3 });

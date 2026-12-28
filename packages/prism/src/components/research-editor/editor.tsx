@@ -606,6 +606,7 @@ export function ResearchEditor({
   function applyDialog(text: string) {
     if (!editor?.isEditable || !dialog || staleDialog.current) return;
     try {
+      const previous = editor.state;
       if (dialog.kind === 'document') applyDocument(text);
       else if (dialog.kind === 'block') {
         const old = editor.state.doc.nodeAt(dialog.pos!);
@@ -621,10 +622,13 @@ export function ResearchEditor({
         editor.view.dispatch(tr.scrollIntoView());
       } else {
         if (text && !/^(https?:\/\/|mailto:)/i.test(text)) throw Error('invalid_link');
-        const chain = editor.chain().focus().extendMarkRange('link');
-        if (text) chain.setLink({ href: text }).run();
-        else chain.unsetLink().run();
+        const chain = editor.chain().extendMarkRange('link');
+        const command = text ? chain.setLink({ href: text }) : chain.unsetLink();
+        if (!command.run()) throw Error('invalid_link');
       }
+      // ProseMirror keeps the previous state when a page or session filter
+      // rejects the transaction. The dialog still owns the only copy of the edit.
+      if (editor.state === previous) throw Error('source_rejected');
       setDialog(undefined);
       setInvalid('');
       editor.commands.focus();

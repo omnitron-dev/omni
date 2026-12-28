@@ -11,7 +11,8 @@ import IconButton from '@mui/material/IconButton';
 import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
 import { useOverlayFocusReturn } from '../../core/hooks/use-overlay-focus-return.js';
-import { CheckIcon, CloseIcon, EmptyIcon } from '../../icons/controls.js';
+import { CheckIcon, CloseIcon } from '../../icons/controls.js';
+import { EmptyIcon } from '../../icons/empty.js';
 import { Alert } from './alert.js';
 
 export interface NotificationCenterItem {

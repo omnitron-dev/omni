@@ -1,6 +1,6 @@
 'use client';
 
-import { EmptyIcon } from '../../icons/controls.js';
+import { EmptyIcon } from '../../icons/empty.js';
 
 /**
  * Admin Data Table Component

@@ -5,10 +5,10 @@ import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createUpdateMonitor,
-  useUpdateMonitor,
   type UpdateMonitorOptions,
   type UpdateObservation,
-} from './update-monitor.js';
+} from '../../update-monitor/index.js';
+import { useUpdateMonitor } from './use-update-monitor.js';
 
 type Read = UpdateMonitorOptions<string>['read'];
 const current = { kind: 'current', data: 'v1' } as const;

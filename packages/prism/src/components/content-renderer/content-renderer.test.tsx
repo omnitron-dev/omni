@@ -2,12 +2,27 @@ import type { ReactNode } from 'react';
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { ContentRenderer } from './content-renderer.js';
+import { MarkdownView } from '../markdown-view/index.js';
+import { Markdown } from './markdown.js';
 
 function RouterLink({ to, children }: { to: string; children?: ReactNode }) {
   return <a data-route={to} href={to}>{children}</a>;
 }
 
 describe('ContentRenderer', () => {
+  it('renders the same fenced code with optional highlighting and keeps private media inert', () => {
+    const text = '![caption](/image.png)\n\n~~~js\nconst value = 42;\n~~~';
+    const view = render(<MarkdownView embeddedMedia="text">{text}</MarkdownView>);
+    const plain = view.container.textContent;
+    expect(plain).toContain('const value = 42;');
+    expect(plain).toContain('caption');
+    expect(view.container.querySelector('img, code span')).toBeNull();
+    view.rerender(<Markdown embeddedMedia="text">{text}</Markdown>);
+    expect(view.container.textContent).toBe(plain);
+    expect(view.container.querySelector('code span.hljs-keyword')).not.toBeNull();
+    expect(view.container.querySelector('img')).toBeNull();
+  });
+
   it.each([false, true])('uses the host router for internal rich text links (string=%s)', (string) => {
     const doc = { type: 'doc', content: [{ type: 'paragraph', content: [
       { type: 'text', text: 'Overview', marks: [{ type: 'link', attrs: { href: '/overview' } }] },

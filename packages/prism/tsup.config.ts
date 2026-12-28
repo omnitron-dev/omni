@@ -26,8 +26,12 @@ export default defineConfig([
       'forms/index': 'src/forms/index.ts',
       'accessibility/index': 'src/accessibility/index.ts',
       'http/index': 'src/http/index.ts',
+      'update-monitor/index': 'src/update-monitor/index.ts',
+      'utils/format-crypto': 'src/utils/format-crypto.ts',
       // Every public component subpath has a matching JS build entry and declaration.
       'components/admin-filters/index': 'src/components/admin-filters/index.ts',
+      'components/admin-filters/status-chip': 'src/components/admin-filters/status-chip.tsx',
+      'components/admin-filters/admin-data-table': 'src/components/admin-filters/admin-data-table.tsx',
       'components/alert/index': 'src/components/alert/index.ts',
       'components/animate/index': 'src/components/animate/index.ts',
       'components/breadcrumbs/index': 'src/components/breadcrumbs/index.ts',
@@ -36,6 +40,8 @@ export default defineConfig([
       'components/command-palette/index': 'src/components/command-palette/index.ts',
       'components/confirm-dialog/index': 'src/components/confirm-dialog/index.ts',
       'components/content-renderer/index': 'src/components/content-renderer/index.ts',
+      'components/markdown-view/index': 'src/components/markdown-view/index.tsx',
+      'components/tiptap-renderer/index': 'src/components/tiptap-renderer/index.ts',
       'components/empty-content/index': 'src/components/empty-content/index.ts',
       'components/error-boundary/index': 'src/components/error-boundary/index.ts',
       'components/label/index': 'src/components/label/index.ts',
@@ -124,7 +130,7 @@ export default defineConfig([
     },
     plugins: [
       reactClientEntries((entry: string) =>
-        !['http/index', 'registry/index', 'types/index', 'internal/research-parser'].includes(entry)),
+        !['http/index', 'update-monitor/index', 'utils/format-crypto', 'registry/index', 'types/index', 'internal/research-parser'].includes(entry)),
       {
         name: 'maplibre-module-worker',
         // The browser chunks use a relative URL, including builds with a custom output directory.

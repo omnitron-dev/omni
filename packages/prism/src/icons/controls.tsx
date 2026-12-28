@@ -59,8 +59,6 @@ import DefaultMoreIcon from '@mui/icons-material/MoreHoriz';
 export const MoreIcon = createPrismIcon('more', DefaultMoreIcon);
 import DefaultFilterIcon from '@mui/icons-material/FilterList';
 export const FilterIcon = createPrismIcon('filter', DefaultFilterIcon);
-import DefaultEmptyIcon from '@mui/icons-material/InboxOutlined';
-export const EmptyIcon = createPrismIcon('empty', DefaultEmptyIcon);
 import DefaultCopyIcon from '@mui/icons-material/ContentCopy';
 export const CopyIcon = createPrismIcon('copy', DefaultCopyIcon);
 import DefaultCalendarIcon from '@mui/icons-material/CalendarMonth';

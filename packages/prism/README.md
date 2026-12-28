@@ -89,7 +89,109 @@ The documentation catalog pairs rendered examples with their checked-in TypeScri
 
 `CursorPagination` in `@omnitron-dev/prism/components/table` provides controlled first, previous and next actions for opaque server cursors. The application supplies available actions, pending state, localized labels and observed item counts. Keyboard focus survives a pending request and the final page. Applications can use the same control for page replacement or appending results.
 
+### Showing a position in a collection
+
+For a read-only position such as “3 of 19”, compose `Box` and `Typography`.
+Use `Stepper` for workflows with completion states and `Pagination` for
+page changes.
+
+```tsx
+import { Box, Typography } from '@omnitron-dev/prism/ui';
+
+function PositionStrip({ count, current }: { count: number; current?: number }) {
+  if (!Number.isSafeInteger(count) || count < 1) return null;
+  const active = current !== undefined && Number.isInteger(current) && current >= 1 && current <= count;
+  return (
+    <Box sx={{ minWidth: 0, textAlign: 'center' }}>
+      <Typography variant="body2">{active ? `${current} of ${count}` : `Total ${count}`}</Typography>
+      {count <= 24 && (
+        <Box aria-hidden="true" sx={{ display: 'grid', placeItems: 'center', height: 8,
+          gridTemplateColumns: `repeat(${count}, minmax(0, 1fr))` }}>
+          {Array.from({ length: count }, (_, i) => (
+            <Box key={i} component="span" sx={{ width: current === i + 1 ? 8 : 4,
+              maxWidth: '80%', aspectRatio: '1', borderRadius: '50%', bgcolor: 'currentColor' }} />
+          ))}
+        </Box>
+      )}
+    </Box>
+  );
+}
+```
+
+`<PositionStrip count={19} current={3} />` marks the third item.
+An omitted or out-of-range value shows the total
+with no highlight. Assistive technology reads the text. The decorative
+row marks only the current item by size, keeps earlier and later
+items equal, and adds no tab stops. The example limits the row to 24
+marks so they remain distinct at 320 CSS pixels. Longer collections use
+the text alone. An empty collection renders nothing. The repository example
+`packages/prism/examples/position-strip.tsx` adds localized labels and
+system colors in forced colors mode.
+
+### Comparing values on a shared scale
+
+Use `ComparisonScale` to align values from different rows against the
+same numeric range.
+
+```tsx
+import { ComparisonScale } from '@omnitron-dev/prism/components/table';
+
+<ComparisonScale
+  caption="Response time"
+  min={0}
+  max={24}
+  unit="ms"
+  missingLabel="No data"
+  rows={[
+    { id: 'local', label: 'Local', value: 0, shape: 'circle' },
+    { id: 'remote', label: 'Remote', value: 18, shape: 'diamond' },
+    { id: 'pending', label: 'Pending', value: null, shape: 'triangle' },
+  ]}
+/>
+```
+
+The table exposes row headings and values as text. Choose `circle`,
+`square`, `diamond` or `triangle` for each marker. Zero has a marker at
+the start of this scale. A `null` value shows `missingLabel` (default “—”)
+without a marker. Use `formatValue` to localize numbers, including the
+endpoints in the caption. Supply the common unit separately, once. Use unique
+string IDs, a finite positive span and finite values within the inclusive
+range. Invalid ranges, duplicate IDs, unsupported shapes and out-of-range
+values throw `RangeError`.
+
+## Choosing a narrow import
+
+The root and component barrels expose a broad UI graph. For a route that only
+reads content or formats values, import the module that owns the operation.
+An ESM loader can visit re-exports before a production bundler removes unused code.
+
+| Task | Import from `@omnitron-dev/prism/` plus | Named export |
+|---|---|---|
+| Monitor browser updates | `update-monitor` | `createUpdateMonitor` |
+| Format wire amounts without a UI dependency | `utils/format-crypto` | `formatCoinAmount`, `getCoinWireDecimals` |
+| Render a structured document | `components/tiptap-renderer` | `TipTapRenderer` |
+| Display Markdown and HTML without syntax highlighting | `components/markdown-view` | `MarkdownView` |
+| Display a badge without table controls | `components/admin-filters/status-chip` | `StatusChip` |
+| Display a table without the filter toolbar | `components/admin-filters/admin-data-table` | `AdminDataTable` |
+
+For mixed formats and highlighted code use `ContentRenderer` and its
+`components/content-renderer/styles.css`. `MarkdownView` and `Markdown` both
+sanitize before running additional rehype plugins. With their default components,
+set `embeddedMedia="text"` on either Markdown component to replace images with
+descriptions. Load the editor on demand in editing views.
+
+After building Prism, run `pnpm run test:dist` in this package. It verifies
+the published entry files and checks static JavaScript imports and byte
+budgets before any application tree shaking. It excludes dependencies that
+ship separately, compression and lazy imports.
+
 ## Application updates
+
+Create the monitor in your browser bootstrap with `@omnitron-dev/prism/update-monitor`.
+This entry has no React or MUI dependency. Call `start()` only in the browser.
+Import the hook and notice from `@omnitron-dev/prism/components/alert` in the view.
+The hook starts the monitor and releases its subscription on unmount. Both entries
+expose the same factory, so transport and view can share one monitor.
 
 Use one monitor per application, above the router. The reader interprets your
 server's status contract and returns `null` when it cannot establish a state.
@@ -97,7 +199,8 @@ The following example expects an explicit `holding` boolean and an immutable
 build ID from a same-origin endpoint.
 
 ```tsx
-import { createUpdateMonitor, UpdateNotice, useUpdateMonitor } from '@omnitron-dev/prism/components/alert';
+import { createUpdateMonitor } from '@omnitron-dev/prism/update-monitor';
+import { UpdateNotice, useUpdateMonitor } from '@omnitron-dev/prism/components/alert';
 
 const updates = createUpdateMonitor<void>({
   intervalMs: 30_000,
@@ -160,6 +263,53 @@ Prism buttons and links keep their native behavior.
 The `Menu` component accepts `aria-label` or `aria-labelledby` for the menu list. A temporary `Drawer` can receive a `returnFocusRef` to its trigger and a `fallbackFocusRef` to a visible alternative if a layout change hides or removes that trigger. Focus returns after the exit transition without scrolling the page.
 
 For server-rendered links, import `useDocSidebarScroll` from `@omnitron-dev/prism/components/doc-layout`. Call `useDocSidebarScroll(rootRef, { title, firstItem, activeId })` with a ref to the inner navigation, a stable first item ID and the active document ID. Mark the current link with `aria-current="page"` and place the navigation inside its scrolling region. Set `enabled: false` to suspend restoration.
+
+### Keyboard focus on compact controls
+
+Spread `iconFocusRingProps()` onto an
+`AccordionSummary` or `ButtonBase`. Mark one visible square inside it with
+`data-prism-focus-icon`. The control keeps its own accessible name, hit
+area and keyboard behavior. The icon needs no `tabIndex`.
+
+```tsx
+import { iconFocusRingProps } from '@omnitron-dev/prism/theme';
+import { Accordion, AccordionDetails, AccordionSummary, Box, SvgIcon } from '@omnitron-dev/prism/ui';
+
+<Accordion>
+  <AccordionSummary
+    {...iconFocusRingProps()}
+    id="topics-heading"
+    aria-controls="topics-body"
+    expandIcon={
+      <Box component="span" data-prism-focus-icon aria-hidden="true"
+        sx={{ display: 'grid', placeItems: 'center', width: 24, height: 24 }}>
+        <SvgIcon><path d="m6 9 6 6 6-6z" /></SvgIcon>
+      </Box>
+    }
+  >
+    Topics
+  </AccordionSummary>
+  <AccordionDetails>Choose one or more topics.</AccordionDetails>
+</Accordion>
+```
+
+The round outline is 2 px wide with a 2 px offset. Reserve at least
+4 px around the icon inside the control. Keyboard focus uses
+`:focus-visible` or `.Mui-focusVisible` and the system `Highlight` color in
+forced colors. Keep the returned capture handlers when composing `sx`
+or adding event handlers. They handle a tap on an already focused button
+without blurring it. With no matching icon or no browser support for
+`:has()`, the ordinary control outline remains available. If a breakpoint
+hides the icon, remove its marker or omit the props. A hidden node still
+matches `:has()`.
+
+The repository example `packages/prism/examples/compact-controls.tsx` pairs
+the accordion with six actions in English and Russian. Supply Manrope
+in the host application to reproduce the typography. The grid uses
+`repeat(6, minmax(0, 1fr))`. Each `noWrap` caption uses a line height of
+1.5 and 1 px of inline padding for glyphs with descenders and overhangs.
+Check the first and last buttons at 320, 360 and 390 CSS pixels with Tab,
+then tap the same button and resume keyboard interaction.
 
 ## Rich text fields
 

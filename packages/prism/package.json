@@ -55,6 +55,14 @@
       "import": "./dist/components/content-renderer/index.js"
     },
     "./components/content-renderer/styles.css": "./dist/components/content-renderer/index.css",
+    "./components/markdown-view": {
+      "types": "./dist/components/markdown-view/index.d.ts",
+      "import": "./dist/components/markdown-view/index.js"
+    },
+    "./components/tiptap-renderer": {
+      "types": "./dist/components/tiptap-renderer/index.d.ts",
+      "import": "./dist/components/tiptap-renderer/index.js"
+    },
     "./components/editor": {
       "types": "./dist/components/editor/index.d.ts",
       "import": "./dist/components/editor/index.js"
@@ -86,6 +94,14 @@
     "./http": {
       "types": "./dist/http/index.d.ts",
       "import": "./dist/http/index.js"
+    },
+    "./update-monitor": {
+      "types": "./dist/update-monitor/index.d.ts",
+      "import": "./dist/update-monitor/index.js"
+    },
+    "./utils/format-crypto": {
+      "types": "./dist/utils/format-crypto.d.ts",
+      "import": "./dist/utils/format-crypto.js"
     },
     "./cli": {
       "types": "./dist/cli/index.d.ts",
@@ -126,6 +142,14 @@
     "./components/admin-filters": {
       "types": "./dist/components/admin-filters/index.d.ts",
       "import": "./dist/components/admin-filters/index.js"
+    },
+    "./components/admin-filters/status-chip": {
+      "types": "./dist/components/admin-filters/status-chip.d.ts",
+      "import": "./dist/components/admin-filters/status-chip.js"
+    },
+    "./components/admin-filters/admin-data-table": {
+      "types": "./dist/components/admin-filters/admin-data-table.d.ts",
+      "import": "./dist/components/admin-filters/admin-data-table.js"
     },
     "./components/alert": {
       "types": "./dist/components/alert/index.d.ts",
@@ -228,6 +252,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint src",
     "test": "vitest run",
+    "test:dist": "node --test tests/distribution.test.js",
     "test:coverage": "vitest run --coverage",
     "test:e2e": "playwright test",
     "test:e2e:ui": "playwright test --ui",

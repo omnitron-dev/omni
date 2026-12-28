@@ -1,6 +1,4 @@
-'use client';
-
-import { useEffect, useSyncExternalStore } from 'react';
+/** Browser state and polling, independent of the UI. @module @omnitron-dev/prism/update-monitor */
 
 /** Only the application's trusted, uncached status reader can clear a hold. */
 export interface UpdateObservation<T> {
@@ -168,8 +166,3 @@ export function createUpdateMonitor<T>({ read, intervalMs = 60_000, heldInterval
 }
 
 export type UpdateMonitor<T> = ReturnType<typeof createUpdateMonitor<T>>;
-
-export function useUpdateMonitor<T>(monitor: UpdateMonitor<T>): UpdateSnapshot<T> {
-  useEffect(() => monitor.start(), [monitor]);
-  return useSyncExternalStore(monitor.subscribe, monitor.getSnapshot, monitor.getServerSnapshot);
-}

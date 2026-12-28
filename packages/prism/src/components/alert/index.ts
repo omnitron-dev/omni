@@ -17,12 +17,12 @@ export {
 
 export {
   createUpdateMonitor,
-  useUpdateMonitor,
   type UpdateMonitor,
   type UpdateMonitorOptions,
   type UpdateObservation,
   type UpdateSnapshot,
-} from './update-monitor.js';
+} from '../../update-monitor/index.js';
+export { useUpdateMonitor } from './use-update-monitor.js';
 export { UpdateNotice, type UpdateNoticeProps } from './update-notice.js';
 export {
   NotificationCenter,

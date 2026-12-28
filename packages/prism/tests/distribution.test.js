@@ -1,0 +1,85 @@
+// Run after the library build. A source-only dependency check cannot see
+// unrelated components placed in a shared ESM chunk by the bundler.
+import assert from 'node:assert/strict';
+import { readFileSync, statSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import ts from 'typescript';
+
+const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+const dist = process.env.PRISM_TEST_DIST || resolve(import.meta.dirname, '../dist');
+
+function output(name) {
+  assert.ok(name.startsWith('./dist/'), name);
+  return resolve(dist, name.slice('./dist/'.length));
+}
+
+function graph(entry) {
+  const files = new Set();
+  const external = new Set();
+  let bytes = 0;
+  function visit(file) {
+    if (files.has(file)) return;
+    files.add(file);
+    const js = readFileSync(file, 'utf8');
+    bytes += Buffer.byteLength(js);
+    const source = ts.createSourceFile(file, js, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
+    for (const statement of source.statements) {
+      if (!ts.isImportDeclaration(statement) && !ts.isExportDeclaration(statement)) continue;
+      const name = statement.moduleSpecifier?.text;
+      if (!name) continue;
+      if (name.startsWith('.')) visit(resolve(dirname(file), name));
+      else external.add(name);
+    }
+  }
+  visit(output(manifest.exports['./' + entry].import));
+  return { bytes, imports: [...external].sort() };
+}
+
+test('published JavaScript, styles and declarations exist', () => {
+  for (const entry of Object.values(manifest.exports)) {
+    for (const name of typeof entry === 'string' ? [entry] : [entry.import, entry.types]) {
+      assert.ok(statSync(output(name)).isFile(), name);
+    }
+  }
+});
+
+// Unminified Prism JavaScript only, including all static sibling chunks.
+// External packages have separate import limits to catch new eager dependencies.
+for (const [entry, limit, api] of [
+  ['http', 14000, 'createHttpClient'],
+  ['update-monitor', 7000, 'createUpdateMonitor'],
+  ['utils/format-crypto', 9000, 'formatCoinAmount'],
+]) {
+  test(entry + ' works in a process without React or the DOM', async () => {
+    const { imports, bytes } = graph(entry);
+    assert.deepEqual(imports, []);
+    assert.ok(bytes < limit, entry + ' loaded ' + bytes + ' bytes');
+    const file = output(manifest.exports['./' + entry].import);
+    assert.doesNotMatch(readFileSync(file, 'utf8'), /^['"]use client['"]/);
+    const library = await import(pathToFileURL(file).href);
+    assert.equal(typeof library[api], 'function');
+    if (entry === 'update-monitor') {
+      const monitor = library.createUpdateMonitor({ read: async () => null });
+      assert.equal(monitor.getSnapshot().kind, 'current');
+    }
+  });
+}
+
+test('RPC, read-only documents and table controls stay independent', () => {
+  assert.deepEqual(graph('netron').imports.filter(name => !name.startsWith('@omnitron-dev/netron-')), []);
+  for (const entry of ['components/tiptap-renderer', 'components/markdown-view']) {
+    const { imports, bytes } = graph(entry);
+    assert.ok(bytes < 50000, entry + ' loaded ' + bytes + ' bytes');
+    assert.doesNotMatch(imports.join(' '), /tiptap|highlight|lowlight|shiki|mermaid|maplibre|apexcharts/i);
+    if (entry.endsWith('tiptap-renderer')) assert.ok(!imports.includes('react-markdown'));
+  }
+  const chip = graph('components/admin-filters/status-chip');
+  assert.ok(chip.bytes < 6000);
+  assert.deepEqual(chip.imports, ['@mui/material/Chip', '@mui/material/styles', 'react/jsx-runtime']);
+  const table = graph('components/admin-filters/admin-data-table');
+  assert.ok(table.bytes < 26000);
+  assert.doesNotMatch(table.imports.join(' '), /@mui\/x-date-pickers|dayjs/);
+  assert.deepEqual(table.imports.filter(name => name.startsWith('@mui/icons-material/')), ['@mui/icons-material/InboxOutlined']);
+});

@@ -4,7 +4,8 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { UpdateNotice } from './update-notice.js';
 import * as entry from './index.js';
-import { createUpdateMonitor, useUpdateMonitor } from './update-monitor.js';
+import { createUpdateMonitor } from '../../update-monitor/index.js';
+import { useUpdateMonitor } from './use-update-monitor.js';
 
 describe('UpdateNotice', () => {
   it('exposes the observer, subscription and accessible notice together from the alert entry', () => {

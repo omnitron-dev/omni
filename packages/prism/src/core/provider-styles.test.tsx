@@ -5,6 +5,7 @@ import { ThemeProvider } from '@mui/material/styles';
 import { describe, expect, it } from 'vitest';
 import { createPrismTheme } from '../theme/create-theme.js';
 import { PrismProvider } from './provider.js';
+import { PrismProvider as LtrProvider } from './ltr.js';
 import { createPrismSsrThemeScope } from './ssr-theme-scope.js';
 
 const styles = (html: string) => Array.from(html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/g), match => match[1]!);
@@ -52,4 +53,19 @@ describe('Prism document-local filters', () => {
     expect(disabled).not.toContain('data-vision');
     expect(disabled).not.toContain('.shiki span');
   });
+});
+
+it.each(['light', 'dark', 'system'] as const)('matches the entire first LTR response for %s', (mode) => {
+  const Scope = createPrismSsrThemeScope();
+  const render = (Provider: typeof PrismProvider) =>
+    renderToString(
+      <Scope>
+        <Provider mode={mode}>
+          <main>Page</main>
+        </Provider>
+      </Scope>
+    );
+  const expected = render(PrismProvider);
+  expect(expected).toContain('data-emotion="prism-ltr');
+  expect(render(LtrProvider)).toBe(expected);
 });

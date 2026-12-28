@@ -34,6 +34,10 @@
       "types": "./dist/core/index.d.ts",
       "import": "./dist/core/index.js"
     },
+    "./core/ltr": {
+      "types": "./dist/core/ltr.d.ts",
+      "import": "./dist/core/ltr.js"
+    },
     "./layouts": {
       "types": "./dist/layouts/index.d.ts",
       "import": "./dist/layouts/index.js"

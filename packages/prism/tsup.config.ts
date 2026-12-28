@@ -13,6 +13,7 @@ export default defineConfig([
       'theme/index': 'src/theme/index.ts',
       'identity/index': 'src/identity/index.ts',
       'core/index': 'src/core/index.ts',
+      'core/ltr': 'src/core/ltr.tsx',
       'ui/index': 'src/ui/index.ts',
       'icons/index': 'src/icons/index.ts',
       'registry/index': 'src/registry/index.ts',

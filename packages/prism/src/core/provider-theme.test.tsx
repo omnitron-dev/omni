@@ -7,6 +7,7 @@ import { useTheme } from '@mui/material/styles';
 import Button from '@mui/material/Button';
 import { createPrismSsrThemeScope } from './ssr-theme-scope.js';
 import { PrismProvider } from './provider.js';
+import { PrismProvider as LtrProvider, usePrismContext as useLtrContext } from './ltr.js';
 import { usePrismContext } from './context.js';
 import { useSettingsStore } from '../state/stores/settings.js';
 import { omnitronTheme } from '../identity/theme.js';
@@ -197,4 +198,62 @@ it('shares compiled themes only within a static scope and keeps insertions indep
   expect(overrides).toHaveBeenCalledTimes(3 * count);
   expect(page('dark')).toEqual(first);
   expect(overrides).toHaveBeenCalledTimes(3 * count);
+});
+
+it('hydrates the first LTR theme without replacing markup or changing a saved RTL preference', async () => {
+  const errors: unknown[] = [];
+  const node = document.createElement('div');
+  const tree = (Provider: typeof PrismProvider) => (
+    <Provider mode="dark" themeOverrides={omnitronTheme} disableCssBaseline>
+      <Probe />
+    </Provider>
+  );
+  node.innerHTML = renderToString(tree(PrismProvider));
+  const original = node.querySelector('output');
+  document.body.append(node);
+  useSettingsStore.setState({ direction: 'rtl' });
+  const root = hydrateRoot(node, tree(LtrProvider), { onRecoverableError: error => errors.push(error) });
+  try {
+    await act(async () => {});
+    expect(errors).toEqual([]);
+    expect(screen.getByTestId('theme')).toBe(original);
+    expect(state()).toMatchObject({ mode: 'dark', primary: '#71DDE3' });
+    expect(document.documentElement.dir).toBe('ltr');
+    expect(useSettingsStore.getState().direction).toBe('rtl');
+  } finally {
+    await act(async () => root.unmount());
+    node.remove();
+  }
+});
+
+it('keeps LTR context and physical CSS while accepting controlled theme changes', () => {
+  const change = vi.fn();
+  function Direction() {
+    const { settings, setDirection, config, toggleMode } = useLtrContext();
+    const theme = useTheme();
+    return (
+      <Button sx={{ paddingLeft: '9px' }} onClick={() => { setDirection('rtl'); toggleMode(); }}>
+        {[theme.direction, settings.direction, config.theme.direction, config.features.rtl].join('/')}
+      </Button>
+    );
+  }
+  render(
+    <LtrProvider
+      mode="light"
+      config={{ theme: { direction: 'rtl' }, features: { rtl: true } }}
+      defaultSettings={{ direction: 'rtl' }}
+      onModeChange={change}
+    >
+      <Direction />
+    </LtrProvider>
+  );
+  const button = screen.getByText('ltr/ltr/ltr/false');
+  expect(button.className).toContain('prism-ltr-');
+  expect(getComputedStyle(button).paddingLeft).toBe('9px');
+  fireEvent.click(button);
+  expect(change).toHaveBeenCalledExactlyOnceWith('dark');
+  expect(useSettingsStore.getState().direction).toBe('ltr');
+  act(() => useSettingsStore.getState().setDirection('rtl'));
+  expect(screen.getByText('ltr/ltr/ltr/false')).toBe(button);
+  expect(document.documentElement.dir).toBe('ltr');
 });

@@ -90,6 +90,13 @@ test('reaction display does not load the picker catalogue', () => {
   assert.deepEqual(reaction.imports, ['@mui/material/Box', 'react', 'react/jsx-runtime']);
 });
 
+test('only the direction-aware provider imports RTL support', () => {
+  const { imports } = graph('core/ltr');
+  assert.ok(imports.includes('@emotion/cache'));
+  assert.doesNotMatch(imports.join(' '), /stylis|cssjanus/);
+  assert.ok(graph('core').imports.includes('stylis-plugin-rtl'));
+});
+
 test('only the full editor imports syntax highlighting', () => {
   const plain = graph('components/editor/plain');
   assert.ok(plain.imports.includes('@tiptap/starter-kit'));

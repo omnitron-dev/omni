@@ -1,6 +1,6 @@
 {
   "name": "@omnitron-dev/titan-auth",
-  "version": "0.4.41",
+  "version": "0.4.42",
   "description": "JWT authentication module for Titan framework",
   "author": "LuxQuant",
   "license": "MIT",

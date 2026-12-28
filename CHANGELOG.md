@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.42] - 2026-12-28
+
 ### Added
 
 - Netron React and Prism can share concurrent reads within an explicit access scope. The client limits queued work, stops abandoned reads and reports aggregate activity. Titan exposes admission counters and respects retry windows for shared RPC traffic.

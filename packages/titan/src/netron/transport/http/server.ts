@@ -1,4 +1,5 @@
 import { runWithInvocationContext, getCurrentInvocationContext } from '../../invocation-context.js';
+import type { ServerResponse } from 'node:http';
 import type { AuthContext } from '../../auth/types.js';
 import { projectTransportDefinition } from '../../transport-surface.js';
 /**
@@ -98,6 +99,56 @@ function jsonReplacer(_key: string, value: unknown): unknown {
 /** JSON.stringify with BigInt safety */
 function safeStringify(value: unknown): string {
   return JSON.stringify(value, jsonReplacer);
+}
+
+// Owned by one Node listener invocation. Never attach the body to a public
+// Request, Response, or middleware context, or share it between calls.
+interface NodeJsonReply {
+  readonly request: Request;
+  response?: Response;
+  json?: string;
+}
+
+function invocationResponse(
+  request: Request,
+  json: string,
+  status: number,
+  headers: Headers,
+  node?: NodeJsonReply
+): Response {
+  // Node already has the entire small message. Avoid turning it into a
+  // ReadableStream just to read it back immediately. Keep Response's status
+  // and header validation, including its handling of separate Set-Cookie lines.
+  if (node?.request === request && status === 200 && json.length <= 4096 &&
+      headers.get('content-type') === 'application/json' && !headers.has('content-encoding')) {
+    const response = new Response(null, { status, headers });
+    node.response = response;
+    node.json = json;
+    return response;
+  }
+  return new Response(json, { status, headers });
+}
+
+function waitForDrain(res: ServerResponse): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      res.removeListener('drain', ready);
+      res.removeListener('close', ready);
+      res.removeListener('error', failed);
+    };
+    const ready = () => {
+      cleanup();
+      resolve();
+    };
+    const failed = (error: Error) => {
+      cleanup();
+      reject(error);
+    };
+    res.once('drain', ready);
+    res.once('close', ready);
+    res.once('error', failed);
+    if (res.destroyed) ready();
+  });
 }
 
 /**
@@ -938,7 +989,10 @@ export class HttpServer extends EventEmitter implements ITransportServer {
     return this.dispatchRequest(request, key, this.rateLimiter.consume(key), true, remoteAddress);
   }
 
-  private async dispatchRequest(request: Request, key: string, rateLimitResult: RateLimitResult, boundFetchBody = false, remoteAddress?: string): Promise<Response> {
+  private async dispatchRequest(
+    request: Request, key: string, rateLimitResult: RateLimitResult, boundFetchBody = false,
+    remoteAddress?: string, node?: NodeJsonReply
+  ): Promise<Response> {
     const startTime = performance.now();
     this.metrics.totalRequests++;
     this.metrics.activeRequests++;
@@ -967,7 +1021,7 @@ export class HttpServer extends EventEmitter implements ITransportServer {
     let status = 500;
     try {
       if (boundFetchBody) request = this.fetchBodyBoundary.bound(request, detectRuntime() === 'bun');
-      const response = await this.route(request, pathname, key, rateLimitResult, remoteAddress);
+      const response = await this.route(request, pathname, key, rateLimitResult, remoteAddress, node);
       status = response.status;
       return response;
     } catch (error: any) {
@@ -1020,7 +1074,10 @@ export class HttpServer extends EventEmitter implements ITransportServer {
   }
 
   /** Which handler answers this request — the dispatch `handleRequest` measures. */
-  private async route(request: Request, pathname: string, key: string, admission: RateLimitResult, remoteAddress?: string): Promise<Response> {
+  private async route(
+    request: Request, pathname: string, key: string, admission: RateLimitResult,
+    remoteAddress?: string, node?: NodeJsonReply
+  ): Promise<Response> {
     // Handle CORS preflight
     if (request.method === 'OPTIONS') {
       return this.handleCorsPreflightRequest(request);
@@ -1029,7 +1086,7 @@ export class HttpServer extends EventEmitter implements ITransportServer {
     // Handle special endpoints — the three that reach services pass the
     // inbound gate, so a process that has begun stopping takes no new work.
     if (pathname === '/netron/invoke' && request.method === 'POST') {
-      return this.throughTheGate(request, () => this.handleInvocationRequest(request));
+      return this.throughTheGate(request, () => this.handleInvocationRequest(request, node));
     }
 
     if (pathname === '/netron/batch' && request.method === 'POST') {
@@ -1120,7 +1177,7 @@ export class HttpServer extends EventEmitter implements ITransportServer {
    * Handle simple invocation without middleware (fast-path)
    * This is called when no auth, CORS, or custom middleware is needed
    */
-  private async handleSimpleInvocation(request: Request, message: HttpRequestMessage): Promise<Response> {
+  private async handleSimpleInvocation(request: Request, message: HttpRequestMessage, node?: NodeJsonReply): Promise<Response> {
     try {
       // Get service descriptor
       const service = this.findService(message.service);
@@ -1223,10 +1280,7 @@ export class HttpServer extends EventEmitter implements ITransportServer {
       // Apply CORS headers if needed
       this.applyCorsHeaders(responseHeaders, request);
 
-      return new Response(safeStringify(response), {
-        status: method.contract?.http?.status || 200,
-        headers: responseHeaders,
-      });
+      return invocationResponse(request, safeStringify(response), method.contract?.http?.status || 200, responseHeaders, node);
     } catch (error) {
       // Optimized error handling without middleware
       const titanError = error instanceof TitanError ? error : toTitanError(error);
@@ -1305,7 +1359,7 @@ export class HttpServer extends EventEmitter implements ITransportServer {
    * Handle service invocation request with middleware pipeline
    * OPTIMIZATION: Added request timeout handling to prevent hanging requests
    */
-  private async handleInvocationRequest(request: Request): Promise<Response> {
+  private async handleInvocationRequest(request: Request, node?: NodeJsonReply): Promise<Response> {
     const requestStartTime = performance.now();
     let message: HttpRequestMessage;
 
@@ -1409,7 +1463,7 @@ export class HttpServer extends EventEmitter implements ITransportServer {
       this.globalPipeline.hasMiddleware(MiddlewareStage.POST_INVOKE);
 
     if (!hasAuth && !needsCors && !hasNetronAuth && !hasInvocationMiddleware) {
-      const response = await this.handleSimpleInvocation(request, message);
+      const response = await this.handleSimpleInvocation(request, message, node);
       // Log response if logging enabled
       if (this.options.logging && this.netronPeer?.logger) {
         const duration = Math.round(performance.now() - requestStartTime);
@@ -1631,10 +1685,7 @@ export class HttpServer extends EventEmitter implements ITransportServer {
         );
       }
 
-      return new Response(safeStringify(response), {
-        status: method.contract?.http?.status || 200,
-        headers: responseHeaders,
-      });
+      return invocationResponse(request, safeStringify(response), method.contract?.http?.status || 200, responseHeaders, node);
     } catch (error) {
       // Error handling through middleware
       // Optimization: fast-path for TitanError instances - avoid double conversion
@@ -2342,6 +2393,7 @@ export class HttpServer extends EventEmitter implements ITransportServer {
    */
   private async handleNodeRequest(req: any, res: any): Promise<void> {
     let request: Request | undefined;
+    let node: NodeJsonReply | undefined;
     let admission: RateLimitResult | undefined;
     let response: Response;
     try {
@@ -2374,7 +2426,8 @@ export class HttpServer extends EventEmitter implements ITransportServer {
         // Release incoming chunks without buffering or parsing a refused upload.
         req.resume();
       }
-      response = await this.dispatchRequest(request, key, admission, false, req.socket.remoteAddress);
+      node = { request };
+      response = await this.dispatchRequest(request, key, admission, false, req.socket.remoteAddress, node);
     } catch (error) {
       // Node's HTTP listener does not await an async callback. A rejected body
       // read must become a transport refusal, never an unhandled rejection that
@@ -2443,7 +2496,10 @@ export class HttpServer extends EventEmitter implements ITransportServer {
         res.setHeader(key, value);
       });
 
-      if (response.body) {
+      if (node?.response === response && node.request === request && node.json !== undefined) {
+        if (!res.write(Buffer.from(node.json))) await waitForDrain(res);
+        if (!res.destroyed) res.end();
+      } else if (response.body) {
         // Stream the response body to avoid buffering and preserve binary data
         const reader = response.body.getReader();
         let consumed = false;
@@ -2460,27 +2516,7 @@ export class HttpServer extends EventEmitter implements ITransportServer {
               break;
             }
             if (res.destroyed) break;
-            if (!res.write(Buffer.from(value))) {
-              await new Promise<void>((resolve, reject) => {
-                const cleanup = () => {
-                  res.removeListener('drain', ready);
-                  res.removeListener('close', ready);
-                  res.removeListener('error', failed);
-                };
-                const ready = () => {
-                  cleanup();
-                  resolve();
-                };
-                const failed = (error: Error) => {
-                  cleanup();
-                  reject(error);
-                };
-                res.once('drain', ready);
-                res.once('close', ready);
-                res.once('error', failed);
-                if (res.destroyed) ready();
-              });
-            }
+            if (!res.write(Buffer.from(value))) await waitForDrain(res);
           }
         } finally {
           res.removeListener('close', cancel);

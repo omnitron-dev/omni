@@ -99,6 +99,20 @@ Pass the query function's `signal` through to the transport. The final enabled o
 
 `useNetronClient().getQueryCache().getReadStats()` returns current and peak occupancy (`active`, `queued`, `peak`, `peakQueued`) and aggregate counts (`started`, `joined`, `retries`, `cancelled`, `rejected`). These are local to the cache and contain no keys, user identifiers or request bodies.
 
+### Reproducing the scoped read load test
+
+The [integration test](test/integration/scoped-read-load.test.ts) exercises 64 synthetic users by default. Run this command in `packages/netron-react` to exercise a million distinct identities in cohorts of 128. Set `NETRON_LOAD_BATCH` between 1 and 1024 to compare different levels of concurrency.
+
+```sh
+NETRON_LOAD_USERS=1000000 NETRON_LOAD_BATCH=128 NODE_OPTIONS=--max-old-space-size=512 \
+  pnpm exec vitest run test/integration/scoped-read-load.test.ts \
+  --pool=threads --maxWorkers=1 --no-file-parallelism --no-cache --no-silent --disableConsoleIntercept
+```
+
+Every user has a separate `AuthenticationClient` and `NetronReactClient`. All clients use the same three keys. Six concurrent read intents share three loads, with two running and one waiting per client. A seventh speculative read must be rejected before allocating a cache entry. Every tenth user changes permissions or switches the application scope with two reads active and one queued. All three old promises must reject, even if the old source replies after the new one.
+
+The JSON summary separates the initial reads from all starts, including those cancelled during access changes. Session percentiles cover client creation through disposal. Heap samples are taken after each cohort. Peak RSS includes the test process. This measures the client and cache exported through Prism with asynchronous in-memory responses. Network latency, React rendering, server throughput and a million simultaneous connections are outside the measurement.
+
 ## Documentation
 
 Authentication uses per-client memory by default. Set `auth.storage` on `NetronReactClient` or `config.storage` on a standalone `AuthProvider` to `session` for the browser tab or `local` to persist across browser sessions. Pass the same `AuthenticationClient` to the transport and provider when they represent the same signed-in user.

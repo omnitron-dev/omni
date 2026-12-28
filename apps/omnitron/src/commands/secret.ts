@@ -125,6 +125,25 @@ export async function secretGetCommand(key: string): Promise<void> {
   }
 }
 
+export async function secretSyncProbeNetrcCommand(name: string, key: string): Promise<void> {
+  const { OMNITRON_HOME } = await import('../config/defaults.js');
+  const { syncProbeNetrc } = await import('./probe-netrc.js');
+  const client = createDaemonClient();
+  try {
+    const directory = await syncProbeNetrc(OMNITRON_HOME, name, async () => {
+      try {
+        const rpc = await secretsRpc(client);
+        return (await rpc.get({ key })).value;
+      } catch {
+        throw Error('Cannot read the active controller vault for the health probe');
+      }
+    });
+    log.success('Synchronized health.netrc for the read-only directory mount ' + directory);
+  } finally {
+    await client.disconnect();
+  }
+}
+
 export async function secretListCommand(): Promise<void> {
   const client = createDaemonClient();
 

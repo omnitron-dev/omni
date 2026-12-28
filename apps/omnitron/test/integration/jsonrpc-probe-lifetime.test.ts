@@ -1,9 +1,13 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { createServer } from 'node:http';
 import { describe, expect, it } from 'vitest';
 
 import { resolveServiceRequirement } from '../../src/infrastructure/service-resolver.js';
+import { syncProbeNetrc } from '../../src/commands/probe-netrc.js';
 
 const env = { PATH: process.env['PATH'], LC_ALL: 'C', NO_PROXY: '*', CURL_HOME: '/nonexistent' };
 const supported = process.platform !== 'win32' && spawnSync('curl', ['-q', '--version'], { env }).status === 0;
@@ -20,6 +24,50 @@ function signalGroup(pid: number, signal: 0 | 'SIGKILL'): boolean {
 }
 
 describe.skipIf(!supported)('bounded JSON-RPC container health check', () => {
+  it('picks up a rotated localhost account through the same directory and command', async () => {
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'probe-loopback-'));
+    let password = 'sample-first';
+    const server = createServer((request, response) => {
+      request.resume();
+      const expected = 'Basic ' + Buffer.from('fixture:' + password).toString('base64');
+      response.writeHead(request.headers.authorization === expected ? 200 : 401);
+      response.end();
+    });
+    try {
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string') throw Error('Expected a loopback port');
+      const update = () => syncProbeNetrc(home, 'rpc', async () => JSON.stringify({ user: 'fixture', password }));
+      const dir = await update();
+      const command = resolveServiceRequirement('sample', {
+        ports: { rpc: address.port }, env: {},
+        docker: { image: 'fixture', volumes: { probe: { source: dir, target: dir, readonly: true } } },
+        healthCheck: { type: 'jsonrpc', timeout: '3s', target: 'ready',
+          jsonrpc: { port: 'rpc', method: 'ready', boundedProbe: true,
+            probeNetrcAuth: 'basic', probeNetrcFile: path.join(dir, 'health.netrc') } },
+      })!.healthCheck!.test[1]!;
+      const run = async () => {
+        expect(command).not.toContain(password);
+        const child = spawn('/bin/sh', ['-c', command], { env });
+        const output: Buffer[] = [];
+        for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => output.push(chunk));
+        const [code] = await once(child, 'close');
+        expect(Buffer.concat(output)).toHaveLength(0);
+        return code;
+      };
+      expect(await run()).toBe(0);
+      password = 'sample-next';
+      expect(await run()).toBe(22);
+      await update();
+      expect(await run()).toBe(0);
+    } finally {
+      server.closeAllConnections();
+      server.close();
+      await fs.rm(home, { recursive: true, force: true });
+    }
+  });
+
   it.skipIf(spawnSync('jq', ['--version'], { env }).status !== 0)(
     'validates both transport completion and a single matching JSON-RPC reply without logging responses', async () => {
       const good = { jsonrpc: '2.0', id: 'health', result: { sample: 'private' } };

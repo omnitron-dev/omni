@@ -692,6 +692,10 @@ If either blocks the handoff, preserve the running installation and receipts.
 Changing a label, editing a receipt or manually signalling the gateway cannot
 establish a reviewed transition.
 
+## SDK retention progress
+
+During SDK selection the CLI reports completed regular files, symbolic links and logical MiB copied. It updates at most once every two seconds during retention and once when verification begins. Counts include discarded cache candidates and cloned bytes. They do not measure physical disk use.
+
 ## Bounded Docker JSON-RPC probes
 
 For new services, set `healthCheck.jsonrpc.boundedProbe` to `true` to make curl the health-check process. The following example expects an existing port binding named `rpc`.
@@ -709,7 +713,15 @@ The check uses 80% of the Docker timeout for the whole transfer, rounded down to
 
 For an image with curl 8.4+ and jq, add `"requireResult": true` to `jsonrpc` to check the reply as well. This mode pipes a bounded transfer to jq and requires curl success, HTTP 200 and one JSON-RPC 2.0 object with ID `health`, no error field and a non-null result. Both `false` and `0` are valid results. A missing parser fails the check. Keep replies within 64 KiB and budget for parser startup. Service-specific readiness conditions still require a custom check.
 
-For Basic or Digest, set `healthCheck.jsonrpc.probeNetrcFile` to the absolute path of a netrc file already mounted read-only inside the container. Configure its `localhost` entry to match the declared account. The generated command contains the file path and authentication scheme. It never copies the declared username and password. The operator supplies and rotates the file. Cookie authentication requires a custom check. An explicit `docker.healthCheck` always takes precedence.
+For a dedicated Basic or Digest account, store one JSON object with `user` and `password` in the controller vault using hidden input or stdin. Use printable ASCII tokens without whitespace, double quotes, backslashes or hashes. The username cannot contain a colon. Install the file on the Docker host with the active local controller.
+
+```sh
+omnitron secret sync-probe-netrc readiness --key health.account
+```
+
+Bind the printed directory (`$OMNITRON_HOME/probe-netrc/readiness`) to `/run/probe` using an absolute host source and `readonly: true` in `docker.volumes`. Use `"probeNetrcAuth": "digest"` or `"basic"`, `"probeNetrcFile": "/run/probe/health.netrc"` and `"boundedProbe": true` without inline auth. Only the owner and container users permitted to read the private directory (0700) and file (0600) can use the account. The directory contains a plaintext localhost credential. Keep it out of project trees, backups of artifacts and unrelated mounts.
+
+After changing the service account and its vault record, run the command again. It reads one generation and replaces the file atomically in the mounted directory. A direct file bind would keep pointing at the previous inode. The command does not change the server account or restart the service. An interrupted writer leaves a private pending directory that blocks another sync until the operator verifies the old writer has exited and removes its staging files. Existing deployments with an externally supplied netrc can still use their declared auth scheme. Cookie authentication requires a custom check. An explicit `docker.healthCheck` takes precedence.
 
 Existing declarations keep their original commands. Enabling or disabling this option changes the immutable Docker health check. Both directions require a reviewed replacement of the affected container. The preserve workflow refuses a mismatching check.
 

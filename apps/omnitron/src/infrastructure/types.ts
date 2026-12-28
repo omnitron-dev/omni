@@ -695,6 +695,8 @@ export interface IServiceHealthCheck {
     requireResult?: boolean;
     /** Absolute path inside the container to a read-only netrc for localhost. Required for bounded Basic/Digest probes. */
     probeNetrcFile?: string;
+    /** Use only the mounted probe account, with no credentials in the service declaration. */
+    probeNetrcAuth?: 'basic' | 'digest';
     /** URL path for JSON-RPC endpoint. Default '/json_rpc' (Monero). Set '' for root '/' (some daemons). */
     path?: string;
     /**

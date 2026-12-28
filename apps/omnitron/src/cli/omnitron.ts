@@ -1773,6 +1773,15 @@ secret
   });
 
 secret
+  .command('sync-probe-netrc <name>')
+  .description('Install or atomically refresh a private localhost health probe file from one vault record')
+  .requiredOption('--key <key>', 'Vault key holding a JSON object with user and password')
+  .action(async (name: string, opts: { key: string }) => {
+    const { secretSyncProbeNetrcCommand } = await import('../commands/secret.js');
+    await secretSyncProbeNetrcCommand(name, opts.key);
+  });
+
+secret
   .command('rotate-rpcauth <passwordKey>')
   .description('A new RPC password and its bitcoind rpcauth value, as a pair — nothing printed but key names')
   .requiredOption('--user-key <key>', 'The secret holding the RPC user')

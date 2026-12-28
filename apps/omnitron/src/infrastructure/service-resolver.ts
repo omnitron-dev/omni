@@ -425,6 +425,17 @@ export function resolveServiceRequirement(
   });
 
   // Convert IServiceHealthCheck → ContainerHealthCheck
+  const probe = requirement.healthCheck?.jsonrpc;
+  if (!docker.healthCheck && requirement.healthCheck?.type === 'jsonrpc' && probe?.probeNetrcAuth !== undefined) {
+    const file = probe.probeNetrcFile;
+    const parent = typeof file === 'string' ? path.posix.dirname(file) : '';
+    const mounts = volumes.filter(vol => path.posix.resolve('/', vol.target) === parent);
+    if (!probe.boundedProbe || probe.auth !== undefined || !['basic', 'digest'].includes(probe.probeNetrcAuth) ||
+        !file || !parent.startsWith('/') || parent === '/' || file !== path.posix.join(parent, 'health.netrc') ||
+        mounts.length !== 1 || !mounts.some(vol => vol.readonly && vol.target === parent && path.isAbsolute(vol.source)) ||
+        volumes.some(vol => path.posix.resolve('/', vol.target) === file))
+      throw Error('JSON-RPC probeNetrcAuth requires a dedicated read-only directory bind for health.netrc and no inline auth');
+  }
   const healthCheck = docker.healthCheck ?? convertHealthCheck(requirement.healthCheck, binding.ports);
 
   const ownershipLabels: Record<string, string> = {
@@ -533,14 +544,14 @@ function boundedRpcProbe(rpc: NonNullable<IServiceHealthCheck['jsonrpc']>,
   const file = rpc.probeNetrcFile;
   if (rpc.auth?.type !== undefined && rpc.auth.type !== 'basic' && rpc.auth.type !== 'digest')
     throw Error('Bounded JSON-RPC health checks support Basic or Digest authentication');
-  if (rpc.auth ? typeof file !== 'string' || !file.startsWith('/') || /[\r\n\0]/.test(file) : file !== undefined)
+  if (rpc.auth || rpc.probeNetrcAuth ? typeof file !== 'string' || !file.startsWith('/') || /[\r\n\0]/.test(file) : file !== undefined)
     throw Error('Bounded authenticated JSON-RPC health checks require a container netrc path');
   const body = JSON.stringify({ jsonrpc: '2.0', id: 'health', method: rpc.method });
   const command = [
     'curl -q -sf --globoff --noproxy', "'*'",
     rpc.requireResult ? "--max-filesize 65536 --write-out '\\n%{http_code}\\n'" : '--output /dev/null',
     '--connect-timeout', String(connectMs / 1000), '--max-time', String(totalMs / 1000),
-    ...(file ? ['--netrc-file', shellEscape(file), rpc.auth?.type === 'digest' ? '--digest' : '--basic'] : []),
+    ...(file ? ['--netrc-file', shellEscape(file), (rpc.probeNetrcAuth ?? rpc.auth?.type) === 'digest' ? '--digest' : '--basic'] : []),
     '-X POST', shellEscape('http://localhost:' + port + route), "-H 'Content-Type: application/json'", '-d', shellEscape(body),
   ].join(' ');
   if (!rpc.requireResult) return 'exec ' + command;

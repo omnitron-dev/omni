@@ -6,6 +6,7 @@ import { Readable } from 'node:stream';
 import { create } from 'tar';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { installedGraph, materializeGraph } from '../../src/release/installed-graph.js';
+import * as archive from '../../src/release/portable-archive.js';
 import { inspectFrameworkArchive, verifiedFramework } from '../../src/release/registry-framework.js';
 import { isolatedFrameworkPackages } from '../../src/release/vendored-sdk.js';
 
@@ -93,6 +94,38 @@ it('verifies hoisted, nested, scoped and cyclic bundles before and after portabl
   await fs.rm(path.join(destinations[matcher]!, 'injected.js'));
   await fs.rm(file);
   await expect(framework.verifyPackage(name, destinations[0]!)).rejects.toThrow(/missing/);
+});
+
+it('shares a bounded hash budget across package trees and drains admitted reads on failure', async () => {
+  for (let i = 0; i < 24; i++) await fs.writeFile(path.join(directory, i + '.js'), String(i));
+  const packed = await evidence();
+  const framework = verifiedFramework({ repo: 'fixture', commit, onRemote: false }, new Map([[name, packed]]));
+  const verify = () => framework.verifyPackage(name, directory);
+  const hash = archive.sha256File;
+  let active = 0, maximum = 0, completed = 0;
+  const reader = vi.spyOn(archive, 'sha256File').mockImplementation(async file => {
+    active++; maximum = Math.max(maximum, active);
+    try { return await hash(file); }
+    finally { active--; completed++; }
+  });
+  await Promise.all([verify(), verify(), verify()]);
+  expect(completed).toBe(packed.files.size * 3);
+  expect(maximum).toBeGreaterThan(1);
+  expect(maximum).toBeLessThanOrEqual(8);
+
+  let fail!: (error: Error) => void;
+  reader.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }))
+    .mockImplementationOnce(async file => {
+      active++;
+      try {
+        fail(Error('injected hash failure'));
+        await new Promise<void>(resolve => setImmediate(resolve));
+        return await hash(file);
+      } finally { active--; }
+    });
+  await expect(verify()).rejects.toThrow('injected hash failure');
+  expect(active).toBe(0);
+  await verify();
 });
 
 it('copies independent packages concurrently with stable identities and complete dependency links', async () => {

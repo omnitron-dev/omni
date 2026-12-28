@@ -5,6 +5,7 @@ import path from 'node:path';
 import { createGunzip } from 'node:zlib';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { pLimit } from '@omnitron-dev/common';
 import { normalizePackedManifest, sha256File } from './portable-archive.js';
 import { inspectTarMembers } from '../../data/operations/tar-members.js';
 import { parseBuildStamp } from '../shared/build-stamp.js';
@@ -265,25 +266,39 @@ export async function assertReproducedFrameworkArchives(
   return { packages: published.size, files };
 }
 
+// All packages share the descriptor budget, including concurrent callers.
+const checkInstalledFile = pLimit(8);
+
 /** Compare real files in the installation or staged artifact with the archive.
  * Its node_modules edges are checked separately by the closure graph. */
 async function verifyTree(root: string, files: Map<string, FileEvidence>): Promise<void> {
   let count = 0;
+  const pending: Promise<void>[] = [];
+  let failure: { reason: unknown } | undefined;
+  async function check(name: string) {
+    if (failure) return;
+    const expected = files.get(name), location = path.join(root, name);
+    const stat = await fs.lstat(location);
+    if (!stat.isFile() || !expected || stat.size !== expected.size ||
+        (process.platform !== 'win32' && Boolean(stat.mode & 0o111) !== expected.executable) ||
+        await sha256File(location) !== expected.digest)
+      throw Error('Installed framework file differs from its verified archive: ' + location);
+    count++;
+  }
   async function visit(subdir: string) {
     for (const item of await fs.readdir(path.join(root, subdir), { withFileTypes: true })) {
+      if (failure) throw failure.reason;
       if (!subdir && item.name === 'node_modules') continue;
       const name = path.posix.join(subdir, item.name);
       if (item.isDirectory()) { await visit(name); continue; }
-      const expected = files.get(name), location = path.join(root, name);
-      const stat = await fs.lstat(location);
-      if (!stat.isFile() || !expected || stat.size !== expected.size ||
-          (process.platform !== 'win32' && Boolean(stat.mode & 0o111) !== expected.executable) ||
-          await sha256File(location) !== expected.digest)
-        throw Error('Installed framework file differs from its verified archive: ' + location);
-      count++;
+      pending.push(checkInstalledFile(check, name).catch((reason: unknown) => { failure ??= { reason }; }));
+      if (pending.length >= 16) await pending.shift();
     }
   }
-  await visit('');
+  // Drain even if traversal itself failed: callers may now remove the tree.
+  try { await visit(''); }
+  finally { await Promise.all(pending); }
+  if (failure) throw failure.reason;
   if (count !== files.size) throw Error('Installed framework is missing files from its verified archive: ' + root);
 }
 

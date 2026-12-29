@@ -1585,6 +1585,12 @@ revision on the same SDK after a separate retained stop and working-tree start. 
 stack's `registrySdk` in the prepared plan. Its `registeredPath` may point to a linked checkout.
 The CLI resolves that boundary to the recorded physical `root` before examining SDK state
 and checks the link again after the scan. Paths within the SDK state must stay physical.
+For an imported local stack, the reviewed stack's `path` identifies its configuration
+directory. Its `runtimeScope` must still map to that exact directory in the catalogue.
+The SDK journal stays at the registered project root. A nested configuration can inherit
+the installation only when its path remains inside that checkout without redirected
+directories, intervening package manifests, package-manager settings, module trees
+or a separate SDK selection.
 The proof binds both paths, the project commit and tree, retained
 stop, original SDK review and transition, distribution lock, release, framework and inputs.
 The local update rechecks them before shutdown and startup, then compares the target owner's
@@ -1711,6 +1717,12 @@ omnitron sdk registry --stack dev --previous "$PREVIOUS" \
   --previous-registry-artifacts "$OLD_RELEASE" --registry-artifacts "$NEXT_RELEASE" \
   --prepare "$CANDIDATE"
 ```
+
+Before saving the snapshot, `--prepare` checks that other running local projects
+have independent SDK bindings. If a peer pins a different pnpm, set
+`OMNITRON_SDK_INSPECTION_PNPM` to the absolute path of its installed executable
+outside the peer workspace. Keep that setting for `--check` and `--review`,
+which repeat the checks. The writer still uses the target's pinned pnpm on `PATH`.
 
 Keep the returned token privately. Preparation only retains the rollback files.
 The owner must still confirm an application-only stop with preserved infrastructure.

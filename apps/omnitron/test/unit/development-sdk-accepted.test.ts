@@ -177,6 +177,39 @@ it('accepts a registered project alias with the canonical SDK root', () => {
   expect(acceptsRuntimeLaunch(input)).toBe(true);
 });
 
+it.each(['/fixture/registered', root])('requires an exact live catalogue match for an imported configuration under %s', base => {
+  const input = newReview('/fixture/registered');
+  const { attempt, binding, receipt, live, status } = input;
+  const planned = receipt.plan.stacks[0]!, accepted = receipt.acceptance.stacks[0]!;
+  const published = { project: 'public', stack: 'local' };
+  // The owner continues to report workspace/dev handles under the public alias.
+  attempt.target = { ...attempt.target, ...published };
+  attempt.launch.stack = live.name = published.stack;
+  Object.assign(planned, published);
+  Object.assign(accepted, published);
+  binding.attemptSha256 = digest(attempt);
+  planned.registrySdk = { ...binding };
+  accepted.registrySdk = { ...binding };
+  const registration = { registeredPath: binding.registeredPath, directory: base + '/deploy/development' };
+  function review(directory: string) {
+    planned.path = directory;
+    receipt.digest = digest(receipt.plan);
+    status.execution.consoleStartup.review.digest = receipt.digest;
+  }
+  review(registration.directory);
+  expect(acceptsRuntimeLaunch({ ...input, registration })).toBe(true);
+  expect(acceptsRuntimeLaunch(input)).toBe(false);
+  for (const change of [{ registeredPath: '/fixture/other' }, { directory: base + '/deploy/other' }])
+    expect(acceptsRuntimeLaunch({ ...input, registration: { ...registration, ...change } })).toBe(false);
+  for (const directory of [base + '-copy/deploy', base + '/../outside', '/fixture/foreign']) {
+    review(directory);
+    expect(acceptsRuntimeLaunch({ ...input, registration: { ...registration, directory } })).toBe(false);
+  }
+  review(registration.directory);
+  live.runtimeScope.stack = 'other';
+  expect(acceptsRuntimeLaunch({ ...input, registration })).toBe(false);
+});
+
 it.each(['registeredPath', 'root'] as const)('checks %s even when the plan and acceptance agree', key => {
   const input = newReview('/fixture/registered');
   input.receipt.plan.stacks[0]!.registrySdk![key] = '/fixture/substituted';

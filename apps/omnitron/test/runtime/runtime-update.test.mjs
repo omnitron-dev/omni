@@ -12,7 +12,7 @@ import { RedisHealthIndicator } from '@omnitron-dev/titan-health';
 import { register } from 'tsx/esm/api';
 const loader = register({ namespace: 'runtime-update-test' });
 const { runRuntimeUpdate, readRuntimeUpdateReceipt, readPreparedRuntimeUpdate, runtimeUpdateHealthRegression } = await loader.import('../../src/daemon/runtime-update.ts', import.meta.url);
-const { assertRetiringOwnerExited, assertLocalIdle, assertLocalReview, assertReviewedBoot, assertSameSavedSelection, assertRegistryScope, assertRegistryInventory, assertRegistryServing, assertLocalServiceTargets, assertRetainedRuntimeInfrastructure, assertRollbackStackScope, withServingRollbackAdmission } = await loader.import('../../src/daemon/runtime-update-host.ts', import.meta.url);
+const { assertRetiringOwnerExited, assertLocalIdle, assertLocalReview, assertReviewedBoot, assertSameSavedSelection, registeredStackInventory, assertRegistryScope, assertRegistryInventory, assertRegistryServing, assertLocalServiceTargets, assertRetainedRuntimeInfrastructure, assertRollbackStackScope, withServingRollbackAdmission } = await loader.import('../../src/daemon/runtime-update-host.ts', import.meta.url);
 const { readRetiringRuntimeProcesses } = await loader.import('../../src/daemon/runtime-update-processes.ts', import.meta.url);
 const { assertReviewableBackendActivity, retainReviewedBackups } = await loader.import('../../src/shared/backup-admission.ts', import.meta.url);
 const { RuntimeObservationPending, RuntimeObservationTimeout, RuntimeObservationUnconfirmed } = await loader.import('../../src/daemon/runtime-observation.ts', import.meta.url);
@@ -330,6 +330,27 @@ test('registry serving reports the phase and bounded status and health without o
   refused(unsafe, null, unsafe, 'phase=unknown, status=unknown, health=unknown');
 });
 
+test('the public registration owns the SDK while the imported stack owns its launch directory', () => {
+  const root = '/workspace/app', directory = root + '/deploy/development';
+  const runtimeScope = { project: 'sample-source', stack: 'worker' };
+  const entry = { name: 'sample', path: root, totalStacks: 1, enabledStacks: ['local'],
+    configurations: [{ name: 'imported', runtimeProject: runtimeScope.project, path: directory, stacks: { worker: 'local' } }] };
+  const row = { project: 'sample', path: root, stacks: [{ name: 'local', type: 'local', runtimeScope, status: 'running',
+    config: { type: 'local' }, apps: [], stopOperation: { id: 'retained' } }] };
+  const observe = () => registeredStackInventory({ online: true, projects: [entry] }, [row],
+    { execution: { connection: { status: 'connected' } }, appsTotal: 0, appsOnline: 0, apps: [] });
+  const live = observe(), [target] = live.targets;
+  assert.equal(target.path, directory);
+  assert.equal(live.projectRootFor(target), root);
+  assert.equal(live.stopFor(target).id, 'retained');
+  assert.throws(() => live.projectRootFor({ ...target, project: runtimeScope.project }), /Missing project registration/);
+  row.path = directory;
+  assert.throws(observe, /mismatched registration/);
+  row.path = root;
+  entry.configurations[0].stacks.worker = 'other';
+  assert.throws(observe, /unique configuration/);
+});
+
 test('SDK inspection remains bound to the live project, saved selection, scope and retained stop', () => {
   const path = '/workspace/registered';
   const scope = { project: 'sample', stack: 'dev' };
@@ -338,14 +359,20 @@ test('SDK inspection remains bound to the live project, saved selection, scope a
     infrastructureMode: 'preserve', infrastructureReview: review };
   const prior = { ...current, startReview: review, savedSelection: current.selection, selection: { kind: 'working-tree' },
     registrySdk: { registeredPath: path, stop } };
-  assert.doesNotThrow(() => assertRegistryScope(prior, current, stop));
+  assert.doesNotThrow(() => assertRegistryScope(prior, current, stop, path));
   for (const change of [{ enabled: false }, { path: '/workspace/another-link' }, { runtimeScope: { ...scope, stack: 'other' } },
     { project: 'different' }, { infrastructureMode: 'reconcile' }, { infrastructureReview: 'c'.repeat(64) },
     { selection: { kind: 'working-tree' } }])
-    assert.throws(() => assertRegistryScope(prior, { ...current, ...change }, stop), /changed/);
-  assert.throws(() => assertRegistryScope(prior, undefined, stop), /changed/);
-  assert.throws(() => assertRegistryScope(prior, current, randomUUID()), /changed/);
-  assert.throws(() => assertRegistryScope(prior, current, undefined), /changed/);
+    assert.throws(() => assertRegistryScope(prior, { ...current, ...change }, stop, path), /changed/);
+  assert.throws(() => assertRegistryScope(prior, undefined, stop, path), /changed/);
+  assert.throws(() => assertRegistryScope(prior, current, randomUUID(), path), /changed/);
+  assert.throws(() => assertRegistryScope(prior, current, undefined, path), /changed/);
+  const config = { path: path + '/deploy/development', runtimeScope: { project: 'sample-local', stack: 'worker' } };
+  const imported = { ...prior, ...config }, live = { ...current, ...config };
+  assert.doesNotThrow(() => assertRegistryScope(imported, live, stop, path));
+  assert.throws(() => assertRegistryScope(imported, live, stop, config.path), /changed/);
+  assert.throws(() => assertRegistryScope(imported, live, stop, '/workspace/other'), /changed/);
+  assert.throws(() => assertRegistryScope(imported, { ...live, path }, stop, path), /changed/);
 });
 
 test('only a current SDK launch can require registry evidence from historical attempts', async t => {
@@ -366,6 +393,33 @@ test('only a current SDK launch can require registry evidence from historical at
     proof: createHash('sha256').update(JSON.stringify(proof)).digest('hex') };
   const journal = path.join(state, 'transition.json');
   await write(path.join(state, 'start-attempts.json'), { 'sample/dev': { mode: 'registry', transition: randomUUID() } });
+  const nested = path.join(root, 'deploy/development');
+  await fs.mkdir(nested, { recursive: true });
+  const imported = (directory = path.join(alias, 'deploy/development')) =>
+    inspectRuntimeRegistrySdk(alias, { ...target, path: directory });
+  await write(journal, { ...transition, launch: { target } });
+  // Both spellings of an imported configuration must see the active project
+  // journal, even though there is no journal in the configuration directory.
+  await assert.rejects(imported(), /no matching distribution/);
+  await assert.rejects(imported(nested), /no matching distribution/);
+  await assert.rejects(imported(directory), /registration or configuration changed/);
+  await fs.symlink(nested, path.join(root, 'redirect'));
+  await assert.rejects(imported(path.join(alias, 'redirect')), /registration or configuration changed/);
+  for (const name of ['deploy/node_modules', 'deploy/development/.omnitron/dev-sdk', 'deploy/pnpm-lock.yaml',
+    'deploy/.pnpmfile.js', 'deploy/development/package.json']) {
+    const shadow = path.join(root, name);
+    await fs.mkdir(path.dirname(shadow), { recursive: true });
+    await fs.symlink(path.join(root, 'missing'), shadow);
+    await assert.rejects(imported(), /separate dependency binding/);
+    await fs.unlink(shadow);
+  }
+  const anchored = { ...target, path: nested, registrySdk: { registeredPath: alias, root } };
+  await fs.unlink(alias);
+  await fs.symlink(directory, alias, 'dir');
+  await assert.rejects(inspectRuntimeRegistrySdk(alias, anchored), /Registered project changed/);
+  await fs.unlink(alias);
+  await fs.symlink(root, alias, 'dir');
+  await assert.rejects(inspectRuntimeRegistrySdk(directory, { ...target, path: root }), /different registered project/);
   for (const registeredPath of [root, alias]) {
     const inspect = () => inspectRuntimeRegistrySdk(registeredPath, { ...target, path: registeredPath });
     await write(journal, transition);

@@ -561,6 +561,60 @@ it.each(['isolated', 'hoisted'])('replaces committed vendored dependencies and r
   expect(await fs.readFile(locator)).toEqual(old);
 }, 180_000);
 
+async function mockRunningPeer(peer: string) {
+  const nested = path.join(peer, 'environments', 'local');
+  await fs.mkdir(nested, { recursive: true });
+  const configurations = [{ path: nested, runtimeProject: 'peer-local' }];
+  const projects = [{ name: 'target', path: consumer }, { name: 'peer', path: peer, configurations }];
+  const target = { name: 'app', status: 'online' };
+  const service = {
+    assertSdkMutable: vi.fn(),
+    listProjects: async () => projects,
+    listStacks: async ({ project }: { project: string }) => [{ type: 'local', name: 'dev',
+      runtimeScope: { project: project + '-local', stack: 'dev' },
+      apps: [project === 'target' ? target : { name: 'app', status: 'online' }] }],
+  };
+  vi.doMock('@omnitron-dev/omnitron/operations', async () => ({
+    assertExecutionCapabilities: (await import('../../src/daemon/execution-capabilities.js')).assertExecutionCapabilities,
+    LONG_REQUEST_TIMEOUT: 1000,
+    createDaemonClient: () => ({ service: async () => service, disconnect: vi.fn(),
+      status: async () => ({ execution: { ownerCapabilities: { applicationRuntimeResolution: 2 },
+        connection: { status: 'connected' }, ownerRuntime: { node: process.version, abi: process.versions.modules,
+          platform: process.platform, arch: process.arch } } }) }),
+  }));
+  vi.stubEnv('OMNITRON_SOCKET', path.join(root, 'fixture.sock'));
+  return { nested, configurations, target };
+}
+
+it('checks the running peer pnpm pin before registry preparation and again on --check', async () => {
+  const peer = path.join(root, 'peer'), candidate = path.join(root, 'candidate');
+  await workspace(peer);
+  await workspace(candidate);
+  await write(path.join(peer, 'package.json'), { name: 'peer', packageManager: 'pnpm@0.0.1' });
+  await fs.writeFile(path.join(peer, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n');
+  await exec('git', ['add', '.'], { cwd: peer });
+  await exec('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+    'commit', '-qm', 'Pin peer package manager'], { cwd: peer });
+  vi.stubEnv('OMNITRON_SDK_INSPECTION_PNPM', undefined);
+  const { target } = await mockRunningPeer(peer);
+  try {
+    const args = ['registry', '--project-dir', consumer, '--stack', 'dev', '--previous', source,
+      '--registry-artifacts', path.join(root, 'release')];
+    const mismatch = /Cannot prove SDK isolation for running project peer: .*requested pnpm@0\.0\.1/;
+    const before = await filesystemSnapshot(root);
+    await expect(sdkCommand([...args, '--prepare', candidate])).rejects.toThrow(mismatch);
+    await expect(sdkCommand([...args, '--check'])).rejects.toThrow(mismatch);
+    await expect(sdkCommand([...args, '--start-stopped', '--check'])).rejects.toThrow('Stop target/dev');
+    target.status = 'stopped';
+    await expect(sdkCommand([...args, '--start-stopped', '--prepared', 'token', '--check'])).rejects.toThrow(mismatch);
+    vi.stubEnv('OMNITRON_SDK_INSPECTION_PNPM', './pnpm');
+    await expect(sdkCommand([...args, '--start-stopped', '--check'])).rejects.toThrow(/peer: .*absolute executable path/);
+    expect(await filesystemSnapshot(root)).toEqual(before);
+    target.status = 'online';
+    await expect(sdkCommand([...args, '--review', 'a'.repeat(64)])).rejects.toThrow('Stop target/dev');
+  } finally { vi.doUnmock('@omnitron-dev/omnitron/operations'); }
+}, 30_000);
+
 it.each(['vendored', 'registry'])('proves a running peer inherits verified %s archives and rejects redirected bindings', async mode => {
   const peer = consumer;
   const manifest = await json(path.join(peer, 'package.json'));
@@ -576,25 +630,7 @@ it.each(['vendored', 'registry'])('proves a running peer inherits verified %s ar
   await workspace(consumer);
   await write(path.join(consumer, 'package.json'), { ...manifest, name: 'target' });
   await initialize();
-  const nested = path.join(peer, 'environments', 'local');
-  await fs.mkdir(nested, { recursive: true });
-  const configurations = [{ path: nested, runtimeProject: 'peer-local' }];
-  const projects = [{ name: 'target', path: consumer }, { name: 'peer', path: peer, configurations }];
-  const service = {
-    assertSdkMutable: vi.fn(),
-    listProjects: async () => projects,
-    listStacks: async ({ project }: { project: string }) => [{ type: 'local', name: 'dev',
-      runtimeScope: { project: project + '-local', stack: 'dev' }, apps: [{ name: 'app', status: 'online' }] }],
-  };
-  vi.doMock('@omnitron-dev/omnitron/operations', async () => ({
-    assertExecutionCapabilities: (await import('../../src/daemon/execution-capabilities.js')).assertExecutionCapabilities,
-    LONG_REQUEST_TIMEOUT: 1000,
-    createDaemonClient: () => ({ service: async () => service, disconnect: vi.fn(),
-      status: async () => ({ execution: { ownerCapabilities: { applicationRuntimeResolution: 2 },
-        connection: { status: 'connected' }, ownerRuntime: { node: process.version, abi: process.versions.modules,
-          platform: process.platform, arch: process.arch } } }) }),
-  }));
-  vi.stubEnv('OMNITRON_SOCKET', path.join(root, 'fixture.sock'));
+  const { configurations, nested } = await mockRunningPeer(peer);
   const check = () => inspectDevelopmentSdkSelection(consumer, source);
   try {
     const before = await filesystemSnapshot(peer);

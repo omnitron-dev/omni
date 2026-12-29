@@ -264,6 +264,23 @@ export function assertSameSavedSelection(prior: ReviewedRuntimeUpdateStack, now:
 type RegistryPhase = 'prepare' | 'admit' | 'shutdown' | 'accept' | 'restore' | 'start';
 type RegistryInventory = LocalRuntimeInventory & { ownerId: string | undefined };
 
+/** Keep the catalogue binding in the observation. Only the SDK proof carries
+ * the registered root into a plan, independently of the retained launch path. */
+export function registeredStackInventory(projects: RuntimeUpdateProjectObservation, rows: RuntimeUpdateStackObservation[],
+  status: RuntimeUpdateStatusObservation) {
+  const stacks = localStackInventory(projects, rows, status);
+  // localStackInventory has checked uniqueness and agreement of both catalogues.
+  const roots = new Map(projects.projects.map(entry => [entry.name, entry.path]));
+  const projectRootFor = (target: RuntimeUpdateStack) => {
+    const root = roots.get(target.project);
+    if (!root) throw Error('Missing project registration for ' + target.project);
+    return root;
+  };
+  const stopFor = (target: RuntimeUpdateStack) => rows.find(row => row.project === target.project)
+    ?.stacks.find(stack => stack.name === target.stack)?.stopOperation;
+  return { ...stacks, stopFor, projectRootFor, ownerId: status.execution?.owner?.id };
+}
+
 /** Compare the complete, canonically ordered inventories. Diagnostics name fields,
  * never the contents of a release, a checkout, or an ownership certificate. */
 export function assertRegistryInventory(phase: RegistryPhase, before: RegistryInventory, after: RegistryInventory) {
@@ -322,8 +339,9 @@ export function assertRegistryServing(prior: ReviewedRuntimeUpdateStack, current
   }
 }
 
-export function assertRegistryScope(prior: ReviewedRuntimeUpdateStack, current: RuntimeUpdateStack | undefined, stop: string | undefined): asserts current is RuntimeUpdateStack {
-  if (!current?.enabled || !stop || prior.registrySdk?.stop !== stop || prior.registrySdk.registeredPath !== prior.path ||
+export function assertRegistryScope(prior: ReviewedRuntimeUpdateStack, current: RuntimeUpdateStack | undefined,
+  stop: string | undefined, registeredPath: string): asserts current is RuntimeUpdateStack {
+  if (!current?.enabled || !stop || prior.registrySdk?.stop !== stop || prior.registrySdk.registeredPath !== registeredPath ||
       current.path !== prior.path || projectKey(current) !== projectKey(prior) ||
       !isDeepStrictEqual(current.runtimeScope, prior.runtimeScope) || current.infrastructureMode !== 'preserve' ||
       current.infrastructureReview !== prior.startReview)
@@ -548,17 +566,14 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
     const projects = await observeCall<RuntimeUpdateProjectObservation>(['project', 'list'], observation);
     if (projects?.online !== true) throw Error('A live project catalogue is required');
     const rows = projects.projects.length ? await observeCall<RuntimeUpdateStackObservation[]>(['stack', 'list'], observation) : [];
-    const stacks = localStackInventory(projects, rows, status);
-    const stopFor = (target: RuntimeUpdateStack) => rows.find(row => row.project === target.project)
-      ?.stacks.find(stack => stack.name === target.stack)?.stopOperation;
-    return { ...stacks, stopFor, ownerId: status.execution?.owner?.id };
+    return registeredStackInventory(projects, rows, status);
   };
   const checkRegistry = async (plan: RuntimeUpdatePlan, phase: RegistryPhase, live?: Awaited<ReturnType<typeof inventory>>, observation?: RuntimeObservation) => {
     if (!plan.stacks.some(stack => stack.registrySdk)) return undefined;
     const { inspectRuntimeRegistrySdk, retainedStopId } = await import('../../bin/sdk.js');
     const verifyScope = (snapshot: NonNullable<typeof live>, stack: ReviewedRuntimeUpdateStack) => {
       const current = snapshot.targets.find(item => projectKey(item) === projectKey(stack));
-      assertRegistryScope(stack, current, retainedStopId(snapshot.stopFor(stack)));
+      assertRegistryScope(stack, current, retainedStopId(snapshot.stopFor(stack)), snapshot.projectRootFor(stack));
       if (phase === 'admit' || phase === 'shutdown') {
         if (snapshot.ownerId !== plan.before.ownerId) throw Error('Registry SDK owner changed before ' + phase);
         assertRegistryServing(stack, current, phase);
@@ -570,7 +585,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       // Between retirement and startup only the approved stop ID is available.
       // The new owner must independently confirm it again before acceptance.
       progress('Verifying installed registry SDK for ' + projectKey(stack) + ' (' + phase + ')');
-      const measured = await inspectRuntimeRegistrySdk(stack.path, stack, stack.registrySdk.stop, observation?.signal);
+      const measured = await inspectRuntimeRegistrySdk(stack.registrySdk.registeredPath, stack, stack.registrySdk.stop, observation?.signal);
       if (!isDeepStrictEqual(stack.registrySdk, measured))
         throw Error('Registry SDK evidence changed for ' + projectKey(stack));
     }
@@ -892,7 +907,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
         else assertReviewedBoot(stack, target.startReview, protocol);
         if (protocol === 1 && !renewal && selection.kind === 'working-tree' && stack.infrastructureMode === 'preserve') {
           const { inspectRuntimeRegistrySdk, retainedStopId } = await import('../../bin/sdk.js');
-          const proof = await inspectRuntimeRegistrySdk(stack.path, target, retainedStopId(stacks.stopFor(stack)));
+          const proof = await inspectRuntimeRegistrySdk(stacks.projectRootFor(stack), target, retainedStopId(stacks.stopFor(stack)));
           if (proof) target.registrySdk = proof;
         }
         targets.push(target);
@@ -910,7 +925,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
         for (const stack of targets) {
           if (!stack.registrySdk) continue;
           const current = latest.targets.find(item => projectKey(item) === projectKey(stack));
-          assertRegistryScope(stack, current, retainedStopId(latest.stopFor(stack)));
+          assertRegistryScope(stack, current, retainedStopId(latest.stopFor(stack)), latest.projectRootFor(stack));
           assertRegistryServing(stack, current, 'prepare');
         }
       }

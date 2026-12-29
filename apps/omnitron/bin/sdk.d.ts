@@ -52,7 +52,8 @@ export function retainedStopId(stop?: {
   startedAt: string; completedAt?: string; error?: string;
 }): string | undefined;
 export function inspectRuntimeRegistrySdk(registeredPath: string, target: {
-  project: string; stack: string; runtimeScope: { project: string; stack: string };
+  project: string; stack: string; path: string; runtimeScope: { project: string; stack: string };
+  registrySdk?: RuntimeRegistrySdk;
   startReview: string; infrastructureReview: string | null; infrastructureMode: string | null;
   selection: { kind: string }; savedSelection: { kind: string }; preservationRenewal?: unknown;
   apps: readonly { handleKey: string; name: string }[];

@@ -893,22 +893,25 @@ async function requireStopped(root, stack) {
 
 // A configuration below the project may inherit its frozen installation.
 // Never infer that from the absence of an active development profile alone.
+async function verifyInheritedConfiguration(base, directory) {
+  if (!inside(base, directory)) throw Error('Running configuration is outside its workspace');
+  for (; directory !== base; directory = path.dirname(directory)) {
+    for (const name of ['package.json', 'pnpm-workspace.yaml', 'pnpm-lock.yaml', '.npmrc', '.pnpmfile.mjs',
+      '.pnpmfile.cjs', '.pnpmfile.js', 'node_modules', '.omnitron/dev-sdk']) {
+      const entry = await fs.lstat(path.join(directory, name)).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (entry) throw Error('Running configuration has a separate dependency binding at ' + directory);
+    }
+  }
+}
+
 async function verifyDistributionConsumer(base, configurations, running) {
   for (const stack of running) {
     const scope = stack.runtimeScope?.project;
     const matches = configurations.filter(item => item.runtimeProject === scope);
     if (!scope || matches.length !== 1) throw Error('Missing or ambiguous running configuration');
-    let directory = await fs.realpath(matches[0].path);
-    if (!inside(base, directory)) throw Error('Running configuration is outside its workspace');
-    for (; directory !== base; directory = path.dirname(directory)) {
-      for (const name of ['package.json', 'pnpm-workspace.yaml', 'pnpm-lock.yaml', '.npmrc', '.pnpmfile.mjs',
-        '.pnpmfile.cjs', 'node_modules', '.omnitron/dev-sdk']) {
-        const entry = await fs.lstat(path.join(directory, name)).catch(error => {
-          if (error.code !== 'ENOENT') throw error;
-        });
-        if (entry) throw Error('Running configuration has a separate dependency binding at ' + directory);
-      }
-    }
+    await verifyInheritedConfiguration(base, await fs.realpath(matches[0].path));
   }
   const revision = await checkoutRevision(base);
   const distribution = await distributionLock(base);
@@ -1828,7 +1831,7 @@ function runtimeChain(attempt, receipt, history, binding) {
   }
 }
 
-export function acceptsRuntimeLaunch({ attempt, receipt, history, status, live, binding }) {
+export function acceptsRuntimeLaunch({ attempt, receipt, history, status, live, binding, registration }) {
   try {
     const { target, launch } = attempt;
     const { execution, apps } = status;
@@ -1847,8 +1850,13 @@ export function acceptsRuntimeLaunch({ attempt, receipt, history, status, live, 
           build?.commit !== receipt.plan.target.commit || build.dirty !== false)) return false;
     const accepted = reviewedStack(receipt.acceptance.stacks, target);
     const generations = new Map(accepted.apps.map(a => [a.handleKey, a.generation]));
-    if (binding && (!matchesRegistryAnchor(attempt, binding, retainedStopId(live.stopOperation)) ||
-        reviewedStack(receipt.plan.stacks, target)?.path !== binding.registeredPath)) return false;
+    if (binding) {
+      const directory = reviewedStack(receipt.plan.stacks, target)?.path;
+      if (!matchesRegistryAnchor(attempt, binding, retainedStopId(live.stopOperation)) ||
+          !registryConfigurationPath(binding.registeredPath, binding.root, directory) ||
+          (registration ? registration.registeredPath !== binding.registeredPath || registration.directory !== directory
+            : directory !== binding.registeredPath)) return false;
+    }
     assertLaunchedStack(live, { ...launch, stop: binding?.stop ?? launch.stop, applications: new Map(launch.applications), generations });
     const prefix = launch.scope.project + '/' + launch.scope.stack + '/';
     const processes = apps.filter(a => a.name.startsWith(prefix));
@@ -1863,15 +1871,16 @@ export function acceptsRuntimeLaunch({ attempt, receipt, history, status, live, 
   } catch { return false; }
 }
 
-async function runtimeLaunchEvidence(root, attempt, live, client, previous, installed) {
+async function runtimeLaunchEvidence(root, attempt, live, client, previous, installed, observeRegistration) {
   const { readRuntimeUpdateReceipt } = await import('../dist/daemon/runtime-update.js');
   const home = path.resolve(process.env.OMNITRON_HOME ?? path.join(os.homedir(), '.omnitron'));
   const directory = path.join(home, 'runtime/local-updates');
   const receipt = await readRuntimeUpdateReceipt(directory);
   if (receipt?.phase !== 'accepted' || receipt.plan.instance !== home) return null;
   const planned = reviewedStack(receipt.plan.stacks, attempt.target);
-  const binding = planned?.registrySdk
-    ? await registryAnchor(planned.path, root, attempt, installed, retainedStopId(live.stopOperation)) : undefined;
+  const registration = planned?.registrySdk ? await observeRegistration() : undefined;
+  const binding = registration
+    ? await registryAnchor(registration.registeredPath, root, attempt, installed, retainedStopId(live.stopOperation)) : undefined;
   if (!binding && installed.projectCommit !== attempt.distribution.revision) return null;
   const history = [];
   if (previous) {
@@ -1888,9 +1897,11 @@ async function runtimeLaunchEvidence(root, attempt, live, client, previous, inst
     }
   }
   const status = await client.status();
-  if (!acceptsRuntimeLaunch({ attempt, receipt, history, status, live, binding })) return null;
+  if (!acceptsRuntimeLaunch({ attempt, receipt, history, status, live, binding, registration })) return null;
   const chain = runtimeChain(attempt, receipt, history, binding);
-  for (const link of chain) {
+  // A protocol-1 registry anchor is a single, independently checked baseline.
+  // Older unanchored chains must still prove the original checkout directly.
+  if (!binding) for (const link of chain) {
     if (await fs.realpath(reviewedStack(link.plan.stacks, attempt.target).path) !== root) return null;
   }
   const view = await client.getWatchStatus();
@@ -1935,6 +1946,21 @@ function isProjectPath(value) {
   return typeof value === 'string' && path.isAbsolute(value) && path.resolve(value) === value;
 }
 
+// Only the registered checkout boundary can be a link. The catalogue may
+// spell the configuration relative to the link or to its physical target.
+function registryConfigurationPath(registeredPath, root, directory) {
+  if (![registeredPath, root, directory].every(isProjectPath)) return null;
+  if (inside(registeredPath, directory)) return path.join(root, path.relative(registeredPath, directory));
+  return inside(root, directory) ? directory : null;
+}
+
+async function verifyRegistryConfiguration(registeredPath, root, directory) {
+  const expected = registryConfigurationPath(registeredPath, root, directory);
+  if (!expected || await fs.realpath(registeredPath) !== root || await fs.realpath(directory) !== expected)
+    throw Error('Registry SDK project registration or configuration changed');
+  await verifyInheritedConfiguration(root, expected);
+}
+
 function matchesRegistryAnchor(attempt, anchor, stop) {
   return anchor.protocol === 1 && isProjectPath(anchor.registeredPath) && isProjectPath(anchor.root) &&
     anchor.root === attempt.profile.root && anchor.transition === attempt.transition && anchor.review === attempt.review &&
@@ -1968,7 +1994,10 @@ export async function inspectRuntimeRegistrySdk(registeredPath, target, stop, si
   signal?.throwIfAborted();
   if (!isProjectPath(registeredPath)) throw Error('Expected an absolute registered project path');
   const root = await fs.realpath(registeredPath);
+  if (target.registrySdk && (target.registrySdk.registeredPath !== registeredPath || target.registrySdk.root !== root))
+    throw Error('Registered project changed during SDK review');
   const proof = await inspectRegistryCheckout(registeredPath, root, target, stop, signal);
+  if (proof) await verifyRegistryConfiguration(registeredPath, root, target.path);
   signal?.throwIfAborted();
   if (await fs.realpath(registeredPath) !== root) throw Error('Registered project changed during SDK review');
   return proof;
@@ -1979,7 +2008,18 @@ async function inspectRegistryCheckout(registeredPath, root, target, stop, signa
   // selection with a live launch can make that attempt authoritative.
   const selection = await sdkTransitionStatus(root);
   if (selection && !sdkTransitionSettled(selection.phase)) throw Error('SDK transition is unfinished');
-  if (!selection?.launch || selection.launch.target.stack !== target.stack) return undefined;
+  if (!selection?.launch || selection.launch.target.stack !== target.stack) {
+    // Do not drop a previously visible configuration-local transition when
+    // the public project points to a different checkout.
+    if (target.path !== registeredPath) {
+      const directory = await fs.realpath(target.path);
+      const local = directory !== root && await sdkTransitionStatus(directory);
+      if (local && (!sdkTransitionSettled(local.phase) || local.launch?.target.stack === target.stack))
+        throw Error('SDK transition belongs to a different registered project');
+    }
+    return undefined;
+  }
+  await verifyRegistryConfiguration(registeredPath, root, target.path);
   if (selection.phase !== 'committed' || await profileStatus(root))
     throw Error('Active SDK selection conflicts with the launch receipt');
   const record = await startAttempt(root, target.stack);
@@ -2006,18 +2046,31 @@ async function inspectRegistryCheckout(registeredPath, root, target, stop, signa
   return anchor;
 }
 
+async function registryRegistration(root, service, project, current, scope) {
+  const { configurationPath } = await import('../dist/project/local-stack-inventory.js');
+  const registrations = (await service.listProjects()).filter(entry => entry.name === project);
+  if (registrations.length !== 1) throw Error('Registry SDK project registration changed');
+  const registeredPath = registrations[0].path;
+  const directory = configurationPath(registrations[0], current, scope);
+  await verifyRegistryConfiguration(registeredPath, root, directory);
+  return { registeredPath, directory };
+}
+
 async function verifyDistributionAcceptance(root, attempt, launch, service, signal, confirmHealth, statusClient) {
   const { waitForStackHealth } = await import('../dist/commands/stack-readiness.js');
   const { project, stack } = attempt.target;
   const installed = await verifyDistributionFiles(root, attempt, launch, signal, Boolean(statusClient));
   await verifyLaunchReview(service, attempt.target, attempt.digest);
-  let evidence, original = false;
+  let evidence, registration, original = false;
   const current = confirmHealth ? await confirmHealth() : await waitForStackHealth(async () => {
     signal?.throwIfAborted();
     const info = await service.getStack({ project, stack });
     if (statusClient && (installed.projectCommit !== attempt.distribution.revision ||
         info.apps.some(a => launch.generations.get(a.handleKey) !== a.generation))) {
-      const proof = await runtimeLaunchEvidence(root, attempt, info, statusClient, evidence, installed);
+      const proof = await runtimeLaunchEvidence(root, attempt, info, statusClient, evidence, installed, async () => {
+        registration ??= await registryRegistration(root, service, project, info, launch.scope);
+        return registration;
+      });
       if (original || !proof || evidence && !isDeepStrictEqual(evidence, proof))
         throw Error('The accepted local update does not prove the current SDK generations');
       evidence = proof;
@@ -2030,11 +2083,8 @@ async function verifyDistributionAcceptance(root, attempt, launch, service, sign
   }, 90_000, () => {});
   if (evidence?.registrySdk) {
     await verifyDistributionCheckout(root, installed.projectCommit);
-    const { configurationPath } = await import('../dist/project/local-stack-inventory.js');
-    const registrations = (await service.listProjects()).filter(entry => entry.name === project);
-    const { registeredPath } = evidence.registrySdk;
-    if (registrations.length !== 1 || configurationPath(registrations[0], current, launch.scope) !== registeredPath ||
-        await fs.realpath(registeredPath) !== root) throw Error('Registry SDK project registration changed');
+    if (!isDeepStrictEqual(registration, await registryRegistration(root, service, project, current, launch.scope)))
+      throw Error('Registry SDK project registration changed');
   }
   assertDistributionReceipt(root, await sdkTransitionStatus(root), attempt, launch);
   return { current, installed, evidence };
@@ -2874,6 +2924,14 @@ export async function sdkCommand(argv) {
     return;
   }
   if (action === 'dev') await requireBridge(root);
+  if (replacing && (preparing || values.check)) {
+    // Catch incompatible peer bindings before creating snapshot state or
+    // stopping the target. The writer independently checks all consumers
+    // under both locks, including the target, through final admission.
+    const owner = await hasSdkOwnerSocket();
+    if (values.stack && !owner) throw Error('A scoped SDK replacement requires the current execution owner');
+    if (owner) await verifyRunningConsumers(root, await sdkSource(root, values.previous), !values['start-stopped']);
+  }
   if (replacing && values.check) {
     const transition = await sdkTransitionStatus(root);
     if (transition && !sdkTransitionSettled(transition.phase) || await profileStatus(root) ||

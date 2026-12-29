@@ -116,6 +116,7 @@ export type { SvgIconProps } from '@mui/material/SvgIcon';
 export {
   PrismIconProvider,
   prismIconNames,
+  selectPrismIcons,
   type PrismIconSet,
   type PrismIconName,
   type PrismIconComponent,

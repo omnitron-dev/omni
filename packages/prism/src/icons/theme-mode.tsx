@@ -1,7 +1,11 @@
 import { forwardRef } from 'react';
 import SvgIcon, { type SvgIconProps } from '@mui/material/SvgIcon';
+import PaletteTwoTone from '@mui/icons-material/PaletteTwoTone';
 import type { ThemeMode } from '../types/theme.js';
 import { createPrismIcon } from './context.js';
+
+/** Stable launcher for the theme chooser, independent of the selected or resolved mode. */
+export const ThemePickerIcon = createPrismIcon('themePicker', PaletteTwoTone);
 
 const Light = createPrismIcon('themeLight', forwardRef<SVGSVGElement, SvgIconProps>(function LightGlyph(props, ref) {
   return <SvgIcon {...props} ref={ref} viewBox="0 0 24 24">

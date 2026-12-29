@@ -1,6 +1,7 @@
 'use client';
 
 import { createContext, forwardRef, useContext, useMemo, type ComponentType, type ReactNode } from 'react';
+import { isValidElementType } from 'react-is';
 import SvgIcon from '@mui/material/SvgIcon';
 import type { SvgIconProps } from '@mui/material/SvgIcon';
 
@@ -90,6 +91,7 @@ export const prismIconNames = [
   'table',
   'themeDark',
   'themeLight',
+  'themePicker',
   'themeSystem',
   'underline',
   'undo',
@@ -103,23 +105,56 @@ export const prismIconNames = [
 export type PrismIconName = (typeof prismIconNames)[number];
 export type PrismIconComponent = ComponentType<SvgIconProps>;
 export type PrismIconSet = Readonly<Partial<Record<PrismIconName, PrismIconComponent>>>;
-const empty: PrismIconSet = Object.freeze({});
-const IconContext = createContext<PrismIconSet>(empty);
+const slots: ReadonlySet<string> = new Set(prismIconNames);
+
+function readArtwork(icons: PrismIconSet, name: PrismIconName) {
+  const icon = icons[name];
+  if (icon !== undefined && typeof icon !== 'function' && (typeof icon !== 'object' || !isValidElementType(icon))) {
+    throw new TypeError(`Invalid Prism icon component for ${name}`);
+  }
+  return icon;
+}
+
+/** Extract requested overrides from an application profile without reading unrelated artwork.
+ * Missing slots in older profiles still inherit the parent artwork or built-in fallback.
+ */
+export function selectPrismIcons(icons: PrismIconSet, names: readonly PrismIconName[]): PrismIconSet {
+  const selected: Partial<Record<PrismIconName, PrismIconComponent>> = {};
+  const requested = new Set(names);
+  for (const name of requested) {
+    if (!slots.has(name)) throw new TypeError(`Unknown Prism icon slot: ${name}`);
+  }
+  for (const name of requested) {
+    if (Object.hasOwn(icons, name)) selected[name] = readArtwork(icons, name);
+  }
+  return selected;
+}
+
+type IconResolver = (name: PrismIconName) => PrismIconComponent | undefined;
+const IconContext = createContext<IconResolver>(() => undefined);
 
 /** Application-owned artwork; nested providers override only the supplied slots.
  * React context crosses MUI portals. No DOM rewriting or remote icon requests.
  */
 export function PrismIconProvider({ icons, children }: { icons: PrismIconSet; children: ReactNode }) {
   const parent = useContext(IconContext);
-  const value = useMemo(() => ({ ...parent, ...icons }), [parent, icons]);
+  // A spread eagerly evaluates every getter, even for slots absent from the rendered page.
+  const value = useMemo<IconResolver>(() => {
+    const cache: Partial<Record<PrismIconName, PrismIconComponent>> = {};
+    return (name) => {
+      if (!Object.hasOwn(icons, name)) return parent(name);
+      if (!Object.hasOwn(cache, name)) cache[name] = readArtwork(icons, name);
+      return cache[name];
+    };
+  }, [parent, icons]);
   return <IconContext.Provider value={value}>{children}</IconContext.Provider>;
 }
 
 /** Stable component identity preserves focus and forwards the entire MUI SVG contract. */
 export function createPrismIcon(name: PrismIconName, Fallback: PrismIconComponent) {
   const Icon = forwardRef<SVGSVGElement, SvgIconProps>(function PrismIconSlot(props, ref) {
-    const icons = useContext(IconContext);
-    const Component = icons[name] ?? Fallback;
+    const resolve = useContext(IconContext);
+    const Component = resolve(name) ?? Fallback;
     return <Component {...props} ref={ref} data-prism-icon={name} />;
   });
   Icon.displayName = `PrismIcon(${name})`;

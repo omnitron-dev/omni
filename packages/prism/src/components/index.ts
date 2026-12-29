@@ -630,6 +630,10 @@ export {
   MapCoverageLayer,
   type MapCoverageLayerProps,
   type CoveragePoint,
+  placeMapLabels,
+  type MapLabelCandidate,
+  type MapLabelPlacement,
+  type MapLabelRect,
 } from './map/index.js';
 
 export { TableViewport, type TableViewportProps } from './table/index.js';

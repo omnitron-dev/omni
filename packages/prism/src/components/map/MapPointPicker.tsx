@@ -1,14 +1,82 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import type { ReactNode } from 'react';
 import { Marker } from 'react-map-gl/maplibre';
+import type { MapRef } from 'react-map-gl/maplibre';
+import type { Map as MapEngine, MapMouseEvent, MapTouchEvent, Marker as MapMarker } from 'maplibre-gl';
 import { Stack, Paper, Typography, CircularProgress, Box, Button, Alert } from '@mui/material';
 import { Map } from './Map.js';
 import type { MapProps, MapViewport } from './Map.js';
 import { isMapPoint, normalizeMapPoint, mapCameraLatitude } from './coordinates.js';
 import type { MapPointPickerValue } from './coordinates.js';
 export type { MapPointPickerValue } from './coordinates.js';
+
+type Pixel = { x: number; y: number };
+
+function checkSurface(map: MapEngine) {
+  const projection = map.getProjection()?.type ?? 'mercator';
+  return projection === 'globe' || projection === 'vertical-perspective' || typeof projection !== 'string';
+}
+
+function onSurface(map: MapEngine, pixel: Pixel | undefined, location: MapPointPickerValue): boolean {
+  if (!location || !normalizeMapPoint(location.lng, location.lat)) return false;
+  if (!checkSurface(map)) return true;
+  if (!pixel || !Number.isFinite(pixel.x) || !Number.isFinite(pixel.y)) return false;
+  // Some supplied engines have a public surface predicate. In MapLibre 6
+  // the ray test is internal and unproject snaps sky pixels to the horizon.
+  if ('isPointOnSurface' in map && typeof map.isPointOnSurface === 'function')
+    return map.isPointOnSurface([pixel.x, pixel.y]) === true;
+  // Compare in CSS pixels before longitude wrapping. Ocean and empty layers
+  // are valid hits, so a rendered-feature query would lose real selections.
+  const projected = map.project(location);
+  return Math.hypot(projected.x - pixel.x, projected.y - pixel.y) <= 0.5;
+}
+
+type Drag = { marker: MapMarker; dx: number; dy: number; anchor?: Pixel; released?: boolean };
+
+// Marker.dragend carries only the already-unprojected location. Retain the
+// last requested anchor, including the original grab offset, independently.
+function useMarkerDrag(map: MapRef | null, enabled: boolean) {
+  const marker = useRef<MapMarker>(null);
+  const drag = useRef<Drag | null>(null);
+  useEffect(() => {
+    if (!enabled || !map) return undefined;
+    const engine = map.getMap();
+    function start(event: MapMouseEvent | MapTouchEvent) {
+      drag.current = null;
+      const pin = marker.current;
+      if (!pin || !pin.getElement().contains(event.originalEvent.target as Node) || !checkSurface(engine)) return;
+      const point = engine.project(pin.getLngLat());
+      drag.current = { marker: pin, dx: point.x - event.point.x, dy: point.y - event.point.y };
+    }
+    function move({ point }: MapMouseEvent | MapTouchEvent) {
+      const active = drag.current;
+      if (active) active.anchor = { x: point.x + active.dx, y: point.y + active.dy };
+    }
+    function end(event: MapMouseEvent | MapTouchEvent) {
+      if (drag.current) drag.current.released = onSurface(engine, event.point, event.lngLat);
+    }
+    function cancel() {
+      drag.current = null;
+    }
+    // Marker adds its drag listeners at pointer down, after these listeners.
+    const subscriptions = [
+      engine.on('mousedown', start),
+      engine.on('touchstart', start),
+      engine.on('mousemove', move),
+      engine.on('touchmove', move),
+      engine.on('mouseup', end),
+      engine.on('touchend', end),
+      engine.on('touchcancel', cancel),
+    ];
+    return () => {
+      cancel();
+      for (const subscription of subscriptions) subscription.unsubscribe();
+    };
+  }, [map, enabled]);
+  return { marker, drag };
+}
 
 export interface MapPointPickerLabels {
   placeholder: string;
@@ -75,6 +143,8 @@ export function MapPointPicker({
     ...initialViewport,
   }));
   const [loaded, setLoaded] = useState(false);
+  const [map, setMap] = useState<MapRef | null>(null);
+  const { marker, drag } = useMarkerDrag(map, !!valid && !readOnly);
   const longitude = valid?.lng;
   const latitude = valid?.lat;
   useEffect(() => {
@@ -101,11 +171,14 @@ export function MapPointPicker({
       >
         <Map
           {...mapProps}
+          ref={setMap}
           styleUrl={styleUrl}
           viewport={camera}
           onViewportChange={setCamera}
           cursor={readOnly ? 'grab' : 'crosshair'}
-          onClick={(event) => choose(event.lngLat.lng, event.lngLat.lat)}
+          onClick={(event) => {
+            if (onSurface(event.target, event.point, event.lngLat)) choose(event.lngLat.lng, event.lngLat.lat);
+          }}
           onLoad={(event) => {
             setLoaded(true);
             mapProps?.onLoad?.(event);
@@ -115,11 +188,23 @@ export function MapPointPicker({
           {mapProps?.children}
           {valid && (
             <Marker
+              ref={marker}
               longitude={valid.lng}
               latitude={valid.lat}
               anchor="center"
+              subpixelPositioning
               draggable={!readOnly}
-              onDragEnd={(event) => choose(event.lngLat.lng, event.lngLat.lat)}
+              onDragEnd={({ target, lngLat }) => {
+                const active = drag.current;
+                drag.current = null;
+                const engine = map?.getMap();
+                const pixel = active?.marker === target && active.released ? active.anchor : undefined;
+                if (!engine || readOnly || !onSurface(engine, pixel, lngLat)) {
+                  target.setLngLat(valid);
+                  return;
+                }
+                choose(lngLat.lng, lngLat.lat);
+              }}
             >
               <Box
                 role="img"

@@ -81,7 +81,19 @@ For client-only data that must disappear when the page is hidden, import `useNet
 
 Set `clearOnWindowBlur: true` for views that require focus. To isolate a new visit from an unfinished read, give its observers the same fresh `visitKey` at opening. Keep that ID stable throughout the visit. Readers sharing a cache, resource, policy and visit share one fresh read on return, even with `staleTime: Infinity`. See the [sensitive read lifecycle](../netron-react/README.md#reads-that-must-disappear-when-the-page-is-hidden).
 
-Use `ThemeModeIcon` from `@omnitron-dev/prism/icons` for the selected `light`, `dark` or `system` preference. The semantic `themeLight`, `themeDark` and `themeSystem` slots can be customized through `PrismIconProvider`. Give the surrounding button an accessible action label and use Prism settings to persist the preference.
+Use `ThemePickerIcon` from `@omnitron-dev/prism/icons` on a button that opens
+the appearance menu. Give the button an accessible action label. The
+`themePicker` slot defaults to a palette and stays stable across modes.
+Use `ThemeModeIcon` for the `light`, `dark` and `system` options in the menu.
+Their slots remain `themeLight`, `themeDark` and `themeSystem`.
+
+`PrismIconProvider` resolves overrides as components render, including on
+the server. To validate a page's requested names and select the matching
+overrides, use `selectPrismIcons(profile, names)` from the same entry point.
+An unknown slot or an invalid component throws. Missing overrides inherit
+parent or default artwork. Keep application navigation icons outside the
+Prism slot list. Import only the artwork needed by a page to limit its
+bundle size.
 
 `LoadingScreen` accepts a branded progress indicator through `slots.progress`. Its existing layout and motion behavior allow applications to share the loading component while supplying their own identity. Use `EmptyContent` for an empty result with a title, description and optional action.
 
@@ -361,6 +373,33 @@ import { MapMarker } from '@omnitron-dev/prism/components/map';
   <span>Berlin</span>
 </MapMarker>
 ```
+
+For custom labels, use `placeMapLabels` with measured rectangles in the same
+CSS pixel coordinates as the map pointer. Include the text halo and any
+required gap in each rectangle. List higher-priority features first and give
+each one its preferred anchor followed by alternatives. The first occurrence
+of each ID takes priority. Rectangles may touch. Hits include the left and
+top edges and exclude the right and bottom edges.
+
+```ts
+import { placeMapLabels } from '@omnitron-dev/prism/components/map';
+
+const layout = placeMapLabels(
+  [{ id: 'station', placements: [
+    { anchor: 'left', bounds: { left: 300, top: 12, right: 376, bottom: 32 } },
+    { anchor: 'right', bounds: { left: 216, top: 12, right: 292, bottom: 32 } },
+  ] }],
+  { left: 0, top: 0, right: 390, bottom: 480 },
+  [{ left: 340, top: 0, right: 390, bottom: 90 }],
+);
+// The first rectangle overlaps a control. Only the second one is selectable.
+const selected = layout.hitTest(250, 20)?.id;
+```
+
+Draw only `layout.placements`. Use the same layout for hits on that frame.
+Recompute after a camera, size, controls or font change. A transparent
+MapLibre symbol can still be returned by feature queries. Filter out hidden
+features when sending labels to a symbol layer.
 
 `MapPlaceSearch` accepts an optional string or numeric `searchKey`. Change it
 when switching search providers, languages or access scopes. This cancels
@@ -804,6 +843,19 @@ Large edits have separate paging controls. Source remains literal text,
 including Markdown, TeX and HTML. Overlapping edits, incomplete coverage
 and offsets inside CRLF or surrogate pairs produce an accessible alert.
 The host supplies the change list, revision identity and access checks.
+
+Set `initialChangeIndex` to open a particular edit on mount. For controlled
+navigation, pass `changeIndex` and handle `onChangeIndexChange(index, change)`.
+Indices start at zero. Integers outside the list select the nearest end,
+and invalid indices select the first edit. Only a user request to move to
+another change fires the callback. The parent can decline it without losing
+the current page.
+
+Use `renderChangeActions(change, index)` to place discussion or review controls
+below the comparison. The callback receives the complete original change in
+both layouts and on every page. No actions appear for an empty or invalid
+comparison. Keep drafts in the parent, keyed by revision pair and edit, so
+they survive switching changes.
 
 To carry saved quotes to the next revision, use the original committed
 operations from the editor. A visual diff can align a different occurrence

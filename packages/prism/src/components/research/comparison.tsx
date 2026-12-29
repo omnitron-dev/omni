@@ -1,6 +1,6 @@
 'use client';
 
-import { useId, useMemo, useState, type ReactNode } from 'react';
+import { Fragment, useId, useMemo, useState, type ReactNode } from 'react';
 import { Box, Button, Typography } from '@mui/material';
 import { matches, split, type ResearchChange } from './changes.js';
 
@@ -27,6 +27,14 @@ export interface ResearchComparisonProps {
   /** Ordered, disjoint edits. All intervening text must match. */
   changes: readonly ResearchChange[];
   labels?: Partial<typeof defaults>;
+  /** Initial zero-based change when navigation is uncontrolled. Read only on mount. */
+  initialChangeIndex?: number;
+  /** Controlled zero-based change. Paging within that change remains local. */
+  changeIndex?: number;
+  /** User navigation requests only. Changing layout, paging or receiving new props does not emit. */
+  onChangeIndexChange?: (index: number, change: ResearchChange) => void;
+  /** Actions receive the full original UTF-16 ranges, even on a later page of a long edit. */
+  renderChangeActions?: (change: ResearchChange, index: number) => ReactNode;
   defaultLayout?: 'inline' | 'parallel';
 }
 
@@ -47,18 +55,26 @@ export function ResearchComparison({
   changes,
   labels,
   defaultLayout = 'parallel',
+  initialChangeIndex = 0,
+  changeIndex,
+  onChangeIndexChange,
+  renderChangeActions,
 }: ResearchComparisonProps) {
   const t = { ...defaults, ...labels };
   const id = useId();
   const [layout, setLayout] = useState(defaultLayout);
-  const [{ index, page }, setPosition] = useState({ index: 0, page: 0 });
+  const [{ index, page }, setPosition] = useState({ index: changeIndex ?? initialChangeIndex, page: 0 });
   const valid = useMemo(() => matches(before, after, changes), [before, after, changes]);
   if (!valid) return <p role="alert">{t.invalid}</p>;
   if (!changes.length) return <p role="status">{t.unchanged}</p>;
-  const at = Math.min(index, changes.length - 1);
-  const { fromA, toA, fromB, toB } = changes[at]!;
+  const requested = changeIndex ?? index;
+  const at = Number.isSafeInteger(requested) ? Math.max(0, Math.min(requested, changes.length - 1)) : 0;
+  // Forget the old page only once a controlled move is accepted. Keep the navigation buttons mounted.
+  if (index !== at) setPosition({ index: at, page: 0 });
+  const change = changes[at]!;
+  const { fromA, toA, fromB, toB } = change;
   const pages = Math.ceil(Math.max(toA - fromA, toB - fromB) / pageSize);
-  const part = Math.min(page, pages - 1);
+  const part = index === at ? Math.min(page, pages - 1) : 0;
   const left = excerpt(before, fromA, toA, part);
   const right = excerpt(after, fromB, toB, part);
   const prev = changes[at - 1]?.toA ?? 0;
@@ -97,8 +113,13 @@ export function ResearchComparison({
       )}
     </div>
   );
-  const move = (i: number, p = 0) => {
-    if (i >= 0 && i < changes.length && p >= 0 && p < pages) setPosition({ index: i, page: p });
+  const move = (nextIndex: number) => {
+    if (nextIndex < 0 || nextIndex >= changes.length) return;
+    if (changeIndex === undefined) setPosition({ index: nextIndex, page: 0 });
+    onChangeIndexChange?.(nextIndex, changes[nextIndex]!);
+  };
+  const movePart = (nextPart: number) => {
+    if (nextPart >= 0 && nextPart < pages) setPosition({ index: at, page: nextPart });
   };
   return (
     <Box
@@ -126,10 +147,10 @@ export function ResearchComparison({
         </Button>
         {pages > 1 && (
           <>
-            <Button aria-controls={id} aria-disabled={!part} onClick={() => move(at, part - 1)}>
+            <Button aria-controls={id} aria-disabled={!part} onClick={() => movePart(part - 1)}>
               {t.previousPart}
             </Button>
-            <Button aria-controls={id} aria-disabled={part + 1 === pages} onClick={() => move(at, part + 1)}>
+            <Button aria-controls={id} aria-disabled={part + 1 === pages} onClick={() => movePart(part + 1)}>
               {t.nextPart}
             </Button>
           </>
@@ -186,6 +207,7 @@ export function ResearchComparison({
           )
         )}
       </Box>
+      {renderChangeActions && <Fragment key={at}>{renderChangeActions(change, at)}</Fragment>}
     </Box>
   );
 }

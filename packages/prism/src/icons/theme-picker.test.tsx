@@ -1,6 +1,6 @@
 import { act, createContext, forwardRef, lazy, memo, Suspense } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import SvgIcon, { type SvgIconProps } from '@mui/material/SvgIcon';
@@ -24,10 +24,10 @@ const Palette = forwardRef<SVGSVGElement, SvgIconProps>(function Palette(props, 
   );
 });
 
-function Launcher() {
+function Launcher({ label }: { label: string }) {
   const { onOpen } = useSettingsDrawer();
   return (
-    <button type="button" aria-label="Choose theme" onClick={onOpen}>
+    <button type="button" aria-label={label} onClick={onOpen}>
       <ThemePickerIcon />
     </button>
   );
@@ -170,7 +170,27 @@ describe('theme chooser artwork', () => {
     expect(load).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps keyboard selection and focus when storage is blocked and the theme changes', async () => {
+  it.each([
+    {
+      locale: 'en',
+      launch: 'Choose theme',
+      labels: {
+        title: 'Settings', mode: 'Mode', colorMode: 'Color mode',
+        light: 'Light', dark: 'Dark', system: 'System',
+        closeSettings: 'Close settings', close: 'Close', resetSettings: 'Reset settings to defaults',
+      },
+    },
+    {
+      locale: 'ru',
+      launch: 'Выбрать тему',
+      labels: {
+        title: 'Настройки', mode: 'Тема', colorMode: 'Цветовая схема',
+        light: 'Светлая', dark: 'Тёмная', system: 'Системная',
+        closeSettings: 'Закрыть настройки', close: 'Закрыть', resetSettings: 'Сбросить настройки',
+        reset: 'Восстановить значения по умолчанию',
+      },
+    },
+  ])('keeps keyboard selection and focus in $locale with blocked storage', async ({ locale, launch, labels }) => {
     const user = userEvent.setup();
     const blocked = vi.fn(() => {
       throw new Error('Storage blocked');
@@ -182,21 +202,26 @@ describe('theme chooser artwork', () => {
       expect(blocked).toHaveBeenCalled();
       render(
         <SettingsProvider>
-          <Launcher />
-          <SettingsDrawer sections={['mode']} />
+          <Launcher label={launch} />
+          <SettingsDrawer sections={['mode']} labels={locale === 'en' ? undefined : labels} />
         </SettingsProvider>
       );
-      const launcher = screen.getByRole('button', { name: 'Choose theme' });
+      const launcher = screen.getByRole('button', { name: launch });
       const palette = launcher.querySelector('[data-prism-icon="themePicker"]');
       expect(palette).toBeTruthy();
       await user.tab();
       expect(document.activeElement).toBe(launcher);
       await user.keyboard('{Enter}');
+      const drawer = within(screen.getByRole('dialog', { name: labels.title }));
+      expect(drawer.getByText(labels.mode)).toBeVisible();
+      expect(drawer.getByRole('button', { name: labels.closeSettings })).toBeVisible();
+      expect(drawer.getByRole('button', { name: labels.close })).toBeVisible();
+      const modes = within(drawer.getByRole('group', { name: labels.colorMode }));
       blocked.mockClear();
       await user.tab();
       await user.tab();
       for (const mode of ['light', 'dark', 'system'] as const) {
-        const button = screen.getByRole('button', { name: new RegExp(`^${mode}$`, 'i') });
+        const button = modes.getByRole('button', { name: labels[mode] });
         if (mode !== 'light') await user.keyboard('{ArrowRight}');
         expect(document.activeElement).toBe(button);
         await user.keyboard(' ');
@@ -204,6 +229,7 @@ describe('theme chooser artwork', () => {
         expect(useSettingsStore.getState().mode).toBe(mode);
         expect(launcher.querySelector('svg')).toBe(palette);
       }
+      expect(drawer.getByRole('button', { name: labels.resetSettings })).toBeVisible();
       expect(blocked).toHaveBeenCalled();
       await user.keyboard('{Escape}');
       expect(document.activeElement).toBe(launcher);

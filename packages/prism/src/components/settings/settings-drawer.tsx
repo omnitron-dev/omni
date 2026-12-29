@@ -9,7 +9,7 @@
  * @module components/settings
  */
 
-import { type ReactNode } from 'react';
+import { useId, type ReactNode } from 'react';
 import Box from '@mui/material/Box';
 import Drawer from '@mui/material/Drawer';
 import IconButton from '@mui/material/IconButton';
@@ -36,6 +36,19 @@ import { PRESET_NAMES, PRESET_DISPLAY_NAMES } from '../../theme/create-theme.js'
 // TYPES
 // =============================================================================
 
+const defaultLabels = {
+  title: 'Settings',
+  reset: 'Reset to defaults',
+  resetSettings: 'Reset settings to defaults',
+  closeSettings: 'Close settings',
+  close: 'Close',
+  mode: 'Mode',
+  colorMode: 'Color mode',
+  light: 'Light',
+  dark: 'Dark',
+  system: 'System',
+};
+
 /**
  * Settings drawer props.
  */
@@ -44,6 +57,8 @@ export interface SettingsDrawerProps {
   width?: number;
   /** Sections to display */
   sections?: SettingsSection[];
+  /** Localized drawer controls and theme mode labels. Omitted labels default to English. */
+  labels?: Partial<typeof defaultLabels>;
 }
 
 /**
@@ -111,22 +126,22 @@ function Section({ title, children }: SectionProps): ReactNode {
 // MODE SECTION
 // =============================================================================
 
-function ModeSection(): ReactNode {
+function ModeSection({ labels }: { labels: typeof defaultLabels }): ReactNode {
   const { settings, actions } = useSettings();
   const theme = useTheme();
 
   return (
-    <Section title="Mode">
+    <Section title={labels.mode}>
       <ToggleButtonGroup
         exclusive
         fullWidth
         value={settings.mode}
         onChange={(_, value) => value && actions.setMode(value)}
-        aria-label="Color mode"
+        aria-label={labels.colorMode}
         sx={{
           gap: 1,
           '& > button': {
-            flex: 1, py: 1.5, gap: 1, border: `1px solid ${theme.palette.divider}`,
+            flex: 1, flexWrap: 'wrap', overflowWrap: 'anywhere', py: 1.5, gap: 1, border: `1px solid ${theme.palette.divider}`,
             '&.Mui-selected': { bgcolor: alpha(theme.palette.primary.main, 0.08), borderColor: theme.palette.primary.main },
           },
         }}
@@ -134,7 +149,7 @@ function ModeSection(): ReactNode {
         {(['light', 'dark', 'system'] as const).map(mode => (
           <ToggleButton key={mode} value={mode}>
             <ThemeModeIcon mode={mode} sx={{ fontSize: 18 }} />
-            {{ light: 'Light', dark: 'Dark', system: 'System' }[mode]}
+            {labels[mode]}
           </ToggleButton>
         ))}
       </ToggleButtonGroup>
@@ -516,7 +531,7 @@ function StretchSection(): ReactNode {
 // SECTION MAP
 // =============================================================================
 
-const SECTION_COMPONENTS: Record<SettingsSection, () => ReactNode> = {
+const SECTION_COMPONENTS: Record<SettingsSection, (props: { labels: typeof defaultLabels }) => ReactNode> = {
   mode: ModeSection,
   contrast: ContrastSection,
   direction: DirectionSection,
@@ -549,9 +564,11 @@ const DEFAULT_SECTIONS: SettingsSection[] = ['mode', 'presets', 'primaryColor', 
  * />
  * ```
  */
-export function SettingsDrawer({ width = 300, sections = DEFAULT_SECTIONS }: SettingsDrawerProps): ReactNode {
+export function SettingsDrawer({ width = 300, sections = DEFAULT_SECTIONS, labels }: SettingsDrawerProps): ReactNode {
   const { drawer, canReset, actions } = useSettings();
   const theme = useTheme();
+  const titleId = useId();
+  const text = { ...defaultLabels, ...labels };
 
   return (
     <Drawer
@@ -560,6 +577,7 @@ export function SettingsDrawer({ width = 300, sections = DEFAULT_SECTIONS }: Set
       onClose={drawer.onClose}
       slotProps={{
         paper: {
+          'aria-labelledby': titleId,
           sx: {
             width,
             backgroundImage: 'none',
@@ -577,18 +595,18 @@ export function SettingsDrawer({ width = 300, sections = DEFAULT_SECTIONS }: Set
           borderBottom: `1px solid ${theme.palette.divider}`,
         }}
       >
-        <Typography variant="h6" sx={{ fontWeight: 600 }}>
-          Settings
+        <Typography id={titleId} variant="h6" sx={{ fontWeight: 600 }}>
+          {text.title}
         </Typography>
         <Stack direction="row" spacing={0.5}>
           {canReset && (
-            <Tooltip title="Reset to defaults">
-              <IconButton size="small" onClick={actions.reset} aria-label="Reset settings to defaults">
+            <Tooltip title={text.reset}>
+              <IconButton size="small" onClick={actions.reset} aria-label={text.resetSettings}>
                 <RefreshIcon sx={{ fontSize: 16 }} />
               </IconButton>
             </Tooltip>
           )}
-          <IconButton size="small" onClick={drawer.onClose} aria-label="Close settings">
+          <IconButton size="small" onClick={drawer.onClose} aria-label={text.closeSettings}>
             <CloseIcon sx={{ fontSize: 20 }} />
           </IconButton>
         </Stack>
@@ -597,13 +615,13 @@ export function SettingsDrawer({ width = 300, sections = DEFAULT_SECTIONS }: Set
       <Box sx={{ p: 2.5, flex: 1, overflowY: 'auto' }}>
         {sections.map((section) => {
           const SectionComponent = SECTION_COMPONENTS[section];
-          return SectionComponent ? <SectionComponent key={section} /> : null;
+          return SectionComponent ? <SectionComponent key={section} labels={text} /> : null;
         })}
       </Box>
       {/* Footer */}
       <Box sx={{ p: 2, borderTop: `1px solid ${theme.palette.divider}` }}>
         <Button fullWidth variant="soft" color="primary" onClick={drawer.onClose}>
-          Close
+          {text.close}
         </Button>
       </Box>
     </Drawer>

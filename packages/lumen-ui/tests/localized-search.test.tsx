@@ -173,14 +173,16 @@ it.each([
   }));
   const page = '/guide?edition=2&view=full';
   const anchor = 'раздел-1';
-  const first = { id: 'one', url: page + '#obsolete', title: 'First' };
-  const second = { id: 'two', url: page + '#old', title: 'Second' };
+  const contentLocale = locale === 'ru' ? 'en' : 'ru';
+  const first = { id: 'one', url: page + '#obsolete', title: locale === 'ru' ? 'Подготовка руководства' : 'Preparing a guide' };
+  const second = { id: 'two', url: page + '#old', title: locale === 'ru' ? 'Публикация главы' : 'Publishing a chapter' };
+  const excerpt = contentLocale === 'en' ? 'Add a <mark>chapter</mark> to the guide.' : 'Добавьте <mark>главу</mark> в руководство.';
   vi.spyOn(PagefindAdapter.prototype, 'init').mockResolvedValue(true);
   const search = vi.spyOn(PagefindAdapter.prototype, 'search')
-    .mockResolvedValue([first, second].map(hit => ({ ...hit, excerpt: '' })));
+    .mockResolvedValue([first, second].map(hit => ({ ...hit, excerpt })));
   const describeResult = vi.fn(({ id }: { id: string }, _locale: string) => ({
     anchor, anchors: new Set(id === first.id ? [anchor] : ['another']), translationMissing: true,
-    contentLocale: locale === 'ru' ? 'en' : 'ru',
+    contentLocale,
   }));
   const onSelectResult = vi.fn();
   const host = document.createElement('div');
@@ -198,10 +200,15 @@ it.each([
     const href = page + '#' + encodeURIComponent(anchor);
     expect(links[0]!.getAttribute('href')).toBe(href);
     expect(links[1]!.getAttribute('href')).toBe(page);
-    for (const link of links) expect(link.textContent).toContain(translation);
-    const contentLocale = locale === 'ru' ? 'en' : 'ru';
     for (const link of links) {
+      const title = link === links[0] ? first.title : second.title;
+      const heading = Array.from(link.querySelectorAll('*')).find(node => node.firstChild?.nodeValue === title);
+      expect(heading?.closest('[lang]')?.getAttribute('lang')).toBe(locale);
+      const snippet = link.querySelector('mark')?.closest('[lang]');
+      expect(snippet?.getAttribute('lang')).toBe(contentLocale);
+      expect(snippet?.textContent).toBe(excerpt.replace(/<\/?mark>/g, ''));
       expect(link.getAttribute('hreflang')).toBe(contentLocale);
+      expect(link.textContent).toContain(translation);
       expect(link.textContent).toContain(locale === 'ru' ? 'английский' : 'Russian');
     }
     expect(links[0]!.textContent).not.toContain(unavailable);

@@ -252,6 +252,8 @@ const EXPECTED = {
     'Scratch copy inspected for one installed release.',
   'release/local-installation.ts::inspectLocalReleasePayloads':
     'Scratch copy for inspection of this release payload.',
+  'release/portable-archive.ts::normalizeBundledDeclarations':
+    'Only regular declaration maps inside the opted-in package/node_modules tree of a private unpacked archive.',
   'release/portable-archive.ts::normalizePackedWorkspace':
     'The temporary file used to normalize the packed workspace.',
   'release/portable-archive.ts::writePortableArchive':

@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Migration review reports active resource conflicts before application shutdown. Admission checks them again immediately before execution.
 - Prism restores focus after a mobile date or time dialog closes and keeps the background hidden during repeated visits.
 
+### Fixed
+
+- Published JavaScript source maps include the original source text. Declarations and the Prism map worker no longer reference missing files. Xec checks source maps in the packed archives before release, including when resuming publication.
+
 ## [0.4.43] - 2026-12-28
 
 ### Added

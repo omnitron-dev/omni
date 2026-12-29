@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { create } from 'tar';
+import { create, extract } from 'tar';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { normalizePackedWorkspace } from '../../src/release/portable-archive.js';
 import { assertReproducedFrameworkArchives, type FrameworkArchive } from '../../src/release/registry-framework.js';
@@ -81,6 +81,52 @@ it('normalizes one packed producer with exact source provenance without changing
   await expect(normalizePackedWorkspace(produced.file, 'cd'.repeat(20))).rejects.toThrow('source revision differs');
   await expect(normalizePackedWorkspace(produced.file, 'HEAD')).rejects.toThrow('exact commit');
   expect(await fs.readFile(produced.file)).toEqual(first);
+});
+
+it('removes only bundled declaration maps and their footers before sealing the archive', async () => {
+  const produced = await archive({
+    metadata: { ...manifest(), bundledDependencies: ['fixture'], omnitronBundledDeclarationMaps: false },
+    async mutate(pkg) {
+      const dir = path.join(pkg, 'node_modules/fixture');
+      await fs.mkdir(dir, { recursive: true });
+      await fs.writeFile(path.join(dir, 'index.d.ts'), 'export type T = number;\r\n//# sourceMappingURL=index.d.ts.map\r\n');
+      await fs.writeFile(path.join(dir, 'index.d.ts.map'), '{}');
+      await fs.writeFile(path.join(dir, 'orphan.d.mts.map'), '{}');
+      await fs.writeFile(path.join(dir, 'index.js'), 'export {};\n//# sourceMappingURL=index.js.map');
+      await fs.writeFile(path.join(dir, 'index.js.map'), '{}');
+      await fs.writeFile(path.join(dir, 'other.d.cts'), '//# sourceMappingURL=wrong.map');
+      await fs.writeFile(path.join(pkg, 'own.d.ts.map'), '{}');
+    },
+  });
+  await normalizePackedWorkspace(produced.file, commit);
+  const first = await fs.readFile(produced.file);
+  await normalizePackedWorkspace(produced.file, commit);
+  expect(await fs.readFile(produced.file)).toEqual(first);
+  await extract({ cwd: root, file: produced.file, strict: true });
+  const dir = path.join(root, 'package/node_modules/fixture');
+  expect((await fs.readdir(dir)).sort()).toEqual(['index.d.ts', 'index.js', 'index.js.map', 'other.d.cts']);
+  expect(await fs.readFile(path.join(dir, 'index.d.ts'), 'utf8')).toBe('export type T = number;\r\n');
+  expect(await fs.readFile(path.join(dir, 'index.js'), 'utf8')).toBe('export {};\n//# sourceMappingURL=index.js.map');
+  expect(await fs.readFile(path.join(dir, 'other.d.cts'), 'utf8')).toBe('//# sourceMappingURL=wrong.map');
+  expect(await fs.readFile(path.join(root, 'package/own.d.ts.map'), 'utf8')).toBe('{}');
+});
+
+it('leaves historical bundled declaration bytes untouched during SDK reproduction', async () => {
+  const declaration = 'export type T = number;\n//# sourceMappingURL=index.d.ts.map';
+  const produced = await archive({
+    metadata: { ...manifest(), bundledDependencies: ['fixture'] },
+    normalize: true,
+    async mutate(pkg) {
+      const dir = path.join(pkg, 'node_modules/fixture');
+      await fs.mkdir(dir, { recursive: true });
+      await fs.writeFile(path.join(dir, 'index.d.ts'), declaration);
+      await fs.writeFile(path.join(dir, 'index.d.ts.map'), '{}');
+    },
+  });
+  await extract({ cwd: root, file: produced.file, strict: true });
+  const dir = path.join(root, 'package/node_modules/fixture');
+  expect(await fs.readFile(path.join(dir, 'index.d.ts'), 'utf8')).toBe(declaration);
+  expect(await fs.readFile(path.join(dir, 'index.d.ts.map'), 'utf8')).toBe('{}');
 });
 
 it('requires the published gitHead and rejects a different commit on either side', async () => {

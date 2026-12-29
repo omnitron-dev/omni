@@ -89,8 +89,28 @@ export function normalizePackedManifest(metadata: Record<string, unknown>): Reco
   return normalized;
 }
 
-/** pnpm resolves workspace ranges before packing. Canonicalize only unordered
- * dependency maps; export conditions and all executable bytes keep their order. */
+// pnpm also copies upstream declaration maps (sometimes even maps of tests
+// without the tests). As with our own declarations, ship the types without
+// redirects to a dependency's unpublished TypeScript tree. Only change the
+// private unpacked copy. Keep JavaScript, runtime maps and licenses intact.
+async function normalizeBundledDeclarations(directory: string): Promise<void> {
+  const modules = path.join('package', 'node_modules') + path.sep;
+  for await (const entry of archiveEntries(directory)) {
+    if (entry.link || entry.directory || !entry.relative.startsWith(modules)) continue;
+    if (/\.d\.[cm]?ts\.map$/.test(entry.file)) {
+      await fs.unlink(entry.file);
+    } else if (/\.d\.[cm]?ts$/.test(entry.file)) {
+      const text = await fs.readFile(entry.file, 'utf8');
+      const footer = /(?<=^|\n)\/\/#[ \t]*sourceMappingURL=([^\r\n]+?)[ \t]*(?:\r?\n)?$/.exec(text);
+      if (footer && footer[1] === path.basename(entry.file) + '.map') {
+        await fs.writeFile(entry.file, text.slice(0, footer.index));
+      }
+    }
+  }
+}
+
+/** pnpm resolves workspace ranges before packing. Canonicalize dependency
+ * metadata without modifying export conditions or executable bytes. */
 export async function normalizePackedWorkspace(archive: string, sourceRevision?: string): Promise<void> {
   if (sourceRevision !== undefined && !/^[a-f0-9]{40}$/.test(sourceRevision))
     throw new Error('Packed source revision must be an exact commit');
@@ -99,6 +119,9 @@ export async function normalizePackedWorkspace(archive: string, sourceRevision?:
     await extract({ cwd: temp, file: archive, strict: true });
     const manifest = path.join(temp, 'package/package.json');
     const meta = normalizePackedManifest(JSON.parse(await fs.readFile(manifest, 'utf8')) as Record<string, unknown>);
+    // The owner also reproduces historical vendored SDKs. Only the packed
+    // project's manifest can opt in to changing its declaration bytes.
+    if (meta['omnitronBundledDeclarationMaps'] === false) await normalizeBundledDeclarations(temp);
     if (sourceRevision !== undefined) {
       if (meta['gitHead'] !== undefined && meta['gitHead'] !== sourceRevision)
         throw new Error('Packed source revision differs');

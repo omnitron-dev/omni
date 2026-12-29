@@ -4,6 +4,7 @@ import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { getExecutionSignal } from '@xec-sh/core';
 import * as releaseOps from '@xec-sh/ops/release';
 import { releaseCommand } from '@xec-sh/ops/release';
 import { findPackageJSON } from 'node:module';
@@ -121,13 +122,37 @@ export async function prepareReleaseArchive({ workspace, file }, revision) {
   await normalizePackedWorkspace(file, revision);
 }
 
+/** Validate the exact SHA-512-pinned archive, including nested dependencies.
+ * Keep a single package in memory. No workspace files can satisfy missing sources. */
+export async function checkArchiveSourceMaps(artifact, signal) {
+  signal = getExecutionSignal(signal);
+  signal?.throwIfAborted();
+  // The isolated build recipe also imports this module before packing.
+  const { readRegular, inspectPackageMembers } = await import('./xec-archives.js');
+  const { validatePackageSourceMaps } = await import('./source-maps.js');
+  const label = artifact.name + '@' + artifact.version;
+  const bytes = await readRegular(artifact.file, 64, signal);
+  if (releaseOps.artifactIntegrity(bytes) !== artifact.integrity) throw Error('Release archive changed: ' + label);
+  const files = new Map();
+  await inspectPackageMembers(bytes, label, file => ({
+    retain: true, finish(_hash, content) { files.set(file, content); },
+  }), signal);
+  if (!files.has('package.json')) throw Error('Missing package manifest in ' + label);
+  return { sha256: hash(bytes), sourceMaps: validatePackageSourceMaps(files, label) };
+}
+
+/** A retained batch can bypass the packing and consumer phases on this host. */
+export async function checkPreparedSourceMaps(prepared) {
+  for (const artifact of prepared.artifacts) await checkArchiveSourceMaps(artifact);
+}
+
 /** Inspect and retain the exact packed bytes; never call a packer from this verifier. */
 export async function inspectReleaseSdk(artifacts, output, context, inspectFrameworkArchive, onInventory = async () => {}) {
   await fs.mkdir(output, { mode: 0o700 });
   const records = [], inventory = [];
   let files = 0;
   for (const artifact of [...artifacts].sort((a, b) => a.name.localeCompare(b.name, 'en'))) {
-    const bytes = await fs.readFile(artifact.file), sha256 = hash(bytes);
+    const { sha256 } = await checkArchiveSourceMaps(artifact);
     const inspected = await inspectFrameworkArchive(artifact, createReadStream(artifact.file), undefined, context.identity.revision);
     files += inspected.files.size;
     assert.ok(files <= 200_000, 'SDK diagnostic inventory exceeds 200000 files');
@@ -364,6 +389,7 @@ export async function verifyPublicationPreparation(root, version, run = releaseC
   assert.equal(identity.epoch, await run(root, 'git', ['show', '-s', '--format=%ct', prepared.commit]), 'Accepted source epoch differs');
   assert.deepEqual(proof.acceptedArtifacts, acceptedInventory(prepared.artifacts), 'Accepted preparation archive batch differs');
   assert.deepEqual(proof.publicationReceipts, await publicationReceipts(root, prepared, identity), 'Canonical publication receipts changed');
+  await checkPreparedSourceMaps(prepared);
   // No runtime tree or derived SDK copies are published. Their independent
   // verification remains in verifyPreparationBuild/verifyReleaseQualification.
   return { prepared, publication: { kind: 'accepted-npm-archives', commit: prepared.commit,
@@ -381,6 +407,7 @@ export async function finalizePreparationBuild(root, version, context) {
     const existing = await json(path.join(directory, 'PREPARATION.json'));
     assert.deepEqual(existing.acceptedArtifacts, acceptedArtifacts, 'Accepted preparation archive batch differs');
     assert.deepEqual(existing.publicationReceipts, receipts, 'Canonical publication receipts changed');
+    await checkPreparedSourceMaps(prepared);
     return verifyPreparationBuild(directory, context.identity);
   }
   const result = await verifyPreparationRuntime(directory, context.identity);

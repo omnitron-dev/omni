@@ -322,6 +322,8 @@ else if (cmd === 'release' && op === 'view' && fs.readFileSync(state, 'utf8') ==
   // A hand-picked entrypoint list silently drops new shared dependencies.
   await fs.cp(path.join(repo, 'scripts'), path.join(workspace, 'scripts'), { recursive: true });
   await fs.cp(path.join(repo, '.xec'), path.join(workspace, '.xec'), { recursive: true, filter: file => !file.includes('/.tmp') });
+  const tarReader = 'apps/omnitron/data/operations/tar-members.js';
+  await fs.cp(path.join(repo, tarReader), path.join(workspace, tarReader));
   // This registry fixture publishes two tiny packages and has no Omnitron app.
   // Its explicit policy has no application SDK requirements; the real guard is
   // independently exercised above before any version/Git/build state exists.
@@ -366,7 +368,7 @@ function fixtureRun(cwd, executable, args, options) {
         await releaseCommand(target, 'tar', ['-xzf', file]);
         const manifest = path.join(target, 'package/package.json');
         await fs.writeFile(manifest, JSON.stringify({ ...await json(manifest), gitHead: revision }));
-        await releaseCommand(target, 'tar', ['-czf', file, 'package']);
+        await releaseCommand(target, 'tar', ['-czf', file, 'package'], { env: { COPYFILE_DISABLE: '1' } });
         return;`));
   // The fixture publishes two tiny packages, not the complete Omnitron SDK.
   // Observe acceptance after packing without changing the accepted archive bytes.

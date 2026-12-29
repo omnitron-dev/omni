@@ -7,8 +7,7 @@
     "rootDir": "./src",
     "outDir": "./dist",
     "noEmit": false,
-    "declaration": true,
-    "declarationMap": true
+    "declaration": true
   },
   "include": ["src/**/*.ts"],
   "exclude": ["**/*spec.ts", "dist", "node_modules"]

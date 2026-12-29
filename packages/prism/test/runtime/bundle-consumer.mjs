@@ -91,8 +91,12 @@ try {
     }
   }
   const engineWorker = await readFile(new URL(import.meta.resolve('maplibre-gl/dist/maplibre-gl-worker.mjs')));
-  assert.ok(mapApp.assets.some(asset => asset.fileName.endsWith('.mjs') && Buffer.from(asset.source).equals(engineWorker)),
-    'Map consumers must emit the complete module worker from the installed engine');
+  const worker = await readFile(path.join(packageRoot, 'dist/maplibre-gl-worker.mjs'));
+  assert.ok(engineWorker.subarray(0, worker.length).equals(worker), 'Prism must preserve the engine worker and license');
+  assert.match(engineWorker.subarray(worker.length).toString(), /^(?:\/\/# sourceMappingURL=maplibre-gl-worker\.mjs\.map(?:\r?\n)?)?$/);
+  assert.ok(!worker.includes('//# sourceMappingURL='), 'Prism must not reference an unpackaged worker map');
+  assert.ok(mapApp.assets.some(asset => asset.fileName.endsWith('.mjs') && Buffer.from(asset.source).equals(worker)),
+    'Map consumers must emit the complete packaged module worker');
   const styles = Object.keys(manifest.exports).filter((entry) => entry.endsWith('.css'));
   assert.ok(styles.length > 0, 'No public stylesheets were packed');
   for (const entry of styles) {

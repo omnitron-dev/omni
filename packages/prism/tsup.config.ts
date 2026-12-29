@@ -1,4 +1,4 @@
-import { copyFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'tsup';
@@ -137,7 +137,10 @@ export default defineConfig([
         // The browser chunks use a relative URL, including builds with a custom output directory.
         async buildEnd() {
           const worker = 'maplibre-gl-worker.mjs';
-          await copyFile(new URL(import.meta.resolve('maplibre-gl/dist/maplibre-gl-worker.mjs')), join(this.options.outDir, worker));
+          const source = await readFile(new URL(import.meta.resolve('maplibre-gl/dist/maplibre-gl-worker.mjs')), 'utf8');
+          // Only the worker ships with Prism. Drop its final reference to the upstream debug archive.
+          const script = source.replace(/\n\/\/# sourceMappingURL=maplibre-gl-worker\.mjs\.map(?:\r?\n)?$/, '\n');
+          await writeFile(join(this.options.outDir, worker), script);
         },
       },
     ],

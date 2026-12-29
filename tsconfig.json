@@ -33,6 +33,8 @@
     "moduleResolution": "NodeNext",
     "target": "ESNext",
     "sourceMap": true,
+    "inlineSources": true,
+    "declarationMap": false,
     "types": [
       "node"
     ]

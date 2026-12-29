@@ -8,6 +8,7 @@ import { releaseCommand, verifyReleaseArtifact, inspectPackedPackage } from '@xe
 import semver from 'semver';
 import { assertConsumerArchives, inlinedDevDependencies, retainedBuildImports, workspaceReferenceFindings } from '../../scripts/lib/package-imports.mjs';
 import { auditDependencies } from './dependency-audit.js';
+import { checkArchiveSourceMaps } from './build.js';
 import { withRegistrySession } from './registry-reader.js';
 import { projectRegistry } from '../release-registry.js';
 import { assertPipelineSucceeded } from '../../scripts/lib/pipeline-result.mjs';
@@ -34,6 +35,7 @@ export async function checkPackageArchives(root, artifacts, { consumer, reader, 
   const failures = [];
   let packages = 0;
   let targets = 0;
+  const totals = { references: 0, maps: 0, sources: 0 };
   const strings = value => typeof value === 'string' ? [value]
     : value && typeof value === 'object' ? Object.values(value).flatMap(strings) : [];
   const escape = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -121,7 +123,8 @@ export async function checkPackageArchives(root, artifacts, { consumer, reader, 
       if (workspace.private) continue;
       const artifact = selected.get(workspace.name);
       if (!artifact || artifact.version !== workspace.version) throw new Error('Archive inventory differs: ' + workspace.name);
-      await verifyReleaseArtifact(artifact);
+      const { sourceMaps } = await checkArchiveSourceMaps(artifact, signal);
+      for (const key of Object.keys(totals)) totals[key] += sourceMaps[key];
       const { manifest, files } = await inspectPackedPackage(root, artifact.file, artifact, execute);
       const packed = { filename: artifact.file };
       // Public Omnitron packages arrive built. Check the manifest in the tarball
@@ -265,6 +268,7 @@ export async function checkPackageArchives(root, artifacts, { consumer, reader, 
     throw new Error(failures.join('\n'));
   } else {
     console.log(`${packages} package archives, ${targets} public targets: all files present`);
+    console.log(`Source maps: ${totals.references} references, ${totals.maps} maps, ${totals.sources} sources verified`);
   }
 
 }

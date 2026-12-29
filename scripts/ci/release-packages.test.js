@@ -10,6 +10,9 @@ import { command as packagesCommand } from '../../.xec/commands/check-packages.j
 import { command as buildCommand } from '../../.xec/commands/release-build.js';
 import { command as reproduceCommand } from '../../.xec/commands/reproduce.js';
 
+// macOS tar can add AppleDouble files outside the npm package/ tree.
+const packFixture = (cwd, file) => releaseCommand(cwd, 'tar', ['-czf', file, 'package'], { env: { COPYFILE_DISABLE: '1' } });
+
 test('release recipe commands use native strict argument schemas and generated help', async () => {
   const { Command } = createRequire(import.meta.resolve('@xec-sh/cli'))('commander');
   for (const [register, name, invalid] of [
@@ -44,7 +47,7 @@ async function fixture(t, exported = './index.js', packedFields = {}, nativeBuil
   if (nativeBuild) await fs.writeFile(path.join(root, 'package/binding.gyp'), '{"targets":[]}');
   await fs.writeFile(path.join(root, 'package/index.js'), 'export const accepted = true;\n');
   const file = path.join(root, 'example.tgz');
-  await releaseCommand(root, 'tar', ['-czf', file, 'package']);
+  await packFixture(root, file);
   const bytes = await fs.readFile(file);
   return { root, bytes, artifact: { name: metadata.name, version: metadata.version, file, integrity: artifactIntegrity(bytes) } };
 }
@@ -59,6 +62,30 @@ test('consumer export inspection reads the supplied real archive and never repac
   } });
   assert.ok(commands.length > 0);
   assert.deepEqual(await fs.readFile(artifact.file), bytes);
+});
+
+test('archive acceptance resolves maps inside bundled dependencies only from the pinned tarball', async t => {
+  const { root, artifact } = await fixture(t);
+  const relative = 'node_modules/@fixture/dependency';
+  const dependency = path.join(root, 'package', relative);
+  await fs.mkdir(path.join(dependency, 'dist'), { recursive: true });
+  await fs.writeFile(path.join(dependency, 'dist/worker.js'), 'export {};\n//# sourceMappingURL=worker.js.map\n');
+  await fs.writeFile(path.join(dependency, 'dist/worker.js.map'), JSON.stringify({
+    version: 3, file: 'worker.js', sources: ['../worker.ts'], names: [], mappings: 'AAAA',
+  }));
+  const check = async () => {
+    await packFixture(root, artifact.file);
+    const integrity = artifactIntegrity(await fs.readFile(artifact.file));
+    await checkPackageArchives(root, [{ ...artifact, integrity }]);
+  };
+  // Neither the package root nor a workspace dependency can supply this file.
+  await fs.writeFile(path.join(root, 'package/worker.ts'), 'export {};\n');
+  const local = path.join(root, 'packages/example', relative);
+  await fs.mkdir(local, { recursive: true });
+  await fs.writeFile(path.join(local, 'worker.ts'), 'export {};\n');
+  await assert.rejects(check(), /@fixture\/archive@1\.0\.0: node_modules\/@fixture\/dependency\/dist\/worker\.js\.map: missing source/);
+  await fs.writeFile(path.join(dependency, 'worker.ts'), 'export {};\n');
+  await check();
 });
 
 test('Prism archive keeps utilities server-safe and React entry points client-only', async t => {
@@ -88,7 +115,7 @@ test('Prism archive keeps utilities server-safe and React entry points client-on
       await fs.writeFile(target, (clientEntries.includes(key) ? "'use client';\n" : '') + 'export const value = 1;\n');
     }
     await fs.writeFile(path.join(root, 'package/package.json'), metadata);
-    await releaseCommand(root, 'tar', ['-czf', file, 'package']);
+    await packFixture(root, file);
     await checkPackageArchives(root, [{ name, version, file, integrity: artifactIntegrity(await fs.readFile(file)) }]);
   }
   await check(client);
@@ -130,7 +157,7 @@ test('Prism imports its entire SDK chain from verified archives even when visite
     }));
     await fs.writeFile(path.join(stage, 'package/index.js'), entry + '\n');
     const file = path.join(root, name + '.tgz');
-    await releaseCommand(stage, 'tar', ['-czf', file, 'package']);
+    await packFixture(stage, file);
     artifacts.push({ name: manifest.name, version: manifest.version, file, integrity: artifactIntegrity(await fs.readFile(file)) });
   }
   const script = path.join(root, 'packages/a-prism/test/runtime/bundle-consumer.mjs');
@@ -163,7 +190,7 @@ test('Prism imports its entire SDK chain from verified archives even when visite
   const mismatched = JSON.parse(await fs.readFile(metadata, 'utf8'));
   mismatched.dependencies[grand.name] = '2.0.0';
   await fs.writeFile(metadata, JSON.stringify(mismatched));
-  await releaseCommand(path.join(root, 'common'), 'tar', ['-czf', common.file, 'package']);
+  await packFixture(path.join(root, 'common'), common.file);
   const integrity = artifactIntegrity(await fs.readFile(common.file));
   await assert.rejects(checkPackageArchives(root, [prism, { ...common, integrity }, grand], { run }),
     /mismatched Prism SDK archive: @omnitron-dev\/grand/);
@@ -221,7 +248,7 @@ test('pnpm packs only declared Omnitron runtime data, even with local storage an
   const unwanted = 'package/data/storage/example.sqlite';
   await fs.mkdir(path.dirname(path.join(root, unwanted)), { recursive: true });
   await fs.writeFile(path.join(root, unwanted), 'synthetic');
-  await releaseCommand(root, 'tar', ['-czf', file, 'package']);
+  await packFixture(root, file);
   await assert.rejects(checkPackageArchives(root, [{ name: cli.name, version: metadata.version, file,
     integrity: artifactIntegrity(await fs.readFile(file)) }]), /individually declared runtime files/);
 });

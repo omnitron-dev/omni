@@ -191,22 +191,19 @@ export async function readXecReceipt(file, receiptSha256, signal, privateFile = 
   return { lockSha256: receipt.lockSha256, importer: receipt.importer, pins };
 }
 
-// Inspect the very bytes hashed here, without unpacking to disk or running
-// hooks. A truncated snapshot cannot silently drop an optional platform.
-export async function verifyPackage(bytes, id, pin, signal) {
-  if (artifactIntegrity(bytes) !== pin.integrity) throw Error('Archive SHA-512 mismatch for ' + id);
-  let manifest, total = 0;
+// Both registry snapshots and public packages use this bounded tar reader.
+// The caller chooses which members to keep and whether bundled modules are allowed.
+export async function inspectPackageMembers(bytes, id, select, signal) {
+  let total = 0;
   const seen = new Set();
   const members = inspectTarMembers(entry => {
     if (entry.type === 'Directory') return undefined;
     if (entry.type !== 'File' || seen.has(entry.path) || seen.size >= 50_000 ||
         !entry.path.startsWith('package/') || entry.path.includes('\\') ||
-        entry.path.split('/').some(part => !part || ['.', '..', 'node_modules'].includes(part)))
+        entry.path.split('/').some(part => !part || part === '.' || part === '..'))
       throw Error('Unexpected package member in ' + id);
     seen.add(entry.path);
-    if (entry.path !== 'package/package.json') return undefined;
-    if (entry.size > 1024 ** 2) throw Error('Invalid package manifest in ' + id);
-    return { retain: true, finish(_hash, content) { manifest = parseJson(content, id); } };
+    return select(entry.path.slice('package/'.length), entry.size);
   });
   const limit = new Transform({ transform(chunk, _, done) {
     total += chunk.length;
@@ -214,6 +211,19 @@ export async function verifyPackage(bytes, id, pin, signal) {
     else done(null, chunk);
   } });
   await pipeline(Readable.from([bytes]), createGunzip(), limit, members, { signal });
+}
+
+// Inspect the very bytes hashed here, without unpacking to disk or running
+// hooks. A truncated snapshot cannot silently drop an optional platform.
+export async function verifyPackage(bytes, id, pin, signal) {
+  if (artifactIntegrity(bytes) !== pin.integrity) throw Error('Archive SHA-512 mismatch for ' + id);
+  let manifest;
+  await inspectPackageMembers(bytes, id, (file, size) => {
+    if (file.split('/').includes('node_modules')) throw Error('Unexpected package member in ' + id);
+    if (file !== 'package.json') return undefined;
+    if (size > 1024 ** 2) throw Error('Invalid package manifest in ' + id);
+    return { retain: true, finish(_hash, content) { manifest = parseJson(content, id); } };
+  }, signal);
   if (manifest?.name !== pin.name || manifest.version !== pin.version) throw Error('Archive identity mismatch for ' + id);
   for (const section of ['dependencies', 'optionalDependencies', 'peerDependencies']) {
     for (const [name, range] of dependencies(manifest, section)) {

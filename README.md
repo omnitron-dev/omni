@@ -218,6 +218,12 @@ Preparation builds and packs once against the exact source commit. Xec retains t
 
 `xec release-build`, `xec check-packages` and `xec reproduce` implement these checks. The runtime and Lumen each use an ordinary `npm install`. The complete SDK generates a fresh lockfile and installs it with `npm ci`. Each consumer verifies the installed archives and audits its dependencies. Lumen also runs SSR, MCP and browser checks against its installation.
 
+After a clean build, run `pnpm exec xec check-packages` to check the public archives without publishing. To inspect an existing batch, use `pnpm exec xec check-packages --archives /absolute/path/to/inventory.json`. The inventory is an array of records with `name`, `version`, absolute `file` and `integrity` (SHA-512). Xec checks those exact bytes again before publishing or resuming a release.
+
+Source maps must work from the package alone. Xec checks JavaScript, CSS and declaration directives, inline maps, hidden maps and indexed sections, including bundled dependencies. Each original source needs either an embedded string in `sourcesContent` or a file in the same archive. A local checkout cannot supply missing files. Errors identify the package and file. Fix the producer and prepare a new batch if a sealed archive fails.
+
+For published TypeScript builds, keep JavaScript maps self-contained with `inlineSources`. Only enable declaration maps when shipping their original sources. Bundled third-party declarations keep their types and omit their development-only map footers. Do not copy extra dependency sources into a package to silence a warning.
+
 In CI, `pnpm check:reproducibility --out "$out"` retains the matching runtime and SDK in a new directory. On the same runner, `pnpm check:packages --qualification "$out" --install-consumer "$consumer"` checks the retained archives against HEAD and the producer Node version. Choose an unused path for each directory. If the receipt or package bytes have changed, the check fails before installation. This runs in parallel with workspace type checks.
 
 Finish verifies the accepted archive inventory, canonical producer/acceptance receipts and recorded source, recipe, policy and dependency lockfile. It publishes those exact bytes without repeating builds, consumer checks or runtime-tree hashing. The publisher may use a different Node version or environment from the recorded producer. Missing acceptance, failed cleanup or changed evidence prevents publication.

@@ -54,6 +54,7 @@
   "optionalDependencies": {
     "fsevents": "~2.3.3"
   },
+  "omnitronBundledDeclarationMaps": false,
   "bundledDependencies": [
     "vite"
   ],

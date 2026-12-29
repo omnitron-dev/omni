@@ -93,14 +93,22 @@ async function fixture(t) {
   return { root, directory, runtime, sdk, receipt, proof, context };
 }
 
-async function publicationFixture(t, buildDependencies) {
+async function publicationFixture(t, buildDependencies, missingSource = false) {
   const f = await fixture(t), version = '0.4.9';
   const workspace = path.join(f.root, 'packages/example');
   await fs.mkdir(workspace, { recursive: true });
   await writeJson(path.join(workspace, 'package.json'), { name: '@omnitron-dev/example', version });
   const directory = path.join(f.root, '.release-artifacts', version, revision);
   await fs.mkdir(directory, { recursive: true });
-  await fs.copyFile(path.join(f.sdk, 'fixture.tgz'), path.join(directory, 'fixture.tgz'));
+  const packed = path.join(f.root, 'package');
+  await fs.mkdir(packed);
+  await fs.copyFile(path.join(workspace, 'package.json'), path.join(packed, 'package.json'));
+  await fs.writeFile(path.join(packed, 'index.js'), 'export {};\n//# sourceMappingURL=index.js.map\n');
+  await writeJson(path.join(packed, 'index.js.map'), {
+    version: 3, file: 'index.js', sources: ['index.ts'], names: [], mappings: 'AAAA',
+  });
+  if (!missingSource) await fs.writeFile(path.join(packed, 'index.ts'), 'export {};\n');
+  await releaseCommand(f.root, 'tar', ['-czf', path.join(directory, 'fixture.tgz'), 'package'], { env: { COPYFILE_DISABLE: '1' } });
   const artifacts = [{ name: '@omnitron-dev/example', version, file: 'fixture.tgz',
     integrity: integrity(await fs.readFile(path.join(directory, 'fixture.tgz'))) }];
   const accepted = { schema: 1, commit: revision, version, artifacts };
@@ -147,6 +155,23 @@ test('npm publication verifies exact accepted bytes without runtime qualificatio
   assert.equal(result.prepared.artifacts.length, 1);
   assert.deepEqual(await fs.readFile(f.receipt), before, 'read-only publication cannot create or rewrite acceptance');
   assert.deepEqual(f.observed.map(([executable]) => executable), ['git', 'pnpm', 'git']);
+});
+
+test('publication and GitHub recovery recheck source maps even with matching producer and acceptance receipts', async t => {
+  const f = await publicationFixture(t, undefined, true);
+  const portable = path.join(f.archives, 'PREPARATION.json');
+  await fs.rename(f.receipt, portable);
+  const before = await fs.readFile(portable);
+  for (const githubOnly of [false, true]) {
+    const execute = (cwd, executable, args) => {
+      if (executable === 'git' && args[2] === revision + ':.xec/release-policy.mjs')
+        return fs.readFile(new URL('../../.xec/release-policy.mjs', import.meta.url), 'utf8').then(src => src.trim());
+      return f.execute(cwd, executable, args);
+    };
+    await assert.rejects(verifyPublicationPreparation(f.root, f.version, execute, { githubOnly }),
+      /@omnitron-dev\/example@0\.4\.9: index\.js\.map: missing source index\.ts/);
+  }
+  assert.deepEqual(await fs.readFile(portable), before);
 });
 
 test('GitHub recovery reads static dependency declarations from the tag without executing old policy code', async t => {

@@ -18,7 +18,7 @@ import { requireRegistryRun } from '../release/registry-reader.js';
 import { anonymousMetadata, bindPublishedSource, packageIdentity, publicationSources, publishedPlatform, verifyGithubBatch, verifyRegistryBatch } from '../release/published.js';
 import { preparationDispatch, releaseProgress } from '../release/progress.js';
 import { prepareVersionQualification } from '../version-qualification.js';
-import { releaseBuildContext, finalizePreparationBuild, assertReleaseProducerApi, verifyPublicationPreparation } from '../release/build.js';
+import { releaseBuildContext, finalizePreparationBuild, assertReleaseProducerApi, checkPreparedSourceMaps, verifyPublicationPreparation } from '../release/build.js';
 import { releasePreparation } from '../release/recipe.js';
 import { projectReleaseNotes, releaseSection } from '../release/notes.js';
 import { receivePreparation } from '../release/receive.js';
@@ -173,9 +173,9 @@ async function runRelease(version, operation, values, source = defaultRoot, gith
   const unlock = await acquireReleaseLock(root);
   try {
     await assertCleanReleaseTree(root);
-    const qualify = async () => {
+    const qualify = async prepared => {
       if (values.fromQualified) return prepareVersionQualification(root, version, {
-        baseCommit: values.fromQualified, prepared: await loadPreparedRelease(root, version),
+        baseCommit: values.fromQualified, prepared,
         verifyBase: base => verifyQualifiedRevision(root, base),
       });
       if (values.pushSource) {
@@ -186,7 +186,9 @@ async function runRelease(version, operation, values, source = defaultRoot, gith
       return qualifyRelease(root, version, { previous: values.previous });
     };
     if (operation === 'qualify') {
-      console.log(JSON.stringify(await qualify(), null, 2));
+      const prepared = await loadPreparedRelease(root, version);
+      await checkPreparedSourceMaps(prepared);
+      console.log(JSON.stringify(await qualify(prepared), null, 2));
       return;
     }
     if (versioning) {
@@ -220,7 +222,7 @@ async function runRelease(version, operation, values, source = defaultRoot, gith
         const notes = await projectReleaseNotes(root, prepared, repository);
         await writeFile(path.join(root, '.release-artifacts', version, prepared.commit, 'NOTES.md'), notes);
         await ensureReleaseTag(root, version);
-        if (values.previous || values.fromQualified) await qualify();
+        if (values.previous || values.fromQualified) await qualify(prepared);
         console.log(`Accepted ${prepared.artifacts.length} archives. Publish with xec release ${version} --finish --managed-registry.`);
         if (!values.previous && !values.fromQualified)
           console.log(`Runtime activation is separate: xec release ${version} --qualify --previous <commit>.`);

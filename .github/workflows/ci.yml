@@ -512,7 +512,7 @@ jobs:
       - name: Install the frozen workspace from Verdaccio
         run: node .github/registry.js
       - name: Verify build diagnostics and package consumer checks
-        run: node --test scripts/ci/reproducibility.test.mjs scripts/ci/release-packages.test.js scripts/ci/adopt-sdk.test.js
+        run: node --test scripts/ci/reproducibility.test.mjs scripts/ci/release-packages.test.js scripts/ci/release-source-maps.test.js scripts/ci/adopt-sdk.test.js
       - run: pnpm check:reproducibility --out "${{ runner.temp }}/qualified" --diagnostics "${{ runner.temp }}/reproducibility-evidence"
       - name: Preserve reproducibility failure evidence
         if: failure()

@@ -38,7 +38,14 @@ receiver must support direct delivery and the controller must expose
 releases. Keep source A and candidate C with their native receipts. Run the
 isolated system transition workflow at the independent operator revision
 with `direct_builds` set to a compact JSON array of the two native receipts
-in that order. Leave delivery and forward disabled in this job. Use
+in that order. Leave delivery and forward disabled in this job. The disposable
+host first runs a supervised replacement with a deliberately unhealthy test
+worker. It must return automatically, without a recovery request. The workflow
+checks at least three observations spanning 30 seconds on one failed
+generation, the restored services and two reads of the same journal. It then
+starts a fresh successful update at that restored revision and exercises
+explicit recovery separately. Both transactions must appear in the proof.
+Use
 `xec host-operator --direct-builds FILE` with the same pair and the matching
 native and rehearsal runs to retain the operator. Qualification and enrollment
 are reusable release and machine operations. They never authorize a stop.
@@ -53,6 +60,7 @@ The [policy schema](src/shared/host-deployment-policy.ts) has these exact fields
 | `version`, `targetCommit`, `managedRegistry` | Exact published version, full Git commit, boolean for registry selection |
 | `baseline`, `runtime` | Absolute path to A's NATIVE.json and the physical runtime directory for C |
 | `operatorDirectory`, `operatorReview`, `receiverArtifact` | Absolute retained operator directory, descriptor SHA-256 and enrolled administrative runtime digest |
+| `receiverInstall` | Optional one-time addition of a qualified passive receiver alongside an existing one. Include `inboxId`, `manifest`, `review` and `previousArtifact` |
 | `stacks` | Sorted, complete list of running project/stack names |
 | `projects` | Empty array for reported releases. One binding per whole unreported stack otherwise |
 
@@ -79,6 +87,18 @@ at least 30 seconds on the same new generation can trigger automatic return.
 The operator also verifies the restored pair twice. The controller checks
 the serving roles, epoch and generations independently. A verified return
 exits unsuccessfully so automation cannot promote a failed release.
+
+For an existing receiver that predates direct plans, use the separate
+[receiver qualification and registration](../../.xec/host-update/README.md#independent-receiver-inventory)
+before the window. Bind the four previous-installation pins with
+`host-receiver-bind` and use the returned inbox ID and manifest. Pin the
+review from `fleet rollout receiver review`, the existing runtime as
+`previousArtifact` and the new runtime as `receiverArtifact`. With
+`receiverInstall`, deploy checks this binding before staging, records the
+installation intent, issues one passive install and inspects the original
+inbox. A lost reply permits inspection only. Contradictory acknowledgements
+block staging. Both administrator runtimes remain unselected. Omit this field
+on subsequent updates to an enrolled recipient.
 
 The private journal under `.release-artifacts/deployment` binds one request
 to its Fleet stage, passive inboxes and controller receipt. Xec retries

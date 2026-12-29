@@ -1,7 +1,7 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { it, expect, vi } from 'vitest';
-import { assertChangedSite, assertHotHandoff, assertNativeReturn, nativeEffects, readCertifiedInventory,
-  receiptSummary } from './transition-evidence.js';
+import { assertChangedSite, assertHotHandoff, assertNativeReturn, automaticReturnEvidence, nativeEffects,
+  readCertifiedInventory, receiptSummary, refusalSample } from './transition-evidence.js';
 
 const commit = 'c'.repeat(40);
 function pendingSite() {
@@ -129,6 +129,67 @@ it('requires fresh service and application identities on both legs and after ret
   assertChangedSite(initial, returned);
   returned.apps[0]!.pid = initial.pids.backend;
   expect(() => assertChangedSite(initial, returned)).toThrow('survived');
+});
+
+it('requires a fresh refusal from this review, distinct from a missing or stale heartbeat', () => {
+  const runId = randomUUID(), review = 'a'.repeat(64), timestamp = Date.now(), generation = randomUUID();
+  const checks = [{ name: 'cycle: freshness', status: 'pass', message: new Date(timestamp).toISOString() },
+    { name: 'cycle: project input', status: 'pass' },
+    { name: 'cycle: refusal ' + review, status: 'fail', message: runId + ':' + timestamp }];
+  const status = () => ({ type: 'local', name: 'local', status: 'degraded', apps: [
+    { handleKey: 'transition-beta/local/worker', generation, pid: 230, status: 'online', restarts: 0, health: 'unhealthy' }],
+  health: { status: 'unhealthy', apps: [{ status: 'unhealthy', checks }] } }) as Parameters<typeof refusalSample>[0];
+  expect(refusalSample(status(), review)).toEqual({ runId, timestamp, pid: 230, generation });
+  expect(() => refusalSample(status(), 'b'.repeat(64))).toThrow();
+  const old = status();
+  old.health!.apps[0]!.failedProbes = [{ probe: 'cycle', measuredAt: timestamp - 1 }];
+  expect(() => refusalSample(old, review)).toThrow();
+  checks[0]!.status = 'fail';
+  expect(() => refusalSample(status(), review)).toThrow();
+});
+
+it('binds a single failed launch to the retired candidate, return receipt, and three independent reports', () => {
+  const hostReview = 'a'.repeat(64), review = 'b'.repeat(64), runId = randomUUID();
+  const original = { commit: '1'.repeat(40), runtime: '1'.repeat(64), node: 'node' };
+  const candidate = { commit, runtime: '2'.repeat(64), node: 'node' };
+  const reading = (revision: number) => {
+    const host = sample(revision * 100);
+    host.stacks = ['transition-alpha/local', 'transition-beta/local', 'imported/local'];
+    host.apps = host.stacks.map((stack, index) => ({ name: stack + '/worker', pid: revision * 100 + 4 + index,
+      generation: randomUUID(), restarts: 0 }));
+    return { host, revision };
+  };
+  const before = reading(1), failed = reading(2), restored = reading(3);
+  const identity = ({ host, revision }: typeof before, build: typeof original) => ({
+    revision, ownerId: host.ownerId, ownerPid: host.pids.owner, guardianPid: host.pids.guardian,
+    backendPid: host.pids.backend, ownerCommit: build.commit, backendCommit: build.commit,
+    owner: build.runtime, guardian: build.runtime, backend: build.runtime,
+  });
+  const { generation, pid } = failed.host.apps[1]!;
+  const since = Date.now() - 31_000;
+  const samples = [0, 5000, 15000].map(ms => ({ runId, pid, generation, timestamp: since + ms }));
+  const report = { review, runId, pid, since, timestamp: since + 30_000 };
+  const record = {
+    protocol: 1, digest: review, phase: 'rolled-back', restoreAttempted: true,
+    error: 'Replacement generations remained unhealthy for at least 30 seconds',
+    phaseEnteredAt: { draining: '', stopping: '', starting: '', verifying: new Date(since).toISOString(),
+      failed: new Date(report.timestamp).toISOString(), 'stopping-candidate': '', restoring: '', 'rolled-back': '' },
+    plan: { before: identity(before, original), systemPair: { direct: true, hostReview } },
+    rollbackOwner: identity(failed, candidate), acceptance: { ...identity(restored, original),
+      stacks: restored.host.apps.map(app => ({ apps: [{ handleKey: app.name, generation: app.generation, health: 'healthy' }] })) },
+  };
+  const input = { hostReview, review, original, candidate, samples, before, failed, restored,
+    receipt: JSON.stringify(record), refusal: JSON.stringify(report) };
+  expect(automaticReturnEvidence(input)).toEqual({ phase: 'rolled-back', observations: 3, unhealthyMs: 30_000,
+    failedGenerationSha256: createHash('sha256').update(generation).digest('hex') });
+  for (const change of [{ error: 'other' }, { phaseEnteredAt: { ...record.phaseEnteredAt, accepted: 'already' } },
+    { rollbackOwner: identity(before, original) }, { acceptance: { ...record.acceptance, backend: candidate.runtime } }])
+    expect(() => automaticReturnEvidence({ ...input, receipt: JSON.stringify({ ...record, ...change }) })).toThrow();
+  for (const change of [{ pid: 1 }, { runId: randomUUID() }, { timestamp: since + 29_999 }])
+    expect(() => automaticReturnEvidence({ ...input, refusal: JSON.stringify({ ...report, ...change }) })).toThrow();
+  for (const change of [{ generation: randomUUID() }, { timestamp: since + 5000 }])
+    expect(() => automaticReturnEvidence({ ...input, samples: [samples[0]!, samples[1]!,
+      { ...samples[2]!, ...change }] })).toThrow();
 });
 
 it('checks controller replacement without process or generation changes on each hot handoff', () => {

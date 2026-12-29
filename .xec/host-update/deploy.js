@@ -35,6 +35,29 @@ async function localManifest(file, expected) {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+// The inbox selects its own remote endpoint. Bind the exact local import
+// to this node before even the first read-only RPC using the inbox.
+async function receiverRequest(root, p) {
+  const { inboxId, manifest, review, previousArtifact } = p.receiverInstall;
+  const file = path.join(root, '.release-artifacts', 'host-delivery', inboxId + '.json');
+  const binding = await read(file);
+  if (await localManifest(file, binding) !== manifest || binding.schema !== 1 || binding.inboxId !== inboxId ||
+      binding.nodeId !== p.nodeId || binding.endpointSha256 !== p.endpointSha256 ||
+      binding.sshFingerprint !== p.sshFingerprint || binding.previous?.artifact !== previousArtifact ||
+      hash({ schema: 1, kind: 'passive-receiver-install', binding, manifest,
+        receiverArtifact: p.receiverArtifact, activationAuthorized: false }) !== review)
+    throw Error('Receiver installation differs from the authorized node or passive runtime');
+  return {
+    command: operation => fleet('receiver', operation, inboxId, '--manifest', manifest,
+      ...(operation === 'review' ? [] : ['--review', review])),
+    check: (reply, phase) => {
+      if (!same(reply, { phase, activationAuthorized: false, selected: false, inboxId, review,
+        receiverArtifact: p.receiverArtifact, previousArtifact }))
+        throw Error('Unconfirmed passive receiver ' + phase + ' receipt');
+    },
+  };
+}
+
 async function preflight(p, s) {
   const [a, c] = await directInputs(p, s);
   await verifyOperator(p.operatorDirectory, p.operatorReview, [a, c]);
@@ -179,7 +202,8 @@ export async function deploy(file, { dryRun }, services) {
         if (await owns()) {
           await saveEvidence(history, { ...previous, phase: (delivery?.kind ?? 'stage') + '-not-dispatched' });
           // Only a refused first stage leaves no earlier remote work to own.
-          if (!delivery) await saveEvidence(active, { ...owner, terminal: 'not-dispatched' });
+          if (!delivery && !previous.receiverRequested)
+            await saveEvidence(active, { ...owner, terminal: 'not-dispatched' });
         }
         throw error;
       }
@@ -230,7 +254,15 @@ export async function deploy(file, { dryRun }, services) {
     };
     if (log?.plan?.verified) return activate();
     const { a, c, sample } = await (services.preflight ?? preflight)(p, observations);
-    if (dryRun) return { ...describe(log?.phase ?? 'qualified'), stacks: p.stacks, previous: a.commit, dryRun: true };
+    const receiver = p.receiverInstall && await receiverRequest(root, p);
+    if (log?.receiverConflict) throw Error('Conflicting receiver installation receipt requires reconciliation');
+    if (receiver && !log?.receiverRequested)
+      receiver.check(await inspect(receiver.command('review'), 1_800_000), 'reviewed');
+    if (dryRun) {
+      if (receiver && log?.receiverRequested)
+        receiver.check(await inspect(receiver.command('inspect'), 1_800_000), 'installed');
+      return { ...describe(log?.phase ?? 'qualified'), stacks: p.stacks, previous: a.commit, dryRun: true };
+    }
     if (!log) {
       await pin();
       await saveEvidence(active, { requestId, policy });
@@ -238,6 +270,33 @@ export async function deploy(file, { dryRun }, services) {
       await record({ requestId, policy, nodeId, operator, plan, source: hash(sample) });
     }
     if (log.source !== hash(sample)) throw Error('The starting host inventory changed during deployment');
+    if (receiver) {
+      if (!log.receiverRequested) {
+        await pin();
+        await receiverRequest(root, p);
+        signal?.throwIfAborted();
+        await record({ receiverRequested: true, phase: 'receiver-requested' });
+        let reply, lost = false;
+        try { reply = await call(receiver.command('install'), 1_800_000); }
+        catch {
+          signal?.throwIfAborted();
+          lost = true;
+          progress('Inspecting original passive receiver installation ' + p.receiverInstall.inboxId);
+        }
+        if (!lost) {
+          try { receiver.check(reply, 'installed'); }
+          catch (error) {
+            await record({ receiverConflict: true, phase: 'receiver-conflict' });
+            throw error;
+          }
+        }
+      }
+      // Inspect even after losing a reply. Never repeat the installer or
+      // stage the system before confirming both passive trees.
+      await pin();
+      receiver.check(await inspect(receiver.command('inspect'), 1_800_000), 'installed');
+      if (!log.receiverVerified) await record({ receiverVerified: true, phase: 'receiver-verified' });
+    }
     const deliver = async kind => {
       const isPlan = kind === 'plan';
       let entry = log[kind];

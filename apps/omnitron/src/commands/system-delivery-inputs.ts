@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 
+import { directEvidence, directSequence } from '../shared/direct-rehearsal.js';
 import { parsePairPlan } from './systemd-pair-plan.js';
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -25,7 +26,7 @@ const provenance = {
 const rehearsal = z.discriminatedUnion('schema', [
   z.strictObject({ schema: z.literal(2), ...provenance, builds: z.tuple([nativeBuild, nativeBuild, nativeBuild]),
     mixed: roundTrip(2), retained: roundTrip(3) }),
-  z.strictObject({ schema: z.literal(3), ...provenance, builds: z.tuple([nativeBuild, nativeBuild]), direct: roundTrip(3) }),
+  z.strictObject({ schema: z.literal(3), ...provenance, builds: z.tuple([nativeBuild, nativeBuild]), ...directEvidence }),
 ]);
 
 const sha256 = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
@@ -64,11 +65,8 @@ export function verifyOperatorInputs(descriptor: Buffer, review: string, native:
       (['commit', 'runtime', 'archive', 'runId'] as const).some(key => new Set(chain.map(item => item[key])).size !== chain.length))
     throw Error('Expected consecutive native builds and an independent operator');
   if (result.data.schema === 3) {
-    const { direct } = result.data;
-    const [start, applied, restored] = direct.revisions;
-    if (direct.hostReview === direct.review || applied !== start + 1 || restored !== applied + 1 ||
-        finalRevision !== restored)
-      throw Error('Missing completed direct transition and return');
+    if (!directSequence.safeParse(result.data).success)
+      throw Error('Missing automatic rollback followed by a completed direct transition and return');
   } else {
     const { mixed, retained } = result.data;
     const [start, applied, restored] = mixed.revisions;

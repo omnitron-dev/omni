@@ -10,6 +10,8 @@ import { forwardProof } from './forward-proof.js';
 import { command } from '../commands/host-operator.js';
 import { command as hostCommand } from '../commands/host-update.js';
 import builds from './system-transition-builds.json' with { type: 'json' };
+import receiverBuilds from './receiver-builds.json' with { type: 'json' };
+import qualified from '../../apps/omnitron/src/shared/qualified-system-operator.json' with { type: 'json' };
 
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const encode = value => JSON.stringify(value, null, 2) + '\n';
@@ -29,7 +31,7 @@ test('system-pair coverage distinguishes a single handoff, different artifacts a
   }
 });
 
-async function setup(t) {
+async function setup(t, chain = builds) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'operator-')));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const output = path.join(root, 'inputs');
@@ -42,11 +44,11 @@ async function setup(t) {
   const artifact = { id: 31, name: 'system-transition-' + intent + '-2', workflow_run: { head_sha: operator, id: 13 },
     size_in_bytes: 2056, digest: 'sha256:' + 'a'.repeat(64), expired: false };
   const proof = { schema: 2, run: '13', attempt: '2', workflow: operator, operator, operatorDigest, intent,
-    resultSha256: 'e'.repeat(64), applied: true, restored: true, builds: structuredClone(builds), finalRevision: 6,
+    resultSha256: 'e'.repeat(64), applied: true, restored: true, builds: structuredClone(chain), finalRevision: 6,
     mixed: { stacks: 2, applications: 2, hostReview: '1'.repeat(64), review: '2'.repeat(64), revisions: [2, 3, 4] },
     retained: { stacks: 3, applications: 3, hostReview: '3'.repeat(64), review: '4'.repeat(64), revisions: [5, 5, 5] } };
   const archive = Buffer.from('an inert native archive fixture');
-  const native = { schema: 1, commit: operator, previous: builds[2].commit, node: builds[2].node, platform: 'linux', arch: 'x64',
+  const native = { schema: 1, commit: operator, previous: chain[2].commit, node: chain[2].node, platform: 'linux', arch: 'x64',
     runtime: operatorDigest, runId: 11, attempt: 1, bytes: archive.length, archive: sha(archive) };
   const state = { workflow, job, artifact, proof, native, root, output, downloaded: 0, changed: false };
   const run = async (cwd, command, args) => {
@@ -80,7 +82,7 @@ async function setup(t) {
     async ci(ctx) { assert.equal(ctx.observeOnly, true); assert.equal(ctx.commit, operator); },
     async native(ctx, saved) {
       assert.equal(ctx.observeOnly, true);
-      assert.equal(ctx.previous, builds[2].commit);
+      assert.equal(ctx.previous, chain[2].commit);
       assert.deepEqual(saved, { runId: 11, workflowCommit: operator });
       return { id: 11, attempt: 1, commit: operator, workflowCommit: operator };
     },
@@ -96,6 +98,29 @@ async function setup(t) {
   state.options = { root, run, provider };
   return state;
 }
+
+test('choose the historical receiver chain only for the independently completed delivery job', async t => {
+  const delivery = async () => {
+    const f = await setup(t, receiverBuilds);
+    f.job.steps.push(...['Fetch the independent operator and compare both qualification receipts',
+      'Preserve the independently verified receiver identity'].map(name => ({ name, conclusion: 'success' })));
+    return f;
+  };
+  const valid = await delivery();
+  assert.equal((await valid.prepare()).descriptor.operatorDigest, operatorDigest);
+  for (const change of [f => { f.proof.builds = builds; }, f => { f.proof.builds[2].archive = builds[2].archive; },
+    f => { f.job.steps.pop(); }]) {
+    const f = await delivery();
+    change(f);
+    await assert.rejects(f.prepare(), /builds|passive receiver/);
+    assert.equal(f.downloaded, 0);
+  }
+  const f = await setup(t);
+  f.proof.builds = receiverBuilds;
+  await assert.rejects(f.prepare(), /builds/);
+  await assert.rejects(prepareOperator(qualified.commit, { output: f.output, nativeRun: String(qualified.nativeRun),
+    proofRun: '13' }, f.options), /original independent/);
+});
 
 async function forwardHost(t) {
   const f = await setup(t);
@@ -245,8 +270,10 @@ async function directHost(t) {
   f.job.steps[0].name = 'Exercise the direct replacement and return to the source pair';
   delete f.proof.mixed;
   delete f.proof.retained;
-  Object.assign(f.proof, { schema: 3, builds: structuredClone(pins), finalRevision: 3,
-    direct: { stacks: 3, applications: 3, hostReview: sha('host'), review: sha('round-trip'), revisions: [1, 2, 3] } });
+  Object.assign(f.proof, { schema: 3, builds: structuredClone(pins), finalRevision: 5,
+    automaticReturn: { hostReview: sha('failed-host'), review: sha('failed-plan'), stacks: 3, applications: 3,
+      revisions: [1, 2, 3], phase: 'rolled-back', unhealthyMs: 30_000, observations: 3, failedGenerationSha256: sha('failed') },
+    direct: { stacks: 3, applications: 3, hostReview: sha('host'), review: sha('round-trip'), revisions: [3, 4, 5] } });
   const options = { nativeRun: '11', proofRun: '13', output: f.output, directBuilds };
   return { ...f, pins, directBuilds, prepare: overrides => prepareOperator(operator, { ...options, ...overrides }, f.options) };
 }
@@ -288,6 +315,7 @@ test('a mixed job, a substituted pin or missing rollback cannot approve a direct
     f => { f.proof.schema = 2; }, f => { f.proof.builds[0].attempt++; },
     f => { f.proof.builds = builds; }, f => { f.proof.restored = false; },
     f => { f.proof.direct.revisions[2]++; }, f => { f.proof.finalRevision--; },
+    f => { delete f.proof.automaticReturn; }, f => { f.proof.automaticReturn.observations--; },
   ]) {
     const f = await directHost(t);
     change(f);

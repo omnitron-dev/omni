@@ -14,7 +14,8 @@ const source = (name: string) => tsImport(name, import.meta.url);
 const { verifyRuntimeArtifact } = await source('../../src/shared/runtime-artifact.ts') as typeof import('../../src/shared/runtime-artifact.js');
 const { parsePairPlan } = await source('../../src/commands/systemd-pair-plan.ts') as typeof import('../../src/commands/systemd-pair-plan.js');
 const { supervisedApply, transitionArgv } = await source('../../src/services/fleet-transition-argv.ts') as typeof import('../../src/services/fleet-transition-argv.js');
-const { observeTransitionSite, assertChangedSite, assertHotHandoff, receiptSummary, nativeEffects, assertNativeReturn } =
+const { observeTransitionSite, assertChangedSite, assertHotHandoff, receiptSummary, nativeEffects, assertNativeReturn,
+  observeRefusal, automaticReturnEvidence } =
   await source('./transition-evidence.ts') as typeof import('./transition-evidence.js');
 const { setupTransitionSite } = await source('./transition-site.ts') as typeof import('./transition-site.js');
 const { registerTransitionProjects, installTransitionProjects, verifyTransitionProjects } =
@@ -55,7 +56,9 @@ const root = (...argv: string[]) => $.execute({ command: '/usr/bin/sudo', args: 
   shell: false, timeout: 240_000, adapter: 'local' });
 const builds = { a: base + '/a', b: base + '/b', c: base + '/c', operator: base + '/operator' };
 const directBuilds = env['DIRECT_BUILDS'];
-const pins: Native[] = directBuilds ? JSON.parse(directBuilds) : await fs.readJson(path.join(process.cwd(), '.xec/host-update/system-transition-builds.json'));
+const deliveryRoute = env['CHECK_DELIVERY'] === 'true';
+const pins: Native[] = directBuilds ? JSON.parse(directBuilds) : await fs.readJson(path.join(process.cwd(),
+  '.xec/host-update', deliveryRoute ? 'receiver-builds.json' : 'system-transition-builds.json'));
 const [owner, backend, target] = directBuilds ? [pins[0], pins[0], pins[1]] : pins;
 assert(owner && backend && target && pins.length === (directBuilds ? 2 : 3));
 if (directBuilds) {
@@ -103,7 +106,7 @@ assert(receiverReview && /^[0-9a-f]{64}$/.test(receiverReview));
 const expected = await verifyRuntimeArtifact(operator);
 const operatorReview = env['CHECK_DELIVERY'] === 'true' ? await readDeliveryReview(tmp, operator,
   { commit: operatorCommit, artifact: expected.sha256, run: Number(env['GITHUB_RUN_ID']) }) : undefined;
-const { descriptor, archive, binary } = await readInventory(tmp, operatorCommit, expected.sha256, receiverReview);
+const { descriptor, archive, binary } = await readInventory(tmp, operatorCommit, expected.sha256, receiverReview, deliveryRoute);
 const helper = base + '/verify-tree';
 const confirmations: string[] = [];
 const verifiedHash = async (file: string, digest: string) => {
@@ -186,9 +189,10 @@ const exercise = async () => {
   }
   const consumed = new Set<string>();
   const roundTrip = async (observer: ReturnType<typeof observeTransitionSite>,
-    prefix: 'mixed' | 'direct' | 'retained' | 'repeat' | 'delivered') => {
-    const fixed = prefix !== 'mixed' && prefix !== 'direct';
-    const withRelease = fixed || prefix === 'direct';
+    prefix: 'mixed' | 'automatic' | 'direct' | 'retained' | 'repeat' | 'delivered') => {
+    const direct = prefix === 'direct' || prefix === 'automatic';
+    const fixed = prefix !== 'mixed' && !direct;
+    const withRelease = fixed || direct;
     mark(prefix + '-stack-previews');
     const { plan, revision, host, hostReview } = await observer.plan(projects, started);
     const evidence = parsePairPlan(plan, hostReview);
@@ -223,13 +227,15 @@ const exercise = async () => {
       }
       const installed = { operation, account: site.account, instance: site.instance, state: site.state,
         node, cli, planFile: file, hostReview, revision, review };
-      if (prefix === 'direct' && operation === 'apply') {
-        mark('direct-supervised-apply');
+      if (direct && operation === 'apply') {
+        mark(prefix + '-supervised-apply');
         const result = await $.execute({
           command: '/usr/bin/sudo', shell: false, adapter: 'local', timeout: 1_500_000, nothrow: true,
           args: ['-n', '--', ...supervisedApply(installed, 1_500_000)],
         });
-        assert.equal(result.exitCode, 0, 'Independent operator failed');
+        // service system-transition exits 1 after a successful automatic
+        // return. Only observe can distinguish that from an operator error.
+        assert.equal(result.exitCode, prefix === 'automatic' ? 1 : 0, 'Unexpected independent operator exit');
         assert.equal(result.stdout.trim(), '', 'Service inherited an administrative output channel');
         installed.operation = 'observe';
       }
@@ -279,6 +285,32 @@ const exercise = async () => {
     assert(residentReview && !consumed.has(residentReview), 'A previous publication would be consumed twice');
     consumed.add(residentReview);
     assert.deepEqual(await observer.read(false), { host, revision }, 'Preparation must leave the live site intact');
+    if (prefix === 'automatic') {
+      const report = await site.armRefusal(review);
+      let finished = false;
+      // A single supervised apply must do the entire return. Never race site
+      // teardown against an independent operator if the live witness fails.
+      const [execution, witness] = await Promise.allSettled([
+        invoke('apply', 'rolled-back', review).finally(() => { finished = true; }),
+        observeRefusal(site, review, () => observer.read(true), () => finished),
+      ]);
+      if (execution.status === 'rejected') throw execution.reason;
+      if (witness.status === 'rejected') throw witness.reason;
+      const receipt = await site.receipt();
+      const native = await site.nativeReceipt(review);
+      assertNativeReturn(nativeEffects(native, review, hostReview));
+      await invoke('observe', 'rolled-back', review);
+      assert(await site.receipt() === receipt && await site.nativeReceipt(review) === native,
+        'Observation changed an automatic return journal');
+      const restored = await observer.read(false);
+      const proof = automaticReturnEvidence({ review, hostReview, original: owner, candidate: target,
+        before: { host, revision }, restored, receipt, refusal: await report(), ...witness.value });
+      await verifyTransitionProjects(site);
+      await verifyTransitionRelease(site);
+      mark('verified-automatic-return');
+      return { hostReview, review, stacks: host.stacks.length, applications: host.apps.length,
+        revisions: [revision, witness.value.failed.revision, restored.revision], restored: restored.host, ...proof };
+    }
     await invoke('apply', 'accepted', review);
     const applied = await observer.read(true);
     assert.equal(applied.revision, revision + (fixed ? 0 : 1));
@@ -336,10 +368,17 @@ const exercise = async () => {
     const { version } = await fs.readJson(path.join(c, 'packages/0/package.json'));
     const { runId, archive } = await fs.readJson(c + '.json');
     const observer = observeTransitionSite(site, owner, backend, target, false, { version, sourceRun: runId, archive });
+    const { restored: returned, ...automaticReturn } = await roundTrip(observer, 'automatic');
+    assert('phase' in automaticReturn && automaticReturn.phase === 'rolled-back');
+    assert.deepEqual(await observer.read(false), { host: returned, revision: automaticReturn.revisions[2] });
     const { restored, ...direct } = await roundTrip(observer, 'direct');
+    assert.equal(automaticReturn.revisions[2], direct.revisions[0]);
+    assert.notEqual(automaticReturn.hostReview, direct.hostReview);
+    assert.notEqual(automaticReturn.review, direct.review);
     assert.equal(restored.apps.length, 3);
     await fs.writeFile(outfile, JSON.stringify({ schema: 3, operator: operatorHash, owner: owner.runtime, backend: owner.runtime,
-      target: target.runtime, applied: true, restored: true, direct, finalRevision: direct.revisions[2], receiverReview, confirmations }),
+      target: target.runtime, applied: true, restored: true, automaticReturn, direct,
+      finalRevision: direct.revisions[2], receiverReview, confirmations }),
     { mode: 0o600, flag: 'wx' });
     mark('verified-direct-return');
     return;

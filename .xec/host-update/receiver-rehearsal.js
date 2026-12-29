@@ -6,14 +6,21 @@ import { verifyRuntimeArtifact } from '../../apps/omnitron/src/shared/runtime-ar
 import { prepareReceiver, checkCatalogEntry } from './receiver.js';
 import { checkedTree, readInput, sha256 } from './tree-verifier.js';
 import release from './linux-fs.json' with { type: 'json' };
-import builds from './system-transition-builds.json' with { type: 'json' };
+import transitionBuilds from './system-transition-builds.json' with { type: 'json' };
+import receiverBuilds from './receiver-builds.json' with { type: 'json' };
 
-const reader = builds[2];
+// A delivered operator can only apply its own exact reviewed A/B/C chain.
+// Its original C is also the independent inventory reader on that route.
+export const rehearsalBuilds = delivery => delivery ? receiverBuilds : transitionBuilds;
 // A direct A -> C rehearsal can have neither endpoint on the reader's
 // revision. Keep the same independently qualified reader even when a pin
 // names the same commit from a different native attempt. Never import the
 // operator or a caller-selected build as the catalog authority.
-export function rehearsalInputs(temp, pins) {
+export function rehearsalInputs(temp, pins, delivery = false) {
+  const builds = rehearsalBuilds(delivery);
+  if ((delivery || pins.length !== 2) && !isDeepStrictEqual(pins, builds))
+    throw Error('Unexpected rehearsal chain for the requested receiver route');
+  const reader = builds[2];
   const included = pins.some(pin => isDeepStrictEqual(pin, reader));
   const inputs = pins.map(pin => ({ pin, directory: temp }));
   const readerDirectory = included ? temp : path.join(temp, 'inventory-reader');
@@ -26,11 +33,12 @@ const paths = temp => ({
   output: path.join(temp, 'receiver-input'),
   linuxFs: path.join(temp, 'linux-fs.tgz'),
 });
-const slot = (home, revision) => path.join(home, 'kernel-catalog', [revision, reader.platform, reader.arch, reader.node].join('-'));
+const slot = (home, revision, reader) => path.join(home, 'kernel-catalog', [revision, reader.platform, reader.arch, reader.node].join('-'));
 
 // The current candidate cannot vouch for its own first installation. Use the
 // previously qualified native release as an independent unprivileged reader.
-export async function stageInventory(temp, source, revision, artifact, readerDirectory = temp) {
+export async function stageInventory(temp, source, revision, artifact, readerDirectory = temp, delivery = false) {
+  const reader = rehearsalBuilds(delivery)[2];
   const { home, output, linuxFs } = paths(temp);
   const trusted = path.join(readerDirectory, 'omnitron-handoff-' + reader.commit);
   await verifyRuntimeArtifact(trusted, reader.runtime);
@@ -43,20 +51,21 @@ export async function stageInventory(temp, source, revision, artifact, readerDir
   const { importKernelBuild } = await import(url.href);
   const entry = await importKernelBuild(source, home);
   if (entry.artifact !== artifact || entry.commit !== revision) throw Error('Unexpected receiver catalog import');
-  const catalogEntry = path.join(slot(home, revision), 'build.json');
+  const catalogEntry = path.join(slot(home, revision, reader), 'build.json');
   const catalogReview = sha256(await readInput(catalogEntry, 4096));
   const result = await prepareReceiver(home, { catalogEntry, catalogReview, readerArtifact: reader.runtime,
     receiverArtifact: artifact, linuxFs, output });
-  await readInventory(temp, revision, artifact, result.review);
+  await readInventory(temp, revision, artifact, result.review, delivery);
 }
 
-export async function readInventory(temp, revision, artifact, review) {
+export async function readInventory(temp, revision, artifact, review, delivery = false) {
+  const builds = rehearsalBuilds(delivery), reader = builds[2];
   const { home, output } = paths(temp);
   const bytes = await readInput(path.join(output, 'receiver.json'), 16384);
   if (sha256(bytes) !== review || !/^[0-9a-f]{40}$/.test(revision) || builds.some(item => item.runtime === artifact))
     throw Error('Receiver review is unconfirmed');
   const descriptor = JSON.parse(bytes.toString('utf8'));
-  const directory = slot(home, revision);
+  const directory = slot(home, revision, reader);
   const catalog = await readInput(path.join(directory, 'build.json'), 4096);
   const entry = checkCatalogEntry(catalog, descriptor.catalogReview, artifact);
   const verifier = { name: '@xec-sh/linux-fs', version: release.version, source: release.source,

@@ -6,6 +6,7 @@ import os from 'node:os';
 import { createRequire } from 'node:module';
 import { createHash, randomUUID } from 'node:crypto';
 import { ReleaseCommandError } from '@xec-sh/ops/release';
+import { command as receiverCommand } from '../../.xec/commands/host-receiver-bind.js';
 import { command } from '../../.xec/commands/update.js';
 import { platformDeployment as platform } from '../../apps/omnitron/src/shared/host-deployment-policy.ts';
 import { deploy } from '../../.xec/host-update/deploy.js';
@@ -156,6 +157,197 @@ test('lost local import receipt is checked against the same sealed inbox without
 });
 
 const interrupted = () => Object.assign(Error('interrupted'), { code: 'ECONNRESET' });
+
+// Use the real binder and the original receiver manifest. The receiver's
+// operator is independent from the transition operator delivered later.
+async function withReceiver(t, override = {}) {
+  const ctx = await setup(t);
+  const { root, p, services, actions, fault } = ctx;
+  const pin = { nodeId: p.nodeId, sshFingerprint: p.sshFingerprint, endpointSha256: p.endpointSha256, ...override };
+  const inboxId = randomUUID(), previous = { inboxId: randomUUID(), manifest: h('1'), review: h('2'), artifact: h('3') };
+  const binding = { schema: 1, inboxId, ...pin, receiverReview: h('4'), qualificationSha256: h('5'),
+    operatorReview: h('6'), previous };
+  const file = path.join(root, '.release-artifacts', 'host-delivery', inboxId + '.json');
+  const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+  const manifest = sha256(JSON.stringify(binding, null, 2) + '\n');
+  const review = sha256(JSON.stringify({ schema: 1, kind: 'passive-receiver-install', binding, manifest,
+    receiverArtifact: p.receiverArtifact, activationAuthorized: false }));
+  const pins = { inboxId, manifest, review, previousArtifact: previous.artifact };
+  const program = new Command();
+  const local = [];
+  let imported;
+  receiverCommand(program, {
+    root, progress: line => { imported = JSON.parse(line); },
+    async run(cwd, executable, args) {
+      assert.equal(cwd, root);
+      assert.equal(executable, 'omnitron');
+      assert.deepEqual(args.slice(0, 3), ['--json', 'fleet', 'rollout']);
+      local.push(args[3]);
+      if (args[3] === 'delivery-recipient') {
+        assert.equal(args[4], pin.nodeId);
+        return JSON.stringify({ ok: true, data: pin });
+      }
+      assert.deepEqual(args.slice(3), ['import-receiver', file, '--inventory-directory', '/inputs/inventory',
+        '--operator-directory', '/inputs/operator', '--qualification', '/inputs/receiver-proof.json']);
+      assert.equal(sha256(await fs.readFile(file)), manifest);
+      return JSON.stringify({ ok: true, data: { inboxId, manifest, activationAuthorized: false,
+        receiverArtifact: p.receiverArtifact, previousArtifact: previous.artifact } });
+    },
+  });
+  await program.parseAsync(['host-receiver-bind', pin.nodeId, '--inbox-id', inboxId,
+    '--operator-directory', '/inputs/operator', '--operator-review', binding.operatorReview,
+    '--receiver-artifact', p.receiverArtifact, '--inventory-directory', '/inputs/inventory',
+    '--receiver-review', binding.receiverReview, '--qualification', '/inputs/receiver-proof.json',
+    '--qualification-sha256', binding.qualificationSha256, '--previous-inbox-id', previous.inboxId,
+    '--previous-manifest', previous.manifest, '--previous-review', previous.review, '--previous-artifact', previous.artifact],
+  { from: 'user' });
+  assert.deepEqual(local, ['delivery-recipient', 'import-receiver', 'delivery-recipient']);
+  assert.equal(imported.binding, file);
+  assert.equal(imported.manifest, manifest);
+  p.receiverInstall = pins;
+  await ctx.save();
+  const call = services.call;
+  const requests = [];
+  const history = path.join(root, '.release-artifacts', 'deployment', p.nodeId, p.requestId, 'operation.json');
+  services.call = async (args, timeout) => {
+    if (args[2] !== 'receiver') return call(args, timeout);
+    const operation = args[3];
+    requests.push({ args, timeout });
+    actions.push('receiver:' + operation);
+    if (operation === 'install' && fault.lostInstall || operation === 'inspect' && fault.lostInspect) throw interrupted();
+    return { phase: operation === 'review' ? 'reviewed' : 'installed', activationAuthorized: false, selected: false,
+      inboxId, review, receiverArtifact: p.receiverArtifact, previousArtifact: previous.artifact, ...fault[operation] };
+  };
+  const check = () => {
+    assert.ok(requests.filter(({ args }) => args[3] === 'install').length <= 1);
+    for (const { args, timeout } of requests) {
+      assert.ok(timeout > 0 && timeout <= 1_800_000);
+      assert.deepEqual(args, ['fleet', 'rollout', 'receiver', args[3], inboxId, '--manifest', manifest,
+        ...(args[3] === 'review' ? [] : ['--review', review])]);
+    }
+  };
+  return { ...ctx, pins, binding, receiverFile: file, history, check };
+}
+
+test('dry-run reviews a bound passive receiver without installing, staging or recording an intent', async t => {
+  const ctx = await withReceiver(t);
+  const result = await ctx.run(true);
+  assert.equal(result.phase, 'qualified');
+  assert.equal(result.dryRun, true);
+  assert.deepEqual(ctx.actions, ['receiver:review']);
+  assert.deepEqual(await fs.readdir(path.join(ctx.root, '.release-artifacts')), ['host-delivery']);
+  assert.equal((await ctx.run()).phase, 'accepted');
+  assert.equal((await ctx.run()).phase, 'accepted');
+  assert.deepEqual(ctx.actions, ['receiver:review', 'receiver:review', 'receiver:install', 'receiver:inspect',
+    'stage', 'operator', 'preview', 'preview', 'save', 'check', 'plan', 'prepare', 'apply']);
+  assert.equal(JSON.parse(await fs.readFile(ctx.history)).receiverVerified, true);
+  ctx.check();
+});
+
+for (const delta of [{ nodeId: randomUUID() }, { endpointSha256: h('7') }, { sshFingerprint: 'SHA256:' + 'Y'.repeat(43) }])
+  test('reject a valid receiver binding for another ' + Object.keys(delta)[0] + ' before receiver RPC', async t => {
+    const ctx = await withReceiver(t, delta);
+    await assert.rejects(ctx.run(), /authorized node/);
+    assert.deepEqual(ctx.actions, []);
+  });
+
+test('bind the exact previous and incoming trees and original installation review before any receiver RPC', async t => {
+  const ctx = await withReceiver(t);
+  for (const change of [{ review: h('7') }, { manifest: h('8') }, { previousArtifact: h('9') }]) {
+    await ctx.save({ ...ctx.p, receiverInstall: { ...ctx.pins, ...change } });
+    await assert.rejects(ctx.run(), /authorized node/);
+  }
+  for (const change of [{ inboxId: ctx.p.requestId }, { previousArtifact: ctx.p.receiverArtifact }, { extra: true }])
+    assert.throws(() => platform.parse({ ...ctx.p, receiverInstall: { ...ctx.pins, ...change } }));
+  await ctx.save();
+  ctx.binding.previous.review = h('f');
+  await fs.writeFile(ctx.receiverFile, JSON.stringify(ctx.binding, null, 2) + '\n');
+  await assert.rejects(ctx.run(), /authorized node/);
+  assert.deepEqual(ctx.actions, []);
+});
+
+for (const operation of ['review', 'install', 'inspect']) {
+  for (const delta of [{ selected: true }, { activationAuthorized: true }, { previousArtifact: h('0') },
+    { receiverArtifact: h('3') }, { review: h('9') }, { inboxId: randomUUID() }, { phase: 'unverified' }]) {
+    test('refuse receiver ' + operation + ' with contradictory ' + Object.keys(delta)[0], async t => {
+      const ctx = await withReceiver(t);
+      ctx.fault[operation] = delta;
+      await assert.rejects(ctx.run(), /passive receiver/);
+      if (operation === 'install') {
+        delete ctx.fault.install;
+        await assert.rejects(ctx.run(), /Conflicting receiver installation/);
+        assert.deepEqual(ctx.actions, ['receiver:review', 'receiver:install']);
+      }
+      assert.equal(ctx.actions.includes('stage'), false);
+      assert.equal(ctx.actions.includes('receiver:install'), operation !== 'review');
+      ctx.check();
+    });
+  }
+}
+
+test('a lost passive install reply is resolved by inspecting both original trees before stage', async t => {
+  const ctx = await withReceiver(t);
+  ctx.fault.lostInstall = true;
+  ctx.fault.inspect = { previousArtifact: undefined };
+  await assert.rejects(ctx.run(), /passive receiver/);
+  assert.deepEqual(ctx.actions, ['receiver:review', 'receiver:install', 'receiver:inspect']);
+  delete ctx.fault.inspect;
+  assert.equal((await ctx.run()).phase, 'accepted');
+  assert.deepEqual(ctx.actions.slice(3, 5), ['receiver:inspect', 'stage']);
+  ctx.check();
+});
+
+test('a lost install reply with a verified inspection proceeds in the same request', async t => {
+  const ctx = await withReceiver(t);
+  ctx.fault.lostInstall = true;
+  assert.equal((await ctx.run()).phase, 'accepted');
+  assert.deepEqual(ctx.actions.slice(0, 4), ['receiver:review', 'receiver:install', 'receiver:inspect', 'stage']);
+  ctx.check();
+});
+
+test('a pre-stage refusal after passive installation keeps the original request as sole owner', async t => {
+  const ctx = await withReceiver(t), { call } = ctx.services;
+  ctx.services.call = async (args, timeout) => {
+    const reply = await call(args, timeout);
+    if (args[2] === 'delivery-recipient' && ctx.actions.includes('receiver:inspect') &&
+        JSON.parse(await fs.readFile(ctx.history)).stageRequested)
+      return { ...reply, nodeId: randomUUID() };
+    return reply;
+  };
+  await assert.rejects(ctx.run(), /registration/);
+  assert.deepEqual(ctx.actions, ['receiver:review', 'receiver:install', 'receiver:inspect']);
+  const intent = JSON.parse(await fs.readFile(ctx.history));
+  assert.equal(intent.receiverVerified, true);
+  assert.equal(intent.phase, 'stage-not-dispatched');
+  ctx.services.call = call;
+  await ctx.save({ ...ctx.p, requestId: randomUUID() });
+  await assert.rejects(ctx.run(), /unfinished/);
+  await ctx.save();
+  assert.equal((await ctx.run()).phase, 'accepted');
+  assert.deepEqual(ctx.actions.slice(3, 5), ['receiver:inspect', 'stage']);
+  ctx.check();
+});
+
+test('a disconnected installer keeps its node and resumes only inspection, including on dry-run', async t => {
+  const ctx = await withReceiver(t);
+  ctx.fault.lostInstall = ctx.fault.lostInspect = true;
+  await assert.rejects(ctx.run(), /interrupted/);
+  const intent = await fs.readFile(ctx.history);
+  assert.equal(JSON.parse(intent).phase, 'receiver-requested');
+  assert.equal(ctx.actions.includes('stage'), false);
+  await ctx.save({ ...ctx.p, requestId: randomUUID() });
+  await assert.rejects(ctx.run(), /unfinished/);
+  await ctx.save();
+  ctx.fault.lostInspect = false;
+  assert.equal((await ctx.run(true)).phase, 'receiver-requested');
+  assert.deepEqual(await fs.readFile(ctx.history), intent);
+  assert.equal((await ctx.run()).phase, 'accepted');
+  assert.equal(ctx.actions.filter(value => value === 'receiver:review').length, 1);
+  assert.deepEqual(ctx.actions.slice(ctx.actions.indexOf('stage') - 2, ctx.actions.indexOf('stage')),
+    ['receiver:inspect', 'receiver:inspect']);
+  ctx.check();
+});
+
 test('both local import replies can be lost in one command, each catalog is reviewed by its original digest', async t => {
   const ctx = await setup(t), { prepareDelivery, call } = ctx.services;
   const imports = new Map(), reviewed = [];

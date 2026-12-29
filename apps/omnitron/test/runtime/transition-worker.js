@@ -10,15 +10,36 @@ assert.equal(process.env.OMNITRON_APP_NAME, name + '/local/worker');
 const child = companion && spawn(companion, ['infinity'], { stdio: 'ignore' });
 const pending = file + '.' + runId;
 
+// Only the next beta launch consumes this review. The original, still-running
+// worker never re-reads it and the automatically restored launch cannot claim it.
+let refusal;
+if (name === 'transition-beta') {
+  let claimed = false;
+  try { renameSync(file + '.refuse', file + '.claimed'); claimed = true; }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  if (claimed) {
+    const { review } = JSON.parse(readFileSync(file + '.claimed', 'utf8'));
+    assert.match(review, /^[a-f0-9]{64}$/);
+    refusal = { review, pid: process.pid, runId };
+  }
+}
+
 function report() {
   if (child) assert.ok(child.pid && child.exitCode === null && child.signalCode === null);
   const text = readFileSync(new URL('input.txt', import.meta.url), 'utf8');
   assert.equal(text.trim(), name);
+  const timestamp = Date.now();
   writeFileSync(pending, JSON.stringify({
-    schemaVersion: 1, runId, timestamp: Date.now(), status: 'healthy',
-    checks: [{ name: 'project input', status: 'pass' }],
+    schemaVersion: 1, runId, timestamp, status: refusal ? 'unhealthy' : 'healthy',
+    checks: [{ name: 'project input', status: 'pass' },
+      ...(refusal ? [{ name: 'refusal ' + refusal.review, status: 'fail', message: runId + ':' + timestamp }] : [])],
   }), { flag: 'wx', mode: 0o600 });
   renameSync(pending, file);
+  if (refusal) {
+    refusal.since ??= timestamp;
+    writeFileSync(pending, JSON.stringify({ ...refusal, timestamp }), { flag: 'wx', mode: 0o600 });
+    renameSync(pending, file + '.refused');
+  }
 }
 
 report();

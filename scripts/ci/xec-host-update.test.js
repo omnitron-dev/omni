@@ -861,8 +861,10 @@ test('direct qualification and the delivered plan cover the same two builds and 
   const native = encode({ ...builds[1], commit: operator, previous: candidate.commit, runtime: operatorDigest, runId: 34,
     archive: sha(archive), bytes: archive.length });
   const proof = encode({ schema: 3, intent: randomUUID(), workflow: operator, run: '35', attempt: '1',
-    direct: { hostReview: sha('host'), review: sha('plan'), stacks: 3, applications: 3, revisions: [1, 2, 3] },
-    finalRevision: 3, operator, operatorDigest, builds, applied: true, restored: true, resultSha256: sha('result') });
+    automaticReturn: { hostReview: sha('failed-host'), review: sha('failed-plan'), stacks: 3, applications: 3,
+      revisions: [1, 2, 3], phase: 'rolled-back', unhealthyMs: 30_000, observations: 3, failedGenerationSha256: sha('failed') },
+    direct: { hostReview: sha('host'), review: sha('plan'), stacks: 3, applications: 3, revisions: [3, 4, 5] },
+    finalRevision: 5, operator, operatorDigest, builds, applied: true, restored: true, resultSha256: sha('result') });
   const descriptor = Buffer.from(JSON.stringify({ schema: 1, kind: 'system-transition-operator', activationAuthorized: false,
     operator, operatorDigest, nativeSha256: sha(native), archiveSha256: sha(archive), bytes: archive.length, proofSha256: sha(proof) }));
   for (const [name, data] of [['operator.json', descriptor], ['NATIVE.json', native], ['runtime.tgz', archive],

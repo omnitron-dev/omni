@@ -290,6 +290,14 @@ export async function setupTransitionSite({ a, b, c, operator }: Runtimes,
       assert.equal(current.selection.revision, before.selection.revision + 1);
     };
     const receipt = () => user('/usr/bin/head', '-c', '4194304', runtime + '/local-updates/current.json');
+    // An input for exactly one fresh startup, outside every reviewed application tree.
+    const armRefusal = async (review: string) => {
+      assert(direct && started && uid && digest.test(review));
+      const file = instance + '/transition-beta.heartbeat.json';
+      for (const suffix of ['.refuse', '.claimed', '.refused']) await user('/usr/bin/test', '!', '-e', file + suffix);
+      await privateJson(file + '.refuse', { review });
+      return async () => user('/usr/bin/head', '-c', '1025', file + '.refused');
+    };
     const nativeReceipt = (review: string) => {
       if (!/^[a-f0-9]{64}$/.test(review)) throw Error('Invalid native transition review');
       return root('/usr/bin/head', '-c', '1048577', '/var/lib/omnitron-system-pair/' + review + '.json');
@@ -352,7 +360,7 @@ export async function setupTransitionSite({ a, b, c, operator }: Runtimes,
       assert(forwardHost() && /^[a-f0-9]{64}$/.test(digest));
       return user('/usr/bin/head', '-c', '4194304', runtime + '/local-updates/' + digest + '.json');
     };
-    return { account, instance, state: instance, run, close, switchBackend, registration, receipt, nativeReceipt,
+    return { account, instance, state: instance, run, close, switchBackend, registration, receipt, nativeReceipt, armRefusal,
       losePair, historicReceipt, forwardMarker };
   } catch (error) {
     try { await close(); } catch (cleanup) { throw new AggregateError([error, cleanup], 'CI setup and cleanup failed'); }

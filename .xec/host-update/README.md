@@ -269,7 +269,20 @@ the archive and sealed tree again on the destination before native preparation.
 
 ## Independent receiver inventory
 
-For the first installation use the original archive and receipts from
+Qualify every passive receiver against the complete [receiver chain](receiver-builds.json).
+Use its third build (`8632fdf3`, Node 24.10.0) as the previous release for
+the receiver's native handoff. Run the isolated system transition at the
+receiver commit with `delivery=true`, `forward=false` and empty `direct_builds`.
+The job uses that same chain for its inventory reader, mixed and retained
+transitions, repeat and delivered return. The [independent operator](../../apps/omnitron/src/shared/qualified-system-operator.json)
+must match its original source, runs, archive and review. If either original
+artifact has expired, a different build cannot stand in for it.
+
+Ordinary mixed and forward recovery exercises use the separate
+[transition chain](system-transition-builds.json). Direct handoffs supply
+their own two receipts. Neither path qualifies a receiver installation.
+
+For each installation use the original archive and receipts from
 `host-operator` for the **receiver** build. Keep the separate operator
 that was delivered during its rehearsal in a different directory. Download
 `receiver-proof.json` from the matching successful systemd job's
@@ -319,10 +332,27 @@ pnpm exec xec host-receiver-bind "$NODE_ID" --inbox-id "$RECEIVER_ID" \
 omnitron --json fleet rollout receiver review "$RECEIVER_ID" --manifest "$MANIFEST"
 ```
 
-The last command contacts the registered host under a Fleet lease. It checks
-the Linux architecture, physical administrator directory, free space and
-absence of a prior installation. After reviewing the endpoint and the exact
-receipts, use the returned review digest for one passive installation.
+For the first installation the maintenance directory must be absent. To
+install another passive receiver alongside an existing one, use a new ID and
+append all four options below to the `host-receiver-bind` command above before
+running it. Use the previous binding's `inboxId` and `manifest` and the confirmed
+installation's `review` and `receiverArtifact`. Retain the corresponding
+controller inbox, catalog and remote staging directory.
+
+```sh
+--previous-inbox-id "$PREVIOUS_RECEIVER_ID" \
+--previous-manifest "$PREVIOUS_MANIFEST" \
+--previous-review "$PREVIOUS_REVIEW" \
+--previous-artifact "$PREVIOUS_RECEIVER_SHA256"
+```
+
+Confirm `previousArtifact` in the local binding result and use the **new**
+`manifest` for review. The controller rechecks the previous binding and
+inventory for the same registered endpoint. Fleet verifies the original
+installation receipt and checks the host under a lease. It requires matching
+Linux architecture, private administrator paths, sufficient space, an unused
+new slot and a verified, unselected previous receiver. Compare the endpoint
+and receipts before using the new review digest for one passive installation.
 
 ```sh
 omnitron --json fleet rollout receiver install "$RECEIVER_ID" \
@@ -333,6 +363,8 @@ omnitron --json fleet rollout receiver inspect "$RECEIVER_ID" \
 
 Fleet records the intent before creating the private staging directory.
 After a missing reply use only `inspect` with the same ID and digests.
+Inspection can confirm a lost installation response after checking both
+trees and the recorded request. It never installs or selects another build.
 Incomplete staging requires reconciliation. Do not allocate a replacement
 ID to get around an uncertain result. The independently pinned Xec helper
 stays outside the candidate. Fleet checks its hash before execution,

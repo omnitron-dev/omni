@@ -68,6 +68,11 @@ jobs:
           git cat-file -e "$OPERATOR:apps/omnitron/src/commands/systemd-pair-transition.ts"
           git cat-file -e HEAD:apps/omnitron/test/runtime/system-transition.ts
           pins=.xec/host-update/system-transition-builds.json
+          test "${{ inputs.delivery && inputs.forward }}" = false
+          if [[ "$CHECK_DELIVERY" == true ]]; then
+            test "$OPERATOR" = "$GITHUB_SHA"
+            pins=.xec/host-update/receiver-builds.json
+          fi
           if [[ -n "$DIRECT_BUILDS" ]]; then
             test "$CHECK_DELIVERY" = false && test "$CHECK_FORWARD" = false || exit 1
             test "$OPERATOR" = "$GITHUB_SHA"

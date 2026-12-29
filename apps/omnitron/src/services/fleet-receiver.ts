@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { readOwnedServiceBytes } from '../commands/service-record.js';
@@ -18,13 +19,44 @@ interface Authority {
 }
 const bytes = (data: unknown) => Buffer.from(JSON.stringify(data));
 
-function receipt({ q, b, descriptor }: Input): FleetReceiverReceipt {
+function receipt({ q, b, descriptor }: Pick<Input, 'q' | 'b' | 'descriptor'>): FleetReceiverReceipt {
   const receiverArtifact = descriptor.entry.artifact;
   const review = sha(bytes({ schema: 1, kind: 'passive-receiver-install', binding: b, manifest: q.manifest,
     receiverArtifact, activationAuthorized: false }));
   if (q.operation !== 'review' && review !== q.review) throw Error('Receiver review does not match the approved inputs');
   return { phase: q.operation === 'review' ? 'reviewed' : 'installed', activationAuthorized: false, selected: false,
-    inboxId: b.inboxId, receiverArtifact, review };
+    inboxId: b.inboxId, receiverArtifact, review, ...(b.previous && { previousArtifact: b.previous.artifact }) };
+}
+
+function checkAttempt(dir: string, request: ReceiverRequest, extension = false) {
+  // Upload intent alone does not prove that the release slot was still
+  // vacant once the archive arrived. Refuse to claim a competing install.
+  for (const file of extension ? ['attempt.json', 'install-requested.json'] : ['attempt.json']) {
+    const original = readOwnedServiceBytes(path.join(dir, file), process.getuid!(), 4096, true);
+    if (!original.equals(bytes(request))) throw Error('Different receiver attempt');
+  }
+}
+
+// A missing install reply can be reconciled only by a positive inspection of
+// both runtime trees under the same lease. Never replace an existing receipt.
+function verifyInstallation(dir: string, request: ReceiverRequest, result: FleetReceiverReceipt, recordMissing = false) {
+  checkAttempt(dir, request, result.previousArtifact !== undefined);
+  const expected = bytes({ request, result });
+  const file = path.join(dir, 'verified.json');
+  if (recordMissing && !fs.lstatSync(file, { throwIfNoEntry: false })) recordDelivery(dir, 'verified.json', expected);
+  if (!readOwnedServiceBytes(file, process.getuid!(), 4096, true).equals(expected))
+    throw Error('Different verified receiver installation');
+}
+
+function verifyPrevious({ previous, b }: Input) {
+  if (!previous && !b.previous) return;
+  if (!previous || !b.previous || b.previous.inboxId !== previous.b.inboxId ||
+      b.previous.artifact !== previous.descriptor.entry.artifact ||
+      previous.b.nodeId !== b.nodeId || previous.b.endpointSha256 !== b.endpointSha256 ||
+      previous.b.sshFingerprint !== b.sshFingerprint) throw Error('Previous receiver registration differs');
+  const { inboxId, manifest, review } = b.previous;
+  const q: ReceiverRequest = { operation: 'install', inboxId, manifest, review };
+  verifyInstallation(previous.dir, q, receipt({ q, b: previous.b, descriptor: previous.descriptor }));
 }
 
 export function checkReceiverReply(input: Input, reply: unknown) {
@@ -37,6 +69,7 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
   const input = await loadReceiver(request, home);
   const { q, b, descriptor, dir } = input;
   const result = receipt(input);
+  verifyPrevious(input);
   const expected = { nodeId: b.nodeId, sshFingerprint: b.sshFingerprint, endpointSha256: b.endpointSha256 };
   const confirm = async () => {
     if (!isDeepStrictEqual(await authority.confirm(b.nodeId), expected)) throw Error('Receiver registration changed');
@@ -46,13 +79,12 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
   if (target.username !== 'root' || !isDeepStrictEqual(stageFenceRecipient(target), expected))
     throw Error('Unconfirmed receiver endpoint');
   await deployer.admitMaintenanceRuntime(target, descriptor.entry.artifact);
+  if (b.previous) await deployer.admitMaintenanceRuntime(target, b.previous.artifact);
   await confirm();
   await authority.audit(q, 'requested');
   try {
-    if (q.operation === 'inspect') {
-      const original = readOwnedServiceBytes(path.join(dir, 'attempt.json'), process.getuid!(), 4096, true);
-      if (!original.equals(bytes({ ...q, operation: 'install' }))) throw Error('Different receiver attempt');
-    }
+    const install = { ...q, operation: 'install' as const };
+    if (q.operation === 'inspect') checkAttempt(dir, install, !!b.previous);
     await confirm();
     await deployer.underLease(target, 'passive receiver ' + b.inboxId, async () => {
       await bootstrapReceiver(q.operation, b.inboxId, descriptor, {
@@ -62,15 +94,26 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
           await confirm();
           return reply;
         },
-        begin: () => recordDelivery(dir, 'attempt.json', bytes(q)),
+        begin: () => {
+          verifyPrevious(input);
+          if (['verified.json', 'install-requested.json'].some(file => fs.lstatSync(path.join(dir, file), { throwIfNoEntry: false })))
+            throw Error('Receiver receipt already exists');
+          recordDelivery(dir, 'attempt.json', bytes(q));
+        },
+        authorizeExtension: () => {
+          verifyPrevious(input);
+          checkAttempt(dir, q);
+          recordDelivery(dir, 'install-requested.json', bytes(q));
+        },
         upload: async (file, remote) => {
           await confirm();
           await deployer.uploadToNode(target, input[file], remote);
           await confirm();
         },
-      });
+      }, input.previous);
       await confirm();
-      if (q.operation === 'install') recordDelivery(dir, 'verified.json', bytes({ request: q, result }));
+      verifyPrevious(input);
+      if (q.operation !== 'review') verifyInstallation(dir, install, result, true);
     });
     await confirm();
     await authority.audit(q, result.phase);

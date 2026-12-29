@@ -6,22 +6,37 @@ type Operation = 'review' | 'install' | 'inspect';
 interface IO {
   run(args: string[]): Promise<{ stdout: string; stderr: string; code: number }>;
   begin(): void;
+  authorizeExtension?(): void;
   upload(file: 'archive' | 'binary', path: string): Promise<void>;
 }
 const home = '/root/.omnitron-maintenance';
+const releases = home + '/runtime/releases';
 const hash = /^[a-f0-9]{64}$/;
+const inbox = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+
+interface PreviousReceiver { inboxId: string; descriptor: Inventory }
+
+function checkInventory(id: string, d: Inventory) {
+  if (!inbox.test(id) || ![d.entry.artifact, d.entry.archive, d.manifestSha256, d.verifier.sha256, d.tree.sha256]
+    .every(value => hash.test(value)) || d.entry.arch !== 'x64' || d.entry.platform !== 'linux' ||
+    d.activationAuthorized !== false) throw Error('Invalid passive receiver request');
+}
 
 // A closed sequence of installed tools. The only executable supplied before
 // the independent walk is the separately pinned Xec verifier.
-export async function bootstrapReceiver(operation: Operation, id: string, d: Inventory, io: IO) {
-  const { entry, tree, verifier, manifestSha256 } = d;
-  if (!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id) ||
-      ![entry.artifact, entry.archive, manifestSha256, verifier.sha256, tree.sha256].every(value => hash.test(value)) ||
-      entry.arch !== 'x64' || entry.platform !== 'linux' || d.activationAuthorized !== false ||
-      !['review', 'install', 'inspect'].includes(operation)) throw Error('Invalid passive receiver request');
+export async function bootstrapReceiver(operation: Operation, id: string, d: Inventory, io: IO, previous?: PreviousReceiver) {
+  const { entry, tree, verifier } = d;
+  checkInventory(id, d);
+  if (!['review', 'install', 'inspect'].includes(operation)) throw Error('Invalid passive receiver request');
+  if (previous) {
+    checkInventory(previous.inboxId, previous.descriptor);
+    if (operation === 'install' && !io.authorizeExtension) throw Error('Missing receiver extension journal');
+    if (previous.inboxId === id || previous.descriptor.entry.artifact === entry.artifact ||
+        previous.descriptor.entry.commit === entry.commit) throw Error('Expected a distinct receiver and inbox');
+  }
   const stage = '/root/.omnitron-receiver-' + id;
   const helper = stage + '/verify-tree', source = stage + '/source', archive = stage + '/runtime.tgz';
-  const installed = home + '/runtime/releases/' + entry.artifact;
+  const installed = releases + '/' + entry.artifact;
   const run = async (...argv: string[]) => {
     const result = await io.run(['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'LC_ALL=C', ...argv]);
     if (result.code !== 0 || result.stderr !== '' || Buffer.byteLength(result.stdout) > 65536)
@@ -41,12 +56,12 @@ export async function bootstrapReceiver(operation: Operation, id: string, d: Inv
   };
   const digest = (file: string, expected: string) =>
     expect(expected + '  ' + file + '\n', '/usr/bin/sha256sum', '--', file);
-  const verify = async (dir: string) => {
+  const verify = async (dir: string, inventory = d, binary = helper) => {
     await physical(dir);
-    await stat(helper, '500:regular file');
-    await digest(helper, verifier.sha256);
-    await expect(JSON.stringify(tree) + '\n', helper, dir, tree.sha256);
-    await digest(dir + '/RUNTIME.json', manifestSha256);
+    await stat(binary, '500:regular file');
+    await digest(binary, inventory.verifier.sha256);
+    await expect(JSON.stringify(inventory.tree) + '\n', binary, dir, inventory.tree.sha256);
+    await digest(dir + '/RUNTIME.json', inventory.manifestSha256);
   };
   const cli = async (dir: string, ...args: string[]) => {
     const reply = JSON.parse(await run('OMNITRON_HOME=' + home, dir + '/node',
@@ -54,18 +69,37 @@ export async function bootstrapReceiver(operation: Operation, id: string, d: Inv
     if (reply?.ok !== true || !reply.data) throw Error('Missing runtime confirmation');
     return reply.data;
   };
-  const protocol = async (dir: string) => {
+  const protocol = async (dir: string, expected = entry) => {
     const result = await cli(dir, 'runtime', 'verify', dir);
     if (!Number.isSafeInteger(result.packages) || result.packages < 1 || !isDeepStrictEqual(result,
-      { protocol: 1, sha256: entry.artifact, platform: entry.platform, arch: entry.arch,
-        nodeVersion: entry.nodeVersion, packages: result.packages })) throw Error('Unexpected runtime identity');
+      { protocol: 1, sha256: expected.artifact, platform: expected.platform, arch: expected.arch,
+        nodeVersion: expected.nodeVersion, packages: result.packages })) throw Error('Unexpected runtime identity');
   };
+  const passive = async (dir: string) => {
+    const state = await cli(dir, 'backend', 'installation');
+    if (!isDeepStrictEqual(state, { directory: home + '/runtime', selection: null, activation: null }))
+      throw Error('Maintenance installation is not passive');
+  };
+  const checkPrevious = async () => {
+    if (!previous) return;
+    // Only a previously accepted maintenance installation can be extended.
+    // Recheck its original verifier and tree before executing even its read-only CLI.
+    const priorStage = '/root/.omnitron-receiver-' + previous.inboxId;
+    const prior = releases + '/' + previous.descriptor.entry.artifact;
+    for (const dir of [priorStage, home, home + '/runtime', releases]) await privateDirectory(dir);
+    await verify(prior, previous.descriptor, priorStage + '/verify-tree');
+    await protocol(prior, previous.descriptor.entry);
+    await passive(prior);
+  };
+  const vacant = () => silent('/usr/bin/find', releases, '-maxdepth', '1', '-name', entry.artifact, '-print');
 
   await expect('Linux x86_64\n', '/usr/bin/uname', '-sm');
   await privateDirectory('/root');
+  await checkPrevious();
   if (operation !== 'inspect') {
-    for (const file of [home, stage])
+    for (const file of previous ? [stage] : [home, stage])
       await silent('/usr/bin/find', '/root', '-maxdepth', '1', '-name', file.slice(6), '-print');
+    if (previous) await vacant();
     const space = await run('/usr/bin/df', '-B1', '--output=avail', '/root');
     const remaining = Number(space.trim().split('\n')[1]);
     if (!Number.isSafeInteger(remaining) || remaining < entry.bytes + 2 * tree.bytes + 1024 ** 3)
@@ -84,10 +118,17 @@ export async function bootstrapReceiver(operation: Operation, id: string, d: Inv
     await silent('/usr/bin/mkdir', '-m', '0755', '--', source);
     await silent('/usr/bin/tar', '--no-same-owner', '-xzpf', archive, '-C', source);
     await verify(source);
-    await silent('/usr/bin/mkdir', '-m', '0700', '--', home);
+    if (!previous) await silent('/usr/bin/mkdir', '-m', '0700', '--', home);
     await privateDirectory(home);
     await protocol(source);
     await verify(source);
+    if (previous) {
+      // Upload may take minutes. Check the original passive selector and the
+      // unused, digest-addressed slot again before the exclusive native install.
+      await passive(source);
+      await vacant();
+      io.authorizeExtension!();
+    }
     const result = await cli(source, 'backend', 'install', source);
     if (result.id !== entry.artifact || result.directory !== installed || result.selected !== false)
       throw Error('No matching passive installation receipt');
@@ -99,7 +140,6 @@ export async function bootstrapReceiver(operation: Operation, id: string, d: Inv
   await privateDirectory(home);
   await verify(installed);
   await protocol(installed);
-  const state = await cli(installed, 'backend', 'installation');
-  if (state.directory !== home + '/runtime' || state.selection !== null || state.activation !== null)
-    throw Error('Maintenance installation is not passive');
+  await passive(installed);
+  if (operation === 'install') await checkPrevious();
 }

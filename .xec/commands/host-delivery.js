@@ -30,14 +30,23 @@ export async function prepareDelivery(nodeId, values, options = {}) {
 
 export async function bindReceiver(nodeId, values, options = {}) {
   const { inboxId, operatorReview, operatorDirectory, inventoryDirectory, qualification,
-    qualificationSha256, receiverReview, receiverArtifact } = values;
+    qualificationSha256, receiverReview, receiverArtifact, previousInboxId, previousManifest, previousReview,
+    previousArtifact } = values;
+  const previous = [previousInboxId, previousManifest, previousReview, previousArtifact].some(v => v !== undefined);
+  if (previous && (!identifier(previousInboxId) || previousInboxId[14] !== '4' || !/[89ab]/.test(previousInboxId[19]) ||
+      previousInboxId === inboxId || previousArtifact === receiverArtifact ||
+      ![previousManifest, previousReview, previousArtifact].every(digest)))
+    throw Error('Use all four pins from a distinct previously installed receiver');
   if (!identifier(nodeId) || !identifier(inboxId) || inboxId[14] !== '4' || !/[89ab]/.test(inboxId[19]) ||
       ![operatorReview, receiverArtifact, receiverReview, qualificationSha256].every(digest) ||
       ![operatorDirectory, inventoryDirectory, qualification].every(value => typeof value === 'string' && path.isAbsolute(value)))
     throw Error('Use an independent receiver inventory, qualification and original operator inputs');
   return importBound(nodeId, inboxId, options, before => ({ schema: 1, inboxId, ...before, receiverReview,
-    qualificationSha256, operatorReview }), file => ['import-receiver', file, '--inventory-directory', inventoryDirectory,
-    '--operator-directory', operatorDirectory, '--qualification', qualification], { receiverArtifact });
+    qualificationSha256, operatorReview, ...(previous && { previous: { inboxId: previousInboxId,
+      manifest: previousManifest, review: previousReview, artifact: previousArtifact } }) }),
+  file => ['import-receiver', file, '--inventory-directory', inventoryDirectory,
+    '--operator-directory', operatorDirectory, '--qualification', qualification],
+  { receiverArtifact, ...(previous && { previousArtifact }) });
 }
 
 async function importBound(nodeId, inboxId, options, bind, argsFor, expected = {}) {

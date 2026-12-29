@@ -491,6 +491,7 @@ export interface FleetReceiverReceipt {
   phase: 'reviewed' | 'installed';
   inboxId: string;
   receiverArtifact: string;
+  previousArtifact?: string;
   review: string;
 }
 

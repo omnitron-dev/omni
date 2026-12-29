@@ -10,10 +10,14 @@ export const platformDeployment = z.strictObject({
   schema: z.literal(1), kind: z.literal('platform'), requestId: z.uuidv4(), nodeId: id,
   version: z.string().min(1), targetCommit: z.string().regex(/^[a-f0-9]{40}$/),
   baseline: absolute, runtime: absolute, operatorDirectory: absolute, operatorReview: sha,
+  receiverInstall: z.strictObject({
+    inboxId: z.uuidv4(), manifest: sha, review: sha, previousArtifact: sha,
+  }).optional(),
   receiverArtifact: sha, account: z.string().regex(/^[a-z_][a-z0-9_.-]*\$?$/), instance: absolute, state: absolute,
   endpointSha256: sha, sshFingerprint: z.string().regex(/^SHA256:[A-Za-z0-9+/]{43}$/), machineSha256: sha,
   ownerUnitSha256: sha, guardianUnitSha256: sha, managedRegistry: z.boolean(),
   stacks: z.array(key).min(1).refine(v => same(v, [...new Set(v)].sort())),
   projects: z.array(z.strictObject({ report: absolute, reportDigest: sha, acceptance: absolute,
     acceptanceDigest: sha, archive: absolute })),
-});
+}).refine(p => !p.receiverInstall || (p.receiverInstall.previousArtifact !== p.receiverArtifact &&
+  p.receiverInstall.inboxId !== p.requestId), 'Use a distinct passive receiver and a separate installation inbox');

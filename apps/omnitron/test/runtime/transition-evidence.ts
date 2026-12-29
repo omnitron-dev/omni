@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { SystemPairProject } from '../../src/shared/dto/runtime-update.js';
+import type { IStackInfo } from '../../src/shared/dto/project.js';
+import type { RuntimeUpdateReceipt, SystemPairProject } from '../../src/shared/dto/runtime-update.js';
 import { HostRecoveryPending, inventory } from '../../../../.xec/host-update/inventory.js';
 import { compareStackReviews } from '../../../../.xec/host-update/stack-reviews.js';
 
@@ -33,6 +34,7 @@ const reasons = new Map([
   ['Retained infrastructure changed during replacement', 'infrastructure'],
   ['Retained release or launch inventory changed', 'release'],
   ['A reviewed application failed on startup', 'application'],
+  ['Replacement generations remained unhealthy for at least 30 seconds', 'sustained-refusal'],
   ['Unconfirmed system pair observation', 'observation'],
 ]);
 
@@ -100,7 +102,9 @@ const publication = (version: string, commit: string, sha256: string) =>
   ({ version, commit, sources: ['registry', 'github'], packages: 35, sha256 });
 const prior = publication('0.4.29', 'bd36e151b30d9d0345a30635c2522e699b2914fe',
   'a7cc16048051d168567c1eca0581d639e36023414e3bff8844064da11528ef25');
-const next = publication('0.4.33', '3ac49820122cb240fd0542fda59d49d450c1571f',
+const receiverTarget = publication('0.4.30', '8632fdf3b8fd014e27e063ab5a2f1a30125ce3f7',
+  '87e95a07579e4ea763a44c2d6168e40c69ced37217662c8347f0be05708e51d9');
+const transitionTarget = publication('0.4.33', '3ac49820122cb240fd0542fda59d49d450c1571f',
   '94a03b588e50db02359ccd91271aab92429c3a2b585bbbc5d729e9a7416bdbd2');
 const hash = (plan: unknown) => createHash('sha256').update(JSON.stringify(plan)).digest('hex');
 
@@ -126,6 +130,110 @@ export function assertHotHandoff(before: Status, after: Status) {
   assert(after.epoch > before.epoch);
   assert.deepEqual(after.stacks, before.stacks);
   assert.deepEqual(after.apps, before.apps);
+}
+
+type SiteReading = { host: Status; revision: number };
+const beta = 'transition-beta/local/worker';
+
+/** An online PID alone cannot establish a negative health observation. Count
+ * separate, fresh reports that the serving owner attributes to the same launch. */
+export function refusalSample(info: IStackInfo, review: string) {
+  const app = info.apps[0], health = info.health, sample = health?.apps[0];
+  assert(info.type === 'local' && info.name === 'local' && ['running', 'degraded'].includes(info.status));
+  assert(info.apps.length === 1 && app?.handleKey === beta && app.pid && app.generation &&
+    app.status === 'online' && app.restarts === 0 && app.health === 'unhealthy');
+  assert(health?.status === 'unhealthy' && health.apps.length === 1 && sample?.status === 'unhealthy');
+  const failures = sample.checks.filter(check => check.status !== 'pass');
+  assert(failures.length === 1 && failures[0]?.name === 'cycle: refusal ' + review && failures[0].status === 'fail');
+  const report = /^([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}):(\d{13})$/.exec(failures[0].message ?? '');
+  assert(report && report[1]);
+  const timestamp = Number(report[2]);
+  assert(sample.checks.some(row => row.name === 'cycle: project input' && row.status === 'pass'));
+  assert(sample.checks.some(row => row.name === 'cycle: freshness' && row.status === 'pass' &&
+    row.message?.includes(new Date(timestamp).toISOString())));
+  if (sample.failedProbes) assert.deepEqual(sample.failedProbes, [{ probe: 'cycle', measuredAt: timestamp }]);
+  return { generation: app.generation, pid: app.pid, runId: report[1], timestamp };
+}
+
+/** Poll only while the independent operator runs. Never issue recover here. */
+export async function observeRefusal(site: Cli & { receipt(): Promise<string> }, review: string,
+  read: () => Promise<SiteReading>, finished: () => boolean) {
+  const samples: ReturnType<typeof refusalSample>[] = [];
+  const deadline = performance.now() + 1_500_000;
+  while (!finished() && performance.now() < deadline) {
+    await delay(samples.length ? 1500 : 1000);
+    const record = await site.receipt().catch(() => null);
+    if (!record || JSON.parse(record).digest !== review || receiptSummary(record, review).phase !== 'verifying') {
+      assert(!samples.length, 'Verification stopped before three distinct failed probes');
+      continue;
+    }
+    // Beta may boot before the imported application. Start the independent
+    // witness only once all three are online and recovery has settled.
+    if (!samples.length) {
+      const status = await site.run(['status']).catch(() => null) as {
+        appsTotal: number; appsOnline: number; execution?: { recovery?: { status: string } };
+      } | null;
+      if (status?.appsTotal !== 3 || status.appsOnline !== 3 || status.execution?.recovery?.status !== 'ready') continue;
+    }
+    // Once observed, loss of a sample is fatal.
+    const info = await site.run(['stack', 'status', 'transition-beta', 'local']).catch(() => null) as IStackInfo | null;
+    if (!samples.length && !info?.health?.apps[0]?.checks.some(row => row.name === 'cycle: refusal ' + review)) continue;
+    assert(info);
+    const next = refusalSample(info, review);
+    if (samples.at(-1)?.timestamp === next.timestamp) {
+      assert.deepEqual(next, samples.at(-1));
+      continue;
+    }
+    samples.push(next);
+    if (samples.length === 3) return { failed: await read(), samples };
+  }
+  throw Error('The independent operator did not expose three distinct failed heartbeats');
+}
+
+export function automaticReturnEvidence(input: { review: string; hostReview: string; original: Native; candidate: Native;
+  before: SiteReading; restored: SiteReading; receipt: string; refusal: string } & Awaited<ReturnType<typeof observeRefusal>>) {
+  const { review, hostReview, original, candidate, before, failed, restored, samples } = input;
+  assertChangedSite(before.host, failed.host);
+  assertChangedSite(failed.host, restored.host);
+  assertChangedSite(before.host, restored.host);
+  const summary = receiptSummary(input.receipt, review);
+  assert(summary.phase === 'rolled-back' && summary.original === 'sustained-refusal' && !summary.recovery &&
+    summary.restoreAttempted && summary.retirementRecorded && !summary.entered.includes('accepted'));
+  assert.deepEqual(summary.entered, ['draining', 'stopping', 'starting', 'verifying', 'failed',
+    'stopping-candidate', 'restoring', 'rolled-back']);
+  const record: RuntimeUpdateReceipt = JSON.parse(input.receipt);
+  assert(record.plan.systemPair?.direct && record.plan.systemPair.hostReview === hostReview);
+  const revision = before.revision;
+  assert(failed.revision === revision + 1 && restored.revision === revision + 2);
+  assert(record.rollbackOwner && record.acceptance);
+  for (const [reading, identity, build] of [[before, record.plan.before, original],
+    [failed, record.rollbackOwner, candidate]] as const) {
+    assert(identity.revision === reading.revision && identity.ownerId === reading.host.ownerId &&
+      identity.ownerPid === reading.host.pids.owner && identity.guardianPid === reading.host.pids.guardian &&
+      identity.backendPid === reading.host.pids.backend && identity.ownerCommit === build.commit &&
+      identity.backendCommit === build.commit && identity.owner === build.runtime &&
+      identity.guardian === build.runtime && identity.backend === build.runtime);
+  }
+  const accepted = record.acceptance;
+  assert(accepted.ownerId === restored.host.ownerId && accepted.owner === original.runtime &&
+    accepted.guardian === original.runtime && accepted.backend === original.runtime);
+  const apps = accepted.stacks.flatMap(stack => stack.apps);
+  assert(accepted.stacks.length === 3 && apps.length === 3 && restored.host.apps.length === 3 &&
+    restored.host.apps.every(app => apps.some(now => now.handleKey === app.name &&
+      now.health === 'healthy' && now.generation === app.generation)));
+  assert(Buffer.byteLength(input.refusal) <= 1024);
+  const report = JSON.parse(input.refusal);
+  const app = failed.host.apps.find(item => item.name === beta);
+  assert(app && report.pid === app.pid && report.review === review && samples.length >= 3);
+  assert(Number.isSafeInteger(report.since) && Number.isSafeInteger(report.timestamp));
+  assert(samples.every((sample, index) => sample.generation === app.generation && sample.pid === app.pid &&
+    sample.runId === report.runId && sample.timestamp >= report.since && sample.timestamp <= report.timestamp &&
+    (!index || sample.timestamp > samples[index - 1]!.timestamp)));
+  const unhealthyMs = report.timestamp - report.since;
+  assert(unhealthyMs >= 30_000 && Date.parse(record.phaseEnteredAt!.failed!) -
+    Date.parse(record.phaseEnteredAt!.verifying!) >= 30_000);
+  return { phase: 'rolled-back' as const, unhealthyMs, observations: samples.length,
+    failedGenerationSha256: createHash('sha256').update(app.generation).digest('hex') };
 }
 
 /** Installation can invalidate the previous recovery snapshot. Only observe
@@ -154,6 +262,8 @@ export async function readCertifiedInventory(site: Cli, nodeId: string, owner: s
 
 export function observeTransitionSite(site: Cli, a: Native, b: Native, c: Native, imported = false,
   direct?: { version: string; sourceRun: number; archive: string }) {
+  const delivery = !direct && c.commit === receiverTarget.commit;
+  const next = delivery ? receiverTarget : transitionTarget;
   if (direct) {
     assert.deepEqual(b, a);
     assert.equal(imported, false);
@@ -212,7 +322,8 @@ export function observeTransitionSite(site: Cli, a: Native, b: Native, c: Native
         ...(direct ? { publication: publication(direct.version, c.commit, direct.archive) } :
           { ownerBaseline: a, backendPublication: prior, publication: next,
             backendQualification: { workflowCommit: b.commit, sourceRun: 50630114063, sourceAttempt: 1 } }),
-        qualification: { workflowCommit: c.commit, sourceRun: direct?.sourceRun ?? 51607646619, sourceAttempt: 1 },
+        qualification: { workflowCommit: c.commit, sourceRun: direct?.sourceRun ?? (delivery ? 50670453497 : 51607646619),
+          sourceAttempt: delivery ? 2 : 1 },
         pair: { ...pair, stackReviews, projects: bindings },
       };
       return { plan, revision, host, hostReview: hash(plan) };

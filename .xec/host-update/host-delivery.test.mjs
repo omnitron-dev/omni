@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { prepareDelivery, bindReceiver } from '../commands/host-delivery.js';
+import { command as bindCommand } from '../commands/host-receiver-bind.js';
+import { createRequire } from 'node:module';
 
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 async function fixture(t) {
@@ -50,6 +52,39 @@ test('the receiver binding verifies both registrations and never requests instal
   const result = await bindReceiver(f.node, values, { ...f, run });
   assert.equal(result.receiverArtifact, values.receiverArtifact);
   assert.equal(result.activationAuthorized, false);
+  assert.deepEqual(f.calls.map(args => args[0]), ['delivery-recipient', 'import-receiver', 'delivery-recipient']);
+});
+
+test('binds a distinct, fully pinned previous receiver before any contact with a recipient', async t => {
+  const f = await fixture(t);
+  const values = { ...f.values, qualification: path.join(f.root, 'proof'), inventoryDirectory: f.root,
+    qualificationSha256: sha('proof'), receiverReview: sha('inventory'), previousInboxId: randomUUID(),
+    previousArtifact: sha('R0'), previousManifest: sha('old binding'), previousReview: sha('old approval') };
+  for (const change of [{ previousInboxId: values.inboxId }, { previousInboxId: 'other' },
+    { previousArtifact: values.receiverArtifact }, { previousManifest: 'later' }, { previousReview: '' },
+    ...Object.keys(values).filter(k => k.startsWith('previous')).map(k => ({ [k]: undefined }))])
+    await assert.rejects(bindReceiver(f.node, { ...values, ...change }, f), /four pins/);
+  assert.equal(f.calls.length, 0);
+  const { Command } = createRequire(import.meta.resolve('@xec-sh/cli'))('commander');
+  const cli = new Command().exitOverride();
+  let report;
+  bindCommand(cli, { root: f.root, progress: line => { report = JSON.parse(line); }, run: async (cwd, cmd, args) => {
+    if (args[3] !== 'import-receiver') return f.run(cwd, cmd, args);
+    f.calls.push(args.slice(3));
+    const bytes = await fs.readFile(args[4]);
+    assert.deepEqual(JSON.parse(bytes).previous, { inboxId: values.previousInboxId, manifest: values.previousManifest,
+      review: values.previousReview, artifact: values.previousArtifact });
+    return JSON.stringify({ ok: true, data: { activationAuthorized: false, inboxId: values.inboxId, manifest: sha(bytes),
+      receiverArtifact: values.receiverArtifact, previousArtifact: values.previousArtifact } });
+  } });
+  await cli.parseAsync(['host-receiver-bind', f.node, '--inbox-id', values.inboxId,
+    '--operator-directory', values.operatorDirectory, '--operator-review', values.operatorReview,
+    '--receiver-artifact', values.receiverArtifact, '--inventory-directory', values.inventoryDirectory,
+    '--receiver-review', values.receiverReview, '--qualification', values.qualification,
+    '--qualification-sha256', values.qualificationSha256, '--previous-inbox-id', values.previousInboxId,
+    '--previous-artifact', values.previousArtifact, '--previous-manifest', values.previousManifest,
+    '--previous-review', values.previousReview], { from: 'user' });
+  assert.equal(report.previousArtifact, values.previousArtifact);
   assert.deepEqual(f.calls.map(args => args[0]), ['delivery-recipient', 'import-receiver', 'delivery-recipient']);
 });
 

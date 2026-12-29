@@ -11,6 +11,8 @@ import { digest, uuid } from './inventory.js';
 import { checkRoundTrip, reviewInputs } from './system-transition.js';
 import { checkForwardProof } from './forward-proof.js';
 import legacyBuilds from './system-transition-builds.json' with { type: 'json' };
+import receiverBuilds from './receiver-builds.json' with { type: 'json' };
+import qualified from '../../apps/omnitron/src/shared/qualified-system-operator.json' with { type: 'json' };
 
 // A passive Fleet stage does not qualify a native system-pair replacement.
 // Detect unsupported builds before the expensive host and archive reviews.
@@ -93,21 +95,21 @@ export async function prepareOperator(operator, values, options = {}) {
   const root = options.root ?? process.cwd(), run = options.run ?? releaseCommand;
   const signal = getExecutionSignal();
   const direct = values.directBuilds !== undefined;
-  const builds = direct ? JSON.parse(await readFile(values.directBuilds, false, signal)) : legacyBuilds;
+  const pair = direct ? JSON.parse(await readFile(values.directBuilds, false, signal)) : undefined;
   if (direct) {
     if (values.requireForward) throw Error('Direct transition proofs have their own rollback rehearsal');
-    reviewInputs(builds, operator, builds?.[1]?.node?.slice(1), true);
+    reviewInputs(pair, operator, pair?.[1]?.node?.slice(1), true);
   }
-  const target = builds.at(-1);
   const nativeRun = Number(values.nativeRun), runId = Number(values.proofRun);
+  const pinned = operator === qualified.commit;
+  if (pinned && (nativeRun !== qualified.nativeRun || runId !== qualified.proofRun || direct || values.requireForward))
+    throw Error('Use the original independent operator qualification');
   const output = values.output;
   if (!revision(operator) || !matches(values.nativeRun, nativeRun) || !matches(values.proofRun, runId) ||
       nativeRun === runId || !path.isAbsolute(output) || path.resolve(output) !== output ||
       (await fs.realpath(path.dirname(output))) !== path.dirname(output))
     throw Error('Use an exact operator commit, two run IDs and a new physical directory');
   const provider = options.provider ?? githubQualification({ root, policy, run });
-  const context = { name: 'Native handoff', commit: operator, previous: target.commit, node: target.node.slice(1),
-    observeOnly: true, signal };
   const api = async endpoint => JSON.parse(await run(root, 'gh',
     ['api', 'repos/' + policy.repository + '/actions/runs/' + runId + endpoint], { signal, timeoutMs: 60_000 }));
   const status = await api('');
@@ -136,6 +138,16 @@ export async function prepareOperator(operator, values, options = {}) {
       forward && !successful('forward', ['Exercise forward recovery after both service generations change',
         'Recheck native trees and forward recovery evidence', 'Preserve independent forward recovery evidence']))
     throw Error('Missing successful systemd rehearsal and independent verification');
+  // The independent operator and any receiver that actually exercised it
+  // share one immutable rehearsal chain. Choose it before downloading or
+  // interpreting any artifact. Never fall back to another predecessor.
+  const delivery = successful('systemd', ['Fetch the independent operator and compare both qualification receipts']);
+  if (delivery && (pinned || direct || forward || !successful('systemd', ['Preserve the independently verified receiver identity'])))
+    throw Error('Expected an independent passive receiver qualification');
+  const builds = direct ? pair : pinned || delivery ? receiverBuilds : legacyBuilds;
+  const target = builds.at(-1);
+  const context = { name: 'Native handoff', commit: operator, previous: target.commit, node: target.node.slice(1),
+    observeOnly: true, signal };
   await provider.ci({ ...context, name: 'Source CI' });
   const evidence = await provider.native(context, { runId: nativeRun, workflowCommit: operator });
   if (evidence.id !== nativeRun || !natural(evidence.attempt) || evidence.commit !== operator || evidence.workflowCommit !== operator)
@@ -188,6 +200,8 @@ export async function prepareOperator(operator, values, options = {}) {
       throw Error('Transition proof changed during preparation');
     signal?.throwIfAborted();
     const bytes = JSON.stringify(descriptor);
+    if (pinned && (hash(bytes) !== qualified.review || descriptor.operatorDigest !== qualified.artifact))
+      throw Error('The independent delivery operator differs from its pinned review');
     await fs.writeFile(path.join(output, 'operator.json'), bytes, { mode: 0o600, flag: 'wx' });
     const result = { directory: output, sha256: hash(bytes), descriptor, rehearsal: { runId, attempt, ...reviewed } };
     if (!extra) return result;
@@ -221,7 +235,8 @@ export async function describePlan(file, report, directory, operatorReview) {
   if (!digest(operatorReview) || !digest(report.digest) || report.mode !== 'rechecked')
     throw Error('A fresh checked plan and an independent operator review are required');
   const direct = report.plan?.schema === 5;
-  const builds = direct ? [report.plan.baseline, report.plan.candidate] : legacyBuilds;
+  const builds = direct ? [report.plan.baseline, report.plan.candidate]
+    : operatorReview === qualified.review ? receiverBuilds : legacyBuilds;
   const actual = await verifyOperator(directory, operatorReview, builds);
   const bytes = await readFile(file);
   const plan = JSON.parse(bytes.toString('utf8'));

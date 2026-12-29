@@ -19,12 +19,13 @@ const verifier = { name: '@xec-sh/linux-fs', version: release.version, source: r
 const temporary: string[] = [];
 afterEach(() => { for (const dir of temporary.splice(0)) fs.rmSync(dir, { recursive: true }); });
 
-async function fixture(commit = sha('supervisor').slice(0, 40)) {
-  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'receiver-inputs-'));
-  temporary.push(home);
+async function fixture(commit = sha('supervisor').slice(0, 40), controller?: string, builds = pins('receiver-builds.json')) {
+  const work = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'receiver-inputs-'));
+  temporary.push(work);
+  const home = controller ?? work;
   const write = (file: string, bytes: Buffer, mode = 0o600) => fs.writeFileSync(file, bytes, { mode });
-  const inventoryDirectory = path.join(home, 'inventory'), operatorDirectory = path.join(home, 'operator');
-  const source = path.join(home, 'runtime'), dist = path.join(source, 'packages/0/dist');
+  const inventoryDirectory = path.join(work, 'inventory'), operatorDirectory = path.join(work, 'operator');
+  const source = path.join(work, 'runtime'), dist = path.join(source, 'packages/0/dist');
   for (const dir of [inventoryDirectory, operatorDirectory, dist]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   write(path.join(dist, 'BUILD.json'), pretty({ commit, dirty: false, builtAt: '2026-01-01' }));
   write(path.join(source, 'node'), Buffer.from('inert'), 0o700);
@@ -48,7 +49,7 @@ async function fixture(commit = sha('supervisor').slice(0, 40)) {
     operatorReview: qualified.review,
     repeat: trip('repeat'), delivered: trip('delivered') };
   const inboxId = randomUUID(), nodeId = randomUUID();
-  const binding = path.join(home, 'binding.json'), qualification = path.join(home, 'receiver-proof.json');
+  const binding = path.join(work, 'binding.json'), qualification = path.join(work, 'receiver-proof.json');
   const binary = path.join(inventoryDirectory, 'verify-tree');
   write(binary, Buffer.from('unqualified helper'));
   const native = { schema: 1, commit, previous: builds[2].commit, runId: 111, attempt: 2, node: entry.nodeVersion,
@@ -78,7 +79,8 @@ async function fixture(commit = sha('supervisor').slice(0, 40)) {
   };
   issue();
   const submit = () => importReceiver(binding, { inventoryDirectory, qualification, operatorDirectory }, home);
-  return { home, inboxId, descriptor, ci, evidence, native, submit, issue, binary, binding, qualification, catalog, archive, operatorArchive };
+  return { home, inboxId, nodeId, descriptor, ci, evidence, native, submit, issue, binary, binding, qualification,
+    inventoryDirectory, operatorDirectory, catalog, archive, operatorArchive };
 }
 
 it('accepts only a local receipt, with a review for installation and inspection', () => {
@@ -171,6 +173,8 @@ it('refuses the delivered operator as its own receiver even with reissued receip
 });
 
 it('requires an independent native archive from the exact chain of qualified builds', async () => {
+  const mixed = await fixture(undefined, undefined, pins('system-transition-builds.json'));
+  await expect(mixed.submit()).rejects.toThrow('inventory differs');
   const f = await fixture();
   f.issue({ proof: { builds: [{ ...builds[0], attempt: 3 }, ...builds.slice(1)] } });
   await expect(f.submit()).rejects.toThrow('inventory differs');
@@ -205,6 +209,57 @@ it('rejects unsafe, aliased, executable or oversized inputs before publication',
 
 // Provide the qualified x64 helper for end-to-end controller admission. Never execute it in this suite.
 const supplied = process.env['XEC_LINUX_FS_VERIFIER'];
+it('refuses a partial or self-referential predecessor before publishing any inputs', async () => {
+  const f = await fixture();
+  const pin = { inboxId: randomUUID(), artifact: sha('older'), manifest: sha('binding'), review: sha('approval') };
+  for (const change of [{ inboxId: f.inboxId }, { extra: 1 }, ...Object.keys(pin).map(k => ({ [k]: undefined }))]) {
+    f.issue({ binding: { previous: { ...pin, ...change } } });
+    await expect(f.submit()).rejects.toThrow(/Invalid input|Unrecognized|independent binding/);
+  }
+});
+
+it.runIf(supplied)('rechecks a single previous installation and refuses a changed registration or catalog', async () => {
+  const prior = await fixture();
+  const current = await fixture(sha('successor').slice(0, 40), prior.home);
+  for (const f of [prior, current]) fs.writeFileSync(f.binary, fs.readFileSync(supplied!));
+  // Reproduce the original verified controller directory. Its archive pin
+  // is valid only for the retained reader with the same x64 verifier bytes.
+  const original = { ...verifier, version: '0.13.4', source: '9e731db982457fb948730e9cd38ac08705a2b6cb',
+    integrity: 'sha512-vhzeuVXom/mbKjG9rxZ7XdTLKO64ae8Ar6h1QJRv6Yo5d42j4oQ6f7BMQNzsvHTefnTu/19DZBKCWz7N0PnU0Q==',
+    runId: 50798186759 };
+  prior.ci.verifier = prior.descriptor.verifier = original;
+  prior.issue();
+  await expect(prior.submit()).rejects.toThrow(/Invalid input/);
+  const dir = path.join(prior.home, 'system-receiver-inputs', prior.inboxId);
+  fs.mkdirSync(dir, { mode: 0o700 });
+  for (const [source, name] of [[prior.binding, 'manifest.json'], [prior.qualification, 'receiver-proof.json'],
+    ...['NATIVE.json', 'operator.json', 'system-transition-proof.json'].map(name => [path.join(prior.operatorDirectory, name), name]),
+    ...['receiver.json', 'verify-tree'].map(name => [path.join(prior.inventoryDirectory, name), name])])
+    fs.writeFileSync(path.join(dir, name!), fs.readFileSync(source!), { mode: 0o600 });
+  const previous = { inboxId: prior.inboxId, manifest: sha(fs.readFileSync(prior.binding)),
+    review: sha('approved'), artifact: prior.descriptor.entry.artifact };
+  const inspect = { operation: 'inspect' as const, inboxId: prior.inboxId, manifest: previous.manifest, review: previous.review };
+  await expect(loadReceiver(inspect, current.home)).rejects.toMatchObject({ code: 'ENOENT' });
+  fs.writeFileSync(path.join(dir, 'attempt.json'), compact({ ...inspect, operation: 'install' }), { mode: 0o600 });
+  expect((await loadReceiver(inspect, current.home)).descriptor).toEqual(prior.descriptor);
+  await expect(loadReceiver({ ...inspect, review: sha('other') }, current.home)).rejects.toThrow(/Invalid input/);
+  const nodeId = prior.nodeId;
+  for (const change of [{ nodeId: randomUUID() }, { endpointSha256: sha('elsewhere') },
+    { previous: { ...previous, manifest: sha('other') } }, { previous: { ...previous, artifact: sha('other') } },
+    { previous: { ...previous, artifact: current.descriptor.entry.artifact } }]) {
+    current.issue({ binding: { nodeId, previous, ...change } });
+    await expect(current.submit()).rejects.toThrow(/previous receiver/i);
+  }
+  current.issue({ binding: { nodeId, previous } });
+  const receipt = await current.submit();
+  expect(receipt.previousArtifact).toBe(previous.artifact);
+  const load = () => loadReceiver({ operation: 'review', inboxId: receipt.inboxId, manifest: receipt.manifest }, current.home);
+  expect((await load()).previous).toEqual({ ...previous, dir, descriptor: prior.descriptor,
+    b: JSON.parse(fs.readFileSync(prior.binding, 'utf8')) });
+  fs.appendFileSync(prior.catalog, '\n');
+  await expect(load()).rejects.toThrow('catalog entry changed');
+});
+
 it.runIf(supplied)('reloads only the controller catalog bytes and refuses a changed archive, receipt or helper', async () => {
   const f = await fixture();
   fs.writeFileSync(f.binary, fs.readFileSync(supplied!));

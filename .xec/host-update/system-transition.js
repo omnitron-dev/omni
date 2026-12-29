@@ -8,8 +8,9 @@ import { retainNativeRuntime } from '../native-delivery.mjs';
 import policy from '../release-policy.mjs';
 import qualified from '../../apps/omnitron/src/shared/qualified-system-operator.json' with { type: 'json' };
 import { verifyRuntimeArtifact } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
+import { directSequence } from '../../apps/omnitron/src/shared/direct-rehearsal.ts';
 import { digest, uuid } from './inventory.js';
-import { readInventory, rehearsalInputs, stageInventory } from './receiver-rehearsal.js';
+import { readInventory, rehearsalBuilds, rehearsalInputs, stageInventory } from './receiver-rehearsal.js';
 import { readInput, sha256 } from './tree-verifier.js';
 import { forwardProof } from './forward-proof.js';
 
@@ -38,8 +39,7 @@ export function checkRoundTrip(result, builds, operatorDigest) {
     record.revisions.every((value, i) => Number.isSafeInteger(value) && value > 0 && value === record.revisions[0] + i * step);
   if (builds.length === 2) {
     if (result?.schema !== 3 || result.applied !== true || result.restored !== true ||
-        !proof(result.direct, 3, 1) || result.direct.review === result.direct.hostReview ||
-        result.finalRevision !== result.direct.revisions[2] ||
+        !directSequence.safeParse(result).success ||
         result.owner !== builds[0].runtime || result.backend !== builds[0].runtime || result.target !== builds[1].runtime ||
         !digest(operatorDigest) || result.operator !== operatorDigest || builds.some(item => item.runtime === operatorDigest))
       throw Error('Expected a direct replacement and a verified return of all three roles and stacks');
@@ -133,9 +133,12 @@ export async function qualifySystemTransition(operation, env = process.env) {
   const direct = Boolean(env.DIRECT_BUILDS);
   if (direct && (env.GITHUB_SHA !== operator || env.CHECK_FORWARD !== 'false' || env.CHECK_DELIVERY !== 'false'))
     throw Error('Use a separate direct system transition job at the exact operator revision');
-  const builds = direct ? JSON.parse(env.DIRECT_BUILDS) : await read(new URL('./system-transition-builds.json', import.meta.url));
+  const delivery = env.CHECK_DELIVERY === 'true';
+  if (delivery && (env.GITHUB_SHA !== operator || env.CHECK_FORWARD !== 'false'))
+    throw Error('Use a separate receiver qualification with its independently pinned operator');
+  const builds = direct ? JSON.parse(env.DIRECT_BUILDS) : rehearsalBuilds(delivery);
   reviewInputs(builds, operator, node, direct);
-  const { inputs, readerDirectory } = rehearsalInputs(temp, builds);
+  const { inputs, readerDirectory } = rehearsalInputs(temp, builds, delivery);
   const root = process.cwd();
   const operatorRoot = runtimeRoot(temp, operator);
   const reader = await verifyRuntimeArtifact(operatorRoot);
@@ -154,7 +157,7 @@ export async function qualifySystemTransition(operation, env = process.env) {
     await verifyRuntimeArtifact(runtime, pin.runtime);
     if (!isDeepStrictEqual(await read(runtime + '.json'), pin)) throw Error('Retained runtime receipt changed');
   }
-  if (operation === 'inventory') return stageInventory(temp, operatorRoot, operator, reader.sha256, readerDirectory);
+  if (operation === 'inventory') return stageInventory(temp, operatorRoot, operator, reader.sha256, readerDirectory, delivery);
   if (env.CHECK_FORWARD === 'true') {
     if (env.GITHUB_SHA !== operator || env.CHECK_DELIVERY !== 'false')
       throw Error('Use an independent forward host at the exact operator revision');
@@ -176,11 +179,12 @@ export async function qualifySystemTransition(operation, env = process.env) {
   checkRoundTrip(result, builds, reader.sha256);
   if (env.CHECK_DELIVERY === 'true') await readDeliveryReview(temp, operatorRoot,
     { commit: operator, artifact: reader.sha256, run: Number(env.GITHUB_RUN_ID) });
-  const { descriptor } = await readInventory(temp, operator, reader.sha256, env.RECEIVER_REVIEW);
+  const { descriptor } = await readInventory(temp, operator, reader.sha256, env.RECEIVER_REVIEW, delivery);
   if (result.receiverReview !== env.RECEIVER_REVIEW || !digest(result.receiverReview))
     throw Error('The privileged rehearsal lacks the reviewed receiver inventory');
   const summary = { schema: direct ? 3 : 2, intent, workflow: env.GITHUB_SHA, run: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT,
-    ...(direct ? { direct: result.direct } : { mixed: result.mixed, retained: result.retained }), finalRevision: result.finalRevision,
+    ...(direct ? { automaticReturn: result.automaticReturn, direct: result.direct }
+      : { mixed: result.mixed, retained: result.retained }), finalRevision: result.finalRevision,
     operator, operatorDigest: reader.sha256, builds, applied: true, restored: true,
     resultSha256: createHash('sha256').update(bytes).digest('hex') };
   const proof = JSON.stringify(summary, null, 2) + '\n';

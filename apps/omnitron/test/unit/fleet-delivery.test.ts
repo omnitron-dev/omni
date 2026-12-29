@@ -45,6 +45,8 @@ async function setup(isPlan = false, direct = false) {
     node: raw.candidate.node, runtime: operatorDigest, platform: 'linux', arch: 'x64', archive: sha(bytes), bytes: bytes.length });
   const proof = pretty({ intent: randomUUID(), workflow: operator, run: '43', attempt: '2',
     ...(direct ? { schema: 3, builds: [raw.baseline, raw.candidate], finalRevision: 7,
+      automaticReturn: { hostReview: sha('failed-host'), review: sha('failed-plan'), stacks: 3, applications: 3,
+      revisions: [3, 4, 5], phase: 'rolled-back', unhealthyMs: 30_000, observations: 3, failedGenerationSha256: sha('failed') },
       direct: { hostReview: sha('direct'), review: sha('replacement'), stacks: 3, applications: 3, revisions: [5, 6, 7] } }
       : { schema: 2, builds: [prior.ownerBaseline, raw.baseline, raw.candidate], finalRevision: 14,
         mixed: { hostReview: sha('a'), review: sha('b'), stacks: 2, applications: 2, revisions: [10, 11, 12] },

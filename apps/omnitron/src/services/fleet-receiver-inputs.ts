@@ -27,7 +27,8 @@ const bindingSchema = z.strictObject({
   schema: z.literal(1), inboxId, nodeId: z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/),
   sshFingerprint: z.string().refine(isSshHostFingerprint), endpointSha256: digest,
   receiverReview: digest, qualificationSha256: digest, operatorReview: digest,
-});
+  previous: z.strictObject({ inboxId, manifest: digest, review: digest, artifact: digest }).optional(),
+}).refine(b => b.previous?.inboxId !== b.inboxId, 'A previous receiver must have an independent binding');
 
 // Pin the published Xec release independently of both incoming inventories.
 // The release archive and the extracted executable have different digests.
@@ -38,6 +39,13 @@ const verifier = z.strictObject({
   runId: z.literal(51952731256), attempt: z.literal(1), platform: z.literal('linux'), arch: z.literal('x64'),
   sha256: z.literal('d2f8fa849507fac5b8a47f97bb6357b731970df8eced28af1403936313bbd99e'),
 });
+// Original installations used a different archive with byte-identical x64
+// verifier. Accept its complete provenance only for a historical installation.
+const originalVerifier = verifier.extend({
+  version: z.literal('0.13.4'), source: z.literal('9e731db982457fb948730e9cd38ac08705a2b6cb'),
+  integrity: z.literal('sha512-vhzeuVXom/mbKjG9rxZ7XdTLKO64ae8Ar6h1QJRv6Yo5d42j4oQ6f7BMQNzsvHTefnTu/19DZBKCWz7N0PnU0Q=='),
+  runId: z.literal(50798186759),
+});
 const inventory = z.strictObject({
   schema: z.literal(1), kind: z.literal('receiver-inventory'), activationAuthorized: z.literal(false),
   readerArtifact: digest, catalogReview: digest,
@@ -45,7 +53,7 @@ const inventory = z.strictObject({
     commit: z.string().regex(/^[a-f0-9]{40}$/), platform: z.literal('linux'), arch: z.literal('x64'),
     nodeVersion: z.literal('v24.10.0'), artifact: digest, archive: digest, bytes: z.int().positive().max(MAX_KERNEL_ARCHIVE_BYTES),
   }),
-  verifier, manifestSha256: digest,
+  verifier: z.union([verifier, originalVerifier]), manifestSha256: digest,
   tree: z.strictObject({ schema: z.literal(1), sha256: digest, entries: z.int().positive().max(1_000_000), bytes: z.int().nonnegative() }),
 });
 const revision = z.int().positive();
@@ -109,6 +117,10 @@ const baseBuilds = 'e0a86505de2f43b469934cb53fb8edbfe3af05cc8cb92dd97890ad51520c
 // Run this before occupying an immutable catalog slot and again on the
 // private copies. The two CI jobs must agree on the original archive.
 export function receiverCatalogReview(dir: string, review: string, file: string, qualificationSha256: string) {
+  return reviewCatalog(dir, review, file, qualificationSha256, false);
+}
+
+function reviewCatalog(dir: string, review: string, file: string, qualificationSha256: string, previous: boolean) {
   directory(dir);
   directory(path.dirname(file));
   const proof = read(file, 16_384, true);
@@ -116,6 +128,7 @@ export function receiverCatalogReview(dir: string, review: string, file: string,
   const system = read(path.join(dir, 'system-transition-proof.json'), 16_384, true);
   const op = verifyOperatorInputs(read(path.join(dir, 'operator.json')), review, native, system);
   const ci = qualification.parse(parse(proof));
+  if (!previous) verifier.parse(ci.descriptor.verifier);
   const { entry, catalogReview } = ci.descriptor;
   // Installing the administrative receiver has its own qualified bootstrap.
   // A direct node transition never authorizes a receiver replacement.
@@ -150,11 +163,11 @@ export function receiverCatalogReview(dir: string, review: string, file: string,
   return ci.descriptor;
 }
 
-function verifyInputs(dir: string, b: z.infer<typeof bindingSchema>) {
+function verifyInputs(dir: string, b: z.infer<typeof bindingSchema>, previous: boolean) {
   const raw = read(path.join(dir, 'receiver.json'));
   const descriptor = inventory.parse(parse(raw));
   const { entry, verifier: helper, readerArtifact } = descriptor;
-  const qualified = receiverCatalogReview(dir, b.operatorReview, path.join(dir, 'receiver-proof.json'), b.qualificationSha256);
+  const qualified = reviewCatalog(dir, b.operatorReview, path.join(dir, 'receiver-proof.json'), b.qualificationSha256, previous);
   if (!raw.equals(compact(descriptor)) || sha(raw) !== b.receiverReview || readerArtifact === entry.artifact ||
       !isDeepStrictEqual(descriptor, { ...qualified, readerArtifact }))
     throw Error('Receiver inventory differs from the reviewed installation rehearsal');
@@ -177,8 +190,8 @@ async function checkNativeArchive(file: string, entry: z.infer<typeof inventory>
   } finally { await handle.close(); }
 }
 
-async function checkedInputs(dir: string, b: z.infer<typeof bindingSchema>, home: string, source?: string) {
-  const descriptor = verifyInputs(dir, b);
+async function checkedInputs(dir: string, b: z.infer<typeof bindingSchema>, home: string, source?: string, previous = false) {
+  const descriptor = verifyInputs(dir, b, previous);
   const { entry, catalogReview } = descriptor;
   if (source) await checkNativeArchive(path.join(source, 'runtime.tgz'), entry);
 
@@ -195,8 +208,29 @@ async function checkedInputs(dir: string, b: z.infer<typeof bindingSchema>, home
     throw Error('The receiver catalog entry changed');
   directory(dir);
   // Recheck the small files after the asynchronous archive reads.
-  verifyInputs(dir, b);
+  verifyInputs(dir, b, previous);
   return { dir, descriptor, binary: path.join(dir, 'verify-tree'), archive: found.archive };
+}
+
+// Recheck only the pinned predecessor. Its own earlier reference remains
+// covered by its manifest, without recursively following historical inboxes.
+async function previousReceiver(home: string, current: z.infer<typeof bindingSchema>, descriptor: z.infer<typeof inventory>) {
+  const pin = current.previous;
+  if (!pin) return undefined;
+  const dir = path.join(root(home), pin.inboxId);
+  directory(dir);
+  const file = path.join(dir, 'manifest.json');
+  const bytes = read(file);
+  if (sha(bytes) !== pin.manifest) throw Error('Previous receiver binding changed');
+  const b = binding(bytes);
+  if (b.inboxId !== pin.inboxId || b.nodeId !== current.nodeId || b.sshFingerprint !== current.sshFingerprint ||
+      b.endpointSha256 !== current.endpointSha256 || pin.artifact === descriptor.entry.artifact ||
+      b.previous?.artifact === descriptor.entry.artifact)
+    throw Error('Expected a distinct previous receiver for the same registration');
+  const previous = await checkedInputs(dir, b, home, undefined, !b.previous);
+  if (previous.descriptor.entry.artifact !== pin.artifact || previous.descriptor.entry.commit === descriptor.entry.commit ||
+      !bytes.equals(read(file))) throw Error('Previous receiver differs from its approved identity');
+  return { ...pin, dir, b, descriptor: previous.descriptor };
 }
 
 // Only the local CLI can name files. Publish the binding last, once all
@@ -224,8 +258,10 @@ export async function importReceiver(bindingFile: string, options: {
       recordDelivery(dir, name, read(path.join(operatorDirectory, name), 16_384, name !== 'operator.json'));
     recordDelivery(dir, 'receiver-proof.json', read(options.qualification, 16_384, true));
     const { descriptor } = await checkedInputs(dir, b, home, operatorDirectory);
+    const previous = await previousReceiver(home, b, descriptor);
     recordDelivery(dir, 'manifest.json', bytes);
-    return { inboxId: b.inboxId, manifest: sha(bytes), receiverArtifact: descriptor.entry.artifact, activationAuthorized: false as const };
+    return { inboxId: b.inboxId, manifest: sha(bytes), receiverArtifact: descriptor.entry.artifact,
+      ...(previous && { previousArtifact: previous.artifact }), activationAuthorized: false as const };
   } catch (error) {
     if (!fs.existsSync(path.join(dir, 'manifest.json'))) fs.rmSync(dir, { recursive: true });
     throw error;
@@ -241,9 +277,14 @@ export async function loadReceiver(request: ReceiverRequest, home = OMNITRON_HOM
   if (sha(bytes) !== q.manifest) throw Error('Receiver binding changed');
   const b = binding(bytes);
   if (b.inboxId !== q.inboxId) throw Error('Receiver binding belongs to a different inbox');
-  const input = await checkedInputs(dir, b, home);
+  // A lost response for the original version can still be inspected. An
+  // unattempted import, a new review or an installation cannot use that pin.
+  const historical = q.operation === 'inspect' && !b.previous &&
+    read(path.join(dir, 'attempt.json'), 4096).equals(compact({ ...q, operation: 'install' }));
+  const input = await checkedInputs(dir, b, home, undefined, historical);
+  const previous = await previousReceiver(home, b, input.descriptor);
   if (!bytes.equals(read(path.join(dir, 'manifest.json')))) throw Error('Receiver binding changed during review');
   if (q.operation !== 'inspect' && fs.lstatSync(path.join(dir, 'attempt.json'), { throwIfNoEntry: false }))
     throw Error('Receiver installation already attempted. Use inspect with the original ID. Do not repeat install.');
-  return { q, b, ...input };
+  return { q, b, ...input, ...(previous && { previous }) };
 }

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { checkDeliveryIdentity, checkRoundTrip, receiverEvidence, restoreBuild, reviewInputs } from './system-transition.js';
-import { rehearsalInputs } from './receiver-rehearsal.js';
+import { rehearsalBuilds, rehearsalInputs } from './receiver-rehearsal.js';
 import qualified from '../../apps/omnitron/src/shared/qualified-system-operator.json' with { type: 'json' };
 import { runtimeArtifactDigest } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
 import { sha256 } from './tree-verifier.js';
@@ -12,6 +12,22 @@ import { writePortableArchive } from '../../apps/omnitron/src/release/portable-a
 
 const builds = JSON.parse(await fs.readFile(new URL('./system-transition-builds.json', import.meta.url), 'utf8'));
 const operator = '1'.repeat(40);
+
+test('the passive delivery and ordinary rehearsals pin different complete chains and independent readers', async () => {
+  const original = JSON.parse(await fs.readFile(new URL('./receiver-builds.json', import.meta.url), 'utf8'));
+  assert.equal(sha256(JSON.stringify(original)), 'e0a86505de2f43b469934cb53fb8edbfe3af05cc8cb92dd97890ad51520cb5a1');
+  assert.notEqual(original[2].runtime, builds[2].runtime);
+  for (const delivery of [true, false]) {
+    const pins = delivery ? original : builds;
+    assert.deepEqual(rehearsalBuilds(delivery), pins);
+    assert.deepEqual(rehearsalInputs('/tmp', structuredClone(pins), delivery).inputs.map(e => e.pin), pins);
+    assert.throws(() => rehearsalInputs('/tmp', delivery ? builds : original, delivery), /rehearsal chain/);
+    const changed = structuredClone(pins);
+    changed[2].attempt++;
+    assert.throws(() => rehearsalInputs('/tmp', changed, delivery), /rehearsal chain/);
+  }
+  assert.throws(() => rehearsalInputs('/tmp', original.slice(1), true), /rehearsal chain/);
+});
 
 test('direct qualification restores the independent catalog reader outside the two-pin proof when necessary', () => {
   const tmp = '/runner/temp';
@@ -172,14 +188,20 @@ test('direct qualification takes two consecutive pins and independently rehearse
     assert.throws(() => reviewInputs([source, { ...target, ...change }], operator, node, true), /consecutive/);
 
   const hash = sha256('separate operator');
-  const direct = { hostReview: sha256('host'), review: sha256('plan'), stacks: 3, applications: 3, revisions: [1, 2, 3] };
+  const automaticReturn = { hostReview: sha256('failed-host'), review: sha256('failed-plan'), stacks: 3, applications: 3,
+      revisions: [1, 2, 3], phase: 'rolled-back', unhealthyMs: 30_000, observations: 3, failedGenerationSha256: sha256('failed') };
+  const direct = { hostReview: sha256('host'), review: sha256('plan'), stacks: 3, applications: 3, revisions: [3, 4, 5] };
   const valid = { schema: 3, owner: source.runtime, backend: source.runtime, target: target.runtime,
-    direct, finalRevision: 3, operator: hash, applied: true, restored: true };
+    automaticReturn, direct, finalRevision: 5, operator: hash, applied: true, restored: true };
   checkRoundTrip(valid, pair, hash);
   assert.throws(() => checkRoundTrip(valid, builds, hash), /verified system transition/);
   for (const change of [{ schema: 2 }, { owner: target.runtime }, { backend: target.runtime },
     { target: source.runtime }, { applied: false }, { restored: false }, { finalRevision: 2 },
-    { direct: null }, { operator: sha256('other') },
+    { direct: null }, { operator: sha256('other') }, { automaticReturn: undefined },
+    ...[{ phase: 'accepted' }, { observations: 2 }, { observations: 3.5 }, { unhealthyMs: 29_999 },
+      { failedGenerationSha256: 'unknown' }, { hostReview: direct.review }, { review: direct.hostReview },
+      { revisions: [2, 3, 4] }, { revisions: [1, 1, 3] }, { stacks: 2 }, { applications: 2 },
+      { recoveryRequested: true }].map(delta => ({ automaticReturn: { ...automaticReturn, ...delta } })),
     ...[{ applications: 2 }, { stacks: 2 }, { revisions: [1, 2, 2] }, { revisions: [1, 3, 4] },
       { review: direct.hostReview }].map(delta => ({ direct: { ...direct, ...delta } }))])
     assert.throws(() => checkRoundTrip({ ...valid, ...change }, pair, hash), /verified return/);

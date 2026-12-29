@@ -51,7 +51,9 @@ it('requires a completed three-stack direct round trip with the two exact native
   const { proof, operatorInputs, planInputs, verified } = fixture();
   const { mixed: _mixed, retained: _retained, ...common } = proof;
   const direct = { hostReview: hash('direct'), review: hash('replacement'), stacks: 3, applications: 3, revisions: [5, 6, 7] };
-  const rehearsal = { ...common, schema: 3, builds: [raw.baseline, raw.candidate], direct, finalRevision: 7 };
+  const automaticReturn = { hostReview: hash('failed-host'), review: hash('failed-plan'), stacks: 3, applications: 3,
+      revisions: [3, 4, 5], phase: 'rolled-back', unhealthyMs: 30_000, observations: 3, failedGenerationSha256: hash('failed') };
+  const rehearsal = { ...common, schema: 3, builds: [raw.baseline, raw.candidate], automaticReturn, direct, finalRevision: 7 };
   const check = (drift = {}) => verifyOperatorInputs(...operatorInputs(undefined, encode({ ...rehearsal, ...drift })));
   const op = check();
   const plan = (value = raw, operator = op) => {
@@ -66,6 +68,9 @@ it('requires a completed three-stack direct round trip with the two exact native
     expect(() => plan({ ...raw, [key]: { ...raw[key], attempt: raw[key].attempt + 1 } })).toThrow();
   for (const drift of [{ restored: false }, { applied: false }, { finalRevision: 6 }, { builds: proof.builds },
     { direct: { ...direct, stacks: 2 } }, { direct: { ...direct, applications: 2 } },
+    { automaticReturn: undefined }, { automaticReturn: { ...automaticReturn, review: direct.review } },
+    ...[{ revisions: [2, 3, 4] }, { phase: 'accepted' }, { observations: 2 }, { unhealthyMs: 29_999 },
+      { failedGenerationSha256: '' }].map(delta => ({ automaticReturn: { ...automaticReturn, ...delta } })),
     { direct: { ...direct, hostReview: direct.review } }, { direct: { ...direct, revisions: [5, 5, 7] } },
     { builds: [...rehearsal.builds].reverse() }, { retained: proof.retained }, { mixed: proof.mixed }])
     expect(() => check(drift)).toThrow();

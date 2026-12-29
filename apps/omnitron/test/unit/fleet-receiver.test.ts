@@ -28,19 +28,19 @@ it.each(['', '\n', '\n\n'])('preserves exact verifier line endings %j and the or
   }
 });
 
-function fixture() {
+function fixture(registrationId: string = randomUUID(), build = 'a') {
   const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'receiver-attempt-'));
   dispose.push(dir);
   const inboxId = randomUUID();
-  const target = { registrationId: randomUUID(), username: 'root', host: 'machine.invalid', expectedHostFingerprint: 'SHA256:' + 'a'.repeat(43) };
+  const target = { registrationId, username: 'root', host: 'machine.invalid', expectedHostFingerprint: 'SHA256:' + 'a'.repeat(43) };
   const pin = stageFenceRecipient(target);
   const b = { schema: 1 as const, inboxId, ...pin, receiverReview: sha('inventory'),
     qualificationSha256: sha('proof'), operatorReview: sha('operator') };
-  const entry = { commit: 'a'.repeat(40), platform: 'linux', arch: 'x64', nodeVersion: 'v24.10.0',
-    artifact: sha('runtime'), archive: sha('archive'), bytes: 512 };
-  const tree = { schema: 1, sha256: sha('tree'), entries: 1000, bytes: 4096 };
-  const descriptor = { activationAuthorized: false, entry, tree, manifestSha256: sha('RUNTIME'), verifier: { sha256: sha('binary') } };
-  const q: ReceiverRequest = { operation: 'review', inboxId, manifest: sha('binding') };
+  const entry = { commit: build.repeat(40), platform: 'linux', arch: 'x64', nodeVersion: 'v24.10.0',
+    artifact: sha(build + 'runtime'), archive: sha(build + 'archive'), bytes: 512 };
+  const tree = { schema: 1, sha256: sha(build + 'tree'), entries: 1000, bytes: 4096 };
+  const descriptor = { activationAuthorized: false, entry, tree, manifestSha256: sha(build + 'RUNTIME'), verifier: { sha256: sha('binary') } };
+  const q: ReceiverRequest = { operation: 'review', inboxId, manifest: sha(build + 'binding') };
   const input = { b, descriptor, dir, binary: 'binary', archive: 'archive', q } as Awaited<ReturnType<typeof loadReceiver>>;
   vi.mocked(loadReceiver).mockImplementation(async request => ({ ...input, q: request }));
   const authority = { resolve: vi.fn(async () => target), confirm: vi.fn(async () => pin), audit: vi.fn(async () => {}) };
@@ -51,22 +51,25 @@ function fixture() {
   let executable = false;
   const answer = (args: string[]) => {
     const cmd = args[0], last = args.at(-1)!;
+    const prior = input.previous;
+    const old = prior && args.some(part => part.includes(prior.inboxId) || part.includes(prior.descriptor.entry.artifact));
+    const inventory = old ? prior.descriptor : descriptor;
     switch (cmd) {
       case '/usr/bin/uname': return 'Linux x86_64\n';
       case '/usr/bin/realpath': return last + '\n';
       case '/usr/bin/stat': return '0:0:' + (last.endsWith('.tgz') ? '600:regular file'
-        : last.endsWith('verify-tree') ? (executable ? '500' : '600') + ':regular file' : '700:directory') + '\n';
+        : last.endsWith('verify-tree') ? (old || executable ? '500' : '600') + ':regular file' : '700:directory') + '\n';
       case '/usr/bin/df': return 'Avail\n9876543210\n';
       case '/usr/bin/find': case '/usr/bin/mkdir': case '/usr/bin/tar': return '';
       case '/usr/bin/chmod': executable = true; return '';
       case '/usr/bin/sha256sum': return (last.endsWith('.tgz') ? entry.archive : last.endsWith('RUNTIME.json')
-        ? descriptor.manifestSha256 : descriptor.verifier.sha256) + '  ' + last + '\n';
+        ? inventory.manifestSha256 : inventory.verifier.sha256) + '  ' + last + '\n';
       default: break;
     }
-    if (cmd?.endsWith('/verify-tree')) return JSON.stringify(tree) + '\n';
+    if (cmd?.endsWith('/verify-tree')) return JSON.stringify(inventory.tree) + '\n';
     if (cmd !== 'OMNITRON_HOME=' + home || !args.includes('--json')) throw Error('Unexpected command');
     return JSON.stringify({ ok: true, data: args.includes('verify') ? { protocol: 1, packages: 7, platform: 'linux',
-      arch: 'x64', nodeVersion: 'v24.10.0', sha256: entry.artifact } : args.includes('install')
+      arch: 'x64', nodeVersion: 'v24.10.0', sha256: inventory.entry.artifact } : args.includes('install')
       ? { id: entry.artifact, directory: installed, selected: false }
       : { directory: home + '/runtime', selection: null, activation: null } });
   };
@@ -89,6 +92,18 @@ function fixture() {
   const send = (operation: ReceiverRequest['operation'], review?: string) =>
     deliverReceiver({ ...q, operation, ...(review && { review }) }, authority, channel);
   return { b, authority, steps, uploads, send, alter, input, dir, pin };
+}
+
+async function extension() {
+  const prior = fixture();
+  const { review } = await prior.send('review');
+  const installed = await prior.send('install', review);
+  const next = fixture(prior.pin.nodeId, 'b');
+  const { b, dir, descriptor, q } = prior.input;
+  const pin = { inboxId: b.inboxId, manifest: q.manifest, review, artifact: installed.receiverArtifact };
+  next.input.b.previous = pin;
+  next.input.previous = { ...pin, b, dir, descriptor };
+  return { ...next, previous: next.input.previous, pin };
 }
 
 it('confirms the original archive before the first execution and never selects a runtime', async () => {
@@ -152,4 +167,129 @@ it('checks the registered endpoint after upload, before executing any transferre
   await expect(f.send('install', review)).rejects.toThrow('unconfirmed');
   expect(f.uploads).toEqual(['binary']);
   expect(f.steps.some(line => line.includes('/chmod'))).toBe(false);
+});
+
+it('adds a distinct passive release, preserving both the earlier tree and its immutable acceptance', async () => {
+  const f = await extension();
+  const receipt = path.join(f.previous.dir, 'verified.json');
+  const before = fs.readFileSync(receipt);
+  const approved = await f.send('review');
+  expect(approved.previousArtifact).toBe(f.pin.artifact);
+  expect(f.uploads).toEqual([]);
+  expect(() => checkReceiverReply(f.input, { ...approved, previousArtifact: sha('other') })).toThrow();
+  f.steps.length = 0;
+  const installed = await f.send('install', approved.review);
+  expect(installed).toEqual({ ...approved, phase: 'installed' });
+  expect(f.steps.filter(s => s.includes("'/usr/bin/mkdir'"))).toHaveLength(2);
+  expect(f.steps.filter(s => s.includes("'install'"))).toHaveLength(1);
+  expect(f.steps.filter(s => s.includes(f.pin.artifact) && s.includes("'installation'"))).toHaveLength(2);
+  expect(f.steps.filter(s => s.includes("'/usr/bin/find'") && s.includes('/runtime/releases'))).toHaveLength(2);
+  expect(f.steps.some(s => s.includes("'select'") || s.includes("'activate'") || s.includes("'/usr/bin/rm'"))).toBe(false);
+  await expect(f.send('inspect', approved.review)).resolves.toEqual(installed);
+  expect(f.uploads).toEqual(['binary', 'archive']);
+  expect(fs.readFileSync(receipt)).toEqual(before);
+});
+
+it('uses the immediately preceding add-only installation without traversing historical inboxes', async () => {
+  const f = await extension();
+  const { review } = await f.send('review');
+  const installed = await f.send('install', review);
+  const { b, dir, descriptor, q } = f.input;
+  const pin = { inboxId: b.inboxId, manifest: q.manifest, artifact: installed.receiverArtifact, review };
+  const next = fixture(b.nodeId, 'c');
+  next.input.b.previous = pin;
+  next.input.previous = { ...pin, b, dir, descriptor };
+  const approved = await next.send('review');
+  expect(approved.previousArtifact).toBe(installed.receiverArtifact);
+  expect(next.steps.some(s => s.includes(f.previous.inboxId))).toBe(false);
+  fs.writeFileSync(path.join(dir, 'install-requested.json'), '{}');
+  await expect(next.send('install', approved.review)).rejects.toThrow();
+  expect(next.uploads).toEqual([]);
+});
+
+it.each(['other host', 'forged review', 'changed attempt', 'no acceptance', 'changed acceptance'])(
+  'rejects %s before connecting to the previous receiver', async fault => {
+    const f = await extension();
+    if (fault === 'other host') f.previous.b.nodeId = randomUUID();
+    if (fault === 'forged review') f.pin.review = sha('another');
+    if (fault === 'changed attempt') fs.writeFileSync(path.join(f.previous.dir, 'attempt.json'), '{}');
+    if (fault === 'no acceptance') fs.unlinkSync(path.join(f.previous.dir, 'verified.json'));
+    if (fault === 'changed acceptance') fs.writeFileSync(path.join(f.previous.dir, 'verified.json'), '{}');
+    await expect(f.send('review')).rejects.toThrow();
+    expect(f.steps).toHaveLength(0);
+    expect(f.uploads).toHaveLength(0);
+  });
+
+it.each(['unsafe home', 'old verifier', 'old tree', 'active', 'pending', 'occupied'])(
+  'refuses an extension with %s before recording intent', async fault => {
+    const f = await extension();
+    const { review } = await f.send('review');
+    f.alter.mockImplementation((cmd, out) => {
+      if (fault === 'unsafe home' && cmd.includes('/realpath') && cmd.includes('/runtime/releases')) return '/elsewhere\n';
+      if (fault === 'old verifier' && cmd.includes('/sha256sum') && cmd.includes(f.pin.inboxId)) return 'bad checksum';
+      if (fault === 'old tree' && cmd.includes(f.pin.inboxId) && out.includes('"entries"')) return out.trim();
+      if (fault === 'active') return out.replace('"selection":null', '"selection":{}');
+      if (fault === 'pending') return out.replace('"activation":null', '"activation":{}');
+      if (fault === 'occupied' && cmd.includes('/find') && cmd.includes('/runtime/releases')) return 'occupied\n';
+      return out;
+    });
+    await expect(f.send('install', review)).rejects.toThrow();
+    expect(fs.existsSync(path.join(f.dir, 'attempt.json'))).toBe(false);
+    expect(f.uploads).toEqual([]);
+  });
+
+it.each(['occupied', 'active'])('rechecks if the receiver became %s during upload', async fault => {
+  const f = await extension();
+  const { review } = await f.send('review');
+  f.alter.mockImplementation((cmd, out) => {
+    if (!f.uploads.length) return out;
+    if (fault === 'active') return out.replace('"selection":null', '"selection":{}');
+    if (cmd.includes('/find') && cmd.includes('/runtime/releases')) return 'occupied\n';
+    return out;
+  });
+  await expect(f.send('install', review)).rejects.toThrow();
+  expect(f.steps.some(s => s.includes("'install'"))).toBe(false);
+  f.alter.mockImplementation((_cmd, out) => out);
+  await expect(f.send('inspect', review)).rejects.toThrow();
+  expect(fs.existsSync(path.join(f.dir, 'install-requested.json'))).toBe(false);
+  expect(fs.existsSync(path.join(f.dir, 'verified.json'))).toBe(false);
+});
+
+it('withholds acceptance if the previous release changes after install', async () => {
+  const f = await extension();
+  const { review } = await f.send('review');
+  let issued = false;
+  f.alter.mockImplementation((cmd, out) => {
+    if (cmd.includes("'install'")) issued = true;
+    return issued && cmd.includes(f.pin.artifact) && cmd.includes('RUNTIME.json') ? 'changed' : out;
+  });
+  await expect(f.send('install', review)).rejects.toThrow('Do not repeat');
+  expect(issued).toBe(true);
+  expect(fs.existsSync(path.join(f.dir, 'verified.json'))).toBe(false);
+  await expect(f.send('inspect', review)).rejects.toThrow();
+});
+
+it('requires both trees after a lost reply, then records one exact acceptance using inspection alone', async () => {
+  const f = await extension();
+  const { review } = await f.send('review');
+  f.alter.mockImplementation((cmd, out) => {
+    if (cmd.includes("'install'")) throw Error('lost reply');
+    return out;
+  });
+  await expect(f.send('install', review)).rejects.toThrow('Do not repeat');
+  const file = path.join(f.dir, 'verified.json');
+  f.steps.length = 0;
+  for (const artifact of [f.pin.artifact, f.input.descriptor.entry.artifact]) {
+    f.alter.mockImplementation((cmd, out) => cmd.includes(artifact) && cmd.includes('/RUNTIME.json') ? 'changed' : out);
+    await expect(f.send('inspect', review)).rejects.toThrow();
+    expect(fs.existsSync(file)).toBe(false);
+  }
+  f.alter.mockImplementation((_cmd, out) => out);
+  const result = await f.send('inspect', review);
+  expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ result, request: { ...f.input.q, operation: 'install', review } });
+  fs.writeFileSync(file, '{}');
+  await expect(f.send('inspect', review)).rejects.toThrow();
+  expect(fs.readFileSync(file, 'utf8')).toBe('{}');
+  expect(f.steps.some(s => s.includes("'install'") || s.includes('/mkdir') || s.includes('/chmod'))).toBe(false);
+  expect(f.uploads).toHaveLength(2);
 });

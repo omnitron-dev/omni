@@ -38,7 +38,7 @@ export async function issueAlertDrill(db: Database, sync: Pick<SyncService, 'buf
   return db.transaction().execute(async trx => {
     const rule = await trx.selectFrom('alert_rules').selectAll().where('name', '=', DISK_ALERT_RULE.name).executeTakeFirst();
     if (!rule?.enabled || !isCriticalDefault(rule)) throw Error('The source needs its enabled built-in disk rule');
-    const tracked = await readReplicationEvidence(trx);
+    const tracked = await readReplicationEvidence<OmnitronDatabase>(trx);
     const id = { eventId: randomUUID(), firedAt: new Date().toISOString(), resolvedAt: new Date().toISOString() };
     await sync.bufferBatch(states.map(status => ({ category: 'alerts', payload: payload(id, status) })), trx);
     // On the worker the transaction owns this SQLite connection. No sequence arithmetic in JS numbers.

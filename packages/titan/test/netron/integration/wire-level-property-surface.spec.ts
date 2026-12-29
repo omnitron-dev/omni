@@ -1,46 +1,10 @@
 /**
- * NET-14b — property GET/SET outside the published surface.
+ * NET-14b — verify property metadata and wire behavior independently.
  *
- * NET-14 whitelisted method CALLs against `meta.methods` and deliberately left
- * property access alone, because `ServiceMetadata.properties` is assembled by
- * calling `new target()` at decoration time — which throws for every service
- * whose constructor takes arguments, i.e. every DI service — so a whitelist
- * built from it would have rejected annotated properties too.
- *
- * Leaving them open was the larger hole, not the smaller one:
- *
- *   ServiceStub.get(prop) -> this.instance[prop]
- *   ServiceStub.set(prop, v) -> Reflect.set(this.instance, prop, v)
- *
- * an arbitrary read and an arbitrary write against the live service object. A
- * private field carries no `@Public`, so the decorator step enforces nothing,
- * and the ACL step is default-allow when no ACL is registered. `resolveDefId`
- * accepts a SERVICE NAME, so no discovery is needed either. And what comes back
- * is the raw value — `processResult` only wraps `@Service` instances, so a
- * secret or a config object serialises straight onto the wire.
- *
- * The surface is now decided from the PROTOTYPE annotation, which `@Public`
- * writes for properties and methods alike and which needs no instance.
- *
- * This suite uses a service whose constructor takes an argument, so
- * `meta.properties` really is empty — the exact condition NET-14b cited.
- *
- * Measured on a running downstream stand (messaging, Netron WS on 3006), where the
- * two halves are NOT equally exposed and the difference is worth knowing:
- *
- *   - READ is bounded by the serializer, not by any check. `get('container')`
- *     and `get('visibility')` came back "Not supported: object" — msgpack has
- *     no codec for an arbitrary class instance. What does cross is what msgpack
- *     can encode: `get('_svc')` returned its value, and in this suite
- *     `get('config')` returns the whole POJO. So a plain secret or a config
- *     object leaks; a service handle does not.
- *   - WRITE has no such accident protecting it. `set('visibility', null)` was
- *     ACCEPTED against the live process, nulling the tier-visibility service
- *     that room listings filter through. Any authenticated account could do it,
- *     addressing the service by the name `query_interface` hands out.
- *
- * A serializer that happens to refuse a shape is not an access control, and it
- * protected only one direction.
+ * The decorator records explicit public fields without constructing a service.
+ * Registration must retain that metadata for classes requiring injected
+ * dependencies. Wire access is checked independently on the live instance,
+ * including private fields, read-only properties and ordinary data objects.
  */
 
 import { describe, it, expect, afterEach } from 'vitest';
@@ -73,11 +37,7 @@ class VaultService {
   public enforcing = true;
 
   constructor(deps: { secret: string }) {
-    // Dereferencing an injected dependency is what makes `new target()` throw
-    // during decoration — the condition every DI service is in, and the one
-    // that empties `meta.properties`. A constructor that merely TAKES an
-    // argument does not reproduce it: `new target()` passes `undefined` and
-    // succeeds, which is how the first draft of this suite fooled itself.
+    // A valid instance requires an injected dependency.
     this.jwtSecret = deps.secret;
   }
 
@@ -134,17 +94,14 @@ afterEach(async () => {
   await new Promise((r) => setTimeout(r, 100));
 });
 
-describe('the condition NET-14b cited', () => {
-  it('leaves meta.properties empty while methods are still extracted', async () => {
+describe('property metadata on a service with constructor injection', () => {
+  it('publishes exactly the declared read-only field and the public method', async () => {
     const { server } = await boot();
     const stub: any = (server as any).services.get('vault@1.0.0');
-
-    // This is why the whitelist reads the prototype annotation rather than
-    // this map. Measured on the real downstream backends, which show exactly this
-    // shape — RoomService methods=16 properties=[], EncryptionService
-    // methods=11 properties=[], SpaceService methods=22 properties=[].
-    expect(Object.keys(stub.definition.meta.properties ?? {})).toEqual([]);
-    expect(Object.keys(stub.definition.meta.methods ?? {}).length).toBeGreaterThan(0);
+    const { properties, methods } = stub.definition.meta;
+    expect(Object.keys(properties)).toEqual(['label']);
+    expect(properties.label).toMatchObject({ readonly: true });
+    expect(Object.keys(methods)).toContain('open');
   });
 });
 

@@ -19,6 +19,8 @@ import { OperationJournal, assertOperationJournalCompatibility } from '../../src
 import { observeRetiredDockerBackup } from '../../src/execution/retired-docker-backup.js';
 import { StackMigrations } from '../../src/project/stack-migrations.js';
 import * as provenance from '../../src/release/runtime-provenance.js';
+import * as installation from '../../src/release/local-installation.js';
+import * as releases from '../../src/release/load.js';
 import { inspectMigrationDependencies } from '../../src/services/migration-execution.js';
 import { migrationWorkspaceBindings } from '../../src/services/migration-workspace-bindings.js';
 import { normalizeInfraConfig } from '../../src/infrastructure/config-normalizer.js';
@@ -198,6 +200,60 @@ it.each(['untracked', 'program', 'port', 'secret', 'stop', 'pid', 'missing-handl
   if (change === 'missing-handle') f.internals.orchestrator.getApp = () => undefined;
   if (change === 'native') f.observation.digest = '9'.repeat(64);
   await expect(f.service.migrateStack(input)).rejects.toThrow(/review changed|not fully stopped/);
+  expect(sql).not.toHaveBeenCalled(); expect(readiness).not.toHaveBeenCalled();
+});
+it('reviews the selected sealed migration and its read-only artifact mount after losing the infrastructure instance', async () => {
+  const f = await fixture();
+  const manager = new StackInfrastructureManager(createNullLogger());
+  const retained = f.internals.infraManager;
+  f.internals.infraManager = manager;
+  const infrastructure = f.config.stacks.dev.infrastructure;
+  Object.assign(infrastructure.postgres, { port: 25432, user: 'fixture-user', password: 'fixture-password' });
+  infrastructure.services = { gateway: { type: 'daemon', ports: {}, env: {}, docker: { image: 'example.invalid/gateway:fixture' } } };
+  infrastructure.artifactVolumes = { web: { service: 'gateway', app: 'web', directory: 'dist/public', target: '/srv/site' } };
+  f.config.apps.push({ name: 'web', enabled: false, script: 'never.js' });
+  const declared = structuredClone(infrastructure);
+  const web = path.join(f.root, 'installed-web');
+  await fs.mkdir(path.join(web, 'dist/public'), { recursive: true });
+  await fs.mkdir(path.join(f.cwd, 'dist/database'), { recursive: true });
+  await fs.writeFile(path.join(f.cwd, 'dist/database/config.js'), 'throw Error("must not execute")');
+  const release = { id: 'selected', manifestSha256: 'a'.repeat(64) };
+  const sha256 = 'b'.repeat(64), frameworkCommit = 'c'.repeat(40);
+  await fs.writeFile(path.join(f.cwd, '.omnitron-release.json'), JSON.stringify({
+    version: 1, root: f.cwd, treeSha256: sha256, installedFrameworkCommit: frameworkCommit,
+    origin: { releaseId: release.id, manifestSha256: release.manifestSha256, app: 'api', artifactSha256: sha256, artifactBytes: 1, frameworkCommit },
+    frameworkContentUnchanged: true, artifactPayloadUnchanged: true,
+  }), { mode: 0o600 });
+  const selection = f.internals.localSelection(scope.project, scope.stack);
+  selection.select(0, release);
+  f.internals.releaseStore = async () => f.root;
+  vi.spyOn(releases, 'loadRelease').mockResolvedValue({ ...release, root: f.root, files: [], staticsDir: null,
+    manifest: { id: release.id, project: { repo: 'https://example.invalid/app.git', commit: 'e'.repeat(40) },
+      omni: { repo: 'https://example.invalid/framework.git', commit: frameworkCommit },
+      artifacts: ['web', 'api'].map(app => ({ app, version: '1', bytes: 1, sha256 })),
+      gates: [], builtWith: { omnitron: 'fixture', packages: [] }, builtAt: '', builtBy: 'fixture' } });
+  const payloads = vi.spyOn(installation, 'inspectLocalReleasePayloads').mockResolvedValue(new Map([['web', web]]));
+  const installed = vi.spyOn(installation, 'inspectLocalReleaseInstallation').mockResolvedValue([{ ...f.config.apps[0], releaseRoot: f.cwd }]);
+  const review = await f.service.reviewStackMigrations(scope);
+  expect(review).toMatchObject({ stopped: true, digest: expect.any(String), targets: [{ app: 'api', program: 'dist/database/config.js' }] });
+  expect(installed.mock.calls.at(-1)?.[3]).toMatchObject({ prepare: false, requiredFiles: { api: ['dist/database/config.js'] } });
+  expect(payloads.mock.calls.every(call => call[2] === false)).toBe(true);
+  expect(preserved.mock.calls[0]?.[0]).toContainEqual(expect.objectContaining({
+    name: 'example-dev-gateway', volumes: expect.arrayContaining([expect.objectContaining({
+      source: path.join(web, 'dist/public'), target: '/srv/site', readonly: true,
+    })]),
+  }));
+  expect(infrastructure).toEqual(declared);
+  expect(manager.listInstances()).toEqual([]);
+  expect(selection.read()).toEqual({ revision: 1, release });
+  selection.select(1, { ...release, manifestSha256: 'd'.repeat(64) });
+  await expect(f.service.reviewStackMigrations(scope)).rejects.toThrow('Selected release manifest changed');
+  selection.select(2, null);
+  for (const owner of [manager, retained]) {
+    f.internals.infraManager = owner;
+    await expect(f.service.reviewStackMigrations(scope)).rejects.toThrow('selected and verified');
+  }
+  expect(preserved).toHaveBeenCalledOnce();
   expect(sql).not.toHaveBeenCalled(); expect(readiness).not.toHaveBeenCalled();
 });
 it('migrates after a native owner restart with durable stop and no retained handles or infrastructure owners', async () => {

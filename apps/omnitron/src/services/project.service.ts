@@ -8965,11 +8965,14 @@ export class ProjectService extends EventEmitter {
     assertResidentApplicationRuntime(owner);
     assertExecutionCapabilities(this.orchestrator.getExecutionCapabilities?.(), { applicationRuntimeResolution: 2 }, 'Stack migrations');
     const execution = await this.orchestrator.inspectStackExecution(scope);
-    const entries = (await this.inspectLaunch(scope.project, scope.stack, stack, config)).entries;
+    const { entries, installation } = await this.inspectLaunch(scope.project, scope.stack, stack, config);
     const definitions = this.preservationDefinitions(scope.project, scope.stack, entries);
     const environment = await this.stackEnvFor(scope.project, scope.stack, stack, entries.map(entry => entry.name));
-    const effective = mergeInferredInfrastructure(buildInfraFromRequirements(requirementsFromDefinitions(definitions)), mergeInfrastructure(config, stack));
-    const requests = requestedMigrations(expandServiceDeclarations(effective ?? {}, createDefaultRegistry()));
+    // Reconstruct the selected installation's mounts even after a cold owner restart.
+    // A retained definition cannot authorize an unbound artifact volume either.
+    const effective = mergeInferredInfrastructure(buildInfraFromRequirements(requirementsFromDefinitions(definitions)),
+      installation?.infrastructure ?? mergeInfrastructure(config, stack));
+    const requests = requestedMigrations(normalizeInfraConfig(effective, createDefaultRegistry()));
     const selected = requests.filter(request => !scope.app || request.app === scope.app);
     if (!selected.length) throw Error('No selected application declares migration ownership');
     const bindings = await this.infraManager.inspectPreservedBindings(scope.project, scope.stack, stack, effective ?? {}, definitions, registration.path);

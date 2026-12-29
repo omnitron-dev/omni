@@ -33,6 +33,14 @@ const DEFAULT_OPTIONS: Required<IServiceProxyOptions> = {
   streamTimeout: 60000,
 };
 
+// A worker can legitimately report a failed check named "connectivity".
+// Only a status synthesized by this proxy means that the RPC itself failed.
+const unreachable = new WeakSet<IHealthStatus>();
+
+export function isUnreachableWorker(status: IHealthStatus): boolean {
+  return unreachable.has(status);
+}
+
 /**
  * Handler for creating service proxies
  */
@@ -40,6 +48,7 @@ export class ServiceProxyHandler<T> {
   private readonly options: Required<IServiceProxyOptions>;
   private activeStreams = new Set<AsyncGenerator<unknown>>();
   private isDestroyed = false;
+  private pendingHealth?: Promise<IHealthStatus>;
   /** Cache for streaming method detection to avoid repeated string operations */
   private readonly streamingMethodCache = new Map<string, boolean>();
 
@@ -76,7 +85,12 @@ export class ServiceProxyHandler<T> {
         }
 
         if (property === '__getHealth') {
-          return () => this.getHealth();
+          // The pool, process monitor and explicit readers can overlap. Keep
+          // no settled result and never serve a pending call after destroy.
+          return () => {
+            if (this.isDestroyed) return this.getHealth();
+            return this.pendingHealth ??= this.getHealth().finally(() => { this.pendingHealth = undefined; });
+          };
         }
 
         // Prevent proxy from being treated as a Promise
@@ -414,6 +428,7 @@ export class ServiceProxyHandler<T> {
    * Get health status from the remote process
    */
   private async getHealth(): Promise<IHealthStatus> {
+    let received = false;
     try {
       // Validated, not asserted. The catch below already reports `unhealthy`
       // when the CALL fails; a call that succeeded and returned nonsense was
@@ -421,15 +436,16 @@ export class ServiceProxyHandler<T> {
       // worker validates its own side now, but a worker on an older build —
       // or one that is not this framework's — still answers whatever it likes,
       // and the consumer is the last place that can tell.
-      return classifyWorkerHealth(await this.callRemoteMethod('__getProcessHealth', []));
+      const response = await this.callRemoteMethod('__getProcessHealth', []);
+      received = true;
+      return classifyWorkerHealth(response);
     } catch (error) {
       this.logger.debug(
         { error: error instanceof Error ? error.message : String(error), processId: this.processId },
         'Failed to get process health'
       );
 
-      // Return unhealthy status on error with error details
-      return {
+      const status: IHealthStatus = {
         status: 'unhealthy',
         checks: [
           {
@@ -440,6 +456,8 @@ export class ServiceProxyHandler<T> {
         ],
         timestamp: Date.now(),
       };
+      if (!received) unreachable.add(status);
+      return status;
     }
   }
 }

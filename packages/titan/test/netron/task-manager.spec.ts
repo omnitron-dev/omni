@@ -1,4 +1,5 @@
 import { TaskManager } from '../../src/netron';
+import { CORE_TASK_INVALIDATE_CACHE } from '@omnitron-dev/netron-protocol';
 import { syncTask, asyncTask, failingTask, delayedTask } from './fixtures/tasks';
 
 describe('TaskManager', () => {
@@ -9,6 +10,15 @@ describe('TaskManager', () => {
   });
 
   // ✅ Test adding tasks
+  it('routes renamed handlers and duplicate checks by the explicit wire name', async () => {
+    const strict = new TaskManager({ overwriteStrategy: 'throw' });
+    strict.addTask(syncTask, CORE_TASK_INVALIDATE_CACHE);
+    await expect(strict.runTask('invalidate_cache', 5, 10)).resolves.toBe(50);
+    await expect(strict.runTask(syncTask.name, 5, 10)).rejects.toThrow();
+    expect(() => strict.addTask(asyncTask, CORE_TASK_INVALIDATE_CACHE)).toThrow(/already exists/);
+    expect(() => strict.addTask(asyncTask, '  ')).toThrow(/name/);
+  });
+
   it('adding a task and execution', async () => {
     manager.addTask(asyncTask);
     await expect(manager.runTask('asyncTask', 5, 10)).resolves.toBe(15);

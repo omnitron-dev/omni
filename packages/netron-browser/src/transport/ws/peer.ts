@@ -9,6 +9,7 @@ import { AbstractPeer } from '../../core/abstract-peer.js';
 import type { EventSubscriber } from '../../core/types.js';
 import { Definition } from '../../core/definition.js';
 import { NetronErrors } from '../../errors/index.js';
+import { CORE_TASK_INVALIDATE_CACHE } from '@omnitron-dev/netron-protocol';
 import { WebSocketConnection, type WebSocketConnectionOptions, ConnectionState } from './connection.js';
 import { Packet, TYPE_GET, TYPE_SET, TYPE_CALL, TYPE_TASK } from '../../packet/index.js';
 
@@ -477,7 +478,7 @@ export class WebSocketPeer extends AbstractPeer {
         packet.setImpulse(1); // Request
         packet.setType(TYPE_TASK);
         packet.data = {
-          task: 'invalidate_cache',
+          task: CORE_TASK_INVALIDATE_CACHE,
           pattern,
         };
 

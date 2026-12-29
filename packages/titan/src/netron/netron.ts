@@ -6,6 +6,17 @@
  */
 
 import { EventEmitter } from '@omnitron-dev/eventemitter';
+import {
+  CORE_TASK_EMIT,
+  CORE_TASK_EXPOSE_SERVICE,
+  CORE_TASK_SUBSCRIBE,
+  CORE_TASK_UNSUBSCRIBE,
+  CORE_TASK_UNEXPOSE_SERVICE,
+  CORE_TASK_UNREF_SERVICE,
+  CORE_TASK_AUTHENTICATE,
+  CORE_TASK_QUERY_INTERFACE,
+  CORE_TASK_INVALIDATE_CACHE,
+} from '@omnitron-dev/netron-protocol';
 
 import type {
   INetron,
@@ -1532,16 +1543,16 @@ export class Netron extends EventEmitter implements INetron {
   private registerCoreTasks(): void {
     this.logger.debug('Registering core tasks');
 
-    // Register each core task
-    this.taskManager.addTask(emit as Task);
-    this.taskManager.addTask(expose_service as Task);
-    this.taskManager.addTask(subscribe as Task);
-    this.taskManager.addTask(unsubscribe as Task);
-    this.taskManager.addTask(unexpose_service as Task);
-    this.taskManager.addTask(unref_service as Task);
-    this.taskManager.addTask(authenticate as Task);
-    this.taskManager.addTask(query_interface as Task);
-    this.taskManager.addTask(invalidate_cache as Task);
+    // Keep the wire identity stable when minification changes function names.
+    this.taskManager.addTask(emit as Task, CORE_TASK_EMIT);
+    this.taskManager.addTask(expose_service as Task, CORE_TASK_EXPOSE_SERVICE);
+    this.taskManager.addTask(subscribe as Task, CORE_TASK_SUBSCRIBE);
+    this.taskManager.addTask(unsubscribe as Task, CORE_TASK_UNSUBSCRIBE);
+    this.taskManager.addTask(unexpose_service as Task, CORE_TASK_UNEXPOSE_SERVICE);
+    this.taskManager.addTask(unref_service as Task, CORE_TASK_UNREF_SERVICE);
+    this.taskManager.addTask(authenticate as Task, CORE_TASK_AUTHENTICATE);
+    this.taskManager.addTask(query_interface as Task, CORE_TASK_QUERY_INTERFACE);
+    this.taskManager.addTask(invalidate_cache as Task, CORE_TASK_INVALIDATE_CACHE);
 
     this.logger.debug('Core tasks registered successfully');
   }

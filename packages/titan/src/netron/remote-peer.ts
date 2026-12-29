@@ -1,4 +1,5 @@
 import { canonicalTransportName } from './transport-policy.js';
+import { CORE_TASK_AUTHENTICATE } from '@omnitron-dev/netron-protocol';
 import { publicServiceMetadata } from './service-metadata.js';
 import type { ILogger } from '../types/logger.js';
 /**
@@ -813,7 +814,7 @@ export class RemotePeer extends AbstractPeer {
    * @returns {Promise<any>} A promise that resolves with the task's result
    */
   runTask(name: string, ...args: any[]) {
-    if (name === 'authenticate') {
+    if (name === CORE_TASK_AUTHENTICATE) {
       this.sentAuthentication = true;
       this.invalidatePendingDefinitions();
     }
@@ -1194,7 +1195,7 @@ export class RemotePeer extends AbstractPeer {
             if (!this.netron.runTask) {
               throw Errors.notImplemented('runTask not available');
             }
-            const auth = name === 'authenticate' ? this.getAuthContext() : await this.revalidateAuthority();
+            const auth = name === CORE_TASK_AUTHENTICATE ? this.getAuthContext() : await this.revalidateAuthority();
             await this.sendResponse(packet, await runWithInvocationContext({ peer: this, peerId: this.id,
               transport: this.transportName, methodName: name, auth },
               () => this.netron.runTask!(this, name, ...args)));

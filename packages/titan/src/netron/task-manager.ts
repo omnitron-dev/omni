@@ -71,32 +71,34 @@ export class TaskManager {
    *
    * @param {Task} fn - The task function to register
    * @throws {Error} If the provided argument is not a function
-   * @throws {Error} If the function has no name
+   * @param wireName - Explicit protocol name when the handler may be renamed by a bundler
+   * @throws {Error} If the task has no name
    * @throws {Error} If a task with the same name exists and overwriteStrategy is 'throw'
    */
-  addTask(fn: Task) {
+  addTask(fn: Task, wireName?: string) {
     if (typeof fn !== 'function') {
       throw Errors.badRequest('Task must be a function');
     }
-    if (!fn.name) {
+    const name = wireName === undefined ? fn.name : wireName;
+    if (typeof name !== 'string' || !name.trim()) {
       throw Errors.badRequest('Task function must have a name');
     }
 
-    const existingTask = this.tasks.get(fn.name);
+    const existingTask = this.tasks.get(name);
     if (existingTask) {
       switch (this.overwriteStrategy) {
         case 'replace':
-          this.tasks.set(fn.name, fn);
+          this.tasks.set(name, fn);
           break;
         case 'skip':
           return;
         case 'throw':
-          throw Errors.conflict(`Task already exists: ${fn.name}`);
+          throw Errors.conflict(`Task already exists: ${name}`);
         default:
           throw Errors.badRequest(`Unknown overwrite strategy: ${this.overwriteStrategy}`);
       }
     } else {
-      this.tasks.set(fn.name, fn);
+      this.tasks.set(name, fn);
     }
   }
 

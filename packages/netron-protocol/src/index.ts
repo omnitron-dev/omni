@@ -10,7 +10,18 @@
  * types/codec, serializer, definitions and shared error codes follow.
  */
 
-export { MAX_UID_VALUE } from './constants.js';
+export {
+  MAX_UID_VALUE,
+  CORE_TASK_EMIT,
+  CORE_TASK_EXPOSE_SERVICE,
+  CORE_TASK_SUBSCRIBE,
+  CORE_TASK_UNSUBSCRIBE,
+  CORE_TASK_UNEXPOSE_SERVICE,
+  CORE_TASK_UNREF_SERVICE,
+  CORE_TASK_AUTHENTICATE,
+  CORE_TASK_QUERY_INTERFACE,
+  CORE_TASK_INVALIDATE_CACHE,
+} from './constants.js';
 export { Uid } from './uid.js';
 export { uuid } from './uuid.js';
 

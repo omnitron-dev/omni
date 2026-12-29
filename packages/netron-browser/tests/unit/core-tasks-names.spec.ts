@@ -1,6 +1,6 @@
 /**
  * NB-2: the client core-task name constants must equal the server's BARE task
- * names. The server's TaskManager registers tasks by `fn.name` and routes an
+ * names. The server registers explicit wire identifiers and routes an
  * incoming runTask via an exact `tasks.get(name)` — so a `netron.`-prefixed
  * client constant never matched (dead/broken). Pin the bare values here.
  */

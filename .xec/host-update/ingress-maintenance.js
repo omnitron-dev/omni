@@ -185,6 +185,14 @@ export async function holdIngress(options) {
   return receipt(plan, true);
 }
 
+// Only observe the existing maintenance generation. This function cannot publish.
+export async function confirmHeldIngress(options) {
+  const plan = checked(options.plan);
+  await requireIntent(options.claim, plan, 'apply', 'existing');
+  await requireIntent(options.claim, plan, 'restore', 'absent');
+  await protectedStatus(options, plan, await observe(options.invoke, plan.owner));
+}
+
 // A public probe may take several attempts. Never use restore as a read.
 export async function confirmRestoredIngress({ invoke, claim, plan: input }) {
   const plan = checked(input);

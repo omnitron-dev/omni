@@ -778,6 +778,28 @@ test('rehold rejects another generation, owner revision, takeover or maintenance
   assert.deepEqual(f.calls.slice(calls), ['status', 'status', 'status', 'status']);
 });
 
+test('lost failure proof before or after rehold reports the last confirmed route and only reads current state', async t => {
+  for (const held of [false, true]) for (const drift of [false, true]) {
+    const d = await publicRejection(t);
+    const { observeFailure } = d.adapter;
+    let calls = 0;
+    d.adapter.observeFailure = async proof => {
+      if (++calls !== (held ? 3 : 2)) return observeFailure(proof);
+      d.f.state.pending = drift;
+      return null;
+    };
+    await assert.rejects(d.run(), error => {
+      assert.match(error.message, /not independently confirmed/);
+      const lastConfirmed = { state: held ? 'held' : 'open', generation: generation(held ? 10 : 9, d.f.state.apps) };
+      assert.deepEqual(error.ingress, { ...(drift ? { state: 'unknown', generation: null } : lastConfirmed),
+        lastConfirmed, reconciliationRequired: true });
+      return true;
+    });
+    assert.deepEqual(d.f.effects(), ['apply', 'restore', ...(held ? ['apply'] : [])]);
+    assert.deepEqual(d.sent.map(x => x.operation), ['candidate']);
+  }
+});
+
 async function publicRejection(t, fault) {
   const d = await qualifiedDeployment(t);
   const { dispatch, observe, ready, invoke } = d.adapter;

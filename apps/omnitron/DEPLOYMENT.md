@@ -234,7 +234,11 @@ intent and verifies the 503 again before a single compatible return.
 If the return itself has a proven public failure, the affected route
 stays in maintenance. An inconclusive public observation leaves the
 existing route unchanged. Read the reported ingress state and generation
-before interpreting a nonzero exit.
+before interpreting a nonzero exit. If the independent failure proof changes,
+`ingress.lastConfirmed` retains the last proven state and generation.
+The separate current reading can be `unknown`. A report with
+`reconciliationRequired` requires a fresh independent observation before
+any return can proceed.
 
 The journal survives lost replies. An uncertain start permits observations
 of the original request only. A verified rollback reopens the route and

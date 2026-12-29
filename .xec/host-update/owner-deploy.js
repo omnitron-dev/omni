@@ -9,7 +9,7 @@ import { saveEvidence } from '../evidence.js';
 import { privateFile } from '../release/stack-auto.js';
 import { verifyQualifiedPairs } from '../release/qualified-pair.js';
 import { digest, uuid } from './inventory.js';
-import { confirmRestoredIngress, holdIngress, planIngressHold, planRehold, restoreIngress } from './ingress-maintenance.js';
+import { confirmHeldIngress, confirmRestoredIngress, holdIngress, planIngressHold, planRehold, restoreIngress } from './ingress-maintenance.js';
 import { interrupted } from './auto.js';
 import { ingressOwner } from '../../apps/omnitron/src/infrastructure/host-ingress-config.ts';
 import { parseStrict } from '../../apps/omnitron/data/operations/recovery-observations.js';
@@ -166,6 +166,24 @@ export async function deployOwner(file, { dryRun }, adapter) {
       ? protectedRoute('candidate') : ingress;
     const intentFor = operation => ({ ...scope, operation, review: p[operation], ingress: routeFor(operation).plan.review,
       ...(operation === 'recovery' && { failure: journal.publicFailures?.candidate?.proof.evidence ?? journal.candidate.evidence }) });
+    // Preserve the last positive observation separately from a fresh read.
+    // Neither fact authorizes an application dispatch or an ingress change.
+    const lostProof = async (error, route, held) => {
+      signal.throwIfAborted();
+      const lastConfirmed = held ? { state: 'held', generation: route.plan.holdGeneration }
+        : { state: 'open', generation: route.plan.restoredGeneration };
+      let current = lastConfirmed;
+      try {
+        await check(true);
+        if (held) await confirmHeldIngress(route);
+        else await confirmRestoredIngress(route);
+      } catch {
+        signal.throwIfAborted();
+        current = { state: 'unknown', generation: null };
+      }
+      const cause = error instanceof Error ? error : Error('Public owner verification failed');
+      throw Object.assign(cause, { ingress: { ...current, lastConfirmed, reconciliationRequired: true } });
+    };
     const verifyFailure = async (outcome, proof) => {
       const route = routeFor(outcome.operation).plan;
       if (!digest(proof?.evidence) || proof.evidence === outcome.evidence ||
@@ -197,7 +215,8 @@ export async function deployOwner(file, { dryRun }, adapter) {
           !same(await adapter.observe(structuredClone(intentFor('candidate')), signal), journal.candidate))
         throw Error('Candidate failure changed before the first recovery');
       if (operation === 'recovery' && !journal.claims.recovery && journal.publicFailures?.candidate)
-        await verifyFailure(journal.candidate, journal.publicFailures.candidate.proof);
+        await verifyFailure(journal.candidate, journal.publicFailures.candidate.proof)
+          .catch(error => lostProof(error, routeFor(operation), true));
       if (await claim(intent, true) === 'new') {
         await check(true);
         try { await adapter.dispatch(structuredClone(intent), signal); }
@@ -248,11 +267,7 @@ export async function deployOwner(file, { dryRun }, adapter) {
           const next = await planRehold({ invoke, plan: route.plan });
           await save({ ...journal, publicFailures: { ...journal.publicFailures, [operation]: { proof, plan: next } } });
         } catch (error) {
-          signal.throwIfAborted();
-          // Public checks follow publication. Report only the observed route.
-          try { await confirmRestoredIngress(route); }
-          catch { throw report('Public owner acceptance is unconfirmed', 'unknown', null); }
-          throw Object.assign(error, { ingress: { state: 'open', generation } });
+          return lostProof(error, route, false);
         }
       }
       const held = protectedRoute(operation);
@@ -262,9 +277,13 @@ export async function deployOwner(file, { dryRun }, adapter) {
         throw Error('Rehold no longer matches the restored owner');
       if (operation === 'candidate' && journal.claims.recovery) return false;
       if (!journal.claims[operation + '-apply']) {
-        await verifyFailure(outcome, journal.publicFailures[operation].proof);
-        if (!same(await adapter.observe(structuredClone(intentFor(operation)), signal), outcome))
-          throw Error('Application changed before re-entering maintenance');
+        // A resumed journal may be older than the last observation of the route.
+        await confirmRestoredIngress(route);
+        try {
+          await verifyFailure(outcome, journal.publicFailures[operation].proof);
+          if (!same(await adapter.observe(structuredClone(intentFor(operation)), signal), outcome))
+            throw Error('Application changed before re-entering maintenance');
+        } catch (error) { return lostProof(error, route, false); }
       }
       const receipt = await holdIngress(held);
       if (operation === 'recovery')

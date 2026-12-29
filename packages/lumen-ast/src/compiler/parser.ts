@@ -8,7 +8,7 @@ import { fromMarkdown } from 'mdast-util-from-markdown';
 import { gfmFromMarkdown } from 'mdast-util-gfm';
 import { mathFromMarkdown } from 'mdast-util-math';
 import { directive } from 'micromark-extension-directive';
-import { gfm } from 'micromark-extension-gfm';
+import { documentGfm } from './document-gfm.js';
 import { math } from './math-syntax.js';
 
 import type { LumenDiagnostic } from '../ast/diagnostics.js';
@@ -89,7 +89,7 @@ function parseMarkdownFragmentSync(
   let mdastTree: { type: string; children?: unknown[] };
   try {
     mdastTree = fromMarkdown(parsedSource.value, {
-      extensions: [gfm(), directive(), math(), smartReferenceSyntax()],
+      extensions: [documentGfm(parsedSource.value), directive(), math(), smartReferenceSyntax()],
       mdastExtensions: [gfmFromMarkdown(), directiveFromMarkdown(), mathFromMarkdown(), smartReferenceFromMarkdown()],
     }) as { type: string; children?: unknown[] };
   } catch (err) {

@@ -284,7 +284,11 @@ jobs:
           pnpm exec playwright install --only-shell chromium
           pnpm run test:browser
       - name: Check repeated mobile calendar focus in Chromium
-        run: PRISM_CALENDAR_BROWSER=1 pnpm --dir packages/prism exec vitest run src/components/date-input/date-input-browser.test.ts
+        working-directory: packages/prism
+        run: |
+          # The two workspaces can pin different Playwright browser revisions.
+          pnpm exec playwright install --only-shell chromium
+          PRISM_CALENDAR_BROWSER=1 pnpm exec vitest run src/components/date-input/date-input-browser.test.ts
 
   workspace-suites:
     name: Workspace tests (${{ matrix.suite }})

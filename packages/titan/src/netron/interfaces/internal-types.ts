@@ -35,8 +35,8 @@ export interface IAuthenticationManager {
 
   /**
    * Invalidate a single token in the cache (T#37).
-   * Returns `true` if a cached entry was removed. No-op when caching
-   * is disabled or the token isn't cached.
+   * Returns true if a cached entry was removed. Pending validations
+   * are invalidated even when the cache is disabled or empty.
    */
   invalidateToken(token: string): boolean;
 

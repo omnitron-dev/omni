@@ -166,6 +166,14 @@ export class AuthenticationManager {
     return expiry !== undefined && (!(expiry instanceof Date) || !Number.isFinite(expiry.getTime()) || expiry.getTime() <= Date.now());
   }
 
+  private bindToken(context: AuthContext, token: string): AuthContext {
+    // A session owner may reuse one principal for multiple devices. Give
+    // each admission its own key without attaching credentials to that principal.
+    const admitted = { ...context };
+    this.contextTokens.set(admitted, token);
+    return admitted;
+  }
+
   /**
    * Persistent peers obey the same validation/cache policy as a new HTTP request.
    * Session adapters disable authority caching; signature caching stays separate.
@@ -183,18 +191,10 @@ export class AuthenticationManager {
   }
 
   /**
-   * Invalidate a single token in the cache (T#37).
-   *
-   * Why this exists: a successful `validateToken` call caches the
-   * resolved AuthResult for the configured TTL (default 5 minutes).
-   * If the application revokes the corresponding session — logout,
-   * forced-signout, password change, role change — that revocation
-   * is invisible to the AuthenticationManager: cached requests
-   * continue to succeed until TTL expires. This method gives the
-   * application a way to tell the cache "drop this token now."
-   *
-   * Returns `true` if a cached entry was removed, `false` otherwise.
-   * Safe to call when the cache is disabled — it's a no-op.
+   * Invalidate one token after the session owner commits a revocation.
+   * Successful validations are cached locally for 60 seconds by default.
+   * Returns true if an entry was removed. Even a cache miss or disabled
+   * cache prevents pending validations from admitting outdated authority.
    */
   invalidateToken(token: string): boolean {
     if (!token || typeof token !== 'string') return false;
@@ -208,14 +208,9 @@ export class AuthenticationManager {
   }
 
   /**
-   * Invalidate every cached entry whose AuthContext belongs to the
-   * given user (T#37). Use after a role/permission/password change,
-   * or when banning/disabling a user — every device session for that
-   * user becomes invalid on the next request without waiting for the
-   * cache TTL.
-   *
-   * Returns the number of cache entries removed. Safe when cache is
-   * disabled — returns 0.
+   * Invalidate a user's cached contexts after the owner commits session
+   * or permission changes. Returns the number of local entries removed.
+   * As with invalidateToken, pending validations must read fresh state.
    */
   invalidateUser(userId: string): number {
     if (!userId || typeof userId !== 'string') return 0;
@@ -426,10 +421,9 @@ export class AuthenticationManager {
 
       if (revision !== this.authorityRevision) throw new AuthenticationUnavailableError();
       if (this.expired(context)) throw new Error('Authentication expired');
-      if (typeof credentials.token === 'string') this.contextTokens.set(context, credentials.token);
       return {
         success: true,
-        context,
+        context: typeof credentials.token === 'string' ? this.bindToken(context, credentials.token) : context,
       };
     } catch (error: unknown) {
       if (error instanceof AuthenticationUnavailableError) throw error;
@@ -584,12 +578,11 @@ export class AuthenticationManager {
         // authority; never cache or admit this potentially obsolete snapshot.
         throw new AuthenticationUnavailableError(new Error('Authority changed during validation; retry the request'));
       }
+      if (this.expired(context)) throw new Error('Authentication expired');
       const result: AuthResult = {
         success: true,
-        context,
+        context: this.bindToken(context, token),
       };
-      if (this.expired(context)) throw new Error('Authentication expired');
-      this.contextTokens.set(context, token);
 
       // Cache the successful result
       if (this.tokenCache) {

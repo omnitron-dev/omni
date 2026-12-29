@@ -5,6 +5,38 @@ import { createMockLogger } from '../test-utils.js';
 afterEach(() => vi.useRealTimers());
 
 describe('authentication lifetime and authority cache', () => {
+  it('caches successful token checks for one minute by default without extending on hits', async () => {
+    vi.useFakeTimers();
+    const validateToken = vi.fn(() => ({ userId: 'member', roles: [], permissions: [] }));
+    const manager = new AuthenticationManager(createMockLogger(), { authenticate: validateToken, validateToken });
+    await manager.validateToken('fixture');
+    vi.advanceTimersByTime(59_999);
+    await manager.validateToken('fixture');
+    expect(validateToken).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(1);
+    await manager.validateToken('fixture');
+    expect(validateToken).toHaveBeenCalledTimes(2);
+    manager.clearCache();
+  });
+
+  it('keeps each token bound to its own admission when authenticate supplies a shared principal', async () => {
+    const principal = Object.freeze({ userId: 'member', roles: ['reader'], permissions: [] });
+    const active = new Set(['first', 'second']);
+    const manager = new AuthenticationManager(createMockLogger(), {
+      authenticate: ({ token }) => {
+        if (!token || !active.has(token)) throw new Error('Session inactive');
+        return principal;
+      },
+    });
+    const first = (await manager.validateToken('first')).context!;
+    const second = (await manager.validateToken('second')).context!;
+    active.delete('first');
+    manager.invalidateToken('first');
+    await expect(manager.revalidateContext(first)).rejects.toMatchObject({ code: 401 });
+    await expect(manager.revalidateContext(second)).resolves.toEqual(principal);
+    await expect(manager.revalidateContext(principal)).resolves.toBe(principal);
+  });
+
   it('never extends credential expiry to the cache TTL', async () => {
     vi.useFakeTimers();
     const manager = new AuthenticationManager(createMockLogger(), {

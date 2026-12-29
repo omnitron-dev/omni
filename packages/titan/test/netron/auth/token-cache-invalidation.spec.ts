@@ -3,7 +3,7 @@
  * on session revocation.
  *
  * Until this fix, every successful `validateToken` call cached the
- * resolved AuthResult for the configured TTL (default 5 minutes).
+ * resolved AuthResult for the configured TTL (default 60 seconds).
  * When the application revoked the corresponding session — logout,
  * forced sign-out, password rotation, role demotion — the cache had
  * no API surface to drop those entries, so a revoked token would
@@ -18,9 +18,8 @@
  *     wrappers exposed on the netron instance so application code
  *     doesn't reach through to the manager directly.
  *
- * These tests exercise the manager directly because the cache itself
- * is what we need to assert behaviour on; the netron facade is just a
- * passthrough.
+ * These tests exercise the manager directly. The Netron methods are
+ * covered in integration/cached-authority.spec.ts.
  */
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
@@ -131,7 +130,7 @@ describe('AuthenticationManager — T#37 token cache invalidation', () => {
     expect(manager.invalidateUser('nonexistent')).toBe(0);
   });
 
-  it('invalidate APIs are safe no-ops when the cache is disabled', () => {
+  it('reports no evictions when the cache is disabled', () => {
     const noCacheManager = new AuthenticationManager(createMockLogger(), {
       authenticate: async () => ({ ...PASS }),
       validateToken: async () => ({ ...PASS }),

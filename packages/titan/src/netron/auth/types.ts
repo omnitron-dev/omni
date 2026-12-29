@@ -244,10 +244,14 @@ export interface ServiceACL {
  * Token cache configuration for authentication
  */
 export interface TokenCacheConfig {
-  /** Enable token caching (default: true) */
+  /**
+   * Cache successful validateToken results on this instance (default: true).
+   * Disable for revocable sessions unless each serving instance receives
+   * invalidations after the session owner commits changes.
+   */
   enabled?: boolean;
 
-  /** Cache TTL in milliseconds (default: 60000 = 1 minute) */
+  /** TTL from validation in milliseconds (default: 60,000). An earlier token.expiresAt still applies. */
   ttl?: number;
 
   /** Maximum cache size (default: 10000) */
@@ -267,7 +271,11 @@ export interface NetronAuthConfig {
   /** Service ACLs */
   acls?: ServiceACL[];
 
-  /** Token validation cache configuration (improves performance for repeated requests) */
+  /**
+   * Token validation cache shared by HTTP and persistent peer calls.
+   * After updating the session store, call Netron.revokeToken or
+   * Netron.revokeUserSessions on every serving instance.
+   */
   tokenCache?: TokenCacheConfig;
 
   /** Whether to use non-blocking audit logging (default: true for performance) */

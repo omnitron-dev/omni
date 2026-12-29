@@ -205,7 +205,16 @@ export async function updateBranch(policy, services, options = {}) {
   if (recovering && (until !== 'prepare' || dryRun || options.retryCapacity !== undefined && options.retryPreflight !== undefined))
     throw Error('Issuer recovery requires exactly one request and --until prepare');
   if (until && requested !== undefined) throw Error('Expected a transition on activation only');
-  const { mode, transition } = until ? {} : stackTransition(requested);
+  // An unattended full stop must never become blanket authority for a
+  // moving branch. The policy and deployment journal pin one release tip.
+  const activation = policy.activation;
+  if (activation !== undefined && (!activation || !isDeepStrictEqual(Object.keys(activation).sort(),
+      ['commit', 'sdk', 'transition']) || !sha(activation.commit) || !sha(activation.sdk) ||
+      activation.sdk !== builder.sdk || typeof activation.transition !== 'string' ||
+      (requested !== undefined && requested !== activation.transition) || options.watch))
+    throw Error('Expected one exact activation commit, SDK and transition');
+  if (activation) stackTransition(activation.transition);
+  const { mode, transition } = until ? {} : stackTransition(requested ?? activation?.transition);
   if (options.stageDirectGateway !== undefined &&
       (options.stageDirectGateway !== true || until !== 'prepare' || dryRun || installation || recovering))
     throw Error('Gateway staging requires --until prepare without review or recovery');
@@ -285,6 +294,8 @@ export async function updateBranch(policy, services, options = {}) {
       signal?.throwIfAborted();
       const commit = await head();
       if (!sha(commit)) throw Error('A full Git commit is required');
+      if (activation && commit !== activation.commit)
+        throw Error('The release branch differs from the approved activation commit');
       const current = await observe();
       if (!current.selectedRelease?.id || current.launchConfirmation?.nodeId !== nodeId)
         throw Error('No serving placement for this registered recipient');

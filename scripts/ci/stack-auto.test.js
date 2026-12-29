@@ -214,6 +214,27 @@ test('Lua preparation pins its own attempt and transfer and cannot reuse a prior
   assert.deepEqual(starts, []);
 });
 
+test('a single deploy can perform full reconciliation only at its pinned project and SDK revision', async t => {
+  const { policy, run, starts, issued, copied, second, add } = await fixture(t);
+  policy.activation = { transition: 'reconcile', commit: second.commit, sdk };
+  await assert.rejects(run({ transition: 'preserve' }), /exact activation/);
+  await assert.rejects(run({ watch: true }), /exact activation/);
+  await assert.rejects(run({ head: async () => 'e'.repeat(40) }), /approved activation commit/);
+  policy.activation.sdk = 'e'.repeat(40);
+  await assert.rejects(run(), /exact activation/);
+  assert.deepEqual([issued, copied, starts], [[], [], []]);
+  policy.activation.sdk = sdk;
+  assert.equal((await run({ dryRun: true })).transition, 'reconcile');
+  assert.equal((await run()).state, 'confirmed');
+  assert.equal((await run()).state, 'current');
+  const newer = await add('third');
+  await assert.rejects(run({ head: async () => newer.commit }), /approved activation commit/);
+  assert.deepEqual(issued, [second.commit]);
+  assert.deepEqual(copied, ['two']);
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].observeRefusal, true);
+});
+
 test('a full-stop plan without preservation proof cannot widen the default admission', async t => {
   const { projects, run, starts } = await fixture(t);
   const check = projects.checkRelease;

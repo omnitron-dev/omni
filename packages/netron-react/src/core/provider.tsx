@@ -80,6 +80,13 @@ export function NetronProvider({
 
   // Track mount state to prevent state updates after unmount
   const isMounted = useRef(true);
+  useEffect(() => {
+    // StrictMode replays effects while keeping refs, including during the handshake.
+    isMounted.current = true;
+    return () => {
+      isMounted.current = false;
+    };
+  }, []);
 
   // Hydrate from SSR state
   useEffect(() => {
@@ -170,14 +177,6 @@ export function NetronProvider({
       clearTimeout(timeoutId);
     };
   }, [client, autoConnect, connectTimeout, onError]);
-
-  // Cleanup on unmount
-  useEffect(
-    () => () => {
-      isMounted.current = false;
-    },
-    []
-  );
 
   // Window focus refetch handling
   useEffect(() => {

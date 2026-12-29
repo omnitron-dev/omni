@@ -2,7 +2,12 @@
  * SubscriptionManager - Manages WebSocket event subscriptions
  */
 
-import type { WebSocketClient } from '@omnitron-dev/netron-browser';
+import {
+  CORE_TASK_EMIT,
+  CORE_TASK_SUBSCRIBE,
+  CORE_TASK_UNSUBSCRIBE,
+  type WebSocketClient,
+} from '@omnitron-dev/netron-browser';
 import type { Unsubscribe, EventHandler } from '../core/types.js';
 
 /**
@@ -11,7 +16,7 @@ import type { Unsubscribe, EventHandler } from '../core/types.js';
 interface Subscription {
   event: string;
   handlers: Set<EventHandler>;
-  serverSubscribed: boolean;
+  status: 'pending' | 'subscribing' | 'subscribed';
 }
 
 /**
@@ -21,48 +26,34 @@ interface Subscription {
  * subscription lifecycle and message routing.
  */
 export class SubscriptionManager {
-  private wsClient: WebSocketClient;
-  private subscriptions = new Map<string, Subscription>();
-  private isConnected = false;
-  private pendingSubscriptions = new Set<string>();
+  private readonly subscriptions = new Map<string, Subscription>();
+  private readonly discardBuffers = new Set<() => void>();
+  private generation = 0;
 
-  constructor(wsClient: WebSocketClient) {
-    this.wsClient = wsClient;
-    this.setupClientHandlers();
-  }
+  constructor(private readonly wsClient: WebSocketClient) {}
 
-  /**
-   * Setup WebSocket client event handlers
-   */
-  private setupClientHandlers(): void {
-    this.wsClient.on('connect', () => {
-      this.isConnected = true;
-      this.resubscribeAll();
-    });
-
-    this.wsClient.on('disconnect', () => {
-      this.isConnected = false;
-      // Mark all as not server subscribed
-      for (const sub of this.subscriptions.values()) {
-        sub.serverSubscribed = false;
-      }
-    });
-
-    this.wsClient.on('packet', (packet: any) => {
-      this.handlePacket(packet);
-    });
-  }
-
-  /**
-   * Handle incoming packet
-   */
-  private handlePacket(packet: any): void {
-    // Check if this is an event packet
-    // Event packets typically have a specific type or structure
-    if (packet.data && Array.isArray(packet.data) && packet.data[0] === 'event') {
-      const [, eventName, ...args] = packet.data;
-      this.dispatchEvent(eventName, args);
+  private readonly onConnect = () => {
+    for (const sub of this.subscriptions.values()) {
+      if (sub.status === 'pending') void this.subscribeOnServer(sub);
     }
+  };
+
+  private readonly onDisconnect = () => {
+    this.generation++;
+    for (const sub of this.subscriptions.values()) sub.status = 'pending';
+    for (const discard of this.discardBuffers) discard();
+  };
+
+  // Netron forwards subscribed events as runTask('emit', name, ...args).
+  // WebSocketClient routes incoming tasks and acknowledges them on the wire.
+  private readonly onTask = (task: string, event: unknown, ...args: unknown[]) => {
+    if (task === CORE_TASK_EMIT && typeof event === 'string') this.dispatchEvent(event, args);
+  };
+
+  private detach(): void {
+    this.wsClient.off('connect', this.onConnect);
+    this.wsClient.off('disconnect', this.onDisconnect);
+    this.wsClient.off('task', this.onTask);
   }
 
   /**
@@ -72,7 +63,8 @@ export class SubscriptionManager {
     const subscription = this.subscriptions.get(event);
     if (!subscription) return;
 
-    for (const handler of subscription.handlers) {
+    for (const handler of [...subscription.handlers]) {
+      if (!subscription.handlers.has(handler)) continue;
       try {
         handler(data);
       } catch (error) {
@@ -92,10 +84,15 @@ export class SubscriptionManager {
     let subscription = this.subscriptions.get(event);
 
     if (!subscription) {
+      if (this.subscriptions.size === 0) {
+        this.wsClient.on('connect', this.onConnect);
+        this.wsClient.on('disconnect', this.onDisconnect);
+        this.wsClient.on('task', this.onTask);
+      }
       subscription = {
         event,
         handlers: new Set(),
-        serverSubscribed: false,
+        status: 'pending',
       };
       this.subscriptions.set(event, subscription);
     }
@@ -103,12 +100,12 @@ export class SubscriptionManager {
     subscription.handlers.add(handler as EventHandler);
 
     // Subscribe on server if this is the first handler
-    if (subscription.handlers.size === 1 && !subscription.serverSubscribed) {
-      this.subscribeOnServer(event);
+    if (subscription.handlers.size === 1 && subscription.status === 'pending') {
+      void this.subscribeOnServer(subscription);
     }
 
     return () => {
-      this.unsubscribe(event, handler as EventHandler);
+      if (this.subscriptions.get(event) === subscription) this.unsubscribe(event, handler as EventHandler);
     };
   }
 
@@ -123,42 +120,29 @@ export class SubscriptionManager {
 
     // Unsubscribe from server if no more handlers
     if (subscription.handlers.size === 0) {
-      this.unsubscribeOnServer(event);
       this.subscriptions.delete(event);
+      if (this.subscriptions.size === 0) this.detach();
+      void this.unsubscribeOnServer(event);
     }
   }
 
   /**
    * Subscribe to event on server
    */
-  private async subscribeOnServer(event: string): Promise<void> {
-    if (!this.isConnected) {
-      this.pendingSubscriptions.add(event);
-      return;
-    }
+  private async subscribeOnServer(sub: Subscription): Promise<void> {
+    // NetronReactClient may attach us after the initial handshake.
+    if (!this.wsClient.isConnected()) return;
+    const generation = this.generation;
+    const { event } = sub;
+    const current = () => generation === this.generation && this.subscriptions.get(event) === sub;
+    sub.status = 'subscribing';
 
     try {
-      // Use runTask for subscribe core task
-      await this.wsClient.invoke('__netron__', 'subscribe', [event]);
-
-      const subscription = this.subscriptions.get(event);
-      if (subscription) {
-        subscription.serverSubscribed = true;
-      }
-      this.pendingSubscriptions.delete(event);
+      await this.wsClient.runTask(CORE_TASK_SUBSCRIBE, event);
+      if (current()) sub.status = 'subscribed';
     } catch (error) {
-      // Queue it. Without this the event is in neither `pendingSubscriptions`
-      // nor the server's subscriber list, while its handlers are registered and
-      // `useSubscription` renders as though it were live — so `getStats()`
-      // reported a healthy subscription that receives nothing.
-      //
-      // It is not lost forever: `resubscribeAll` re-subscribes anything with
-      // `serverSubscribed === false` on the next `connect`. But that only
-      // happens when the socket drops, which may be hours away, and until then
-      // the only report is a console line the host application cannot see.
-      // Pending is what this state actually is, and it is the one field a
-      // consumer can read.
-      this.pendingSubscriptions.add(event);
+      if (!current()) return;
+      sub.status = 'pending';
       console.error(`Failed to subscribe to "${event}" — queued for the next reconnect:`, error);
     }
   }
@@ -167,32 +151,13 @@ export class SubscriptionManager {
    * Unsubscribe from event on server
    */
   private async unsubscribeOnServer(event: string): Promise<void> {
-    if (!this.isConnected) {
-      this.pendingSubscriptions.delete(event);
-      return;
-    }
+    if (!this.wsClient.isConnected()) return;
 
     try {
-      await this.wsClient.invoke('__netron__', 'unsubscribe', [event]);
+      await this.wsClient.runTask(CORE_TASK_UNSUBSCRIBE, event);
     } catch (error) {
+      if (!this.wsClient.isConnected()) return; // Disconnect already releases the peer's subscriptions.
       console.error(`Failed to unsubscribe from "${event}":`, error);
-    }
-  }
-
-  /**
-   * Resubscribe all events after reconnection
-   */
-  private async resubscribeAll(): Promise<void> {
-    // Subscribe pending events
-    for (const event of this.pendingSubscriptions) {
-      await this.subscribeOnServer(event);
-    }
-
-    // Re-subscribe existing events
-    for (const [event, subscription] of this.subscriptions.entries()) {
-      if (!subscription.serverSubscribed && subscription.handlers.size > 0) {
-        await this.subscribeOnServer(event);
-      }
     }
   }
 
@@ -214,6 +179,12 @@ export class SubscriptionManager {
   ): Unsubscribe {
     const buffer: T[] = [];
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    const discard = () => {
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
+      timeoutId = undefined;
+      buffer.length = 0;
+    };
+    this.discardBuffers.add(discard);
 
     const flush = () => {
       if (buffer.length === 0) return;
@@ -231,12 +202,12 @@ export class SubscriptionManager {
           data = [...buffer];
       }
 
-      buffer.length = 0;
+      discard();
       handler(data);
     };
 
     const scheduleFlush = () => {
-      if (timeoutId) clearTimeout(timeoutId);
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
       timeoutId = setTimeout(flush, options.timeout);
     };
 
@@ -253,9 +224,9 @@ export class SubscriptionManager {
     const unsubscribe = this.subscribe(event, bufferedHandler);
 
     return () => {
-      if (timeoutId) clearTimeout(timeoutId);
-      flush(); // Flush remaining
+      if (!this.discardBuffers.delete(discard)) return;
       unsubscribe();
+      flush(); // Explicit buffered unsubscribe still delivers the remaining batch synchronously.
     };
   }
 
@@ -289,11 +260,14 @@ export class SubscriptionManager {
    * Cleanup all subscriptions
    */
   cleanup(): void {
-    for (const event of this.subscriptions.keys()) {
-      this.unsubscribeOnServer(event);
+    this.detach();
+    for (const discard of this.discardBuffers) discard();
+    this.discardBuffers.clear();
+    for (const sub of this.subscriptions.values()) {
+      sub.handlers.clear();
+      void this.unsubscribeOnServer(sub.event);
     }
     this.subscriptions.clear();
-    this.pendingSubscriptions.clear();
   }
 
   /**
@@ -307,16 +281,18 @@ export class SubscriptionManager {
   } {
     let totalHandlers = 0;
     let serverSubscribed = 0;
+    let pendingSubscriptions = 0;
 
     for (const sub of this.subscriptions.values()) {
       totalHandlers += sub.handlers.size;
-      if (sub.serverSubscribed) serverSubscribed++;
+      if (sub.status === 'subscribed') serverSubscribed++;
+      if (sub.status === 'pending') pendingSubscriptions++;
     }
 
     return {
       totalSubscriptions: this.subscriptions.size,
       totalHandlers,
-      pendingSubscriptions: this.pendingSubscriptions.size,
+      pendingSubscriptions,
       serverSubscribed,
     };
   }

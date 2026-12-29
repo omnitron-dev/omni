@@ -219,7 +219,7 @@ the following description for its search result.
 const anchors = new Set(['installation', 'requirements']);
 <LumenSearchDialog
   describeResult={({ url }, locale) => url.split('#')[0] === '/guide/'
-    ? { anchor: 'installation', anchors, translationMissing: locale === 'ru' }
+    ? { anchor: 'installation', anchors, contentLocale: 'en', translationMissing: locale === 'ru' }
     : undefined}
 />
 ```
@@ -228,7 +228,10 @@ Supply the raw ID without a hash, or omit `anchor` and provide `anchors` to
 check an existing fragment. An absent or malformed section links to the page
 with an explicit warning. The selection callback gets the same URL and
 `sectionMissing` flag. `translationMissing` comes from the description and
-is independent of the URL. Use the exported `resolveSearchSelection` for
+is independent of the URL. Provide the chapter's `contentLocale` even if
+the search title is translated. The result names the available language
+when a translation is missing and marks the link and snippet with that
+language. Use the exported `resolveSearchSelection` for
 the same behavior in custom result lists. The dialog performs no extra fetch.
 
 While a new request is pending the list is inert and contains no links from earlier queries. Exact title and H1 matches come first. Uppercase abbreviations in titles and H1s also match, including `Domain Name System (DNS)`, `ＤＮＳ（名前解決）` and `DNS — Domain Name System`. A page matching both its title and H1 appears once.

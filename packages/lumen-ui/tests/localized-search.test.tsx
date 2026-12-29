@@ -180,6 +180,7 @@ it.each([
     .mockResolvedValue([first, second].map(hit => ({ ...hit, excerpt: '' })));
   const describeResult = vi.fn(({ id }: { id: string }, _locale: string) => ({
     anchor, anchors: new Set(id === first.id ? [anchor] : ['another']), translationMissing: true,
+    contentLocale: locale === 'ru' ? 'en' : 'ru',
   }));
   const onSelectResult = vi.fn();
   const host = document.createElement('div');
@@ -198,6 +199,11 @@ it.each([
     expect(links[0]!.getAttribute('href')).toBe(href);
     expect(links[1]!.getAttribute('href')).toBe(page);
     for (const link of links) expect(link.textContent).toContain(translation);
+    const contentLocale = locale === 'ru' ? 'en' : 'ru';
+    for (const link of links) {
+      expect(link.getAttribute('hreflang')).toBe(contentLocale);
+      expect(link.textContent).toContain(locale === 'ru' ? 'английский' : 'Russian');
+    }
     expect(links[0]!.textContent).not.toContain(unavailable);
     expect(links[1]!.textContent).toContain(unavailable);
 
@@ -213,11 +219,11 @@ it.each([
       if (link.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))) link.click();
     });
     expect(onSelectResult).toHaveBeenCalledExactlyOnceWith({
-      url: href, title: first.title, translationMissing: true, sectionMissing: false,
+      url: href, title: first.title, contentLocale, translationMissing: true, sectionMissing: false,
     });
     await act(async () => { links[1]!.click(); });
     expect(onSelectResult).toHaveBeenNthCalledWith(2, {
-      url: page, title: second.title, translationMissing: true, sectionMissing: true,
+      url: page, title: second.title, contentLocale, translationMissing: true, sectionMissing: true,
     });
 
     // The same cached hits must preserve their original URL and payload when

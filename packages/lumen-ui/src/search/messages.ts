@@ -14,8 +14,8 @@ export interface LumenSearchMessages {
   prompt: string;
   hint: string;
   matches: string;
-  translationMissing: string;
-  sectionMissing: string;
+  translationMissing?: string;
+  sectionMissing?: string;
   results: string;
   navigate: string;
   open: string;
@@ -24,7 +24,7 @@ export interface LumenSearchMessages {
   noResults: (query: string) => string;
 }
 
-type Catalog = Omit<LumenSearchMessages, 'resultCount'> & {
+type Catalog = Omit<Required<LumenSearchMessages>, 'resultCount'> & {
   counts: { other: string } & Partial<Record<Intl.LDMLPluralRule, string>>;
 };
 
@@ -121,7 +121,7 @@ const catalogs: Record<string, Catalog> = {
   },
 };
 
-export function getLumenSearchMessages(locale: string, overrides?: Partial<LumenSearchMessages>): LumenSearchMessages {
+export function getLumenSearchMessages(locale: string, overrides?: Partial<LumenSearchMessages>): Required<LumenSearchMessages> {
   const language = new Intl.Locale(locale).language;
   const supported = Object.hasOwn(catalogs, language);
   const { counts, ...text } = supported ? catalogs[language] : catalogs.en;
@@ -131,5 +131,7 @@ export function getLumenSearchMessages(locale: string, overrides?: Partial<Lumen
     ...text,
     resultCount: count => (counts[plural.select(count)] ?? counts.other).replace('#', number.format(count)),
     ...overrides,
+    translationMissing: overrides?.translationMissing ?? text.translationMissing,
+    sectionMissing: overrides?.sectionMissing ?? text.sectionMissing,
   };
 }

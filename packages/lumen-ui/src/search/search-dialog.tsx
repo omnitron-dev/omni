@@ -9,6 +9,8 @@ import { PagefindAdapter } from './pagefind-adapter.js';
 import { NetronAdapter, type NetronSearchClient } from './netron-adapter.js';
 
 export interface LumenSearchTarget {
+  /** Locale of the published body, which may differ from the title's language. */
+  contentLocale?: string;
   /** Explicit availability in the requested locale, independent of URL conventions. */
   translationMissing?: boolean;
   /** Raw element ID, without the leading #. Validated against the published page. */
@@ -18,6 +20,7 @@ export interface LumenSearchTarget {
 }
 
 export interface LumenSearchSelection {
+  contentLocale?: string;
   url: string;
   title: string;
   translationMissing?: boolean;
@@ -252,6 +255,13 @@ export function resolveSearchSelection(
   const url = sanitizeSearchResultUrl(result.url);
   const selection: LumenSearchSelection = { title: result.title, url };
   if (!target) return selection;
+  if (typeof target.contentLocale === 'string' && target.contentLocale) {
+    try {
+      selection.contentLocale = new Intl.Locale(target.contentLocale).baseName;
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+    }
+  }
   if (target.translationMissing !== undefined) selection.translationMissing = target.translationMissing;
   const hash = url.indexOf('#');
   if (target.anchor === undefined && (hash < 0 || !target.anchors)) return selection;
@@ -286,6 +296,9 @@ export function LumenSearchDialogContent({
 }: Omit<LumenSearchDialogProps, 'open' | 'className' | 'returnFocusRef'>): React.JSX.Element {
   const language = useLumenLocale(locale);
   const text = useMemo(() => getLumenSearchMessages(language, messages), [language, messages]);
+  const describeLanguage = Boolean(describeResult);
+  const languageNames = useMemo(() => describeLanguage && typeof Intl.DisplayNames === 'function'
+    ? new Intl.DisplayNames([language], { type: 'language' }) : undefined, [language, describeLanguage]);
   const indexLanguage = pagefindLanguage ?? language;
   const [query, setQuery] = useState(initialQuery);
   const [activeTab, setActiveTab] = useState<'local' | 'semantic'>(rpcClient ? defaultTab : 'local');
@@ -419,11 +432,13 @@ export function LumenSearchDialogContent({
             }, language));
             const notices = [
               selection.translationMissing && text.translationMissing,
+              selection.translationMissing && selection.contentLocale &&
+                (languageNames?.of(selection.contentLocale) ?? selection.contentLocale),
               selection.sectionMissing && text.sectionMissing,
             ].filter(Boolean).join(' · ');
             const snippetNodes = result.snippet ? parseSearchSnippet(result.snippet) : [];
             return <ListItem key={result.id} disablePadding className="lumen-search-result-item">
-              <ListItemButton component="a" href={selection.url} className="lumen-search-result-link"
+              <ListItemButton component="a" href={selection.url} hrefLang={selection.contentLocale} className="lumen-search-result-link"
                 onKeyDown={event => moveResultFocus(event, index)} sx={{ borderRadius: 1, alignItems: 'flex-start' }}
                 onClick={() => {
                   onSelectResult?.(selection);
@@ -432,7 +447,8 @@ export function LumenSearchDialogContent({
                 <ListItemText primary={notices ? <>{result.title}
                   <Typography component="span" variant="caption" color="text.secondary" sx={{ display: 'block' }}>{notices}</Typography>
                 </> : result.title} secondary={snippetNodes.length ? snippetNodes : undefined}
-                  slotProps={{ secondary: { sx: { display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: 3, overflow: 'hidden' } } }} />
+                  slotProps={{ secondary: { lang: selection.contentLocale,
+                    sx: { display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: 3, overflow: 'hidden' } } }} />
               </ListItemButton>
             </ListItem>;
           })}

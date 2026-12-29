@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { OperationJournal, OperationJournalError, OperationJournalView, hasOperationJournal } from '../execution/operation-journal.js';
 import { proveMigrationIsolation, type NativeMigrationDatabase } from '../execution/migration-isolation.js';
 import { recoveryState } from '../daemon/recovery-state.js';
+import { validateReleaseLedgers } from './release-ledger.js';
 import type { DaemonStateStore } from '../daemon/daemon-state-store.service.js';
 import type { OperationReceipt } from '../shared/dto/execution-operations.js';
 import type { StackMigrationReview, StackMigrationRequest } from '../shared/dto/project.js';
@@ -22,6 +23,11 @@ const owns = (receipt: OperationReceipt, scope: StackExecutionScope) => receipt.
   receipt.resources.some(resource => resource.kind === 'stack-migration' && resource.project === scope.project && resource.stack === scope.stack);
 
 const migrationResources = (request: StackExecutionScope, prepared: PreparedStackMigrations) => [{ kind: 'stack-migration', name: 'migrations', project: request.project, stack: request.stack },
+  ...(prepared.review.release ? [
+    { kind: 'migration-release', name: prepared.review.release.id, project: request.project, stack: request.stack },
+    { kind: 'migration-ledger', name: migrationReviewDigest([prepared.review.app, prepared.review.release.ledgers]),
+      project: request.project, stack: request.stack },
+  ] : []),
   ...prepared.sdk.workspaces.map((identity, index) => ({ kind: index === 0 ? 'sdk-consumer' : 'sdk-source', name: JSON.stringify(identity) })),
   ...[...new Set(prepared.plan.map(item => item.target.database))].map(name => ({
     kind: 'database', name, project: request.project, stack: request.stack,
@@ -80,6 +86,24 @@ export class StackMigrations {
     return receipt && owns(receipt, scope) ? receipt : null;
   }
 
+  /** A retry can arrive after the release selection changed. Authenticate its
+   * original candidate from the journal without inspecting the new installation. */
+  readRequest(request: StackMigrationRequest): OperationReceipt | null {
+    const prior = this.read(request, request.operationId);
+    if (!prior) return null;
+    if (prior.inputDigest !== request.review) throw Error('Migration request ID already belongs to another review');
+    const [candidate, extra] = prior.resources.filter(resource => resource.kind === 'migration-release');
+    if (extra || candidate?.name !== request.release ||
+        (candidate && (candidate.project !== request.project || candidate.stack !== request.stack)))
+      throw Error('Migration request ID already belongs to another release selection');
+    const [ledger, duplicate] = prior.resources.filter(resource => resource.kind === 'migration-ledger');
+    if (duplicate || (candidate ? !ledger || ledger.project !== request.project || ledger.stack !== request.stack ||
+        ledger.name !== migrationReviewDigest([request.app, validateReleaseLedgers(request.ledgers)])
+      : ledger || request.ledgers !== undefined))
+      throw Error('Migration request ID already belongs to another ledger');
+    return prior;
+  }
+
   async complete(receipt: OperationReceipt): Promise<OperationReceipt> {
     if (receipt.resources.some(resource => resource.kind === 'preserved-migration'))
       throw Error('Inspect the preserved migration through its dedicated status operation');
@@ -100,11 +124,8 @@ export class StackMigrations {
     assertOperationId(request.operationId);
     request = { ...request, operationId: request.operationId.toLowerCase() };
     if (!/^[a-f0-9]{64}$/.test(request.review)) throw Error('An exact migration review digest is required');
-    const prior = this.read(request, request.operationId);
-    if (prior) {
-      if (prior.inputDigest !== request.review) throw Error('Migration request ID already belongs to another review');
-      return this.complete(prior); // A lost reply never grants a second execution.
-    }
+    const prior = this.readRequest(request);
+    if (prior) return this.complete(prior); // A lost reply never grants a second execution.
     this.assertIdle(request);
     this.active.set(key(request), request.operationId);
     try {
@@ -126,6 +147,7 @@ export class StackMigrations {
           await hold.retain(); // Durable SDK source fence precedes any child.
           receipt = this.operations().transition(receipt.id, receipt.revision, 'running');
           await executeMigrationPlan(prepared.plan, {
+            ...(prepared.review.release && { ledgers: prepared.review.release.ledgers }),
             inspect: async () => {
               const current = await inspectMigration(this.operations(), request, inspect);
               if (!current.review.stopped || current.review.digest !== request.review)

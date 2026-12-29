@@ -1964,6 +1964,66 @@ For a local command whose leader exited while a descendant retained a pipe,
 Xec reports uncertainty instead of signalling a potentially reused process
 group. Such an operation cannot grant update admission.
 
+### Migrations from a prepared local release
+
+An administrator can run the candidate's sealed configuration while the
+selected release continues to identify the existing containers. Prepare and
+admit the candidate against the registered local stack first. The current
+manifest, installed payloads, retained native PostgreSQL binding and launch
+definitions must still be verifiable. This operation does not select a
+release, replace a gateway, run an application or reconcile infrastructure.
+
+Use an independent ledger from a rehearsal of the exact release. Supply a
+strict JSON array up to 512 KiB, with one entry per selected declaration in
+declaration order. Set `program` to its package-relative `releaseConfig`.
+Independent programs on the same database have separate histories. Include
+the entire approved prefix and pending suffix, with checksums for both.
+Include up-to-date histories with an empty `pending` array.
+
+```json
+[
+  {
+    "app": "api", "service": "postgres", "database": "sample",
+    "program": "dist/db/config.js",
+    "executed": [{"name": "001", "checksum": "first-v1"}],
+    "pending": [{"name": "002", "checksum": "second-v1"}]
+  },
+  {
+    "app": "api", "service": "postgres", "database": "sample",
+    "program": "dist/audit/config.js",
+    "executed": [{"name": "001", "checksum": "audit-v1"}],
+    "pending": []
+  }
+]
+```
+
+```sh
+omnitron --json infra migrate api --stack sample/production --release "$candidate" --ledger approved.json --dry-run
+```
+
+Review the consumer, selected revision, producer commits, exact compiled
+program hashes and package source changes. The returned ledgers are the
+approved input. A dry run opens no database connection. Only a completed
+stop with retained infrastructure gives this command an executable digest.
+Verify backups and a compatible return release before applying. Repeat the
+review after the stop, then use the stopped review's exact digest.
+
+```sh
+omnitron --json infra migrate api --stack sample/production --release "$candidate" --ledger approved.json --review "$digest" --request-id "$id"
+omnitron --json infra migrate --stack sample/production --status "$id"
+```
+
+The owner checks every ledger through the application's public migration API
+before the first write. A short-lived session on the retained endpoint must
+be visible to the application's pinned connection in the same PostgreSQL
+database under the same user. Each program rechecks the approved history on
+that connection, runs `up` only for a nonempty approved suffix, and verifies
+the resulting history with no pending entries. Ledger reads run in read-only
+transactions. The operation is not atomic across programs or databases.
+If execution might have started, an interruption retains the existing
+`unknown` fence. Read the receipt and inspect the histories before recovery.
+Never assume the former application can read an upgraded schema.
+
 ### A reviewed dump on a retired PostgreSQL container
 
 For a single local application, run `omnitron infra migrate <app> --stack <project>/<stack> --dry-run`

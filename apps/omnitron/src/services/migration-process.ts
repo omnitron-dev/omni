@@ -1,4 +1,7 @@
 import { ExecutionEngine } from '@xec-sh/core';
+import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import type { ReleaseMigrationLedger } from '../shared/dto/project.js';
 import { redactDiagnosticText } from '@omnitron-dev/titan/diagnostics';
 import { commandFailure } from '../execution/command-failure.js';
 import { shellEscape } from '../shared/shell-escape.js';
@@ -45,14 +48,23 @@ export function prepareRemoteMigration(target: { cwd: string; script: string; no
  * Xec's internal timeout returns before process close; the owned abort deadline instead waits for the
  * killed local process/stdio. Explicit empty loader variables override Xec 0.11's inherited environment. */
 export async function executeLocalMigration(target: LocalMigrationTarget, env: NodeJS.ProcessEnv,
-  options: { signal?: AbortSignal; timeoutMs?: number; validate?: boolean } = {}) {
+  options: { signal?: AbortSignal; timeoutMs?: number; validate?: boolean; ledger?: ReleaseMigrationLedger; verifyOnly?: boolean } = {}) {
+  const { ledger, verifyOnly = false } = options;
+  if ((verifyOnly && !ledger) || (ledger && (options.validate || !target.sealed || target.mode !== 'config' ||
+      target.app !== ledger.app || target.service !== ledger.service || target.database !== ledger.database ||
+      target.release !== ledger.program)))
+    throw Error('A release ledger requires its sealed migration configuration');
+  const confirmation = ledger && randomUUID();
   const deadline = AbortSignal.timeout(options.timeoutMs ?? (options.validate ? 600_000 : migrationExecutionTimeout(target.migrationTimeoutMs)));
   const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
   const closureEnv = target.sealed ? withClosureLibraryPath(env, { verifiedRoot: target.cwd }, process.env) : undefined;
   const engine = new ExecutionEngine({ defaultTimeout: 0, adapters: { local: { killSignal: 'SIGKILL' } } });
   try {
     const result = await engine.execute({ command: process.execPath,
-      args: [...(target.sealed ? [] : ['--import', 'tsx/esm']), ...migrationProcessArguments(target, options.validate)],
+      ...(ledger ? {
+        args: [fileURLToPath(new URL('./release-migration-worker.js', import.meta.url)), target.script],
+        stdin: JSON.stringify({ ledger, verifyOnly, confirmation }),
+      } : { args: [...(target.sealed ? [] : ['--import', 'tsx/esm']), ...migrationProcessArguments(target, options.validate)] }),
       cwd: target.cwd, shell: false, adapter: 'local', timeout: 0, signal, nothrow: true,
       maxBuffer: 16 * 1024 * 1024,
       env: Object.fromEntries(Object.entries({ ...process.env, ...env, ...closureEnv,
@@ -63,6 +75,11 @@ export async function executeLocalMigration(target: LocalMigrationTarget, env: N
     if (result.exitCode !== 0) {
       const diagnostic = commandFailure(redactDiagnosticText(result.stderr.trim()), 'Migration process failed');
       throw Object.assign(new Error(diagnostic), { exitCode: result.exitCode });
+    }
+    if (ledger) {
+      if (result.stdout.trimEnd().split('\n').at(-1) !== 'verified ' + confirmation)
+        throw Error('The release migration did not confirm ledger verification');
+      return { stdout: JSON.stringify({ verified: true, applied: !verifyOnly && ledger.pending.length > 0 }), stderr: '' };
     }
     return { stdout: result.stdout, stderr: result.stderr };
   } catch (error) {

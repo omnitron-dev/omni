@@ -2040,6 +2040,8 @@ infra
   .command('migrate [app]')
   .description('Review or run migrations through the registered stack owner')
   .option('--stack <project/stack>', 'Registered scope; a bare stack name requires its unique registered checkout')
+  .option('--release <id>', 'Use a prepared local release with --ledger while retaining the selected stack bindings')
+  .option('--ledger <file>', 'With --release, supply reviewed executed and pending migrations as a JSON array up to 512 KiB')
   .option('--dry-run', 'Read owner bindings and migration programs without database effects')
   .option('--review <sha256>', 'Exact reviewed migration digest, after an infrastructure-preserving application stop')
   .option('--request-id <uuid>', 'One execution identity; an existing request is never replayed')

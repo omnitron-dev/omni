@@ -388,6 +388,14 @@ export interface DeployProgressRecord {
   at: string;
 }
 
+export interface ReleaseMigrationSelection {
+  project: string;
+  stack: string;
+  app?: string;
+  release: string;
+  ledgers: import('./project.js').ReleaseMigrationLedger[];
+}
+
 export interface IProjectRpcService {
   importConfiguration(data: import('./project.js').ConfigurationImport): Promise<IProjectInfo>;
   detachConfiguration(data: { project: string; name: string; expectedRevision: string }): Promise<{ success: true }>;
@@ -430,11 +438,15 @@ export interface IProjectRpcService {
   diagnoseStack(data: { project: string; stack: string }): Promise<import('./stack-diagnosis.js').StackDiagnosis>;
   getStackStatus(data: { project: string; stack: string }): Promise<StackRuntime>;
 
-  // --- Stacks (Operator) ---
+  // --- Stack migrations (Admin) ---
   reviewStackMigrations(data: { project: string; stack: string; app?: string }): Promise<import('./project.js').StackMigrationReview>;
-  assertSdkMutable(): Promise<void>;
-  migrateStack(data: import('./project.js').StackMigrationRequest): Promise<import('./execution-operations.js').OperationReceipt>;
+  migrateStack(data: Omit<import('./project.js').StackMigrationRequest, 'release' | 'ledgers'>): Promise<import('./execution-operations.js').OperationReceipt>;
+  reviewReleaseMigrations(data: ReleaseMigrationSelection): Promise<import('./project.js').StackMigrationReview>;
+  migrateRelease(data: import('./project.js').StackMigrationRequest & ReleaseMigrationSelection): Promise<import('./execution-operations.js').OperationReceipt>;
   getStackMigration(data: { project: string; stack: string; operationId: string }): Promise<import('./execution-operations.js').OperationReceipt | null>;
+  assertSdkMutable(): Promise<void>;
+
+  // --- Stacks (Operator) ---
   resumeInstalledStack(data: { project: string; stack: string }): Promise<import('./project.js').InstalledStackResumeResult>;
   reviewStackStart(data: { project: string; stack: string } & import('./project.js').StackStartOptions): Promise<import('./project.js').StackStartReview>;
   revalidateStack(data: { project: string; stack: string; review?: string }): Promise<import('./project.js').StackRevalidation>;

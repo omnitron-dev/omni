@@ -1147,6 +1147,27 @@ export interface TopologyMetadataRefresh {
   refreshed: number;
   failures: Array<{ project: string; app: string; reason: string }>;
 }
+/** Independently reviewed database history and ordered, complete target delta. */
+export interface ReleaseMigrationLedger {
+  program: string;
+  app: string;
+  service: string;
+  database: string;
+  executed: Array<{ name: string; checksum: string }>;
+  pending: Array<{ name: string; checksum: string }>;
+}
+/** Package files describe declared sources, never the current SQL ledger. */
+export interface ReleaseMigrationProgram {
+  program: string;
+  app: string;
+  service: string;
+  database: string;
+  producerRelease: string;
+  producerCommit: string;
+  programSha256: string;
+  sourceHistorySha256: string;
+  addedFiles: Array<{ path: string; sha256: string }>;
+}
 /** Resolved credentials stay inside the controller. No infrastructure effects
  * or application start are authorized by a migration review. */
 export interface StackMigrationReview {
@@ -1154,6 +1175,13 @@ export interface StackMigrationReview {
   project: string;
   stack: string;
   app?: string;
+  /** The migration program belongs to this prepared release. The selected release still owns the live bindings. */
+  release?: SelectedRelease & {
+    commit: string;
+    selected: SelectedRelease & { revision: number };
+    programs: ReleaseMigrationProgram[];
+    ledgers: ReleaseMigrationLedger[];
+  };
   /** Only the migration endpoint is isolated. The backup outcome is still unknown. */
   retiredBackup?: { id: string; revision: number; evidenceSha256: string };
   digest: string | null;
@@ -1165,6 +1193,8 @@ export interface StackMigrationRequest {
   project: string;
   stack: string;
   app?: string;
+  release?: string;
+  ledgers?: ReleaseMigrationLedger[];
   review: string;
   operationId: string;
 }

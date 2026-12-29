@@ -45,6 +45,9 @@ import { randomUUID, createHash } from 'node:crypto';
 import { NodeStackStop, provisionedInventory, stackDefinitionFingerprint, type NodeStackStopExecution, type NodeStackStopRequest, type NodeStackStopPlan, type NodeStackStopInventory, type NodeStackStopReceipt } from '../project/node-stack-stop.js';
 import { coldGatewayDefinition, retainedGatewayDigest, stackStopReview, type StopReviewTarget } from '../project/stack-stop-review.js';
 import { retainedDatabaseBinding } from '../project/retained-database-backup.js';
+import { assertMigrationRuntime, incumbentMigrationConfig, verifyReleaseMigrationPrograms } from '../project/release-migration.js';
+import { validateReleaseLedgers } from '../project/release-ledger.js';
+import { reviewArtifactVolumeTransition, sameInfrastructureDefinition } from '../infrastructure/artifact-volume-transition.js';
 import type { StopPermit, StopRecipient } from '../cluster/stop-authority.js';
 import type { LeaderElection } from '../cluster/leader-election.js';
 import { inspectStackContainers, removeContainer } from '../infrastructure/container-runtime.js';
@@ -8900,7 +8903,7 @@ export class ProjectService extends EventEmitter {
    * retains the conventional script. Both receive the owner's resolved environment.
    * Normalized presets are the authority for opt-in, including legacy sugar.
    */
-  async reviewStackMigrations(scope: StackExecutionScope & { app?: string }): Promise<StackMigrationReview> {
+  async reviewStackMigrations(scope: StackExecutionScope & Pick<StackMigrationRequest, 'app' | 'release' | 'ledgers'>): Promise<StackMigrationReview> {
     return this.migrations.review(scope, () => this.prepareStackMigrations(scope));
   }
 
@@ -8914,11 +8917,8 @@ export class ProjectService extends EventEmitter {
 
   @RecoveryMutation()
   async migrateStack(request: StackMigrationRequest) {
-    const prior = this.migrations.read(request, request.operationId);
-    if (prior) {
-      if (prior.inputDigest !== request.review) throw Error('Migration request ID already belongs to another review');
-      return this.migrations.complete(prior);
-    }
+    const prior = this.migrations.readRequest(request);
+    if (prior) return this.migrations.complete(prior);
     await this.requireNoColdBatch();
     const receipt = await this.migrations.execute(request, () => this.prepareStackMigrations(request), (target, stdout) => {
       for (const line of migrationOutput(stdout)) this.logger.info({ database: target.database, line: redactDiagnosticText(line) }, 'Migration said');
@@ -8937,7 +8937,9 @@ export class ProjectService extends EventEmitter {
 
   /** Reads admitted declarations and owner bindings; never imports a bootstrap,
    * provisions infrastructure, selects a release or connects to a database. */
-  private async prepareStackMigrations(scope: StackExecutionScope & { app?: string }): Promise<PreparedStackMigrations> {
+  private async prepareStackMigrations(scope: StackExecutionScope & Pick<StackMigrationRequest, 'app' | 'release' | 'ledgers'>): Promise<PreparedStackMigrations> {
+    if (scope.release === undefined && scope.ledgers !== undefined)
+      throw Error('Migration ledgers require an explicit candidate release');
     if (scope.app !== undefined && (typeof scope.app !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(scope.app)))
       throw Error('Select one declared migration application');
     const scopeKey = stackExecutionKey(scope);
@@ -8965,7 +8967,27 @@ export class ProjectService extends EventEmitter {
     assertResidentApplicationRuntime(owner);
     assertExecutionCapabilities(this.orchestrator.getExecutionCapabilities?.(), { applicationRuntimeResolution: 2 }, 'Stack migrations');
     const execution = await this.orchestrator.inspectStackExecution(scope);
-    const { entries, installation } = await this.inspectLaunch(scope.project, scope.stack, stack, config);
+    // The selected installation still owns the running mounts. The candidate
+    // can supply code only after independent admission against the registration.
+    let transition: { current: LoadedRelease; next: LoadedRelease; review: NonNullable<StackMigrationReview['release']> } | undefined;
+    if (scope.release !== undefined) {
+      const ledgers = validateReleaseLedgers(scope.ledgers);
+      await assertMigrationRuntime(owner.target);
+      const { assertReleaseId, loadRelease } = await import('../release/load.js');
+      assertReleaseId(scope.release);
+      if (!selection.release || selection.release.id === scope.release)
+        throw Error('A candidate migration requires a distinct selected local release');
+      const current = await loadRelease(selection.release.id, await this.releaseStore());
+      if (current.id !== selection.release.id || current.manifestSha256 !== selection.release.manifestSha256)
+        throw Error('Selected release manifest changed on disk');
+      const next = await this.admitRelease(scope.project, scope.stack, stack, config, scope.release, 'check');
+      if (next.id !== scope.release || next.manifest.id !== scope.release || !/^[a-f0-9]{64}$/.test(next.manifestSha256))
+        throw Error('Unexpected candidate migration release');
+      transition = { current, next, review: { id: next.id, manifestSha256: next.manifestSha256, commit: next.manifest.project.commit, programs: [], ledgers,
+        selected: { id: current.id, manifestSha256: current.manifestSha256, revision: selection.revision } } };
+    }
+    const { entries, installation } = await this.inspectLaunch(scope.project, scope.stack, stack,
+      transition ? incumbentMigrationConfig(config, transition.current) : config);
     const definitions = this.preservationDefinitions(scope.project, scope.stack, entries);
     const environment = await this.stackEnvFor(scope.project, scope.stack, stack, entries.map(entry => entry.name));
     // Reconstruct the selected installation's mounts even after a cold owner restart.
@@ -8976,9 +8998,37 @@ export class ProjectService extends EventEmitter {
     const selected = requests.filter(request => !scope.app || request.app === scope.app);
     if (!selected.length) throw Error('No selected application declares migration ownership');
     const bindings = await this.infraManager.inspectPreservedBindings(scope.project, scope.stack, stack, effective ?? {}, definitions, registration.path);
-    const resolve = this.stackEntryBuilder(scope.project, scope.stack, stack, config, definitions, environment, bindings);
-    const plan = await planLocalMigrations(selected, entries, registration.path, resolve,
-      async (names, files) => (await this.inspectLaunch(scope.project, scope.stack, stack, config, names, files)).entries);
+    const candidate = transition ? await this.installedRelease(scope.project, scope.stack, stack, config,
+      transition.next, false, undefined, undefined, owner) : undefined;
+    const programs = candidate?.entries ?? entries;
+    const programDefinitions = candidate ? this.preservationDefinitions(scope.project, scope.stack, programs) : definitions;
+    let volume;
+    if (candidate) {
+      if (!installation || !isDeepStrictEqual(entries.map(e => e.name), programs.map(e => e.name)))
+        throw Error('A candidate migration cannot change the selected application set');
+      const proposed = mergeInferredInfrastructure(buildInfraFromRequirements(requirementsFromDefinitions(programDefinitions)),
+        candidate.infrastructure ?? mergeInfrastructure(config, stack));
+      const nextDefinition = await this.infraManager.planStackDefinition(scope.project, scope.stack, stack, proposed ?? {}, programDefinitions, registration.path);
+      if (!sameInfrastructureDefinition(bindings.definition, nextDefinition)) {
+        volume = reviewArtifactVolumeTransition(bindings.definition, nextDefinition,
+          installation.preparedArtifactVolumes, candidate.preparedArtifactVolumes);
+      } else if (!isDeepStrictEqual(installation.preparedArtifactVolumes, candidate.preparedArtifactVolumes)) {
+        throw Error('The declared artifact volumes do not match retained infrastructure');
+      }
+    }
+    const resolve = this.stackEntryBuilder(scope.project, scope.stack, stack, config, programDefinitions, environment, bindings);
+    const plan = await planLocalMigrations(selected, programs, registration.path, resolve, async (names, files) =>
+      transition ? (await this.installedRelease(scope.project, scope.stack, stack, config, transition.next, false, names, files, owner)).entries
+        : (await this.inspectLaunch(scope.project, scope.stack, stack, config, names, files)).entries);
+    if (transition) {
+      const { ledgers } = transition.review;
+      if (ledgers.length !== plan.length || plan.some(({ target }, index) => {
+        const ledger = ledgers[index];
+        return !ledger || ledger.app !== target.app || ledger.service !== target.service ||
+          ledger.database !== target.database || ledger.program !== target.release;
+      })) throw Error('Release migration ledgers must match every selected database in declaration order');
+      transition.review.programs = await verifyReleaseMigrationPrograms(transition.current, transition.next, plan);
+    }
     const sdk = await inspectMigrationSdk(findWorkspaceRoot(registration.path) ?? registration.path);
     if (plan.some(({ target }) => !target.sealed && target.cwd !== sdk.root && !target.cwd.startsWith(sdk.root + path.sep)))
       throw Error('Source migration belongs to another consumer workspace; register its owning configuration');
@@ -9006,6 +9056,17 @@ export class ProjectService extends EventEmitter {
         const app = this.orchestrator.getApp(name);
         return declaredNames.has(name) && app?.status === 'stopped' && !app.pid;
       });
+    if (transition) {
+      const retained = stopped && stop && retainedDatabaseBinding(scope, stop.id, execution.revision, registration, bindings.definition, bindings.review.containers);
+      if (stopped && (!retained || retained.digest !== stop?.retainedDatabaseSha256))
+        throw Error('Candidate migrations require the exact PostgreSQL binding retained at stop');
+      for (const item of plan) {
+        const db = nativeMigrationDatabase({ ...scope, app: item.target.app }, [item], bindings);
+        if (!db || (retained && (db.id !== retained.id || !retained.names.includes(item.target.database) ||
+            item.database.user !== retained.connection.user || item.database.password !== retained.connection.password)))
+          throw Error('Candidate migration does not use the retained native PostgreSQL endpoint');
+      }
+    }
     const currentOwner = await this.orchestrator.getExecutionOwnerRuntime?.();
     assertSameApplicationRuntime(owner, currentOwner);
     if (!isDeepStrictEqual(execution, await this.orchestrator.inspectStackExecution(scope)) ||
@@ -9015,9 +9076,11 @@ export class ProjectService extends EventEmitter {
       throw Error('Stack ownership or declarations changed during migration review');
     const targets = plan.map(({ target, program }) => ({ app: target.app, service: target.service, database: target.database,
       mode: target.mode, program: target.sealed ? target.release : target.source, sourceSha256: program }));
-    const digest = stopped ? migrationReviewDigest({ scope: { project: scope.project, stack: scope.stack, app: scope.app }, configuration, selection, owner, execution, stop, plan, endpoints, sdk, dependencies, infrastructure: bindings.review.digest }) : null;
+    const digest = stopped ? migrationReviewDigest({ scope: { project: scope.project, stack: scope.stack, app: scope.app },
+      ...(transition && { release: transition.review, volume }), configuration, selection, owner, execution, stop, plan, endpoints, sdk, dependencies, infrastructure: bindings.review.digest }) : null;
     const nativeDatabase = nativeMigrationDatabase(scope, plan, bindings);
     return { review: { protocol: 1, project: scope.project, stack: scope.stack, ...(scope.app && { app: scope.app }),
+      ...(transition && { release: transition.review }),
       digest, stopped, ...(!stopped && { reason: 'Stop every application with --keep-infrastructure before applying migrations' }), targets },
     plan, endpoints: [...new Set(endpoints)], sdk, ...(nativeDatabase && { nativeDatabase }) };
   }

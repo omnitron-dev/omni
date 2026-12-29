@@ -4,6 +4,7 @@ import { pLimit } from '@omnitron-dev/common';
 import { redactDiagnosticText } from '@omnitron-dev/titan/diagnostics';
 import path from 'node:path';
 import type { IEcosystemAppEntry } from '../config/types.js';
+import type { ReleaseMigrationLedger } from '../shared/dto/project.js';
 import { releaseTreeDigest } from '../release/runtime-provenance.js';
 import { installedGraph } from '../release/installed-graph.js';
 import { resolveInstalledDependency } from '../release/package-resolution.js';
@@ -93,6 +94,7 @@ export async function inspectMigrationDependencies(plan: LocalMigrationPlan, sdk
 
 /** No retries after execution: a missing response can already have committed. */
 export async function executeMigrationPlan(plan: LocalMigrationPlan, options: {
+  ledgers?: ReleaseMigrationLedger[];
   inspect(): Promise<LocalMigrationPlan>;
   beforeExecution?(): void;
   output?(target: LocalMigrationPlan[number]['target'], stdout: string): void;
@@ -109,18 +111,45 @@ export async function executeMigrationPlan(plan: LocalMigrationPlan, options: {
       throw new Error(`Migration config refused for ${target.service}/${target.database} (${target.app}); no migrations executed`, { cause: error });
     }
   }
-  for (const { target, env, database } of plan) {
+  // Check every ledger before the first up, including databases with no pending work.
+  const ready = async (database: LocalMigrationPlan[number]['database']) => {
     await verify();
     await waitForPostgres(database.host, database.port, database.user, database.password, 180_000, database.connectionString);
     await verify();
+  };
+  const { ledgers } = options;
+  if (ledgers) {
+    if (ledgers.length !== plan.length) throw Error('Incomplete release migration ledger');
+    for (const [index, { target, env, database }] of plan.entries()) {
+      const ledger = ledgers[index];
+      if (!ledger || target.mode !== 'config' || !target.sealed || ledger.service !== target.service ||
+          ledger.app !== target.app || ledger.database !== target.database || ledger.program !== target.release)
+        throw Error('Release migration ledger does not match the sealed plan');
+      await ready(database);
+      await executeLocalMigration(target, env, { ledger, verifyOnly: true });
+    }
+  }
+  for (const [index, { target, env, database }] of plan.entries()) {
+    await ready(database);
     options.beforeExecution?.();
     let result: Awaited<ReturnType<typeof executeLocalMigration>>;
-    try { result = await executeLocalMigration(target, env); }
-    catch (error) {
+    try {
+      result = ledgers ? await executeLocalMigration(target, env, { ledger: ledgers[index]! }) : await executeLocalMigration(target, env);
+    } catch (error) {
       const diagnostic = redactDiagnosticText(error instanceof Error ? error.message : String(error));
       options.failed?.(target, diagnostic);
       throw new Error(`Migration ${target.service}/${target.database} (${target.app}); stack startup refused: ${diagnostic}. Inspect the migration ledger before retrying.`, { cause: error });
     }
     options.output?.(target, result.stdout);
+  }
+  // A later write to a shared database can invalidate an earlier history.
+  // Verify that history again, without ever issuing a second up.
+  if (ledgers) for (const [index, { target, env, database }] of plan.entries()) {
+    const ledger = ledgers[index]!;
+    if (!ledgers.slice(index + 1).some(next => next.service === ledger.service &&
+        next.database === ledger.database && next.pending.length)) continue;
+    await ready(database);
+    await executeLocalMigration(target, env, { verifyOnly: true,
+      ledger: { ...ledger, executed: [...ledger.executed, ...ledger.pending], pending: [] } });
   }
 }

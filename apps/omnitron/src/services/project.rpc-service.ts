@@ -1,4 +1,5 @@
 import { assertOperationId } from '@xec-sh/core';
+import { isDeepStrictEqual } from 'node:util';
 import { publicStack } from '../project/public-stack.js';
 import type { TopologyScope, TopologySpec } from '../shared/dto/topology.js';
 import { publicStackName, type ConfigurationImport } from '../project/configuration-catalog.js';
@@ -19,8 +20,10 @@ import { Errors } from '@omnitron-dev/titan/errors';
 import { VIEWER_ROLES, OPERATOR_ROLES, ADMIN_ROLES } from '../shared/roles.js';
 import { isCheckoutGatewayRequest, isDeploymentRecoveryInput, matchesCheckoutGatewayReport } from '../shared/dto/project.js';
 import { gatewayLuaModule } from '../infrastructure/gateway-lua-pair.js';
+import { isReleaseId } from '../release/load.js';
+import { validateReleaseLedgers } from '../project/release-ledger.js';
 import type { ProjectService } from './project.service.js';
-import type { IProjectRpcService } from '../shared/dto/services.js';
+import type { IProjectRpcService, ReleaseMigrationSelection } from '../shared/dto/services.js';
 import type { DeployProgressRecord } from './remote-deployer.service.js';
 import type {
   CheckReleaseRequest,
@@ -29,6 +32,7 @@ import type {
   PlanRecoveryQualificationRequest,
   ReviewedReleaseRequest,
   RuntimeStackScope,
+  StackMigrationRequest,
   IProjectInfo,
   ProjectStarterNeeds,
   IStackInfo,
@@ -64,6 +68,17 @@ function checkRecoveryOptions(data: RuntimeStackScope & { recovery?: unknown; pr
   if (Object.keys(data).some(key => !['project', 'stack', 'release', 'recovery', ...allowed].includes(key)) ||
       (data.prepare !== false && data.prepare !== undefined))
     throw Errors.badRequest('Recovery selection belongs to the reviewed deployment of an immutable release');
+}
+
+function migrationLedgers(data: ReleaseMigrationSelection) {
+  if (!isReleaseId(data?.release)) throw Errors.badRequest('A valid prepared release ID is required');
+  if ('ledger' in data) throw Errors.badRequest('Send the reviewed migration ledgers without a local file path');
+  let ledgers: ReleaseMigrationSelection['ledgers'];
+  try { ledgers = validateReleaseLedgers(data.ledgers); }
+  catch { throw Errors.badRequest('Invalid or incomplete release migration ledgers'); }
+  if (data.app !== undefined && ledgers.some(entry => entry.app !== data.app))
+    throw Errors.badRequest('Migration ledgers must match the selected application');
+  return ledgers;
 }
 
 @Service({ name: 'OmnitronProject' })
@@ -438,19 +453,42 @@ export class ProjectRpcService {
 
   @Public({ auth: { roles: ADMIN_ROLES } })
   async reviewStackMigrations(data: { project: string; stack: string; app?: string }) {
+    if ('release' in data || 'ledgers' in data || 'ledger' in data) throw Errors.badRequest('Use reviewReleaseMigrations for a prepared release');
     const scope = await this.projectService.resolveProjectStack(data, { readOnly: true });
     const report = await this.projectService.reviewStackMigrations(scope);
     return { ...report, project: data.project, stack: data.stack };
   }
 
   @Public({ auth: { roles: ADMIN_ROLES } })
-  async migrateStack(data: import('../shared/dto/project.js').StackMigrationRequest) {
+  async migrateStack(data: Omit<StackMigrationRequest, 'release' | 'ledgers'>) {
+    if ('release' in data || 'ledgers' in data || 'ledger' in data) throw Errors.badRequest('Use migrateRelease for a prepared release');
     const scope = await this.projectService.resolveProjectStack(data, { readOnly: true });
     return this.projectService.migrateStack(scope);
   }
 
+  // Distinct methods prevent an older controller silently ignoring the candidate
+  // and executing the selected release's migrations instead.
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async reviewReleaseMigrations(data: ReleaseMigrationSelection) {
+    const ledgers = migrationLedgers(data);
+    const scope = await this.projectService.resolveProjectStack({ project: data.project, stack: data.stack }, { readOnly: true });
+    const report = await this.projectService.reviewStackMigrations({ ...data, ...scope, ledgers });
+    if (report.project !== scope.project || report.stack !== scope.stack || report.app !== data.app ||
+        report.release?.id !== data.release || !isDeepStrictEqual(report.release.ledgers, ledgers))
+      throw Error('The migration owner did not confirm the requested release, scope and ledgers');
+    return { ...report, project: data.project, stack: data.stack };
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async migrateRelease(data: StackMigrationRequest & ReleaseMigrationSelection) {
+    const ledgers = migrationLedgers(data);
+    const scope = await this.projectService.resolveProjectStack({ project: data.project, stack: data.stack }, { readOnly: true });
+    return this.projectService.migrateStack({ ...data, ...scope, ledgers });
+  }
+
   @Public({ auth: { roles: ADMIN_ROLES } })
   async getStackMigration(data: { project: string; stack: string; operationId: string }) {
+    if ('release' in data || 'ledgers' in data || 'ledger' in data) throw Errors.badRequest('Migration status requires only the stack and operation ID');
     const scope = await this.projectService.resolveProjectStack(data, { readOnly: true });
     return this.projectService.getStackMigration(scope);
   }

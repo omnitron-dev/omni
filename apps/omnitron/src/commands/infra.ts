@@ -16,13 +16,23 @@
  */
 
 import os from 'node:os';
+import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
+import { open, lstat } from 'node:fs/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { assertStandaloneInfrastructure } from '../cluster/standalone-infrastructure.js';
+import { assertOperationId } from '@xec-sh/core';
 import { log, table, prism } from '@xec-sh/kit';
 import { ownedContainerId } from '../infrastructure/owned-container.js';
 import { loadEcosystemConfig } from '../config/loader.js';
 import { createDaemonClient, LONG_REQUEST_TIMEOUT } from '../daemon/daemon-client.js';
+import { isReleaseId } from '../release/load.js';
+import { validateReleaseLedgers } from '../project/release-ledger.js';
+import { parseStrict } from '../../data/operations/recovery-observations.js';
+import type { ReleaseMigrationSelection } from '../shared/dto/services.js';
 import { emitError, emitJson, isJsonMode } from './output.js';
-import type { IStackInfo } from '../shared/dto/project.js';
+import type { IStackInfo, RuntimeStackScope, StackMigrationReview, StackMigrationRequest } from '../shared/dto/project.js';
+import type { OperationReceipt } from '../shared/dto/execution-operations.js';
 import { InfrastructureService } from '../infrastructure/infrastructure.service.js';
 import { resolveInfrastructureDefinition } from '../infrastructure/infrastructure-definition.js';
 import type { ContainerState } from '../infrastructure/types.js';
@@ -597,7 +607,87 @@ export async function infraRedisCliCommand(options: { stack?: string; db?: strin
   ]);
 }
 
-export interface InfraMigrationOptions { dryRun?: boolean; stack?: string; review?: string; requestId?: string; status?: string }
+export interface InfraMigrationOptions { dryRun?: boolean; stack?: string; release?: string; ledger?: string; review?: string; requestId?: string; status?: string }
+
+const migrationDigest = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+
+async function readMigrationLedgers(file: string, app?: string) {
+  const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = await handle.stat({ bigint: true });
+    if (!before.isFile() || !before.size || before.size > 512n * 1024n)
+      throw Error('Expected a regular --ledger file up to 512 KiB');
+    const contents = Buffer.alloc(Number(before.size));
+    let offset = 0;
+    while (offset < contents.length) {
+      const { bytesRead } = await handle.read(contents, offset, contents.length - offset, null);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    const after = await lstat(file, { bigint: true });
+    if (offset !== contents.length || after.dev !== before.dev || after.ino !== before.ino ||
+        after.ctimeNs !== before.ctimeNs || after.size !== before.size)
+      throw Error('The --ledger file changed while being read');
+    let parsed: unknown;
+    try { parsed = parseStrict(contents); }
+    catch { throw Error('Expected strict UTF-8 JSON without duplicate keys in --ledger'); }
+    const ledgers = validateReleaseLedgers(parsed);
+    if (app !== undefined && ledgers.some(item => item.app !== app))
+      throw Error('The --ledger entries must match the selected application');
+    return ledgers;
+  } finally { await handle.close(); }
+}
+
+function confirmReleaseReview(review: StackMigrationReview, request: ReleaseMigrationSelection) {
+  const candidate = review?.release, selected = candidate?.selected;
+  if (candidate?.id !== request.release || review.protocol !== 1 || review.project !== request.project ||
+      review.stack !== request.stack || review.app !== request.app || !migrationDigest(candidate.manifestSha256) ||
+      typeof candidate.commit !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(candidate.commit) ||
+      !selected || !isReleaseId(selected.id) || selected.id === candidate.id ||
+      !migrationDigest(selected.manifestSha256) || selected.manifestSha256 === candidate.manifestSha256 ||
+      !Number.isSafeInteger(selected.revision) || selected.revision < 1 ||
+      typeof review.stopped !== 'boolean' || (review.stopped ? !migrationDigest(review.digest) : review.digest !== null) ||
+      !isDeepStrictEqual(candidate.ledgers, request.ledgers) || !Array.isArray(candidate.programs) ||
+      !Array.isArray(review.targets) || review.targets.length !== request.ledgers.length || candidate.programs.length !== review.targets.length)
+    throw Error('The controller did not confirm the requested migration release and selected stack bindings');
+  for (const [index, ledger] of request.ledgers.entries()) {
+    const target = review.targets[index], program = candidate.programs[index];
+    if (!target || target.mode !== 'config' || target.app !== ledger.app || target.service !== ledger.service ||
+        target.database !== ledger.database || !migrationDigest(target.sourceSha256) ||
+        target.program !== ledger.program || !program || program.program !== target.program ||
+        program.app !== ledger.app || program.service !== ledger.service || program.database !== ledger.database ||
+        !isReleaseId(program.producerRelease) || typeof program.producerCommit !== 'string' ||
+        !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(program.producerCommit) ||
+        !migrationDigest(program.programSha256) || !migrationDigest(program.sourceHistorySha256) ||
+        !Array.isArray(program.addedFiles) || !program.addedFiles.every(file =>
+          typeof file?.path === 'string' && file.path.length > 0 && migrationDigest(file.sha256)))
+      throw Error('The controller did not confirm the migration program for each reviewed ledger');
+  }
+}
+
+function confirmReleaseReceipt(receipt: OperationReceipt, request: StackMigrationRequest & ReleaseMigrationSelection, scope: RuntimeStackScope) {
+  const resources = Array.isArray(receipt?.resources) ? receipt.resources : [];
+  const stack = resources.filter(item => item?.kind === 'stack-migration');
+  const release = resources.filter(item => item?.kind === 'migration-release');
+  const ledger = resources.filter(item => item?.kind === 'migration-ledger');
+  // The journal binds the optional app and the ordered, canonical input, including every releaseConfig.
+  const ledgerDigest = createHash('sha256').update(JSON.stringify([request.app, request.ledgers])).digest('hex');
+  const databases = resources.filter(item => item?.kind === 'database');
+  const expected = new Set(request.ledgers.map(item => item.database));
+  const owned = (item: OperationReceipt['resources'][number]) => item.project === scope.project && item.stack === scope.stack;
+  if (receipt?.protocol !== 1 || receipt.kind !== 'migration' || receipt.id !== request.operationId.toLowerCase() ||
+      receipt.inputDigest !== request.review || !Number.isSafeInteger(receipt.revision) || receipt.revision < 1 ||
+      !['prepared', 'running', 'cancelling', 'unknown', 'succeeded', 'failed', 'cancelled'].includes(receipt.state) ||
+      typeof receipt.createdAt !== 'string' || !Number.isFinite(Date.parse(receipt.createdAt)) ||
+      typeof receipt.updatedAt !== 'string' || !Number.isFinite(Date.parse(receipt.updatedAt)) ||
+      stack.length !== 1 || stack[0]?.name !== 'migrations' || release.length !== 1 || release[0]?.name !== request.release ||
+      ledger.length !== 1 || ledger[0]?.name !== ledgerDigest || !owned(ledger[0]) ||
+      !owned(stack[0]) || !owned(release[0]) || databases.length !== expected.size ||
+      !databases.every(item => owned(item) && expected.delete(item.name)) ||
+      resources.some(item => !item || item.kind === 'preserved-migration' ||
+        ((item.project !== undefined || item.stack !== undefined) && !owned(item))))
+    throw Error(`Unconfirmed release migration receipt. Inspect --status ${request.operationId} on the same stack before continuing`);
+}
 
 async function registeredMigrationScope(service: import('../shared/dto/services.js').IProjectRpcService, value: string) {
   if (value.includes('/')) {
@@ -627,25 +717,54 @@ async function registeredMigrationScope(service: import('../shared/dto/services.
 }
 
 export async function infraMigrateCommand(app?: string, options: InfraMigrationOptions = {}): Promise<void> {
+  const { release, ledger } = options;
+  if ((release !== undefined || ledger !== undefined) &&
+      (!options.stack || options.status !== undefined || !release || !isReleaseId(release) || !ledger))
+    throw Error('Use --release and --ledger together on a registered --stack without --status');
   if (options.stack) {
     if (options.dryRun && (options.review || options.requestId || options.status) || options.status && (options.review || options.requestId || app))
       throw Error('Choose migration review, execution, or operation status');
     if (!options.dryRun && !options.status && (!options.review || !options.requestId))
       throw Error('Inspect --dry-run, then use its --review digest and a new --request-id UUID');
+    if (release !== undefined && !options.dryRun) {
+      if (!migrationDigest(options.review)) throw Error('A prepared release requires the exact --review digest');
+      assertOperationId(options.requestId);
+    }
+    const source = release === undefined ? undefined : { release, ledgers: await readMigrationLedgers(ledger!, app) };
     const client = createDaemonClient(undefined, LONG_REQUEST_TIMEOUT);
     try {
       const service = await client.service<import('../shared/dto/services.js').IProjectRpcService>('OmnitronProject');
       const scope = await registeredMigrationScope(service, options.stack);
+      const selection = { ...scope, ...(app !== undefined && { app }) };
       if (options.status) {
         const receipt = await service.getStackMigration({ ...scope, operationId: options.status });
         if (!receipt) throw Error('Migration operation not found in this stack');
         if (!emitJson(receipt)) log.info(JSON.stringify(receipt, null, 2));
         if (receipt.state !== 'succeeded') process.exitCode = 1;
       } else if (options.dryRun) {
-        const review = await service.reviewStackMigrations({ ...scope, ...(app && { app }) });
+        if (source && typeof service.reviewReleaseMigrations !== 'function')
+          throw Error('This controller cannot review migrations from a prepared release');
+        const review = source ? await service.reviewReleaseMigrations({ ...selection, ...source })
+          : await service.reviewStackMigrations(selection);
+        if (source) confirmReleaseReview(review, { ...selection, ...source });
         if (!emitJson(review)) log.info(JSON.stringify(review, null, 2));
       } else {
-        const receipt = await service.migrateStack({ ...scope, ...(app && { app }), review: options.review!, operationId: options.requestId! });
+        if (source && typeof service.migrateRelease !== 'function')
+          throw Error('This controller cannot execute migrations from a prepared release');
+        const request = { ...selection, review: options.review!, operationId: options.requestId! };
+        let receipt: OperationReceipt;
+        if (!source) receipt = await service.migrateStack(request);
+        else {
+          // Imported stacks retain their original journal namespace. Resolve it
+          // before dispatch, even when all applications have already stopped.
+          const stack = await service.getStack(scope), runtime = stack?.runtimeScope;
+          if (stack?.type !== 'local' || stack.name !== scope.stack || !runtime ||
+              typeof runtime.project !== 'string' || !runtime.project || typeof runtime.stack !== 'string' || !runtime.stack)
+            throw Error('Cannot confirm the local migration stack identity');
+          const candidate = { ...request, ...source };
+          receipt = await service.migrateRelease(candidate);
+          confirmReleaseReceipt(receipt, candidate, runtime);
+        }
         if (!emitJson(receipt)) log.info(JSON.stringify(receipt, null, 2));
         if (receipt.state !== 'succeeded') process.exitCode = 1;
       }

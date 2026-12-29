@@ -2,7 +2,7 @@ import 'reflect-metadata';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { syncBuiltinESMExports } from 'node:module';
@@ -18,15 +18,18 @@ import { recoveryState, RecoveryState } from '../../src/daemon/recovery-state.js
 import { OperationJournal, assertOperationJournalCompatibility } from '../../src/execution/operation-journal.js';
 import { observeRetiredDockerBackup } from '../../src/execution/retired-docker-backup.js';
 import { StackMigrations } from '../../src/project/stack-migrations.js';
+import { retainedDatabaseBinding } from '../../src/project/retained-database-backup.js';
 import * as provenance from '../../src/release/runtime-provenance.js';
 import * as installation from '../../src/release/local-installation.js';
 import * as releases from '../../src/release/load.js';
+import { targetRuntime } from '../../src/release/target-runtime.js';
+import { assertMigrationRuntime } from '../../src/project/release-migration.js';
 import { inspectMigrationDependencies } from '../../src/services/migration-execution.js';
 import { migrationWorkspaceBindings } from '../../src/services/migration-workspace-bindings.js';
 import { normalizeInfraConfig } from '../../src/infrastructure/config-normalizer.js';
 import { createDefaultRegistry } from '../../src/infrastructure/presets/index.js';
 import { BackupService } from '../../src/services/backup.service.js';
-import type { StackMigrationRequest } from '../../src/shared/dto/project.js';
+import type { ReleaseMigrationLedger, StackMigrationRequest } from '../../src/shared/dto/project.js';
 const { sql, readiness, native, preserved } = vi.hoisted(() => ({ sql: vi.fn(), readiness: vi.fn(), native: vi.fn(), preserved: vi.fn() }));
 vi.mock('../../src/services/migration-process.js', () => ({ executeLocalMigration: sql }));
 vi.mock('../../src/execution/retired-docker-backup.js', () => ({ observeRetiredDockerBackup: vi.fn() }));
@@ -255,6 +258,329 @@ it('reviews the selected sealed migration and its read-only artifact mount after
   }
   expect(preserved).toHaveBeenCalledOnce();
   expect(sql).not.toHaveBeenCalled(); expect(readiness).not.toHaveBeenCalled();
+});
+it('rejects a candidate when the application owner and migration worker use different Node binaries', async () => {
+  await expect(assertMigrationRuntime({ ...await targetRuntime(), executableSha256: 'f'.repeat(64) }))
+    .rejects.toThrow(/executableSha256/);
+});
+function candidateLedger(app: string, program = 'dist/database/config.js'): ReleaseMigrationLedger {
+  const row = (name: string) => ({ name, checksum: createHash('sha256').update(app + '/' + program + '/' + name).digest('hex') });
+  return { app, service: 'postgres', database: app, program, executed: [row('001_initial')], pending: [row('002_add_index')] };
+}
+const candidateScope = { ...scope, app: 'api', release: 'candidate', ledgers: [candidateLedger('api')] };
+const workerTarget = targetRuntime();
+async function candidateFixture(mode: 'single' | 'two-databases' | 'two-programs' = 'single') {
+  const f = await fixture(), manager = new StackInfrastructureManager(createNullLogger());
+  const owner = await f.internals.orchestrator.getExecutionOwnerRuntime();
+  const target = await workerTarget;
+  f.internals.orchestrator.getExecutionOwnerRuntime = async () => ({ ...owner, target });
+  f.internals.infraManager = manager;
+  const stack = f.config.stacks.dev;
+  Object.assign(stack.infrastructure.postgres, { port: 25432, user: 'fixture-user', password: 'fixture-password' });
+  const apps = mode === 'two-databases' ? ['api', 'audit'] : ['api'];
+  const databases = stack.infrastructure.postgres.databases;
+  const declarations: Array<{ app: string; config: string; releaseConfig: string }> = [databases.api.migrate];
+  if (mode === 'two-databases') {
+    databases.audit = { migrate: { ...databases.api.migrate, app: 'audit' } };
+    f.config.apps.push({ name: 'audit', cwd: 'apps/audit', bootstrap: 'src/bootstrap.ts' });
+  }
+  if (mode === 'two-programs') {
+    declarations.push({ app: 'api', config: 'src/database/secondary.ts', releaseConfig: 'dist/database/secondary.js' });
+    databases.api.migrate = declarations;
+    await fs.writeFile(path.join(f.cwd, 'src/database/secondary.ts'), 'throw Error("secondary must not execute")');
+  }
+  const frameworkCommit = 'c'.repeat(40);
+  const sha = (value: string) => createHash('sha256').update(value).digest('hex');
+  async function sealed(id: string, commit: string, migrations: Record<string, string>) {
+    const contents = (file: string) => 'throw Error("must not execute ' + id + '/' + file + '")';
+    const migrationPrograms = await Promise.all(declarations.map(async ({ config: source, releaseConfig: release }) => ({
+      mode: 'config' as const, source, sourceBlob: sha(source).slice(0, 40),
+      sourceSha256: sha(await fs.readFile(path.join(f.cwd, source), 'utf8')), release, releaseSha256: sha(contents(release)),
+    })));
+    const manifest = { id, project: { repo: 'https://example.invalid/app.git', commit },
+      omni: { repo: 'https://example.invalid/framework.git', commit: frameworkCommit },
+      migrations: Object.fromEntries(apps.flatMap(app => Object.entries(migrations).map(([file, value]) => [`apps/${app}/${file}`, value]))),
+      artifacts: apps.map(app => ({ app, version: '1', bytes: 1, sha256: sha('archive-' + id + '-' + app), packageSource: {
+        directory: 'apps/' + app, manifestBlob: 'a'.repeat(40), migrations: { ...migrations }, migrationPrograms,
+      } })), gates: [], builtWith: { omnitron: 'fixture', packages: [] }, builtAt: '', builtBy: 'fixture' };
+    const manifestSha256 = sha(JSON.stringify(manifest));
+    const entries = [];
+    for (const { app, sha256 } of manifest.artifacts) {
+      const cwd = path.join(f.root, 'installed-' + id, app);
+      await fs.cp(f.cwd, cwd, { recursive: true });
+      const bootstrap = path.join(cwd, 'src/bootstrap.ts');
+      f.internals.bootstrapMetadata.save(captureBootstrapMetadata(bootstrap, bootstrap, { omnitronConfig: { database: true } }));
+      for (const { release } of migrationPrograms) {
+        const script = path.join(cwd, release);
+        await fs.mkdir(path.dirname(script), { recursive: true });
+        await fs.writeFile(script, contents(release));
+      }
+      await fs.writeFile(path.join(cwd, '.omnitron-release.json'), JSON.stringify({
+        version: 1, root: cwd, treeSha256: sha256, installedFrameworkCommit: frameworkCommit,
+        origin: { releaseId: id, manifestSha256, app, artifactSha256: sha256, artifactBytes: 1, frameworkCommit },
+        frameworkContentUnchanged: true, artifactPayloadUnchanged: true,
+      }), { mode: 0o600 });
+      entries.push({ name: app, cwd, bootstrap, releaseRoot: cwd });
+    }
+    const cwd = entries[0]!.cwd;
+    return { cwd, script: path.join(cwd, migrationPrograms[0]!.release), entries,
+      release: { id, manifestSha256, root: path.join(f.root, id), manifest, files: [], staticsDir: null } };
+  }
+  const history: Record<string, string> = { 'src/database/migrations/001.ts': sha('first') };
+  if (mode === 'two-programs') history['src/secondary/migrations/001.ts'] = sha('independent first');
+  const selected = await sealed('selected', 'a'.repeat(40), history);
+  const candidate = await sealed(candidateScope.release, 'b'.repeat(40), { ...history, 'src/database/migrations/002.ts': sha('second') });
+  const selection = f.internals.localSelection(scope.project, scope.stack);
+  selection.select(0, { id: selected.release.id, manifestSha256: selected.release.manifestSha256 });
+  const prior = selection.read();
+  const lookup = (id: string) => {
+    const match = [selected, candidate].find(value => value.release.id === id);
+    if (!match) throw Error('Unexpected release ' + id);
+    return match;
+  };
+  f.internals.releaseStore = async () => f.root;
+  f.internals.admitRelease = vi.fn(async (_project: string, _stack: string, _definition: unknown, _config: unknown, id: string) => lookup(id).release);
+  vi.spyOn(releases, 'loadRelease').mockImplementation(async id => lookup(id).release);
+  vi.spyOn(installation, 'inspectLocalReleasePayloads').mockResolvedValue(new Map());
+  const installed = vi.spyOn(installation, 'inspectLocalReleaseInstallation').mockImplementation(async (release, _stack, requested) =>
+    lookup(release.id).entries.filter(entry => requested.some(item => item.name === entry.name)));
+  const definitions = f.internals.preservationDefinitions(scope.project, scope.stack, selected.entries);
+  const definition = await manager.planStackDefinition(scope.project, scope.stack, stack, stack.infrastructure, definitions, f.root);
+  const stopKey = 'stack:example/dev:last-stop', stop = f.store.kvGetSync<{ id: string }>(stopKey)!;
+  const binding = retainedDatabaseBinding(scope, stop.id, f.execution.revision, f.internals.registry.get(scope.project), definition, f.observation.containers);
+  expect(binding?.names).toEqual(apps);
+  f.store.kvSetSync(stopKey, { ...stop, nodes: [], retainedDatabaseSha256: binding!.digest });
+  preserved.mockResolvedValue({ ...f.observation, scope });
+  return { ...f, manager, selected, candidate, selection, prior, installed };
+}
+it('checks the prepared candidate migration online without issuing an executable review', async () => {
+  const f = await candidateFixture();
+  f.execution.phase = 'running'; f.app.status = 'online';
+  const before = recoveryState.token();
+  const online = await f.service.reviewStackMigrations(candidateScope);
+  expect(online).toMatchObject({ stopped: false, digest: null, release: { id: 'candidate', selected: { id: 'selected' } },
+    targets: [{ app: 'api', mode: 'config', program: 'dist/database/config.js' }] });
+  expect(f.internals.admitRelease).toHaveBeenCalledWith(scope.project, scope.stack, expect.anything(), f.config, 'candidate', 'check');
+  expect(f.installed.mock.calls.every(call => call[3]?.prepare === false)).toBe(true);
+  expect(f.selection.read()).toEqual(f.prior);
+  expect(recoveryState.token()).toBe(before);
+  expect(sql).not.toHaveBeenCalled(); expect(readiness).not.toHaveBeenCalled();
+});
+it('reviews and runs the prepared candidate migration against the selected release database without switching releases', async () => {
+  const f = await candidateFixture();
+  const current = await f.service.reviewStackMigrations({ ...scope, app: 'api' });
+  const review = await f.service.reviewStackMigrations(candidateScope);
+  expect(review).toMatchObject({ stopped: true, release: {
+    id: 'candidate', manifestSha256: f.candidate.release.manifestSha256, commit: f.candidate.release.manifest.project.commit,
+    selected: { ...f.prior.release, revision: f.prior.revision }, ledgers: candidateScope.ledgers,
+  }, targets: [{ app: 'api', mode: 'config', database: 'api', program: 'dist/database/config.js' }] });
+  expect(review.digest).toMatch(/^[a-f0-9]{64}$/);
+  expect(review.digest).not.toBe(current.digest);
+  const sha = (raw: string) => createHash('sha256').update(raw).digest('hex');
+  const sourceFiles = [{ path: 'src/database/migrations/001.ts', sha256: sha('first') },
+    { path: 'src/database/migrations/002.ts', sha256: sha('second') }];
+  expect(review.release?.programs).toEqual([{
+    app: 'api', database: 'api', service: 'postgres', program: 'dist/database/config.js', producerRelease: 'candidate',
+    producerCommit: f.candidate.release.manifest.project.commit, programSha256: sha(await fs.readFile(f.candidate.script, 'utf8')),
+    sourceHistorySha256: sha(JSON.stringify(sourceFiles)), addedFiles: [sourceFiles[1]],
+  }]);
+  expect(f.installed.mock.calls.some(([release, , , options]) => release.id === 'candidate' &&
+    options?.requiredFiles?.['api']?.includes('dist/database/config.js'))).toBe(true);
+  expect(sql).not.toHaveBeenCalled(); expect(readiness).not.toHaveBeenCalled();
+  const input = { ...candidateScope, review: review.digest!, operationId: randomUUID() };
+  await expect(f.service.migrateStack({ ...input, review: current.digest! })).rejects.toThrow(/review changed/);
+  expect(sql).not.toHaveBeenCalled();
+  const receipt = await f.service.migrateStack(input);
+  expect(receipt.state).toBe('succeeded');
+  expect(await f.service.migrateStack(input)).toEqual(receipt);
+  expect(sql.mock.calls.map(call => call[2])).toEqual([
+    { validate: true }, { ledger: candidateScope.ledgers[0], verifyOnly: true }, { ledger: candidateScope.ledgers[0] },
+  ]);
+  expect(readiness.mock.invocationCallOrder[0]).toBeLessThan(sql.mock.invocationCallOrder[1]!);
+  for (const [target, env] of sql.mock.calls) {
+    expect(target).toMatchObject({ sealed: true, mode: 'config', cwd: f.candidate.cwd, script: f.candidate.script });
+    expect(env.DATABASE_URL).toBe('postgres://fixture-user:fixture-password@127.0.0.1:25432/api');
+  }
+  expect(f.installed.mock.calls.every(call => call[3]?.prepare === false)).toBe(true);
+  expect(f.manager.listInstances()).toEqual([]);
+  expect(f.selection.read()).toEqual(f.prior);
+});
+it('rejects absent and misbound prepared candidate migration ledgers before issuing a review', async () => {
+  const f = await candidateFixture();
+  const selection = { ...scope, app: 'api', release: candidateScope.release };
+  await expect(f.service.reviewStackMigrations(selection)).rejects.toThrow(/ledger/i);
+  for (const field of ['app', 'service', 'database', 'program'] as const) {
+    const ledger = candidateLedger('api');
+    ledger[field] = field === 'program' ? 'dist/database/other.js' : 'other';
+    await expect(f.service.reviewStackMigrations({ ...selection, ledgers: [ledger] })).rejects.toThrow(/ledger/i);
+  }
+  await expect(f.service.reviewStackMigrations({ ...scope, ledgers: candidateScope.ledgers })).rejects.toThrow(/ledger/i);
+  expect(sql).not.toHaveBeenCalled(); expect(readiness).not.toHaveBeenCalled();
+  expect(f.selection.read()).toEqual(f.prior);
+});
+it('binds the prepared candidate migration digest to the executed and pending ledger checksums', async () => {
+  const f = await candidateFixture();
+  const review = await f.service.reviewStackMigrations(candidateScope);
+  expect(review.release?.ledgers).toEqual([candidateLedger('api')]);
+  for (const phase of ['executed', 'pending'] as const) {
+    const changed = structuredClone(candidateScope);
+    changed.ledgers[0]![phase][0]!.checksum = 'e'.repeat(64);
+    expect((await f.service.reviewStackMigrations(changed)).digest).not.toBe(review.digest);
+    const input = { ...changed, review: review.digest!, operationId: randomUUID() };
+    await expect(f.service.migrateStack(input)).rejects.toThrow(/review changed/);
+    expect(f.service.getStackMigration(input)).toBeNull();
+  }
+  expect(sql).not.toHaveBeenCalled(); expect(readiness).not.toHaveBeenCalled();
+});
+it('keeps two prepared candidate migration ledgers for the same application and database distinct by program', async () => {
+  const f = await candidateFixture('two-programs');
+  const first = candidateLedger('api'), second = candidateLedger('api', 'dist/database/secondary.js');
+  second.pending = [];
+  expect(first.executed[0]!.name).toBe(second.executed[0]!.name);
+  expect(first.executed[0]!.checksum).not.toBe(second.executed[0]!.checksum);
+  await expect(f.service.reviewStackMigrations({ ...candidateScope, ledgers: [first, { ...second, program: first.program }] }))
+    .rejects.toThrow(/ledger/i);
+  await expect(f.service.reviewStackMigrations({ ...candidateScope, ledgers: [second, first] }))
+    .rejects.toThrow(/declaration order/);
+  const selection = { ...candidateScope, ledgers: [first, second] };
+  const review = await f.service.reviewStackMigrations(selection);
+  const programs = [first.program, second.program];
+  expect(review.release?.ledgers).toEqual(selection.ledgers);
+  expect(review.release?.programs.map(item => item.program)).toEqual(programs);
+  expect(review.targets.map(target => target.program)).toEqual(programs);
+  expect(f.installed.mock.calls.filter(([release]) => release.id === 'candidate')
+    .map(call => call[3]?.requiredFiles?.['api'])).toContainEqual(programs);
+  expect(sql).not.toHaveBeenCalled(); expect(readiness).not.toHaveBeenCalled();
+  const input = { ...selection, review: review.digest!, operationId: randomUUID() };
+  const receipt = await f.service.migrateStack(input);
+  expect(receipt.state).toBe('succeeded');
+  expect(await f.service.migrateStack(input)).toEqual(receipt);
+  expect(sql.mock.calls.map(([target, , options]) => [target.release, options])).toEqual([
+    [first.program, { validate: true }], [second.program, { validate: true }],
+    [first.program, { verifyOnly: true, ledger: first }], [second.program, { verifyOnly: true, ledger: second }],
+    [first.program, { ledger: first }], [second.program, { ledger: second }],
+  ]);
+  for (const [target] of sql.mock.calls)
+    expect(target).toMatchObject({ app: 'api', database: 'api', cwd: f.candidate.cwd, script: path.join(f.candidate.cwd, target.release) });
+  expect(f.selection.read()).toEqual(f.prior);
+});
+it('retains the unknown fence if a later write invalidates an earlier history in the same database', async () => {
+  const f = await candidateFixture('two-programs');
+  const first = candidateLedger('api'), second = candidateLedger('api', 'dist/database/secondary.js');
+  const selection = { ...candidateScope, ledgers: [first, second] };
+  const review = await f.service.reviewStackMigrations(selection);
+  const input = { ...selection, review: review.digest!, operationId: randomUUID() };
+  sql.mockImplementation(async (_target, _env, options) => {
+    if (options.verifyOnly && options.ledger.program === first.program && !options.ledger.pending.length)
+      throw Error('Earlier history changed');
+    return { stdout: '', stderr: '' };
+  });
+  const receipt = await f.service.migrateStack(input);
+  expect(receipt).toMatchObject({ state: 'unknown', code: 'MIGRATION_OUTCOME_UNCONFIRMED' });
+  expect(await f.service.migrateStack(input)).toEqual(receipt);
+  expect(sql).toHaveBeenCalledTimes(7);
+  expect(sql.mock.calls.at(-1)?.[2]).toEqual({ verifyOnly: true,
+    ledger: { ...first, executed: [...first.executed, ...first.pending], pending: [] } });
+});
+it('verifies every prepared candidate migration ledger before any up and stops at a mismatch on the second database', async () => {
+  const f = await candidateFixture('two-databases');
+  const ledgers = [candidateLedger('api'), candidateLedger('audit')];
+  const selection = { ...scope, release: candidateScope.release };
+  for (const invalid of [ledgers.slice(0, 1), [...ledgers].reverse()])
+    await expect(f.service.reviewStackMigrations({ ...selection, ledgers: invalid })).rejects.toThrow(/declaration order/);
+  const review = await f.service.reviewStackMigrations({ ...selection, ledgers });
+  expect(review.release?.ledgers).toEqual(ledgers);
+  expect(review.targets.map(target => target.database)).toEqual(['api', 'audit']);
+  sql.mockImplementation(async (target, _env, options) => {
+    if (options?.verifyOnly && target.database === 'audit') throw Error('Unexpected executed checksum');
+    return { stdout: '', stderr: '' };
+  });
+  const input = { ...selection, ledgers, review: review.digest!, operationId: randomUUID() };
+  const receipt = await f.service.migrateStack(input);
+  expect(receipt).toMatchObject({ state: 'failed', code: 'MIGRATION_PREFLIGHT_FAILED' });
+  expect(await f.service.migrateStack(input)).toEqual(receipt);
+  expect(sql.mock.calls.map(([target, , options]) => [target.database, options])).toEqual([
+    ['api', { validate: true }], ['audit', { validate: true }],
+    ['api', { verifyOnly: true, ledger: ledgers[0] }], ['audit', { verifyOnly: true, ledger: ledgers[1] }],
+  ]);
+  expect(f.selection.read()).toEqual(f.prior);
+});
+it.each([true, false])('binds migration replay in both entry points to the original release selection (candidate: %s)', async useCandidate => {
+  const f = await candidateFixture();
+  const ordinary = { ...scope, app: 'api' };
+  const original = useCandidate ? candidateScope : ordinary;
+  const review = await f.service.reviewStackMigrations(original);
+  const identity = { review: review.digest!, operationId: randomUUID() };
+  const input = { ...original, ...identity };
+  const receipt = await f.service.migrateStack(input);
+  expect(receipt.state).toBe('succeeded');
+  expect(receipt.resources.filter(resource => resource.kind === 'migration-release')).toEqual(
+    useCandidate ? [{ kind: 'migration-release', name: candidateScope.release, ...scope }] : []);
+  const restarted = new StackMigrations(f.store);
+  const inspect = vi.fn(async () => { throw Error('A replay must not inspect the installation'); });
+  f.installed.mockClear();
+  f.internals.requireNoColdBatch.mockClear();
+  for (const replay of [
+    (request: StackMigrationRequest) => f.service.migrateStack(request),
+    (request: StackMigrationRequest) => restarted.execute(request, inspect, vi.fn(), vi.fn()),
+  ]) {
+    const swapped = useCandidate ? ordinary : candidateScope;
+    await expect(replay({ ...swapped, ...identity })).rejects.toThrow('another release selection');
+    await expect(replay({ ...input, release: 'other' })).rejects.toThrow('another release selection');
+    await expect(replay({ ...input, review: '0'.repeat(64) })).rejects.toThrow('another review');
+    if (useCandidate) {
+      await expect(replay({ ...input, ledgers: [candidateLedger('other')] })).rejects.toThrow('another ledger');
+      await expect(replay({ ...input, app: 'other' })).rejects.toThrow('another ledger');
+    }
+    expect(await replay(input)).toEqual(receipt);
+  }
+  expect(f.service.getStackMigration({ ...scope, operationId: identity.operationId })).toEqual(receipt);
+  expect(inspect).not.toHaveBeenCalled();
+  expect(f.installed).not.toHaveBeenCalled();
+  expect(f.internals.requireNoColdBatch).not.toHaveBeenCalled();
+  expect(sql).toHaveBeenCalledTimes(useCandidate ? 3 : 2);
+});
+it.each([
+  ['unavailable', /Prepared installation unavailable/],
+  ['checksum', /exact compiled migration program/],
+  ['history', /selected migration history/],
+  ['package history', /complete existing sources/],
+  ['unsealed', /same verified package/],
+  ['script', /same verified package/],
+  ['database', /PostgreSQL binding retained at stop/],
+] as const)('refuses a prepared candidate migration with invalid %s evidence before SQL', async (fault, reason) => {
+  const f = await candidateFixture();
+  const selection = structuredClone(candidateScope);
+  if (fault === 'unavailable') f.installed.mockImplementation(async release => {
+    if (release.id === 'candidate') throw Error('Prepared installation unavailable');
+    return f.selected.entries;
+  });
+  if (fault === 'checksum') await fs.appendFile(f.candidate.script, '\n// unexpected change');
+  const file = 'src/database/migrations/001.ts';
+  if (fault === 'history') f.candidate.release.manifest.migrations['apps/api/' + file] = 'f'.repeat(64);
+  if (fault === 'package history') f.candidate.release.manifest.artifacts[0]!.packageSource.migrations[file] = 'f'.repeat(64);
+  if (fault === 'unsealed') f.installed.mockImplementation(async release =>
+    release.id === 'candidate' ? [f.config.apps[0]] : f.selected.entries);
+  if (fault === 'script') {
+    f.config.stacks.dev.infrastructure.postgres.databases.api.migrate = true;
+    selection.ledgers = [candidateLedger('api', 'dist/database/migrate.js')];
+    await fs.copyFile(f.candidate.script, path.join(f.candidate.cwd, 'dist/database/migrate.js'));
+  }
+  if (fault === 'database') f.observation.containers[0]!.id = 'e'.repeat(64);
+  await expect(f.service.reviewStackMigrations(selection)).rejects.toThrow(reason);
+  expect(sql).not.toHaveBeenCalled(); expect(readiness).not.toHaveBeenCalled();
+  expect(f.selection.read()).toEqual(f.prior);
+});
+it('rechecks a prepared candidate migration after readiness and never falls back to the selected release', async () => {
+  const f = await candidateFixture();
+  const review = await f.service.reviewStackMigrations(candidateScope);
+  readiness.mockImplementation(async () => { await fs.appendFile(f.candidate.script, '\n// changed during readiness'); });
+  const receipt = await f.service.migrateStack({ ...candidateScope, review: review.digest!, operationId: randomUUID() });
+  expect(receipt).toMatchObject({ state: 'failed', code: 'MIGRATION_PREFLIGHT_FAILED' });
+  expect(sql).toHaveBeenCalledOnce();
+  expect(sql.mock.calls[0]?.[0].script).toBe(f.candidate.script);
+  expect(sql.mock.calls[0]?.[2]).toEqual({ validate: true });
+  expect(f.selection.read()).toEqual(f.prior);
 });
 it('migrates after a native owner restart with durable stop and no retained handles or infrastructure owners', async () => {
   const f = await fixture(), logger = createNullLogger();

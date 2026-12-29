@@ -403,6 +403,7 @@ jobs:
           }
           test -x "$TITAN_TEST_REDIS_BIN"
           run_checks packages/titan-scheduler titan-scheduler-redis test/scheduler-redis.spec.ts
+          run_checks packages/titan-ratelimit titan-ratelimit-redis test/ratelimit-redis.spec.ts
           run_checks packages/titan-database titan-pg17 \
             test/migration/cli-session.postgres.spec.ts \
             test/transaction/independent-retry.postgres.spec.ts

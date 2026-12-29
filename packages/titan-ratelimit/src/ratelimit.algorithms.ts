@@ -443,11 +443,8 @@ export class TokenBucketAlgorithm implements IRateLimitAlgorithm {
    * @param key - Rate limit key to reset
    */
   async reset(storage: IRateLimitStorage, key: string): Promise<void> {
-    const tokenKey = `${key}:tokens`;
-    const lastRefillKey = `${key}:lastRefill`;
-
-    await storage.delete(tokenKey);
-    await storage.delete(lastRefillKey);
+    // Both backends own one bucket at this key. Suffixes may identify other subjects.
+    await storage.delete(key);
   }
 }
 

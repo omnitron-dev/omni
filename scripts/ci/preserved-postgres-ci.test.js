@@ -60,7 +60,7 @@ test('the Unix-socket suite covers preserved integrations, Titan PostgreSQL spec
     return names.map(name => directory + '/' + name);
   });
   assert.deepEqual(files.sort(), [...cases, 'apps/omnitron/test/unit/registry-cli-graph.test.ts',
-    'packages/titan-scheduler/test/scheduler-redis.spec.ts'].sort());
+    'packages/titan-scheduler/test/scheduler-redis.spec.ts', 'packages/titan-ratelimit/test/ratelimit-redis.spec.ts'].sort());
   assert.match(verify.run, /node --test .*scripts\/ci\/recovery-probe\.test\.js/);
   assert.match(verify.run, /vitest run --maxWorkers=1 --no-cache/);
   assert.match(verify.run, /--reporter=json --outputFile="\$report" "\$@"/);

@@ -42,7 +42,7 @@ import { createNullLogger } from '@omnitron-dev/titan/types';
  * ```
  */
 export class MemoryRateLimitStorage implements IRateLimitStorage {
-  private readonly store = new Map<string, { value: number; expiresAt?: number }>();
+  private readonly store = new Map<string, { value: number; expiresAt?: number; lastRefill?: number }>();
   private readonly sortedSets = new Map<string, Map<string, number>>();
   private readonly cleanupInterval?: NodeJS.Timeout;
   private readonly maxKeys: number;
@@ -369,17 +369,12 @@ export class MemoryRateLimitStorage implements IRateLimitStorage {
     cost: number,
     ttl?: number
   ): Promise<{ allowed: boolean; tokens: number }> {
-    const tokenKey = `${key}:tokens`;
-    const tsKey = `${key}:ts`;
+    // Keep balance and timestamp together so reset, eviction and expiry are atomic.
     const realNow = Date.now();
-
-    const tokensEntry = this.store.get(tokenKey);
-    const tsEntry = this.store.get(tsKey);
-    const tokensValid = !!tokensEntry && !(tokensEntry.expiresAt !== undefined && tokensEntry.expiresAt < realNow);
-    const tsValid = !!tsEntry && !(tsEntry.expiresAt !== undefined && tsEntry.expiresAt < realNow);
-
-    const tokens = tokensValid ? tokensEntry!.value : capacity;
-    const lastRefill = tsValid ? tsEntry!.value : now;
+    const entry = this.store.get(key);
+    const bucket = entry?.expiresAt !== undefined && entry.expiresAt < realNow ? undefined : entry;
+    const tokens = bucket?.value ?? capacity;
+    const lastRefill = bucket?.lastRefill ?? now;
 
     const elapsed = Math.max(0, now - lastRefill);
     let balance = Math.min(capacity, tokens + (elapsed / windowMs) * refillRate);
@@ -391,8 +386,7 @@ export class MemoryRateLimitStorage implements IRateLimitStorage {
     }
 
     const expiresAt = ttl ? realNow + ttl : undefined;
-    this.store.set(tokenKey, { value: balance, expiresAt });
-    this.store.set(tsKey, { value: now, expiresAt });
+    this.store.set(key, { value: balance, lastRefill: now, expiresAt });
 
     if (this.store.size > this.maxKeys) {
       this.cleanup();
@@ -413,8 +407,7 @@ export class MemoryRateLimitStorage implements IRateLimitStorage {
    */
   async delete(key: string): Promise<void> {
     this.store.delete(key);
-    this.sortedSets.delete(key);
-    this.store.delete(`${key}:ttl`);
+    if (this.sortedSets.delete(key)) this.store.delete(`${key}:ttl`);
   }
 
   /**

@@ -86,6 +86,18 @@ describe('ratelimit algorithms', () => {
   });
 
   describe('TokenBucketAlgorithm', () => {
+    it('resets the whole bucket without deleting a different subject with a similar key', async () => {
+      const algo = new TokenBucketAlgorithm();
+      for (const key of ['k', 'k:tokens', 'k:ttl']) await algo.check(storage, key, 1, 60_000, true);
+      expect(await storage.ttl('k')).toBe(120_000);
+      await algo.reset(storage, 'k');
+      expect(await storage.ttl('k')).toBeNull();
+      expect((await algo.check(storage, 'k', 1, 60_000, false)).allowed).toBe(true);
+      for (const key of ['k:tokens', 'k:ttl']) {
+        expect((await algo.check(storage, key, 1, 60_000, false)).allowed).toBe(false);
+      }
+    });
+
     it('starts full, allows a burst up to capacity then denies', async () => {
       const algo = new TokenBucketAlgorithm();
       for (let i = 0; i < 10; i++) {

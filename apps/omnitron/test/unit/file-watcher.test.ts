@@ -34,7 +34,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { EventEmitter } from 'node:events';
+import { fileURLToPath } from 'node:url';
 import { FileWatcher } from '../../src/orchestrator/file-watcher.js';
+import { compileBootstrap } from '../../src/orchestrator/ts-compiler.js';
 import type { IEcosystemConfig, IEcosystemAppEntry } from '../../src/config/types.js';
 import type { OrchestratorService } from '../../src/orchestrator/orchestrator.service.js';
 
@@ -439,6 +441,24 @@ describe('FileWatcher', () => {
     await settle();
 
     expect(orchestrator.restartApp).toHaveBeenCalledWith('test-app');
+  });
+
+  it('ignores its own temporary bootstrap events but watches ordinary .mjs files', async () => {
+    const w = startWatcher();
+    const output = await compileBootstrap(path.join(srcDir, 'bootstrap.ts'));
+    const relative = path.relative(appDir, fileURLToPath(output.outputUrl));
+    try {
+      w.emit(relative, 'rename');
+      w.emit(relative);
+    } finally {
+      output.release();
+    }
+    w.emit(relative, 'rename');
+    await settle();
+    expect(restartMock()).not.toHaveBeenCalled();
+    w.emit('src/entry.omnitron-compiled.mjs');
+    await settle();
+    expect(restartMock()).toHaveBeenCalledExactlyOnceWith('test-app');
   });
 
   it('does not report a completed restart when the owner returns no confirmation', async () => {

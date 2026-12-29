@@ -418,14 +418,6 @@ export class FileWatcher {
           ? changedFiles.join(', ')
           : `${changedFiles.slice(0, 3).join(', ')} +${changedFiles.length - 3} more`;
 
-      // Clear bootstrap loader cache so daemon re-reads fresh topology
-      try {
-        const { clearCompileCache } = await import('./ts-compiler.js');
-        clearCompileCache();
-      } catch {
-        // ts-compiler not available — non-critical
-      }
-
       if (app.entry !== observedEntry || app.observationRevision !== observedRevision) return;
       // Initial starts have no subscription. Retained subscriptions during an
       // internal restart feed the owner's coalescer, including its stop phase.

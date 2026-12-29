@@ -24,6 +24,8 @@ export interface FreshModuleReadOptions {
   args: string[];
   timeoutMs: number;
   label: string;
+  /** Bind reader-specific IPC before the child can request resources. */
+  onChild?: (child: ChildProcess) => void;
   typescript?: boolean;
   env?: NodeJS.ProcessEnv;
   isolated?: IsolatedModuleReader;
@@ -247,6 +249,7 @@ export function readInFreshProcess(options: FreshModuleReadOptions): Promise<unk
       timedOut = true;
       child.kill('SIGKILL');
     }, timeoutMs));
+    options.onChild?.(child);
   });
 }
 

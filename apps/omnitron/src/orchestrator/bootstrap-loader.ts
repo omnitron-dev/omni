@@ -93,6 +93,8 @@ function canLoadTypeScript(): boolean {
 }
 
 export interface LoadBootstrapOptions {
+  /** @internal The isolated bootstrap reader uses its parent's output lease. */
+  reader?: true;
   /** Complete environment for a fresh offline declaration read. */
   isolated?: IsolatedModuleReader;
   /** An admitted installed release; library discovery cannot leave this root. */
@@ -140,8 +142,10 @@ export async function loadBootstrapConfig(
       FRESH_GRAPH_TIMEOUT_MS;
     const env = withClosureLibraryPath(undefined, options.releaseRoot
       ? { verifiedRoot: options.releaseRoot } : [resolved], options.isolated?.env ?? process.env);
+    const ownOutput = resolved.endsWith('.ts') && (await import('./ts-compiler.js')).ownReaderOutput;
     const definition = await readInFreshProcess({ entryPath: moduleReaderEntry(import.meta.url, 'bootstrap-loader-child'),
       args: [resolved, options.devMode ? 'development' : 'production'], timeoutMs, label: 'the definition',
+      ...(ownOutput && { onChild: child => ownOutput(resolved, child) }),
       ...(env && { env }), ...(options.isolated && { isolated: options.isolated }) });
     assertDefinition(definition, bootstrapPath);
     // As every dev load has done: the cache is not read, and is left holding
@@ -169,7 +173,7 @@ export async function loadBootstrapConfig(
     // This ensures daemon reads FRESH topology from src/ — not stale dist/
     try {
       const { compileBootstrap } = await import('./ts-compiler.js');
-      compiled = await compileBootstrap(resolved);
+      compiled = await compileBootstrap(resolved, options?.reader);
       importUrl = `${compiled.outputUrl}?t=${Date.now()}`;
     } catch {
       // esbuild not available — fall back to dist/
@@ -202,7 +206,7 @@ export async function loadBootstrapConfig(
     // whichever tsconfig the importer happens to stand in.
     if (!resolved.endsWith('.ts') || compiled) throw err;
     const { compileBootstrap } = await import('./ts-compiler.js');
-    compiled = await compileBootstrap(resolved);
+    compiled = await compileBootstrap(resolved, options?.reader);
     mod = await import(`${compiled.outputUrl}?t=${Date.now()}`);
   } finally {
     compiled?.release();

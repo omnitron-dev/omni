@@ -14,10 +14,11 @@ import { OutputCapture, type ProcessOutputHandler } from '@omnitron-dev/titan-pm
 import { fork, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import type { IEcosystemAppEntry } from '../config/types.js';
 import type { AppHandle } from './app-handle.js';
+import type { BootstrapOutput } from './ts-compiler.js';
 import type { ILogger } from '@omnitron-dev/titan/module/logger';
 import { withClosureLibraryPath } from '../release/closure-library-path.js';
 const READY_TIMEOUT = 30_000;
@@ -37,19 +38,7 @@ export async function launchClassic(
   cwd = path.resolve(cwd, entry.cwd ?? '.');
   let scriptPath = path.resolve(cwd, entry.script!);
 
-  // If the script is TypeScript, compile it via esbuild instead of using tsx
-  if (scriptPath.endsWith('.ts')) {
-    try {
-      const { compileTypeScript } = await import('./ts-compiler.js');
-      const result = await compileTypeScript(scriptPath);
-      scriptPath = result.outputPath;
-    } catch {
-      // Fall back to tsx if esbuild is not available
-      logger.warn({ app: entry.name }, 'esbuild not available for classic script — falling back to tsx');
-    }
-  }
-
-  handle.healthRunId = randomUUID();
+  const runId = randomUUID();
   const heartbeat = entry.readiness?.probes.find((probe) => probe.type === 'heartbeat');
   const spawnEnv = withClosureLibraryPath(entry.env, entry.releaseRoot
     ? { verifiedRoot: entry.releaseRoot } : [cwd, scriptPath]);
@@ -58,11 +47,19 @@ export async function launchClassic(
     ...spawnEnv,
     OMNITRON_MANAGED: '1',
     OMNITRON_APP_NAME: entry.name,
-    OMNITRON_RUN_ID: handle.healthRunId,
+    OMNITRON_RUN_ID: runId,
     OMNITRON_HEALTH_FILE: heartbeat?.type === 'heartbeat' ? path.resolve(cwd, heartbeat.file) : undefined,
   };
 
-  handle.markStarting();
+  let compiled: BootstrapOutput | undefined;
+  if (scriptPath.endsWith('.ts')) {
+    try {
+      const { compileBootstrap } = await import('./ts-compiler.js');
+      compiled = await compileBootstrap(scriptPath);
+    } catch {
+      logger.warn({ app: entry.name }, 'Could not compile classic script — falling back to tsx');
+    }
+  }
 
   // `detached: true` puts the child in its own process group with
   // pgid === pid. On stop we send the signal to `-pid` so the entire
@@ -75,21 +72,35 @@ export async function launchClassic(
   // We do NOT call `child.unref()` — the daemon must remain
   // responsible for the child's lifecycle, so it should keep
   // appearing in `daemon.pid` accounting.
-  const child = fork(scriptPath, [], {
-    cwd,
-    env,
-    stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
-    detached: true,
-    // No tsx execArgv — script is either pre-compiled .js or bundled via esbuild
-    execArgv: scriptPath.endsWith('.ts')
-      ? ['--import', pathToFileURL(createRequire(import.meta.url).resolve('tsx/esm')).href]
-      : [],
-  });
+  let child: ChildProcess;
+  try {
+    handle.healthRunId = runId;
+    handle.markStarting();
+    if (compiled) scriptPath = fileURLToPath(compiled.outputUrl);
+    child = fork(scriptPath, [], {
+      cwd,
+      env,
+      stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+      detached: true,
+      execArgv: scriptPath.endsWith('.ts')
+        ? ['--import', pathToFileURL(createRequire(import.meta.url).resolve('tsx/esm')).href]
+        : [],
+    });
+  } catch (error) {
+    compiled?.release();
+    throw error;
+  }
+  if (compiled) {
+    // A readiness timeout need not mean the child has exited. Only a failed
+    // spawn has no exit event; in that case close still releases the file.
+    child.once('exit', compiled.release);
+    child.once('close', compiled.release);
+  }
 
   handle.childProcess = child;
   handle.pid = child.pid ?? null;
 
-  const capture = new OutputCapture(handle.healthRunId!, onOutput);
+  const capture = new OutputCapture(runId, onOutput);
   const stdout = capture.attach(child.stdout, 'stdout');
   const stderr = capture.attach(child.stderr, 'stderr');
   trackOutput?.(stdout);

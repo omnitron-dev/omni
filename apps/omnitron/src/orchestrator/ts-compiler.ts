@@ -1,100 +1,16 @@
 /**
- * TypeScript Compiler — On-the-fly TS→JS compilation for dev mode
- *
- * @deprecated Superseded by BuildService (build-service.ts) which pre-bundles
- * all entry points via esbuild before spawning child processes. This module
- * is retained for bootstrap-loader fallback and classic-launcher compatibility.
- * New code should use BuildService instead.
- *
- * When daemon runs in dev mode, it needs to read bootstrap.ts files
- * from source (not dist/) to get fresh topology and requires declarations.
- * But the daemon process itself runs from compiled JS and can't import .ts.
- *
- * Solution: Use esbuild to compile individual .ts files on-the-fly.
- * esbuild is ~100x faster than tsc (< 10ms per file) and produces
- * standard ES module output that Node.js can import directly.
- *
- * Pipeline:
- *   1. Daemon detects dev mode
- *   2. loadBootstrapConfig requests src/bootstrap.ts
- *   3. ts-compiler compiles it to a temp .mjs file via esbuild
- *   4. Daemon imports the compiled .mjs
- *   5. The reader releases its own file when evaluation settles
- *
- * This approach is:
- *   - Fast: esbuild < 10ms per file
- *   - Reliable: no tsx registration needed in daemon process
- *   - Isolated: temp files don't pollute source or dist
- *   - Classic script launches may reuse a compiled path until the source changes
+ * Temporary ESM entry points for bootstrap imports and classic TypeScript apps.
+ * BuildService handles topology workers. A running classic child and an
+ * evaluating definition each own one private file beside the source so relative
+ * ESM imports, import.meta.url and createRequire retain their original base.
  */
-
+import type { ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { randomUUID } from 'node:crypto';
 import { externalizeNonRelativePlugin } from './runtime-package-resolution.js';
-// os import removed — cache dir is inside monorepo for package resolution
-
-// =============================================================================
-// Types
-// =============================================================================
-
-interface CompileResult {
-  outputPath: string;
-  outputUrl: string;
-  fromCache: boolean;
-}
-
-interface CacheEntry {
-  outputPath: string;
-  sourceMtime: number;
-}
-
-// =============================================================================
-// Compiler
-// =============================================================================
-
-const compileCache = new Map<string, CacheEntry>();
-// No global cache dir — each compiled file goes next to its source
-// so Node.js ESM resolves workspace packages from the correct context.
-
-// (No global cache dir — see getOutputPath below)
-
-/**
- * Compile a TypeScript file to JavaScript using esbuild.
- * Returns the path to the compiled .mjs file.
- *
- * Caching: the compiled output is cached by source file mtime.
- * If the source hasn't changed since last compilation, the cached
- * output is returned instantly (< 1ms).
- *
- * @deprecated Use BuildService.buildApp() instead for full entry point bundling.
- */
-export async function compileTypeScript(sourcePath: string): Promise<CompileResult> {
-  const absSource = path.resolve(sourcePath);
-
-  // Check source mtime
-  let sourceMtime: number;
-  try {
-    sourceMtime = fs.statSync(absSource).mtimeMs;
-  } catch {
-    throw new Error(`Source file not found: ${absSource}`);
-  }
-
-  // Check cache
-  const cached = compileCache.get(absSource);
-  if (cached && cached.sourceMtime === sourceMtime && fs.existsSync(cached.outputPath)) {
-    return {
-      outputPath: cached.outputPath,
-      outputUrl: pathToFileURL(cached.outputPath).href,
-      fromCache: true,
-    };
-  }
-
-  const { outputPath } = await buildTypeScript(absSource, true);
-  compileCache.set(absSource, { outputPath, sourceMtime });
-  return { outputPath, outputUrl: pathToFileURL(outputPath).href, fromCache: false };
-}
 
 export interface BootstrapOutput {
   outputUrl: string;
@@ -108,11 +24,14 @@ function releasePending(): void {
   for (const release of pending) release();
 }
 
-/** Each import owns a fresh file, separate from classic scripts and other readers. */
-export async function compileBootstrap(sourcePath: string): Promise<BootstrapOutput> {
-  const { outputPath, result } = await buildTypeScript(path.resolve(sourcePath), false);
-  const output = result.outputFiles.find((file: { path: string }) => file.path === outputPath);
-  if (!output) throw Error('Missing compiled bootstrap');
+function temporaryPath(source: string): string {
+  const { dir, name } = path.parse(source);
+  // FileWatcher ignores dotfiles. Creating and releasing this module must
+  // not schedule a second restart while the first one is launching.
+  return path.join(dir, `.${name}.${randomUUID()}.omnitron-compiled.mjs`);
+}
+
+function reserve(outputPath: string) {
   const fd = fs.openSync(outputPath, 'wx', 0o600);
   const release = () => {
     if (!pending.delete(release)) return;
@@ -134,37 +53,68 @@ export async function compileBootstrap(sourcePath: string): Promise<BootstrapOut
   };
   pending.add(release);
   if (pending.size === 1) process.once('exit', releasePending);
+  return { outputPath, fd, release };
+}
+
+const REQUEST_OUTPUT = 'omnitron:bootstrap:reserve';
+type Reservation = { outputPath: string; dev: bigint; ino: bigint } | { error: string };
+
+/**
+ * A fresh reader can be killed inside an import, bypassing its exit handlers.
+ * Only reserve a file if compilation was necessary. Never accept a path from
+ * application IPC; the parent chooses the path and pins the inode until exit.
+ */
+export function ownReaderOutput(source: string, child: ChildProcess): void {
+  let output: ReturnType<typeof reserve> | undefined;
+  const request = (message: unknown) => {
+    if (message !== REQUEST_OUTPUT || !child.connected) return;
+    let reply: Reservation;
+    try {
+      if (output) throw Error('Duplicate bootstrap output request');
+      output = reserve(temporaryPath(source));
+      const { dev, ino } = fs.fstatSync(output.fd, { bigint: true });
+      reply = { outputPath: output.outputPath, dev, ino };
+    } catch (error) {
+      reply = { error: (error as NodeJS.ErrnoException).code ?? 'unavailable' };
+    }
+    child.send(reply, () => { /* IPC disconnect also ends the reader. */ });
+  };
+  child.on('message', request);
+  child.once('exit', () => {
+    child.off('message', request);
+    output?.release();
+  });
+}
+
+async function borrowReaderOutput() {
+  if (!process.send) throw Error('Missing bootstrap reader channel');
+  const reply = once(process, 'message');
+  process.send(REQUEST_OUTPUT);
+  const [reservation] = await reply as [Reservation];
+  if ('error' in reservation) throw Error(`Failed to reserve temporary bootstrap (${reservation.error})`);
+  const { outputPath, dev, ino } = reservation;
+  // Never truncate a replacement before verifying the descriptor.
+  const fd = fs.openSync(outputPath, fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
-    fs.writeFileSync(fd, output.contents);
-    return { outputUrl: pathToFileURL(outputPath).href, release };
+    const current = fs.fstatSync(fd, { bigint: true });
+    if (!ino || current.dev !== dev || current.ino !== ino) throw Error('Temporary bootstrap was replaced');
+    return { outputPath, fd, release: () => fs.closeSync(fd) };
   } catch (error) {
-    release();
+    fs.closeSync(fd);
     throw error;
   }
 }
 
-async function buildTypeScript(absSource: string, write: boolean) {
-  const esbuild = await loadEsbuild();
-  if (!esbuild) {
-    throw new Error(
-      'esbuild is required for dev mode TypeScript compilation. ' +
-      'Install it: pnpm add -D esbuild'
-    );
-  }
-
-  // Place compiled file next to source — required for correct relative import
-  // resolution (e.g., createRequire('../package.json'), import('./app.module.js')).
+export async function compileBootstrap(sourcePath: string, reader = false): Promise<BootstrapOutput> {
+  const absSource = path.resolve(sourcePath);
   const sourceDir = path.dirname(absSource);
-  const baseName = path.basename(absSource, path.extname(absSource));
-  // Owner and metadata readers can compile the same source concurrently.
-  // Each import must own its output until it has completed and unlinked it.
-  const outputPath = path.join(sourceDir, `${baseName}.${randomUUID()}.omnitron-compiled.mjs`);
-
+  const outputPath = temporaryPath(absSource);
+  const esbuild = await import('esbuild');
   const result = await esbuild.build({
     absWorkingDir: sourceDir,
     entryPoints: [absSource],
     outfile: outputPath,
-    write,
+    write: false,
     bundle: true, // Bundle to resolve relative imports
     format: 'esm',
     platform: 'node',
@@ -183,54 +133,14 @@ async function buildTypeScript(absSource: string, write: boolean) {
     logLevel: 'silent',
   });
 
-  if (result.errors.length > 0) {
-    const errorMsg = result.errors.map((e: any) => e.text).join('\n');
-    throw new Error(`TypeScript compilation failed for ${absSource}:\n${errorMsg}`);
-  }
-
-  return { outputPath, result };
-}
-
-/**
- * Clear the compilation cache (for explicit invalidation).
- */
-export function clearCompileCache(): void {
-  compileCache.clear();
-}
-
-/**
- * Check if esbuild is available.
- */
-export async function isEsbuildAvailable(): Promise<boolean> {
-  return (await loadEsbuild()) !== null;
-}
-
-// =============================================================================
-// Private
-// =============================================================================
-
-let _esbuild: any = null;
-
-async function loadEsbuild(): Promise<any> {
-  if (_esbuild !== null) return _esbuild;
+  const output = result.outputFiles.find(file => file.path === outputPath);
+  if (!output) throw Error('Missing compiled bootstrap');
+  const owned = reader ? await borrowReaderOutput() : reserve(outputPath);
   try {
-    _esbuild = await import('esbuild');
-    return _esbuild;
-  } catch {
-    _esbuild = false; // Mark as unavailable
-    return null;
+    fs.writeFileSync(owned.fd, output.contents);
+    return { outputUrl: pathToFileURL(owned.outputPath).href, release: owned.release };
+  } catch (error) {
+    owned.release();
+    throw error;
   }
 }
-
-// Hash helper available if needed for cache key generation
-/*
-function simpleHash(str: string): string {
-  let hash = 0;
-  for (let i = 0; i < str.length; i++) {
-    const char = str.charCodeAt(i);
-    hash = ((hash << 5) - hash) + char;
-    hash |= 0;
-  }
-  return Math.abs(hash).toString(36);
-}
-*/

@@ -24,7 +24,7 @@ initializeModuleReader();
 const bootstrapPath = process.argv[2];
 try {
   if (!bootstrapPath) throw new Error('no definition path was given');
-  const definition = await loadBootstrapConfig(bootstrapPath, { devMode: process.argv[3] !== 'production' });
+  const definition = await loadBootstrapConfig(bootstrapPath, { devMode: process.argv[3] !== 'production', reader: true });
   const data = definitionAsData(definition);
   if (data === undefined) throw new Error('the definition loaded, but could not be read as data');
   answerModuleRead({ ok: true, value: data });

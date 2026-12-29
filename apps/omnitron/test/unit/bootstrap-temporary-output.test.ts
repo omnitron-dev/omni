@@ -1,9 +1,14 @@
 import { spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import fs from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { beforeEach, expect, it } from 'vitest';
+import { dirname, join } from 'node:path';
+import { createNullLogger } from '@omnitron-dev/titan/module/logger';
+import { beforeEach, expect, it, vi } from 'vitest';
+import { AppHandle } from '../../src/orchestrator/app-handle.js';
 import { clearCacheFor, loadBootstrapConfig } from '../../src/orchestrator/bootstrap-loader.js';
+import { launchClassic } from '../../src/orchestrator/classic-launcher.js';
 import { compileBootstrap } from '../../src/orchestrator/ts-compiler.js';
 
 let root: string, directory: string, entry: string;
@@ -87,4 +92,82 @@ it('releases the issued file if the child exits during evaluation', async () => 
   });
   expect(result.status, result.stderr || result.error?.message).toBe(17);
   expect((await readdir(directory)).sort()).toEqual([previous, 'bootstrap.ts'].sort());
+});
+
+it('releases the classic output when fork rejects its arguments before creating a child', async () => {
+  await writeFile(entry, 'throw Error("must not run");');
+  const app = { name: 'fixture', script: entry, env: { INVALID: 'a\0b' } };
+  await expect(launchClassic(app, new AppHandle(app, 'classic'), root, createNullLogger()))
+    .rejects.toMatchObject({ code: 'ERR_INVALID_ARG_VALUE' });
+  expect((await readdir(directory)).sort()).toEqual([previous, 'bootstrap.ts'].sort());
+});
+
+it('keeps only the running classic output through failure, stop and restart', async () => {
+  const app = { name: 'fixture', script: entry };
+  const start = () => launchClassic(app, new AppHandle(app, 'classic'), root, createNullLogger());
+  await writeFile(entry, record + 'throw Error("startup failed");');
+  await expect(start()).rejects.toThrow('exited during startup');
+  expect((await readdir(directory)).sort()).toEqual([previous, 'bootstrap.ts'].sort());
+  await writeFile(entry, record + 'process.send({type:"ready"}); setInterval(() => {}, 1000);');
+  for (let i = 0; i < 2; i++) {
+    const child = await start();
+    try {
+      const loaded = await readFile(join(root, 'loaded.txt'), 'utf8');
+      expect(loaded).toMatch(/\.omnitron-compiled\.mjs$/);
+      expect(await readFile(loaded, 'utf8')).toContain('ready');
+    } finally {
+      const exited = once(child, 'exit');
+      child.kill();
+      await exited;
+    }
+    expect((await readdir(directory)).sort()).toEqual([previous, 'bootstrap.ts'].sort());
+  }
+});
+
+it('releases the compiled fallback of a killed fresh reader even when its exit hook cannot run', async () => {
+  await writeFile(entry, record + `
+    if (file.endsWith('.ts')) throw Error('require compiled fallback');
+    if (process.env.OMNITRON_MODULE_READER_CHILD === '1') process.kill(process.pid, 'SIGKILL');
+  `);
+  await expect(loadBootstrapConfig(entry, { devMode: true, freshModuleGraph: true })).rejects.toThrow('SIGKILL');
+  expect(await readFile(join(root, 'loaded.txt'), 'utf8')).toMatch(/\.omnitron-compiled\.mjs$/);
+  expect((await readdir(directory)).sort()).toEqual([previous, 'bootstrap.ts'].sort());
+});
+
+it('leaves the source to an existing TypeScript importer and releases a successful compiled fallback', async () => {
+  const definition = 'export default { name: "fixture", processes: [{ name: "job", module: "./job.js" }] };';
+  const read = () => loadBootstrapConfig(entry, { devMode: true, freshModuleGraph: true });
+  await writeFile(entry, record + definition);
+  expect((await read()).name).toBe('fixture');
+  expect(await readFile(join(root, 'loaded.txt'), 'utf8')).toBe(entry);
+  await writeFile(entry, record + 'if (file.endsWith(".ts")) throw Error("require compiled fallback");' + definition);
+  expect((await read()).name).toBe('fixture');
+  expect(await readFile(join(root, 'loaded.txt'), 'utf8')).toMatch(/\.omnitron-compiled\.mjs$/);
+  expect((await readdir(directory)).sort()).toEqual([previous, 'bootstrap.ts'].sort());
+});
+
+it.each(['collision', 'replacement'])('preserves a %s at the fresh reader output path', async mode => {
+  await writeFile(entry, 'throw Error("require compiled fallback");');
+  const open = fs.openSync;
+  let observed: string | undefined;
+  const spy = vi.spyOn(fs, 'openSync').mockImplementation((file, flags, permissions) => {
+    if (typeof file !== 'string' || dirname(file) !== directory || flags !== 'wx' || !file.endsWith('.omnitron-compiled.mjs'))
+      return open(file, flags, permissions);
+    observed = file;
+    if (mode === 'collision') fs.writeFileSync(file, 'foreign');
+    const fd = open(file, flags, permissions);
+    if (mode === 'replacement') {
+      fs.renameSync(file, join(root, 'moved.mjs'));
+      fs.writeFileSync(file, 'foreign');
+    }
+    return fd;
+  });
+  try {
+    await expect(loadBootstrapConfig(entry, { devMode: true, freshModuleGraph: true }))
+      .rejects.toThrow(mode === 'collision' ? 'EEXIST' : 'Temporary bootstrap was replaced');
+    expect(observed).toBeDefined();
+    expect(await readFile(observed!, 'utf8')).toBe('foreign');
+  } finally {
+    spy.mockRestore();
+  }
 });

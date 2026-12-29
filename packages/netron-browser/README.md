@@ -83,6 +83,24 @@ HTTP network retries require both configured retry policy and `idempotent: true`
 
 Mark only operations safe to repeat. For example, an application using automatic recovery for a read can call `client.invoke('Catalog', 'list', [], { idempotent: true })`. Commands with side effects need server-side deduplication or reconciliation before retrying an unknown outcome.
 
+## Event subscriptions
+
+`WebSocketPeer.connect()` now waits for the server's `id` greeting and sends `client-id` before resolving. The connection timeout includes this exchange. A custom endpoint that starts directly with binary packets can opt out with `new WebSocketPeer(url, { netronHandshake: false })`. The lower-level `WebSocketConnection` still resolves on socket open by default.
+
+```ts
+import { WebSocketPeer } from '@omnitron-dev/netron-browser';
+
+const peer = new WebSocketPeer(url);
+await peer.connect();
+const onUpdate = (id: string, count: number) => console.log(id, count);
+await peer.subscribe('stock:changed', onUpdate);
+// When the view closes, remove the same handler.
+await peer.unsubscribe('stock:changed', onUpdate);
+await peer.close();
+```
+
+Handlers share one remote subscription per event. Events that arrive during registration are acknowledged immediately and delivered in order once the server accepts. A refused subscription discards those events and rejects all callers waiting for it. A disconnect clears the subscriptions. Subscribe again after reconnecting.
+
 ## Sharing a connection across tabs
 
 Use `createLeaderElection({ lockName, channelName })` with the same names on each tab. Subscribe to `onRoleChange` to open the shared connection on promotion and close it on demotion. Read `role` for the current value. Call `dispose()` during teardown and close any connection you still own.

@@ -89,6 +89,20 @@ describe('subscribe core task', () => {
     expect(remotePeer.remoteSubscriptions.size).toBe(1);
   });
 
+  it('detaches only this peer’s forwarding listener on transport loss', async () => {
+    const local = vi.fn();
+    const forward = vi.spyOn(remotePeer, 'runTask').mockResolvedValue(undefined);
+    netron.on('app:changed', local);
+    subscribe(remotePeer, 'app:changed');
+    await netron.emitParallel('app:changed', 1);
+    remotePeer.handleTransportLost();
+    remotePeer.handleTransportLost();
+    await netron.emitParallel('app:changed', 2);
+    expect(forward.mock.calls).toEqual([['emit', 'app:changed', 1]]);
+    expect(local.mock.calls).toEqual([[1], [2]]);
+    expect(remotePeer.remoteSubscriptions.size).toBe(0);
+  });
+
   it('should create a handler that calls runTask with correct arguments', () => {
     const eventName = 'run:task:event';
     const runTaskSpy = vi.spyOn(remotePeer, 'runTask').mockResolvedValue(undefined);

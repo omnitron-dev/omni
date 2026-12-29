@@ -9,9 +9,9 @@ import { AbstractPeer } from '../../core/abstract-peer.js';
 import type { EventSubscriber } from '../../core/types.js';
 import { Definition } from '../../core/definition.js';
 import { NetronErrors } from '../../errors/index.js';
-import { CORE_TASK_INVALIDATE_CACHE } from '@omnitron-dev/netron-protocol';
+import { CORE_TASK_EMIT, CORE_TASK_INVALIDATE_CACHE, RemoteSubscriptions } from '@omnitron-dev/netron-protocol';
 import { WebSocketConnection, type WebSocketConnectionOptions, ConnectionState } from './connection.js';
-import { Packet, TYPE_GET, TYPE_SET, TYPE_CALL, TYPE_TASK } from '../../packet/index.js';
+import { Packet, createPacket, TYPE_GET, TYPE_SET, TYPE_CALL, TYPE_TASK } from '../../packet/index.js';
 
 /**
  * Simple logger interface for browser console
@@ -75,7 +75,10 @@ export class WebSocketPeer extends AbstractPeer {
   private pendingRequests = new Map<number, PendingRequest>();
   private services = new Map<string, Definition>();
   private serviceNames = new Set<string>();
-  private eventSubscriptions = new Map<string, Set<EventSubscriber>>();
+  private readonly eventSubscriptions = new RemoteSubscriptions(
+    (task, eventName) => this.sendRequest(createPacket(Packet.nextId(), 1, TYPE_TASK, [task, eventName])),
+    (error) => this.logger.error('Subscription handler failed', error)
+  );
 
   constructor(url: string, options?: WebSocketPeerOptions) {
     const id = `ws-peer-${new URL(url).host}`;
@@ -85,7 +88,7 @@ export class WebSocketPeer extends AbstractPeer {
     this.requestTimeout = options?.requestTimeout || 30000;
 
     // Create WebSocket connection (pathPrefix is handled by WebSocketConnection)
-    this.connection = new WebSocketConnection(url, options);
+    this.connection = new WebSocketConnection(url, { ...options, netronHandshake: options?.netronHandshake ?? true });
 
     // Setup connection event handlers
     this.setupConnectionHandlers();
@@ -109,12 +112,7 @@ export class WebSocketPeer extends AbstractPeer {
     this.connection.on('disconnect', ({ code, reason }: { code: number; reason: string }) => {
       this.logger.warn('WebSocket disconnected', { code, reason });
 
-      // Reject all pending requests
-      for (const [, pending] of this.pendingRequests) {
-        clearTimeout(pending.timeout);
-        pending.reject(NetronErrors.connectionClosed('websocket', reason));
-      }
-      this.pendingRequests.clear();
+      this.resetConnection(reason);
     });
 
     this.connection.on('error', (error: Error) => {
@@ -138,10 +136,41 @@ export class WebSocketPeer extends AbstractPeer {
     });
   }
 
+  private resetConnection(reason: string): void {
+    const error = NetronErrors.connectionClosed('websocket', reason);
+    this.eventSubscriptions.clear(error);
+    for (const pending of this.pendingRequests.values()) {
+      clearTimeout(pending.timeout);
+      pending.reject(error);
+    }
+    this.pendingRequests.clear();
+  }
+
   /**
    * Handle incoming packet
    */
   private handlePacket(packet: Packet): void {
+    // Each direction has its own request IDs. An incoming emit can have
+    // the same ID as a subscribe which is still waiting for its reply.
+    if (packet.getImpulse() === 1 && packet.getType() === TYPE_TASK &&
+        Array.isArray(packet.data) && packet.data[0] === CORE_TASK_EMIT) {
+      const [, eventName, ...args] = packet.data;
+      const response = createPacket(packet.id, 0, TYPE_TASK, null);
+      try {
+        if (typeof eventName !== 'string') throw NetronErrors.invalidRequest('Missing event name');
+        this.eventSubscriptions.emit(eventName, args);
+      } catch (error) {
+        response.setError(1);
+        response.data = { message: error instanceof Error ? error.message : 'Event delivery failed' };
+      }
+      // An event handler may have closed the peer. Never queue its reply
+      // for a replacement socket.
+      if (this.connection.isConnected) {
+        void this.connection.send(response).catch(error => this.logger.warn('Failed to acknowledge emit', error));
+      }
+      return;
+    }
+
     // Check if this is a response to a pending request
     if (packet.getImpulse() === 0) {
       // Response packet
@@ -246,46 +275,15 @@ export class WebSocketPeer extends AbstractPeer {
   /**
    * Subscribe to an event
    */
-  override async subscribe(eventName: string, handler: EventSubscriber): Promise<void> {
-    let handlers = this.eventSubscriptions.get(eventName);
-    if (!handlers) {
-      handlers = new Set();
-      this.eventSubscriptions.set(eventName, handlers);
-
-      // Send subscription request to server
-      const packet = new Packet(Packet.nextId());
-      packet.setImpulse(1); // Request
-      packet.setType(TYPE_TASK);
-      packet.data = { task: 'subscribe', eventName };
-
-      await this.sendRequest(packet);
-    }
-
-    handlers.add(handler);
+  override subscribe(eventName: string, handler: EventSubscriber): Promise<void> {
+    return this.eventSubscriptions.subscribe(eventName, handler);
   }
 
   /**
    * Unsubscribe from an event
    */
-  override async unsubscribe(eventName: string, handler: EventSubscriber): Promise<void> {
-    const handlers = this.eventSubscriptions.get(eventName);
-    if (!handlers) {
-      return;
-    }
-
-    handlers.delete(handler);
-
-    if (handlers.size === 0) {
-      this.eventSubscriptions.delete(eventName);
-
-      // Send unsubscription request to server
-      const packet = new Packet(Packet.nextId());
-      packet.setImpulse(1); // Request
-      packet.setType(TYPE_TASK);
-      packet.data = { task: 'unsubscribe', eventName };
-
-      await this.sendRequest(packet);
-    }
+  override unsubscribe(eventName: string, handler: EventSubscriber): Promise<void> {
+    return this.eventSubscriptions.unsubscribe(eventName, handler);
   }
 
   /**
@@ -400,7 +398,8 @@ export class WebSocketPeer extends AbstractPeer {
     this.interfaces.clear();
     this.services.clear();
     this.serviceNames.clear();
-    this.eventSubscriptions.clear();
+    this.disposeDefinitionCache();
+    this.resetConnection('Peer closed');
 
     // Close connection
     await this.connection.close();

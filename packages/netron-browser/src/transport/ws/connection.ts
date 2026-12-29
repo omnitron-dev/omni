@@ -7,7 +7,8 @@
 
 import { EventEmitter } from '@omnitron-dev/eventemitter';
 import { NetronErrors } from '../../errors/index.js';
-import { encodePacket, decodePacket, Packet } from '../../packet/index.js';
+import { encodePacket, decodePacket, Packet, TYPE_PING } from '../../packet/index.js';
+import { answerGreeting } from './greeting.js';
 
 /**
  * Connection state enum
@@ -40,6 +41,8 @@ export interface WebSocketConnectionOptions {
   maxReconnectAttempts?: number;
   /** Connection timeout in milliseconds */
   connectTimeout?: number;
+  /** Wait for the Netron identity exchange. Defaults to true in WebSocketPeer, false for a raw connection. */
+  netronHandshake?: boolean;
   /** Keep-alive ping interval in milliseconds */
   keepAliveInterval?: number;
   /** Keep-alive pong timeout in milliseconds */
@@ -110,6 +113,7 @@ const DEFAULT_OPTIONS: Required<WebSocketConnectionOptions> = {
   reconnectBackoffMultiplier: 1.5,
   maxReconnectAttempts: Infinity,
   connectTimeout: 10000,
+  netronHandshake: false,
   keepAliveInterval: 30000,
   keepAliveTimeout: 5000,
   queueMessages: true,
@@ -135,6 +139,7 @@ export class WebSocketConnection extends EventEmitter {
   private connectTimeout?: ReturnType<typeof setTimeout>;
   private keepAliveInterval?: ReturnType<typeof setInterval>;
   private keepAlivePongTimeout?: ReturnType<typeof setTimeout>;
+  private keepAlivePingId?: number;
   private lastPongTime = 0;
   private isManualClose = false;
   private messageQueue: Uint8Array[] = [];
@@ -198,6 +203,13 @@ export class WebSocketConnection extends EventEmitter {
       await this.connecting;
       return;
     }
+    // A native socket can be CLOSING before its close event is dispatched.
+    // Settle the old peer before replacing the socket and ignoring late frames.
+    if (this.ws) await this.close();
+    if (this.connecting) {
+      await this.connecting;
+      return;
+    }
     this.clearTimers();
     const connecting = new Promise<void>((resolve, reject) => {
       this.rejectConnect = reject;
@@ -219,7 +231,7 @@ export class WebSocketConnection extends EventEmitter {
           }
         }, this.options.connectTimeout);
 
-        socket.addEventListener('open', () => {
+        const ready = () => {
           if (this.ws !== socket || this._state !== ConnectionState.CONNECTING) return;
           if (this.connectTimeout) {
             clearTimeout(this.connectTimeout);
@@ -241,11 +253,28 @@ export class WebSocketConnection extends EventEmitter {
 
           resolve();
           this.emit('connect');
+        };
+        socket.addEventListener('open', () => {
+          if (!this.options.netronHandshake) ready();
         });
 
         // Handle incoming messages
         socket.addEventListener('message', (event: MessageEvent) => {
-          if (this.ws === socket && this.isConnected) this.handleMessage(event.data);
+          if (this.ws !== socket) return;
+          if (this._state === ConnectionState.CONNECTING && this.options.netronHandshake) {
+            // Leave connectTimeout armed through the complete exchange.
+            try {
+              if (answerGreeting(socket, event.data) === null) throw NetronErrors.invalidRequest('Invalid Netron greeting');
+            } catch (error) {
+              this._state = ConnectionState.ERROR;
+              reject(error);
+              socket.close();
+              return;
+            }
+            ready();
+          } else if (this.isConnected) {
+            this.handleMessage(event.data);
+          }
         });
 
         // Handle errors
@@ -300,6 +329,8 @@ export class WebSocketConnection extends EventEmitter {
 
       // Decode packet
       const packet = decodePacket(buffer);
+      if (packet.getType() === TYPE_PING && packet.getImpulse() === 0 &&
+          !packet.getError() && packet.id === this.keepAlivePingId) this.handlePong();
 
       // Emit packet event
       this.emit('packet', packet);
@@ -364,7 +395,7 @@ export class WebSocketConnection extends EventEmitter {
    */
   private startKeepAlive(): void {
     this.keepAliveInterval = setInterval(() => {
-      if (!this.isConnected) {
+      if (!this.isConnected || this.keepAlivePingId !== undefined) {
         return;
       }
 
@@ -380,10 +411,14 @@ export class WebSocketConnection extends EventEmitter {
       try {
         const pingPacket = new Packet(Packet.nextId());
         pingPacket.setImpulse(1); // Request
-        pingPacket.setType(0x00); // TYPE_PING
+        pingPacket.setType(TYPE_PING);
         pingPacket.data = null;
 
         const encoded = encodePacket(pingPacket);
+        this.keepAlivePingId = pingPacket.id;
+        this.keepAlivePongTimeout = setTimeout(() => {
+          if (this.keepAlivePingId === pingPacket.id) this.ws?.close(1000, 'Keep-alive pong timeout');
+        }, this.options.keepAliveTimeout);
         // `sendRaw` returns a promise and REJECTS when the socket is not
         // connected or the outbound queue is full. The surrounding try/catch
         // is synchronous, so it saw neither: the `emit('error')` below never
@@ -394,12 +429,6 @@ export class WebSocketConnection extends EventEmitter {
         void this.sendRaw(encoded).catch((error: unknown) => {
           this.emit('error', error);
         });
-
-        // Set timeout for pong response
-        this.keepAlivePongTimeout = setTimeout(() => {
-          // No pong received, close connection
-          this.ws?.close(1000, 'Keep-alive pong timeout');
-        }, this.options.keepAliveTimeout);
       } catch (error) {
         this.emit('error', error);
       }
@@ -410,6 +439,7 @@ export class WebSocketConnection extends EventEmitter {
    * Handle pong response
    */
   private handlePong(): void {
+    this.keepAlivePingId = undefined;
     this.lastPongTime = Date.now();
     if (this.keepAlivePongTimeout) {
       clearTimeout(this.keepAlivePongTimeout);
@@ -512,7 +542,8 @@ export class WebSocketConnection extends EventEmitter {
           socket.addEventListener('close', closeHandler);
           socket.close(code, reason);
         } else {
-          this._state = ConnectionState.DISCONNECTED;
+          this.ws = undefined;
+          this.handleDisconnect(code, reason);
           resolve();
         }
       } else {
@@ -534,7 +565,7 @@ export class WebSocketConnection extends EventEmitter {
       const startTime = Date.now();
       const pingPacket = new Packet(Packet.nextId());
       pingPacket.setImpulse(1); // Request
-      pingPacket.setType(0x00); // TYPE_PING
+      pingPacket.setType(TYPE_PING);
       pingPacket.data = null;
 
       const timeout = setTimeout(() => {
@@ -543,11 +574,11 @@ export class WebSocketConnection extends EventEmitter {
       }, 5000);
 
       const pongHandler = (packet: Packet) => {
-        if (packet.id === pingPacket.id && packet.getType() === 0x00 && packet.getImpulse() === 0) {
+        if (packet.id === pingPacket.id && packet.getType() === TYPE_PING && packet.getImpulse() === 0) {
           clearTimeout(timeout);
           this.off('packet', pongHandler);
           const rtt = Date.now() - startTime;
-          this.handlePong();
+          this.lastPongTime = Date.now();
           resolve(rtt);
         }
       };
@@ -565,6 +596,7 @@ export class WebSocketConnection extends EventEmitter {
    * Clear all timers
    */
   private clearTimers(): void {
+    this.keepAlivePingId = undefined;
     if (this.connectTimeout) {
       clearTimeout(this.connectTimeout);
       this.connectTimeout = undefined;

@@ -1,5 +1,5 @@
 import { canonicalTransportName } from './transport-policy.js';
-import { CORE_TASK_AUTHENTICATE } from '@omnitron-dev/netron-protocol';
+import { CORE_TASK_AUTHENTICATE, RemoteSubscriptions } from '@omnitron-dev/netron-protocol';
 import { publicServiceMetadata } from './service-metadata.js';
 import type { ILogger } from '../types/logger.js';
 /**
@@ -27,7 +27,7 @@ import { isServiceDefinition, isNetronStreamReference } from './predicates.js';
 import { NetronErrors, Errors, TitanError, isClientError } from '../errors/index.js';
 import { shuttingDownError } from './inbound-gate.js';
 import { TransportError } from '../errors/netron.js';
-import { REQUEST_TIMEOUT } from './constants.js';
+import { MAX_EVENT_QUEUE_SIZE, REQUEST_TIMEOUT } from './constants.js';
 import {
   Packet,
   TYPE_GET,
@@ -485,65 +485,28 @@ export class RemotePeer extends AbstractPeer {
     }
   }
 
-  /**
-   * Subscribes to an event from the remote peer.
-   *
-   * @async
-   * @param {string} eventName - The name of the event to subscribe to
-   * @param {EventSubscriber} handler - The event handler function
-   * @returns {Promise<void>}
-   */
-  async subscribe(eventName: string, handler: EventSubscriber) {
-    const handlers = this.eventSubscribers.get(eventName);
-    if (!handlers) {
-      // The remote task runs BEFORE the local map records the subscription.
-      //
-      // It used to be the other way round, and a refusal then poisoned the
-      // event name for the life of the peer. `runTask('subscribe')` rejects
-      // for ordinary, expected reasons — `forbidden` for a RESERVED_EVENT,
-      // `tooManyRequests` past `maxSubscriptionsPerPeer`, a task timeout, a
-      // closed connection. The caller saw that rejection, but
-      // `eventSubscribers` had already been set to `[handler]`, so every
-      // LATER `subscribe(eventName, …)` took the `else` branch below, pushed
-      // its handler onto a list nothing feeds, and returned successfully.
-      // One refusal, and that event is silently dead for every subsequent
-      // subscriber — with no error to notice, because the second call does
-      // not fail.
-      await this.runTask('subscribe', eventName);
-      this.eventSubscribers.set(eventName, [handler]);
-    } else if (!handlers.includes(handler)) {
-      handlers.push(handler);
-    }
+  private subscriptions?: RemoteSubscriptions;
+
+  private get remoteEvents(): RemoteSubscriptions {
+    return this.subscriptions ??= new RemoteSubscriptions(
+      (task, event) => this.runTask(task, event),
+      (err) => this.logger?.error({ err, peerId: this.id }, 'Failed to deliver queued remote event'),
+      this.eventSubscribers,
+      MAX_EVENT_QUEUE_SIZE,
+    );
   }
 
-  /**
-   * Unsubscribes from an event.
-   *
-   * @async
-   * @param {string} eventName - The name of the event to unsubscribe from
-   * @param {EventSubscriber} handler - The event handler to remove
-   * @returns {Promise<void>}
-   */
-  async unsubscribe(eventName: string, handler: EventSubscriber) {
-    const handlers = this.eventSubscribers.get(eventName);
-    if (handlers) {
-      const index = handlers.indexOf(handler);
-      if (index >= 0) {
-        handlers.splice(index, 1);
-        if (handlers.length === 0) {
-          // Mirror of `subscribe`: tell the remote first, drop the local
-          // record only once it agreed. Deleting first meant a rejected
-          // unsubscribe left the remote still forwarding the event while this
-          // side had forgotten it — and a later `subscribe` for the same name
-          // would find no handlers, run `subscribe` again, and the remote
-          // would answer from its own idempotency check without ever having
-          // stopped. The handler list is already empty here, so a rejection
-          // leaves the entry recoverable rather than half-removed.
-          await this.runTask('unsubscribe', eventName);
-          this.eventSubscribers.delete(eventName);
-        }
-      }
-    }
+  subscribe(eventName: string, handler: EventSubscriber): Promise<void> {
+    return this.remoteEvents.subscribe(eventName, handler);
+  }
+
+  unsubscribe(eventName: string, handler: EventSubscriber): Promise<void> {
+    return this.remoteEvents.unsubscribe(eventName, handler);
+  }
+
+  /** @internal Receiver for the emit core task, including events crossing a subscribe reply. */
+  receiveRemoteEvent(eventName: string, args: unknown[]): void {
+    this.remoteEvents.emit(eventName, args);
   }
 
   /**
@@ -790,12 +753,14 @@ export class RemotePeer extends AbstractPeer {
     this.writableStreams.clear();
     this.readableStreams.clear();
 
-    // Subscribers cleared — see eventSubscribers/remoteSubscriptions
-    // maps. Local subscribers (handlers callers passed in) can't be
-    // notified through Netron since they live in user code; the
-    // contract is that they observe disconnection via the peer's
-    // own disconnect event (already emitted by netron-level handler).
-    this.eventSubscribers.clear();
+    if (this.subscriptions) this.subscriptions.clear(lostErr);
+    else this.eventSubscribers.clear();
+
+    // LocalPeer.subscribe installs each forwarding closure on the shared
+    // emitter. Dropping the map alone leaves a live reference to this peer.
+    for (const [name, forward] of this.remoteSubscriptions) {
+      this.netron.removeListener(name, forward);
+    }
     this.remoteSubscriptions.clear();
 
     this.services.clear();

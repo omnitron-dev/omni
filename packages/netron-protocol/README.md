@@ -33,6 +33,20 @@ The concrete stream implementations and transport-specific serializer registrati
 
 `parseRetryAfterMs` converts delay seconds or an HTTP date into milliseconds. `retryDelayFloorMs` combines `retryAfterMs` in milliseconds and `details.retryAfter` in seconds. Reject a retry when the floor exceeds the caller's budget or the platform timer limit. An invalid structured delay yields `Infinity`.
 
+## Remote event delivery
+
+Titan and the browser WebSocket peer use one `RemoteSubscriptions` instance per connection.
+Concurrent listeners share the first subscribe request. The receiver acknowledges
+incoming events immediately, even if the sender is waiting for that reply before
+accepting the subscription. It delivers those events in order after acceptance.
+Listeners that joined later or left before acceptance do not receive earlier events.
+A refused subscription rejects its callers and discards its queued events.
+
+The queue holds up to 1,000 pending events across the connection by default.
+An event beyond the limit receives an error. The receiver reports handler errors
+during replay locally, since it has already acknowledged those events.
+Disconnect clears the queue and listeners. Subscribe again on a new connection.
+
 ## Documentation
 
 [Public API](src/index.ts) · [Package exports](package.json) · [Omni](../../README.md)

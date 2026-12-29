@@ -23,6 +23,7 @@ export {
   CORE_TASK_INVALIDATE_CACHE,
 } from './constants.js';
 export { Uid } from './uid.js';
+export { RemoteSubscriptions } from './remote-subscriptions.js';
 export { uuid } from './uuid.js';
 
 // Service-definition shape types + the Definition class.

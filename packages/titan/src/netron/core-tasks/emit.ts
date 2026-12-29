@@ -20,16 +20,6 @@ import { RemotePeer } from '../remote-peer.js';
  * // Emit a peer event with multiple arguments
  * emit(remotePeer, 'peer:connected', peerId, timestamp);
  */
-export function emit(peer: RemotePeer, eventName: string, ...args: any[]) {
-  // Retrieve the set of handlers registered for this event name
-  const handlers = peer.eventSubscribers.get(eventName);
-
-  // If handlers exist for this event, execute each one with the provided arguments
-  if (handlers) {
-    for (const handler of handlers) {
-      // Execute the handler with the spread arguments
-      // This allows handlers to receive the arguments in their original form
-      handler(...args);
-    }
-  }
+export function emit(peer: RemotePeer, eventName: string, ...args: unknown[]) {
+  peer.receiveRemoteEvent(eventName, args);
 }

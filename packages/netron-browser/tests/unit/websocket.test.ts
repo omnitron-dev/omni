@@ -214,6 +214,7 @@ describe('WebSocketPeer', () => {
 
   beforeEach(() => {
     peer = new WebSocketPeer(testUrl, {
+      netronHandshake: false, // This mock is a raw endpoint with no Netron greeting.
       reconnect: false, // Disable reconnection for tests
       keepAliveInterval: 0, // Disable keep-alive for tests
     });

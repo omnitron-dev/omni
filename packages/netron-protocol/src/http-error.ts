@@ -55,14 +55,15 @@ export function decodeHttpError(
   headers: Record<string, string> = {},
 ): ErrorOptions {
   const outer = body && typeof body === 'object' ? body as Record<string, unknown> : {};
-  const payload = outer.error && typeof outer.error === 'object'
-    ? outer.error as Record<string, unknown> : outer;
-  const decoded = numericCode(payload.code);
+  const { error } = outer;
+  const { code, details: rawDetails, message } = error && typeof error === 'object'
+    ? error as Record<string, unknown> : outer;
+  const decoded = numericCode(code);
   const fallback = Number.isInteger(status) && status >= 400 && status < 600 ? status : ErrorCode.INTERNAL_ERROR;
-  let details = payload.details ?? {};
-  if (typeof payload.code === 'string' && decoded === undefined) {
+  let details = rawDetails ?? {};
+  if (typeof code === 'string' && decoded === undefined) {
     const fields = details && typeof details === 'object' ? details : {};
-    if (!Object.hasOwn(fields, 'errorCode')) details = { ...fields, errorCode: payload.code };
+    if (!Object.hasOwn(fields, 'errorCode')) details = { ...fields, errorCode: code };
   }
   const normalizedHeaders = Object.fromEntries(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value]));
   if (status === 429 || status === 503) {
@@ -77,7 +78,7 @@ export function decodeHttpError(
   return {
     responseStatus: status,
     code: decoded ?? fallback,
-    message: typeof payload.message === 'string' && payload.message ? payload.message : `HTTP ${status}`,
+    message: typeof message === 'string' && message ? message : `HTTP ${status}`,
     details,
     requestId: normalizedHeaders['x-request-id'],
     correlationId: normalizedHeaders['x-correlation-id'],

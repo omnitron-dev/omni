@@ -9,6 +9,7 @@ import type { ConnectionMetrics, ConnectionState, InvocationOptions } from '../t
 import type { AuthenticationClient } from '../auth/client.js';
 import { calculateBackoff, httpToWsUrl } from '../utils/index.js';
 import { abortable, captureSession, InvocationGroup } from './request-lifecycle.js';
+import { answerGreeting } from '../transport/ws/greeting.js';
 import { ConnectionError, TimeoutError } from '../errors/index.js';
 import {
   MiddlewarePipeline,
@@ -228,7 +229,6 @@ export class WebSocketClient extends EventEmitter {
   private connecting?: Promise<void>;
   /** Server's Netron instance ID, received during handshake */
   public serverId: string | null = null;
-  private clientId: string;
   private metrics = {
     requestsSent: 0,
     responsesReceived: 0,
@@ -252,7 +252,6 @@ export class WebSocketClient extends EventEmitter {
     this.middleware = options.middleware || new MiddlewarePipeline();
     this.serviceDefinitions = options.serviceDefinitions;
     this.enableServiceDiscovery = options.enableServiceDiscovery === true;
-    this.clientId = crypto.randomUUID?.() || `browser-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   }
 
   /**
@@ -288,13 +287,6 @@ export class WebSocketClient extends EventEmitter {
         this.discoveredDefinitions.clear();
         this.pendingDiscoveries.clear();
         this.state = 'connecting' as ConnectionState;
-
-        // Generate a fresh client ID for each connection attempt.
-        // This prevents a race condition where a reconnecting peer reuses the
-        // same ID: the server's new peer entry gets overwritten by the old
-        // connection's delayed disconnect handler, silently dropping all
-        // room subscriptions and breaking event delivery.
-        this.clientId = crypto.randomUUID?.() || `browser-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
         // Create WebSocket connection (detect environment)
         const WebSocketImpl =
@@ -469,41 +461,18 @@ export class WebSocketClient extends EventEmitter {
    */
   private handleMessage(data: ArrayBuffer | string): void {
     try {
-      // Handle Netron handshake protocol
-      // Server sends { type: 'id', id } as the first frame. It may arrive as
-      // a text frame (string) OR a binary frame (ArrayBuffer) depending on
-      // how the server serializes it (Buffer.from(JSON.stringify(...)) → binary).
+      const socket = this.ws;
+      if (!socket) return;
       if (!this.handshakeComplete) {
-        let text: string | null = null;
-        if (typeof data === 'string') {
-          text = data;
-        } else if (data instanceof ArrayBuffer && data.byteLength < 512) {
-          // Small binary frame during handshake — likely JSON, not MessagePack
-          text = new TextDecoder().decode(data);
-        }
-
-        if (text) {
-          try {
-            const msg = JSON.parse(text) as { type: string; id: string };
-            if (msg.type === 'id') {
-              // Server sent its ID — respond with client ID
-              this.serverId = msg.id;
-              this.ws?.send(JSON.stringify({ type: 'client-id', id: this.clientId }));
-              this.handshakeComplete = true;
-              // THIS is when the connection can carry a request, so this is
-              // when `connect()` resolves.
-              this.connectSettle?.();
-              return;
-            }
-          } catch {
-            // Not JSON — fall through to packet decoding
-          }
-        }
+        const serverId = answerGreeting(socket, data);
+        if (serverId === null || this.ws !== socket) return;
+        this.serverId = serverId;
+        this.handshakeComplete = true;
+        this.connectSettle?.();
+        return;
       }
 
       // Decode MessagePack packet
-      const socket = this.ws;
-      if (!socket || !this.handshakeComplete) return;
       const packet = decodePacket(data instanceof ArrayBuffer ? data : new TextEncoder().encode(data));
 
       this.emit('packet', packet);

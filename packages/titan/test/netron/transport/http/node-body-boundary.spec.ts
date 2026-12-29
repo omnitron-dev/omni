@@ -164,22 +164,17 @@ describe('real Node HTTP request body admission', () => {
     expect(invocations).toBe(before);
     await healthy();
   });
-  it('cancels an upstream body returned after its HTTP client has already disconnected', async () => {
-    let enter!: () => void, release!: () => void;
-    const entered = new Promise<void>((resolve) => {
-      enter = resolve;
-    });
-    const ready = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+  it.each(['GET', 'HEAD', 'POST'])('aborts a pending %s handler and cancels its late response body', async method => {
+    const entered = Promise.withResolvers<Request>();
+    const ready = Promise.withResolvers<void>();
     let cancelled = 0;
     const late = new HttpServer({
       host: '127.0.0.1',
       port: 0,
       customRoutes: [
-        async () => {
-          enter();
-          await ready;
+        async request => {
+          entered.resolve(request);
+          await ready.promise;
           return new Response(
             new ReadableStream<Uint8Array>({
               pull(controller) {
@@ -200,18 +195,25 @@ describe('real Node HTTP request body admission', () => {
     const closed = new Promise<void>((resolve) => {
       node.once('request', (_request, response) => response.once('close', () => resolve()));
     });
-    const req = httpRequest(`http://127.0.0.1:${late.port}/late-body`);
+    const req = httpRequest(`http://127.0.0.1:${late.port}/late-body`, { method });
     req.on('error', () => {});
     try {
-      req.end();
-      await entered;
+      const payload = method === 'POST' ? 'complete' : '';
+      req.end(payload);
+      const request = await entered.promise;
+      expect(await request.text()).toBe(payload);
+      expect(request.signal.aborted).toBe(false);
+      let aborts = 0;
+      request.signal.addEventListener('abort', () => { aborts++; });
       req.destroy();
       await closed;
-      release();
+      expect(request.signal.aborted).toBe(true);
+      expect(aborts).toBe(1);
+      ready.resolve();
       await expect.poll(() => cancelled, { timeout: 2000 }).toBe(1);
       await healthy();
     } finally {
-      release();
+      ready.resolve();
       req.destroy();
       await late.close();
     }

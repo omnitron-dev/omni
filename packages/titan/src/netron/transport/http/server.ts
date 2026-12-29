@@ -2392,6 +2392,17 @@ export class HttpServer extends EventEmitter implements ITransportServer {
    * Handle Node.js style request
    */
   private async handleNodeRequest(req: any, res: any): Promise<void> {
+    // IncomingMessage.close also fires after a complete request. Only the
+    // response distinguishes a vanished peer from a normal keep-alive read.
+    const controller = new AbortController();
+    const finish = () => res.removeListener('close', close);
+    const close = () => {
+      res.removeListener('finish', finish);
+      if (!res.writableFinished) controller.abort();
+    };
+    res.once('close', close);
+    res.once('finish', finish);
+
     let request: Request | undefined;
     let node: NodeJsonReply | undefined;
     let admission: RateLimitResult | undefined;
@@ -2406,7 +2417,7 @@ export class HttpServer extends EventEmitter implements ITransportServer {
       // Retain headers for a correlated refusal even when the body cannot be read.
       let malformed = false;
       try {
-        request = new Request(url, { method: req.method, headers });
+        request = new Request(url, { method: req.method, headers, signal: controller.signal });
       } catch {
         // Invalid Host, target or method still spends ingress capacity.
         malformed = true;
@@ -2417,11 +2428,13 @@ export class HttpServer extends EventEmitter implements ITransportServer {
       if (admission.allowed) {
         if (malformed) throw Errors.badRequest('Invalid HTTP request target or method');
         const body = await this.readNodeBody(req);
-        request = new Request(url, {
-          method: req.method,
-          headers,
-          body: body && ['POST', 'PUT', 'PATCH'].includes(req.method) ? body : undefined,
-        });
+        if (res.destroyed || req.aborted || controller.signal.aborted) {
+          this.rateLimiter.settle(admission, 499);
+          return;
+        }
+        if (body && ['POST', 'PUT', 'PATCH'].includes(req.method)) {
+          request = new Request(request, { body, signal: controller.signal });
+        }
       } else {
         // Release incoming chunks without buffering or parsing a refused upload.
         req.resume();

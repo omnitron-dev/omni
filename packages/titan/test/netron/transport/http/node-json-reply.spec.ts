@@ -35,9 +35,16 @@ class Writer extends EventEmitter {
   destroyed = false;
   writes: Buffer[] = [];
   written = Promise.withResolvers<void>();
-  end = vi.fn();
+  writableFinished = false;
+  end = vi.fn(() => {
+    this.writableFinished = true;
+    this.emit('finish');
+  });
   setHeader(name: string, value: string | string[]) { this.headers.set(name, value); }
-  destroy() { this.destroyed = true; }
+  destroy() {
+    this.destroyed = true;
+    this.emit('close');
+  }
   write(chunk: Buffer) {
     this.writes.push(chunk);
     this.written.resolve();
@@ -136,12 +143,26 @@ describe('Node HTTP invocation response delivery', () => {
     expect(await web.json()).toMatchObject({ data: 'web' });
   });
 
-  it('does not write a completed reply after its client disconnects', async () => {
-    const writer = new Writer();
-    const done = post(endpoint(), 'late', { response: writer });
-    writer.destroy();
+  it('keeps a completed response live on ordinary close and removes its listeners', async () => {
+    let signal!: AbortSignal;
+    const server = new HttpServer({ customRoutes: [async request => {
+      signal = request.signal;
+      return new Response(null);
+    }] });
+    const writer = await post(server, 'ok', { url: '/completed' });
+    expect(writer.eventNames()).toEqual([]);
     writer.emit('close');
+    expect(signal.aborted).toBe(false);
+  });
+
+  it('skips dispatch when the peer leaves after upload but before routing', async () => {
+    const route = vi.fn(async () => new Response('late'));
+    const server = new HttpServer({ customRoutes: [route] });
+    const writer = new Writer();
+    const done = post(server, 'late', { response: writer, url: '/pending' });
+    writer.destroy();
     await done;
+    expect(route).not.toHaveBeenCalled();
     expect(writer.writes).toHaveLength(0);
     expect(writer.end).not.toHaveBeenCalled();
   });
@@ -153,7 +174,7 @@ describe('Node HTTP invocation response delivery', () => {
     expect(writer.end).not.toHaveBeenCalled();
     expect(writer.listenerCount('drain')).toBe(1);
     if (event === 'close') writer.destroy();
-    writer.emit(event, new Error('client left'));
+    else writer.emit(event, new Error('client left'));
     await done;
     expect(writer.end).toHaveBeenCalledTimes(event === 'drain' ? 1 : 0);
     expect(writer.destroyed).toBe(event !== 'drain');
@@ -165,17 +186,21 @@ describe('Node HTTP invocation response delivery', () => {
     const pull = vi.fn((controller: ReadableStreamDefaultController<Uint8Array>) => {
       controller.enqueue(new Uint8Array([1]));
     });
+    let signal!: AbortSignal;
     const server = new HttpServer({
-      customRoutes: [async () => new Response(new ReadableStream({ pull, cancel }, { highWaterMark: 0 }))],
+      customRoutes: [async request => {
+        signal = request.signal;
+        return new Response(new ReadableStream({ pull, cancel }, { highWaterMark: 0 }));
+      }],
     });
     const writer = new Writer(true);
     const done = post(server, 'custom', { response: writer, url: '/custom' });
     await writer.written.promise;
     expect(pull).toHaveBeenCalledOnce();
     writer.destroy();
-    writer.emit('close');
     await done;
     expect(pull).toHaveBeenCalledOnce();
+    expect(signal.aborted).toBe(true);
     expect(cancel).toHaveBeenCalledOnce();
     expect(writer.end).not.toHaveBeenCalled();
     expect(writer.eventNames()).toEqual([]);

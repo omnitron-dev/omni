@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 // Keep registration with the component that needs it, rather than its re-export
 // barrel: production bundlers can skip barrels when following named exports.
 import 'dayjs/locale/ru.js';
@@ -8,6 +8,7 @@ import { DateTimePicker } from '@mui/x-date-pickers/DateTimePicker';
 import type { Dayjs } from 'dayjs';
 import type { FieldRef } from '@mui/x-date-pickers/models';
 import type { SxProps, Theme } from '@mui/material/styles';
+import { useOverlayFocusReturn } from '../../core/hooks/use-overlay-focus-return.js';
 import { formatCalendarValue, parseCalendarValue, type CalendarValueKind, type CalendarPrecision } from './value.js';
 export interface PrismCalendarInputProps {
   /** Calendar date, wall time, or local date-time; empty string means cleared. */
@@ -63,6 +64,15 @@ function CalendarInput({
   const invalidDraft = invalid || partial;
   const published = useRef(value);
   const input = useRef<HTMLInputElement | null>(null);
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const opener = useRef<HTMLButtonElement | null>(null);
+  const fieldRoot = useRef<HTMLDivElement | null>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const restoreFocus = useOverlayFocusReturn(mobileOpen, {
+    returnFocusRef,
+    fallbackFocusRef: opener,
+    waitForExit: true,
+  });
   useEffect(() => {
     if (published.current !== value) {
       published.current = value;
@@ -85,6 +95,12 @@ function CalendarInput({
     label,
     value: draft,
     timezone: 'UTC',
+    onOpen: () => {
+      const active = fieldRoot.current?.ownerDocument.activeElement;
+      returnFocusRef.current =
+        active instanceof HTMLElement && fieldRoot.current?.contains(active) ? active : opener.current;
+    },
+    onClose: () => setMobileOpen(false),
     onChange: onValue,
     onError: (error: unknown) => setInvalid(error != null),
     inputRef: input,
@@ -93,6 +109,7 @@ function CalendarInput({
     sx,
     slotProps: {
       textField: {
+        ref: fieldRoot,
         name,
         required,
         size,
@@ -101,6 +118,20 @@ function CalendarInput({
         helperText: invalidDraft ? invalidText : helperText,
       },
       field: { clearable: true, fieldRef: captureField },
+      // FocusTrap restores as soon as open becomes false. The mobile dialog
+      // still hides the page until its exit transition has completed. Restore
+      // from the transition slot, after ModalManager has unhidden the page.
+      openPickerButton: { ref: opener },
+      dialog: {
+        disableRestoreFocus: true,
+        onTransitionEnter: () => setMobileOpen(true),
+        onKeyDownCapture: mobileOpen
+          ? undefined
+          : (event: KeyboardEvent) => {
+              if (event.key === 'Tab' || event.key === 'Enter' || event.key === ' ') event.preventDefault();
+            },
+      },
+      mobileTransition: { onExited: restoreFocus },
       popper: {
         modifiers: [
           { name: 'flip', options: { rootBoundary: 'viewport', padding: 8 } },

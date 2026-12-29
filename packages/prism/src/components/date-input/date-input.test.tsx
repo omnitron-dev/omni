@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { LocalizationProvider } from '@mui/x-date-pickers/LocalizationProvider';
 import { AdapterDayjs } from '@mui/x-date-pickers/AdapterDayjs';
-import { PrismDatePicker, datePickerRuRU, datePickerEnUS } from './index.js';
+import { PrismDatePicker, PrismDateTimePicker, PrismTimePicker, datePickerRuRU, datePickerEnUS } from './index.js';
 function wrapper({ children }: { children: React.ReactNode }) {
   return (
     <LocalizationProvider
@@ -15,6 +15,35 @@ function wrapper({ children }: { children: React.ReactNode }) {
   );
 }
 describe('Prism calendar control', () => {
+  it.each([
+    ['2026-10-25', PrismDatePicker],
+    ['13:45', PrismTimePicker],
+    ['2026-10-25T13:45', PrismDateTimePicker],
+  ] as const)('waits for the mobile dialog to unhide the opener for %s', async (value, Picker) => {
+    const matchMedia = window.matchMedia.bind(window);
+    const media = vi
+      .spyOn(window, 'matchMedia')
+      .mockImplementation((query) => matchMedia(query.includes('pointer') ? '(max-width: 0px)' : query));
+    try {
+      const changed = vi.fn();
+      render(<Picker label="Date" value={value} invalidText="Invalid" onChange={changed} />, { wrapper });
+      const trigger = screen.getByRole('button', { name: /Выберите/ });
+      act(() => trigger.focus());
+      const focus = vi.spyOn(trigger, 'focus');
+      fireEvent.click(trigger);
+      const dialog = screen.getByRole('dialog');
+      expect(trigger.closest('[aria-hidden="true"]')).not.toBeNull();
+      fireEvent.keyDown(dialog, { key: 'Escape' });
+      expect(focus).not.toHaveBeenCalled();
+      expect(fireEvent.keyDown(dialog, { key: 'Tab', shiftKey: true })).toBe(false);
+      await waitFor(() => expect(document.activeElement).toBe(trigger));
+      expect(trigger.closest('[aria-hidden="true"]')).toBeNull();
+      expect(focus).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
+      expect(changed).not.toHaveBeenCalled();
+    } finally {
+      media.mockRestore();
+    }
+  });
   it('uses localized MUI segmented editing and clears explicitly', async () => {
     const changed = vi.fn();
     render(<PrismDatePicker label="Дата" invalidText="Некорректная дата" value="2026-10-25" onChange={changed} />, {

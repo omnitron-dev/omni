@@ -42,6 +42,19 @@ Use `service.getRegistry().getSeriesStatus()` to read `activeSeries`, `maxSeries
 
 If polls overlap, a late result cannot replace a newer published snapshot or start a second drain for it. Independent batches of method deltas can arrive in any order within a run. Stopping the collector invalidates all outstanding results, including those arriving after a restart.
 
+## Access to the standalone RPC service
+
+Give the Netron caller the appropriate role before upgrading. These grants apply to `MetricsRpcService`. A host with its own metrics service can impose additional checks.
+
+| Method | Required access |
+| --- | --- |
+| `getSnapshot`, `querySeries`, `getPrometheusText` | Anonymous reads allowed |
+| `getStorageStatus` | Authenticated caller |
+| `flush` | `operator`, `service_role` or `admin` |
+| `cleanup`, `evictApp` | `admin` |
+
+Limit access to the monitoring network. Metric names and labels can identify services, methods and failure rates.
+
 ## SQLite retention
 
 The first automatic check runs within 30 seconds of startup. Each pass deletes one page of samples older than `retention.maxAge` using the timestamp index. The page starts at 64 rows and adjusts between 1 and 256 based on elapsed time. A slow disk can still delay a single statement.

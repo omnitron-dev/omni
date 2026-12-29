@@ -15,35 +15,17 @@ import type {
   MetricsStorageStatus,
 } from './types.js';
 
-@Service({ name: 'OmnitronMetrics' })
 /**
- * ANONYMOUS SURFACE — what this service answers without credentials.
- *
- * `getSnapshot()`, `querySeries()` and `getPrometheusText()` carry
- * `@Public({ auth: { allowAnonymous: true } })`; `cleanup()` and `flush()` do
- * not, so the split is already read-vs-write rather than accidental.
- *
- * What the read half discloses is more than the numbers. Metric NAMES and
- * LABELS describe the shape of the system: which services exist, which methods
- * are called, which of them are failing and how often. `getPrometheusText()`
- * returns the whole registry in one call, and `querySeries()` accepts a filter,
- * so an anonymous caller can enumerate rather than sample.
- *
- * Left as it is deliberately: unauthenticated scraping is what Prometheus does,
- * and requiring credentials here breaks the standard integration this format
- * exists for. Whether that port faces anything but the scraper is a property of
- * the DEPLOYMENT, which a package cannot know — and tightening it here would
- * move the failure onto whoever upgraded, not whoever chose the exposure.
- *
- * The requirement this leaves is visibility, not silence: `omnitron doctor`
- * reports the anonymous surface, and this is the explanation an operator should
- * find when they follow it here.
+ * Scraping, snapshots and series expose service and method names in the
+ * labels. Restrict this endpoint to the monitoring network. Diagnostics
+ * require an identity and maintenance calls carry explicit Netron roles.
  */
+@Service({ name: 'OmnitronMetrics' })
 export class MetricsRpcService {
   constructor(private readonly metrics: IMetricsService) {}
 
   /** Authenticated operational diagnostics; contains no database credentials. */
-  @Public()
+  @Public({ auth: true })
   async getStorageStatus(): Promise<MetricsStorageStatus> {
     return this.metrics.getStorageStatus();
   }
@@ -78,7 +60,7 @@ export class MetricsRpcService {
   /**
    * Trigger retention cleanup manually.
    */
-  @Public()
+  @Public({ auth: { roles: ['admin'] } })
   async cleanup(): Promise<{ cleaned: boolean }> {
     await this.metrics.cleanup();
     return { cleaned: true };
@@ -87,7 +69,7 @@ export class MetricsRpcService {
   /**
    * Force flush buffered metrics to storage.
    */
-  @Public()
+  @Public({ auth: { roles: ['admin', 'operator', 'service_role'] } })
   async flush(): Promise<{ flushed: boolean }> {
     await this.metrics.flush();
     return { flushed: true };
@@ -98,7 +80,7 @@ export class MetricsRpcService {
    * when an app is definitively removed (stack delete, app un-registered)
    * so it doesn't linger as a "ghost offline" entry in subsequent snapshots.
    */
-  @Public()
+  @Public({ auth: { roles: ['admin'] } })
   async evictApp(data: { app: string }): Promise<{ evicted: boolean }> {
     await this.metrics.evictApp(data.app);
     return { evicted: true };

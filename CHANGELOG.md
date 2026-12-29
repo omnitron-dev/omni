@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Prism `SettingsDrawer.labels` supports localized theme mode names, accessible group names and panel controls.
+
 - `xec update deploy POLICY` stages a qualified Linux system and verifies both launch paths before an interruption. Its independent operator can restore the previous three roles after a confirmed failed start. Project activation requires a qualified owner adapter and a compatible recovery release.
 - `xec update reattest` confirms a single local project's new preserve launch on its accepted registry SDK without changing the other stacks.
 - `omnitron infra migrate --release` checks the retained PostgreSQL binding and a separate ledger for each migration program. The review identifies both sides of a proposed read-only gateway mount change. Migration approval grants no permission to switch the mount.
@@ -17,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Browser leader election exposes heartbeat state and an explicit single-tab mode for browsers without coordination APIs.
 
 ### Changed
+
+- Prism HTTP retries GET, HEAD and OPTIONS by default when retries are enabled. To retry writes, supply a `retryCondition` only when replay is safe. An unreadable success response now rejects with the HTTP status. Response interceptor failures never replay the operation.
+- Notification workers stop accepting work before draining. A stop that exceeds ten seconds now rejects and the worker refuses a new start until the previous operations settle.
 
 - The standalone Titan Metrics RPC service requires authentication for storage diagnostics. Operators, service accounts and administrators can flush samples. Only administrators can run cleanup or evict an application. Anonymous scraping remains available.
 - Standalone Netron ACL checks accept `authDefaultDeny`. Set this on Netron itself when using both ACLs and decorated methods. The default remains unchanged.
@@ -29,6 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Netron shares HTTP timeouts across sequential batch members and tracks timed-out handlers through shutdown. Verify the outcome before retrying a write.
 
 ### Fixed
+
+- Xec verification and release builds check the actual Turbo tasks and their input hashes against the planned workspace build. A partial run fails even if the runner exits successfully.
+- Netron React uses the native subscription tasks on the first connection and after reconnect. Unsubscribing cancels buffered hook updates.
+- A failed success observer no longer replays a completed retry callback. Event waits remove their listeners on timeout.
+- Prism HTTP keeps cancellation active while consuming a body and during retry delays. Simple accordion panels retain deep links and accessible names through hydration.
+- Application startup rolls back after a failed post-start hook. The health worker leaves signal handling to its supervisor and discards late results. Discovery releases connections it owns.
 
 - Netron binds token validation to individual sessions even when two devices share a principal. After revoking a session at its source, invalidate the local cache on every serving instance or disable caching for revocable sessions.
 - Nexus separates providers and in-flight requests by registration and scope, preserves cache invalidation during construction and handles cyclic disposal without releasing unrelated callers early.

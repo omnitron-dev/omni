@@ -2,7 +2,11 @@
 
 `@omnitron-dev/titan/nexus` supplies typed tokens, providers, scopes, modules, and container lifecycle. Titan applications own a container; use their registration and resolution APIs when working inside an application.
 
-A standalone container must be disposed by its caller:
+Class and factory providers default to `Scope.Singleton`. Repeated resolutions share the same instance. Use `Scope.Transient` for a new instance on each resolution. Keep per-request mutable state out of singletons.
+
+A provider's explicit scope wins over class metadata, which in turn wins over the registration options. A `useValue` registration always returns the supplied value.
+
+Dispose a standalone container when its work finishes.
 
 ```ts
 import { createContainer, createToken } from '@omnitron-dev/titan/nexus';

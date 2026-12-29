@@ -239,6 +239,7 @@ export interface MiddlewareContext<T = unknown> extends ResolutionContext {
  */
 export type ClassProvider<T = any> = {
   useClass: Constructor<T>;
+  /** Defaults to Scope.Singleton. An explicit provider scope takes precedence over class metadata and registration options. */
   scope?: Scope;
   inject?: InjectionInput[];
   multi?: boolean;
@@ -269,6 +270,7 @@ export type ValueProvider<T = any> = {
 export type FactoryProvider<T = any> = {
   useFactory: Factory<T> | AsyncFactory<T>;
   inject?: InjectionInput[];
+  /** Defaults to Scope.Singleton unless registration options specify another scope. */
   scope?: Scope;
   async?: boolean;
   timeout?: number;
@@ -431,6 +433,7 @@ export interface StreamOptions<T = any> {
  * @since 0.1.0
  */
 export interface RegistrationOptions {
+  /** Defaults to Scope.Singleton. Provider scope and class scope metadata take precedence. Values are always singletons. */
   scope?: Scope;
   tags?: string[];
   condition?: (context: ResolutionContext) => boolean;

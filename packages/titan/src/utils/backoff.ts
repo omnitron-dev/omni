@@ -70,23 +70,56 @@ export interface IBackoffOptions {
   random?: () => number;
 }
 
-export function computeBackoff(options: IBackoffOptions): number {
-  const attempt = Math.max(0, Math.floor(options.attempt));
-  const baseMs = Math.max(0, options.baseMs);
-  const maxMs = Math.max(0, options.maxMs);
-  const factor = Number.isFinite(options.factor) && options.factor! > 0 ? options.factor! : 2;
-  const jitter = Math.min(1, Math.max(0, options.jitter ?? 0));
-  const random = options.random ?? Math.random;
+export type BackoffType = 'fixed' | 'linear' | 'exponential';
 
-  const exponential = Math.min(baseMs * Math.pow(factor, attempt), maxMs);
-  if (jitter === 0) return exponential;
+export interface BackoffConfig {
+  /** Strategy. `exponential` by default — `initial × factor^n`. */
+  type?: BackoffType;
+  /** Base delay in ms. Default 300. */
+  initial?: number;
+  /** Multiplier (exponential) or step (linear). Default 2 for exp, 1 for linear. */
+  factor?: number;
+  /** Hard ceiling in ms. Default 30_000. */
+  max?: number;
+  /**
+   * Optional jitter as a fraction of the computed delay (0..1).
+   * `jitter: 0.25` adds up to ±25% random offset — prevents
+   * thundering-herd on mass restart. Default 0 (deterministic).
+   */
+  jitter?: number;
+}
 
-  if (options.jitterMode === 'centered') {
-    const minMs = Math.max(0, options.minMs ?? 0);
-    const jittered = exponential + (random() - 0.5) * exponential * jitter;
-    return Math.min(Math.max(jittered, minMs), maxMs);
+/** Retry options use a zero-based attempt and may return a fractional delay. */
+export function computeBackoff(options: IBackoffOptions): number;
+/** Restarts use a one-based attempt, whole milliseconds and symmetric jitter. */
+export function computeBackoff(attempt: number, config?: BackoffConfig): number;
+export function computeBackoff(input: IBackoffOptions | number, config: BackoffConfig = {}): number {
+  if (typeof input === 'number') {
+    if (input <= 0) return 0;
+    const { type = 'exponential', initial = 300, max = 30_000, factor = type === 'linear' ? 1 : 2, jitter = 0 } = config;
+    return Math.round(delayFor({ attempt: input - 1, strategy: type, baseMs: initial, maxMs: max, factor, jitter, jitterMode: 'symmetric' }));
   }
+  return delayFor(input);
+}
 
-  // 'additive' (default) — unchanged historical behaviour.
-  return exponential + random() * exponential * jitter;
+type Schedule = Omit<IBackoffOptions, 'jitterMode'> & {
+  strategy?: BackoffType;
+  jitterMode?: 'symmetric' | 'centered' | 'additive';
+};
+
+function delayFor(options: Schedule): number {
+  const { attempt: step, baseMs: base, maxMs: max, factor: value, jitter: fraction,
+    strategy, jitterMode: mode = 'additive', minMs: min = 0, random = Math.random } = options;
+  if (!(base > 0 && max > 0)) return 0;
+  const attempt = Number.isFinite(step) ? Math.max(0, Math.floor(step)) : 0;
+  const factor = value !== undefined && Number.isFinite(value) && (strategy ? value >= 0 : value > 0)
+    ? value : strategy === 'linear' ? 1 : 2;
+  const raw = strategy === 'fixed' ? base : strategy === 'linear'
+    ? base + factor * attempt * base : base * Math.pow(factor, attempt);
+  const delay = Math.min(raw, max);
+  const jitter = fraction !== undefined && Number.isFinite(fraction) ? Math.min(1, Math.max(0, fraction)) : 0;
+  if (jitter === 0) return delay;
+  if (mode === 'additive') return delay + random() * delay * jitter;
+  const adjustment = mode === 'symmetric' ? (random() * 2 - 1) * (delay * jitter) : (random() - 0.5) * delay * jitter;
+  return Math.min(Math.max(delay + adjustment, min, 0), max);
 }

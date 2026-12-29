@@ -39,7 +39,8 @@ export { WorkflowStageUncertainError } from './process-workflow.js';
 export { ProcessMetricsCollector } from './process-metrics.js';
 export { ProcessHealthChecker } from './process-health.js';
 export { ProcessLifecycleQueue, LifecyclePreempted, type LifecycleOp } from './lifecycle-queue.js';
-export { computeBackoff, backoffSchedule, sleepBackoff, type BackoffConfig, type BackoffType } from './backoff.js';
+export { computeBackoff, type BackoffConfig, type BackoffType } from '@omnitron-dev/titan/utils';
+export { backoffSchedule, sleepBackoff } from './backoff.js';
 export { getLiveness, isAlive, verifyPidIdentity, type Liveness } from './liveness.js';
 export { discoverManagedProcesses, type DiscoveredProcess } from './discovery.js';
 export {

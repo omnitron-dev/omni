@@ -25,7 +25,7 @@ import type {
   IHealthStatus,
 } from './types.js';
 import { SupervisionStrategy, RestartDecision } from './types.js';
-import { computeBackoff } from './backoff.js';
+import { computeBackoff } from '@omnitron-dev/titan/utils';
 import { RestartWindow } from './restart-window.js';
 
 import { SUPERVISOR_METADATA_KEY } from './decorators.js';

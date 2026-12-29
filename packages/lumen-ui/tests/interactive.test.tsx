@@ -1,6 +1,6 @@
 import React, { act } from 'react';
-import { createRoot, type Root } from 'react-dom/client';
-import { renderToStaticMarkup } from 'react-dom/server';
+import { createRoot, hydrateRoot, type Root } from 'react-dom/client';
+import { renderToStaticMarkup, renderToString } from 'react-dom/server';
 import { vi, it, expect, describe, beforeEach, afterEach } from 'vitest';
 import { ApiExplorer, NetronPlayground, executeSandboxedCode, type NetronPlaygroundProps, type PlaygroundServiceResult } from '../src/interactive/index.js';
 
@@ -47,6 +47,63 @@ describe('interactive documentation', () => {
     expect(list.scrollTop).toBe(0);
     await act(async () => { list.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true })); });
     expect(onSelectSymbol.mock.lastCall).toEqual([symbols[237]]);
+  });
+
+  it('hydrates a virtual list without replacing the referenced option or selecting on scroll', async () => {
+    const symbols = Array.from({ length: 100 }, (_, index) => ({ name: `Item ${index}` }));
+    const onSelectSymbol = vi.fn();
+    const onRecoverableError = vi.fn();
+    const view = <ApiExplorer symbols={symbols} onSelectSymbol={onSelectSymbol} maxListHeight={144} />;
+    await act(async () => root.unmount());
+    container.innerHTML = renderToString(view);
+    const list = container.querySelector<HTMLElement>('[role=listbox]')!;
+    const first = document.getElementById(list.getAttribute('aria-activedescendant')!);
+    expect(first?.textContent).toBe('Item 0');
+    await act(async () => { root = hydrateRoot(container, view, { onRecoverableError }); });
+    expect(onRecoverableError).not.toHaveBeenCalled();
+    expect(document.getElementById(list.getAttribute('aria-activedescendant')!)).toBe(first);
+    await act(async () => {
+      list.scrollTop = 360;
+      list.dispatchEvent(new Event('scroll'));
+    });
+    expect(document.getElementById(list.getAttribute('aria-activedescendant')!)?.textContent).toBe('Item 10');
+    expect(onSelectSymbol).not.toHaveBeenCalled();
+    expect(list.querySelector('[aria-selected=true]')).toBeNull();
+  });
+
+  it('keeps keyboard selection inside the viewport after scrolling past the buffered rows', async () => {
+    const symbols = Array.from({ length: 1000 }, (_, index) => ({ name: `Symbol ${index}` }));
+    const onSelectSymbol = vi.fn();
+    await act(async () => root.render(<ApiExplorer symbols={symbols} onSelectSymbol={onSelectSymbol} maxListHeight={144} />));
+    const list = container.querySelector<HTMLElement>('[role=listbox]')!;
+    list.focus();
+    const scroll = async (top: number) => act(async () => {
+      list.scrollTop = top;
+      list.dispatchEvent(new Event('scroll'));
+    });
+    const press = async (key: string) => act(async () => {
+      list.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+    });
+    const focused = () => {
+      const option = document.getElementById(list.getAttribute('aria-activedescendant')!);
+      expect(list.querySelector('[data-focused=true]')).toBe(option);
+      return option?.textContent;
+    };
+    await scroll(3600);
+    await press('Enter');
+    expect(onSelectSymbol).toHaveBeenCalledExactlyOnceWith(symbols[100]);
+    expect(focused()).toBe('Symbol 100');
+    await scroll(3636); // 100 remains mounted in the buffer, outside the viewport.
+    expect(focused()).toBe('Symbol 101');
+    await press('ArrowDown');
+    await scroll(3600);
+    expect(focused()).toBe('Symbol 102');
+    await scroll(1800);
+    expect(focused()).toBe('Symbol 53');
+    await press(' ');
+    expect(onSelectSymbol.mock.lastCall).toEqual([symbols[53]]);
+    expect(onSelectSymbol).toHaveBeenCalledTimes(2);
+    expect(document.activeElement).toBe(list);
   });
 
   it('rejects invalid virtual row geometry instead of silently rendering an empty explorer', () => {

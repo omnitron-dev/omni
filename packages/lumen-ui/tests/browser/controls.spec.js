@@ -111,6 +111,25 @@ test('shared search modal traps keyboard focus, selects results and restores its
   await expect(page.getByRole('searchbox', { name: 'Filter API symbols' })).toBeFocused();
 });
 
+for (const width of [320, 1440]) {
+  test(`API keyboard selection follows the visible rows after a scroll at ${width}px`, async ({ page, url }) => {
+    await page.setViewportSize({ width, height: 720 });
+    await page.goto(url);
+    const list = page.getByRole('listbox', { name: 'API symbols' });
+    await list.focus();
+    for (const [row, index, key] of [[100, 100, 'Enter'], [101, 101, 'Space'], [50, 53, 'Enter']]) {
+      await list.evaluate((el, top) => { el.scrollTop = top; }, row * 36);
+      const option = list.getByRole('option', { name: `Symbol ${index}`, exact: true });
+      await expect(option).toHaveAttribute('data-focused', 'true');
+      await expect(list).toHaveAttribute('aria-activedescendant', await option.getAttribute('id'));
+      await expect(option).toBeInViewport();
+      await list.press(key);
+      await expect(page.getByLabel('Selected symbol')).toHaveText(`Symbol ${index}`);
+      await expect(list).toBeFocused();
+    }
+  });
+}
+
 test('API filtering and playground disabled states keep their original contracts', async ({ page, url }) => {
   await page.goto(url);
   const list = page.getByRole('listbox', { name: 'API symbols' });

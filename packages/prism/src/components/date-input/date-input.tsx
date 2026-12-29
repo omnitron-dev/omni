@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode, type SyntheticEvent } from 'react';
 // Keep registration with the component that needs it, rather than its re-export
 // barrel: production bundlers can skip barrels when following named exports.
 import 'dayjs/locale/ru.js';
@@ -6,7 +6,7 @@ import { DatePicker } from '@mui/x-date-pickers/DatePicker';
 import { TimePicker } from '@mui/x-date-pickers/TimePicker';
 import { DateTimePicker } from '@mui/x-date-pickers/DateTimePicker';
 import type { Dayjs } from 'dayjs';
-import type { FieldRef } from '@mui/x-date-pickers/models';
+import type { FieldRef, PickerChangeHandlerContext } from '@mui/x-date-pickers/models';
 import type { SxProps, Theme } from '@mui/material/styles';
 import { useOverlayFocusReturn } from '../../core/hooks/use-overlay-focus-return.js';
 import { formatCalendarValue, parseCalendarValue, type CalendarValueKind, type CalendarPrecision } from './value.js';
@@ -54,17 +54,31 @@ function CalendarInput({
   const [draft, setDraft] = useState(() => parseCalendarValue(value, kind));
   const [invalid, setInvalid] = useState(false);
   const [partial, setPartial] = useState(false);
+  // MUI reports validation changes from a child effect. Keep that verdict
+  // with the draft so the parent effect never publishes a superseded render.
+  const latest = useRef({ draft, invalid, partial });
+  const reportInvalid = (failed: boolean) => {
+    latest.current.invalid = failed;
+    setInvalid(failed);
+  };
   // MUI intentionally publishes null when one segment is deleted, while retaining
   // the other sections. Its public field API distinguishes that draft from clear.
   const captureField = useCallback((field: FieldRef<Dayjs | null> | null) => {
     if (!field) return;
     const sections = field.getSections();
-    setPartial(sections.some((section) => section.value !== '') && sections.some((section) => section.value === ''));
+    latest.current.partial = sections.some((section) => section.value !== '') && sections.some((section) => section.value === '');
+    setPartial(latest.current.partial);
   }, []);
   const invalidDraft = invalid || partial;
   const published = useRef(value);
   const input = useRef<HTMLInputElement | null>(null);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const mobileClosing = useRef(false);
+  const preventLateAction = (event: SyntheticEvent) => {
+    if (!mobileClosing.current) return;
+    event.preventDefault();
+    event.stopPropagation();
+  };
   const opener = useRef<HTMLButtonElement | null>(null);
   const fieldRoot = useRef<HTMLDivElement | null>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
@@ -76,17 +90,24 @@ function CalendarInput({
   useEffect(() => {
     if (published.current !== value) {
       published.current = value;
-      setDraft(parseCalendarValue(value, kind));
+      latest.current.draft = parseCalendarValue(value, kind);
+      setDraft(latest.current.draft);
     }
   }, [value, kind]);
   useEffect(() => {
+    const current = latest.current;
+    if (draft !== current.draft || invalidDraft !== (current.invalid || current.partial)) return;
     input.current?.setCustomValidity(invalidDraft ? invalidText : '');
     onValidityChange?.(!invalidDraft && (!required || draft !== null));
   }, [invalidDraft, invalidText, onValidityChange, required, draft]);
-  const onValue = (next: Dayjs | null, context: { validationError: unknown }) => {
+  const onValue = (next: Dayjs | null, context: PickerChangeHandlerContext<unknown>) => {
+    // A clock drag started before dismissal can finish on document, outside
+    // the dialog's capture handlers. Keep ordinary field edits independent.
+    if (mobileClosing.current && context.source === 'view') return;
     const failed = context.validationError != null || (next !== null && !next.isValid());
+    latest.current.draft = next;
     setDraft(next);
-    setInvalid(failed);
+    reportInvalid(failed);
     const text = failed ? '' : formatCalendarValue(next, kind, precision);
     published.current = text;
     onChange(text);
@@ -96,13 +117,17 @@ function CalendarInput({
     value: draft,
     timezone: 'UTC',
     onOpen: () => {
+      mobileClosing.current = false;
       const active = fieldRoot.current?.ownerDocument.activeElement;
       returnFocusRef.current =
         active instanceof HTMLElement && fieldRoot.current?.contains(active) ? active : opener.current;
     },
-    onClose: () => setMobileOpen(false),
+    onClose: () => {
+      if (mobileOpen) mobileClosing.current = true;
+      setMobileOpen(false);
+    },
     onChange: onValue,
-    onError: (error: unknown) => setInvalid(error != null),
+    onError: (error: unknown) => reportInvalid(error != null),
     inputRef: input,
     disabled,
     readOnly,
@@ -125,13 +150,18 @@ function CalendarInput({
       dialog: {
         disableRestoreFocus: true,
         onTransitionEnter: () => setMobileOpen(true),
-        onKeyDownCapture: mobileOpen
-          ? undefined
-          : (event: KeyboardEvent) => {
-              if (event.key === 'Tab' || event.key === 'Enter' || event.key === ' ') event.preventDefault();
-            },
+        onPointerDownCapture: preventLateAction,
+        onMouseDownCapture: preventLateAction,
+        onClickCapture: preventLateAction,
+        onKeyDownCapture: preventLateAction,
+        onKeyUpCapture: preventLateAction,
       },
-      mobileTransition: { onExited: restoreFocus },
+      mobileTransition: {
+        onExited: (node: HTMLElement) => {
+          mobileClosing.current = false;
+          restoreFocus(node);
+        },
+      },
       popper: {
         modifiers: [
           { name: 'flip', options: { rootBoundary: 'viewport', padding: 8 } },

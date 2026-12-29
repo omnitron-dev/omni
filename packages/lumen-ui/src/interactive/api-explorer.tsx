@@ -80,7 +80,17 @@ export function ApiExplorer({
 
   const totalItems = filteredSymbols.length;
   const totalHeight = totalItems * itemHeight;
-  const startIndex = Math.min(Math.max(0, totalItems - 1), Math.max(0, Math.floor(scrollTop / itemHeight) - 2));
+  // Overscan keeps extra nodes mounted. They must never become keyboard
+  // targets merely because a scroll moved the active row out of view.
+  const boundedTop = (top: number) => Math.min(Math.max(0, top), Math.max(0, totalHeight - maxListHeight));
+  const visibleIndex = (index: number, top: number) => {
+    const first = Math.floor(top / itemHeight);
+    const last = Math.min(totalItems, Math.ceil((top + maxListHeight) / itemHeight)) - 1;
+    return Math.max(first, Math.min(index, last));
+  };
+  const viewportTop = boundedTop(scrollTop);
+  const activeIndex = visibleIndex(focusedIndex, viewportTop);
+  const startIndex = Math.max(0, Math.floor(viewportTop / itemHeight) - 2);
   const visibleCount = Math.ceil(maxListHeight / itemHeight) + 4;
   const endIndex = Math.min(totalItems, startIndex + visibleCount);
   const visibleItems = useMemo(
@@ -97,7 +107,8 @@ export function ApiExplorer({
   };
   const navigateSymbols = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (!totalItems) return;
-    const origin = focusedIndex >= startIndex && focusedIndex < endIndex ? focusedIndex : startIndex;
+    const topBeforeKey = boundedTop(event.currentTarget.scrollTop);
+    const origin = visibleIndex(focusedIndex, topBeforeKey);
     let next: number;
     switch (event.key) {
       case 'ArrowDown': next = Math.min(totalItems - 1, origin + 1); break;
@@ -114,7 +125,7 @@ export function ApiExplorer({
     setFocusedIndex(next);
     const top = next * itemHeight;
     const bottom = top + itemHeight;
-    const position = top < scrollTop ? top : bottom > scrollTop + maxListHeight ? bottom - maxListHeight : scrollTop;
+    const position = top < topBeforeKey ? top : Math.max(topBeforeKey, bottom - maxListHeight);
     if (listRef.current) listRef.current.scrollTop = position;
     setScrollTop(position);
   };
@@ -156,11 +167,15 @@ export function ApiExplorer({
           role="listbox"
           tabIndex={0}
           aria-label="API symbols"
-          aria-activedescendant={focusedIndex >= startIndex && focusedIndex < endIndex ? `${listId}-${focusedIndex}` : undefined}
+          aria-activedescendant={totalItems ? `${listId}-${activeIndex}` : undefined}
           onKeyDown={navigateSymbols}
           className="lumen-api-explorer-list-container"
           style={{ maxHeight: maxListHeight, overflowY: 'auto', position: 'relative' }}
-          onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+          onScroll={(event) => {
+            const top = boundedTop(event.currentTarget.scrollTop);
+            setScrollTop(top);
+            setFocusedIndex(index => visibleIndex(index, top));
+          }}
         >
           <div style={{ height: totalHeight, position: 'relative', width: '100%' }}>
             <div style={{ transform: `translateY(${offsetY}px)`, position: 'absolute', width: '100%' }}>
@@ -174,7 +189,7 @@ export function ApiExplorer({
                   aria-posinset={startIndex + idx + 1}
                   aria-setsize={totalItems}
                   className="lumen-api-symbol-item"
-                  data-focused={focusedIndex === startIndex + idx || undefined}
+                  data-focused={activeIndex === startIndex + idx || undefined}
                   sx={{ height: itemHeight, minHeight: itemHeight, gap: 1 }}
                   onClick={() => {
                     selectSymbol(startIndex + idx);

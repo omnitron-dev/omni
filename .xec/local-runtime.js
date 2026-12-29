@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { getExecutionSignal } from '@xec-sh/core';
 import { buildInWorkspace, cleanWorkspace, physicalCache, queueRuntimeCopy, scheduleLocalCleanup, syncDirectory, workspaceLockSeconds, workspaceOperationMs } from './local-runtime-cleanup.js';
+import { withLocalDependencies } from './local-runtime-dependencies.js';
 import { localBuildSpace, requireBuildSpace, runBuildPhase } from './local-runtime-space.js';
 import { developmentCacheDirectory } from '../apps/omnitron/bin/sdk-transition.js';
 import { OMNITRON_HOME } from '../apps/omnitron/src/config/defaults.ts';
@@ -183,26 +184,29 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
       const env = { ...process.env, OMNITRON_HOME: path.join(stage, 'home'), TZ: 'UTC',
         PATH: path.dirname(process.execPath) + path.delimiter + process.env.PATH,
         TURBO_CACHE_DIR: process.env.TURBO_CACHE_DIR || path.join(base, 'turbo') };
-      const command = (exe, args, execution = signal, timeoutMs = workspaceOperationMs) => run(source, exe, args, { env, timeoutMs, signal: execution });
-      const phase = (name, exe, args) => runBuildPhase(base, name, signal, execution =>
-        command(exe, args, execution, name === 'seal' ? sealMs : workspaceOperationMs));
+      // Strip transient parent invocation IDs before both installation and keying.
+      for (const name of Object.keys(env)) if (/_(?:TOOL_CALL|SESSION)_ID$/.test(name)) delete env[name];
+      const command = (cwd, exe, args, execution = signal, timeoutMs = workspaceOperationMs) =>
+        run(cwd, exe, args, { env, envMode: 'replace', timeoutMs, signal: execution });
       progress('Preparing local runtime ' + revision);
-      await command('git', ['init', '--quiet']);
-      await command('git', ['fetch', '--quiet', '--no-tags', '--depth=1', '--', root, revision]);
-      await command('git', ['checkout', '--quiet', '--detach', revision]);
-      progress('Installing locked dependencies');
-      await phase('install', 'pnpm', ['install', '--frozen-lockfile']);
-      await command(process.execPath, ['--input-type=module', '--eval',
-        "import { assertBuildDependencies } from './.xec/release-policy.mjs'; await assertBuildDependencies(process.cwd());"]);
-      progress('Building backend, Console and their dependencies');
-      await phase('build', 'pnpm', ['exec', 'turbo', 'run', 'build',
-        '--filter=@omnitron-dev/omnitron', '--filter=@omnitron/console']);
-      // Turbo can correctly reuse identical output across source commits. Bind both public entry points to this checkout.
-      for (const outputDir of ['apps/omnitron/dist', 'apps/omnitron/webapp/dist'])
-        await command(process.execPath, ['apps/omnitron/scripts/stamp-build.mjs', outputDir]);
-      if ((await command('git', ['status', '--porcelain'])).trim()) throw Error('Local build changed its source checkout');
-      progress('Sealing native runtime');
-      await phase('seal', process.execPath, ['apps/omnitron/scripts/freeze-backend.mjs', 'apps/omnitron', output]);
+      await command(source, 'git', ['init', '--quiet']);
+      await command(source, 'git', ['fetch', '--quiet', '--no-tags', '--depth=1', '--', root, revision]);
+      await command(source, 'git', ['checkout', '--quiet', '--detach', revision]);
+      await withLocalDependencies({ base, stage, env, command, signal, progress }, async checkout => {
+        const phase = (name, exe, args) => runBuildPhase(base, name, signal, execution =>
+          command(checkout, exe, args, execution, name === 'seal' ? sealMs : workspaceOperationMs));
+        await command(checkout, process.execPath, ['--input-type=module', '--eval',
+          "import { assertBuildDependencies } from './.xec/release-policy.mjs'; await assertBuildDependencies(process.cwd());"]);
+        progress('Building backend, Console and their dependencies');
+        await phase('build', 'pnpm', ['exec', 'turbo', 'run', 'build',
+          '--filter=@omnitron-dev/omnitron', '--filter=@omnitron/console']);
+        // Turbo can correctly reuse identical output across source commits. Bind both public entry points to this checkout.
+        for (const outputDir of ['apps/omnitron/dist', 'apps/omnitron/webapp/dist'])
+          await command(checkout, process.execPath, ['apps/omnitron/scripts/stamp-build.mjs', outputDir]);
+        if ((await command(checkout, 'git', ['status', '--porcelain'])).trim()) throw Error('Local build changed its source checkout');
+        progress('Sealing native runtime');
+        await phase('seal', process.execPath, ['apps/omnitron/scripts/freeze-backend.mjs', 'apps/omnitron', output]);
+      });
       progress('Verifying sealed local runtime');
       const artifact = await verify(output);
       requireBuildSpace(base, 'publish', await localBuildSpace(base, 'publish'));

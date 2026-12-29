@@ -1,0 +1,266 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { readPrivateRecord, writePrivateRecord } from '../apps/omnitron/src/daemon/execution-journal.ts';
+import { runBuildPhase } from './local-runtime-space.js';
+
+// One slot per physical cache, exclusively under .runtime-build.lock. A pnpm
+// graph contains absolute paths (notably the workspace validation record).
+// Keep that path stable while changing the entire checkout on every build.
+const slotName = '.runtime-dependencies-v1';
+const missing = error => { if (error.code !== 'ENOENT') throw error; };
+const inspect = file => fs.lstat(file, { bigint: true }).catch(missing);
+const hash = () => createHash('sha256');
+const fingerprint = data => hash().update(data).digest('hex');
+const stamp = s => [s.dev, s.ino, s.mode, s.uid, s.nlink, s.size, s.ctimeNs, s.mtimeNs].join('/');
+const privateOwner = s => !process.getuid || s.uid === BigInt(process.getuid());
+const inside = (dir, file) => file === dir || file.startsWith(dir + path.sep);
+const config = ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', '.npmrc', '.pnpmrc',
+  'pnpmfile.*', '.pnpmfile.*', '.pnpm-config.*', 'patches/**', '*.patch', '*.tgz', 'yarn.lock',
+  '.node-version', '.nvmrc', 'package-lock.json', 'npm-shrinkwrap.json'].map(name => ':(top,glob)**/' + name);
+const generated = ['.tmp', '.cache', '.vite', '.vite-temp', '.pnpm-task-run-state-v1'];
+const stateFile = '.pnpm-workspace-state-v1.json';
+
+async function bytes(file, stat, signal) {
+  const fd = await fs.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    if (!stat.isFile() || stamp(await fd.stat({ bigint: true })) !== stamp(stat)) throw Error('Dependency changed during inspection');
+    if (stat.size <= 256n * 1024n) return fingerprint(await fd.readFile({ signal }));
+    const h = hash();
+    for await (const chunk of fd.createReadStream({ autoClose: false, signal })) h.update(chunk);
+    return h.digest('hex');
+  } finally { await fd.close(); }
+}
+
+// Hooks and source-dependent installs cannot be represented by the frozen
+// manifest contract. They continue through the ordinary installer.
+async function inputs(source, env, command, signal) {
+  const list = (await command('git', ['ls-files', '-z', '--', ...config])).split('\0').filter(Boolean).sort();
+  if (!['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml'].every(name => list.includes(name))) return;
+  const files = [], roots = [];
+  let manager;
+  for (const name of list) {
+    signal.throwIfAborted();
+    const file = path.join(source, name);
+    if (!inside(source, file) || path.normalize(name) !== name || name.includes('node_modules/') ||
+        await fs.realpath(file) !== file || /^\.?pnpmfile\./.test(path.basename(name))) return;
+    const data = await fs.readFile(file);
+    if (path.basename(name) === 'package.json') {
+      const pkg = JSON.parse(data);
+      if (name === 'package.json') manager = pkg.packageManager;
+      if (['preinstall', 'install', 'postinstall', 'preprepare', 'prepare', 'postprepare', 'pnpm:devPreinstall']
+        .some(item => pkg.scripts?.[item])) return;
+      roots.push(path.dirname(name));
+    }
+    if (name === 'pnpm-workspace.yaml' && (!/^nodeLinker:\s*hoisted\s*$/m.test(data) ||
+        /^(?:pnpmfile|globalPnpmfile|injectWorkspacePackages|virtualStoreDir|modulesDir|configDependencies):/m.test(data))) return;
+    if (name === 'pnpm-lock.yaml' && /(?:^|[\s'"])(?:file:|portal:|git\+|directory: )/m.test(data)) return;
+    files.push([name, fingerprint(data)]);
+  }
+  if (!/^pnpm@\d+\.\d+\.\d+$/.test(manager)) return;
+  const versions = [process.platform, process.arch, process.version, process.versions.modules, manager];
+  const tools = [];
+  for (const dir of env.PATH.split(path.delimiter)) {
+    if (!path.isAbsolute(dir)) return;
+    const pnpm = await fs.realpath(path.join(dir, 'pnpm')).catch(missing);
+    if (!pnpm) continue;
+    for (const executable of [process.execPath, pnpm]) {
+      const stat = await inspect(executable);
+      if (!stat?.isFile() || !(stat.mode & 0o111n)) return;
+      tools.push([executable, await bytes(executable, stat, signal)]);
+    }
+    break;
+  }
+  if (!tools.length || 'pnpm@' + (await command('pnpm', ['--version'])).trim() !== manager) return;
+  const home = env.HOME;
+  if (!home) return;
+  const settings = [path.join(home, '.npmrc'), path.join(home, '.pnpmrc'), path.join(home, 'Library/Preferences/pnpm/config.yaml'),
+    path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'), 'pnpm/config.yaml'),
+    ...Object.entries(env).filter(([key]) => /^(pnpm|npm)_config_(userconfig|globalconfig)$/i.test(key)).map(([, file]) => file)];
+  for (const file of settings) {
+    if (!path.isAbsolute(file)) return;
+    const stat = await inspect(file);
+    if (stat && !stat.isFile()) return;
+    files.push([file, stat && await bytes(file, stat, signal)]);
+  }
+  // Never persist the environment or registry configuration.
+  const environment = Object.keys(env).sort().map(name => [name, env[name]]);
+  return { key: fingerprint(JSON.stringify([source, versions, tools, environment, files])), roots: roots.sort() };
+}
+
+async function settle(batch, fn) {
+  const results = await Promise.allSettled(batch.map(fn));
+  const failed = results.find(result => result.status === 'rejected');
+  if (failed) throw failed.reason;
+  return results.map(result => result.value);
+}
+
+// The receipt is for the graph *before* Turbo runs. Never bless post-build
+// changes. Check every file, mode, link and name before executing a hit.
+async function seal(source, roots, signal) {
+  const graph = hash(), metadata = [], links = new Map();
+  const pending = roots.map(dir => path.join(dir, 'node_modules'));
+  const device = (await inspect(source)).dev;
+  const visit = async name => {
+    const file = path.join(source, name), stat = await inspect(file);
+    if (!stat || !privateOwner(stat) || stat.dev !== device) throw Error('Foreign dependency entry');
+    const row = [name, Number(stat.mode)];
+    metadata.push([file, stamp(stat)]);
+    if (stat.isSymbolicLink()) {
+      const target = await fs.readlink(file);
+      if (!inside(source, path.resolve(path.dirname(file), target)) || !inside(source, await fs.realpath(file)))
+        throw Error('External dependency link');
+      row.push(target);
+    } else if (stat.isDirectory()) {
+      return { row, children: (await fs.readdir(file)).sort().map(child => path.join(name, child)) };
+    } else if (stat.isFile()) {
+      if (stat.nlink > 1n) {
+        // esbuild can link its executable into another package in this
+        // graph. A link shared with a store or another checkout is unsafe.
+        const count = links.get(stat.ino) ?? { names: [], remaining: Number(stat.nlink) };
+        count.remaining--;
+        links.set(stat.ino, count);
+        count.names.push(name);
+      }
+      row.push(await bytes(file, stat, signal));
+    } else throw Error('Unsupported dependency entry');
+    return { row };
+  };
+  for (let i = 0; i < pending.length;) {
+    signal.throwIfAborted();
+    const batch = pending.slice(i, i + 16);
+    i += batch.length;
+    for (const { row, children } of await settle(batch, visit)) {
+      graph.update(JSON.stringify(row)).update('\0');
+      if (children) for (const child of children) pending.push(child);
+    }
+  }
+  const aliases = [...links.values()];
+  if (aliases.some(link => link.remaining)) throw Error('External dependency hard link');
+  graph.update(JSON.stringify(aliases.map(link => link.names.sort()).sort((a, b) => a[0] < b[0] ? -1 : 1)));
+  for (let i = 0; i < metadata.length; i += 16) {
+    signal.throwIfAborted();
+    await settle(metadata.slice(i, i + 16), async ([file, before]) => {
+      if (stamp(await inspect(file)) !== before) throw Error('Dependency changed during inspection');
+    });
+  }
+  return graph.digest('hex');
+}
+
+async function acquire(base, stage) {
+  const slot = path.join(base, slotName), previous = path.join(stage, 'previous-dependencies');
+  const owner = slot + '.json';
+  const old = await inspect(slot);
+  let receipt;
+  if (old) {
+    const record = await readPrivateRecord(owner);
+    if (!old.isDirectory() || (old.mode & 0o077n) || !privateOwner(old) || record?.protocol !== 1 ||
+        record.device !== String(old.dev) || record.inode !== String(old.ino) || old.dev !== (await inspect(stage)).dev)
+      throw Error('Unrecognized local dependency workspace');
+    // Replaced, incomplete or cancelled jobs are collected only by the
+    // existing workspace collector under this producer's job lock.
+    await fs.rename(slot, previous);
+    receipt = record.receipt;
+  }
+  const next = path.join(stage, 'next-dependencies');
+  await fs.mkdir(next, { mode: 0o700 });
+  const info = await inspect(next);
+  const identity = { protocol: 1, device: String(info.dev), inode: String(info.ino) };
+  await writePrivateRecord(owner, identity);
+  await fs.rename(next, slot);
+  return { slot, previous, receipt, publish: receipt => writePrivateRecord(owner, { ...identity, receipt }) };
+}
+
+async function attach(source, previous, receipt, input, signal) {
+  if (receipt?.key !== input.key || !Array.isArray(receipt.indices) || !receipt.indices.includes(0)) return false;
+  const moved = [];
+  try {
+    for (const index of receipt.indices) {
+      signal.throwIfAborted();
+      if (!Number.isSafeInteger(index) || index < 0 || index >= input.roots.length) throw Error('Invalid dependency index');
+      const dir = path.join(previous, String(index)), target = path.join(source, input.roots[index], 'node_modules');
+      if (!(await inspect(dir))?.isDirectory() || await inspect(target)) throw Error('Unusable dependency directory');
+      await fs.rename(dir, target);
+      moved.push([dir, target]);
+    }
+    if (receipt.digest !== await seal(source, receipt.indices.map(i => input.roots[i]), signal))
+      throw Error('Dependency snapshot changed');
+    return true;
+  } catch {
+    for (const [dir, target] of moved) await fs.rename(target, dir);
+    signal.throwIfAborted();
+    return false;
+  }
+}
+
+async function capture(source, input, signal) {
+  const indices = [];
+  for (const [i, root] of input.roots.entries()) {
+    const dir = path.join(source, root, 'node_modules');
+    const stat = await inspect(dir);
+    if (!stat) continue;
+    if (!stat.isDirectory()) return;
+    for (const name of generated) if (await inspect(path.join(dir, name))) return;
+    indices.push(i);
+  }
+  if (!indices.includes(0)) return;
+  const digest = await seal(source, indices.map(i => input.roots[i]), signal);
+  return { key: input.key, indices, digest };
+}
+
+async function detach(source, input, receipt, cache, stage, pristine) {
+  for (const index of receipt.indices) {
+    const root = path.join(source, input.roots[index]), dir = path.join(root, 'node_modules');
+    if (await fs.realpath(dir) !== dir || !(await inspect(dir))?.isDirectory())
+      throw Error('Installed dependency root changed');
+    for (const name of generated) {
+      const entry = path.join(dir, name);
+      if (await inspect(entry)) await fs.rename(entry, path.join(stage, 'generated-' + index + '-' + name));
+    }
+    if (!index && pristine) {
+      const destination = path.join(dir, stateFile);
+      await fs.rename(pristine, destination);
+    }
+    await fs.rename(dir, path.join(cache.slot, String(index)));
+  }
+  await cache.publish(receipt);
+}
+
+export async function withLocalDependencies({ base, stage, env, command, signal, progress }, build) {
+  const checkout = path.join(stage, 'source');
+  const install = async source => {
+    progress('Installing locked dependencies');
+    await runBuildPhase(base, 'install', signal, execution => command(source, 'pnpm', ['install', '--frozen-lockfile'], execution));
+  };
+  if (!await inspect(path.join(checkout, 'pnpm-lock.yaml'))) {
+    await install(checkout);
+    return build(checkout);
+  }
+  const cache = await acquire(base, stage);
+  const source = path.join(cache.slot, 'source');
+  env.OMNITRON_HOME = path.join(cache.slot, 'home');
+  await fs.rename(checkout, source);
+  try {
+    const input = await inputs(source, env, (exe, args) => command(source, exe, args, signal), signal);
+    let receipt;
+    if (input && await runBuildPhase(base, 'install', signal, execution => attach(source, cache.previous, cache.receipt, input, execution))) {
+      receipt = cache.receipt;
+      progress('Reusing verified locked dependencies from an earlier local build');
+    } else {
+      await install(source);
+      if (input) {
+        try { receipt = await runBuildPhase(base, 'build', signal, execution => capture(source, input, execution)); }
+        catch { signal.throwIfAborted(); }
+      }
+      if (!receipt) progress('This dependency layout requires a fresh install on the next revision');
+    }
+    const original = path.join(source, 'node_modules', stateFile);
+    const pristine = receipt && (await inspect(original))?.isFile() ? path.join(stage, 'workspace-state') : null;
+    if (pristine) await fs.copyFile(original, pristine, fs.constants.COPYFILE_EXCL);
+    signal.throwIfAborted();
+    const result = await build(source);
+    signal.throwIfAborted();
+    if (receipt) await detach(source, input, receipt, cache, stage, pristine);
+    return result;
+  } finally { await fs.rename(source, checkout); }
+}

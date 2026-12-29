@@ -220,6 +220,7 @@ export class SchedulerRegistry {
     this.jobs.delete(name);
     this.jobsByType.get(job.type)?.delete(name);
     this.jobsByStatus.get(job.status)?.delete(name);
+    if (job.type === SchedulerJobType.CRON) this.replaceInstance(job, undefined);
 
     // Emit event
     this.eventEmitter.emit(SCHEDULER_EVENTS.JOB_REMOVED, job);
@@ -360,9 +361,11 @@ export class SchedulerRegistry {
    * Clear all jobs
    */
   clear(): void {
+    const cronJobs = this.getCronJobs();
     this.jobs.clear();
     this.jobsByType.forEach((set) => set.clear());
     this.jobsByStatus.forEach((set) => set.clear());
+    for (const job of cronJobs) this.replaceInstance(job, undefined);
   }
 
   /**
@@ -412,9 +415,16 @@ export class SchedulerRegistry {
    */
   setJobInstance(name: string, instance: any): void {
     const job = this.jobs.get(name);
-    if (job) {
-      job.instance = instance;
-    }
+    if (job) this.replaceInstance(job, instance);
+  }
+
+  private replaceInstance(job: IScheduledJob, instance: unknown): void {
+    const previous = job.instance;
+    if (previous === instance) return;
+    // Detach first: inline node-cron tasks synchronously emit lifecycle
+    // events. Only destroy() also releases the process-wide registration.
+    job.instance = instance;
+    if (job.type === SchedulerJobType.CRON) previous?.destroy?.();
   }
 
   /**

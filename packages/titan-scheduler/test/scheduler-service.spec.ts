@@ -4,6 +4,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { getTasks, type ScheduledTask } from 'node-cron';
 import { SchedulerService } from '../src/scheduler.service.js';
 import { SchedulerRegistry } from '../src/scheduler.registry.js';
 import { SchedulerExecutor } from '../src/scheduler.executor.js';
@@ -368,21 +369,62 @@ describe('Scheduler Service', () => {
       expect(next.getTime()).toBeGreaterThan(Date.now());
     });
 
-    it('re-scheduling a cron job stops the old node-cron task (SC-5, no leak)', async () => {
-      scheduler.addCronJob('resched', '0 9 * * *', vi.fn());
+    it('SC-5: releases every superseded task while keeping a paused job restartable', async () => {
+      const handler = vi.fn();
+      scheduler.addCronJob('resched', CronExpression.EVERY_HOUR, handler);
       await scheduler.onStart();
 
-      const oldTask = registry.getJobInstance('resched');
-      expect(oldTask).toBeDefined();
-      const stopSpy = vi.spyOn(oldTask, 'stop');
+      const current = (): ScheduledTask => registry.getJobInstance('resched');
+      const first = current();
+      expect(getTasks().get(first.id)).toBe(first);
+      scheduler.startJob('resched');
+      const second = current();
+      expect(getTasks().has(first.id)).toBe(false);
+      expect(getTasks().get(second.id)).toBe(second);
 
-      // Re-schedule the same job (e.g. what startJob does for an already-running job).
-      (scheduler as any).scheduleJob(registry.getJob('resched'));
+      scheduler.stopJob('resched');
+      expect(second.getStatus()).toBe('stopped');
+      expect(getTasks().get(second.id)).toBe(second);
+      expect(scheduler.getJob('resched')?.status).toBe(JobStatus.PAUSED);
+      scheduler.startJob('resched');
+      const resumed = current();
+      expect(getTasks().has(second.id)).toBe(false);
+      expect(getTasks().get(resumed.id)).toBe(resumed);
+      await resumed.execute();
+      expect(handler).toHaveBeenCalledTimes(1);
 
-      // The previous node-cron task must be stopped, not left firing on its timer…
-      expect(stopSpy).toHaveBeenCalled();
-      // …and replaced by a fresh task instance.
-      expect(registry.getJobInstance('resched')).not.toBe(oldTask);
+      expect(scheduler.deleteJob('resched')).toBe(true);
+      expect(getTasks().has(resumed.id)).toBe(false);
+    });
+
+    it('SC-5: shutdown retires active and paused tasks and a later start creates a fresh task', async () => {
+      scheduler.addCronJob('active', CronExpression.EVERY_HOUR, vi.fn());
+      scheduler.addCronJob('paused', CronExpression.EVERY_HOUR, vi.fn());
+      await scheduler.onStart();
+      const active: ScheduledTask = registry.getJobInstance('active');
+      const paused: ScheduledTask = registry.getJobInstance('paused');
+      scheduler.stopJob('paused');
+      await scheduler.onStop();
+      expect(getTasks().has(active.id)).toBe(false);
+      expect(getTasks().has(paused.id)).toBe(false);
+      await scheduler.onStart();
+      const next: ScheduledTask = registry.getJobInstance('active');
+      expect(next.id).not.toBe(active.id);
+      expect(getTasks().get(next.id)).toBe(next);
+      await scheduler.onDestroy();
+      expect(getTasks().has(next.id)).toBe(false);
+    });
+
+    it('SC-5: removing or clearing registrations releases their own cron tasks', async () => {
+      await scheduler.onStart();
+      const first = scheduler.addCronJob('first', CronExpression.EVERY_HOUR, vi.fn()).instance as ScheduledTask;
+      const other = scheduler.addCronJob('other', CronExpression.EVERY_HOUR, vi.fn()).instance as ScheduledTask;
+      scheduler.stopJob('first');
+      expect(registry.removeJob('first')).toBe(true);
+      expect(getTasks().has(first.id)).toBe(false);
+      expect(getTasks().get(other.id)).toBe(other);
+      registry.clear();
+      expect(getTasks().has(other.id)).toBe(false);
     });
 
     it('re-scheduling a timeout job clears the old timer (SC-8, no leak)', async () => {
@@ -855,9 +897,7 @@ describe('cron job time window', () => {
    * boundary: node-cron owns the timing, the window is ours.
    */
   function fireNow(name: string): Promise<void> {
-    const task = (scheduler as unknown as { cronJobs: Map<string, { _fire?: () => Promise<void> }> }).cronJobs.get(
-      name
-    );
+    const task = registry.getJobInstance(name);
     expect(task, `no cron task registered for ${name}`).toBeDefined();
     return (scheduler as unknown as { executeJob: (job: unknown) => Promise<void> }).executeJob(
       registry.getJob(name)

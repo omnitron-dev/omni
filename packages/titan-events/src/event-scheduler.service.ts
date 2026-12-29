@@ -187,11 +187,11 @@ export class EventSchedulerService {
       this.intervals.delete(jobId);
     }
 
-    // EV-1: stop the real cron task if this was a recurring (cron) job.
+    // Cancellation is final. stop() alone leaves the task in node-cron's registry.
     const cronTask = this.cronTasks.get(jobId);
     if (cronTask) {
-      cronTask.stop();
       this.cronTasks.delete(jobId);
+      cronTask.destroy();
     }
 
     return true;
@@ -392,8 +392,6 @@ export class EventSchedulerService {
     const task = cron.schedule(job.cron, () => {
       void this.runCronOccurrence(job);
     });
-    task.start(); // idempotent in node-cron v4 (no-op if already running)
-
     this.cronTasks.set(job.id, task);
   }
 
@@ -451,13 +449,10 @@ export class EventSchedulerService {
     }
     this.intervals.clear();
 
-    // EV-1: stop all real cron tasks.
-    for (const task of this.cronTasks.values()) {
-      task.stop();
-    }
+    // Detach before destroy(), which emits synchronous task events.
+    const tasks = [...this.cronTasks.values()];
     this.cronTasks.clear();
-
-    // Clear jobs
     this.jobs.clear();
+    for (const task of tasks) task.destroy();
   }
 }

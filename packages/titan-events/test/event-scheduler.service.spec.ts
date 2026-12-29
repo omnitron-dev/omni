@@ -11,7 +11,7 @@ import { EventSchedulerService } from '../src/event-scheduler.service';
 // and simulate fires deterministically (real node-cron's timing isn't driven by
 // vitest fake timers, unlike the old parseCronInterval→setInterval fake-cron).
 const { cronState } = vi.hoisted(() => ({
-  cronState: { tasks: [] as Array<{ expr: string; fn: () => void; started: boolean; stopped: boolean }> },
+  cronState: { tasks: [] as Array<{ expr: string; fn: () => void; destroyed: boolean }> },
 }));
 vi.mock('node-cron', () => ({
   validate: (expr: string) => typeof expr === 'string' && expr.trim().split(/\s+/).length >= 5,
@@ -19,13 +19,9 @@ vi.mock('node-cron', () => ({
     const task = {
       expr,
       fn,
-      started: false,
-      stopped: false,
-      start() {
-        this.started = true;
-      },
-      stop() {
-        this.stopped = true;
+      destroyed: false,
+      destroy() {
+        this.destroyed = true;
       },
     };
     cronState.tasks.push(task);
@@ -101,7 +97,7 @@ describe('EventSchedulerService', () => {
 
     // scheduleRecurring converts the interval to a cron expr scheduled via node-cron.
     expect(cronState.tasks).toHaveLength(1);
-    expect(cronState.tasks[0]!.started).toBe(true);
+    expect(cronState.tasks[0]!.destroyed).toBe(false);
 
     // Simulate three cron fires → the handler receives the event each time.
     cronState.tasks[0]!.fn();
@@ -109,9 +105,9 @@ describe('EventSchedulerService', () => {
     cronState.tasks[0]!.fn();
     expect(handler).toHaveBeenCalledTimes(3);
 
-    // cancel stops the underlying cron task.
+    // Cancelling a recurring event also removes the task from node-cron.
     schedulerService.cancelJob(jobId);
-    expect(cronState.tasks[0]!.stopped).toBe(true);
+    expect(cronState.tasks[0]!.destroyed).toBe(true);
   });
 
   it('should schedule cron-based events with the real cron expression', () => {

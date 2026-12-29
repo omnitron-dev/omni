@@ -52,7 +52,9 @@ export class SchedulerService implements ILifecycle {
   private isStarted = false;
   private intervalHandles = new Map<string, any>();
   private timeoutHandles = new Map<string, any>();
-  private cronJobs = new Map<string, cron.ScheduledTask>();
+  // The registry owns each cron instance. Paused tasks remain there until
+  // replacement or removal, but cannot admit another scheduled fire.
+  private readonly activeCronTasks = new WeakSet<cron.ScheduledTask>();
   private activeFires = new WeakMap<IScheduledJob, number>();
   private readonly pendingLocks = new WeakMap<IScheduledJob, unknown>();
 
@@ -166,11 +168,10 @@ export class SchedulerService implements ILifecycle {
 
     this.isStarted = false;
 
-    // Stop all cron jobs
-    for (const [, task] of this.cronJobs) {
-      task.stop();
+    // Release active and paused tasks, keeping the definitions for onStart.
+    for (const job of this.registry.getCronJobs()) {
+      if (this.registry.getJob(job.name) === job) this.registry.setJobInstance(job.name, undefined);
     }
-    this.cronJobs.clear();
 
     // Clear all intervals
     for (const [, handle] of this.intervalHandles) {
@@ -245,6 +246,7 @@ export class SchedulerService implements ILifecycle {
    * Schedule a cron job
    */
   private scheduleCronJob(job: IScheduledJob): void {
+    if (!this.isStarted) return;
     const pattern = job.pattern as string;
     const options = job.options as ICronOptions;
 
@@ -253,15 +255,7 @@ export class SchedulerService implements ILifecycle {
       throw Errors.badRequest(`${ERROR_MESSAGES.INVALID_CRON_EXPRESSION}: ${pattern}`);
     }
 
-    // SC-5: stop + drop any existing node-cron task for this job before
-    // replacing it. Re-scheduling (e.g. `startJob` on an already-scheduled job)
-    // otherwise overwrote the map entry while the OLD task kept firing on its
-    // own timer — a leak that also double-ran the handler each tick.
-    const existingTask = this.cronJobs.get(job.name);
-    if (existingTask) {
-      existingTask.stop();
-      this.cronJobs.delete(job.name);
-    }
+    const wasActive = this.activeCronTasks.has(job.instance);
 
     // Create cron job. node-cron v4's `schedule()` AUTO-STARTS the task (it calls
     // `task.start()` internally), so we must NOT start it again — the former
@@ -280,13 +274,14 @@ export class SchedulerService implements ILifecycle {
       }
     );
 
-    // Store the task
-    this.cronJobs.set(job.name, task);
+    this.activeCronTasks.add(task);
     this.registry.setJobInstance(job.name, task);
+    // Destruction of the previous task may have triggered a nested replacement.
+    if (!this.ownsSchedule(job, task)) return;
 
     // Calculate next execution
     this.updateNextExecution(job);
-    if (options.immediate && !existingTask && !options.disabled) void this.executeJob(job);
+    if (options.immediate && !wasActive && !options.disabled) void this.executeJob(job);
   }
 
   /**
@@ -364,7 +359,7 @@ export class SchedulerService implements ILifecycle {
   // The same job object can be armed again, so also compare the actual handle.
   private ownsSchedule(job: IScheduledJob, handle: unknown): boolean {
     if (!this.isStarted || handle == null || this.registry.getJob(job.name) !== job) return false;
-    if (job.type === 'cron') return this.cronJobs.get(job.name) === handle;
+    if (job.type === 'cron') return job.instance === handle && this.activeCronTasks.has(job.instance);
     if (job.type === 'interval') return this.intervalHandles.get(job.name) === handle;
     return this.timeoutHandles.get(job.name) === handle;
   }
@@ -753,13 +748,11 @@ export class SchedulerService implements ILifecycle {
       throw Errors.notFound('Scheduled job', name);
     }
 
+    const instance = job.instance;
+    this.registry.updateJobStatus(name, JobStatus.PAUSED);
     // Stop based on type
     if (job.type === 'cron') {
-      const task = this.cronJobs.get(name);
-      if (task) {
-        task.stop();
-        this.cronJobs.delete(name);
-      }
+      if (this.activeCronTasks.delete(instance)) instance.stop();
     } else if (job.type === 'interval') {
       const handle = this.intervalHandles.get(name);
       if (handle) {
@@ -774,9 +767,7 @@ export class SchedulerService implements ILifecycle {
       }
     }
 
-    // Update status
-    this.registry.updateJobStatus(name, JobStatus.PAUSED);
-    this.executor.retireSchedule(job, job.instance);
+    this.executor.retireSchedule(job, instance);
   }
 
   /**

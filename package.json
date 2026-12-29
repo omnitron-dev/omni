@@ -38,35 +38,35 @@
     "@omnitron-dev/omnitron": "workspace:*",
     "@types/add": "^2.0.3",
     "@types/better-sqlite3": "^9.6.0",
-    "@types/node": "26.6.6",
+    "@types/node": "26.6.12",
     "@types/pg": "^8.23.1",
     "@types/semver": "^7.8.0",
     "@xec-sh/cli": "0.13.10",
     "@xec-sh/kit": "^0.13.10",
     "@xec-sh/ops": "0.13.10",
     "add": "^2.0.9",
-    "eslint": "10.14.0",
-    "eslint-plugin-perfectionist": "^5.13.0",
+    "eslint": "10.17.0",
+    "eslint-plugin-perfectionist": "^5.14.0",
     "eslint-plugin-react-hooks": "^7.1.1",
-    "globals": "^17.13.0",
+    "globals": "^17.15.1",
     "mdast-util-from-markdown": "^2.1.0",
-    "prettier": "^3.9.10",
+    "prettier": "^3.10.3",
     "semver": "^7.8.6",
     "ts-node": "^10.9.2",
     "tsconfig-paths": "^4.2.0",
-    "tsx": "^4.23.15",
-    "turbo": "^2.11.10",
+    "tsx": "^4.23.18",
+    "turbo": "^2.11.18",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "@typescript/native": "npm:typescript@^7.0.2",
-    "vitest": "^5.0.5"
+    "@typescript/native": "npm:typescript@^7.1.2",
+    "vitest": "^5.1.2"
   },
-  "packageManager": "pnpm@12.16.1",
+  "packageManager": "pnpm@12.31.0",
   "engines": {
     "node": ">=22",
-    "pnpm": ">=12.16.1"
+    "pnpm": ">=12.31.0"
   },
   "dependencies": {
-    "framer-motion": "^14.9.0",
-    "systeminformation": "^5.33.19"
+    "framer-motion": "^15.0.3",
+    "systeminformation": "^6.6.2"
   }
 }

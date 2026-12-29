@@ -28,7 +28,7 @@ afterEach(() => {
 
 async function client() {
   vi.doMock('node:worker_threads', () => ({ Worker: Thread, parentPort: null, workerData: undefined }));
-  vi.doMock('systeminformation', () => ({ default: {} }));
+  vi.doMock('systeminformation', () => ({}));
   return (await import('../../src/services/system-network.js')).readLinuxNetwork;
 }
 
@@ -86,7 +86,7 @@ it('samples every interface in serial batches of four and rejects partial invent
   const networkInterfaces = vi.fn(async () => interfaces);
   const networkStats = vi.fn(async (names: string) => names.split(',').map(iface => ({ iface })));
   vi.doMock('node:worker_threads', () => ({ Worker: Thread, parentPort: port, workerData: 'omnitron-linux-network' }));
-  vi.doMock('systeminformation', () => ({ default: { networkInterfaces, networkStats } }));
+  vi.doMock('systeminformation', () => ({ networkInterfaces, networkStats }));
   await import('../../src/services/system-network.js');
   port.emit('message');
   await vi.waitFor(() => expect(port.postMessage).toHaveBeenCalledWith({ interfaces, stats: interfaces }));
@@ -110,10 +110,8 @@ it('runs the emitted worker from an isolated ESM package with a synthetic statis
     await writeFile(join(dependency, 'index.js'), `
       import { threadId } from 'node:worker_threads';
       let n = 0;
-      export default {
-        networkInterfaces() { return { iface: 'fixture', threadId }; },
-        networkStats(iface) { return [{ iface, rx_sec: n++ === 0 ? null : 10 }]; }
-      };
+      export function networkInterfaces() { return [{ iface: 'fixture', threadId }]; }
+      export function networkStats(iface) { return [{ iface, rx_sec: n++ === 0 ? null : 10 }]; }
     `);
     const source = await readFile(join(import.meta.dirname, '../../src/services/system-network.ts'), 'utf8');
     await writeFile(entry, (await transform(source, { loader: 'ts', format: 'esm', target: 'es2022' })).code);

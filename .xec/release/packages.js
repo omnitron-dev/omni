@@ -142,7 +142,7 @@ export async function checkPackageArchives(root, artifacts, { consumer, reader, 
       }
       if (manifest.name === '@omnitron-dev/lumen') {
         const native = [...files].filter(file => file.startsWith('node_modules/') &&
-          (file.endsWith('.node') || /node_modules\/(?:@rolldown\/|rolldown\/|lightningcss(?:-|\/)|fsevents\/)/.test(file)));
+          (file.endsWith('.node') || /node_modules\/(?:@rolldown\/|rolldown\/|lightningcss(?:-|\/)|fsevents\/|napi-windows-process-start-time\/)/.test(file)));
         if (native.length) throw Error('Platform-specific dependencies in the Lumen archive: ' + native.join(', '));
       }
       const inlined = inlinedDevDependencies(workspace);

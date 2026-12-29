@@ -9,7 +9,7 @@ import { useTheme } from '@mui/material/styles';
 import { Alert } from '@omnitron-dev/prism/components/alert';
 import type { PipelineStep } from '@omnitron-dev/omnitron/dto/services';
 import {
-  Background, Controls, getNodesBounds, getViewportForBounds, MarkerType, Position, ReactFlow, useReactFlow, useStore,
+  Background, Controls, getNodesBounds, getViewportForBounds, MarkerType, Position, ReactFlow, useReactFlow, useViewportStore,
   type Edge, type Node, type Rect,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
@@ -24,8 +24,8 @@ type Props = {
 
 function FitDependencies({ x, y, width: graphWidth, height: graphHeight }: Rect) {
   const { viewportInitialized, setViewport } = useReactFlow();
-  const width = useStore(state => state.width);
-  const height = useStore(state => state.height);
+  const width = useViewportStore(state => state.width);
+  const height = useViewportStore(state => state.height);
   useEffect(() => {
     if (!viewportInitialized || !width || !height) return;
     const bounds = { x, y, width: graphWidth, height: graphHeight };
@@ -82,7 +82,7 @@ export function PipelineDependencies({ steps, selected, onSelect, onLink }: Prop
         '& .react-flow__handle': { width: 10, height: 10, bgcolor: 'primary.main', borderColor: 'background.paper' },
       }}>
         <ReactFlow nodes={graph.nodes} edges={graph.edges} nodesDraggable={false} edgesReconnectable={false}
-          colorMode={theme.palette.mode} minZoom={0.12} maxZoom={2} preventScrolling={false}
+          forceColorMode={theme.palette.mode} minZoom={0.12} maxZoom={2} preventScrolling={false}
           deleteKeyCode={null} aria-label="Pipeline dependency graph" proOptions={{ hideAttribution: true }}
           onNodeClick={(_, node) => onSelect(steps.findIndex(step => step.name === node.id))}
           onConnect={({ source, target }) => onLink(source, target, true)}

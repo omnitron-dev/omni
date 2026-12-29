@@ -1,4 +1,5 @@
 diff --git a/package.json b/package.json
+index cfb1b6b331e4b4495144167455766b3e684fcc4f..1e9ec24800def1b84b4f5a34fbd98c8f22b8aa10 100644
 --- a/package.json
 +++ b/package.json
 @@ -56,10 +56,8 @@
@@ -7,39 +8,47 @@ diff --git a/package.json b/package.json
    "dependencies": {
 -    "lightningcss": "^1.33.0",
      "picomatch": "^4.0.7",
-     "postcss": "^8.5.32",
--    "rolldown": "~1.2.18",
+     "postcss": "^8.5.35",
+-    "rolldown": "~1.6.0",
      "tinyglobby": "^0.2.17"
    },
    "devDependencies": {
-@@ -124,8 +122,11 @@
+@@ -125,8 +123,12 @@
      "@types/node": "^20.19.0 || >=22.12.0",
-     "@vitejs/devtools": "^0.7.1 || ^0.8.0",
+     "@vitejs/devtools": "^0.7.1 || ^0.8.0 || ^0.9.0",
      "esbuild": "^0.27.0 || ^0.28.0",
 +    "fsevents": "~2.3.3",
      "jiti": ">=1.21.0",
      "less": "^4.0.0",
 +    "lightningcss": "^1.33.0",
-+    "rolldown": "~1.2.18",
++    "napi-windows-process-start-time": "^0.1.0",
++    "rolldown": "~1.6.0",
      "sass": "^1.70.0",
      "sass-embedded": "^1.70.0",
      "stylus": ">=0.54.8",
-@@ -142,6 +143,9 @@
+@@ -145,9 +147,15 @@
+     "esbuild": {
        "optional": true
      },
-     "esbuild": {
++    "fsevents": {
 +      "optional": true
 +    },
-+    "fsevents": {
+     "jiti": {
        "optional": true
      },
-     "jiti": {
-@@ -172,9 +176,6 @@
++    "napi-windows-process-start-time": {
++      "optional": true
++    },
+     "sass": {
+       "optional": true
+     },
+@@ -173,10 +181,6 @@
        "optional": true
      }
    },
 -  "optionalDependencies": {
--    "fsevents": "~2.3.3"
+-    "fsevents": "~2.3.3",
+-    "napi-windows-process-start-time": "^0.1.0"
 -  },
    "engines": {
      "node": "^20.19.0 || >=22.12.0"

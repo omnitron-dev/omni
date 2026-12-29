@@ -109,7 +109,6 @@ export default defineConfig([
     external: [
       'react',
       'react-dom',
-      'react-router',
       'react-router-dom',
       '@mui/material',
       '@mui/icons-material',

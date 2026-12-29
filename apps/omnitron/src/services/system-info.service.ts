@@ -24,9 +24,10 @@
  * age, while the next is collected behind it.
  */
 
+import { uptime } from 'node:os';
+import * as si from 'systeminformation';
 import { CLI_VERSION } from '../config/defaults.js';
 import { OWN_BUILD } from '../shared/build-stamp.js';
-import si from 'systeminformation';
 import type { ILogger } from '@omnitron-dev/titan/module/logger';
 import type { DaemonRole } from '../config/types.js';
 import type { DiskSnapshot, SnapshotSection, SystemSnapshot } from '../shared/dto/system-info.js';
@@ -107,28 +108,25 @@ class SectionQuestion<T> {
 
 /** What each section reads. Replaceable so a court can make one hang. */
 export interface SectionReaders {
-  os: () => Promise<{ info: si.Systeminformation.OsData; uptime: number }>;
+  os: () => Promise<{ info: Awaited<ReturnType<typeof si.osInfo>>; uptime: number }>;
   cpu: () => Promise<{
-    info: si.Systeminformation.CpuData;
-    load: si.Systeminformation.CurrentLoadData;
-    temperature: si.Systeminformation.CpuTemperatureData | null;
+    info: Awaited<ReturnType<typeof si.cpu>>;
+    load: Awaited<ReturnType<typeof si.cpuCurrentLoad>>;
+    temperature: Awaited<ReturnType<typeof si.cpuTemperature>> | null;
   }>;
-  memory: () => Promise<si.Systeminformation.MemData>;
-  disks: () => Promise<si.Systeminformation.FsSizeData[]>;
+  memory: typeof si.mem;
+  disks: () => ReturnType<typeof si.fsSize>;
   storage: () => Promise<NonNullable<SystemSnapshot['storage']>>;
-  network: () => Promise<{
-    interfaces: si.Systeminformation.NetworkInterfacesData[];
-    stats: si.Systeminformation.NetworkStatsData[];
-  }>;
+  network: typeof readLinuxNetwork;
   docker: () => Promise<{ running: number; paused: number; stopped: number }>;
 }
 
 const DEFAULT_READERS: SectionReaders = {
-  os: async () => ({ info: await si.osInfo(), uptime: si.time().uptime }),
+  os: async () => ({ info: await si.osInfo(), uptime: uptime() }),
   cpu: async () => {
     const [info, load, temperature] = await Promise.all([
       si.cpu(),
-      si.currentLoad(),
+      si.cpuCurrentLoad(),
       si.cpuTemperature().catch(() => null),
     ]);
     return { info, load, temperature };
@@ -138,7 +136,7 @@ const DEFAULT_READERS: SectionReaders = {
   storage: async () => storageSnapshot(await readHostStorage()),
   network: process.platform === 'linux' ? readLinuxNetwork : async () => {
     const [interfaces, stats] = await Promise.all([si.networkInterfaces(), si.networkStats('*')]);
-    return { interfaces: Array.isArray(interfaces) ? interfaces : [interfaces], stats };
+    return { interfaces, stats };
   },
   docker: async () => {
     const { countContainersByState } = await import('../infrastructure/container-runtime.js');
@@ -153,7 +151,7 @@ export interface SystemInfoOptions {
   refreshAfterMs?: number;
 }
 
-function volumes(data: si.Systeminformation.FsSizeData[]): SystemSnapshot['disks'] {
+function volumes(data: Awaited<ReturnType<typeof si.fsSize>>): SystemSnapshot['disks'] {
   return data.filter(d => d.size > 0).map(d => ({
     fs: d.fs, type: d.type, size: d.size, used: d.used,
     available: d.available, usedPercent: d.use, mount: d.mount,
@@ -242,9 +240,20 @@ export class SystemInfoService {
     const interfaces = (net?.interfaces ?? []).filter(iface => !iface.internal);
     const sampled = new Map((net?.stats ?? []).map(stat => [stat.iface, stat]));
     const upInterfaces = interfaces.filter(iface => iface.operstate === 'up');
-    const rates = upInterfaces.map(iface => sampled.get(iface.iface));
-    const rateAvailable = rates.length > 0 && rates.every(stat =>
-      stat && Number.isFinite(stat.rx_sec) && stat.rx_sec >= 0 && Number.isFinite(stat.tx_sec) && stat.tx_sec >= 0);
+    let rateAvailable = upInterfaces.length > 0;
+    let rxSec = 0;
+    let txSec = 0;
+    for (const iface of upInterfaces) {
+      const stat = sampled.get(iface.iface);
+      // A new interface has no rate until a second sample. Never report a partial total.
+      if (!stat || stat.rx_sec === null || stat.tx_sec === null ||
+          !Number.isFinite(stat.rx_sec) || stat.rx_sec < 0 || !Number.isFinite(stat.tx_sec) || stat.tx_sec < 0) {
+        rateAvailable = false;
+        break;
+      }
+      rxSec += stat.rx_sec;
+      txSec += stat.tx_sec;
+    }
     const dockerData = value('docker', docker);
     const storageData = value('storage', storage);
     if (Object.keys(unanswered).length > 0) {
@@ -313,8 +322,8 @@ export class SystemInfoService {
             speed: i.speed,
             operstate: i.operstate,
           })),
-        rxSec: rateAvailable ? rates.reduce((sum, stat) => sum + stat!.rx_sec, 0) : 0,
-        txSec: rateAvailable ? rates.reduce((sum, stat) => sum + stat!.tx_sec, 0) : 0,
+        rxSec: rateAvailable ? rxSec : 0,
+        txSec: rateAvailable ? txSec : 0,
       },
 
       docker: dockerData,

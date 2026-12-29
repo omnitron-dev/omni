@@ -5,11 +5,11 @@ overrides:
   "@babel/core@7.29.7>semver": 7.8.6
   "@babel/helper-compilation-targets@7.29.7>semver": 7.8.6
   "semver@7": 7.8.6
-  "katex@<0.18.2": ^0.19.1
-  "minimatch@10": ^11.0.10
-  "minimatch@9": ^11.0.10
-  "glob@10": ^14.0.7
-  "htmlparser2@10.1.0>domutils": 4.1.1
+  "katex@<0.18.2": ^0.19.4
+  "minimatch@10": ^11.0.31
+  "minimatch@9": ^11.0.31
+  "glob@10": ^15.0.20
+  "htmlparser2@10.1.0>domutils": 4.1.2
   "mysql2@3.27.0>sql-escaper": 1.10.6
   "@kysera/audit": 0.10.7
   "@kysera/core": 0.10.7
@@ -25,18 +25,18 @@ overrides:
   "@kysera/timestamps": 0.10.7
   web-worker: 1.5.0
   rollup-plugin-dts: 6.5.1
-  "@typescript-eslint/eslint-plugin": 8.72.1
-  "@typescript-eslint/parser": 8.72.1
-  "@typescript-eslint/utils": 8.72.1
-  "@typescript-eslint/typescript-estree": 8.72.1
-  "@typescript-eslint/type-utils": 8.72.1
-  "@typescript-eslint/scope-manager": 8.72.1
-  "@typescript-eslint/visitor-keys": 8.72.1
+  "@typescript-eslint/eslint-plugin": 8.79.0
+  "@typescript-eslint/parser": 8.79.0
+  "@typescript-eslint/utils": 8.79.0
+  "@typescript-eslint/typescript-estree": 8.79.0
+  "@typescript-eslint/type-utils": 8.79.0
+  "@typescript-eslint/scope-manager": 8.79.0
+  "@typescript-eslint/visitor-keys": 8.79.0
   react: 19.3.1
   react-dom: 19.3.1
-  "@types/react": 19.3.3
+  "@types/react": 19.3.4
   mdast-util-to-markdown@2: 2.2.6
-  react-router-dom: 7.18.7
+  react-router-dom: 7.18.8
   "@xec-sh/core": 0.13.10
   "@xec-sh/kit": 0.13.10
   "@xec-sh/loader": 0.13.10
@@ -44,10 +44,9 @@ overrides:
   "@xec-sh/ssh": 0.13.10
 patchedDependencies:
   "@mui/material@9.6.0": patches/mui-material@9.6.0.patch
-  "@ts-morph/common@0.29.0": patches/ts-morph-common@0.29.0.patch
   picomatch@4.0.7: patches/picomatch@4.0.7.patch
-  vite@8.3.8: patches/vite@8.3.8.patch
-  vitest@5.0.5: patches/vitest@5.0.5.patch
+  vite@8.4.6: patches/vite@8.4.6.patch
+  vitest@5.1.2: patches/vitest@5.1.2.patch
 packages:
   - apps/*
   - apps/omnitron/webapp
@@ -66,67 +65,10 @@ allowBuilds:
   bun: false
 verifyDepsBeforeRun: error
 minimumReleaseAgeExclude:
-  - "@hookform/resolvers@6.0.2"
-  - "@types/node@26.6.6"
-  - react-apexcharts@2.1.2
-  - react-router-dom@7.18.7
-  - "@aws-sdk/checksums@3.1001.7"
-  - "@aws-sdk/client-s3@3.1159.0"
-  - "@aws-sdk/core@3.978.7"
-  - "@aws-sdk/credential-provider-env@3.972.78"
-  - "@aws-sdk/credential-provider-http@3.972.80"
-  - "@aws-sdk/credential-provider-ini@3.973.23"
-  - "@aws-sdk/credential-provider-login@3.972.85"
-  - "@aws-sdk/credential-provider-node@3.972.90"
-  - "@aws-sdk/credential-provider-process@3.972.78"
-  - "@aws-sdk/credential-provider-sso@3.973.22"
-  - "@aws-sdk/credential-provider-web-identity@3.972.84"
-  - "@aws-sdk/middleware-sdk-s3@3.972.83"
-  - "@aws-sdk/nested-clients@3.997.52"
-  - "@aws-sdk/s3-request-presigner@3.1159.0"
-  - "@aws-sdk/signature-v4-multi-region@3.996.50"
-  - "@aws-sdk/token-providers@3.1159.0"
-  - "@aws-sdk/xml-builder@3.972.42"
-  - "@isaacs/nonrecursive-glob-match@1.0.2 || 1.0.3 || 1.1.13"
-  - msgpackr@2.1.3
-  - path-scurry@3.0.0 || 4.1.6
-  - systeminformation@5.33.18
-  - react-router@7.18.7
-  - "@tiptap/core@3.32.1"
-  - "@tiptap/extension-code-block-lowlight@3.32.1"
-  - "@tiptap/extension-image@3.32.1"
-  - "@tiptap/extension-link@3.32.1"
-  - "@tiptap/extension-placeholder@3.32.1"
-  - "@tiptap/extension-table@3.32.1"
-  - "@tiptap/extension-task-item@3.32.1"
-  - "@tiptap/extension-task-list@3.32.1"
-  - "@tiptap/extension-text-align@3.32.1"
-  - "@tiptap/extension-underline@3.32.1"
-  - "@tiptap/pm@3.32.1"
-  - "@tiptap/react@3.32.1"
-  - "@tiptap/starter-kit@3.32.1"
-  - "@tiptap/extension-blockquote@3.32.1"
-  - "@tiptap/extension-bold@3.32.1"
-  - "@tiptap/extension-bubble-menu@3.32.1"
-  - "@tiptap/extension-bullet-list@3.32.1"
-  - "@tiptap/extension-code-block@3.32.1"
-  - "@tiptap/extension-code@3.32.1"
-  - "@tiptap/extension-document@3.32.1"
-  - "@tiptap/extension-dropcursor@3.32.1"
-  - "@tiptap/extension-floating-menu@3.32.1"
-  - "@tiptap/extension-gapcursor@3.32.1"
-  - "@tiptap/extension-hard-break@3.32.1"
-  - "@tiptap/extension-heading@3.32.1"
-  - "@tiptap/extension-horizontal-rule@3.32.1"
-  - "@tiptap/extension-italic@3.32.1"
-  - "@tiptap/extension-list-item@3.32.1"
-  - "@tiptap/extension-list-keymap@3.32.1"
-  - "@tiptap/extension-list@3.32.1"
-  - "@tiptap/extension-ordered-list@3.32.1"
-  - "@tiptap/extension-paragraph@3.32.1"
-  - "@tiptap/extension-strike@3.32.1"
-  - "@tiptap/extension-text@3.32.1"
-  - "@tiptap/extensions@3.32.1"
+  - "@hookform/resolvers@7.1.0"
+  - "@isaacs/nonrecursive-glob-match@1.1.13 || 1.1.14"
+  - path-scurry@4.1.6 || 4.1.8
+  - systeminformation@6.6.2
   - "@kysera/audit@0.10.7"
   - "@kysera/core@0.10.7"
   - "@kysera/dal@0.10.7"
@@ -144,13 +86,37 @@ minimumReleaseAgeExclude:
   - "@xec-sh/loader@0.13.10"
   - "@xec-sh/ops@0.13.10"
   - "@xec-sh/ssh@0.13.10"
-  # Exact reviewed PDF glyph-validation dependency; no install scripts.
-  - fontkit@3.0.0
-  # Imported on 2026-12-22. SHA-512 matches the 2026-12-03 release, with no install scripts.
-  - domutils@4.1.1
   - "@xec-sh/cli@0.13.10"
-  - glob@15.0.15
-  - minimatch@11.0.27
+  - glob@15.0.15 || 15.0.20
+  - minimatch@11.0.27 || 11.0.31
+  - "@shikijs/core@4.8.3"
+  - "@shikijs/engine-javascript@4.8.3"
+  - "@shikijs/engine-oniguruma@4.8.3"
+  - "@shikijs/langs@4.8.3"
+  - "@shikijs/primitive@4.8.3"
+  - "@shikijs/themes@4.8.3"
+  - "@shikijs/types@4.8.3"
+  - "@turbo/darwin-64@2.11.18"
+  - "@turbo/darwin-arm64@2.11.18"
+  - "@turbo/linux-64@2.11.18"
+  - "@turbo/linux-arm64@2.11.18"
+  - "@turbo/windows-64@2.11.18"
+  - "@turbo/windows-arm64@2.11.18"
+  - "@typescript-eslint/eslint-plugin@8.79.0"
+  - "@typescript-eslint/parser@8.79.0"
+  - "@typescript-eslint/project-service@8.79.0"
+  - "@typescript-eslint/scope-manager@8.79.0"
+  - "@typescript-eslint/tsconfig-utils@8.79.0"
+  - "@typescript-eslint/type-utils@8.79.0"
+  - "@typescript-eslint/types@8.79.0"
+  - "@typescript-eslint/typescript-estree@8.79.0"
+  - "@typescript-eslint/utils@8.79.0"
+  - "@typescript-eslint/visitor-keys@8.79.0"
+  - mathlive@0.112.1
+  - shiki@4.8.3
+  - tsx@4.23.18
+  - turbo@2.11.18
+  - typescript-eslint@8.79.0
 # SQON ships JavaScript and declarations without a Compiler API dependency.
 # Its types compile with our TypeScript 7 build; the tooling alias is API 6.
 peerDependencyRules:

@@ -33,9 +33,9 @@
   },
   "dependencies": {
     "@omnitron-dev/common": "workspace:*",
-    "ioredis": "^6.0.0",
-    "minimatch": "^11.0.10",
-    "msgpackr": "^2.1.3",
+    "ioredis": "^6.2.0",
+    "minimatch": "^11.0.31",
+    "msgpackr": "^2.1.6",
     "reflect-metadata": "^0.2.2"
   },
   "peerDependencies": {
@@ -62,10 +62,10 @@
     "@omnitron-dev/titan": "workspace:*",
     "@omnitron-dev/titan-events": "workspace:*",
     "@omnitron-dev/titan-redis": "workspace:*",
-    "@types/node": "26.6.6",
+    "@types/node": "26.6.12",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "vitest": "^5.0.5",
-    "@typescript/native": "npm:typescript@^7.0.2"
+    "vitest": "^5.1.2",
+    "@typescript/native": "npm:typescript@^7.1.2"
   },
   "repository": {
     "type": "git",

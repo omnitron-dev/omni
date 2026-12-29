@@ -16,6 +16,17 @@ import { describe, it, expect, vi } from 'vitest';
 import { SystemInfoService, type SectionReaders } from '../../src/services/system-info.service.js';
 import { SystemInfoRpcService } from '../../src/services/system-info.rpc-service.js';
 
+vi.mock('node:os', async (original) => ({
+  ...await original<typeof import('node:os')>(),
+  uptime: () => 12345,
+}));
+vi.mock('systeminformation', () => ({
+  osInfo: async () => ({ hostname: 'court' }),
+  cpu: async () => ({ cores: 4 }),
+  cpuCurrentLoad: async () => ({ currentLoad: 33, cpus: [{ load: 11 }] }),
+  cpuTemperature: async () => ({ main: null }),
+}));
+
 const logger: any = { debug() {}, info() {}, warn() {}, error() {}, trace() {}, fatal() {}, child: () => logger };
 
 /** Every section answers at once, with nothing in it. */
@@ -44,6 +55,15 @@ function hungDocker() {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe('a system page that waited for Docker', () => {
+  it('reads uptime and CPU load through the default readers', async () => {
+    const { memory, disks, storage, network, docker } = quiet;
+    const service = new SystemInfoService(logger, 'master', { readers: { memory, disks, storage, network, docker } });
+    const snapshot = await service.getSnapshot();
+    expect(snapshot.unanswered).toEqual({});
+    expect(snapshot.os).toMatchObject({ hostname: 'court', uptime: 12345 });
+    expect(snapshot.cpu).toMatchObject({ cores: 4, currentLoad: 33, loadPerCore: [11], temperature: null });
+  });
+
   it('shares an active disk question and keeps the full inventory separate', async () => {
     const network = vi.fn(quiet.network);
     const disks = vi.fn<SectionReaders['disks']>().mockResolvedValue([
@@ -73,19 +93,26 @@ describe('a system page that waited for Docker', () => {
     }
     expect(disks).toHaveBeenCalledTimes(1);
   });
-  it('coalesces fresh requests and distinguishes an unmeasured rate from measured zero', async () => {
+  it.each([[null, 0], [0, null], [-1, 0]])('distinguishes %s/%s from measured zero across interfaces', async (rx, tx) => {
     let reads = 0;
-    const network: SectionReaders['network'] = async () => ({
-      interfaces: ['en0', 'lo'].map(iface => ({ iface, ifaceName: iface, internal: iface === 'lo',
-        default: iface === 'en0', ip4: '', ip4subnet: '', ip6: '', ip6subnet: '', mac: '', virtual: false,
-        operstate: 'up', type: 'wired', duplex: 'full', mtu: 1500, speed: 1000, dhcp: false,
-        dnsSuffix: '', ieee8021xAuth: '', ieee8021xState: '', carrierChanges: 0 })),
-      stats: [{ iface: 'en0', rx_sec: ++reads === 1 ? -1 : 0, tx_sec: 0 },
-        { iface: 'lo', rx_sec: 50, tx_sec: 100 }].map(rate => ({ operstate: 'up', rx_bytes: 0,
+    const network: SectionReaders['network'] = async () => {
+      const initial = ++reads === 1;
+      return {
+        interfaces: ['en1', 'en0', 'lo'].map(iface => ({ iface, ifaceName: iface, internal: iface === 'lo',
+          vendor: '', model: '', gateway: '', bridgeMembers: [],
+          default: iface === 'en0', ip4: '', ip4subnet: '', ip6: '', ip6subnet: '', mac: '', virtual: false,
+          operstate: 'up', type: 'wired', duplex: 'full', mtu: 1500, speed: 1000, dhcp: false,
+          dnsSuffix: '', ieee8021xAuth: '', ieee8021xState: '', carrierChanges: 0 })),
+        stats: [
+          { iface: 'en1', rx_sec: initial ? 42 : 0, tx_sec: 0 },
+          { iface: 'en0', rx_sec: initial ? rx : 0, tx_sec: initial ? tx : 0 },
+          { iface: 'lo', rx_sec: 50, tx_sec: 100 },
+        ].map(rate => ({ operstate: 'up', rx_bytes: 0, rx_packets: 0, tx_packets: 0,
           rx_dropped: 0, rx_errors: 0, tx_bytes: 0, tx_dropped: 0, tx_errors: 0, ms: 1000, ...rate })),
-    });
+      };
+    };
     const service = new SystemInfoService(logger, 'master', { readers: { ...quiet, network }, refreshAfterMs: 0 });
-    expect((await service.getSnapshot()).network.rateAvailable).toBe(false);
+    expect((await service.getSnapshot()).network).toMatchObject({ rateAvailable: false, rxSec: 0, txSec: 0 });
     const [first,second] = await Promise.all([service.getSnapshot({ fresh: true }),service.getSnapshot({ fresh: true })]);
     expect(first).toBe(second);
     expect(first.network).toMatchObject({ rateAvailable: true, rxSec: 0, txSec: 0 });

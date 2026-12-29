@@ -645,7 +645,7 @@ function TopologyWorkspace() {
                     zoomActivationKeyCode={['Meta', 'Control']}
                     minZoom={0.1}
                     maxZoom={2}
-                    colorMode={theme.palette.mode}
+                    forceColorMode={theme.palette.mode}
                     proOptions={{ hideAttribution: true }}
                     style={{ background: 'transparent' }}
                   >

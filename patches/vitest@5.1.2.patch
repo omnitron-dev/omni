@@ -1,13 +1,13 @@
-diff --git a/dist/chunks/cli-api.De07GUeT.js b/dist/chunks/cli-api.De07GUeT.js
-index ff6e63043ff8fa0b821d4b0b382d1fd998d85dbb..4e3f2c1d8648ef254112671fb683ee349fde8d79 100644
---- a/dist/chunks/cli-api.De07GUeT.js
-+++ b/dist/chunks/cli-api.De07GUeT.js
+diff --git a/dist/chunks/cli-api.9v9AxcPO.js b/dist/chunks/cli-api.9v9AxcPO.js
+index 69fcc12a1e00e69afa8eb421a4d69f21929d2c7d..d5a62997151bc81e54a7555bc993253f15375a07 100644
+--- a/dist/chunks/cli-api.9v9AxcPO.js
++++ b/dist/chunks/cli-api.9v9AxcPO.js
 @@ -1,3 +1,4 @@
 +import { tmpCopiesDir } from './tmp-copies.js';
  import * as fs from 'node:fs';
  import fs__default, { promises, existsSync, writeFileSync, mkdirSync, readFileSync, statSync, readdirSync } from 'node:fs';
- import { r as resolveCoverageProviderModule, g as getCoverageFilesDirectory, C as CoverageProviderMap } from './coverage.cTDc4uSS.js';
-@@ -12250,7 +12251,7 @@ class Vitest {
+ import { r as resolveCoverageProviderModule, g as getCoverageFilesDirectory, C as CoverageProviderMap } from './coverage.jGCktcGP.js';
+@@ -13029,7 +13030,7 @@ class Vitest {
  	/** @internal */ _testRun;
  	/** @internal */ _resolver;
  	/** @internal */ _transformService;
@@ -16,7 +16,7 @@ index ff6e63043ff8fa0b821d4b0b382d1fd998d85dbb..4e3f2c1d8648ef254112671fb683ee34
  	/** @internal */ _traces;
  	/** @internal */ _harness;
  	/** @internal */ _exitTimeout;
-@@ -12320,7 +12321,7 @@ class Vitest {
+@@ -13106,7 +13107,7 @@ class Vitest {
  		this.snapshot = new SnapshotManager({ ...resolved.snapshotOptions });
  		this._resolver = new VitestResolver(this.viteConfig.cacheDir, resolved);
  		// a closed run removes the temp dir, so a restart must allocate a new one
@@ -25,16 +25,16 @@ index ff6e63043ff8fa0b821d4b0b382d1fd998d85dbb..4e3f2c1d8648ef254112671fb683ee34
  		this._transformService = new ModuleTransformService(this._resolver, resolved, this.cache._modules, this._traces, tmpDir);
  	}
  	_restartPromise;
-diff --git a/dist/chunks/index.1TqnEahn.js b/dist/chunks/index.1TqnEahn.js
-index 50dd001b7b24be2eac6f37eeb1929ad4645aa1a9..2863cb7a5961a352ba307b54d4609edfb1767b56 100644
---- a/dist/chunks/index.1TqnEahn.js
-+++ b/dist/chunks/index.1TqnEahn.js
+diff --git a/dist/chunks/index.6pLw0FLK.js b/dist/chunks/index.6pLw0FLK.js
+index 9d3cebdca220b524b371f1d1674f69647f8eccf0..0d9755e713f855bc68836db02217ff881e702b4a 100644
+--- a/dist/chunks/index.6pLw0FLK.js
++++ b/dist/chunks/index.6pLw0FLK.js
 @@ -1,3 +1,4 @@
 +import { tmpCopiesDir, removeOwnTmpCopies } from './tmp-copies.js';
  import { promises, existsSync, mkdirSync, writeFileSync, linkSync, renameSync, rmSync, chmodSync, readFileSync, statfsSync, realpathSync, statSync, readdirSync } from 'node:fs';
  import url, { pathToFileURL, fileURLToPath } from 'node:url';
- import { c as cleanUrl, r as resolve, f as extname, d as dirname, j as join, h as KNOWN_ASSET_RE, H as withTrailingSlash, I as wrapId, i as isAbsolute, J as isExternalUrl, L as unwrapId, a as relative, z as unique, s as slash, t as toArray, b as basename, m as isPrimitive, n as normalize, G as deepMerge, e as createDefer, p as deepClone } from './pathe.M-eThtNZ.Ba-7h1rE.js';
-@@ -6467,7 +6468,7 @@ class TestProject {
+ import { c as cleanUrl, r as resolve, k as extname, d as dirname, j as join, l as KNOWN_ASSET_RE, H as withTrailingSlash, I as wrapId, i as isAbsolute, J as isExternalUrl, L as unwrapId, a as relative, A as unique, s as slash, t as toArray, b as basename, p as isPrimitive, n as normalize, G as deepMerge, e as createDefer, u as deepClone } from './pathe.M-eThtNZ.zq3TM4NT.js';
+@@ -6611,7 +6612,7 @@ class TestProject {
  	constructor(vitest, server, viteConfig, projectConfig) {
  		this.vitest = vitest;
  		this.globalConfig = vitest.config;
@@ -43,7 +43,7 @@ index 50dd001b7b24be2eac6f37eeb1929ad4645aa1a9..2863cb7a5961a352ba307b54d4609edf
  		this.vite = server;
  		this.viteConfig = viteConfig;
  		this.config = projectConfig;
-@@ -8574,6 +8575,7 @@ This might cause false positive tests. Resolve unhandled errors to make sure you
+@@ -8713,6 +8714,7 @@ This might cause false positive tests. Resolve unhandled errors to make sure you
  		};
  		const onExit = (signal, exitCode) => {
  			cleanup();
@@ -51,7 +51,7 @@ index 50dd001b7b24be2eac6f37eeb1929ad4645aa1a9..2863cb7a5961a352ba307b54d4609edf
  			// Interrupted signals don't set exit code automatically.
  			// Use same exit code as node: https://nodejs.org/api/process.html#signal-events
  			if (process.exitCode === void 0) process.exitCode = exitCode !== void 0 ? 128 + exitCode : Number(signal);
-@@ -8848,6 +8848,10 @@
+@@ -8988,6 +8990,10 @@ function resolveTestConfig(logger, options, viteConfig, globalConfig) {
  	}
  	if (resolved.standalone && !resolved.watch) throw new Error(`Vitest standalone mode requires --watch`);
  	if (resolved.mergeReports && resolved.watch) throw new Error(`Cannot merge reports with --watch enabled`);
@@ -62,17 +62,17 @@ index 50dd001b7b24be2eac6f37eeb1929ad4645aa1a9..2863cb7a5961a352ba307b54d4609edf
  	resolved.maxWorkers = resolved.maxWorkers ? resolveMaxWorkers(resolved.maxWorkers) : getDefaultMaxWorkers(resolved.watch);
  	// `browser.fileParallelism` was replaced by the top-level `fileParallelism`. Map
  	// it (only when browser is enabled, since it was a browser-only option) so
-@@ -9006,10 +9010,6 @@
- 	if (browserIsolate !== void 0) {
+@@ -9160,10 +9166,6 @@ function resolveTestConfig(logger, options, viteConfig, globalConfig) {
  		logger.deprecate("`browser.isolate` is deprecated. Use the top-level `isolate` option instead.");
  		if (options.isolate === void 0) resolved.isolate = browserIsolate;
--	}
+ 	}
 -	if (process.env.VITEST_MAX_WORKERS) {
 -		resolved.maxWorkers = Number.parseInt(process.env.VITEST_MAX_WORKERS);
 -		resolved.providedOptions.maxWorkers = true;
- 	}
+-	}
  	if (typeof resolved.diff === "string") resolved.diff = resolvePath(resolved.diff, resolved.root);
  	if (options.related) resolved.related = toArray(options.related).map((file) => resolve(resolved.root, file));
+ 	/*
 diff --git a/dist/chunks/tmp-copies.js b/dist/chunks/tmp-copies.js
 new file mode 100644
 index 0000000000000000000000000000000000000000..14eb937a78c23e9247b1e86bd9a00fdbd8755c5c

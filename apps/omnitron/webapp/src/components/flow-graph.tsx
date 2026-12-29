@@ -8,7 +8,7 @@ import {
   Position,
   ReactFlow,
   useReactFlow,
-  useStore,
+  useViewportStore,
   type Connection,
   type Edge,
   type Node,
@@ -117,8 +117,8 @@ const nodeTypes = { component: NodeCard };
 /** Fit only when the structure or available space changes, keeping operator panning and dragging intact. */
 function FitGraph({ structure }: { structure: string }) {
   const { fitView, viewportInitialized } = useReactFlow();
-  const width = useStore((state) => state.width),
-    height = useStore((state) => state.height);
+  const width = useViewportStore((state) => state.width),
+    height = useViewportStore((state) => state.height);
   useEffect(() => {
     if (!viewportInitialized || !width || !height) return undefined;
     const frame = requestAnimationFrame(() => {
@@ -234,7 +234,7 @@ export function FlowGraph({
         nodes={nodes}
         edges={edges}
         nodeTypes={nodeTypes}
-        colorMode={theme.palette.mode}
+        forceColorMode={theme.palette.mode}
         minZoom={0.18}
         maxZoom={2.5}
         deleteKeyCode={null}

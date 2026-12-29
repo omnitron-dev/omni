@@ -1,19 +1,17 @@
 import { parentPort, Worker, workerData } from 'node:worker_threads';
-import si from 'systeminformation';
+import * as si from 'systeminformation';
 
 type Reading = {
-  interfaces: si.Systeminformation.NetworkInterfacesData[];
-  stats: si.Systeminformation.NetworkStatsData[];
+  interfaces: Awaited<ReturnType<typeof si.networkInterfaces>>;
+  stats: Awaited<ReturnType<typeof si.networkStats>>;
 };
 
 const role = 'omnitron-linux-network';
 
-// systeminformation runs synchronous subprocesses per interface on Linux.
-// Keep its rate counters in one long-lived worker. Its '*' query expands to
-// this same name list but starts a shell for every interface simultaneously.
+// Keep rate counters in one long-lived worker and bound concurrent sysfs
+// reads on Linux hosts with many interfaces.
 async function sample(): Promise<Reading> {
-  const found = await si.networkInterfaces();
-  const interfaces = Array.isArray(found) ? found : [found];
+  const interfaces = await si.networkInterfaces();
   const stats: Reading['stats'] = [];
   for (let i = 0; i < interfaces.length; i += 4) {
     const names = interfaces.slice(i, i + 4).map(item => item.iface);

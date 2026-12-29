@@ -64,6 +64,22 @@ test('consumer export inspection reads the supplied real archive and never repac
   assert.deepEqual(await fs.readFile(artifact.file), bytes);
 });
 
+test('Lumen must leave Vite’s platform-specific Windows dependency to the consumer', async t => {
+  const { root, artifact } = await fixture(t);
+  const name = '@omnitron-dev/lumen';
+  for (const folder of ['packages/example', 'package']) {
+    const file = path.join(root, folder, 'package.json');
+    const manifest = JSON.parse(await fs.readFile(file, 'utf8'));
+    await fs.writeFile(file, JSON.stringify({ ...manifest, name }));
+  }
+  const native = path.join(root, 'package/node_modules/vite/node_modules/napi-windows-process-start-time');
+  await fs.mkdir(native, { recursive: true });
+  await fs.writeFile(path.join(native, 'index.js'), 'export {};\n');
+  await packFixture(root, artifact.file);
+  const integrity = artifactIntegrity(await fs.readFile(artifact.file));
+  await assert.rejects(checkPackageArchives(root, [{ ...artifact, name, integrity }]), /Platform-specific dependencies/);
+});
+
 test('archive acceptance resolves maps inside bundled dependencies only from the pinned tarball', async t => {
   const { root, artifact } = await fixture(t);
   const relative = 'node_modules/@fixture/dependency';

@@ -78,7 +78,7 @@
   },
   "dependencies": {
     "@kysera/testing": "^0.10.7",
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.12",
     "kysely": "^0.29.10",
     "zod": "^4.6.7"
   },
@@ -88,12 +88,12 @@
     "@omnitron-dev/titan-database": "workspace:*",
     "@omnitron-dev/titan-pm": "workspace:*",
     "@omnitron-dev/titan-redis": "workspace:*",
-    "@types/bun": "^1.4.4",
-    "ioredis": "^6.0.0",
+    "@types/bun": "^1.5.0",
+    "ioredis": "^6.2.0",
     "pino": "^10.4.0",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "vitest": "^5.0.5",
-    "@typescript/native": "npm:typescript@^7.0.2"
+    "vitest": "^5.1.2",
+    "@typescript/native": "npm:typescript@^7.1.2"
   },
   "peerDependencies": {
     "@omnitron-dev/eventemitter": "workspace:*",

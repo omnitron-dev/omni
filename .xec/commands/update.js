@@ -376,6 +376,12 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
       await privateFile(file);
       const input = await fs.readJson(file);
       if (input?.kind === 'platform') return runUpdate('deploy', file, { dryRun }, options);
+      if (input?.kind === 'owner') {
+        const { deployOwner } = await import('../host-update/owner-deploy.js');
+        const outcome = await deployOwner(file, { dryRun }, options.ownerAdapter);
+        console.log(JSON.stringify(outcome));
+        return outcome;
+      }
       if (input?.kind !== undefined || input?.schema !== 1 || !input.profile || !input.builder)
         throw new UserError('Expected a platform deployment or a registered stack policy');
       return (options.stackAuto ?? stackAuto)(file, { dryRun });

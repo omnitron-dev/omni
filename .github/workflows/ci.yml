@@ -142,8 +142,6 @@ jobs:
         run: |
           node --test scripts/ci/stack-auto.test.js scripts/ci/qualified-pair.test.js
           pnpm --filter @omnitron-dev/omnitron exec vitest run --maxWorkers 2 test/unit/remote-denied-a-machine-the-node-registry-holds.test.ts
-      - name: Rehearse package publication against a loopback registry
-        run: node --test scripts/ci/release.test.mjs scripts/ci/xec-qualification.test.mjs scripts/ci/xec-update.test.mjs scripts/ci/local-runtime-space.test.mjs scripts/ci/local-runtime-dependencies.test.js scripts/ci/xec-reattest.test.js scripts/ci/xec-deploy.test.js scripts/ci/xec-host-update.test.js .xec/host-update/*.test.mjs scripts/ci/xec-sdk-watch.test.js apps/omnitron/test/runtime/runtime-update.test.mjs apps/omnitron/test/runtime/local-stack-inventory.test.mjs apps/omnitron/test/runtime/runtime-update-cli.test.mjs scripts/ci/xec-native-delivery.test.mjs scripts/ci/package-imports.test.mjs scripts/ci/dependency-audit.test.js
       - name: Verify registered node transfers and native chain observations
         run: |
           node --import tsx --test .xec/*/export.test.js
@@ -161,15 +159,6 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends attr acl
           pnpm exec vitest run test/unit/private-host-service-groups.test.ts test/unit/private-host-acl.test.ts
-      - name: Console publication, recovery and runtime fixture cleanup
-        run: >-
-          node --test
-          apps/omnitron/scripts/console-publication.test.mjs
-          apps/omnitron/scripts/freeze-backend.test.mjs
-          apps/omnitron/test/runtime/fixture-cleanup.test.mjs
-          apps/omnitron/test/runtime/fixture-master-options.test.mjs
-          apps/omnitron/test/runtime/fixture-unit-files.test.mjs
-          apps/omnitron/test/runtime/managed-owner-review.test.mjs
       - name: Verify both sides of the authenticated control-plane RPC boundary
         working-directory: apps/omnitron
         run: >-
@@ -243,16 +232,6 @@ jobs:
         run: |
           pnpm --filter @omnitron-dev/titan-telemetry-relay test
           pnpm --filter @omnitron-dev/omnitron exec vitest run test/unit/logging-delivery.test.ts
-      - name: Deployment progress across RPC, CLI and Console
-        run: |
-          pnpm --filter @omnitron-dev/omnitron exec vitest run --maxWorkers 2 test/unit/remote-deployer-probe.test.ts test/unit/stack-progress-cli.test.ts test/webapp webapp/src/utils/audit-actor.test.ts
-          pnpm --filter @omnitron-dev/prism exec vitest run src/blocks/auth-block/role-guard-revocation.test.tsx src/theme/__tests__/component-style-composition.test.tsx src/components/admin-filters/filter-toolbar.test.tsx
-      - name: Isolated test orchestration
-        run: node --test scripts/ci/workspace-test.test.mjs
-      - name: Pure access policy and browser bundle boundary
-        run: |
-          pnpm --filter @omnitron-dev/access test
-          pnpm --filter @omnitron-dev/access check:bundle
 
   console-browser:
     name: Console browser tests
@@ -272,9 +251,10 @@ jobs:
       - uses: xec-sh/xec/.github/actions/setup-pnpm@531abba3e3f0a9d22ec3702f99a928bff77634c7
       - name: Install the frozen workspace from Verdaccio
         run: node .github/registry.js
-      # The Console uses Prism's browser packages. The flow tests open an in-memory SQLite ledger.
-      - name: Build browser and flow test dependencies
-        run: pnpm exec turbo run build --filter=@omnitron-dev/prism --filter=@omnitron-dev/titan-database
+      # Share one install with the publication and UI checks. They also
+      # consume the built backend, SDK packages and access browser bundle.
+      - name: Build workspace for browser and publication checks
+        run: pnpm build
       - name: Verify built Prism entry points and bundle boundaries
         run: pnpm --dir packages/prism run test:dist
       - name: Console chart loading and topology in Chromium
@@ -296,6 +276,29 @@ jobs:
           # The two workspaces can pin different Playwright browser revisions.
           pnpm exec playwright install --only-shell chromium
           pnpm exec vitest run --maxWorkers=1 src/components/date-input/date-input-browser.test.ts src/components/map/map-labels-browser.test.ts
+      # Full workspace tests requires this job. Keep the database-dependent
+      # checks on the Typecheck runner, which owns the PostgreSQL service.
+      - name: Rehearse package publication against a loopback registry
+        run: node --test scripts/ci/release.test.mjs scripts/ci/xec-qualification.test.mjs scripts/ci/xec-update.test.mjs scripts/ci/local-runtime-space.test.mjs scripts/ci/local-runtime-dependencies.test.js scripts/ci/xec-reattest.test.js scripts/ci/xec-deploy.test.js scripts/ci/xec-host-update.test.js .xec/host-update/*.test.mjs scripts/ci/xec-sdk-watch.test.js apps/omnitron/test/runtime/runtime-update.test.mjs apps/omnitron/test/runtime/local-stack-inventory.test.mjs apps/omnitron/test/runtime/runtime-update-cli.test.mjs scripts/ci/xec-native-delivery.test.mjs scripts/ci/package-imports.test.mjs scripts/ci/dependency-audit.test.js
+      - name: Console publication, recovery and runtime fixture cleanup
+        run: >-
+          node --test
+          apps/omnitron/scripts/console-publication.test.mjs
+          apps/omnitron/scripts/freeze-backend.test.mjs
+          apps/omnitron/test/runtime/fixture-cleanup.test.mjs
+          apps/omnitron/test/runtime/fixture-master-options.test.mjs
+          apps/omnitron/test/runtime/fixture-unit-files.test.mjs
+          apps/omnitron/test/runtime/managed-owner-review.test.mjs
+      - name: Deployment progress across RPC, CLI and Console
+        run: |
+          pnpm --filter @omnitron-dev/omnitron exec vitest run --maxWorkers 2 test/unit/remote-deployer-probe.test.ts test/unit/stack-progress-cli.test.ts test/webapp webapp/src/utils/audit-actor.test.ts
+          pnpm --filter @omnitron-dev/prism exec vitest run src/blocks/auth-block/role-guard-revocation.test.tsx src/theme/__tests__/component-style-composition.test.tsx src/components/admin-filters/filter-toolbar.test.tsx
+      - name: Isolated test orchestration
+        run: node --test scripts/ci/workspace-test.test.mjs
+      - name: Pure access policy and browser bundle boundary
+        run: |
+          pnpm --filter @omnitron-dev/access test
+          pnpm --filter @omnitron-dev/access check:bundle
 
   workspace-suites:
     name: Workspace tests (${{ matrix.suite }})

@@ -34,8 +34,12 @@ before the maintenance window. The recipient needs `systemd-run` with
 `--wait`, `--collect`, `--service-type` and `--expand-environment=no`.
 The operator checks support during preparation. The controller and the installed administrative
 receiver must support direct delivery and the controller must expose
-`system-preview`. The candidate must support cold starts from installed
-releases. Keep source A and candidate C with their native receipts. Run the
+`system-preview`. Candidate C must report `directPairRestartProtocol: 1` in
+its own `backend select --check`. This confirms that the cold boot can
+relocate installed releases from the reviewed snapshot. Versions through
+0.4.43 can serve as source A but cannot serve as C for this transition.
+The operator checks C before stopping any service. The return uses the
+original registered startup on A. Keep both native receipts. Run the
 isolated system transition workflow at the independent operator revision
 with `direct_builds` set to a compact JSON array of the two native receipts
 in that order. Leave delivery and forward disabled in this job. The disposable

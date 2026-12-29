@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { it, expect, vi } from 'vitest';
 import { assertChangedSite, assertHotHandoff, assertNativeReturn, automaticReturnEvidence, nativeEffects,
-  readCertifiedInventory, receiptSummary, refusalSample } from './transition-evidence.js';
+  readCertifiedInventory, receiptSummary, refusalSample, applicationSummary } from './transition-evidence.js';
 
 const commit = 'c'.repeat(40);
 function pendingSite() {
@@ -73,12 +73,26 @@ it('identifies known pre-stop observations without echoing unknown reasons', () 
   expect(summarize('Execution mutations have not settled').original).toBe('recovery-busy');
   const timeout = 'System pair acceptance remains unconfirmed after 900000 ms. Last pending observation in ';
   expect(summarize(timeout + 'applications — private').original).toBe('timeout-applications');
+  expect(summarize(timeout + 'applications — Waiting for healthy replacement generations').original).toBe('timeout-generations');
+  expect(summarize(timeout + 'applications — Checking replacement health on unchanged generations').original).toBe('timeout-refusal-window');
+  expect(summarize(timeout + 'applications — Checking replacement health on unchanged generations private').original).toBe('timeout-applications');
   expect(summarize(timeout + 'controller (PID 417) — private').original).toBe('timeout-controller');
   expect(summarize(timeout + 'custom-private — private').original).toBe('other');
   expect(summarize('System backup admission did not return a confirmed reply').original).toBe('admission-unconfirmed');
   expect(summarize('The system pair or its inventory changed').original).toBe('identity-changed');
   expect(summarize('Execution mutations have not settled private')).toEqual({ phase: 'aborted',
     entered: ['draining', 'aborted'], original: 'other', recovery: null, restoreAttempted: false, retirementRecorded: false });
+});
+
+it('reports a missing or stopped release separately from an online worker without publishing private data', () => {
+  const apps = ['alpha', 'beta'].map(role => ({ name: 'transition-' + role + '/local/worker', status: 'online', entry: 'private' }));
+  const expected = { total: 2, online: 2, original: true, refusal: true, imported: false };
+  expect(applicationSummary({ apps, detail: 'private' })).toEqual(expected);
+  const release = { name: 'transition-import/local/worker', status: 'stopped' };
+  expect(applicationSummary({ apps: [...apps, release] })).toEqual({ ...expected, total: 3 });
+  release.status = 'online';
+  expect(applicationSummary({ apps: [...apps, release] })).toEqual({ ...expected, total: 3, online: 3, imported: true });
+  expect(() => applicationSummary({})).toThrow();
 });
 
 it('distinguishes an empty native journal from an unconfirmed intent without exposing private fields', () => {

@@ -39,6 +39,25 @@ const reasons = new Map([
   ['Unconfirmed system pair observation', 'observation'],
 ]);
 
+const applicationWaits = new Map([
+  ['Waiting for healthy replacement generations', 'timeout-generations'],
+  ['Waiting for reviewed application children', 'timeout-children'],
+  ['Checking replacement health on unchanged generations', 'timeout-refusal-window'],
+  ['Application ownership is changing during native process observation', 'timeout-owner-busy'],
+  ['Application registry changed during native process observation', 'timeout-registry-busy'],
+]);
+
+/** Emit counts and presence only, never application data or arbitrary status fields. */
+export function applicationSummary(status: unknown) {
+  const { apps } = status as { apps?: Array<{ name?: unknown; status?: unknown }> };
+  assert(Array.isArray(apps) && apps.length <= 3);
+  const live = apps.filter(app => app.status === 'online');
+  return { total: apps.length, online: live.length,
+    original: live.some(app => app.name === 'transition-alpha/local/worker'),
+    refusal: live.some(app => app.name === beta),
+    imported: live.some(app => app.name === 'transition-import/local/worker') };
+}
+
 /** An isolated failure must not expose free-form messages or the private plan. */
 export function receiptSummary(raw: string, digest: string) {
   const record = JSON.parse(raw);
@@ -50,6 +69,7 @@ export function receiptSummary(raw: string, digest: string) {
     if (message === prefix) return 'observation-timeout';
     if (message.startsWith(prefix + '. Last pending observation in ')) {
       const detail = message.slice((prefix + '. Last pending observation in ').length);
+      if (detail.startsWith('applications — ')) return applicationWaits.get(detail.slice('applications — '.length)) ?? 'timeout-applications';
       for (const stage of ['controller', 'backup', 'applications', 'stability', 'health']) {
         if (detail.startsWith(stage + ' — ') || detail.startsWith(stage + ' (PID ')) return 'timeout-' + stage;
       }

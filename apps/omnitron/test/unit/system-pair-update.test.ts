@@ -53,7 +53,7 @@ function system() {
   const hold = vi.fn(), release = vi.fn();
   let stopped = false;
   const behavior = { reverseMismatch: false, failure: '', stopDefinition: stackDefinitionFingerprint(state.configuration.stacks[0]!.definition),
-    stopGeneration: '', wrongSelection: false, revision: 2 };
+    stopGeneration: '', wrongSelection: false, revision: 2, directPairRestartProtocol: 1 as number | undefined };
   const stopReview = (stack: typeof registry.targets[number]) => {
     const scope = stack.runtimeScope;
     const apps = stack.apps.map(app => ({ name: app.handleKey, generation: behavior.stopGeneration || app.generation! }));
@@ -78,6 +78,7 @@ function system() {
       if (args[0] === 'backend' && args[1] === 'select' && args[3] === '--check') {
         return { checked: true, candidate: args[2], current: state.live.backend, schemaScope: 'node',
           coldStackAdmissionProtocol: 1, runtimeRestartProtocol: 1,
+          ...(args[2] === plan.target.artifact && { directPairRestartProtocol: behavior.directPairRestartProtocol }),
           infrastructure: { coverage: 'reviewed-declarations', containers: [],
             intentDigest: behavior.reverseMismatch && args[2] === plan.before.backend ? sha('4') : sha('5') } } as T;
       }
@@ -186,6 +187,21 @@ function directSystem() {
   };
   return host;
 }
+
+it.each([undefined, 0, 2])('refuses a direct target without the exact restart capability (%s) before stopping', async protocol => {
+  const host = directSystem();
+  host.behavior.directPairRestartProtocol = protocol;
+  await expect(host.prepare()).rejects.toThrow(/direct system pair restart configuration/);
+  expect(host.trace).toEqual([]);
+});
+
+it('rechecks direct boot support on apply even after a successful preview', async () => {
+  const host = directSystem();
+  const { digest } = await host.prepare();
+  host.behavior.directPairRestartProtocol = undefined;
+  await expect(host.execute('apply', digest)).rejects.toThrow(/direct system pair restart configuration/);
+  expect(host.trace).toEqual([]);
+});
 
 it('replaces a uniform node, verifies the two relocated releases, then returns through the old registered startup', async () => {
   const host = directSystem();

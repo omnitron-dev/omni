@@ -192,6 +192,7 @@ export async function backendSelectCommand(id: string, checkOnly = false, option
         if (confirmed?.revision !== selected?.revision || confirmed?.current !== selected?.current) throw new Error('Runtime selection changed during the check');
         if (!emitJson({ checked: true, current: selected?.current ?? null, candidate: id, schemaScope: scope, coldStackAdmissionProtocol: artifact.coldStackAdmissionProtocol ?? null,
           preservationRenewalProtocol: artifact.preservationRenewalProtocol ?? null,
+          ...(artifact.directPairRestartProtocol === 1 && { directPairRestartProtocol: 1 }),
           runtimeRestartProtocol: artifact.runtimeRestartProtocol ?? null, coldConsoleProtocol: artifact.coldConsoleProtocol ?? null,
           preparedConsoleProtocol: artifact.preparedConsoleProtocol ?? null, infrastructure, ...(schema && { schema }) })) {
           emitInfo(`Runtime selection and ${scope} migrations verified for ${id}.`);

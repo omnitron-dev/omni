@@ -16,7 +16,7 @@ const { parsePairPlan } = await source('../../src/commands/systemd-pair-plan.ts'
 const { supervisedApply, transitionArgv } = await source('../../src/services/fleet-transition-argv.ts') as typeof import('../../src/services/fleet-transition-argv.js');
 const { fleetTransitionTiming } = await source('../../src/shared/fleet-transition-timing.ts') as typeof import('../../src/shared/fleet-transition-timing.js');
 const { observeTransitionSite, assertChangedSite, assertHotHandoff, receiptSummary, nativeEffects, assertNativeReturn,
-  observeRefusal, automaticReturnEvidence } =
+  observeRefusal, automaticReturnEvidence, applicationSummary } =
   await source('./transition-evidence.ts') as typeof import('./transition-evidence.js');
 const { setupTransitionSite } = await source('./transition-site.ts') as typeof import('./transition-site.js');
 const { registerTransitionProjects, installTransitionProjects, verifyTransitionProjects } =
@@ -260,6 +260,11 @@ const exercise = async () => {
           } catch { mark('native-receipt-unavailable'); }
         }
         await reportGroupCounts().catch(() => mark('group-sample-unavailable'));
+        if (direct) {
+          try {
+            console.log(JSON.stringify({ stage: 'application-sample', ...applicationSummary(await site.run(['status'])) }));
+          } catch { mark('application-sample-unavailable'); }
+        }
       };
       let response;
       try {

@@ -44,6 +44,7 @@ export type RuntimeUpdateCall = <T>(argv: readonly string[], options?: { timeout
 interface ColdStartObservation {
   checked: boolean; candidate: string; current: string | null; schemaScope: 'node' | 'enrolled-node' | 'all'; coldStackAdmissionProtocol?: number | null;
   runtimeRestartProtocol?: number | null;
+  directPairRestartProtocol?: number | null;
   coldConsoleProtocol?: number | null;
   preparedConsoleProtocol?: number | null;
   preservationRenewalProtocol?: number | null;
@@ -71,7 +72,7 @@ const previewIssues = new Set(['inspection-unavailable', 'ownership-unverified',
 /** Both the foreground stack stop and native restart use the candidate's own cold-start prediction. */
 export async function reviewRuntimeInfrastructure(artifact: string, call: RuntimeUpdateCall,
   { requireLive = false, separateConsole = false } = {}): Promise<{ current: string | null; infrastructure: RuntimeUpdateInfrastructure;
-    preparedConsoleProtocol?: 1; preservationRenewalProtocol?: 1 }> {
+    preparedConsoleProtocol?: 1; preservationRenewalProtocol?: 1; directPairRestartProtocol?: 1 }> {
   const response = await call<ColdStartObservation>(['backend', 'select', artifact, '--check']);
   const infra = response.infrastructure;
   if (separateConsole && response.coldConsoleProtocol !== 1)
@@ -96,6 +97,7 @@ export async function reviewRuntimeInfrastructure(artifact: string, call: Runtim
     current: response.current,
     ...(response.preparedConsoleProtocol === 1 && { preparedConsoleProtocol: 1 }),
     ...(response.preservationRenewalProtocol === 1 && { preservationRenewalProtocol: 1 }),
+    ...(response.directPairRestartProtocol === 1 && { directPairRestartProtocol: 1 }),
     infrastructure: {
       schemaScope: response.schemaScope,
       ...(response.coldStackAdmissionProtocol === 1 && { coldStackAdmissionProtocol: 1 }),

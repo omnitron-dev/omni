@@ -151,8 +151,13 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
     const launch = await invoke<StackStartReview>(['stack', 'start', stack.project, stack.stack, '--infrastructure', 'preserve', '--dry-run']);
     return reviewSystemPairStack(stack, launch, infrastructure, projectFor(stack));
   };
-  const cold = async (artifact: string, selected: string, invoke: RuntimeUpdateCall) => {
+  const cold = async (artifact: string, selected: string, invoke: RuntimeUpdateCall, directTarget: boolean) => {
     const preview = await reviewRuntimeInfrastructure(artifact, invoke, { requireLive: true });
+    // A direct boot relocates installed releases using systemPair.restartSha256.
+    // Older controllers only consume plan.configuration, which must stay unset
+    // so the return still boots from the original registration on A.
+    if (directTarget && preview.directPairRestartProtocol !== 1)
+      throw Error('The target controller cannot consume the reviewed direct system pair restart configuration');
     if (preview.current !== selected || preview.infrastructure.coldStackAdmissionProtocol !== 1 ||
         preview.infrastructure.runtimeRestartProtocol !== 1 ||
         new Set(preview.infrastructure.containers.map(item => item.name)).size !== preview.infrastructure.containers.length)
@@ -232,7 +237,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
     stage('console');
     await assertNoSystemPairConsole(home);
     stage('infrastructure');
-    const observed = await cold(current.backend, current.backend, invoke);
+    const observed = await cold(current.backend, current.backend, invoke, direction === 'target' && plan.systemPair?.direct === true);
     if (!isDeepStrictEqual(observed, plan.infrastructure)) {
       if (options.operation !== 'reconcile' || direction !== 'target' || !options.previousBackend || !plan.configuration)
         throw new RuntimeObservationConflict('Retained infrastructure changed during replacement');
@@ -273,8 +278,8 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
         const manifest = await verifyRuntimeArtifact(path.join(releases, artifact), artifact);
         if (manifest.platform !== 'linux' || manifest.arch !== process.arch) throw Error('The runtime does not match this Linux host');
       }
-      const infrastructure = await cold(target, before.backend, call);
-      if (!isDeepStrictEqual(infrastructure, await cold(before.backend, before.backend, call)))
+      const infrastructure = await cold(target, before.backend, call, before.owner === before.backend);
+      if (!isDeepStrictEqual(infrastructure, await cold(before.backend, before.backend, call, false)))
         throw Error('Forward and reverse cold infrastructure differ');
       await assertBackendMigrationsCompatible(path.join(releases, target, 'packages/0/dist'),
         path.join(releases, before.backend, 'packages/0/dist'), infrastructure.schemaScope);
@@ -342,7 +347,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
       }
       await assertNoSystemPairConsole(home);
       for (const id of new Set([plan.before.backend, target])) {
-        if (!isDeepStrictEqual(await cold(id, current.backend, call), plan.infrastructure))
+        if (!isDeepStrictEqual(await cold(id, current.backend, call, !!forward?.systemPair?.direct && id === target), plan.infrastructure))
           throw Error('Infrastructure changed while preparing to retire the system pair');
       }
       await verifyReturn(plan);

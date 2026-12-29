@@ -19,7 +19,7 @@ import {
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { escapeUriPath } from '@smithy/core/protocols';
-import { NodeHttpHandler } from '@smithy/node-http-handler';
+import { ReadHttpHandler, type S3ReadMetrics } from './s3-read-metrics.js';
 import { Agent as HttpAgent } from 'http';
 import { Agent as HttpsAgent } from 'https';
 import { addAbortSignal, type Readable } from 'node:stream';
@@ -62,6 +62,7 @@ const S3_DELETE_BATCH = 1_000;
 @Injectable()
 export class S3Adapter implements StorageAdapter {
   private client!: S3Client;
+  private transport?: ReadHttpHandler;
   private bucket!: string;
   private storageInfoCache: { data: StorageInfo; expiresAt: number } | null = null;
   private storageInfoRead: { controller: AbortController; result: Promise<StorageInfo> } | null = null;
@@ -99,6 +100,12 @@ export class S3Adapter implements StorageAdapter {
     const httpsAgent = new HttpsAgent({ keepAlive: true, maxSockets });
 
     this.clearStorageInfo();
+    const transport = new ReadHttpHandler([httpAgent, httpsAgent], {
+      httpAgent,
+      httpsAgent,
+      connectionTimeout: s3Config.connectionTimeout || 5000,
+      socketTimeout: s3Config.socketTimeout || 30000,
+    });
     this.client = new S3Client({
       ...(s3Config.endpoint !== undefined && { endpoint: s3Config.endpoint }),
       region: s3Config.region || 'us-east-1',
@@ -107,13 +114,9 @@ export class S3Adapter implements StorageAdapter {
         accessKeyId: s3Config.accessKeyId,
         secretAccessKey: s3Config.secretAccessKey,
       },
-      requestHandler: new NodeHttpHandler({
-        httpAgent,
-        httpsAgent,
-        connectionTimeout: s3Config.connectionTimeout || 5000,
-        socketTimeout: s3Config.socketTimeout || 30000,
-      }),
+      requestHandler: transport,
     });
+    this.transport = transport;
 
     this.bucket = s3Config.bucket;
 
@@ -123,6 +126,23 @@ export class S3Adapter implements StorageAdapter {
   onDestroy(): void {
     this.clearStorageInfo();
     this.client?.destroy();
+  }
+
+  getReadMetrics(): S3ReadMetrics {
+    if (!this.transport) throw new Error('S3 adapter is not initialized');
+    return this.transport.snapshot();
+  }
+
+  private async observeRead<T>(operation: 'GET' | 'HEAD' | 'LIST', request: Promise<T>): Promise<T> {
+    const transport = this.transport;
+    try {
+      const result = await request;
+      transport?.recordRetries(operation, result);
+      return result;
+    } catch (error) {
+      transport?.recordRetries(operation, error);
+      throw error;
+    }
   }
 
   private clearStorageInfo(): void {
@@ -172,7 +192,7 @@ export class S3Adapter implements StorageAdapter {
     }
 
     const command = new GetObjectCommand(input);
-    const result = signal ? await this.client.send(command, { abortSignal: signal }) : await this.client.send(command);
+    const result = await this.observeRead('GET', signal ? this.client.send(command, { abortSignal: signal }) : this.client.send(command));
     const body = result.Body as Readable;
     // The transport can finish with headers while cancellation is in flight.
     // Release an unclaimed response before rejecting the read.
@@ -200,7 +220,7 @@ export class S3Adapter implements StorageAdapter {
       Key: key,
     });
 
-    const result = await this.client.send(command);
+    const result = await this.observeRead('HEAD', this.client.send(command));
 
     return {
       key,
@@ -286,7 +306,7 @@ export class S3Adapter implements StorageAdapter {
       ContinuationToken: options?.continuationToken,
     });
 
-    const result = await this.client.send(command);
+    const result = await this.observeRead('LIST', this.client.send(command));
 
     return {
       objects:
@@ -307,8 +327,10 @@ export class S3Adapter implements StorageAdapter {
     try {
       await this.head(key);
       return true;
-    } catch {
-      return false;
+    } catch (error) {
+      const cause = error as { name?: string; $metadata?: { httpStatusCode?: number } } | null;
+      if (cause?.$metadata?.httpStatusCode === 404 && (cause.name === 'NotFound' || cause.name === 'NoSuchKey')) return false;
+      throw error;
     }
   }
 
@@ -464,7 +486,7 @@ export class S3Adapter implements StorageAdapter {
         ContinuationToken: continuationToken,
       });
 
-      const result = await this.client.send(command, { abortSignal: signal });
+      const result = await this.observeRead('LIST', this.client.send(command, { abortSignal: signal }));
       signal.throwIfAborted();
 
       if (result.Contents) {

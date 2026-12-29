@@ -32,6 +32,30 @@ Pass an `AbortSignal` to `get(key, { signal })` to cancel a pending read or stop
 This works for both S3 and local files, including range reads. Handle errors while consuming the body
 and destroy it if you stop reading early.
 
+## S3 read diagnostics
+
+On an initialized `S3Adapter`, call `getReadMetrics()` to sample the existing
+HTTP transport without issuing another request. The snapshot contains only
+numbers. It exposes no object keys, bucket names, endpoints or headers.
+
+- `GET`, `HEAD` and `LIST` track object downloads, metadata and ListObjectsV2
+  pages, including pages read by `getStorageInfo()`. Cache hits add no attempts.
+- `attempts` includes retries. `pending` counts attempts still waiting for
+  headers, including work queued for a socket. `failed` counts transport
+  failures before headers and HTTP responses with status 400 or higher.
+  `retries` records additional attempts reported by the SDK on completion.
+- `headersMs` and `closeMs` accumulate elapsed time from dispatch to headers
+  and from dispatch to response close. Divide their deltas by the corresponding
+  `headers` and `closed` count deltas when those counts advance. A close can
+  include time spent waiting for the consumer. `aborted` counts responses
+  that closed before the complete HTTP message arrived.
+- `pool.active`, `pool.idle` and `pool.queued` are current counts across
+  the adapter's HTTP and HTTPS agents, including concurrent writes.
+
+Sample the same adapter instance for both readings. Initialization starts
+fresh counters. `exists()` returns false for a missing object. It propagates
+access denials, connection failures and ambiguous errors to the caller.
+
 ## Documentation
 
 [Public API](src/index.ts) · [Package exports](package.json) · [Omni](../../README.md)

@@ -151,15 +151,13 @@ describe('NetronReadableStream', () => {
           done();
         });
 
-        // Send all non-last packets first, then the last packet
-        // This ensures the stream can deliver all data before ending
+        // The last packet can arrive before any of the missing segments.
+        stream.onPacket(createStreamPacket(6, 12, 5, true, false, null));
         stream.onPacket(createStreamPacket(1, 12, 2, false, false, 'chunk-2'));
         stream.onPacket(createStreamPacket(2, 12, 4, false, false, 'chunk-4'));
         stream.onPacket(createStreamPacket(3, 12, 0, false, false, 'chunk-0'));
         stream.onPacket(createStreamPacket(4, 12, 3, false, false, 'chunk-3'));
         stream.onPacket(createStreamPacket(5, 12, 1, false, false, 'chunk-1'));
-        // Now send the marker for last chunk (index 5 marks end)
-        stream.onPacket(createStreamPacket(6, 12, 5, true, false, null));
       }));
 
     it('should ignore packets for closed stream', () => {
@@ -253,7 +251,7 @@ describe('NetronReadableStream', () => {
 
         // Fill buffer beyond MAX_BUFFER_SIZE (10000)
         // Start at index 1 to force buffering (expected index is 0)
-        for (let i = 1; i <= 10002; i++) {
+        for (let i = 1; i <= 10001; i++) {
           const packet = createStreamPacket(i, 21, i, false, false, `chunk-${i}`);
           stream.onPacket(packet);
           if (errorOccurred) break;
@@ -273,7 +271,7 @@ describe('NetronReadableStream', () => {
           done();
         });
 
-        for (let i = 1; i <= 10002; i++) {
+        for (let i = 1; i <= 10001; i++) {
           stream.onPacket(createStreamPacket(i, 22, i, false, false, `chunk-${i}`));
           if (stream.destroyed) break;
         }
@@ -623,7 +621,7 @@ describe('NetronReadableStream', () => {
   });
 
   describe('_read Implementation', () => {
-    it('should have _read as no-op (data pushed in onPacket)', () => {
+    it('accepts demand before the first packet arrives', () => {
       const stream = new NetronReadableStream({ peer, streamId: 80 });
 
       // _read should not throw

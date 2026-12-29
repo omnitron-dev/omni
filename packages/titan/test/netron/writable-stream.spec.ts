@@ -226,7 +226,7 @@ describe('NetronWritableStream', () => {
       new Promise<void>((done) => {
         const stream = new NetronWritableStream({ peer, streamId: 207 });
 
-        // Manually close the stream using closeStream (sets isClosed=true)
+        // Request graceful closure and claim the EOS signal.
         stream.closeStream();
 
         // Call _write directly on closed stream

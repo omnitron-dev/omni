@@ -69,6 +69,10 @@ export class StreamReference {
    */
   static to(ref: StreamReference, peer: IStreamPeer): NetronReadableStream | NetronWritableStream {
     if (ref.type === 'writable') {
+      // An eager generator can deliver chunks before its RPC result. Bind
+      // the reference to that receiver rather than discarding its queue.
+      const receiver = peer.readableStreams.get(ref.streamId);
+      if (receiver instanceof NetronReadableStream) return receiver;
       return NetronReadableStream.create(peer, ref.streamId, ref.isLive);
     } else {
       return NetronWritableStream.create(peer, undefined, ref.isLive, ref.streamId);

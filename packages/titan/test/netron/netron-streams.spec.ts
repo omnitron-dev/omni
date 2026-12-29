@@ -3,6 +3,7 @@ import { vi, describe, beforeEach, afterEach, afterAll, it, expect } from 'vites
 import { delay } from '@omnitron-dev/common';
 
 import { Netron, RemotePeer, createStreamPacket, NetronReadableStream, NetronWritableStream } from '../../src/netron';
+import { StreamReference } from '../../src/netron/streams/index.js';
 import { createMockLogger } from './test-utils.js';
 
 describe('Netron Streams', () => {
@@ -45,6 +46,17 @@ describe('Netron Streams', () => {
   });
 
   describe('NetronReadableStream', () => {
+    it('routes a live EOS arriving before the RPC result to the same ordered receiver', async () => {
+      await peer.handlePacket(createStreamPacket(1, 7, 2, true, true, null));
+      const reference = new StreamReference(7, 'writable', true, peer.id);
+      const input = StreamReference.to(reference, peer);
+      expect(input).toBeInstanceOf(NetronReadableStream);
+      await peer.handlePacket(createStreamPacket(2, 7, 1, false, true, 'second'));
+      await peer.handlePacket(createStreamPacket(3, 7, 0, false, true, 'first'));
+      expect(await (input as NetronReadableStream).toArray()).toEqual(['first', 'second']);
+      expect(peer.readableStreams.size).toBe(0);
+    });
+
     it('should correctly handle ordered packets', () =>
       new Promise<void>((done) => {
         const stream = NetronReadableStream.create(peer, 1);
@@ -108,8 +120,8 @@ describe('Netron Streams', () => {
 
         // Fill buffer beyond MAX_BUFFER_SIZE (10000)
         // Use non-sequential indices starting at 1 (not 0) to force buffering
-        // Need to send 10002 packets because check happens before adding to buffer
-        for (let i = 1; i <= 10002; i++) {
+        // Reject the first excess packet.
+        for (let i = 1; i <= 10001; i++) {
           const packet = createStreamPacket(i, 3, i, false, false, `chunk-${i}`);
           stream.onPacket(packet);
           // If error occurred, stop sending more packets

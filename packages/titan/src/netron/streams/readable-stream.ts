@@ -1,6 +1,6 @@
 import { Readable, ReadableOptions } from 'readable-stream';
 
-import { Packet } from '../packet/index.js';
+import { DEFAULT_MAX_PACKET_SIZE, encodePacket, type Packet } from '../packet/index.js';
 // Use type-only import to break circular dependency
 import type { IStreamPeer } from '../interfaces/core-types.js';
 import { NetronErrors } from '../../errors/index.js';
@@ -11,6 +11,17 @@ import { NetronErrors } from '../../errors/index.js';
  * exhaustion in high-throughput scenarios.
  */
 const MAX_BUFFER_SIZE = 10_000;
+
+// The reorder queue may retain at most one maximum frame's worth of data
+// in addition to the normal Readable high-water mark. Ordered traffic with
+// an active reader never needs a second serialization.
+function queuedBytes(packet: Packet): number {
+  const data = packet.data;
+  if (data === null) return 0;
+  if (typeof data === 'string') return Buffer.byteLength(data);
+  if (ArrayBuffer.isView(data) || data instanceof ArrayBuffer) return data.byteLength;
+  return encodePacket(packet).byteLength;
+}
 
 /**
  * Maximum number of concurrent readable streams per peer.
@@ -34,6 +45,7 @@ export interface NetronReadableStreamOptions extends ReadableOptions {
   peer: IStreamPeer;
   streamId: number;
   isLive?: boolean;
+  signal?: AbortSignal;
 }
 
 /**
@@ -49,8 +61,12 @@ export class NetronReadableStream extends Readable {
   /** The remote peer this stream is associated with */
   public readonly peer: IStreamPeer;
 
-  /** Internal buffer for storing out-of-order packets */
-  private buffer: Map<number, any> = new Map();
+  private readonly buffer = new Map<number, { data: unknown; bytes: number }>();
+  private bufferedBytes = 0;
+  private lastIndex?: number;
+  private highestIndex = -1;
+  private blocked = false;
+  private draining = false;
 
   /** Next expected packet index for ordered delivery */
   private expectedIndex: number = 0;
@@ -77,6 +93,9 @@ export class NetronReadableStream extends Readable {
    * @throws {Error} If stream initialization fails
    */
   constructor({ peer, streamId, isLive = false, ...opts }: NetronReadableStreamOptions) {
+    // readable-stream destroys synchronously for an already aborted signal,
+    // before the subclass has a peer to deregister from.
+    opts.signal?.throwIfAborted();
     super({ ...opts, objectMode: true });
 
     this.peer = peer;
@@ -99,6 +118,7 @@ export class NetronReadableStream extends Readable {
 
     this.on('close', this.cleanup);
     this.on('error', this.handleError);
+    this.once('end', this.cleanup);
   }
 
   /**
@@ -111,59 +131,90 @@ export class NetronReadableStream extends Readable {
    *
    * @param {Packet} packet - The incoming data packet
    * @returns {void}
-   * @throws {Error} If buffer overflow occurs or stream is closed
    */
   public onPacket(packet: Packet): void {
-    if (this.isClosed) {
+    if (this.isClosed || this.isComplete) {
       this.peer.logger.warn({ streamId: this.id }, 'Received packet for closed stream');
       return;
     }
 
-    this.resetTimeout();
-
-    if (this.buffer.size > MAX_BUFFER_SIZE) {
+    const index = packet.streamIndex;
+    if (index === undefined || !Number.isInteger(index) || index < 0 || index > 0xffffffff) {
+      this.destroy(NetronErrors.streamError(String(this.id), new Error('Invalid stream index')));
+      return;
+    }
+    // A retransmit must neither replace the original data nor keep a stalled
+    // transfer alive. This includes stale packets already handed to Readable.
+    if (index < this.expectedIndex || this.buffer.has(index)) return;
+    const last = packet.isLastChunk();
+    if (
+      (!last && packet.data === null) ||
+      (this.lastIndex !== undefined && (last || index > this.lastIndex)) ||
+      (last && index < this.highestIndex)
+    ) {
+      this.destroy(NetronErrors.streamError(String(this.id), new Error('Inconsistent stream termination')));
+      return;
+    }
+    // A packet that closes the gap can drain a full queue immediately.
+    const queued = this.blocked || this.draining || index !== this.expectedIndex;
+    let bytes = 0;
+    if (queued) {
+      try {
+        bytes = queuedBytes(packet);
+      } catch (error) {
+        const cause = error instanceof Error ? error : new Error('Invalid stream data');
+        this.destroy(NetronErrors.streamError(String(this.id), cause));
+        return;
+      }
+    }
+    if (queued && (this.buffer.size >= MAX_BUFFER_SIZE || this.bufferedBytes + bytes > DEFAULT_MAX_PACKET_SIZE)) {
       this.peer.logger.error({ streamId: this.id, size: this.buffer.size }, 'Stream buffer overflow');
       this.destroy(NetronErrors.streamBackpressure(String(this.id), this.buffer.size));
       return;
     }
 
-    this.peer.logger.debug({ streamId: this.id, index: packet.streamIndex }, 'Processing packet');
-
-    // Don't buffer the last packet's data if it's null
-    if (!packet.isLastChunk() || packet.data !== null) {
-      this.buffer.set(packet.streamIndex!, packet.data);
+    this.highestIndex = Math.max(this.highestIndex, index);
+    if (last) this.lastIndex = index;
+    this.buffer.set(index, { data: packet.data, bytes });
+    this.bufferedBytes += bytes;
+    // A slow consumer must not cause a network timeout after every frame
+    // arrived. Distinct indexes are confined to [expectedIndex, lastIndex].
+    if (this.lastIndex !== undefined && this.buffer.size === this.lastIndex - this.expectedIndex + 1) {
+      clearTimeout(this.timeout);
+    } else {
+      this.resetTimeout();
     }
+    this.drainPackets();
+  }
 
-    while (this.buffer.has(this.expectedIndex)) {
-      const chunk = this.buffer.get(this.expectedIndex);
-      this.buffer.delete(this.expectedIndex);
-      this.expectedIndex++;
-
-      if (!this.push(chunk)) {
-        this.peer.logger.debug({ streamId: this.id }, 'Stream backpressure detected');
-        break;
+  private drainPackets(): void {
+    if (this.draining) return;
+    this.draining = true;
+    try {
+      while (!this.isClosed && !this.isComplete) {
+        const item = this.buffer.get(this.expectedIndex);
+        if (!item || (this.blocked && item.data !== null)) return;
+        const index = this.expectedIndex++;
+        this.buffer.delete(index);
+        this.bufferedBytes -= item.bytes;
+        if (item.data !== null && !this.push(item.data)) {
+          this.blocked = true;
+          this.peer.logger.debug({ streamId: this.id }, 'Stream backpressure detected');
+        }
+        // push() may synchronously call a consumer that destroys this stream.
+        if (index === this.lastIndex && !this.isClosed) {
+          this.isComplete = true;
+          this.push(null);
+        }
       }
-    }
-
-    if (packet.isLastChunk()) {
-      this.peer.logger.info({ streamId: this.id }, 'Received last chunk');
-      this.isComplete = true;
-
-      // Push null to signal end of stream (Node.js convention)
-      this.push(null);
-      // Don't close immediately - let the stream finish naturally
+    } finally {
+      this.draining = false;
     }
   }
 
-  /**
-   * Implementation of the Readable stream's _read method.
-   * This method is called when the stream's internal buffer is ready to accept more data.
-   * In our implementation, data is pushed in onPacket, so this method is intentionally empty.
-   *
-   * @returns {void}
-   */
   override _read(): void {
-    // Data is pushed in onPacket, no action needed here
+    this.blocked = false;
+    this.drainPackets();
   }
 
   /**
@@ -174,7 +225,7 @@ export class NetronReadableStream extends Readable {
    * @returns {void}
    */
   private resetTimeout(): void {
-    if (this.isLive) return;
+    if (this.isLive && this.lastIndex === undefined) return;
 
     if (this.timeout) clearTimeout(this.timeout);
 
@@ -209,10 +260,22 @@ export class NetronReadableStream extends Readable {
     }
 
     this.peer.logger.info({ streamId: this.id, force }, 'Closing stream');
-    this.push(null);
-
     if (this.isLive && force) {
       this.destroy();
+      return;
+    }
+    if (this.isComplete) return;
+    if (this.buffer.size !== this.highestIndex - this.expectedIndex + 1) {
+      this.destroy(NetronErrors.streamClosed(String(this.id), 'Stream closed with missing packets'));
+      return;
+    }
+    clearTimeout(this.timeout);
+    if (this.buffer.size) {
+      this.lastIndex = this.highestIndex;
+      this.drainPackets();
+    } else {
+      this.isComplete = true;
+      this.push(null);
     }
   }
 
@@ -231,8 +294,13 @@ export class NetronReadableStream extends Readable {
     }
 
     this.peer.logger.info({ streamId: this.id, reason }, 'Force closing stream');
+    if (this.buffer.size) {
+      this.destroy(NetronErrors.streamClosed(String(this.id), 'Stream terminated before delivery'));
+      return;
+    }
     this.isClosed = true;
     this.isComplete = true;
+    clearTimeout(this.timeout);
 
     // Push null to signal end of stream
     this.push(null);
@@ -253,8 +321,9 @@ export class NetronReadableStream extends Readable {
   private cleanup = (): void => {
     this.peer.logger.debug({ streamId: this.id }, 'Cleaning up stream resources');
     if (this.timeout) clearTimeout(this.timeout);
-    this.peer.readableStreams.delete(this.id);
+    if (this.peer.readableStreams.get(this.id) === this) this.peer.readableStreams.delete(this.id);
     this.buffer.clear();
+    this.bufferedBytes = 0;
   };
 
   /**

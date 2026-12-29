@@ -1,3 +1,4 @@
+import { Readable as NodeReadable } from 'node:stream';
 import { Writable, Readable, WritableOptions } from 'readable-stream';
 
 import { Uid } from '../uid.js';
@@ -33,6 +34,7 @@ export interface NetronWritableStreamOptions extends WritableOptions {
   peer: IStreamPeer;
   streamId?: number;
   isLive?: boolean;
+  signal?: AbortSignal;
 }
 
 /**
@@ -85,6 +87,7 @@ export class NetronWritableStream extends Writable {
    * @param {WritableOptions} [options] - Additional Node.js stream options
    */
   constructor({ peer, streamId, isLive = false, ...opts }: NetronWritableStreamOptions) {
+    opts.signal?.throwIfAborted();
     super({ ...opts, objectMode: true });
 
     this.peer = peer;
@@ -102,8 +105,6 @@ export class NetronWritableStream extends Writable {
     this.peer.writableStreams.set(this.id, this);
 
     this.once('close', this.cleanup);
-    // Don't automatically consume error events - let them propagate to consumers
-    // this.once('error', this.handleError);
   }
 
   /**
@@ -112,22 +113,62 @@ export class NetronWritableStream extends Writable {
    *
    * @param {AsyncIterable<any> | Readable} source - The source stream to pipe from
    * @returns {Promise<void>} A promise that resolves when piping is complete
-   * @throws {Error} If an error occurs during the piping process
+   * Errors are reported on the stream. Teardown never waits on a stuck source.
    */
   public async pipeFrom(source: AsyncIterable<any> | Readable): Promise<void> {
+    if (!this.writable) return;
     this.peer.logger.debug({ streamId: this.id }, 'Starting pipe operation');
+    let iterator: AsyncIterator<unknown> | undefined;
+    let wake: (() => void) | undefined;
+    const completion = Promise.withResolvers<void>();
+    const stop = () => {
+      wake?.();
+      completion.resolve();
+    };
+    this.once('finish', stop);
+    this.once('close', stop);
+    this.once('error', stop);
     try {
-      for await (const chunk of source) {
-        if (!this.write(chunk)) {
+      iterator = source[Symbol.asyncIterator]();
+      while (this.writable) {
+        // Only the current read or drain can be waiting. Racing every next()
+        // against one long-lived promise retains a handler per chunk forever.
+        const stopped = Promise.withResolvers<null>();
+        wake = () => stopped.resolve(null);
+        const step = await Promise.race([iterator.next(), stopped.promise]);
+        if (!step || !this.writable) break;
+        if (step.done) {
+          iterator = undefined;
+          this.end();
+          break;
+        }
+        if (!this.write(step.value)) {
           this.peer.logger.debug({ streamId: this.id }, 'Stream backpressure detected');
-          await new Promise((resolve) => this.once('drain', resolve));
+          const drained = Promise.withResolvers<void>();
+          this.once('drain', drained.resolve);
+          await Promise.race([drained.promise, stopped.promise]);
+          this.off('drain', drained.resolve);
         }
       }
-      this.end();
-      this.peer.logger.debug({ streamId: this.id }, 'Pipe operation completed');
     } catch (error) {
       this.peer.logger.error({ streamId: this.id, error }, 'Pipe operation failed');
       this.destroy(error instanceof Error ? error : new Error(String(error)));
+    } finally {
+      wake = undefined;
+      if (iterator) {
+        // Async generators queue return() behind a pending next(). Request
+        // cleanup, but do not make cancellation depend on another iteration.
+        void Promise.resolve()
+          .then(() => {
+            if (source instanceof Readable || source instanceof NodeReadable) source.destroy();
+            return iterator?.return?.();
+          })
+          .catch((error) => this.peer.logger.error({ streamId: this.id, error }, 'Source cleanup failed'));
+      }
+      await completion.promise;
+      this.off('finish', stop);
+      this.off('close', stop);
+      this.off('error', stop);
     }
   }
 
@@ -141,7 +182,7 @@ export class NetronWritableStream extends Writable {
    * @param {(error?: Error | null) => void} callback - Callback to signal write completion
    */
   override _write(chunk: any, _: BufferEncoding, callback: (error?: Error | null) => void): void {
-    if (this.isClosed) {
+    if (this.isClosed || this.finalizing) {
       this.peer.logger.warn({ streamId: this.id }, 'Attempt to write to closed stream');
       callback(NetronErrors.streamClosed(String(this.id), 'Attempt to write to closed stream'));
       return;
@@ -152,6 +193,11 @@ export class NetronWritableStream extends Writable {
       .sendStreamChunk(this.id, chunk, this.index++, false, this.isLive)
       .then(() => callback())
       .catch((err: Error) => {
+        if (this.isClosed) {
+          // A late failure cannot send another terminal message after abort.
+          callback(err);
+          return;
+        }
         this.peer.logger.error({ streamId: this.id, error: err }, 'Error sending stream chunk');
 
         // Send error packet to remote peer (best effort)
@@ -179,7 +225,7 @@ export class NetronWritableStream extends Writable {
    * @param {(error?: Error | null) => void} callback - Callback to signal finalization completion
    */
   override _final(callback: (error?: Error | null) => void): void {
-    if (this.isClosed) {
+    if (this.isClosed || this.finalizing) {
       this.peer.logger.warn({ streamId: this.id }, 'Attempt to finalize closed stream');
       callback(NetronErrors.streamClosed(String(this.id), 'Attempt to finalize closed stream'));
       return;
@@ -203,8 +249,6 @@ export class NetronWritableStream extends Writable {
         this.peer.logger.error({ streamId: this.id, error: err }, 'Error sending final chunk');
         callback(err);
       })
-      // Clean up directly — `isClosed` is already set, so routing through
-      // closeStream() (which would early-return on the guard) is unnecessary.
       .finally(() => this.cleanup());
   }
 
@@ -213,13 +257,13 @@ export class NetronWritableStream extends Writable {
    * This method ensures proper resource cleanup and state management.
    */
   public closeStream(): void {
-    if (this.isClosed) {
+    if (this.isClosed || this.writableEnded) {
       this.peer.logger.warn({ streamId: this.id }, 'Attempt to close already closed stream');
       return;
     }
 
     this.peer.logger.info({ streamId: this.id }, 'Closing stream');
-    this.isClosed = true;
+    // Let queued writes drain before _final claims the single EOS signal.
     this.end();
     this.cleanup();
   }
@@ -274,7 +318,7 @@ export class NetronWritableStream extends Writable {
    */
   private cleanup = () => {
     this.peer.logger.debug({ streamId: this.id }, 'Cleaning up stream resources');
-    this.peer.writableStreams.delete(this.id);
+    if (this.peer.writableStreams.get(this.id) === this) this.peer.writableStreams.delete(this.id);
   };
 
   /**

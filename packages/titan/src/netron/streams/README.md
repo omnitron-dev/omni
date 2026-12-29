@@ -4,7 +4,9 @@
 
 [Readable streams](readable-stream.ts) receive ordered chunks and track completion. [Writable streams](writable-stream.ts) send indexed chunks and terminal signals. Both maintain peer-owned stream records and enforce limits on concurrent streams.
 
-Use normal stream completion and destruction paths. Handle errors, release streams that are no longer consumed, and stop the owning peer during shutdown. Live streams and finite streams have different timeout behavior; `isLive` is an explicit option, not a promise of unlimited buffering.
+An indexed final packet may carry data or a null end marker. The receiver waits for all previous indexes and delivers each index once. It resumes delivery on reader demand after backpressure. The queue behind gaps or a paused reader is limited to 10,000 packets and 16 MiB in addition to the Readable high-water mark. Exceeding either limit terminates the stream with a backpressure error.
+
+Live streams may remain idle until a final packet arrives. Missing segments after that packet are subject to the same inactivity timeout as finite streams. Duplicates never extend the timeout. Either stream constructor accepts an `AbortSignal`. Cancelling a sender releases a blocked pipe and requests iterator cleanup even while the source is waiting for data. Handle errors, release streams that are no longer consumed, and stop the owning peer during shutdown.
 
 | Source | Responsibility |
 | --- | --- |

@@ -4,7 +4,7 @@
  * Provides common functionality for all transport implementations.
  */
 
-import { EventEmitter } from '@omnitron-dev/eventemitter';
+import { EventEmitter, type ListenerLike } from '@omnitron-dev/eventemitter';
 import { describeError } from '@omnitron-dev/common';
 import { performance } from 'node:perf_hooks';
 import { generateUuidV7 } from '../../utils/id.js';
@@ -23,6 +23,23 @@ import {
 import { Packet, encodePacket, decodePacket, TYPE_PING } from '../packet/index.js';
 import { NetronErrors, Errors } from '../../errors/index.js';
 import type { ILogger } from '../../modules/logger/logger.types.js';
+
+// A decoded packet can be handed off only along the exclusive connection →
+// adapter → peer path. Keep the destination on the listener's lifetime, not
+// the packet or an event argument that an arbitrary socket could supply.
+type PacketDestination = EventEmitter | ((packet: Packet, frame: Buffer | ArrayBuffer) => void);
+const destinations = new WeakMap<ListenerLike, PacketDestination>();
+
+/** @internal Associate a normal event listener with its decoded-packet destination. */
+export function packetListener<T extends ListenerLike>(listener: T, destination: PacketDestination): T {
+  destinations.set(listener, destination);
+  return listener;
+}
+
+function soleDestination(source: EventEmitter, event: 'packet' | 'message') {
+  const listeners = source.listeners(event);
+  return listeners.length === 1 ? destinations.get(listeners[0]!) : undefined;
+}
 
 /**
  * Base connection class with common functionality
@@ -84,6 +101,19 @@ export abstract class BaseConnection extends EventEmitter implements ITransportC
     this.metrics.packetsSent++;
   }
 
+  #deliver(packet: Packet, frame: Buffer | ArrayBuffer): void {
+    if (packet.getType() === TYPE_PING) {
+      this.handlePingPacket(packet);
+      return;
+    }
+    // Any other listener needs the original event order and an independent
+    // message representation. In particular a packet observer may mutate it.
+    const socket = soleDestination(this, 'packet');
+    const peer = socket instanceof EventEmitter ? soleDestination(socket, 'message') : undefined;
+    if (typeof peer === 'function') peer(packet, frame);
+    else this.emit('packet', packet);
+  }
+
   /**
    * Handle received data and decode packets
    */
@@ -97,12 +127,7 @@ export abstract class BaseConnection extends EventEmitter implements ITransportC
         const packet = decodePacket(buffer, this.options.maxPacketSize);
         this.metrics.packetsReceived++;
 
-        // Handle PING packets internally
-        if (packet.getType() === TYPE_PING) {
-          this.handlePingPacket(packet);
-        } else {
-          this.emit('packet', packet);
-        }
+        this.#deliver(packet, buffer);
       } catch (_error: unknown) {
         this.handleInvalidPacket(data);
       }
@@ -159,12 +184,7 @@ export abstract class BaseConnection extends EventEmitter implements ITransportC
       // After successful binary packet decode, enable binary mode.
       this.binaryMode = true;
 
-      // Handle PING packets internally
-      if (packet.getType() === TYPE_PING) {
-        this.handlePingPacket(packet);
-      } else {
-        this.emit('packet', packet);
-      }
+      this.#deliver(packet, data);
     } catch (_error: unknown) {
       // Not a valid packet — emit as raw data for handshake messages.
       this.emit('data', data);

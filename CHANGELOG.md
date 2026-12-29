@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Netron delivers a decoded binary packet directly to a single remote peer. Both frame size limits still apply. Additional listeners continue to receive the original events in order.
 - Building from source requires pnpm 12.31.0. Console now uses React Flow 13 and tolerates missing network samples during startup.
 - Calling Common's `delay` without a value now reflects the possible `undefined` result in TypeScript. Pass a value to get a promise of that type.
 - Netron buffers up to 1,000 events per connection while subscriptions are pending. It delivers them in order after acceptance and discards them on refusal or disconnect. Clients must subscribe again on a new connection.

@@ -17,6 +17,7 @@ import {
   TransportAddress,
 } from './types.js';
 import { TransportRegistry, getTransportForAddress } from './transport-registry.js';
+import { packetListener } from './base-transport.js';
 import { Packet, encodePacket } from '../packet/index.js';
 import { Errors } from '../../errors/index.js';
 import type { ILogger } from '../../modules/logger/logger.types.js';
@@ -117,7 +118,7 @@ export class BinaryTransportAdapter extends EventEmitter {
     });
 
     // Map packet/data events to message
-    this.connection.on('packet', (packet: Packet) => {
+    this.connection.on('packet', packetListener((packet: Packet) => {
       const encoded = encodePacket(packet);
       const data =
         this._binaryType === 'arraybuffer'
@@ -125,7 +126,7 @@ export class BinaryTransportAdapter extends EventEmitter {
           : Buffer.from(encoded);
       // Packets are always binary
       this.emit('message', data, true);
-    });
+    }, this));
 
     this.connection.on('data', (data: Buffer | ArrayBuffer) => {
       const buffer =

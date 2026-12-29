@@ -39,6 +39,7 @@ import {
   createPacket,
   encodePacket,
   decodePacket,
+  DEFAULT_MAX_PACKET_SIZE,
   TYPE_STREAM_ERROR,
   TYPE_STREAM_CLOSE,
   createStreamPacket,
@@ -47,6 +48,7 @@ import {
 import { SERVICE_ANNOTATION } from '../decorators/core.js';
 import type { ExtendedServiceMetadata } from '../decorators/core.js';
 import type { ITransport } from './transport/types.js';
+import { packetListener } from './transport/base-transport.js';
 import type { AuthContext } from './auth/types.js';
 import { enforceInvocationAuthorization, isPublishedMember } from './auth/method-authorization.js';
 
@@ -337,21 +339,15 @@ export class RemotePeer extends AbstractPeer {
    */
   async init(isConnector?: boolean, options?: INetronOptions) {
     this.logger.debug({ isConnector }, 'Initializing remote peer');
-    this.socket.on('message', (data: ArrayBuffer, isBinary: boolean) => {
+    const receive = (data: Buffer | ArrayBuffer, isBinary: boolean, decoded?: Packet) => {
       if (isBinary) {
         try {
-          // SECURITY (T#40): pass the netron's configured cap (if any)
-          // so transport-side input is gated at decoder entry.
-          //
-          // The try/catch covers `decodePacket`, which is synchronous.
-          // `handlePacket` is async, so a rejection from it was never visible
-          // here — the guard looked like it covered the handler and did not.
-          // Every branch inside `handlePacket` is individually wrapped today,
-          // so this is about the guard telling the truth rather than a live
-          // escape: it is reached from a socket 'message' listener, where an
-          // unhandled rejection is decided by the process-level handler and
-          // not by anything on this path.
-          void this.handlePacket(decodePacket(data, this.netron.options?.maxPacketSize)).catch(
+          // The peer can impose a tighter cap than the transport. Use the
+          // original frame size and let decodePacket report oversized frames
+          // before deserialization, just as for a raw socket.
+          const limit = this.netron.options?.maxPacketSize ?? DEFAULT_MAX_PACKET_SIZE;
+          const packet = decoded && data.byteLength <= limit ? decoded : decodePacket(data, limit);
+          void this.handlePacket(packet).catch(
             (error: unknown) => {
               this.logger.error({ err: error, peerId: this.id }, 'Failed to handle incoming packet');
             },
@@ -363,7 +359,7 @@ export class RemotePeer extends AbstractPeer {
         // Type and size, not content: whatever arrived here is unparsed
         // input from the other side, and the frame that most often arrives
         // malformed is the authentication one.
-        // `data` is declared ArrayBuffer, so the compiler narrows it to
+        // `data` is declared binary, so the compiler narrows it to
         // `never` here — which is the point: this branch exists precisely for
         // what the declared type says cannot arrive.
         const frame = data as unknown;
@@ -376,7 +372,11 @@ export class RemotePeer extends AbstractPeer {
           'Received a non-binary message',
         );
       }
-    });
+    };
+    this.socket.on('message', packetListener(
+      (data: Buffer | ArrayBuffer, isBinary: boolean) => receive(data, isBinary),
+      (packet, frame) => receive(frame, true, packet),
+    ));
 
     if (isConnector) {
       this.logger.info('Initializing as connector - using auth-aware on-demand service discovery');

@@ -14,7 +14,7 @@ function cli() {
   return program;
 }
 
-test('verify accepts only the two reviewed flags and prints one JSON plan without executing', async t => {
+test('verify prints the default local and CI plans without executing', async t => {
   const lines = [];
   t.mock.method(console, 'log', line => lines.push(line));
   for (const ci of [false, true]) {
@@ -41,6 +41,25 @@ test('verify accepts only the two reviewed flags and prints one JSON plan withou
   for (const arg of ['--unknown', 'unexpected']) {
     await assert.rejects(cli().parseAsync(['verify', '--dry-run', arg], { from: 'user' }), /unknown option|too many arguments/);
   }
+});
+
+test('serial CI limits both tools to one workspace task without dropping checks', async t => {
+  const lines = [];
+  t.mock.method(console, 'log', line => lines.push(line));
+  await assert.rejects(cli().parseAsync(['verify', '--serial', '--dry-run'], { from: 'user' }), /--serial requires --ci/);
+  await cli().parseAsync(['verify', '--ci', '--serial', '--dry-run'], { from: 'user' });
+  assert.equal(lines.length, 1);
+  const serial = JSON.parse(lines[0]);
+  const expected = verificationPlan({ ci: true });
+  expected.steps[2].args.push('--concurrency=1');
+  expected.steps[3].args.splice(1, 0, '--workspace-concurrency=1');
+  assert.deepEqual(serial, expected);
+  const executed = [];
+  await verifyWorkspace({ ci: true, serial: true }, { log() {}, execute: async step => {
+    executed.push([step.command, ...step.args]);
+    return result();
+  } });
+  assert.deepEqual(executed, serial.steps.map(step => [step.command, ...step.args]));
 });
 
 test('verify executes the displayed argument vectors sequentially without shell or inherited credentials', async () => {

@@ -5,7 +5,8 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 const minute = 60_000;
 
 // Keep the argument vectors shown in the review identical to the ones Xec executes.
-export function verificationPlan({ ci = false } = {}) {
+export function verificationPlan({ ci = false, serial = false } = {}) {
+  if (serial && !ci) throw Error('--serial requires --ci');
   const steps = [
     { name: 'workspace-versions', command: process.execPath,
       args: ['node_modules/@xec-sh/cli/bin/xec', 'check-ui-versions', '--offline'], timeoutMs: minute },
@@ -16,8 +17,10 @@ export function verificationPlan({ ci = false } = {}) {
         'scripts/ci/workspace-build.test.mjs', 'scripts/ci/published-release.test.js'], timeoutMs: 2 * minute },
   ];
   if (ci) steps.push(
-    { name: 'workspace-build', command: 'pnpm', args: ['run', 'build'], timeoutMs: 15 * minute },
-    { name: 'workspace-types', command: 'pnpm', args: ['-r', 'run', 'typecheck'], timeoutMs: 10 * minute },
+    { name: 'workspace-build', command: 'pnpm',
+      args: ['run', 'build', ...(serial ? ['--concurrency=1'] : [])], timeoutMs: 15 * minute },
+    { name: 'workspace-types', command: 'pnpm',
+      args: ['-r', ...(serial ? ['--workspace-concurrency=1'] : []), 'run', 'typecheck'], timeoutMs: 10 * minute },
   );
   return { mode: ci ? 'ci' : 'local', steps };
 }
@@ -68,6 +71,7 @@ export function command(program) {
   program.command('verify')
     .description('Verify workspace versions and archive contracts with the installed tools')
     .option('--ci', 'Also build the workspace and typecheck all packages and applications')
+    .option('--serial', 'Run one workspace task at a time during --ci builds and typechecks')
     .option('--dry-run', 'Print the JSON execution plan without running checks')
     .allowExcessArguments(false)
     .action(options => verifyWorkspace(options));

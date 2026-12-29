@@ -69,6 +69,10 @@ fixtures. It needs no network, controller, registry session or running services.
 typechecks. It writes normal build outputs. Source scans, dependency audits,
 integration and browser suites, and release qualification remain separate jobs.
 
+On a shared machine, use `pnpm exec xec verify --ci --serial` to run one
+workspace task at a time in both Turbo and pnpm. The same checks and timeouts
+apply. Individual compilers can still use multiple threads.
+
 Use `--dry-run` with either mode to print a JSON plan without executing steps.
 The plan includes `mode` and ordered `steps`, each with `name`, `command`,
 `args` and `timeoutMs`. A failed or cancelled step stops the sequence.

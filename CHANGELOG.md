@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Building from source requires pnpm 12.31.0. Console now uses React Flow 13 and tolerates missing network samples during startup.
+- Calling Common's `delay` without a value now reflects the possible `undefined` result in TypeScript. Pass a value to get a promise of that type.
+- Netron buffers up to 1,000 events per connection while subscriptions are pending. It delivers them in order after acceptance and discards them on refusal or disconnect. Clients must subscribe again on a new connection.
 - Prism HTTP retries GET, HEAD and OPTIONS by default when retries are enabled. To retry writes, supply a `retryCondition` only when replay is safe. An unreadable success response now rejects with the HTTP status. Response interceptor failures never replay the operation.
 - Notification workers stop accepting work before draining. A stop that exceeds ten seconds now rejects and the worker refuses a new start until the previous operations settle.
 
@@ -35,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The development launcher removes temporary compiled entry points it owns when a child exits. The watcher ignores these transient files.
+- SDK reattestation reports the condition that prevented acceptance, including an expired observation or a mismatched runtime build.
+- The packed knowledge base resolves source map paths when pnpm hoists a bundled dependency. Xec still rejects missing sources.
+- Deno tests run against the current EventEmitter and Titan APIs with frozen dependencies. The Titan runtime lock no longer changes when the workspace version changes.
 - Xec verification and release builds check the actual Turbo tasks and their input hashes against the planned workspace build. A partial run fails even if the runner exits successfully.
 - Netron React uses the native subscription tasks on the first connection and after reconnect. Unsubscribing cancels buffered hook updates.
 - A failed success observer no longer replays a completed retry callback. Event waits remove their listeners on timeout.

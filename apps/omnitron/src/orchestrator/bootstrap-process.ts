@@ -16,7 +16,7 @@
 import 'reflect-metadata';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { Application } from '@omnitron-dev/titan';
+import { Application, ApplicationState } from '@omnitron-dev/titan';
 import { createToken } from '@omnitron-dev/titan/nexus';
 import { Errors } from '@omnitron-dev/titan/errors';
 import { TransportRequestLimiter } from '@omnitron-dev/titan/netron';
@@ -337,7 +337,7 @@ class BootstrapProcess {
   #standby?: StandbyActivation;
   #rollback?: RollbackFacts;
   #initialized = false;
-  #closing = false;
+  #closing?: Promise<void>;
 
   /**
    * Initialize the bootstrap process by loading config and starting the Application.
@@ -391,7 +391,7 @@ class BootstrapProcess {
           topologySocketUrl: deps.__daemonSocketUrl, topologyAccess: deps.__topologyConnects, passive }, installedContext);
         passive.ready();
       } catch (error) {
-        await this.shutdown();
+        await this.shutdown().catch(() => undefined);
         throw error;
       }
       reportStage('ready');
@@ -448,7 +448,7 @@ class BootstrapProcess {
           await this.#startApplication(options, installedContext);
           gate.ready();
         } catch (error) {
-          await this.shutdown();
+          await this.shutdown().catch(() => undefined);
           throw error;
         }
       }
@@ -457,7 +457,14 @@ class BootstrapProcess {
     }
     if (deps.__standby && (review?.sideEffects !== 'none' || deps.__standby.capabilitySha256 !== undefined))
       throw Error('Unexpected standby capability or process');
-    await this.#startApplication(options, installedContext);
+    // PM registers @OnShutdown only after init resolves. In particular, an
+    // afterStart failure still leaves a running application owned by us.
+    try {
+      await this.#startApplication(options, installedContext);
+    } catch (error) {
+      if (this.app) await this.shutdown().catch(() => undefined);
+      throw error;
+    }
     reportStage('ready');
   }
 
@@ -701,8 +708,11 @@ class BootstrapProcess {
    * Graceful shutdown — runs lifecycle hooks and stops the Application.
    */
   @OnShutdown()
-  async shutdown(): Promise<void> {
-    this.#closing = true;
+  shutdown(): Promise<void> {
+    return this.#closing ??= this.#dispose();
+  }
+
+  async #dispose(): Promise<void> {
     await this.#standby?.close();
     if (this.#standby && !this.app) return;
     const hooks = this.entry?.hooks ?? this.definition?.hooks;
@@ -717,10 +727,14 @@ class BootstrapProcess {
 
     if (this.app) {
       try {
-        await this.app.stop();
+        // Created applications have eager providers, but stop() is a no-op.
+        // A rejected Titan start already rolled back its modules and DI.
+        if (this.app.state === ApplicationState.Created) await this.app.container.dispose();
+        else if (this.app.state !== ApplicationState.Failed) await this.app.stop();
       } catch {
         /* ignore stop errors */
       }
+      this.app = null;
     }
 
     this.#requestLimiter?.destroy();

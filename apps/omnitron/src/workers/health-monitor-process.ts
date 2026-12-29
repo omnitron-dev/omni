@@ -76,18 +76,32 @@ function OnShutdown(): MethodDecorator {
 class HealthMonitorProcess {
   private app: Application | null = null;
   private service: HealthMonitorService | null = null;
+  #initializing?: Promise<void>;
+  #closing?: Promise<void>;
 
   /**
    * Initialize the worker. Called by PM worker-runtime with dependencies object.
    * Dependencies: { configJson: string, nodesJson: string }
    */
   async init(deps: { configJson: string; nodesJson: string }): Promise<void> {
-    const { configJson, nodesJson } = deps;
-    // Create Titan Application with the HealthMonitorModule
-    this.app = await Application.create(HealthMonitorModule, {
+    if (this.#initializing || this.#closing) throw Error('Health monitor cannot be initialized twice');
+    this.#initializing = this.#start(deps.configJson, deps.nodesJson);
+    try {
+      await this.#initializing;
+    } catch (error) {
+      await this.shutdown().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  async #start(configJson: string, nodesJson: string): Promise<void> {
+    // PM owns process signals, fatal errors and exit for this child.
+    const app = await Application.create(HealthMonitorModule, {
       name: 'health-monitor',
+      processHandlers: false,
     });
-    await this.app.start();
+    await app.start();
+    this.app = app;
 
     // Resolve HealthMonitorService directly from DI container
     this.service = await this.app.container.resolveAsync(HealthMonitorService) as HealthMonitorService;
@@ -122,13 +136,19 @@ class HealthMonitorProcess {
   }
 
   @OnShutdown()
-  async shutdown(): Promise<void> {
-    if (this.service) {
-      await this.service.shutdown();
-    }
-    if (this.app) {
-      await this.app.stop();
+  shutdown(): Promise<void> {
+    return this.#closing ??= this.#dispose();
+  }
+
+  async #dispose(): Promise<void> {
+    await this.#initializing?.catch(() => undefined);
+    try {
+      await this.service?.shutdown();
+    } finally {
+      this.service = null;
+      const app = this.app;
       this.app = null;
+      await app?.stop();
     }
   }
 }

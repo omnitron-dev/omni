@@ -13,6 +13,7 @@
 import { Injectable, Inject } from '@omnitron-dev/titan/decorators';
 import { Service } from '@omnitron-dev/titan/decorators';
 import { LOGGER_SERVICE_TOKEN, type ILoggerModule, type ILogger } from '@omnitron-dev/titan/module/logger';
+import { withTimeout } from '@omnitron-dev/titan/utils';
 import { readFileSync } from 'node:fs';
 import os from 'node:os';
 import { Kysely, PostgresDialect } from 'kysely';
@@ -37,6 +38,8 @@ export class HealthMonitorService {
   private db: Kysely<any> | null = null;
   private remoteOps!: RemoteOpsService;
   private checkTimer: NodeJS.Timeout | null = null;
+  private readonly pending = new Set<Promise<unknown>>();
+  private closing?: Promise<void>;
   private isRunning = false;
   /** When the in-flight check round began; 0 when idle. */
   private roundStartedAt = 0;
@@ -53,6 +56,7 @@ export class HealthMonitorService {
    * Initialize the worker. Called by master process via RPC with config/nodes.
    */
   async init(configJson: string, nodesJson: string): Promise<void> {
+    this.assertOpen();
     this.config = JSON.parse(configJson);
     const nodesList: INodeCheckTarget[] = JSON.parse(nodesJson);
     for (const node of nodesList) {
@@ -82,7 +86,7 @@ export class HealthMonitorService {
     );
 
     // Run initial check immediately
-    void this.runAllChecks();
+    void this.track(this.runAllChecks());
   }
 
   /**
@@ -97,6 +101,7 @@ export class HealthMonitorService {
    * never becomes a current one.
    */
   updateNodes(nodesJson: string): void {
+    if (this.closing) return;
     const nodesList: INodeCheckTarget[] = JSON.parse(nodesJson);
     this.nodes.clear();
     for (const node of nodesList) {
@@ -112,17 +117,25 @@ export class HealthMonitorService {
 
   /** On-demand check for a specific node or all nodes */
   async triggerCheck(nodeId?: string): Promise<INodeHealthSummary[]> {
+    this.assertOpen();
+    return this.track(this.checkNow(nodeId));
+  }
+
+  private async checkNow(nodeId?: string): Promise<INodeHealthSummary[]> {
     if (nodeId) {
       const node = this.nodes.get(nodeId);
       if (!node) throw new Error(`Node not found: ${nodeId}`);
       const result = await this.checkNode(node);
+      this.assertOpen();
       const summary = this.deriveSummary(node, result);
       this.statusCache.set(nodeId, summary);
       await this.persistResults([result]);
+      this.assertOpen();
       this.broadcastSummaries();
       return [summary];
     }
     await this.runAllChecks();
+    this.assertOpen();
     return this.getStatusSummaries();
   }
 
@@ -133,14 +146,15 @@ export class HealthMonitorService {
 
   /** Get check history from PG */
   async getCheckHistory(nodeId: string, limit = 50): Promise<IHealthCheckResult[]> {
+    this.assertOpen();
     if (!this.db) return [];
-    const rows = await this.db
+    const rows = await this.track(this.db
       .selectFrom('node_health_checks')
       .selectAll()
       .where('nodeId', '=', nodeId)
       .orderBy('checkedAt', 'desc')
       .limit(limit)
-      .execute();
+      .execute());
     return rows as IHealthCheckResult[];
   }
 
@@ -154,6 +168,7 @@ export class HealthMonitorService {
    * against `undefined` days.
    */
   updateConfig(configJson: string): void {
+    if (this.closing) return;
     const patch: Partial<IHealthMonitorConfig> = JSON.parse(configJson);
     if (!this.config) {
       this.logger.warn({}, 'Config update before init — ignored');
@@ -190,13 +205,48 @@ export class HealthMonitorService {
     return { status: 'healthy', timestamp: now };
   }
 
-  async shutdown(): Promise<void> {
-    this.stopCheckLoop();
-    if (this.db) {
-      await this.db.destroy();
-      this.db = null;
+  private assertOpen(): void {
+    if (this.closing) throw new Error('Health monitor is shutting down');
+  }
+
+  private async track<T>(task: Promise<T>): Promise<T> {
+    this.pending.add(task);
+    try {
+      return await task;
+    } finally {
+      this.pending.delete(task);
     }
-    await this.remoteOps.dispose();
+  }
+
+  shutdown(): Promise<void> {
+    if (this.closing) return this.closing;
+    this.stopCheckLoop();
+    this.closing = Promise.resolve().then(() => this.finishShutdown());
+    return this.closing;
+  }
+
+  private async finishShutdown(): Promise<void> {
+    // PM still has to stop Titan and its own transport after this hook.
+    // Reserve half our drain budget for closing the two underlying clients.
+    const raw = process.env['TITAN_DRAIN_TIMEOUT_MS']?.trim();
+    const ms = Number(raw);
+    const budget = raw && Number.isFinite(ms) && ms >= 0 ? Math.min(ms, 10_000) : 1000;
+    const deadline = performance.now() + budget;
+    if (this.pending.size && budget > 0) {
+      try {
+        await withTimeout(Promise.allSettled(this.pending), Math.floor(budget / 2));
+      } catch {
+        this.logger.warn({ pending: this.pending.size }, 'Health checks still pending at shutdown');
+      }
+    }
+    const db = this.db;
+    this.db = null;
+    const releases = await withTimeout(Promise.allSettled([
+      Promise.resolve().then(() => db?.destroy()),
+      Promise.resolve().then(() => this.remoteOps?.dispose()),
+    ]), Math.max(0, deadline - performance.now()), 'Health monitor cleanup timed out');
+    const failed = releases.find(result => result.status === 'rejected');
+    if (failed) throw failed.reason;
     this.logger.info({}, 'Health monitor worker shut down');
   }
 
@@ -206,7 +256,7 @@ export class HealthMonitorService {
 
   private startCheckLoop(): void {
     this.stopCheckLoop();
-    this.checkTimer = setInterval(() => void this.runAllChecks(), this.config.intervalMs);
+    this.checkTimer = setInterval(() => void this.track(this.runAllChecks()), this.config.intervalMs);
     this.checkTimer.unref();
   }
 
@@ -218,7 +268,7 @@ export class HealthMonitorService {
   }
 
   private async runAllChecks(): Promise<void> {
-    if (this.isRunning) return; // No overlap
+    if (this.closing || this.isRunning) return;
     this.isRunning = true;
     this.roundStartedAt = Date.now();
 
@@ -234,6 +284,7 @@ export class HealthMonitorService {
         const batchResults = await Promise.allSettled(
           batch.map((node) => this.checkNode(node))
         );
+        if (this.closing) return;
 
         for (const r of batchResults) {
           if (r.status === 'fulfilled') {
@@ -252,6 +303,7 @@ export class HealthMonitorService {
 
       // Persist to PG
       await this.persistResults(results);
+      if (this.closing) return;
 
       // Broadcast to master via IPC
       this.broadcastSummaries();
@@ -318,6 +370,7 @@ export class HealthMonitorService {
     // 1. Ping
     if (this.config.pingEnabled) {
       const ping = await this.remoteOps.ping(node.host, this.config.pingTimeout);
+      this.assertOpen();
       result.pingReachable = ping.reachable;
       result.pingLatencyMs = ping.latencyMs;
       if (ping.error) result.pingError = ping.error;
@@ -345,6 +398,7 @@ export class HealthMonitorService {
       ...(node.sshAuthMethod === 'password' && node.sshPassword && { password: node.sshPassword }),
     };
     const ssh = await this.remoteOps.checkSsh(sshTarget, this.config.sshTimeout);
+    this.assertOpen();
     result.sshConnected = ssh.connected;
     result.sshLatencyMs = ssh.latencyMs;
     if (ssh.error) result.sshError = ssh.error;
@@ -456,6 +510,7 @@ export class HealthMonitorService {
       // all. Row by row, the refusal costs the row that earned it.
       const refused: Array<{ nodeId: string; error: string }> = [];
       for (const row of rows) {
+        if (this.closing) return;
         try {
           await this.db.insertInto('node_health_checks').values(row).execute();
         } catch (err) {
@@ -496,6 +551,7 @@ export class HealthMonitorService {
       const { sql } = await import('kysely');
       let removed = 0;
       for (let i = 0; i < MAX_BATCHES; i++) {
+        if (this.closing) return;
         const result = await sql`
           DELETE FROM node_health_checks
           WHERE id IN (

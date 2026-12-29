@@ -48,6 +48,7 @@
 import { describe, it, expect } from 'vitest';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import ts from 'typescript';
 
 const SRC = new URL('../../src/', import.meta.url).pathname;
 
@@ -84,22 +85,41 @@ const CONTROL_PLANE_CALLS: ReadonlyArray<{ service: string; method: string; why:
   { service: 'OmnitronFileNode', method: 'invoke', why: 'bounded filesystem operations authenticated by the mesh' },
 ];
 
-/** `@Service({ name })` → file contents, for every rpc service in the tree. */
-function rpcServices(): Map<string, string> {
-  const found = new Map<string, string>();
+function optionsOf(node: ts.ClassDeclaration | ts.MethodDeclaration, key: string) {
+  const decorators = ts.getDecorators(node)?.map(item => item.expression).filter(
+    (call): call is ts.CallExpression => ts.isCallExpression(call) && ts.isIdentifier(call.expression) && call.expression.text === key,
+  );
+  return decorators?.length === 1 ? decorators[0]!.arguments[0] : undefined;
+}
+
+function property(options: ts.Expression | undefined, key: string) {
+  if (!options || !ts.isObjectLiteralExpression(options)) return undefined;
+  if (options.properties.some(p => ts.isSpreadAssignment(p) || (p.name && ts.isComputedPropertyName(p.name)))) return undefined;
+  const fields = options.properties.filter(p => p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) && p.name.text === key);
+  return fields.length === 1 && ts.isPropertyAssignment(fields[0]!) ? fields[0]!.initializer : undefined;
+}
+
+function register(found: Map<string, ts.ClassDeclaration>, file: string, text: string) {
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+  for (const cls of source.statements.filter(ts.isClassDeclaration)) {
+    const id = property(optionsOf(cls, 'Service'), 'name');
+    if (!id) continue;
+    const name = ts.isStringLiteral(id) ? id.text :
+      ts.isIdentifier(id) && id.text === 'DAEMON_SERVICE_ID' ? 'OmnitronDaemon' : undefined;
+    if (!name) continue;
+    if (found.has(name)) throw Error('Ambiguous RPC service ' + name);
+    found.set(name, cls);
+  }
+}
+
+function rpcServices() {
+  const found = new Map<string, ts.ClassDeclaration>();
   const walk = (dir: string): void => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const full = join(dir, entry.name);
       if (entry.isDirectory()) walk(full);
       else if (entry.name.endsWith('.rpc-service.ts')) {
-        const source = readFileSync(full, 'utf8');
-        const named = source.match(/@Service\(\{\s*name:\s*'([^']+)'/)?.[1];
-        // `@Service({ name: DAEMON_SERVICE_ID })` — a constant, resolved here
-        // rather than skipped, because the daemon is the most-called service
-        // of all and skipping it would make this registry quietly partial.
-        const viaConst = source.includes('name: DAEMON_SERVICE_ID') ? 'OmnitronDaemon' : undefined;
-        const name = named ?? viaConst;
-        if (name) found.set(name, source);
+        register(found, full, readFileSync(full, 'utf8'));
       }
     }
   };
@@ -107,21 +127,57 @@ function rpcServices(): Map<string, string> {
   return found;
 }
 
-/** The `@Public(...)` that guards one method, as written. */
-function guardOf(source: string, method: string): string | null {
-  const at = source.search(new RegExp(`\\n\\s*(?:async\\s+)?${method}\\s*\\(`));
-  if (at < 0) return null;
-  const before = source.slice(0, at);
-  const decorator = before.lastIndexOf('@Public(');
-  if (decorator < 0) return null;
-  // Everything between the decorator and the method is comment and
-  // whitespace only — otherwise this is some other method's decorator.
-  const between = before.slice(decorator);
-  if (/\n\s*(?:async\s+)?[a-zA-Z_$][\w$]*\s*\(/.test(between.slice(between.indexOf(')') + 1))) return null;
-  return between.replace(/\s+/g, ' ');
+/** Only the concrete method owns the decorator at runtime. */
+function guardOf(cls: ts.ClassDeclaration, method: string) {
+  const methods = cls.members.filter(ts.isMethodDeclaration).filter(member =>
+    member.body && ts.isIdentifier(member.name) && member.name.text === method);
+  return methods.length === 1 ? property(optionsOf(methods[0]!, 'Public'), 'auth') : undefined;
+}
+
+function admitsMaster(auth: ts.Expression | undefined, publicPing = false) {
+  if (property(auth, 'allowAnonymous')?.kind === ts.SyntaxKind.TrueKeyword) return publicPing;
+  const roles = property(auth, 'roles');
+  if (!roles) return false;
+  if (ts.isIdentifier(roles)) return ['CONTROL_PLANE_ROLES', 'CONTROL_PLANE_READ_ROLES'].includes(roles.text);
+  return ts.isArrayLiteralExpression(roles) && roles.elements.some(role => ts.isStringLiteral(role) && role.text === 'service_role');
 }
 
 describe('a master could tell a node and not ask it', () => {
+  function snapshotGuard(methods: string) {
+    const services = new Map<string, ts.ClassDeclaration>();
+    register(services, 'fixture.rpc-service.ts', `
+      @Service({name: 'Other'}) class Other {
+        @Public({auth: {roles: CONTROL_PLANE_ROLES}}) getSnapshot() {}
+      }
+      @Service({name: 'Reader'}) class Reader {
+        getSnapshot(): string;
+        getSnapshot(key: string): string;
+        ${methods}
+        @Public({auth: {roles: CONTROL_PLANE_ROLES}}) next() {}
+      }
+    `);
+    return guardOf(services.get('Reader')!, 'getSnapshot');
+  }
+
+  it('checks the implementation behind overloads', () => {
+    const auth = snapshotGuard(`
+      @Public({auth: {roles: CONTROL_PLANE_READ_ROLES}})
+      async getSnapshot(key?: string) { return key ?? ''; }
+    `);
+    expect(admitsMaster(auth)).toBe(true);
+  });
+
+  it.each([
+    '',
+    '/* @Public({auth: {roles: CONTROL_PLANE_ROLES}}) */ getSnapshot() {}',
+    '@Public({auth: {roles: CONTROL_PLANE_ROLES}}) getSnapshot(x: number): string; getSnapshot() {}',
+    '@Public({auth: {roles: VIEWER_ROLES}, description: "service_role"}) getSnapshot() {}',
+    '@Public({auth: {roles: CONTROL_PLANE_ROLES}, ...other}) getSnapshot() {}',
+    '@Public({auth: {allowAnonymous: true}}) getSnapshot() {}',
+  ])('rejects a missing or unrelated implementation guard (%s)', (methods) => {
+    expect(admitsMaster(snapshotGuard(methods))).toBe(false);
+  });
+
   it('every call the master makes to a node admits service_role', () => {
     const services = rpcServices();
     const refused: string[] = [];
@@ -132,13 +188,9 @@ describe('a master could tell a node and not ask it', () => {
       const guard = guardOf(source!, method);
       expect(guard, `${service}.${method} has no @Public decorator`).toBeTruthy();
 
-      const admits =
-        guard!.includes('service_role') ||
-        guard!.includes('CONTROL_PLANE_ROLES') ||
-        guard!.includes('CONTROL_PLANE_READ_ROLES') ||
-        guard!.includes('allowAnonymous: true');
-
-      if (!admits) refused.push(`${service}.${method} (${why}) — ${guard!.trim().slice(0, 80)}`);
+      if (!admitsMaster(guard, service === 'OmnitronDaemon' && method === 'ping')) {
+        refused.push(`${service}.${method} (${why}) — ${guard!.getText().slice(0, 80)}`);
+      }
     }
 
     expect(refused, 'a node refusing its own master').toEqual([]);

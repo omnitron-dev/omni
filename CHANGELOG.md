@@ -9,18 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `xec update deploy POLICY` updates a registered project or a qualified Linux system. A direct system transition stages the candidate and verifies both launch paths before one interruption. Its independent operator can restore the previous three roles after a confirmed failed start.
+- `xec update deploy POLICY` stages a qualified Linux system and verifies both launch paths before an interruption. Its independent operator can restore the previous three roles after a confirmed failed start. Project activation requires a qualified owner adapter and a compatible recovery release.
 - `xec update reattest` confirms a single local project's new preserve launch on its accepted registry SDK without changing the other stacks.
+- `omnitron infra migrate --release` checks the retained PostgreSQL binding and a separate ledger for each migration program. The review identifies both sides of a proposed read-only gateway mount change. Migration approval grants no permission to switch the mount.
+- Netron HTTP handlers expose cancellation and deadline information. Nested Node HTTP calls can reuse the remaining budget.
+- Prism adds separate appearance and mode icons, selective server-side icon rendering and label placement around map controls. Lumen search can identify the language of an available chapter when a translation is missing.
+- Browser leader election exposes heartbeat state and an explicit single-tab mode for browsers without coordination APIs.
 
 ### Changed
 
 - Local development builds can reuse verified frozen dependencies across commits. Each build still uses a clean source checkout and freshly stamped runtime.
 - Migration review reports active resource conflicts before application shutdown. Admission checks them again immediately before execution.
 - Prism restores focus after a mobile date or time dialog closes and keeps the background hidden during repeated visits.
+- Titan Metrics defaults to 10,000 active series per registry. Child process snapshots aggregate by application. Dashboards filtering child metrics by PID should use the application and source labels.
+- Storage exposes separate queued read counts and supports cancellation during GET and HEAD. Invalid S3 pagination tokens stop the listing.
+- Netron shares HTTP timeouts across sequential batch members and tracks timed-out handlers through shutdown. Verify the outcome before retrying a write.
 
 ### Fixed
 
 - Published JavaScript source maps include the original source text. Declarations and the Prism map worker no longer reference missing files. Xec checks source maps in the packed archives before release, including when resuming publication.
+- Netron preserves `Retry-After` on structured 429 and 503 refusals before RPC dispatch, rejects mixed responses and waits for missing stream segments before reporting completion.
+- Resetting a token bucket clears only the requested subject in Redis and in memory.
+- SDK review can wait for temporary probe failures while verifying the same owner, processes and watches. Gateway checkout review identifies physical mode differences even when Git reports a clean tree.
+- Prism rejects clicks and marker drops outside the globe. Lumen validates chapter anchors and keeps keyboard selections visible in search.
 
 ## [0.4.43] - 2026-12-28
 

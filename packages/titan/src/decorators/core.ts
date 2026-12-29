@@ -158,6 +158,10 @@ export const SERVICE_ANNOTATION = METADATA_KEYS.SERVICE_ANNOTATION;
  */
 export const PUBLIC_ANNOTATION = METADATA_KEYS.METHOD_ANNOTATION;
 
+// A decorated instance field has no descriptor on the prototype. Remember
+// its name there so service discovery never needs to execute user code.
+const PUBLIC_FIELDS = 'netron:public-fields';
+
 /**
  * Injectable decorator options
  */
@@ -601,16 +605,15 @@ export const Service = (
     }
   }
 
-  // Process class properties to extract metadata
-  // This requires creating an instance to get properties
-  try {
-    const instance = new target();
-    for (const key of Object.keys(instance)) {
-      // Skip non-public properties
+  const fields: ReadonlySet<string> | undefined = Reflect.getMetadata(PUBLIC_FIELDS, target.prototype);
+  if (fields) {
+    for (const key of fields) {
+      // Read policy from the concrete prototype so a subclass can override
+      // its inherited field metadata without changing the base service.
       const isPublic =
         Reflect.getMetadata('public', target.prototype, key) ||
         Reflect.getMetadata(METADATA_KEYS.METHOD_ANNOTATION, target.prototype, key);
-      if (!isPublic) continue;
+      if (!isPublic || Object.hasOwn(metadata.methods, key)) continue;
 
       // Extract property type and readonly status
       const type = Reflect.getMetadata('design:type', target.prototype, key)?.name || 'unknown';
@@ -624,9 +627,6 @@ export const Service = (
         readonly: !!isReadonly,
       };
     }
-  } catch {
-    // If constructor requires params, we can't extract property metadata
-    // This is acceptable - properties will be empty
   }
 
   // Store the complete metadata on the class using reflection
@@ -754,6 +754,17 @@ export const Public =
     // For properties (when descriptor is undefined), handle readonly flag
     if (!descriptor) {
       Reflect.defineMetadata('readonly', options?.readonly, target, propertyKey);
+      // Preserve the string-only instance surface. Static members, symbols
+      // and manually decorated prototype methods are not instance fields.
+      if (typeof propertyKey === 'string' && typeof target !== 'function' && !Object.hasOwn(target, propertyKey)) {
+        let fields: Set<string> | undefined = Reflect.getOwnMetadata(PUBLIC_FIELDS, target);
+        if (!fields) {
+          // Copy inherited names once. Never append to a parent's registry.
+          fields = new Set<string>(Reflect.getMetadata(PUBLIC_FIELDS, target));
+          Reflect.defineMetadata(PUBLIC_FIELDS, fields, target);
+        }
+        fields.add(propertyKey);
+      }
     }
 
     // Store all method options for later retrieval

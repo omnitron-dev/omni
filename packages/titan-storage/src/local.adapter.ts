@@ -126,12 +126,13 @@ export class LocalAdapter implements StorageAdapter {
     await fs.writeFile(metaPath, JSON.stringify(metadata, null, 2), 'utf-8');
   }
 
-  private async loadMetadata(key: string): Promise<ObjectMetadata> {
+  private async loadMetadata(key: string, signal?: AbortSignal): Promise<ObjectMetadata> {
     const metaPath = await this.getMetadataPath(key);
     try {
-      const content = await fs.readFile(metaPath, 'utf-8');
+      const content = await fs.readFile(metaPath, { encoding: 'utf-8', signal });
       return JSON.parse(content);
     } catch (_error) {
+      signal?.throwIfAborted();
       const message = (_error as NodeJS.ErrnoException).code === 'ENOENT'
         ? `Metadata not found for key: ${key}` : `Cannot read metadata for key: ${key}`;
       throw new Error(message, { cause: _error });
@@ -183,8 +184,12 @@ export class LocalAdapter implements StorageAdapter {
   }
 
   async get(key: string, options?: GetOptions): Promise<GetResult> {
+    const signal = options?.signal;
+    signal?.throwIfAborted();
     const objectPath = await this.getObjectPath(key);
-    const metadata = await this.loadMetadata(key);
+    signal?.throwIfAborted();
+    const metadata = await this.loadMetadata(key, signal);
+    signal?.throwIfAborted();
 
     // Check if-none-match
     if (options?.ifNoneMatch && options.ifNoneMatch === metadata.etag) {
@@ -205,11 +210,11 @@ export class LocalAdapter implements StorageAdapter {
 
     if (options?.range) {
       const { start, end } = options.range;
-      body = createReadStream(objectPath, { start, end });
+      body = createReadStream(objectPath, { start, end, signal });
       contentLength = end - start + 1;
       contentRange = `bytes ${start}-${end}/${metadata.size}`;
     } else {
-      body = createReadStream(objectPath);
+      body = createReadStream(objectPath, { signal });
     }
 
     return {

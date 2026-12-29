@@ -20,6 +20,8 @@ export interface PutOptions {
 }
 
 export interface GetOptions {
+  /** Cancels this read, including its response stream after get() resolves. */
+  signal?: AbortSignal;
   range?: { start: number; end: number };
   ifNoneMatch?: string;
   ifModifiedSince?: Date;

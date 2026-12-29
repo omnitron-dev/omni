@@ -22,7 +22,7 @@ import { escapeUriPath } from '@smithy/core/protocols';
 import { NodeHttpHandler } from '@smithy/node-http-handler';
 import { Agent as HttpAgent } from 'http';
 import { Agent as HttpsAgent } from 'https';
-import type { Readable } from 'stream';
+import { addAbortSignal, type Readable } from 'node:stream';
 import type {
   StorageAdapter,
   StorageInfo,
@@ -64,6 +64,7 @@ export class S3Adapter implements StorageAdapter {
   private client!: S3Client;
   private bucket!: string;
   private storageInfoCache: { data: StorageInfo; expiresAt: number } | null = null;
+  private storageInfoRead: { controller: AbortController; result: Promise<StorageInfo> } | null = null;
 
   constructor(
     @Inject(CONFIG_SERVICE_TOKEN) private readonly config: ConfigService,
@@ -97,6 +98,7 @@ export class S3Adapter implements StorageAdapter {
     const httpAgent = new HttpAgent({ keepAlive: true, maxSockets });
     const httpsAgent = new HttpsAgent({ keepAlive: true, maxSockets });
 
+    this.clearStorageInfo();
     this.client = new S3Client({
       ...(s3Config.endpoint !== undefined && { endpoint: s3Config.endpoint }),
       region: s3Config.region || 'us-east-1',
@@ -119,8 +121,14 @@ export class S3Adapter implements StorageAdapter {
   }
 
   onDestroy(): void {
+    this.clearStorageInfo();
     this.client?.destroy();
+  }
+
+  private clearStorageInfo(): void {
     this.storageInfoCache = null;
+    this.storageInfoRead?.controller.abort();
+    this.storageInfoRead = null;
   }
 
   async put(key: string, body: Readable | Buffer, options: PutOptions): Promise<{ etag: string; versionId?: string }> {
@@ -146,6 +154,8 @@ export class S3Adapter implements StorageAdapter {
   }
 
   async get(key: string, options?: GetOptions): Promise<GetResult> {
+    const signal = options?.signal;
+    signal?.throwIfAborted();
     const input: GetObjectCommandInput = {
       Bucket: this.bucket,
       Key: key,
@@ -162,10 +172,18 @@ export class S3Adapter implements StorageAdapter {
     }
 
     const command = new GetObjectCommand(input);
-    const result = await this.client.send(command);
+    const result = signal ? await this.client.send(command, { abortSignal: signal }) : await this.client.send(command);
+    const body = result.Body as Readable;
+    // The transport can finish with headers while cancellation is in flight.
+    // Release an unclaimed response before rejecting the read.
+    if (signal?.aborted) {
+      body?.destroy();
+      signal.throwIfAborted();
+    }
+    if (signal) addAbortSignal(signal, body);
 
     return {
-      body: result.Body as Readable,
+      body,
       contentType: result.ContentType || 'application/octet-stream',
       contentLength: result.ContentLength || 0,
       ...(result.ContentRange !== undefined && { contentRange: result.ContentRange }),
@@ -340,14 +358,14 @@ export class S3Adapter implements StorageAdapter {
     // to 10 000, so a single call silently truncates a large upload and the
     // completion then fails for the parts it did not mention.
     const out: UploadedPart[] = [];
-    let marker: number | undefined;
-    do {
+    let marker: string | undefined;
+    for (;;) {
       const result = await this.client.send(
         new ListPartsCommand({
           Bucket: this.bucket,
           Key: key,
           UploadId: uploadId,
-          ...(marker !== undefined && { PartNumberMarker: String(marker) }),
+          ...(marker !== undefined && { PartNumberMarker: marker }),
         })
       );
       for (const part of result.Parts ?? []) {
@@ -361,8 +379,15 @@ export class S3Adapter implements StorageAdapter {
           lastModified: part.LastModified ?? new Date(0),
         });
       }
-      marker = result.IsTruncated ? Number(result.NextPartNumberMarker ?? 0) : undefined;
-    } while (marker !== undefined);
+      if (!result.IsTruncated) break;
+      // The marker is the last part number on this page. A truncated page
+      // must leave room for at least one more part in the same upload.
+      const next = result.NextPartNumberMarker;
+      if (typeof next !== 'string' || !/^[1-9]\d{0,3}$/.test(next) || Number(next) <= Number(marker ?? 0)) {
+        throw new Error('ListParts returned an invalid or non-advancing part number marker');
+      }
+      marker = next;
+    }
 
     out.sort((a, b) => a.partNumber - b.partNumber);
     return out;
@@ -404,23 +429,43 @@ export class S3Adapter implements StorageAdapter {
   }
 
   async getStorageInfo(): Promise<StorageInfo> {
-    // Return cached result if still valid
     if (this.storageInfoCache && Date.now() < this.storageInfoCache.expiresAt) {
-      return this.storageInfoCache.data;
+      return { ...this.storageInfoCache.data };
     }
+    if (this.storageInfoRead) return { ...await this.storageInfoRead.result };
 
+    // Publish the shared read before sending the first request. Only its
+    // owner can fill the cache, and only after a complete traversal.
+    const controller = new AbortController();
+    const result = Promise.resolve().then(() => this.scanStorageInfo(controller.signal));
+    this.storageInfoRead = { controller, result };
+    try {
+      const data = await result;
+      if (this.storageInfoRead?.result === result) {
+        this.storageInfoCache = { data, expiresAt: Date.now() + STORAGE_INFO_CACHE_TTL };
+      }
+      return { ...data };
+    } finally {
+      if (this.storageInfoRead?.result === result) this.storageInfoRead = null;
+    }
+  }
+
+  private async scanStorageInfo(signal: AbortSignal): Promise<StorageInfo> {
+    signal.throwIfAborted();
     let usedBytes = 0;
     let objectCount = 0;
     let continuationToken: string | undefined;
+    const seen = new Set<string>();
 
-    do {
+    for (;;) {
       const command = new ListObjectsV2Command({
         Bucket: this.bucket,
         MaxKeys: 1000,
         ContinuationToken: continuationToken,
       });
 
-      const result = await this.client.send(command);
+      const result = await this.client.send(command, { abortSignal: signal });
+      signal.throwIfAborted();
 
       if (result.Contents) {
         for (const obj of result.Contents) {
@@ -429,12 +474,14 @@ export class S3Adapter implements StorageAdapter {
         }
       }
 
-      continuationToken = result.IsTruncated ? result.NextContinuationToken : undefined;
-    } while (continuationToken);
-
-    const info: StorageInfo = { usedBytes, objectCount };
-    this.storageInfoCache = { data: info, expiresAt: Date.now() + STORAGE_INFO_CACHE_TTL };
-
-    return info;
+      if (!result.IsTruncated) return { usedBytes, objectCount };
+      // Tokens are opaque. Preserve them exactly and reject longer cycles too.
+      const next = result.NextContinuationToken;
+      if (typeof next !== 'string' || !next.trim() || seen.has(next)) {
+        throw new Error('ListObjectsV2 returned an invalid or repeated continuation token');
+      }
+      seen.add(next);
+      continuationToken = next;
+    }
   }
 }

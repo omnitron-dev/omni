@@ -28,6 +28,10 @@ For S3, select `backend: 's3'` and configure `storage.s3`. Applications own auth
 
 Pass the original object keys to `copy({ sourceKey, destinationKey })`, including any Unicode characters, spaces or percent signs. The S3 adapter encodes the source for the `CopyObject` header. For example, `reports/a%2Fb` and `reports/a/b` identify different objects.
 
+Pass an `AbortSignal` to `get(key, { signal })` to cancel a pending read or stop the returned Node.js stream.
+This works for both S3 and local files, including range reads. Handle errors while consuming the body
+and destroy it if you stop reading early.
+
 ## Documentation
 
 [Public API](src/index.ts) · [Package exports](package.json) · [Omni](../../README.md)

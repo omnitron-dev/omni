@@ -109,6 +109,8 @@ export interface IMetricsModuleOptions {
   onError?: (error: Error, operation: 'write' | 'cleanup' | 'sync') => void;
   /** Application / daemon name */
   appName: string;
+  /** Global limit on live metric name/label combinations in this registry (default: 10000). */
+  maxSeries?: number;
   /** Collection configuration */
   collection?: IMetricsCollectionConfig;
   /** Storage configuration */
@@ -276,8 +278,18 @@ export interface IMetricsService {
   getRegistry(): IMetricsRegistry;
 }
 
+export interface MetricsSeriesStatus {
+  activeSeries: number;
+  maxSeries: number;
+  /** Number of named families, including explicit definitions without samples. */
+  families: number;
+  /** Cumulative capacity evictions for this registry, excluding manual removals. */
+  evictedSeries: number;
+}
+
 /** Subset of MetricsRegistry that consumers depend on. */
 export interface IMetricsRegistry {
+  getSeriesStatus(): MetricsSeriesStatus;
   /** Project a raw observation into the registered family. Unknown families default to gauges. */
   record(sample: MetricSample): void;
   define(def: MetricDefinition): void;

@@ -1,16 +1,18 @@
 /**
  * Titan Metrics — In-Memory Metric Registry
  *
- * Pure TypeScript metrics store. Zero external dependencies.
+ * Pure TypeScript metrics store with a single write-recency index.
  * Supports counters, gauges, and histograms with label sets.
  *
  * @module titan-metrics
  */
 
+import { LRUCache } from '@omnitron-dev/titan/utils';
 import type {
   MetricType,
   MetricDefinition,
   MetricSample,
+  MetricsSeriesStatus,
   HistogramState,
 } from './types.js';
 import { orderedLabels } from './labels.js';
@@ -19,20 +21,20 @@ import { orderedLabels } from './labels.js';
 // Internal state types
 // ---------------------------------------------------------------------------
 
-interface CounterState {
+interface ValueState {
   value: number;
 }
 
-interface GaugeState {
-  value: number;
-}
+type SeriesState = ValueState | HistogramState;
 
 interface MetricEntry {
+  /** Explicit schema survives an empty family so record() can still dispatch by type. */
+  declared?: boolean;
   /** Untyped observations expose only the latest value until the producer declares its family. */
   inferred?: boolean;
   definition: MetricDefinition;
   /** Map from serialised label key → metric state */
-  series: Map<string, CounterState | GaugeState | HistogramState>;
+  series: Map<string, SeriesState>;
 }
 
 // ---------------------------------------------------------------------------
@@ -70,8 +72,19 @@ function formatLabels(labels: Record<string, string>): string {
 export class MetricsRegistry {
   private readonly metrics = new Map<string, MetricEntry>();
   private readonly histogramBuckets: number[];
+  // The state object uniquely identifies a live series, without constructing
+  // another string key or keeping a second copy of the labels.
+  private readonly activity: LRUCache<SeriesState, { entry: MetricEntry; key: string }>;
 
-  constructor(buckets?: number[]) {
+  constructor(buckets?: number[], maxSeries = 10_000) {
+    if (!Number.isSafeInteger(maxSeries) || maxSeries < 1) throw new RangeError('Metrics maxSeries must be a positive integer');
+    this.activity = new LRUCache({
+      maxSize: maxSeries,
+      onEvict: (_state, { entry, key }) => {
+        entry.series.delete(key);
+        if (!entry.declared && !entry.series.size) this.metrics.delete(entry.definition.name);
+      },
+    });
     // T#62: normalise the bucket boundaries at construction time.
     // Prometheus's exposition format requires bucket lines in
     // ASCENDING `le` order and rejects duplicates or non-finite
@@ -102,7 +115,7 @@ export class MetricsRegistry {
 
   /** Register (or retrieve) a metric definition */
   define(def: MetricDefinition): void {
-    this.ensureMetric(def.name, def.type, def.help, def.labelNames);
+    this.ensureMetric(def.name, def.type, def.help, def.labelNames).declared = true;
   }
 
   // -------------------------------------------------------------------------
@@ -111,26 +124,20 @@ export class MetricsRegistry {
 
   /** Increment a counter by delta (default 1) */
   counter(name: string, labels: Record<string, string> = {}, delta = 1): void {
-    const entry = this.ensureMetric(name, 'counter', 'Auto-registered counter');
     const key = labelKey(labels);
-    const state = entry.series.get(key) as CounterState | undefined;
-    if (state) {
-      state.value += delta;
-    } else {
-      entry.series.set(key, { value: delta });
-    }
+    this.writeValue(this.ensureMetric(name, 'counter', 'Auto-registered counter'), key, delta, true);
+  }
+
+  /** A polled process counter is an absolute reading, never a second delta. */
+  setCounter(name: string, labels: Record<string, string>, value: number): void {
+    const key = labelKey(labels);
+    this.writeValue(this.ensureMetric(name, 'counter', 'Auto-registered counter'), key, value);
   }
 
   /** Set a gauge to an absolute value */
   gauge(name: string, labels: Record<string, string> = {}, value: number): void {
-    const entry = this.ensureMetric(name, 'gauge', 'Auto-registered gauge');
     const key = labelKey(labels);
-    const state = entry.series.get(key) as GaugeState | undefined;
-    if (state) {
-      state.value = value;
-    } else {
-      entry.series.set(key, { value });
-    }
+    this.writeValue(this.ensureMetric(name, 'gauge', 'Auto-registered gauge'), key, value);
   }
 
   /** Observe a histogram value */
@@ -144,14 +151,14 @@ export class MetricsRegistry {
     // is unusable. Dropping non-finite observations matches
     // Prometheus client_python's behaviour.
     if (!Number.isFinite(value)) return;
-    const entry = this.ensureMetric(name, 'histogram', 'Auto-registered histogram');
     const key = labelKey(labels);
+    const entry = this.ensureMetric(name, 'histogram', 'Auto-registered histogram');
     let state = entry.series.get(key) as HistogramState | undefined;
     if (!state) {
       const buckets = [...this.histogramBuckets];
       state = { buckets, counts: new Array<number>(buckets.length + 1).fill(0), sum: 0, count: 0 };
-      entry.series.set(key, state);
-    }
+      this.insert(entry, key, state);
+    } else this.activity.get(state);
     state.sum += value;
     state.count++;
     // T#62: cumulative Prometheus semantics. `_bucket{le=X}` is the
@@ -175,9 +182,10 @@ export class MetricsRegistry {
   record(sample: MetricSample): void {
     const entry = this.metrics.get(sample.name);
     if (!entry || entry.inferred) {
+      const key = labelKey(sample.labels);
       const provisional = entry ?? this.ensureMetric(sample.name, 'gauge', 'Latest untyped observation');
       provisional.inferred = true;
-      provisional.series.set(labelKey(sample.labels), { value: sample.value });
+      this.writeValue(provisional, key, sample.value);
       return;
     }
     const type = entry.definition.type;
@@ -197,7 +205,12 @@ export class MetricsRegistry {
   // Read operations
   // -------------------------------------------------------------------------
 
-  /** Return all current metric values as MetricSample[] */
+  getSeriesStatus(): MetricsSeriesStatus {
+    const { size, maxSize, sizeEvictions } = this.activity.getStats();
+    return { activeSeries: size, maxSeries: maxSize, families: this.metrics.size, evictedSeries: sizeEvictions };
+  }
+
+  /** Current values at read time. One histogram series emits sum and count. */
   snapshot(): MetricSample[] {
     const now = Date.now();
     const out: MetricSample[] = [];
@@ -213,7 +226,7 @@ export class MetricsRegistry {
       } else {
         for (const [key, raw] of entry.series) {
           const labels = parseLabels(key);
-          const state = raw as CounterState | GaugeState;
+          const state = raw as ValueState;
           out.push({ name: def.name, value: state.value, timestamp: now, labels });
         }
       }
@@ -246,7 +259,7 @@ export class MetricsRegistry {
       } else {
         for (const [key, raw] of entry.series) {
           const labels = parseLabels(key);
-          const state = raw as CounterState | GaugeState;
+          const state = raw as ValueState;
           lines.push(`${def.name}${formatLabels(labels)} ${state.value}`);
         }
       }
@@ -257,15 +270,14 @@ export class MetricsRegistry {
     return lines.join('\n');
   }
 
-  /** Reset all metric values (useful for testing) */
+  /** Drop all metric values, keeping explicit declarations and lifetime diagnostics. */
   reset(): void {
-    for (const entry of this.metrics.values()) {
-      entry.series.clear();
-    }
+    this.activity.clear();
   }
 
   /** Clear all metric definitions and values */
   clear(): void {
+    this.reset();
     this.metrics.clear();
   }
 
@@ -278,10 +290,10 @@ export class MetricsRegistry {
    */
   evictApp(app: string): void {
     for (const entry of this.metrics.values()) {
-      for (const key of entry.series.keys()) {
+      for (const [key, state] of entry.series) {
         const labels = parseLabels(key);
         if (labels['app'] === app) {
-          entry.series.delete(key);
+          this.activity.delete(state);
         }
       }
     }
@@ -291,12 +303,34 @@ export class MetricsRegistry {
   // Internals
   // -------------------------------------------------------------------------
 
+  private insert(entry: MetricEntry, key: string, state: SeriesState): void {
+    // Publish first so eviction of this same family's previous last series
+    // cannot detach the family from the registry.
+    entry.series.set(key, state);
+    this.activity.set(state, { entry, key });
+  }
+
+  private writeValue(entry: MetricEntry, key: string, value: number, increment = false): void {
+    const state = entry.series.get(key) as ValueState | undefined;
+    if (!state) {
+      this.insert(entry, key, { value });
+      return;
+    }
+    state.value = increment ? state.value + value : value;
+    this.activity.get(state);
+  }
+
   private ensureMetric(name: string, type: MetricType, help: string, labelNames?: string[]): MetricEntry {
     let entry = this.metrics.get(name);
     if (!entry || entry.inferred) {
-      // A last value can seed a gauge. It cannot reconstruct counter deltas or histogram buckets.
-      const series = entry?.definition.type === type ? entry.series : new Map();
-      entry = { definition: { name, type, help, ...(labelNames && { labelNames: [...labelNames] }) }, series };
+      const definition = { name, type, help, ...(labelNames && { labelNames: [...labelNames] }) };
+      if (entry) {
+        // A last value can seed a gauge, never counter deltas or histogram buckets.
+        // Keep the entry object: each surviving series references it for eviction.
+        if (type !== 'gauge') for (const state of entry.series.values()) this.activity.delete(state);
+        entry.inferred = false;
+        entry.definition = definition;
+      } else entry = { definition, series: new Map() };
       this.metrics.set(name, entry);
     } else if (entry.definition.type !== type) {
       throw new TypeError(`Metric "${name}" is registered as ${entry.definition.type} and cannot be recorded as ${type}`);

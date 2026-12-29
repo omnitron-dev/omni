@@ -195,10 +195,7 @@ export class MemoryMetricsStorage implements IMetricsStorage {
         metrics = new Map();
         appMap.set(app, metrics);
       }
-      const latest = metrics.get(s.name);
-      if (!latest || s.timestamp > latest.timestamp) {
-        metrics.set(s.name, s);
-      }
+      retainSnapshotSample(metrics, s);
     }
 
     // Ghost-eviction: drop apps whose freshest `app_status` is older than the
@@ -318,6 +315,20 @@ function bucketAggregate(
   return result.sort((a, b) => a.timestamp - b.timestamp);
 }
 
+/** A per-method RPC delta must not replace the same app's polled total.
+ * Keep all label sets available to ordinary time-series queries. */
+export function retainSnapshotSample(metrics: Map<string, MetricSample>, sample: MetricSample): void {
+  const previous = metrics.get(sample.name);
+  if (previous) {
+    const traffic = sample.name === 'rpc_requests_total' || sample.name === 'rpc_errors_total';
+    const method = sample.labels['method'] !== undefined;
+    if (traffic && method !== (previous.labels['method'] !== undefined)) {
+      if (method) return;
+    } else if (previous.timestamp >= sample.timestamp) return;
+  }
+  metrics.set(sample.name, sample);
+}
+
 /** Build a MetricsSnapshot from a per-app map of latest samples */
 export function buildSnapshot(
   now: number,
@@ -348,7 +359,7 @@ export function buildSnapshot(
       memory,
       requests,
       errors,
-      instances: 1,
+      instances: metrics.get('app_instances')?.value ?? 1,
       status,
       ...(p50 != null && p95 != null && p99 != null && mean != null
         ? { latency: { p50, p95, p99, mean } }

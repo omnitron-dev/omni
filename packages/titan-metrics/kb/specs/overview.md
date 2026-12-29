@@ -31,6 +31,23 @@ gauge. A later explicit gauge declaration retains those values. A later counter
 or histogram declaration starts a new aggregate with typed observations.
 Historical raw samples remain available in storage.
 
+## Registry capacity
+
+Set `maxSeries` on `TitanMetricsModule.forRoot` or `MetricsService` to bound the
+registry across all names and label sets. The default is 10,000. At the limit,
+a new series replaces the least recently updated one. A histogram and its
+buckets use one slot. Reads leave recency unchanged. Inspect the live count,
+limit, family count and lifetime capacity evictions with
+`metrics.getRegistry().getSeriesStatus()`. Keep explicit definitions static.
+Their types survive capacity eviction and reset so raw observations still
+reach the right family. Automatic names expire with their last series.
+
+Collector process snapshots group workers by application, omitting PID.
+Each poll sums current CPU, memory, requests and errors, counts workers and
+uses their minimum reported uptime. RPC totals can decrease after a restart.
+The storage snapshot prefers the aggregate over a method-level observation.
+Queries retain the original method series.
+
 ## Decorator
 ```typescript
 @Metrics('users.get')

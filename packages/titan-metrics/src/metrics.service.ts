@@ -106,7 +106,7 @@ export class MetricsService implements IMetricsService {
     storage: IMetricsStorage,
     orchestrator?: unknown,
   ) {
-    this.registry = new MetricsRegistry();
+    this.registry = new MetricsRegistry(undefined, options.maxSeries);
     this.storage = storage;
     this.capacity = options.storage?.maxBufferSize ?? 50_000;
     this.capacityBytes = options.storage?.maxBufferBytes ?? 16 * 1024 * 1024;

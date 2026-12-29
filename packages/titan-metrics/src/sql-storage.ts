@@ -5,7 +5,7 @@ import type {
   IMetricsLatestOptions, IMetricsStorage, MetricSample, MetricsQueryFilter,
   MetricsCleanupResult, MetricsSnapshot, MetricsStorageCapabilities, MetricsTimeSeries,
 } from './types.js';
-import { buildSnapshot, normaliseAppScope, parseIntervalMs } from './storage.js';
+import { buildSnapshot, normaliseAppScope, parseIntervalMs, retainSnapshotSample } from './storage.js';
 import { orderedLabels } from './labels.js';
 
 export const POSTGRES_RETENTION_PAGE_ROWS = 1_000;
@@ -357,7 +357,7 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
     for (const group of series) {
       const point = group.points.at(-1)!;
       const app = appMap.get(group.app) ?? new Map<string, MetricSample>();
-      if ((app.get(group.name)?.timestamp ?? -1) <= point.timestamp) app.set(group.name, { ...point, name: group.name, labels: { ...group.labels, app: group.app } });
+      retainSnapshotSample(app, { ...point, name: group.name, labels: { ...group.labels, app: group.app } });
       appMap.set(group.app, app);
     }
     return buildSnapshot(now, appMap);

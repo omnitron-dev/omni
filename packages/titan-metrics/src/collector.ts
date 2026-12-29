@@ -34,19 +34,50 @@ function cpuPercentage(prev: CpuSnapshot, curr: CpuSnapshot): number {
 // Orchestrator metrics shape (loose type to avoid hard dep on omnitron)
 // ---------------------------------------------------------------------------
 
+interface ChildMetrics {
+  app: string;
+  pid?: number;
+  cpu?: number;
+  memory?: number;
+  requests?: number;
+  errors?: number;
+  status?: string;
+  uptime?: number;
+}
+
 interface OrchestratorLike {
-  getMetrics?(): Promise<Array<{
-    app: string;
-    pid?: number;
-    cpu?: number;
-    memory?: number;
-    requests?: number;
-    errors?: number;
-    status?: string;
-    uptime?: number;
-  }>>;
+  getMetrics?(): Promise<ChildMetrics[]>;
   /** Drain pre-built MetricSample[] from child processes (push-via-pull pattern) */
   drainChildSamples?(): Promise<Array<{ app: string; samples: MetricSample[] }>>;
+}
+
+type ChildSnapshot = Pick<ChildMetrics, 'cpu' | 'memory' | 'requests' | 'errors' | 'uptime'> & {
+  instances: number;
+  online: number;
+  reportedStatus: boolean;
+};
+
+/** One row per process, one aggregate per application per poll. No PID history. */
+function childSnapshots(children: ChildMetrics[]): Map<string, ChildSnapshot> {
+  const apps = new Map<string, ChildSnapshot>();
+  for (const child of children) {
+    let app = apps.get(child.app);
+    if (!app) {
+      app = { instances: 0, online: 0, reportedStatus: false };
+      apps.set(child.app, app);
+    }
+    app.instances++;
+    for (const key of ['cpu', 'memory', 'requests', 'errors'] as const) {
+      const value = child[key];
+      if (value != null && Number.isFinite(value)) app[key] = (app[key] ?? 0) + value;
+    }
+    if (child.uptime != null && Number.isFinite(child.uptime)) {
+      app.uptime = Math.min(app.uptime ?? child.uptime, child.uptime);
+    }
+    if (child.status) app.reportedStatus = true;
+    if (child.status === 'online') app.online++;
+  }
+  return apps;
 }
 
 // ---------------------------------------------------------------------------
@@ -189,13 +220,10 @@ export class MetricsCollector {
   private async collectChildMetrics(now: number): Promise<void> {
     if (!this.orchestrator?.getMetrics) return;
     try {
-      const children = await this.orchestrator.getMetrics();
-      for (const child of children) {
-        const labels: Record<string, string> = {
-          app: child.app,
-          source: 'child',
-          ...(child.pid != null ? { pid: String(child.pid) } : {}),
-        };
+      const apps = childSnapshots(await this.orchestrator.getMetrics());
+      for (const [app, child] of apps) {
+        const labels = { app, source: 'child' };
+        this.push({ name: 'app_instances', value: child.instances, timestamp: now, labels });
         if (child.cpu != null) {
           this.push({ name: 'cpu_percent', value: child.cpu, timestamp: now, labels });
         }
@@ -203,13 +231,13 @@ export class MetricsCollector {
           this.push({ name: 'memory_bytes', value: child.memory, timestamp: now, labels });
         }
         if (child.requests != null) {
-          this.push({ name: 'rpc_requests_total', value: child.requests, timestamp: now, labels });
+          this.push({ name: 'rpc_requests_total', value: child.requests, timestamp: now, labels }, true);
         }
         if (child.errors != null) {
-          this.push({ name: 'rpc_errors_total', value: child.errors, timestamp: now, labels });
+          this.push({ name: 'rpc_errors_total', value: child.errors, timestamp: now, labels }, true);
         }
-        if (child.status) {
-          this.push({ name: 'app_status', value: child.status === 'online' ? 1 : 0, timestamp: now, labels });
+        if (child.reportedStatus) {
+          this.push({ name: 'app_status', value: child.online === child.instances ? 1 : 0, timestamp: now, labels });
         }
         if (child.uptime != null) {
           this.push({ name: 'uptime_seconds', value: child.uptime, timestamp: now, labels });
@@ -256,16 +284,16 @@ export class MetricsCollector {
   // Helpers
   // -------------------------------------------------------------------------
 
-  private push(sample: MetricSample): void {
-    this.registry.record(sample);
+  private push(sample: MetricSample, absoluteCounter = false): void {
+    if (absoluteCounter) this.registry.setCounter(sample.name, sample.labels, sample.value);
+    else this.registry.record(sample);
 
     // T#70: bound the buffer. If MetricsService.flush() stalls (storage
     // outage, GC pause, slow sync to master), collector ticks keep
     // appending until either the flusher catches up or — pre-T#70 — the
     // process runs out of heap. The drop-oldest policy preserves the
-    // most recent observations (which dashboards actually render);
-    // dropped samples are still in the Prometheus registry, so the
-    // exposition surface stays complete.
+    // most recent observations (which dashboards actually render).
+    // The registry bounds live series independently of this buffer.
     //
     // The eviction is a ring, not a shift. The first form of this cap was
     //

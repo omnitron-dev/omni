@@ -25,6 +25,7 @@ export type {
   IMetricsStorage,
   IMetricsService,
   IMetricsRegistry,
+  MetricsSeriesStatus,
   MetricsStorageCapabilities,
   MetricsStorageStatus,
   MetricsCleanupResult,

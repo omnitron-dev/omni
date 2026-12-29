@@ -19,6 +19,7 @@ import { TitanMetricsModule } from '@omnitron-dev/titan-metrics';
 
 export const metrics = TitanMetricsModule.forRoot({
   appName: 'api',
+  maxSeries: 10_000,
   storage: { type: 'memory' },
 });
 ```
@@ -30,6 +31,14 @@ For persistent history, provide `METRICS_STORAGE_TOKEN` with a SQL adapter and y
 `record` and `recordBatch` enqueue measurements; `flush` awaits accepted writes. `recordDurable` requires persistent storage and returns commit evidence. Preserve measurement IDs across uncertain replies; reusing an ID with different content rejects.
 
 `getStorageStatus()` reports queued and in-flight work, losses and errors. Await `stop()` before disposing an independently constructed service. SQL adapters enforce their durability settings; a database commit is not proof of backups or replica availability.
+
+## Live series and snapshots
+
+`maxSeries` defaults to 10,000 per registry. Set a positive integer on the module or service, or pass it as the second argument to `new MetricsRegistry(buckets, maxSeries)`. Each distinct metric name and label set occupies one slot across all metric types. A histogram occupies one slot including all its buckets. A new series at capacity evicts the least recently written series. Scrapes and reads leave this order unchanged.
+
+Use `service.getRegistry().getSeriesStatus()` to read `activeSeries`, `maxSeries`, `families` and cumulative capacity losses in `evictedSeries`. A later write to an evicted series starts fresh. Eviction leaves queued observations and stored history intact. The limit counts series, so keep label values and histogram bucket arrays small. Reserve `define()` for a fixed schema. Explicit definitions survive `reset()` and the last series leaving a family. Automatic names disappear with their last series. `clear()` also drops the explicit schema.
+
+`registry.snapshot()` reports live values with the read timestamp and emits a sum and count per histogram. `service.getSnapshot()` reads the latest stored observations per application. When using the process collector, supply one row per process per poll. The collector emits one sample per reported metric and app with labels `app` and `source="child"`. It sums CPU, memory and absolute RPC totals across current workers, counts instances, and reports the youngest uptime. CPU may exceed 100% and process replacement may lower totals. If any status is supplied, all workers must report online for `app_status` to equal 1. Missing measurements emit no new value. Per-method RPC deltas remain available in series queries without replacing the app totals.
 
 ## SQLite retention
 

@@ -127,7 +127,8 @@ export interface HttpClientConfig {
     maxRetries?: number;
     /** Delay between retries in ms */
     retryDelay?: number | ((attempt: number) => number);
-    /** Condition to determine if should retry */
+    /** Defaults to GET, HEAD and OPTIONS on network errors, 429 and 5xx.
+     * Supply a policy for writes only when replay is safe. */
     retryCondition?: RetryCondition;
   };
   /** Request interceptors */

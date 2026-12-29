@@ -24,9 +24,11 @@ import type {
 const defaultRetryDelay = (attempt: number) => Math.min(1000 * 2 ** attempt, 30000);
 
 /**
- * Default retry condition (retry on network errors and 5xx responses).
+ * By default only replay safe methods after network failures, 429 or 5xx.
  */
-const defaultRetryCondition = (error: HttpError, attempt: number): boolean => {
+const defaultRetryCondition = (error: HttpError): boolean => {
+  // Uncertain writes need a caller-supplied replay policy.
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(error.config.method ?? 'GET')) return false;
   // Don't retry if cancelled or timed out
   if (error.cancelled || error.timeout) return false;
 
@@ -36,6 +38,19 @@ const defaultRetryCondition = (error: HttpError, attempt: number): boolean => {
   // Retry on 5xx errors and 429 (rate limit)
   return error.status >= 500 || error.status === 429;
 };
+
+function waitForRetry(delay: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise(resolve => {
+    function finish() {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', finish);
+      resolve();
+    }
+    const timer = setTimeout(finish, delay);
+    signal?.addEventListener('abort', finish, { once: true });
+  });
+}
 
 /**
  * Build URL with query parameters.
@@ -156,169 +171,110 @@ function createClientImpl(config: HttpClientConfig): HttpClient {
       mergedHeaders['content-type'] = 'application/json';
     }
 
-    // Create abort controller for timeout
-    const abortController = new AbortController();
-    const timeoutId = timeout > 0 ? setTimeout(() => abortController.abort(), timeout) : null;
-
-    // If external signal provided, link it (with cleanup)
-    const onExternalAbort = signal ? () => abortController.abort() : null;
-    if (signal && onExternalAbort) {
-      if (signal.aborted) {
-        abortController.abort();
-      } else {
-        signal.addEventListener('abort', onExternalAbort);
-      }
-    }
-
-    const cleanup = () => {
-      if (timeoutId) clearTimeout(timeoutId);
-      if (signal && onExternalAbort) signal.removeEventListener('abort', onExternalAbort);
+    const cancelled = (timedOut = false) => createHttpError(
+      timedOut ? 'Request timeout' : 'Request cancelled',
+      processedConfig,
+      { timeout: timedOut, cancelled: !timedOut }
+    );
+    const fail = async (error: HttpError): Promise<never> => {
+      let processedError = error;
+      for (const interceptor of errInterceptors) processedError = await interceptor(processedError);
+      throw processedError;
     };
+    if (signal?.aborted) return fail(cancelled());
 
+    let body: string | undefined;
     try {
-      // Make request
-      const response = await fetch(fullUrl, {
+      body = data === undefined ? undefined : JSON.stringify(data);
+    } catch (cause) {
+      return fail(createHttpError(cause instanceof Error ? cause.message : 'Request serialization failed', processedConfig));
+    }
+    const controller = new AbortController();
+    let timedOut = false;
+    const timeoutId = timeout > 0 ? setTimeout(() => {
+      timedOut = !controller.signal.aborted;
+      controller.abort();
+    }, timeout) : undefined;
+    const abort = () => controller.abort();
+    signal?.addEventListener('abort', abort, { once: true });
+
+    let error: HttpError | undefined;
+    let response: Response | undefined;
+    let responseData: TData | null = null;
+    try {
+      response = await fetch(fullUrl, {
         method,
         headers: mergedHeaders,
-        body: data ? JSON.stringify(data) : undefined,
+        body,
         credentials: withCredentials ? 'include' : 'same-origin',
-        signal: abortController.signal,
+        signal: controller.signal,
       });
 
-      // Clear timeout
-      cleanup();
-
-      // Parse response
-      const responseHeaders = parseHeaders(response.headers);
-      let responseData: TData;
-
+      // A raw response transfers ownership of the stream to the caller.
       if (rawResponse) {
         responseData = response as unknown as TData;
       } else {
-        try {
-          switch (responseType) {
-            case 'text':
-              responseData = (await response.text()) as unknown as TData;
-              break;
-            case 'blob':
-              responseData = (await response.blob()) as unknown as TData;
-              break;
-            case 'arraybuffer':
-              responseData = (await response.arrayBuffer()) as unknown as TData;
-              break;
-            case 'json':
-            default: {
-              const text = await response.text();
-              responseData = text ? JSON.parse(text) : null;
-              break;
-            }
+        switch (responseType) {
+          case 'text':
+            responseData = (await response.text()) as unknown as TData;
+            break;
+          case 'blob':
+            responseData = (await response.blob()) as unknown as TData;
+            break;
+          case 'arraybuffer':
+            responseData = (await response.arrayBuffer()) as unknown as TData;
+            break;
+          default: {
+            const text = await response.text();
+            responseData = text ? JSON.parse(text) : null;
           }
-        } catch {
-          responseData = null as TData;
         }
       }
+    } catch (cause) {
+      error = createHttpError(cause instanceof Error ? cause.message : 'Network error', processedConfig,
+        response ? { status: response.status, statusText: response.statusText, headers: parseHeaders(response.headers) } : {});
+    } finally {
+      clearTimeout(timeoutId);
+      signal?.removeEventListener('abort', abort);
+    }
 
-      // Check for error status
-      if (!response.ok) {
-        const error = createHttpError<TData>(`Request failed with status ${response.status}`, processedConfig, {
-          status: response.status,
-          statusText: response.statusText,
-          data: responseData,
-          headers: responseHeaders,
-        });
-
-        // Check if should retry
-        if (attempt < maxRetries && retryCondition(error, attempt)) {
-          // Skip retry if already aborted
-          if (abortController.signal.aborted) throw error;
-
-          const delay = typeof retryDelay === 'function' ? retryDelay(attempt) : retryDelay;
-          await new Promise<void>((resolve, reject) => {
-            const timerId = setTimeout(resolve, delay);
-            // Abort during retry delay should cancel the wait
-            const onAbort = () => {
-              clearTimeout(timerId);
-              reject(new DOMException('Request cancelled', 'AbortError'));
-            };
-            abortController.signal.addEventListener('abort', onAbort, { once: true });
-          });
-          return executeRequest(requestConfig, attempt + 1);
-        }
-
-        throw error;
-      }
-
-      // Build response object
-      let httpResponse: HttpResponse<TData> = {
-        data: responseData,
+    if (controller.signal.aborted) return fail(cancelled(timedOut));
+    if (response && !response.ok) {
+      error = createHttpError(`Request failed with status ${response.status}`, processedConfig, {
         status: response.status,
         statusText: response.statusText,
-        headers: responseHeaders,
-        config: processedConfig,
-      };
-
-      // Apply response interceptors
-      for (const interceptor of resInterceptors) {
-        httpResponse = (await interceptor(httpResponse)) as HttpResponse<TData>;
-      }
-
-      return httpResponse;
-    } catch (err) {
-      // Cleanup on error
-      cleanup();
-
-      // Handle abort/timeout
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        const isTimeout = !signal?.aborted;
-        const error = createHttpError(isTimeout ? 'Request timeout' : 'Request cancelled', processedConfig, {
-          cancelled: !isTimeout,
-          timeout: isTimeout,
-        });
-
-        // Apply error interceptors
-        let processedError = error;
-        for (const interceptor of errInterceptors) {
-          processedError = await interceptor(processedError);
-        }
-        throw processedError;
-      }
-
-      // Handle HTTP errors
-      if ((err as HttpError).name === 'HttpError') {
-        const httpError = err as HttpError;
-
-        // Check if should retry
-        if (attempt < maxRetries && retryCondition(httpError, attempt)) {
-          const delay = typeof retryDelay === 'function' ? retryDelay(attempt) : retryDelay;
-          await new Promise((resolve) => setTimeout(resolve, delay));
-          return executeRequest(requestConfig, attempt + 1);
-        }
-
-        // Apply error interceptors
-        let processedError = httpError;
-        for (const interceptor of errInterceptors) {
-          processedError = await interceptor(processedError);
-        }
-        throw processedError;
-      }
-
-      // Handle network errors
-      const error = createHttpError((err as Error).message || 'Network error', processedConfig);
-
-      // Check if should retry
-      if (attempt < maxRetries && retryCondition(error, attempt)) {
+        data: responseData,
+        headers: parseHeaders(response.headers),
+      });
+    }
+    if (error) {
+      // Only a failed fetch or HTTP error is eligible. A success with a bad
+      // body or a failing application interceptor must never replay a request.
+      if (!response?.ok && attempt < maxRetries && retryCondition(error, attempt)) {
         const delay = typeof retryDelay === 'function' ? retryDelay(attempt) : retryDelay;
-        await new Promise((resolve) => setTimeout(resolve, delay));
+        await waitForRetry(delay, signal);
+        if (signal?.aborted) return fail(cancelled());
         return executeRequest(requestConfig, attempt + 1);
       }
-
-      // Apply error interceptors
-      let processedError = error;
-      for (const interceptor of errInterceptors) {
-        processedError = await interceptor(processedError);
-      }
-      throw processedError;
+      return fail(error);
     }
+    if (!response) return fail(createHttpError('Missing response', processedConfig));
+
+    let result: HttpResponse<TData> = {
+      data: responseData as TData,
+      status: response.status,
+      statusText: response.statusText,
+      headers: parseHeaders(response.headers),
+      config: processedConfig,
+    };
+    try {
+      for (const interceptor of resInterceptors) result = (await interceptor(result)) as HttpResponse<TData>;
+    } catch (cause) {
+      return fail(cause instanceof Error && cause.name === 'HttpError' ? cause as HttpError :
+        createHttpError(cause instanceof Error ? cause.message : 'Response interceptor failed', processedConfig,
+          { status: response.status, headers: result.headers }));
+    }
+    return result;
   }
 
   // Return client interface

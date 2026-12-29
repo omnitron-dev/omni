@@ -16,6 +16,8 @@ import type { InjectionToken, InjectionInput, ProviderDefinition, RegistrationOp
  */
 export interface Registration {
   token: InjectionToken<any>;
+  /** Multi providers share a public token but own independent cache entries. */
+  cacheKey?: symbol;
   provider: ProviderDefinition<any>;
   options: RegistrationOptions;
   scope: Scope;

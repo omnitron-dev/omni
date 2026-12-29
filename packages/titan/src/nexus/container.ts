@@ -70,6 +70,32 @@ import {
 
 import type { ILogger } from '../types/logger.js';
 
+interface PendingDisposal {
+  promise: Promise<void>;
+  waitingFor: Set<PendingDisposal>;
+}
+
+// Separate roots can start independently and only later await one another.
+// The async context identifies the caller, while the live edges track joins
+// across those contexts. External callers always await the entire teardown.
+let disposalContext: AsyncLocalStorage<PendingDisposal> | undefined;
+
+function joinDisposal(caller: PendingDisposal | undefined, target: PendingDisposal): Promise<void> | undefined {
+  if (!caller) return target.promise;
+
+  // Set iteration visits newly added dependencies, including shared branches,
+  // once each. Skip only the join that would close a cycle.
+  const reachable = new Set([target]);
+  for (const job of reachable) {
+    if (job === caller) return undefined;
+    for (const dependency of job.waitingFor) reachable.add(dependency);
+  }
+  caller.waitingFor.add(target);
+  return target.promise.finally(() => {
+    caller.waitingFor.delete(target);
+  });
+}
+
 /**
  * The main dependency injection container for Nexus DI.
  * Manages registration, resolution, and lifecycle of dependencies.
@@ -91,7 +117,7 @@ export class Container implements IContainer {
   private parent?: IContainer;
   private disposed = false;
   /** The in-flight `dispose()`, so a concurrent caller joins instead of re-running the teardown. */
-  private disposePromise: Promise<void> | null = null;
+  private disposal: PendingDisposal | null = null;
   private initialized = false;
   private initializableInstances = new Set<unknown>();
   private disposableInstances = new Map<unknown, InjectionToken<unknown>>();
@@ -105,7 +131,8 @@ export class Container implements IContainer {
   private _pendingEagerInit?: Array<{ moduleName: string; tokens: InjectionToken<unknown>[] }>;
   private moduleImports = new Map<string, Set<string>>();
   private context: ResolutionContext;
-  private pendingPromises = new Map<InjectionToken<unknown>, Promise<unknown>>();
+  // The undefined scope holds singleton work. Groups exist only while busy.
+  private pendingPromises = new Map<string | undefined, Map<Registration, Promise<unknown>>>();
 
   // AsyncLocalStorage for proper async context isolation (fixes race condition)
   private asyncLocalStorage = new AsyncLocalStorage<ResolutionContext>();
@@ -187,7 +214,8 @@ export class Container implements IContainer {
       getTokenKey: (token) => this.getTokenKey(token),
       getTokenModuleInfo: (tokenKey) => this.moduleLoaderService.getTokenModuleInfo(tokenKey),
       getModuleProviders: () => this.moduleProviders,
-      pendingPromises: this.pendingPromises,
+      getCacheGeneration: () => this.cacheGeneration,
+      getPending: (token, resolution) => this.getPending(token, resolution),
       getRegistration: (token) => this.getRegistration(token),
       resolveAsyncInternal: <T>(token: InjectionToken<T>): Promise<T> => this.resolveAsyncInternal<T>(token),
       hasInParent: (token) => this.parent?.has(token) ?? false,
@@ -255,13 +283,8 @@ export class Container implements IContainer {
     // Process config token validation and defaults
     provider = this.registrationService.processConfigToken(token, provider);
 
-    // Handle multi-token registration
-    if (isMultiToken(token) || options.multi) {
-      return this.registerMulti(token, provider, options);
-    }
-
-    // Check for duplicate registration (allow multi-registration if multi option is set)
-    if (this.registrations.has(token) && !options.override && !options.multi) {
+    const multi = isMultiToken(token) || options.multi;
+    if (!multi && !options.override && this.registrations.has(token)) {
       throw new DuplicateRegistrationError(token);
     }
 
@@ -273,56 +296,26 @@ export class Container implements IContainer {
       (t, p) => this.createFactory(t, p)
     );
 
-    // Handle multi-registration
-    if (options.multi) {
+    if (this.lifecycleManager.hasListeners(LifecycleEvent.BeforeRegister)) {
+      this.lifecycleManager.emitSync(LifecycleEvent.BeforeRegister, { token, metadata: { provider } });
+      // A synchronous subscriber may itself have registered this token.
+      if (!multi && !options.override && this.registrations.has(token)) {
+        throw new DuplicateRegistrationError(token);
+      }
+    }
+
+    if (multi) {
+      // The same token can identify multiple providers in this container
+      // and in an ancestor. Give each provider a stable, private cache key.
+      if (registration.scope !== Scope.Transient) registration.cacheKey = Symbol(getTokenName(token));
       const existing = this.registrations.get(token);
-      if (existing) {
-        if (Array.isArray(existing)) {
-          existing.push(registration);
-        } else {
-          // Convert single registration to array
-          this.registrations.set(token, [existing, registration]);
-        }
+      if (Array.isArray(existing)) {
+        existing.push(registration);
       } else {
-        // First registration with multi flag
-        this.registrations.set(token, [registration]);
+        this.registrations.set(token, existing ? [existing, registration] : [registration]);
       }
     } else {
       this.registrations.set(token, registration);
-    }
-
-    // Emit after register event
-    this.lifecycleManager.emitSync(LifecycleEvent.AfterRegister, {
-      token,
-      metadata: { provider, registration },
-    });
-
-    return this;
-  }
-
-  /**
-   * Register multiple providers for a multi-token
-   */
-  private registerMulti<T>(
-    token: InjectionToken<T>,
-    provider: ProviderDefinition<T>,
-    options: RegistrationOptions
-  ): this {
-    const existing = this.registrations.get(token);
-    const registration = this.registrationService.createRegistration(
-      token,
-      provider,
-      options,
-      this.registrations,
-      (t, p) => this.createFactory(t, p)
-    );
-
-    if (Array.isArray(existing)) {
-      existing.push(registration);
-    } else if (existing) {
-      this.registrations.set(token, [existing, registration]);
-    } else {
-      this.registrations.set(token, [registration]);
     }
 
     // Emit after register event
@@ -414,10 +407,11 @@ export class Container implements IContainer {
         };
 
         // Resolve through middleware pipeline
+        const generation = this.cacheGeneration;
         const result = this.middlewarePipeline.executeSync(middlewareContext, () => this.resolveInternal(token));
 
-        // Cache the result in this resolution tree
-        resolutionState.resolved.set(token, result);
+        // A factory can clear even this resolution tree before it returns.
+        if (generation === this.cacheGeneration) resolutionState.resolved.set(token, result);
 
         // Emit after resolve event
         this.lifecycleManager.emitSync(LifecycleEvent.AfterResolve, {
@@ -942,13 +936,8 @@ export class Container implements IContainer {
           context: localContext,
         });
 
-        // Check for pending promise (handles concurrent async resolutions of same token)
-        // Only use cached pending promise for Singleton and Scoped scopes
-        // Transient scope must always create a new instance
-        const registration = this.getRegistration(token);
-        if (registration?.scope !== Scope.Transient && this.pendingPromises.has(token)) {
-          return this.pendingPromises.get(token)!;
-        }
+        const pending = this.getPending(token, localContext);
+        if (pending) return pending as Promise<T>;
 
         // Check for circular dependency using O(1) Set lookup (performance optimization)
         if (resolutionState.chainSet.has(token)) {
@@ -975,6 +964,7 @@ export class Container implements IContainer {
         // inner's cleanup deleted outer's entry and a concurrent caller
         // briefly saw inner's promise instead of the middleware-wrapped
         // outer one. Single ownership eliminates the window entirely.
+        const generation = this.cacheGeneration;
         const resolutionPromise = this.middlewarePipeline.execute(middlewareContext, () =>
           this.resolveAsyncInternal(token)
         );
@@ -982,8 +972,7 @@ export class Container implements IContainer {
         // Resolve through async middleware pipeline.
         const result = await resolutionPromise;
 
-        // Cache the result in this resolution tree.
-        resolutionState.resolved.set(token, result);
+        if (generation === this.cacheGeneration) resolutionState.resolved.set(token, result);
 
         // Emit after resolve event.
         this.lifecycleManager.emitSync(LifecycleEvent.AfterResolve, {
@@ -1014,6 +1003,15 @@ export class Container implements IContainer {
     });
   }
 
+  /** Shared fast path for top-level resolutions and pending dependencies. */
+  private getPending(token: InjectionToken<unknown>, context: ResolutionContext): Promise<unknown> | undefined {
+    if (!this.pendingPromises.size) return undefined;
+    const registration = this.getRegistration(token) ?? (this.parent as Container | undefined)?.getRegistration?.(token);
+    if (!registration) return undefined;
+    const scopeId = ScopingService.scopeId(registration.scope, context);
+    return this.pendingPromises.get(scopeId)?.get(registration);
+  }
+
   private async resolveAsyncInternal<T>(token: InjectionToken<T>): Promise<T> {
     // Get current context from AsyncLocalStorage
     const currentContext = this.getCurrentContext();
@@ -1041,68 +1039,39 @@ export class Container implements IContainer {
       }
     }
 
-    // Pending-promise dedup — single ownership of the lifecycle lives HERE.
-    //
-    // Any concurrent caller (top-level via the outer `resolveAsync`, OR a
-    // recursive dependency resolution that re-enters this function) joins
-    // the in-flight promise instead of re-creating the instance. This was
-    // previously duplicated between outer (`resolveAsync`) and inner
-    // (this function), with the outer's write OVERWRITING the inner's
-    // creation-promise — leaving a brief window where the inner's cleanup
-    // could delete the outer's stored entry and a concurrent caller would
-    // briefly see no pending promise. Single ownership eliminates that.
-    //
-    // Transient scope is intentionally skipped — every transient resolution
-    // gets its own instance, which is the entire point of the scope.
-    if (registration.scope !== Scope.Transient && this.pendingPromises.has(token)) {
-      return this.pendingPromises.get(token) as Promise<T>;
+    // Choose the scope before any asynchronous work. Pending work and the
+    // completed instance must use that same scope, even if metadata changes.
+    const scopeId = ScopingService.scopeId(registration.scope, currentContext);
+    if (scopeId === undefined && registration.scope !== Scope.Singleton) {
+      return this.resolveAsyncInternalCreate<T>(token, registration, currentContext, scopeId);
+    }
+    const pending = this.pendingPromises.get(scopeId)?.get(registration);
+    if (pending) return pending as Promise<T>;
+
+    const cacheKey = registration.cacheKey ?? token;
+    const cache = scopeId === undefined ? this.instances : this.scopedInstances.get(scopeId);
+    if (cache?.has(cacheKey)) return cache.get(cacheKey) as T;
+    if (registration.scope === Scope.Singleton && registration.instance !== undefined) {
+      return registration.instance as T;
     }
 
-    // Check scope-specific caches before creating new instances.
-    switch (registration.scope) {
-      case Scope.Singleton:
-        if (this.instances.has(token)) {
-          return this.instances.get(token) as T;
-        }
-        if (registration.instance !== undefined) {
-          return registration.instance as T;
-        }
-        break;
-
-      case Scope.Scoped:
-      case Scope.Request: {
-        const scopeId = currentContext.metadata?.['scopeId'] || 'default';
-        const scopeCache = this.scopedInstances.get(scopeId);
-        if (scopeCache?.has(token)) {
-          return scopeCache.get(token) as T;
-        }
-        break;
-      }
-
-      case Scope.Transient:
-      default:
-        break;
-    }
-
-    // For every non-transient scope, wrap creation in a pending promise so
-    // concurrent callers share the same in-flight work. Transient always
-    // creates afresh.
-    if (registration.scope === Scope.Transient) {
-      return this.resolveAsyncInternalCreate<T>(token, registration, currentContext);
-    }
-
+    // Only this path publishes a pending creation. A dependency can clear
+    // the cache synchronously or start more work before creation yields.
     const generation = this.cacheGeneration;
-    const creationPromise = this.resolveAsyncInternalCreate<T>(token, registration, currentContext);
-    // A dependency can synchronously invalidate the cache during creation.
-    if (generation === this.cacheGeneration) this.pendingPromises.set(token, creationPromise);
+    const creation = this.resolveAsyncInternalCreate<T>(token, registration, currentContext, scopeId);
+    if (generation !== this.cacheGeneration) return creation;
+    let group = this.pendingPromises.get(scopeId);
+    if (!group) {
+      group = new Map();
+      this.pendingPromises.set(scopeId, group);
+    }
+    group.set(registration, creation);
     try {
-      return await creationPromise;
+      return await creation;
     } finally {
-      // Always clean up — successful resolution caches the instance in
-      // `this.instances` / `this.scopedInstances`, so subsequent callers
-      // hit the scope-cache directly. On error, the pending promise
-      // already rejected, so dropping it lets the next caller retry.
-      if (this.pendingPromises.get(token) === creationPromise) this.pendingPromises.delete(token);
+      // A late completion after clearCache() must leave any replacement alone.
+      if (group.get(registration) === creation) group.delete(registration);
+      if (!group.size && this.pendingPromises.get(scopeId) === group) this.pendingPromises.delete(scopeId);
     }
   }
 
@@ -1118,7 +1087,8 @@ export class Container implements IContainer {
   private async resolveAsyncInternalCreate<T>(
     token: InjectionToken<T>,
     registration: Registration,
-    currentContext: ResolutionContext
+    currentContext: ResolutionContext,
+    scopeId: string | undefined
   ): Promise<T> {
     const generation = this.cacheGeneration;
     const lifetime = this.lifetime;
@@ -1253,19 +1223,20 @@ export class Container implements IContainer {
     }
     if (generation !== this.cacheGeneration) return instance;
 
+    const cacheKey = registration.cacheKey ?? token;
     switch (registration.scope) {
       case Scope.Singleton:
         registration.instance = instance;
-        this.instances.set(token, instance);
+        this.instances.set(cacheKey, instance);
         break;
 
       case Scope.Scoped:
       case Scope.Request: {
-        const scopeId = currentContext.metadata?.['scopeId'] || 'default';
+        if (scopeId === undefined) break;
         if (!this.scopedInstances.has(scopeId)) {
           this.scopedInstances.set(scopeId, new Map());
         }
-        this.scopedInstances.get(scopeId)!.set(token, instance);
+        this.scopedInstances.get(scopeId)!.set(cacheKey, instance);
         break;
       }
 
@@ -1344,21 +1315,7 @@ export class Container implements IContainer {
    * Resolve many for multi-token
    */
   resolveMany<T>(token: InjectionToken<T>): T[] {
-    this.checkDisposed();
-
-    const registrations = this.registrations.get(token);
-
-    if (!registrations) {
-      if (this.parent) {
-        return this.parent.resolveMany(token);
-      }
-      return [];
-    }
-
-    const regs = Array.isArray(registrations) ? registrations : [registrations];
-    return regs.map((reg) =>
-      this.scopingService.resolveWithScope(reg, this.getCurrentContext())
-    );
+    return this.resolveCollection(token, this, false);
   }
 
   /**
@@ -1606,48 +1563,39 @@ export class Container implements IContainer {
    * Resolve all instances of a multi-registered token
    */
   resolveAll<T>(token: InjectionToken<T>): T[] {
+    return this.resolveCollection(token, this, true);
+  }
+
+  private resolveCollection<T>(token: InjectionToken<T>, requester: Container, all: boolean): T[] {
     this.checkDisposed();
 
     const results: T[] = [];
-    const registration = this.registrations.get(token);
-    const currentContext = this.getCurrentContext();
-
-    if (registration) {
-      if (Array.isArray(registration)) {
-        // Multiple registrations - resolve each one
-        for (const reg of registration) {
-          try {
-            const instance = this.scopingService.resolveRegistration(reg, currentContext);
-            if (instance !== undefined) {
-              results.push(instance);
-            }
-          } catch (error) {
-            // Skip failed resolutions for multi-injection
-            this.logger?.warn(
-              { err: error, token: String(token) },
-              'Failed to resolve one instance in multi-injection'
-            );
-          }
-        }
-      } else if (registration.options?.multi) {
-        // Single registration marked as multi
-        const instance = this.scopingService.resolveRegistration(registration, currentContext);
-        if (instance !== undefined) {
-          results.push(instance);
-        }
-      } else {
-        // Regular single registration
-        const instance = this.scopingService.resolveRegistration(registration, currentContext);
-        if (instance !== undefined) {
-          results.push(instance);
+    const registrations = this.registrations.get(token);
+    if (registrations) {
+      for (const reg of Array.isArray(registrations) ? registrations : [registrations]) {
+        // As with resolve(), a child owns inherited scoped resources while
+        // a singleton stays with the container that registered it.
+        const owner = reg.scope === Scope.Scoped || reg.scope === Scope.Request ? requester : this;
+        try {
+          const instance = owner.scopingService.resolveWithScope<T>(reg, owner.getCurrentContext());
+          if (!all || instance !== undefined) results.push(instance);
+        } catch (error) {
+          if (!all || !Array.isArray(registrations)) throw error;
+          this.logger?.warn({ err: error, token: String(token) }, 'Failed to resolve one instance in multi-injection');
         }
       }
     }
 
-    // Also check parent container
-    if (this.parent && 'resolveAll' in this.parent && typeof this.parent.resolveAll === 'function') {
-      const parentResults = this.parent.resolveAll(token);
-      results.push(...parentResults);
+    // resolveMany stops at the first container with providers. resolveAll
+    // appends inherited providers after local ones.
+    if (this.parent && (all || !registrations)) {
+      if (this.parent instanceof Container) {
+        results.push(...this.parent.resolveCollection(token, requester, all));
+      } else if (!all) {
+        return this.parent.resolveMany(token);
+      } else if (typeof this.parent.resolveAll === 'function') {
+        results.push(...this.parent.resolveAll(token));
+      }
     }
 
     return results;
@@ -2092,6 +2040,7 @@ export class Container implements IContainer {
   clearCache(): void {
     this.checkDisposed();
     this.cacheGeneration++;
+    this.getCurrentContext().resolutionState?.resolved.clear();
     this.initializableInstances.clear();
 
     // Clear singleton instances except values
@@ -2112,7 +2061,8 @@ export class Container implements IContainer {
     // Clear instance cache
     this.instances.clear();
 
-    // Clear scoped instances
+    // Each child now owns its inherited scoped instances. A parent with
+    // the same scope ID has an independent cache.
     this.scopedInstances.clear();
 
     // NX-16: also drop in-flight async resolutions. Otherwise a resolution that
@@ -2120,14 +2070,6 @@ export class Container implements IContainer {
     // instance (and any concurrent joiner would receive it) — silently undoing
     // the invalidation clearCache() just performed.
     this.pendingPromises.clear();
-
-    // If this is a child container, also clear its scopeId from parent's scoped instances
-    if (this.parent && (this.parent as any).scopedInstances) {
-      const scopeId = this.context.metadata?.['scopeId'];
-      if (scopeId) {
-        (this.parent as any).scopedInstances.delete(scopeId);
-      }
-    }
   }
 
   /**
@@ -2168,10 +2110,8 @@ export class Container implements IContainer {
    * without closing their database, because `TitanDatabaseModule.onStop`
    * could no longer see `DATABASE_MANAGER`.
    *
-   * `doDispose` needs the same filter for a sharper reason: re-entering
-   * `dispose()` from inside itself returns the in-flight `disposePromise`,
-   * and awaiting it from within the walk that promise is waiting on is a
-   * deadlock.
+   * Keep the container out of both teardown walks. It owns its instances
+   * and its own disposal runs separately.
    */
   private instancesExceptSelf(): Map<InjectionToken<any>, any> {
     const out = new Map(this.instances);
@@ -2226,28 +2166,24 @@ export class Container implements IContainer {
   }
 
   /**
-   * Dispose container
+   * Dispose the container once. Independent callers await all cleanup.
+   * A nested dispose call that would close a cycle returns immediately so
+   * the hook can finish. That return does not signal completed teardown.
    */
   async dispose(): Promise<void> {
-    // `return undefined`, not a bare `return`: the two paths below hand back
-    // the in-flight disposal so a second caller can await it, and a function
-    // that returns a value on one path and nothing on another leaves the
-    // reader to guess which was meant.
+    disposalContext ??= new AsyncLocalStorage<PendingDisposal>();
+    const caller = disposalContext.getStore();
+    if (this.disposal) return joinDisposal(caller, this.disposal);
     if (this.disposed) return undefined;
 
-    // A dispose() already under way: join it rather than run the teardown a
-    // second time. `this.disposed` is only assigned at the END of the teardown
-    // — it has to be, because `checkDisposed()` throws and the onDispose hooks
-    // and module disposers below legitimately `resolve()` from the container
-    // while it is being torn down — so on its own that flag does not guard a
-    // disposal in flight. Two concurrent calls (a signal handler and an
-    // explicit shutdown, SIGTERM then SIGINT, a test teardown racing an app
-    // stop) both passed it and ran every hook and every user disposer twice.
-    // Joining, not throwing: a caller asking for disposal wants it done.
-    if (this.disposePromise) return this.disposePromise;
-
-    this.disposePromise = this.doDispose();
-    return this.disposePromise;
+    // Publish both the teardown and any incoming wait before a synchronous
+    // hook can call back into this container or its caller.
+    const pending = Promise.withResolvers<void>();
+    const job = { promise: pending.promise, waitingFor: new Set<PendingDisposal>() };
+    this.disposal = job;
+    const joined = joinDisposal(caller, job);
+    pending.resolve(disposalContext.run(job, () => this.doDispose()));
+    return joined;
   }
 
   private async doDispose(): Promise<void> {
@@ -2298,7 +2234,8 @@ export class Container implements IContainer {
     resetContextManager();
 
     this.disposed = true;
-    this.disposePromise = null;
+    await this.lifecycleManager.emit(LifecycleEvent.ContainerDisposed);
+    this.disposal = null;
   }
 
   /**

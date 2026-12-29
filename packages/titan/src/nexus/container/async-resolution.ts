@@ -33,7 +33,7 @@ interface ResolutionTask {
  *
  * NX-9: the container's async-resolution hooks (resolveAsyncInternal /
  * getRegistration / hasInParent / resolveDependency), module-membership queries
- * and the pending-promise dedup map are read from the injected
+ * and the pending-promise lookup are read from the injected
  * {@link ContainerStore} instead of being threaded through as ~11 positional
  * callbacks. Only `registration`/`context` are passed per call.
  */
@@ -123,8 +123,9 @@ export class AsyncResolutionService {
       }
 
       // Check if already pending - can be resolved in parallel
-      if (this.store.pendingPromises.has(depToken)) {
-        pendingTasks.push({ index: i, promise: this.store.pendingPromises.get(depToken)! });
+      const pending = this.store.getPending(depToken, context);
+      if (pending) {
+        pendingTasks.push({ index: i, promise: pending });
         continue;
       }
 

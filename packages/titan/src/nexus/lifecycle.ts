@@ -157,6 +157,17 @@ export class LifecycleManager {
     }
   }
 
+  /** Check subscriptions before constructing optional event payloads. */
+  hasListeners(event: LifecycleEvent): boolean {
+    if (!this.enabled) return false;
+    if (this.hooks.get(event)?.size) return true;
+    if (this.observers.size === 0) return false;
+    for (const observer of this.observers) {
+      if (!observer.events || observer.events.includes(event)) return true;
+    }
+    return false;
+  }
+
   /**
    * Register a one-time lifecycle hook
    */

@@ -8,17 +8,17 @@
  */
 import { describe, it, expect, vi } from 'vitest';
 import { ScopingService } from '../../src/nexus/container/scoping.js';
-import type { ContainerStore } from '../../src/nexus/container/store.js';
 import type { Registration } from '../../src/nexus/container/types.js';
 import { LifecycleManager } from '../../src/nexus/lifecycle.js';
 import { createToken } from '../../src/nexus/token.js';
 import { Scope } from '../../src/nexus/types.js';
 
-function makeStore(createInstance: (r: Registration) => any): ContainerStore {
+function makeStore(createInstance: (r: Registration) => any) {
   return {
     instances: new Map(),
     scopedInstances: new Map(),
     lifecycleManager: new LifecycleManager(),
+    getCacheGeneration: () => 0,
     createInstance,
   };
 }
@@ -93,17 +93,23 @@ describe('ScopingService + ContainerStore (NX-9)', () => {
     expect(store.scopedInstances.size).toBe(0);
   });
 
-  it('resolveRegistration caches a singleton in store.instances', () => {
+  it('uses requestId when scopeId is absent and gives scopeId precedence', () => {
     const create = vi.fn(() => ({}));
     const store = makeStore(create);
     const svc = new ScopingService(store);
-    const r = reg(Scope.Singleton, 'RR');
+    const r = reg(Scope.Request, 'Request');
+    const resolve = (requestId: string, scopeId?: string) =>
+      svc.resolveWithScope(r, { metadata: { requestId, scopeId } } as any);
 
-    const a = svc.resolveRegistration(r, { scope: Scope.Singleton } as any);
-    const b = svc.resolveRegistration(r, { scope: Scope.Singleton } as any);
-
-    expect(a).toBe(b);
-    expect(create).toHaveBeenCalledTimes(1);
-    expect(store.instances.get(r.token)).toBe(a);
+    const a = resolve('A');
+    const b = resolve('B');
+    expect(a).not.toBe(b);
+    expect(resolve('A')).toBe(a);
+    expect(resolve('B')).toBe(b);
+    const scoped = resolve('A', 'shared');
+    expect(scoped).not.toBe(a);
+    expect(resolve('B', 'shared')).toBe(scoped);
+    expect(create).toHaveBeenCalledTimes(3);
+    expect(store.scopedInstances.has('default')).toBe(false);
   });
 });

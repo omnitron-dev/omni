@@ -17,7 +17,7 @@
  * @since 0.1.0
  */
 
-import type { InjectionToken } from '../types.js';
+import type { InjectionToken, ResolutionContext } from '../types.js';
 import type { LifecycleManager } from '../lifecycle.js';
 import type { Registration, ModuleProviderInfo } from './types.js';
 import type { Dependency } from './injection-plan.js';
@@ -30,10 +30,12 @@ import type { Dependency } from './injection-plan.js';
  * every service method positionally.
  */
 export interface ContainerStore {
-  /** Singleton instance cache (token → instance). */
+  /** Singleton instance cache (token or private multi-provider key → instance). */
   readonly instances: Map<InjectionToken<any>, any>;
-  /** Per-scope instance caches (scopeId → token → instance). */
+  /** Per-scope instance caches, keyed like the singleton cache. */
   readonly scopedInstances: Map<string, Map<InjectionToken<any>, any>>;
+  /** A synchronous factory can invalidate its own cache before returning. */
+  getCacheGeneration(): number;
   /** Lifecycle/event manager for cache-hit and disposal signalling. */
   readonly lifecycleManager: LifecycleManager;
   /**
@@ -70,8 +72,8 @@ export interface ContainerStore {
   readonly moduleImports: Map<string, Set<string>>;
   /** The container's registration table (token → registration(s)). */
   readonly registrations: Map<InjectionToken<any>, Registration | Registration[]>;
-  /** In-flight async resolutions, keyed by token (parallel-dedup cache). */
-  readonly pendingPromises: Map<InjectionToken<any>, Promise<any>>;
+  /** Only join work for this registration and this resolution scope. */
+  getPending(token: InjectionToken<any>, context: ResolutionContext): Promise<unknown> | undefined;
   /** The resolved registration for a token, if any (single, not multi-array). */
   getRegistration(token: InjectionToken<any>): Registration | undefined;
   /** The container's recursive async resolution entry point. */

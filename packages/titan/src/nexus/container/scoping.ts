@@ -7,7 +7,6 @@
  * @since 0.1.0
  */
 
-import { isMultiToken } from '../token.js';
 import { Scope, ResolutionContext } from '../types.js';
 import type { Registration } from './types.js';
 import type { ContainerStore } from './store.js';
@@ -23,24 +22,29 @@ import { LifecycleEvent } from '../lifecycle.js';
  * passed per call.
  */
 export class ScopingService {
-  constructor(private readonly store: ContainerStore) {}
+  constructor(
+    private readonly store: Pick<
+      ContainerStore,
+      'instances' | 'scopedInstances' | 'lifecycleManager' | 'createInstance' | 'getCacheGeneration'
+    >
+  ) {}
+
+  /** Shared by sync resolution, async work in progress and completed instances. */
+  static scopeId(scope: Scope, context: ResolutionContext): string | undefined {
+    if (scope === Scope.Scoped) return context.metadata?.['scopeId'] || 'default';
+    if (scope === Scope.Request) return context.metadata?.['scopeId'] || context.metadata?.['requestId'] || undefined;
+    return undefined;
+  }
 
   /**
    * Resolve with scope management
    */
   resolveWithScope<T>(registration: Registration, context: ResolutionContext): T {
-    switch (registration.scope) {
-      case Scope.Singleton:
-        return this.resolveSingleton(registration);
-      case Scope.Transient:
-        return this.resolveTransient(registration);
-      case Scope.Scoped:
-        return this.resolveScoped(registration, context);
-      case Scope.Request:
-        return this.resolveRequest(registration, context);
-      default:
-        return this.resolveTransient(registration);
-    }
+    if (registration.scope === Scope.Singleton) return this.resolveSingleton(registration);
+    const scopeId = ScopingService.scopeId(registration.scope, context);
+    // Transients and requests outside a request context have no cache.
+    if (scopeId === undefined) return this.store.createInstance(registration);
+    return this.resolveScoped(registration, scopeId);
   }
 
   /**
@@ -49,7 +53,8 @@ export class ScopingService {
   private resolveSingleton<T>(registration: Registration): T {
     const { instances, lifecycleManager } = this.store;
 
-    // For multi-tokens with useValue, always return the value directly
+    // Explicit multi values have historically stayed caller-owned. Putting
+    // them into instances would also make the container dispose them.
     if (registration.options?.multi && 'useValue' in registration.provider) {
       return (registration.provider as any).useValue;
     }
@@ -63,45 +68,25 @@ export class ScopingService {
       return registration.instance;
     }
 
-    // For individual registrations (not multi-token), check if already resolved
-    if (!isMultiToken(registration.token) && !registration.options?.multi) {
-      if (instances.has(registration.token)) {
-        // Emit cache hit for singleton reuse
-        lifecycleManager.emitSync(LifecycleEvent.CacheHit, {
-          token: registration.token,
-        });
-        return instances.get(registration.token);
-      }
+    const key = registration.cacheKey ?? registration.token;
+    if (instances.has(key)) {
+      lifecycleManager.emitSync(LifecycleEvent.CacheHit, { token: registration.token });
+      return instances.get(key);
     }
 
+    const generation = this.store.getCacheGeneration();
     const instance = this.store.createInstance(registration);
-
-    // Don't cache instance for multi-tokens
-    if (!registration.options?.multi) {
-      registration.instance = instance;
-    }
-
-    // Only cache in instances map for non-multi-tokens
-    if (!isMultiToken(registration.token) && !registration.options?.multi) {
-      instances.set(registration.token, instance);
-    }
-
+    if (generation !== this.store.getCacheGeneration()) return instance;
+    registration.instance = instance;
+    instances.set(key, instance);
     return instance;
-  }
-
-  /**
-   * Resolve transient
-   */
-  private resolveTransient<T>(registration: Registration): T {
-    return this.store.createInstance(registration);
   }
 
   /**
    * Resolve scoped
    */
-  private resolveScoped<T>(registration: Registration, context: ResolutionContext): T {
+  private resolveScoped<T>(registration: Registration, scopeId: string): T {
     const { scopedInstances } = this.store;
-    const scopeId = context.metadata?.['scopeId'] || 'default';
 
     // Each scope maintains its own instances - don't share with parent
     if (!scopedInstances.has(scopeId)) {
@@ -109,68 +94,14 @@ export class ScopingService {
     }
 
     const scopeCache = scopedInstances.get(scopeId)!;
-
-    if (scopeCache.has(registration.token)) {
-      return scopeCache.get(registration.token);
+    const key = registration.cacheKey ?? registration.token;
+    if (scopeCache.has(key)) {
+      return scopeCache.get(key);
     }
 
     const instance = this.store.createInstance(registration);
-    scopeCache.set(registration.token, instance);
+    scopeCache.set(key, instance);
 
     return instance;
-  }
-
-  /**
-   * Resolve request-scoped
-   */
-  private resolveRequest<T>(registration: Registration, context: ResolutionContext): T {
-    // For request scope, use scopeId or requestId to identify the request context
-    const requestContext = context.metadata?.['scopeId'] || context.metadata?.['requestId'];
-
-    if (!requestContext) {
-      // Fallback to transient if no request context
-      return this.resolveTransient(registration);
-    }
-
-    return this.resolveScoped(registration, context);
-  }
-
-  /**
-   * Resolve a single registration
-   */
-  resolveRegistration(registration: Registration, context: ResolutionContext): any {
-    const { instances, scopedInstances } = this.store;
-
-    // Handle different scopes
-    if (registration.scope === Scope.Singleton) {
-      // For multi-injection with useValue, don't use the shared instances cache
-      // Each registration should return its own value
-      if (registration.options?.multi && 'useValue' in registration.provider) {
-        return (registration.provider as any).useValue;
-      }
-
-      if (instances.has(registration.token)) {
-        return instances.get(registration.token);
-      }
-      const instance = this.store.createInstance(registration);
-      instances.set(registration.token, instance);
-      return instance;
-    } else if (registration.scope === Scope.Transient) {
-      return this.store.createInstance(registration);
-    } else if (registration.scope === Scope.Scoped || registration.scope === Scope.Request) {
-      const scopeKey = context.scope || 'default';
-      let scopedMap = scopedInstances.get(scopeKey);
-      if (!scopedMap) {
-        scopedMap = new Map();
-        scopedInstances.set(scopeKey, scopedMap);
-      }
-      if (scopedMap.has(registration.token)) {
-        return scopedMap.get(registration.token);
-      }
-      const instance = this.store.createInstance(registration);
-      scopedMap.set(registration.token, instance);
-      return instance;
-    }
-    return this.store.createInstance(registration);
   }
 }

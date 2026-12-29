@@ -419,6 +419,10 @@ test('Overview separates observed health from process state and scopes expensive
   });
   await page.addInitScript(() => localStorage.setItem('omnitron_active_project', 'sample'));
   await page.goto(url + '/workspace.html?view=dashboard&path=/projects/sample');
+  const findings = page.getByRole('region', { name: 'Stack issues (1)' });
+  await expect(findings.getByRole('link', { name: 'Inspect stack dev' })).toHaveAttribute('href', '/projects/sample/stacks/dev');
+  await expect(findings).toContainText('storage · Unhealthy');
+  await expect(findings).not.toContainText('portal');
   const table = page.getByRole('table', { name: 'Applications' });
   const rows = table.getByRole('row');
   await expect(rows.nth(1).getByRole('rowheader')).toHaveText(/^storage/);
@@ -476,6 +480,59 @@ test('Overview separates observed health from process state and scopes expensive
   await expect(filter).toBeFocused();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
   expect(processLists).toBe(0);
+});
+
+test('Overview sorts observed values on a phone without granting the reader application access', async ({ page, url }) => {
+  await page.setViewportSize({ width: 320, height: 740 });
+  const app = (name, cpu, memory, restarts) => ({
+    name, cpu, memory, restarts, handleKey: 'example/dev/' + name, status: 'online', instances: 1, uptime: 3000,
+  });
+  const stacks = [{
+    name: 'dev', type: 'local', status: 'running', nodes: [],
+    apps: [
+      { ...app('archive', 100, 50000, 12), status: 'stopped', instances: 0 },
+      app('cache', 0, 0, 0),
+      app('api', undefined, undefined, 2),
+      app('worker', 30, 1024, 1),
+      { ...app('storage', 8, 4096, 4), health: 'unhealthy' },
+    ],
+    health: { status: 'unhealthy', apps: [{ name: 'storage', node: 'local', status: 'unhealthy',
+      checks: [{ name: 'db', status: 'fail', message: 'Database read timed out' }] }] },
+  }];
+  const unexpected = [];
+  await stubInventory(page, {
+    'OmnitronProject.listStacks': () => stacks,
+    'OmnitronDaemon.getApp': () => unexpected.push('detail'),
+    'OmnitronMetrics.getSnapshot': () => unexpected.push('metrics'),
+    'OmnitronDaemon.list': () => unexpected.push('processes'),
+  }, 'online', { grants: ['OmnitronDaemon.status', 'OmnitronProject.listProjects', 'OmnitronProject.listStacks'] });
+  await page.goto(url + '/projects/example?stack=dev');
+  const table = page.getByRole('table', { name: 'Applications' });
+  const names = table.getByRole('rowheader');
+  const sort = page.getByRole('combobox', { name: 'Sort applications' });
+  await expect(sort).toHaveValue('attention');
+  await expect(names.first()).toHaveText(/^storage/);
+  await sort.focus();
+  await expect(sort).toBeFocused();
+  await sort.selectOption({ label: 'Highest CPU' });
+  await expect(names).toHaveText([/^worker/, /^storage/, /^cache/, /^api/, /^archive/]);
+  await sort.selectOption({ label: 'Most memory' });
+  await expect(names).toHaveText([/^storage/, /^worker/, /^cache/, /^api/, /^archive/]);
+  await sort.selectOption({ label: 'Most restarts' });
+  await expect(names).toHaveText([/^archive/, /^storage/, /^api/, /^worker/, /^cache/]);
+  await sort.selectOption('name');
+  await expect(names).toHaveText([/^api/, /^archive/, /^cache/, /^storage/, /^worker/]);
+  await expect(table.getByRole('link')).toHaveCount(0);
+  await expect(page.getByRole('link', { name: 'Metrics', exact: true })).toHaveCount(0);
+  const findings = page.getByRole('region', { name: 'Stack issues (1)' });
+  await expect(findings).toContainText('Database read timed out');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+  const inspect = findings.getByRole('link', { name: 'Inspect stack dev' });
+  await inspect.focus();
+  await expect(inspect).toBeFocused();
+  await inspect.press('Enter');
+  await expect(page).toHaveURL(url + '/projects/example/stacks/dev');
+  expect(unexpected).toEqual([]);
 });
 
 test('an unavailable initial daemon inventory never becomes an empty selection', async ({ page, url }) => {

@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -21,7 +22,7 @@ import {
   Divider,
   Stack,
   Typography,
-} from '@mui/material';
+} from '@omnitron-dev/prism/ui';
 import { CommandPalette, type CommandAction } from '@omnitron-dev/prism/components/command-palette';
 import type { LayoutNavData } from '@omnitron-dev/prism/layouts';
 import {
@@ -81,7 +82,7 @@ export function useConsoleActions(
 }
 
 const HELP = [
-  ['Console', 'Ctrl / ⌘ K', 'Search available pages and commands'],
+  ['Console', 'Ctrl / ⌘ K', 'Search pages, sections and commands, then use ↑ ↓ and Enter to select'],
   ['Console', 'Ctrl / ⌘ /', 'Open this keyboard guide'],
   ['Console', 'F6 · Shift F6', 'Next / previous workspace region, including from SSH or the editor'],
   ['Current view', '/ · R', 'Focus search / refresh, when those controls are available'],
@@ -115,6 +116,14 @@ export function ConsoleKeyboard({ navigation, children }: { navigation: LayoutNa
       });
   }, []);
   const pending = useRef<(() => void) | null>(null);
+  // Navigation can change while Prism releases the modal and restores focus.
+  const liveNavigation = useRef(navigation);
+  useLayoutEffect(() => {
+    liveNavigation.current = navigation;
+    return () => {
+      liveNavigation.current = [];
+    };
+  }, [navigation]);
   const openCommands = () => {
     setContextual(
       (
@@ -127,6 +136,7 @@ export function ConsoleKeyboard({ navigation, children }: { navigation: LayoutNa
                 id: `view-${id}`,
                 title: definition.title,
                 group: 'Current view',
+                keywords: ['Current view', definition.hint],
                 shortcut: [definition.hint],
                 disabled: controlDisabled(control),
                 onSelect: () => {
@@ -144,6 +154,8 @@ export function ConsoleKeyboard({ navigation, children }: { navigation: LayoutNa
       ...Object.values(scopes).flatMap((scope) =>
         scope.actions.map((action) => ({
           ...action,
+          shortcut: action.shortcut ?? (action.key ? [action.key] : undefined),
+          keywords: [...(action.keywords ?? []), ...(action.shortcut ?? (action.key ? [action.key] : []))],
           onSelect: () => {
             pending.current = () => {
               void action.onSelect();
@@ -152,27 +164,33 @@ export function ConsoleKeyboard({ navigation, children }: { navigation: LayoutNa
         }))
       ),
       ...contextual,
-      ...navigation.flatMap((section) =>
-        section.items.flatMap((item) =>
-          item.path
-            ? [
-                {
-                  id: `nav-${item.path}`,
-                  title: item.title,
-                  group: section.subheader ?? 'Navigation',
-                  icon: item.icon,
-                  onSelect: () => {
-                    pending.current = () => navigate(item.path!);
-                  },
-                },
-              ]
-            : []
-        )
-      ),
+      ...navigation.flatMap((section) => {
+        const group = section.subheader ?? 'Navigation';
+        return section.items.flatMap(({ id, title, path, icon, disabled }) => {
+          if (!path || disabled) return [];
+          // Keep project names, detail identifiers and URL parameters out of the search index and DOM IDs.
+          return [{
+            id: `nav-${section.id}-${id}`,
+            title,
+            group,
+            icon,
+            keywords: [id, group, `${group} ${title}`],
+            onSelect: () => {
+              pending.current = () => {
+                const allowed = liveNavigation.current.some(({ items }) =>
+                  items.some((item) => item.id === id && item.path === path && !item.disabled)
+                );
+                if (allowed) navigate(path);
+              };
+            },
+          }];
+        });
+      }),
       {
         id: 'keyboard-guide',
         title: 'Keyboard shortcuts',
         group: 'Console',
+        keywords: ['help', 'Ctrl /', '⌘ /'],
         shortcut: ['Ctrl / ⌘', '/'],
         onSelect: () => {
           pending.current = () => setHelp(true);
@@ -208,12 +226,15 @@ export function ConsoleKeyboard({ navigation, children }: { navigation: LayoutNa
       if (event.defaultPrevented || event.isComposing || event.repeat || modalOpen() || ownsKeyboard(event.target))
         return;
       const mod = event.ctrlKey || event.metaKey;
-      if (mod && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'k') {
+      // Non-Latin layouts can report e.g. "л" and "." for these physical keys.
+      // Keep remapped Latin letters and native editing chords intact.
+      const physical = event.key.length === 1 && !/[a-z/]/i.test(event.key) ? event.code : undefined;
+      if (mod && !event.shiftKey && !event.altKey && (event.key.toLowerCase() === 'k' || physical === 'KeyK')) {
         event.preventDefault();
         openCommands();
         return;
       }
-      if (mod && !event.shiftKey && !event.altKey && event.key === '/') {
+      if (mod && !event.shiftKey && !event.altKey && (event.key === '/' || physical === 'Slash')) {
         event.preventDefault();
         setHelp(true);
         return;
@@ -256,6 +277,7 @@ export function ConsoleKeyboard({ navigation, children }: { navigation: LayoutNa
         onOpenChange={setOpen}
         disableShortcut
         placeholder="Search Console commands…"
+        emptyMessage="No match. Try a page, section or shortcut."
         onClosed={() => {
           const run = pending.current;
           pending.current = null;

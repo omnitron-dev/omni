@@ -1,7 +1,7 @@
 /**
  * Backend connectivity store.
  *
- * Probes /health every PROBE_INTERVAL_MS and tracks whether the daemon
+ * Probes /api/health every PROBE_INTERVAL_MS while visible and tracks whether the daemon
  * is reachable. Components read this store to gate sign-in, show banners, etc.
  */
 
@@ -33,11 +33,10 @@ interface BackendStatusState {
 }
 
 async function probeHealth(): Promise<ProbeOutcome> {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), PROBE_TIMEOUT_MS);
   try {
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), PROBE_TIMEOUT_MS);
     const res = await fetch('/api/health', { signal: ac.signal, cache: 'no-store' });
-    clearTimeout(timer);
 
     const contentType = res.headers.get('content-type');
     const body = res.ok
@@ -49,6 +48,9 @@ async function probeHealth(): Promise<ProbeOutcome> {
     // Timeout, abort, network error — the request did not complete, which
     // says nothing about whether the daemon is running.
     return 'unreachable';
+  } finally {
+    // Headers can arrive well before the response body.
+    clearTimeout(timer);
   }
 }
 
@@ -66,21 +68,49 @@ async function runProbe(
   });
 }
 
-export const useBackendStatusStore = create<BackendStatusState>((set, get) => ({
-  status: 'unknown',
-  lastChecked: null,
-  consecutiveUnreachable: 0,
+export const useBackendStatusStore = create<BackendStatusState>((set, get) => {
+  // Auth and Console share one endpoint. An overlapping retry must also
+  // contribute at most one observation to the consecutive failure count.
+  let pending: Promise<void> | undefined;
+  const probe = () => pending ??= runProbe(set, get).finally(() => { pending = undefined; });
+  let subscribers = 0;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const pause = () => {
+    clearInterval(timer);
+    timer = undefined;
+  };
+  const onVisibility = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      pause();
+      return;
+    }
+    if (timer !== undefined) return;
+    timer = setInterval(() => void probe(), PROBE_INTERVAL_MS);
+    void probe();
+  };
 
-  probe: async () => {
-    await runProbe(set, get);
-  },
-
-  startPolling: () => {
-    void runProbe(set, get);
-    const id = setInterval(() => void runProbe(set, get), PROBE_INTERVAL_MS);
-    return () => clearInterval(id);
-  },
-}));
+  return {
+    status: 'unknown',
+    lastChecked: null,
+    consecutiveUnreachable: 0,
+    probe,
+    startPolling: () => {
+      if (++subscribers === 1) {
+        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
+        onVisibility();
+      }
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        if (--subscribers === 0) {
+          if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
+          pause();
+        }
+      };
+    },
+  };
+});
 
 /** Convenience selectors */
 // `degraded` counts as usable: one probe that did not complete is not a

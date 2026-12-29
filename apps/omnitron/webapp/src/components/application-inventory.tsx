@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { Link as RouterLink, useLocation, useNavigate } from 'react-router-dom';
 import { Box, Button, Chip, Link, Select, Stack, Typography, useMediaQuery } from '@omnitron-dev/prism/ui';
 import { SearchInput } from '@omnitron-dev/prism/components/search-input';
@@ -11,7 +11,7 @@ import { statusColor } from 'src/utils/constants';
 import { cpu, memory, restarts, running, uptime } from 'src/utils/process-readings';
 import { ApplicationHealthStatus } from './stack-health-status';
 import { ApplicationLink, applicationDestination } from './application-link';
-import { useApplicationTrail } from './application-trail';
+import { useApplicationTrail, type ApplicationOrder } from './application-trail';
 
 const pageSize = 30;
 const rowId = (app: ShownApp) => JSON.stringify([app.stack, app.name, app.key, app.remote,
@@ -25,6 +25,17 @@ function attention(app: ShownApp) {
 const scope = (app: ShownApp) => app.workspace
   ? app.workspace.project + '/' + app.workspace.stack
   : app.stackType ? app.stack : app.key.split('/').slice(0, -1).join('/');
+
+function rank(app: ShownApp, order: ApplicationOrder) {
+  if (order === 'attention') return Number(attention(app));
+  if (order === 'name') return 0;
+  if (order === 'restarts') {
+    const value = restarts(app);
+    return value === '—' ? -1 : value;
+  }
+  // Missing measurements and stopped process placeholders belong below a measured zero.
+  return running(app) && Number.isFinite(app[order]) && app[order] >= 0 ? app[order] : -1;
+}
 
 function matches(app: ShownApp, terms: string[]) {
   const text = [app.name, scope(app), app.key, running(app) ? app.pid : null, app.stackType].join(' ').toLowerCase();
@@ -58,17 +69,21 @@ export function ApplicationInventory({ apps, project, stack, deployments = false
   const [query, setQuery] = useState(previous?.query ?? '');
   const [status, setStatus] = useState(previous?.status ?? '');
   const [onlyAttention, setOnlyAttention] = useState(previous?.onlyAttention ?? false);
+  const [order, setOrder] = useState<ApplicationOrder>(previous?.order ?? 'attention');
   const anchor = useRef<HTMLAnchorElement>(null);
   const search = useRef<HTMLInputElement>(null);
 
   const filter = query.trim().toLowerCase();
-  const terms = filter.split(/\s+/);
-  const matching = apps.filter(app => (!status || app.status === status) && (!filter || matches(app, terms)));
-  const issues = matching.filter(attention);
-  const rows = onlyAttention ? issues : matching;
-  // Keep command targets stationary during polling. Overview prioritizes incidents.
-  if (!deployments) rows.sort((a, b) =>
-    Number(attention(b)) - Number(attention(a)) || a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
+  const { rows, issues, matching } = useMemo(() => {
+    const terms = filter.split(/\s+/);
+    const matchesFilter = apps.filter(app => (!status || app.status === status) && (!filter || matches(app, terms)));
+    const incidents = matchesFilter.filter(attention);
+    const visible = onlyAttention ? incidents : matchesFilter;
+    // Keep command targets stationary during polling. Overview prioritizes incidents.
+    if (!deployments) visible.sort((a, b) =>
+      rank(b, order) - rank(a, order) || a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
+    return { rows: visible, issues: incidents, matching: matchesFilter };
+  }, [apps, status, filter, onlyAttention, deployments, order]);
   // A fresh observation may have reordered or removed the row. Return to
   // the handle, never to a former index occupied by a different deployment.
   const [offset, setOffset] = useState(() => {
@@ -109,7 +124,7 @@ export function ApplicationInventory({ apps, project, stack, deployments = false
       if (window.location.href === source) onInterrupted();
     }, { once: true, signal: transition.current.signal });
     remember({ entry: location.key, project, origin, deployments, target, row: rowId(app),
-      handle: app.key, remote: app.remote, query, status, onlyAttention, offset: start });
+      handle: app.key, remote: app.remote, query, status, onlyAttention, order, offset: start });
   };
   const open = (app: ShownApp) => {
     const target = destination(app);
@@ -182,6 +197,15 @@ export function ApplicationInventory({ apps, project, stack, deployments = false
     spacing={1} sx={{ minWidth: 0 }}>
     <Stack direction="row" useFlexGap sx={{ alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
       {!deployments && <Typography component="h2" id="overview-applications" variant="h6" sx={{ marginInlineEnd: 'auto' }}>Applications</Typography>}
+      {!deployments && <Select native size="small" value={order} inputProps={{ 'aria-label': 'Sort applications' }}
+        sx={{ maxWidth: '100%', minHeight: 40, fontSize: '0.875rem' }}
+        onChange={event => { setMissing(false); setOrder(event.target.value as ApplicationOrder); setOffset(0); }}>
+        <option value="attention">Issues first</option>
+        <option value="name">Name A–Z</option>
+        <option value="cpu">Highest CPU</option>
+        <option value="memory">Most memory</option>
+        <option value="restarts">Most restarts</option>
+      </Select>}
       <Box sx={{ minWidth: 0, width: { xs: '100%', sm: 260 } }}>
         <SearchInput ref={search} value={query} aria-label={deployments ? 'Search applications' : 'Filter applications'}
           placeholder="App, stack, handle or PID" clearTooltip="Clear application filter"
@@ -209,6 +233,7 @@ export function ApplicationInventory({ apps, project, stack, deployments = false
       </Select>}
       {(onlyAttention || apps.some(attention)) && <Button size="small"
         variant={onlyAttention ? 'contained' : 'outlined'} aria-pressed={onlyAttention}
+        color={issues.length ? 'warning' : 'primary'} sx={{ minHeight: 40 }}
         onClick={() => { setMissing(false); setOnlyAttention(value => !value); setOffset(0); }}>
         Needs attention ({issues.length})
       </Button>}

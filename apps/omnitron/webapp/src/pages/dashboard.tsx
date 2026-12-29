@@ -1,7 +1,12 @@
-import { workspaceHref } from 'src/routes/workspace';
+import { useMemo } from 'react';
+import { stackHref, workspaceHref } from 'src/routes/workspace';
 import { processWorkspace } from 'src/utils/project-scope';
 import { Link as RouterLink } from 'react-router-dom';
-import { Box, Button, Stack, Typography } from '@omnitron-dev/prism/ui';
+import { Box, Button, Link, Stack, Typography } from '@omnitron-dev/prism/ui';
+import { AlertIcon, AppsIcon, ChipIcon, MetricsIcon, StacksIcon } from 'src/assets/icons';
+import { healthLabel } from '@omnitron-dev/omnitron/stack-reading';
+import type { IStackInfo } from '@omnitron-dev/omnitron/dto/services';
+import { inventoryReading } from './stacks/readings';
 import { Alert } from '@omnitron-dev/prism/components/alert';
 import { useAccess } from 'src/auth/access';
 import { Breadcrumbs } from 'src/components/page-breadcrumbs';
@@ -16,6 +21,21 @@ import { useRealtimeStore } from 'src/stores/realtime.store';
 import { shownApps } from 'src/utils/app-address';
 import { formatBytes, formatCpu, resourceTotal } from 'src/utils/metric-series';
 import { stackApps, stackCounts, stacksInScope } from 'src/utils/stack-inventory';
+
+// Surface a concrete reason even when all processes are online. Missing
+// health data alone remains unknown in the table, not a failed check.
+function stackFindings(stacks: IStackInfo[]) {
+  return stacks.flatMap(item => {
+    const { issue, missing, health } = inventoryReading(item);
+    const failed = item.apps.find(app => app.health === 'unhealthy' || app.health === 'degraded');
+    const offline = item.status === 'running' && item.apps.find(app => app.status !== 'online');
+    const reason = issue || missing || (failed && failed.name + ' · ' + healthLabel(failed.health)) ||
+      (offline && offline.name + ' · ' + offline.status) ||
+      (['unhealthy', 'degraded'].includes(health.status) && health.label) ||
+      (['degraded', 'error', 'unknown'].includes(item.status) && 'Stack ' + item.status);
+    return reason ? [{ name: item.name, reason }] : [];
+  });
+}
 
 export default function DashboardPage() {
   const { activeProject, activeStack } = useStackContext();
@@ -58,7 +78,8 @@ function DashboardReader({
   const processes = usePolledResource(() => daemon.list({ workspaces: true }), { intervalMs, enabled: readProcesses });
   useAppEventRefresh(readProcesses ? processes.refresh : null);
 
-  const selected = inventory && stacksInScope(inventory, stack);
+  const selected = useMemo(() => inventory && stacksInScope(inventory, stack), [inventory, stack]);
+  const findings = useMemo(() => selected ? stackFindings(selected) : [], [selected]);
   const missingStack = !!stack && selected?.length === 0;
   const apps = project
     ? selected && !missingStack
@@ -85,19 +106,21 @@ function DashboardReader({
     if (readProcesses) void processes.refresh();
   };
   const summary = [
-    { label: 'Apps online', value: readings?.length ? `${online.length}/${readings.length}` : '—' },
+    { label: 'Apps online', icon: AppsIcon, value: readings?.length ? `${online.length}/${readings.length}` : '—' },
     counts
       ? {
           label: 'Stacks running',
+          icon: StacksIcon,
           value: `${counts.runningStacks}/${counts.totalStacks}`,
           note: counts.unknownStacks ? `${counts.unknownStacks} unknown` : null,
         }
       : {
           label: 'Known stacks',
+          icon: StacksIcon,
           value: new Set(readings?.flatMap(app => app.workspace ? [app.workspace.project + '/' + app.workspace.stack] : [])).size,
         },
-    { label: 'Online CPU', value: formatCpu(online.length ? resourceTotal(online.map(app => app.cpu)) : null) },
-    { label: 'Online memory', value: formatBytes(online.length ? resourceTotal(online.map(app => app.memory)) : null) },
+    { label: 'Online CPU', icon: MetricsIcon, value: formatCpu(online.length ? resourceTotal(online.map(app => app.cpu)) : null) },
+    { label: 'Online memory', icon: ChipIcon, value: formatBytes(online.length ? resourceTotal(online.map(app => app.memory)) : null) },
   ];
   const viewStacks = readStacks && (
     <Button size="small" component={RouterLink} to={workspaceHref({ project, stack: null }, '/stacks')}>
@@ -154,9 +177,12 @@ function DashboardReader({
           }}
         >
           {summary.map((stat, index) => (
-            <Box key={stat.label} sx={{ bgcolor: 'background.paper', px: 1.5, py: 1, overflowWrap: 'anywhere' }}>
-              <Typography variant="caption" color="text.secondary" id={`overview-stat-${index}`}>{stat.label}</Typography>
-              <Typography component="h2" variant="h6" aria-describedby={`overview-stat-${index}`} sx={{ fontVariantNumeric: 'tabular-nums' }}>
+            <Box key={stat.label} sx={{ bgcolor: 'background.paper', px: { xs: 1.5, md: 2 }, py: 1.5, overflowWrap: 'anywhere' }}>
+              <Stack direction="row" spacing={0.75} sx={{ alignItems: 'center', color: 'text.secondary' }}>
+                <stat.icon aria-hidden sx={{ fontSize: 18, color: 'primary.main' }} />
+                <Typography variant="caption" id={`overview-stat-${index}`}>{stat.label}</Typography>
+              </Stack>
+              <Typography component="h2" variant="h5" aria-describedby={`overview-stat-${index}`} sx={{ mt: 0.5, fontVariantNumeric: 'tabular-nums' }}>
                 {stat.value}
               </Typography>
               {stat.note && <Typography variant="caption" color="text.secondary">{stat.note}</Typography>}
@@ -164,10 +190,37 @@ function DashboardReader({
           ))}
         </Box>
       )}
+      {project && findings.length > 0 && (
+        <Box component="section" aria-labelledby="stack-findings" sx={{
+          bgcolor: 'background.paper', border: 1, borderColor: 'divider', borderRadius: 1.5, px: 1.5, py: 1,
+        }}>
+          <Stack direction="row" sx={{ alignItems: 'center', columnGap: 1, flexWrap: 'wrap' }}>
+            <AlertIcon aria-hidden sx={{ fontSize: 18, color: 'warning.main' }} />
+            <Typography variant="subtitle2" component="h2" id="stack-findings" sx={{ marginInlineEnd: 'auto' }}>
+              {failure ? 'Last known stack issues' : 'Stack issues'} ({findings.length})
+            </Typography>
+            {findings.length > 3 && viewStacks}
+          </Stack>
+          <Box component="ul" sx={{ m: 0, p: 0, listStyle: 'none' }}>
+            {findings.slice(0, 3).map(({ name, reason }) => (
+              <Box component="li" key={name} sx={{
+                display: 'flex', alignItems: 'baseline', flexWrap: 'wrap', columnGap: 1.5, py: 0.5,
+                overflowWrap: 'anywhere', '& + &': { borderTop: 1, borderColor: 'divider' },
+              }}>
+                <Link component={RouterLink} to={stackHref(project, name)} variant="subtitle2" underline="hover"
+                  sx={{ display: 'inline-flex', alignItems: 'center', minHeight: 32, minWidth: 32, maxWidth: '100%' }}
+                  aria-label={'Inspect stack ' + name}>{name}</Link>
+                <Typography variant="body2" sx={{ flex: '1 1 14rem', minWidth: 0, display: '-webkit-box',
+                  WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{reason}</Typography>
+              </Box>
+            ))}
+          </Box>
+        </Box>
+      )}
       {readings?.length === 0 && (
         <Stack direction="row" sx={{ alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
           <Typography role="status">{project ? 'No applications in this selection.' : 'No applications on this daemon.'}</Typography>
-          {viewStacks}
+          {findings.length <= 3 && viewStacks}
         </Stack>
       )}
       {!!readings?.length && <ApplicationInventory apps={readings} stack={stack} project={project} onInterrupted={retry} />}

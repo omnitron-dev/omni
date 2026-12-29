@@ -175,6 +175,7 @@ test('a phone can investigate a failing deployment and return from another tab t
   const status = page.getByLabel('Process status');
   const logs = page.getByRole('link', { name: 'Open logs' });
   await expect(logs).toHaveCount(1);
+  await expect(page.getByRole('combobox', { name: 'Sort applications' })).toHaveCount(0);
   await expect(logs).toHaveAttribute('href', resource + '?tab=logs');
   await search.fill('Research 303');
   await status.selectOption('online');
@@ -202,6 +203,56 @@ test('a phone can investigate a failing deployment and return from another tab t
   await page.reload();
   await expect(search).toHaveValue('');
   await expect(status).toHaveValue('');
+});
+
+test('phone Overview restores the sort, filter and exact application after measurements change', async ({ page, context, url }) => {
+  await page.setViewportSize({ width: 320, height: 740 });
+  let memory = 4096;
+  const calls = await setup(context, [
+    'OmnitronDaemon.status', 'OmnitronDaemon.list', 'OmnitronDaemon.getApp',
+    'OmnitronProject.listProjects', 'OmnitronProject.listStacks',
+  ], {
+    'OmnitronDaemon.list': () => [
+      { ...processes[0], cpu: 50, memory: 2048 },
+      { ...processes[2], cpu: 10, memory },
+      processes[1],
+    ],
+  });
+  await page.goto(url);
+  const table = page.getByRole('table', { name: 'Applications' });
+  const names = table.getByRole('rowheader');
+  const row = table.getByRole('row').filter({ hasText: 'alpha/research' });
+  const sort = page.getByRole('combobox', { name: 'Sort applications' });
+  const search = page.getByRole('textbox', { name: 'Filter applications' });
+  await search.fill('alpha');
+  await sort.selectOption('memory');
+  await expect(names).toHaveText([/alpha\/research/, /alpha\/dev/]);
+  const link = row.getByRole('link', { name: 'api', exact: true });
+  const back = page.getByRole('link', { name: 'Back to Overview' });
+  await link.press('Enter');
+  await expect(page).toHaveURL(url + resource);
+  await expect(back).toHaveAttribute('href', '/');
+  await expect(page.getByRole('button', { name: 'Restart', exact: true })).toHaveCount(0);
+  memory = 0;
+  await page.goBack();
+  await expect(page).toHaveURL(url + '/');
+  await expect(search).toHaveValue('alpha');
+  await expect(sort).toHaveValue('memory');
+  await expect(names).toHaveText([/alpha\/dev/, /alpha\/research/]);
+  await expect(row).toBeFocused();
+  await expect(row).toBeInViewport();
+
+  await sort.selectOption('cpu');
+  await link.press('Enter');
+  await expect(back).toBeVisible();
+  await back.press('Enter');
+  await expect(sort).toHaveValue('cpu');
+  await expect(search).toHaveValue('alpha');
+  await expect(row).toBeFocused();
+  expect(calls.some(call => call.method === 'OmnitronDaemon.restartApp')).toBe(false);
+  await page.reload();
+  await expect(sort).toHaveValue('attention');
+  await expect(search).toHaveValue('');
 });
 
 test('keyboard search returns to the exact deployment as pages and positions change', async ({ page, context, url }) => {

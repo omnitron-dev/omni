@@ -1,6 +1,8 @@
 import { createContext, useContext, useState, type ReactNode } from 'react';
 import { useAccess } from 'src/auth/access';
 
+export type ApplicationOrder = 'attention' | 'name' | 'cpu' | 'memory' | 'restarts';
+
 interface ApplicationVisit {
   // React Router's entry key is the only value shared with history. Keep
   // filters in memory and never use a history-supplied URL as a destination.
@@ -15,6 +17,7 @@ interface ApplicationVisit {
   offset: number;
   query: string;
   onlyAttention: boolean;
+  order: ApplicationOrder;
   status: string;
 }
 

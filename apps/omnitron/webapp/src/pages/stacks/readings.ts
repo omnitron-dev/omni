@@ -4,6 +4,7 @@ import { stackHealthReading } from '@omnitron-dev/omnitron/stack-reading';
 
 export function incompleteAppInventory(stack: IStackInfo) {
   if (stack.type === 'local') return null;
+  if (!stack.placements?.length && !Array.isArray(stack.nodes)) return 'Node inventory unavailable';
   const coverage = stack.placements?.length
     ? stack.placements.map(node => node.appsObserved)
     : stack.nodes.map(node => node.connected);
@@ -60,7 +61,7 @@ export function inventoryReading(stack: IStackInfo) {
   const health = stackHealthReading(stack.health);
   const infra = infrastructureSummary(stack);
   const missing = incompleteAppInventory(stack);
-  const replication = stack.type !== 'local' && stack.nodes.length ? replicationSummary(stack.nodes) : null;
+  const replication = stack.type !== 'local' && stack.nodes?.length ? replicationSummary(stack.nodes) : null;
   const stop = stack.stopOperation;
   const resume = stack.resumeOperation;
   const failedStop = stop && !stop.supersededAt && stop.phase === 'failed';

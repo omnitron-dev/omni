@@ -45,6 +45,62 @@ beforeEach(() => {
 });
 
 describe('Overview inventory and readings', () => {
+  it('sorts measured zeros ahead of stopped placeholders and breaks ties by name', () => {
+    grants.add('OmnitronProject.listStacks');
+    useProjectStore.setState({ stacksByProject: { sample: [{ ...stack, apps: [
+      { ...app, name: 'beta', handleKey: 'sample/dev/beta', cpu: 7, memory: 0 },
+      { ...app, name: 'alpha', handleKey: 'sample/dev/alpha', cpu: 99, memory: 99, pid: null, instances: 0, status: 'stopped', restarts: 9 },
+      { ...app, name: 'gamma', handleKey: 'sample/dev/gamma', cpu: 7, memory: 50, health: 'degraded' },
+    ] }] } });
+    show('/projects/sample');
+    const selector = screen.getByRole('combobox', { name: 'Sort applications' });
+    const order = () => screen.getAllByRole('rowheader').map(cell => cell.textContent?.match(/alpha|beta|gamma/)?.[0]);
+    expect(order()).toEqual(['gamma', 'alpha', 'beta']);
+    for (const [value, expected] of [
+      ['cpu', ['beta', 'gamma', 'alpha']],
+      ['memory', ['gamma', 'beta', 'alpha']],
+      ['name', ['alpha', 'beta', 'gamma']],
+      ['restarts', ['alpha', 'beta', 'gamma']],
+    ]) {
+      fireEvent.change(selector, { target: { value } });
+      expect(order()).toEqual(expected);
+    }
+    expect(list).not.toHaveBeenCalled();
+    expect(getSnapshot).not.toHaveBeenCalled();
+  });
+
+  it('surfaces only in-scope issues and labels the last known readings', () => {
+    grants.add('OmnitronProject.listStacks');
+    useProjectStore.setState({ stacksByProject: { sample: [
+      { ...stack, apps: [{ ...app, health: 'unhealthy' }] },
+      { ...stack, name: 'other', notUp: ['Unrelated warning'] },
+    ] } });
+    show('/projects/sample?stack=dev');
+    const issues = screen.getByRole('region', { name: 'Stack issues (1)' });
+    expect(issues).toHaveTextContent('search · Unhealthy');
+    expect(within(issues).getByRole('link', { name: 'Inspect stack dev' })).toHaveAttribute('href', '/projects/sample/stacks/dev');
+    expect(screen.queryByText('Unrelated warning')).not.toBeInTheDocument();
+    act(() => { useProjectStore.setState({ stackReadErrors: { sample: 'No response' } }); });
+    expect(screen.getByRole('region', { name: 'Last known stack issues (1)' })).toBeVisible();
+    act(() => { useProjectStore.setState({ stacksByProject: { sample: [stack] }, stackReadErrors: {} }); });
+    expect(screen.queryByText(/stack issues/i)).not.toBeInTheDocument();
+    expect(list).not.toHaveBeenCalled();
+    expect(getSnapshot).not.toHaveBeenCalled();
+  });
+
+  it('bounds issue rows and keeps intentionally stopped stacks quiet', () => {
+    grants.add('OmnitronProject.listStacks');
+    useProjectStore.setState({ stacksByProject: { sample: [
+      ...['one', 'two', 'three', 'four'].map(name => ({ ...stack, name, apps: [], notUp: ['Storage unavailable'] })),
+      { ...stack, name: 'paused', status: 'stopped', apps: [] },
+    ] } });
+    show('/projects/sample');
+    const issues = within(screen.getByRole('region', { name: 'Stack issues (4)' }));
+    expect(issues.getAllByRole('listitem')).toHaveLength(3);
+    expect(issues.getAllByText('Storage unavailable')).toHaveLength(3);
+    expect(screen.getByRole('link', { name: 'View all stacks' })).toHaveAttribute('href', '/projects/sample/stacks');
+  });
+
   it('hides inventory and tools when the viewer cannot read them', () => {
     show();
     expect(screen.getByText(/unavailable with your current access/)).toBeVisible();

@@ -208,7 +208,10 @@ export function immutableAssetsRoot(owner: StaticAssetOwner): string {
 }
 
 /** Only report the public receipt after accounting for each distinct requested URL. */
-export function verifiedAssetReceipt(input: StaticAssetPublication, output: string): StaticAssetReceipt {
+export function verifiedAssetReceipt(
+  input: { owner: StaticAssetOwner; sources: Pick<StaticAssetSource, 'files'>[] },
+  output: string,
+): StaticAssetReceipt {
   const { assetsRoot, manifestSha256, files, added, reused, bytes } = JSON.parse(output) as StaticAssetReceipt;
   const requested = new Set(input.sources.flatMap(source => Object.keys(source.files))).size;
   if (assetsRoot !== immutableAssetsRoot(input.owner) || typeof manifestSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(manifestSha256) ||

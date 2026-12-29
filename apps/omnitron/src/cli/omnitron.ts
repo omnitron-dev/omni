@@ -1248,6 +1248,18 @@ fleet.command('publish-assets [node-id]')
     await fleetPublishAssetsCommand(nodeId, options.request, options.local);
   });
 
+fleet.command('verify-assets')
+  .description('Read the complete local asset pool and compare it with the reviewed publication')
+  .requiredOption('--local', 'Verify on the same managed Linux host as the original local publication')
+  .requiredOption('--request <file>', 'Original complete asset publication request')
+  .requiredOption('--request-sha256 <sha256>', 'Reviewed SHA-256 of the exact request bytes')
+  .requiredOption('--receipt <file>', 'Saved JSON output of the successful local publication')
+  .requiredOption('--receipt-sha256 <sha256>', 'Reviewed SHA-256 of the exact receipt bytes')
+  .structuredAction(async (options: import('../commands/fleet-verify-assets.js').VerifyAssetOptions) => {
+    const { fleetVerifyAssetsCommand } = await import('../commands/fleet-verify-assets.js');
+    await fleetVerifyAssetsCommand(options);
+  });
+
 const rollout = fleet.command('rollout').description('Distribute and activate managed backends across registered servers');
 rollout.command('recover-stage-fence <node> <action>')
   .description('Prepare an observed legacy passive stage on the recipient or finish it after a proven reboot')

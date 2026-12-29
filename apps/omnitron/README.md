@@ -833,6 +833,27 @@ node record. A competing deployment, unresolved execution, unfinished host
 operation or changed owner blocks publication. Resolve the pending operation
 through its normal recovery procedure before trying again.
 
+#### Verify a previously published local pool
+
+Keep the original local request and successful JSON output. Pin both files'
+SHA-256 digests in the same approved delivery record, together with the host
+identity and the releases' verified artifact inventories. On that host run
+
+```sh
+omnitron --json fleet verify-assets --local \
+  --request assets.json --request-sha256 "$approved_request_sha256" \
+  --receipt publication.json --receipt-sha256 "$approved_receipt_sha256"
+```
+
+The SDK equivalent is `verifyLocalAssets({ request, requestSha256, receipt, receiptSha256 })`
+from `@omnitron-dev/omnitron/operations`. Supply both JSON files as raw bytes.
+The reader checks the saved manifest digest and all retained files, including
+older URLs. A pending publication, changed pool, missing receipt or mismatched
+inventory stops verification. This command cannot publish, prepare or recover.
+Keep the deployment fence across the observation and release switch. Verify
+the host, release bindings, mounted gateway and public responses separately.
+The receipt alone identifies neither the original release archives nor the host.
+
 ### Prepare a remote replacement from its own release source
 
 A controller can keep serving the registered project checkout while an administrator prepares another commit of the same project for one registered remote node. On a credential-free build machine, use the qualified checkout with its build dependencies and the canonical release store. This command evaluates the configuration in release mode and captures bootstrap infrastructure declarations. Its readers have a private home and receive synthetic values for symbolic stack bindings.

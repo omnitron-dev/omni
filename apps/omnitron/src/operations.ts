@@ -17,6 +17,7 @@ export type { HostOperationAllowance } from './services/host-operation-barrier.j
 
 export { immutableAssetsRoot } from './services/static-carry-forward.js';
 export { publishLocalAssets } from './services/local-static-assets.js';
+export { verifyLocalAssets, type LocalAssetProof } from './services/verify-static-assets.js';
 export type {
   LocalStaticAssetRequest, FleetStaticAssetRequest, FleetStaticAssetSource, FleetStaticAssetReceipt,
   StaticAssetOwner, StaticAssetSource, StaticAssetPublication, StaticAssetReceipt,

@@ -47,8 +47,8 @@ export class PoolBackpressureError extends Error {
 interface WorkerInfo<T> {
   id: string;
   proxy: ServiceProxy<T>;
-  /** A heartbeat sharing this check owns its deadline and failure count. */
-  healthProbe?: { result: Promise<IHealthStatus>; heartbeat: boolean };
+  /** Both monitors can await the same RPC, with independent failure streaks. */
+  healthProbe?: Promise<IHealthStatus>;
   requests: number;
   totalRequestTime: number;
   lastUsed: number;
@@ -67,8 +67,10 @@ interface WorkerInfo<T> {
   peakMemoryUsage: number;
   /** Consecutive health check failures for exponential backoff */
   consecutiveFailures: number;
-  /** Last heartbeat timestamp */
-  lastHeartbeat: number;
+  /** Consecutive heartbeat deadlines missed or RPCs failed. */
+  missedHeartbeats: number;
+  /** Health backoff must not slide forward on every successful heartbeat. */
+  lastHealthyCheck: number;
   /** Weight for weighted selection strategies (0-100) */
   weight: number;
 }
@@ -135,6 +137,7 @@ export class ProcessPool<T> {
   private healthCheckTimer?: NodeJS.Timeout;
   private recycleTimer?: NodeJS.Timeout;
   private heartbeatTimer?: NodeJS.Timeout;
+  private readonly maxMissedHeartbeats: number;
   private memoryMonitorTimer?: NodeJS.Timeout;
   private unhealthyWorkers = new Set<string>();
   /**
@@ -186,6 +189,8 @@ export class ProcessPool<T> {
     private readonly logger: ILogger
   ) {
     this.poolOptions = this.normalizeOptions(options);
+    const maxMissed = this.poolOptions.heartbeat?.maxMissed ?? 3;
+    this.maxMissedHeartbeats = Number.isSafeInteger(maxMissed) && maxMissed > 0 ? maxMissed : 3;
     if (this.poolOptions.size !== undefined && this.poolOptions.size !== 'auto') {
       assertPoolSize(this.poolOptions.size);
     }
@@ -793,7 +798,8 @@ export class ProcessPool<T> {
         memoryUsage: 0,
         peakMemoryUsage: 0,
         consecutiveFailures: 0,
-        lastHeartbeat: now,
+        missedHeartbeats: 0,
+        lastHealthyCheck: now,
         weight: 100, // Start with full weight
       };
 
@@ -1485,25 +1491,24 @@ export class ProcessPool<T> {
             baseMs: 1,
             maxMs: MAX_BACKOFF_MULTIPLIER,
           });
-          const nextCheckTime = worker.lastHeartbeat + baseInterval * backoffMultiplier;
+          const nextCheckTime = worker.lastHealthyCheck + baseInterval * backoffMultiplier;
           if (now < nextCheckTime) {
             return false; // Skip this check, worker is in backoff period
           }
         }
 
-        let probe: WorkerInfo<T>['healthProbe'];
         try {
           // Try to get health status
           if ('__getHealth' in worker.proxy) {
-            probe = this.probeHealth(worker);
-            const health = await probe.result;
+            const health = await this.probeHealth(worker);
             if (this.isShuttingDown || this.workers.get(worker.id) !== worker) return false;
             worker.health =
               health.status === 'healthy' ? 'healthy' : health.status === 'degraded' ? 'degraded' : 'unhealthy';
 
             // Reset consecutive failures on successful health check
             if (worker.health === 'healthy') {
-              if (!probe.heartbeat) worker.consecutiveFailures = 0;
+              worker.lastHealthyCheck = now;
+              worker.consecutiveFailures = 0;
               // Edge-transition log: only fires the once a streak
               // actually broke. No-op for workers that were never
               // failing (returns null), so the steady-state cost
@@ -1521,7 +1526,7 @@ export class ProcessPool<T> {
           const decision = this.healthFailures.recordFailure(worker.id);
           this.emitHealthDecision(decision, worker.id, error);
           worker.health = 'unhealthy';
-          if (!probe?.heartbeat) worker.consecutiveFailures++;
+          worker.consecutiveFailures++;
         }
 
         // Metrics are collected separately from the health verdict, and
@@ -1573,6 +1578,9 @@ export class ProcessPool<T> {
       // Only replace workers that have exceeded the unhealthy threshold
       const unhealthyThreshold = this.poolOptions.healthCheck?.unhealthyThreshold ?? 3;
       for (const worker of workers) {
+        // Heartbeat already owns recovery at its limit, including when both
+        // monitors crossed their thresholds on the same failed RPC.
+        if (worker.missedHeartbeats >= this.maxMissedHeartbeats) continue;
         if (worker.health === 'unhealthy' && worker.consecutiveFailures >= unhealthyThreshold && !this.isShuttingDown) {
           this.logger.info(
             {
@@ -1889,14 +1897,13 @@ export class ProcessPool<T> {
    * T#71: re-entrancy guard. With many workers or a long timeout,
    * a heartbeat sweep can run longer than the configured interval.
    * Pre-T#71 overlapping ticks raced to
-   * write `consecutiveFailures` AND `replaceWorker` for the same
+   * write `missedHeartbeats` AND `replaceWorker` for the same
    * unresponsive worker.
    */
   private heartbeatRunning = false;
   private setupHeartbeatMonitoring(): void {
     const interval = heartbeatDelay(this.poolOptions.heartbeat?.interval, 10_000);
     const timeout = heartbeatDelay(this.poolOptions.heartbeat?.timeout, 5_000);
-    const MAX_MISSED_HEARTBEATS = 3;
 
     this.heartbeatTimer = setInterval(async () => {
       if (this.isShuttingDown) return;
@@ -1904,7 +1911,6 @@ export class ProcessPool<T> {
       this.heartbeatRunning = true;
       try {
 
-      const now = Date.now();
       const workers = Array.from(this.workers.values());
 
       await Promise.all(
@@ -1912,9 +1918,7 @@ export class ProcessPool<T> {
           let timeoutHandle: NodeJS.Timeout | null = null;
           try {
             // Send heartbeat with timeout (T#71: clear timer on race win).
-            const probe = this.probeHealth(worker);
-            probe.heartbeat = true;
-            const heartbeatPromise = probe.result.then(() => true, () => false);
+            const heartbeatPromise = this.probeHealth(worker).then(() => true, () => false);
             const timeoutPromise = new Promise<boolean>((resolve) => {
               timeoutHandle = setTimeout(() => resolve(false), timeout);
             });
@@ -1924,16 +1928,15 @@ export class ProcessPool<T> {
             if (this.isShuttingDown || this.workers.get(worker.id) !== worker) return;
 
             if (responded) {
-              worker.lastHeartbeat = now;
-              worker.consecutiveFailures = 0;
+              worker.missedHeartbeats = 0;
             } else {
-              worker.consecutiveFailures++;
+              worker.missedHeartbeats++;
 
-              if (worker.consecutiveFailures >= MAX_MISSED_HEARTBEATS) {
+              if (worker.missedHeartbeats >= this.maxMissedHeartbeats) {
                 this.logger.warn(
                   {
                     workerId: worker.id,
-                    missedHeartbeats: worker.consecutiveFailures,
+                    missedHeartbeats: worker.missedHeartbeats,
                   },
                   'Worker unresponsive - marking unhealthy'
                 );
@@ -1962,17 +1965,14 @@ export class ProcessPool<T> {
     }, interval);
   }
 
-  private probeHealth(worker: WorkerInfo<T>) {
+  private probeHealth(worker: WorkerInfo<T>): Promise<IHealthStatus> {
     // A timeout ends this heartbeat's wait, not the underlying RPC. Subsequent
     // ticks keep their own deadlines while the same worker is still answering.
-    return worker.healthProbe ??= {
-      heartbeat: false,
-      result: Promise.resolve().then(async () => {
-        const health = await worker.proxy.__getHealth();
-        if (isUnreachableWorker(health)) throw new Error('Worker health RPC failed');
-        return health;
-      }).finally(() => { worker.healthProbe = undefined; }),
-    };
+    return worker.healthProbe ??= Promise.resolve().then(async () => {
+      const health = await worker.proxy.__getHealth();
+      if (isUnreachableWorker(health)) throw new Error('Worker health RPC failed');
+      return health;
+    }).finally(() => { worker.healthProbe = undefined; });
   }
 
   /**
@@ -2015,7 +2015,7 @@ export class ProcessPool<T> {
     const warmupPromises = Array.from(this.workers.values()).map(async (worker) => {
       try {
         if ('__getHealth' in worker.proxy) {
-          await this.probeHealth(worker).result;
+          await this.probeHealth(worker);
         }
       } catch (error) {
         this.logger.debug({ error, workerId: worker.id }, 'Warmup failed');

@@ -20,7 +20,7 @@ async function fixture(options: IProcessPoolOptions, health: () => Promise<unkno
     size: 1, healthCheck: { enabled: false }, recycleAfter: 0, maxLifetime: 0, ...options,
   }, logger);
   await pool.initialize();
-  return { read, kill: manager.kill, proxy: await manager.spawn.mock.results[0]!.value };
+  return { read, kill: manager.kill, spawn: manager.spawn, proxy: await manager.spawn.mock.results[0]!.value };
 }
 
 beforeEach(() => { vi.useFakeTimers(); });
@@ -54,6 +54,75 @@ describe('pool heartbeat over the service proxy', () => {
     expect(kill).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     expect(read).toHaveBeenCalledTimes(4);
+    expect(kill).toHaveBeenCalledExactlyOnceWith('worker-1');
+  });
+
+  it.each([0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])(
+    'keeps the default of three misses for maxMissed=%s', async maxMissed => {
+      const { kill } = await fixture({ heartbeat: { interval: 100, maxMissed } }, async () => { throw new Error('offline'); });
+      await vi.advanceTimersByTimeAsync(299);
+      expect(kill).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(kill).toHaveBeenCalledExactlyOnceWith('worker-1');
+    }
+  );
+
+  it('resets the configured streak on an unhealthy heartbeat response', async () => {
+    const { read, kill } = await fixture({ heartbeat: { interval: 100, maxMissed: 2 } }, async () => { throw new Error('offline'); });
+    read.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(unhealthy);
+    await vi.advanceTimersByTimeAsync(399);
+    expect(kill).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(kill).toHaveBeenCalledExactlyOnceWith('worker-1');
+  });
+
+  it('keeps health failures separate from a longer heartbeat threshold', async () => {
+    const { kill } = await fixture({
+      heartbeat: { interval: 100, maxMissed: 4 },
+      healthCheck: { enabled: true, interval: 110, unhealthyThreshold: 2 },
+    }, async () => { throw new Error('offline'); });
+    await vi.advanceTimersByTimeAsync(219);
+    expect(kill).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(kill).toHaveBeenCalledExactlyOnceWith('worker-1');
+  });
+
+  it('does not reset missed heartbeats on an independent healthy check', async () => {
+    const { read, kill } = await fixture({
+      heartbeat: { interval: 100, maxMissed: 2 },
+      healthCheck: { enabled: true, interval: 150 },
+    }, async () => { throw new Error('offline'); });
+    read.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ status: 'healthy' });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(kill).toHaveBeenCalledExactlyOnceWith('worker-1');
+  });
+
+  it('does not postpone a failing health check on every successful heartbeat', async () => {
+    const { read, kill } = await fixture({
+      heartbeat: { interval: 100, maxMissed: 4 },
+      healthCheck: { enabled: true, interval: 110, unhealthyThreshold: 2 },
+    }, async () => { throw new Error('offline'); });
+    read.mockResolvedValueOnce({ status: 'healthy' }).mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ status: 'healthy' });
+    await vi.advanceTimersByTimeAsync(220);
+    expect(read).toHaveBeenCalledTimes(4);
+    expect(kill).toHaveBeenCalledExactlyOnceWith('worker-1');
+  });
+
+  it('makes a single replacement when both thresholds are crossed on the same RPC', async () => {
+    const pending = Promise.withResolvers<unknown>();
+    const { read, spawn, kill } = await fixture({
+      heartbeat: { interval: 100, maxMissed: 1 },
+      healthCheck: { enabled: true, interval: 100, unhealthyThreshold: 1 },
+    }, () => pending.promise);
+    const unresponsive = vi.fn();
+    pool.on('worker:unresponsive', unresponsive);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(read).toHaveBeenCalledTimes(1);
+    pending.reject(new Error('offline'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(unresponsive).toHaveBeenCalledTimes(1);
+    expect(spawn).toHaveBeenCalledTimes(2);
     expect(kill).toHaveBeenCalledExactlyOnceWith('worker-1');
   });
 

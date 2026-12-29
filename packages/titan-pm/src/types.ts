@@ -377,9 +377,11 @@ export interface IProcessPoolOptions {
     /** Timeout for heartbeat response in ms @default 5000 */
     timeout?: number;
     /**
-     * NOT IMPLEMENTED — nothing reads this, despite the documented default.
-     * The consecutive-failure count that does mark a worker unhealthy is
-     * `healthCheck.unhealthyThreshold`.
+     * Replace a worker after this many consecutive heartbeat timeouts or RPC
+     * failures. Any response (including unhealthy) resets this streak, which
+     * is independent of `healthCheck.unhealthyThreshold`. Accepts positive
+     * safe integers. Missing or invalid values use the default.
+     * @default 3
      */
     maxMissed?: number;
   };

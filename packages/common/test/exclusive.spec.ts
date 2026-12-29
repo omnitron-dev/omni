@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { runExclusive } from '../src/promise.js';
+import { defer, runExclusive } from '../src/promise.js';
 
 describe('exclusive resource operations', () => {
   it('keeps a configuration and its asynchronous consumer in one FIFO operation', async () => {
@@ -26,6 +26,35 @@ describe('exclusive resource operations', () => {
     release();
     expect(await Promise.all([first, second])).toEqual(['first result', 'second result']);
     expect(events).toEqual(['first started', 'dark', 'second started', 'light']);
+  });
+
+  it('runs two waiting operations in FIFO order when the first releases the resource', async () => {
+    const resource = {};
+    const events: string[] = [];
+    const startedA = defer<void>();
+    const releaseA = defer<void>();
+    const startedB = defer<void>();
+    const releaseB = defer<void>();
+    const a = runExclusive(resource, async () => {
+      startedA.resolve();
+      await releaseA.promise;
+      events.push('A finished');
+    });
+    await startedA.promise;
+    const b = runExclusive(resource, async () => {
+      events.push('B started');
+      startedB.resolve();
+      await releaseB.promise;
+      events.push('B finished');
+    });
+    const c = runExclusive(resource, () => events.push('C started'));
+
+    releaseA.resolve();
+    await startedB.promise;
+    expect(events).toEqual(['A finished', 'B started']);
+    releaseB.resolve();
+    await Promise.all([a, b, c]);
+    expect(events).toEqual(['A finished', 'B started', 'B finished', 'C started']);
   });
 
   it('does not serialize independent resources', async () => {

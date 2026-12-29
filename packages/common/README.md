@@ -35,7 +35,9 @@ queueMicrotask(() => ready.resolve('connected'));
 console.log(await ready.promise);
 ```
 
-Use `runExclusive(resource, operation)` when independent consumers share a mutable resource. It keeps configuration and asynchronous work in one ordered operation; failures release the resource for the next caller. Different resources run independently. All callers must participate, and an operation must not await another operation on the same resource.
+Use `runExclusive(resource, operation)` when independent consumers share a mutable resource. Operations on the same object run in submission order (FIFO). If B and then C are waiting while A runs, B starts when A settles and C waits until B settles, even if B fails.
+
+Keep configuration and the asynchronous work that uses it in the same callback. Different resources run independently. All callers must participate, and an operation must not await another operation on the same resource.
 
 ## Documentation
 

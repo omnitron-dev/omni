@@ -179,13 +179,13 @@ export function fShortenNumber(value: number | string | null | undefined, decima
  * @example
  * ```ts
  * fBytes(1024)
- * // => "1 KB"
+ * // => "1.00 KB"
  *
  * fBytes(1048576)
- * // => "1 MB"
+ * // => "1.00 MB"
  *
  * fBytes(1073741824)
- * // => "1 GB"
+ * // => "1.00 GB"
  * ```
  */
 export function fBytes(bytes: number | string | null | undefined, decimals: number = 2): string {

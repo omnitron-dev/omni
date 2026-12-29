@@ -117,6 +117,23 @@ minimumReleaseAgeExclude:
   - tsx@4.23.18
   - turbo@2.11.18
   - typescript-eslint@8.79.0
+  - "@aws-sdk/checksums@3.1003.2"
+  - "@aws-sdk/client-s3@3.1199.0"
+  - "@aws-sdk/core@3.982.4"
+  - "@aws-sdk/credential-provider-env@3.972.93"
+  - "@aws-sdk/credential-provider-http@3.973.4"
+  - "@aws-sdk/credential-provider-ini@3.974.4"
+  - "@aws-sdk/credential-provider-login@3.973.4"
+  - "@aws-sdk/credential-provider-node@3.973.4"
+  - "@aws-sdk/credential-provider-process@3.972.93"
+  - "@aws-sdk/credential-provider-sso@3.974.4"
+  - "@aws-sdk/credential-provider-web-identity@3.973.4"
+  - "@aws-sdk/middleware-sdk-s3@3.972.101"
+  - "@aws-sdk/nested-clients@3.998.12"
+  - "@aws-sdk/s3-request-presigner@3.1199.0"
+  - "@aws-sdk/signature-v4-multi-region@3.996.55"
+  - "@aws-sdk/token-providers@3.1199.0"
+  - "@aws-sdk/xml-builder@3.972.47"
 # SQON ships JavaScript and declarations without a Compiler API dependency.
 # Its types compile with our TypeScript 7 build; the tooling alias is API 6.
 peerDependencyRules:

@@ -29,7 +29,7 @@ test('verify accepts only the two reviewed flags and prints one JSON plan withou
     assert.deepEqual(plan.steps[1].args, ['--test', '--test-concurrency=1', 'scripts/ci/verify.test.js',
       'scripts/ci/verify-xec-archives.test.js', 'scripts/ci/prepare-xec-archives.test.js',
       'scripts/ci/check-ui-versions.test.js', 'scripts/ci/release-source-maps.test.js',
-      'scripts/ci/workspace-build.test.mjs']);
+      'scripts/ci/workspace-build.test.mjs', 'scripts/ci/published-release.test.js']);
     if (ci) assert.deepEqual(plan.steps.slice(2).map(step => [step.command, ...step.args]),
       [['pnpm', 'run', 'build'], ['pnpm', '-r', 'run', 'typecheck']]);
     assert.equal(lines.length, 0);

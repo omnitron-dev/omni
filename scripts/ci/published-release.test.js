@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { stat } from 'node:fs/promises';
+import fs, { mkdir, stat, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import test from 'node:test';
 import { anonymousMetadata, packageIdentity, publicationMarker, publishedPlatform, verifyGithubBatch, verifyRegistryBatch } from '../../.xec/release/published.js';
@@ -50,6 +51,7 @@ test('unsealed metadata uses an isolated home and never needs a controller accou
       assert.equal(options.envMode, 'replace');
       assert.equal(options.env.HOME, cwd);
       assert.equal(options.env.TMPDIR, cwd);
+      assert.equal(options.env.NODE_DISABLE_COMPILE_CACHE, '1');
       assert.equal(options.env.npm_config_userconfig, join(cwd, 'user.ini'));
       assert.ok(!Object.keys(options.env).some(key => /token|password|auth/i.test(key)));
       homes.push(cwd);
@@ -63,6 +65,55 @@ test('unsealed metadata uses an isolated home and never needs a controller accou
   await assert.rejects(read('.', 'npm', ['publish', 'not-an-archive', '--access', 'public',
     '--registry', 'https://registry.omnitron.dev/', '--@omnitron-dev:registry=https://registry.omnitron.dev/']), /metadata query/);
   assert.equal(homes.length, artifacts.length);
+});
+
+test('a failed metadata read keeps its cause and cleans the private npm cache without reissuing the query', async () => {
+  const failure = new Error('registry unavailable');
+  const homes = [];
+  const read = anonymousMetadata(async home => {
+    homes.push(home);
+    const cache = join(home, '.npm', '_cacache');
+    await mkdir(cache, { recursive: true });
+    await writeFile(join(cache, 'metadata'), '{}');
+    throw failure;
+  });
+  await assert.rejects(read('.', 'npm', ['view', artifacts[0].name, '--registry', 'https://registry.omnitron.dev/',
+    '--@omnitron-dev:registry=https://registry.omnitron.dev/']), error => error === failure);
+  assert.equal(homes.length, 1);
+  await assert.rejects(stat(homes[0]), { code: 'ENOENT' });
+});
+
+test('metadata cleanup cannot mask a failed query or admit a result on a failed cleanup', async t => {
+  const query = new Error('metadata read failed');
+  const cleanup = Object.assign(new Error('cache still busy'), { code: 'ENOTEMPTY' });
+  const remove = fs.rm;
+  const homes = new Set();
+  const mock = t.mock.method(fs, 'rm', async (file, options) => {
+    if (!homes.has(file)) return remove(file, options);
+    assert.ok(options.recursive && options.maxRetries > 0);
+    throw cleanup;
+  });
+  t.after(async () => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+    for (const home of homes) await remove(home, { recursive: true, force: true });
+  });
+  syncBuiltinESMExports();
+  let calls = 0;
+  const read = anonymousMetadata(async home => {
+    homes.add(home);
+    if (++calls === 1) throw query;
+    return '{}';
+  });
+  const inspect = () => read('.', 'npm', ['view', artifacts[0].name, '--registry', 'https://registry.omnitron.dev/',
+    '--@omnitron-dev:registry=https://registry.omnitron.dev/']);
+  await assert.rejects(inspect(), error => {
+    assert.equal(error.cause, query);
+    assert.deepEqual(error.errors, [query, cleanup]);
+    return true;
+  });
+  await assert.rejects(inspect(), error => error === cleanup);
+  assert.equal(calls, 2);
 });
 
 test('reject draft, moved tag, missing or duplicate marker, partial and divergent publications', async () => {

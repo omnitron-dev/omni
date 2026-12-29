@@ -68,14 +68,27 @@ export function anonymousMetadata(run = releaseCommand) {
   return projectReleaseCommand(projectRegistry, async (_root, executable, args) => {
     if (executable !== 'npm' || args[0] !== 'view') throw Error('Expected a registry metadata query');
     const home = await mkdtemp(join(tmpdir(), 'omnitron-public-metadata-'));
+    let queryError;
     try {
       return await run(home, executable, args, {
         envMode: 'replace', timeoutMs: 120_000,
-        env: { HOME: home, TMPDIR: home, PATH: process.env.PATH,
+        // npm enables the Node compile cache on startup. Each query gets a
+        // fresh home, so those writes at exit can never benefit another query.
+        env: { HOME: home, TMPDIR: home, PATH: process.env.PATH, NODE_DISABLE_COMPILE_CACHE: '1',
           npm_config_globalconfig: join(home, 'global.ini'), npm_config_userconfig: join(home, 'user.ini'),
           npm_config_ignore_scripts: 'true', npm_config_update_notifier: 'false', npm_config_logs_max: '0' },
       });
-    } finally { await rm(home, { recursive: true, force: true }); }
+    } catch (error) {
+      queryError = error;
+      throw error;
+    } finally {
+      // Retry transient directory contention only, never the registry operation.
+      try { await rm(home, { recursive: true, force: true, maxRetries: 3 }); }
+      catch (error) {
+        if (!queryError) throw error;
+        throw new AggregateError([queryError, error], 'Registry query and metadata cleanup failed', { cause: queryError });
+      }
+    }
   });
 }
 

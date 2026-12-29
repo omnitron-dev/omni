@@ -89,16 +89,65 @@ export function normalizePackedManifest(metadata: Record<string, unknown>): Reco
   return normalized;
 }
 
+// A dependency's bundler can name its own node_modules directory in a map.
+// pnpm pack may instead place that dependency beside the bundler. Follow
+// package resolution only within the packed tree, never the producer's disk.
+async function rebaseHoistedSources(members: Map<string, string | null>): Promise<void> {
+  const paths = path.posix;
+  for (const [name, file] of members) {
+    if (!file || !/\.[cm]?js\.map$/.test(name)) continue;
+    const directory = paths.dirname(name);
+    const owner = /^(.+\/node_modules\/(?:@[^/]+\/)?[^/]+)(?:\/|$)/.exec(directory)?.[1];
+    if (!owner) continue;
+    const text = await fs.readFile(file, 'utf8');
+    if (!text.includes('node_modules/')) continue;
+    const map = JSON.parse(text);
+    if (map?.version !== 3 || map.sourceRoot || !Array.isArray(map.sources)) continue;
+    let changed = false;
+    for (const [index, source] of map.sources.entries()) {
+      if (typeof source !== 'string' || typeof map.sourcesContent?.[index] === 'string') continue;
+      const match = /^(?:\.\.\/)*node_modules\/((?:@[\w.-]+\/)?[\w.-]+)\/([\w./-]+)$/.exec(source);
+      if (!match || source.split('/node_modules/').length > 2) continue;
+      const [, dependency, suffix] = match;
+      const requested = owner + '/node_modules/' + dependency;
+      if (paths.join(directory, source) !== requested + '/' + suffix || members.has(requested)) continue;
+      const manifest = members.get(owner + '/package.json');
+      if (!manifest || !dependency) continue;
+      const metadata = JSON.parse(await fs.readFile(manifest, 'utf8'));
+      if (!Object.hasOwn(metadata.dependencies ?? {}, dependency)) continue;
+      let parent = owner;
+      while (parent.includes('/node_modules/')) {
+        parent = parent.slice(0, parent.lastIndexOf('/node_modules/'));
+        const candidate = parent + '/node_modules/' + dependency;
+        if (!members.has(candidate)) continue;
+        // A nearer package shadows all other copies, even if it omitted src.
+        const target = candidate + '/' + suffix;
+        const metadataFile = members.get(candidate + '/package.json');
+        if (members.get(target) && metadataFile && JSON.parse(await fs.readFile(metadataFile, 'utf8')).name === dependency) {
+          map.sources[index] = paths.relative(directory, target);
+          changed = true;
+        }
+        break;
+      }
+    }
+    if (changed) await fs.writeFile(file, JSON.stringify(map) + '\n');
+  }
+}
+
 // pnpm also copies upstream declaration maps (sometimes even maps of tests
 // without the tests). As with our own declarations, ship the types without
 // redirects to a dependency's unpublished TypeScript tree. Only change the
-// private unpacked copy. Keep JavaScript, runtime maps and licenses intact.
-async function normalizeBundledDeclarations(directory: string): Promise<void> {
+// private unpacked copy. Keep JavaScript and licenses intact.
+async function normalizeBundledMaps(directory: string, declarations: boolean, hoisted: boolean): Promise<void> {
   const modules = path.join('package', 'node_modules') + path.sep;
+  const members = new Map<string, string | null>();
   for await (const entry of archiveEntries(directory)) {
-    if (entry.link || entry.directory || !entry.relative.startsWith(modules)) continue;
+    if (!entry.relative.startsWith(modules)) continue;
+    if (hoisted) members.set(entry.relative.split(path.sep).join('/'), entry.link || entry.directory ? null : entry.file);
+    if (!declarations || entry.link || entry.directory) continue;
     if (/\.d\.[cm]?ts\.map$/.test(entry.file)) {
       await fs.unlink(entry.file);
+      members.delete(entry.relative.split(path.sep).join('/'));
     } else if (/\.d\.[cm]?ts$/.test(entry.file)) {
       const text = await fs.readFile(entry.file, 'utf8');
       const footer = /(?<=^|\n)\/\/#[ \t]*sourceMappingURL=([^\r\n]+?)[ \t]*(?:\r?\n)?$/.exec(text);
@@ -107,6 +156,7 @@ async function normalizeBundledDeclarations(directory: string): Promise<void> {
       }
     }
   }
+  if (hoisted) await rebaseHoistedSources(members);
 }
 
 /** pnpm resolves workspace ranges before packing. Canonicalize dependency
@@ -121,7 +171,9 @@ export async function normalizePackedWorkspace(archive: string, sourceRevision?:
     const meta = normalizePackedManifest(JSON.parse(await fs.readFile(manifest, 'utf8')) as Record<string, unknown>);
     // The owner also reproduces historical vendored SDKs. Only the packed
     // project's manifest can opt in to changing its declaration bytes.
-    if (meta['omnitronBundledDeclarationMaps'] === false) await normalizeBundledDeclarations(temp);
+    const declarations = meta['omnitronBundledDeclarationMaps'] === false;
+    const hoisted = meta['omnitronHoistedSourceMaps'] === true;
+    if (declarations || hoisted) await normalizeBundledMaps(temp, declarations, hoisted);
     if (sourceRevision !== undefined) {
       if (meta['gitHead'] !== undefined && meta['gitHead'] !== sourceRevision)
         throw new Error('Packed source revision differs');

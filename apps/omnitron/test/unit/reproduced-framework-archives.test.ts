@@ -111,6 +111,53 @@ it('removes only bundled declaration maps and their footers before sealing the a
   expect(await fs.readFile(path.join(root, 'package/own.d.ts.map'), 'utf8')).toBe('{}');
 });
 
+it.each(['hoisted', 'shadowed', 'missing', 'historical'] as const)(
+  'preserves real source links and respects the nearest dependency in a %s bundle', async mode => {
+    const source = '../../node_modules/@fixture/dep/src/lib.ts';
+    const embedded = '../../node_modules/@fixture/dep/src/inline.ts';
+    const unrelated = '../../node_modules/undeclared/src/lib.ts';
+    const original = { version: 3, sources: [source, embedded], sourcesContent: [null, 'inline'], names: [], mappings: 'AAAA' };
+    if (mode === 'missing') {
+      original.sources.push(unrelated);
+      original.sourcesContent.push(null);
+    }
+    const revision = mode === 'historical' ? undefined : commit;
+    const produced = await archive({
+      metadata: { ...manifest(), omnitronBundledDeclarationMaps: false,
+        ...(mode === 'historical' ? {} : { omnitronHoistedSourceMaps: true }) },
+      async mutate(pkg) {
+        const modules = path.join(pkg, 'node_modules');
+        const parent = path.join(modules, 'compiler');
+        const dist = path.join(parent, 'dist/esm');
+        await fs.mkdir(dist, { recursive: true });
+        await fs.writeFile(path.join(parent, 'package.json'), JSON.stringify({ dependencies: { '@fixture/dep': '^1' } }));
+        await fs.writeFile(path.join(dist, 'main.js.map'), JSON.stringify(original));
+        for (const name of ['@fixture/dep', 'undeclared']) {
+          const dir = path.join(modules, name);
+          await fs.mkdir(path.join(dir, 'src'), { recursive: true });
+          await fs.writeFile(path.join(dir, 'package.json'), JSON.stringify({ name, version: '1.2.3' }));
+          if (mode !== 'missing' || name === 'undeclared') await fs.writeFile(path.join(dir, 'src/lib.ts'), 'export {};');
+        }
+        if (mode === 'shadowed') await fs.mkdir(path.join(parent, 'node_modules/@fixture/dep'), { recursive: true });
+      },
+    });
+    await normalizePackedWorkspace(produced.file, revision);
+    const first = await fs.readFile(produced.file);
+    await normalizePackedWorkspace(produced.file, revision);
+    expect(await fs.readFile(produced.file)).toEqual(first);
+    await extract({ cwd: root, file: produced.file, strict: true });
+    const text = await fs.readFile(path.join(root, 'package/node_modules/compiler/dist/esm/main.js.map'), 'utf8');
+    const { checkArchiveSourceMaps } = await import(new URL('../../../../.xec/release/build.js', import.meta.url).href);
+    const check = checkArchiveSourceMaps({ ...produced, integrity: 'sha512-' + createHash('sha512').update(first).digest('base64') });
+    if (mode === 'hoisted') {
+      await expect(check).resolves.toMatchObject({ sourceMaps: { maps: 1, sources: 2 } });
+      expect(JSON.parse(text)).toEqual({ ...original, sources: ['../../../@fixture/dep/src/lib.ts', embedded] });
+    } else {
+      await expect(check).rejects.toThrow('missing source');
+      expect(text).toBe(JSON.stringify(original));
+    }
+  });
+
 it('leaves historical bundled declaration bytes untouched during SDK reproduction', async () => {
   const declaration = 'export type T = number;\n//# sourceMappingURL=index.d.ts.map';
   const produced = await archive({

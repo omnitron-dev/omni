@@ -8,6 +8,7 @@ import { readLocalGit } from '../release/workspace-source.js';
 import { isSafeRelativePath, MAX_PAYLOAD_BYTES, type ConfigFile } from './config-payload.js';
 import { gatewayFiles } from './gateway-lua.js';
 import { readGatewayTree } from './gateway-lua-selection.js';
+import { GatewayReviewRefused } from './existing-containers.js';
 
 const exec = promisify(execFile);
 const fullId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -103,8 +104,15 @@ export async function readGatewayCheckout(root: string, directory: string, sourc
   const index = await readLocalGit(root, [...gitOptions, 'ls-files', '--stage', '-z', '--', prefix]);
   if (index !== next.map(f => f.mode + ' ' + f.oid + ' 0\t' + prefix + '/' + f.path + '\0').join(''))
     throw Error('Gateway index differs from the target commit');
-  if (!isDeepStrictEqual(live, target))
-    throw Error('Gateway checkout files or modes differ from the target commit');
+  if (!isDeepStrictEqual(live, target)) {
+    // Git can report a clean checkout even if umask changed 0644 to 0600.
+    // Only these fixed diagnostics may cross the checkout review boundary.
+    const modesOnly = live.length === target.length && live.every(({ path, content }, position) =>
+      path === target[position]?.path && content === target[position]?.content);
+    throw new GatewayReviewRefused(modesOnly
+      ? 'Gateway checkout files or modes differ from the target commit: check physical file permissions (0644 or 0755) and umask'
+      : 'Gateway checkout files or modes differ from the target commit');
+  }
   await checkHead();
   return { source, target };
 }

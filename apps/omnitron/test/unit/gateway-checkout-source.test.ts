@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { readGatewayCheckout } from '../../src/infrastructure/gateway-checkout-source.js';
 import { gatewayDelta } from '../../src/infrastructure/gateway-lua.js';
+import { GatewayReviewRefused } from '../../src/infrastructure/existing-containers.js';
 import * as gateway from '../../src/infrastructure/gateway-lua-selection.js';
 
 const roots: string[] = [];
@@ -97,6 +98,18 @@ it('requires distinct commit IDs and a physical directory under the registered G
   await expect(readGatewayCheckout(root, join(alias, 'nginx'), a, b)).rejects.toThrow(/directory/);
   fs.chmodSync(dirname(directory), 0o777);
   await expect(readGatewayCheckout(root, directory, a, b)).rejects.toThrow(/directory/);
+});
+
+it('reports restrictive checkout permissions even when Git sees a clean file', async () => {
+  const { git, file, read } = fixture();
+  fs.chmodSync(file, 0o600);
+  expect(git('status', '--porcelain')).toBe('');
+  const refusal = read();
+  await expect(refusal).rejects.toBeInstanceOf(GatewayReviewRefused);
+  await expect(refusal).rejects.toThrow(/permissions .*umask/);
+  expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+  fs.chmodSync(file, 0o644);
+  await expect(read()).resolves.toHaveProperty('target');
 });
 
 it('checks staged entries independently of the mounted bytes', async () => {

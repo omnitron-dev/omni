@@ -5,6 +5,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { Netron } from '../../src/netron/netron.js';
 import { RemotePeer } from '../../src/netron/remote-peer.js';
+import { NetronReadableStream } from '../../src/netron/streams/readable-stream.js';
 import { Definition } from '../../src/netron/definition.js';
 import { Service, Public } from '../../src/decorators/index.js';
 import { createLogger } from '../utils/test-logger.js';
@@ -17,6 +18,7 @@ import {
   TYPE_STREAM_ERROR,
   TYPE_STREAM_CLOSE,
   createPacket,
+  createStreamPacket,
   decodePacket,
 } from '../../src/netron/packet/index.js';
 
@@ -443,6 +445,40 @@ describe('RemotePeer - Comprehensive Tests', () => {
       await remotePeer.handlePacket(packet);
 
       expect(remotePeer.readableStreams.has(123)).toBe(true);
+    });
+
+    it('WIRE-10 refuses a new stream at capacity and keeps existing streams usable if the reply fails', async () => {
+      // Live streams keep this boundary test independent of inactivity timers.
+      for (let id = 1; id <= 1000; id++) {
+        await remotePeer.handlePacket(createStreamPacket(id, id, 0, false, true, 'first'));
+      }
+      expect(remotePeer.readableStreams.size).toBe(1000);
+      const existing = remotePeer.readableStreams.get(1)!;
+      const opened = vi.fn();
+      remotePeer.once('stream', opened);
+      mockSocket.send.mockImplementationOnce((_data: Buffer, _options: unknown, done: (err: Error) => void) => {
+        done(new Error('Transport closed'));
+      });
+
+      const create = vi.spyOn(NetronReadableStream, 'create');
+      try {
+        const extra = createStreamPacket(1001, 1001, 0, false, true, 'extra');
+        await expect(remotePeer.handlePacket(extra)).resolves.toBeUndefined();
+        expect(create).not.toHaveBeenCalled();
+      } finally {
+        create.mockRestore();
+      }
+      expect(opened).not.toHaveBeenCalled();
+      expect(remotePeer.readableStreams.size).toBe(1000);
+      expect(remotePeer.readableStreams.has(1001)).toBe(false);
+      expect(mockSocket.send).toHaveBeenCalledTimes(1);
+      const reply = decodePacket(mockSocket.send.mock.calls[0][0]);
+      expect(reply.getType()).toBe(TYPE_STREAM_CLOSE);
+      expect(reply.data).toEqual({ streamId: 1001, reason: 'stream-limit-reached' });
+
+      await remotePeer.handlePacket(createStreamPacket(1002, 1, 1, true, true, 'last'));
+      expect(await existing.toArray()).toEqual(['first', 'last']);
+      expect(mockSocket.send).toHaveBeenCalledTimes(1);
     });
 
     it('should handle STREAM_ERROR packet', async () => {

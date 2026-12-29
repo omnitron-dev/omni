@@ -91,6 +91,39 @@ describe('WIRE-2 ordered completion', () => {
     expect(peer.readableStreams.size).toBe(0);
   });
 
+  it.each([false, true])('bounds the first missing frame despite later traffic (live=%s)', async isLive => {
+    vi.useFakeTimers();
+    const { peer } = endpoint();
+    const input = new NetronReadableStream({ peer, streamId: 7, isLive });
+    const failed = new Promise<Error>(resolve => input.once('error', resolve));
+    input.onPacket(chunk(0, 'a'));
+    input.onPacket(chunk(2, 'c'));
+    await vi.advanceTimersByTimeAsync(800);
+    input.onPacket(chunk(3, 'd'));
+    await vi.advanceTimersByTimeAsync(201);
+    expect(input.destroyed).toBe(true);
+    expect((await failed).message).toContain('inactive');
+    expect(input.isComplete).toBe(false);
+    expect(peer.readableStreams.size).toBe(0);
+  });
+
+  it('tracks missing frames independently of a paused live reader and clears the deadline on catch-up', async () => {
+    vi.useFakeTimers();
+    const { peer } = endpoint();
+    const input = new NetronReadableStream({ peer, streamId: 7, highWaterMark: 1, isLive: true });
+    input.onPacket(chunk(0, 'a'));
+    input.onPacket(chunk(3, 'd'));
+    await vi.advanceTimersByTimeAsync(800);
+    input.onPacket(chunk(1, 'b'));
+    await vi.advanceTimersByTimeAsync(800);
+    input.onPacket(chunk(2, 'c'));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(input.destroyed).toBe(false);
+    input.onPacket(chunk(4, null, true));
+    expect(await input.toArray()).toEqual(['a', 'b', 'c', 'd']);
+    expect(peer.readableStreams.size).toBe(0);
+  });
+
   it('does not time out a complete transfer while its reader is paused', async () => {
     vi.useFakeTimers();
     const { peer } = endpoint();

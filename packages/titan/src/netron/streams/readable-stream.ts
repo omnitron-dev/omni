@@ -65,6 +65,8 @@ export class NetronReadableStream extends Readable {
   private bufferedBytes = 0;
   private lastIndex?: number;
   private highestIndex = -1;
+  // The network can be ahead of a reader paused at its high-water mark.
+  private firstMissing = 0;
   private blocked = false;
   private draining = false;
 
@@ -173,15 +175,25 @@ export class NetronReadableStream extends Readable {
       return;
     }
 
+    const hadGap = this.firstMissing <= this.highestIndex;
     this.highestIndex = Math.max(this.highestIndex, index);
     if (last) this.lastIndex = index;
     this.buffer.set(index, { data: packet.data, bytes });
     this.bufferedBytes += bytes;
-    // A slow consumer must not cause a network timeout after every frame
-    // arrived. Distinct indexes are confined to [expectedIndex, lastIndex].
-    if (this.lastIndex !== undefined && this.buffer.size === this.lastIndex - this.expectedIndex + 1) {
-      clearTimeout(this.timeout);
-    } else {
+    // Start a deadline on the first gap. Only filling the missing frame may
+    // renew it. Each buffered index is crossed at most once, before delivery.
+    const advanced = index === this.firstMissing;
+    if (advanced) {
+      this.firstMissing++;
+      while (this.firstMissing <= this.highestIndex && this.buffer.has(this.firstMissing)) this.firstMissing++;
+    }
+    const contiguous = this.firstMissing > this.highestIndex;
+    if (contiguous && (this.isLive || this.lastIndex !== undefined)) {
+      if (this.timeout) {
+        clearTimeout(this.timeout);
+        this.timeout = undefined;
+      }
+    } else if (advanced || !hadGap) {
       this.resetTimeout();
     }
     this.drainPackets();
@@ -217,16 +229,8 @@ export class NetronReadableStream extends Readable {
     this.drainPackets();
   }
 
-  /**
-   * Resets the stream's inactivity timeout.
-   * This method implements automatic stream cleanup for non-live streams
-   * that have been inactive for too long.
-   *
-   * @returns {void}
-   */
+  /** Bound inactivity on finite streams and unresolved gaps on any stream. */
   private resetTimeout(): void {
-    if (this.isLive && this.lastIndex === undefined) return;
-
     if (this.timeout) clearTimeout(this.timeout);
 
     // Use stream timeout from Netron options (defaults to 60 seconds)

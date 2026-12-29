@@ -472,8 +472,9 @@ export interface INetronOptions {
   allowServiceEvents?: boolean;
 
   /**
-   * Stream inactivity timeout in milliseconds.
-   * Streams that are inactive for this duration will be closed.
+   * Stream inactivity and missing-frame timeout in milliseconds.
+   * Live streams can idle indefinitely while contiguous. Later frames
+   * cannot extend the deadline for a missing frame.
    * Defaults to 60000ms (60 seconds) if not specified.
    */
   streamTimeout?: number;

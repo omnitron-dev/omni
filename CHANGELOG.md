@@ -40,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Netron applies `streamTimeout` to a missing frame even when later packets arrive. Live streams can still idle indefinitely when all packets have arrived in order.
 - The development launcher removes temporary compiled entry points it owns when a child exits. The watcher ignores these transient files.
 - SDK reattestation reports the condition that prevented acceptance, including an expired observation or a mismatched runtime build.
 - The packed knowledge base resolves source map paths when pnpm hoists a bundled dependency. Xec still rejects missing sources.

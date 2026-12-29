@@ -48,6 +48,11 @@ async function fixture(t) {
       await fs.writeFile(path.join(graph, 'lib.js'), 'abcd');
       await fs.link(path.join(graph, 'lib.js'), path.join(graph, 'binary'));
       await fs.symlink('../apps/cli', path.join(graph, 'cli'));
+      if (options.binTarget) {
+        await fs.mkdir(path.join(graph, '.bin'));
+        await fs.symlink(options.binTarget, path.join(graph, '.bin/cli'));
+      }
+      if (options.redirectDist) await fs.symlink(base, path.join(cwd, 'apps/cli/dist'));
       await fs.writeFile(path.join(graph, '.pnpm-workspace-state-v1.json'), cwd);
       await fs.mkdir(path.join(cwd, 'apps/cli/node_modules'));
       await fs.writeFile(path.join(cwd, 'apps/cli/node_modules/native'), 'native');
@@ -82,6 +87,47 @@ test('new sources get only previously sealed dependencies, including private pac
   });
   assert.equal(f.installs, 1);
   assert.ok(f.events.some(x => x.includes('Reusing verified locked dependencies')));
+});
+
+async function cliFixture(t) {
+  const f = await fixture(t);
+  f.files['apps/cli/package.json'] = json({ name: 'cli', bin: { cli: './dist/cli.js' } });
+  f.binTarget = '../../apps/cli/dist/cli.js';
+  return f;
+}
+
+test('a declared workspace bin can point to a clean checkout’s still missing dist on every hit', supported, async t => {
+  const f = await cliFixture(t);
+  for (const revision of ['first', 'second']) {
+    await f.prepare(async (cwd, graph) => {
+      const link = path.join(graph, '.bin/cli');
+      const dist = path.join(cwd, 'apps/cli/dist');
+      assert.equal(await fs.readlink(link), f.binTarget);
+      await missing(dist);
+      await assert.rejects(fs.stat(link), { code: 'ENOENT' });
+      await fs.mkdir(dist);
+      await fs.writeFile(path.join(dist, 'cli.js'), revision, { mode: 0o755 });
+      assert.equal(await fs.readFile(link, 'utf8'), revision);
+    });
+  }
+  assert.equal(f.installs, 1);
+  assert.ok(f.events.some(x => x.includes('Reusing verified locked dependencies')));
+});
+
+test('a workspace bin declaration cannot authorize another missing target', supported, async t => {
+  const f = await cliFixture(t);
+  f.binTarget = '../../apps/cli/dist/other.js';
+  await f.prepare();
+  await f.prepare();
+  assert.equal(f.installs, 2);
+});
+
+test('a missing workspace bin cannot traverse an intermediate symlink', supported, async t => {
+  const f = await cliFixture(t);
+  f.redirectDist = true;
+  await f.prepare();
+  await f.prepare();
+  assert.equal(f.installs, 2);
 });
 
 test('any lockfile, manifest, policy, patch, tool, environment or config change invalidates the slot', supported, async t => {

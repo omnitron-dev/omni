@@ -37,7 +37,7 @@ async function bytes(file, stat, signal) {
 async function inputs(source, env, command, signal) {
   const list = (await command('git', ['ls-files', '-z', '--', ...config])).split('\0').filter(Boolean).sort();
   if (!['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml'].every(name => list.includes(name))) return;
-  const files = [], roots = [];
+  const files = [], roots = [], executables = new Map();
   let manager;
   for (const name of list) {
     signal.throwIfAborted();
@@ -50,7 +50,17 @@ async function inputs(source, env, command, signal) {
       if (name === 'package.json') manager = pkg.packageManager;
       if (['preinstall', 'install', 'postinstall', 'preprepare', 'prepare', 'postprepare', 'pnpm:devPreinstall']
         .some(item => pkg.scripts?.[item])) return;
-      roots.push(path.dirname(name));
+      const root = path.dirname(name);
+      roots.push(root);
+      const bins = typeof pkg.bin === 'string' && pkg.name ? { [path.basename(pkg.name)]: pkg.bin } : pkg.bin;
+      for (const [bin, rel] of Object.entries(bins ?? {})) {
+        if (!bin || path.basename(bin) !== bin || typeof rel !== 'string' || path.isAbsolute(rel)) continue;
+        const file = path.resolve(source, root, rel);
+        if (!inside(path.join(source, root, 'dist'), file)) continue;
+        const targets = executables.get(bin) ?? new Set();
+        targets.add(file);
+        executables.set(bin, targets);
+      }
     }
     if (name === 'pnpm-workspace.yaml' && (!/^nodeLinker:\s*hoisted\s*$/m.test(data) ||
         /^(?:pnpmfile|globalPnpmfile|injectWorkspacePackages|virtualStoreDir|modulesDir|configDependencies):/m.test(data))) return;
@@ -85,7 +95,7 @@ async function inputs(source, env, command, signal) {
   }
   // Never persist the environment or registry configuration.
   const environment = Object.keys(env).sort().map(name => [name, env[name]]);
-  return { key: fingerprint(JSON.stringify([source, versions, tools, environment, files])), roots: roots.sort() };
+  return { key: fingerprint(JSON.stringify([source, versions, tools, environment, files])), roots: roots.sort(), executables };
 }
 
 async function settle(batch, fn) {
@@ -95,9 +105,26 @@ async function settle(batch, fn) {
   return results.map(result => result.value);
 }
 
+// Hoisted pnpm creates workspace .bin links before Turbo produces dist.
+// Only a declared executable may still be absent. Never follow a missing
+// leaf through a symlink or allow a noncanonical detour out of the checkout.
+async function missingWorkspaceBinary(source, file, target, dest, executables) {
+  const binDir = path.dirname(file);
+  if (path.basename(binDir) !== '.bin' || path.basename(path.dirname(binDir)) !== 'node_modules' ||
+      target !== path.relative(binDir, dest) || !executables.get(path.basename(file))?.has(dest)) return false;
+  let dir = source;
+  for (const part of path.relative(source, dest).split(path.sep)) {
+    dir = path.join(dir, part);
+    const stat = await inspect(dir);
+    if (!stat) return true;
+    if (!stat.isDirectory()) return false;
+  }
+  return false;
+}
+
 // The receipt is for the graph *before* Turbo runs. Never bless post-build
 // changes. Check every file, mode, link and name before executing a hit.
-async function seal(source, roots, signal) {
+async function seal(source, roots, signal, executables) {
   const graph = hash(), metadata = [], links = new Map();
   const pending = roots.map(dir => path.join(dir, 'node_modules'));
   const device = (await inspect(source)).dev;
@@ -108,8 +135,14 @@ async function seal(source, roots, signal) {
     metadata.push([file, stamp(stat)]);
     if (stat.isSymbolicLink()) {
       const target = await fs.readlink(file);
-      if (!inside(source, path.resolve(path.dirname(file), target)) || !inside(source, await fs.realpath(file)))
-        throw Error('External dependency link');
+      const dest = path.resolve(path.dirname(file), target);
+      if (!inside(source, dest)) throw Error('External dependency link');
+      const physical = await fs.realpath(file).catch(missing);
+      if (physical) {
+        if (!inside(source, physical)) throw Error('External dependency link');
+      } else if (!await missingWorkspaceBinary(source, file, target, dest, executables)) {
+        throw Error('Undeclared missing dependency link');
+      }
       row.push(target);
     } else if (stat.isDirectory()) {
       return { row, children: (await fs.readdir(file)).sort().map(child => path.join(name, child)) };
@@ -183,7 +216,7 @@ async function attach(source, previous, receipt, input, signal) {
       await fs.rename(dir, target);
       moved.push([dir, target]);
     }
-    if (receipt.digest !== await seal(source, receipt.indices.map(i => input.roots[i]), signal))
+    if (receipt.digest !== await seal(source, receipt.indices.map(i => input.roots[i]), signal, input.executables))
       throw Error('Dependency snapshot changed');
     return true;
   } catch {
@@ -204,7 +237,7 @@ async function capture(source, input, signal) {
     indices.push(i);
   }
   if (!indices.includes(0)) return;
-  const digest = await seal(source, indices.map(i => input.roots[i]), signal);
+  const digest = await seal(source, indices.map(i => input.roots[i]), signal, input.executables);
   return { key: input.key, indices, digest };
 }
 
@@ -250,9 +283,16 @@ export async function withLocalDependencies({ base, stage, env, command, signal,
       await install(source);
       if (input) {
         try { receipt = await runBuildPhase(base, 'build', signal, execution => capture(source, input, execution)); }
-        catch { signal.throwIfAborted(); }
+        catch (error) {
+          signal.throwIfAborted();
+          const details = ['External dependency link', 'External dependency hard link', 'Foreign dependency entry',
+            'Undeclared missing dependency link', 'Dependency changed during inspection', 'Unsupported dependency entry'];
+          progress('Dependency verification declined: ' + (details.includes(error.message) ? error.message : 'unconfirmed file'));
+        }
       }
-      if (!receipt) progress('This dependency layout requires a fresh install on the next revision');
+      if (!receipt) progress('This dependency layout requires a fresh install on the next revision' +
+        (input ? ' (unconfirmed tree)' : ' (unconfirmed install inputs)'));
+      else progress('Verified the frozen dependency tree for reuse');
     }
     const original = path.join(source, 'node_modules', stateFile);
     const pristine = receipt && (await inspect(original))?.isFile() ? path.join(stage, 'workspace-state') : null;

@@ -14,6 +14,7 @@ const source = (name: string) => tsImport(name, import.meta.url);
 const { verifyRuntimeArtifact } = await source('../../src/shared/runtime-artifact.ts') as typeof import('../../src/shared/runtime-artifact.js');
 const { parsePairPlan } = await source('../../src/commands/systemd-pair-plan.ts') as typeof import('../../src/commands/systemd-pair-plan.js');
 const { supervisedApply, transitionArgv } = await source('../../src/services/fleet-transition-argv.ts') as typeof import('../../src/services/fleet-transition-argv.js');
+const { fleetTransitionTiming } = await source('../../src/shared/fleet-transition-timing.ts') as typeof import('../../src/shared/fleet-transition-timing.js');
 const { observeTransitionSite, assertChangedSite, assertHotHandoff, receiptSummary, nativeEffects, assertNativeReturn,
   observeRefusal, automaticReturnEvidence } =
   await source('./transition-evidence.ts') as typeof import('./transition-evidence.js');
@@ -230,8 +231,8 @@ const exercise = async () => {
       if (direct && operation === 'apply') {
         mark(prefix + '-supervised-apply');
         const result = await $.execute({
-          command: '/usr/bin/sudo', shell: false, adapter: 'local', timeout: 1_500_000, nothrow: true,
-          args: ['-n', '--', ...supervisedApply(installed, 1_500_000)],
+          command: '/usr/bin/sudo', shell: false, adapter: 'local', timeout: fleetTransitionTiming.operator, nothrow: true,
+          args: ['-n', '--', ...supervisedApply(installed, fleetTransitionTiming.operator)],
         });
         // service system-transition exits 1 after a successful automatic
         // return. Only observe can distinguish that from an operator error.
@@ -243,7 +244,7 @@ const exercise = async () => {
       assert.equal(argv[0], '/usr/bin/env');
       mark(prefix + '-' + operation);
       return $.execute({
-        command: '/usr/bin/sudo', shell: false, adapter: 'local', timeout: 1_500_000, nothrow: true,
+        command: '/usr/bin/sudo', shell: false, adapter: 'local', timeout: fleetTransitionTiming.operator, nothrow: true,
         args: ['-n', '--', ...argv],
       });
     };

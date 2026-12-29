@@ -38,7 +38,9 @@ jobs:
       matrix:
         exercise: ${{ fromJSON(inputs.forward && '["systemd","forward"]' || '["systemd"]') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    # The direct job performs two independent transactions on one disposable
+    # machine. Keep the first return in the same journal chain as the upgrade.
+    timeout-minutes: ${{ inputs.direct_builds != '' && 95 || 55 }}
     env:
       OPERATOR: ${{ inputs.operator }}
       QUALIFICATION: ${{ inputs.qualification }}

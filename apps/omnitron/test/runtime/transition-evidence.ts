@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fleetTransitionTiming } from '../../src/shared/fleet-transition-timing.js';
 import type { IStackInfo } from '../../src/shared/dto/project.js';
 import type { RuntimeUpdateReceipt, SystemPairProject } from '../../src/shared/dto/runtime-update.js';
 import { HostRecoveryPending, inventory } from '../../../../.xec/host-update/inventory.js';
@@ -159,7 +160,7 @@ export function refusalSample(info: IStackInfo, review: string) {
 export async function observeRefusal(site: Cli & { receipt(): Promise<string> }, review: string,
   read: () => Promise<SiteReading>, finished: () => boolean) {
   const samples: ReturnType<typeof refusalSample>[] = [];
-  const deadline = performance.now() + 1_500_000;
+  const deadline = performance.now() + fleetTransitionTiming.operator;
   while (!finished() && performance.now() < deadline) {
     await delay(samples.length ? 1500 : 1000);
     const record = await site.receipt().catch(() => null);

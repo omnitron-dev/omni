@@ -545,10 +545,19 @@ export class DiscoveryService implements IDiscoveryService, ILifecycle {
    */
   private async setupPubSub(): Promise<void> {
     // Clone Redis connection for subscriber
-    this.subscriber = this.redis.duplicate();
+    const subscriber = this.redis.duplicate();
+    this.subscriber = subscriber;
 
-    // Subscribe to discovery channel
-    await this.subscriber.subscribe(this.options.pubSubChannel);
+    try {
+      await subscriber.subscribe(this.options.pubSubChannel);
+    } catch (error) {
+      // A concurrent stop may already own cleanup of this subscription.
+      if (this.subscriber === subscriber) {
+        this.subscriber = undefined;
+        subscriber.disconnect();
+      }
+      throw error;
+    }
     if (this.stopped) return;
 
     // Store message handler reference for proper cleanup
@@ -569,7 +578,7 @@ export class DiscoveryService implements IDiscoveryService, ILifecycle {
     };
 
     // Attach message handler
-    this.subscriber.on('message', this.messageHandler);
+    subscriber.on('message', this.messageHandler);
 
     this.logger.debug('PubSub setup completed');
   }
@@ -578,17 +587,18 @@ export class DiscoveryService implements IDiscoveryService, ILifecycle {
    * Unsubscribe from Redis PubSub events
    */
   private async unsubscribeFromEvents(): Promise<void> {
-    if (this.subscriber) {
-      // Remove message handler before disconnecting
+    const subscriber = this.subscriber;
+    if (!subscriber) return;
+    this.subscriber = undefined;
+    try {
       if (this.messageHandler) {
-        this.subscriber.off('message', this.messageHandler);
+        subscriber.off('message', this.messageHandler);
         this.messageHandler = undefined;
       }
-
-      await this.subscriber.unsubscribe(this.options.pubSubChannel);
-      this.subscriber.disconnect();
-      this.subscriber = undefined;
+      await subscriber.unsubscribe(this.options.pubSubChannel);
       this.logger.debug('Unsubscribed from PubSub events');
+    } finally {
+      subscriber.disconnect();
     }
   }
 

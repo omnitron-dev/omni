@@ -1,8 +1,11 @@
 import type { Redis } from 'ioredis';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Container } from '@omnitron-dev/titan/nexus';
+import { createNullLogger, LOGGER_TOKEN } from '@omnitron-dev/titan/module/logger';
+import { REDIS_MANAGER } from '@omnitron-dev/titan-redis';
+import { DiscoveryModule } from '../src/discovery.module.js';
 import { DiscoveryService } from '../src/discovery.service.js';
-import type { DiscoveryEvent } from '../src/types.js';
-import { createMockLogger } from './test-utils.js';
+import { DISCOVERY_SERVICE_TOKEN, REDIS_TOKEN, type DiscoveryEvent } from '../src/types.js';
 
 function setup() {
   const events: DiscoveryEvent[] = [];
@@ -17,7 +20,7 @@ function setup() {
     publish: vi.fn(async (_channel: string, payload: string) => events.push(JSON.parse(payload))),
     pipeline: vi.fn(() => pipeline),
   };
-  const create = () => new DiscoveryService(redis as unknown as Redis, createMockLogger(), {
+  const create = () => new DiscoveryService(redis as unknown as Redis, createNullLogger(), {
     pubSubEnabled: true, heartbeatInterval: 10, retryDelay: 100,
   });
   return { create, service: create(), events, redis, subscriber, pipeline };
@@ -149,5 +152,49 @@ describe('Discovery heartbeat lifetime', () => {
     expect(subscriber.disconnect).toHaveBeenCalledOnce();
     expect(redis.eval).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('releases a failed subscriber before a retry and disconnects even when unsubscribe fails', async () => {
+    const { service, subscriber, redis } = setup();
+    const first = { ...subscriber, subscribe: vi.fn().mockRejectedValue(Error('subscribe failed')), disconnect: vi.fn() };
+    redis.duplicate.mockReturnValueOnce(first);
+    await expect(service.onStart()).rejects.toThrow('subscribe failed');
+    expect(first.disconnect).toHaveBeenCalledOnce();
+    await service.onStart();
+    const pending = Promise.withResolvers<number>();
+    subscriber.unsubscribe.mockReturnValueOnce(pending.promise);
+    const stopping = Promise.all([service.onStop(), service.onDestroy()]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(subscriber.unsubscribe).toHaveBeenCalledOnce();
+    pending.reject(Error('unsubscribe failed'));
+    await stopping;
+    expect(subscriber.disconnect).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('DiscoveryModule Redis ownership', () => {
+  it.each(['standalone', 'borrowed'] as const)('retires only a client created by the module (%s)', async mode => {
+    const container = new Container();
+    const borrowed = { disconnect: vi.fn() };
+    container.register(LOGGER_TOKEN, { useValue: createNullLogger() });
+    container.register(REDIS_MANAGER, { useValue: { getInternalClient: () => borrowed } as never });
+    const module = DiscoveryModule.forRoot({
+      clientMode: true, enableNetronIntegration: false,
+      ...(mode === 'standalone' ? { redisOptions: { lazyConnect: true } } : {}),
+    });
+    for (const provider of module.providers ?? []) {
+      if (!Array.isArray(provider)) throw new Error('Expected discovery token and provider');
+      container.register(provider[0], provider[1]);
+    }
+    const client = container.resolve(REDIS_TOKEN);
+    const disconnect = vi.spyOn(client, 'disconnect');
+    const service = container.resolve(DISCOVERY_SERVICE_TOKEN);
+    await service.onStart();
+    await service.onStop();
+    await container.destroyInstances();
+    await container.dispose();
+    expect(disconnect).toHaveBeenCalledTimes(mode === 'standalone' ? 1 : 0);
+    expect(borrowed.disconnect).not.toHaveBeenCalled();
   });
 });

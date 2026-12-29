@@ -14,6 +14,7 @@
 import type { Redis } from 'ioredis';
 import { Injectable } from '@omnitron-dev/titan/decorators';
 import { Inject, Optional } from '@omnitron-dev/titan/decorators';
+import { PeriodicProbe, withTimeout } from '@omnitron-dev/titan/utils';
 import type { ILogger } from '@omnitron-dev/titan/types';
 import { LOGGER_SERVICE_TOKEN } from '@omnitron-dev/titan/module/logger';
 import type { ILoggerModule } from '@omnitron-dev/titan/module/logger';
@@ -148,8 +149,11 @@ export interface NotificationWorkerOptions {
 export class NotificationWorkerService {
   private redis!: Redis;
   private active = false;
+  private starting?: Promise<void>;
+  private stopping?: Promise<void>;
   private loopPromise: Promise<void> | null = null;
-  private autoclaimTimer: ReturnType<typeof setInterval> | null = null;
+  private autoclaimProbe?: PeriodicProbe;
+  private sweep?: Promise<void>;
 
   private streamKey!: string;
   private groupName!: string;
@@ -183,6 +187,11 @@ export class NotificationWorkerService {
    * @param options - Worker configuration overrides
    */
   async start(redis: Redis, startOptions: NotificationWorkerOptions = {}): Promise<void> {
+    if (this.stopping) throw new Error('NotificationWorkerService is stopping');
+    if (this.starting) {
+      await this.starting;
+      return;
+    }
     if (this.active) {
       this.logger.warn('NotificationWorkerService is already running');
       return;
@@ -208,22 +217,38 @@ export class NotificationWorkerService {
     this.consumerIdleMs = options.consumerIdleMs ?? DEFAULT_CONSUMER_IDLE_MS;
     this.autoclaimIntervalMs = options.autoclaimIntervalMs ?? DEFAULT_AUTOCLAIM_INTERVAL_MS;
 
+    try {
+      this.starting = this.startLoop();
+      await this.starting;
+    } catch (error) {
+      this.active = false;
+      this.autoclaimProbe?.stop();
+      throw error;
+    } finally {
+      this.starting = undefined;
+    }
+  }
+
+  private async startLoop(): Promise<void> {
     // Ensure consumer group exists (MKSTREAM creates the stream if absent)
     await this.ensureConsumerGroup();
+    if (!this.active) return;
 
     // Recover dead consumer messages on startup
     await this.runAutoclaim();
+    if (!this.active) return;
 
-    // Start periodic autoclaim
-    this.autoclaimTimer = setInterval(() => {
-      this.runAutoclaim()
-        // Sequential, not parallel: the trim reads the group's oldest pending
-        // id, and an autoclaim in flight is exactly what changes it.
-        .then(() => this.runJanitor())
-        .catch((err) => {
-          this.logger.error({ err }, 'XAUTOCLAIM periodic check failed');
-        });
-    }, this.autoclaimIntervalMs);
+    // A trim relies on the oldest pending ID. Keep the claim and the janitor
+    // in a single round, including when the round lasts longer than a tick.
+    this.autoclaimProbe = new PeriodicProbe({
+      intervalMs: this.autoclaimIntervalMs,
+      task: () => {
+        this.sweep = this.runAutoclaim().then(() => this.active ? this.runJanitor() : undefined);
+        return this.sweep;
+      },
+      onError: err => this.logger.error({ err }, 'XAUTOCLAIM periodic check failed'),
+    });
+    this.autoclaimProbe.start();
 
     // Start the main consume loop
     this.loopPromise = this.consumeLoop();
@@ -239,25 +264,31 @@ export class NotificationWorkerService {
   }
 
   /**
-   * Gracefully stop the worker.
+   * Stop taking messages and drain admitted work. A timeout rejects stop()
+   * and keeps start() unavailable until the pending Redis calls finish.
    */
-  async stop(): Promise<void> {
-    if (!this.active) return;
+  stop(): Promise<void> {
+    if (this.stopping) return this.stopping;
+    if (!this.active) return Promise.resolve();
 
     this.active = false;
+    this.autoclaimProbe?.stop();
+    this.autoclaimProbe = undefined;
 
-    if (this.autoclaimTimer) {
-      clearInterval(this.autoclaimTimer);
-      this.autoclaimTimer = null;
-    }
-
-    // Wait for the consume loop to exit (it checks `this.active` each iteration)
-    if (this.loopPromise) {
-      await Promise.race([this.loopPromise, delayMs(10_000)]);
+    // The caller owns Redis. A timeout cannot cancel a blocking read, so
+    // keep the old client and group fenced until all work actually settles.
+    const drained = Promise.allSettled([this.starting, this.sweep, this.loopPromise]).then(() => {
       this.loopPromise = null;
-    }
+      this.sweep = undefined;
+      this.stopping = undefined;
+      this.logger.info('NotificationWorkerService stopped');
+    });
+    this.stopping = withTimeout(drained, 10_000, 'NotificationWorkerService stop timed out');
+    return this.stopping;
+  }
 
-    this.logger.info('NotificationWorkerService stopped');
+  onDestroy(): Promise<void> {
+    return this.stop();
   }
 
   // ---------------------------------------------------------------------------
@@ -296,6 +327,8 @@ export class NotificationWorkerService {
           '>'
         )) as [string, [string, string[]][]][] | null;
 
+        // A late BLOCK result stays pending for recovery by the next consumer.
+        if (!this.active) return;
         if (!entries || entries.length === 0) {
           continue;
         }
@@ -551,6 +584,7 @@ export class NotificationWorkerService {
     } catch (err) {
       this.logger.warn({ err, streamKey: this.streamKey }, 'Stream trim failed');
     }
+    if (this.stopping) return;
     try {
       await this.removeIdleConsumers();
     } catch (err) {
@@ -580,6 +614,7 @@ export class NotificationWorkerService {
     const pending = (await this.redis.xpending(this.streamKey, this.groupName)) as
       | [number, string | null, string | null, unknown]
       | null;
+    if (this.stopping) return;
     const oldestPendingId = Array.isArray(pending) ? pending[1] : null;
     if (typeof oldestPendingId === 'string') {
       const oldestPendingMs = Number(oldestPendingId.split('-')[0]);
@@ -621,6 +656,7 @@ export class NotificationWorkerService {
 
     let removed = 0;
     for (const entry of consumers) {
+      if (this.stopping) return;
       const info = Array.isArray(entry) ? arrayToRecord(entry) : entry;
       const name = String(info['name'] ?? '');
       const pendingCount = Number(info['pending'] ?? 0);
@@ -659,6 +695,7 @@ export class NotificationWorkerService {
           this.readCount
         )) as [string, [string, string[]][], string[]];
 
+        if (!this.active) return;
         const [nextStartId, messages, _deletedIds] = result;
 
         if (messages.length === 0) {

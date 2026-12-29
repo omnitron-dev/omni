@@ -44,6 +44,14 @@ export const DiscoveryModuleToken: Token<DiscoveryModule> = createToken<Discover
 export const NETRON_DISCOVERY_INTEGRATION_TOKEN: Token<NetronDiscoveryIntegration> =
   createToken<NetronDiscoveryIntegration>('NetronDiscoveryIntegration');
 
+// Only a standalone client belongs to this module. Nexus disposes it after
+// the discovery service, including when application startup rolls back.
+class StandaloneDiscoveryRedis extends Redis {
+  onDestroy(): void {
+    this.disconnect();
+  }
+}
+
 /**
  * Discovery Module — DynamicModule pattern.
  *
@@ -91,7 +99,7 @@ export class DiscoveryModule implements IModule {
         ? [
             REDIS_TOKEN,
             {
-              useFactory: () => new Redis(options.redisUrl || options.redisOptions),
+              useFactory: () => new StandaloneDiscoveryRedis(options.redisUrl || options.redisOptions),
             },
           ]
         : [

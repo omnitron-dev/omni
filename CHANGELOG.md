@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The standalone Titan Metrics RPC service requires authentication for storage diagnostics. Operators, service accounts and administrators can flush samples. Only administrators can run cleanup or evict an application. Anonymous scraping remains available.
+- Standalone Netron ACL checks accept `authDefaultDeny`. Set this on Netron itself when using both ACLs and decorated methods. The default remains unchanged.
+- Titan reads service fields marked with `@Public()` without constructing the service during import. Use the decorator for public fields so discovery can enumerate them.
 - Local development builds can reuse verified frozen dependencies across commits. Each build still uses a clean source checkout and freshly stamped runtime.
 - Migration review reports active resource conflicts before application shutdown. Admission checks them again immediately before execution.
 - Prism restores focus after a mobile date or time dialog closes and keeps the background hidden during repeated visits.
@@ -27,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Netron binds token validation to individual sessions even when two devices share a principal. After revoking a session at its source, invalidate the local cache on every serving instance or disable caching for revocable sessions.
+- Nexus separates providers and in-flight requests by registration and scope, preserves cache invalidation during construction and handles cyclic disposal without releasing unrelated callers early.
+- Discovery serializes heartbeat writes and ignores late replies after shutdown or registration changes. Scheduler and Events release retired cron registrations while keeping paused jobs resumable.
 - Published JavaScript source maps include the original source text. Declarations and the Prism map worker no longer reference missing files. Xec checks source maps in the packed archives before release, including when resuming publication.
 - Netron preserves `Retry-After` on structured 429 and 503 refusals before RPC dispatch, rejects mixed responses and waits for missing stream segments before reporting completion.
 - Resetting a token bucket clears only the requested subject in Redis and in memory.

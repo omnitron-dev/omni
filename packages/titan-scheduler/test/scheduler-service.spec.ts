@@ -20,8 +20,8 @@ import type { ISchedulerConfig, ISchedulerLockProvider } from '../src/scheduler.
  * tests. `acquireLock` is atomic (its body has no `await`, so concurrent calls
  * can't interleave): it returns a lock id, or null when the key is held +
  * unexpired. Two SchedulerService instances sharing ONE of these behave like
- * two nodes sharing one Redis. (Cross-process Redis correctness of the real
- * provider is covered by titan-lock's own SET-NX tests.)
+ * two nodes sharing one Redis. See scheduler-redis.spec.ts for two separate
+ * processes using the real Redis lock provider.
  */
 class SharedMemoryLock implements ISchedulerLockProvider {
   private readonly locks = new Map<string, { id: string; expiresAt: number }>();
@@ -147,7 +147,7 @@ describe('Scheduler Service', () => {
       expect(fires.length).toBeGreaterThan(new Set(fires).size);
     });
 
-    it('SC-1-full: two nodes sharing a lock run each fire-window exactly once', async () => {
+    it('SC-1: two schedulers sharing a memory lock run each fire-window once', async () => {
       const lock = new SharedMemoryLock(); // ONE store, shared by both "nodes"
       const distConfig: ISchedulerConfig = {
         ...config,

@@ -59,10 +59,19 @@ test('the Unix-socket suite covers preserved integrations, Titan PostgreSQL spec
     const [, directory, , ...names] = line.split(/\s+/);
     return names.map(name => directory + '/' + name);
   });
-  assert.deepEqual(files.sort(), [...cases, 'apps/omnitron/test/unit/registry-cli-graph.test.ts'].sort());
+  assert.deepEqual(files.sort(), [...cases, 'apps/omnitron/test/unit/registry-cli-graph.test.ts',
+    'packages/titan-scheduler/test/scheduler-redis.spec.ts'].sort());
   assert.match(verify.run, /node --test .*scripts\/ci\/recovery-probe\.test\.js/);
   assert.match(verify.run, /vitest run --maxWorkers=1 --no-cache/);
   assert.match(verify.run, /--reporter=json --outputFile="\$report" "\$@"/);
+});
+
+test('the scheduler uses a staged native Redis instance and cannot pass on a skipped suite', () => {
+  assert.match(stage.run, /download redis-server redis-tools libjemalloc2 liblzf1/);
+  assert.match(stage.run, /redis-server" --version/);
+  assert.match(verify.env.TITAN_TEST_REDIS_BIN, /runner\.temp .*\/pg17\/root\/usr\/bin\/redis-server$/);
+  assert.match(verify.run, /test -x "\$TITAN_TEST_REDIS_BIN"/);
+  assert.match(verify.run, /run_checks packages\/titan-scheduler titan-scheduler-redis test\/scheduler-redis\.spec\.ts/);
 });
 
 test('the report gate rejects missing files and empty, skipped or failed tests even on exit zero', () => {

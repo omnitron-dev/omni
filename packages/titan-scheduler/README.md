@@ -51,7 +51,19 @@ An executor admits at most `maxPendingObservers` unresolved lifecycle callbacks 
 
 Stopping or replacing a schedule withdraws its queued fires and pending retries. A handler that already started can finish and keeps its slot. Explicit `triggerJob` calls are independent of the timer and still respect the executor's concurrency and overlap limits.
 
-Distributed schedules check the active job and timer again after acquiring a fire lock. With `preventOverlap: true`, each timer allows one pending acquisition and skips further ticks while it waits. Other timers can acquire their own locks. A late grant expires on its original TTL, which prevents another node from immediately repeating the same fire. The lock provider must bound its own acquisition time.
+## Distributed cron jobs
+
+Set `distributed: { enabled: true, lockTTL: 30000 }` and pass a shared-store `lockProvider` to `SchedulerModule.forRoot`. For Redis, use `DistributedLockService` from `@omnitron-dev/titan-lock` with the same database and key prefix on every replica. Give each job the same name and schedule on all replicas. Starting without a provider fails. If the provider refuses a lock or cannot reach Redis, that replica skips the fire.
+
+The lock key includes the scheduled instant. The winner retains the lock until its TTL expires, even after its handler returns. Each later slot has a different key. Size the TTL to cover clock skew and delivery delays across replicas. A lost lock, an expired TTL or an interrupted handler prevents a guarantee of exactly-once effects. Manual `triggerJob` calls bypass the distributed lock.
+
+Distributed schedules check the active job and timer again after acquiring a fire lock. With `preventOverlap: true`, each timer allows one pending acquisition and skips further ticks while it waits. Other timers can acquire their own locks. The lock provider must bound its own acquisition time.
+
+To run the integration test from the built workspace, supply the absolute path to a native Redis executable. It starts a disposable server on a private Unix socket with TCP and persistence disabled. Two independent scheduler processes contend for three shared slots, then observe two more slots with Redis offline. Without the executable setting, the local suite skips this test. The packages CI job requires it.
+
+```sh
+TITAN_TEST_REDIS_BIN=/absolute/path/to/redis-server pnpm --dir packages/titan-scheduler exec vitest run --maxWorkers=1 --no-cache test/scheduler-redis.spec.ts
+```
 
 ## Documentation
 

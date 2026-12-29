@@ -287,12 +287,15 @@ jobs:
           # through APT. Browser launch still validates all required libraries.
           pnpm exec playwright install --only-shell chromium
           pnpm run test:browser
-      - name: Check repeated mobile calendar focus in Chromium
+      - name: Check mobile calendar focus and globe interactions in Chromium
         working-directory: packages/prism
+        env:
+          PRISM_CALENDAR_BROWSER: '1'
+          PRISM_MAP_BROWSER: '1'
         run: |
           # The two workspaces can pin different Playwright browser revisions.
           pnpm exec playwright install --only-shell chromium
-          PRISM_CALENDAR_BROWSER=1 pnpm exec vitest run src/components/date-input/date-input-browser.test.ts
+          pnpm exec vitest run --maxWorkers=1 src/components/date-input/date-input-browser.test.ts src/components/map/map-labels-browser.test.ts
 
   workspace-suites:
     name: Workspace tests (${{ matrix.suite }})
@@ -328,7 +331,7 @@ jobs:
       - run: pnpm build
       # Use the existing built runner. Never install a system cluster or
       # expose the fixture binaries to the ordinary workspace suites.
-      - name: Stage a signed PostgreSQL 17 distribution for disposable clusters
+      - name: Stage signed PostgreSQL 17 and Redis binaries for disposable services
         if: matrix.suite == 'packages'
         timeout-minutes: 4
         shell: bash
@@ -347,16 +350,18 @@ jobs:
           test "$fingerprint" = B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
           cat > sources.list <<EOF
           deb [arch=amd64 signed-by=$PWD/pgdg.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main
-          deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu noble main
-          deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu noble-updates main
+          deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu noble main universe
+          deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu noble-updates main universe
           EOF
           apt=(apt-get -o Dir::Etc::SourceList="$PWD/sources.list" -o Dir::Etc::SourceParts=-
             -o Dir::State::Lists="$PWD/lists" -o Dir::State::status="$PWD/status" -o Dir::Cache="$PWD/cache"
             -o Acquire::Retries=3 -o Acquire::Languages=none -o APT::Update::Error-Mode=any)
           "${apt[@]}" update
           "${apt[@]}" download postgresql-17 postgresql-client-17 libpq5 libllvm19
+          "${apt[@]}" download redis-server redis-tools libjemalloc2 liblzf1 libatomic1
           for package in ./*.deb; do dpkg-deb -x "$package" root; done
           export LD_LIBRARY_PATH="$PWD/root/usr/lib/x86_64-linux-gnu"
+          "$PWD/root/usr/bin/redis-server" --version
           pg="$PWD/root/usr/lib/postgresql/17"
           for binary in postgres initdb pg_ctl; do
             version=$("$pg/bin/$binary" --version)
@@ -371,12 +376,13 @@ jobs:
               exit 1
             fi
           done
-      - name: Verify preserved migrations on private PostgreSQL 17 Unix sockets
+      - name: Verify preserved migrations and cross-process scheduling on private Unix sockets
         if: matrix.suite == 'packages'
         timeout-minutes: 6
         shell: bash
         env:
           TITAN_TEST_PG_BIN: ${{ runner.temp }}/pg17/root/usr/lib/postgresql/17/bin
+          TITAN_TEST_REDIS_BIN: ${{ runner.temp }}/pg17/root/usr/bin/redis-server
           LD_LIBRARY_PATH: ${{ runner.temp }}/pg17/root/usr/lib/x86_64-linux-gnu
         run: |
           set -euo pipefail
@@ -395,6 +401,8 @@ jobs:
                 (.assertionResults | length > 0 and all(.[]; .status == "passed")))
             ' "$report"
           }
+          test -x "$TITAN_TEST_REDIS_BIN"
+          run_checks packages/titan-scheduler titan-scheduler-redis test/scheduler-redis.spec.ts
           run_checks packages/titan-database titan-pg17 \
             test/migration/cli-session.postgres.spec.ts \
             test/transaction/independent-retry.postgres.spec.ts

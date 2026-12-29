@@ -46,7 +46,7 @@ function checkSite(directory: string, site: Site, planReview?: string): string {
 function operatorInputs(directory: string, site: Site, returnReview?: string) {
   const operator = verifyOperatorInputs(read(directory, 'operator.json'), site.binding.operatorReview,
     read(directory, 'NATIVE.json'), read(directory, 'system-transition-proof.json'));
-  const recipient = checkDeliveryUnits(site, operator.builds[0].runtime, operator.builds[2].runtime, returnReview);
+  const recipient = checkDeliveryUnits(site, operator.builds[0].runtime, operator.builds.at(-1)!.runtime, returnReview);
   return { operator, recipient };
 }
 

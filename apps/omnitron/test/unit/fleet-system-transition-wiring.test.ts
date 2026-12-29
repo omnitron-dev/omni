@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { METADATA_KEYS } from '@omnitron-dev/titan/decorators';
 import { afterEach, expect, it, vi } from 'vitest';
 import { fleetSystemTransition } from '../../src/commands/fleet-system-transition.js';
+import { fleetSystemPreview } from '../../src/commands/fleet-delivery.js';
+import { previewFixture } from './systemd-preview.fixture.js';
 import { runWithAuth } from '../../src/services/auth-context.js';
 import type { runFleetTransition } from '../../src/services/fleet-system-transition.js';
 import { NodeManagerRpcService } from '../../src/services/node-manager.rpc-service.js';
@@ -13,6 +15,10 @@ const service = vi.hoisted(() => ({ loadTransition: vi.fn(), runFleetTransition:
 const client = vi.hoisted(() => ({ service: vi.fn(), disconnect: vi.fn(), transitionSystemPair: vi.fn() }));
 const connect = vi.hoisted(() => vi.fn(() => client));
 const requireDaemon = vi.hoisted(() => vi.fn(async () => true));
+const preview = vi.hoisted(() => vi.fn());
+vi.mock('../../src/services/fleet-system-preview.js', async original => ({
+  ...await original<typeof import('../../src/services/fleet-system-preview.js')>(), previewRegisteredPair: preview,
+}));
 vi.mock('../../src/commands/output.js', () => output);
 vi.mock('../../src/commands/daemon-required.js', () => ({ requireDaemon }));
 vi.mock('../../src/daemon/daemon-client.js', () => ({ createDaemonClient: connect }));
@@ -62,6 +68,37 @@ function fixture(phase: FleetTransitionReceipt['phase'] = 'accepted', audited = 
   });
   return { principal, validateSession, record, manager, invoke, input, result, dispatch, deployer };
 }
+
+it.each(['healthy', 'different project', 'lost permission'] as const)(
+  'wires both runtime previews to the authenticated fleet service with a bounded deadline (%s)', async fault => {
+    const { principal, validateSession, record, deployer } = fixture();
+    const { scope, data } = previewFixture();
+    const q = { operation: 'preview' as const, inboxId, manifest, review, ...scope };
+    const manager = { meshIdentity: () => 'original' };
+    const rpc = new NodeManagerRpcService(manager as never, { record } as never, undefined, { validateSession });
+    rpc.setRemoteDeployer(deployer as never);
+    const previewSystemPair = vi.fn((request: typeof q) => runWithAuth(principal as never, () => rpc.previewSystemPair(request)));
+    client.service.mockResolvedValue({ previewSystemPair });
+    if (fault === 'different project') data.reports[1]!.project = 'other';
+    if (fault === 'lost permission') validateSession.mockResolvedValue(null);
+    preview.mockResolvedValue(data);
+    await fleetSystemPreview(inboxId, { manifest, review, ...scope });
+    expect(connect).toHaveBeenCalledExactlyOnceWith(undefined, 20 * 60_000);
+    expect(client.service).toHaveBeenCalledExactlyOnceWith('OmnitronNodes');
+    expect(previewSystemPair).toHaveBeenCalledExactlyOnceWith(q);
+    if (fault === 'lost permission') expect(preview).not.toHaveBeenCalled();
+    else expect(preview).toHaveBeenCalledExactlyOnceWith(q, expect.any(Object), deployer);
+    if (fault === 'healthy') {
+      expect(output.emitJson).toHaveBeenCalledExactlyOnceWith(data);
+      expect(output.emitError).not.toHaveBeenCalled();
+    } else {
+      expect(output.emitJson).not.toHaveBeenCalled();
+      expect(output.emitError).toHaveBeenCalledTimes(1);
+      expect(process.exitCode).toBe(1);
+    }
+    expect(client.disconnect).toHaveBeenCalledTimes(1);
+    expect(client.transitionSystemPair).not.toHaveBeenCalled();
+  });
 
 it.each([
   ['prepare', 'prepared', true], ['apply', 'accepted', true], ['recover', 'rolled-back', true],

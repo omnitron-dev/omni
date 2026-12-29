@@ -2,10 +2,42 @@ import { createHash, randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 
 import { parsePairPlan, assertPairPlan, checkApplicationChildren } from '../../src/commands/systemd-pair-plan.js';
-import { systemPairPlanFixture as fixture, systemPairHandoffFixture, systemPairProjectFixture } from './systemd-pair-plan.fixture.js';
+import { directPairFixture, systemPairPlanFixture as fixture, systemPairHandoffFixture, systemPairProjectFixture } from './systemd-pair-plan.fixture.js';
 import type { RuntimeUpdatePlan } from '../../src/shared/dto/runtime-update.js';
 
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+it('binds a direct replacement of the three incumbent roles and refuses a retained backend on return', () => {
+  const { raw, real } = directPairFixture();
+  const binding = parsePairPlan(raw, hash(raw));
+  expect(binding.request).toEqual({ ...raw.pair.restore, target: raw.candidate.runtime });
+  expect(binding.previousBackend).toBeUndefined();
+  assertPairPlan(binding, real);
+  real.configuration = { basis: 'retained-next-start', sha256: real.systemPair!.restartSha256 };
+  expect(() => assertPairPlan(binding, real)).toThrow('retained');
+  delete real.configuration;
+  delete real.systemPair!.direct;
+  expect(() => assertPairPlan(binding, real)).toThrow('direct');
+});
+
+it('refuses mixed and direct evidence even under a newly computed review', () => {
+  const { raw } = directPairFixture();
+  const { pair, host, candidate } = raw;
+  const { runtimes } = pair.stackReviews;
+  for (const changed of [
+    { ownerBaseline: raw.baseline }, { backendQualification: raw.qualification },
+    { host: { ...host, versions: fixture().raw.host.versions } },
+    { pair: { ...pair, fleet: pair.stage } }, { rollout: randomUUID() },
+    { pair: { ...pair, restore: { ...pair.restore, backend: candidate.runtime } } },
+    { candidate: { ...candidate, previous: candidate.commit } },
+    { pair: { ...pair, stackReviews: { ...pair.stackReviews, runtimes: [...runtimes, ...runtimes] } } },
+    { pair: { ...pair, stackReviews: { ...pair.stackReviews, runtimes: [...runtimes].reverse() } } },
+    { pair: { ...pair, stackReviews: { ...pair.stackReviews, runtimes: [{ ...runtimes[0], intent: hash('drift') }, runtimes[1]] } } },
+  ]) {
+    const plan = { ...raw, ...changed };
+    expect(() => parsePairPlan(plan, hash(plan))).toThrow();
+  }
+});
 
 it.each(['ownerCompilers', 'backendCompilers'] as const)('binds %s to the reviewed boot without extending the application set', key => {
   const { raw, real } = fixture();

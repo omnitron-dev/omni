@@ -1600,6 +1600,13 @@ This is a new baseline for inspection. The intervening start remains unverified.
 An aborted plan, rollback, plain stop/start or changed checkout cannot issue this evidence.
 SDK selection, recovery, reconciliation and migration use their original authorization rules.
 
+Once the current owner has an accepted `registrySdk`, use
+[`sdk reattest`](SDK-REATTEST.md) after a fresh application-only stop and
+preserve start of that stack. This command checks the exact project commit
+and records an independent, status-only observation under that same owner.
+Other stacks keep running. Neither the SDK installation nor the original
+local update receipt changes.
+
 Before stopping any consumers, check the exact SDK checkout that the next `sdk dev --no-watch` or reviewed `--start-stopped` will use.
 
 ```sh

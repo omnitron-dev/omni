@@ -20,11 +20,11 @@ import { RuntimeObservationConflict, RuntimeObservationPending, RuntimeObservati
 import { readRuntimeUpdateReceipt, runRuntimeUpdate, runtimeUpdatePlanDigest, type RuntimeUpdateActions } from './runtime-update.js';
 import { assertRetiringOwnerExited, assertRollbackStackScope, reviewRuntimeInfrastructure,
   withServingRollbackAdmission, type RuntimeUpdateCall } from './runtime-update-host.js';
-import { assertSystemPairRestart, createSystemPairAdmission } from './system-pair-admission.js';
+import { assertSystemPairRestart, createSystemPairAdmission, validatePairRevision } from './system-pair-admission.js';
 import { verifyPairPreservation } from './system-pair-handoff.js';
 import { checkPairProjects } from './system-pair-projects.js';
 import { assertNoSystemPairConsole, assertSystemPairStop, assertSystemPairAccount, assertSystemPairMembers,
-  bindSystemPairProjects, observeSystemPair, reviewSystemPairStack, systemPairInventory,
+  bindSystemPairProjects, observeCandidateFailure, observeSystemPair, reviewSystemPairStack, systemPairInventory, type CandidateFailure,
   systemPairCommit, withSystemPairControl } from './system-pair-update-observation.js';
 
 type Direction = 'target' | 'previous';
@@ -78,6 +78,7 @@ function sameIdentity(reviewed: RuntimeUpdateIdentity, current: RuntimeUpdateIde
 function requireReplacement(plan: RuntimeUpdatePlan, current: RuntimeUpdateIdentity, direction: Direction) {
   const target = direction === 'target';
   const { before } = plan;
+  validatePairRevision(plan, current.revision, direction);
   if (current.scope !== 'system' || current.ownerId === before.ownerId || current.ownerLifetime === before.ownerLifetime ||
       current.owner !== (target ? plan.target.artifact : before.owner) || current.guardian !== (target ? plan.target.artifact : before.guardian) ||
       current.backend !== (target ? plan.target.artifact : before.backend) ||
@@ -88,12 +89,13 @@ function requireReplacement(plan: RuntimeUpdatePlan, current: RuntimeUpdateIdent
     throw new RuntimeObservationConflict('Serving roles do not match the reviewed replacement');
 }
 
-/** For retained launches the published controllers always start the target backend.
- * Both directions must therefore select that backend before the pair is stopped. */
+/** A retained handoff keeps C selected on both boots. A direct replacement
+ * uses a private launch on C and returns through the original selector on A. */
 function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
   const { instance: home, target, hostReview, nativeReview, residentReview, native, call } = options;
   const releases = path.join(home, 'runtime/releases');
   const retained = options.previousBackend !== undefined;
+  let refused: CandidateFailure | undefined;
   const projects = options.projects && structuredClone(options.projects);
   const stops = new Map(options.stackReviews.map(review => [review.stack, { ...review }]));
   if (!stops.size || stops.size !== options.stackReviews.length || options.stackReviews.some(review =>
@@ -111,6 +113,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
         binding?.hostReview !== hostReview || binding.nativeReview !== nativeReview || binding.residentReview !== residentReview ||
         !sha.test(binding.restartSha256) || !sha.test(binding.intentSha256) || !sha.test(plan.before.backend) ||
         (plan.before.backend === target) !== retained || (plan.configuration !== undefined) !== retained ||
+        (plan.before.owner === plan.before.backend) !== (binding.direct === true) ||
         plan.consolePublication || plan.consoleReservation || plan.before.console || plan.before.consoleCommit ||
         plan.watches.length || plan.backupOperations.length || plan.stackAdmissionProtocol !== 1 ||
         !isDeepStrictEqual(binding.projects, projects) || !plan.stacks.length ||
@@ -186,7 +189,8 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
     return true;
   };
   const accept = async (plan: RuntimeUpdatePlan, direction: Direction, observation: RuntimeObservation,
-    stage: (value: PairObservationStage) => void): Promise<RuntimeUpdateAcceptance> => {
+    stage: (value: PairObservationStage) => void, checkHealth: (live: RuntimeUpdateIdentity, targets: RuntimeUpdateStack[]) => void
+  ): Promise<RuntimeUpdateAcceptance> => {
     bind(plan);
     const invoke: RuntimeUpdateCall = args => call(args, { timeoutMs: observation.remaining(), signal: observation.signal });
     const { current, status } = await read('verify', invoke, stage);
@@ -197,6 +201,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
     if (!isDeepStrictEqual(inventory.excluded, plan.excluded)) throw new RuntimeObservationConflict('Excluded stack membership changed');
     assertRollbackStackScope(plan, inventory);
     assertSystemPairMembers(current, inventory.targets);
+    checkHealth(current, inventory.targets);
     const stacks: RuntimeUpdateAcceptance['stacks'] = [];
     for (const prior of plan.stacks) {
       const stack = inventory.targets.find(value => value.project === prior.project && value.stack === prior.stack);
@@ -211,7 +216,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
       // For relocated releases the controller verifies the original declarations
       // and the actual installed payload in verifyRestart below. An ordinary
       // preview fingerprints the new absolute installation directory instead.
-      if (plan.configuration && prior.selection.kind === 'release') {
+      if ((plan.configuration || (plan.systemPair?.direct && direction === 'target')) && prior.selection.kind === 'release') {
         stage('release-stop');
         await reviewStop(stack, plan.infrastructure, invoke, false);
       } else {
@@ -288,7 +293,8 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
       }
       const plan = await withSystemPairControl(home, before.backendPid, control => createSystemPairAdmission(control).review({
         protocol: 1, stackAdmissionProtocol: 1, backupOperations: [], instance: home,
-        systemPair: { hostReview, nativeReview, residentReview, restartSha256: '', intentSha256: '', ...(projects && { projects }) },
+        systemPair: { hostReview, nativeReview, residentReview, restartSha256: '', intentSha256: '',
+          ...(before.owner === before.backend && { direct: true as const }), ...(projects && { projects }) },
         before: { ...baseline, console: null, consoleCommit: null }, target: { artifact: target, commit: systemPairCommit(home, target) },
         stacks, infrastructure, excluded: inventory.excluded, watches: [],
       }, reviewed));
@@ -325,6 +331,9 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
       if (!isDeepStrictEqual(observed.excluded, plan.excluded)) throw Error('Excluded stack membership changed before stop');
       assertRollbackStackScope(plan, observed);
       assertSystemPairMembers(current, observed.targets);
+      if (rollback && refused && (!isDeepStrictEqual(current, refused.identity) ||
+          !isDeepStrictEqual(observed.targets, refused.stacks)))
+        throw new RuntimeObservationUnconfirmed('The failed replacement changed before rollback');
       if (forward) {
         for (const [index, stack] of observed.targets.entries()) {
           if (!isDeepStrictEqual(await reviewStack(stack, plan.infrastructure, call, true), plan.stacks[index]))
@@ -397,10 +406,24 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
       await native.start(plan, destination === plan.target ? 'target' : 'previous');
     },
     async accept(plan, direction, inspectOnly) {
+      const monitor = !inspectOnly && direction === 'target' && plan.systemPair?.direct && options.operation === 'apply';
+      let failure: CandidateFailure | undefined;
       const verify = async (observation: RuntimeObservation) => {
         let stage: PairObservationStage = 'binding';
-        try { return await accept(plan, direction, observation, value => { stage = value; }); }
-        catch (error) {
+        const previous = failure;
+        failure = undefined;
+        try {
+          return await accept(plan, direction, observation, value => { stage = value; }, (identity, stacks) => {
+            if (!monitor || (identity.applicationChildren?.length ?? 0) !== (plan.before.applicationChildren?.length ?? 0)) return;
+            failure = observeCandidateFailure(plan.stacks, identity, stacks, performance.now(), previous);
+            if (!failure) return;
+            if (failure.readings < 3 || failure.last - failure.since < 30_000)
+              throw new RuntimeObservationPending('applications', 'Checking replacement health on unchanged generations');
+            observation.remaining();
+            refused = failure;
+            throw new RuntimeObservationConflict('Replacement generations remained unhealthy for at least 30 seconds');
+          });
+        } catch (error) {
           if (error instanceof RuntimeObservationConflict || error instanceof RuntimeObservationPending ||
               error instanceof RuntimeObservationUnconfirmed) throw error;
           const reason = options.operation === 'reconcile' ? observationFailure(stage) : 'Unconfirmed system pair observation';

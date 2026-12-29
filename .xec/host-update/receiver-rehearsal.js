@@ -9,6 +9,18 @@ import release from './linux-fs.json' with { type: 'json' };
 import builds from './system-transition-builds.json' with { type: 'json' };
 
 const reader = builds[2];
+// A direct A -> C rehearsal can have neither endpoint on the reader's
+// revision. Keep the same independently qualified reader even when a pin
+// names the same commit from a different native attempt. Never import the
+// operator or a caller-selected build as the catalog authority.
+export function rehearsalInputs(temp, pins) {
+  const included = pins.some(pin => isDeepStrictEqual(pin, reader));
+  const inputs = pins.map(pin => ({ pin, directory: temp }));
+  const readerDirectory = included ? temp : path.join(temp, 'inventory-reader');
+  if (!included) inputs.push({ pin: reader, directory: readerDirectory });
+  return { inputs, readerDirectory };
+}
+
 const paths = temp => ({
   home: path.join(temp, 'receiver-controller'),
   output: path.join(temp, 'receiver-input'),
@@ -18,9 +30,9 @@ const slot = (home, revision) => path.join(home, 'kernel-catalog', [revision, re
 
 // The current candidate cannot vouch for its own first installation. Use the
 // previously qualified native release as an independent unprivileged reader.
-export async function stageInventory(temp, source, revision, artifact) {
+export async function stageInventory(temp, source, revision, artifact, readerDirectory = temp) {
   const { home, output, linuxFs } = paths(temp);
-  const trusted = path.join(temp, 'omnitron-handoff-' + reader.commit);
+  const trusted = path.join(readerDirectory, 'omnitron-handoff-' + reader.commit);
   await verifyRuntimeArtifact(trusted, reader.runtime);
   const sdk = path.join(home, 'runtime/releases', reader.runtime);
   await fs.mkdir(home, { mode: 0o700 });

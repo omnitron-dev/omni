@@ -1,0 +1,19 @@
+import path from 'node:path';
+import { isDeepStrictEqual as same } from 'node:util';
+import { z } from 'zod';
+
+const component = (key: string) => /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$/.test(key);
+const sha = z.string().regex(/^[a-f0-9]{64}$/), id = z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
+const absolute = z.string().refine(s => s !== '/' && path.resolve(s) === s && !s.includes('\0'));
+const key = z.string().refine(s => s.split('/').length === 2 && s.split('/').every(component));
+export const platformDeployment = z.strictObject({
+  schema: z.literal(1), kind: z.literal('platform'), requestId: z.uuidv4(), nodeId: id,
+  version: z.string().min(1), targetCommit: z.string().regex(/^[a-f0-9]{40}$/),
+  baseline: absolute, runtime: absolute, operatorDirectory: absolute, operatorReview: sha,
+  receiverArtifact: sha, account: z.string().regex(/^[a-z_][a-z0-9_.-]*\$?$/), instance: absolute, state: absolute,
+  endpointSha256: sha, sshFingerprint: z.string().regex(/^SHA256:[A-Za-z0-9+/]{43}$/), machineSha256: sha,
+  ownerUnitSha256: sha, guardianUnitSha256: sha, managedRegistry: z.boolean(),
+  stacks: z.array(key).min(1).refine(v => same(v, [...new Set(v)].sort())),
+  projects: z.array(z.strictObject({ report: absolute, reportDigest: sha, acceptance: absolute,
+    acceptanceDigest: sha, archive: absolute })),
+});

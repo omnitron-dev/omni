@@ -26,6 +26,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { restartConfigurationDigest } from '../project/runtime-restart.js';
+import { directPairConfiguration } from '../shared/dto/runtime-update.js';
 import type { RuntimeRestartConfiguration, RuntimeRestartReview, RuntimeRestartPrepareRequest } from '../shared/dto/runtime-update.js';
 import type { OperationReceipt } from '../shared/dto/execution-operations.js';
 import { Application, ShutdownReason, ShutdownPriority, ApplicationEvent } from '@omnitron-dev/titan';
@@ -642,11 +643,12 @@ export class OmnitronDaemon {
       await this.drainControllerWriters();
       const { sourceControllerJournalCheck } = await import('./controller-journal-compatibility.js');
       const plan = receipt.plan;
-      for (const id of new Set([plan.before.backend, ...(plan.configuration ? [plan.target.artifact] : [])]))
+      const launch = directPairConfiguration(plan) ?? plan.configuration?.sha256;
+      for (const id of new Set([plan.before.backend, ...(launch ? [plan.target.artifact] : [])]))
         await sourceControllerJournalCheck(OMNITRON_HOME, id)();
-      if (plan.configuration) {
+      if (launch) {
         const { readRestartConfiguration } = await import('../project/runtime-restart.js');
-        const retained = await readRestartConfiguration(OMNITRON_HOME, plan.configuration.sha256);
+        const retained = await readRestartConfiguration(OMNITRON_HOME, launch);
         const projects = await this.app!.container.resolveAsync<ProjectService>(PROJECT_SERVICE_TOKEN);
         if (projects.recoveryRegistryDigest() !== retained.registryDigest) throw Error('Project registration changed since the reviewed rollback');
       }

@@ -1,6 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
+import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
+import { readOwnedServiceBytes } from '../commands/service-record.js';
 import { deliveryRoot, inboxRoot } from '../commands/system-delivery-site.js';
 import { shellEscape } from '../shared/shell-escape.js';
 import type { StageFenceRecipient } from '../shared/dto/nodes.js';
@@ -58,11 +60,39 @@ export function checkDeliveryReply(input: Input, operation: Operation, data: unk
   return expected;
 }
 
-type Channel = Pick<RemoteDeployer, 'admitMaintenanceRuntime' | 'underLease' | 'readFromNode' | 'uploadToNode'>;
+type Channel = Pick<RemoteDeployer, 'admitMaintenanceRuntime' | 'underLease' | 'confirmLease' | 'readFromNode' | 'uploadToNode'>;
 export interface DeliveryAuthority {
   confirm(id: string): Promise<StageFenceRecipient>;
   resolve(id: string): Promise<DeployTarget>;
   audit(request: DeliveryRequest, phase: string): Promise<void>;
+}
+
+/** A lost plan acknowledgement may leave only the original local attempt.
+ * Recover the observation in that exact inbox, never the permission to send.
+ * A prior record, including a corrupt one, must never be replaced. */
+async function inspectPlan(input: Input, invoke: (operation: 'inbox-status' | 'inspect') => Promise<ReturnType<typeof checkDeliveryReply>>,
+  confirm: () => Promise<void>, home?: string) {
+  const { q, dir } = input;
+  const request = { ...q, operation: 'plan' };
+  const read = (name: string) => readOwnedServiceBytes(path.join(dir, name), process.getuid!(), 1024 ** 2, true);
+  const checkAttempt = () => {
+    if (!read('attempt.json').equals(Buffer.from(JSON.stringify(request))))
+      throw Error('Original plan delivery attempt differs');
+  };
+  checkAttempt();
+  const existing = fs.lstatSync(path.join(dir, 'verified.json'), { throwIfNoEntry: false });
+  const prior = existing && JSON.parse(read('verified.json').toString('utf8'));
+  const inbox = existing ? checkDeliveryReply(input, 'inbox-status', prior.inbox) : await invoke('inbox-status');
+  const observed = await invoke('inspect');
+  const record = { request, inbox, observed };
+  if (!isDeepStrictEqual(input, await loadDelivery(q, home))) throw Error('Local plan changed during observation');
+  await confirm();
+  checkAttempt();
+  const bytes = Buffer.from(JSON.stringify(record));
+  if (existing) {
+    if (!read('verified.json').equals(bytes)) throw Error('Original plan observation differs');
+  } else recordDelivery(dir, 'verified.json', bytes);
+  return observed;
 }
 
 /** The caller supplies only a local receipt, never a remote command, path, or SSH target. */
@@ -97,6 +127,10 @@ export async function deliverToRegisteredHost(request: DeliveryRequest, authorit
       };
       const review = await invoke('review');
       if (q.operation === 'review') return review;
+      if (q.operation === 'inspect' && b.planReview) return inspectPlan(input, invoke, async () => {
+        await deployer.confirmLease(target, 'confirm the original plan delivery');
+        await confirm();
+      }, home);
       if (!write) return invoke(q.operation);
       // Once the intent is durable, even a lost inbox reply is observation-only.
       recordDelivery(dir, 'attempt.json', Buffer.from(JSON.stringify(q)));

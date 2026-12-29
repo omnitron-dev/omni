@@ -214,6 +214,36 @@ export function assertSystemPairMembers(current: RuntimeUpdateIdentity, stacks: 
   if (workers.size < parentless) throw new RuntimeObservationConflict('Incomplete parentless application inventory');
 }
 
+export interface CandidateFailure {
+  identity: RuntimeUpdateIdentity;
+  stacks: RuntimeUpdateStack[];
+  since: number;
+  last: number;
+  readings: number;
+}
+
+/** Only a complete set of new, online generations can demonstrate a sustained
+ * probe refusal. Repeated reads of one instantaneous result are not evidence.
+ * The caller also discards the window whenever a read fails or is incomplete. */
+export function observeCandidateFailure(reviewed: readonly ReviewedRuntimeUpdateStack[], identity: RuntimeUpdateIdentity,
+  stacks: RuntimeUpdateStack[], now: number, previous?: CandidateFailure): CandidateFailure | undefined {
+  if (!stacks.some(stack => stack.apps.some(app => app.health === 'unhealthy')) ||
+      stacks.length !== reviewed.length) return undefined;
+  for (const prior of reviewed) {
+    const stack = stacks.find(item => item.project === prior.project && item.stack === prior.stack);
+    if (!stack || !['running', 'degraded'].includes(stack.status) || !isDeepStrictEqual(stack.selection, prior.selection) ||
+        stack.infrastructureMode !== prior.infrastructureMode || stack.infrastructureReview !== prior.infrastructureReview ||
+        stack.apps.length !== prior.apps.length || !prior.apps.every(app => {
+          const live = stack.apps.find(item => item.handleKey === app.handleKey);
+          return live?.status === 'online' && live.generation && live.generation !== app.generation &&
+            (live.health === 'healthy' || live.health === 'unhealthy') && isDeepStrictEqual(live.release, app.release);
+        })) return undefined;
+  }
+  if (!previous || !isDeepStrictEqual(previous.identity, identity) || !isDeepStrictEqual(previous.stacks, stacks))
+    return { identity, stacks, since: now, last: now, readings: 1 };
+  return now - previous.last < 5_000 ? previous : { ...previous, last: now, readings: previous.readings + 1 };
+}
+
 /** A working-tree observation is admitted only via the bound immutable project path. */
 export function reviewSystemPairStack(stack: RuntimeUpdateStack, review: StackStartReview,
   infrastructure: RuntimeUpdateInfrastructure, project?: SystemPairProject): ReviewedRuntimeUpdateStack {

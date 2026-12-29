@@ -6,6 +6,8 @@ import path from 'node:path';
 import { METADATA_KEYS } from '@omnitron-dev/titan/decorators';
 import { afterEach, expect, it, vi } from 'vitest';
 import { checkDeliveryReply, deliverToRegisteredHost } from '../../src/services/fleet-delivery.js';
+import { previewRegisteredPair } from '../../src/services/fleet-system-preview.js';
+import { previewFixture } from './systemd-preview.fixture.js';
 import { importDelivery, loadDelivery, sha, type DeliveryRequest } from '../../src/services/fleet-delivery-inputs.js';
 import { stageFenceRecipient } from '../../src/services/legacy-stage-fence.js';
 import { loadTransition, readTransitionJournal, runFleetTransition } from '../../src/services/fleet-system-transition.js';
@@ -25,7 +27,7 @@ afterEach(() => { for (const dir of temp.splice(0)) fs.rmSync(dir, { recursive: 
 const compact = (value: unknown) => Buffer.from(JSON.stringify(value));
 const pretty = (value: unknown) => Buffer.from(JSON.stringify(value, null, 2) + '\n');
 
-async function setup(isPlan = false) {
+async function setup(isPlan = false, direct = false) {
   const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'fleet-inputs-'));
   temp.push(home);
   const source = path.join(home, 'operator');
@@ -39,10 +41,13 @@ async function setup(isPlan = false) {
   const operator = sha('operator').slice(0, 40), operatorDigest = sha('runtime');
   const native = compact({ schema: 1, commit: operator, previous: raw.candidate.commit, runId: 42, attempt: 1,
     node: raw.candidate.node, runtime: operatorDigest, platform: 'linux', arch: 'x64', archive: sha(bytes), bytes: bytes.length });
-  const proof = pretty({ schema: 2, intent: randomUUID(), workflow: operator, run: '43', attempt: '2',
-    mixed: { hostReview: sha('a'), review: sha('b'), stacks: 2, applications: 2, revisions: [10, 11, 12] },
-    retained: { hostReview: sha('c'), review: sha('d'), stacks: 3, applications: 3, revisions: [13, 13, 13] },
-    finalRevision: 14, operator, operatorDigest, builds: [raw.ownerBaseline, raw.baseline, raw.candidate],
+  const proof = pretty({ intent: randomUUID(), workflow: operator, run: '43', attempt: '2',
+    ...(direct ? { schema: 3, builds: [raw.baseline, raw.candidate], finalRevision: 7,
+      direct: { hostReview: sha('direct'), review: sha('replacement'), stacks: 3, applications: 3, revisions: [5, 6, 7] } }
+      : { schema: 2, builds: [raw.ownerBaseline, raw.baseline, raw.candidate], finalRevision: 14,
+        mixed: { hostReview: sha('a'), review: sha('b'), stacks: 2, applications: 2, revisions: [10, 11, 12] },
+        retained: { hostReview: sha('c'), review: sha('d'), stacks: 3, applications: 3, revisions: [13, 13, 13] } }),
+    operator, operatorDigest,
     applied: true, restored: true, resultSha256: sha('result') });
   const descriptor = compact({ schema: 1, kind: 'system-transition-operator', activationAuthorized: false,
     operator, operatorDigest, nativeSha256: sha(native), archiveSha256: sha(bytes), bytes: bytes.length, proofSha256: sha(proof) });
@@ -81,6 +86,7 @@ async function setup(isPlan = false) {
   });
   const channel = {
     admitMaintenanceRuntime: vi.fn(async () => {}),
+    confirmLease: vi.fn(async () => {}),
     underLease: async (_target, _purpose, run) => { steps.push('lease'); return run(); },
     readFromNode: async (_, cmd) => {
       expect(cmd).toContain('/root/.omnitron-maintenance/runtime/releases/' + receiverArtifact + '/node');
@@ -95,12 +101,71 @@ async function setup(isPlan = false) {
       expect(fs.statSync(local).mode & 0o7777).toBe(0o600);
       steps.push(path.basename(local));
     },
-  } satisfies Pick<RemoteDeployer, 'admitMaintenanceRuntime' | 'underLease' | 'uploadToNode' | 'readFromNode'>;
+  } satisfies Pick<RemoteDeployer, 'admitMaintenanceRuntime' | 'underLease' | 'confirmLease' | 'uploadToNode' | 'readFromNode'>;
   const request: DeliveryRequest = { operation: isPlan ? 'plan' : 'operator', manifest, inboxId, review };
   const send = (override: Partial<DeliveryRequest> = {}) =>
     deliverToRegisteredHost({ ...request, ...override }, authority, channel, home);
   return { send, steps, authority, pin, target, request, respond, channel, home, final, file, source, options };
 }
+
+async function previewSetup(direct = true) {
+  const { request, final, home, channel, authority, pin, steps, target } = await setup(false, direct);
+  const { data, scope, request: pair } = previewFixture();
+  const q = { operation: 'preview' as const, manifest: request.manifest, inboxId: request.inboxId, review: request.review!, ...scope };
+  const readFromNode = vi.fn<RemoteDeployer['readFromNode']>(async (_, cmd) => {
+    const inspect = cmd.includes('service system-delivery inspect');
+    steps.push(inspect ? 'inspect' : 'preview');
+    return { code: 0, stdout: JSON.stringify({ ok: true, data: inspect ? final : data }), stderr: '' };
+  });
+  const confirmLease = vi.fn(async () => { steps.push('confirm'); });
+  const preview = (options = {}) => previewRegisteredPair({ ...q, ...options }, authority,
+    { ...channel, readFromNode, confirmLease }, home);
+  return { q, final, target, pair, pin, data, steps, readFromNode, confirmLease, authority, preview };
+}
+
+it('previews only the installed direct operator, with one renewed lease and a verified recipient', async () => {
+  expect(Reflect.getMetadata(METADATA_KEYS.METHOD_AUTH, NodeManagerRpcService.prototype, 'previewSystemPair').roles).toEqual(['admin']);
+  const { q, final, target, pair, data, steps, readFromNode, confirmLease, authority, preview } = await previewSetup();
+  await expect(preview()).resolves.toEqual(data);
+  expect(steps).toEqual(['lease', 'inspect', 'preview', 'confirm']);
+  expect(readFromNode.mock.calls.map(call => call[2])).toEqual([300_000, 390_000]);
+  const command = readFromNode.mock.calls[1]![1];
+  expect(command).toContain(["/usr/bin/env", '-i', 'HOME=/root', 'PATH=/usr/sbin:/usr/bin:/sbin:/bin',
+    final.node, final.cli, '--json', 'service', 'system-preview', '--account', 'worker',
+    '--instance', '/srv/work', '--state', '/srv/work', '--baseline', pair.baseline, '--target', pair.target,
+    '--project', q.project, '--stack', q.stack].map(word => "'" + word + "'").join(' '));
+  expect(confirmLease).toHaveBeenCalledExactlyOnceWith(target, 'confirm both system previews');
+  expect(authority.audit.mock.calls).toEqual([[q, 'requested'], [q, 'observed']]);
+});
+
+it('does not admit mixed operators or arbitrary preview parameters', async () => {
+  const { preview, steps } = await previewSetup(false);
+  await expect(preview()).rejects.toThrow('original direct operator');
+  for (const options of [{ project: 'p/other' }, { stack: '--stack' }, { node: 'other' }, { command: 'other' }])
+    await expect(preview(options)).rejects.toThrow();
+  expect(steps).toEqual([]);
+});
+
+it.each(['different receipt', 'nonzero', 'operator drift', 'unrelated target', 'lease lost', 'registration changed'])(
+  'does not repeat or acknowledge a system preview after %s', async failure => {
+    const { q, final, data, steps, readFromNode, confirmLease, authority, pin, preview } = await previewSetup();
+    if (failure === 'different receipt') final.inboxId = randomUUID();
+    if (failure === 'nonzero') readFromNode.mockResolvedValueOnce({ code: -1, stdout: '', stderr: 'unavailable' });
+    if (failure === 'operator drift') final.cli = '/different/cli';
+    if (failure === 'unrelated target') data.reports[1]!.backupWindow.target = sha('wrong-target');
+    if (failure === 'lease lost') confirmLease.mockRejectedValueOnce(Error('lost'));
+    if (failure === 'registration changed') {
+      const respond = readFromNode.getMockImplementation()!;
+      readFromNode.mockImplementationOnce(async (...args) => {
+        authority.confirm.mockResolvedValueOnce({ ...pin, nodeId: randomUUID() });
+        return respond(...args);
+      });
+    }
+    await expect(preview()).rejects.toThrow('Unable to verify');
+    expect(steps).toEqual(failure === 'unrelated target' ? ['lease', 'inspect', 'preview', 'confirm'] :
+      failure === 'lease lost' ? ['lease', 'inspect', 'preview'] : failure === 'nonzero' ? ['lease'] : ['lease', 'inspect']);
+    expect(authority.audit.mock.calls).toEqual([[q, 'requested'], [q, 'unconfirmed']]);
+  });
 
 it('requires the exact receiver in the Linux catalog before taking the deployment lease', async () => {
   const { channel, target, steps, send } = await setup();
@@ -145,7 +210,68 @@ it.each([false, true])('delivers exactly one inventory under one lease and indep
     ['operator.json', 'NATIVE.json', 'system-transition-proof.json', 'runtime.tgz', 'operator']), 'inspect']);
   await expect(send()).rejects.toThrow('Do not resend');
   expect(steps).toEqual(['lease', 'review']);
+  steps.length = 0;
+  await expect(send({ operation: 'inspect' })).resolves.toEqual(final);
+  expect(steps).toEqual(['lease', 'review', 'inspect']);
 });
+
+async function interruptedPlan() {
+  const ctx = await setup(true);
+  const { request, home, respond, send, steps } = ctx;
+  const { dir } = await loadDelivery(request, home);
+  const original = respond.getMockImplementation()!;
+  respond.mockImplementation(op => {
+    if (op === 'plan') throw Error('Lost acknowledgement after publication');
+    return original(op);
+  });
+  await expect(send()).rejects.toThrow('Do not resend');
+  expect(steps.splice(0)).toEqual(['lease', 'review', 'inbox', 'plan.json', 'host.json', 'plan']);
+  const attempt = path.join(dir, 'attempt.json'), verified = path.join(dir, 'verified.json');
+  expect(fs.existsSync(verified)).toBe(false);
+  const inspect = () => send({ operation: 'inspect' });
+  const journal = () => readTransitionJournal({ operation: 'prepare', inboxId: request.inboxId,
+    manifest: request.manifest, recipientReview: request.review!, revision: 24 }, home);
+  return { ...ctx, attempt, verified, original, inspect, journal };
+}
+
+it('recovers a lost plan receipt by matching the original inbox and installed plan under one lease', async () => {
+  const { steps, channel, final, attempt, verified, inspect, journal } = await interruptedPlan();
+  const before = fs.readFileSync(attempt);
+  await expect(journal()).rejects.toThrow();
+  await expect(inspect()).resolves.toEqual(final);
+  expect(steps.splice(0)).toEqual(['lease', 'review', 'inbox-status', 'inspect']);
+  expect(channel.confirmLease).toHaveBeenCalledOnce();
+  expect(fs.readFileSync(attempt)).toEqual(before);
+  const saved = fs.statSync(verified, { bigint: true });
+  expect(saved.mode & 0o777n).toBe(0o600n);
+  await expect(journal()).resolves.toMatchObject({ phase: 'delivered', inboxId: final.inboxId });
+  await expect(inspect()).resolves.toEqual(final);
+  expect(steps).toEqual(['lease', 'review', 'inspect']);
+  expect(fs.statSync(verified, { bigint: true }).ctimeNs).toBe(saved.ctimeNs);
+});
+
+it.each(['attempt', 'missing', 'inbox', 'review', 'installed', 'changed', 'revoked', 'lease', 'existing'])(
+  'never converts a conflicting %s observation into a verified plan', async fault => {
+    const { attempt, verified, inspect, steps, request, respond, original, authority, pin, channel } = await interruptedPlan();
+    const changed = compact({ ...request, review: sha('another') });
+    if (fault === 'attempt') fs.writeFileSync(attempt, changed);
+    if (fault === 'missing') fs.unlinkSync(attempt);
+    if (fault === 'existing') fs.writeFileSync(verified, changed, { mode: 0o600 });
+    if (fault === 'lease') channel.confirmLease.mockRejectedValueOnce(Error('No lease'));
+    respond.mockImplementation(op => {
+      const value = original(op);
+      if (op === 'inbox-status' && fault === 'inbox') return { ...value, inboxId: randomUUID() };
+      if (op === 'inbox-status' && fault === 'review') return { ...value, review: sha('drift') };
+      if (op === 'inspect' && fault === 'installed') return { ...value, inboxId: randomUUID() };
+      if (op === 'inspect' && fault === 'changed') fs.writeFileSync(attempt, changed);
+      if (op === 'inspect' && fault === 'revoked') authority.confirm.mockResolvedValue({ ...pin, endpointSha256: sha('drift') });
+      return value;
+    });
+    await expect(inspect()).rejects.toThrow('No verified');
+    expect(steps.every(op => ['lease', 'review', 'inbox-status', 'inspect'].includes(op))).toBe(true);
+    if (fault === 'existing') expect(fs.readFileSync(verified)).toEqual(changed);
+    else expect(fs.existsSync(verified)).toBe(false);
+  });
 
 it('stops if the registration changes mid-transfer and never invokes the installer', async () => {
   const { send, steps, channel, authority, pin } = await setup();

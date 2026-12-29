@@ -7,7 +7,7 @@ import { RuntimeInstallation } from '../daemon/runtime-installation.js';
 import { assertRenewalAuthority } from './preservation-renewal.js';
 import type { DaemonStateStore } from '../daemon/daemon-state-store.service.js';
 import { stackExecutionKey, type StackExecutionScope } from '../shared/dto/stack-execution.js';
-import { RUNTIME_UPDATE_TERMINAL_PHASES, reviewedRuntimeConsole } from '../shared/dto/runtime-update.js';
+import { directPairConfiguration, RUNTIME_UPDATE_TERMINAL_PHASES, reviewedRuntimeConsole } from '../shared/dto/runtime-update.js';
 import type { RuntimePreservationRenewal, RuntimeUpdateOwner, RuntimeUpdatePlan, RuntimeUpdateReceipt, ReviewedRuntimeUpdateStack } from '../shared/dto/runtime-update.js';
 
 const sha = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -54,6 +54,8 @@ export async function readColdBatch(instance: string): Promise<ColdBatch | null>
     scopes.add(key);
   }
   const direction = previousPhases.has(receipt.phase) ? 'previous' : 'target';
+  const direct = directPairConfiguration(plan);
+  const configuration = direction === 'target' && direct ? direct : plan.configuration?.sha256;
   const retiringOwner = direction === 'previous' && receipt.rollbackOwner ? receipt.rollbackOwner : plan.before;
   if (!retiringOwner.ownerId || !Number.isSafeInteger(retiringOwner.ownerPid) || retiringOwner.ownerPid < 1 ||
       typeof retiringOwner.ownerLifetime !== 'string' || compareProcessLifetimes(retiringOwner.ownerLifetime, retiringOwner.ownerLifetime) !== 'same')
@@ -62,7 +64,7 @@ export async function readColdBatch(instance: string): Promise<ColdBatch | null>
     ownerArtifact: direction === 'target' ? plan.target.artifact : plan.before.owner, before: plan.before, target: plan.target.artifact, targetCommit: plan.target.commit,
     console: reviewedRuntimeConsole(plan, direction), database: plan.infrastructure.database, stacks: plan.stacks, excluded: plan.excluded,
     ...(plan.consolePublication && { consolePublication: plan.consolePublication }),
-    ...(plan.configuration && { configuration: plan.configuration.sha256 }) };
+    ...(configuration && { configuration }) };
 }
 
 /** The running backend and OS-supervised owner must both belong to the reviewed direction. */

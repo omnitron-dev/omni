@@ -117,6 +117,9 @@ export function receiverCatalogReview(dir: string, review: string, file: string,
   const op = verifyOperatorInputs(read(path.join(dir, 'operator.json')), review, native, system);
   const ci = qualification.parse(parse(proof));
   const { entry, catalogReview } = ci.descriptor;
+  // Installing the administrative receiver has its own qualified bootstrap.
+  // A direct node transition never authorizes a receiver replacement.
+  if (op.builds.length !== 3) throw Error('Receiver installation requires its original three-build rehearsal');
   const [owner, backend, target] = op.builds;
   if (!proof.equals(pretty(ci)) || sha(proof) !== qualificationSha256 ||
       sha(system) !== ci.systemProofSha256 || sha(compact(ci.descriptor)) !== ci.review ||

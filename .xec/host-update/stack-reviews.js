@@ -27,7 +27,9 @@ function retainedResources(infrastructure) {
 export async function compareStackReviews(host, pair, reports, baseline) {
   // The restore backend is already C after a second successful handoff.
   // Keep the independent B preview even though it no longer serves requests.
-  const mixed = pair.handoff ?? pair.stage;
+  const stage = pair.handoff ?? pair.stage;
+  const direct = pair.stage && !pair.fleet;
+  const mixed = stage && !direct;
   const intermediate = pair.handoff ? baseline : pair.restore.backend;
   const runtimes = mixed ? [pair.restore.owner, intermediate, pair.target.owner] : [pair.restore.owner, pair.target.owner];
   if (!runtimes.every(digest) || new Set(runtimes).size !== runtimes.length)
@@ -47,7 +49,7 @@ export async function compareStackReviews(host, pair, reports, baseline) {
     if (!component(project) || !component(stack) || !host.stacks.includes(key) || !runtimes.includes(target) ||
         seen.has(key + '/' + target) || input?.ok === false || report.keepInfrastructure !== true ||
         !digest(report.digest) || !Array.isArray(targets) || targets.length !== 1 ||
-        typeof checkedAt !== 'string' || !(Date.parse(checkedAt) >= Date.parse((mixed ?? pair.fleet).updatedAt)) ||
+        typeof checkedAt !== 'string' || !(Date.parse(checkedAt) >= Date.parse((stage ?? pair.fleet).updatedAt)) ||
         !Number.isSafeInteger(minutes) || minutes < 1 || minutes > 60 || (windowMinutes ?? minutes) !== minutes)
       throw Error('Missing, outdated or conflicting stack review');
     seen.add(key + '/' + target);
@@ -80,9 +82,9 @@ export async function compareStackReviews(host, pair, reports, baseline) {
         stacks.has(key) && stacks.get(key).digest !== report.digest)
       throw Error('Stack review differs from the running generations, definition or retained resources');
     stacks.set(key, { stack: key, revision, digest: report.digest,
-      ...(mixed && { definitionSha256: item.definitionSha256 }) });
+      ...(stage && { definitionSha256: item.definitionSha256 }) });
   }
-  if (mixed && intents.get(intermediate) !== intents.get(pair.target.owner))
+  if (stage && intents.get(intermediate) !== intents.get(pair.target.owner))
     throw Error('Intermediate and target infrastructure intents differ');
   return { windowMinutes, resources, runtimes: runtimes.map(runtime => ({ runtime, intent: intents.get(runtime) })),
     stacks: host.stacks.map(stack => stacks.get(stack)) };

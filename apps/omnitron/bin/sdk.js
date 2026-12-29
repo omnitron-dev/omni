@@ -27,6 +27,7 @@ omnitron sdk vendored [--project-dir PATH] [--stack NAME] [--previous CHECKOUT [
 omnitron sdk recover [--project-dir PATH] [--stack NAME]
 omnitron sdk adopt --stack NAME [--project-dir PATH] (--check | --review DIGEST)
 omnitron sdk reconcile --stack NAME [--project-dir PATH] [--check]
+omnitron sdk reattest --stack NAME --revision SHA [--project-dir PATH] [--check | --review DIGEST]
 omnitron sdk status [--project-dir PATH] [--stack NAME]
 
 init installs the pnpm bridge without resolving registry dependencies.
@@ -49,6 +50,8 @@ old dependencies. Application consumers must be stopped before --review; the ori
 uncertain attempt and its rollback evidence remain in history, never marked successful.
 reconcile confirms a durably acknowledged start without starting or restoring anything.
 --check only observes its evidence, including legacy attempts with an unknown outcome.
+reattest confirms a fresh retained stop and preserve start of one local stack under its
+accepted owner and unchanged registry SDK. It never starts applications or installs files.
 Affected source consumers must be stopped; uncertain interrupted writes are never overwritten.
 Protected selections require project-owned module directories and virtual stores.
 External stores remain inspectable, but cannot be changed without an ownership contract.
@@ -128,13 +131,16 @@ async function bootstrapPackageManager(root, original) {
   }
   return generated;
 }
-async function atomic(file, value, durable = false) {
+async function atomic(file, value, durable = false, createOnly = false) {
   const tmp = file + '.' + randomUUID() + '.tmp';
   try {
     const fd = await fs.open(tmp, 'wx', 0o600);
     try { await fd.writeFile(value); if (durable) await fd.sync(); }
     finally { await fd.close(); }
-    await fs.rename(tmp, file);
+    if (createOnly) {
+      await fs.link(tmp, file);
+      await fs.unlink(tmp);
+    } else await fs.rename(tmp, file);
     if (durable) {
       const parent = await fs.open(path.dirname(file), 'r');
       try { await parent.sync(); } finally { await parent.close(); }
@@ -1831,23 +1837,41 @@ function runtimeChain(attempt, receipt, history, binding) {
   }
 }
 
+function matchesServingOwner(attempt, receipt, status, live, recovery = 'ready') {
+  const { execution } = status;
+  const startup = execution.consoleStartup;
+  return attempt.protocol === 1 && attempt.mode === 'registry' && attempt.state === 'confirmed' &&
+    attempt.target.workingTree === true && attempt.target.infrastructure === 'preserve' && !attempt.stopIntent &&
+    execution.mode === 'resident' && execution.phase === 'active' && execution.connection?.status === 'connected' &&
+    execution.supervision?.type === 'independent' && execution.recovery?.status === recovery &&
+    execution.owner?.id === receipt.acceptance.ownerId && Number.isSafeInteger(execution.epoch) && execution.epoch >= 1 &&
+    Number.isFinite(execution.observedAgeMs) && execution.observedAgeMs >= 0 && execution.observedAgeMs <= 5000 &&
+    startup?.state === 'ready' && startup.required === true && startup.review?.direction === 'target' &&
+    startup.review.digest === receipt.digest && live.infrastructureReview === attempt.digest &&
+    live.health?.status === 'healthy' &&
+    [status.build, execution.ownerBuild, execution.supervision.guardianBuild].every(build =>
+      build?.commit === receipt.plan.target.commit && build.dirty === false);
+}
+
+function matchesServingGenerations(attempt, live, status, binding, generations) {
+  const { launch } = attempt;
+  assertLaunchedStack(live, { ...launch, stop: binding?.stop ?? launch.stop, applications: new Map(launch.applications), generations });
+  const prefix = launch.scope.project + '/' + launch.scope.stack + '/';
+  const processes = status.apps.filter(a => a.name.startsWith(prefix));
+  const byName = new Map(processes.map(a => [a.name, a]));
+  return processes.length === generations.size && byName.size === generations.size && live.apps.every(app => {
+    const process = byName.get(app.handleKey);
+    return app.health === 'healthy' && process?.status === 'online' &&
+      [app, process].every(row => row.release == null || row.release.state === 'unreported') &&
+      (app.pid === null || Number.isSafeInteger(app.pid) && app.pid > 0) &&
+      process.pid === app.pid && process.generation === app.generation;
+  });
+}
+
 export function acceptsRuntimeLaunch({ attempt, receipt, history, status, live, binding, registration }) {
   try {
-    const { target, launch } = attempt;
-    const { execution, apps } = status;
-    const startup = execution.consoleStartup;
-    if (attempt.protocol !== 1 || attempt.mode !== 'registry' || attempt.state !== 'confirmed' ||
-        !target.workingTree || target.infrastructure !== 'preserve' || attempt.stopIntent ||
-        !runtimeChain(attempt, receipt, history, binding) ||
-        execution.mode !== 'resident' || execution.phase !== 'active' || execution.connection?.status !== 'connected' ||
-        execution.supervision?.type !== 'independent' || execution.recovery?.status !== 'ready' ||
-        execution.owner?.id !== receipt.acceptance.ownerId || !Number.isSafeInteger(execution.epoch) || execution.epoch < 1 ||
-        !Number.isFinite(execution.observedAgeMs) || execution.observedAgeMs < 0 || execution.observedAgeMs > 5000 ||
-        startup?.state !== 'ready' || startup.required !== true || startup.review?.direction !== 'target' ||
-        startup.review.digest !== receipt.digest || live.infrastructureReview !== attempt.digest ||
-        live.health?.status !== 'healthy' ||
-        [status.build, execution.ownerBuild, execution.supervision.guardianBuild].some(build =>
-          build?.commit !== receipt.plan.target.commit || build.dirty !== false)) return false;
+    const { target } = attempt;
+    if (!runtimeChain(attempt, receipt, history, binding) || !matchesServingOwner(attempt, receipt, status, live)) return false;
     const accepted = reviewedStack(receipt.acceptance.stacks, target);
     const generations = new Map(accepted.apps.map(a => [a.handleKey, a.generation]));
     if (binding) {
@@ -1857,18 +1881,140 @@ export function acceptsRuntimeLaunch({ attempt, receipt, history, status, live, 
           (registration ? registration.registeredPath !== binding.registeredPath || registration.directory !== directory
             : directory !== binding.registeredPath)) return false;
     }
-    assertLaunchedStack(live, { ...launch, stop: binding?.stop ?? launch.stop, applications: new Map(launch.applications), generations });
-    const prefix = launch.scope.project + '/' + launch.scope.stack + '/';
-    const processes = apps.filter(a => a.name.startsWith(prefix));
-    const byName = new Map(processes.map(a => [a.name, a]));
-    return processes.length === generations.size && byName.size === generations.size && live.apps.every(app => {
-      const process = byName.get(app.handleKey);
-      return app.health === 'healthy' && process?.status === 'online' &&
-        [app, process].every(row => row.release == null || row.release.state === 'unreported') &&
-        (app.pid === null || Number.isSafeInteger(app.pid) && app.pid > 0) &&
-        process.pid === app.pid && process.generation === app.generation;
-    });
+    return matchesServingGenerations(attempt, live, status, binding, generations);
   } catch { return false; }
+}
+
+// A new stop and preserve start can establish a *stack-local* baseline under
+// the last accepted owner. Nothing here edits either of the two source
+// receipts or gives the replacement SDK writer a new admission path.
+export function registryStackReview({ attempt, receipt, status, live, view, registration, binding }) {
+  const { target } = attempt;
+  const prior = reviewedStack(receipt.plan.stacks, target), accepted = reviewedStack(receipt.acceptance.stacks, target);
+  const base = prior?.registrySdk, stop = live.stopOperation;
+  if (!base || !runtimeChain(attempt, receipt, [], base) || !matchesServingOwner(attempt, receipt, status, live) ||
+      !matchesRegistryAnchor(attempt, base, base.stop) || !matchesRegistryAnchor(attempt, binding, retainedStopId(stop)) ||
+      !isDeepStrictEqual(binding, { ...base, revision: binding.revision, tree: binding.tree, stop: binding.stop }) ||
+      registration.registeredPath !== base.registeredPath || registration.directory !== prior.path ||
+      !registryConfigurationPath(base.registeredPath, base.root, prior.path))
+    throw Error('A matching registry SDK and its accepted local owner are required for stack reattestation');
+  if (stop.id === base.stop || stop.id === attempt.stop || stop.deploymentReview || stop.returnedFrom ||
+      !Array.isArray(stop.nodes) || stop.nodes.length || !live.infrastructure?.ready ||
+      live.infrastructure.preservationIssues?.length || live.deploymentOperation || live.launchConfirmation ||
+      !(Date.parse(stop.startedAt) > Date.parse(receipt.updatedAt)) ||
+      !(Date.parse(live.startedAt) >= Date.parse(stop.completedAt)) ||
+      !(Date.parse(live.health.observedAt) >= Math.max(Date.parse(live.startedAt), Date.parse(stop.supersededAt))))
+    throw Error('Expected a new application-only stop and a healthy preserve start after the accepted local update');
+
+  const previous = new Set([...prior.apps, ...accepted.apps].map(a => a.generation).concat(attempt.generations.map(row => row[1])));
+  const generations = new Map(live.apps.map(app => [app.handleKey, app.generation]));
+  if (new Set(generations.values()).size !== live.apps.length || live.apps.some(app => previous.has(app.generation)) ||
+      !matchesServingGenerations(attempt, live, status, binding, generations))
+    throw Error('A fresh generation for every member of the reviewed stack is required');
+  const watches = scopedWatches(view, generations, receipt, attempt.launch.scope);
+  if (!watches || watches.some(w => !Number.isSafeInteger(w.definitionRevision) || w.definitionRevision < 0))
+    throw Error('The registered watches differ from the accepted stack or current generations');
+  const { execution } = status;
+  const { roles, processes } = stackProcessInventory(status, live, generations);
+  const plan = { protocol: 1, project: target.project, stack: target.stack, runtimeScope: live.runtimeScope,
+    instance: receipt.plan.instance, accepted: receipt.digest, receiptSha256: sha256(JSON.stringify(receipt)),
+    ownerId: execution.owner.id, epoch: execution.epoch, roles, startReview: attempt.digest,
+    registrySdk: binding, stopSha256: sha256(JSON.stringify(stop)), startedAt: live.startedAt, processes,
+    watches: watches.map(({ name, directory, generation, definitionRevision }) => ({ name, directory, generation, definitionRevision })) };
+  return { plan, digest: sha256(JSON.stringify(plan)) };
+}
+
+function stackProcessInventory(status, live, generations) {
+  const compare = (a, b) => a.name.localeCompare(b.name);
+  const { execution } = status;
+  const roles = { owner: execution.owner.pid, guardian: execution.supervision.guardianPid, backend: status.pid };
+  const validPid = pid => Number.isSafeInteger(pid) && pid > 0;
+  if (!Object.values(roles).every(validPid) || new Set(Object.values(roles)).size !== 3)
+    throw Error('Incomplete runtime identities during stack SDK review');
+  const processes = status.apps.filter(a => generations.has(a.name)).map(app => {
+    const { name, generation, pid, instances, restarts } = app;
+    const entry = live.apps.find(item => item.handleKey === name);
+    const children = (app.processes ?? []).map(child => ({
+      name: child.name, type: child.type, pid: child.pid, status: child.status, restarts: child.restarts,
+      instances: child.instances, declaredInstances: child.declaredInstances,
+    })).sort(compare);
+    if (!Number.isSafeInteger(instances) || instances < 1 || instances !== entry.instances ||
+        !Number.isSafeInteger(restarts) || restarts < 0 || restarts !== entry.restarts ||
+        new Set(children.map(child => child.name)).size !== children.length ||
+        children.some(child => !child.name || !validPid(child.pid) || child.status !== 'online' ||
+          !Number.isSafeInteger(child.instances) || child.instances < 1 || child.instances !== child.declaredInstances ||
+          child.restarts !== null && (!Number.isSafeInteger(child.restarts) || child.restarts < 0)))
+      throw Error('Incomplete or changing process inventory for ' + name);
+    return { name, generation, pid, instances, restarts, children };
+  }).sort(compare);
+  return { roles, processes };
+}
+
+// Infrastructure sweeps can briefly report pending while a healthy stack
+// stays unchanged. Re-read only the status, never the dependency scan or
+// any start operation. A different process invalidates the observation.
+async function readyRegistryOwner(client, attempt, receipt, live) {
+  const deadline = performance.now() + 60_000;
+  let previous;
+  for (;;) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) break;
+    let timer;
+    const status = await Promise.race([client.status(), new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Error('Registry SDK owner observation timed out')), remaining);
+    })]).finally(() => clearTimeout(timer));
+    const pending = status.execution?.recovery?.status === 'pending';
+    if (pending || previous) {
+      const generations = new Map(live.apps.map(a => [a.handleKey, a.generation]));
+      const stop = retainedStopId(live.stopOperation);
+      if (!stop || !matchesServingOwner(attempt, receipt, status, live, pending ? 'pending' : 'ready') ||
+          !matchesServingGenerations(attempt, live, status, { stop }, generations))
+        throw Error('The registry owner or application generations changed while waiting for readiness');
+      const current = { epoch: status.execution.epoch, ...stackProcessInventory(status, live, generations) };
+      if (previous && !isDeepStrictEqual(previous, current))
+        throw Error('Registry SDK process inventory changed while waiting for readiness');
+      previous = current;
+    }
+    if (!pending) return status;
+    await new Promise(resolve => setTimeout(resolve, Math.min(1000, Math.max(0, deadline - performance.now()))));
+  }
+  throw Error('Registry SDK owner readiness remained pending');
+}
+
+function scopedWatches(view, generations, receipt, scope) {
+  const prefix = scope.project + '/' + scope.stack + '/';
+  if (view.apps.some(w => w.name.startsWith(prefix) && !generations.has(w.name))) return null;
+  const watches = view.apps.filter(w => generations.has(w.name)).sort((a, b) => a.name.localeCompare(b.name));
+  if (watches.length && (!view.enabled || !view.watching) || new Set(watches.map(w => w.name)).size !== watches.length ||
+      watches.some(w => !path.isAbsolute(w.directory) || w.generation !== generations.get(w.name)) ||
+      !isDeepStrictEqual(watches.map(({ name, directory }) => ({ name, directory })),
+        receipt.acceptance.watches.filter(w => generations.has(w.name)))) return null;
+  return watches;
+}
+
+function stackReviewEvidence({ plan, digest }) {
+  return { kind: 'stack-reattest', ownerId: plan.ownerId, epoch: plan.epoch, registrySdk: plan.registrySdk,
+    review: digest, updates: [plan.accepted] };
+}
+
+// One durable review per stack and stop. A subsequent health check cannot
+// silently rebind the same stop to a different Git tip or worker generation.
+async function stackReviewReceipt(root, review, publish) {
+  const { plan } = review;
+  const key = sha256(JSON.stringify([plan.instance, plan.project, plan.stack, plan.registrySdk.stop]));
+  const file = path.join(statePath(root), 'registry-review-' + key + '.json');
+  const stat = await fs.lstat(file).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+  if (!stat) {
+    if (!publish) return false;
+    // The SDK operation locks on both physical workspaces serialize writers.
+    await atomic(file, JSON.stringify(review) + '\n', true, true);
+    return stackReviewReceipt(root, review, false);
+  }
+  if (!stat.isFile() || stat.nlink !== 1 || await fs.realpath(file) !== file ||
+      typeof process.getuid === 'function' && (stat.uid !== process.getuid() || stat.mode & 0o077) ||
+      !isDeepStrictEqual(await readJson(file), review))
+    throw Error('The stack stop already has different or untrusted registry evidence');
+  return true;
 }
 
 async function runtimeLaunchEvidence(root, attempt, live, client, previous, installed, observeRegistration) {
@@ -1896,7 +2042,13 @@ async function runtimeLaunchEvidence(root, attempt, live, client, previous, inst
       if (prior?.acceptance) history.push(prior);
     }
   }
-  const status = await client.status();
+  const status = binding ? await readyRegistryOwner(client, attempt, receipt, live) : await client.status();
+  if (binding && binding.stop !== planned.registrySdk.stop) {
+    const review = registryStackReview({ attempt, receipt, status, live, binding, registration, view: await client.getWatchStatus() });
+    if (!await stackReviewReceipt(root, review, false) ||
+        !isDeepStrictEqual(receipt, await readRuntimeUpdateReceipt(directory))) return null;
+    return stackReviewEvidence(review);
+  }
   if (!acceptsRuntimeLaunch({ attempt, receipt, history, status, live, binding, registration })) return null;
   const chain = runtimeChain(attempt, receipt, history, binding);
   // A protocol-1 registry anchor is a single, independently checked baseline.
@@ -1906,11 +2058,7 @@ async function runtimeLaunchEvidence(root, attempt, live, client, previous, inst
   }
   const view = await client.getWatchStatus();
   const generations = new Map(live.apps.map(a => [a.handleKey, a.generation]));
-  const watches = view.apps.filter(w => generations.has(w.name));
-  if (watches.length && (!view.enabled || !view.watching) ||
-      watches.some(w => w.generation !== generations.get(w.name)) ||
-      !isDeepStrictEqual(watches.map(({ name, directory }) => ({ name, directory })).sort((a, b) => a.name.localeCompare(b.name)),
-        receipt.acceptance.watches.filter(w => generations.has(w.name))) ||
+  if (!scopedWatches(view, generations, receipt, attempt.launch.scope) ||
       !isDeepStrictEqual(receipt, await readRuntimeUpdateReceipt(directory))) return null;
   return { kind: 'local-sync', ownerId: receipt.acceptance.ownerId, epoch: status.execution.epoch,
     ...(binding && { registrySdk: binding }),
@@ -2046,10 +2194,12 @@ async function inspectRegistryCheckout(registeredPath, root, target, stop, signa
   return anchor;
 }
 
-async function registryRegistration(root, service, project, current, scope) {
+async function registryRegistration(root, service, project, current, scope, requireEnabled = false) {
   const { configurationPath } = await import('../dist/project/local-stack-inventory.js');
   const registrations = (await service.listProjects()).filter(entry => entry.name === project);
   if (registrations.length !== 1) throw Error('Registry SDK project registration changed');
+  if (requireEnabled && !registrations[0].enabledStacks?.includes(current.name))
+    throw Error('Registry SDK stack is no longer enabled');
   const registeredPath = registrations[0].path;
   const directory = configurationPath(registrations[0], current, scope);
   await verifyRegistryConfiguration(registeredPath, root, directory);
@@ -2068,7 +2218,7 @@ async function verifyDistributionAcceptance(root, attempt, launch, service, sign
     if (statusClient && (installed.projectCommit !== attempt.distribution.revision ||
         info.apps.some(a => launch.generations.get(a.handleKey) !== a.generation))) {
       const proof = await runtimeLaunchEvidence(root, attempt, info, statusClient, evidence, installed, async () => {
-        registration ??= await registryRegistration(root, service, project, info, launch.scope);
+        registration ??= await registryRegistration(root, service, project, info, launch.scope, true);
         return registration;
       });
       if (original || !proof || evidence && !isDeepStrictEqual(evidence, proof))
@@ -2083,7 +2233,7 @@ async function verifyDistributionAcceptance(root, attempt, launch, service, sign
   }, 90_000, () => {});
   if (evidence?.registrySdk) {
     await verifyDistributionCheckout(root, installed.projectCommit);
-    if (!isDeepStrictEqual(registration, await registryRegistration(root, service, project, current, launch.scope)))
+    if (!isDeepStrictEqual(registration, await registryRegistration(root, service, project, current, launch.scope, true)))
       throw Error('Registry SDK project registration changed');
   }
   assertDistributionReceipt(root, await sdkTransitionStatus(root), attempt, launch);
@@ -2770,6 +2920,86 @@ export async function reconcileSdkLaunch(projectDirectory, stack) {
   });
 }
 
+/** Certify one observed, working-tree consumer under the current local
+ * installation. The scoped receipt is readable only by SDK status. */
+export async function reattestRegistrySdk(projectDirectory, stack, revision, { check = false, review } = {}) {
+  if (typeof stack !== 'string' || !stack || stack.includes('/') || stack.trim() !== stack ||
+      typeof revision !== 'string' || !/^[a-f0-9]{40}$/.test(revision) || typeof check !== 'boolean' ||
+      review !== undefined && (check || typeof review !== 'string' || !/^[a-f0-9]{64}$/.test(review)))
+    throw Error('Use sdk reattest --stack NAME --revision SHA [--check | --review DIGEST]');
+  const root = await fs.realpath(projectDirectory);
+  const workspace = await sdkReuseWorkspaceIdentity(root);
+  return exclusively(statePath(root), async () => {
+    const record = await startAttempt(root, stack), { attempt } = record;
+    const launch = acknowledgedLaunch(root, stack, record.scope, attempt);
+    if (attempt.mode !== 'registry' || attempt.state !== 'confirmed' || !attempt.plan || await profileStatus(root))
+      throw Error('Stack reattestation requires a confirmed registry SDK launch');
+    assertDistributionReceipt(root, await sdkTransitionStatus(root), attempt, launch);
+    const source = await sdkReuseWorkspaceIdentity(attempt.profile.source);
+    return exclusively(statePath(source.root), async () => {
+      const { readRuntimeUpdateReceipt } = await import('../dist/daemon/runtime-update.js');
+      const { waitForStackHealth } = await import('../dist/commands/stack-readiness.js');
+      const home = path.resolve(process.env.OMNITRON_HOME ?? path.join(os.homedir(), '.omnitron'));
+      const directory = path.join(home, 'runtime/local-updates');
+      const receipt = await readRuntimeUpdateReceipt(directory);
+      const base = receipt?.phase === 'accepted' && receipt.plan.instance === home &&
+        reviewedStack(receipt.plan.stacks, attempt.target)?.registrySdk;
+      if (!base || !runtimeChain(attempt, receipt, [], base) || !matchesRegistryAnchor(attempt, base, base.stop))
+        throw Error('The installed registry SDK needs a current accepted local update for this stack');
+      const verifyIdentity = async () => {
+        await assertSourceAvailable(root);
+        await assertSourceAvailable(source.root);
+        if (!isDeepStrictEqual(await sdkReuseWorkspaceIdentity(root), workspace) ||
+            !isDeepStrictEqual(await sdkReuseWorkspaceIdentity(source.root), source) ||
+            !isDeepStrictEqual(receipt, await readRuntimeUpdateReceipt(directory)) ||
+            (await startAttempt(root, stack)).sha256 !== record.sha256)
+          throw Error('The workspace, SDK launch or accepted local update changed during stack review');
+        assertDistributionReceipt(root, await sdkTransitionStatus(root), attempt, launch);
+        await verifyDistributionCheckout(root, revision);
+      };
+      await verifyIdentity();
+      const { client, project } = await localStack(root, stack);
+      try {
+        if (project !== attempt.target.project) throw Error('Registry project differs from the recorded SDK launch');
+        const service = await client.service('OmnitronProject');
+        const observe = async () => {
+          const live = await service.getStack({ project, stack });
+          const registration = await registryRegistration(root, service, project, live, launch.scope, true);
+          const status = await readyRegistryOwner(client, attempt, receipt, live);
+          if (!matchesServingOwner(attempt, receipt, status, live))
+            throw Error('The accepted local owner is not ready for stack reattestation');
+          return { attempt, receipt, live, registration, status, view: await client.getWatchStatus() };
+        };
+        await verifyLaunchReview(service, attempt.target, attempt.digest);
+        const before = await observe(), stop = retainedStopId(before.live.stopOperation);
+        if (!stop || stop === base.stop || stop === attempt.stop)
+          throw Error('A fresh keep-infrastructure stop and preserve start are required');
+        // Exactly one full measurement, bracketed by owner and Git checks.
+        const installed = await verifyDistributionFiles(root, attempt, launch, undefined, true);
+        if (installed.projectCommit !== revision) throw Error('Unexpected project revision during registry SDK review');
+        const binding = await registryAnchor(before.registration.registeredPath, root, attempt, installed, stop);
+        const expected = registryStackReview({ ...before, binding });
+        if (review !== undefined && review !== expected.digest) throw Error('The reviewed registry stack has changed');
+        const current = await waitForStackHealth(async () => {
+          const sample = await observe();
+          if (!isDeepStrictEqual(expected, registryStackReview({ ...sample, binding })))
+            throw Error('Stack ownership, membership or watches changed during registry SDK verification');
+          return sample.live;
+        }, 90_000, () => {});
+        await verifyLaunchReview(service, attempt.target, attempt.digest);
+        await requireApplicationRuntime(client, { sourceRefresh: 1 });
+        if (!isDeepStrictEqual(expected, registryStackReview({ ...await observe(), binding })))
+          throw Error('The observed stack changed before registry SDK confirmation');
+        await verifyIdentity();
+        const exists = await stackReviewReceipt(root, expected, !check);
+        if (!check && !exists) throw Error('The scoped registry receipt was not retained');
+        return { state: check ? 'reviewed' : 'accepted', digest: expected.digest, revision, stack: record.scope,
+          confirmed: current.apps.map(app => app.name).sort(), evidence: stackReviewEvidence(expected) };
+      } finally { await client.disconnect(); }
+    }, undefined, true);
+  }, undefined, true);
+}
+
 /** Qualify present files independently of an earlier, no longer restorable SDK. */
 export async function inspectSdkAdoption(projectDirectory, stack) {
   if (typeof stack !== 'string' || !stack.trim()) throw Error('Current SDK admission requires an explicit stack');
@@ -2829,6 +3059,7 @@ export async function sdkCommand(argv) {
       stack: { type: 'string' },
       'start-stopped': { type: 'boolean' },
       review: { type: 'string' },
+      revision: { type: 'string' },
       previous: { type: 'string' },
       'registry-artifacts': { type: 'string' },
       'previous-registry-artifacts': { type: 'string' },
@@ -2846,6 +3077,14 @@ export async function sdkCommand(argv) {
     console.log(help);
     return;
   }
+  if (action === 'reattest') {
+    if (positionals.length !== 1 || Object.keys(values).some(k => !['project-dir', 'stack', 'revision', 'check', 'review', 'json'].includes(k)))
+      throw Error(help);
+    console.log(JSON.stringify(await reattestRegistrySdk(values['project-dir'] ?? process.cwd(), values.stack,
+      values.revision, { check: values.check, review: values.review }), null, 2));
+    return;
+  }
+  if (values.revision !== undefined) throw Error('Use --revision only with sdk reattest');
   if (!['init', 'dev', 'prepare', 'status', 'registry', 'vendored', 'recover', 'reconcile', 'adopt'].includes(action) ||
       positionals.length > (['dev', 'prepare'].includes(action) ? 2 : 1) ||
       action === 'prepare' && (values.stack || values['no-watch']))

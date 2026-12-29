@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { checkDeliveryIdentity, checkRoundTrip, receiverEvidence, restoreBuild, reviewInputs } from './system-transition.js';
+import { rehearsalInputs } from './receiver-rehearsal.js';
 import qualified from '../../apps/omnitron/src/shared/qualified-system-operator.json' with { type: 'json' };
 import { runtimeArtifactDigest } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
 import { sha256 } from './tree-verifier.js';
@@ -11,6 +12,23 @@ import { writePortableArchive } from '../../apps/omnitron/src/release/portable-a
 
 const builds = JSON.parse(await fs.readFile(new URL('./system-transition-builds.json', import.meta.url), 'utf8'));
 const operator = '1'.repeat(40);
+
+test('direct qualification restores the independent catalog reader outside the two-pin proof when necessary', () => {
+  const tmp = '/runner/temp';
+  const reader = builds[2];
+  for (const pins of [builds, builds.slice(1)]) {
+    const staged = rehearsalInputs(tmp, structuredClone(pins));
+    assert.equal(staged.readerDirectory, tmp);
+    assert.deepEqual(staged.inputs, pins.map(pin => ({ pin, directory: tmp })));
+  }
+  for (const pair of [builds.slice(0, 2), [builds[1], { ...reader, runId: reader.runId + 1 }]]) {
+    const staged = rehearsalInputs(tmp, pair);
+    assert.equal(staged.readerDirectory, path.join(tmp, 'inventory-reader'));
+    assert.deepEqual(staged.inputs, [...pair.map(pin => ({ pin, directory: tmp })),
+      { pin: reader, directory: staged.readerDirectory }]);
+    assert.equal(pair.length, 2);
+  }
+});
 
 test('restore all native bytes without any executable reader in the candidate', async t => {
   const temp = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'independent-reader-'));
@@ -139,4 +157,32 @@ test('a partial, failed or substituted rehearsal cannot produce a round-trip pro
     { retained: { ...valid.retained, review: valid.mixed.review } }, { mixed: { ...valid.mixed, revisions: [3, 4, 4] } },
     { backend: valid.owner }, { target: valid.operator }, { operator: valid.target }])
     assert.throws(() => checkRoundTrip({ ...valid, ...change }, builds, hash), /verified system transition/);
+});
+
+test('direct qualification takes two consecutive pins and independently rehearses all three roles', () => {
+  const pair = builds.slice(1);
+  const [source, target] = pair;
+  const node = source.node.slice(1);
+  reviewInputs(pair, operator, node, true);
+  assert.throws(() => reviewInputs(pair, operator, node), /consecutive/);
+  assert.throws(() => reviewInputs(builds, operator, node, true), /consecutive/);
+  for (const pin of pair) assert.throws(() => reviewInputs(pair, pin.commit, node, true), /separate operator/);
+  for (const change of [{ previous: source.previous }, { runId: source.runId }, { runtime: source.runtime },
+    { archive: source.archive }, { node: 'v22.23.4' }, { arch: 'arm64' }, { platform: 'darwin' }, { attempt: 0 }])
+    assert.throws(() => reviewInputs([source, { ...target, ...change }], operator, node, true), /consecutive/);
+
+  const hash = sha256('separate operator');
+  const direct = { hostReview: sha256('host'), review: sha256('plan'), stacks: 3, applications: 3, revisions: [1, 2, 3] };
+  const valid = { schema: 3, owner: source.runtime, backend: source.runtime, target: target.runtime,
+    direct, finalRevision: 3, operator: hash, applied: true, restored: true };
+  checkRoundTrip(valid, pair, hash);
+  assert.throws(() => checkRoundTrip(valid, builds, hash), /verified system transition/);
+  for (const change of [{ schema: 2 }, { owner: target.runtime }, { backend: target.runtime },
+    { target: source.runtime }, { applied: false }, { restored: false }, { finalRevision: 2 },
+    { direct: null }, { operator: sha256('other') },
+    ...[{ applications: 2 }, { stacks: 2 }, { revisions: [1, 2, 2] }, { revisions: [1, 3, 4] },
+      { review: direct.hostReview }].map(delta => ({ direct: { ...direct, ...delta } }))])
+    assert.throws(() => checkRoundTrip({ ...valid, ...change }, pair, hash), /verified return/);
+  for (const { runtime } of pair)
+    assert.throws(() => checkRoundTrip({ ...valid, operator: runtime }, pair, runtime), /verified return/);
 });

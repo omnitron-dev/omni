@@ -237,6 +237,9 @@ export interface RuntimeUpdatePlan {
     residentReview: string;
     restartSha256: string;
     intentSha256: string;
+    /** Cold A/A/A to C/C/C. The candidate consumes the private launch snapshot.
+     * The return boots the original backend from the reviewed registration. */
+    direct?: true;
     forwardBoot?: ForwardBoot;
     projects?: SystemPairProject[];
   };
@@ -258,6 +261,29 @@ export interface RuntimeUpdatePlan {
   excluded: RuntimeUpdateExcludedStack[];
   watches: RuntimeUpdateWatch[];
   infrastructure: RuntimeUpdateInfrastructure;
+}
+
+/** Direct cold replacement relocates the installed launches on C. A always
+ * boots its original registered paths on return, including older A builds
+ * that predate the direct route. The retained-handoff protocol instead
+ * starts C as backend in both directions. Never conflate these authorities. */
+export function directPairConfiguration(plan: RuntimeUpdatePlan): string | undefined {
+  const pair = plan.systemPair;
+  if (pair?.direct === undefined) return undefined;
+  const { before, target, infrastructure } = plan;
+  if (pair.direct !== true || pair.forwardBoot !== undefined || plan.configuration !== undefined ||
+      plan.protocol !== 1 || plan.stackAdmissionProtocol !== 1 ||
+      infrastructure.coldStackAdmissionProtocol !== 1 || infrastructure.runtimeRestartProtocol !== 1 ||
+      before.scope !== 'system' || before.owner !== before.guardian || before.owner !== before.backend ||
+      before.ownerCommit !== before.backendCommit || before.owner === target.artifact || before.ownerCommit === target.commit ||
+      ![before.owner, target.artifact, pair.nativeReview, pair.residentReview, pair.hostReview, pair.intentSha256, pair.restartSha256]
+        .every(value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)) ||
+      ![before.ownerCommit, target.commit].every(value => typeof value === 'string' && /^[0-9a-f]{40}$/.test(value)) ||
+      !Number.isSafeInteger(before.revision) || before.revision < 1 || before.revision > Number.MAX_SAFE_INTEGER - 2 ||
+      before.console !== null || before.consoleCommit !== null || plan.consolePublication || plan.consoleReservation ||
+      plan.watches.length || plan.backupOperations.length || !plan.stacks.length || plan.stacks.some(stack => stack.preservationRenewal))
+    throw Error('Invalid direct system pair restart authority');
+  return pair.restartSha256;
 }
 
 /** Both the cold starter and its independent observer use the artifact selected by the review. */

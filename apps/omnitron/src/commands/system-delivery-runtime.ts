@@ -22,7 +22,7 @@ async function checkStage(stage: string, operator: Operator, installing: boolean
     throw Error('Operator delivery requires a Linux x64 administrator');
   if (!/^[0-9a-f]{40}$/.test(operator.operator) || !/^[0-9a-f]{64}$/.test(operator.operatorDigest) ||
       !/^[0-9a-f]{64}$/.test(operator.archiveSha256) || !Number.isSafeInteger(operator.bytes) ||
-      operator.bytes < 1 || operator.bytes > 2 ** 31 || operator.builds.length !== 3)
+      operator.bytes < 1 || operator.bytes > 2 ** 31 || ![2, 3].includes(operator.builds.length))
     throw Error('Incomplete operator delivery proof');
   const stat = await fs.lstat(stage), mode = stat.mode & 0o7777;
   if (!stat.isDirectory() || stat.uid !== uid || await fs.realpath(stage) !== stage ||

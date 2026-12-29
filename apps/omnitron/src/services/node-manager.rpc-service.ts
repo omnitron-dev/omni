@@ -569,7 +569,7 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
     return {
       confirm,
       resolve: (id: string) => this.nodeManager.nodeToDeployTarget(id),
-      audit: (q: FleetDeliveryRequest | FleetReceiverRequest | FleetTransitionRequest, phase: string) => {
+      audit: (q: FleetDeliveryRequest | FleetReceiverRequest | FleetTransitionRequest | import('../shared/dto/nodes.js').FleetPreviewRequest, phase: string) => {
         const failed = phase === 'unconfirmed' ||
           ('recipientReview' in q && phase !== 'requested' && !fleetTransitionSucceeded(q.operation, phase));
         return audit.record({
@@ -598,6 +598,13 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
     const request = receiverRequest.parse(data);
     const { deliverReceiver } = await import('./fleet-receiver.js');
     return deliverReceiver(request, authority, this.deployer());
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async previewSystemPair(data: import('../shared/dto/nodes.js').FleetPreviewRequest) {
+    const authority = await this.systemDeliveryAuthority('system-transition');
+    const { previewRegisteredPair } = await import('./fleet-system-preview.js');
+    return previewRegisteredPair(data, authority, this.deployer());
   }
 
   @Public({ auth: { roles: ADMIN_ROLES } })

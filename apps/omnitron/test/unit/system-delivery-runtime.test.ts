@@ -51,8 +51,9 @@ async function fixture(dirty = false, linkedCli = false) {
   };
 }
 
-it('installs a physical shared Node while preserving sealed execute bits and relative dependencies', async () => {
+it.each([2, 3])('installs a physical shared Node with exact sealed bits for a %i-build route', async count => {
   const proof = await fixture();
+  proof.builds.length = count;
   await installOperatorRuntime(stage, archive, proof);
   const root = path.join(stage, 'runtime');
   expect((await fs.stat(root)).mode & 0o7777).toBe(0o755);

@@ -9,7 +9,7 @@ import policy from '../release-policy.mjs';
 import qualified from '../../apps/omnitron/src/shared/qualified-system-operator.json' with { type: 'json' };
 import { verifyRuntimeArtifact } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
 import { digest, uuid } from './inventory.js';
-import { readInventory, stageInventory } from './receiver-rehearsal.js';
+import { readInventory, rehearsalInputs, stageInventory } from './receiver-rehearsal.js';
 import { readInput, sha256 } from './tree-verifier.js';
 import { forwardProof } from './forward-proof.js';
 
@@ -18,15 +18,16 @@ const positive = value => Number.isSafeInteger(value) && value > 0;
 const read = async file => JSON.parse(await fs.readFile(file, 'utf8'));
 const runtimeRoot = (dir, commit) => path.join(dir, 'omnitron-handoff-' + commit);
 
-export function reviewInputs(builds, operator, node) {
-  if (!Array.isArray(builds) || builds.length !== 3 || !revision(operator) ||
+export function reviewInputs(builds, operator, node, direct = false) {
+  const count = direct ? 2 : 3;
+  if (!Array.isArray(builds) || builds.length !== count || !revision(operator) ||
       !policy.qualification.nodes.includes(node) ||
       builds.some((pin, i) => pin?.schema !== 1 || !revision(pin.commit) || !revision(pin.previous) ||
         pin.previous === pin.commit || pin.commit === operator || pin.platform !== 'linux' ||
         pin.arch !== 'x64' || pin.node !== 'v' + node || !digest(pin.archive) || !digest(pin.runtime) ||
         !positive(pin.bytes) || !positive(pin.runId) || !positive(pin.attempt) ||
         (i > 0 && pin.previous !== builds[i - 1].commit)) ||
-      ['runtime', 'commit', 'archive', 'runId'].some(key => new Set(builds.map(pin => pin[key])).size !== 3))
+      ['runtime', 'commit', 'archive', 'runId'].some(key => new Set(builds.map(pin => pin[key])).size !== count))
     throw Error('Expected consecutive, independently qualified Linux builds and a separate operator');
 }
 
@@ -35,6 +36,15 @@ export function checkRoundTrip(result, builds, operatorDigest) {
     digest(record.hostReview) && digest(record.review) &&
     Array.isArray(record.revisions) && record.revisions.length === 3 &&
     record.revisions.every((value, i) => Number.isSafeInteger(value) && value > 0 && value === record.revisions[0] + i * step);
+  if (builds.length === 2) {
+    if (result?.schema !== 3 || result.applied !== true || result.restored !== true ||
+        !proof(result.direct, 3, 1) || result.direct.review === result.direct.hostReview ||
+        result.finalRevision !== result.direct.revisions[2] ||
+        result.owner !== builds[0].runtime || result.backend !== builds[0].runtime || result.target !== builds[1].runtime ||
+        !digest(operatorDigest) || result.operator !== operatorDigest || builds.some(item => item.runtime === operatorDigest))
+      throw Error('Expected a direct replacement and a verified return of all three roles and stacks');
+    return;
+  }
   if (result?.schema !== 2 || result.applied !== true || result.restored !== true ||
       !proof(result.mixed, 2, 1) || !proof(result.retained, 3, 0) ||
       new Set([result.mixed.hostReview, result.mixed.review, result.retained.hostReview, result.retained.review]).size !== 4 ||
@@ -120,26 +130,31 @@ export async function qualifySystemTransition(operation, env = process.env) {
       env.GITHUB_ACTIONS !== 'true' || env.GITHUB_REPOSITORY !== policy.repository ||
       env.GITHUB_REF !== 'refs/heads/' + policy.branch || !revision(env.GITHUB_SHA))
     throw Error('Use the isolated system transition workflow on the primary branch');
-  const builds = await read(new URL('./system-transition-builds.json', import.meta.url));
-  reviewInputs(builds, operator, node);
+  const direct = Boolean(env.DIRECT_BUILDS);
+  if (direct && (env.GITHUB_SHA !== operator || env.CHECK_FORWARD !== 'false' || env.CHECK_DELIVERY !== 'false'))
+    throw Error('Use a separate direct system transition job at the exact operator revision');
+  const builds = direct ? JSON.parse(env.DIRECT_BUILDS) : await read(new URL('./system-transition-builds.json', import.meta.url));
+  reviewInputs(builds, operator, node, direct);
+  const { inputs, readerDirectory } = rehearsalInputs(temp, builds);
   const root = process.cwd();
   const operatorRoot = runtimeRoot(temp, operator);
   const reader = await verifyRuntimeArtifact(operatorRoot);
   const stamp = await read(path.join(operatorRoot, 'packages/0/dist/BUILD.json'));
   if (stamp.commit !== operator || stamp.dirty !== false || reader.platform !== 'linux' || reader.arch !== 'x64' ||
-      reader.nodeVersion !== process.version || builds.some(pin => pin.runtime === reader.sha256))
+      reader.nodeVersion !== process.version || inputs.some(({ pin }) => pin.runtime === reader.sha256 || pin.commit === operator))
     throw Error('Expected a clean, distinct operator built from the requested commit');
   if (operation === 'restore') {
     const provider = githubQualification({ root, policy, run: releaseCommand });
-    for (const pin of builds) await restoreBuild(pin, operator, operatorRoot, temp, provider);
+    if (readerDirectory !== temp) await fs.mkdir(readerDirectory, { mode: 0o700 });
+    for (const { pin, directory } of inputs) await restoreBuild(pin, operator, operatorRoot, directory, provider);
     return;
   }
-  for (const pin of builds) {
-    const runtime = runtimeRoot(temp, pin.commit);
+  for (const { pin, directory } of inputs) {
+    const runtime = runtimeRoot(directory, pin.commit);
     await verifyRuntimeArtifact(runtime, pin.runtime);
     if (!isDeepStrictEqual(await read(runtime + '.json'), pin)) throw Error('Retained runtime receipt changed');
   }
-  if (operation === 'inventory') return stageInventory(temp, operatorRoot, operator, reader.sha256);
+  if (operation === 'inventory') return stageInventory(temp, operatorRoot, operator, reader.sha256, readerDirectory);
   if (env.CHECK_FORWARD === 'true') {
     if (env.GITHUB_SHA !== operator || env.CHECK_DELIVERY !== 'false')
       throw Error('Use an independent forward host at the exact operator revision');
@@ -164,12 +179,13 @@ export async function qualifySystemTransition(operation, env = process.env) {
   const { descriptor } = await readInventory(temp, operator, reader.sha256, env.RECEIVER_REVIEW);
   if (result.receiverReview !== env.RECEIVER_REVIEW || !digest(result.receiverReview))
     throw Error('The privileged rehearsal lacks the reviewed receiver inventory');
-  const summary = { schema: 2, intent, workflow: env.GITHUB_SHA, run: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT,
-    mixed: result.mixed, retained: result.retained, finalRevision: result.finalRevision,
+  const summary = { schema: direct ? 3 : 2, intent, workflow: env.GITHUB_SHA, run: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT,
+    ...(direct ? { direct: result.direct } : { mixed: result.mixed, retained: result.retained }), finalRevision: result.finalRevision,
     operator, operatorDigest: reader.sha256, builds, applied: true, restored: true,
     resultSha256: createHash('sha256').update(bytes).digest('hex') };
   const proof = JSON.stringify(summary, null, 2) + '\n';
-  await fs.writeFile(path.join(temp, 'receiver-proof.json'), JSON.stringify({
+  if (direct && !isDeepStrictEqual(result.confirmations, ['source'])) throw Error('Missing independent direct operator check');
+  if (!direct) await fs.writeFile(path.join(temp, 'receiver-proof.json'), JSON.stringify({
     schema: 1, activationAuthorized: false, review: result.receiverReview, descriptor,
     evidence: receiverEvidence(result, env.CHECK_DELIVERY),
     systemProofSha256: createHash('sha256').update(proof).digest('hex'),

@@ -82,6 +82,17 @@ const pairFields = {
 const schema = z.discriminatedUnion('schema', [
   z.strictObject({ schema: z.literal(3), ...hostFields, pair: z.strictObject({ ...pairFields, stage: fleet }) }),
   z.strictObject({ schema: z.literal(4), ...hostFields, pair: z.strictObject({ ...pairFields, handoff: fleet }) }),
+  z.strictObject({
+    schema: z.literal(5),
+    ...z.strictObject(hostFields).omit({ ownerBaseline: true, backendPublication: true, backendQualification: true }).shape,
+    host: hostFields.host.omit({ versions: true }),
+    pair: z.strictObject({
+      ...z.strictObject(pairFields).omit({ fleet: true }).shape, stage: fleet,
+      stackReviews: pairFields.stackReviews.extend({
+        runtimes: z.array(pairFields.stackReviews.shape.runtimes.element).length(2),
+      }),
+    }),
+  }),
 ]);
 
 interface PairApplication {
@@ -128,30 +139,36 @@ export function parsePairPlan(plan: unknown, hostReview: string): PairPlan {
   requirePlan(sha.safeParse(hostReview).success && json && createHash('sha256').update(json).digest('hex') === hostReview,
     'host review digest changed');
   const parsed = schema.safeParse(JSON.parse(json));
-  requirePlan(parsed.success, 'expected a complete schema 3 or 4 assessment and exact application origins');
-  const { ownerBaseline: a, baseline: b, candidate: c, pair, host, rollout, publication: current, backendPublication: previous,
-    qualification: ci, backendQualification: prior } = parsed.data;
-  const builds = [a, b, c];
-  const handedOff = parsed.data.schema === 4;
+  requirePlan(parsed.success, 'expected a complete schema 3, 4 or 5 assessment and exact application origins');
+  const assessment = parsed.data;
+  const { baseline: b, candidate: c, pair, host, rollout, publication: current, qualification: ci } = assessment;
+  const a = assessment.schema === 5 ? b : assessment.ownerBaseline;
+  const builds = assessment.schema === 5 ? [a, c] : [a, b, c];
+  const handedOff = assessment.schema === 4;
   const liveBackend = handedOff ? c : b;
-  const second = parsed.data.schema === 4 ? parsed.data.pair.handoff : parsed.data.pair.stage;
+  const second = assessment.schema === 4 ? assessment.pair.handoff : assessment.pair.stage;
   requirePlan(builds.every(item => item.commit !== item.previous && item.node === a.node && item.arch === a.arch) &&
-    b.previous === a.commit && c.previous === b.commit && unique(builds.map(item => item.commit)) &&
+    c.previous === b.commit && unique(builds.map(item => item.commit)) &&
     unique(builds.map(item => item.runtime)) && unique(builds.map(item => item.runId)) &&
-    unique(builds.map(item => item.archive)) && current.commit === c.commit && previous.commit === b.commit &&
-    host.version === (handedOff ? current : previous).version &&
-    host.versions.backend === host.version && host.versions.owner === host.versions.guardian &&
-    prior.sourceRun !== ci.sourceRun && (!ci.verifiedJob || ci.intent), 'broken build or publication chain');
-  const { fleet: completed, restore, target, stackReviews } = pair;
-  requirePlan(rollout === second.id && completed.id !== second.id &&
-    Date.parse(completed.createdAt) <= Date.parse(completed.updatedAt) &&
-    Date.parse(completed.updatedAt) <= Date.parse(second.createdAt) && Date.parse(second.createdAt) <= Date.parse(second.updatedAt) &&
+    unique(builds.map(item => item.archive)) && current.commit === c.commit &&
+    (!ci.verifiedJob || ci.intent), 'broken build or publication chain');
+  if (assessment.schema !== 5) {
+    const { backendPublication: previous, backendQualification: prior, host: source, pair: { fleet: completed } } = assessment;
+    requirePlan(b.previous === a.commit && previous.commit === b.commit && source.version === (handedOff ? current : previous).version &&
+      source.versions.backend === source.version && source.versions.owner === source.versions.guardian &&
+      prior.sourceRun !== ci.sourceRun, 'broken build or publication chain');
+    requirePlan(completed.id !== second.id && Date.parse(completed.createdAt) <= Date.parse(completed.updatedAt) &&
+      Date.parse(completed.updatedAt) <= Date.parse(second.createdAt), 'inconsistent Fleet transitions or role bindings');
+  }
+  const { restore, target, stackReviews } = pair;
+  requirePlan(rollout === second.id && Date.parse(second.createdAt) <= Date.parse(second.updatedAt) &&
     restore.owner === a.runtime && restore.guardian === a.runtime && restore.backend === liveBackend.runtime &&
     Object.values(target).every(value => value === c.runtime), 'inconsistent Fleet transitions or role bindings');
   const { containers, database } = stackReviews.resources;
+  const infrastructureDigest = stackReviews.runtimes.at(-1)!.intent;
   requirePlan(unique(containers.map(item => item.name)) && unique([database, ...containers.map(item => item.id)]) &&
     isDeepStrictEqual(stackReviews.runtimes.map(item => item.runtime), builds.map(item => item.runtime)) &&
-    stackReviews.runtimes[1]!.intent === stackReviews.runtimes[2]!.intent, 'inconsistent retained infrastructure');
+    stackReviews.runtimes.at(-2)!.intent === infrastructureDigest, 'inconsistent retained infrastructure');
   requirePlan(isDeepStrictEqual(stackReviews.stacks.map(item => item.stack), host.stacks) &&
     unique(stackReviews.stacks.map(item => item.digest)) &&
     isDeepStrictEqual([...new Set(host.apps.map(app => stackOf(app.name)))].sort(), host.stacks) &&
@@ -197,7 +214,7 @@ export function parsePairPlan(plan: unknown, hostReview: string): PairPlan {
     ownerCommit: a.commit, backendCommit: liveBackend.commit, targetCommit: c.commit, stackReviews: stackReviews.stacks,
     ...(handedOff && { previousBackend: b.runtime }),
     ...(pair.projects && { projects: pair.projects }),
-    apps, pids, additionalWorkers, stacks: host.stacks, resources: stackReviews.resources, infrastructureDigest: stackReviews.runtimes[2]!.intent,
+    apps, pids, additionalWorkers, stacks: host.stacks, resources: stackReviews.resources, infrastructureDigest,
   };
 }
 
@@ -268,6 +285,9 @@ export function assertPairPlan(binding: PairPlan, plan: RuntimeUpdatePlan): void
   const hash = (value: unknown) => sha.safeParse(value).success;
   // A retained launch always starts the target backend, including on rollback.
   // Only the completed second handoff permits this in both directions.
+  const direct = request.owner === request.backend;
+  requirePlan(systemPair?.direct === (direct ? true : undefined) && !(direct && systemPair?.forwardBoot),
+    'the direct cold transition does not match the reviewed deployment path');
   requirePlan(previousBackend === undefined
     ? request.backend !== request.target && plan.configuration === undefined
     : hash(previousBackend) && unique([request.owner, previousBackend, request.target]) &&

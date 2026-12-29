@@ -152,17 +152,24 @@ export async function readCertifiedInventory(site: Cli, nodeId: string, owner: s
   }
 }
 
-export function observeTransitionSite(site: Cli, a: Native, b: Native, c: Native, imported = false) {
-  assert.equal(b.commit, prior.commit);
-  assert.equal(c.commit, next.commit);
+export function observeTransitionSite(site: Cli, a: Native, b: Native, c: Native, imported = false,
+  direct?: { version: string; sourceRun: number; archive: string }) {
+  if (direct) {
+    assert.deepEqual(b, a);
+    assert.equal(imported, false);
+  } else {
+    assert.equal(b.commit, prior.commit);
+    assert.equal(c.commit, next.commit);
+  }
+  const withRelease = Boolean(imported || direct);
   const nodeId = randomUUID();
   const read = async (onTarget: boolean, fixedBackend = imported) => {
     // The fixture has no remote controller. Bind its local status sample to one
     // run-scoped node ID, keeping every real native and application identity.
     const host = await readCertifiedInventory(site, nodeId, onTarget ? c.commit : a.commit,
-      onTarget ? undefined : fixedBackend ? next : prior);
-    assert.equal(host.apps.length, imported ? 3 : 2);
-    assert.equal(host.stacks.length, imported ? 3 : 2);
+      onTarget || direct ? undefined : fixedBackend ? next : prior);
+    assert.equal(host.apps.length, withRelease ? 3 : 2);
+    assert.equal(host.stacks.length, withRelease ? 3 : 2);
     const installed = await site.run(['backend', 'installation']) as {
       activation: unknown; selection: { current: string; bootstrap: string; revision: number; previous: string };
     };
@@ -181,14 +188,14 @@ export function observeTransitionSite(site: Cli, a: Native, b: Native, c: Native
       const now = new Date().toISOString();
       const second = { id: randomUUID(), createdAt: now, updatedAt: now };
       const pair = {
-        fleet: { id: randomUUID(), createdAt: started, updatedAt: now },
+        ...(!direct && { fleet: { id: randomUUID(), createdAt: started, updatedAt: now } }),
         ...(imported ? { handoff: second } : { stage: second }),
         restore: { owner: a.runtime, guardian: a.runtime, backend: imported ? c.runtime : b.runtime },
         target: { owner: c.runtime, guardian: c.runtime, backend: c.runtime },
         selectionVerified: false, recoveryVerified: false,
       };
       const reports = [];
-      for (const build of [a, b, c]) for (const stack of host.stacks) {
+      for (const build of direct ? [a, c] : [a, b, c]) for (const stack of host.stacks) {
         reports.push(await site.run(['stack', 'stop', ...stack.split('/'), '--keep-infrastructure',
           '--for-runtime', build.runtime, '--dry-run']));
       }
@@ -200,11 +207,12 @@ export function observeTransitionSite(site: Cli, a: Native, b: Native, c: Native
         return { ...project, definitionSha256: review.definitionSha256 };
       });
       const plan = {
-        schema: imported ? 4 : 3, kind: 'linux-host-readiness', requestedScope: 'system', activationAuthorized: false,
-        ownerBaseline: a, baseline: b, candidate: c, host, rollout: second.id,
-        backendPublication: prior, publication: next,
-        backendQualification: { workflowCommit: b.commit, sourceRun: 50630114063, sourceAttempt: 1 },
-        qualification: { workflowCommit: c.commit, sourceRun: 51607646619, sourceAttempt: 1 },
+        schema: direct ? 5 : imported ? 4 : 3, kind: 'linux-host-readiness', requestedScope: 'system', activationAuthorized: false,
+        baseline: b, candidate: c, host, rollout: second.id,
+        ...(direct ? { publication: publication(direct.version, c.commit, direct.archive) } :
+          { ownerBaseline: a, backendPublication: prior, publication: next,
+            backendQualification: { workflowCommit: b.commit, sourceRun: 50630114063, sourceAttempt: 1 } }),
+        qualification: { workflowCommit: c.commit, sourceRun: direct?.sourceRun ?? 51607646619, sourceAttempt: 1 },
         pair: { ...pair, stackReviews, projects: bindings },
       };
       return { plan, revision, host, hostReview: hash(plan) };

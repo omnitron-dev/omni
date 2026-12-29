@@ -52,7 +52,7 @@ export function pairFailureSite(step: unknown, stack: string) {
   return stage;
 }
 
-function trustedTool(file: string) {
+export function trustedTool(file: string) {
   if (!plain(file) || fs.realpathSync(file) !== file) throw Error('Use an independently installed native operator');
   for (let item = file; item !== '/'; item = path.dirname(item)) {
     const stat = fs.lstatSync(item);
@@ -63,7 +63,7 @@ function trustedTool(file: string) {
 }
 
 /** Project the dedicated service view without inheriting the operator environment or granting systemctl authority. */
-export function workerProperties(site: NativePairSite, request: PairTask['request'], group: string,
+export function workerProperties(site: NativePairSite, request: Pick<PairTask['request'], 'owner' | 'guardian' | 'target'>, group: string,
   readUnit = systemPairHost.unit) {
   if (!plain(site.home) || !plain(site.state)) throw Error('Expected absolute service paths');
   const { owner, guardian, target } = request;

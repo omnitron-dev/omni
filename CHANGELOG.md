@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `xec update deploy POLICY` updates a registered project or a qualified Linux system. A direct system transition stages the candidate and verifies both launch paths before one interruption. Its independent operator can restore the previous three roles after a confirmed failed start.
+- `xec update reattest` confirms a single local project's new preserve launch on its accepted registry SDK without changing the other stacks.
+
+### Changed
+
+- Local development builds can reuse verified frozen dependencies across commits. Each build still uses a clean source checkout and freshly stamped runtime.
+- Migration review reports active resource conflicts before application shutdown. Admission checks them again immediately before execution.
+- Prism restores focus after a mobile date or time dialog closes and keeps the background hidden during repeated visits.
+
 ## [0.4.43] - 2026-12-28
 
 ### Added

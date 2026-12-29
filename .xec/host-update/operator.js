@@ -10,11 +10,12 @@ import { githubQualification } from '../github-qualification.mjs';
 import { digest, uuid } from './inventory.js';
 import { checkRoundTrip, reviewInputs } from './system-transition.js';
 import { checkForwardProof } from './forward-proof.js';
-import builds from './system-transition-builds.json' with { type: 'json' };
+import legacyBuilds from './system-transition-builds.json' with { type: 'json' };
 
 // A passive Fleet stage does not qualify a native system-pair replacement.
 // Detect unsupported builds before the expensive host and archive reviews.
 export function operatorCoverage(owner, backend, candidate) {
+  const builds = legacyBuilds;
   const state = !owner ? 'missing-handoff-chain'
     : !isDeepStrictEqual([owner, backend], builds.slice(0, 2)) ? 'unrehearsed-predecessors'
       : candidate.commit !== builds[2].commit ? 'unrehearsed-target'
@@ -54,15 +55,16 @@ async function readFile(file, archive = false, signal) {
   } finally { await handle.close(); }
 }
 
-function transitionProof(bytes, operator, runId, attempt, intent) {
+function transitionProof(bytes, operator, runId, attempt, intent, builds) {
   const proof = JSON.parse(bytes.toString('utf8'));
   if (!revision(operator) || !uuid(intent) || proof.operator !== operator || proof.workflow !== operator ||
       !matches(proof.run, runId) || !matches(proof.attempt, attempt) || proof.intent !== intent ||
       !isDeepStrictEqual(proof.builds, builds) || !digest(proof.resultSha256) || !bytes.equals(encode(proof)))
     throw Error('Transition proof differs from the reviewed workflow, attempt or builds');
-  reviewInputs(builds, operator, builds[2].node.slice(1));
+  const direct = builds.length === 2;
+  reviewInputs(builds, operator, builds.at(-1).node.slice(1), direct);
   checkRoundTrip({ ...proof, operator: proof.operatorDigest, owner: builds[0].runtime,
-    backend: builds[1].runtime, target: builds[2].runtime }, builds, proof.operatorDigest);
+    backend: builds.at(-2).runtime, target: builds.at(-1).runtime }, builds, proof.operatorDigest);
   if (builds.some(pin => pin.runtime === proof.operatorDigest)) throw Error('Expected an independent operator');
   return proof;
 }
@@ -71,10 +73,10 @@ function transitionProof(bytes, operator, runId, attempt, intent) {
 // the separate systemd rehearsal. No downloaded executable is invoked on the controller.
 async function inspectOperator(directory, expected, signal) {
   const bytes = await readFile(path.join(directory, proofName), false, signal);
-  const proof = transitionProof(bytes, expected.operator, expected.runId, expected.attempt, expected.intent);
+  const proof = transitionProof(bytes, expected.operator, expected.runId, expected.attempt, expected.intent, expected.builds);
   const native = await readFile(path.join(directory, 'NATIVE.json'), false, signal);
   const receipt = JSON.parse(native.toString('utf8'));
-  const target = builds[2];
+  const target = expected.builds.at(-1);
   const archive = await readFile(path.join(directory, 'runtime.tgz'), true, signal);
   if (!natural(expected.nativeRun) || !natural(expected.nativeAttempt) || !isDeepStrictEqual(receipt, {
     schema: 1, commit: proof.operator, previous: target.commit, platform: target.platform, arch: target.arch,
@@ -89,7 +91,14 @@ async function inspectOperator(directory, expected, signal) {
 // connection, operator installation or service request in this command.
 export async function prepareOperator(operator, values, options = {}) {
   const root = options.root ?? process.cwd(), run = options.run ?? releaseCommand;
-  const signal = getExecutionSignal(), target = builds[2];
+  const signal = getExecutionSignal();
+  const direct = values.directBuilds !== undefined;
+  const builds = direct ? JSON.parse(await readFile(values.directBuilds, false, signal)) : legacyBuilds;
+  if (direct) {
+    if (values.requireForward) throw Error('Direct transition proofs have their own rollback rehearsal');
+    reviewInputs(builds, operator, builds?.[1]?.node?.slice(1), true);
+  }
+  const target = builds.at(-1);
   const nativeRun = Number(values.nativeRun), runId = Number(values.proofRun);
   const output = values.output;
   if (!revision(operator) || !matches(values.nativeRun, nativeRun) || !matches(values.proofRun, runId) ||
@@ -121,7 +130,8 @@ export async function prepareOperator(operator, values, options = {}) {
       steps.every(label => job.steps?.filter(step => step.name === label && step.conclusion === 'success').length === 1);
   };
   if (jobs.total_count !== required || jobs.jobs?.length !== required ||
-      !successful('systemd', ['Exercise the installed operator and return to the mixed service pair',
+      !successful('systemd', [direct ? 'Exercise the direct replacement and return to the source pair' :
+        'Exercise the installed operator and return to the mixed service pair',
         'Recheck native trees and the transition result']) ||
       forward && !successful('forward', ['Exercise forward recovery after both service generations change',
         'Recheck native trees and forward recovery evidence', 'Preserve independent forward recovery evidence']))
@@ -146,13 +156,13 @@ export async function prepareOperator(operator, values, options = {}) {
   const recovered = forward && await artifact(forwardName);
   if (recovered && (recovered.digest === reviewed.digest || recovered.id === reviewed.id))
     throw Error('Expected separate artifact identities');
-  const expected = { operator, runId, attempt, intent, nativeRun, nativeAttempt: evidence.attempt };
+  const expected = { operator, runId, attempt, intent, builds, nativeRun, nativeAttempt: evidence.attempt };
   await fs.mkdir(output, { mode: 0o700 });
   try {
     await run(root, 'gh', ['run', 'download', String(runId), '--repo', policy.repository, '--name', name, '--dir', output],
       { timeoutMs: 60_000, signal });
     const proof = await readFile(path.join(output, proofName));
-    const binding = transitionProof(proof, operator, runId, attempt, intent);
+    const binding = transitionProof(proof, operator, runId, attempt, intent, builds);
     if (!isDeepStrictEqual(await fs.readdir(output), [proofName])) throw Error('Unexpected transition proof files');
     let extra;
     if (recovered) {
@@ -192,27 +202,35 @@ export async function prepareOperator(operator, values, options = {}) {
   }
 }
 
-// The caller has just repeated the complete --check against both live Fleet
-// receipts. The byte hash covers the existing saved file, not a re-encoding.
-export async function describePlan(file, report, directory, operatorReview) {
-  if (!digest(operatorReview) || !digest(report.digest) || report.mode !== 'rechecked')
-    throw Error('A fresh checked plan and an independent operator review are required');
+export async function verifyOperator(directory, operatorReview, builds) {
   const operatorBytes = await readFile(path.join(directory, 'operator.json'));
   if (hash(operatorBytes) !== operatorReview) throw Error('Operator descriptor digest differs');
   const descriptor = JSON.parse(operatorBytes.toString('utf8'));
   const proof = JSON.parse((await readFile(path.join(directory, proofName))).toString('utf8'));
   const receipt = JSON.parse((await readFile(path.join(directory, 'NATIVE.json'))).toString('utf8'));
-  const actual = await inspectOperator(directory, { operator: descriptor.operator, runId: Number(proof.run),
+  const actual = await inspectOperator(directory, { builds, operator: descriptor.operator, runId: Number(proof.run),
     attempt: Number(proof.attempt), intent: proof.intent, nativeRun: receipt.runId, nativeAttempt: receipt.attempt },
   getExecutionSignal());
   if (!operatorBytes.equals(Buffer.from(JSON.stringify(actual)))) throw Error('Retained operator inputs differ from the reviewed descriptor');
+  return actual;
+}
+
+// The caller has just repeated the complete --check against both live Fleet
+// receipts. The byte hash covers the existing saved file, not a re-encoding.
+export async function describePlan(file, report, directory, operatorReview) {
+  if (!digest(operatorReview) || !digest(report.digest) || report.mode !== 'rechecked')
+    throw Error('A fresh checked plan and an independent operator review are required');
+  const direct = report.plan?.schema === 5;
+  const builds = direct ? [report.plan.baseline, report.plan.candidate] : legacyBuilds;
+  const actual = await verifyOperator(directory, operatorReview, builds);
   const bytes = await readFile(file);
   const plan = JSON.parse(bytes.toString('utf8'));
   if (!isDeepStrictEqual(plan, report.plan) || !bytes.equals(encode(plan)) || hash(JSON.stringify(plan)) !== report.digest ||
-      plan.schema !== 4 || plan.kind !== 'linux-host-readiness' || plan.activationAuthorized !== false ||
-      plan.requestedScope !== 'system' || !plan.pair?.handoff || plan.pair.handoff.id !== plan.rollout ||
-      !isDeepStrictEqual([plan.ownerBaseline, plan.baseline, plan.candidate], builds))
-    throw Error('Saved plan differs from the rechecked schema 4 transition or the rehearsed builds');
+      plan.kind !== 'linux-host-readiness' || plan.activationAuthorized !== false || plan.requestedScope !== 'system' ||
+      (direct ? !plan.pair?.stage || plan.pair.stage.id !== plan.rollout || plan.pair.fleet || plan.pair.handoff || plan.ownerBaseline :
+        plan.schema !== 4 || !plan.pair?.handoff || plan.pair.handoff.id !== plan.rollout ||
+        !isDeepStrictEqual([plan.ownerBaseline, plan.baseline, plan.candidate], builds)))
+    throw Error('Saved plan differs from the rechecked transition or the rehearsed builds');
   const result = { schema: 1, kind: 'system-transition-plan', activationAuthorized: false, operator: actual.operator,
     operatorDigest: actual.operatorDigest, planSha256: hash(bytes), hostReview: report.digest };
   return { descriptor: result, sha256: hash(JSON.stringify(result)) };

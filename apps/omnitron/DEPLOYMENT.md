@@ -6,10 +6,81 @@ different facts. Preserve all three records across controller restarts.
 
 | Change | Entry point | Durable evidence | Success condition |
 | --- | --- | --- | --- |
-| Application on a registered node | `xec update stack-auto POLICY` | Issuer receipt, Files publication, placement journal, controller review | The selected release owns the launch and passes the health observations |
+| Qualified Linux system | `xec update deploy POLICY` | Direct A to C rehearsal, registered receiver and controller journal | All three roles and all running projects pass two observations |
+| Application on a registered node | `xec update deploy POLICY` | Issuer receipt, Files publication, placement journal, controller review | The selected release owns the launch and passes the health observations |
 | Delivered Linux system plan | `xec update host-auto POLICY --review DIGEST` | Verified plan inbox, preparation, selection consumption, operator result and final audit confirmation | An accepted host receipt and two matching observations of the current replacement |
 | Development machine | `xec update local-auto --commit SHA` | Prior accepted development scope, candidate digest and live identity | The same reviewed local scope, exact builds and application generations |
 | Consumer SDK | [Registry SDK](README.md) | Frozen lock, ownership, recovery snapshot and launch proof | The selected stack acknowledges the installed SDK and its current generations |
+
+## One command for each registered target
+
+Choose a private policy file at its physical path, owned by the operator
+with mode 0600. Run from the controller checkout. The normal invocation
+includes preparation, approval against the policy, activation, observation
+and any proven return. The same invocation resumes a previous attempt.
+
+```sh
+pnpm exec xec update deploy "$POLICY"
+```
+
+For a project, use the existing [automatic stack policy](HOST-UPGRADES.md#automatic-updates-from-the-local-release-branch).
+The command follows the pinned branch, reuses the issuer and placement
+checkpoints and requires the preserve transition. Keep both releases and
+any required compatible return evidence available. One project update
+does not authorize a platform change or changes to its neighbours.
+
+For a platform, enroll the Linux x64 systemd receiver and publish a release
+before the maintenance window. The controller and the installed administrative
+receiver must support direct delivery and the controller must expose
+`system-preview`. The candidate must support cold starts from installed
+releases. Keep source A and candidate C with their native receipts. Run the
+isolated system transition workflow at the independent operator revision
+with `direct_builds` set to a compact JSON array of the two native receipts
+in that order. Leave delivery and forward disabled in this job. Use
+`xec host-operator --direct-builds FILE` with the same pair and the matching
+native and rehearsal runs to retain the operator. Qualification and enrollment
+are reusable release and machine operations. They never authorize a stop.
+
+The [policy schema](src/shared/host-deployment-policy.ts) has these exact fields.
+
+| Fields | Required value |
+| --- | --- |
+| `schema`, `kind`, `requestId` | 1, `platform`, one fresh UUIDv4 per approved update. Keep it through retries |
+| `nodeId`, `endpointSha256`, `sshFingerprint` | Registered recipient identity from Fleet |
+| `account`, `instance`, `state`, `machineSha256`, `ownerUnitSha256`, `guardianUnitSha256` | Pinned service account, absolute directories, machine and service units from enrollment |
+| `version`, `targetCommit`, `managedRegistry` | Exact published version, full Git commit, boolean for registry selection |
+| `baseline`, `runtime` | Absolute path to A's NATIVE.json and the physical runtime directory for C |
+| `operatorDirectory`, `operatorReview`, `receiverArtifact` | Absolute retained operator directory, descriptor SHA-256 and enrolled administrative runtime digest |
+| `stacks` | Sorted, complete list of running project/stack names |
+| `projects` | Empty array for reported releases. One binding per whole unreported stack otherwise |
+
+A project binding contains absolute `report`, `acceptance` and `archive`
+paths, `reportDigest` (SHA-256 of the parsed report serialized with
+`JSON.stringify`) and `acceptanceDigest` (SHA-256 of the original receipt
+bytes). These inputs pin the immutable registered project. Both live stop
+previews must match current generations and the definition. The receiver
+verifies installed files against the accepted manifest before interruption.
+
+`--dry-run` checks publication, qualifications, registration and current
+inventory without issuing a stage. The complete stop previews need a
+passively installed candidate. During deployment Fleet stages C while A
+serves, then the operator checks both startup paths. Xec compares the plan
+twice and requires the complete stack and retained resource inventory.
+Only then can it submit the exact prepared review for one system interruption.
+The owner, guardian and backend switch together. The previous system is the
+return target. A confirmed failed launch or repeated explicit unhealthy
+observations over at least 30 seconds on the same new generation can trigger
+automatic return. A return exits unsuccessfully even after two healthy
+baseline observations. Acceptance requires the new owner, an advanced epoch,
+new healthy generations without restarts and two stable observations.
+
+The private journal under `.release-artifacts/deployment` binds one request
+to its Fleet stage, passive inboxes and controller receipt. Rerun the original
+command after transport loss. A changed policy, missing evidence or an
+unconfirmed mutation prevents another dispatch. Keep the journal and the
+controller records for reconciliation. Never assign a new UUID to bypass
+a pending action. Unverified data recovery and incompatible migrations
+require a separate decision.
 
 ## Application release
 
@@ -37,6 +108,11 @@ failed checks. A read failure cannot by itself trigger a rollback. A
 return requires proof of a failed launch owned by the original review and
 a verified reverse transition. An interrupted return keeps its own review.
 
+## Confirm one local project
+
+After an application-only preserve restart, use [SDK reattestation](SDK-REATTEST.md)
+to bind the clean checkout to the confirmed launch without restarting any stack.
+
 ## Delivered Linux platform
 
 This command starts at the [verified plan delivery](HOST-UPGRADES.md#passive-delivery-of-an-administrator-build-and-a-reviewed-plan).
@@ -44,7 +120,7 @@ The installed controller and CLI must support the final audit record and
 `system-transition status`. Upgrade those components before using this
 workflow. A controller built before that support cannot supply this proof.
 
-The current delivery contract accepts schema 4. A, B and C are consecutive
+For an existing mixed installation, use the schema 4 delivery contract. A, B and C are consecutive
 qualified builds pinned by `.xec/host-update/system-transition-builds.json`.
 Inspect `operatorBuilds.state` in the host assessment. The original owner
 and guardian run A. Fleet has completed

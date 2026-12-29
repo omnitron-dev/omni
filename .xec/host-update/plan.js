@@ -155,6 +155,30 @@ export async function qualificationSample(root, values, release, call) {
   return { context: transition(baseline, release), baseline, nodeId: host.nodeId, host, owner, pair };
 }
 
+// Verify the full qualification *before* creating a stage. The later live
+// plan still binds the exact stage, all previews and the receiver inventory.
+export async function directInputs(p, { root, run, signal }) {
+  const { baseline: file, runtime, targetCommit, version, managedRegistry } = p;
+  releaseTag(version);
+  if (path.basename(file) !== 'NATIVE.json' || path.basename(runtime) !== 'runtime' ||
+      await fs.realpath(file) !== file || await fs.realpath(runtime) !== runtime)
+    throw Error('Expected a physical native baseline and candidate runtime');
+  const from = path.dirname(file), to = path.dirname(runtime);
+  const baseline = await native(from), candidate = await native(to);
+  if (candidate.commit !== targetCommit || candidate.previous !== baseline.commit ||
+      baseline.arch !== 'x64' || candidate.arch !== baseline.arch || baseline.node !== candidate.node)
+    throw Error('Native receipts do not describe the selected direct update');
+  const publication = await publishedPlatform(root, version, { managedRegistry, run });
+  if (candidate.commit !== publication.commit) throw Error('Unexpected direct release');
+  const context = transition(baseline, candidate);
+  await verifyQualification(root, run, { ...context, publication, observeOnly: true, signal }, baseline, candidate, to);
+  for (const [directory, build] of [[from, baseline], [to, candidate]]) {
+    await qualify(directory, build, { commit: build.commit, previous: build.previous, node: context.node },
+      { id: build.runId, attempt: build.attempt });
+  }
+  return [baseline, candidate];
+}
+
 export async function hostPlan(version, values, options = {}) {
   releaseTag(version);
   const root = options.root ?? process.cwd(), run = options.run ?? releaseCommand, signal = getExecutionSignal();
@@ -163,21 +187,26 @@ export async function hostPlan(version, values, options = {}) {
   const { ownerBaseline: ownerFile, backendRollout, handoffIntent } = values;
   const chained = ownerFile !== undefined || backendRollout !== undefined;
   const completedChain = chained && afterBackend;
+  const direct = values.direct === true;
+  if (direct && (scope !== 'system' || afterBackend || chained))
+    throw Error('A direct transition starts on one unmixed registered system pair');
   const operator = values.operatorDirectory !== undefined || values.operatorReview !== undefined;
-  if (operator && (!completedChain || !digest(check) || !digest(values.operatorReview) ||
+  if (operator && (!(completedChain || direct) || !digest(check) || !digest(values.operatorReview) ||
       typeof values.operatorDirectory !== 'string' || !path.isAbsolute(values.operatorDirectory)))
     throw Error('Supply an operator directory and digest only for a completed chain with --check');
   if (chained && (scope !== 'system' || !uuid(backendRollout) || backendRollout === rollout ||
       typeof ownerFile !== 'string' || path.basename(ownerFile) !== 'NATIVE.json'))
     throw Error('Use --owner-baseline and a distinct --backend-rollout together for a staged system update or completed handoff');
-  if (handoffIntent !== undefined && (!chained || !uuid(handoffIntent)))
+  if (handoffIntent !== undefined && (!chained && !direct || !uuid(handoffIntent)))
     throw Error('A handoff intent requires a staged mixed system update and an exact UUID');
   const reviews = values.stackReview ?? [];
-  const { projectReview = [], projectAcceptance = [], projectArchive = [] } = values;
+  const { projectReview = [], projectAcceptance = [], projectArchive = [], projectPins } = values;
+  if (projectPins && (!direct || projectPins.length !== projectReview.length))
+    throw Error('Pinned project inputs require the complete direct review');
   if (projectReview.length !== projectAcceptance.length || projectReview.length !== projectArchive.length ||
-      projectReview.length && (!chained || !reviews.length))
+      projectReview.length && (!chained && !direct || !reviews.length))
     throw Error('Supply a matching project observation, acceptance and archive with the staged stack reviews');
-  if (reviews.length && !afterBackend && !chained) throw Error('Stack reviews require --after-backend or --owner-baseline');
+  if (reviews.length && !afterBackend && !chained && !direct) throw Error('Stack reviews require --after-backend or --owner-baseline');
   if (afterBackend && scope !== 'system') throw Error('The completed backend review requires system scope');
   if (!component(node) || !['user', 'system'].includes(scope) || !uuid(rollout) ||
       (check !== undefined && !digest(check))) throw Error('Expected a registered Linux node, systemd scope and exact Fleet rollout ID');
@@ -190,8 +219,9 @@ export async function hostPlan(version, values, options = {}) {
   const baseline = await native(receiverDir), candidate = await native(targetDir);
   const ownerDir = chained && path.dirname(path.resolve(root, ownerFile));
   const ownerBaseline = chained && await native(ownerDir);
-  const operatorBuilds = operatorCoverage(ownerBaseline, baseline, candidate);
-  if (operator) requireOperatorCoverage(operatorBuilds);
+  const operatorBuilds = direct ? { state: 'requires-direct-rehearsal', target: candidate.commit }
+    : operatorCoverage(ownerBaseline, baseline, candidate);
+  if (operator && !direct) requireOperatorCoverage(operatorBuilds);
   if (chained && (baseline.previous !== ownerBaseline.commit || ownerBaseline.commit === candidate.commit ||
       ownerBaseline.node !== baseline.node || ownerBaseline.arch !== baseline.arch ||
       [baseline.runtime, candidate.runtime].includes(ownerBaseline.runtime) ||
@@ -236,6 +266,16 @@ export async function hostPlan(version, values, options = {}) {
       return observed;
     }
     const context = receiverQualification(status, baseline, candidate);
+    if (direct) {
+      const { id, createdAt, updatedAt } = stage;
+      if (stage.reason !== null || stage.targets[0].reason !== null || !(Date.parse(updatedAt) >= Date.parse(createdAt)) ||
+          !host.apps.length || baseline.arch !== 'x64' ||
+          ['archive', 'runId'].some(key => baseline[key] === candidate[key]))
+        throw Error('A direct replacement requires an idle qualified Linux stage and live applications');
+      const roles = runtime => ({ owner: runtime, guardian: runtime, backend: runtime });
+      return { host, context, pair: { stage: { id, createdAt, updatedAt }, restore: roles(baseline.runtime),
+        target: roles(candidate.runtime), selectionVerified: false, recoveryVerified: false } };
+    }
     return { host, context };
   };
   const observe = async expected => {
@@ -251,7 +291,7 @@ export async function hostPlan(version, values, options = {}) {
         const inputs = [];
         for (const [i, file] of projectReview.entries()) {
           signal?.throwIfAborted();
-          inputs.push({ report: await evidence(path.resolve(root, file)),
+          inputs.push({ report: await evidence(path.resolve(root, file)), pin: projectPins?.[i],
             acceptance: projectAcceptance[i], archive: projectArchive[i] });
         }
         observed.pair.projects = await compareProjectReviews(root, observed.host, observed.pair, inputs, signal);
@@ -265,6 +305,8 @@ export async function hostPlan(version, values, options = {}) {
   const absent = stack.filter(name => !host.stacks.includes(name)).sort();
   if ((unlisted.length || absent.length) && (values.save || check))
     throw Error('Stack scope changed. Unlisted: ' + (unlisted.join(', ') || 'none') + '. Absent: ' + (absent.join(', ') || 'none'));
+  if (direct && (values.save || check) && (!pair.stackReviews || !pair.projects && host.apps.some(app => app.origin.state === 'unreported')))
+    throw Error('Direct replacement needs both runtime reviews and complete application origins before saving');
   if (chained && host.stacks.length && !pair.stackReviews && (values.save || check))
     throw Error('Supply three runtime previews for every running stack before saving the mixed review');
   if (chained && (values.save || check) && !pair.projects && host.apps.some(app => app.origin.state === 'unreported'))
@@ -305,7 +347,7 @@ export async function hostPlan(version, values, options = {}) {
   }
   if (!isDeepStrictEqual(await observe(host), observed))
     throw Error('Receiver roles, epoch or application inventory changed during qualification');
-  const plan = { schema: completedChain ? 4 : chained ? 3 : pair ? 2 : 1, kind: 'linux-host-readiness', activationAuthorized: false, requestedScope: scope,
+  const plan = { schema: direct ? 5 : completedChain ? 4 : chained ? 3 : pair ? 2 : 1, kind: 'linux-host-readiness', activationAuthorized: false, requestedScope: scope,
     rollout, publication, qualification, baseline, candidate, host, ...prior, ...(pair && { pair }) };
   const hash = planDigest(plan);
   if (check && (hash !== check || !isDeepStrictEqual(plan, saved))) throw Error('Host plan changed. Review a new dry run.');
@@ -317,12 +359,13 @@ export async function hostPlan(version, values, options = {}) {
     delivery = await describePlan(receipt(hash), { digest: hash, mode, plan }, values.operatorDirectory, values.operatorReview);
     if (!isDeepStrictEqual(await observe(host), observed)) throw Error('Receiver changed while verifying operator inputs');
     signal?.throwIfAborted();
+    if (direct) operatorBuilds.state = 'matched';
     await savePlanDescriptor(path.join(root, '.release-artifacts', 'host-update', delivery.sha256 + '.plan.json'), delivery);
   }
   return { digest: hash, mode, plan, unlisted, absent, operatorBuilds, ...(delivery && { delivery }),
     unreported: host.apps.filter(app => app.origin.state === 'unreported').map(app => app.name),
     remaining: [...(pair ? ['Confirm the current and prior native selections, revision and sealed runtime of each process',
-      'Rehearse restoring the original owner and guardian with the updated backend'] : []),
+      direct ? 'Require an independently rehearsed return to all three baseline roles' : 'Rehearse restoring the original owner and guardian with the updated backend'] : []),
       'Verify native systemd scope, both service definitions and rollback bindings',
       'Review the complete owner stop inventory, backups, infrastructure and recovery of each stack',
       'Approve a maintenance window before any interruption'] };

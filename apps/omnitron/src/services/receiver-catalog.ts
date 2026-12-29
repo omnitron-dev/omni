@@ -43,7 +43,7 @@ export async function importReceiverCatalog(operatorDirectory: string, operatorR
   const data = (name: string) => readOwnedServiceBytes(path.join(operatorDirectory, name), process.getuid!(),
     16_384, name === 'operator.json');
   const op = verifyOperatorInputs(data('operator.json'), operatorReview, data('NATIVE.json'), data('system-transition-proof.json'));
-  const { platform, arch, node: nodeVersion } = op.builds[2];
+  const { platform, arch, node: nodeVersion } = op.builds.at(-1)!;
   const expected: KernelCatalogEntry = { commit: op.operator, platform, arch, nodeVersion,
     artifact: op.operatorDigest, archive: op.archiveSha256, bytes: op.bytes };
   const receipt = Buffer.from(JSON.stringify(expected) + '\n');

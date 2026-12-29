@@ -135,6 +135,18 @@ sdk.command('status').description('Verify the currently installed SDK and its wo
       }
     }
   });
+sdk.command('reattest').description('Confirm one fresh preserve launch on an unchanged accepted registry SDK')
+  .option('--project-dir <path>', 'Consumer workspace directory', process.cwd())
+  .requiredOption('--stack <name>', 'Local source stack with a fresh retained stop')
+  .requiredOption('--revision <sha>', 'Exact clean consumer Git commit')
+  .option('--check', 'Verify the stack without recording its evidence')
+  .option('--review <digest>', 'Require the exact reviewed stack evidence')
+  .structuredAction(async ({ projectDir, stack, revision, check, review }) => {
+    const { reattestRegistrySdk } = await import('../../bin/sdk.js');
+    const { emitJson, emitInfo } = await import('../commands/output.js');
+    const result = await reattestRegistrySdk(projectDir, stack, revision, { check, review });
+    if (!emitJson(result)) emitInfo(`${result.stack} · ${result.state} · ${result.confirmed.length} applications · ${result.digest}`);
+  });
 sdk.command('reconcile').description('Confirm an acknowledged SDK launch without starting, rebuilding or restoring applications')
   .option('--project-dir <path>', 'Consumer workspace directory', process.cwd())
   .requiredOption('--stack <name>', 'Local source stack with a recorded SDK start attempt')
@@ -429,6 +441,22 @@ service.command('system-delivery <operation>').allowExcessArguments(false)
     const { emitJson, emitInfo } = await import('../commands/output.js');
     const result = await systemDeliveryCommand(operation, options);
     if (!emitJson(result)) emitInfo('Passive system delivery ' + result.phase + ' · ' + result.review);
+  });
+
+service.command('system-preview').allowExcessArguments(false)
+  .description('Read both retained runtime previews under the dedicated service identity')
+  .requiredOption('--account <name>', 'Dedicated service account')
+  .requiredOption('--instance <path>', 'Service view of the instance')
+  .requiredOption('--state <path>', 'Physical instance directory')
+  .requiredOption('--baseline <digest>', 'Original runtime')
+  .requiredOption('--target <digest>', 'Staged runtime')
+  .requiredOption('--project <name>', 'Registered project')
+  .requiredOption('--stack <name>', 'Registered stack')
+  .structuredAction(async options => {
+    const { systemPreview } = await import('../commands/systemd-preview.js');
+    const { emitJson, emitInfo } = await import('../commands/output.js');
+    const result = await systemPreview(options);
+    if (!emitJson(result)) emitInfo('Native selection revision ' + result.revision);
   });
 
 service.command('system-transition <operation>').allowExcessArguments(false)
@@ -1275,6 +1303,17 @@ rollout.command('delivery <operation> <inboxId>').allowExcessArguments(false)
   .structuredAction(async (operation: string, inboxId: string, options) => {
     const { fleetDelivery } = await import('../commands/fleet-delivery.js');
     await fleetDelivery(operation, inboxId, options);
+  });
+
+rollout.command('system-preview <inboxId>').allowExcessArguments(false)
+  .description('Observe a direct system transition without stopping any workloads')
+  .requiredOption('--manifest <digest>', 'The installed operator delivery manifest')
+  .requiredOption('--review <digest>', 'Original recipient review')
+  .requiredOption('--project <name>', 'Registered project')
+  .requiredOption('--stack <name>', 'Registered stack')
+  .structuredAction(async (inboxId: string, options) => {
+    const { fleetSystemPreview } = await import('../commands/fleet-delivery.js');
+    await fleetSystemPreview(inboxId, options);
   });
 
 rollout.command('system-transition <operation> <inboxId>').allowExcessArguments(false)

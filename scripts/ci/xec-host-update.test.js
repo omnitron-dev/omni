@@ -8,7 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { command } from '../../.xec/commands/host-update.js';
 import { certifiedHost } from '../../.xec/host-update/inventory.js';
-import { qualificationSample } from '../../.xec/host-update/plan.js';
+import { directInputs, hostPlan, qualificationSample } from '../../.xec/host-update/plan.js';
 import { publicationMarker } from '../../.xec/release/published.js';
 import policy from '../../.xec/release-policy.mjs';
 import { runtimeArtifactDigest } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
@@ -32,7 +32,7 @@ async function native(root, commit, previous, runId, platformVersion) {
   return { commit, previous, dir, runtime: sha256, runId };
 }
 
-async function fixture(t, intercept) {
+async function fixture(t, intercept, byId = false) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'host-update-')));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const baseline = await native(root, 'a'.repeat(40), 'b'.repeat(40), 20, '1.2.2');
@@ -66,7 +66,7 @@ async function fixture(t, intercept) {
     if (response !== undefined) return response;
     if (tool === 'omnitron') {
       if (args.join(' ') === '--json fleet rollout status ' + id) return JSON.stringify({ ok: true, data: fleetSamples.shift() ?? stage });
-      assert.deepEqual(args, ['--json', 'remote', 'status', target]);
+      assert.deepEqual(args, ['--json', 'remote', 'status', byId ? nodeId : target]);
       return JSON.stringify({ ok: true, data: samples.shift() ?? status });
     }
     if (tool === 'npm') {
@@ -95,7 +95,7 @@ async function fixture(t, intercept) {
       path.join(baseline.dir, 'NATIVE.json'), '--runtime', path.join(candidate.dir, 'runtime'), '--rollout', id, ...args], { from: 'user' });
     return report;
   };
-  return { root, intent, invoke, status, stage, handoff, baseline, candidate, samples, fleetSamples,
+  return { root, run, intent, invoke, status, stage, handoff, baseline, candidate, samples, fleetSamples,
     receipts: path.join(root, '.release-artifacts/host-update') };
 }
 
@@ -739,4 +739,144 @@ test('host readiness refuses inconsistent supervision, stage, activity, drift, C
   await assert.rejects(attempt(), /checksum differs/);
   await assert.rejects(invoke('system', '--save', '--dry-run'), { code: 'commander.conflictingOption' });
   await assert.rejects(invoke('system', '--review', 'd'.repeat(64)), { code: 'commander.unknownOption' });
+});
+
+async function directFixture(t, byId = false) {
+  const f = await fixture(t, undefined, byId);
+  Object.assign(f.stage, { reason: null, createdAt: '2026-01-01T03:00:00Z', updatedAt: '2026-01-01T03:03:00Z' });
+  f.stage.targets[0].reason = null;
+  const { reports, inputs } = await stackInputs(f.status, f.baseline, [f.baseline.runtime, f.candidate.runtime]);
+  // Both builds must intend to retain exactly the same infrastructure.
+  reports[0].backupWindow.infrastructure.digest = reports[1].backupWindow.infrastructure.digest;
+  await write(inputs[0], reports[0]);
+  const args = ['--direct', '--stack', 'sample/prod'];
+  const previews = inputs.flatMap(file => ['--stack-review', file]);
+  return { ...f, args, previews, inputs, reports };
+}
+
+test('one passive Fleet stage binds A/A/A to C/C/C, the original project and the receiver parser', async t => {
+  const { root, invoke, status, stage, baseline, candidate, reports, args, previews } = await directFixture(t);
+  const project = await projectInputs(root, status, stage, reports[0]);
+  const save = (...extra) => invoke('system', ...args, ...extra, '--save');
+  await assert.rejects(save(), /both runtime reviews/);
+  await assert.rejects(save(...previews.slice(2)), /both runtime previews/);
+  await assert.rejects(save(...previews), /complete application origins/);
+  const result = await save(...previews, ...project.args);
+  const { plan, digest } = result;
+  assert.equal(result.operatorBuilds.state, 'requires-direct-rehearsal');
+  assert.equal(plan.schema, 5);
+  assert.equal(plan.activationAuthorized, false);
+  assert.equal(plan.pair.stage.id, stage.id);
+  assert.equal(plan.pair.fleet, undefined);
+  assert.equal(plan.pair.handoff, undefined);
+  assert.equal(plan.ownerBaseline, undefined);
+  assert.equal(plan.backendQualification, undefined);
+  assert.equal(plan.backendPublication, undefined);
+  const roles = runtime => ({ owner: runtime, guardian: runtime, backend: runtime });
+  assert.deepEqual(plan.pair.restore, roles(baseline.runtime));
+  assert.deepEqual(plan.pair.target, roles(candidate.runtime));
+  assert.deepEqual(plan.pair.stackReviews.runtimes.map(r => r.runtime), [baseline.runtime, candidate.runtime]);
+  assert.equal(plan.pair.stackReviews.stacks[0].definitionSha256, project.report.definitionSha256);
+  assert.equal(plan.pair.projects[0].artifact, project.report.artifact);
+  const { tsImport } = await import('tsx/esm/api');
+  const { parsePairPlan } = await tsImport('../../apps/omnitron/src/commands/systemd-pair-plan.ts', import.meta.url);
+  const parsed = parsePairPlan(plan, digest);
+  assert.deepEqual(parsed.request, { ...roles(baseline.runtime), target: candidate.runtime });
+  assert.equal(parsed.previousBackend, undefined);
+  const check = () => invoke('system', ...args, ...previews, ...project.args, '--check', digest);
+  assert.equal((await check()).mode, 'rechecked');
+  await write(project.file, { ...project.report, apps: [] });
+  await assert.rejects(check(), /Project observation differs/);
+});
+
+test('direct stages reject mixed handoffs, partial stack evidence, resource drift and new generations', async t => {
+  const { invoke, status, stage, baseline, args, previews, inputs, reports } = await directFixture(t);
+  await assert.rejects(invoke('user', ...args), /unmixed/);
+  await assert.rejects(invoke('system', ...args, '--after-backend'), /unmixed/);
+  await assert.rejects(invoke('system', ...args, '--owner-baseline', path.join(baseline.dir, 'NATIVE.json')), /unmixed/);
+  const [app] = status.apps;
+  app.release = { state: 'confirmed', launchId: app.generation, releaseId: 'r', artifactSha256: '1'.repeat(64),
+    manifestSha256: '2'.repeat(64), treeSha256: '3'.repeat(64) };
+  const review = (...extra) => invoke('system', ...args, ...previews, ...extra);
+  stage.reason = 'not idle';
+  await assert.rejects(review(), /idle qualified/);
+  stage.reason = null;
+  stage.state = 'succeeded';
+  await assert.rejects(review(), /planned, staged/);
+  stage.state = 'planned';
+  const { plan, digest } = await review('--save');
+  assert.equal(plan.pair.projects, undefined);
+  const check = () => review('--check', digest);
+  assert.equal((await check()).mode, 'rechecked');
+  for (const [change, reason] of [
+    [r => { r.backupWindow.infrastructure.digest = baseline.runtime; }, /infrastructure intents differ/],
+    [r => { r.backupWindow.infrastructure.database = null; }, /infrastructure differs/],
+    [r => { r.backupWindow.infrastructure.containers[0].action = 'replace'; }, /Ambiguous retained/],
+    [r => { r.backupWindow.target = baseline.runtime; }, /conflicting/],
+    [r => { r.checkedAt = stage.createdAt; }, /outdated/],
+  ]) {
+    const report = structuredClone(reports[1]);
+    change(report);
+    await write(inputs[1], report);
+    await assert.rejects(check(), reason);
+  }
+  await write(inputs[1], reports[1]);
+  app.release.launchId = app.generation = randomUUID();
+  await assert.rejects(check(), /running generations/);
+});
+
+test('direct qualification and the delivered plan cover the same two builds and current stack generations', async t => {
+  const { root, run, status, stage, baseline, candidate, reports, inputs, receipts } = await directFixture(t, true);
+  const p = { version, baseline: path.join(baseline.dir, 'NATIVE.json'),
+    targetCommit: candidate.commit, runtime: path.join(candidate.dir, 'runtime') };
+  const preflight = overrides => directInputs({ ...p, ...overrides }, { root, run: (cwd, command, args, options) => {
+    assert.notEqual(command, 'omnitron', 'qualification precedes the first stage or receiver request');
+    return run(cwd, command, args, options);
+  } });
+  const builds = await preflight();
+  assert.deepEqual(builds.map(b => b.runtime), [baseline.runtime, candidate.runtime]);
+  await assert.rejects(preflight({ targetCommit: baseline.commit }), /selected direct update/);
+  await assert.rejects(preflight({ baseline: path.join(root, 'other.json') }), /physical native/);
+
+  const project = await projectInputs(root, status, stage, reports[0]);
+  // A pinned project identifies deployed bytes, never a past launch.
+  project.report.apps[0].generation = randomUUID();
+  await write(project.file, project.report);
+  const sha = value => createHash('sha256').update(value).digest('hex');
+  const encode = value => Buffer.from(JSON.stringify(value, null, 2) + '\n');
+  const pin = { reportDigest: sha(JSON.stringify(project.report)), acceptanceDigest: sha(await fs.readFile(project.accepted)) };
+  const review = overrides => hostPlan(version, { ...p, node: status.nodeId, scope: 'system', direct: true,
+    rollout: stage.id, stack: ['sample/prod'], stackReview: inputs, projectReview: [project.file],
+    projectAcceptance: [project.accepted], projectArchive: [project.archive], projectPins: [pin], ...overrides }, { root, run });
+  await assert.rejects(review({ projectPins: undefined }), /Project observation differs/);
+  await assert.rejects(review({ projectPins: [{ ...pin, reportDigest: sha('old') }] }), /Project observation differs/);
+  await assert.rejects(review({ projectPins: [{ ...pin, acceptanceDigest: sha('old') }] }), /Pinned project acceptance/);
+  const { digest, plan } = await review({ save: true });
+  assert.equal(plan.host.apps[0].generation, status.apps[0].generation);
+  assert.equal(plan.pair.stackReviews.stacks[0].digest, reports[0].digest);
+
+  const directory = path.join(root, 'independent-operator');
+  await fs.mkdir(directory);
+  const operator = 'e'.repeat(40), operatorDigest = sha('operator'), archive = Buffer.from('test archive');
+  const native = encode({ ...builds[1], commit: operator, previous: candidate.commit, runtime: operatorDigest, runId: 34,
+    archive: sha(archive), bytes: archive.length });
+  const proof = encode({ schema: 3, intent: randomUUID(), workflow: operator, run: '35', attempt: '1',
+    direct: { hostReview: sha('host'), review: sha('plan'), stacks: 3, applications: 3, revisions: [1, 2, 3] },
+    finalRevision: 3, operator, operatorDigest, builds, applied: true, restored: true, resultSha256: sha('result') });
+  const descriptor = Buffer.from(JSON.stringify({ schema: 1, kind: 'system-transition-operator', activationAuthorized: false,
+    operator, operatorDigest, nativeSha256: sha(native), archiveSha256: sha(archive), bytes: archive.length, proofSha256: sha(proof) }));
+  for (const [name, data] of [['operator.json', descriptor], ['NATIVE.json', native], ['runtime.tgz', archive],
+    ['system-transition-proof.json', proof]]) await fs.writeFile(path.join(directory, name), data);
+  const check = () => review({ check: digest, operatorDirectory: directory, operatorReview: sha(descriptor) });
+  const { operatorBuilds, delivery } = await check();
+  assert.equal(operatorBuilds.state, 'matched');
+  const { tsImport } = await import('tsx/esm/api');
+  const { verifyOperatorInputs, verifyPlanInputs } =
+    await tsImport('../../apps/omnitron/src/commands/system-delivery-inputs.ts', import.meta.url);
+  const op = verifyOperatorInputs(descriptor, sha(descriptor), native, proof);
+  const result = verifyPlanInputs(await fs.readFile(path.join(receipts, delivery.sha256 + '.plan.json')),
+    delivery.sha256, await fs.readFile(path.join(receipts, digest + '.json')), status.nodeId, op);
+  assert.equal(result.hostReview, digest);
+  await fs.appendFile(path.join(directory, 'runtime.tgz'), '?');
+  await assert.rejects(check(), /rehearsed operator differ/);
 });

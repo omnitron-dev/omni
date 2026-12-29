@@ -10,7 +10,9 @@ export interface DevelopmentSdkStatus {
   transition?: { id: string; phase: 'committed' | 'restored' | 'superseded'; source: string;
     adoption?: { review: string; launch: 'unconfirmed'; history: string } };
   build?: { status: 'current'; packages: string[] };
-  refresh?: { stack: string; confirmed: string[]; inactive: string[]; optedOut: string[]; unaffected: string[]; suspended?: string[] };
+  refresh?: { stack: string; confirmed: string[]; inactive: string[]; optedOut: string[]; unaffected: string[]; suspended?: string[];
+    evidence?: RegistryStackEvidence | { kind: 'local-sync'; ownerId: string; epoch: number; updates: string[];
+      chainSha256: string; registrySdk?: RuntimeRegistrySdk } };
 }
 export interface DevelopmentSdkProfile {
   schema: 1;
@@ -47,6 +49,19 @@ export interface RuntimeRegistrySdk {
   framework: string;
   imports: number;
 }
+export interface RegistryStackEvidence {
+  kind: 'stack-reattest';
+  ownerId: string;
+  epoch: number;
+  registrySdk: RuntimeRegistrySdk;
+  review: string;
+  updates: [string];
+}
+export function reattestRegistrySdk(projectDirectory: string, stack: string, revision: string,
+  options?: { check?: boolean; review?: string }): Promise<{
+    state: 'reviewed' | 'accepted'; digest: string; revision: string; stack: string;
+    confirmed: string[]; evidence: RegistryStackEvidence;
+  }>;
 export function retainedStopId(stop?: {
   id: string; phase: string; intentCommitted?: boolean; keepInfrastructure?: true; supersededAt?: string;
   startedAt: string; completedAt?: string; error?: string;

@@ -1,7 +1,9 @@
 import { readFile } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
+import semver from 'semver';
 import { privateFile } from '../release/stack-auto.js';
+import { isSshHostFingerprint } from '../../apps/omnitron/src/services/node-host-key.ts';
 import { fleetTransitionTiming, transitionTransportCode } from '../../apps/omnitron/src/shared/fleet-transition-timing.ts';
 import { certifiedHost, component, digest, uuid } from './inventory.js';
 
@@ -22,8 +24,13 @@ async function readPolicy(file) {
 function verifyJournal(policy, journal) {
   const { phase, pending, receipt, source, ownerCommit, backendCommit } = journal ?? {};
   if (fields.some(key => journal?.[key] !== policy[key]) || !commit(ownerCommit) || ownerCommit === policy.targetCommit ||
-      backendCommit !== policy.targetCommit || journal.version !== source?.version ||
-      !digest(journal?.endpointSha256) || !journal.sshFingerprint || source?.nodeId !== policy.nodeId ||
+      !semver.valid(source?.version) || !semver.valid(journal.version) ||
+      (backendCommit === ownerCommit
+        ? source.versions !== undefined || journal.version === source.version
+        : backendCommit !== policy.targetCommit || journal.version !== source.version ||
+          source.versions?.backend !== journal.version || source.versions.owner !== source.versions.guardian) ||
+      !digest(journal.endpointSha256) || !isSshHostFingerprint(journal.sshFingerprint) || source.nodeId !== policy.nodeId ||
+      !uuid(source.ownerId) || !Number.isSafeInteger(source.epoch) || source.epoch <= 0 ||
       !component(source.target) || !Array.isArray(source.apps) || !source.apps.length || !Array.isArray(source.stacks) || !source.stacks.length ||
       !['delivered', 'unconfirmed', 'prepared', 'accepted', 'aborted', 'rolled-back'].includes(phase) ||
       (phase === 'unconfirmed' ? !['prepare', 'apply', 'recover'].includes(pending) : pending !== undefined))
@@ -32,8 +39,9 @@ function verifyJournal(policy, journal) {
     if (receipt !== undefined) throw Error('Unexpected transition result');
   } else if (receipt?.hostReview !== policy.hostReview || ![receipt.review, receipt.nativeReview, receipt.residentReview].every(digest) ||
       receipt.applications !== source.apps.length || !Number.isSafeInteger(receipt.containers) || receipt.containers < 0 ||
-      !isDeepStrictEqual([...receipt.stacks].sort(), source.stacks) ||
-      (pending ? !['prepared', 'accepted'].includes(receipt.phase) : receipt.phase !== phase))
+      !Array.isArray(receipt.stacks) || !isDeepStrictEqual([...receipt.stacks].sort(), source.stacks) ||
+      (pending === 'recover' ? !['prepared', 'accepted'].includes(receipt.phase)
+        : receipt.phase !== (pending === 'apply' ? 'prepared' : phase)))
     throw Error('Unconfirmed transition result or workload inventory');
   return journal;
 }
@@ -92,15 +100,16 @@ export async function hostAuto(file, options, call, progress, signal, wait = del
           { nodeId, endpointSha256, sshFingerprint }))
       throw Error('Host policy or registration changed');
   };
-  const observe = async (journal, applied, expected) => certifiedHost(async budget => ({
+  const observe = async (journal, applied, expected, restored = false) => certifiedHost(async budget => ({
     status: await inspect(['remote', 'status', journal.source.target], budget()), node: nodeId,
-    previous: applied ? targetCommit : journal.ownerCommit,
-    ...(!applied && { serving: { commit: journal.backendCommit, version: journal.source.version } }),
+    previous: applied && !restored ? targetCommit : journal.ownerCommit,
+    ...(!applied && journal.ownerCommit !== journal.backendCommit && { serving: { commit: journal.backendCommit, version: journal.source.version } }),
   }), ({ status }, sample) => {
+    const backend = applied ? (restored ? journal.ownerCommit : targetCommit) : journal.backendCommit;
+    if (status.build?.commit !== backend || status.build.dirty !== false)
+      throw Error('Serving backend build does not match the reviewed transition');
     if (applied) {
-      if (status.build?.commit !== targetCommit || status.build.dirty !== false)
-        throw Error('Target build does not match the reviewed publication');
-      verifyReplacement(journal, sample);
+      verifyReplacement(restored ? { ...journal, version: journal.source.version } : journal, sample);
     }
     return sample;
   }, expected, signal);
@@ -132,6 +141,7 @@ export async function hostAuto(file, options, call, progress, signal, wait = del
           !isDeepStrictEqual({ ...receipt, phase: prior.receipt.phase }, prior.receipt))
         throw Error('Transition identity or prepared receipt changed while following the operation');
       if (phase !== 'unconfirmed') {
+        if (operation === 'apply' && phase === 'rolled-back' && current.ownerCommit === current.backendCommit) return current;
         if (phase !== (operation === 'prepare' ? 'prepared' : 'accepted'))
           throw Error('Host ' + operation + ' ended in ' + phase + '. No automatic redispatch.' +
             (failure ? ' ' + failure.message : ''), { cause: failure });
@@ -157,7 +167,11 @@ export async function hostAuto(file, options, call, progress, signal, wait = del
     try { reply = await call([...args(operation), ...(review ? ['--review', review] : [])], fleetTransitionTiming.client); }
     catch (error) { signal?.throwIfAborted(); failure = error; }
     journal = await follow(operation, journal, failure);
-    if (failure && transitionTransportCode(failure) === undefined)
+    // A confirmed automatic return has a structured phase and intentionally
+    // exits nonzero. A contradictory reply is never a verified rollback.
+    const rolledBack = journal.phase === 'rolled-back' && failure?.exitCode === 1 &&
+      failure.reply?.ok === true && isDeepStrictEqual(failure.reply.data, journal.receipt);
+    if (failure && !rolledBack && transitionTransportCode(failure) === undefined)
       throw Error('Controller recorded ' + journal.phase + ' but command failed. Inspect this same inbox. ' + failure.message, { cause: failure });
     if (!failure && !isDeepStrictEqual(reply, journal.receipt)) throw Error('Command reply differs from the controller record');
     checkReview();
@@ -166,16 +180,23 @@ export async function hostAuto(file, options, call, progress, signal, wait = del
     await checkPin(journal);
     return report();
   }
-  if (journal.phase !== 'accepted') throw Error('Host transition ended in ' + journal.phase + '. No automatic redispatch.');
+  const restored = journal.phase === 'rolled-back' && journal.ownerCommit === journal.backendCommit;
+  if (!restored && journal.phase !== 'accepted') throw Error('Host transition ended in ' + journal.phase + '. No automatic redispatch.');
+  await checkPin(journal);
   let first;
   for (let round = 0; round < 3; round++) {
-    first = await observe(journal, true, first);
+    first = await observe(journal, true, first, restored);
     const start = gaps;
     await wait(2000, undefined, { signal });
     if (!isDeepStrictEqual(journal, await read())) throw Error('Transition changed during the stability window');
-    const second = await observe(journal, true, first);
+    const second = await observe(journal, true, first, restored);
     await checkPin(journal);
     if (!isDeepStrictEqual(journal, await read())) throw Error('Transition changed during the final observations');
+    if (gaps === start && restored) {
+      const error = Error('Host update rolled back. Two healthy observations confirmed the restored baseline ' + journal.ownerCommit);
+      error.code = 'HOST_ROLLBACK_VERIFIED';
+      throw error;
+    }
     if (gaps === start) return { ...report(), stableObservations: 2,
       current: { ownerId: second.ownerId, epoch: second.epoch,
         generations: second.apps.map(({ name, generation }) => ({ name, generation })) } };

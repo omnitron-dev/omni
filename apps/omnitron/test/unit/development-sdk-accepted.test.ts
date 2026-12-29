@@ -1,5 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { expect, it } from 'vitest';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { expect, it, vi } from 'vitest';
 import * as sdk from '../../bin/sdk.js';
 import { sameRegistryGenerations } from '../../src/daemon/runtime-update.js';
 import type { RuntimeUpdatePlan, RuntimeUpdateReceipt } from '../../src/shared/dto/runtime-update.js';
@@ -391,3 +396,237 @@ it.each(['absent', 'failed', 'owner', 'generation', 'ambiguous', 'late'] as cons
   if (fault === 'late') previous.updatedAt = time(5);
   expect(acceptsRuntimeLaunch(input)).toBe(false);
 });
+
+// A scoped baseline is separate from the last accepted system update.
+// Its new generations must not be admitted by the unmodified cold verifier.
+function scopedFixture() {
+  const input = newReview();
+  const watch = input.receipt.acceptance.watches[0]!;
+  const children = [{ name: 'worker', type: 'worker', pid: 7001, status: 'online',
+    instances: 2, declaredInstances: 2, restarts: null }];
+  const live = { ...input.live, startedAt: time(8), infrastructure: { ready: true },
+    health: { ...input.live.health, observedAt: time(9) },
+    stopOperation: { ...input.live.stopOperation, id: randomUUID(), nodes: [],
+      startedAt: time(5), completedAt: time(6), supersededAt: time(7) },
+    apps: input.live.apps.map(app => ({ ...app, generation: randomUUID(), instances: 1, restarts: 0, pid: app.pid + 100 })) };
+  const status = { ...input.status, apps: live.apps.map(({ handleKey, instances, restarts, generation, pid, status }, i) =>
+    ({ name: handleKey, instances, restarts, generation, pid, status, processes: i ? children : [] })) };
+  const view = { enabled: true, watching: true,
+    apps: [{ ...watch, generation: live.apps[0]!.generation, definitionRevision: 1 }] };
+  const binding = { ...input.binding, revision: digest('fourth').slice(0, 40), tree: digest('fourth tree').slice(0, 40),
+    stop: live.stopOperation.id };
+  return { ...input, live, status, view, binding, registration: { registeredPath: root, directory: root } };
+}
+
+const { registryStackReview } = sdk as typeof sdk & {
+  registryStackReview(input: unknown): { digest: string; plan: { registrySdk: unknown; processes: unknown[] } };
+};
+type Scoped = ReturnType<typeof scopedFixture>;
+
+it('binds a newer working-tree start to the same accepted owner without touching another stack or rewriting evidence', () => {
+  const f = scopedFixture(), before = structuredClone(f);
+  const result = registryStackReview(f);
+  expect(result.digest).toEqual(digest(result.plan));
+  expect(result.plan.registrySdk).toEqual(f.binding);
+  expect(result.plan.processes).toHaveLength(2);
+  expect(f).toEqual(before);
+  expect(acceptsRuntimeLaunch(f)).toBe(false);
+  f.status.apps.reverse(); f.live.apps.reverse();
+  f.status.apps.push({ ...f.status.apps[0]!, name: 'other/dev/worker' });
+  f.view.apps.push({ ...f.view.apps[0]!, name: 'other/dev/worker' });
+  expect(registryStackReview(f)).toEqual(result);
+});
+
+const scopedRefusals: [string, (f: Scoped) => void][] = [
+  ['missing local acceptance', f => { Object.assign(f.receipt, { phase: 'aborted' }); }],
+  ['inconsistent local approval', f => { f.receipt.acceptance.stacks[0]!.registrySdk!.imports++; }],
+  ['stale observation', f => { f.status.execution.observedAgeMs = 5001; }],
+  ['superseded owner', f => { f.status.execution.owner.id = randomUUID(); }],
+  ['unsettled controller', f => { f.status.execution.recovery.status = 'pending'; }],
+  ['invalid guardian', f => { f.status.execution.supervision.guardianPid = f.status.pid; }],
+  ['missing original stop', f => { f.live.stopOperation.intentCommitted = false; }],
+  ['reusing original SDK stop', f => { f.binding.stop = f.live.stopOperation.id = f.attempt.stop; }],
+  ['reusing accepted runtime stop', f => {
+    const stop = f.receipt.plan.stacks[0]!.registrySdk!.stop;
+    Object.assign(f.binding, { stop }); Object.assign(f.live.stopOperation, { id: stop });
+  }],
+  ['shutdown before acceptance', f => { f.live.stopOperation.startedAt = time(4); }],
+  ['start before stop', f => { f.live.startedAt = time(5); }],
+  ['retired process health', f => { f.live.health.observedAt = time(6); }],
+  ['infrastructure not preserved', f => { f.live.stopOperation.keepInfrastructure = false; }],
+  ['unavailable infrastructure', f => { f.live.infrastructure.ready = false; }],
+  ['partial readiness', f => { Object.assign(f.live.apps[0]!, { health: 'degraded' }); }],
+  ['changed registration', f => { f.registration.directory += '-shadow'; }],
+  ['changed physical scope', f => { f.live.runtimeScope.project += '-shadow'; }],
+  ['new application', f => { f.live.apps.push({ ...f.live.apps[1]!, name: 'extra' }); }],
+  ['extra physical process', f => { f.status.apps.push({ ...f.status.apps[1]!, name: handle('extra') }); }],
+  ['unknown process', f => { f.status.apps.pop(); }],
+  ['mixed generations', f => { for (const rows of [f.live.apps, f.status.apps])
+    Object.assign(rows[1]!, { generation: f.receipt.acceptance.stacks[0]!.apps[1]!.generation }); }],
+  ['incomplete pool', f => { f.status.apps[1]!.processes[0]!.instances--; }],
+  ['process not running', f => { f.status.apps[1]!.processes[0]!.status = 'crashed'; }],
+  ['different instances', f => { f.status.apps[0]!.instances++; }],
+  ['different restarts', f => { f.status.apps[0]!.restarts++; }],
+  ['missing watch', f => { f.view.apps.pop(); }],
+  ['additional watch', f => { f.view.apps.push({ ...f.view.apps[0]! }); }],
+  ['unregistered watch', f => { f.view.apps.push({ ...f.view.apps[0]!, name: handle('other') }); }],
+  ['watch suspended', f => { f.view.watching = false; }],
+  ['previous watch generation', f => { f.view.apps[0]!.generation = randomUUID(); }],
+  ['different watch path', f => { f.view.apps[0]!.directory += '-removed'; }],
+];
+it.each(scopedRefusals)('refuses a scoped registry review with %s', (_case, change) => {
+  const f = scopedFixture();
+  change(f);
+  expect(() => registryStackReview(f)).toThrow();
+});
+it.each(['registeredPath', 'root', 'framework', 'lock', 'inputs', 'release', 'review', 'attemptSha256', 'transition', 'imports'] as const)(
+  'refuses a scoped review with a different %s', key => {
+    const f = scopedFixture();
+    Object.assign(f.binding, { [key]: key === 'imports' ? 33 : digest('unaccepted').slice(0, String(f.binding[key]).length) });
+    expect(() => registryStackReview(f)).toThrow();
+  });
+it.each(['epoch', 'child', 'definition'] as const)('requires a distinct review after %s changes', kind => {
+  const f = scopedFixture(), before = registryStackReview(f);
+  if (kind === 'epoch') f.status.execution.epoch++;
+  if (kind === 'child') f.status.apps[1]!.processes[0]!.pid++;
+  if (kind === 'definition') f.view.apps[0]!.definitionRevision++;
+  expect(registryStackReview(f).digest).not.toEqual(before.digest);
+});
+
+// The controller, immutable package archive and transition fence are fixtures.
+// Git, private receipts, workspace locks, pnpm frozen inspection, the public
+// SDK command, both health observations and the subsequent status are real.
+const ports = vi.hoisted(() => ({
+  service: vi.fn(), client: vi.fn(), status: vi.fn(), files: vi.fn(), archive: vi.fn(),
+}));
+vi.mock('@omnitron-dev/omnitron/operations', () => ({
+  createDaemonClient: ports.client, assertExecutionCapabilities: vi.fn(), LONG_REQUEST_TIMEOUT: 120_000,
+}));
+vi.mock('../../bin/sdk-transition.js', async (actual) => ({
+  ...await actual<Record<string, unknown>>(),
+  sdkTransitionStatus: ports.status, verifySdkInstallation: ports.files,
+}));
+vi.mock('../../dist/release/vendored-sdk.js', () => ({ inspectRegistrySdk: ports.archive }));
+vi.mock('../../dist/daemon/runtime-update.js', () => import('../../src/daemon/runtime-update.js'));
+vi.mock('../../dist/project/local-stack-inventory.js', () => import('../../src/project/local-stack-inventory.js'));
+vi.mock('../../dist/commands/stack-readiness.js', () => import('../../src/commands/stack-readiness.js'));
+
+it('reattests through the SDK command once per stop and reads it back without reissuing any launch', async () => {
+  const temp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'registry-stack-')));
+  const checkout = path.join(temp, 'current'), source = path.join(temp, 'previous');
+  const home = path.join(temp, 'home'), records = path.join(home, 'runtime/local-updates');
+  const state = (dir: string) => path.join(dir, '.omnitron/dev-sdk');
+  const json = (file: string, input: unknown) => fs.writeFile(file, JSON.stringify(input), { mode: 0o600 });
+  const git = async (cwd: string, ...args: string[]) => (await promisify(execFile)('git', args, { cwd })).stdout.trim();
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  vi.stubEnv('OMNITRON_HOME', home);
+  try {
+    const name = '@omnitron-dev/probe';
+    const manifest = { name: 'fixture', private: true, dependencies: { [name]: '1.0.0' } };
+    const settings = 'packages: []\noffline: true\npmOnFail: ignore\nnodeLinker: isolated\n';
+    const lock = JSON.stringify({ lockfileVersion: '9.0', settings: { autoInstallPeers: true, excludeLinksFromLockfile: false },
+      importers: { '.': { dependencies: { [name]: { specifier: '1.0.0', version: '1.0.0' } } } },
+      packages: { [name + '@1.0.0']: { resolution: { integrity: 'sha512-' + 'A'.repeat(86) + '==' } } },
+      snapshots: { [name + '@1.0.0']: {} } }) + '\n';
+    for (const dir of [source, checkout]) {
+      await fs.mkdir(state(dir), { recursive: true, mode: 0o700 });
+      await fs.writeFile(path.join(state(dir), 'operation.sqlite'), '', { mode: 0o600 });
+      await git(dir, 'init', '-q');
+      await fs.writeFile(path.join(dir, '.gitignore'), 'node_modules/\n.omnitron/\n');
+      await json(path.join(dir, 'package.json'), manifest);
+      await fs.writeFile(path.join(dir, 'pnpm-workspace.yaml'), settings);
+      await fs.writeFile(path.join(dir, 'pnpm-lock.yaml'), lock);
+      await fs.writeFile(path.join(dir, 'entry.js'), dir === source ? 'void 0' : 'void 1');
+      await git(dir, 'add', '.');
+      await git(dir, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+        'commit', '-qm', 'Initial fixture');
+    }
+    const store = path.join(checkout, 'node_modules/.pnpm'), entry = path.join(store, 'probe');
+    await fs.mkdir(entry, { recursive: true });
+    await fs.mkdir(path.join(checkout, 'node_modules/@omnitron-dev'));
+    await json(path.join(entry, 'package.json'), { name, version: '1.0.0' });
+    await fs.symlink(entry, path.join(checkout, 'node_modules', name));
+    await json(path.join(checkout, 'node_modules/.modules.yaml'), { nodeLinker: 'isolated', virtualStoreDir: '.pnpm' });
+    await fs.writeFile(path.join(store, 'lock.yaml'), lock);
+    await fs.mkdir(records, { recursive: true, mode: 0o700 });
+    const revision = await git(checkout, 'rev-parse', 'HEAD'), previousRevision = await git(source, 'rev-parse', 'HEAD');
+    const { attempt, receipt, status, live, view } = scopedFixture();
+    const release = { ...attempt.distribution.release, directory: path.join(temp, 'archives') };
+    const distribution = { ...attempt.distribution, directory: checkout, revision: previousRevision, release, imports: 1,
+      lock: createHash('sha256').update(lock).digest('hex'), inputs: digest({ manifests: [['', manifest]],
+        settings: [['pnpm-workspace.yaml', settings], ['.npmrc', null]],
+        installation: { nodeLinker: 'isolated', virtualStoreDir: store } }) };
+    const plan = { operation: 'registry', before: { directory: source, revision: previousRevision }, after: distribution,
+      start: { target, stop: attempt.stop, digest: attempt.digest } };
+    Object.assign(attempt, { previousRevision, distribution, plan, profile: { root: checkout, source }, review: digest(plan) });
+    const planned = receipt.plan.stacks[0]!, accepted = receipt.acceptance.stacks[0]!;
+    planned.path = checkout;
+    const base = { ...planned.registrySdk!, root: checkout, registeredPath: checkout, attemptSha256: digest(attempt),
+      review: attempt.review, lock: distribution.lock, inputs: distribution.inputs, imports: 1 };
+    planned.registrySdk = accepted.registrySdk = base;
+    receipt.plan.instance = home;
+    status.execution.consoleStartup.review.digest = receipt.digest = digest(receipt.plan);
+    const originalFile = path.join(state(checkout), 'start-attempts.json');
+    await json(originalFile, { 'workspace/dev': attempt });
+    const original = await fs.readFile(originalFile, 'utf8');
+    await json(path.join(records, 'current.json'), receipt);
+    const transition = { id: attempt.transition, phase: 'committed', launch: { ...attempt.launch, target,
+      generations: attempt.generations, digest: attempt.digest }, review: attempt.review, source };
+    ports.status.mockResolvedValue(transition);
+    ports.archive.mockResolvedValue({ release, frameworkCommit: distribution.framework, projectCommit: revision,
+      verifyInstallation: vi.fn(), verifyWorkingArchives: vi.fn() });
+    Object.assign(status.execution, { ownerRuntime: { node: process.version, platform: process.platform,
+      abi: process.versions.modules, arch: process.arch } });
+    let timeTick = 10;
+    const read = () => ({ ...live, health: { ...live.health, observedAt: time(timeTick++),
+      apps: names.map(name => ({ name, node: 'local', status: 'healthy', checks: [] })) } });
+    const start = vi.fn(), stop = vi.fn();
+    ports.service.mockResolvedValue({ listProjects: async () => [{ name: scope.project, path: checkout, enabledStacks: ['dev'] }],
+      getStack: async () => read(), assertSdkMutable: vi.fn(), startStack: start, stopStack: stop,
+      reviewStackStart: async () => ({ protocol: 1, ...scope, digest: review, infrastructure: 'preserve', selection: { workingTree: true } }) });
+    const observe = vi.fn(async () => structuredClone(status));
+    ports.client.mockReturnValue({ status: observe, service: ports.service,
+      getWatchStatus: async () => structuredClone(view), disconnect: vi.fn() });
+    const args = ['reattest', '--project-dir', checkout, '--stack', 'dev', '--revision', revision];
+    await expect(sdk.inspectSdk(checkout, 'dev')).rejects.toThrow('does not prove');
+    ports.files.mockClear();
+    const pending = structuredClone(status);
+    pending.execution.recovery.status = 'pending';
+    observe.mockResolvedValueOnce(status).mockResolvedValueOnce(pending);
+    await sdk.sdkCommand([...args, '--check']);
+    const preview = JSON.parse(String(log.mock.calls.at(-1)![0]));
+    expect(preview).toMatchObject({ state: 'reviewed', revision, confirmed: names });
+    expect(ports.files).toHaveBeenCalledTimes(1);
+    const proofs = async () => (await fs.readdir(state(checkout))).filter(name => name.startsWith('registry-review-'));
+    expect(await proofs()).toEqual([]);
+    const changed = structuredClone(status);
+    changed.apps[1]!.processes[0]!.pid++;
+    observe.mockResolvedValueOnce(status).mockResolvedValueOnce(pending).mockResolvedValueOnce(changed);
+    await expect(sdk.reattestRegistrySdk(checkout, 'dev', revision)).rejects.toThrow('inventory changed');
+    expect(ports.files).toHaveBeenCalledTimes(1);
+    await expect(sdk.reattestRegistrySdk(checkout, 'dev', revision, { review: digest('other') })).rejects.toThrow('has changed');
+    ports.files.mockImplementationOnce(() => { status.execution.epoch++; });
+    await expect(sdk.reattestRegistrySdk(checkout, 'dev', revision)).rejects.toThrow('changed during');
+    status.execution.epoch--;
+    expect(await proofs()).toEqual([]);
+    await sdk.sdkCommand(args);
+    expect(JSON.parse(String(log.mock.calls.at(-1)![0]))).toMatchObject({ state: 'accepted', digest: preview.digest });
+    expect(await proofs()).toHaveLength(1);
+    const proof = path.join(state(checkout), (await proofs())[0]!);
+    const first = await fs.stat(proof);
+    expect((await sdk.reattestRegistrySdk(checkout, 'dev', revision, { review: preview.digest })).digest).toBe(preview.digest);
+    expect((await fs.stat(proof)).ino).toBe(first.ino);
+    expect(await sdk.inspectSdk(checkout, 'dev')).toMatchObject({ refresh: { confirmed: names,
+      evidence: { kind: 'stack-reattest', registrySdk: { revision, stop: live.stopOperation.id }, review: preview.digest } } });
+    view.apps[0]!.definitionRevision++;
+    await expect(sdk.inspectSdk(checkout, 'dev')).rejects.toThrow('different or untrusted');
+    expect(await fs.readFile(originalFile, 'utf8')).toBe(original);
+    expect(JSON.parse(await fs.readFile(path.join(records, 'current.json'), 'utf8'))).toEqual(receipt);
+    expect(start).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+  } finally {
+    log.mockRestore();
+    vi.unstubAllEnvs();
+    await fs.rm(temp, { recursive: true, force: true });
+  }
+}, 120_000);

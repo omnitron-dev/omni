@@ -54,10 +54,15 @@ await checkAdministratorPath(path.dirname(base), true);
 const root = (...argv: string[]) => $.execute({ command: '/usr/bin/sudo', args: ['-n', '--', ...argv],
   shell: false, timeout: 240_000, adapter: 'local' });
 const builds = { a: base + '/a', b: base + '/b', c: base + '/c', operator: base + '/operator' };
-const pins: Native[] = await fs.readJson(path.join(process.cwd(), '.xec/host-update/system-transition-builds.json'));
-const [owner, backend, target] = pins;
-assert(owner && backend && target && pins.length === 3);
-for (const [index, directory] of [a, b, c].entries()) {
+const directBuilds = env['DIRECT_BUILDS'];
+const pins: Native[] = directBuilds ? JSON.parse(directBuilds) : await fs.readJson(path.join(process.cwd(), '.xec/host-update/system-transition-builds.json'));
+const [owner, backend, target] = directBuilds ? [pins[0], pins[0], pins[1]] : pins;
+assert(owner && backend && target && pins.length === (directBuilds ? 2 : 3));
+if (directBuilds) {
+  assert.equal(b, a);
+  assert(!forward && env['CHECK_DELIVERY'] === 'false');
+}
+for (const [index, directory] of (directBuilds ? [a, c] : [a, b, c]).entries()) {
   const pin = pins[index]!;
   assert.equal(directory, path.join(tmp, 'omnitron-handoff-' + pin.commit));
   assert.deepEqual(await fs.readJson(directory + '.json'), pin);
@@ -65,7 +70,7 @@ for (const [index, directory] of [a, b, c].entries()) {
 const operatorCommit = env['OPERATOR'];
 assert(operatorCommit && /^[a-f0-9]{40}$/.test(operatorCommit));
 assert.equal(operator, path.join(tmp, 'omnitron-handoff-' + operatorCommit));
-assert.equal(new Set([a, b, c, operator]).size, 4);
+assert.equal(new Set([a, b, c, operator]).size, directBuilds ? 3 : 4);
 for (const item of [base, '/run/omnitron-system-pair', '/var/lib/omnitron-system-pair',
   '/etc/systemd/system/omnitron-owner.service', '/etc/systemd/system/omnitron-daemon.service']) {
   await assert.rejects(fs.lstat(item), { code: 'ENOENT' });
@@ -163,7 +168,7 @@ await checkAdministratorPath(sharedNode);
 await checkAdministratorPath(builds.operator + '/packages/0/dist/cli/omnitron.js');
 const started = new Date().toISOString();
 mark('install-source-pair-and-handoff');
-const site = await setupTransitionSite(builds, registerTransitionProjects);
+const site = await setupTransitionSite(builds, registerTransitionProjects, Boolean(directBuilds));
 let delivery: string | undefined;
 const exercise = async () => {
   mark('start-two-independent-projects');
@@ -181,12 +186,13 @@ const exercise = async () => {
   }
   const consumed = new Set<string>();
   const roundTrip = async (observer: ReturnType<typeof observeTransitionSite>,
-    prefix: 'mixed' | 'retained' | 'repeat' | 'delivered') => {
-    const fixed = prefix !== 'mixed';
+    prefix: 'mixed' | 'direct' | 'retained' | 'repeat' | 'delivered') => {
+    const fixed = prefix !== 'mixed' && prefix !== 'direct';
+    const withRelease = fixed || prefix === 'direct';
     mark(prefix + '-stack-previews');
     const { plan, revision, host, hostReview } = await observer.plan(projects, started);
     const evidence = parsePairPlan(plan, hostReview);
-    assert.equal(evidence.stacks.length, fixed ? 3 : 2);
+    assert.equal(evidence.stacks.length, withRelease ? 3 : 2);
     assert.equal(evidence.previousBackend, fixed ? backend.runtime : undefined);
     let file: string;
     let delivered: DeliveredOperator | undefined;
@@ -296,7 +302,7 @@ const exercise = async () => {
       mark('retained-verified-reconciliation');
     }
     await verifyTransitionProjects(site);
-    if (fixed) await verifyTransitionRelease(site);
+    if (withRelease) await verifyTransitionRelease(site);
     await invoke('recover', 'rolled-back', review);
     assertNativeReturn(await effects(review));
     if (delivered) {
@@ -309,10 +315,24 @@ const exercise = async () => {
     assertChangedSite(host, restored.host);
     assertChangedSite(applied.host, restored.host);
     await verifyTransitionProjects(site);
-    if (fixed) await verifyTransitionRelease(site);
+    if (withRelease) await verifyTransitionRelease(site);
     return { hostReview, review, stacks: host.stacks.length, applications: host.apps.length,
       revisions: [revision, applied.revision, restored.revision], restored: restored.host };
   };
+  if (directBuilds) {
+    assert.deepEqual(confirmations, ['source']);
+    await installTransitionRelease(site, builds);
+    const { version } = await fs.readJson(path.join(c, 'packages/0/package.json'));
+    const { runId, archive } = await fs.readJson(c + '.json');
+    const observer = observeTransitionSite(site, owner, backend, target, false, { version, sourceRun: runId, archive });
+    const { restored, ...direct } = await roundTrip(observer, 'direct');
+    assert.equal(restored.apps.length, 3);
+    await fs.writeFile(outfile, JSON.stringify({ schema: 3, operator: operatorHash, owner: owner.runtime, backend: owner.runtime,
+      target: target.runtime, applied: true, restored: true, direct, finalRevision: direct.revisions[2], receiverReview, confirmations }),
+    { mode: 0o600, flag: 'wx' });
+    mark('verified-direct-return');
+    return;
+  }
   const { restored: mixedReturn, ...mixed } = await roundTrip(observeTransitionSite(site, owner, backend, target), 'mixed');
   assert.equal(mixedReturn.apps.length, 2);
   mark('install-imported-application');

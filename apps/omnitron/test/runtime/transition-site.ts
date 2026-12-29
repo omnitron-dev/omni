@@ -42,7 +42,7 @@ async function observe<T>(what: string, read: () => Promise<T | null>): Promise<
 
 /** One GitHub-hosted VM per test. Never adopt a pre-existing instance or unit. */
 export async function setupTransitionSite({ a, b, c, operator }: Runtimes,
-  register: typeof import('./transition-project.js').registerTransitionProjects) {
+  register: typeof import('./transition-project.js').registerTransitionProjects, direct = false) {
   const env = process.env;
   assert(process.platform === 'linux' && process.getuid?.() !== 0 && env['CI'] === 'true' &&
     env['GITHUB_ACTIONS'] === 'true' && env['RUNNER_ENVIRONMENT'] === 'github-hosted' &&
@@ -50,8 +50,9 @@ export async function setupTransitionSite({ a, b, c, operator }: Runtimes,
   assert((await fs.stat('/run/systemd/system')).isDirectory());
   const [source, handoff, destination] = await Promise.all([checkSource(a), checkSource(b), checkSource(c), checkSource(operator)]);
   const ownerCommit = source.commit, backendCommit = handoff.commit;
-  assert.notEqual(ownerCommit, backendCommit);
-  assert.equal(new Set([source.id, handoff.id, destination.id]).size, 3);
+  assert.equal(ownerCommit === backendCommit, direct);
+  assert.equal(source.id === handoff.id, direct);
+  assert.equal(new Set([source.id, handoff.id, destination.id]).size, direct ? 2 : 3);
   const { systemPairUnit } = await import(pathToFileURL(dist(operator) + '/commands/systemd-pair.js').href) as
     typeof import('../../src/commands/systemd-pair.js');
   const { reserveDaemonPorts } = await import(pathToFileURL(path.resolve('apps/omnitron/test/runtime/fixture-ports.mjs')).href);
@@ -226,26 +227,32 @@ export async function setupTransitionSite({ a, b, c, operator }: Runtimes,
     });
 
     const before = await ready(ownerCommit);
-    const candidate = dist(inputs + '/b');
-    const check = await run(['backend', 'upgrade', candidate, '--check']);
-    assert.equal(check.checked, true);
-    assert.equal(check.build.commit, backendCommit);
-    assert.equal(check.admission.targetRuntimeHash, handoff.id);
-    const review = home + '/handoff.json';
-    await privateJson(review, { ok: true, data: check });
-    assert.deepEqual(await ready(ownerCommit), before);
-    const changed = await run(['backend', 'upgrade', candidate, '--from-check', review]);
-    assert.equal(changed.ownerPid, before.owner);
-    assert.equal(changed.ownerId, before.ownerId);
-    assert.equal(changed.build.commit, backendCommit);
-    assert(changed.epoch > before.epoch);
-    assert.notEqual(changed.pid, before.pid);
+    // The direct rehearsal starts with the original selection untouched.
+    if (!direct) {
+      const candidate = dist(inputs + '/b');
+      const check = await run(['backend', 'upgrade', candidate, '--check']);
+      assert.equal(check.checked, true);
+      assert.equal(check.build.commit, backendCommit);
+      assert.equal(check.admission.targetRuntimeHash, handoff.id);
+      const review = home + '/handoff.json';
+      await privateJson(review, { ok: true, data: check });
+      assert.deepEqual(await ready(ownerCommit), before);
+      const changed = await run(['backend', 'upgrade', candidate, '--from-check', review]);
+      assert.equal(changed.ownerPid, before.owner);
+      assert.equal(changed.ownerId, before.ownerId);
+      assert.equal(changed.build.commit, backendCommit);
+      assert(changed.epoch > before.epoch);
+      assert.notEqual(changed.pid, before.pid);
+      const mixed = await ready(backendCommit);
+      assert.deepEqual(mixed, { ...before, pid: changed.pid, epoch: changed.epoch });
+    }
     const mixed = await ready(backendCommit);
-    assert.deepEqual(mixed, { ...before, pid: changed.pid, epoch: changed.epoch });
+    if (direct) assert.deepEqual(mixed, before);
     const active = await run(['backend', 'installation']);
     assert.equal(active.activation, null);
-    assert.equal(active.selection.current, check.admission.targetRuntimeHash);
-    assert.equal(active.selection.previous, original.id);
+    assert.equal(active.selection.current, handoff.id);
+    if (direct) assert.deepEqual(active.selection, selection);
+    else assert.equal(active.selection.previous, original.id);
     const staged = await run(['backend', 'install', inputs + '/c']);
     assert.equal(staged.selected, false);
     assert.equal(staged.id, destination.id);

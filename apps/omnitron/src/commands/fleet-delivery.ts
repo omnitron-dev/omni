@@ -1,9 +1,10 @@
-import { createDaemonClient, LONG_REQUEST_TIMEOUT } from '../daemon/daemon-client.js';
+import { createDaemonClient } from '../daemon/daemon-client.js';
 import { deliveryRequest, importDelivery, loadDelivery } from '../services/fleet-delivery-inputs.js';
 import { checkDeliveryReply } from '../services/fleet-delivery.js';
 import type { IOmnitronNodesService } from '../shared/dto/services.js';
 import { requireDaemon } from './daemon-required.js';
 import { emitError, emitInfo, emitJson } from './output.js';
+import { checkedPairPreview } from '../shared/system-preview.js';
 
 export async function importFleetDelivery(binding: string, options: {
   operatorDirectory: string; hostPlan?: string; planDescriptor?: string;
@@ -14,8 +15,27 @@ export async function importFleetDelivery(binding: string, options: {
   } catch (error) { emitError((error as Error).message); process.exitCode = 1; }
 }
 
+export async function fleetSystemPreview(inboxId: string, options: {
+  manifest: string; review: string; project: string; stack: string;
+}) {
+  // Remote inspection and preview can take 300s + 390s, plus two
+  // 45s execution fences, catalog admission and lease confirmations.
+  const client = createDaemonClient(undefined, 20 * 60_000);
+  try {
+    const { pairPreviewRequest } = await import('../services/fleet-system-preview.js');
+    const request = pairPreviewRequest.parse({ operation: 'preview', inboxId, ...options });
+    if (!(await requireDaemon(client, 'cannot inspect the administrative endpoint'))) { process.exitCode = 1; return; }
+    const nodes = await client.service<IOmnitronNodesService>('OmnitronNodes');
+    const result = checkedPairPreview(await nodes.previewSystemPair(request), request);
+    if (!emitJson(result)) emitInfo('Observed native selection revision ' + result.revision);
+  } catch (error) { emitError((error as Error).message); process.exitCode = 1; }
+  finally { await client.disconnect(); }
+}
+
 export async function fleetDelivery(operation: string, inboxId: string, options: { manifest: string; review?: string }) {
-  const client = createDaemonClient(undefined, LONG_REQUEST_TIMEOUT);
+  // Four bounded remote calls, the operator upload and lease checks must
+  // finish before the outer 30-minute Xec deadline.
+  const client = createDaemonClient(undefined, 28 * 60_000);
   try {
     const request = deliveryRequest.parse({ operation, inboxId, ...options });
     const input = await loadDelivery(request);

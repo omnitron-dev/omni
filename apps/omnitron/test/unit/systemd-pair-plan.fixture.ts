@@ -119,3 +119,20 @@ export function systemPairHandoffFixture() {
   real.configuration = { basis: 'retained-next-start', sha256: real.systemPair!.restartSha256 };
   return { raw, real };
 }
+
+/** The single Fleet operation staged the destination. Every source role is
+ * still on A, so no handoff or intermediate version can supply evidence. */
+export function directPairFixture() {
+  const { raw: prior, real } = systemPairProjectFixture();
+  const { kind, requestedScope, activationAuthorized, rollout, baseline, candidate, publication, qualification } = prior;
+  const { versions: _versions, ...host } = prior.host;
+  const { fleet: _fleet, ...pair } = prior.pair;
+  const { stackReviews } = pair;
+  const raw = { schema: 5, kind, requestedScope, activationAuthorized, rollout, baseline, candidate, publication,
+    qualification, host, pair: { ...pair, restore: { owner: baseline.runtime, guardian: baseline.runtime, backend: baseline.runtime },
+      stackReviews: { ...stackReviews, runtimes: stackReviews.runtimes.slice(1) } } };
+  Object.assign(real.before, raw.pair.restore, { ownerCommit: baseline.commit });
+  real.systemPair!.hostReview = hash(raw);
+  real.systemPair!.direct = true;
+  return { raw, real };
+}

@@ -7,6 +7,7 @@ import { stackDefinitionFingerprint } from '../project/node-stack-stop.js';
 import { assertRestartOwnerDefaults, readRestartConfiguration, restartConfigurationDigest, restartIntentDigest,
   restartLaunchIntent, saveRestartConfiguration } from '../project/runtime-restart.js';
 import { isControlPlaneWorkspace } from '../project/workspace-kind.js';
+import { directPairConfiguration } from '../shared/dto/runtime-update.js';
 import { stackExecutionKey } from '../shared/dto/stack-execution.js';
 import type { RuntimeRestartConfiguration, RuntimeUpdateIdentity, RuntimeUpdatePhase,
   RuntimeUpdatePlan, RuntimeUpdateStack } from '../shared/dto/runtime-update.js';
@@ -43,6 +44,15 @@ function retained(plan: RuntimeUpdatePlan) {
     plan.before.backendCommit === plan.target.commit;
 }
 
+/** The independent selector moves once in each direction. Failure before
+ * the first CAS permits an unchanged selection on a proven cold return. */
+export function validatePairRevision(plan: RuntimeUpdatePlan, observed: number, direction: 'target' | 'previous') {
+  const prior = plan.before.revision;
+  if (plan.systemPair?.direct && !(direction === 'target'
+    ? observed === prior + 1 : observed === prior || observed === prior + 2))
+    throw new RuntimeObservationConflict('Unexpected direct system pair selector revision');
+}
+
 function assertPlan(plan: RuntimeUpdatePlan, initial = false) {
   const pair = plan.systemPair;
   assertIdentity(plan.before);
@@ -55,6 +65,9 @@ function assertPlan(plan: RuntimeUpdatePlan, initial = false) {
       plan.stacks.length < 1 || plan.stacks.length > 1000 || plan.stacks.some(stack => stack.preservationRenewal))
     throw new RuntimeObservationConflict('Expected a reviewed system pair with no watches or active backups');
   const unbound = initial && pair.restartSha256 === '' && pair.intentSha256 === '';
+  if ((pair.direct === true) !== (plan.before.owner === plan.before.backend))
+    throw new RuntimeObservationConflict('Direct and mixed system pair authorities differ');
+  if (!unbound) directPairConfiguration(plan);
   const expected = retained(plan) && !unbound ? { basis: 'retained-next-start', sha256: pair.restartSha256 } : undefined;
   if ((plan.before.backend === plan.target.artifact && !retained(plan)) ||
       (!unbound && (!hash(pair.restartSha256) || !hash(pair.intentSha256))) ||
@@ -99,7 +112,7 @@ function resolvedLaunch(entry: IEcosystemAppEntry) {
 function bindConfiguration(plan: RuntimeUpdatePlan, configuration: RuntimeRestartConfiguration,
   identity: RuntimeUpdateIdentity, afterRestart = false, observed?: readonly RuntimeUpdateStack[]): RuntimeUpdatePlan {
   const pair = plan.systemPair!;
-  const keep = retained(plan);
+  const keep = retained(plan) || pair.direct === true;
   if (keep && afterRestart && observed?.length !== plan.stacks.length)
     throw new RuntimeObservationConflict('Missing live system stack inventory for retained restart');
   if (configuration.protocol !== 1 || configuration.ownerId !== identity.ownerId ||
@@ -168,15 +181,16 @@ function bindConfiguration(plan: RuntimeUpdatePlan, configuration: RuntimeRestar
   // Never replace the source snapshot with the new owner's observed paths.
   if (afterRestart) return plan;
   return { ...plan, stacks, systemPair: { ...pair, restartSha256, intentSha256 },
-    ...(keep && { configuration: { basis: 'retained-next-start' as const, sha256: restartSha256 } }) };
+    ...(retained(plan) && { configuration: { basis: 'retained-next-start' as const, sha256: restartSha256 } }) };
 }
 
 /** Validate the private source against the incumbent, including during recovery
  * when the incumbent is no longer available to repeat the original review. */
 export async function assertSystemPairRestart(plan: RuntimeUpdatePlan): Promise<void> {
   assertPlan(plan);
-  if (!plan.configuration) return;
-  const original = await readRestartConfiguration(plan.instance, plan.configuration.sha256);
+  const digest = directPairConfiguration(plan) ?? plan.configuration?.sha256;
+  if (!digest) return;
+  const original = await readRestartConfiguration(plan.instance, digest);
   if (runtimeUpdatePlanDigest(bindConfiguration(plan, original, plan.before)) !== runtimeUpdatePlanDigest(plan))
     throw new RuntimeObservationConflict('Retained system restart differs from its reviewed plan');
 }
@@ -253,7 +267,7 @@ export function createSystemPairAdmission(control: SystemPairAdmissionControl) {
       if (reviewed && (bound.instance !== reviewed.instance || !isDeepStrictEqual(bound.systemPair, reviewed.systemPair) ||
           !isDeepStrictEqual(bound.configuration, reviewed.configuration)))
         throw new RuntimeObservationConflict('The prepared system pair restart changed on review');
-      if (bound.configuration && !reviewed && !plan.configuration)
+      if ((directPairConfiguration(bound) ?? bound.configuration?.sha256) && !reviewed && !plan.configuration && !plan.systemPair!.restartSha256)
         await saveRestartConfiguration(plan.instance, configuration);
       await assertSystemPairRestart(bound);
       return bound;
@@ -315,7 +329,9 @@ export function createSystemPairAdmission(control: SystemPairAdmissionControl) {
       const forward = direction === 'target';
       const owner = forward ? plan.target.artifact : plan.before.owner;
       const backend = forward ? plan.target.artifact : plan.before.backend;
+      validatePairRevision(plan, current.revision, direction);
       if (forward && (receipt.restoreAttempted || receipt.rollbackOwner) || !forward && !receipt.restoreAttempted ||
+          !forward && plan.systemPair?.direct && receipt.rollbackOwner && current.revision === plan.before.revision ||
           current.ownerId === plan.before.ownerId || current.ownerId === receipt.rollbackOwner?.ownerId ||
           current.owner !== owner || current.backend !== backend || current.revision < plan.before.revision ||
           current.backend !== plan.before.backend && current.revision === plan.before.revision ||

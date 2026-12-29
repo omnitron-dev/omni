@@ -44,7 +44,7 @@ async function runUpdate(args, options = {}) {
 }
 
 
-async function hostFixture(t) {
+async function hostFixture(t, direct = false) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'host-auto-')));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const { inventory } = await import('../../.xec/host-update/inventory.js');
@@ -53,7 +53,7 @@ async function hostFixture(t) {
   const file = path.join(root, 'plan.json');
   await fs.writeFile(file, JSON.stringify(policy), { mode: 0o600 });
   const registration = { nodeId: policy.nodeId, endpointSha256: 'e'.repeat(64), sshFingerprint: 'SHA256:' + 'z'.repeat(43) };
-  const initial = 'a'.repeat(40), serving = policy.targetCommit;
+  const initial = 'a'.repeat(40), serving = direct ? initial : policy.targetCommit;
   const status = (owner, backend, version, epoch) => {
     const role = (pid, commit) => ({ pid: pid + 100 * epoch, commit, version, dirty: false });
     const roles = { backend: role(1, backend), owner: role(2, owner), guardian: role(3, owner) };
@@ -67,16 +67,17 @@ async function hostFixture(t) {
       apps: [{ name: 'demo/main/app', critical: true, instances: 1, mode: 'classic', status: 'online', pid: epoch * 100 + 4,
         generation: randomUUID(), restarts: 0, release: { state: 'unreported' } }] };
   };
-  const before = status(initial, serving, '1.0.2', 1);
+  const before = status(initial, serving, direct ? '1.0.0' : '1.0.2', 1);
   before.roles.owner.version = before.roles.guardian.version = '1.0.0';
   const after = status(policy.targetCommit, policy.targetCommit, '1.0.2', 2);
-  const source = inventory(before, policy.nodeId, initial, { commit: serving, version: before.version });
+  const restored = status(initial, initial, '1.0.0', 3);
+  const source = inventory(before, policy.nodeId, initial, direct ? undefined : { commit: serving, version: before.version });
   const journal = { ...policy, ...registration, source, ownerCommit: initial, backendCommit: serving,
     phase: 'delivered', version: after.version };
   const review = '0'.repeat(64);
   const receipt = { hostReview: policy.hostReview, review, residentReview: '4'.repeat(64),
     nativeReview: '5'.repeat(64), stacks: source.stacks, applications: 1, containers: 2 };
-  const mutations = [], state = { journal, before, after, registration, mutations, file, policy, review, liveReads: 0 };
+  const mutations = [], state = { journal, before, after, restored, registration, mutations, file, policy, review, liveReads: 0 };
   const run = async (cwd, program, argv, options) => {
     assert.equal(cwd, root);
     assert.equal(program, 'omnitron');
@@ -85,7 +86,7 @@ async function hostFixture(t) {
       assert.deepEqual(argv, ['--json', 'remote', 'status', before.target]);
       state.liveReads++;
       if (state.drop?.(state.liveReads)) throw Object.assign(Error('connection'), { code: 'ECONNRESET' });
-      return ok(journal.phase === 'accepted' ? after : before);
+      return ok(journal.phase === 'accepted' ? after : journal.phase === 'rolled-back' ? restored : before);
     }
     if (argv[3] === 'delivery-recipient') return ok(registration);
     const operation = argv[4];
@@ -108,6 +109,8 @@ async function hostFixture(t) {
     }
     if (state.lost) throw Object.assign(Error('lost'), { code: 'ECONNRESET' });
     if (state.timeout) return JSON.stringify({ ok: false, error: 'lost RPC', code: 408 });
+    if (direct && journal.phase === 'rolled-back')
+      throw new ReleaseCommandError('omnitron', 1, ok(state.reply ?? journal.receipt), '');
     return ok(journal.receipt);
   };
   state.invoke = (...args) => runUpdate(['host-auto', file, ...args], { root, run,
@@ -137,6 +140,92 @@ test('host-auto recovers a lost command response from the same durable result wi
   ctx.lost = true;
   await ctx.invoke();
   assert.equal((await ctx.apply()).phase, 'accepted');
+  assert.deepEqual(ctx.mutations, ['prepare', 'apply']);
+});
+
+test('host-auto confirms a direct A/A/A to C/C/C transition across interrupted replies and stable replay', async t => {
+  const ctx = await hostFixture(t, true);
+  assert.equal(ctx.journal.source.versions, undefined);
+  assert.equal(ctx.journal.backendCommit, ctx.journal.ownerCommit);
+  assert.notEqual(ctx.journal.version, ctx.journal.source.version);
+  ctx.lost = true;
+  const prepared = await ctx.invoke();
+  assert.equal(prepared.phase, 'prepared');
+  const result = await ctx.apply();
+  assert.equal(result.phase, 'accepted');
+  assert.equal(result.stableObservations, 2);
+  assert.equal(result.current.ownerId, ctx.after.execution.owner.id);
+  assert.equal(result.current.generations[0].generation, ctx.after.apps[0].generation);
+  assert.deepEqual(await ctx.invoke(), result);
+  assert.deepEqual(await ctx.apply(), result);
+  assert.deepEqual(ctx.mutations, ['prepare', 'apply']);
+});
+
+for (const response of ['failed command', 'lost reply']) test('host-auto certifies direct rollback after a ' + response, async t => {
+  const ctx = await hostFixture(t, true);
+  await ctx.invoke();
+  ctx.terminal = 'rolled-back';
+  ctx.lost = response === 'lost reply';
+  for (const follow of [ctx.apply, ctx.invoke, ctx.apply]) {
+    const reads = ctx.liveReads;
+    await assert.rejects(follow(), { code: 'HOST_ROLLBACK_VERIFIED', message: new RegExp(ctx.journal.ownerCommit) });
+    assert.equal(ctx.liveReads - reads, reads === 1 ? 3 : 2);
+  }
+  assert.deepEqual(ctx.mutations, ['prepare', 'apply']);
+  assert.equal((await ctx.invoke('--dry-run')).phase, 'rolled-back');
+});
+
+test('host-auto does not promote a contradictory direct CLI receipt or stale baseline to verified rollback', async t => {
+  const ctx = await hostFixture(t, true);
+  await ctx.invoke();
+  ctx.terminal = 'rolled-back';
+  ctx.reply = { ...ctx.journal.receipt, phase: 'accepted' };
+  await assert.rejects(ctx.apply(), /command failed/);
+  const generation = ctx.restored.apps[0].generation;
+  ctx.restored.apps[0].generation = ctx.before.apps[0].generation;
+  await assert.rejects(ctx.invoke(), /generation/);
+  ctx.restored.apps[0].generation = generation;
+  ctx.restored.roles.guardian.commit = ctx.policy.targetCommit;
+  await assert.rejects(ctx.invoke(), /guardian/);
+  ctx.restored.roles.guardian.commit = ctx.journal.ownerCommit;
+  ctx.onWait = () => { ctx.registration.sshFingerprint = 'SHA256:' + 'b'.repeat(43); };
+  await assert.rejects(ctx.invoke(), /registration/);
+  assert.deepEqual(ctx.mutations, ['prepare', 'apply']);
+});
+
+test('host-auto refuses direct plan and pin drift, including a conflicting build beside valid baseline roles', async t => {
+  const ctx = await hostFixture(t, true);
+  const fingerprint = ctx.registration.sshFingerprint;
+  ctx.registration.sshFingerprint = ctx.journal.sshFingerprint = 'invalid';
+  await assert.rejects(ctx.invoke(), /journal/);
+  ctx.registration.sshFingerprint = ctx.journal.sshFingerprint = fingerprint;
+  ctx.journal.source.versions = { owner: ctx.before.version, guardian: ctx.before.version, backend: ctx.before.version };
+  await assert.rejects(ctx.invoke(), /journal/);
+  delete ctx.journal.source.versions;
+  ctx.before.build = { ...ctx.before.roles.backend, dirty: true };
+  await assert.rejects(ctx.invoke(), /backend build/);
+  ctx.before.build = ctx.before.roles.backend;
+  await ctx.invoke();
+  ctx.registration.endpointSha256 = '6'.repeat(64);
+  await assert.rejects(ctx.apply(), /registration/);
+  assert.deepEqual(ctx.mutations, ['prepare']);
+});
+
+test('host-auto follows a consumed direct selection without dispatching apply or recovery again', async t => {
+  const ctx = await hostFixture(t, true);
+  await ctx.invoke();
+  ctx.pending = ctx.lost = true;
+  await assert.rejects(ctx.apply(), /Unconfirmed apply/);
+  await assert.rejects(ctx.invoke(), /Unconfirmed apply/);
+  await assert.rejects(ctx.apply(), /Unconfirmed apply/);
+  ctx.journal.receipt.phase = 'accepted';
+  await assert.rejects(ctx.apply(), /Unconfirmed transition result/);
+  ctx.journal.receipt.phase = 'prepared';
+  ctx.onWait = () => {
+    ctx.journal.phase = ctx.journal.receipt.phase = 'accepted';
+    delete ctx.journal.pending;
+  };
+  assert.equal((await ctx.apply()).stableObservations, 2);
   assert.deepEqual(ctx.mutations, ['prepare', 'apply']);
 });
 

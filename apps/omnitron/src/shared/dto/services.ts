@@ -820,6 +820,7 @@ export interface IOmnitronNodesService {
   deliverSystemInputs(data: import('./nodes.js').FleetDeliveryRequest): Promise<{
     activationAuthorized: false; review: string; phase: string;
   }>;
+  previewSystemPair(data: import('./nodes.js').FleetPreviewRequest): Promise<{ revision: number; reports: unknown[] }>;
   transitionSystemPair(data: import('./nodes.js').FleetTransitionRequest): Promise<import('./nodes.js').FleetTransitionReceipt>;
   inspectLegacyStageFence(data: { nodeId: string; inspectorArtifact: string; recordId?: string }): Promise<import('./nodes.js').LegacyStageFenceObservation>;
   listKernelBuilds(): Promise<import('./kernel-catalog.js').KernelCatalogEntry[]>;

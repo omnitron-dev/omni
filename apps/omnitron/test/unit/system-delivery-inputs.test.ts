@@ -7,7 +7,7 @@ import { renderSystemdUnit } from '../../src/commands/service-units.js';
 import { systemDeliveryCommand } from '../../src/commands/system-delivery.js';
 import { verifyOperatorInputs, verifyPlanInputs } from '../../src/commands/system-delivery-inputs.js';
 import { deliveryRoot, deliverySite, sshPublicPin } from '../../src/commands/system-delivery-site.js';
-import { systemPairHandoffFixture, systemPairPlanFixture } from './systemd-pair-plan.fixture.js';
+import { directPairFixture, systemPairHandoffFixture, systemPairPlanFixture } from './systemd-pair-plan.fixture.js';
 
 const hash = (value: Buffer | string) => createHash('sha256').update(value).digest('hex');
 const compact = (value: unknown) => Buffer.from(JSON.stringify(value));
@@ -44,6 +44,31 @@ it('binds the two separately reviewed descriptors to all build receipts and the 
     archiveSha256: receipt.archive, bytes: receipt.bytes, builds: proof.builds });
   expect(verifyOperatorInputs(...operatorInputs(compact(receipt)))).toEqual(verified);
   expect(verifyPlanInputs(...planInputs())).toEqual({ hostReview: hash(compact(raw)), planSha256: hash(encode(raw)) });
+});
+
+it('requires a completed three-stack direct round trip with the two exact native receipts', () => {
+  const { raw } = directPairFixture();
+  const { proof, operatorInputs, planInputs, verified } = fixture();
+  const { mixed: _mixed, retained: _retained, ...common } = proof;
+  const direct = { hostReview: hash('direct'), review: hash('replacement'), stacks: 3, applications: 3, revisions: [5, 6, 7] };
+  const rehearsal = { ...common, schema: 3, builds: [raw.baseline, raw.candidate], direct, finalRevision: 7 };
+  const check = (drift = {}) => verifyOperatorInputs(...operatorInputs(undefined, encode({ ...rehearsal, ...drift })));
+  const op = check();
+  const plan = (value = raw, operator = op) => {
+    const [descriptor, digest, bytes] = planInputs(value);
+    return verifyPlanInputs(descriptor, digest, bytes, value.host.nodeId, operator);
+  };
+  expect(plan()).toEqual({ hostReview: hash(compact(raw)), planSha256: hash(encode(raw)) });
+  expect(() => plan(raw, verified)).toThrow();
+  const [descriptor, digest, bytes, node] = planInputs();
+  expect(() => verifyPlanInputs(descriptor, digest, bytes, node, op)).toThrow();
+  for (const key of ['baseline', 'candidate'] as const)
+    expect(() => plan({ ...raw, [key]: { ...raw[key], attempt: raw[key].attempt + 1 } })).toThrow();
+  for (const drift of [{ restored: false }, { applied: false }, { finalRevision: 6 }, { builds: proof.builds },
+    { direct: { ...direct, stacks: 2 } }, { direct: { ...direct, applications: 2 } },
+    { direct: { ...direct, hostReview: direct.review } }, { direct: { ...direct, revisions: [5, 5, 7] } },
+    { builds: [...rehearsal.builds].reverse() }, { retained: proof.retained }, { mixed: proof.mixed }])
+    expect(() => check(drift)).toThrow();
 });
 
 it('rejects swapped reviews, changed files, alternate encodings and an unrelated node', () => {

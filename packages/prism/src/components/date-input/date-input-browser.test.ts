@@ -2,7 +2,7 @@
 import { resolve } from 'node:path';
 import { expect, it } from 'vitest';
 
-it.runIf(process.env.PRISM_CHROMIUM_PATH)(
+it.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_CALENDAR_BROWSER === '1')(
   'keeps the background out of the mobile calendar accessibility tree on every opening and restores focus after exit',
   async () => {
     const { build } = await import('vite');

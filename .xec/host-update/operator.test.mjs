@@ -236,3 +236,68 @@ test('operator and later saved plan have distinct byte digests, neither can acti
   await fs.appendFile(path.join(f.output, 'runtime.tgz'), '!');
   await assert.rejects(review(), /differ/);
 });
+
+async function directHost(t) {
+  const f = await setup(t);
+  const directBuilds = path.join(f.root, 'direct-builds.json');
+  const pins = builds.slice(1);
+  await fs.writeFile(directBuilds, encode(pins));
+  f.job.steps[0].name = 'Exercise the direct replacement and return to the source pair';
+  delete f.proof.mixed;
+  delete f.proof.retained;
+  Object.assign(f.proof, { schema: 3, builds: structuredClone(pins), finalRevision: 3,
+    direct: { stacks: 3, applications: 3, hostReview: sha('host'), review: sha('round-trip'), revisions: [1, 2, 3] } });
+  const options = { nativeRun: '11', proofRun: '13', output: f.output, directBuilds };
+  return { ...f, pins, directBuilds, prepare: overrides => prepareOperator(operator, { ...options, ...overrides }, f.options) };
+}
+
+test('a direct operator binds one passive stage to the exact rehearsed source and target', async t => {
+  const f = await directHost(t);
+  const { Command } = createRequire(import.meta.resolve('@xec-sh/cli'))('commander');
+  const cli = new Command().exitOverride();
+  let result;
+  command(cli, { ...f.options, progress: line => { result = JSON.parse(line); } });
+  await cli.parseAsync(['host-operator', operator, '--native-run', '11', '--proof-run', '13',
+    '--direct-builds', f.directBuilds, '--output', f.output], { from: 'user' });
+  assert.equal(result.descriptor.activationAuthorized, false);
+  assert.equal(result.descriptor.proofSha256, sha(encode(f.proof)));
+  const rollout = randomUUID(), stage = { id: rollout };
+  const plan = { schema: 5, kind: 'linux-host-readiness', activationAuthorized: false, requestedScope: 'system',
+    baseline: f.pins[0], candidate: f.pins[1], rollout, pair: { stage } };
+  const file = path.join(f.root, 'plan.json');
+  const review = async change => {
+    const current = { ...plan, ...change };
+    await fs.writeFile(file, encode(current));
+    return describePlan(file, { mode: 'rechecked', plan: current, digest: sha(JSON.stringify(current)) }, f.output, result.sha256);
+  };
+  const { descriptor } = await review();
+  assert.equal(descriptor.hostReview, sha(JSON.stringify(plan)));
+  assert.equal(descriptor.planSha256, sha(encode(plan)));
+  assert.equal(descriptor.activationAuthorized, false);
+  for (const change of [{ ownerBaseline: builds[0] }, { pair: { stage, fleet: stage } }, { pair: { stage, handoff: stage } },
+    { pair: { handoff: stage } }, { rollout: randomUUID() }, { requestedScope: 'user' }, { activationAuthorized: true }])
+    await assert.rejects(review(change), /Saved plan/);
+  for (const change of [{ schema: 4 }, { candidate: { ...plan.candidate, attempt: 2 } }, { baseline: builds[0] }])
+    await assert.rejects(review(change), /Transition proof differs/);
+});
+
+test('a mixed job, a substituted pin or missing rollback cannot approve a direct operator', async t => {
+  for (const change of [
+    f => { f.job.steps[0].name = 'Exercise the installed operator and return to the mixed service pair'; },
+    f => { f.job.steps[0].conclusion = 'skipped'; },
+    f => { f.proof.schema = 2; }, f => { f.proof.builds[0].attempt++; },
+    f => { f.proof.builds = builds; }, f => { f.proof.restored = false; },
+    f => { f.proof.direct.revisions[2]++; }, f => { f.proof.finalRevision--; },
+  ]) {
+    const f = await directHost(t);
+    change(f);
+    await assert.rejects(f.prepare(), /successful|Transition proof differs|verified return/);
+    await assert.rejects(fs.access(f.output), { code: 'ENOENT' });
+  }
+  const f = await directHost(t);
+  await assert.rejects(f.prepare({ requireForward: true }), /own rollback rehearsal/);
+  await assert.rejects(f.prepare({ directBuilds: 'relative.json' }), /physical input/);
+  await fs.writeFile(f.directBuilds, encode(builds));
+  await assert.rejects(f.prepare(), /consecutive/);
+  await assert.rejects(fs.access(f.output), { code: 'ENOENT' });
+});

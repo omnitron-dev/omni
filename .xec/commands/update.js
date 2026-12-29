@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { realpath, stat } from 'node:fs/promises';
 import { Pipeline } from '@xec-sh/ops/pipeline';
 import { fs, path, UserError } from '@xec-sh/ops';
 import { releaseCommand, ReleaseCommandError } from '@xec-sh/ops/release';
@@ -7,7 +8,8 @@ import { githubQualification } from '../github-qualification.mjs';
 import policy from '../release-policy.mjs';
 import { publishedPlatform } from '../release/published.js';
 import { planStackRecovery, runStackProfile, stackTransitions } from '../release/stack.js';
-import { stackAuto } from '../release/stack-auto.js';
+import { privateFile, stackAuto } from '../release/stack-auto.js';
+import { deploy } from '../host-update/deploy.js';
 import { retainNativeRuntime } from '../native-delivery.mjs';
 import { installedCopies, withLocalReader, withLocalRuntime, verifyLocalRuntime } from '../local-runtime.js';
 import { localCleanup, physicalCache } from '../local-runtime-cleanup.js';
@@ -34,6 +36,35 @@ async function retain(base, reader, provider, context, evidence) {
     })));
   return { commit: context.commit, previous: context.previous, node: context.node, workflowCommit: evidence.workflowCommit,
     run: evidence.url, runtime };
+}
+
+const component = value => typeof value === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(value);
+const gitSha = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
+
+async function confirmReattestation(reply, directory, { stack, revision, dryRun, review }) {
+  const exact = (object, keys) => object && typeof object === 'object' && !Array.isArray(object)
+    && Object.keys(object).length === keys.length && keys.every(key => Object.hasOwn(object, key));
+  const hash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+  const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
+  const positive = value => Number.isSafeInteger(value) && value > 0;
+  const proof = reply?.evidence, sdk = proof?.registrySdk;
+  if (!exact(reply, ['state', 'digest', 'revision', 'stack', 'confirmed', 'evidence'])
+    || reply.state !== (dryRun ? 'reviewed' : 'accepted') || !hash(reply.digest) || (review && reply.digest !== review)
+    || reply.revision !== revision || typeof reply.stack !== 'string' || !component(reply.stack.split('/')[0])
+    || reply.stack !== reply.stack.split('/')[0] + '/' + stack
+    || !Array.isArray(reply.confirmed) || !reply.confirmed.length || !reply.confirmed.every(component)
+    || new Set(reply.confirmed).size !== reply.confirmed.length
+    || !exact(proof, ['kind', 'ownerId', 'epoch', 'registrySdk', 'review', 'updates'])
+    || proof.kind !== 'stack-reattest' || proof.review !== reply.digest || !uuid(proof.ownerId) || !positive(proof.epoch)
+    || !Array.isArray(proof.updates) || proof.updates.length !== 1 || !hash(proof.updates[0])
+    || !exact(sdk, ['protocol', 'registeredPath', 'root', 'revision', 'tree', 'framework', 'imports', 'stop',
+      'transition', 'review', 'attemptSha256', 'lock', 'inputs', 'release'])
+    || sdk.protocol !== 1 || sdk.root !== directory || sdk.revision !== revision || !gitSha(sdk.tree) || !gitSha(sdk.framework)
+    || !positive(sdk.imports) || !uuid(sdk.stop) || !uuid(sdk.transition)
+    || ![sdk.review, sdk.attemptSha256, sdk.lock, sdk.inputs, sdk.release].every(hash)
+    || typeof sdk.registeredPath !== 'string' || !path.isAbsolute(sdk.registeredPath)
+    || await realpath(sdk.registeredPath).catch(() => null) !== directory)
+    throw new UserError('Unconfirmed stack reattestation. Inspect sdk status --stack before taking further action.');
 }
 
 /** Xec orchestrates; the daemon remains the authority for pins, roles, locks and recovery. */
@@ -108,13 +139,27 @@ async function runUpdate(operation, target, values, options) {
     try { return readCommandResult(response, argv.join(' '), failure ? failure.status || 1 : 0, failure); }
     catch (error) {
       if (!(error instanceof CommandResultError)) throw error;
-      if (operation === 'host-auto') throw error;
+      if (['deploy', 'host-auto', 'reattest'].includes(operation)) throw error;
       const reply = error.reply;
       if (reply?.ok === true) output(JSON.stringify(reply.data, null, 2));
       else if (reply && Object.keys(reply).some(key => !['ok', 'error'].includes(key))) output(JSON.stringify(reply, null, 2));
       throw new UserError(error.message, { exitCode: error.exitCode });
     }
   };
+  if (operation === 'reattest') {
+    if (!target || !component(values.stack) || !gitSha(values.revision) || (values.dryRun && values.review))
+      throw new UserError('Use reattest <project-dir> --stack <name> --revision <40-character sha> [--dry-run | --review <digest>]');
+    const directory = await realpath(path.resolve(root, target));
+    if (!(await stat(directory)).isDirectory()) throw new UserError('Expected a project directory');
+    const signal = getExecutionSignal();
+    signal?.throwIfAborted();
+    const response = await invoke('omnitron', [], ['sdk', 'reattest', '--project-dir', directory,
+      '--stack', values.stack, '--revision', values.revision,
+      ...(values.dryRun ? ['--check'] : values.review ? ['--review', values.review] : [])], signal);
+    await confirmReattestation(response, directory, values);
+    output(JSON.stringify(response, null, 2));
+    return response;
+  }
   const execute = async (candidate, signal) => {
     const runtime = candidate ? path.resolve(candidate, '../../..') : null;
     if (candidate && candidate !== path.join(runtime, 'packages/0/dist'))
@@ -123,6 +168,14 @@ async function runUpdate(operation, target, values, options) {
     const executable = runtime ? path.join(runtime, 'node') : values.cli ?? 'omnitron';
     const prefix = candidate ? [path.join(candidate, 'cli/omnitron.js')] : [];
     const call = argv => invoke(executable, prefix, argv, signal);
+    if (operation === 'deploy') {
+      const cancellation = getExecutionSignal();
+      return deploy(path.resolve(root, target), values, { root, run, progress, signal: cancellation,
+        call: (args, timeout) => invoke(executable, prefix, args, cancellation, timeout),
+        stage: p => runUpdate('plan', p.version, { node: [p.nodeId], requestId: p.requestId, runtime: [p.runtime],
+          managedRegistry: p.managedRegistry }, { ...options, progress: () => {}, onProgress: progress }),
+      });
+    }
     if (operation === 'host-auto') {
       const cancellation = getExecutionSignal();
       return hostAuto(path.resolve(root, target), values,
@@ -298,6 +351,19 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .action((profile, options) => planStackRecovery(profile, options));
   const transitionOption = () => program.createOption('--transition <mode>',
     'Keep infrastructure by default (preserve), require verified overlap (seamless), or allow a full stop (reconcile)').choices(stackTransitions);
+  update.command('deploy <policy>').allowExcessArguments(false)
+    .description('Update one project or a complete qualified Linux host with verification and automatic return')
+    .option('--dry-run', 'Check the policy and observe without staging or activation')
+    .action(async (name, values, cmd) => {
+      const file = path.resolve(options.root ?? process.cwd(), name);
+      const dryRun = !!(values.dryRun || cmd.optsWithGlobals().dryRun);
+      await privateFile(file);
+      const input = await fs.readJson(file);
+      if (input?.kind === 'platform') return runUpdate('deploy', file, { dryRun }, options);
+      if (input?.kind !== undefined || input?.schema !== 1 || !input.profile || !input.builder)
+        throw new UserError('Expected a platform deployment or a registered stack policy');
+      return (options.stackAuto ?? stackAuto)(file, { dryRun });
+    });
   update.command('host-auto <policy>').allowExcessArguments(false)
     .description('Prepare or follow a delivered Linux host transition and verify the replacement twice')
     .addOption(program.createOption('--dry-run', 'Read the registered controller journal without dispatch').conflicts('review'))
@@ -383,6 +449,14 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .option('--cache-dir <directory>', 'Private retained build directory')
     .option('--status', 'Show workspace receipts without running cleanup')
     .action(values => runUpdate('local-cleanup', undefined, values, options));
+  update.command('reattest <project-dir>').description('Confirm one new preserve launch on the accepted registry SDK')
+    .allowExcessArguments(false)
+    .requiredOption('--stack <name>', 'Local application stack')
+    .requiredOption('--revision <sha>', 'Exact clean project commit')
+    .option('--dry-run', 'Verify all evidence without retaining a receipt')
+    .option('--review <digest>', 'Accept only this reviewed launch')
+    .action((directory, values, command) => runUpdate('reattest', directory,
+      { ...values, dryRun: values.dryRun || command.optsWithGlobals().dryRun }, options));
   update.command('local-auto').description('Sync a clean descendant of the last accepted dev installation with unchanged scope')
     .allowExcessArguments(false)
     .option('--commit <sha>', 'Limit this run to the exact approved revision')

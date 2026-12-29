@@ -41,16 +41,24 @@ async function verifyArchive(file, report, signal) {
 // per-launch release evidence or fills gaps in a partially identified stack.
 export async function compareProjectReviews(root, host, pair, inputs, signal) {
   const projects = new Map();
-  for (const { report, acceptance, archive } of inputs) {
+  for (const { report, acceptance, archive, pin } of inputs) {
     const { stack, directory, registeredDirectory, artifact, manifestSha256, deliverySha256, definitionSha256 } = report;
     const reviewed = pair.stackReviews.stacks.find(row => row.stack === stack);
     const apps = host.apps.filter(app => app.name.startsWith(stack + '/'));
     if (!reviewed || !apps.length || apps.some(app => app.origin.state !== 'unreported') || projects.has(stack) ||
         report.schema !== 1 || report.nodeId !== host.nodeId || report.deliverySchema !== 2 ||
         !revision(report.revision) || ![artifact, manifestSha256, deliverySha256, definitionSha256].every(digest) ||
-        reviewed.digest !== report.stackDigest || reviewed.definitionSha256 !== definitionSha256 ||
-        typeof report.checkedAt !== 'string' || !(Date.parse(report.checkedAt) >= Date.parse((pair.handoff ?? pair.stage).updatedAt)) ||
-        !isDeepStrictEqual(report.apps, apps.map(({ name, generation, pid }) => ({ name, generation, pid }))))
+        reviewed.definitionSha256 !== definitionSha256 || !digest(report.stackDigest) ||
+        typeof report.checkedAt !== 'string' ||
+        (pin
+          // An enrolled project pins immutable delivery inputs, never the old
+          // launch. Both current stop previews bind today's generations. The
+          // receiver independently verifies the complete tree before stop.
+          ? !pair.stage || pair.fleet || pin.reportDigest !== hash(JSON.stringify(report)) ||
+            !isDeepStrictEqual(report.apps?.map(a => a.name), apps.map(a => a.name))
+          : reviewed.digest !== report.stackDigest ||
+            !(Date.parse(report.checkedAt) >= Date.parse((pair.handoff ?? pair.stage).updatedAt)) ||
+            !isDeepStrictEqual(report.apps, apps.map(({ name, generation, pid }) => ({ name, generation, pid })))))
       throw Error('Project observation differs from the serving stack, definition or generations');
     if (![directory, registeredDirectory, report.path].every(absolute) ||
         (registeredDirectory !== directory && !registeredDirectory.startsWith(directory + '/')) ||
@@ -61,6 +69,7 @@ export async function compareProjectReviews(root, host, pair, inputs, signal) {
     if (!stat.isFile() || stat.size > 1024 * 1024) throw Error('Expected a regular project acceptance');
     const bytes = await fs.readFile(file);
     const receipt = JSON.parse(bytes.toString('utf8'));
+    if (pin && pin.acceptanceDigest !== hash(bytes)) throw Error('Pinned project acceptance changed');
     if (receipt?.node !== host.target || receipt.artifact !== artifact || receipt.website !== report.revision ||
         !revision(receipt.omnitron) || !revision(receipt.operator) || receipt.originHTTPS !== 'passed' ||
         receipt.cloudflareHTTPS !== 'passed' || !(Date.parse(receipt.at) <= Date.parse(report.checkedAt)))

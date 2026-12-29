@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { runSystemPairUpdate, type SystemPairUpdateOptions } from '../../src/daemon/system-pair-update.js';
 import { readRuntimeUpdateReceipt } from '../../src/daemon/runtime-update.js';
+import { observeCandidateFailure } from '../../src/daemon/system-pair-update-observation.js';
 import { RuntimeObservationUnconfirmed } from '../../src/daemon/runtime-observation.js';
 import { readColdBatch } from '../../src/project/cold-stack-start.js';
 import { stackStopReview } from '../../src/project/stack-stop-review.js';
@@ -163,6 +164,132 @@ function installedSystem() {
   }
   return host;
 }
+
+function directSystem() {
+  const host = installedSystem();
+  delete host.options.previousBackend;
+  for (const identity of [host.live, host.plan.before]) {
+    identity.backend = identity.owner;
+    identity.backendCommit = identity.ownerCommit;
+  }
+  const start = host.options.native.start;
+  host.options.native.start = async (plan, direction) => {
+    const boot = await readColdBatch(home);
+    expect(boot?.configuration).toBe(direction === 'target' ? plan.systemPair!.restartSha256 : undefined);
+    await start(plan, direction);
+    for (const stack of host.configuration.stacks) {
+      for (const app of stack.launches) {
+        app.releaseRoot = path.join(home, 'releases', 'fixture', '.installed', direction === 'target' ? 'c' : 'a');
+        app.script = path.join(app.releaseRoot, 'index.js');
+      }
+    }
+  };
+  return host;
+}
+
+it('replaces a uniform node, verifies the two relocated releases, then returns through the old registered startup', async () => {
+  const host = directSystem();
+  const { digest, plan } = await host.prepare();
+  expect(plan.systemPair?.direct).toBe(true);
+  expect(plan.configuration).toBeUndefined();
+  expect(JSON.stringify(plan)).not.toContain('private-fixture-value');
+  for (let repeat = 0; repeat < 2; ++repeat)
+    await expect(host.execute('apply', digest)).resolves.toMatchObject({ phase: 'accepted',
+      acceptance: { backend: sha('c'), guardian: sha('c'), owner: sha('c') } });
+  expect(host.live.revision).toBe(plan.before.revision + 1);
+  for (let repeat = 0; repeat < 2; ++repeat)
+    await expect(host.execute('recover', digest)).resolves.toMatchObject({ phase: 'rolled-back',
+      acceptance: { backend: sha('a'), guardian: sha('a'), owner: sha('a') } });
+  expect(host.live.revision).toBe(plan.before.revision + 2);
+  expect(host.control.runtimeRestartPrepare).toHaveBeenCalledOnce();
+  expect(host.hold).toHaveBeenCalledOnce();
+  expect(host.trace).toEqual(['stop incumbent', 'start target c/c', 'stop target', 'start previous a/a']);
+});
+
+it.each(['before', 'after', 'crashed'])('automatically restores all three direct roles on confirmed %s failure', async failure => {
+  const host = directSystem();
+  const { digest } = await host.prepare();
+  host.behavior.failure = failure;
+  await expect(host.execute('apply', digest)).rejects.toThrow(/rolled-back/);
+  expect(await host.receipt()).toMatchObject({ phase: 'rolled-back', digest,
+    acceptance: { backend: sha('a'), guardian: sha('a'), owner: sha('a') } });
+  expect(host.trace).toEqual(['stop incumbent', 'start target c/c', ...(failure === 'before' ? [] : ['stop target']), 'start previous a/a']);
+  expect(host.control.runtimeRestartPrepare).toHaveBeenCalledOnce();
+});
+
+it.each(['refused', 'recovered', 'changed before retirement'])('confirms sustained direct application failure on exact generations: %s', async result => {
+  const host = directSystem();
+  const { digest } = await host.prepare();
+  let samples = 0;
+  const clock = performance.now.bind(performance);
+  const timer = vi.spyOn(performance, 'now').mockImplementation(() => clock() + samples * 16_000);
+  live.registry.mockImplementation(async () => {
+    const inventory = structuredClone(host.registry);
+    if (host.live.ownerId === 'target') {
+      ++samples;
+      if (result === 'refused' || samples <= (result === 'recovered' ? 1 : 3)) {
+        inventory.targets[0]!.status = 'degraded';
+        inventory.targets[0]!.apps[0]!.health = 'unhealthy';
+      }
+    }
+    return inventory;
+  });
+  try {
+    const applied = host.execute('apply', digest);
+    if (result === 'refused') {
+      await expect(applied).rejects.toThrow(/rolled-back.*unhealthy/);
+      expect(samples).toBe(5); // Three readings and both stop guards.
+      expect(host.trace).toEqual(['stop incumbent', 'start target c/c', 'stop target', 'start previous a/a']);
+      expect(await host.receipt()).toMatchObject({ phase: 'rolled-back', digest });
+    } else {
+      if (result === 'recovered') await expect(applied).resolves.toMatchObject({ phase: 'accepted' });
+      else await expect(applied).rejects.toThrow(/failed replacement changed/);
+      expect(host.trace).toEqual(['stop incumbent', 'start target c/c']);
+    }
+  } finally { timer.mockRestore(); }
+}, 20_000);
+
+it('does not count repeated, incomplete or changed observations towards direct rollback', () => {
+  const host = directSystem();
+  host.change('target');
+  const readings = structuredClone(host.registry.targets);
+  for (const stack of readings) stack.apps[0]!.generation = stack.project + '-target';
+  readings[0]!.apps[0]!.health = 'unhealthy';
+  const first = observeCandidateFailure(host.plan.stacks, host.live, readings, 0)!;
+  expect(first.readings).toBe(1);
+  expect(observeCandidateFailure(host.plan.stacks, host.live, readings, 4999, first)).toEqual(first);
+  expect(observeCandidateFailure(host.plan.stacks, { ...host.live, ownerPid: 1000 }, readings, 6000, first)?.readings).toBe(1);
+  const next = structuredClone(readings);
+  const app = next[1]!.apps[0]!;
+  app.generation += '-replaced';
+  expect(observeCandidateFailure(host.plan.stacks, host.live, next, 6000, first)?.readings).toBe(1);
+  for (const health of ['degraded', 'absent', 'unknown'] as const) {
+    app.health = health;
+    expect(observeCandidateFailure(host.plan.stacks, host.live, next, 6000, first)).toBeUndefined();
+  }
+  expect(observeCandidateFailure(host.plan.stacks, host.live, readings.slice(0, 1), 6000, first)).toBeUndefined();
+});
+
+it.each(['source', 'reverse', 'snapshot', 'selector'])('refuses changed direct %s evidence', async changed => {
+  const host = directSystem();
+  const { digest, plan } = await host.prepare();
+  if (changed === 'source') host.live.backend = sha('b');
+  if (changed === 'reverse') host.behavior.reverseMismatch = true;
+  if (changed === 'snapshot') await fs.unlink(path.join(host.directory, 'configuration-' + plan.systemPair!.restartSha256 + '.json'));
+  if (changed === 'selector') host.live.revision++;
+  await expect(host.execute('apply', digest)).rejects.toThrow();
+  expect(host.trace).toEqual([]);
+});
+
+it('does not retry a direct mutation on a lost start response', async () => {
+  const host = directSystem();
+  const { digest } = await host.prepare();
+  host.behavior.failure = 'lost';
+  await expect(host.execute('apply', digest)).rejects.toThrow(/Lost start/);
+  expect(await host.receipt()).toMatchObject({ phase: 'recovery-required', digest });
+  await expect(host.execute('apply', digest)).rejects.toThrow();
+  expect(host.trace).toEqual(['stop incumbent', 'start target c/c']);
+});
 
 it('retains private application launches on both cold starts with a fixed selected backend', async () => {
   const host = installedSystem();

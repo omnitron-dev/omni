@@ -6,6 +6,7 @@
 
 import { Injectable } from '../../decorators/index.js';
 import type { ILogger } from '../../modules/logger/logger.types.js';
+import type { INetronOptions } from '../interfaces/core-types.js';
 import type { AuthContext, ServiceACL, AccessValidationResult } from './types.js';
 import { createPermissionChecker, validateAccessRequirements } from './utils.js';
 
@@ -59,8 +60,17 @@ export class AuthorizationManager {
    */
   private patternCache: Map<string, RegExp> = new Map();
 
-  constructor(private logger: ILogger) {
+  private readonly authDefaultDeny: boolean;
+
+  /**
+   * For standalone ACL checks, set authDefaultDeny to require a matching
+   * service ACL for lookup, discovery and invocation. This manager cannot
+   * inspect method decorators. For a server accepting both kinds of grant,
+   * set authDefaultDeny on Netron where both are evaluated together.
+   */
+  constructor(private logger: ILogger, options: Pick<INetronOptions, 'authDefaultDeny'> = {}) {
     this.logger = logger.child({ component: 'AuthorizationManager' });
+    this.authDefaultDeny = options.authDefaultDeny === true;
   }
 
   /**
@@ -169,18 +179,12 @@ export class AuthorizationManager {
    * @returns True if access is allowed
    */
   canAccessService(serviceName: string, auth?: AuthContext): boolean {
+    const acl = this.findMatchingACL(serviceName);
+    if (!acl) return this.allowUnmatched(serviceName);
+
     // Check for super admin bypass
     if (auth && this.isSuperAdmin(auth)) {
       this.logger.debug({ serviceName, userId: auth.userId }, 'Super admin access granted (bypass)');
-      return true;
-    }
-
-    // Find matching ACL
-    const acl = this.findMatchingACL(serviceName);
-
-    if (!acl) {
-      // No ACL defined - allow access by default
-      this.logger.debug({ serviceName }, 'No ACL defined for service, allowing access');
       return true;
     }
 
@@ -234,6 +238,12 @@ export class AuthorizationManager {
     return this.findMatchingACL(serviceName) !== undefined;
   }
 
+  private allowUnmatched(serviceName: string): boolean {
+    const allowed = !this.authDefaultDeny;
+    this.logger.debug({ serviceName, allowed }, 'No matching service ACL');
+    return allowed;
+  }
+
   /**
    * Check if user can access a specific method
    * @param serviceName Service name
@@ -242,18 +252,12 @@ export class AuthorizationManager {
    * @returns True if access is allowed
    */
   canAccessMethod(serviceName: string, methodName: string, auth?: AuthContext): boolean {
+    const acl = this.findMatchingACL(serviceName);
+    if (!acl) return this.allowUnmatched(serviceName);
+
     // Check for super admin bypass
     if (auth && this.isSuperAdmin(auth)) {
       this.logger.debug({ serviceName, methodName, userId: auth.userId }, 'Super admin method access granted (bypass)');
-      return true;
-    }
-
-    // Find matching ACL
-    const acl = this.findMatchingACL(serviceName);
-
-    if (!acl) {
-      // No ACL defined - allow access by default
-      this.logger.debug({ serviceName, methodName }, 'No ACL defined for service, allowing method access');
       return true;
     }
 

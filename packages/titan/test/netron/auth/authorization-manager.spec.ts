@@ -70,6 +70,38 @@ describe('AuthorizationManager', () => {
     });
   });
 
+  describe('standalone authDefaultDeny', () => {
+    const reader = { userId: 'reader', roles: ['reader'], permissions: [] };
+    const definition = { methods: { read: {}, edit: {} } };
+
+    it('requires an explicit ACL for discovery and calls even for privileged users', () => {
+      const strict = new AuthorizationManager(mockLogger, { authDefaultDeny: true });
+      for (const context of [undefined, reader, { ...reader, roles: ['superadmin'] }]) {
+        expect(strict.canAccessService('reports', context)).toBe(false);
+        expect(strict.canAccessMethod('reports', 'read', context)).toBe(false);
+        expect(strict.filterDefinition('reports', definition, context)).toBeNull();
+      }
+    });
+
+    it('respects a wildcard grant and method constraints only while the ACL exists', () => {
+      const strict = new AuthorizationManager(mockLogger, { authDefaultDeny: true });
+      strict.registerACL({
+        service: 'reports.*',
+        allowedRoles: ['reader'],
+        methods: { edit: { allowedRoles: ['editor'] } },
+      });
+      const name = 'reports.weekly';
+      expect(strict.canAccessService(name)).toBe(false);
+      expect(strict.canAccessService(name, reader)).toBe(true);
+      expect(strict.canAccessMethod(name, 'read', reader)).toBe(true);
+      expect(strict.canAccessMethod(name, 'edit', reader)).toBe(false);
+      expect(strict.filterDefinition(name, definition, reader)).toEqual({ methods: { read: {} } });
+      expect(strict.removeACL('reports.*')).toBe(true);
+      expect(strict.canAccessMethod(name, 'read', reader)).toBe(false);
+      expect(strict.filterDefinition(name, definition, reader)).toBeNull();
+    });
+  });
+
   describe('canAccessService', () => {
     it('should allow access when no ACL defined', () => {
       const authContext: AuthContext = {

@@ -602,7 +602,7 @@ export interface INetronOptions {
   /**
    * Fail-closed authorization for methods that declare NO access control at
    * all — neither a registered `AuthorizationManager` ACL nor a `@Public({ auth })`
-   * decorator (SEC-2). Bytes nothing about methods that DO declare a gate.
+   * decorator. Methods with an explicit gate retain its semantics.
    *
    * Default: `false` (back-compat — historical Netron is default-ALLOW: a
    * method with no ACL and no decorator is callable by any peer once it holds
@@ -616,7 +616,8 @@ export interface INetronOptions {
    * — they continue to be evaluated on their own terms. Enable this on
    * deployments that want "deny unless explicitly allowed" as the default
    * posture; pair it with explicit `@Public({ auth })` / ACLs on every method
-   * intended to be reachable.
+   * intended to be reachable. Standalone AuthorizationManager checks can
+   * use the same option when the ACL is the sole source of authorization.
    */
   authDefaultDeny?: boolean;
 }

@@ -455,6 +455,7 @@ const scopedRefusals: [string, (f: Scoped) => void][] = [
   ['retired process health', f => { f.live.health.observedAt = time(6); }],
   ['infrastructure not preserved', f => { f.live.stopOperation.keepInfrastructure = false; }],
   ['unavailable infrastructure', f => { f.live.infrastructure.ready = false; }],
+  ['unhealthy stack at review', f => { f.live.health.status = 'unhealthy'; }],
   ['partial readiness', f => { Object.assign(f.live.apps[0]!, { health: 'degraded' }); }],
   ['changed registration', f => { f.registration.directory += '-shadow'; }],
   ['changed physical scope', f => { f.live.runtimeScope.project += '-shadow'; }],
@@ -580,13 +581,21 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
     let timeTick = 10;
     const read = () => ({ ...live, health: { ...live.health, observedAt: time(timeTick++),
       apps: names.map(name => ({ name, node: 'local', status: 'healthy', checks: [] })) } });
+    const getStack = vi.fn(async () => read());
+    const failedProbe = () => {
+      const sample = structuredClone(read());
+      sample.health.status = 'unhealthy';
+      sample.health.apps[0]!.status = 'unhealthy';
+      Object.assign(sample.apps[0]!, { health: 'unhealthy' });
+      return sample;
+    };
     const start = vi.fn(), stop = vi.fn();
     const launchDigest = changedLaunch ? digest('new reviewed bootstrap') : review;
     live.infrastructureReview = launchDigest;
     const reviewStart = vi.fn(async () => ({ protocol: 1, ...scope, digest: launchDigest,
       infrastructure: 'preserve', selection: { workingTree: true } }));
     ports.service.mockResolvedValue({ listProjects: async () => [{ name: scope.project, path: checkout, enabledStacks: ['dev'] }],
-      getStack: async () => read(), assertSdkMutable: vi.fn(), startStack: start, stopStack: stop,
+      getStack, assertSdkMutable: vi.fn(), startStack: start, stopStack: stop,
       reviewStackStart: reviewStart });
     const observe = vi.fn(async () => structuredClone(status));
     ports.client.mockReturnValue({ status: observe, service: ports.service,
@@ -603,6 +612,28 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
     expect(ports.files).toHaveBeenCalledTimes(1);
     const proofs = async () => (await fs.readdir(state(checkout))).filter(name => name.startsWith('registry-review-'));
     expect(await proofs()).toEqual([]);
+    if (!changedLaunch) {
+      const check = () => sdk.reattestRegistrySdk(checkout, 'dev', revision, { check: true });
+      ports.files.mockClear();
+      // localStack reads the selection once before the owner observations.
+      const failAtReview = () => getStack.mockResolvedValueOnce(read()).mockResolvedValueOnce(failedProbe());
+      const stale = read();
+      failAtReview().mockResolvedValueOnce(stale);
+      await expect(check()).rejects.toThrow('incomplete or stale');
+      const moved = structuredClone(status);
+      moved.apps[1]!.processes[0]!.pid++;
+      failAtReview();
+      observe.mockResolvedValueOnce(status).mockResolvedValueOnce(status).mockResolvedValueOnce(moved);
+      await expect(check()).rejects.toThrow('changed during');
+      expect(ports.files).not.toHaveBeenCalled();
+      getStack.mockClear();
+      failAtReview();
+      ports.files.mockImplementationOnce(() => { getStack.mockResolvedValueOnce(failedProbe()); });
+      await expect(check()).resolves.toMatchObject({ digest: preview.digest });
+      expect(getStack).toHaveBeenCalledTimes(8);
+      expect(ports.files).toHaveBeenCalledTimes(1);
+      expect(await proofs()).toEqual([]);
+    }
     const runtime = { ...planned, startReview: launchDigest, infrastructureReview: launchDigest,
       apps: live.apps.map(app => ({ ...app, release: null })) };
     delete runtime.registrySdk;

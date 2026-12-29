@@ -1851,6 +1851,10 @@ function runtimeChain(attempt, receipt, history, binding) {
 }
 
 function matchesServingOwner(attempt, receipt, status, live, startReview, recovery = 'ready') {
+  return live.health?.status === 'healthy' && matchesRunningOwner(attempt, receipt, status, live, startReview, recovery);
+}
+
+function matchesRunningOwner(attempt, receipt, status, live, startReview, recovery = 'ready') {
   const { execution } = status;
   const startup = execution.consoleStartup;
   return attempt.protocol === 1 && attempt.mode === 'registry' && attempt.state === 'confirmed' &&
@@ -1862,12 +1866,16 @@ function matchesServingOwner(attempt, receipt, status, live, startReview, recove
     startup?.state === 'ready' && startup.required === true && startup.review?.direction === 'target' &&
     startup.review.digest === receipt.digest && typeof startReview === 'string' && /^[a-f0-9]{64}$/.test(startReview) &&
     live.infrastructureReview === startReview &&
-    live.health?.status === 'healthy' &&
     [status.build, execution.ownerBuild, execution.supervision.guardianBuild].every(build =>
       build?.commit === receipt.plan.target.commit && build.dirty === false);
 }
 
 function matchesServingGenerations(attempt, live, status, binding, generations) {
+  return live.apps.every(app => app.health === 'healthy') &&
+    matchesRunningGenerations(attempt, live, status, binding, generations);
+}
+
+function matchesRunningGenerations(attempt, live, status, binding, generations) {
   const { launch } = attempt;
   assertLaunchedStack(live, { ...launch, stop: binding?.stop ?? launch.stop, applications: new Map(launch.applications), generations });
   const prefix = launch.scope.project + '/' + launch.scope.stack + '/';
@@ -1875,7 +1883,7 @@ function matchesServingGenerations(attempt, live, status, binding, generations) 
   const byName = new Map(processes.map(a => [a.name, a]));
   return processes.length === generations.size && byName.size === generations.size && live.apps.every(app => {
     const process = byName.get(app.handleKey);
-    return app.health === 'healthy' && process?.status === 'online' &&
+    return process?.status === 'online' &&
       [app, process].every(row => row.release == null || row.release.state === 'unreported') &&
       (app.pid === null || Number.isSafeInteger(app.pid) && app.pid > 0) &&
       process.pid === app.pid && process.generation === app.generation;
@@ -1908,13 +1916,15 @@ function sameRegistryInstallation(base, binding) {
   return isDeepStrictEqual(binding, { ...installed, revision: binding.revision, tree: binding.tree, stop: binding.stop });
 }
 
-export function registryStackReview({ attempt, receipt, status, live, view, registration, binding, startReview = attempt.digest }) {
+// Identity can be observed during a failed probe. Only registryStackReview
+// can bind an installation and produce a review, and only while healthy.
+function registryStackIdentity({ attempt, receipt, status, live, view, registration, startReview = attempt.digest }) {
   const { target } = attempt;
   const prior = reviewedStack(receipt.plan.stacks, target), accepted = reviewedStack(receipt.acceptance.stacks, target);
   const base = prior?.registrySdk, stop = live.stopOperation;
-  if (!base || !runtimeChain(attempt, receipt, [], base) || !matchesServingOwner(attempt, receipt, status, live, startReview) ||
-      !matchesRegistryAnchor(attempt, base, base.stop) || !matchesRegistryAnchor(attempt, binding, retainedStopId(stop)) ||
-      !sameRegistryInstallation(base, binding) ||
+  const stopId = retainedStopId(stop);
+  if (!stopId || !base || !runtimeChain(attempt, receipt, [], base) || !matchesRunningOwner(attempt, receipt, status, live, startReview) ||
+      !matchesRegistryAnchor(attempt, base, base.stop) ||
       registration.registeredPath !== base.registeredPath || registration.directory !== prior.path ||
       !registryConfigurationPath(base.registeredPath, base.root, prior.path))
     throw Error('A matching registry SDK and its accepted local owner are required for stack reattestation');
@@ -1923,24 +1933,36 @@ export function registryStackReview({ attempt, receipt, status, live, view, regi
       live.infrastructure.preservationIssues?.length || live.deploymentOperation || live.launchConfirmation ||
       !(Date.parse(stop.startedAt) > Date.parse(receipt.updatedAt)) ||
       !(Date.parse(live.startedAt) >= Date.parse(stop.completedAt)) ||
-      !(Date.parse(live.health.observedAt) >= Math.max(Date.parse(live.startedAt), Date.parse(stop.supersededAt))))
+      !(Date.parse(live.health?.observedAt) >= Math.max(Date.parse(live.startedAt), Date.parse(stop.supersededAt))))
     throw Error('Expected a new application-only stop and a healthy preserve start after the accepted local update');
 
   const previous = new Set([...prior.apps, ...accepted.apps].map(a => a.generation).concat(attempt.generations.map(row => row[1])));
   const generations = new Map(live.apps.map(app => [app.handleKey, app.generation]));
   if (new Set(generations.values()).size !== live.apps.length || live.apps.some(app => previous.has(app.generation)) ||
-      !matchesServingGenerations(attempt, live, status, binding, generations))
+      !matchesRunningGenerations(attempt, live, status, { stop: stopId }, generations))
     throw Error('A fresh generation for every member of the reviewed stack is required');
   const watches = scopedWatches(view, generations, receipt, attempt.launch.scope);
   if (!watches || watches.some(w => !Number.isSafeInteger(w.definitionRevision) || w.definitionRevision < 0))
     throw Error('The registered watches differ from the accepted stack or current generations');
   const { execution } = status;
   const { roles, processes } = stackProcessInventory(status, live, generations);
+  return { ownerId: execution.owner.id, epoch: execution.epoch, roles, startReview,
+    stopSha256: sha256(JSON.stringify(stop)), startedAt: live.startedAt, processes,
+    watches: watches.map(({ name, directory, generation, definitionRevision }) => ({ name, directory, generation, definitionRevision })) };
+}
+
+export function registryStackReview(sample) {
+  const { attempt, receipt, live, binding } = sample;
+  const { target } = attempt;
+  const { ownerId, epoch, roles, startReview, ...inventory } = registryStackIdentity(sample);
+  const base = reviewedStack(receipt.plan.stacks, target).registrySdk;
+  if (live.health?.status !== 'healthy' || !live.apps.every(app => app.health === 'healthy') ||
+      !matchesRegistryAnchor(attempt, binding, retainedStopId(live.stopOperation)) || !sameRegistryInstallation(base, binding))
+    throw Error('A matching registry SDK and its healthy local owner are required for stack reattestation');
+  // Preserve field order: the serialized plan is also the on-disk receipt key.
   const plan = { protocol: 1, project: target.project, stack: target.stack, runtimeScope: live.runtimeScope,
     instance: receipt.plan.instance, accepted: receipt.digest, receiptSha256: sha256(JSON.stringify(receipt)),
-    ownerId: execution.owner.id, epoch: execution.epoch, roles, startReview,
-    registrySdk: binding, stopSha256: sha256(JSON.stringify(stop)), startedAt: live.startedAt, processes,
-    watches: watches.map(({ name, directory, generation, definitionRevision }) => ({ name, directory, generation, definitionRevision })) };
+    ownerId, epoch, roles, startReview, registrySdk: binding, ...inventory };
   return { plan, digest: sha256(JSON.stringify(plan)) };
 }
 
@@ -3089,15 +3111,45 @@ export async function reattestRegistrySdk(projectDirectory, stack, revision, { c
         if (project !== attempt.target.project) throw Error('Registry project differs from the recorded SDK launch');
         const service = await client.service('OmnitronProject');
         const startReview = await verifyLaunchReview(service, attempt.target, previewLaunch);
+        let pinned;
+        let lastFailure = -Infinity;
         const observe = async () => {
           const live = await service.getStack({ project, stack });
           const registration = await registryRegistration(root, service, project, live, launch.scope, true);
           const status = await readyRegistryOwner(client, attempt, receipt, live, startReview);
-          if (!matchesServingOwner(attempt, receipt, status, live, startReview))
-            throw Error('The accepted local owner is not ready for stack reattestation');
-          return { attempt, receipt, live, registration, status, startReview, view: await client.getWatchStatus() };
+          if (!matchesRunningOwner(attempt, receipt, status, live, startReview)) {
+            const reason = live.infrastructureReview !== startReview ? 'preserve review mismatch'
+              : status.execution?.observedAgeMs > 5000 ? 'stale owner observation' : 'runtime identity or readiness mismatch';
+            throw Error('The accepted local owner is not ready for stack reattestation: ' + reason);
+          }
+          const sample = { attempt, receipt, live, registration, status, startReview, view: await client.getWatchStatus() };
+          const identity = registryStackIdentity(sample);
+          if (pinned && !isDeepStrictEqual(pinned, identity))
+            throw Error('Stack ownership, membership or watches changed during registry SDK verification');
+          pinned ??= identity;
+          const at = Date.parse(live.health.observedAt);
+          if (live.health.status === 'unhealthy' || live.health.status === 'degraded')
+            lastFailure = Math.max(lastFailure, at);
+          else if (live.health.status !== 'healthy' || !live.apps.every(app => app.health === 'healthy') || at <= lastFailure)
+            throw Error('Stack health is incomplete or stale during registry SDK verification');
+          return sample;
         };
-        const before = await observe(), stop = retainedStopId(before.live.stopOperation);
+        // A probe may go red on either side of the scan. Wait only on
+        // explicit health failures under the pinned owner. The CLI never
+        // issues a second start, rescans the SDK, or writes on timeout.
+        const settled = async (requirePair = false) => {
+          let sample;
+          if (!requirePair) {
+            sample = await observe();
+            if (sample.live.health.status === 'healthy') return sample;
+          }
+          await waitForStackHealth(async () => {
+            sample = await observe();
+            return sample.live;
+          }, 90_000, () => {});
+          return sample;
+        };
+        const before = await settled(), stop = retainedStopId(before.live.stopOperation);
         if (!stop || stop === base.stop || stop === attempt.stop)
           throw Error('A fresh keep-infrastructure stop and preserve start are required');
         // Exactly one full measurement, bracketed by owner and Git checks.
@@ -3106,15 +3158,12 @@ export async function reattestRegistrySdk(projectDirectory, stack, revision, { c
         const binding = await registryAnchor(before.registration.registeredPath, root, attempt, installed, stop);
         const expected = registryStackReview({ ...before, binding });
         if (review !== undefined && review !== expected.digest) throw Error('The reviewed registry stack has changed');
-        const current = await waitForStackHealth(async () => {
-          const sample = await observe();
-          if (!isDeepStrictEqual(expected, registryStackReview({ ...sample, binding })))
-            throw Error('Stack ownership, membership or watches changed during registry SDK verification');
-          return sample.live;
-        }, 90_000, () => {});
+        const stable = await settled(true);
+        if (!isDeepStrictEqual(expected, registryStackReview({ ...stable, binding })))
+          throw Error('Stack ownership, membership or watches changed during registry SDK verification');
         await verifyLaunchReview(service, attempt.target, startReview);
         await requireApplicationRuntime(client, { sourceRefresh: 1 });
-        if (!isDeepStrictEqual(expected, registryStackReview({ ...await observe(), binding })))
+        if (!isDeepStrictEqual(expected, registryStackReview({ ...await settled(), binding })))
           throw Error('The observed stack changed before registry SDK confirmation');
         await verifyIdentity();
         const changedLaunch = startReview !== attempt.digest || startReview !== prior.startReview;
@@ -3123,7 +3172,7 @@ export async function reattestRegistrySdk(projectDirectory, stack, revision, { c
           throw Error('The preserve launch changed. Use sdk reattest --check and approve the exact digest with --review');
         if (!check && !exists) throw Error('The scoped registry receipt was not retained');
         return { state: check ? 'reviewed' : 'accepted', digest: expected.digest, revision, stack: record.scope,
-          confirmed: current.apps.map(app => app.name).sort(), evidence: stackReviewEvidence(expected) };
+          confirmed: stable.live.apps.map(app => app.name).sort(), evidence: stackReviewEvidence(expected) };
       } finally { await client.disconnect(); }
     }, undefined, true);
   }, undefined, true);

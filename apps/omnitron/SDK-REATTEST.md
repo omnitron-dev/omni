@@ -48,6 +48,13 @@ pool sizes and target watches on both sides of the file scan. A transient
 pending ownership observation permits only status reads for up to 60
 seconds with unchanged process identities.
 
+An explicit unhealthy or degraded probe can recover during review. The
+reader keeps the original stop, owner, process inventory and watches pinned.
+Recovery requires two healthy observations newer than the failed probe.
+Unknown or stale health, a changed identity or a timeout fails the review.
+Only observations are repeated. The CLI never retries a start or writes
+a receipt while waiting.
+
 One private receipt per stack and stop is retained under
 `.omnitron/dev-sdk/registry-review-*.json`. Repeating the command with
 unchanged evidence returns the same digest. A different review for that

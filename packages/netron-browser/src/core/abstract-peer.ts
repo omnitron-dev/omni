@@ -498,9 +498,8 @@ export abstract class AbstractPeer implements IPeer {
    * @param {string} serviceName - The service name to check
    * @param {string} pattern - The pattern to match against (supports * wildcard)
    * @returns {boolean} True if the service name matches the pattern
-   * @private
    */
-  private matchesPattern(serviceName: string, pattern: string): boolean {
+  protected matchesPattern(serviceName: string, pattern: string): boolean {
     // Exact match - fast path
     if (serviceName === pattern) {
       return true;
@@ -523,7 +522,7 @@ export abstract class AbstractPeer implements IPeer {
       // exponential backtracking in the regex engine.
       const escapedPattern = pattern
         .replace(/[.+?^${}()|[\]\\]/g, '\\$&') // Escape regex special chars
-        .replace(/\\\*/g, '.*'); // Replace escaped * with .*
+        .replace(/\*/g, '.*'); // Only * is a wildcard; other metacharacters were escaped above.
 
       regex = new RegExp(`^${escapedPattern}$`);
 

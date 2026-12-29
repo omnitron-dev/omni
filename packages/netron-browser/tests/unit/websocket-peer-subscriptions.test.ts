@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketPeer, type WebSocketPeerOptions } from '../../src/index.js';
-import { createPacket, decodePacket, encodePacket, TYPE_PING, TYPE_TASK, type Packet } from '../../src/packet/index.js';
+import { createPacket, decodePacket, encodePacket, TYPE_CALL, TYPE_GET, TYPE_PING, TYPE_SET, TYPE_TASK, type Packet } from '../../src/packet/index.js';
 
 // Control the order of socket frames without mocking the peer, packet codec
 // or remote subscription state machine.
@@ -79,6 +79,55 @@ afterEach(async () => {
 });
 
 describe('WebSocketPeer on the Netron wire', () => {
+  it('uses positional GET, SET and CALL frames without flattening array arguments', async () => {
+    await connect();
+    const get = peer.get('service', 'name');
+    const set = peer.set('service', 'name', 'updated');
+    const call = peer.call('service', 'merge', [[1, 2], 3]);
+    const replies = ['before', null, 6];
+    socket.sent.forEach((request, i) => socket.receive(createPacket(request.id, 0, request.getType(), replies[i])));
+    expect(await Promise.all([get, set, call])).toEqual(['before', undefined, 6]);
+    expect(socket.sent.map(p => [p.getImpulse(), p.getType(), p.data])).toEqual([
+      [1, TYPE_GET, ['service', 'name']],
+      [1, TYPE_SET, ['service', 'name', 'updated']],
+      [1, TYPE_CALL, ['service', 'merge', [1, 2], 3]],
+    ]);
+  });
+
+  it('discovers a definition, invalidates it locally and on Titan, then requests a fresh definition', async () => {
+    await connect();
+    const name = 'Sample@1.0.0';
+    const query = peer.queryInterface(name);
+    const first = socket.sent[0]!;
+    const meta = { name: 'Sample', version: '1.0.0', methods: {}, properties: {} };
+    socket.receive(createPacket(first.id, 0, TYPE_TASK, { id: 'old', peerId: 'server', meta }));
+    const original = await query;
+    expect(first.data).toEqual(['query_interface', name]);
+    const info = vi.spyOn(peer.logger, 'info');
+    const invalidating = peer.invalidateCache('Sample*', true);
+    const request = socket.sent[1]!;
+    socket.receive(createPacket(request.id, 0, TYPE_TASK, 2));
+    expect(await invalidating).toBe(1);
+    expect(request.data).toEqual(['invalidate_cache', 'Sample*']);
+    expect(info).toHaveBeenCalledWith(expect.stringContaining('Server invalidated 2 cache entries'));
+    const refresh = peer.queryInterface(name);
+    expect(socket.sent).toHaveLength(3);
+    const second = socket.sent[2]!;
+    socket.receive(createPacket(second.id, 0, TYPE_TASK, { id: 'new', peerId: 'server', meta }));
+    expect(await refresh).not.toBe(original);
+  });
+
+  it('omits the pattern when invalidating all entries and preserves the local result on a remote error', async () => {
+    await connect();
+    await expect(peer.invalidateCache()).resolves.toBe(0);
+    expect(socket.sent).toHaveLength(0);
+    const invalidating = peer.invalidateCache(undefined, true);
+    const request = socket.sent[0]!;
+    socket.reply(request, 'unavailable');
+    expect(await invalidating).toBe(0);
+    expect(request.data).toEqual(['invalidate_cache']);
+  });
+
   it('waits for the greeting on every socket and uses a fresh identity after reconnect', async () => {
     const first = start();
     expect(peer.isConnected).toBe(false);

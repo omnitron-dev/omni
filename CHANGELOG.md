@@ -40,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Netron Browser `WebSocketPeer` now sends property, method and discovery requests in Titan's positional wire format. Invalidating a service pattern or losing the connection discards cached discovery results so the next lookup fetches the current definition.
 - Netron applies `streamTimeout` to a missing frame even when later packets arrive. Live streams can still idle indefinitely when all packets have arrived in order.
 - The development launcher removes temporary compiled entry points it owns when a child exits. The watcher ignores these transient files.
 - SDK reattestation reports the condition that prevented acceptance, including an expired observation or a mismatched runtime build.

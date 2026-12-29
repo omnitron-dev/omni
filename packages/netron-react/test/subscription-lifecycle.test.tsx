@@ -1,8 +1,9 @@
 import type { ReactNode } from 'react';
 import { act, cleanup, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { createPacket, decodePacket, encodePacket, TYPE_TASK, type Packet } from '@omnitron-dev/netron-browser/packet';
-import { createNetronClient, NetronProvider, useSubscription, type NetronReactClient } from '../src/index.js';
+import { MultiBackendClient } from '@omnitron-dev/netron-browser';
+import { createPacket, decodePacket, encodePacket, TYPE_CALL, TYPE_TASK, type Packet } from '@omnitron-dev/netron-browser/packet';
+import { createNetronClient, MultiBackendProvider, NetronProvider, useBackendQuery, useSubscription, type NetronReactClient } from '../src/index.js';
 
 let client: NetronReactClient;
 let socket: WireSocket;
@@ -12,6 +13,7 @@ let socket: WireSocket;
 class WireSocket extends EventTarget {
   readyState = 0;
   sent: Packet[] = [];
+  reply: unknown = null;
 
   constructor() {
     super();
@@ -31,7 +33,7 @@ class WireSocket extends EventTarget {
     }
     const packet = decodePacket(data);
     this.sent.push(packet);
-    if (packet.getImpulse() === 1) this.receive(createPacket(packet.id, 0, TYPE_TASK, null));
+    if (packet.getImpulse() === 1) this.receive(createPacket(packet.id, 0, packet.getType(), this.reply));
   }
 
   receive(packet: Packet) {
@@ -60,6 +62,50 @@ afterEach(async () => {
 function wrapper({ children }: { children: ReactNode }) {
   return <NetronProvider client={client}>{children}</NetronProvider>;
 }
+
+it('NB-8 refetches only stale opted-in queries after the backend completes its reconnect handshake', async () => {
+  const pool = new MultiBackendClient({
+    baseUrl: 'https://example.test',
+    backends: { catalog: { path: '/ws', transport: 'websocket' } },
+  });
+  const connecting = pool.connect('catalog');
+  await vi.dynamicImportSettled();
+  const first = socket;
+  first.reply = 'before';
+  first.handshake();
+  await connecting;
+
+  const useRecord = (key: string, staleTime: number, refetchOnReconnect: boolean) =>
+    useBackendQuery<string>('catalog', {
+      service: 'Catalog', method: 'read', args: [key], queryKey: [key],
+      staleTime, refetchOnReconnect, retry: false,
+    }).data;
+  const view = renderHook(() => ({
+    stale: useRecord('stale', 0, true),
+    fresh: useRecord('fresh', Infinity, true),
+    optedOut: useRecord('opted-out', 0, false),
+  }), {
+    wrapper: ({ children }) => <MultiBackendProvider client={pool} autoConnect={false}>{children}</MultiBackendProvider>,
+  });
+  try {
+    await act(async () => {});
+    expect(view.result.current).toEqual({ stale: 'before', fresh: 'before', optedOut: 'before' });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    await act(async () => {
+      first.close();
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(socket).not.toBe(first);
+    expect(socket.sent).toHaveLength(0);
+    socket.reply = 'after';
+    await act(async () => socket.handshake());
+    expect(socket.sent.map(packet => [packet.getType(), packet.data])).toEqual([[TYPE_CALL, ['Catalog', 'read', 'stale']]]);
+    expect(view.result.current).toEqual({ stale: 'after', fresh: 'before', optedOut: 'before' });
+  } finally {
+    view.unmount();
+    await pool.destroy();
+  }
+});
 
 it('subscribes after the first handshake, receives emit arguments and acknowledges exactly once in StrictMode', async () => {
   const onData = vi.fn();

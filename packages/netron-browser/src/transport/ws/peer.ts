@@ -9,7 +9,7 @@ import { AbstractPeer } from '../../core/abstract-peer.js';
 import type { EventSubscriber } from '../../core/types.js';
 import { Definition } from '../../core/definition.js';
 import { NetronErrors } from '../../errors/index.js';
-import { CORE_TASK_EMIT, CORE_TASK_INVALIDATE_CACHE, RemoteSubscriptions } from '@omnitron-dev/netron-protocol';
+import { CORE_TASK_EMIT, CORE_TASK_INVALIDATE_CACHE, CORE_TASK_QUERY_INTERFACE, RemoteSubscriptions } from '@omnitron-dev/netron-protocol';
 import { WebSocketConnection, type WebSocketConnectionOptions, ConnectionState } from './connection.js';
 import { Packet, createPacket, TYPE_GET, TYPE_SET, TYPE_CALL, TYPE_TASK } from '../../packet/index.js';
 
@@ -74,7 +74,6 @@ export class WebSocketPeer extends AbstractPeer {
   private requestTimeout: number;
   private pendingRequests = new Map<number, PendingRequest>();
   private services = new Map<string, Definition>();
-  private serviceNames = new Set<string>();
   private readonly eventSubscriptions = new RemoteSubscriptions(
     (task, eventName) => this.sendRequest(createPacket(Packet.nextId(), 1, TYPE_TASK, [task, eventName])),
     (error) => this.logger.error('Subscription handler failed', error)
@@ -137,6 +136,7 @@ export class WebSocketPeer extends AbstractPeer {
   }
 
   private resetConnection(reason: string): void {
+    this.clearDefinitionCache();
     const error = NetronErrors.connectionClosed('websocket', reason);
     this.eventSubscriptions.clear(error);
     for (const pending of this.pendingRequests.values()) {
@@ -240,36 +240,21 @@ export class WebSocketPeer extends AbstractPeer {
    * Set a property value on the remote peer
    */
   override async set(defId: string, name: string, value: any): Promise<void> {
-    const packet = new Packet(Packet.nextId());
-    packet.setImpulse(1); // Request
-    packet.setType(TYPE_SET);
-    packet.data = { defId, name, value };
-
-    await this.sendRequest(packet);
+    await this.sendRequest(createPacket(Packet.nextId(), 1, TYPE_SET, [defId, name, value]));
   }
 
   /**
    * Get a property value from the remote peer
    */
   override async get(defId: string, name: string): Promise<any> {
-    const packet = new Packet(Packet.nextId());
-    packet.setImpulse(1); // Request
-    packet.setType(TYPE_GET);
-    packet.data = { defId, name };
-
-    return await this.sendRequest(packet);
+    return this.sendRequest(createPacket(Packet.nextId(), 1, TYPE_GET, [defId, name]));
   }
 
   /**
    * Call a method on the remote peer
    */
   override async call(defId: string, method: string, args: any[]): Promise<any> {
-    const packet = new Packet(Packet.nextId());
-    packet.setImpulse(1); // Request
-    packet.setType(TYPE_CALL);
-    packet.data = { defId, method, args };
-
-    return await this.sendRequest(packet);
+    return this.sendRequest(createPacket(Packet.nextId(), 1, TYPE_CALL, [defId, method, ...args]));
   }
 
   /**
@@ -299,20 +284,11 @@ export class WebSocketPeer extends AbstractPeer {
    * permissions, hiding methods the user doesn't have access to.
    */
   protected override async queryInterfaceRemote(qualifiedName: string): Promise<Definition> {
-    const packet = new Packet(Packet.nextId());
-    packet.setImpulse(1); // Request
-    packet.setType(TYPE_TASK);
-    packet.data = {
-      task: 'query_interface',
-      serviceName: qualifiedName,
-    };
+    const result = await this.sendRequest(createPacket(Packet.nextId(), 1, TYPE_TASK,
+      [CORE_TASK_QUERY_INTERFACE, qualifiedName]));
+    const definition = result?.definition ?? result;
 
-    const result = await this.sendRequest(packet);
-
-    // Handle both old and new response formats for backward compatibility
-    const definition = result.definition || result;
-
-    if (!definition) {
+    if (!definition?.id) {
       throw NetronErrors.serviceNotFound(qualifiedName);
     }
 
@@ -327,7 +303,7 @@ export class WebSocketPeer extends AbstractPeer {
     }
 
     // Create Definition from result
-    const def = new Definition(
+    const def = definition instanceof Definition ? definition : new Definition(
       definition.id,
       definition.peerId || this.id,
       definition.meta || {
@@ -340,11 +316,9 @@ export class WebSocketPeer extends AbstractPeer {
 
     // Cache the definition using both original and resolved names
     this.services.set(qualifiedName, def);
-    this.serviceNames.add(qualifiedName);
 
     if (resolvedName !== qualifiedName) {
       this.services.set(resolvedName, def);
-      this.serviceNames.add(resolvedName);
       this.logger.debug(`Resolved '${qualifiedName}' to '${resolvedName}'`);
     }
 
@@ -378,7 +352,7 @@ export class WebSocketPeer extends AbstractPeer {
    * Get service names
    */
   protected override getServiceNames(): string[] {
-    return Array.from(this.serviceNames);
+    return Array.from(this.services.keys());
   }
 
   /**
@@ -396,10 +370,8 @@ export class WebSocketPeer extends AbstractPeer {
 
     // Clear caches
     this.interfaces.clear();
-    this.services.clear();
-    this.serviceNames.clear();
-    this.disposeDefinitionCache();
     this.resetConnection('Peer closed');
+    this.disposeDefinitionCache();
 
     // Close connection
     await this.connection.close();
@@ -440,6 +412,28 @@ export class WebSocketPeer extends AbstractPeer {
     await this.connection.reconnect();
   }
 
+  override clearDefinitionCache(): number {
+    return this.invalidateDefinitionCache();
+  }
+
+  override invalidateDefinitionCache(pattern?: string): number {
+    // A cache miss also consults the peer's discovery index. Evict all
+    // aliases of matching definitions without dropping held interfaces.
+    const count = super.invalidateDefinitionCache(pattern);
+    if (pattern === undefined) {
+      this.services.clear();
+    } else {
+      const removed = new Set<Definition>();
+      for (const [name, def] of this.services) {
+        if (this.matchesPattern(name, pattern)) removed.add(def);
+      }
+      for (const [name, def] of this.services) {
+        if (removed.has(def)) this.services.delete(name);
+      }
+    }
+    return count;
+  }
+
   /**
    * Invalidate cache entries matching a pattern
    *
@@ -473,19 +467,11 @@ export class WebSocketPeer extends AbstractPeer {
     // Request server-side invalidation if requested
     if (serverSide && this.connection.isConnected) {
       try {
-        const packet = new Packet(Packet.nextId());
-        packet.setImpulse(1); // Request
-        packet.setType(TYPE_TASK);
-        packet.data = {
-          task: CORE_TASK_INVALIDATE_CACHE,
-          pattern,
-        };
-
-        const response = await this.sendRequest(packet);
-
-        if (response && typeof response.count === 'number') {
+        const task = pattern === undefined ? [CORE_TASK_INVALIDATE_CACHE] : [CORE_TASK_INVALIDATE_CACHE, pattern];
+        const response = await this.sendRequest(createPacket(Packet.nextId(), 1, TYPE_TASK, task));
+        if (typeof response === 'number') {
           this.logger.info(
-            `Server invalidated ${response.count} cache entries` + (pattern ? ` matching pattern: ${pattern}` : '')
+            `Server invalidated ${response} cache entries` + (pattern ? ` matching pattern: ${pattern}` : '')
           );
         }
       } catch (error) {

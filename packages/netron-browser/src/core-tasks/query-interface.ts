@@ -6,6 +6,7 @@
  * for client-side use with browser-compatible features.
  */
 
+import { CORE_TASK_QUERY_INTERFACE } from '@omnitron-dev/netron-protocol';
 import type { Definition } from '../core/definition.js';
 import type { ServiceMetadata } from '../core/types.js';
 import { TitanError, ErrorCode } from '../errors/index.js';
@@ -36,7 +37,7 @@ export interface QueryInterfaceResponse {
 /**
  * Core task name constant
  */
-export const CORE_TASK_QUERY_INTERFACE = 'query_interface';
+export { CORE_TASK_QUERY_INTERFACE };
 
 /**
  * Create a query interface request

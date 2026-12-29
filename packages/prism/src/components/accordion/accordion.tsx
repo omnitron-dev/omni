@@ -9,7 +9,7 @@
  */
 
 import type { ReactNode, ComponentProps } from 'react';
-import { useState, useCallback, useMemo } from 'react';
+import { useState, useCallback, useId, useMemo } from 'react';
 import MuiAccordion from '@mui/material/Accordion';
 import MuiAccordionSummary from '@mui/material/AccordionSummary';
 import MuiAccordionDetails from '@mui/material/AccordionDetails';
@@ -204,9 +204,14 @@ export interface SimpleAccordionProps extends Omit<ComponentProps<typeof MuiAcco
  * ```
  */
 export function SimpleAccordion({ title, subtitle, children, icon, ...props }: SimpleAccordionProps): ReactNode {
+  const panelId = useId();
   return (
     <MuiAccordion {...props}>
-      <MuiAccordionSummary expandIcon={<ExpandMoreIcon />}>
+      <MuiAccordionSummary
+        expandIcon={<ExpandMoreIcon />}
+        id={`${panelId}-header`}
+        aria-controls={`${panelId}-content`}
+      >
         {icon && (
           <Typography component="span" sx={{ mr: 1, display: 'flex', alignItems: 'center' }}>
             {icon}

@@ -7,12 +7,14 @@ import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import { inspectSdk, watchSdk, type DevelopmentSdkProfile } from '../../bin/sdk.js';
+import { offlinePnpmWorkspace, packageManager } from '../helpers/workspace-pnpm.js';
 
 const exec = promisify(execFile);
 const require = createRequire(import.meta.url);
 const turbo = path.join(path.dirname(require.resolve('turbo/package.json')), 'bin/turbo');
 
 it('invalidates real Turbo tasks when linked SDK declarations change, even inside gitignored state', async () => {
+  const workspace = offlinePnpmWorkspace(['packages/*']);
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'sdk-cache-')));
   vi.stubEnv('OMNITRON_HOME', path.join(root, 'no-owner'));
   vi.stubEnv('OMNITRON_SOCKET', undefined);
@@ -41,9 +43,9 @@ it('invalidates real Turbo tasks when linked SDK declarations change, even insid
       await exec('git', ['init', '--quiet', directory]);
       await fs.writeFile(path.join(directory, '.gitignore'), 'node_modules/\n.omnitron/\n.turbo/\ndist/\n');
       await fs.writeFile(path.join(directory, 'package.json'), JSON.stringify({
-        name: path.basename(directory), private: true, packageManager: 'pnpm@12.16.1', scripts: { build: 'node --version' },
+        name: path.basename(directory), private: true, packageManager, scripts: { build: 'node --version' },
       }));
-      await fs.writeFile(path.join(directory, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n');
+      await fs.writeFile(path.join(directory, 'pnpm-workspace.yaml'), workspace);
       await fs.writeFile(path.join(directory, 'pnpm-lock.yaml'), 'lockfileVersion: \'9.0\'\nimporters:\n  .: {}\n  packages/probe: {}\n  packages/other: {}\n');
       await fs.writeFile(path.join(directory, 'turbo.json'), JSON.stringify({
         globalDependencies: ['.omnitron/dev-sdk/*.json'], tasks: { build: { outputs: ['dist/**'] }, '//#build': {} },

@@ -8,6 +8,7 @@ import { ExecutionEngine } from '@xec-sh/core';
 import { readFrameworkLayout, type RegistryPackage } from '../../src/release/layout.js';
 import type { withRegistryArchive as downloadType } from '../../src/release/registry-transport.js';
 import { compileRegistryTransportFixture } from '../helpers/registry-transport-fixture.js';
+import { packageManager } from '../helpers/workspace-pnpm.js';
 
 const name = '@omnitron-dev/omnitron', version = '0.3.2';
 const bytes = Buffer.from('archive bytes are inspected independently by the caller');
@@ -22,7 +23,7 @@ afterAll(async () => { await fs.rm(compiled, { recursive: true, force: true }); 
 beforeEach(async () => {
   fixture = await fs.mkdtemp(path.join(os.tmpdir(), 'registry-transport-case-'));
   await fs.mkdir(path.join(fixture, 'home'));
-  await fs.writeFile(path.join(fixture, 'package.json'), JSON.stringify({ private: true, packageManager: 'pnpm@12.16.1',
+  await fs.writeFile(path.join(fixture, 'package.json'), JSON.stringify({ private: true, packageManager,
     scripts: { preinstall: 'node -e "require(\'fs\').writeFileSync(\'lifecycle-ran\',\'bad\')"' } }));
   await fs.writeFile(path.join(fixture, '.pnpmfile.cjs'), 'throw Error("pnpmfile must not execute during archive inspection")');
 });

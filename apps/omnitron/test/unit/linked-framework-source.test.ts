@@ -5,6 +5,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { offlinePnpmWorkspace, packageManager } from '../helpers/workspace-pnpm.js';
 
 const exec = promisify(execFile);
 const cleanup: string[] = [];
@@ -23,8 +24,8 @@ async function linkedConsumerFixture() {
   await fs.mkdir(origin); await fs.mkdir(project);
   await command(origin, 'git', 'init', '-q', '-b', 'stable');
   await fs.writeFile(path.join(origin, '.gitignore'), 'node_modules/\ndist/\n');
-  await fs.writeFile(path.join(origin, 'package.json'), JSON.stringify({ name: 'framework-fixture', private: true, packageManager: 'pnpm@12.16.1' }));
-  await fs.writeFile(path.join(origin, 'pnpm-workspace.yaml'), "packages: ['apps/*', 'packages/*']\n");
+  await fs.writeFile(path.join(origin, 'package.json'), JSON.stringify({ name: 'framework-fixture', private: true, packageManager }));
+  await fs.writeFile(path.join(origin, 'pnpm-workspace.yaml'), offlinePnpmWorkspace(['apps/*', 'packages/*']));
   for (const [name, directory] of [['omnitron', 'apps/omnitron'], ['titan', 'packages/titan']]) {
     const pkg = path.join(origin, directory!); await fs.mkdir(pkg, { recursive: true });
     await fs.writeFile(path.join(pkg, 'package.json'), JSON.stringify({ name: '@omnitron-dev/' + name, version: '0.3.2',

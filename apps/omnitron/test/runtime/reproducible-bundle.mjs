@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { offlinePnpmWorkspace, packageManager } from '../helpers/workspace-pnpm.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -23,8 +24,8 @@ try {
   const lib = path.join(origin, 'packages', 'lib'), app = path.join(origin, 'apps', 'api');
   await fs.mkdir(lib, { recursive: true }); await fs.mkdir(app, { recursive: true });
   await fs.writeFile(path.join(origin, '.gitignore'), 'dist/\nnode_modules/\n');
-  await fs.writeFile(path.join(origin, 'package.json'), '{"name":"fixture","private":true,"packageManager":"pnpm@12.16.1"}');
-  await fs.writeFile(path.join(origin, 'pnpm-workspace.yaml'), 'packages:\n  - apps/*\n  - packages/*\n');
+  await fs.writeFile(path.join(origin, 'package.json'), JSON.stringify({ name: 'fixture', private: true, packageManager }));
+  await fs.writeFile(path.join(origin, 'pnpm-workspace.yaml'), offlinePnpmWorkspace(['apps/*', 'packages/*']));
   await fs.writeFile(path.join(lib, 'package.json'), '{"name":"@fixture/lib","version":"1.0.0","files":["dist"]}');
   await fs.writeFile(path.join(lib, 'src.ts'), 'export const value: number = 42;\n');
   await fs.writeFile(path.join(app, 'package.json'), '{"name":"@fixture/api","version":"1.0.0","dependencies":{"@fixture/lib":"workspace:*"}}');

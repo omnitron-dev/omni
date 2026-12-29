@@ -128,7 +128,7 @@ async function runUpdate(operation, target, values, options) {
     const observe = operation === 'local-sync' && argv[2] !== 'status';
     const executeCommand = observe ? withRuntimeUpdateProgress(run, progress) : run;
     try { response = await executeCommand(root, executable, [...prefix, '--json', ...argv], {
-      ...(executable === 'omnitron' && { env: controllerEnvironment() }),
+      ...((executable === 'omnitron' || operation === 'reattest') && { env: controllerEnvironment() }),
       timeoutMs: timeoutMs ?? (observe ? 60 * 60_000 : 30 * 60_000), ...(signal && { signal }),
     }); }
     catch (error) {
@@ -149,13 +149,29 @@ async function runUpdate(operation, target, values, options) {
   if (operation === 'reattest') {
     if (!target || !component(values.stack) || !gitSha(values.revision) || (values.dryRun && values.review))
       throw new UserError('Use reattest <project-dir> --stack <name> --revision <40-character sha> [--dry-run | --review <digest>]');
+    const { readerCommit } = values;
+    if (readerCommit !== undefined && (!gitSha(readerCommit) || !(values.dryRun || values.review) ||
+        !cache || !path.isAbsolute(cache)))
+      throw new UserError('Use --reader-commit with the exact clean main SHA, an absolute OMNITRON_DEV_CACHE and --dry-run or --review DIGEST');
     const directory = await realpath(path.resolve(root, target));
     if (!(await stat(directory)).isDirectory()) throw new UserError('Expected a project directory');
     const signal = getExecutionSignal();
     signal?.throwIfAborted();
-    const response = await invoke('omnitron', [], ['sdk', 'reattest', '--project-dir', directory,
+    const argv = ['sdk', 'reattest', '--project-dir', directory,
       '--stack', values.stack, '--revision', values.revision,
-      ...(values.dryRun ? ['--check'] : values.review ? ['--review', values.review] : [])], signal);
+      ...(values.dryRun ? ['--check'] : values.review ? ['--review', values.review] : [])];
+    const read = async (dist, execution) => {
+      const runtime = path.resolve(dist, '../../..');
+      const node = path.join(runtime, 'node'), cli = path.join(dist, 'cli/omnitron.js');
+      const stamp = await fs.readJson(path.join(dist, 'BUILD.json'));
+      if (stamp.commit !== readerCommit || stamp.dirty !== false || dist !== path.join(runtime, 'packages/0/dist') ||
+          await realpath(node) !== node || await realpath(cli) !== cli)
+        throw new UserError('The sealed CLI does not match the requested reader');
+      execution.throwIfAborted();
+      return invoke(node, [cli], argv, execution);
+    };
+    const response = readerCommit === undefined ? await invoke('omnitron', [], argv, signal)
+      : await withLocalRuntime(root, cache, run, progress, read, { readerCommit });
     await confirmReattestation(response, directory, values);
     output(JSON.stringify(response, null, 2));
     return response;
@@ -453,6 +469,7 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .allowExcessArguments(false)
     .requiredOption('--stack <name>', 'Local application stack')
     .requiredOption('--revision <sha>', 'Exact clean project commit')
+    .option('--reader-commit <sha>', 'Use a sealed CLI from this clean primary main commit with --dry-run or --review')
     .option('--dry-run', 'Verify all evidence without retaining a receipt')
     .option('--review <digest>', 'Accept only this reviewed launch')
     .action((directory, values, command) => runUpdate('reattest', directory,

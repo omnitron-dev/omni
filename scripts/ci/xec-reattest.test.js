@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { realpath } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { ReleaseCommandError } from '@xec-sh/ops/release';
 import { command as registerUpdate } from '../../.xec/commands/update.js';
+import { sealRuntimeArtifact, verifyRuntimeArtifact } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
 
 const { Command } = createRequire(import.meta.resolve('@xec-sh/cli'))('commander');
 const root = await realpath(process.cwd());
@@ -13,7 +15,7 @@ const revision = 'c'.repeat(40), digest = 'a'.repeat(64);
 const args = ['update', 'reattest', '.', '--stack', 'dev', '--revision', revision];
 const command = ['--json', 'sdk', 'reattest', '--project-dir', root, '--stack', 'dev', '--revision', revision];
 
-function fixture() {
+function fixture(prepare) {
   const calls = [], output = [];
   const data = { state: 'accepted', digest, stack: 'project/dev', revision, confirmed: ['api', 'worker'],
     evidence: { kind: 'stack-reattest', review: digest, updates: ['d'.repeat(64)], ownerId: randomUUID(), epoch: 342,
@@ -23,8 +25,13 @@ function fixture() {
   const invoke = async (argv = args, answer = () => JSON.stringify({ ok: true, data })) => {
     const program = new Command().exitOverride().configureOutput({ writeOut() {}, writeErr() {} })
       .option('--dry-run', 'Xec global preview');
-    registerUpdate(program, { root, progress: line => output.push(JSON.parse(line)),
-      run: async (...input) => { calls.push(input); return answer(); } });
+    registerUpdate(program, { root, progress: line => output.push(JSON.parse(line)), onProgress() {},
+      run: async (...input) => {
+        const result = await prepare?.(...input);
+        if (result !== undefined) return result;
+        calls.push(input);
+        return answer();
+      } });
     await program.parseAsync(argv, { from: 'user' });
   };
   return { calls, output, data, invoke };
@@ -89,5 +96,150 @@ test('an ambiguous exit or failed SDK command never replays a write or prints a 
     await assert.rejects(invoke(args, answer));
   }
   assert.equal(calls.length, 3);
+  assert.deepEqual(output, []);
+});
+
+const reader = 'e'.repeat(40);
+const pinned = [...args, '--reader-commit', reader];
+
+async function sealedReader(t, options = {}) {
+  const cache = await realpath(await mkdtemp(path.join(tmpdir(), 'reattest-reader-')));
+  const previous = process.env.OMNITRON_DEV_CACHE;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.OMNITRON_DEV_CACHE;
+    else process.env.OMNITRON_DEV_CACHE = previous;
+    await rm(cache, { recursive: true, force: true });
+  });
+  process.env.OMNITRON_DEV_CACHE = cache;
+  const runtime = path.join(cache, [reader, process.platform, process.arch, process.version].join('-'));
+  const node = path.join(runtime, 'node'), dist = path.join(runtime, 'packages/0/dist');
+  const cli = path.join(dist, 'cli/omnitron.js');
+  const stamp = path.join(dist, 'BUILD.json');
+  if (!options.empty) {
+    await mkdir(path.dirname(cli), { recursive: true });
+    await mkdir(path.join(runtime, 'packages/0/webapp/dist'), { recursive: true });
+    await writeFile(node, 'fixture interpreter');
+    await writeFile(cli, 'fixture command');
+    await writeFile(stamp, JSON.stringify({ commit: reader, dirty: false, ...options.backend }));
+    await writeFile(path.join(runtime, 'packages/0/webapp/dist/BUILD.json'),
+      JSON.stringify({ commit: reader, dirty: false, ...options.console }));
+    await sealRuntimeArtifact(runtime, 1);
+  }
+  const state = { branch: 'main', gitDir: path.join(root, '.git'), head: reader, status: '', scans: 0, checks: 0 };
+  const subject = fixture(async (cwd, exe, argv) => {
+    assert.equal(cwd, root);
+    if (exe === 'git') {
+      switch (argv.join(' ')) {
+        case 'rev-parse --verify HEAD^{commit}': return state.head;
+        case 'branch --show-current': return state.branch;
+        case 'rev-parse --absolute-git-dir': return state.gitDir;
+        case 'status --porcelain':
+          state.checks++;
+          await options.checked?.(state, stamp);
+          return state.status;
+      }
+    }
+    if (exe === process.execPath && argv[0] === '--conditions=omnitron-source') {
+      assert.equal(argv.at(-1), runtime);
+      const manifest = await verifyRuntimeArtifact(runtime);
+      state.scans++;
+      await options.verified?.(state);
+      return JSON.stringify(manifest);
+    }
+    assert.equal(exe, node, 'only the sealed reader may run');
+    return undefined;
+  });
+  return { ...subject, state, runtime, node, cli };
+}
+
+for (const [label, argv, extra] of [
+  ['local preview', [...pinned, '--dry-run'], ['--check']],
+  ['global preview', ['--dry-run', ...pinned], ['--check']],
+  ['explicit review', [...pinned, '--review', digest], ['--review', digest]],
+]) test('sealed reader verifies current main and dispatches only SDK reattestation for ' + label, async t => {
+  const { invoke, data, state, node, cli, calls, output } = await sealedReader(t);
+  if (extra.includes('--check')) data.state = 'reviewed';
+  await invoke(argv);
+  assert.equal(state.scans, 1);
+  assert.equal(state.checks, 2);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].slice(0, 3), [root, node, [cli, ...command, ...extra]]);
+  assert.ok(calls[0][3].env.PATH.split(path.delimiter).every(p => !p.split(path.sep).includes('node_modules')));
+  assert.deepEqual(output, [data]);
+});
+
+test('reader selection requires an exact SHA, explicit mode and absolute development cache', async t => {
+  const { invoke, calls, state } = await sealedReader(t);
+  for (const argv of [pinned, [...pinned.with(-1, reader.slice(1)), '--dry-run'],
+    [...pinned.with(-1, root), '--dry-run'], [...pinned, '--dry-run', '--review', digest],
+    [...pinned, '--dry-run', '--cli', 'other'], [...pinned, '--dry-run', '--cache-dir', root]])
+    await assert.rejects(invoke(argv));
+  delete process.env.OMNITRON_DEV_CACHE;
+  await assert.rejects(invoke([...pinned, '--dry-run']), /OMNITRON_DEV_CACHE/);
+  process.env.OMNITRON_DEV_CACHE = 'relative';
+  await assert.rejects(invoke([...pinned, '--review', digest]), /OMNITRON_DEV_CACHE/);
+  assert.equal(state.checks, 0);
+  assert.deepEqual(calls, []);
+});
+
+for (const [label, change] of [
+  ['a different revision', { head: revision }],
+  ['a non-main branch', { branch: 'topic' }],
+  ['a secondary worktree', { gitDir: path.join(root, '.git/worktrees/topic') }],
+  ['uncommitted changes', { status: ' M package.json' }],
+]) test('reader refuses ' + label + ' before preparation and again after verification', async t => {
+  const { invoke, state, calls } = await sealedReader(t, { verified: current => Object.assign(current, change) });
+  const initial = { ...state };
+  Object.assign(state, change);
+  await assert.rejects(invoke([...pinned, '--dry-run']), /primary main|Commit the local changes/);
+  assert.equal(state.scans, 0);
+  Object.assign(state, initial);
+  await assert.rejects(invoke([...pinned, '--review', digest]), /primary main|Commit the local changes/);
+  assert.equal(state.scans, 1);
+  assert.deepEqual(calls, []);
+});
+
+test('a cache miss rechecks the source before starting the producer', async t => {
+  const { invoke, calls } = await sealedReader(t, { empty: true, checked: state => {
+    if (state.checks === 2) state.head = revision;
+  } });
+  await assert.rejects(invoke([...pinned, '--dry-run']), /changed during checkout inspection/);
+  assert.deepEqual(calls, []);
+});
+
+test('a new clean commit during the final status check invalidates the reader', async t => {
+  const { invoke, calls } = await sealedReader(t, { checked: state => {
+    if (state.scans) state.head = revision;
+  } });
+  await assert.rejects(invoke([...pinned, '--review', digest]), /changed during checkout inspection/);
+  assert.deepEqual(calls, []);
+});
+
+for (const [label, options, reason] of [
+  ['dirty CLI stamp', { backend: { dirty: true } }, /different source revision/],
+  ['foreign Console stamp', { console: { commit: revision } }, /different source revision/],
+  ['changed CLI stamp before dispatch', { checked: async (state, file) => {
+    if (state.scans) await writeFile(file, JSON.stringify({ commit: revision, dirty: false }));
+  } }, /sealed CLI/],
+]) test('no installed fallback for ' + label, async t => {
+  const { invoke, calls } = await sealedReader(t, options);
+  await assert.rejects(invoke([...pinned, '--review', digest]), reason);
+  assert.deepEqual(calls, []);
+});
+
+test('a changed archive or redirected cache entry never runs the cached interpreter', async t => {
+  const { invoke, cli, runtime, calls } = await sealedReader(t);
+  await appendFile(cli, 'modified');
+  await assert.rejects(invoke([...pinned, '--dry-run']), /changed after sealing/);
+  await rename(runtime, runtime + '.moved');
+  await symlink(runtime + '.moved', runtime);
+  await assert.rejects(invoke([...pinned, '--dry-run']), /Invalid local runtime cache entry/);
+  assert.deepEqual(calls, []);
+});
+
+test('the sealed reader rejects a mismatched review without retries', async t => {
+  const { invoke, calls, output } = await sealedReader(t);
+  await assert.rejects(invoke([...pinned, '--review', 'b'.repeat(64)]), /Unconfirmed stack reattestation/);
+  assert.equal(calls.length, 1);
   assert.deepEqual(output, []);
 });

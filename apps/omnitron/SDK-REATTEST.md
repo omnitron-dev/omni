@@ -15,8 +15,9 @@ from the Omnitron checkout with the matching installed CLI on PATH
 pnpm exec xec update reattest "$PROJECT" --stack "$STACK" --revision "$COMMIT"
 ```
 
-The one-shot command confirms and records the observed launch. For an
-independent review use `--dry-run` and then `--review "$DIGEST"`. Xec
+The one-shot command confirms and records a launch with unchanged preserve
+inputs. A changed preserve launch, including changed bootstrap inputs, requires
+`--dry-run` and then `--review "$DIGEST"` with the exact returned digest. Xec
 invokes the installed CLI once, validates its receipt against the requested
 workspace, stack and revision, and never resends a failed command. The
 equivalent direct command is
@@ -38,8 +39,9 @@ The CLI takes the two existing SDK workspace locks. It verifies the
 original acknowledged registry transition, frozen inputs, package bytes,
 release and previous checkout. A new keep-stop must follow the accepted
 platform update. The stop must have completed and been superseded by a
-healthy preserve launch. The public project name, physical scope, exact
-preservation review and expected application names must still match.
+healthy preserve launch. The public project name, physical scope and expected
+application names must still match. The CLI verifies the live preserve
+review and includes it in the evidence for this launch.
 Two fresh health observations must agree. The CLI compares the owner,
 epoch, role processes, application generations, observed child processes,
 pool sizes and target watches on both sides of the file scan. A transient
@@ -69,6 +71,34 @@ Registry replacement, an initial unanchored installation and a platform
 owner transition retain their own review paths. Remote releases use
 immutable placement and launch evidence through [the deployment
 workflow](DEPLOYMENT.md).
+
+### Review a changed launch before the platform update
+
+If the installed CLI cannot verify the new launch, use the exact approved
+Omnitron commit at the tip of the clean primary `main` checkout. Set
+`OMNITRON_DEV_CACHE` to the absolute path of the private local runtime cache
+on the mounted development volume. Keep `COMMIT` set to the application
+revision and `READER_COMMIT` to the separate Omnitron revision.
+
+```sh
+pnpm exec xec update reattest "$PROJECT" --stack "$STACK" --revision "$COMMIT" \
+  --reader-commit "$READER_COMMIT" --dry-run
+```
+
+Check the returned stack, revision, SDK binding, confirmed applications
+and owner. Use the resulting `digest` as `DIGEST` to record this launch.
+
+```sh
+pnpm exec xec update reattest "$PROJECT" --stack "$STACK" --revision "$COMMIT" \
+  --reader-commit "$READER_COMMIT" --review "$DIGEST"
+```
+
+Xec verifies the sealed runtime, producer and both build stamps. A cache miss
+can build the exact revision in an isolated workspace even during preview.
+Before invoking the sealed CLI, Xec rechecks the primary checkout, its clean
+HEAD and the CLI stamp. A failed verification stops the command. Neither
+invocation selects a runtime, changes the serving owner or installs an SDK.
+Keep the accepted SDK and owner in place until the separate platform update.
 
 ### Keep development caches outside the installation
 

@@ -511,7 +511,7 @@ vi.mock('../../dist/daemon/runtime-update.js', () => import('../../src/daemon/ru
 vi.mock('../../dist/project/local-stack-inventory.js', () => import('../../src/project/local-stack-inventory.js'));
 vi.mock('../../dist/commands/stack-readiness.js', () => import('../../src/commands/stack-readiness.js'));
 
-it('reattests through the SDK command once per stop and reads it back without reissuing any launch', async () => {
+it.each([false, true])('reattests once per stop without reissuing launches (new preserve digest=%s)', async changedLaunch => {
   const temp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'registry-stack-')));
   const checkout = path.join(temp, 'current'), source = path.join(temp, 'previous');
   const home = path.join(temp, 'home'), records = path.join(home, 'runtime/local-updates');
@@ -581,9 +581,13 @@ it('reattests through the SDK command once per stop and reads it back without re
     const read = () => ({ ...live, health: { ...live.health, observedAt: time(timeTick++),
       apps: names.map(name => ({ name, node: 'local', status: 'healthy', checks: [] })) } });
     const start = vi.fn(), stop = vi.fn();
+    const launchDigest = changedLaunch ? digest('new reviewed bootstrap') : review;
+    live.infrastructureReview = launchDigest;
+    const reviewStart = vi.fn(async () => ({ protocol: 1, ...scope, digest: launchDigest,
+      infrastructure: 'preserve', selection: { workingTree: true } }));
     ports.service.mockResolvedValue({ listProjects: async () => [{ name: scope.project, path: checkout, enabledStacks: ['dev'] }],
       getStack: async () => read(), assertSdkMutable: vi.fn(), startStack: start, stopStack: stop,
-      reviewStackStart: async () => ({ protocol: 1, ...scope, digest: review, infrastructure: 'preserve', selection: { workingTree: true } }) });
+      reviewStackStart: reviewStart });
     const observe = vi.fn(async () => structuredClone(status));
     ports.client.mockReturnValue({ status: observe, service: ports.service,
       getWatchStatus: async () => structuredClone(view), disconnect: vi.fn() });
@@ -599,17 +603,35 @@ it('reattests through the SDK command once per stop and reads it back without re
     expect(ports.files).toHaveBeenCalledTimes(1);
     const proofs = async () => (await fs.readdir(state(checkout))).filter(name => name.startsWith('registry-review-'));
     expect(await proofs()).toEqual([]);
+    const runtime = { ...planned, startReview: launchDigest, infrastructureReview: launchDigest,
+      apps: live.apps.map(app => ({ ...app, release: null })) };
+    delete runtime.registrySdk;
+    const authority = { instance: home, ownerId: status.execution.owner.id };
+    const inspect = (stack = runtime, owner = authority) =>
+      sdk.inspectRuntimeRegistrySdk(checkout, stack, live.stopOperation.id, undefined, owner);
+    if (changedLaunch) {
+      await expect(sdk.reattestRegistrySdk(checkout, 'dev', revision)).rejects.toThrow('approve the exact digest');
+      await expect(inspect()).rejects.toThrow('exact accepted');
+      const sample = await reviewStart();
+      reviewStart.mockResolvedValueOnce(sample).mockResolvedValueOnce({ ...sample, digest: review });
+      await expect(sdk.reattestRegistrySdk(checkout, 'dev', revision, { review: preview.digest })).rejects.toThrow('launch or infrastructure changed');
+      live.infrastructureReview = review;
+      await expect(sdk.reattestRegistrySdk(checkout, 'dev', revision, { check: true })).rejects.toThrow('owner is not ready');
+      live.infrastructureReview = launchDigest;
+      expect(await proofs()).toEqual([]);
+    }
+    ports.files.mockClear();
     const changed = structuredClone(status);
     changed.apps[1]!.processes[0]!.pid++;
     observe.mockResolvedValueOnce(status).mockResolvedValueOnce(pending).mockResolvedValueOnce(changed);
     await expect(sdk.reattestRegistrySdk(checkout, 'dev', revision)).rejects.toThrow('inventory changed');
-    expect(ports.files).toHaveBeenCalledTimes(1);
+    expect(ports.files).not.toHaveBeenCalled();
     await expect(sdk.reattestRegistrySdk(checkout, 'dev', revision, { review: digest('other') })).rejects.toThrow('has changed');
     ports.files.mockImplementationOnce(() => { status.execution.epoch++; });
     await expect(sdk.reattestRegistrySdk(checkout, 'dev', revision)).rejects.toThrow('changed during');
     status.execution.epoch--;
     expect(await proofs()).toEqual([]);
-    await sdk.sdkCommand(args);
+    await sdk.sdkCommand(changedLaunch ? [...args, '--review', preview.digest] : args);
     expect(JSON.parse(String(log.mock.calls.at(-1)![0]))).toMatchObject({ state: 'accepted', digest: preview.digest });
     expect(await proofs()).toHaveLength(1);
     const proof = path.join(state(checkout), (await proofs())[0]!);
@@ -622,6 +644,65 @@ it('reattests through the SDK command once per stop and reads it back without re
     await expect(sdk.inspectSdk(checkout, 'dev')).rejects.toThrow('different or untrusted');
     expect(await fs.readFile(originalFile, 'utf8')).toBe(original);
     expect(JSON.parse(await fs.readFile(path.join(records, 'current.json'), 'utf8'))).toEqual(receipt);
+    if (changedLaunch) {
+      view.apps[0]!.definitionRevision--;
+      await expect(inspect(runtime, { ...authority, ownerId: randomUUID() })).rejects.toThrow('owner or serving generations');
+      await expect(inspect(runtime, { ...authority, instance: temp })).rejects.toThrow('exact accepted');
+      const otherGeneration = structuredClone(runtime);
+      otherGeneration.apps[1]!.generation = randomUUID();
+      await expect(inspect(otherGeneration)).rejects.toThrow('owner or serving generations');
+      const pin = await inspect();
+      expect(pin?.scopedReview).toEqual({ startReview: launchDigest, digest: preview.digest });
+      runtime.registrySdk = pin!;
+      expect(await inspect()).toEqual(pin);
+      const stripped = structuredClone(runtime);
+      delete stripped.registrySdk!.scopedReview;
+      await expect(inspect(stripped)).rejects.toThrow('evidence changed');
+      await expect(inspect({ ...runtime, startReview: review })).rejects.toThrow('does not match');
+
+      // The owner replacement retains both the original installation proof
+      // and a direct pin to the scoped launch. No live generation is reused.
+      await json(path.join(records, receipt.digest + '.json'), receipt);
+      const successor = structuredClone(receipt);
+      successor.plan.before.ownerId = authority.ownerId;
+      successor.plan.stacks = [runtime];
+      successor.acceptance.ownerId = status.execution.owner.id = randomUUID();
+      successor.acceptance.stacks[0]!.registrySdk = pin!;
+      for (const [i, app] of live.apps.entries()) {
+        app.generation = status.apps[i]!.generation = successor.acceptance.stacks[0]!.apps[i]!.generation = randomUUID();
+        view.apps.filter(w => w.name === app.handleKey).forEach(w => { w.generation = app.generation; });
+      }
+      successor.digest = status.execution.consoleStartup.review.digest = digest(successor.plan);
+      await json(path.join(records, 'current.json'), successor);
+      expect(await inspect()).toEqual(pin);
+      const inherited = { ...runtime, apps: live.apps.map(app => ({ ...app, release: null })) };
+      delete inherited.registrySdk;
+      const successorOwner = { instance: home, ownerId: status.execution.owner.id };
+      expect(await inspect(inherited, successorOwner)).toEqual(pin);
+      expect(await sdk.inspectSdk(checkout, 'dev')).toMatchObject({ refresh: { confirmed: names,
+        evidence: { kind: 'local-sync', registrySdk: pin } } });
+      const bytes = await fs.readFile(proof, 'utf8');
+      const tampered = JSON.parse(bytes);
+      tampered.plan.epoch++;
+      tampered.digest = digest(tampered.plan);
+      await json(proof, tampered);
+      await expect(inspect(inherited, successorOwner)).rejects.toThrow('owner or serving generations');
+      await expect(sdk.inspectSdk(checkout, 'dev')).rejects.toThrow('does not prove');
+      await expect(sdk.reattestRegistrySdk(checkout, 'dev', revision, { check: true })).rejects.toThrow('different scoped SDK evidence');
+      await fs.writeFile(proof, bytes);
+
+      // A fresh stop under the successor can be approved independently.
+      live.stopOperation.id = randomUUID();
+      for (const [i, app] of live.apps.entries()) {
+        app.generation = status.apps[i]!.generation = randomUUID();
+        view.apps.filter(w => w.name === app.handleKey).forEach(w => { w.generation = app.generation; });
+      }
+      const second = await sdk.reattestRegistrySdk(checkout, 'dev', revision, { check: true });
+      expect(second.digest).not.toBe(preview.digest);
+      await sdk.reattestRegistrySdk(checkout, 'dev', revision, { review: second.digest });
+      expect(await proofs()).toHaveLength(2);
+      expect(await fs.readFile(originalFile, 'utf8')).toBe(original);
+    }
     expect(start).not.toHaveBeenCalled();
     expect(stop).not.toHaveBeenCalled();
   } finally {

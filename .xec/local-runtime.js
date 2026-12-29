@@ -132,11 +132,23 @@ export async function installedCopies(base, jobs, { status, progress, instance =
 /** Prepare one native development runtime per committed revision and producer. */
 export async function withLocalRuntime(root, cache, run, progress, use, {
   deferCleanup = false, schedule = scheduleLocalCleanup, prepareInWorkspace = false, instance = OMNITRON_HOME,
+  readerCommit,
 } = {}) {
-  const revision = (await run(root, 'git', ['rev-parse', '--verify', 'HEAD^{commit}'])).trim();
-  if (!/^[a-f0-9]{40}$/.test(revision)) throw Error('Cannot identify the local source commit');
-  if ((await run(root, 'git', ['status', '--porcelain'])).trim())
-    throw Error('Commit the local changes before preparing a runtime from HEAD');
+  const pinned = readerCommit !== undefined;
+  if (pinned && prepareInWorkspace) throw Error('A pinned reader cannot install a runtime');
+  const commit = async () => (await run(root, 'git', ['rev-parse', '--verify', 'HEAD^{commit}'])).trim();
+  const currentSource = async () => {
+    const head = await commit();
+    if (!/^[a-f0-9]{40}$/.test(head)) throw Error('Cannot identify the local source commit');
+    if (pinned && (head !== readerCommit || (await run(root, 'git', ['branch', '--show-current'])).trim() !== 'main' ||
+        (await run(root, 'git', ['rev-parse', '--absolute-git-dir'])).trim() !== path.join(root, '.git')))
+      throw Error('The requested reader must be the current primary main commit');
+    if ((await run(root, 'git', ['status', '--porcelain'])).trim())
+      throw Error('Commit the local changes before preparing a runtime from HEAD');
+    if (pinned && await commit() !== head) throw Error('The requested reader changed during checkout inspection');
+    return head;
+  };
+  const revision = await currentSource();
   const base = await physicalCache(developmentCacheDirectory(cache), true);
   const destination = cacheEntry(base, revision);
   const dist = path.join(destination, 'packages/0/dist');
@@ -151,6 +163,9 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
   const prepare = () => withKernelFileLock(destination + '.lock', async () => {
     const saved = await resolveLocalRuntime(base, revision, instance);
     if (saved) {
+      // Verify a pinned reader under its use lock, including an installation
+      // selected by a concurrent cleanup between the two locks.
+      if (pinned) return dist;
       const artifact = await verify(saved.directory, saved.artifact);
       progress((saved.artifact ? 'Using installed runtime ' : 'Using local runtime ') + revision);
       if (prepareInWorkspace && !saved.artifact) {
@@ -176,6 +191,7 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
       progress('Using qualified local runtime ' + revision);
       return path.join(qualified.directory, 'packages/0/dist');
     }
+    if (pinned) await currentSource(); // HEAD may have changed while waiting for the producer lock.
     await run(root, process.execPath, ['--input-type=module', '--eval',
       "import { assertStandaloneNodeConfiguration } from './apps/omnitron/scripts/standalone-node.js'; assertStandaloneNodeConfiguration(process.config.variables);"]);
     return buildInWorkspace(base, revision, id => { job = id; }, async stage => {
@@ -257,13 +273,18 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
   if (failure) throw failure;
   signal?.throwIfAborted();
   let result = prepared;
+  const consume = async directory => {
+    if (pinned) await currentSource();
+    signal.throwIfAborted();
+    return use(directory, signal);
+  };
   if (candidate === dist) {
     result = await withLocalReader(base, revision, async saved => {
       if (!saved) throw Error('Verified local runtime is no longer available');
-      if (saved.artifact) await verify(saved.directory, saved.artifact);
-      return use(path.join(saved.directory, 'packages/0/dist'), signal);
+      if (pinned || saved.artifact) await verify(saved.directory, saved.artifact);
+      return consume(path.join(saved.directory, 'packages/0/dist'));
     }, instance);
-  } else if (candidate !== null) result = await use(candidate, signal);
+  } else if (candidate !== null) result = await consume(candidate);
   signal?.throwIfAborted();
   return result;
 }

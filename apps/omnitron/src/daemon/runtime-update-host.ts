@@ -642,7 +642,8 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       // Between retirement and startup only the approved stop ID is available.
       // The new owner must independently confirm it again before acceptance.
       progress('Verifying installed registry SDK for ' + projectKey(stack) + ' (' + phase + ')');
-      const measured = await inspectRuntimeRegistrySdk(stack.registrySdk.registeredPath, stack, stack.registrySdk.stop, observation?.signal);
+      const measured = await inspectRuntimeRegistrySdk(stack.registrySdk.registeredPath, stack, stack.registrySdk.stop,
+        observation?.signal, { instance: home, ownerId: plan.before.ownerId });
       if (!isDeepStrictEqual(stack.registrySdk, measured))
         throw Error('Registry SDK evidence changed for ' + projectKey(stack));
     }
@@ -965,7 +966,8 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
         else assertReviewedBoot(stack, target.startReview, protocol);
         if (protocol === 1 && !renewal && selection.kind === 'working-tree' && stack.infrastructureMode === 'preserve') {
           const { inspectRuntimeRegistrySdk, retainedStopId } = await import('../../bin/sdk.js');
-          const proof = await inspectRuntimeRegistrySdk(stacks.projectRootFor(stack), target, retainedStopId(stacks.stopFor(stack)));
+          const proof = await inspectRuntimeRegistrySdk(stacks.projectRootFor(stack), target, retainedStopId(stacks.stopFor(stack)),
+            undefined, { instance: home, ownerId: before.ownerId });
           if (proof) target.registrySdk = proof;
         }
         targets.push(target);

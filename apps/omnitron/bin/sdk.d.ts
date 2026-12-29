@@ -48,6 +48,8 @@ export interface RuntimeRegistrySdk {
   release: string;
   framework: string;
   imports: number;
+  /** Pinned only by a reviewed local update that takes over a changed preserve start. */
+  scopedReview?: { startReview: string; digest: string };
 }
 export interface RegistryStackEvidence {
   kind: 'stack-reattest';
@@ -71,8 +73,9 @@ export function inspectRuntimeRegistrySdk(registeredPath: string, target: {
   registrySdk?: RuntimeRegistrySdk;
   startReview: string; infrastructureReview: string | null; infrastructureMode: string | null;
   selection: { kind: string }; savedSelection: { kind: string }; preservationRenewal?: unknown;
-  apps: readonly { handleKey: string; name: string }[];
-}, stopId?: string, signal?: AbortSignal): Promise<RuntimeRegistrySdk | undefined>;
+  apps: readonly { handleKey: string; name: string; generation?: string | null; pid?: number | null }[];
+}, stopId?: string, signal?: AbortSignal,
+  owner?: { instance: string; ownerId: string }): Promise<RuntimeRegistrySdk | undefined>;
 export function withMigrationSdk<T>(projectDirectory: string, reference: import('./sdk-operation.js').MigrationSdkReference,
   body: (hold: import('./sdk-operation.js').MigrationSdkHold) => Promise<T>): Promise<T>;
 export function sdkCommand(args: string[]): Promise<void>;

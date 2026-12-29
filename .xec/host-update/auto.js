@@ -6,7 +6,7 @@ import semver from 'semver';
 import { privateFile } from '../release/stack-auto.js';
 import { isSshHostFingerprint } from '../../apps/omnitron/src/services/node-host-key.ts';
 import { fleetTransitionTiming, transitionTransportCode } from '../../apps/omnitron/src/shared/fleet-transition-timing.ts';
-import { certifiedHost, component, digest, uuid } from './inventory.js';
+import { certifiedHost, component, digest, requireHostHealth, uuid } from './inventory.js';
 
 const commit = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 const fields = ['schema', 'inboxId', 'manifest', 'recipientReview', 'revision', 'hostReview', 'nodeId', 'targetCommit'];
@@ -122,8 +122,10 @@ export async function hostAuto(file, options, call, progress, signal, wait = del
           { nodeId, endpointSha256, sshFingerprint }))
       throw Error('Host policy or registration changed');
   };
+  let healthAt = 0;
   const observe = async (journal, applied, expected, restored = false) => certifiedHost(async budget => ({
-    status: await inspect(['remote', 'status', journal.source.target], budget()), node: nodeId,
+    status: await inspect(['remote', 'status', journal.source.target,
+      ...(journal.ownerCommit === journal.backendCommit ? ['--health'] : [])], budget()), node: nodeId,
     previous: applied && !restored ? targetCommit : journal.ownerCommit,
     ...(!applied && journal.ownerCommit !== journal.backendCommit && { serving: { commit: journal.backendCommit, version: journal.source.version } }),
   }), ({ status }, sample) => {
@@ -133,8 +135,13 @@ export async function hostAuto(file, options, call, progress, signal, wait = del
     if (applied) {
       verifyReplacement(restored ? { ...journal, version: journal.source.version } : journal, sample);
     }
+    if (journal.ownerCommit === journal.backendCommit && status.execution.recovery.status === 'ready')
+      healthAt = requireHostHealth(status, sample, healthAt);
     return sample;
-  }, expected, signal);
+  }, expected, signal, { wait, onStall() {
+    gaps++;
+    progress('Waiting for healthy daemon reports after an event-loop stall');
+  } });
   let journal = await read();
   await checkPin(journal);
   const review = options.review;

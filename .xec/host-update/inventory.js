@@ -8,6 +8,7 @@ export const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.tes
 export const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
 export const component = value => typeof value === 'string' && /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$/.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
+const ownerFreshMs = 5000;
 const byName = (a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
 
 function unique(items, kind) {
@@ -77,7 +78,7 @@ export function inventory(status, node, previous, servingBackend) {
 function inspect(status, node, previous, servingBackend) {
   if (!status) throw Error('No registered receiver status');
   const { execution, roles, nodeId, target } = status;
-  if (!uuid(nodeId) || !component(target) || (node !== nodeId && node !== target) ||
+  if (!uuid(nodeId) || !component(target) || (uuid(node) ? node !== nodeId : node !== target) ||
       !Array.isArray(status.errors) || status.errors.length) throw Error('Incomplete or different registered receiver');
   const owner = execution?.owner, supervision = execution?.supervision;
   if (execution?.mode !== 'resident' || execution.handoffSupported !== true || execution.phase !== 'active' ||
@@ -85,7 +86,7 @@ function inspect(status, node, previous, servingBackend) {
       !uuid(owner?.id) || !positive(execution.epoch) || supervision?.type !== 'independent' ||
       supervision.ownerUnit !== 'omnitron-owner.service' || supervision.backendUnit !== 'omnitron-daemon.service')
     throw Error('A connected active owner and independent Linux service pair are required');
-  if (!Number.isFinite(execution.observedAgeMs) || execution.observedAgeMs < 0 || execution.observedAgeMs > 5000)
+  if (!Number.isFinite(execution.observedAgeMs) || execution.observedAgeMs < 0 || execution.observedAgeMs > ownerFreshMs)
     throw Error('A fresh active owner observation is required');
   const recovery = execution.recovery?.status;
   if (recovery !== 'ready' && recovery !== 'pending') throw Error('The recovery certificate is unavailable');
@@ -123,6 +124,49 @@ function inspect(status, node, previous, servingBackend) {
   return { sample, recovery };
 }
 
+class RecentDaemonStall extends Error {
+  code = 'HOST_HEALTH_UNCONFIRMED';
+}
+
+// Both clocks belong to the same daemon. The timestamp dates its aggregate
+// report. Individual readiness checks may be cached by application policy.
+// Never put a changing timestamp in the immutable plan or inventory digest.
+export function requireHostHealth(status, sample, after = 0) {
+  const { health, execution } = status;
+  const at = execution.connection.observedAt;
+  const observed = Date.parse(at);
+  const pass = checks => Array.isArray(checks) && checks.length > 0 && checks.every(check =>
+    typeof check?.name === 'string' && check.name.trim() && check.status === 'pass');
+  const refuse = reason => {
+    const error = Error('Host health unconfirmed: ' + reason);
+    error.code = 'HOST_HEALTH_UNCONFIRMED';
+    throw error;
+  };
+  if (!positive(health?.timestamp) || health.timestamp <= after ||
+      !Number.isFinite(observed) || new Date(observed).toISOString() !== at || !Number.isFinite(execution.observedAgeMs) ||
+      Math.abs(observed + execution.observedAgeMs - health.timestamp) > ownerFreshMs)
+    refuse('missing, stale or repeated daemon report');
+  if (!health.apps || typeof health.apps !== 'object' || Array.isArray(health.apps) ||
+      Object.keys(health.apps).length !== sample.apps.length) refuse('application inventory');
+  for (const { name, generation } of sample.apps) {
+    const app = health.apps[name];
+    if (!Object.hasOwn(health.apps, name) || app?.generation !== generation ||
+        app.status !== 'healthy' || !pass(app.checks)) refuse(name);
+  }
+  const indicators = health.daemon?.indicators;
+  if (health.overall !== 'healthy' || health.daemon?.status !== 'healthy' || !pass(indicators)) {
+    // The daemon keeps this retrospective warning for five minutes. Only
+    // this exact warning with every other check passing may wait for expiry.
+    if (health.overall === 'degraded' && health.daemon?.status === 'degraded' && Array.isArray(indicators) &&
+        indicators.filter(i => i?.name === 'event-loop-stalls').length === 1 &&
+        indicators.some(i => i?.name === 'event-loop-stalls' && i.status === 'warn') &&
+        pass(indicators.filter(i => i?.name !== 'event-loop-stalls')))
+      throw new RecentDaemonStall('Host health unconfirmed: recent daemon event-loop stall');
+    refuse('daemon or overall verdict');
+  }
+  return health.timestamp;
+}
+
 function drift(previous, current) {
   if (previous.nodeId !== current.nodeId || previous.target !== current.target) return 'registered receiver';
   if (previous.ownerId !== current.ownerId) return 'owner identity';
@@ -135,25 +179,33 @@ function drift(previous, current) {
 
 // Both callbacks must be read-only. Validate even a pending sample before
 // waiting so a changing site cannot become the new implicit baseline.
-export async function certifiedHost(read, validate, expected, signal, { now = () => performance.now(), wait = delay } = {}) {
-  let first, deadline;
+export async function certifiedHost(read, validate, expected, signal,
+    { now = () => performance.now(), wait = delay, onStall = () => {} } = {}) {
+  let first, deadline, stallDeadline, lastReport = 0;
   const budget = () => {
     signal?.throwIfAborted();
-    if (deadline === undefined) return 60_000;
-    const remaining = Math.ceil(deadline - now());
+    const current = now();
+    const remaining = deadline === undefined ? 60_000 : Math.ceil(deadline - current);
     if (remaining <= 0) {
       const error = Error('HOST_RECOVERY_PENDING: no ready certificate confirmed within 30s. Inspect remote status and the existing operation. Retry only the same observation.');
       error.code = 'HOST_RECOVERY_PENDING';
       throw error;
     }
-    return remaining;
+    if (stallDeadline === undefined) return remaining;
+    if (current >= stallDeadline) throw new RecentDaemonStall('Host health unconfirmed after the daemon warning window');
+    return Math.min(remaining, Math.ceil(stallDeadline - current));
   };
   for (;;) {
     budget();
     const input = await read(budget);
     signal?.throwIfAborted();
     const { sample, recovery } = inspect(input.status, input.node, input.previous, input.serving);
-    const result = await validate(input, sample);
+    let result, stalled = false;
+    try { result = await validate(input, sample); }
+    catch (error) {
+      if (!(error instanceof RecentDaemonStall)) throw error;
+      stalled = true;
+    }
     if (first && !isDeepStrictEqual(first.receipts, input.receipts))
       throw Error('Fleet receipts changed while awaiting receiver recovery');
     const changed = first && drift(first.host, sample);
@@ -161,12 +213,20 @@ export async function certifiedHost(read, validate, expected, signal, { now = ()
     const mismatch = expected && drift(expected, sample);
     if (mismatch) throw Error('Host plan changed because the receiver inventory changed during qualification: ' + mismatch);
     budget();
-    if (recovery === 'ready') return result;
-    if (!first) {
-      first = { host: sample, receipts: input.receipts };
-      deadline = now() + 30_000;
+    if (recovery === 'ready' && (stalled || stallDeadline !== undefined)) {
+      if (!positive(input.status.health?.timestamp) || input.status.health.timestamp <= lastReport)
+        throw new RecentDaemonStall('Host health unconfirmed: repeated or missing report');
+      lastReport = input.status.health.timestamp;
     }
-    await wait(Math.min(1000, budget()), undefined, { signal });
+    if (recovery === 'ready' && !stalled) return result;
+    first ??= { host: sample, receipts: input.receipts };
+    if (recovery !== 'ready') deadline ??= now() + 30_000;
+    else deadline = undefined;
+    if (stalled && stallDeadline === undefined) {
+      stallDeadline = now() + 315_000;
+      onStall();
+    }
+    await wait(Math.min(stalled && recovery === 'ready' ? 10_000 : 1000, budget()), undefined, { signal });
   }
 }
 

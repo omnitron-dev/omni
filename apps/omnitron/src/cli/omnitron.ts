@@ -1227,10 +1227,11 @@ remote
 
 remote
   .command('status <alias>')
-  .description('Show the requesting CLI and the node’s running Omnitron roles, Git commits, resources and applications')
-  .structuredAction(async (alias) => {
+  .description('Show the requesting CLI, running roles, Git commits, resources and applications by alias or registered node UUID')
+  .option('--health', 'Include current daemon and application health for this machine')
+  .structuredAction(async (alias, options: { health?: boolean }) => {
     const { remoteStatusCommand } = await import('../commands/remote.js');
-    await remoteStatusCommand(alias);
+    await remoteStatusCommand(alias, options);
   });
 
 // ============================================================================

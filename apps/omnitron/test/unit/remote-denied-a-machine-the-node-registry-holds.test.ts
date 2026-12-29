@@ -19,6 +19,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { Writable } from 'node:stream';
 import type { TableOptions } from '@xec-sh/kit';
+import type { AggregatedHealthDto } from '../../src/config/types.js';
 import { resetEnvCache, setEnvOverride } from '../../src/shared/env-config.js';
 
 const said: Array<{ level: string; text: string }> = [];
@@ -65,6 +66,11 @@ const SIX_APPS = ['main', 'storage', 'quotes', 'payments', 'messaging', 'geo'].m
 const cli = vi.hoisted(() => ({ origin: 'build', version: '2.0.0', pid: 404, commit: 'c'.repeat(40), dirty: false }));
 vi.mock('../../src/cli/identity.js', () => ({ requestingCli: async () => cli }));
 const localStatus = vi.fn();
+const hostHealth: AggregatedHealthDto = {
+  timestamp: 1_800_000_000_001, overall: 'unhealthy',
+  daemon: { status: 'healthy', indicators: [{ name: 'memory', status: 'pass', message: 'private' }] },
+  apps: { main: { generation: 'launch-main', status: 'unhealthy', checks: [{ name: 'db', status: 'fail', message: 'private' }] } },
+};
 
 const nodesService = {
   listNodes: vi.fn(async () => [
@@ -80,6 +86,9 @@ const nodesService = {
   getNodeDaemonStatus: vi.fn(async ({ nodeId }: { nodeId: string }) => ({
     nodeId, reachable: true, error: null,
     answer: { version: '0.2.0', pid: 1186017, uptime: 3_000_000, apps: SIX_APPS, totalCpu: 1, totalMemory: 1 },
+  })),
+  getNodeDaemonHealth: vi.fn(async ({ nodeId }: { nodeId: string }) => ({
+    nodeId, reachable: true, error: null, answer: hostHealth,
   })),
 };
 
@@ -101,6 +110,7 @@ vi.mock('../../src/daemon/daemon-client.js', () => ({
       if (!directAnswers) throw new Error(`Connection timeout to tcp://${host}:${port} via tcp`);
       return {
         status: async () => ({ version: '0.2.0', pid: 42, uptime: 1000, apps: [], totalCpu: 0, totalMemory: 0 }),
+        getHealth: async () => hostHealth,
       };
     },
     async disconnect() {},
@@ -236,11 +246,59 @@ describe('remote status', () => {
   it('answers for a node-registry machine, through the mesh', async () => {
     await remoteStatusCommand('sample-test');
 
+    expect(nodesService.getNodeDaemonHealth).not.toHaveBeenCalled();
     expect(nodesService.getNodeDaemonStatus).toHaveBeenCalledWith({ nodeId: SAMPLE_TEST });
     expect(text()).toContain('sample-test (203.0.113.185:9700) — online');
     expect(text()).toContain('6/6 online');
     expect(tables.at(-1)).toEqual(SIX_APPS.map(app => ({ ...app, pid: '—', runtime: 'not reported' })));
     expect(process.exitCode).not.toBe(1);
+  });
+
+  it('reads health for the named machine before status and preserves an online app failure without diagnostic text', async () => {
+    setEnvOverride({ OMNITRON_OUTPUT: 'json' });
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try {
+      await remoteStatusCommand('sample-test', { health: true });
+      expect(nodesService.getNodeDaemonHealth).toHaveBeenCalledWith({ nodeId: SAMPLE_TEST });
+      expect(nodesService.getNodeDaemonHealth).toHaveBeenCalledBefore(nodesService.getNodeDaemonStatus);
+      expect(dials).toEqual([]);
+      expect(stdout).toHaveBeenCalledOnce();
+      const raw = String(stdout.mock.calls[0]![0]);
+      expect(raw).not.toContain('private');
+      expect(JSON.parse(raw)).toMatchObject({ ok: true, data: { nodeId: SAMPLE_TEST, via: 'mesh', appsOnline: 6,
+        health: { timestamp: hostHealth.timestamp, overall: 'unhealthy',
+          daemon: { status: 'healthy', indicators: [{ name: 'memory', status: 'pass' }] },
+          apps: { main: { generation: 'launch-main', status: 'unhealthy', checks: [{ name: 'db', status: 'fail' }] } } } } });
+    } finally { stdout.mockRestore(); }
+  });
+
+  it.each(['2026-12-01T02:03:04.321Z', '2026-02-30T02:03:04.321Z', '2099-01-01T00:00:00.000Z'])(
+    'reports only a valid past stall time and length from %s', async at => {
+      setEnvOverride({ OMNITRON_OUTPUT: 'json' });
+      const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+      try {
+        const warning = { name: 'event-loop-stalls', status: 'warn' as const };
+        nodesService.getNodeDaemonHealth.mockResolvedValueOnce({
+          nodeId: SAMPLE_TEST, reachable: true, error: null,
+          answer: { ...hostHealth, daemon: { status: 'degraded', indicators: [
+            { ...warning, message: `The event loop stood still for 912 ms at ${at}, during private, off the CPU for most of it (92 ms of CPU): private` },
+          ] } },
+        });
+        await remoteStatusCommand('sample-test', { health: true });
+        const raw = String(stdout.mock.calls[0]![0]);
+        expect(raw).not.toContain('private');
+        expect(JSON.parse(raw).data.health.daemon.indicators).toEqual([at.startsWith('2026-12-')
+          ? { ...warning, stalledMs: 912, endedAt: Date.parse(at), cpuMs: 92 } : warning]);
+      } finally { stdout.mockRestore(); }
+    });
+
+  it.each([false, true])('refuses unavailable health and a split route (direct fallback %s)', async fallback => {
+    nodesService.getNodeDaemonHealth.mockRejectedValueOnce(Error('unavailable'));
+    directAnswers = fallback;
+    await remoteStatusCommand('sample-test', { health: true });
+    expect(process.exitCode).toBe(1);
+    expect(text()).toContain(fallback ? 'route changed' : 'health unavailable');
+    expect(writes).toEqual([]);
   });
 
   it('does not write servers.json — a status is a read', async () => {
@@ -283,6 +341,32 @@ describe('remote status', () => {
         cli, target: 'unavailable' });
       expect(process.exitCode).toBe(1);
     } finally { stdout.mockRestore(); stderr.mockRestore(); }
+  });
+
+  it.each([false, true])('resolves the pinned node UUID over the mesh (health %s) even beside a matching alias', async health => {
+    servers = [{ alias: SAMPLE_TEST, host: '198.51.100.9', port: 9700, tags: [] }];
+    setEnvOverride({ OMNITRON_OUTPUT: 'json' });
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try {
+      await remoteStatusCommand(SAMPLE_TEST, { health });
+      expect(dials).toEqual([]);
+      expect(nodesService.getNodeDaemonStatus).toHaveBeenCalledWith({ nodeId: SAMPLE_TEST });
+      expect(nodesService.getNodeDaemonHealth).toHaveBeenCalledTimes(health ? 1 : 0);
+      expect(JSON.parse(String(stdout.mock.calls[0]![0]))).toMatchObject({ ok: true,
+        data: { nodeId: SAMPLE_TEST, target: 'sample-test', via: 'mesh' } });
+    } finally { stdout.mockRestore(); }
+  });
+
+  it.each(['missing', 'ambiguous'])('never substitutes an alias when the node UUID is %s', async kind => {
+    const nodes = await nodesService.listNodes();
+    nodesService.listNodes.mockResolvedValueOnce(kind === 'missing' ? [] :
+      [...nodes, { ...nodes[1]!, name: 'second', host: '203.0.113.186' }]);
+    servers = [{ alias: SAMPLE_TEST, host: '198.51.100.9', port: 9700, tags: [] }];
+    await remoteStatusCommand(SAMPLE_TEST, { health: true });
+    expect(process.exitCode).toBe(1);
+    expect(dials).toEqual([]);
+    expect(nodesService.getNodeDaemonHealth).not.toHaveBeenCalled();
+    expect(nodesService.getNodeDaemonStatus).not.toHaveBeenCalled();
   });
 });
 

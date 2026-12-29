@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { privateFile } from '../release/stack-auto.js';
 import { saveEvidence } from '../evidence.js';
 import { prepareDelivery } from '../commands/host-delivery.js';
-import { certifiedHost, digest, verifyStage } from './inventory.js';
+import { certifiedHost, digest, requireHostHealth, verifyStage } from './inventory.js';
 import { directInputs, hostPlan, receiverQualification } from './plan.js';
 import { verifyOperator } from './operator.js';
 import { hostAuto, interrupted } from './auto.js';
@@ -62,7 +62,7 @@ async function preflight(p, s) {
   const [a, c] = await directInputs(p, s);
   await verifyOperator(p.operatorDirectory, p.operatorReview, [a, c]);
   const sample = await certifiedHost(async budget => ({
-    status: await s.call(['remote', 'status', p.nodeId], budget()), node: p.nodeId, previous: a.commit,
+    status: await s.call(['remote', 'status', p.nodeId, '--health'], budget()), node: p.nodeId, previous: a.commit,
   }), ({ status }, host) => {
     receiverQualification(status, a, c);
     if (!same(host.stacks, p.stacks) || !host.apps.length || host.version === p.version)
@@ -70,8 +70,10 @@ async function preflight(p, s) {
     const unknown = host.stacks.filter(k => host.apps.some(app =>
       app.name.startsWith(k + '/') && app.origin.state === 'unreported'));
     if (unknown.length !== p.projects.length) throw Error('Missing or unexpected immutable project evidence');
+    requireHostHealth(status, host);
     return host;
-  }, undefined, s.signal);
+  }, undefined, s.signal, { wait: s.wait,
+    onStall: () => s.progress('Waiting for the serving daemon to confirm healthy event-loop reports') });
   return { a, c, sample };
 }
 

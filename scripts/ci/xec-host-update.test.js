@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { command } from '../../.xec/commands/host-update.js';
-import { certifiedHost } from '../../.xec/host-update/inventory.js';
+import { certifiedHost, requireHostHealth } from '../../.xec/host-update/inventory.js';
 import { directInputs, hostPlan, qualificationSample } from '../../.xec/host-update/plan.js';
 import { publicationMarker } from '../../.xec/release/published.js';
 import policy from '../../.xec/release-policy.mjs';
@@ -625,6 +625,46 @@ test('only pending on an idle, valid and unchanged receiver is retryable', async
   await assert.rejects(fs.access(receipts), { code: 'ENOENT' });
 });
 
+test('only an isolated retrospective stall can await a new healthy report on the same owner', async t => {
+  const { status, baseline } = await fixture(t);
+  const validate = ({ status }, sample) => requireHostHealth(status, sample);
+  const epoch = 1_800_000_000_000;
+  let ms, samples;
+  const probe = hook => {
+    ms = samples = 0;
+    return certifiedHost(async () => {
+      ++samples;
+      const s = structuredClone(status), timestamp = epoch + ms;
+      s.execution.connection.observedAt = new Date(timestamp - s.execution.observedAgeMs).toISOString();
+      s.health = { timestamp, overall: 'degraded', daemon: { status: 'degraded',
+        indicators: [{ name: 'memory', status: 'pass' }, { name: 'event-loop-stalls', status: 'warn' }] },
+        apps: Object.fromEntries(s.apps.map(a => [a.name, { generation: a.generation, status: 'healthy',
+          checks: [{ name: 'ready', status: 'pass' }] }])) };
+      hook(s);
+      return { status: s, node: s.target, previous: baseline.commit };
+    }, validate, undefined, undefined, { now: () => ms, wait: async n => { ms += n; } });
+  };
+  assert.equal(await probe(s => {
+    if (ms >= 300_000) {
+      s.health.overall = s.health.daemon.status = 'healthy';
+      s.health.daemon.indicators[1].status = 'pass';
+    }
+  }), epoch + 300_000);
+  assert.equal(samples, 31);
+  await assert.rejects(probe(() => {}), { code: 'HOST_HEALTH_UNCONFIRMED' });
+  assert.equal(ms, 315_000);
+  await assert.rejects(probe(s => { if (samples === 2) s.execution.epoch++; }), /epoch changed/);
+  assert.equal(samples, 2);
+  for (const change of [
+    s => s.health.daemon.indicators[0].status = 'warn',
+    s => s.health.daemon.indicators[1].name = 'other',
+    s => s.health.apps[s.apps[0].name].generation = randomUUID(),
+  ]) {
+    await assert.rejects(probe(change), { code: 'HOST_HEALTH_UNCONFIRMED' });
+    assert.equal(samples, 1);
+  }
+});
+
 test('pending recovery has a monotonic deadline with capped read timeouts and cancellation', async t => {
   const { status, baseline, stage } = await fixture(t);
   status.execution.recovery.status = 'pending';
@@ -881,4 +921,12 @@ test('direct qualification and the delivered plan cover the same two builds and 
   assert.equal(result.hostReview, digest);
   await fs.appendFile(path.join(directory, 'runtime.tgz'), '?');
   await assert.rejects(check(), /rehearsed operator differ/);
+});
+
+test('a status alias that equals the requested UUID cannot substitute for the registered node', async t => {
+  const { status, baseline } = await fixture(t);
+  const node = randomUUID();
+  status.target = node;
+  await assert.rejects(certifiedHost(async () => ({ status, node, previous: baseline.commit }),
+    (_, sample) => sample), /different registered receiver/);
 });

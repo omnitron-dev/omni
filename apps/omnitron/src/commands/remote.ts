@@ -20,7 +20,7 @@ import { MeshAsker, askMachine, knownMachines } from './fleet-asking.js';
 import { formatCheckedAt, formatDaemon } from './node.js';
 import { emitError } from './output.js';
 import { beginStatus, printDaemonStatus } from './status-display.js';
-import type { DaemonStatusDto } from '../config/types.js';
+import type { AggregatedHealthDto, DaemonStatusDto } from '../config/types.js';
 
 export async function remoteAddCommand(
   alias: string,
@@ -63,11 +63,15 @@ export async function remoteRemoveCommand(alias: string): Promise<void> {
 }
 
 /**
- * Which known machine a name refers to: its name exactly, its name ignoring
- * case, then its address — `host` or `host:port` — when that is unique.
+ * A UUID identifies a registered node exclusively. Ordinary names use the
+ * exact alias, then a case-insensitive alias, then a unique address.
  */
 export function findMachine(name: string, machines: readonly KnownMachine[]): KnownMachine | null {
   const wanted = name.trim();
+  if (/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(wanted)) {
+    const found = machines.filter(machine => machine.nodeId === wanted.toLowerCase());
+    return found.length === 1 ? found[0]! : null;
+  }
   const steps: Array<(m: KnownMachine) => boolean> = [
     (m) => m.name === wanted,
     (m) => m.name.toLowerCase() === wanted.toLowerCase(),
@@ -183,7 +187,7 @@ export async function remoteRestartCommand(alias: string, app: string): Promise<
  * created the duplicate entry `known-machines.ts` exists to prevent, and it
  * dialled only directly, so a hardened node was always «offline».
  */
-export async function remoteStatusCommand(alias: string): Promise<void> {
+export async function remoteStatusCommand(alias: string, options: { health?: boolean } = {}): Promise<void> {
   const cli = await beginStatus();
   const mesh = new MeshAsker();
   try {
@@ -197,6 +201,10 @@ export async function remoteStatusCommand(alias: string): Promise<void> {
       return;
     }
 
+    // Health can wait for application probes. Read the owner inventory last,
+    // so a launch that changed during the probes is visible to the caller.
+    const health = options.health ? await askMachine<AggregatedHealthDto>(machine, 'health', mesh) : undefined;
+    if (health && !health.value) throw Error('Remote health unavailable for ' + machine.name);
     const answer = await askMachine<DaemonStatusDto>(machine, 'status', mesh);
     const address = `${machine.host}:${machine.port}`;
     if (!answer.value) {
@@ -204,7 +212,9 @@ export async function remoteStatusCommand(alias: string): Promise<void> {
       process.exitCode = 1;
       return;
     }
-    printDaemonStatus(cli, { target: machine.name, nodeId: machine.nodeId ?? null, address, via: answer.via }, answer.value);
+    if (health && health.via !== answer.via) throw Error('Remote route changed during the health check');
+    printDaemonStatus(cli, { target: machine.name, nodeId: machine.nodeId ?? null, address, via: answer.via },
+      answer.value, health?.value ?? undefined);
   } catch (err) {
     emitError(err, { cli, target: alias });
     process.exitCode = 1;

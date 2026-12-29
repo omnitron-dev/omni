@@ -25,7 +25,7 @@ pnpm exec xec update deploy "$POLICY"
 
 For a project, use the existing [automatic stack policy](HOST-UPGRADES.md#automatic-updates-from-the-local-release-branch).
 The command follows the pinned branch, reuses the issuer and placement
-checkpoints and requires the preserve transition. Keep both releases and
+checkpoints and preserves infrastructure by default. Keep both releases and
 any required compatible return evidence available. One project update
 does not authorize a platform change or changes to its neighbours.
 
@@ -88,6 +88,22 @@ The operator also verifies the restored pair twice. The controller checks
 the serving roles, epoch and generations independently. A verified return
 exits unsuccessfully so automation cannot promote a failed release.
 
+The controller reads `remote status NODE_UUID --health` before interruption
+and after replacement or return. A UUID selects one registered node, even if a
+server alias looks like that UUID. Compare the daemon's aggregate report clock
+with its execution observation, each application generation with its running
+generation and every check with the expected passing verdict. The two final
+observations require increasing report times. Individual application checks
+can still be cached by the daemon.
+
+One retrospective warning can expire while the old deployment serves.
+When only `event-loop-stalls` is degraded, the controller waits up to 315
+seconds for a fresh healthy report, polling at ten-second intervals and
+checking the same machine, roles, processes, applications and receipts.
+Any conflicting evidence stops admission. Repeated warnings never extend
+the deadline. Diagnostic text stays private. Where the daemon provides them,
+`endedAt` (Unix milliseconds), `stalledMs` and `cpuMs` help diagnose delays.
+
 For an existing receiver that predates direct plans, use the separate
 [receiver qualification and registration](../../.xec/host-update/README.md#independent-receiver-inventory)
 before the window. Bind the four previous-installation pins with
@@ -132,6 +148,12 @@ pnpm exec xec update deploy "$POLICY"
 
 The dry run is optional. A separate `stack-auto` watcher can prepare in
 advance with `--watch --until prepare`. A preparation worker cannot own activation.
+To authorize a specific transition in the one-command policy, add
+`activation` with exactly `commit`, `sdk` and `transition`. Pin both full Git
+SHAs. The release branch must still select the commit and the builder must
+use the same SDK. Use `preserve`, `seamless` for verified overlap, or
+`reconcile` for an approved full stop. A different tip, a watcher or a
+conflicting explicit transition cannot use that authorization.
 For changes that require a new migration or infrastructure, review the
 [transition and recovery requirements](HOST-UPGRADES.md#automatic-updates-from-the-local-release-branch).
 
@@ -164,6 +186,43 @@ review tying the reverse plan to that launch.
 A matching project commit only counts as current when the serving manifest
 also proves the expected SDK revision. A pool without a main PID must have
 a matching live handle and a confirmed launch for the same generation.
+
+## A project registered locally on its Linux owner
+
+Use the same `update deploy` command in the **project's trusted Xec entry**.
+Register the controller's `command(program, { ownerAdapter })` from
+`.xec/commands/update.js`. The project supplies the adapter implementation
+because it owns registration, migration compatibility, users and data.
+The platform entry alone refuses an owner policy. The policy cannot load
+code or specify arbitrary commands.
+
+Supply schema 1, `kind: "owner"`, UUIDs `requestId` and `nodeId`, a
+private physical journal `directory`, `owner` with project, stack and app,
+`expectedGeneration` and `expectedOwnerRevision` from the serving ingress,
+distinct `candidate` and `recovery` review hashes, and `approval`.
+For releases from a qualified store, add `releases.candidate` and
+`releases.recovery`. Each pins the same store, SDK and Linux recipient,
+the producer and consumer IDs, commits, manifest hashes and required gates,
+and all app mappings. Compute `ownerReleaseApproval` from those reviewed
+inputs in the approving system and retain the approval independently.
+Reversing the pairs invalidates it. Artifact verification confers no
+permission to activate a release.
+
+| Adapter operation | Required evidence |
+| --- | --- |
+| `authority`, `recipient` | Independently verify request, registered owner, node and approval. Store-backed requests also require `qualified: true` and a freshly observed recipient, including the stable owner hash and Linux runtime target. |
+| `preflight` | Verify both placements and their assets on the recipient, fresh backups, compatibility of the return release with the resulting schema and writes, and the private health and access checks. Return the approved scope with both reviews and `verified: true`. |
+| `invoke`, `probe` | Use the native host ingress status, validate, apply and restore operations. Probe every domain over authenticated HTTPS without redirects. Expect 503, Retry-After 60 and Cache-Control no-store only for the held application. |
+| `dispatch`, `observe` | Record one intent per direction. Obtain the exact intent, phase and evidence digest independently from the owner. Only a confirmed candidate failure with a matching `returnReview` permits a return. Bind that failure digest to the return. |
+| `ready`, `external` | Confirm application, schema, data, permissions and static assets privately before restoring the route. Verify public service afterwards and recheck the observed ingress generation and owner revision. |
+
+The journal survives lost replies. An uncertain start permits observations
+of the original request only. A verified rollback reopens the route and
+exits unsuccessfully. If ownership, health or the compatibility of a return
+cannot be established, preserve the evidence and the existing protective
+state. Reusing the same policy observes the recorded operation. See the
+[adapter contract tests](../../.xec/host-update/ingress-maintenance.test.mjs)
+for the receipt format and fault cases.
 
 ## Confirm one local project
 

@@ -83,10 +83,22 @@ async function hostFixture(t, direct = false) {
     assert.equal(program, 'omnitron');
     const ok = data => JSON.stringify({ ok: true, data });
     if (argv[1] === 'remote') {
-      assert.deepEqual(argv, ['--json', 'remote', 'status', before.target]);
+      assert.deepEqual(argv, ['--json', 'remote', 'status', before.target, ...(direct ? ['--health'] : [])]);
       state.liveReads++;
       if (state.drop?.(state.liveReads)) throw Object.assign(Error('connection'), { code: 'ECONNRESET' });
-      return ok(journal.phase === 'accepted' ? after : journal.phase === 'rolled-back' ? restored : before);
+      const status = journal.phase === 'accepted' ? after : journal.phase === 'rolled-back' ? restored : before;
+      if (!direct) return ok(status);
+      // The two dates are on the remote node. Its clock need not match the controller.
+      const timestamp = 1_800_000_000_000 + state.liveReads * 2000;
+      const { name, generation } = status.apps[0];
+      const app = { generation, status: 'healthy', checks: [{ name: 'heartbeat', status: 'pass' }] };
+      const health = { timestamp, overall: 'healthy', apps: { [name]: app },
+        daemon: { status: 'healthy', indicators: [{ name: 'memory', status: 'pass' }] } };
+      const live = structuredClone(status);
+      live.execution.connection.observedAt = new Date(timestamp - live.execution.observedAgeMs).toISOString();
+      live.health = health;
+      state.probe?.(live, app);
+      return ok(live);
     }
     if (argv[3] === 'delivery-recipient') return ok(registration);
     const operation = argv[4];
@@ -254,6 +266,59 @@ test('host-auto does not promote a contradictory direct CLI receipt or stale bas
   ctx.restored.roles.guardian.commit = ctx.journal.ownerCommit;
   ctx.onWait = () => { ctx.registration.sshFingerprint = 'SHA256:' + 'b'.repeat(43); };
   await assert.rejects(ctx.invoke(), /registration/);
+  assert.deepEqual(ctx.mutations, ['prepare', 'apply']);
+});
+
+test('host-auto refuses direct preparation and apply without exact healthy generations', async t => {
+  const ctx = await hostFixture(t, true);
+  const unconfirmed = { code: 'HOST_HEALTH_UNCONFIRMED' };
+  for (const corrupt of [
+    live => delete live.health,
+    live => delete live.health.timestamp,
+    live => delete live.execution.connection.observedAt,
+    live => live.health.timestamp -= 5001,
+    live => live.health.timestamp += 5001,
+    live => live.health.overall = 'degraded',
+    live => live.health.daemon.status = 'unhealthy',
+    live => live.health.daemon.indicators[0].status = 'warn',
+    live => live.health.apps = {},
+    (live, app) => live.health.apps.extra = app,
+    (live, app) => live.health.apps = { renamed: app },
+    (_, app) => delete app.generation,
+    (_, app) => app.generation = randomUUID(),
+    (_, app) => app.checks = [],
+    (_, app) => app.checks[0].status = 'fail',
+  ]) {
+    ctx.probe = corrupt;
+    await assert.rejects(ctx.invoke(), unconfirmed);
+  }
+  assert.deepEqual(ctx.mutations, []);
+  ctx.probe = undefined;
+  await ctx.invoke();
+  ctx.probe = (_, app) => app.status = 'degraded';
+  await assert.rejects(ctx.apply(), unconfirmed);
+  assert.deepEqual(ctx.mutations, ['prepare']);
+});
+
+for (const phase of ['accepted', 'rolled-back', 'aborted']) test('host-auto requires fresh health after direct ' + phase, async t => {
+  const ctx = await hostFixture(t, true);
+  await ctx.invoke();
+  ctx.terminal = phase;
+  let readings = 0;
+  ctx.probe = (_, app) => {
+    if (ctx.journal.phase === phase && ++readings === 2) app.status = 'unhealthy';
+  };
+  await assert.rejects(ctx.apply(), { code: 'HOST_HEALTH_UNCONFIRMED' });
+  assert.equal(readings, 2);
+  let first;
+  ctx.probe = live => {
+    first ??= live.health.timestamp;
+    live.health.timestamp = first;
+  };
+  await assert.rejects(ctx.invoke(), /repeated daemon/);
+  ctx.probe = undefined;
+  if (phase === 'accepted') assert.equal((await ctx.invoke()).stableObservations, 2);
+  else await assert.rejects(ctx.invoke(), { code: phase === 'aborted' ? 'HOST_ABORT_VERIFIED' : 'HOST_ROLLBACK_VERIFIED' });
   assert.deepEqual(ctx.mutations, ['prepare', 'apply']);
 });
 

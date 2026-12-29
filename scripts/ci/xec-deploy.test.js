@@ -10,6 +10,7 @@ import { command as receiverCommand } from '../../.xec/commands/host-receiver-bi
 import { command } from '../../.xec/commands/update.js';
 import { platformDeployment as platform } from '../../apps/omnitron/src/shared/host-deployment-policy.ts';
 import { deploy } from '../../.xec/host-update/deploy.js';
+import { inventory } from '../../.xec/host-update/inventory.js';
 
 const { Command } = createRequire(import.meta.resolve('@xec-sh/cli'))('commander');
 const h = c => c.repeat(64);
@@ -110,6 +111,64 @@ test('deploy previews without a write and observes a completed request on the ne
   for (let i = 0; i < 2; i++) assert.equal((await ctx.run()).phase, 'accepted');
   assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'save', 'check', 'plan', 'prepare', 'apply']);
 });
+test('deploy retains the original request until the actual host-auto confirms healthy rollback', async t => {
+  const ctx = await setup(t), { p, sample, services } = ctx;
+  const { call } = services;
+  delete services.hostAuto;
+  const commit = 'a'.repeat(40), version = '1.0.0';
+  const site = epoch => {
+    const role = n => ({ version, commit, pid: 10 * epoch + n, dirty: false });
+    const roles = { backend: role(6), owner: role(7), guardian: role(8) };
+    return { nodeId: p.nodeId, target: sample.target, version, roles, pid: roles.backend.pid, build: roles.backend,
+      errors: [], appsTotal: 2, appsOnline: 2,
+      apps: p.stacks.map((key, i) => ({ name: key + '/api', mode: 'classic', pid: epoch * 10 + i, generation: randomUUID(),
+        status: 'online', critical: true, restarts: 0, instances: 1, release: { state: 'unreported' } })),
+      execution: { mode: 'resident', handoffSupported: true, phase: 'active', recovery: { status: 'ready' },
+        owner: { id: epoch === 1 ? sample.ownerId : randomUUID(), pid: roles.owner.pid }, epoch,
+        observedAgeMs: 0, connection: { status: 'connected' },
+        supervision: { type: 'independent', guardianPid: roles.guardian.pid, ownerUnit: 'omnitron-owner.service',
+          backendUnit: 'omnitron-daemon.service' },
+        blockers: { backupOperations: 0, pipelineRuns: 0, fileTransfers: 0, releaseBuilds: 0, terminalSessions: 0 } } };
+  };
+  const before = site(1), restored = site(3);
+  Object.assign(sample, inventory(before, p.nodeId, commit));
+  const journal = { schema: 1, source: sample, phase: 'delivered', nodeId: p.nodeId, targetCommit: p.targetCommit,
+    endpointSha256: p.endpointSha256, sshFingerprint: p.sshFingerprint, version: p.version,
+    ownerCommit: commit, backendCommit: commit, revision: 4, hostReview: ctx.receipt.hostReview };
+  let timestamp = 1_800_000_000_000, failed = true;
+  services.call = async args => {
+    if (args[0] === 'remote') {
+      assert.deepEqual(args, ['remote', 'status', sample.target, '--health']);
+      const live = structuredClone(journal.phase === 'rolled-back' ? restored : before);
+      timestamp += 2000;
+      live.execution.connection.observedAt = new Date(timestamp).toISOString();
+      live.health = { timestamp, overall: 'healthy', daemon: { status: 'healthy', indicators: [{ name: 'memory', status: 'pass' }] },
+        apps: Object.fromEntries(live.apps.map(app => [app.name, { status: 'healthy', generation: app.generation,
+          checks: [{ name: 'db', status: 'pass' }] }])) };
+      if (failed && journal.phase === 'rolled-back') live.health.apps[live.apps[1].name].status = 'degraded';
+      return live;
+    }
+    if (args[2] !== 'system-transition') return call(args);
+    const [, , , op, inboxId, , manifest, , recipientReview] = args;
+    if (!journal.inboxId) Object.assign(journal, { inboxId, manifest, recipientReview });
+    if (op === 'status') return structuredClone(journal);
+    ctx.actions.push(op);
+    journal.phase = op === 'prepare' ? 'prepared' : 'rolled-back';
+    journal.receipt = { ...ctx.receipt, phase: journal.phase, nativeReview: h('1'), residentReview: h('2') };
+    if (op === 'apply') throw interrupted();
+    return journal.receipt;
+  };
+  await assert.rejects(ctx.run(), { code: 'HOST_HEALTH_UNCONFIRMED' });
+  await ctx.save({ ...p, requestId: randomUUID() });
+  await assert.rejects(ctx.run(), /unfinished/);
+  await ctx.save();
+  failed = false;
+  await assert.rejects(ctx.run(), { code: 'HOST_ROLLBACK_VERIFIED' });
+  assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'save', 'check', 'plan', 'prepare', 'apply']);
+  const active = path.join(ctx.root, '.release-artifacts', 'deployment', p.nodeId + '.json');
+  assert.equal(JSON.parse(await fs.readFile(active)).terminal, 'rolled-back');
+});
+
 test('different requests cannot displace a pending deployment or retry an unconfirmed upload', async t => {
   const ctx = await setup(t);
   ctx.fault.missing = true;

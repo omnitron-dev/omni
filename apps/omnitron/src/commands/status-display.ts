@@ -1,6 +1,6 @@
 import { log, prism, table } from '@xec-sh/kit';
 import { requestingCli, type RequestingCli } from '../cli/identity.js';
-import type { DaemonStatusDto } from '../config/types.js';
+import type { AggregatedHealthDto, DaemonStatusDto } from '../config/types.js';
 import { runtimeRoleVersions, type BackendRuntimeStatus } from '../shared/dto/backend.js';
 import { formatBytes, formatCpu, formatPoolSuffix, formatStatus, formatUptime } from '../shared/format.js';
 import { emitInfo, emitJson } from './output.js';
@@ -74,7 +74,28 @@ interface StatusTarget {
   address?: string;
 }
 
-export function printDaemonStatus(cli: RequestingCli, target: StatusTarget, status: DaemonStatusDto): void {
+// Keep diagnostic events and free-form messages out of deployment reports.
+function healthReport({ timestamp, overall, daemon, apps }: AggregatedHealthDto) {
+  const verdict = ({ name, status }: { name: string; status: string }) => ({ name, status });
+  const indicators = daemon?.indicators.map(indicator => {
+    const result = verdict(indicator);
+    if (indicator.name !== 'event-loop-stalls' || indicator.status !== 'warn' || typeof indicator.message !== 'string') return result;
+    // Older daemons only transmit the indicator message, including free-form phase names.
+    const match = /^The event loop stood still for ([1-9]\d{0,12}) ms at (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)(?=,)/.exec(indicator.message);
+    if (!match) return result;
+    const at = Date.parse(match[2]!);
+    if (!Number.isFinite(at) || new Date(at).toISOString() !== match[2] || at > timestamp) return result;
+    const cpu = /, (?:off the CPU for most of it|on the CPU for most of it|more CPU than wall time) \((\d{1,13}) ms(?: of CPU)?\):/.exec(indicator.message);
+    return { ...result, stalledMs: Number(match[1]), endedAt: at, ...(cpu && { cpuMs: Number(cpu[1]) }) };
+  });
+  return { timestamp, overall,
+    ...(daemon && { daemon: { status: daemon.status, indicators } }),
+    apps: Object.fromEntries(Object.entries(apps).map(([key, app]) => [key,
+      { generation: app.generation, status: app.status, checks: app.checks.map(verdict) }])),
+  };
+}
+
+export function printDaemonStatus(cli: RequestingCli, target: StatusTarget, status: DaemonStatusDto, health?: AggregatedHealthDto): void {
   const roles = runtimeRoleVersions(status);
   const appsOnline = status.apps.filter(app => app.status === 'online').length;
   const errors = status.apps.filter(app => app.status === 'errored' || app.status === 'crashed').map(app => app.name);
@@ -83,12 +104,14 @@ export function printDaemonStatus(cli: RequestingCli, target: StatusTarget, stat
     uptime: status.uptime, totalCpu: status.totalCpu, memoryBytes: status.totalMemory,
     daemonMemoryBytes: status.daemonMemory, appsMemoryBytes: status.appsMemory,
     appsTotal: status.apps.length, appsOnline, errors, apps: status.apps,
+    ...(health && { health: healthReport(health) }),
   })) return;
 
   const where = target.address ? `${target.target} (${target.address})` : target.target;
   const via = target.via === 'unix' ? 'local socket' : target.via;
   log.success(`${where} — online · ${via} · uptime ${formatUptime(status.uptime)}`);
   if (target.nodeId && target.nodeId !== 'local') log.info(`Node ID  ${target.nodeId}`);
+  if (health) log.info('Health  ' + health.overall);
   printRuntimeRoles(roles);
   const resources = [];
   if (status.daemonMemory !== undefined) resources.push(`Daemon RSS ${formatBytes(status.daemonMemory)}`);

@@ -90,6 +90,13 @@ test('reaction display does not load the picker catalogue', () => {
   assert.deepEqual(reaction.imports, ['@mui/material/Box', 'react', 'react/jsx-runtime']);
 });
 
+test('the upload field entry is independent of the date and time pickers', async () => {
+  const { imports } = graph('components/field/upload');
+  assert.doesNotMatch(imports.join(' '), /@mui\/x-date-pickers|dayjs/);
+  const upload = await import(pathToFileURL(output(manifest.exports['./components/field/upload'].import)).href);
+  for (const name of ['FieldUpload', 'FieldUploadBox', 'FieldUploadAvatar']) assert.equal(typeof upload[name], 'function');
+});
+
 test('only the direction-aware provider imports RTL support', () => {
   const { imports } = graph('core/ltr');
   assert.ok(imports.includes('@emotion/cache'));

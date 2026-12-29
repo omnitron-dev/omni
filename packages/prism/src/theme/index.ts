@@ -13,6 +13,7 @@
 
 export {
   createPrismTheme,
+  createPrismThemeWithLocale,
   COLOR_GROUPS,
   PRESET_NAMES,
   PRESET_DISPLAY_NAMES,

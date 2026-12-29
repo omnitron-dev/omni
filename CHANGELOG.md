@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Prism supports named Material UI locales through `PrismProvider.muiLocale` and `createPrismThemeWithLocale`. The `@omnitron-dev/prism/components/field/upload` entry provides file upload fields without date pickers.
 - Prism `SettingsDrawer.labels` supports localized theme mode names, accessible group names and panel controls.
 
 - `xec update deploy POLICY` stages a qualified Linux system and verifies both launch paths before an interruption. Its independent operator can restore the previous three roles after a confirmed failed start. Project activation requires a qualified owner adapter and a compatible recovery release.

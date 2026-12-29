@@ -199,6 +199,10 @@
       "types": "./dist/components/error-boundary/index.d.ts",
       "import": "./dist/components/error-boundary/index.js"
     },
+    "./components/field/upload": {
+      "types": "./dist/components/field/field-upload.d.ts",
+      "import": "./dist/components/field/field-upload.js"
+    },
     "./components/label": {
       "types": "./dist/components/label/index.d.ts",
       "import": "./dist/components/label/index.js"

@@ -664,16 +664,28 @@ function deepMergeThemeOptions(base: ThemeOptions, overrides: Partial<ThemeOptio
  * @returns MUI theme with Prism extensions
  */
 export function createPrismTheme(options: CreatePrismThemeOptions = {}): PrismTheme {
-  return buildPrismTheme(options, 'baseline');
+  // Only the string-based API needs the entire locale registry.
+  return createPrismThemeWithLocale(locales[options.locale ?? 'enUS'] || locales.enUS, options);
+}
+
+/** Pass a named import from @mui/material/locale to bundle only the selected languages. */
+export function createPrismThemeWithLocale(
+  locale: locales.Localization,
+  options: Omit<CreatePrismThemeOptions, 'locale'> = {}
+): PrismTheme {
+  return buildPrismTheme({ ...options, locale }, 'baseline');
 }
 
 /** Only a provider that mounts its own baseline can also mount a separate SVG sheet. */
-export function buildPrismTheme(options: CreatePrismThemeOptions, filters: 'baseline' | 'separate'): PrismTheme {
+export function buildPrismTheme(
+  options: Omit<CreatePrismThemeOptions, 'locale'> & { locale: locales.Localization },
+  filters: 'baseline' | 'separate'
+): PrismTheme {
   const {
     preset = 'default-light',
     mode = 'light',
     direction = 'ltr',
-    locale = 'enUS',
+    locale: muiLocale,
     primaryColor = null,
     cssVarPrefix = 'prism',
     density = 'standard',
@@ -727,9 +739,6 @@ export function buildPrismTheme(options: CreatePrismThemeOptions, filters: 'base
     enabled: true,
     ...options.cssVariables,
   };
-
-  // Build MUI locale
-  const muiLocale = locales[locale] || locales.enUS;
 
   // Get shadows for light and dark modes
   const primaryMain = (lightPalette.primary as { main?: string })?.main || blue[500];

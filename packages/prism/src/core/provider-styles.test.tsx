@@ -1,15 +1,36 @@
 // @vitest-environment node
 import { renderToString } from 'react-dom/server';
 import CssBaseline from '@mui/material/CssBaseline';
-import { ThemeProvider } from '@mui/material/styles';
+import { enUS, ruRU } from '@mui/material/locale';
+import { ThemeProvider, useTheme, type Theme } from '@mui/material/styles';
 import { describe, expect, it } from 'vitest';
-import { createPrismTheme } from '../theme/create-theme.js';
+import { createPrismTheme, createPrismThemeWithLocale } from '../theme/create-theme.js';
 import { PrismProvider } from './provider.js';
 import { PrismProvider as LtrProvider } from './ltr.js';
 import { createPrismSsrThemeScope } from './ssr-theme-scope.js';
 
 const styles = (html: string) => Array.from(html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/g), match => match[1]!);
 const modes = ['protanopia', 'deuteranopia', 'tritanopia', 'achromatopsia'];
+
+it('preserves the full locale registry and keeps selected locales distinct in one SSR scope', () => {
+  const label = (theme: Theme) => theme.components?.MuiBreadcrumbs?.defaultProps?.expandText;
+  expect(label(createPrismTheme({ locale: 'deDE' }))).toBe('Pfad anzeigen');
+  const russian = label(createPrismThemeWithLocale(ruRU));
+  expect(russian).toBe('Показать полный путь');
+  expect(label(createPrismTheme({ locale: 'ruRU' }))).toBe(russian);
+  expect(label(createPrismThemeWithLocale(enUS))).toBe(label(createPrismTheme()));
+
+  function BreadcrumbLabel() {
+    return <span>{label(useTheme()) ?? 'Show path'}</span>;
+  }
+  const Scope = createPrismSsrThemeScope();
+  for (const Provider of [PrismProvider, LtrProvider]) {
+    for (const locale of [ruRU, enUS, ruRU]) {
+      const page = renderToString(<Scope><Provider muiLocale={locale}><BreadcrumbLabel /></Provider></Scope>);
+      expect(page).toContain(`<span>${locale === ruRU ? russian : 'Show path'}</span>`);
+    }
+  }
+});
 
 describe('Prism document-local filters', () => {
   it('isolates all four SVG references from shared CSS, including with cached SSR themes', () => {

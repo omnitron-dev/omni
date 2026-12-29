@@ -37,6 +37,25 @@ export function App() {
 
 `PrismThemeProvider` suits applications that own appearance preferences. `PrismProvider` also supplies settings and localization. Configure control appearance through the shared theme and preserve visible keyboard focus.
 
+For a fixed set of Material UI languages, import the locales by name. Pass the selected object to `PrismProvider` through `muiLocale` or use `createPrismThemeWithLocale` for a standalone theme.
+
+```tsx
+import { enUS, ruRU } from '@mui/material/locale';
+import { PrismProvider } from '@omnitron-dev/prism/core';
+import { createPrismThemeWithLocale } from '@omnitron-dev/prism/theme';
+
+const locales = { en: enUS, ru: ruRU };
+export const themeFor = (lang: keyof typeof locales) => createPrismThemeWithLocale(locales[lang], { mode: 'light' });
+
+export function Page({ lang }: { lang: keyof typeof locales }) {
+  return <PrismProvider muiLocale={locales[lang]}><main /></PrismProvider>;
+}
+```
+
+Both provider entries default to `enUS`. Date pickers use their own `dateAdapterLocale` and `dateLocaleText`. Calling `createPrismTheme({ locale: 'deDE' })` anywhere in the same bundle retains the full Material UI locale registry for runtime lookup.
+
+For file fields inside a React Hook Form provider, import `FieldUploadBox`, `FieldUpload` or `FieldUploadAvatar` from `@omnitron-dev/prism/components/field/upload`. This entry omits the date and time pickers in the full `Field` collection.
+
 Keep native fragment navigation immediate and respect reduced-motion preferences when adding animation. Breadcrumb links use the secondary text color. The current page uses the primary text color. Both follow the provider’s palette in static markup and after a theme change.
 
 For an embedded reader, pass a stable callback such as a React state setter to

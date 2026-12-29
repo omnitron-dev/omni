@@ -15,6 +15,7 @@ import { CacheProvider, Global } from '@emotion/react';
 import { ThemeProvider as MuiThemeProvider, useColorScheme, useTheme } from '@mui/material/styles';
 import useEnhancedEffect from '@mui/utils/useEnhancedEffect';
 import CssBaseline from '@mui/material/CssBaseline';
+import { enUS, type Localization } from '@mui/material/locale';
 import { LocalizationProvider } from '@mui/x-date-pickers/LocalizationProvider';
 import { AdapterDayjs } from '@mui/x-date-pickers/AdapterDayjs';
 
@@ -57,6 +58,8 @@ export interface PrismProviderProps {
   disableCssBaseline?: boolean;
   /** Static overrides or palettes compiled for both native modes before first paint. */
   themeOverrides?: PrismThemeOverrides;
+  /** Material UI text from a named @mui/material/locale import. Defaults to enUS. */
+  muiLocale?: Localization;
   /**
    * Locale code passed to MUI's `LocalizationProvider` as
    * `adapterLocale` — e.g. `'ru'`, `'en'`. Must be a locale already
@@ -116,6 +119,7 @@ export function PrismProviderRoot({
   appearance,
   disableCssBaseline = false,
   themeOverrides,
+  muiLocale = enUS,
   dateAdapterLocale,
   dateLocaleText,
 }: PrismProviderProps & { createRtlCache?: () => ReturnType<typeof createCache> }): ReactNode {
@@ -254,6 +258,7 @@ export function PrismProviderRoot({
       compile({
         preset,
         mode: themeMode,
+        locale: muiLocale,
         direction: storeDirection,
         primaryColor: primaryColor || config.theme.primaryColor,
         typography: config.theme.typography,
@@ -266,6 +271,7 @@ export function PrismProviderRoot({
       }, disableCssBaseline ? 'baseline' : 'separate'),
     [
       compile,
+      muiLocale,
       disableCssBaseline,
       preset,
       storeDirection,

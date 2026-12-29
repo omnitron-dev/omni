@@ -1,8 +1,9 @@
 import { createContext, type ReactNode } from 'react';
-import { buildPrismTheme, type CreatePrismThemeOptions } from '../theme/create-theme.js';
+import { buildPrismTheme } from '../theme/create-theme.js';
 import type { PrismTheme } from '../types/theme.js';
 
 type ThemeFactory = typeof buildPrismTheme;
+type ThemeInputs = Parameters<ThemeFactory>[0];
 export const ThemeFactoryContext = createContext<ThemeFactory>(buildPrismTheme);
 
 /**
@@ -11,9 +12,9 @@ export const ThemeFactoryContext = createContext<ThemeFactory>(buildPrismTheme);
  * Dropping the returned component releases its references to compiled themes.
  */
 export function createPrismSsrThemeScope() {
-  const entries: { options: CreatePrismThemeOptions; filters: Parameters<ThemeFactory>[1]; theme: PrismTheme }[] = [];
+  const entries: { options: ThemeInputs; filters: Parameters<ThemeFactory>[1]; theme: PrismTheme }[] = [];
   const compile: ThemeFactory = (options, filters) => {
-    const keys = Object.keys(options) as (keyof CreatePrismThemeOptions)[];
+    const keys = Object.keys(options) as (keyof ThemeInputs)[];
     const previous = entries.find(entry => filters === entry.filters && keys.length === Object.keys(entry.options).length
       && keys.every(key => Object.hasOwn(entry.options, key) && Object.is(entry.options[key], options[key])));
     if (previous) return previous.theme;

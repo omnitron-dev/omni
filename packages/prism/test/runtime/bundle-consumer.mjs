@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { gzipSync } from 'node:zlib';
 import { build } from 'vite';
 import { checkDeclarations } from './check-declarations.mjs';
 
@@ -16,11 +17,13 @@ const target = (subpath) => {
   return JSON.stringify(path.resolve(packageRoot, typeof entry === 'string' ? entry : entry.import));
 };
 
-async function bundle(source, { app = false } = {}) {
+async function bundle(source, { app = false, withLocales = false } = {}) {
   const entry = path.join(temporary, 'consumer.mjs');
   await writeFile(entry, source);
   const result = await build({
-    root: temporary,
+    // Resolve the consumer's named locale imports and Prism's imports from the same peer.
+    root: withLocales ? packageRoot : temporary,
+    resolve: withLocales ? { dedupe: ['@mui/material'] } : undefined,
     configFile: false,
     logLevel: 'silent',
     build: {
@@ -30,7 +33,8 @@ async function bundle(source, { app = false } = {}) {
       // independently. CSS @imports use the package's installed stylesheet peers.
       rolldownOptions: {
         ...(app ? { input: entry, preserveEntrySignatures: 'strict' } : {}),
-        external: (id) => !id.startsWith('.') && !path.isAbsolute(id),
+        external: (id) => !id.startsWith('.') && !path.isAbsolute(id)
+          && !(withLocales && id === '@mui/material/locale'),
       },
     },
   });
@@ -38,6 +42,13 @@ async function bundle(source, { app = false } = {}) {
   const chunks = output.filter((item) => item.type === 'chunk');
   return {
     bytes: chunks.reduce((size, chunk) => size + Buffer.byteLength(chunk.code), 0),
+    ...(withLocales && {
+      gzip: chunks.reduce((size, chunk) => size + gzipSync(chunk.code).length, 0),
+      locales: chunks.flatMap(chunk => Object.entries(chunk.modules).flatMap(([id, module]) => {
+        const locale = id.replaceAll('\\', '/').match(/\/@mui\/material\/locale\/([a-z]{2}[A-Z][a-zA-Z]+)\.mjs$/);
+        return locale && module.renderedLength > 0 ? [locale[1]] : [];
+      })).sort(),
+    }),
     imports: [...new Set(chunks.flatMap((chunk) => chunk.imports))].sort(),
     dynamicImports: [...new Set(chunks.flatMap((chunk) => chunk.dynamicImports))].sort(),
     assets: output.filter((item) => item.type === 'asset'),
@@ -47,6 +58,28 @@ async function bundle(source, { app = false } = {}) {
 
 try {
   await checkDeclarations(packageRoot, manifest);
+
+  const full = await bundle(`export { createPrismTheme } from ${target('./theme')};`, { withLocales: true });
+  assert.deepEqual(full.locales, Object.keys(await import('@mui/material/locale')).sort(), 'String lookup lost a locale');
+  const sizes = [{ entry: 'createPrismTheme', locales: full.locales.length, bytes: full.bytes, gzip: full.gzip }];
+  for (const entry of ['./theme', './core', './core/ltr']) {
+    const consumer = entry === './theme'
+      ? `import { createPrismThemeWithLocale } from ${target(entry)};
+         export const theme = lang => createPrismThemeWithLocale(select(lang));`
+      : `import { PrismProvider } from ${target(entry)};
+         import { createElement } from 'react';
+         export const page = lang => createElement(PrismProvider, { muiLocale: select(lang) });`;
+    const result = await bundle(`import { enUS, ruRU } from '@mui/material/locale';
+      const select = lang => lang === 'ru' ? ruRU : enUS;
+      ${consumer}`, { withLocales: true });
+    assert.deepEqual(result.locales, ['enUS', 'ruRU'], `${entry} must retain only the selected locales`);
+    if (entry === './theme') assert.ok(result.bytes < full.bytes && result.gzip < full.gzip);
+    sizes.push({ entry, locales: result.locales.length, bytes: result.bytes, gzip: result.gzip });
+  }
+  const upload = await bundle(`export { FieldUploadBox } from ${target('./components/field/upload')};`);
+  assert.ok(upload.imports.includes('react-dropzone') && upload.imports.includes('react-hook-form'));
+  assert.ok(![...upload.imports, ...upload.dynamicImports].some(id => id.startsWith('@mui/x-date-pickers')),
+    'The upload field must not load DatePicker or its adapters');
 
   const direct = await bundle(`export { Card } from ${target('./components/card')};`);
   const results = [];
@@ -111,7 +144,7 @@ try {
         'Map engine styles were removed');
     }
   }
-  console.log(JSON.stringify({ check: 'prism-consumer-bundles', passed: true, card: results }));
+  console.log(JSON.stringify({ check: 'prism-consumer-bundles', passed: true, card: results, themes: sizes, uploadBytes: upload.bytes }));
 } finally {
   await rm(temporary, { recursive: true, force: true });
 }

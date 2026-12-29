@@ -45,6 +45,7 @@ export default defineConfig([
       'components/tiptap-renderer/index': 'src/components/tiptap-renderer/index.ts',
       'components/empty-content/index': 'src/components/empty-content/index.ts',
       'components/error-boundary/index': 'src/components/error-boundary/index.ts',
+      'components/field/field-upload': 'src/components/field/field-upload.tsx',
       'components/label/index': 'src/components/label/index.ts',
       'components/loading-screen/index': 'src/components/loading-screen/index.ts',
       'components/navigation-progress/index': 'src/components/navigation-progress/index.ts',

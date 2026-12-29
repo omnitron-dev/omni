@@ -503,6 +503,8 @@ export interface RemoteReleaseSourceInput {
 }
 export interface PreparedRemoteReleaseSource {
   protocol: 1;
+  /** Read from the reverified manifest on inspection, without changing the durable v1 source digest. */
+  omniCommit?: string;
   project: string;
   stack: string;
   release: string;
@@ -565,6 +567,8 @@ export interface ConfirmServingRelease extends RuntimeStackScope {
 }
 
 export interface ReleaseAdmission {
+  /** Only an unregistered review may consume its next single-use dispatch. */
+  dispatch?: DeploymentDispatch;
   /** File history and producer provenance measured from both immutable release sources. */
   migrationHistory?: ReleaseMigrationHistory;
   /** A whole-stack replacement on its selected recipient. Confirmation requires administrator access. */
@@ -646,6 +650,12 @@ export interface CheckReleaseRequest extends RuntimeStackScope {
   infrastructure?: ReleaseTransition;
   prepare?: boolean;
   recovery?: DeploymentRecoveryInput;
+}
+
+export interface DeploymentDispatch {
+  protocol: 1;
+  review: string;
+  attempt: number;
 }
 
 export interface ReviewedReleaseRequest extends RuntimeStackScope {

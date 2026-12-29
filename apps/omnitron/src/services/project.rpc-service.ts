@@ -658,6 +658,21 @@ export class ProjectRpcService {
     return { ...publicStack(info), name: data.stack, runtimeScope: { project: resolved.project, stack: resolved.stack } };
   }
 
+  // Use a separate RPC so an older controller cannot ignore the dispatch fence.
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async dispatchReviewedRelease(data: ReviewedReleaseRequest & { dispatch: import('../shared/dto/project.js').DeploymentDispatch }): Promise<IStackInfo> {
+    checkPreservation(data);
+    checkRecoveryOptions(data, ['review', 'observeRefusal', 'dispatch']);
+    if (!data.dispatch || data.dispatch.protocol !== 1 || data.dispatch.review !== data.review ||
+        !Number.isSafeInteger(data.dispatch.attempt) || data.dispatch.attempt < 0 ||
+        (data.infrastructure ? data.observeRefusal !== undefined : data.observeRefusal !== true))
+      throw Errors.badRequest('A single-use dispatch for this reviewed release is required');
+    const scope = await this.projectService.resolveProjectStack(data);
+    const info = await this.projectService.deployReviewedRelease(scope.project, scope.stack, data.release, data.review,
+      data.recovery, data.infrastructure, data.observeRefusal, data.dispatch);
+    return { ...publicStack(info), name: data.stack, runtimeScope: { project: scope.project, stack: scope.stack } };
+  }
+
   @Public({ auth: { roles: ADMIN_ROLES } })
   async deployReviewedRelease(data: ReviewedReleaseRequest): Promise<IStackInfo> {
     checkPreservation(data);

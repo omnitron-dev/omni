@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { validLuaPair } from '../infrastructure/gateway-lua-pair.js';
+import { reverseLuaPair, validLuaPair } from '../infrastructure/gateway-lua-pair.js';
 import type { PlacementProvisionIntent, PlacementReceipt, PreparedRemoteReleaseSource, ReleaseOverlap, ReleasePreservation, StackLaunchConfirmation, StackStartReview, StackStopProgress } from '../shared/dto/project.js';
 import { oppositeInstalledStack, type StackExecutionPlan, type StackExecutionScope } from '../shared/dto/stack-execution.js';
 import { provisionedInventory, stackDefinitionFingerprint, type NodeStackStopInventory } from './node-stack-stop.js';
@@ -123,6 +123,22 @@ export function reviewReleasePreservation(scope: StackExecutionScope, selected: 
     infrastructure: next.infrastructure, forward: next.digest, rollback: prior.digest,
     ...(gatewayLua && { gatewayLua }),
     ...(pair && { direct: { ...pair, previousInfrastructure: prior.infrastructure } }) };
+}
+
+/** Both selectors were committed before the owner attempted an application start.
+ * A stopped installation refusal and an accounted partial launch must invert
+ * that same pair, even though only the former can reuse the old stop. */
+export function inversePreservedLaunch(out: ReleasePreservation, back: ReleasePreservation): boolean {
+  if (out.unchangedGateway || back.unchangedGateway || out.owner !== back.owner ||
+      out.inventory !== back.inventory || out.forward !== back.rollback || out.rollback !== back.forward ||
+      !reverseLuaPair(out.gatewayLua, back.gatewayLua) ||
+      (out.gatewayLua && (out.gatewayLua.previousInfrastructure !== back.infrastructure ||
+        back.gatewayLua?.previousInfrastructure !== out.infrastructure))) return false;
+  if (!out.direct) return !back.direct && (!!out.gatewayLua || out.infrastructure === back.infrastructure);
+  return !!back.direct && back.direct.sourceGeneration !== out.direct.sourceGeneration &&
+    out.direct.link === back.direct.link && out.direct.previous === back.direct.digest && out.direct.digest === back.direct.previous &&
+    out.direct.sourceTree === back.direct.targetTree && out.direct.targetTree === back.direct.sourceTree &&
+    out.direct.previousInfrastructure === back.infrastructure && back.direct.previousInfrastructure === out.infrastructure;
 }
 
 function validPreservation(proof: ReleasePreservation, stop: StackStopProgress) {

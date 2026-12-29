@@ -3,7 +3,7 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { readOwnedServiceBytes, serviceReadFlags } from './service-record.js';
-import { lockSystemPair } from './systemd-pair.js';
+import { lockSystemPair, SystemPairBusy } from './systemd-pair.js';
 import { verifyOperatorInputs, verifyPlanInputs } from './system-delivery-inputs.js';
 import { installOperatorRuntime, verifyOperatorRuntime } from './system-delivery-runtime.js';
 import { adminDirectory, checkDeliveryRequest, checkDeliveryUnits, deliveryRoot, deliverySite, inboxIdPattern, inboxRoot,
@@ -156,7 +156,15 @@ async function inspectRuntime(directory: string, live: Site, returnReview?: stri
 /** A passive local administrator operation. No controller or instance RPC and no service start, stop or selection. */
 export async function systemDeliveryCommand(operation: string, options: DeliveryOptions) {
   checkDeliveryRequest(operation, options);
-  const unlock = lockSystemPair(options.account);
+  let unlock;
+  try { unlock = lockSystemPair(options.account); }
+  catch (error) {
+    // A supervised direct apply can still own the native lock after SSH
+    // disconnects. This is not an operator receipt or authority to recover.
+    if (operation === 'inspect-return' && error instanceof SystemPairBusy)
+      return { phase: 'pending' as const, review: options.review!, planReview: options.planReview! };
+    throw error;
+  }
   try {
     // Only a return may observe a different pair. Its original review is
     // checked against the qualified A/C reconstruction in inspectRuntime.

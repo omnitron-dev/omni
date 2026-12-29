@@ -11,7 +11,7 @@ import { NodeManagerRpcService } from '../../src/services/node-manager.rpc-servi
 import type { FleetTransitionReceipt, FleetTransitionRequest } from '../../src/shared/dto/nodes.js';
 
 const output = vi.hoisted(() => ({ emitJson: vi.fn(() => true), emitInfo: vi.fn(), emitError: vi.fn() }));
-const service = vi.hoisted(() => ({ loadTransition: vi.fn(), runFleetTransition: vi.fn(), checkTransitionReply: vi.fn() }));
+const service = vi.hoisted(() => ({ readTransitionJournal: vi.fn(), loadTransition: vi.fn(), runFleetTransition: vi.fn(), checkTransitionReply: vi.fn() }));
 const client = vi.hoisted(() => ({ service: vi.fn(), disconnect: vi.fn(), transitionSystemPair: vi.fn() }));
 const connect = vi.hoisted(() => vi.fn(() => client));
 const requireDaemon = vi.hoisted(() => vi.fn(async () => true));
@@ -205,4 +205,17 @@ it.each(['lost', 'invalid', 'session changed'])('does not replay a request when 
   expect(output.emitError).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('Do not repeat'));
   expect(process.exitCode).toBe(1);
   expect(client.disconnect).toHaveBeenCalledOnce();
+});
+
+it.each(['accepted', 'rolled-back', 'aborted', 'pending'] as const)('reads the controller journal after direct observation: %s', async phase => {
+  const waiting = phase === 'pending';
+  const { result } = fixture(waiting ? 'prepared' : phase);
+  const journal = { phase: waiting ? 'unconfirmed' : phase, ...(waiting && { pending: 'apply' }), receipt: result };
+  service.readTransitionJournal.mockResolvedValue(journal);
+  if (waiting) client.transitionSystemPair.mockResolvedValueOnce({ phase: 'pending' });
+  await fleetSystemTransition('observe', inboxId, { ...options, review });
+  expect(client.transitionSystemPair).toHaveBeenCalledExactlyOnceWith({ ...apply, operation: 'observe' });
+  expect(output.emitJson).toHaveBeenCalledExactlyOnceWith(journal);
+  expect(output.emitError).not.toHaveBeenCalled();
+  expect(process.exitCode).toBe(exitCode);
 });

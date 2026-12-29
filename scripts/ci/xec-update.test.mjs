@@ -92,7 +92,12 @@ async function hostFixture(t, direct = false) {
     const operation = argv[4];
     assert.deepEqual(argv, ['--json', 'fleet', 'rollout', 'system-transition', operation, policy.inboxId,
       '--manifest', policy.manifest, '--recipient-review', policy.recipientReview, '--revision', '91',
-      ...(operation === 'apply' ? ['--review', review] : [])]);
+      ...(['apply', 'observe'].includes(operation) ? ['--review', review] : [])]);
+    if (operation === 'observe') {
+      assert.equal(direct, true);
+      state.observed = (state.observed ?? 0) + 1;
+      return ok(state.onObserve?.(journal) ?? journal);
+    }
     if (operation === 'status') {
       if (state.readFailure?.()) return JSON.stringify({ ok: false, code: state.readCode, error: 'controller unavailable' });
       if (journal.phase === 'unconfirmed') state.readBudgets?.push(options.timeoutMs);
@@ -226,6 +231,33 @@ test('host-auto follows a consumed direct selection without dispatching apply or
     delete ctx.journal.pending;
   };
   assert.equal((await ctx.apply()).stableObservations, 2);
+  assert.deepEqual(ctx.mutations, ['prepare', 'apply']);
+});
+
+for (const outcome of ['accepted', 'rolled-back', 'aborted']) test('observes a detached direct ' + outcome + ' after losing SSH', async t => {
+  const ctx = await hostFixture(t, true);
+  await ctx.invoke();
+  ctx.pending = ctx.lost = true;
+  ctx.onObserve = journal => {
+    if (ctx.observed < 2) return;
+    journal.phase = journal.receipt.phase = outcome;
+    delete journal.pending;
+  };
+  if (outcome === 'accepted') assert.equal((await ctx.apply()).stableObservations, 2);
+  else await assert.rejects(ctx.apply(), { code: outcome === 'aborted' ? 'HOST_ABORT_VERIFIED' : 'HOST_ROLLBACK_VERIFIED' });
+  assert.equal(ctx.observed, 2);
+  assert.deepEqual(ctx.mutations, ['prepare', 'apply']);
+});
+test('cannot use a different remote result or a result missing from the controller', async t => {
+  const ctx = await hostFixture(t, true);
+  await ctx.invoke();
+  ctx.pending = ctx.lost = true;
+  ctx.onObserve = journal => ({ ...journal, revision: journal.revision + 1 });
+  await assert.rejects(ctx.apply(), /Controller journal/);
+  ctx.onObserve = journal => ({ ...journal, receipt: { ...journal.receipt, review: '6'.repeat(64) } });
+  await assert.rejects(ctx.apply(), /Different remote/);
+  ctx.onObserve = ({ pending, ...journal }) => ({ ...journal, phase: 'accepted', receipt: { ...journal.receipt, phase: 'accepted' } });
+  await assert.rejects(ctx.apply(), /absent from the controller/);
   assert.deepEqual(ctx.mutations, ['prepare', 'apply']);
 });
 

@@ -1,5 +1,6 @@
 import { stackFixture, stackAppFixture } from '../helpers/stack-fixture.js';
 import { expect, it } from 'vitest';
+import { accountsForPartialStart } from '../../src/project/remote-release-deployment.js';
 import { readReleaseDeploymentState, readSourcePublication, stackDeploymentHistory, readStackRelease } from '../../src/shared/release-reading.js';
 import type { IStackInfo } from '../../src/shared/dto/project.js';
 import type { ReleaseDeploymentDto } from '../../src/shared/dto/services.js';
@@ -148,6 +149,32 @@ it('requires a live PID for legacy owners and complete launch proof, without cal
   expect(readStackRelease(current).runningRelease).toBe('unreported');
   current.status = 'stopped'; current.apps[0].status = 'stopped';
   expect(readStackRelease(current)).toMatchObject({ runningRelease: 'not-running', releaseEvidence: { total: 0, releases: [] } });
+});
+
+it('requires a genuine absence and proof of every survivor for a pending preserved return', () => {
+  const current = stack('test', 'running');
+  const key = 'node:9700';
+  const identity = { id: receipt().releaseId, manifestSha256: receipt().manifestSha256 };
+  const node = { ...placement(key), apps: [
+    { name: 'main', expected: true, process: { name: 'sample/deployed/main', status: 'online', pid: null,
+      generation: 'launch-1', release: receipt() } },
+    { name: 'worker', expected: true, process: null },
+  ] };
+  current.placements = [node] as NonNullable<IStackInfo['placements']>;
+  const eligible = () => accountsForPartialStart(current, identity, key, true);
+  expect(eligible()).toBe(true);
+  node.appsObserved = false;
+  expect(eligible()).toBe(false);
+  node.appsObserved = true;
+  const active = node.apps[0]!.process!;
+  active.release = receipt('foreign');
+  expect(eligible()).toBe(false);
+  active.release = receipt();
+  active.generation = 'stale';
+  expect(eligible()).toBe(false);
+  active.generation = 'launch-1';
+  node.apps[1]!.process = { ...active, name: 'sample/deployed/worker' };
+  expect(eligible()).toBe(false);
 });
 
 it('binds PID-less worker applications to their owner generation on every physical replica', () => {

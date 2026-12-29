@@ -63,7 +63,7 @@ async function fixture(t) {
     const commit = await git('rev-parse', 'HEAD');
     const doc = JSON.stringify({ id: release, project: { commit }, omni: { commit: sdk },
       artifacts: [{ app, sha256: hash(release) }] });
-    const receipt = { ...scope, release, protocol: 1, commit, digest: hash(release + 'proof'),
+    const receipt = { ...scope, release, protocol: 1, commit, omniCommit: sdk, digest: hash(release + 'proof'),
       manifestSha256: hash(doc), declarationsSha256: hash('config') };
     prepared.set(release, { receipt, doc });
     return receipt;
@@ -425,6 +425,8 @@ test('a changed issuer checkpoint or serving generation cancels installation rec
   await assert.rejects(run(retry), /review changed/);
   await writeFile(file, JSON.stringify(state));
   info.apps[0].generation = info.launchConfirmation.apps[0].generation = 'new-generation';
+  await assert.rejects(run(retry), /healthy serving generation/);
+  info.apps[0].release.launchId = 'new-generation';
   await assert.rejects(run(retry), /review changed/);
   assert.deepEqual(calls, ['prepare']);
   assert.deepEqual(starts, []);
@@ -462,6 +464,74 @@ test('unchanged release binds every launched artifact without inspecting a produ
   await assert.rejects(run(), /archives/);
   await writeFile(path, '{}');
   await assert.rejects(run(), /manifest digest/);
+});
+
+test('the same application commit does not attest a different or unknown publisher SDK', async t => {
+  const { run, projects, policy, second, serving, select, issued, starts, prepared } = await retained(t);
+  policy.builder.store = join(policy.directory, 'store');
+  const dir = join(policy.builder.store, 'qualified-two', 'two');
+  await mkdir(dir, { recursive: true });
+  select(serving(second));
+  assert.equal((await run()).state, 'current');
+  await writeFile(join(dir, 'manifest.json'), prepared.get('two').doc);
+  policy.builder.sdk = 'd'.repeat(40);
+  assert.equal((await run({ dryRun: true })).state, 'build-required');
+  await assert.rejects(run(), /unexpected source/);
+  assert.deepEqual(issued, [second.commit]);
+  assert.deepEqual(starts, []);
+  await rm(join(dir, 'manifest.json'));
+  projects.checkRemoteReleaseSource = async () => ({ ...second, omniCommit: undefined });
+  await assert.rejects(run({ dryRun: true }), /serving SDK revision/);
+  await assert.rejects(run(), /serving SDK revision/);
+  assert.deepEqual(issued, [second.commit]);
+});
+
+test('an SDK-only change follows the full preserved deployment for the pinned project Git tree', async t => {
+  const { run, projects, first, second, starts, issued, serving, select } = await retained(t);
+  const old = { ...first, commit: second.commit, omniCommit: 'a'.repeat(40) };
+  select(serving(old));
+  projects.checkRemoteReleaseSource = async ({ release }) => release === old.release ? old : second;
+  assert.equal((await run({ dryRun: true })).state, 'build-required');
+  assert.equal((await run()).state, 'confirmed');
+  assert.equal((await run()).state, 'current');
+  assert.deepEqual(issued, [second.commit]);
+  assert.deepEqual(starts, ['two']);
+});
+
+test('a receipt without a main PID requires the exact remote worker, handle and launch generation', async t => {
+  const { projects, run, starts } = await retained(t);
+  const read = projects.getStack;
+  let drift;
+  projects.getStack = async () => {
+    const info = await read();
+    const app = info.apps[0], handle = 'sample/deployed/api';
+    Object.assign(app.release, { basis: 'verified-launch', observedAt: new Date(0).toISOString(),
+      releaseId: 'shared-producer', manifestSha256: hash('producer') });
+    app.pid = null;
+    app.handleKey = handle;
+    info.launchConfirmation.node = 'node';
+    Object.assign(info.launchConfirmation.apps[0], { pid: null, handle });
+    if (info.health) info.health.apps[0].node = 'node';
+    const process = { ...structuredClone(app), name: handle };
+    info.placements = [{ nodeKey: 'node', appsObserved: true, apps: [{ name: app.name, expected: true, process }] }];
+    drift?.(info, process);
+    return info;
+  };
+  assert.equal((await run()).state, 'confirmed');
+  assert.equal((await run()).state, 'current');
+  for (drift of [
+    info => { info.placements[0].appsObserved = false; },
+    info => { info.placements[0].apps[0].expected = false; },
+    (_, owner) => { owner.pid = 1; },
+    (_, owner) => { owner.generation = 'stale'; },
+    (_, owner) => { owner.release.launchId = 'stale'; },
+    info => { info.apps[0].release.consumer.app = 'other'; },
+    info => { delete info.apps[0].release.consumer; },
+    info => { info.apps[0].release.basis = 'stale'; },
+    info => { info.launchConfirmation.apps[0].handle = 'wrong'; },
+    info => { info.apps[0].pid = undefined; },
+  ]) await assert.rejects(run(), /healthy serving generation/);
+  assert.deepEqual(starts, ['two']);
 });
 
 test('stale branch after reconciliation admission is superseded before stopping, including a new local commit', async t => {
@@ -584,6 +654,24 @@ async function retained(t, sample, transition = 'preserve') {
   };
   return { ...f, reverse, probes };
 }
+
+test('a preserved partial launch returns through a fresh application stop on the same owner', async t => {
+  const { projects, forward, reverse, first, second, serving, select, run, operation, starts } = await retained(t);
+  reverse.recoveryOf = forward.digest;
+  const check = projects.checkRelease;
+  projects.checkRelease = async request => ({ ...await check(request),
+    ...(starts.length && request.release === second.release ? { deploymentPhase: 'starting' } : {}) });
+  projects.deployReviewedRelease = async request => {
+    assert.equal(request.infrastructure, 'preserve');
+    starts.push(request.review);
+    if (request.review === reverse.digest) return select(serving(first, operation(reverse, 'confirmed')));
+    select({ ...serving(second), launchConfirmation: null, deploymentOperation: operation(forward, 'starting') });
+    throw Error('Partial application start');
+  };
+  await assert.rejects(run(), /rollback confirmed/);
+  assert.deepEqual(starts, [forward.digest, reverse.digest]);
+  await assert.rejects(run(), /already rolled back/);
+});
 
 async function postWrite(t, sample) {
   const f = await fixture(t);

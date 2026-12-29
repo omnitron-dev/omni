@@ -124,16 +124,18 @@ export async function hostAuto(file, options, call, progress, signal, wait = del
   const report = () => ({ nodeId, targetCommit, inboxId, phase: journal.phase,
     ...(journal.pending && { pending: journal.pending }), ...(journal.receipt && { receipt: journal.receipt }) });
   if (options.dryRun) return report();
+  let confirmedRemotely = false;
   const follow = async (operation, prior, failure) => {
+    const direct = operation === 'apply' && prior.ownerCommit === prior.backendCommit;
     // Include all journal reads in the budget, including the final one.
-    const deadline = performance.now() + 20_000;
+    const deadline = performance.now() + (direct ? fleetTransitionTiming.client : 20_000);
     const unresolved = () => Error('Unconfirmed ' + operation + ' for ' + inboxId +
       '. Inspect operator receipts. No automatic redispatch.', { cause: failure });
     for (let attempt = 0; ; attempt++) {
       signal?.throwIfAborted();
       const remaining = Math.floor(deadline - performance.now());
       if (remaining <= 0) throw unresolved();
-      const current = await read(remaining);
+      const current = await read(Math.min(30_000, remaining));
       if (performance.now() >= deadline) throw unresolved();
       const { receipt, phase, pending } = current;
       const stable = item => ({ ...item, phase: null, receipt: null, pending: null });
@@ -141,14 +143,35 @@ export async function hostAuto(file, options, call, progress, signal, wait = del
           !isDeepStrictEqual({ ...receipt, phase: prior.receipt.phase }, prior.receipt))
         throw Error('Transition identity or prepared receipt changed while following the operation');
       if (phase !== 'unconfirmed') {
-        if (operation === 'apply' && phase === 'rolled-back' && current.ownerCommit === current.backendCommit) return current;
+        if (direct && ['aborted', 'rolled-back'].includes(phase)) return current;
         if (phase !== (operation === 'prepare' ? 'prepared' : 'accepted'))
           throw Error('Host ' + operation + ' ended in ' + phase + '. No automatic redispatch.' +
             (failure ? ' ' + failure.message : ''), { cause: failure });
         return current;
       }
-      const pause = Math.min(2000, Math.floor(deadline - performance.now()));
-      if (pending !== operation || attempt === 10 || pause <= 0) throw unresolved();
+      // The native service may spend the entire operator budget verifying
+      // both the upgrade and return. Use the client deadline for that path.
+      const maxPolls = direct ? 1 + Math.ceil(fleetTransitionTiming.client / 15_000) : 10;
+      if (pending !== operation || attempt >= maxPolls) throw unresolved();
+      // A disconnected administrative channel may have lost the reply
+      // *after* systemd took ownership. Observe that exact operation only.
+      if (direct && attempt > 0) {
+        await checkPin(current);
+        const observed = verifyJournal(policy, await inspect([...args('observe'), '--review', receipt.review],
+          Math.floor(deadline - performance.now())));
+        if (!isDeepStrictEqual(stable(observed), stable(current)) ||
+            !isDeepStrictEqual({ ...observed.receipt, phase: 'prepared' }, receipt) ||
+            !['unconfirmed', 'accepted', 'rolled-back', 'aborted'].includes(observed.phase) ||
+            observed.pending && observed.pending !== 'apply')
+          throw Error('Different remote operation during observation');
+        if (observed.phase !== 'unconfirmed') {
+          if (!isDeepStrictEqual(await read(), observed)) throw Error('Remote receipt is absent from the controller');
+          confirmedRemotely = true;
+          return observed;
+        }
+      }
+      const pause = Math.min(direct && attempt ? 15_000 : 2000, Math.floor(deadline - performance.now()));
+      if (pause <= 0) throw unresolved();
       await wait(pause, undefined, { signal });
     }
   };
@@ -169,9 +192,9 @@ export async function hostAuto(file, options, call, progress, signal, wait = del
     journal = await follow(operation, journal, failure);
     // A confirmed automatic return has a structured phase and intentionally
     // exits nonzero. A contradictory reply is never a verified rollback.
-    const rolledBack = journal.phase === 'rolled-back' && failure?.exitCode === 1 &&
+    const returned = ['aborted', 'rolled-back'].includes(journal.phase) && failure?.exitCode === 1 &&
       failure.reply?.ok === true && isDeepStrictEqual(failure.reply.data, journal.receipt);
-    if (failure && !rolledBack && transitionTransportCode(failure) === undefined)
+    if (failure && !returned && !(confirmedRemotely && failure.reply?.ok !== true) && transitionTransportCode(failure) === undefined)
       throw Error('Controller recorded ' + journal.phase + ' but command failed. Inspect this same inbox. ' + failure.message, { cause: failure });
     if (!failure && !isDeepStrictEqual(reply, journal.receipt)) throw Error('Command reply differs from the controller record');
     checkReview();
@@ -179,6 +202,17 @@ export async function hostAuto(file, options, call, progress, signal, wait = del
   if (journal.phase === 'prepared') {
     await checkPin(journal);
     return report();
+  }
+  if (journal.phase === 'aborted' && journal.ownerCommit === journal.backendCommit) {
+    for (let round = 0; round < 2; round++) {
+      if (round) await wait(2000, undefined, { signal });
+      await observe(journal, false, journal.source);
+      await checkPin(journal);
+      if (!isDeepStrictEqual(journal, await read())) throw Error('Transition changed after refusal');
+    }
+    const error = Error('Host transition aborted. The unchanged source inventory is healthy.');
+    error.code = 'HOST_ABORT_VERIFIED';
+    throw error;
   }
   const restored = journal.phase === 'rolled-back' && journal.ownerCommit === journal.backendCommit;
   if (!restored && journal.phase !== 'accepted') throw Error('Host transition ended in ' + journal.phase + '. No automatic redispatch.');

@@ -269,6 +269,22 @@ export function systemPairCommand(action: string, request: SystemPairRequest, re
   return operate(action, request, review, os);
 }
 
+export class SystemPairBusy extends Error {}
+
+/** Reserve a conflict status outside flock's sysexits range. A failed exec,
+ * signal, permission error or any other failure is never a busy response. */
+export function claimSystemPairLock(fd: number, run: (args: string[], fd: number) => void = (args, descriptor) => {
+  execFileSync('/usr/bin/flock', args, { env: nativeEnv, stdio: ['ignore', 'ignore', 'pipe', descriptor] });
+}) {
+  try { run(['--exclusive', '--nonblock', '--conflict-exit-code=79', '3'], fd); }
+  catch (error) {
+    const e = error as { status?: number; signal?: string | null; code?: string } | null;
+    if (e?.status === 79 && e.signal === null && e.code === undefined)
+      throw new SystemPairBusy('Another native system pair operation holds the lock', { cause: error });
+    throw error;
+  }
+}
+
 export function lockSystemPair(account: string) {
   if (!accountName.test(account)) throw Error('Invalid system account');
   host.identity(account);
@@ -279,7 +295,7 @@ export function lockSystemPair(account: string) {
   try {
     const stat = fs.fstatSync(fd);
     if (stat.uid !== 0 || (stat.mode & 0o077)) throw Error('Unexpected administrative lock directory');
-    execFileSync('/usr/bin/flock', ['--exclusive', '--nonblock', '3'], { env: nativeEnv, stdio: ['ignore', 'ignore', 'pipe', fd] });
+    claimSystemPairLock(fd);
     return () => fs.closeSync(fd);
   } catch (error) { fs.closeSync(fd); throw error; }
 }

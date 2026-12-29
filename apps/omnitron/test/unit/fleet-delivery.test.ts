@@ -15,7 +15,8 @@ import type { FleetTransitionRequest } from '../../src/shared/dto/nodes.js';
 import { runWithAuth } from '../../src/services/auth-context.js';
 import { NodeManagerRpcService } from '../../src/services/node-manager.rpc-service.js';
 import type { RemoteDeployer } from '../../src/services/remote-deployer.service.js';
-import { systemPairHandoffFixture } from './systemd-pair-plan.fixture.js';
+import { LeaseHeldError, LeaseUnavailableError } from '../../src/services/node-deploy-lease.js';
+import { directPairFixture, systemPairHandoffFixture } from './systemd-pair-plan.fixture.js';
 
 const local = vi.hoisted(() => ({ home: '' }));
 vi.mock('../../src/config/defaults.js', async importOriginal => ({
@@ -36,7 +37,8 @@ async function setup(isPlan = false, direct = false) {
     fs.writeFileSync(file, bytes, { mode: 0o600 });
     return file;
   };
-  const { raw } = systemPairHandoffFixture();
+  const prior = systemPairHandoffFixture().raw;
+  const raw = direct ? directPairFixture().raw : prior;
   const bytes = Buffer.from('opaque archive bytes');
   const operator = sha('operator').slice(0, 40), operatorDigest = sha('runtime');
   const native = compact({ schema: 1, commit: operator, previous: raw.candidate.commit, runId: 42, attempt: 1,
@@ -44,7 +46,7 @@ async function setup(isPlan = false, direct = false) {
   const proof = pretty({ intent: randomUUID(), workflow: operator, run: '43', attempt: '2',
     ...(direct ? { schema: 3, builds: [raw.baseline, raw.candidate], finalRevision: 7,
       direct: { hostReview: sha('direct'), review: sha('replacement'), stacks: 3, applications: 3, revisions: [5, 6, 7] } }
-      : { schema: 2, builds: [raw.ownerBaseline, raw.baseline, raw.candidate], finalRevision: 14,
+      : { schema: 2, builds: [prior.ownerBaseline, raw.baseline, raw.candidate], finalRevision: 14,
         mixed: { hostReview: sha('a'), review: sha('b'), stacks: 2, applications: 2, revisions: [10, 11, 12] },
         retained: { hostReview: sha('c'), review: sha('d'), stacks: 3, applications: 3, revisions: [13, 13, 13] } }),
     operator, operatorDigest,
@@ -529,4 +531,98 @@ it('checks the registration after inspection and refuses an unbound return', asy
   observe.mockReturnValueOnce({ ...final, phase: 'return-verified', inboxId: randomUUID() });
   await expect(run(recover)).rejects.toThrow('before dispatch');
   expect(issue).toHaveBeenCalledTimes(2);
+});
+
+async function directCase() {
+  const { home, request, send, final, channel, authority, steps } = await setup(true, true);
+  await send();
+  steps.length = 0;
+  const { manifest, inboxId, review } = request;
+  const prepare = { operation: 'prepare', manifest, inboxId, recipientReview: review!, revision: 24 } as const;
+  const { delivery, binding } = await loadTransition(prepare, home);
+  const prepared = { review: sha('transition'), residentReview: sha('resident'), nativeReview: sha('native'),
+    hostReview: binding.hostReview, stacks: binding.stacks, applications: binding.apps.length,
+    containers: binding.resources.containers.length, phase: 'prepared' };
+  const apply = { ...prepare, operation: 'apply', review: prepared.review } as const;
+  const observe = { ...apply, operation: 'observe' } as const;
+  const host = { lost: true, phase: 'accepted', reply: {} as object, pending: false, busy: false };
+  const read: typeof channel.readFromNode = async (_, command) => {
+    const reply = (data: unknown, code = 0) => ({ code, stdout: JSON.stringify({ ok: true, data }), stderr: '' });
+    const inspect = /service system-delivery ([-a-z]+)/.exec(command);
+    if (inspect) {
+      steps.push(inspect[1]!);
+      if (host.busy) return reply({ phase: 'pending', review, planReview: delivery.b.planReview });
+      return reply(inspect[1] === 'inspect-return' ? { ...final, phase: 'return-verified' } : final);
+    }
+    const op = /'system-transition' '(prepare|apply|observe)'/.exec(command)![1]!;
+    steps.push(op);
+    expect(command).toContain("'" + final.node + "' '" + final.cli + "'");
+    if (op === 'prepare') return reply(prepared);
+    expect(command).toContain("'--review' '" + prepared.review + "'");
+    if (op === 'observe') {
+      expect(command).not.toContain('systemd-run');
+      return host.pending ? reply({ phase: 'pending' }) :
+        reply({ ...prepared, phase: host.phase, ...host.reply }, host.phase === 'aborted' ? 1 : 0);
+    }
+    expect(command).toContain("'/usr/bin/systemd-run'");
+    expect(command).toContain("'--expand-environment=no'");
+    expect(command).toContain("'--unit=omnitron-direct-" + prepared.review + ".service'");
+    expect(command).not.toMatch(/--pipe|\/bin\/sh|base64/);
+    if (host.lost) throw Error('SSH disconnected');
+    return { code: host.phase === 'accepted' ? 0 : 1, stdout: '', stderr: '' };
+  };
+  const run = (q: FleetTransitionRequest) => runFleetTransition(q, authority, { ...channel, readFromNode: read }, home);
+  await run(prepare);
+  return { steps, run, host, apply, observe, channel, authority, dir: delivery.dir,
+    journal: () => readTransitionJournal(prepare, home) };
+}
+
+for (const phase of ['accepted', 'rolled-back', 'aborted']) {
+  it.each([true, false])('certifies a direct ' + phase + ' once from systemd (SSH lost: %s)', async lost => {
+    const { host, run, apply, observe, journal, steps, dir, authority } = await directCase();
+    Object.assign(host, { phase, lost });
+    await expect(run(observe)).rejects.toThrow();
+    if (lost) {
+      await expect(run(apply)).rejects.toThrow('unconfirmed');
+      expect(await journal()).toMatchObject({ phase: 'unconfirmed', pending: 'apply' });
+      await expect(run({ ...observe, review: sha('foreign') })).rejects.toThrow();
+      await expect(run(observe)).resolves.toMatchObject({ phase });
+      expect(steps).toContain('inspect-return');
+      expect(authority.audit).toHaveBeenCalledWith(observe, phase);
+    } else await expect(run(apply)).resolves.toMatchObject({ phase });
+    expect(await journal()).toMatchObject({ phase, receipt: { phase } });
+    await expect(run(apply)).rejects.toThrow();
+    await expect(run(observe)).resolves.toMatchObject({ phase });
+    expect(steps.filter(x => x === 'apply')).toEqual(['apply']);
+    expect(steps.filter(x => x === 'observe')).toEqual(['observe']);
+    expect(fs.readdirSync(dir).filter(name => name.includes('transition-observe'))).toEqual([]);
+  });
+}
+
+it('keeps a pending direct apply across active leases, and refuses unresolved fences or changed evidence', async () => {
+  const { run, apply, observe, journal, steps, channel, authority, host } = await directCase();
+  await expect(run(apply)).rejects.toThrow('unconfirmed');
+  const lease = vi.spyOn(channel, 'underLease');
+  lease.mockRejectedValueOnce(new LeaseHeldError('node', null, 1, 120));
+  await expect(run(observe)).resolves.toEqual({ phase: 'pending' });
+  lease.mockRejectedValueOnce(new LeaseUnavailableError('node', 'unresolved'));
+  await expect(run(observe)).rejects.toThrow();
+  host.busy = true;
+  await expect(run(observe)).resolves.toEqual({ phase: 'pending' });
+  expect(steps.at(-1)).toBe('inspect-return');
+  host.busy = false;
+  host.pending = true;
+  await expect(run(observe)).resolves.toEqual({ phase: 'pending' });
+  host.pending = false;
+  host.reply = { review: sha('foreign') };
+  await expect(run(observe)).rejects.toThrow();
+  host.reply = {};
+  authority.audit.mockResolvedValueOnce(undefined).mockRejectedValueOnce(Error('audit unavailable'));
+  await expect(run(observe)).rejects.toThrow();
+  expect(await journal()).toMatchObject({ phase: 'unconfirmed', pending: 'apply' });
+  host.phase = 'rolled-back';
+  await expect(run(observe)).rejects.toThrow();
+  host.phase = 'accepted';
+  await expect(run(observe)).resolves.toMatchObject({ phase: 'accepted' });
+  expect(steps.filter(x => x === 'apply')).toEqual(['apply']);
 });

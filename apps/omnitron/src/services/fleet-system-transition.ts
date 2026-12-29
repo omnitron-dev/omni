@@ -10,13 +10,14 @@ import { shellEscape } from '../shared/shell-escape.js';
 import { fleetTransitionTiming } from '../shared/fleet-transition-timing.js';
 import { checkDeliveryReply, deliveryCommand, type DeliveryAuthority } from './fleet-delivery.js';
 import { loadDelivery, recordDelivery, sha } from './fleet-delivery-inputs.js';
-import { transitionArgv } from './fleet-transition-argv.js';
+import { deploymentExecuting } from './node-deploy-lease.js';
+import { supervisedApply, transitionArgv } from './fleet-transition-argv.js';
 import { stageFenceRecipient } from './legacy-stage-fence.js';
 import type { RemoteDeployer } from './remote-deployer.service.js';
 
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 export const transitionRequest = z.strictObject({
-  operation: z.enum(['prepare', 'apply', 'recover']), inboxId: z.string().regex(inboxIdPattern),
+  operation: z.enum(['prepare', 'apply', 'recover', 'observe']), inboxId: z.string().regex(inboxIdPattern),
   manifest: digest, recipientReview: digest, revision: z.int().positive().max(Number.MAX_SAFE_INTEGER - 2), review: digest.optional(),
 }).refine(q => (q.operation === 'prepare') === (q.review === undefined));
 const receipt = z.strictObject({
@@ -139,7 +140,16 @@ export async function loadTransition(request: Request, home?: string): Promise<I
     const prepared = checkTransitionReply({ ...input, q: initial }, JSON.parse(read(dir, outcome('prepare')).toString('utf8')));
     if (prepared.review !== q.review) throw Error('Use the original prepared transition digest');
     input.prepared = prepared;
-    if (q.operation === 'apply') requireRecord(dir, confirmed('prepare'), { request: initial, result: prepared });
+    if (q.operation === 'apply' || q.operation === 'observe')
+      requireRecord(dir, confirmed('prepare'), { request: initial, result: prepared });
+    if (q.operation === 'observe') {
+      if (binding.ownerCommit !== binding.backendCommit) throw Error('Only direct transitions support passive apply observation');
+      const journal = await readTransitionJournal(initial, home);
+      requireRecord(dir, attempt('apply'), { ...q, operation: 'apply' });
+      const terminal = !journal.pending && ['accepted', 'rolled-back', 'aborted'].includes(journal.phase);
+      if ((journal.pending !== 'apply' && !terminal) || present(dir, attempt('recover')))
+        throw Error('Only the original direct apply may be observed');
+    }
     if (q.operation === 'recover') {
       const apply = { ...q, operation: 'apply' as const };
       requireRecord(dir, attempt('apply'), apply);
@@ -158,6 +168,8 @@ export async function loadTransition(request: Request, home?: string): Promise<I
 type Authority = Pick<DeliveryAuthority, 'confirm' | 'resolve'> & { audit(q: Request, phase: string): Promise<void> };
 type Channel = Pick<RemoteDeployer, 'admitMaintenanceRuntime' | 'underLease' | 'readFromNode'>;
 
+const pending = { phase: 'pending' } as const;
+
 export async function runFleetTransition(request: Request, authority: Authority, deployer: Channel, home?: string) {
   const input = await loadTransition(request, home);
   const { q, delivery } = input;
@@ -175,40 +187,71 @@ export async function runFleetTransition(request: Request, authority: Authority,
   await deployer.admitMaintenanceRuntime(target, b.receiverArtifact);
   await confirm();
   await authority.audit(q, 'requested');
+  const observing = q.operation === 'observe';
+  const direct = q.operation === 'apply' && input.binding.ownerCommit === input.binding.backendCommit;
   let issued = false;
+  let acquired = false;
   try {
     const result = await deployer.underLease(target, 'system transition ' + q.operation + ' ' + q.inboxId, async () => {
+      acquired = true;
       await confirm();
-      const inspection = q.operation === 'recover' ? 'inspect-return' : 'inspect';
+      // The original controller may have finished while the observer was
+      // acquiring its lease. Reuse only that fully audited apply outcome.
+      if (observing && present(dir, confirmed('apply'))) {
+        if (!isDeepStrictEqual(await loadTransition(q, home), input)) throw Error('The observed selection changed');
+        const prior = checkTransitionReply(input, JSON.parse(read(dir, outcome('apply')).toString('utf8')));
+        requireRecord(dir, confirmed('apply'), { request: { ...q, operation: 'apply' }, result: prior });
+        await confirm();
+        await authority.audit(q, prior.phase);
+        return prior;
+      }
+      const inspection = q.operation === 'recover' || observing ? 'inspect-return' : 'inspect';
       const check = await deployer.readFromNode(target, deliveryCommand(delivery, inspection), fleetTransitionTiming.inspection);
       await confirm();
       if (check.code !== 0 || Buffer.byteLength(check.stdout) > 65536) throw Error('Missing passive inspection');
       const inspected = JSON.parse(check.stdout);
       if (inspected?.ok !== true) throw Error('Unconfirmed inspection');
+      if (observing && isDeepStrictEqual(inspected.data,
+        { phase: 'pending', review: q.recipientReview, planReview: b.planReview })) return pending;
       const site = checkDeliveryReply(delivery, inspection, inspected.data);
       if (!('planFile' in site)) throw Error('Missing original operator or plan');
       const { node, cli, planFile, hostReview } = site;
-      const command = transitionArgv({ ...q, node, cli, planFile, hostReview, account, instance, state })
-        .map(shellEscape).join(' ');
+      const command = (operation: Request['operation']) =>
+        transitionArgv({ ...q, operation, node, cli, planFile, hostReview, account, instance, state }).map(shellEscape).join(' ');
       const current = await loadTransition(q, home);
       if (!isDeepStrictEqual(current, input)) throw Error('Local transition changed while inspecting the host');
       await confirm();
       // A resident publication may have a longer lifetime than this host review.
       // Even a different plan or inbox cannot apply a consumed selection twice.
-      if (q.operation === 'apply') {
-        recordDelivery(path.dirname(dir), selectionFile(delivery, input.prepared!), compact(q));
+      const detached = direct && supervisedApply({ ...q, node, cli, planFile, hostReview, account, instance, state },
+        fleetTransitionTiming.operator).map(shellEscape).join(' ');
+      if (!observing) {
+        if (q.operation === 'apply')
+          recordDelivery(path.dirname(dir), selectionFile(delivery, input.prepared!), compact(q));
+        recordDelivery(dir, attempt(q.operation), compact(q));
+        issued = true;
       }
-      recordDelivery(dir, attempt(q.operation), compact(q));
-      issued = true;
-      const reply = await deployer.readFromNode(target, command, fleetTransitionTiming.operator);
+      // The only forward invocation lives inside systemd, under the
+      // execution fence. Its exit status alone cannot certify a transition.
+      let exit: number | undefined;
+      if (detached) {
+        const supervisor = await deployer.readFromNode(target, detached, fleetTransitionTiming.operator);
+        if (supervisor.stdout || ![0, 1].includes(supervisor.code)) throw Error('Unconfirmed direct operator completion');
+        exit = supervisor.code;
+        await confirm();
+      }
+      const reply = await deployer.readFromNode(target, command(direct ? 'observe' : q.operation),
+        direct || observing ? 30_000 : fleetTransitionTiming.operator);
       await confirm();
       if (Buffer.byteLength(reply.stdout) > 65536) throw Error('Unexpected transition reply');
       const body = JSON.parse(reply.stdout);
       if (body?.ok !== true) throw Error('No transition acknowledgement');
+      if (observing && reply.code === 0 && isDeepStrictEqual(body.data, pending)) return pending;
       const checked = checkTransitionReply(input, body.data);
-      const failed = checked.phase === 'aborted' || (q.operation === 'apply' && checked.phase === 'rolled-back');
-      if (reply.code !== (failed ? 1 : 0)) throw Error('Inconsistent transition status');
-      if (checked.phase === 'rolled-back') {
+      const failed = checked.phase === 'aborted' || ((q.operation === 'apply' || observing) && checked.phase === 'rolled-back');
+      if (reply.code !== (checked.phase === 'aborted' || (!observing && !direct && failed) ? 1 : 0) ||
+          (direct && exit !== (failed ? 1 : 0))) throw Error('Inconsistent transition status');
+      if (checked.phase === 'rolled-back' || (observing && checked.phase === 'aborted')) {
         const restored = await deployer.readFromNode(target, deliveryCommand(delivery, 'inspect'), fleetTransitionTiming.inspection);
         await confirm();
         if (restored.code !== 0 || Buffer.byteLength(restored.stdout) > 65536)
@@ -217,10 +260,42 @@ export async function runFleetTransition(request: Request, authority: Authority,
         if (original?.ok !== true) throw Error('Recovery could not be confirmed');
         checkDeliveryReply(delivery, 'inspect', original.data);
       }
+      if (observing) {
+        const original = { ...q, operation: 'apply' as const };
+        const recheck = async () => {
+          await confirm();
+          if (!isDeepStrictEqual(await loadTransition(q, home), input))
+            throw Error('Outstanding direct transition changed during observation');
+        };
+        await recheck();
+        if (present(dir, outcome('apply'))) requireRecord(dir, outcome('apply'), checked);
+        else recordDelivery(dir, outcome('apply'), compact(checked));
+        await authority.audit(original, checked.phase);
+        await authority.audit(q, checked.phase);
+        await recheck();
+        requireRecord(dir, outcome('apply'), checked);
+        recordDelivery(dir, confirmed('apply'), compact({ request: original, result: checked }));
+        return checked;
+      }
       recordDelivery(dir, outcome(q.operation), compact(checked));
+      // Keep direct confirmation inside the lease so an observer cannot
+      // race the original audit or append a second confirmation.
+      if (direct) {
+        await confirm();
+        await authority.audit(q, checked.phase);
+        await confirm();
+        recordDelivery(dir, confirmed('apply'), compact({ request: q, result: checked }));
+      }
       return checked;
+    }).catch((error: unknown) => {
+      if (observing && !acquired && deploymentExecuting(error)) return pending;
+      throw error;
     });
     await confirm();
+    if (observing || direct) {
+      if (result.phase === 'pending') await authority.audit(q, 'pending');
+      return result;
+    }
     await authority.audit(q, result.phase);
     // Only confirm after registration and audit. Lease release is best-effort
     // and a subsequent operation must independently acquire its own lease.
@@ -228,6 +303,7 @@ export async function runFleetTransition(request: Request, authority: Authority,
     return result;
   } catch {
     await authority.audit(q, 'unconfirmed');
+    if (observing) throw Error('The original direct apply could not be confirmed by its independent operator');
     throw Error(issued ? 'Transition unconfirmed. Inspect the original host and operator receipts. Do not repeat the request.'
       : 'System transition refused before dispatch. Verify the original delivery, registration and selection.');
   }

@@ -147,6 +147,7 @@ export async function deploy(file, { dryRun }, services) {
         return { ...status, requestId };
       } catch (error) {
         if (error.code === 'HOST_ROLLBACK_VERIFIED') await done('rolled-back');
+        if (error.code === 'HOST_ABORT_VERIFIED') await done('aborted');
         throw error;
       }
     };

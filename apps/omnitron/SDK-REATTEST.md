@@ -69,3 +69,15 @@ Registry replacement, an initial unanchored installation and a platform
 owner transition retain their own review paths. Remote releases use
 immutable placement and launch evidence through [the deployment
 workflow](DEPLOYMENT.md).
+
+### Keep development caches outside the installation
+
+Some Vite launches write both `node_modules/.vite` and
+`node_modules/.vite-temp` between the frozen install and acceptance. Set
+`cacheDir` to a project-specific directory outside the owned paths. When
+the runtime can load the configuration directly, use
+`configLoader: 'native'` with Vite's JavaScript API to avoid bundling a
+temporary configuration into the installation. Check both configuration
+loading and dependency optimization in the consumer. Apply the same rule
+to test transform caches. Never exempt those paths from ownership checks
+or rewrite the reference receipt to bless a changed tree.

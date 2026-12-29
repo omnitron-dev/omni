@@ -1,10 +1,12 @@
 import { readFile, realpath } from 'node:fs/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { isAbsolute } from 'node:path';
 import { releaseCommand } from '@xec-sh/ops/release';
 import { getExecutionSignal } from '@xec-sh/core';
 import { saveEvidence } from '../evidence.js';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { validLuaPair } from '../../apps/omnitron/src/infrastructure/gateway-lua-pair.ts';
+import { validReleaseConsumer } from '../../apps/omnitron/src/shared/release-consumer.ts';
 
 const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const sha = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
@@ -123,16 +125,44 @@ function recoveryInput(options) {
   return { release, runId, probeCommit };
 }
 
+// A worker-only bootstrap or a pool has no single main PID. Accept that
+// explicit null only through the recipient's observed, generation-bound
+// process. An absent PID, changed handle or unknown placement is not proof.
+export function matchesLaunchProcess(stack, app, observed) {
+  if (!observed || typeof app.generation !== 'string' || !app.generation || observed.generation !== app.generation ||
+      observed.name !== app.name || observed.pid !== app.pid) return false;
+  if (app.pid !== null) return Number.isSafeInteger(app.pid) && app.pid > 0;
+  const [placement] = stack.placements ?? [];
+  if (stack.placements?.length !== 1 || !placement?.appsObserved || !placement.nodeKey ||
+      placement.nodeKey !== stack.launchConfirmation?.node || !app.handleKey || observed.handle !== app.handleKey ||
+      app.release?.launchId !== app.generation) return false;
+  const entries = placement.apps?.filter(entry => entry.name === app.name);
+  const process = entries?.[0]?.process;
+  return entries?.length === 1 && entries[0].expected === true && process?.status === 'online' &&
+    process.pid === null && process.name === app.handleKey && process.generation === app.generation &&
+    process.release?.state === 'confirmed' && isDeepStrictEqual(process.release, app.release);
+}
+
+// Reused applications keep the original builder identity. Only a verified
+// consumer receipt can associate that artifact with a different selection.
+export function matchesLaunchRelease(app, release, manifestSha256) {
+  const proof = app.release;
+  if (proof?.state !== 'confirmed' || (proof.launchId !== undefined && proof.launchId !== app.generation)) return false;
+  if (proof.consumer !== undefined && (!validReleaseConsumer(proof.consumer, app.name) ||
+      proof.consumer.releaseId !== release || proof.consumer.manifestSha256 !== manifestSha256)) return false;
+  if (proof.releaseId === release) return proof.manifestSha256 === manifestSha256;
+  return !!proof.consumer && name(proof.releaseId) && digest(proof.manifestSha256) && digest(proof.artifactSha256) &&
+    proof.launchId === app.generation && proof.basis === 'verified-launch' && Number.isFinite(Date.parse(proof.observedAt));
+}
+
 export function runningRelease(stack, publication, nodeId) {
   const { release, manifestSha256 } = publication;
   const receipt = stack.launchConfirmation;
   const correct = value => value?.id === release && value.manifestSha256 === manifestSha256;
   const apps = stack.apps.map(app => {
     const observed = receipt?.apps?.find(a => a.name === app.name && a.generation === app.generation);
-    const verified = !!observed && !!app.generation && Number.isSafeInteger(app.pid) && app.pid > 0 &&
-      observed.pid === app.pid && app.status === 'online' &&
-      app.health === 'healthy' && app.release?.state === 'confirmed' && app.release.releaseId === release &&
-      app.release.manifestSha256 === manifestSha256;
+    const verified = matchesLaunchProcess(stack, app, observed) && app.status === 'online' &&
+      app.health === 'healthy' && matchesLaunchRelease(app, release, manifestSha256);
     return { name: app.name, generation: app.generation, pid: app.pid, health: app.health, verified };
   });
   const healthy = apps.filter(app => app.verified).length;
@@ -262,7 +292,11 @@ export async function admittedDeployment(service, profile, receipt, recovery, tr
     throw Error('Deployment or rollback does not match the reviewed placement');
   if (recovery && (plan.rollback.release !== recovery.release || plan.postWriteRecovery?.runId !== recovery.runId ||
       plan.postWriteRecovery.probeCommit !== recovery.probeCommit)) throw Error('Recovery differs from the deployment review');
-  return { input, plan, phase: admission.deploymentPhase ?? 'planned' };
+  const { dispatch } = admission;
+  if (dispatch !== undefined && (admission.deploymentPhase !== undefined || dispatch?.protocol !== 1 ||
+      dispatch.review !== plan.digest || !Number.isSafeInteger(dispatch.attempt) || dispatch.attempt < 0))
+    throw Error('Invalid deployment dispatch admission');
+  return { input, plan, phase: admission.deploymentPhase ?? 'planned', ...(dispatch && { dispatch }) };
 }
 
 export async function stackOperation(service, config, release, operation, options = {}, run = releaseCommand) {

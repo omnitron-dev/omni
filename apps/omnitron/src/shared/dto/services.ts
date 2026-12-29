@@ -465,6 +465,7 @@ export interface IProjectRpcService {
   inspectFirstWrite(data: import('./first-write.js').InspectFirstWrite): Promise<import('./first-write.js').FirstWriteInspection>;
   prepareRehearsal(data: import('./first-write.js').PrepareRehearsalRequest): Promise<import('./first-write.js').PrepareRehearsalResult>;
   rehearseMigrations(data: import('./first-write.js').RehearseMigrationsRequest): Promise<import('./first-write.js').MigrationRehearsalResult>;
+  dispatchReviewedRelease(data: ReviewedReleaseRequest & { dispatch: import('./project.js').DeploymentDispatch }): Promise<IStackInfo>;
   deployReviewedRelease(data: ReviewedReleaseRequest): Promise<IStackInfo>;
   reviewStackStop(data: { project: string; stack: string; keepInfrastructure?: boolean }): Promise<import('./project.js').StackStopReview>;
   stopStack(data: { project: string; stack: string; review?: string; keepInfrastructure?: boolean }): Promise<IStackInfo>;
@@ -821,7 +822,7 @@ export interface IOmnitronNodesService {
     activationAuthorized: false; review: string; phase: string;
   }>;
   previewSystemPair(data: import('./nodes.js').FleetPreviewRequest): Promise<{ revision: number; reports: unknown[] }>;
-  transitionSystemPair(data: import('./nodes.js').FleetTransitionRequest): Promise<import('./nodes.js').FleetTransitionReceipt>;
+  transitionSystemPair(data: import('./nodes.js').FleetTransitionRequest): Promise<import('./nodes.js').FleetTransitionReceipt | { phase: 'pending' }>;
   inspectLegacyStageFence(data: { nodeId: string; inspectorArtifact: string; recordId?: string }): Promise<import('./nodes.js').LegacyStageFenceObservation>;
   listKernelBuilds(): Promise<import('./kernel-catalog.js').KernelCatalogEntry[]>;
   planKernelRollout(data: { commit: string; nodeIds?: string[]; requestId?: string; stage?: boolean }): Promise<import('./nodes.js').KernelRollout>;

@@ -1,13 +1,13 @@
 import fs from 'node:fs';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { observationFailure, pairObservationStages } from '../shared/system-pair-observation.js';
 import { readOwnedServiceBytes } from './service-record.js';
 import { parsePairPlan } from './systemd-pair-plan.js';
-import { systemPairUnit, systemPairHost, lockSystemPair, type SystemPairRequest } from './systemd-pair.js';
-import { recordPairRefusal, transitionSession } from './systemd-pair-session.js';
+import { systemPairUnit, systemPairHost, lockSystemPair, SystemPairBusy, type SystemPairRequest } from './systemd-pair.js';
+import { directTerminal, recordPairRefusal, transitionSession } from './systemd-pair-session.js';
 import { pairFrames, type NativeRequest, type PairTask } from './systemd-pair-worker.js';
 import type { NativePairSite } from './systemd-pair-driver.js';
 
@@ -135,7 +135,7 @@ async function supervise(task: PairTask, properties: string[], session: ReturnTy
 
 export async function systemTransitionCommand(operation: string, options: TransitionOptions) {
   const { account, instance, state, revision, hostReview, review } = options;
-  if ((operation !== 'prepare' && operation !== 'apply' && operation !== 'recover' && operation !== 'reconcile' &&
+  if ((operation !== 'prepare' && operation !== 'apply' && operation !== 'observe' && operation !== 'recover' && operation !== 'reconcile' &&
         operation !== 'review-forward' && operation !== 'resume-forward' && operation !== 'verify-forward') ||
       (operation === 'resume-forward' || operation === 'verify-forward'
         ? !/^[0-9a-f]{64}$/.test(options.recoveryReview ?? '') || options.recoveryReview === review : options.recoveryReview !== undefined) ||
@@ -143,22 +143,43 @@ export async function systemTransitionCommand(operation: string, options: Transi
       (operation === 'prepare' ? review !== undefined : !/^[0-9a-f]{64}$/.test(review ?? '')) ||
       !plain(instance) || !plain(state) || !plain(options.plan))
     throw Error('Use the exact review, instance and selection revision. Forward boot requires a separate review');
-  const release = lockSystemPair(account);
+  let release;
+  try { release = lockSystemPair(account); }
+  catch (error) {
+    if (operation === 'observe' && error instanceof SystemPairBusy) return { phase: 'pending' as const };
+    throw error;
+  }
   try {
     const bytes = readOwnedServiceBytes(options.plan, 0, 4 * 1024 * 1024);
     let raw: unknown;
     try { raw = JSON.parse(bytes.toString('utf8')); }
     catch { throw Error('Malformed Xec host plan'); }
     const binding = parsePairPlan(raw, hostReview);
+    const direct = (raw as { schema: number }).schema === 5;
+    // Fail during preparation, before Fleet consumes the selection, on
+    // machines that cannot launch the exact argv without expansion.
+    if (direct && operation === 'prepare') {
+      const help = execFileSync('/usr/bin/systemd-run', ['--help'], { timeout: 5000, encoding: 'utf8',
+        env: { LANG: 'C', LC_ALL: 'C', PATH: '/usr/sbin:/usr/bin:/sbin:/bin' } });
+      if (!['--wait', '--collect', '--service-type=', '--expand-environment='].every(flag => help.includes(flag)))
+        throw Error('Direct transitions require an independent systemd operator with argument expansion disabled');
+    }
+    if (operation === 'observe' && !direct) throw Error('Only a direct publication has a durable apply result');
     const { uid, gid, group } = systemPairHost.identity(account);
     const site = { account, home: instance, state };
-    const task: PairTask = { operation, uid, gid, instance, request: { ...binding.request, revision: Number(revision),
+    const task: PairTask = { operation: operation === 'observe' ? 'apply' : operation, uid, gid, instance, request: { ...binding.request, revision: Number(revision),
       ...(binding.previousBackend && { previousBackend: binding.previousBackend }) },
       classicParents: binding.apps.filter(app => app.native).map(app => app.handleKey).sort(),
       hostReview, stackReviews: binding.stackReviews, ...(review && { review }),
       ...(options.recoveryReview && { recoveryReview: options.recoveryReview }),
       ...(binding.projects && { projects: binding.projects }) };
     const properties = workerProperties(site, task.request, group);
-    return await supervise(task, properties, transitionSession(binding, site, task));
+    const operator = [process.execPath, fileURLToPath(import.meta.url), options.plan];
+    if (operation === 'observe') return directTerminal(site, task, operator);
+    if (direct && operation === 'apply' && directTerminal(site, task, operator).phase !== 'pending')
+      throw Error('A terminal result already exists for this direct transition');
+    const result = await supervise(task, properties, transitionSession(binding, site, task));
+    if (direct && operation === 'apply') directTerminal(site, task, operator, result);
+    return result;
   } finally { release(); }
 }

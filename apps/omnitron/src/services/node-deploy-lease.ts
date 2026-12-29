@@ -298,6 +298,11 @@ const REFUSALS: Record<string, string> = {
   'GUARD-TIMEOUT': 'the guard stayed locked for 10s — a lease operation on the node is stuck',
 };
 
+export function deploymentExecuting(error: unknown): boolean {
+  return error instanceof LeaseHeldError ||
+    (error instanceof LeaseUnavailableError && error.reason === REFUSALS['EXECUTION-BUSY']);
+}
+
 function lines(out: string): string[] {
   return out
     .split('\n')

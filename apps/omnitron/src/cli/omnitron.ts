@@ -460,7 +460,7 @@ service.command('system-preview').allowExcessArguments(false)
   });
 
 service.command('system-transition <operation>').allowExcessArguments(false)
-  .description('Prepare, apply, reconcile or recover a Linux system service transition. Use review-forward, resume-forward and verify-forward for an externally replaced empty pair')
+  .description('Prepare, apply, observe, reconcile or recover a Linux system service transition. Use review-forward, resume-forward and verify-forward for an externally replaced empty pair')
   .requiredOption('--account <name>', 'Dedicated service account')
   .requiredOption('--instance <path>', 'Private instance home in the service mount view')
   .requiredOption('--state <path>', 'Physical instance directory')
@@ -473,7 +473,7 @@ service.command('system-transition <operation>').allowExcessArguments(false)
     const { systemTransitionCommand } = await import('../commands/systemd-pair-transition.js');
     const { emitInfo, emitJson } = await import('../commands/output.js');
     const result = await systemTransitionCommand(operation, options);
-    if (!emitJson(result)) emitInfo(`System transition ${result.phase} · ${result.review}`);
+    if (!emitJson(result)) emitInfo(`System transition ${result.phase} · ${'review' in result ? result.review : options.review}`);
     if (result.phase === 'aborted' || (operation === 'apply' && result.phase === 'rolled-back')) process.exitCode = 1;
   });
 
@@ -1317,11 +1317,11 @@ rollout.command('system-preview <inboxId>').allowExcessArguments(false)
   });
 
 rollout.command('system-transition <operation> <inboxId>').allowExcessArguments(false)
-  .description('Prepare, apply, recover or read local journal status for a delivered Linux transition')
+  .description('Prepare, apply, observe a detached direct apply, recover or read local journal status for a delivered Linux transition')
   .requiredOption('--manifest <sha256>', 'Digest returned by the local plan delivery import')
   .requiredOption('--recipient-review <sha256>', 'Original administrative recipient digest from delivery review')
   .requiredOption('--revision <number>', 'Reviewed native selection revision')
-  .option('--review <sha256>', 'Exact prepared transition digest, required for apply and recover')
+  .option('--review <sha256>', 'Exact prepared transition digest for apply, observe and recover')
   .structuredAction(async (operation: string, inboxId: string, options) => {
     const { fleetSystemTransition } = await import('../commands/fleet-system-transition.js');
     await fleetSystemTransition(operation, inboxId, options);

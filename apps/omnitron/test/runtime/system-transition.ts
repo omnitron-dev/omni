@@ -13,7 +13,7 @@ import type { Native } from './transition-evidence.js';
 const source = (name: string) => tsImport(name, import.meta.url);
 const { verifyRuntimeArtifact } = await source('../../src/shared/runtime-artifact.ts') as typeof import('../../src/shared/runtime-artifact.js');
 const { parsePairPlan } = await source('../../src/commands/systemd-pair-plan.ts') as typeof import('../../src/commands/systemd-pair-plan.js');
-const { transitionArgv } = await source('../../src/services/fleet-transition-argv.ts') as typeof import('../../src/services/fleet-transition-argv.js');
+const { supervisedApply, transitionArgv } = await source('../../src/services/fleet-transition-argv.ts') as typeof import('../../src/services/fleet-transition-argv.js');
 const { observeTransitionSite, assertChangedSite, assertHotHandoff, receiptSummary, nativeEffects, assertNativeReturn } =
   await source('./transition-evidence.ts') as typeof import('./transition-evidence.js');
 const { setupTransitionSite } = await source('./transition-site.ts') as typeof import('./transition-site.js');
@@ -221,8 +221,19 @@ const exercise = async () => {
         mark('delivered-inspect-before-' + operation);
         await delivered.inspect(operation === 'recover' ? 'target' : 'original');
       }
-      const argv = transitionArgv({ operation, account: site.account, instance: site.instance, state: site.state,
-        node, cli, planFile: file, hostReview, revision, review });
+      const installed = { operation, account: site.account, instance: site.instance, state: site.state,
+        node, cli, planFile: file, hostReview, revision, review };
+      if (prefix === 'direct' && operation === 'apply') {
+        mark('direct-supervised-apply');
+        const result = await $.execute({
+          command: '/usr/bin/sudo', shell: false, adapter: 'local', timeout: 1_500_000, nothrow: true,
+          args: ['-n', '--', ...supervisedApply(installed, 1_500_000)],
+        });
+        assert.equal(result.exitCode, 0, 'Independent operator failed');
+        assert.equal(result.stdout.trim(), '', 'Service inherited an administrative output channel');
+        installed.operation = 'observe';
+      }
+      const argv = transitionArgv(installed);
       assert.equal(argv[0], '/usr/bin/env');
       mark(prefix + '-' + operation);
       return $.execute({

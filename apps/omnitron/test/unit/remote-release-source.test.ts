@@ -312,7 +312,9 @@ describe('prepared source of one registered remote release', () => {
     const receipt = await f.service.prepareRemoteReleaseSource('sample', 'test', id, f.input);
     expect(receipt).toMatchObject({ release: id, manifestSha256: manifestSha, commit: releaseCommit, nodeId, sshFingerprint: stableFingerprint });
     expect(receipt.digest).toMatch(/^[a-f0-9]{64}$/);
-    await expect(f.service.checkRemoteReleaseSource('sample', 'test', id, receipt.digest)).resolves.toEqual(receipt);
+    await expect(f.service.checkRemoteReleaseSource('sample', 'test', id, receipt.digest)).resolves.toEqual({
+      ...receipt, omniCommit: 'c'.repeat(40),
+    });
     expect(fs.readFileSync(marker, 'utf8')).toBe(reads);
     expect(f.credentials.mock.calls.every(call => call[0] === candidateNode.host && call[2] === nodeId)).toBe(true);
     expect(f.owner).toHaveBeenCalledTimes(2);
@@ -936,7 +938,8 @@ describe('prepared source of one registered remote release', () => {
     const gatewayLua = registrationMode === 'retained-gateway' || gatewayRoundTrip;
     const directGateway = registrationMode === 'retained-installation' || gatewayLua;
     let managementIdentity = f.recipient().managementIdentity;
-    const retainedDeployment = registrationMode === 'retained' || directGateway || handoff;
+    const partial = registrationMode === 'retained-partial';
+    const retainedDeployment = registrationMode === 'retained' || partial || directGateway || handoff;
     const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
     const store = new DaemonStateStore(log as never, path.join(root, 'placement-' + registrationMode + '.db'));
     Object.assign(service, { daemonStateStore: store });
@@ -1084,7 +1087,7 @@ describe('prepared source of one registered remote release', () => {
       const hold = body?.keepInfrastructure ? { keepInfrastructure: true } : {};
       if (method === 'inspectNodeStackStop') return { ...structuredClone(inv), ...hold, ...(body?.stoppedReleaseFor && retained && { stoppedRelease: retained }) };
       if (method === 'prepareNodeStackStop') return { ...structuredClone(inv),
-        ...hold, operationId: qualified || directGateway || ['deployment', 'retained'].includes(registrationMode) ? 'reviewed-stop-' + inv.execution.revision : 'replacement-stop' };
+        ...hold, operationId: qualified || directGateway || partial || ['deployment', 'retained'].includes(registrationMode) ? 'reviewed-stop-' + inv.execution.revision : 'replacement-stop' };
       if (method === 'executeNodeStackStop') {
         if (body?.keepInfrastructure) receiverMode = 'preserve';
         inv.execution.revision++;
@@ -1932,6 +1935,45 @@ describe('prepared source of one registered remote release', () => {
           expect(plan.stop.containers).toEqual([]);
           expect(plan.stop.retainedContainers?.toSorted()).toEqual(inv.containers.map(item => item.name).sort());
           const confirm = { ...keep, review: plan.digest };
+          if (partial) {
+            const back = { ...keep, release: id };
+            const containers = structuredClone(inv.containers);
+            loseLaunchReply = true;
+            await expect(rpc.deployReviewedRelease(confirm)).rejects.toThrow(/transport lost/i);
+            const failed = await rpc.getStack(scope);
+            expect(failed.deploymentOperation).toMatchObject({ phase: 'starting', review: plan.digest });
+            expect(failed.launchConfirmation).toBeFalsy();
+            // The healthy launch has merely lost its reply. A new deployment cannot take ownership.
+            await expect(rpc.checkRelease(back)).resolves.toMatchObject({ ok: false });
+            const intended = launched!;
+            launched = { ...intended, id: 'unexpected-release' };
+            await expect(rpc.checkRelease(back)).resolves.toMatchObject({ ok: false });
+            launched = undefined;
+            const revision = inv.execution.revision;
+            inv.execution.revision--;
+            await expect(rpc.checkRelease(back)).resolves.toMatchObject({ ok: false });
+            inv.execution.revision = revision;
+            inv.execution.apps.push({ name: 'sample/deployed/foreign', generation: 'extra' });
+            await expect(rpc.checkRelease(back)).resolves.toMatchObject({ ok: false });
+            inv.execution.apps.pop();
+            const recover = await rpc.checkRelease(back);
+            expect(recover, recover.because).toMatchObject({ ok: true, deployment: { recoveryOf: plan.digest,
+              release: id, preservation: { owner: proof.owner, inventory: proof.inventory, forward: proof.rollback, rollback: proof.forward } } });
+            expect(recover.deployment!.reuseStopId).toBeUndefined();
+            const undo = { ...back, review: recover.deployment!.digest };
+            launched = intended;
+            await expect(rpc.deployReviewedRelease(undo)).rejects.toThrow();
+            expect(stopCount()).toBe(1);
+            launched = undefined;
+            await expect(rpc.deployReviewedRelease(undo)).resolves.toMatchObject({
+              deploymentOperation: { phase: 'confirmed', review: undo.review }, launchConfirmation: { id },
+            });
+            expect(stopCount()).toBe(2);
+            expect((await rpc.getStack(scope)).stopOperation?.id).not.toBe(failed.stopOperation!.id);
+            expect(launches.map(start => start.commit)).toEqual([ready.commit, incoming.commit, ready.commit]);
+            expect(inv.containers).toEqual(containers);
+            return;
+          }
           if (gatewayLua) {
             expect(proof.gatewayLua).toMatchObject({ file: modulePath, previousInfrastructure: directDigest(a), infrastructure: directDigest(b) });
             expect(proof).toMatchObject({ direct: { previous: a, digest: b } });
@@ -2271,7 +2313,7 @@ describe('prepared source of one registered remote release', () => {
 
   // Every placement verifies real Git checkouts and launches isolated declaration readers.
   it.each(['original', 'changed', 'deployment', 'migration', 'legacy', 'unacknowledged', 'qualified', 'cold-refusal',
-    'retained', 'retained-installation', 'retained-gateway', 'retained-gateway-roundtrip', 'seamless'])(
+    'retained', 'retained-partial', 'retained-installation', 'retained-gateway', 'retained-gateway-roundtrip', 'seamless'])(
     'routes a selected placement with a %s registered declaration', exercisePlacement, 120_000);
 
   it('refuses a source digest on the mutating public start before resolving the incumbent stack', async () => {

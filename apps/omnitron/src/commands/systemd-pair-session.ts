@@ -3,7 +3,7 @@ import { observeServiceFence } from '../daemon/system-guardian-cgroup.js';
 import { readProcessLifetime } from '@omnitron-dev/common/process-identity';
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { RuntimeApplicationChild, RuntimeUpdateIdentity, RuntimeUpdatePlan, RuntimeUpdateReceipt } from '../shared/dto/runtime-update.js';
 import { runtimeUpdatePlanDigest } from '../daemon/runtime-update.js';
@@ -206,6 +206,64 @@ export interface TransitionResult {
   stacks: string[];
   applications: number;
   containers: number;
+}
+
+const evidenceHash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+/** A terminal receipt is independent of SSH stdout. Bind it to the original
+ * administrator journal AND the current instance receipt. A new selection,
+ * recovery or even one extra native intent invalidates the old response. */
+export function directTerminalRecord(site: NativePairSite, task: PairTask, operator: string[], entry: RecordFile,
+  active: unknown, result: TransitionResult) {
+  const { review, hostReview, request } = task;
+  if (!review || !hash(review) || request.owner !== request.backend || request.previousBackend ||
+      entry.protocol !== 1 || !isDeepStrictEqual(entry.site, site) || entry.review !== review ||
+      entry.hostReview !== hostReview || entry.resident.revision !== request.revision ||
+      !['accepted', 'rolled-back', 'aborted'].includes(result.phase) ||
+      result.review !== review || result.hostReview !== hostReview || result.residentReview !== entry.resident.review)
+    throw Error('The operator result differs from the direct system pair journal');
+  checkResident(entry.resident, task);
+  if (nativePairDigest(entry.token, entry.resident, hostReview) !== result.nativeReview)
+    throw Error('Direct receipt does not match the administrative review');
+  const receipt = checkActiveReceipt(active, review, result.phase as RuntimeUpdateReceipt['phase']);
+  if (result.phase !== 'aborted') {
+    const expected = result.phase === 'accepted' ? entry.resident.to : entry.resident.from;
+    const live = receipt.acceptance;
+    if (!live?.ownerId || live.ownerId === receipt.plan.before.ownerId ||
+        live.owner !== expected.owner || live.guardian !== expected.guardian || live.backend !== expected.backend)
+      throw Error('Direct receipt has no acceptance by the reviewed replacement');
+  }
+  if (!receipt.plan.systemPair?.direct || receipt.plan.systemPair.nativeReview !== result.nativeReview ||
+      receipt.plan.systemPair.hostReview !== hostReview || receipt.plan.systemPair.residentReview !== result.residentReview ||
+      receipt.plan.instance !== site.home || receipt.plan.before.revision !== request.revision)
+    throw Error('Direct result does not describe the current instance');
+  return { schema: 1, operator, request, site, uid: task.uid, gid: task.gid, result,
+    nativeSha256: evidenceHash(entry), instanceSha256: evidenceHash(receipt) };
+}
+
+/** Called under lockSystemPair. Only the independent supervisor can create a
+ * record, and only after the instance helper has exited successfully. */
+export function directTerminal(site: NativePairSite, task: PairTask, operator: string[], completed?: TransitionResult) {
+  const id = task.review;
+  if (!id || !hash(id)) throw Error('Missing direct transition review');
+  const entry = pairStore().load(id);
+  if (!entry) throw Error('No prepared direct transition');
+  const file = path.join(root, 'completed-' + id + '.json');
+  if (!completed && !fs.lstatSync(file, { throwIfNoEntry: false })) return { phase: 'pending' as const };
+  const saved = completed ? undefined : readOwnedServiceBytes(file, 0, 1024 * 1024, true);
+  const result: TransitionResult = completed ?? JSON.parse(saved!.toString('utf8')).result;
+  const { from, to } = entry.resident;
+  const current = readPairReceipt({ ...site, record: to.record, from: { owner: from.owner, backend: from.guardian },
+    to: { owner: to.owner, backend: to.guardian } }, task.uid);
+  const bytes = Buffer.from(JSON.stringify(directTerminalRecord(site, task, operator, entry, current, result)));
+  if (saved) {
+    if (!saved.equals(bytes)) throw Error('The direct operator evidence changed');
+  } else {
+    fs.writeFileSync(file, bytes, { flag: 'wx', mode: 0o600, flush: true });
+    const dir = fs.openSync(root, 'r');
+    try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
+  }
+  return result;
 }
 
 export function transitionSession(binding: PairPlan, site: NativePairSite, task: PairTask, store = pairStore(),

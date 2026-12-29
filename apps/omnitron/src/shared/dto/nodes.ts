@@ -447,9 +447,9 @@ export interface FleetDeliveryRequest {
   review?: string | undefined;
 }
 
-/** Select a previously delivered host plan. Only apply and recover carry the prepared review. */
+/** Select a previously delivered host plan. Observe can only read the original, consumed direct apply. */
 export interface FleetTransitionRequest {
-  operation: 'prepare' | 'apply' | 'recover';
+  operation: 'prepare' | 'apply' | 'recover' | 'observe';
   inboxId: string;
   manifest: string;
   recipientReview: string;
@@ -470,7 +470,8 @@ export interface FleetTransitionReceipt {
 
 /** A verified rollback fulfills recover and leaves apply unsuccessful. */
 export function fleetTransitionSucceeded(operation: FleetTransitionRequest['operation'], phase: string): boolean {
-  return operation === 'prepare' && phase === 'prepared' ||
+  return operation === 'observe' && ['accepted', 'aborted', 'rolled-back', 'pending'].includes(phase) ||
+    operation === 'prepare' && phase === 'prepared' ||
     operation === 'apply' && phase === 'accepted' ||
     operation === 'recover' && phase === 'rolled-back';
 }

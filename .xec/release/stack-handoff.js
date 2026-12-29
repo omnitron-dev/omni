@@ -1,8 +1,9 @@
+import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { getExecutionSignal } from '@xec-sh/core';
 import { reverseLuaPair } from '../../apps/omnitron/src/infrastructure/gateway-lua-pair.ts';
-import { admittedDeployment, preservationFor, runningRelease, verifiedPreparation } from './stack.js';
+import { admittedDeployment, matchesLaunchProcess, matchesLaunchRelease, preservationFor, runningRelease, verifiedPreparation } from './stack.js';
 
 const hash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const identity = receipt => ({ release: receipt.release, prepared: receipt.digest });
@@ -122,6 +123,7 @@ export async function reviewSwitch(projects, profile, current, next, recovery, p
     throw Error('The return path must be the verified serving release');
   }
   return { review: plan.digest, stop: plan.stop.digest, target: identity(next), fallback: identity(fallback),
+    ...(admission.dispatch && { dispatch: admission.dispatch }),
     ...(transition && { plan }),
     ...preservationFor(plan, transition),
     ...(recovery && { recovery }) };
@@ -172,9 +174,8 @@ function completeObservation(info, launch, target) {
   if (!info.apps.length || info.apps.length !== launch.apps.length ||
       new Set(info.apps.map(app => app.name)).size !== info.apps.length ||
       !info.apps.every(app => app.generation && app.release?.launchId === app.generation &&
-        Number.isSafeInteger(app.pid) && app.pid > 0 && launch.apps.some(a => a.name === app.name && a.generation === app.generation &&
-        a.pid === app.pid) && app.release?.state === 'confirmed' && app.release.releaseId === target.release &&
-        app.release.manifestSha256 === target.manifestSha256 && app.status === 'online'))
+        launch.apps.some(a => matchesLaunchProcess(info, app, a)) &&
+        matchesLaunchRelease(app, target.release, target.manifestSha256) && app.status === 'online'))
     throw Error('The observed processes no longer match the accepted launch');
   const samples = info.health?.apps ?? [];
   return samples.length === info.apps.length && new Set(samples.map(s => s.name)).size === info.apps.length &&
@@ -372,13 +373,16 @@ export async function handoff(profile, projects, intent, save, progress, options
   const observe = (until, interrupted) => read(() => projects.getStack(scope), until, interrupted);
   const target = options.admitted ?? await read(() => pinnedSource(projects, profile, intent.target));
   if (!matches(target, intent.target)) throw Error('Deployment source changed');
+  let dispatch;
   const submit = async () => {
     signal?.throwIfAborted();
     progress({ phase: intent.returnOf ? 'rollback' : 'deploy', release: target.release, review: intent.review });
-    await projects.deployReviewedRelease({ ...scope, release: target.release, review: intent.review,
+    const request = { ...scope, release: target.release, review: intent.review,
       ...(!intent.transition && { observeRefusal: true }),
       ...(intent.transition && { infrastructure: intent.transition }),
-      ...(intent.recovery && { recovery: intent.recovery }) });
+      ...(intent.recovery && { recovery: intent.recovery }) };
+    if (dispatch) await projects.dispatchReviewedRelease({ ...request, dispatch });
+    else await projects.deployReviewedRelease(request);
   };
   let lastError, failure, refusal, submitted, deadline;
   for (let attempt = 0; ; attempt++) {
@@ -409,8 +413,10 @@ export async function handoff(profile, projects, intent, save, progress, options
     }
     // The initial caller has just obtained the complete controller admission.
     // After interruption, re-read the exact stored operation before continuing.
-    if (!options.admitted || submitted) {
-      const { plan, phase } = await read(() => admittedDeployment(projects, profile, target, intent.recovery, intent.transition), deadline);
+    let eligible = options.admitted && !options.submitted ? intent.dispatch : undefined;
+    if (!options.admitted || submitted || (options.submitted && !owned)) {
+      const { plan, phase, dispatch: next } = await read(() => admittedDeployment(projects, profile, target, intent.recovery, intent.transition), deadline);
+      if (phase === 'planned') eligible = next;
       if (intent.transition && owned &&
           info.deploymentOperation.phase === 'starting' && !['starting', 'confirmed'].includes(phase))
         throw Error('The controller did not retain its submitted start');
@@ -431,13 +437,24 @@ export async function handoff(profile, projects, intent, save, progress, options
     }
     // Re-read the branch after the final admission, immediately before the
     // first mutation. Once the stop is recorded we always finish that operation.
-    if (!owned && options.submitted) {
+    // Only a controller that fenced the *original* call can authorize
+    // continuation without a visible owner. Never infer non-submission
+    // from an empty status, elapsed time or a planned check alone.
+    const placement = createHash('sha256').update(JSON.stringify(placementIdentity(info))).digest('hex');
+    if (!owned && options.submitted && (!eligible || intent.dispatch?.protocol !== 1 ||
+        intent.dispatch.review !== intent.review || intent.placement !== placement ||
+        ![intent.dispatch.attempt, intent.dispatch.attempt + 1].includes(eligible.attempt))) {
       if (!intent.returnOf) await options.stale?.(attempt);
       throw Error('The submitted deployment is not visible. Retaining its original review');
     }
+    if (!owned && intent.dispatch && !eligible)
+      throw Error('The controller no longer admits a fenced deployment');
     if (!intent.returnOf && !owned) {
       options.verifyServing?.(info);
-      if (options.stale && await options.stale(attempt)) return { superseded: true };
+      if (options.stale && await options.stale(attempt)) {
+        if (options.submitted) throw Error('The submitted deployment is not visible and its branch changed');
+        return { superseded: true };
+      }
     }
     if (intent.returnOf && !owned) {
       const current = !options.admitted || attempt > 0 ? await observe() : info;
@@ -447,11 +464,14 @@ export async function handoff(profile, projects, intent, save, progress, options
       }
       requireReturnCause(current, intent, profile);
     }
-    // Fence an ambiguous outcome before sending. This invocation may only
-    // observe it. A later resume must first find the original controller owner.
+    // Fence the call before sending. This invocation may only observe
+    // its result. A resumed command consumes a counter under controller CAS.
     submitted = placementIdentity(info);
     signal?.throwIfAborted();
-    if (options.submitted) await options.verify();
+    if (!owned && eligible && intent.dispatch) {
+      dispatch = eligible;
+      await save({ ...intent, dispatch, placement }, intent.review);
+    } else if (options.submitted) await options.verify();
     else await save(intent, intent.review);
     try {
       await awaitReply(submit, signal, 180_000, () => Object.assign(
@@ -472,7 +492,7 @@ export async function handoff(profile, projects, intent, save, progress, options
        latest.selectedRelease?.id !== target.release || latest.selectedRelease.manifestSha256 !== target.manifestSha256))
     throw lastError ?? Error('Cannot prove a failed launch owned by this operation');
   const fallback = await read(() => pinnedSource(projects, profile, intent.fallback));
-  const { plan, phase } = await read(() => admittedDeployment(projects, profile, fallback, undefined, intent.transition));
+  const { plan, phase, dispatch: returnDispatch } = await read(() => admittedDeployment(projects, profile, fallback, undefined, intent.transition));
   if (phase !== 'planned' || (plan.recoveryOf !== intent.review && (!failure || plan.recoveryOf !== undefined)) || !matches(target, plan.rollback) ||
       plan.postWriteRecovery || !hash(plan.stop?.digest)) throw Error('No verified return from this failed launch');
   if (plan.reuseStopId !== (observed && intent.transition === 'preserve' ? observed.stopId : undefined))
@@ -491,6 +511,7 @@ export async function handoff(profile, projects, intent, save, progress, options
   // Carry the observation policy through a restart without submitting the
   // forward migration authority as part of the return request.
   const reverse = { review: plan.digest, stop: plan.stop.digest, target: intent.fallback, plan, cause,
+    ...(returnDispatch && { dispatch: returnDispatch }),
     ...(intent.recovery && { postWriteReturn: true }),
     fallback: intent.target, returnOf: intent.review, ...reverseProof };
   requireReturnCause(current, reverse, profile);

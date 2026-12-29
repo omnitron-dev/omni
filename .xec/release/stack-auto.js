@@ -280,7 +280,11 @@ export async function updateBranch(policy, services, options = {}) {
       }
       const { receipt: incumbent } = await inspect(() => verifiedPreparation(projects, profile, current.selectedRelease.id));
       const running = requireServing(current, incumbent, profile);
-      if (incumbent.commit === commit) {
+      // The Git checkout can be unchanged while the publisher moved to a new
+      // SDK. A legacy receipt without the full SDK revision cannot prove a no-op.
+      if (incumbent.commit === commit && !sha(incumbent.omniCommit))
+        throw Error('The controller could not verify the serving SDK revision. Restore the serving manifest or update the controller');
+      if (incumbent.commit === commit && incumbent.omniCommit === builder.sdk) {
         if (await head() !== commit) continue;
         return result(incumbent, running, 'current');
       }

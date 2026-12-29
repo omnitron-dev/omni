@@ -19,6 +19,7 @@ import './release-registry.test.mjs';
 import './published-release.test.js';
 import './stack-publication.test.js';
 import './stack-auto.test.js';
+import './stack-dispatch.test.js';
 import '../../.xec/host-update/cold-owner-update.test.js';
 import './release-intake.test.js';
 import './release-dispatch.test.js';

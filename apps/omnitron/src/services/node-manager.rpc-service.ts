@@ -608,7 +608,7 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
   }
 
   @Public({ auth: { roles: ADMIN_ROLES } })
-  async transitionSystemPair(data: FleetTransitionRequest): Promise<FleetTransitionReceipt> {
+  async transitionSystemPair(data: FleetTransitionRequest): Promise<FleetTransitionReceipt | { phase: 'pending' }> {
     const authority = await this.systemDeliveryAuthority('system-transition');
     const { transitionRequest, runFleetTransition } = await import('./fleet-system-transition.js');
     return runFleetTransition(transitionRequest.parse(data), authority, this.deployer());

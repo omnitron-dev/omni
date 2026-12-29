@@ -30,7 +30,9 @@ any required compatible return evidence available. One project update
 does not authorize a platform change or changes to its neighbours.
 
 For a platform, enroll the Linux x64 systemd receiver and publish a release
-before the maintenance window. The controller and the installed administrative
+before the maintenance window. The recipient needs `systemd-run` with
+`--wait`, `--collect`, `--service-type` and `--expand-environment=no`.
+The operator checks support during preparation. The controller and the installed administrative
 receiver must support direct delivery and the controller must expose
 `system-preview`. The candidate must support cold starts from installed
 releases. Keep source A and candidate C with their native receipts. Run the
@@ -76,8 +78,14 @@ new healthy generations without restarts and two stable observations.
 
 The private journal under `.release-artifacts/deployment` binds one request
 to its Fleet stage, passive inboxes and controller receipt. Rerun the original
-command after transport loss. A changed policy, missing evidence or an
-unconfirmed mutation prevents another dispatch. Keep the journal and the
+command after transport loss. On a direct application of a host plan, the
+system service manager owns the operator independently of the SSH client.
+Xec reads the controller journal and, for a pending application, requests
+an observation of that same operation under a fresh lease. It checks the
+remote result against the original review and the confirmed controller
+record. An aborted operation can release its policy only after the original
+service inventory is observed unchanged. A changed policy, missing evidence
+or an unconfirmed mutation prevents another dispatch. Keep the journal and the
 controller records for reconciliation. Never assign a new UUID to bypass
 a pending action. Unverified data recovery and incompatible migrations
 require a separate decision.
@@ -107,6 +115,18 @@ transport timeout cannot authorize a return. Loss of an observation breaks the s
 failed checks. A read failure cannot by itself trigger a rollback. A
 return requires proof of a failed launch owned by the original review and
 a verified reverse transition. An interrupted return keeps its own review.
+
+For a project with a dispatch record, resuming the same command checks
+the original placement and the controller's durable attempt number.
+The controller claims the attempt before admission and checks ownership
+again in the transaction that records the operation. A delayed earlier
+request cannot register a second stop. A registered operation resumes
+through its existing journal. When an older controller has no dispatch
+record, absence of a reply alone cannot prove that a request is safe to repeat.
+
+A matching project commit only counts as current when the serving manifest
+also proves the expected SDK revision. A pool without a main PID must have
+a matching live handle and a confirmed launch for the same generation.
 
 ## Confirm one local project
 

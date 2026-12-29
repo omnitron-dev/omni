@@ -227,6 +227,25 @@ applications, retain a nonempty container inventory and stop zero containers.
 If either direction cannot retain the infrastructure, activation stops at
 review. Xec never retries with a wider scope.
 
+An unchanged application commit is current only when the bound manifest or
+the controller's verified source also confirms the exact SDK revision in
+`builder.sdk`. A different SDK goes through normal candidate issuance. If
+an older controller cannot report the revision, retain the original qualified
+manifest on the issuer store for this check.
+
+A worker pool may lack a primary PID. Xec requires its exact handle and
+generation on the observed recipient, together with its launch receipt.
+Reused artifacts must identify the selected release through their verified
+consumer. A missing process identity cannot be replaced by a healthy status.
+
+After an incomplete launch, a running allocation can return only when its
+revision has advanced beyond the original stop, at least one application
+is absent or definitively down, and the owner accounts for every survivor.
+The controller checks the original selection, retained inventory and inverse
+startup and gateway plans again. This return requires a fresh application
+stop. Only a confirmed refusal before launch can reuse a stopped allocation.
+A lost acknowledgement from a fully running launch grants no return.
+
 When the static content changes on a direct gateway, the review binds the
 current link, the serving and staged directories, both content hashes and
 the corresponding infrastructure digests. A return must show the same

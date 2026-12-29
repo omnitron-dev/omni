@@ -180,13 +180,14 @@ export function launchConfirmation(info: IStackInfo, selection: SelectedRelease,
 }
 
 /** A missing app can be recovered only when the pinned owner accounted for every remaining process. */
-export function accountsForPartialStart(info: IStackInfo, selection: SelectedRelease, nodeKey: string): boolean {
+export function accountsForPartialStart(info: IStackInfo, selection: SelectedRelease, nodeKey: string, requireMissing = false): boolean {
   const [node] = info.placements ?? [];
   if (info.placements?.length !== 1 || node?.nodeKey !== nodeKey || !node.appsObserved || !node.apps.length) return false;
   if (node.apps.some(app => !app.expected)) return false;
   const active = node.apps.filter(({ process }) => process &&
     !(['stopped', 'errored', 'crashed'].includes(process.status) && process.pid === null &&
       !process.processes?.some(child => child.pid !== null || !['stopped', 'errored', 'crashed'].includes(child.status))));
+  if (requireMissing && active.length === node.apps.length) return false;
   if (!active.length) return true;
   if (active.some(app => app.process?.status !== 'online')) return false;
   const { runningRelease, releaseEvidence } = readStackRelease({ ...info, placements: [{ ...node, apps: active }] });

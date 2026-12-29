@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { createDaemonClient } from '../daemon/daemon-client.js';
 import { checkTransitionReply, loadTransition, readTransitionJournal, transitionRequest } from '../services/fleet-system-transition.js';
 import { fleetTransitionSucceeded } from '../shared/dto/nodes.js';
@@ -26,7 +27,20 @@ export async function fleetSystemTransition(operation: string, inboxId: string, 
     if (!(await requireDaemon(client, 'cannot verify the system transition'))) { process.exitCode = 1; return; }
     const nodes = await client.service<IOmnitronNodesService>('OmnitronNodes');
     awaitingReceipt = true;
-    const result = checkTransitionReply(input, await nodes.transitionSystemPair(request));
+    const response = await nodes.transitionSystemPair(request);
+    if (operation === 'observe') {
+      const journal = await readTransitionJournal({ operation: 'prepare', inboxId, manifest: request.manifest,
+        recipientReview: request.recipientReview, revision: request.revision });
+      const waiting = isDeepStrictEqual(response, { phase: 'pending' });
+      if (waiting && !journal.pending) await loadTransition(request);
+      if (journal.receipt?.review !== request.review || (waiting ? journal.pending !== 'apply' &&
+        !['accepted', 'rolled-back', 'aborted'].includes(journal.phase)
+        : !isDeepStrictEqual(checkTransitionReply(input, response), journal.receipt) || journal.phase !== response.phase))
+        throw Error('The observed direct apply does not match the original controller journal');
+      if (!emitJson(journal)) emitInfo(JSON.stringify(journal, null, 2));
+      return;
+    }
+    const result = checkTransitionReply(input, response);
     awaitingReceipt = false;
     const summary = `System transition ${request.operation} returned ${result.phase} · review ${result.review}`;
     if (!fleetTransitionSucceeded(request.operation, result.phase)) {

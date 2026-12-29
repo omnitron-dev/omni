@@ -11,12 +11,12 @@ import * as residentService from '../../src/commands/service-resident-pair.js';
 import * as platform from '../../src/commands/systemd-pair.js';
 import * as native from '../../src/commands/systemd-pair-driver.js';
 import * as groups from '../../src/daemon/system-guardian-cgroup.js';
-import { checkActiveReceipt, recordPairEffect, transitionSession } from '../../src/commands/systemd-pair-session.js';
+import { checkActiveReceipt, directTerminalRecord, recordPairEffect, transitionSession } from '../../src/commands/systemd-pair-session.js';
 import { parsePairPlan } from '../../src/commands/systemd-pair-plan.js';
 import { executePairTask, pairFrames, type PairTask, type NativeRequest } from '../../src/commands/systemd-pair-worker.js';
 import { pairFailureSite, systemTransitionCommand, workerProperties } from '../../src/commands/systemd-pair-transition.js';
 import { renderSystemdUnit } from '../../src/commands/service-units.js';
-import { systemPairHandoffFixture, systemPairPlanFixture, systemPairProjectFixture } from './systemd-pair-plan.fixture.js';
+import { directPairFixture, systemPairHandoffFixture, systemPairPlanFixture, systemPairProjectFixture } from './systemd-pair-plan.fixture.js';
 
 const site = { account: 'resident', home: '/srv/fixture', state: '/var/lib/fixture' };
 const token = '7'.repeat(64);
@@ -47,8 +47,9 @@ it('projects only fixed observation stages from the unconfirmed worker boundary'
     .toBe('worker system-pair-admission:360');
 });
 
-function fixture(project: boolean | 'retained' = false) {
-  const { raw, real } = project === 'retained' ? systemPairHandoffFixture() : project ? systemPairProjectFixture() : systemPairPlanFixture();
+function fixture(project: boolean | 'retained' | 'direct' = false) {
+  const { raw, real } = project === 'direct' ? directPairFixture() : project === 'retained' ? systemPairHandoffFixture()
+    : project ? systemPairProjectFixture() : systemPairPlanFixture();
   const bindings = real.systemPair!;
   const plan = parsePairPlan(raw, bindings.hostReview);
   const source = { ...raw.pair.restore, record: '8'.repeat(64) };
@@ -522,10 +523,10 @@ describe('Independent operator and instance protocol', () => {
       args: [role], nodeArgs: [], stderrLog: '/tmp/test', identity: { user: site.account, home: '/var/lib/sample' },
       environment: { OMNITRON_HOME: site.home }, ...(role === 'owner' && { restart: false, forceKill: false }) })
       .replace('[Service]\n', '[Service]\nTemporaryFileSystem=/srv:mode=0755\nBindPaths=/var/lib/fixture:/srv/fixture\n');
-    const properties = workerProperties(site, { ...plan.request, revision: 1 }, 'worker', unit);
+    const properties = workerProperties(site, plan.request, 'worker', unit);
     expect(properties).toContain('--property=BindPaths=/var/lib/fixture:/srv/fixture');
     expect(properties).toContain('--property=NoNewPrivileges=yes');
-    expect(() => workerProperties(site, { ...plan.request, revision: 1 }, 'worker', role =>
+    expect(() => workerProperties(site, plan.request, 'worker', role =>
       role === 'backend' ? unit(role).replace('/var/lib/sample', '/var/lib/other') : unit(role))).toThrow();
   });
 
@@ -540,4 +541,48 @@ describe('Independent operator and instance protocol', () => {
     await expect(read([bytes.subarray(0, -1)])).rejects.toThrow('Incomplete');
     await expect(read([Buffer.alloc(4194305)])).rejects.toThrow('Oversize');
   });
+});
+
+it.each(['accepted', 'rolled-back', 'aborted'])('ties the direct %s receipt to the exact native and instance journals', phase => {
+  const f = fixture('direct');
+  f.prepare();
+  const task = f.task('apply');
+  const entry = f.store.load(f.digest)!;
+  const session = f.open('apply');
+  const handle = f.bind(session);
+  const acceptance = { ...(phase === 'accepted' ? f.resident.to : f.resident.from), ownerId: 'next' };
+  const current = { protocol: 1, digest: f.digest, plan: f.real, phase, acceptance };
+  f.phase(phase, { acceptance });
+  handle({ method: 'result', digest: f.digest, plan: f.real, phase });
+  const result = session.result()!;
+  const check = (receipt = current, record = entry) =>
+    directTerminalRecord(site, task, ['node', 'operator', 'plan'], record, receipt, result);
+  const saved = check();
+  expect(check()).toStrictEqual(saved);
+  expect(check({ ...current, acceptance: { ...acceptance, ownerId: 'other' } })).not.toStrictEqual(saved);
+  expect(() => check(current, { ...entry, token: '1'.repeat(64) })).toThrow();
+  if (phase !== 'aborted') expect(() => check({ ...current, acceptance: { ...acceptance, owner: 'foreign' } })).toThrow();
+  expect(() => check({ ...current, phase: 'recovery-required' })).toThrow();
+  expect(() => check({ ...current, digest: '2'.repeat(64) })).toThrow();
+  expect(() => check(current, { ...entry, hostReview: '3'.repeat(64) })).toThrow();
+  expect(() => check(current, { ...entry, site: { ...site, account: 'other' } })).toThrow();
+  task.request.revision++;
+  expect(() => check()).toThrow();
+});
+
+it('reports only the explicit flock collision as pending and never permits dispatch on that signal', async () => {
+  const options = { account: site.account, instance: site.home, state: site.state, revision: '20',
+    plan: '/admin/host.json', hostReview: token, review: token };
+  const run = vi.fn().mockImplementation(() => { throw Object.assign(Error('busy'), { status: 79, signal: null }); });
+  vi.spyOn(platform, 'lockSystemPair').mockImplementation(() => {
+    platform.claimSystemPairLock(17, run);
+    throw Error('No successful acquisition expected');
+  });
+  await expect(systemTransitionCommand('observe', options)).resolves.toEqual({ phase: 'pending' });
+  expect(run).toHaveBeenCalledExactlyOnceWith(['--exclusive', '--nonblock', '--conflict-exit-code=79', '3'], 17);
+  await expect(systemTransitionCommand('apply', options)).rejects.toBeInstanceOf(platform.SystemPairBusy);
+  for (const problem of [{ status: 1 }, { status: 79, signal: 'SIGTERM' }, { status: 79, signal: null, code: 'EIO' }]) {
+    run.mockImplementationOnce(() => { throw Object.assign(Error('broken lock'), problem); });
+    await expect(systemTransitionCommand('observe', options)).rejects.toThrow('broken lock');
+  }
 });

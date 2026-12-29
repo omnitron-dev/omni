@@ -2003,8 +2003,23 @@ omnitron --json infra migrate api --stack sample/production --release "$candidat
 
 Review the consumer, selected revision, producer commits, exact compiled
 program hashes and package source changes. The returned ledgers are the
-approved input. A dry run opens no database connection. Only a completed
-stop with retained infrastructure gives this command an executable digest.
+approved input. A dry run opens no database connection.
+
+Check `release.gatewayTransition` on both the running and stopped reviews.
+It is `null` when the infrastructure and mounted artifacts match. The only
+allowed difference is one read-only gateway mount's source. For that change
+the review identifies the retained `container` and full `containerId`, the
+`binding` and payload `app`, and the selected (`from`) and candidate (`to`)
+release IDs, manifest hashes and artifact hashes. Compare `sourceSha256`
+on each side and the common `targetSha256` against the corresponding
+prepared mounts. Each is the SHA-256 of the exact UTF-8 path string without
+a trailing newline. The review omits the paths. An older controller that
+omits the field cannot confirm this comparison.
+
+Only a completed stop with retained infrastructure gives this command an
+executable digest. That digest covers the reviewed change and the original
+mount evidence. It authorizes migrations only. The gateway remains on the
+selected release (`activationAuthorized: false`).
 Verify backups and a compatible return release before applying. Repeat the
 review after the stop, then use the stopped review's exact digest.
 

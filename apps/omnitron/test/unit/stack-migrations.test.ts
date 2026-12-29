@@ -21,6 +21,7 @@ import { StackMigrations } from '../../src/project/stack-migrations.js';
 import { retainedDatabaseBinding } from '../../src/project/retained-database-backup.js';
 import * as provenance from '../../src/release/runtime-provenance.js';
 import * as installation from '../../src/release/local-installation.js';
+import { bindArtifactVolumes } from '../../src/release/artifact-volumes.js';
 import * as releases from '../../src/release/load.js';
 import { targetRuntime } from '../../src/release/target-runtime.js';
 import { assertMigrationRuntime } from '../../src/project/release-migration.js';
@@ -269,7 +270,7 @@ function candidateLedger(app: string, program = 'dist/database/config.js'): Rele
 }
 const candidateScope = { ...scope, app: 'api', release: 'candidate', ledgers: [candidateLedger('api')] };
 const workerTarget = targetRuntime();
-async function candidateFixture(mode: 'single' | 'two-databases' | 'two-programs' = 'single') {
+async function candidateFixture(mode: 'single' | 'two-databases' | 'two-programs' = 'single', withGateway = false) {
   const f = await fixture(), manager = new StackInfrastructureManager(createNullLogger());
   const owner = await f.internals.orchestrator.getExecutionOwnerRuntime();
   const target = await workerTarget;
@@ -277,6 +278,12 @@ async function candidateFixture(mode: 'single' | 'two-databases' | 'two-programs
   f.internals.infraManager = manager;
   const stack = f.config.stacks.dev;
   Object.assign(stack.infrastructure.postgres, { port: 25432, user: 'fixture-user', password: 'fixture-password' });
+  if (withGateway) {
+    f.config.apps.push({ name: 'site', enabled: false, cwd: 'apps/site' });
+    stack.infrastructure.services = { gateway: { type: 'daemon', ports: {}, env: {}, docker: { image: 'example.invalid/gateway:1' } } };
+    stack.infrastructure.artifactVolumes = { web: { service: 'gateway', app: 'site', directory: 'dist/public', target: '/var/www' } };
+    f.observation.containers.push({ name: 'example-dev-gateway', id: 'a'.repeat(64), fingerprint: 'b'.repeat(64) });
+  }
   const apps = mode === 'two-databases' ? ['api', 'audit'] : ['api'];
   const databases = stack.infrastructure.postgres.databases;
   const declarations: Array<{ app: string; config: string; releaseConfig: string }> = [databases.api.migrate];
@@ -303,9 +310,18 @@ async function candidateFixture(mode: 'single' | 'two-databases' | 'two-programs
       artifacts: apps.map(app => ({ app, version: '1', bytes: 1, sha256: sha('archive-' + id + '-' + app), packageSource: {
         directory: 'apps/' + app, manifestBlob: 'a'.repeat(40), migrations: { ...migrations }, migrationPrograms,
       } })), gates: [], builtWith: { omnitron: 'fixture', packages: [] }, builtAt: '', builtBy: 'fixture' };
+    if (withGateway) manifest.artifacts.push({ app: 'site', version: '1', bytes: 1, sha256: sha('site-' + id),
+      packageSource: { directory: 'apps/site', manifestBlob: 'b'.repeat(40), migrations: {}, migrationPrograms: [] } });
     const manifestSha256 = sha(JSON.stringify(manifest));
+    const payloads = new Map<string, string>();
     const entries = [];
     for (const { app, sha256 } of manifest.artifacts) {
+      if (app === 'site') {
+        const installed = path.join(f.root, '.installed', manifestSha256, sha256 + '-' + sha('site-binding'));
+        await fs.mkdir(path.join(installed, 'dist/public'), { recursive: true });
+        payloads.set(app, installed);
+        continue;
+      }
       const cwd = path.join(f.root, 'installed-' + id, app);
       await fs.cp(f.cwd, cwd, { recursive: true });
       const bootstrap = path.join(cwd, 'src/bootstrap.ts');
@@ -323,7 +339,7 @@ async function candidateFixture(mode: 'single' | 'two-databases' | 'two-programs
       entries.push({ name: app, cwd, bootstrap, releaseRoot: cwd });
     }
     const cwd = entries[0]!.cwd;
-    return { cwd, script: path.join(cwd, migrationPrograms[0]!.release), entries,
+    return { cwd, script: path.join(cwd, migrationPrograms[0]!.release), entries, payloads,
       release: { id, manifestSha256, root: path.join(f.root, id), manifest, files: [], staticsDir: null } };
   }
   const history: Record<string, string> = { 'src/database/migrations/001.ts': sha('first') };
@@ -341,11 +357,12 @@ async function candidateFixture(mode: 'single' | 'two-databases' | 'two-programs
   f.internals.releaseStore = async () => f.root;
   f.internals.admitRelease = vi.fn(async (_project: string, _stack: string, _definition: unknown, _config: unknown, id: string) => lookup(id).release);
   vi.spyOn(releases, 'loadRelease').mockImplementation(async id => lookup(id).release);
-  vi.spyOn(installation, 'inspectLocalReleasePayloads').mockResolvedValue(new Map());
+  vi.spyOn(installation, 'inspectLocalReleasePayloads').mockImplementation(async release => lookup(release.id).payloads);
   const installed = vi.spyOn(installation, 'inspectLocalReleaseInstallation').mockImplementation(async (release, _stack, requested) =>
     lookup(release.id).entries.filter(entry => requested.some(item => item.name === entry.name)));
   const definitions = f.internals.preservationDefinitions(scope.project, scope.stack, selected.entries);
-  const definition = await manager.planStackDefinition(scope.project, scope.stack, stack, stack.infrastructure, definitions, f.root);
+  const retained = await bindArtifactVolumes(stack.infrastructure, selected.payloads);
+  const definition = await manager.planStackDefinition(scope.project, scope.stack, stack, retained!, definitions, f.root);
   const stopKey = 'stack:example/dev:last-stop', stop = f.store.kvGetSync<{ id: string }>(stopKey)!;
   const binding = retainedDatabaseBinding(scope, stop.id, f.execution.revision, f.internals.registry.get(scope.project), definition, f.observation.containers);
   expect(binding?.names).toEqual(apps);
@@ -358,7 +375,7 @@ it('checks the prepared candidate migration online without issuing an executable
   f.execution.phase = 'running'; f.app.status = 'online';
   const before = recoveryState.token();
   const online = await f.service.reviewStackMigrations(candidateScope);
-  expect(online).toMatchObject({ stopped: false, digest: null, release: { id: 'candidate', selected: { id: 'selected' } },
+  expect(online).toMatchObject({ stopped: false, digest: null, release: { id: 'candidate', selected: { id: 'selected' }, gatewayTransition: null },
     targets: [{ app: 'api', mode: 'config', program: 'dist/database/config.js' }] });
   expect(f.internals.admitRelease).toHaveBeenCalledWith(scope.project, scope.stack, expect.anything(), f.config, 'candidate', 'check');
   expect(f.installed.mock.calls.every(call => call[3]?.prepare === false)).toBe(true);
@@ -430,6 +447,45 @@ it('binds the prepared candidate migration digest to the executed and pending le
     await expect(f.service.migrateStack(input)).rejects.toThrow(/review changed/);
     expect(f.service.getStackMigration(input)).toBeNull();
   }
+  expect(sql).not.toHaveBeenCalled(); expect(readiness).not.toHaveBeenCalled();
+});
+it('reviews a single gateway mount across two config ledgers without selecting, exposing paths or authorizing a switch', async () => {
+  const f = await candidateFixture('two-programs', true);
+  const secondary = { ...candidateLedger('api', 'dist/database/secondary.js'), pending: [] };
+  const request = { ...candidateScope, ledgers: [...candidateScope.ledgers, secondary] };
+  const sha = (value: string) => createHash('sha256').update(value).digest('hex');
+  const side = ({ release, payloads }: typeof f.selected) => ({
+    releaseId: release.id, manifestSha256: release.manifestSha256, artifactSha256: sha('site-' + release.id),
+    sourceSha256: sha(path.join(payloads.get('site')!, 'dist/public')),
+  });
+  const change = { binding: 'web', app: 'site', readonly: true, container: 'example-dev-gateway',
+    containerId: 'a'.repeat(64), targetSha256: sha('/var/www'), from: side(f.selected), to: side(f.candidate), activationAuthorized: false };
+  f.execution.phase = 'running'; f.app.status = 'online';
+  const review = () => f.service.reviewStackMigrations(request);
+  const online = await review();
+  expect(online).toMatchObject({ digest: null, stopped: false, release: { ledgers: request.ledgers, gatewayTransition: change } });
+  expect(JSON.stringify(online)).not.toMatch(/\.installed|\/var\/www|private-fixture|fixture-password/);
+  const [database, gateway] = f.observation.containers;
+  for (const containers of [[database], [database, gateway, gateway], [database, { ...gateway, id: 'short' }],
+    [database, { ...gateway, id: database!.id }]]) {
+    preserved.mockResolvedValueOnce({ ...f.observation, containers, scope });
+    await expect(review()).rejects.toThrow('gateway container is not uniquely verified');
+  }
+  f.execution.phase = 'stopped'; f.app.status = 'stopped';
+  const stopped = await review();
+  expect(stopped.release?.gatewayTransition).toEqual(change);
+  expect(stopped.digest).toMatch(/^[a-f0-9]{64}$/);
+  // A different physical installation of identical bytes invalidates the approved digest.
+  const replacement = f.candidate.payloads.get('site')!.slice(0, -64) + sha('other-binding');
+  await fs.mkdir(path.join(replacement, 'dist/public'), { recursive: true });
+  f.candidate.payloads.set('site', replacement);
+  const replaced = await review();
+  expect(replaced.release?.gatewayTransition).toEqual({ ...change, to: side(f.candidate) });
+  expect(replaced.digest).not.toEqual(stopped.digest);
+  const input = { ...request, review: stopped.digest!, operationId: randomUUID() };
+  await expect(f.service.migrateStack(input)).rejects.toThrow(/review changed/);
+  expect(f.service.getStackMigration(input)).toBeNull();
+  expect(f.selection.read()).toEqual(f.prior);
   expect(sql).not.toHaveBeenCalled(); expect(readiness).not.toHaveBeenCalled();
 });
 it('keeps two prepared candidate migration ledgers for the same application and database distinct by program', async () => {

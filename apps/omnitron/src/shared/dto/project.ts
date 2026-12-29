@@ -1168,6 +1168,24 @@ export interface ReleaseMigrationProgram {
   sourceHistorySha256: string;
   addedFiles: Array<{ path: string; sha256: string }>;
 }
+/** Path hashes identify the owner's verified mounts without publishing host paths. */
+export interface MigrationGatewayTransition {
+  container: string;
+  containerId: string;
+  binding: string;
+  app: string;
+  readonly: true;
+  targetSha256: string;
+  from: MigrationGatewaySource;
+  to: MigrationGatewaySource;
+  activationAuthorized: false;
+}
+interface MigrationGatewaySource {
+  releaseId: string;
+  manifestSha256: string;
+  artifactSha256: string;
+  sourceSha256: string;
+}
 /** Resolved credentials stay inside the controller. No infrastructure effects
  * or application start are authorized by a migration review. */
 export interface StackMigrationReview {
@@ -1179,6 +1197,8 @@ export interface StackMigrationReview {
   release?: SelectedRelease & {
     commit: string;
     selected: SelectedRelease & { revision: number };
+    /** Null only when both definitions and all prepared mounts match. */
+    gatewayTransition: MigrationGatewayTransition | null;
     programs: ReleaseMigrationProgram[];
     ledgers: ReleaseMigrationLedger[];
   };

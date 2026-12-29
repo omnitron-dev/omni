@@ -1,13 +1,14 @@
 import { createHash } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import type { IEcosystemConfig } from '../config/types.js';
+import type { reviewArtifactVolumeTransition } from '../infrastructure/artifact-volume-transition.js';
 import type { LoadedRelease } from '../release/load.js';
 import { changedImportedMigrations, changedReleasedMigrations } from '../release/migrations.js';
 import { artifactReleaseContexts } from '../release/origin.js';
 import { sha256File } from '../release/portable-archive.js';
 import { assertReleaseTarget, targetRuntime, type TargetRuntime } from '../release/target-runtime.js';
 import type { LocalMigrationPlan } from '../services/migration-execution.js';
-import type { ReleaseMigrationProgram } from '../shared/dto/project.js';
+import type { ExistingInfrastructureReview, MigrationGatewayTransition, PreparedArtifactVolume, ReleaseMigrationProgram } from '../shared/dto/project.js';
 
 let local: { identity: string; runtime: TargetRuntime } | undefined;
 async function executableIdentity() {
@@ -39,6 +40,23 @@ export function incumbentMigrationConfig(config: IEcosystemConfig, current: Load
       throw Error('The selected and proposed releases must retain the same application owners');
     return origin ? { ...entry, releaseFrom: origin } : entry;
   }) };
+}
+
+/** Project only the already compared mount and the current native observation.
+ * The candidate is installed, but has no running gateway of its own. */
+export function migrationGatewayTransition(volume: ReturnType<typeof reviewArtifactVolumeTransition>,
+  containers: ExistingInfrastructureReview['containers']): MigrationGatewayTransition {
+  const { container, from, to } = volume;
+  const observed = containers.filter(item => item.name === container);
+  const id = observed[0]?.id;
+  if (observed.length !== 1 || typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id) ||
+      containers.some(item => item.name !== container && item.id === id))
+    throw Error('The retained gateway container is not uniquely verified');
+  const hash = (value: string) => createHash('sha256').update(value).digest('hex');
+  const source = (mount: PreparedArtifactVolume) => ({ releaseId: mount.releaseId, manifestSha256: mount.manifestSha256,
+    artifactSha256: mount.artifactSha256, sourceSha256: hash(mount.source) });
+  return { container, containerId: id, binding: from.binding, app: from.app, readonly: true,
+    targetSha256: hash(from.target), from: source(from), to: source(to), activationAuthorized: false };
 }
 
 /** Compare against the selected manifest even when the stopped stack has no

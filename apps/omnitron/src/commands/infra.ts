@@ -638,6 +638,22 @@ async function readMigrationLedgers(file: string, app?: string) {
   } finally { await handle.close(); }
 }
 
+type ReviewedCandidate = NonNullable<StackMigrationReview['release']>;
+
+function confirmedGatewayTransition(candidate: ReviewedCandidate) {
+  const change = candidate.gatewayTransition;
+  if (change === null) return true;
+  const name = (value: unknown) => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(value) && !value.includes('..');
+  // Reject a partial reply or an accidental disclosure of the physical paths.
+  const source = (mount: NonNullable<typeof change>['from'], release: Pick<ReviewedCandidate, 'id' | 'manifestSha256'>) =>
+    mount?.releaseId === release.id && mount.manifestSha256 === release.manifestSha256 &&
+    migrationDigest(mount.artifactSha256) && migrationDigest(mount.sourceSha256) && Object.keys(mount).length === 4;
+  return change?.activationAuthorized === false && change.readonly === true &&
+    name(change.container) && name(change.binding) && name(change.app) && migrationDigest(change.containerId) &&
+    migrationDigest(change.targetSha256) && source(change.from, candidate.selected) && source(change.to, candidate) &&
+    change.from.sourceSha256 !== change.to.sourceSha256 && Object.keys(change).length === 9;
+}
+
 function confirmReleaseReview(review: StackMigrationReview, request: ReleaseMigrationSelection) {
   const candidate = review?.release, selected = candidate?.selected;
   if (candidate?.id !== request.release || review.protocol !== 1 || review.project !== request.project ||
@@ -646,6 +662,7 @@ function confirmReleaseReview(review: StackMigrationReview, request: ReleaseMigr
       !selected || !isReleaseId(selected.id) || selected.id === candidate.id ||
       !migrationDigest(selected.manifestSha256) || selected.manifestSha256 === candidate.manifestSha256 ||
       !Number.isSafeInteger(selected.revision) || selected.revision < 1 ||
+      !confirmedGatewayTransition(candidate) ||
       typeof review.stopped !== 'boolean' || (review.stopped ? !migrationDigest(review.digest) : review.digest !== null) ||
       !isDeepStrictEqual(candidate.ledgers, request.ledgers) || !Array.isArray(candidate.programs) ||
       !Array.isArray(review.targets) || review.targets.length !== request.ledgers.length || candidate.programs.length !== review.targets.length)

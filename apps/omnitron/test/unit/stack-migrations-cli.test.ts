@@ -54,7 +54,7 @@ const owner = { app: 'api', service: 'postgres', database: 'main', program: 'dis
 const ledgers = [{ ...owner, executed: [{ name: '001-bootstrap', checksum: 'first' }], pending: [{ name: '002-update', checksum: 'second' }] }];
 const program = { ...owner, producerRelease: 'producer', producerCommit: '1'.repeat(40),
   programSha256: '2'.repeat(64), sourceHistorySha256: '3'.repeat(64), addedFiles: [{ path: 'migrations/002.ts', sha256: '4'.repeat(64) }] };
-const release = { id: 'candidate-B', manifestSha256: 'b'.repeat(64), commit: 'c'.repeat(40), ledgers, programs: [program],
+const release = { id: 'candidate-B', manifestSha256: 'b'.repeat(64), commit: 'c'.repeat(40), ledgers, programs: [program], gatewayTransition: null,
   selected: { id: 'serving-A', manifestSha256: 'a'.repeat(64), revision: 3 } };
 const candidate = { project: 'example', stack: 'local-preview', app: 'api', release: release.id, ledgers };
 const review = 'd'.repeat(64);
@@ -128,6 +128,33 @@ it('rejects wrong, missing or incomplete release evidence before reporting a dry
   service.mockResolvedValue({ reviewReleaseMigrations: async () => online });
   await infraMigrateCommand('api', options);
   expect(fixture.json).toHaveBeenCalledExactlyOnceWith(online);
+});
+
+it('checks the retained gateway and both release identities before publishing a read-only mount review', async () => {
+  const options = { stack: 'example/local-preview', release: candidate.release, ledger, dryRun: true };
+  const from = { releaseId: release.selected.id, manifestSha256: release.selected.manifestSha256,
+    artifactSha256: '3'.repeat(64), sourceSha256: '4'.repeat(64) };
+  // Reuse of the exact same web archive is valid under a different manifest.
+  const to = { releaseId: release.id, manifestSha256: release.manifestSha256,
+    artifactSha256: from.artifactSha256, sourceSha256: '5'.repeat(64) };
+  const transition = { binding: 'web', app: 'site', readonly: true, container: 'imported-dev-gateway',
+    containerId: '6'.repeat(64), targetSha256: '7'.repeat(64), from, to, activationAuthorized: false };
+  const report = (gatewayTransition: unknown) => ({ protocol: 1, ...candidate, release: { ...release, gatewayTransition },
+    stopped: true, digest: review, targets: [target] });
+  for (const invalid of [undefined, {}, ...[
+    { binding: '../web' }, { app: '' }, { container: null }, { containerId: 'abcdef' }, { readonly: false },
+    { activationAuthorized: true }, { targetSha256: '/var/www' }, { source: '/private/site' }, { from: to, to: from },
+    { from: undefined }, { from: { ...from, manifestSha256: to.manifestSha256 } }, { from: { ...from, artifactSha256: null } },
+    { to: { ...to, releaseId: from.releaseId } }, { to: { ...to, sourceSha256: from.sourceSha256 } },
+    { to: { ...to, source: '/private/site' } }, { to: { ...to, sourceSha256: 'short' } },
+  ].map(delta => ({ ...transition, ...delta }))]) {
+    service.mockResolvedValue({ reviewReleaseMigrations: async () => report(invalid) });
+    await expect(infraMigrateCommand('api', options)).rejects.toThrow('did not confirm');
+  }
+  expect(fixture.json).not.toHaveBeenCalled();
+  service.mockResolvedValue({ reviewReleaseMigrations: async () => report(transition) });
+  await infraMigrateCommand('api', options);
+  expect(fixture.json).toHaveBeenCalledExactlyOnceWith(report(transition));
 });
 
 it('requires the exact operation, review, release and physical stack claims without reissuing an execution', async () => {

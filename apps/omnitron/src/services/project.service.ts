@@ -45,7 +45,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { NodeStackStop, provisionedInventory, stackDefinitionFingerprint, type NodeStackStopExecution, type NodeStackStopRequest, type NodeStackStopPlan, type NodeStackStopInventory, type NodeStackStopReceipt } from '../project/node-stack-stop.js';
 import { coldGatewayDefinition, retainedGatewayDigest, stackStopReview, type StopReviewTarget } from '../project/stack-stop-review.js';
 import { retainedDatabaseBinding } from '../project/retained-database-backup.js';
-import { assertMigrationRuntime, incumbentMigrationConfig, verifyReleaseMigrationPrograms } from '../project/release-migration.js';
+import { assertMigrationRuntime, incumbentMigrationConfig, migrationGatewayTransition, verifyReleaseMigrationPrograms } from '../project/release-migration.js';
 import { validateReleaseLedgers } from '../project/release-ledger.js';
 import { reviewArtifactVolumeTransition, sameInfrastructureDefinition } from '../infrastructure/artifact-volume-transition.js';
 import type { StopPermit, StopRecipient } from '../cluster/stop-authority.js';
@@ -8983,7 +8983,7 @@ export class ProjectService extends EventEmitter {
       const next = await this.admitRelease(scope.project, scope.stack, stack, config, scope.release, 'check');
       if (next.id !== scope.release || next.manifest.id !== scope.release || !/^[a-f0-9]{64}$/.test(next.manifestSha256))
         throw Error('Unexpected candidate migration release');
-      transition = { current, next, review: { id: next.id, manifestSha256: next.manifestSha256, commit: next.manifest.project.commit, programs: [], ledgers,
+      transition = { current, next, review: { id: next.id, manifestSha256: next.manifestSha256, commit: next.manifest.project.commit, programs: [], ledgers, gatewayTransition: null,
         selected: { id: current.id, manifestSha256: current.manifestSha256, revision: selection.revision } } };
     }
     const { entries, installation } = await this.inspectLaunch(scope.project, scope.stack, stack,
@@ -9003,7 +9003,7 @@ export class ProjectService extends EventEmitter {
     const programs = candidate?.entries ?? entries;
     const programDefinitions = candidate ? this.preservationDefinitions(scope.project, scope.stack, programs) : definitions;
     let volume;
-    if (candidate) {
+    if (candidate && transition) {
       if (!installation || !isDeepStrictEqual(entries.map(e => e.name), programs.map(e => e.name)))
         throw Error('A candidate migration cannot change the selected application set');
       const proposed = mergeInferredInfrastructure(buildInfraFromRequirements(requirementsFromDefinitions(programDefinitions)),
@@ -9012,6 +9012,7 @@ export class ProjectService extends EventEmitter {
       if (!sameInfrastructureDefinition(bindings.definition, nextDefinition)) {
         volume = reviewArtifactVolumeTransition(bindings.definition, nextDefinition,
           installation.preparedArtifactVolumes, candidate.preparedArtifactVolumes);
+        transition.review.gatewayTransition = migrationGatewayTransition(volume, bindings.review.containers);
       } else if (!isDeepStrictEqual(installation.preparedArtifactVolumes, candidate.preparedArtifactVolumes)) {
         throw Error('The declared artifact volumes do not match retained infrastructure');
       }

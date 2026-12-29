@@ -1,8 +1,9 @@
 {
   // Explicit resolution keeps the runtime lock independent of workspace versions
   // and devDependencies. Build Titan and the sibling dist modules before testing.
+  // --no-config also skips the workspace .npmrc, so set the registry in Deno's task shell.
   "tasks": {
-    "test": "deno test --frozen --no-config --import-map=test/runtime/import-map.json --lock=deno.lock --node-modules-dir=none --no-check --allow-read --allow-env --allow-sys test/runtime/deno-all.test.ts",
+    "test": "NPM_CONFIG_REGISTRY=https://registry.omnitron.dev/ deno test --frozen --no-config --import-map=test/runtime/import-map.json --lock=deno.lock --node-modules-dir=none --no-check --allow-read --allow-env --allow-sys test/runtime/deno-all.test.ts",
     "test:unstable": "deno task test --unstable-sloppy-imports"
   }
 }

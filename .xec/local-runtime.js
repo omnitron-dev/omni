@@ -184,26 +184,25 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
       const env = { ...process.env, OMNITRON_HOME: path.join(stage, 'home'), TZ: 'UTC',
         PATH: path.dirname(process.execPath) + path.delimiter + process.env.PATH,
         TURBO_CACHE_DIR: process.env.TURBO_CACHE_DIR || path.join(base, 'turbo') };
-      // Strip transient parent invocation IDs before both installation and keying.
-      for (const name of Object.keys(env)) if (/_(?:TOOL_CALL|SESSION)_ID$/.test(name)) delete env[name];
-      const command = (cwd, exe, args, execution = signal, timeoutMs = workspaceOperationMs) =>
-        run(cwd, exe, args, { env, envMode: 'replace', timeoutMs, signal: execution });
+      const command = (cwd, exe, args, execution = signal, childEnv = env, timeoutMs = workspaceOperationMs) =>
+        run(cwd, exe, args, { env: childEnv, envMode: 'replace', timeoutMs, signal: execution });
       progress('Preparing local runtime ' + revision);
       await command(source, 'git', ['init', '--quiet']);
       await command(source, 'git', ['fetch', '--quiet', '--no-tags', '--depth=1', '--', root, revision]);
       await command(source, 'git', ['checkout', '--quiet', '--detach', revision]);
-      await withLocalDependencies({ base, stage, env, command, signal, progress }, async checkout => {
+      await withLocalDependencies({ base, stage, env, command, signal, progress }, async (checkout, buildEnv) => {
+        const execute = (exe, args, execution, timeout) => command(checkout, exe, args, execution, buildEnv, timeout);
         const phase = (name, exe, args) => runBuildPhase(base, name, signal, execution =>
-          command(checkout, exe, args, execution, name === 'seal' ? sealMs : workspaceOperationMs));
-        await command(checkout, process.execPath, ['--input-type=module', '--eval',
+          execute(exe, args, execution, name === 'seal' ? sealMs : workspaceOperationMs));
+        await execute(process.execPath, ['--input-type=module', '--eval',
           "import { assertBuildDependencies } from './.xec/release-policy.mjs'; await assertBuildDependencies(process.cwd());"]);
         progress('Building backend, Console and their dependencies');
         await phase('build', 'pnpm', ['exec', 'turbo', 'run', 'build',
           '--filter=@omnitron-dev/omnitron', '--filter=@omnitron/console']);
         // Turbo can correctly reuse identical output across source commits. Bind both public entry points to this checkout.
         for (const outputDir of ['apps/omnitron/dist', 'apps/omnitron/webapp/dist'])
-          await command(checkout, process.execPath, ['apps/omnitron/scripts/stamp-build.mjs', outputDir]);
-        if ((await command(checkout, 'git', ['status', '--porcelain'])).trim()) throw Error('Local build changed its source checkout');
+          await execute(process.execPath, ['apps/omnitron/scripts/stamp-build.mjs', outputDir]);
+        if ((await execute('git', ['status', '--porcelain'])).trim()) throw Error('Local build changed its source checkout');
         progress('Sealing native runtime');
         await phase('seal', process.execPath, ['apps/omnitron/scripts/freeze-backend.mjs', 'apps/omnitron', output]);
       });

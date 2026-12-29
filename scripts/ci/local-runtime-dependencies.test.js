@@ -24,7 +24,7 @@ async function fixture(t) {
     'pnpm-lock.yaml': "lockfileVersion: '9.0'\n", 'apps/cli/package.json': '{"name":"cli"}', 'patches/fix.patch': 'a' };
   const events = [];
   const modules = path.join(base, '.runtime-dependencies-v1', '0');
-  const options = { installs: 0, files, env, tool, pkg, modules, events };
+  const options = { installs: 0, files, env, tool, pkg, modules, events, probes: [], installers: [] };
   options.prepare = async (build = async () => {}, signal = new AbortController().signal) => {
     const stage = path.join(base, randomUUID());
     const source = path.join(stage, 'source');
@@ -33,15 +33,21 @@ async function fixture(t) {
       await fs.writeFile(path.join(source, name), bytes);
     }
     await fs.writeFile(path.join(source, 'revision.txt'), stage);
-    const command = async (cwd, exe, args) => {
+    const command = async (cwd, exe, args, _signal, childEnv) => {
       if (exe === 'git') {
         assert.equal(args[0], 'ls-files');
         return Object.keys(files).join('\0') + '\0';
       }
       assert.equal(exe, 'pnpm');
-      if (args[0] === '--version') return '12.16.1';
+      if (args[0] === '--version') {
+        options.probes.push({ ...childEnv });
+        await options.duringProbe?.(cwd);
+        return '12.16.1';
+      }
       assert.deepEqual(args, ['install', '--frozen-lockfile']);
+      options.installers.push({ ...childEnv });
       options.installs++;
+      await options.duringInstall?.(cwd);
       const graph = path.join(cwd, 'node_modules');
       await missing(graph);
       await fs.mkdir(graph);
@@ -148,6 +154,64 @@ test('any lockfile, manifest, policy, patch, tool, environment or config change 
   assert.equal(f.installs, Object.keys(f.files).length + 4);
 });
 
+test('operator sessions share a frozen graph only when pnpm receives the same effective inputs', supported, async t => {
+  const f = await fixture(t);
+  const transient = ['CODEX_TOOL_CALL_ID', 'CODEX_THREAD_ID', 'TERM_SESSION_ID', 'SSH_CONNECTION', 'OLDPWD', 'SHLVL', '_'];
+  const preserved = ['APP_SESSION_ID', 'APP_TOOL_CALL_ID', 'NPM_TOKEN', 'pnpm_config_store_dir', 'SSH_AUTH_SOCK', 'CC', 'CFLAGS', 'NODE_OPTIONS'];
+  for (const key of preserved) f.env[key] = 'fixture-private-input';
+  f.env.NPM_CONFIG_USERCONFIG = path.join(f.env.HOME, 'userconfig');
+  f.env.pnpm_config_globalconfig = path.join(f.env.HOME, 'globalconfig');
+  for (const session of ['first', 'second']) {
+    for (const key of transient) f.env[key] = session;
+    await f.prepare();
+    // Enumeration order of the launcher's settings can change across invocations.
+    const file = f.env.NPM_CONFIG_USERCONFIG;
+    delete f.env.NPM_CONFIG_USERCONFIG;
+    f.env.NPM_CONFIG_USERCONFIG = file;
+  }
+  assert.equal(f.installs, 1);
+  assert.deepEqual(f.probes, [f.installers[0], f.installers[0]]);
+  for (const key of transient) assert.equal(Object.hasOwn(f.installers[0], key), false);
+  for (const key of preserved) {
+    assert.equal(f.installers[0][key], 'fixture-private-input');
+    f.env[key] += '-changed';
+    await f.prepare();
+    assert.deepEqual(f.installers.at(-1), f.probes.at(-1));
+  }
+  assert.equal(f.installs, preserved.length + 1);
+  const receipt = await fs.readFile(path.dirname(f.modules) + '.json', 'utf8');
+  assert.doesNotMatch(receipt + f.events.join('\n'), /fixture-private-input|NPM_TOKEN|APP_SESSION_ID/);
+});
+
+test('interpolations and external pnpm hooks prevent silently reusing a different configuration', supported, async t => {
+  const f = await fixture(t);
+  f.files['.npmrc'] = 'store-dir=${OLDPWD}/store\n';
+  const config = path.join(f.env.HOME, '.config/pnpm');
+  await fs.mkdir(config, { recursive: true });
+  await fs.writeFile(path.join(config, 'auth.ini'), '//mirror.invalid/:_authToken=${TERM_SESSION_ID:-fallback}\n');
+  f.env.OLDPWD = 'directory-one';
+  f.env.TERM_SESSION_ID = 'token-one';
+  await f.prepare();
+  assert.equal(f.installers[0].OLDPWD, 'directory-one');
+  assert.equal(f.installers[0].TERM_SESSION_ID, 'token-one');
+  f.env.OLDPWD = 'directory-two';
+  await f.prepare();
+  f.env.TERM_SESSION_ID = 'token-two';
+  await f.prepare();
+  await f.prepare();
+  assert.equal(f.installs, 3);
+  await fs.appendFile(path.join(config, 'auth.ini'), '# change\n');
+  await f.prepare();
+  assert.equal(f.installs, 4);
+  await fs.writeFile(path.join(config, 'config.yaml'), 'globalPnpmfile: /external/hook.cjs\n');
+  await f.prepare(); await f.prepare();
+  await fs.unlink(path.join(config, 'config.yaml'));
+  f.env.npm_config_global_pnpmfile = '/external/other.cjs';
+  await f.prepare(); await f.prepare();
+  assert.equal(f.installs, 8);
+  assert.equal(f.installers.at(-1).npm_config_global_pnpmfile, '/external/other.cjs');
+});
+
 test('an install hook or file dependency cannot authorize a hit', supported, async t => {
   const f = await fixture(t);
   f.files['package.json'] = json({ ...f.pkg, scripts: { prepare: 'generate' } });
@@ -159,6 +223,22 @@ test('an install hook or file dependency cannot authorize a hit', supported, asy
   f.files['pnpm-lock.yaml'] += "  dependency: 'file:../shared'\n";
   await f.prepare(); await f.prepare();
   assert.equal(f.installs, 6);
+});
+
+test('changing an input during a probe or install prevents build and publication', supported, async t => {
+  const f = await fixture(t);
+  const changed = /Locked dependency inputs changed during preparation/;
+  const unexpected = () => assert.fail('must not build from an obsolete input snapshot');
+  f.duringInstall = () => fs.writeFile(path.join(f.env.HOME, '.npmrc'), 'offline=true');
+  await assert.rejects(f.prepare(unexpected), changed);
+  delete f.duringInstall;
+  await f.prepare();
+  f.duringProbe = cwd => fs.appendFile(path.join(cwd, 'patches/fix.patch'), 'changed');
+  await assert.rejects(f.prepare(unexpected), changed);
+  delete f.duringProbe;
+  await f.prepare();
+  await f.prepare();
+  assert.equal(f.installs, 3);
 });
 
 test('mutated content, modes, unexpected files, and external links are retired before any build', supported, async t => {
@@ -210,18 +290,27 @@ test('a replaced slot cannot move someone else’s directory to the cleanup queu
 test('local-runtime performs one real offline frozen install and two separate source checks and seals', supported, async t => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'local-runtime-producer-')));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const inherited = process.env;
+  process.env = { ...inherited, HOME: root, XDG_CONFIG_HOME: path.join(root, 'config'),
+    pnpm_config_offline: 'true', pnpm_config_store_dir: path.join(root, 'store') };
+  t.after(() => { process.env = inherited; });
   const cache = path.join(root, 'cache');
   const repo = path.join(root, 'repo');
   await fs.mkdir(path.join(repo, 'packages/lib'), { recursive: true });
-  const version = await releaseCommand(process.cwd(), 'pnpm', ['--version']);
-  await fs.writeFile(path.join(repo, 'package.json'), json({ name: 'local', private: true, packageManager: 'pnpm@' + version,
+  const { packageManager } = JSON.parse(await fs.readFile(new URL('../../package.json', import.meta.url)));
+  await fs.writeFile(path.join(repo, 'package.json'), json({ name: 'local', private: true, packageManager,
     dependencies: { example: 'workspace:*' } }));
   await fs.writeFile(path.join(repo, 'pnpm-workspace.yaml'),
     'nodeLinker: hoisted\nverifyDepsBeforeRun: error\npackages:\n  - packages/*\n');
   await fs.writeFile(path.join(repo, '.gitignore'), 'node_modules/\n');
   await fs.writeFile(path.join(repo, 'packages/lib/package.json'), json({ name: 'example', version: '1.0.0', main: 'index.js' }));
-  const env = { ...process.env, pnpm_config_offline: 'true', pnpm_config_store_dir: path.join(root, 'store') };
-  await releaseCommand(repo, 'pnpm', ['install', '--lockfile-only', '--offline'], { env });
+  // Pin the manager even on a fresh machine with no registry metadata.
+  const lock = await fs.readFile(new URL('../../pnpm-lock.yaml', import.meta.url), 'utf8');
+  const [manager, dependencies] = lock.replaceAll('\r\n', '\n').split('\n---\n');
+  assert.ok(dependencies && manager.includes('packageManagerDependencies:'));
+  await fs.writeFile(path.join(repo, 'pnpm-lock.yaml'), manager + "\n---\nlockfileVersion: '9.0'\n");
+  await releaseCommand(repo, 'pnpm', ['install', '--lockfile-only', '--offline', '--no-frozen-lockfile'],
+    { env: process.env, envMode: 'replace' });
   const git = (...args) => releaseCommand(repo, 'git', args);
   await git('init', '--quiet');
   const events = [];
@@ -230,13 +319,15 @@ test('local-runtime performs one real offline frozen install and two separate so
     if (exe === 'git' || exe === '/bin/rm') return releaseCommand(cwd, exe, args, opts);
     if (exe === 'pnpm') {
       if (args[0] === 'install') events.push(args[0]);
-      const options = { ...opts, env: { ...opts.env, pnpm_config_offline: 'true', pnpm_config_store_dir: env.pnpm_config_store_dir } };
+      assert.equal(opts.envMode, 'replace');
+      assert.equal(opts.env.pnpm_config_store_dir, path.join(root, 'store'));
+      assert.equal(Object.hasOwn(opts.env, 'CODEX_THREAD_ID'), false);
       if (args[0] === 'exec') {
-        const actual = await releaseCommand(cwd, exe, ['exec', 'node', '-p', "require('example')"], options);
+        const actual = await releaseCommand(cwd, exe, ['exec', 'node', '-p', "require('example')"], opts);
         assert.equal(actual, contents);
         return;
       }
-      return releaseCommand(cwd, exe, args, options);
+      return releaseCommand(cwd, exe, args, opts);
     }
     if (args[0] === '--conditions=omnitron-source') return JSON.stringify(await verifyRuntimeArtifact(args.at(-1)));
     if (args[2]?.includes('assertBuildDependencies')) events.push('check');
@@ -254,6 +345,7 @@ test('local-runtime performs one real offline frozen install and two separate so
     return '';
   };
   for (contents of ['first', 'second']) {
+    process.env.CODEX_THREAD_ID = 'launcher-' + contents;
     await fs.writeFile(path.join(repo, 'packages/lib/index.js'), 'module.exports = ' + json(contents));
     await git('add', '.');
     await git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--no-gpg-sign', '--quiet', '-m', contents);

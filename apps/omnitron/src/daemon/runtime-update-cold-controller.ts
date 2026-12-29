@@ -2,6 +2,8 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { compareProcessLifetimes } from '@omnitron-dev/common/process-identity';
+import { parseStrict } from '../../data/operations/recovery-observations.js';
+import type { ISeedProject } from '../config/types.js';
 import { ProjectRegistry } from '../project/registry.js';
 import { readRestartConfiguration } from '../project/runtime-restart.js';
 import { readColdBatch } from '../project/cold-stack-start.js';
@@ -26,23 +28,69 @@ export interface ColdControllerEvidence {
   catalogue: { registryDigest: string; lifecycleDigest?: string; operationDigest?: string };
 }
 
+interface StartupCatalogue {
+  registrations: readonly ISeedProject[];
+  lifecycle: readonly { readonly key: string; readonly value: string }[];
+}
+
+/** An ordinary reconcile boot has no stored permission to touch infrastructure
+ * during this restart. Prove the registration and absence of that policy in
+ * the same catalogue transaction which checks for competing cold claims. */
+function verifyOneTimeAdmission(plan: RuntimeUpdatePlan, retained: RuntimeRestartConfiguration, catalogue: StartupCatalogue) {
+  if (plan.before.scope !== 'user' || plan.systemPair || plan.stackAdmissionProtocol !== 1 ||
+      plan.infrastructure.coldStackAdmissionProtocol !== 1 || plan.infrastructure.runtimeRestartProtocol !== 1)
+    throw Error('Missing one-time cold stack admission');
+  const projects = new Map(catalogue.registrations.map(project => [project.name, project]));
+  const rows = new Map(catalogue.lifecycle.map(({ key, value }) => [key, value]));
+  if (projects.size !== catalogue.registrations.length || rows.size !== catalogue.lifecycle.length)
+    throw Error('Ambiguous cold stack catalogue');
+  const read = (key: string) => rows.has(key) ? parseStrict(rows.get(key)!) : null;
+  for (const stack of plan.stacks) {
+    const scope = stack.runtimeScope, key = stackExecutionKey(scope);
+    const project = projects.get(scope.project);
+    const intent = retained.stacks.find(s => stackExecutionKey(s) === key);
+    if (!intent || !project?.registeredAt || project.registeredAt !== intent.registeredAt ||
+        project.path !== stack.path || !project.enabledStacks?.includes(scope.stack) ||
+        (project.configuration?.project ?? project.name) !== stack.project ||
+        (project.configuration?.stacks[scope.stack] ?? scope.stack) !== stack.stack ||
+        intent.definition.type !== 'local' || intent.definition.managedOrigin ||
+        intent.review.protocol !== 1 || intent.review.infrastructure !== 'preserve' || stackExecutionKey(intent.review) !== key ||
+        !hash.test(stack.startReview) || stack.preservationRenewal || stack.status !== 'running' ||
+        intent.selection !== null || !isDeepStrictEqual(intent.review.selection, { workingTree: true }) ||
+        !['working-tree', 'unreported'].some(kind => isDeepStrictEqual(stack.savedSelection, { kind })))
+      throw Error('Cannot verify the one-time working tree admission');
+    const suffix = key + ':' + project.registeredAt;
+    const policy = read('lifecycle:infrastructure:' + suffix);
+    const selected = read('lifecycle:local-release:' + suffix);
+    if (selected !== null && (!selected || typeof selected !== 'object' || !('revision' in selected) ||
+        typeof selected.revision !== 'number' || !Number.isSafeInteger(selected.revision) || selected.revision < 1 ||
+        !isDeepStrictEqual(selected, { revision: selected.revision, release: null })))
+      throw Error('Local release selection changed during cold startup');
+    if (stack.infrastructureMode === 'preserve' ? stack.infrastructureReview !== stack.startReview ||
+        !isDeepStrictEqual(policy, { mode: 'preserve', review: stack.startReview }) :
+        stack.infrastructureMode !== 'reconcile' || stack.infrastructureReview !== null || policy !== null || stack.registrySdk !== undefined)
+      throw Error('Saved infrastructure policy differs from the one-time admission');
+  }
+}
+
 /** The previous owner may have run applications. Only the first grant of an
  * empty replacement, before any durable start claim, can use this proof. */
 export function verifyUnstartedBatch(plan: RuntimeUpdatePlan, retained: RuntimeRestartConfiguration,
-  journal: ColdControllerEvidence['journal'], batch: Awaited<ReturnType<typeof readColdBatch>>): string {
+  journal: ColdControllerEvidence['journal'], batch: Awaited<ReturnType<typeof readColdBatch>>, catalogue: StartupCatalogue): string {
   const prior = journal.previous, inventory = plan.before.processInventory;
   if (!prior || !inventory || inventory.epoch !== prior.controller.epoch || inventory.digest !== retained.inventoryDigest ||
       !batch || batch.direction !== 'target' || !['verifying', 'failed', 'recovery-required', 'stopping-candidate'].includes(batch.phase) ||
       batch.digest !== digest(plan) || batch.configuration !== plan.configuration?.sha256 ||
       !isDeepStrictEqual(retained.watchConfig, prior.state.watchConfig) || !plan.stacks.length || retained.stacks.length !== plan.stacks.length)
     throw Error('Cannot prove the retained application inventory of the interrupted update');
+  if (plan.stacks.some(stack => stack.infrastructureMode !== 'preserve')) verifyOneTimeAdmission(plan, retained, catalogue);
   const handles = new Set<string>(), scopes = new Set<string>();
   for (const stack of plan.stacks) {
     const key = stackExecutionKey(stack.runtimeScope);
     const intent = retained.stacks.find(s => stackExecutionKey(s) === key);
     const previous = prior.state.projects.stacks.find(([name]) => name === key)?.[1];
     if (!intent || scopes.has(key) || !previous || stackExecutionKey(previous) !== key ||
-        intent.path !== stack.path || intent.review.digest !== stack.startReview || !stack.enabled || stack.infrastructureMode !== 'preserve' ||
+        intent.path !== stack.path || intent.review.digest !== stack.startReview || !stack.enabled ||
         !isDeepStrictEqual(stack.selection, intent.selection ? { kind: 'release', ...intent.selection } : { kind: 'working-tree' }) ||
         !stack.apps.length || !isDeepStrictEqual(stack.apps.map(a => a.name).sort(), intent.entries.map(a => a.name).sort()) ||
         !isDeepStrictEqual(stack.apps.map(a => a.handleKey).sort(), intent.launches.map(a => a.name).sort()))
@@ -71,9 +119,13 @@ export async function readColdControllerEvidence(home: string, directory: string
     const authority = await new ExecutionJournal(path.join(directory, 'controller.json')).read();
     if (!authority) throw Error('No durable execution grant');
     const retained = await readRestartConfiguration(home, plan.configuration.sha256);
-    const proof = plan.stacks.length ? { unclaimedBatch: verifyUnstartedBatch(plan, retained, journal, await readColdBatch(home)) } : {};
+    const batch = plan.stacks.length ? await readColdBatch(home) : null;
+    const proof = plan.stacks.length ? { unclaimedBatch: digest(plan) } : {};
     const catalogue = ProjectRegistry.withRecoveryCatalogue(path.join(home, 'data/daemon-state.db'),
-      { lifecycle: true, operationsCertifiedAt: journal.previousCertifiedAt, ...proof }, value => value);
+      { lifecycle: true, operationsCertifiedAt: journal.previousCertifiedAt, ...proof }, (value, registrations, lifecycle) => {
+        if (plan.stacks.length) verifyUnstartedBatch(plan, retained, journal, batch, { registrations, lifecycle });
+        return value;
+      });
     return { authority, journal, catalogue, retained: { registryDigest: retained.registryDigest,
       inventoryDigest: retained.inventoryDigest, ownerId: retained.ownerId, stacks: retained.stacks.length, ...proof } };
   } finally { await recovery.close(); }

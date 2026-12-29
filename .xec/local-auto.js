@@ -16,25 +16,63 @@ const same = (a, b, field) => {
   if (!isDeepStrictEqual(a, b)) throw Error('Automatic review stopped at ' + field + '. Review the new local-sync plan.');
 };
 
+const operationId = value => typeof value === 'string' &&
+  /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value);
+const absolute = value => typeof value === 'string' && path.isAbsolute(value) && path.resolve(value) === value;
+
+// Native prepare and admission re-attest the current Git checkout and retained
+// stop. They may advance after a project migration on the same SDK install.
+// Keep the complete installation identity, including both sides of an alias.
+function registryIdentity(stack) {
+  const sdk = stack.registrySdk;
+  if (sdk === undefined) return undefined;
+  if (sdk?.protocol !== 1 || stack.savedSelection.kind !== 'unreported' ||
+      ![sdk.registeredPath, sdk.root, stack.path].every(absolute) ||
+      ![sdk.registeredPath, sdk.root].some(base => stack.path === base || stack.path.startsWith(base + path.sep)) ||
+      ![sdk.transition, sdk.stop].every(operationId) || ![sdk.revision, sdk.tree, sdk.framework].every(sha) ||
+      ![sdk.review, sdk.attemptSha256, sdk.lock, sdk.inputs, sdk.release].every(hash) ||
+      !Number.isSafeInteger(sdk.imports) || sdk.imports <= 0)
+    throw Error('Automatic sync requires a complete registry SDK attestation for the registered project');
+  const { revision, tree, stop, ...identity } = sdk;
+  return identity;
+}
+
 // The native updater owns every admission check, installation and rollback.
 // This layer can only narrow the scope of a previously accepted dev restart.
 function scope(plan) {
   if (plan?.protocol !== 1 || plan.before?.scope !== 'user' || !plan.consolePublication ||
+      plan.stackAdmissionProtocol !== 1 || plan.infrastructure?.coldStackAdmissionProtocol !== 1 ||
+      plan.infrastructure.runtimeRestartProtocol !== 1 ||
       !hash(plan.configuration?.sha256) || plan.configuration.basis !== 'retained-next-start' ||
       !hash(plan.infrastructure?.digest) || !Array.isArray(plan.watches) ||
       !plan.stacks?.length || plan.backupOperations?.length !== 0)
     throw Error('Expected a local user installation with Console, reviewed infrastructure and no backup operations');
+  const { containers, database } = plan.infrastructure;
+  if (!Array.isArray(containers) || containers.some(c => !c.name || !hash(c.id) || c.id === database) ||
+      new Set(containers.map(c => c.name)).size !== containers.length ||
+      new Set(containers.map(c => c.id)).size !== containers.length || (database !== null && !hash(database)))
+    throw Error('Automatic sync requires a complete, unambiguous infrastructure inventory');
   const { address, port } = plan.consolePublication;
   return { instance: plan.instance, address, port, excluded: plan.excluded, watches: plan.watches,
     // Each owner's retained record includes its own PID inventory. Compare
     // the launch reviews here. Native apply revalidates the full private record.
     infrastructure: plan.infrastructure,
     stacks: plan.stacks.map(stack => {
-      if (!stack.enabled || stack.status !== 'running' || stack.selection?.kind !== 'working-tree' ||
-          stack.infrastructureMode !== 'preserve' || !hash(stack.startReview) || !stack.apps?.length ||
+      // Cold admission always consumes the retained preserve review, even
+      // when ordinary boots have no saved preservation policy. No migration
+      // between these policies is authorized by an automatic review.
+      const { infrastructureMode, infrastructureReview, savedSelection } = stack;
+      const permitted = infrastructureMode === 'preserve' ? infrastructureReview === stack.startReview :
+        infrastructureMode === 'reconcile' && infrastructureReview === null && stack.registrySdk === undefined;
+      // The public inventory omits selectedRelease for a working tree. Only
+      // the independent retained launch establishes its effective selection.
+      if (!stack.enabled || stack.status !== 'running' || !isDeepStrictEqual(stack.selection, { kind: 'working-tree' }) ||
+          !['working-tree', 'unreported'].some(kind => isDeepStrictEqual(savedSelection, { kind })) ||
+          !permitted || stack.preservationRenewal || !hash(stack.startReview) || !stack.apps?.length ||
           stack.apps.some(a => a.release || !a.handleKey))
-        throw Error('Automatic sync only supports local working trees with preserved infrastructure');
+        throw Error('Automatic sync requires local working trees with verified preserve admission');
       return { project: stack.project, stack: stack.stack, location: stack.path, scope: stack.runtimeScope,
+        infrastructureMode, infrastructureReview, savedSelection, registrySdk: registryIdentity(stack),
         startReview: stack.startReview, handles: stack.apps.map(a => a.handleKey).sort() };
     }) };
 }
@@ -52,6 +90,7 @@ export function acceptedDevelopment(receipt, expected) {
   for (const stack of plan.stacks) {
     const match = accepted.stacks.find(s => s.project === stack.project && s.stack === stack.stack);
     same(match?.selection, stack.selection, 'accepted release selection');
+    same(match?.registrySdk, stack.registrySdk, 'accepted registry SDK');
     same(match.apps.map(a => a.handleKey).sort(), stack.apps.map(a => a.handleKey).sort(), 'accepted apps');
     if (match.apps.some(a => a.health !== 'healthy' || !a.generation || a.release))
       throw Error('A healthy dev generation is required for every application');
@@ -75,6 +114,10 @@ export function automaticReview(previous, prepared, revision) {
     throw Error('The running installation differs from the accepted return point');
   const old = scope(previous.plan), next = scope(plan);
   for (const key of Object.keys(old)) same(next[key], old[key], key);
+  for (const [index, stack] of plan.stacks.entries()) {
+    const prior = previous.plan.stacks[index].registrySdk;
+    if (prior && prior.revision === stack.registrySdk.revision) same(prior.tree, stack.registrySdk.tree, 'registry SDK Git tree');
+  }
   return { digest: id, from: target.commit, to: revision, stacks: next.stacks.map(s =>
     ({ project: s.project, stack: s.stack, apps: s.handles.length })), containers: next.infrastructure.containers.length,
     watches: next.watches.length };

@@ -17,15 +17,29 @@ test('operator commands skip workspace shims while preserving user search order 
   assert.throws(() => controllerEnvironment([workspace, '..', ''].join(path.delimiter)), /installed Omnitron/);
   assert.equal(process.env.PATH, before);
 });
-const fixture = () => {
-  const plan = { protocol: 1, target: { commit: old, artifact: id('1') }, before: { scope: 'user' },
+const sdk = { protocol: 1, registeredPath: '/source', root: '/physical/demo',
+  revision: 'd'.repeat(40), tree: 'e'.repeat(40), framework: 'f'.repeat(40),
+  transition: '6be854be-13b0-4a47-8109-aece34c4c732', stop: '55b2c90b-7f1d-4f54-ac3f-667620680394',
+  review: id('2'), attemptSha256: id('3'), lock: id('4'), inputs: id('5'), release: id('6'), imports: 107 };
+const fixture = ({ mixed = false, registry = false } = {}) => {
+  const plan = { protocol: 1, stackAdmissionProtocol: 1, target: { commit: old, artifact: id('1') }, before: { scope: 'user' },
     instance: '/dev-instance', consolePublication: { address: '127.0.0.1', port: 9999, containerId: id('4') },
     excluded: [], watches: [{ name: 'demo/dev/api', directory: '/source' }], backupOperations: [],
     configuration: { basis: 'retained-next-start', sha256: id('5') },
-    infrastructure: { digest: id('6'), containers: [{ name: 'db', id: id('7') }] },
+    infrastructure: { digest: id('6'), containers: [{ name: 'db', id: id('7') }], database: id('a'),
+      runtimeRestartProtocol: 1, coldStackAdmissionProtocol: 1 },
     stacks: [{ project: 'demo', stack: 'dev', path: '/source', runtimeScope: { project: 'demo', stack: 'dev' },
       enabled: true, status: 'running', startReview: id('8'), selection: { kind: 'working-tree' },
-      infrastructureMode: 'preserve', apps: [{ handleKey: 'demo/dev/api', health: 'healthy', generation: 'first', status: 'online' }] }] };
+      savedSelection: { kind: 'unreported' }, infrastructureMode: 'preserve', infrastructureReview: id('8'),
+      apps: [{ handleKey: 'demo/dev/api', health: 'healthy', generation: 'first', status: 'online' }] }] };
+  if (mixed) {
+    plan.stacks.push({ ...structuredClone(plan.stacks[0]), project: 'second', stack: 'local', path: '/second/entry',
+      runtimeScope: { project: 'import', stack: 'worker' }, startReview: id('b'),
+      infrastructureMode: 'reconcile', infrastructureReview: null,
+      apps: [{ handleKey: 'import/worker/mail', health: 'healthy', generation: 'second', status: 'online' }] });
+    plan.infrastructure.containers.push({ name: 'queue', id: id('c') });
+  }
+  if (registry) plan.stacks[0].registrySdk = structuredClone(sdk);
   const prepared = plan => ({ protocol: 1, digest: digest(plan), plan });
   const accept = (plan, artifact, ownerId, containerId) => ({
     ...prepared(plan), phase: 'accepted', acceptance: { backend: artifact, owner: artifact, guardian: artifact, ownerId,
@@ -33,6 +47,8 @@ const fixture = () => {
       stacks: structuredClone(plan.stacks) } });
   const previous = accept(plan, id('1'), 'one', id('4'));
   const next = structuredClone(plan);
+  if (registry) Object.assign(next.stacks[0].registrySdk, { revision: '1'.repeat(40), tree: '2'.repeat(40),
+    stop: '49e1ad7c-d48c-44ee-bcec-d1c0f818b2e9' });
   next.target = { commit: revision, artifact: id('2') };
   next.before = { scope: 'user', backend: id('1'), owner: id('1'), guardian: id('1'), console: id('1'),
     backendCommit: old, ownerCommit: old, consoleCommit: old, ownerId: 'one' };
@@ -71,6 +87,95 @@ test('reconciles the exact accepted receipt after lost acknowledgement, no repea
   const { review, calls } = fixture();
   assert.equal((await synchronizeDevelopment(review)).state, 'accepted');
   assert.equal((await synchronizeDevelopment(review)).state, 'current');
+  assert.equal(calls.filter(call => call.review).length, 1);
+});
+
+test('unchanged mixed policies retain the same one-shot preserve review across a lost acknowledgement', async () => {
+  const { review, calls, input } = fixture({ mixed: true });
+  const before = structuredClone(input);
+  const preview = await synchronizeDevelopment({ ...review, dryRun: true });
+  assert.equal(preview.state, 'reviewed');
+  assert.equal(preview.stacks.length, 2);
+  assert.equal(preview.containers, 2);
+  assert.equal(calls.filter(call => call.review).length, 0);
+  calls.length = 0;
+  assert.equal((await synchronizeDevelopment(review)).state, 'accepted');
+  assert.equal((await synchronizeDevelopment(review)).state, 'current');
+  assert.deepEqual(calls.filter(call => call.review), [{ review: before.digest }]);
+  assert.deepEqual(input, before);
+});
+
+test('mixed policies require full evidence on both sides and cannot change saved boot authority', async () => {
+  for (const side of ['previous', 'candidate']) {
+    for (const change of [
+      p => { delete p.stackAdmissionProtocol; },
+      p => { delete p.infrastructure.runtimeRestartProtocol; },
+      p => { delete p.infrastructure.coldStackAdmissionProtocol; },
+      p => { p.stacks[1].infrastructureReview = p.stacks[1].startReview; },
+      p => { delete p.stacks[1].infrastructureReview; },
+      p => { p.stacks[1].infrastructureMode = null; },
+      p => { p.stacks[1].infrastructureMode = 'preserve'; p.stacks[1].infrastructureReview = p.stacks[1].startReview; },
+      p => { p.stacks[0].infrastructureMode = 'reconcile'; p.stacks[0].infrastructureReview = null; },
+      p => { p.stacks[0].infrastructureReview = id('9'); },
+      p => { p.stacks[1].startReview = id('9'); },
+      p => { p.stacks[1].registrySdk = {}; },
+      p => { p.stacks[1].preservationRenewal = {}; },
+      p => { p.stacks[1].savedSelection = { kind: 'release' }; },
+      p => { p.stacks[1].savedSelection = { kind: 'working-tree' }; },
+      p => { p.infrastructure.database = id('9'); },
+      p => { p.infrastructure.containers[1].id = id('7'); },
+      p => { p.infrastructure.containers[1].name = 'db'; },
+    ]) {
+      const { previous, input, calls, review } = fixture({ mixed: true });
+      const subject = side === 'previous' ? previous : input;
+      change(subject.plan);
+      subject.digest = digest(subject.plan);
+      await assert.rejects(synchronizeDevelopment(review));
+      assert.equal(calls.filter(call => call.review).length, 0);
+    }
+  }
+});
+
+test('accepts a re-attested checkout and retained migration stop on the same registry installation', async () => {
+  const { review, calls, input, previous } = fixture({ mixed: true, registry: true });
+  const prior = previous.plan.stacks[0].registrySdk, next = input.plan.stacks[0].registrySdk;
+  for (const field of ['revision', 'tree', 'stop']) assert.notEqual(prior[field], next[field]);
+  assert.equal((await synchronizeDevelopment(review)).state, 'accepted');
+  assert.deepEqual(calls.filter(call => call.review), [{ review: input.digest }]);
+});
+
+test('cannot drop, add, replace or incompletely re-attest a registry SDK during automatic review', async () => {
+  for (const side of ['previous', 'candidate']) {
+    for (const change of [
+      stack => { delete stack.registrySdk; },
+      stack => { stack.registrySdk = null; },
+      stack => { stack.registrySdk = {}; },
+      stack => { stack.registrySdk.protocol = 2; },
+      stack => { stack.registrySdk.registeredPath = '/elsewhere'; },
+      stack => { stack.registrySdk.root = '/physical/other'; },
+      stack => { stack.registrySdk.transition = 'cfbe4fa8-e4dd-4829-9a28-d565e6001949'; },
+      stack => { stack.registrySdk.framework = '3'.repeat(40); },
+      stack => { stack.registrySdk.imports++; },
+      ...['review', 'attemptSha256', 'lock', 'inputs', 'release'].map(key => stack => { stack.registrySdk[key] = id('9'); }),
+      ...['stop', 'revision', 'tree'].map(key => stack => { delete stack.registrySdk[key]; }),
+      stack => { stack.registrySdk.stop = 'unknown'; },
+      stack => { stack.registrySdk.revision = side === 'previous' ? '1'.repeat(40) : sdk.revision; },
+    ]) {
+      const { review, calls, input, previous } = fixture({ mixed: true, registry: true });
+      const subject = side === 'previous' ? previous : input;
+      change(subject.plan.stacks[0]);
+      if (subject === previous) subject.acceptance.stacks = structuredClone(subject.plan.stacks);
+      subject.digest = digest(subject.plan);
+      await assert.rejects(synchronizeDevelopment(review), /registry SDK|stacks/);
+      assert.equal(calls.filter(call => call.review).length, 0);
+    }
+  }
+});
+
+test('matches the exact new registry attestation even after a lost apply response', async () => {
+  const { review, calls, accepted } = fixture({ mixed: true, registry: true });
+  accepted.acceptance.stacks[0].registrySdk = structuredClone(sdk);
+  await assert.rejects(synchronizeDevelopment(review), /accepted registry SDK/);
   assert.equal(calls.filter(call => call.review).length, 1);
 });
 

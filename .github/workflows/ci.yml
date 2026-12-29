@@ -120,6 +120,13 @@ jobs:
             test/unit/managed-fleet-rollout-cli.test.ts test/unit/legacy-stage-fence.test.ts test/unit/legacy-stage-recovery.test.ts test/unit/supervisor-transition.test.ts \
             test/unit/runtime-installation.test.ts test/unit/service-resident-plan.test.ts test/unit/independent-service-units.test.ts \
             test/unit/system-guardian-cgroup.test.ts test/unit/execution-identity.test.ts
+      - name: Rehearse automatic admission, interrupted direct updates and verified rollback
+        working-directory: apps/omnitron
+        run: |
+          node --test ../../scripts/ci/local-auto.test.mjs
+          pnpm exec vitest run --maxWorkers 2 \
+            test/unit/runtime-update-native.test.ts test/unit/system-pair-update.test.ts \
+            test/unit/systemd-pair.test.ts test/unit/systemd-pair-session.test.ts
       - name: Supervision restart budgets and operator stop precedence
         run: |
           pnpm --filter @omnitron-dev/titan-pm exec vitest run --maxWorkers 2 \

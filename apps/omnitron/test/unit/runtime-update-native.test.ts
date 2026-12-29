@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import type { ISeedProject } from '../../src/config/types.js';
 import { verifyUnstartedBatch, type ColdControllerEvidence } from '../../src/daemon/runtime-update-cold-controller.js';
 import type { RuntimeRestartConfiguration } from '../../src/shared/dto/runtime-update.js';
 import type { RuntimeUpdateActions } from '../../src/daemon/runtime-update.js';
@@ -131,7 +132,7 @@ function claimed() {
 }
 
 describe('retirement of the first cold controller', () => {
-  function withStacks() {
+  function withStacks(mixed = false) {
     const { plan, value, evidence } = claimed(), previous = evidence.journal.previous!;
     const scope = { project: 'example', stack: 'dev' }, key = 'example/dev', handleKey = key + '/api';
     const selection = { kind: 'working-tree' } as const;
@@ -139,19 +140,41 @@ describe('retirement of the first cold controller', () => {
     plan.before.retiredPids.push(204, 205);
     plan.before.processInventory = { epoch: previous.controller.epoch, digest: evidence.retained.inventoryDigest };
     plan.stacks.push({ ...scope, runtimeScope: scope, path: home, enabled: true, status: 'running',
-      infrastructureMode: 'preserve', infrastructureReview: '4'.repeat(64), startReview: '7'.repeat(64),
+      infrastructureMode: 'preserve', infrastructureReview: '7'.repeat(64), startReview: '7'.repeat(64),
       selection, savedSelection: selection, apps: [{ handleKey, name: 'api', pid: 204, status: 'online', generation: 'one', health: 'healthy', release: null }] });
     plan.watches.push({ name: handleKey, directory: home });
     previous.state.projects.stacks.push([key, scope as never]);
     value.native.processes.push({ pid: 204, lifetime: null }, { pid: 205, lifetime: null });
+    const registeredAt = '2026-11-15T10:00:00Z';
+    const registrations: ISeedProject[] = [{ name: scope.project, registeredAt, path: home, enabledStacks: ['dev'] }];
+    const lifecycle = [{ key: 'lifecycle:infrastructure:' + key + ':' + registeredAt,
+      value: JSON.stringify({ mode: 'preserve', review: '7'.repeat(64) }) }];
     const config = { inventoryDigest: evidence.retained.inventoryDigest, watchConfig: previous.state.watchConfig,
-      stacks: [{ ...scope, path: home, selection: null, review: { digest: '7'.repeat(64) },
+      stacks: [{ ...scope, path: home, registeredAt, definition: { type: 'local' }, selection: null,
+        review: { ...scope, protocol: 1, infrastructure: 'preserve', digest: '7'.repeat(64), selection: { workingTree: true } },
         entries: [{ name: 'api' }], launches: [{ name: handleKey }] }] } as RuntimeRestartConfiguration;
+    if (mixed) {
+      plan.infrastructure.coldStackAdmissionProtocol = 1;
+      plan.infrastructure.runtimeRestartProtocol = 1;
+      const runtimeScope = { project: 'import', stack: 'worker' }, handle = 'import/worker/api';
+      const directory = home + '/second/entry';
+      registrations.push({ name: 'import', registeredAt, path: directory, enabledStacks: ['worker'],
+        configuration: { name: 'entry', project: 'second', stacks: { worker: 'local' } } });
+      plan.stacks.push({ ...plan.stacks[0]!, project: 'second', stack: 'local', runtimeScope, path: directory,
+        infrastructureMode: 'reconcile', infrastructureReview: null, startReview: '8'.repeat(64), savedSelection: { kind: 'unreported' },
+        apps: [{ ...plan.stacks[0]!.apps[0]!, handleKey: handle, pid: 205 }] });
+      plan.watches.push({ name: handle, directory });
+      previous.state.projects.stacks.push(['import/worker', runtimeScope as never]);
+      const first = config.stacks[0]!;
+      config.stacks.push({ ...first, ...runtimeScope, path: directory,
+        review: { ...first.review, ...runtimeScope, digest: '8'.repeat(64) },
+        launches: [{ ...first.launches[0]!, name: handle }] });
+    }
     const batch = { digest: runtimeUpdatePlanDigest(plan), configuration: plan.configuration!.sha256,
-      direction: 'target', phase: 'recovery-required' } as const;
-    const verify = () => verifyUnstartedBatch(plan, config, evidence.journal, batch as never);
-    evidence.retained.stacks = 1;
-    return { plan, value, verify, config, evidence };
+      direction: 'target', phase: 'recovery-required' };
+    const verify = () => verifyUnstartedBatch(plan, config, evidence.journal, batch as never, { registrations, lifecycle });
+    evidence.retained.stacks = plan.stacks.length;
+    return { plan, value, verify, config, evidence, batch, registrations, lifecycle, suffix: 'import/worker:' + registeredAt };
   }
   it('retires only the empty replacement before a reviewed preserved batch started', async () => {
     const { plan, value, verify, evidence } = withStacks();
@@ -159,6 +182,69 @@ describe('retirement of the first cold controller', () => {
     await expect(captureNativeEmptyRuntime(home, target, async () => structuredClone(value), plan)).resolves.toHaveProperty('startupEvidence');
     value.native.processes.pop();
     expect(() => nativeEmptyRuntimeIdentity(home, target, value, plan)).toThrow('remaining processes');
+  });
+  it('recovers a mixed batch once after the first backend dies before either cold claim', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'mixed-recovery-'));
+    const { plan, value, verify, evidence, lifecycle, suffix } = withStacks(true);
+    lifecycle.push({ key: 'lifecycle:infrastructure:' + suffix, value: 'null' },
+      { key: 'lifecycle:local-release:' + suffix, value: '{"revision":2,"release":null}' });
+    const capture = () => captureNativeEmptyRuntime(home, target, async () => {
+      evidence.retained.unclaimedBatch = verify();
+      return structuredClone(value);
+    }, plan);
+    const digest = runtimeUpdatePlanDigest(plan);
+    const events: string[] = [];
+    const unexpected = async () => { throw Error('Recovery must not prepare or admit a new operation'); };
+    const actions: RuntimeUpdateActions = {
+      prepare: unexpected, prepareConsole: unexpected, retireConsole: unexpected, admit: unexpected, releaseAdmission: unexpected,
+      async validateRestore() {}, async canRestore() { return false; },
+      captureForRollback: capture,
+      async validateStop(live) {
+        expect((await readRuntimeUpdateReceipt(directory))?.rollbackOwner).toEqual(live);
+        expect(await capture()).toEqual(live);
+      },
+      async withRollbackAdmission(_plan, _live, stop) { return stop(); },
+      async stop() { events.push('stop'); }, async assertStopped() {},
+      async start(destination, original) {
+        expect(destination).toEqual(plan.before);
+        expect(original).toEqual(plan);
+        events.push('start');
+      },
+      async accept(_plan, direction) {
+        expect(direction).toBe('previous');
+        return { ...plan.before, console: { artifact: null, commit: null }, stacks: plan.stacks, watches: plan.watches };
+      },
+    };
+    try {
+      await writePrivateRecord(path.join(directory, 'current.json'), { protocol: 1, digest, plan, phase: 'recovery-required', updatedAt: new Date().toISOString() });
+      for (let i = 0; i < 2; i++)
+        await expect(runRuntimeUpdate({ actions, directory, operation: 'recover', digest }))
+          .resolves.toMatchObject({ phase: 'rolled-back', digest });
+      expect(events).toEqual(['stop', 'start']);
+    } finally { await fs.rm(directory, { recursive: true, force: true }); }
+  });
+  const incompatible: Array<[string, (scenario: ReturnType<typeof withStacks>) => void]> = [
+    ['cold protocol', s => { delete s.plan.infrastructure.coldStackAdmissionProtocol; }],
+    ['restart protocol', s => { delete s.plan.infrastructure.runtimeRestartProtocol; }],
+    ['batch protocol', s => { delete s.plan.stackAdmissionProtocol; }],
+    ['saved review', s => { s.plan.stacks[1]!.infrastructureReview = '8'.repeat(64); }],
+    ['preserve policy', s => { s.lifecycle.length = 0; }],
+    ['competing policy', s => { s.lifecycle.push({ key: 'lifecycle:infrastructure:' + s.suffix, value: s.lifecycle[0]!.value }); }],
+    ['competing selection', s => { s.lifecycle.push({ key: 'lifecycle:local-release:' + s.suffix, value: '{"revision":2,"release":{}}' }); }],
+    ['import mapping', s => { s.registrations[1]!.configuration!.stacks['worker'] = 'other'; }],
+    ['registration', s => { s.registrations[1]!.registeredAt += 'x'; }],
+    ['disabled stack', s => { s.registrations[1]!.enabledStacks = []; }],
+    ['prior owner', s => { s.evidence.journal.previous!.state.projects.stacks.pop(); }],
+    ['retained review', s => { s.config.stacks[1]!.review.digest = '9'.repeat(64); }],
+    ['retained source', s => { s.config.stacks[1]!.review.selection = { release: 'other' }; }],
+    ['duplicate scope', s => { s.plan.stacks[1]!.runtimeScope = s.plan.stacks[0]!.runtimeScope; }],
+  ];
+  it.each(incompatible)('refuses changed %s even with a matching mixed plan digest', (_name, alter) => {
+    const scenario = withStacks(true);
+    expect(scenario.verify()).toBe(scenario.batch.digest);
+    alter(scenario);
+    scenario.batch.digest = runtimeUpdatePlanDigest(scenario.plan);
+    expect(scenario.verify).toThrow();
   });
   it('refuses missing, changed or unbound launch, source and watch evidence', () => {
     const { plan, value, verify, config, evidence } = withStacks();

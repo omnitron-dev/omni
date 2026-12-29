@@ -20,12 +20,21 @@ const config = ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', '.npmrc
   '.node-version', '.nvmrc', 'package-lock.json', 'npm-shrinkwrap.json'].map(name => ':(top,glob)**/' + name);
 const generated = ['.tmp', '.cache', '.vite', '.vite-temp', '.pnpm-task-run-state-v1'];
 const stateFile = '.pnpm-workspace-state-v1.json';
+// Invocation metadata is removed from the installer itself, never just
+// from its fingerprint. A config interpolation makes even these inputs real.
+const invocationKeys = ['CODEX_TOOL_CALL_ID', 'CODEX_SESSION_ID', 'CODEX_THREAD_ID', 'CODEX_TURN_ID', 'CODEX_EXEC_SESSION_ID',
+  'TERM_SESSION_ID', 'ITERM_SESSION_ID', 'SSH_CLIENT', 'SSH_CONNECTION', 'SSH_TTY', 'SHLVL', 'OLDPWD', '_'];
+const externalHook = /^\s*['"]?(?:global[-_]?)?pnpmfile['"]?\s*[:=]/im;
 
-async function bytes(file, stat, signal) {
+async function bytes(file, stat, signal, inspectConfig) {
   const fd = await fs.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
     if (!stat.isFile() || stamp(await fd.stat({ bigint: true })) !== stamp(stat)) throw Error('Dependency changed during inspection');
-    if (stat.size <= 256n * 1024n) return fingerprint(await fd.readFile({ signal }));
+    if (stat.size <= 256n * 1024n) {
+      const data = await fd.readFile({ signal });
+      inspectConfig?.(data);
+      return fingerprint(data);
+    }
     const h = hash();
     for await (const chunk of fd.createReadStream({ autoClose: false, signal })) h.update(chunk);
     return h.digest('hex');
@@ -35,16 +44,43 @@ async function bytes(file, stat, signal) {
 // Hooks and source-dependent installs cannot be represented by the frozen
 // manifest contract. They continue through the ordinary installer.
 async function inputs(source, env, command, signal) {
+  if (Object.keys(env).some(key => /^(?:pnpm|npm)_config_(?:global[-_]?)?pnpmfile$/i.test(key))) return;
+  const omit = new Set(invocationKeys.filter(name => Object.hasOwn(env, name)));
+  let hasHook = false;
+  const inspectConfig = data => {
+    if (externalHook.test(data)) hasHook = true;
+    for (const name of omit) if (data.includes('${' + name)) omit.delete(name);
+  };
   const list = (await command('git', ['ls-files', '-z', '--', ...config])).split('\0').filter(Boolean).sort();
   if (!['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml'].every(name => list.includes(name))) return;
   const files = [], roots = [], executables = new Map();
+  const identities = [];
+  const remember = async file => {
+    const stat = await inspect(file);
+    identities.push([file, stat && stamp(stat)]);
+    return stat;
+  };
+  // A pnpm invocation or the full tree verification can take several
+  // minutes. Do not build or publish a graph under a stale input snapshot.
+  const assertCurrent = async () => {
+    for (let i = 0; i < identities.length; i += 16) {
+      signal.throwIfAborted();
+      await settle(identities.slice(i, i + 16), async ([file, before]) => {
+        const current = await inspect(file);
+        if ((current && stamp(current)) !== before) throw Error('Locked dependency inputs changed during preparation');
+      });
+    }
+  };
   let manager;
   for (const name of list) {
     signal.throwIfAborted();
     const file = path.join(source, name);
     if (!inside(source, file) || path.normalize(name) !== name || name.includes('node_modules/') ||
         await fs.realpath(file) !== file || /^\.?pnpmfile\./.test(path.basename(name))) return;
+    if (!(await remember(file))?.isFile()) return;
     const data = await fs.readFile(file);
+    if (['.npmrc', '.pnpmrc', 'pnpm-workspace.yaml', 'package.json'].includes(path.basename(name)) ||
+        path.basename(name).startsWith('.pnpm-config.')) inspectConfig(data);
     if (path.basename(name) === 'package.json') {
       const pkg = JSON.parse(data);
       if (name === 'package.json') manager = pkg.packageManager;
@@ -67,35 +103,42 @@ async function inputs(source, env, command, signal) {
     if (name === 'pnpm-lock.yaml' && /(?:^|[\s'"])(?:file:|portal:|git\+|directory: )/m.test(data)) return;
     files.push([name, fingerprint(data)]);
   }
-  if (!/^pnpm@\d+\.\d+\.\d+$/.test(manager)) return;
+  if (hasHook || !/^pnpm@\d+\.\d+\.\d+$/.test(manager)) return;
   const versions = [process.platform, process.arch, process.version, process.versions.modules, manager];
   const tools = [];
   for (const dir of env.PATH.split(path.delimiter)) {
     if (!path.isAbsolute(dir)) return;
-    const pnpm = await fs.realpath(path.join(dir, 'pnpm')).catch(missing);
+    const candidate = path.join(dir, 'pnpm');
+    await remember(candidate);
+    const pnpm = await fs.realpath(candidate).catch(missing);
     if (!pnpm) continue;
     for (const executable of [process.execPath, pnpm]) {
-      const stat = await inspect(executable);
+      const stat = await remember(executable);
       if (!stat?.isFile() || !(stat.mode & 0o111n)) return;
       tools.push([executable, await bytes(executable, stat, signal)]);
     }
     break;
   }
-  if (!tools.length || 'pnpm@' + (await command('pnpm', ['--version'])).trim() !== manager) return;
+  if (!tools.length) return;
   const home = env.HOME;
   if (!home) return;
-  const settings = [path.join(home, '.npmrc'), path.join(home, '.pnpmrc'), path.join(home, 'Library/Preferences/pnpm/config.yaml'),
-    path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'), 'pnpm/config.yaml'),
+  const dirs = [path.join(home, 'Library/Preferences/pnpm'), path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'), 'pnpm')];
+  const settings = [path.join(home, '.npmrc'), path.join(home, '.pnpmrc'),
+    ...dirs.flatMap(dir => ['config.yaml', 'rc', 'auth.ini'].map(name => path.join(dir, name))),
     ...Object.entries(env).filter(([key]) => /^(pnpm|npm)_config_(userconfig|globalconfig)$/i.test(key)).map(([, file]) => file)];
-  for (const file of settings) {
+  for (const file of [...new Set(settings)].sort()) {
     if (!path.isAbsolute(file)) return;
-    const stat = await inspect(file);
-    if (stat && !stat.isFile()) return;
-    files.push([file, stat && await bytes(file, stat, signal)]);
+    const stat = await remember(file);
+    if (stat && (!stat.isFile() || stat.size > 256n * 1024n)) return;
+    files.push([file, stat && await bytes(file, stat, signal, inspectConfig)]);
+    if (hasHook) return;
   }
+  const environment = Object.keys(env).filter(name => !omit.has(name)).sort().map(name => [name, env[name]]);
+  const installEnv = Object.fromEntries(environment);
+  if ('pnpm@' + (await command('pnpm', ['--version'], installEnv)).trim() !== manager) return;
   // Never persist the environment or registry configuration.
-  const environment = Object.keys(env).sort().map(name => [name, env[name]]);
-  return { key: fingerprint(JSON.stringify([source, versions, tools, environment, files])), roots: roots.sort(), executables };
+  const key = fingerprint(JSON.stringify([source, versions, tools, environment, files]));
+  return { key, roots: roots.sort(), executables, installEnv, assertCurrent };
 }
 
 async function settle(batch, fn) {
@@ -261,9 +304,9 @@ async function detach(source, input, receipt, cache, stage, pristine) {
 
 export async function withLocalDependencies({ base, stage, env, command, signal, progress }, build) {
   const checkout = path.join(stage, 'source');
-  const install = async source => {
+  const install = async (source, installEnv = env) => {
     progress('Installing locked dependencies');
-    await runBuildPhase(base, 'install', signal, execution => command(source, 'pnpm', ['install', '--frozen-lockfile'], execution));
+    await runBuildPhase(base, 'install', signal, execution => command(source, 'pnpm', ['install', '--frozen-lockfile'], execution, installEnv));
   };
   if (!await inspect(path.join(checkout, 'pnpm-lock.yaml'))) {
     await install(checkout);
@@ -274,13 +317,15 @@ export async function withLocalDependencies({ base, stage, env, command, signal,
   env.OMNITRON_HOME = path.join(cache.slot, 'home');
   await fs.rename(checkout, source);
   try {
-    const input = await inputs(source, env, (exe, args) => command(source, exe, args, signal), signal);
+    const input = await inputs(source, env, (exe, args, childEnv) => command(source, exe, args, signal, childEnv), signal);
     let receipt;
     if (input && await runBuildPhase(base, 'install', signal, execution => attach(source, cache.previous, cache.receipt, input, execution))) {
       receipt = cache.receipt;
       progress('Reusing verified locked dependencies from an earlier local build');
     } else {
-      await install(source);
+      if (input && cache.receipt) progress(input.key === cache.receipt.key
+        ? 'Installed dependency tree could not be verified' : 'Locked dependency inputs changed');
+      await install(source, input?.installEnv);
       if (input) {
         try { receipt = await runBuildPhase(base, 'build', signal, execution => capture(source, input, execution)); }
         catch (error) {
@@ -294,11 +339,12 @@ export async function withLocalDependencies({ base, stage, env, command, signal,
         (input ? ' (unconfirmed tree)' : ' (unconfirmed install inputs)'));
       else progress('Verified the frozen dependency tree for reuse');
     }
+    await input?.assertCurrent();
     const original = path.join(source, 'node_modules', stateFile);
     const pristine = receipt && (await inspect(original))?.isFile() ? path.join(stage, 'workspace-state') : null;
     if (pristine) await fs.copyFile(original, pristine, fs.constants.COPYFILE_EXCL);
     signal.throwIfAborted();
-    const result = await build(source);
+    const result = await build(source, input?.installEnv ?? env);
     signal.throwIfAborted();
     if (receipt) await detach(source, input, receipt, cache, stage, pristine);
     return result;

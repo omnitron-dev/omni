@@ -35,6 +35,7 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import type { BootstrapOutput } from './ts-compiler.js';
 import { readInFreshProcess, moduleReaderEntry, type IsolatedModuleReader } from '../shared/fresh-module-reader.js';
 import { withClosureLibraryPath } from '../release/closure-library-path.js';
 import type { IAppDefinition } from '../config/types.js';
@@ -156,9 +157,7 @@ export async function loadBootstrapConfig(
   }
 
   let importUrl: string;
-  let tempOutputPath: string | undefined;
-  /** The source already went through `compileTypeScript`; a failure then is not the tsconfig's. */
-  let compiledHere = false;
+  let compiled: BootstrapOutput | undefined;
 
   if (canLoadTypeScript()) {
     // Child process with tsx or Bun: load source directly
@@ -169,13 +168,9 @@ export async function loadBootstrapConfig(
     // Daemon process in dev mode: compile TS → JS via esbuild on-the-fly (<10ms)
     // This ensures daemon reads FRESH topology from src/ — not stale dist/
     try {
-      const { compileTypeScript } = await import('./ts-compiler.js');
-      const result = await compileTypeScript(resolved);
-      importUrl = `${result.outputUrl}?t=${Date.now()}`;
-      compiledHere = true;
-      if (!result.fromCache) {
-        tempOutputPath = result.outputPath;
-      }
+      const { compileBootstrap } = await import('./ts-compiler.js');
+      compiled = await compileBootstrap(resolved);
+      importUrl = `${compiled.outputUrl}?t=${Date.now()}`;
     } catch {
       // esbuild not available — fall back to dist/
       const compiledPath = toCompiledPath(resolved);
@@ -205,16 +200,12 @@ export async function loadBootstrapConfig(
     // directory and never saw it. The esbuild path below states the
     // decorator settings titan apps are written for, instead of inheriting
     // whichever tsconfig the importer happens to stand in.
-    if (!resolved.endsWith('.ts') || compiledHere) throw err;
-    const { compileTypeScript } = await import('./ts-compiler.js');
-    const result = await compileTypeScript(resolved);
-    mod = await import(`${result.outputUrl}?t=${Date.now()}`);
-    if (!result.fromCache) tempOutputPath = result.outputPath;
-  }
-
-  // Clean up temp compiled file AFTER import completes (no more setTimeout race)
-  if (tempOutputPath) {
-    try { fs.unlinkSync(tempOutputPath); } catch { /* already deleted */ }
+    if (!resolved.endsWith('.ts') || compiled) throw err;
+    const { compileBootstrap } = await import('./ts-compiler.js');
+    compiled = await compileBootstrap(resolved);
+    mod = await import(`${compiled.outputUrl}?t=${Date.now()}`);
+  } finally {
+    compiled?.release();
   }
 
   const definition = mod['default'] ?? mod;

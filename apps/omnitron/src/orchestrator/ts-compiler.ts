@@ -19,13 +19,13 @@
  *   2. loadBootstrapConfig requests src/bootstrap.ts
  *   3. ts-compiler compiles it to a temp .mjs file via esbuild
  *   4. Daemon imports the compiled .mjs
- *   5. Temp file is cached until source changes (file mtime check)
+ *   5. The reader releases its own file when evaluation settles
  *
  * This approach is:
  *   - Fast: esbuild < 10ms per file
  *   - Reliable: no tsx registration needed in daemon process
  *   - Isolated: temp files don't pollute source or dist
- *   - Cache-aware: recompiles only when source changes
+ *   - Classic script launches may reuse a compiled path until the source changes
  */
 
 import fs from 'node:fs';
@@ -91,7 +91,59 @@ export async function compileTypeScript(sourcePath: string): Promise<CompileResu
     };
   }
 
-  // Compile with esbuild
+  const { outputPath } = await buildTypeScript(absSource, true);
+  compileCache.set(absSource, { outputPath, sourceMtime });
+  return { outputPath, outputUrl: pathToFileURL(outputPath).href, fromCache: false };
+}
+
+export interface BootstrapOutput {
+  outputUrl: string;
+  release(): void;
+}
+
+// The reader can exit while the imported module is evaluating. Only track
+// descriptors created in this process; never discover files by name.
+const pending = new Set<() => void>();
+function releasePending(): void {
+  for (const release of pending) release();
+}
+
+/** Each import owns a fresh file, separate from classic scripts and other readers. */
+export async function compileBootstrap(sourcePath: string): Promise<BootstrapOutput> {
+  const { outputPath, result } = await buildTypeScript(path.resolve(sourcePath), false);
+  const output = result.outputFiles.find((file: { path: string }) => file.path === outputPath);
+  if (!output) throw Error('Missing compiled bootstrap');
+  const fd = fs.openSync(outputPath, 'wx', 0o600);
+  const release = () => {
+    if (!pending.delete(release)) return;
+    if (!pending.size) process.off('exit', releasePending);
+    try {
+      try {
+        // An open descriptor pins this inode even if the module replaces its path.
+        const created = fs.fstatSync(fd, { bigint: true });
+        const current = fs.lstatSync(outputPath, { bigint: true, throwIfNoEntry: false });
+        if (created.ino !== 0n && current?.dev === created.dev && current.ino === created.ino)
+          fs.unlinkSync(outputPath);
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch (error) {
+      // A cleanup error must not replace the import error or prevent the next release.
+      process.emitWarning(`Failed to release temporary bootstrap (${(error as NodeJS.ErrnoException).code ?? 'unknown'})`);
+    }
+  };
+  pending.add(release);
+  if (pending.size === 1) process.once('exit', releasePending);
+  try {
+    fs.writeFileSync(fd, output.contents);
+    return { outputUrl: pathToFileURL(outputPath).href, release };
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
+async function buildTypeScript(absSource: string, write: boolean) {
   const esbuild = await loadEsbuild();
   if (!esbuild) {
     throw new Error(
@@ -102,7 +154,6 @@ export async function compileTypeScript(sourcePath: string): Promise<CompileResu
 
   // Place compiled file next to source — required for correct relative import
   // resolution (e.g., createRequire('../package.json'), import('./app.module.js')).
-  // The file is named with .omnitron-compiled.mjs suffix and gitignored via *.omnitron-compiled.mjs
   const sourceDir = path.dirname(absSource);
   const baseName = path.basename(absSource, path.extname(absSource));
   // Owner and metadata readers can compile the same source concurrently.
@@ -113,6 +164,7 @@ export async function compileTypeScript(sourcePath: string): Promise<CompileResu
     absWorkingDir: sourceDir,
     entryPoints: [absSource],
     outfile: outputPath,
+    write,
     bundle: true, // Bundle to resolve relative imports
     format: 'esm',
     platform: 'node',
@@ -136,14 +188,7 @@ export async function compileTypeScript(sourcePath: string): Promise<CompileResu
     throw new Error(`TypeScript compilation failed for ${absSource}:\n${errorMsg}`);
   }
 
-  // Update cache
-  compileCache.set(absSource, { outputPath, sourceMtime });
-
-  return {
-    outputPath,
-    outputUrl: pathToFileURL(outputPath).href,
-    fromCache: false,
-  };
+  return { outputPath, result };
 }
 
 /**

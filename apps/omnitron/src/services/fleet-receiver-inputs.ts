@@ -13,10 +13,19 @@ import { MAX_KERNEL_ARCHIVE_BYTES, resolveKernelBuild } from './kernel-catalog.j
 import { isSshHostFingerprint } from './node-host-key.js';
 
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
-const deliveredOperator = z.strictObject({
+const operatorIdentity = z.strictObject({
   commit: z.string().regex(/^[a-f0-9]{40}$/), artifact: digest,
   nativeRun: z.int().positive(), proofRun: z.int().positive(), review: digest,
-}).refine(pin => pin.nativeRun !== pin.proofRun).parse(operatorPin);
+}).refine(pin => pin.nativeRun !== pin.proofRun);
+const currentOperator = operatorIdentity.parse(operatorPin);
+// Retain the original installation evidence across a pin rotation. Only
+// inspection of an issued attempt and a bound predecessor take this path.
+const originalOperator = operatorIdentity.parse({
+  commit: 'cb06422c9764c8e792c6f5f40853f56e1deb0685',
+  artifact: '34b86a7d0a5fded854d810750e6ea9af0aabe2c4f13b3eff6acfe0a0e65393e1',
+  nativeRun: 50816300329, proofRun: 50816281604,
+  review: 'b607efd3cfdff75567fdb1a7964286d020d3b93b7b7efa53fa315a1770fe4fdc',
+});
 const inboxId = z.string().regex(inboxIdPattern);
 export const receiverRequest = z.strictObject({
   operation: z.enum(['review', 'install', 'inspect']), inboxId, manifest: digest, review: digest.optional(),
@@ -65,7 +74,7 @@ const qualification = z.strictObject({
   schema: z.literal(1), activationAuthorized: z.literal(false), review: digest, descriptor: inventory,
   evidence: z.strictObject({
     mode: z.literal('passive-install'), confirmations: z.tuple([z.literal('source'), z.literal('source'), z.literal('installed')]),
-    selected: z.literal(false), operatorReview: z.literal(deliveredOperator.review),
+    selected: z.literal(false), operatorReview: digest,
     repeat: additional, delivered: additional,
   }),
   systemProofSha256: digest,
@@ -129,6 +138,8 @@ function reviewCatalog(dir: string, review: string, file: string, qualificationS
   const op = verifyOperatorInputs(read(path.join(dir, 'operator.json')), review, native, system);
   const ci = qualification.parse(parse(proof));
   if (!previous) verifier.parse(ci.descriptor.verifier);
+  const deliveredOperator = previous && ci.evidence.operatorReview === originalOperator.review ? originalOperator : currentOperator;
+  z.literal(deliveredOperator.review).parse(ci.evidence.operatorReview);
   const { entry, catalogReview } = ci.descriptor;
   // Installing the administrative receiver has its own qualified bootstrap.
   // A direct node transition never authorizes a receiver replacement.

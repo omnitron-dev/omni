@@ -12,6 +12,18 @@ import receiverBuilds from './receiver-builds.json' with { type: 'json' };
 // A delivered operator can only apply its own exact reviewed A/B/C chain.
 // Its original C is also the independent inventory reader on that route.
 export const rehearsalBuilds = delivery => delivery ? receiverBuilds : transitionBuilds;
+// The operator is qualified before its commit and both runs are pinned.
+// Never ask it to deliver itself, or recursively require a previous operator.
+export function usesReceiverChain(env) {
+  if (env.RECEIVER_OPERATOR === 'true') {
+    if (env.CHECK_DELIVERY !== 'false' || env.CHECK_FORWARD !== 'false' || env.DIRECT_BUILDS ||
+        !env.OPERATOR || env.OPERATOR !== env.GITHUB_SHA)
+      throw Error('Qualify the independent receiver operator alone at its exact revision');
+    return true;
+  }
+  return env.CHECK_DELIVERY === 'true';
+}
+
 // A direct A -> C rehearsal can have neither endpoint on the reader's
 // revision. Keep the same independently qualified reader even when a pin
 // names the same commit from a different native attempt. Never import the

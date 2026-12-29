@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { sha } from '../../src/services/fleet-delivery-inputs.js';
 import { importReceiver, loadReceiver, receiverRequest } from '../../src/services/fleet-receiver-inputs.js';
 import { importKernelBuild, resolveKernelBuild } from '../../src/services/kernel-catalog.js';
@@ -207,6 +207,36 @@ it('rejects unsafe, aliased, executable or oversized inputs before publication',
   await expect(f.submit()).rejects.toThrow('physical');
 });
 
+it('after operator rotation only a confirmed original attempt may use the old rehearsal for inspection', async () => {
+  const f = await fixture();
+  f.evidence.operatorReview = 'b607efd3cfdff75567fdb1a7964286d020d3b93b7b7efa53fa315a1770fe4fdc';
+  f.issue();
+  const manifest = sha(fs.readFileSync(f.binding));
+  const dir = path.join(f.home, 'system-receiver-inputs', f.inboxId);
+  const request = { operation: 'inspect' as const, inboxId: f.inboxId, manifest, review: sha('approved') };
+  vi.resetModules();
+  vi.doMock('../../src/shared/qualified-system-operator.json', () => ({ default: {
+    commit: sha('operator').slice(0, 40), artifact: sha('new operator'), nativeRun: 812, proofRun: 813, review: sha('new pin'),
+  } }));
+  try {
+    const rotated = await import('../../src/services/fleet-receiver-inputs.js');
+    await expect(rotated.importReceiver(f.binding, f, f.home)).rejects.toThrow(/Invalid input/);
+    fs.mkdirSync(dir, { mode: 0o700 });
+    for (const [source, name] of [[f.binding, 'manifest.json'], [f.qualification, 'receiver-proof.json'],
+      ...['NATIVE.json', 'operator.json', 'system-transition-proof.json'].map(name => [path.join(f.operatorDirectory, name), name]),
+      ...['receiver.json', 'verify-tree'].map(name => [path.join(f.inventoryDirectory, name), name])])
+      fs.writeFileSync(path.join(dir, name!), fs.readFileSync(source!), { mode: 0o600 });
+    fs.writeFileSync(path.join(dir, 'attempt.json'), compact({ ...request, operation: 'install' }), { mode: 0o600 });
+    await expect(rotated.loadReceiver({ ...request, operation: 'install' }, f.home)).rejects.toThrow(/Invalid input/);
+    await expect(rotated.loadReceiver({ ...request, review: sha('another') }, f.home)).rejects.toThrow(/Invalid input/);
+    // Without the real helper the next independent check must still refuse.
+    await expect(rotated.loadReceiver(request, f.home)).rejects.toThrow('Unexpected receiver verifier binary');
+  } finally {
+    vi.doUnmock('../../src/shared/qualified-system-operator.json');
+    vi.resetModules();
+  }
+});
+
 // Provide the qualified x64 helper for end-to-end controller admission. Never execute it in this suite.
 const supplied = process.env['XEC_LINUX_FS_VERIFIER'];
 it('refuses a partial or self-referential predecessor before publishing any inputs', async () => {
@@ -228,6 +258,7 @@ it.runIf(supplied)('rechecks a single previous installation and refuses a change
     integrity: 'sha512-vhzeuVXom/mbKjG9rxZ7XdTLKO64ae8Ar6h1QJRv6Yo5d42j4oQ6f7BMQNzsvHTefnTu/19DZBKCWz7N0PnU0Q==',
     runId: 50798186759 };
   prior.ci.verifier = prior.descriptor.verifier = original;
+  prior.evidence.operatorReview = 'b607efd3cfdff75567fdb1a7964286d020d3b93b7b7efa53fa315a1770fe4fdc';
   prior.issue();
   await expect(prior.submit()).rejects.toThrow(/Invalid input/);
   const dir = path.join(prior.home, 'system-receiver-inputs', prior.inboxId);

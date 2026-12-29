@@ -142,9 +142,13 @@ export async function prepareOperator(operator, values, options = {}) {
   // share one immutable rehearsal chain. Choose it before downloading or
   // interpreting any artifact. Never fall back to another predecessor.
   const delivery = successful('systemd', ['Fetch the independent operator and compare both qualification receipts']);
+  const independent = successful('systemd', ['Verify the independent operator on the receiver chain']);
+  if (independent !== (values.receiverOperator === true) ||
+      independent && (delivery || direct || forward || !successful('systemd', ['Preserve the independently verified receiver identity'])))
+    throw Error('Expected a separate independent receiver operator qualification');
   if (delivery && (pinned || direct || forward || !successful('systemd', ['Preserve the independently verified receiver identity'])))
     throw Error('Expected an independent passive receiver qualification');
-  const builds = direct ? pair : pinned || delivery ? receiverBuilds : legacyBuilds;
+  const builds = direct ? pair : pinned || delivery || independent ? receiverBuilds : legacyBuilds;
   const target = builds.at(-1);
   const context = { name: 'Native handoff', commit: operator, previous: target.commit, node: target.node.slice(1),
     observeOnly: true, signal };

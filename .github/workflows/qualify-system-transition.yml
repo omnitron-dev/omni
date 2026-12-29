@@ -20,6 +20,10 @@ on:
         description: Exercise passive receipt of the independently rehearsed administrator build and the retained plan
         type: boolean
         default: false
+      receiver_operator:
+        description: Qualify a new independent operator on the pinned receiver chain before updating its pin
+        type: boolean
+        default: false
       forward:
         description: Also reproduce loss of the new pair on a second disposable host and verify forward recovery
         type: boolean
@@ -38,9 +42,8 @@ jobs:
       matrix:
         exercise: ${{ fromJSON(inputs.forward && '["systemd","forward"]' || '["systemd"]') }}
     runs-on: ubuntu-24.04
-    # The direct job performs two independent transactions on one disposable
-    # machine. Keep the first return in the same journal chain as the upgrade.
-    timeout-minutes: ${{ inputs.direct_builds != '' && 95 || 55 }}
+    # Delivery exercises four returns and a passive installation in one job.
+    timeout-minutes: ${{ (inputs.direct_builds != '' || inputs.delivery) && 95 || 55 }}
     env:
       OPERATOR: ${{ inputs.operator }}
       QUALIFICATION: ${{ inputs.qualification }}
@@ -52,6 +55,7 @@ jobs:
       DIRECT_BUILDS: ${{ inputs.direct_builds }}
       CHECK_FORWARD: ${{ matrix.exercise == 'forward' }}
       CHECK_DELIVERY: ${{ inputs.delivery && matrix.exercise == 'systemd' }}
+      RECEIVER_OPERATOR: ${{ inputs.receiver_operator }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -71,8 +75,10 @@ jobs:
           git cat-file -e HEAD:apps/omnitron/test/runtime/system-transition.ts
           pins=.xec/host-update/system-transition-builds.json
           test "${{ inputs.delivery && inputs.forward }}" = false
-          if [[ "$CHECK_DELIVERY" == true ]]; then
+          test "${{ inputs.receiver_operator && (inputs.delivery || inputs.forward) }}" = false
+          if [[ "$CHECK_DELIVERY" == true || "$RECEIVER_OPERATOR" == true ]]; then
             test "$OPERATOR" = "$GITHUB_SHA"
+            test -z "$DIRECT_BUILDS"
             pins=.xec/host-update/receiver-builds.json
           fi
           if [[ -n "$DIRECT_BUILDS" ]]; then
@@ -140,7 +146,7 @@ jobs:
           review="$(jq -er '.review' "$pin")"
           [[ "$commit" =~ ^[a-f0-9]{40}$ && "$commit" != "$OPERATOR" && "$review" =~ ^[a-f0-9]{64}$ ]]
           [[ "$native" =~ ^[1-9][0-9]*$ && "$proof" =~ ^[1-9][0-9]*$ && "$native" != "$proof" ]]
-          pnpm exec xec host-operator "$commit" \
+          pnpm exec xec host-operator "$commit" --receiver-operator \
             --native-run "$native" --proof-run "$proof" --output "$RUNNER_TEMP/delivery-source"
           printf '%s  operator.json\n' "$review" | (cd "$RUNNER_TEMP/delivery-source" && sha256sum -c -)
           jq -e --slurpfile pin "$pin" '.operator == $pin[0].commit and .operatorDigest == $pin[0].artifact' \
@@ -162,6 +168,13 @@ jobs:
       - name: Recheck native trees and the transition result
         if: matrix.exercise == 'systemd'
         run: pnpm exec xec run .xec/qualify-system-transition.mjs verify
+      - name: Verify the independent operator on the receiver chain
+        if: inputs.receiver_operator
+        run: |
+          set -euo pipefail
+          jq -e --slurpfile pins .xec/host-update/receiver-builds.json \
+            '.builds == $pins[0] and .applied and .restored' "$RUNNER_TEMP/system-transition-proof.json"
+          jq -e '.evidence.mode == "first-execution" and .activationAuthorized == false' "$RUNNER_TEMP/receiver-proof.json"
       - name: Exercise forward recovery after both service generations change
         if: matrix.exercise == 'forward'
         run: |

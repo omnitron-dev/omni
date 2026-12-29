@@ -2,7 +2,7 @@ import '@xec-sh/cli/globals';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { tsImport } from 'tsx/esm/api';
-import { readInventory } from '../../../../.xec/host-update/receiver-rehearsal.js';
+import { readInventory, usesReceiverChain } from '../../../../.xec/host-update/receiver-rehearsal.js';
 import { readDeliveryReview } from '../../../../.xec/host-update/system-transition.js';
 import { verifyTreeReply } from '../../../../.xec/host-update/tree-verifier.js';
 import type { DeliveredOperator } from './transition-delivery.js';
@@ -57,7 +57,7 @@ const root = (...argv: string[]) => $.execute({ command: '/usr/bin/sudo', args: 
   shell: false, timeout: 240_000, adapter: 'local' });
 const builds = { a: base + '/a', b: base + '/b', c: base + '/c', operator: base + '/operator' };
 const directBuilds = env['DIRECT_BUILDS'];
-const deliveryRoute = env['CHECK_DELIVERY'] === 'true';
+const deliveryRoute = usesReceiverChain(env);
 const pins: Native[] = directBuilds ? JSON.parse(directBuilds) : await fs.readJson(path.join(process.cwd(),
   '.xec/host-update', deliveryRoute ? 'receiver-builds.json' : 'system-transition-builds.json'));
 const [owner, backend, target] = directBuilds ? [pins[0], pins[0], pins[1]] : pins;

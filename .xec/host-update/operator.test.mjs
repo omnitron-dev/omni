@@ -99,7 +99,41 @@ async function setup(t, chain = builds) {
   return state;
 }
 
-test('choose the historical receiver chain only for the independently completed delivery job', async t => {
+test('qualify the independent operator on the receiver chain before a pin rotation', async t => {
+  const exercise = async () => {
+    const f = await setup(t, receiverBuilds);
+    f.job.steps.push(...['Verify the independent operator on the receiver chain',
+      'Preserve the independently verified receiver identity'].map(name => ({ name, conclusion: 'success' })));
+    f.collect = () => prepareOperator(operator,
+      { nativeRun: '11', proofRun: '13', output: f.output, receiverOperator: true }, f.options);
+    return f;
+  };
+  const valid = await exercise();
+  await assert.rejects(valid.prepare(), /independent receiver operator/);
+  const { Command } = createRequire(import.meta.resolve('@xec-sh/cli'))('commander');
+  const cli = new Command();
+  let result;
+  command(cli, { ...valid.options, progress: row => { result = JSON.parse(row); } });
+  await cli.parseAsync(['host-operator', operator, '--native-run', '11', '--proof-run', '13',
+    '--receiver-operator', '--output', valid.output], { from: 'user' });
+  assert.equal(result.descriptor.operatorDigest, operatorDigest);
+  assert.equal(result.descriptor.activationAuthorized, false);
+  for (const change of [
+    f => { f.job.steps.at(-2).conclusion = 'skipped'; },
+    f => { f.job.steps.pop(); },
+    f => { f.job.steps.push(f.job.steps.at(-2)); },
+    f => { f.job.steps.push({ name: 'Fetch the independent operator and compare both qualification receipts', conclusion: 'success' }); },
+    f => { f.proof.builds = builds; },
+    f => { f.proof.builds[2].attempt++; },
+  ]) {
+    const f = await exercise();
+    change(f);
+    await assert.rejects(f.collect(), /independent receiver operator|builds/);
+    assert.equal(f.downloaded, 0);
+  }
+});
+
+test('choose the historical receiver chain for the independently completed delivery job', async t => {
   const delivery = async () => {
     const f = await setup(t, receiverBuilds);
     f.job.steps.push(...['Fetch the independent operator and compare both qualification receipts',

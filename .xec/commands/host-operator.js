@@ -8,6 +8,7 @@ export function command(program, options = {}) {
     .requiredOption('--proof-run <id>', 'Successful system transition at the same commit')
     .option('--direct-builds <file>', 'Physical JSON file with the two exact rehearsed native receipts in A,C order')
     .option('--require-forward', 'Also require a new-generation recovery on a separate isolated host in this run')
+    .option('--receiver-operator', 'Require the independent operator rehearsal on the pinned receiver chain')
     .requiredOption('--output <directory>', 'New private absolute directory on the controller')
     .action(async (commit, values) => {
       const result = await prepareOperator(commit, values, options);

@@ -269,6 +269,25 @@ the archive and sealed tree again on the destination before native preparation.
 
 ## Independent receiver inventory
 
+When an installation rehearsal needs a new [delivery operator](../../apps/omnitron/src/shared/qualified-system-operator.json),
+qualify that operator first on its own reviewed main revision. Run the native
+handoff from the third [receiver build](receiver-builds.json) (`8632fdf3`,
+Node 24.10.0) and the isolated system transition with `receiver_operator=true`,
+`delivery=false`, `forward=false` and empty `direct_builds`. Both jobs must use
+that same revision. This exercises the mixed and retained returns with the
+application child still running. It does not install or authorize a receiver.
+
+```sh
+pnpm exec xec host-operator "$OPERATOR_COMMIT" --receiver-operator \
+  --native-run "$NATIVE_RUN" --proof-run "$PROOF_RUN" --output "$OPERATOR_DIRECTORY"
+```
+
+After verification, review the five pin fields together in a separate change.
+Use the two original run IDs, the exact commit, `descriptor.operatorDigest`
+as `artifact` and the returned `sha256` as `review`. The receiver's own commit
+must include the new pin and differ from the delivered operator. The original
+installation still requires its own historical receipt on inspection.
+
 Qualify every passive receiver against the complete [receiver chain](receiver-builds.json).
 Use its third build (`8632fdf3`, Node 24.10.0) as the previous release for
 the receiver's native handoff. Run the isolated system transition at the

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { checkDeliveryIdentity, checkRoundTrip, receiverEvidence, restoreBuild, reviewInputs } from './system-transition.js';
-import { rehearsalBuilds, rehearsalInputs } from './receiver-rehearsal.js';
+import { rehearsalBuilds, rehearsalInputs, usesReceiverChain } from './receiver-rehearsal.js';
 import qualified from '../../apps/omnitron/src/shared/qualified-system-operator.json' with { type: 'json' };
 import { runtimeArtifactDigest } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
 import { sha256 } from './tree-verifier.js';
@@ -12,6 +12,18 @@ import { writePortableArchive } from '../../apps/omnitron/src/release/portable-a
 
 const builds = JSON.parse(await fs.readFile(new URL('./system-transition-builds.json', import.meta.url), 'utf8'));
 const operator = '1'.repeat(40);
+
+test('qualifying an independent receiver operator never exercises or authorizes delivery', () => {
+  const env = { OPERATOR: operator, GITHUB_SHA: operator, CHECK_DELIVERY: 'false',
+    CHECK_FORWARD: 'false', DIRECT_BUILDS: '', RECEIVER_OPERATOR: 'true' };
+  assert.equal(usesReceiverChain(env), true);
+  assert.equal(usesReceiverChain({ ...env, RECEIVER_OPERATOR: 'false' }), false);
+  assert.equal(usesReceiverChain({ ...env, RECEIVER_OPERATOR: 'false', CHECK_DELIVERY: 'true' }), true);
+  assert.equal(rehearsalBuilds(usesReceiverChain(env))[2].commit, '8632fdf3b8fd014e27e063ab5a2f1a30125ce3f7');
+  for (const changes of [{ GITHUB_SHA: '2'.repeat(40) }, { CHECK_FORWARD: 'true' }, { CHECK_DELIVERY: 'true' },
+    { DIRECT_BUILDS: '[]' }, { CHECK_DELIVERY: undefined }, { CHECK_FORWARD: undefined }])
+    assert.throws(() => usesReceiverChain({ ...env, ...changes }), /independent receiver operator/);
+});
 
 test('the passive delivery and ordinary rehearsals pin different complete chains and independent readers', async () => {
   const original = JSON.parse(await fs.readFile(new URL('./receiver-builds.json', import.meta.url), 'utf8'));

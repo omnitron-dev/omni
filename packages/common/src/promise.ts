@@ -372,15 +372,14 @@ export const retry = async <T>(
     );
   };
 
-  let lastError!: Error | null;
-
   while (true) {
+    let result: T | Promise<T>;
     try {
       if (config.report) {
         config.report(`Attempt ${config.name} #${config.$current}`, config);
       }
 
-      let result = callback({ current: config.$current });
+      result = callback({ current: config.$current });
 
       if (isPromise(result)) {
         if (config.timeout) {
@@ -389,21 +388,13 @@ export const retry = async <T>(
           result = await result;
         }
       }
-
-      if (config.report) {
-        config.report(`Success ${config.name} #${config.$current}`, config);
-      }
-
-      return result;
     } catch (error: any) {
-      lastError = error;
-
       if (config.report) {
         config.report(`Failed ${config.name} #${config.$current}: ${error.toString()}`, config, error);
       }
 
       if (!shouldRetry(error, config.$current)) {
-        throw lastError;
+        throw error;
       }
 
       const retryDelay = Math.floor(config.backoffBase * Math.pow(config.backoffExponent ?? 1.1, config.$current - 1));
@@ -416,7 +407,13 @@ export const retry = async <T>(
         }
         await delay(retryDelay);
       }
+      continue;
     }
+
+    // An observer can fail after the operation committed. Surface its error
+    // to the caller without replaying the completed operation.
+    config.report?.(`Success ${config.name} #${config.$current}`, config);
+    return result;
   }
 };
 

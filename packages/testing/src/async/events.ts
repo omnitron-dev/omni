@@ -273,26 +273,24 @@ export class EventCollector<T = any> {
  * ```
  */
 export async function waitForEvents(target: any, events: string[], timeout = 5000): Promise<any[]> {
-  const promises: Promise<any>[] = [];
-
-  for (const event of events) {
-    const promise = new Promise((resolve, reject) => {
-      const timeoutId = setTimeout(() => {
-        reject(new TimeoutError('event: ' + event, timeout));
-      }, timeout);
-
-      const handler = (data: any) => {
-        clearTimeout(timeoutId);
+  const tracker = new EventListenerTracker();
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  try {
+    const promises = events.map(event => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new TimeoutError('event: ' + event, timeout)), timeout);
+      timers.push(timer);
+      tracker.once(target, event, (data: any) => {
+        clearTimeout(timer);
         resolve(data);
-      };
-
-      target.once(event, handler);
-    });
-
-    promises.push(promise);
+      });
+    }));
+    return await Promise.all(promises);
+  } finally {
+    // A timeout or registration failure ends the entire wait, including
+    // outstanding listeners for events which may never arrive.
+    for (const timer of timers) clearTimeout(timer);
+    tracker.cleanup();
   }
-
-  return Promise.all(promises);
 }
 
 /**

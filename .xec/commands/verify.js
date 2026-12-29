@@ -12,7 +12,8 @@ export function verificationPlan({ ci = false } = {}) {
     { name: 'verification-contracts', command: process.execPath,
       args: ['--test', '--test-concurrency=1', 'scripts/ci/verify.test.js',
         'scripts/ci/verify-xec-archives.test.js', 'scripts/ci/prepare-xec-archives.test.js',
-        'scripts/ci/check-ui-versions.test.js', 'scripts/ci/release-source-maps.test.js'], timeoutMs: 2 * minute },
+        'scripts/ci/check-ui-versions.test.js', 'scripts/ci/release-source-maps.test.js',
+        'scripts/ci/workspace-build.test.mjs'], timeoutMs: 2 * minute },
   ];
   if (ci) steps.push(
     { name: 'workspace-build', command: 'pnpm', args: ['run', 'build'], timeoutMs: 15 * minute },

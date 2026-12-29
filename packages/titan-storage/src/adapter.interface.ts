@@ -27,6 +27,11 @@ export interface GetOptions {
   ifModifiedSince?: Date;
 }
 
+export interface HeadOptions {
+  /** Cancels a pending metadata read. */
+  signal?: AbortSignal;
+}
+
 export interface GetResult {
   body: Readable;
   contentType: string;
@@ -91,7 +96,7 @@ export interface StorageInfo {
 export interface StorageAdapter {
   put(key: string, body: Readable | Buffer, options: PutOptions): Promise<{ etag: string; versionId?: string }>;
   get(key: string, options?: GetOptions): Promise<GetResult>;
-  head(key: string): Promise<StorageObject>;
+  head(key: string, options?: HeadOptions): Promise<StorageObject>;
   delete(key: string): Promise<void>;
   deleteMany(keys: string[]): Promise<{ deleted: string[]; errors: Array<{ key: string; error: string }> }>;
   copy(options: CopyOptions): Promise<{ etag: string; versionId?: string }>;

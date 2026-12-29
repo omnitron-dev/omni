@@ -16,6 +16,7 @@ import type {
   StorageObject,
   PutOptions,
   GetOptions,
+  HeadOptions,
   ListOptions,
   CopyOptions,
   MultipartUploadInit,
@@ -229,8 +230,11 @@ export class LocalAdapter implements StorageAdapter {
     };
   }
 
-  async head(key: string): Promise<StorageObject> {
-    const metadata = await this.loadMetadata(key);
+  async head(key: string, options?: HeadOptions): Promise<StorageObject> {
+    const signal = options?.signal;
+    signal?.throwIfAborted();
+    const metadata = await this.loadMetadata(key, signal);
+    signal?.throwIfAborted();
 
     return {
       key,

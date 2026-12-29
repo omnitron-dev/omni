@@ -16,6 +16,7 @@ import {
   AbortMultipartUploadCommand,
   ListPartsCommand,
   type GetObjectCommandInput,
+  type ListObjectsV2CommandOutput,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { escapeUriPath } from '@smithy/core/protocols';
@@ -31,6 +32,7 @@ import type {
   StorageObject,
   PutOptions,
   GetOptions,
+  HeadOptions,
   ListOptions,
   CopyOptions,
   MultipartUploadInit,
@@ -52,6 +54,17 @@ interface S3Config {
 }
 
 const STORAGE_INFO_CACHE_TTL = 60_000; // 60 seconds
+
+// Keep opaque tokens intact. A single list() can detect a stalled page,
+// while a complete bucket scan can also reject cycles across several pages.
+function nextObjectToken(page: ListObjectsV2CommandOutput, previous?: string, seen?: ReadonlySet<string>): string | undefined {
+  if (!page.IsTruncated) return undefined;
+  const next = page.NextContinuationToken;
+  if (typeof next !== 'string' || !next.trim() || next === previous || seen?.has(next)) {
+    throw new Error('ListObjectsV2 returned an invalid or repeated continuation token');
+  }
+  return next;
+}
 
 /**
  * Keys per `DeleteObjects` request. The S3 API's own ceiling — a longer list
@@ -214,13 +227,16 @@ export class S3Adapter implements StorageAdapter {
     };
   }
 
-  async head(key: string): Promise<StorageObject> {
+  async head(key: string, options?: HeadOptions): Promise<StorageObject> {
+    const signal = options?.signal;
+    signal?.throwIfAborted();
     const command = new HeadObjectCommand({
       Bucket: this.bucket,
       Key: key,
     });
 
-    const result = await this.observeRead('HEAD', this.client.send(command));
+    const result = await this.observeRead('HEAD', signal ? this.client.send(command, { abortSignal: signal }) : this.client.send(command));
+    signal?.throwIfAborted();
 
     return {
       key,
@@ -307,6 +323,7 @@ export class S3Adapter implements StorageAdapter {
     });
 
     const result = await this.observeRead('LIST', this.client.send(command));
+    const next = nextObjectToken(result, options?.continuationToken);
 
     return {
       objects:
@@ -318,8 +335,8 @@ export class S3Adapter implements StorageAdapter {
           lastModified: obj.LastModified || new Date(),
         })) || [],
       prefixes: result.CommonPrefixes?.map((p) => p.Prefix || '') || [],
-      isTruncated: result.IsTruncated || false,
-      ...(result.NextContinuationToken !== undefined && { continuationToken: result.NextContinuationToken }),
+      isTruncated: next !== undefined,
+      ...(next !== undefined && { continuationToken: next }),
     };
   }
 
@@ -496,12 +513,8 @@ export class S3Adapter implements StorageAdapter {
         }
       }
 
-      if (!result.IsTruncated) return { usedBytes, objectCount };
-      // Tokens are opaque. Preserve them exactly and reject longer cycles too.
-      const next = result.NextContinuationToken;
-      if (typeof next !== 'string' || !next.trim() || seen.has(next)) {
-        throw new Error('ListObjectsV2 returned an invalid or repeated continuation token');
-      }
+      const next = nextObjectToken(result, continuationToken, seen);
+      if (next === undefined) return { usedBytes, objectCount };
       seen.add(next);
       continuationToken = next;
     }

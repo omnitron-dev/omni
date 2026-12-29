@@ -4,6 +4,8 @@ import type { Agent, IncomingMessage } from 'node:http';
 export interface S3ReadCounters {
   attempts: number;
   pending: number;
+  /** Pending attempts still waiting for a socket, sampled from the HTTP agents. */
+  queued: number;
   headers: number;
   headersMs: number;
   closed: number;
@@ -20,7 +22,13 @@ export type S3ReadMetrics = Record<Operation, S3ReadCounters> & {
 };
 
 function counters(): S3ReadCounters {
-  return { attempts: 0, pending: 0, headers: 0, headersMs: 0, closed: 0, closeMs: 0, failed: 0, aborted: 0, retries: 0 };
+  return { attempts: 0, pending: 0, queued: 0, headers: 0, headersMs: 0, closed: 0, closeMs: 0, failed: 0, aborted: 0, retries: 0 };
+}
+
+function readOperation(method: string, multipart: boolean, listing: boolean): Operation | undefined {
+  if (method === 'HEAD') return 'HEAD';
+  if (method !== 'GET' || multipart) return undefined;
+  return listing ? 'LIST' : 'GET';
 }
 
 function count(entries: NodeJS.ReadOnlyDict<readonly unknown[]>) {
@@ -40,13 +48,25 @@ export class ReadHttpHandler extends NodeHttpHandler {
 
   snapshot(): S3ReadMetrics {
     const pool = { active: 0, idle: 0, queued: 0 };
+    const { GET, HEAD, LIST } = this.reads;
+    const snapshot = { GET: { ...GET }, HEAD: { ...HEAD }, LIST: { ...LIST }, pool };
     for (const agent of this.agents) {
       pool.active += count(agent.sockets);
       pool.idle += count(agent.freeSockets);
-      pool.queued += count(agent.requests);
+      // Node can retain cancelled requests until the next socket is free.
+      // Inspect only live waiters at sampling time, without retaining requests.
+      for (const group of Object.values(agent.requests)) {
+        for (const request of group ?? []) {
+          if (request.destroyed) continue;
+          pool.queued++;
+          const start = request.method === 'GET' ? request.path.indexOf('?') : -1;
+          const query = start < 0 ? undefined : new URLSearchParams(request.path.slice(start + 1));
+          const op = readOperation(request.method, query?.has('uploadId') === true, query?.get('list-type') === '2');
+          if (op) snapshot[op].queued++;
+        }
+      }
     }
-    const { GET, HEAD, LIST } = this.reads;
-    return { GET: { ...GET }, HEAD: { ...HEAD }, LIST: { ...LIST }, pool };
+    return snapshot;
   }
 
   recordRetries(operation: Operation, result: unknown) {
@@ -59,10 +79,9 @@ export class ReadHttpHandler extends NodeHttpHandler {
   override async handle(...args: Parameters<NodeHttpHandler['handle']>) {
     const { method, query } = args[0];
     // Exclude ListParts. Never retain request objects, paths or object keys.
-    const read = method === 'HEAD' ? this.reads.HEAD :
-      method !== 'GET' || query?.['uploadId'] !== undefined ? undefined :
-      query?.['list-type'] === '2' ? this.reads.LIST : this.reads.GET;
-    if (!read) return super.handle(...args);
+    const op = readOperation(method, query?.['uploadId'] !== undefined, query?.['list-type'] === '2');
+    if (!op) return super.handle(...args);
+    const read = this.reads[op];
 
     const started = performance.now();
     read.attempts++;

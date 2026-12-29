@@ -21,7 +21,21 @@ it('rejects a pre-cancelled read without sending a request', async () => {
   const send = vi.fn();
   const reason = new Error('cancelled');
   await expect(s3(send).get('object', { signal: AbortSignal.abort(reason) })).rejects.toBe(reason);
+  await expect(s3(send).head('object', { signal: AbortSignal.abort(reason) })).rejects.toBe(reason);
   expect(send).not.toHaveBeenCalled();
+});
+
+it('rejects late metadata if cancellation wins the response race', async () => {
+  const controller = new AbortController();
+  const pending = Promise.withResolvers<{ ContentLength: number }>();
+  const adapter = s3(async (_command, options) => {
+    expect(options?.abortSignal).toBe(controller.signal);
+    return pending.promise;
+  });
+  const read = adapter.head('object', { signal: controller.signal });
+  controller.abort();
+  pending.resolve({ ContentLength: 5 });
+  await expect(read).rejects.toBe(controller.signal.reason);
 });
 
 it('passes the same signal to the transport and does not retry an aborted request', async () => {
@@ -104,6 +118,7 @@ it('honours cancellation before local initialization and during full and ranged 
   const adapter = await realLocalAdapter(join(directory, 'objects'));
   const cancelled = AbortSignal.abort();
   await expect(adapter.get('object', { signal: cancelled })).rejects.toBe(cancelled.reason);
+  await expect(adapter.head('object', { signal: cancelled })).rejects.toBe(cancelled.reason);
   expect(await readdir(directory)).toEqual([]);
   await adapter.put('object', Buffer.from('abcd'), { contentType: 'text/plain' });
   for (const range of [undefined, { start: 1, end: 2 }]) {

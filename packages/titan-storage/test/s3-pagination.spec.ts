@@ -26,6 +26,25 @@ const prefix = (token: unknown) => ({
 const last = (size: number) => ({ IsTruncated: false, Contents: [{ Size: size }] });
 const readTogether = (adapter: S3Adapter) => Array.from({ length: 32 }, () => adapter.getStorageInfo());
 
+describe('S3 object pages', () => {
+  it.each([undefined, '', '  ', 1, 'cursor'])('rejects a truncated page with no progress (%j)', async next => {
+    const { adapter, calls } = fixture(prefix(next));
+    await expect(adapter.list({ continuationToken: 'cursor' })).rejects.toThrow(/continuation token/);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('returns opaque continuation tokens unchanged and stops at a final page', async () => {
+    const token = 'opaque/+==';
+    const { adapter, calls } = fixture(prefix(token), { ...last(2), NextContinuationToken: token });
+    const page = await adapter.list();
+    expect(page).toMatchObject({ isTruncated: true, continuationToken: token });
+    const end = await adapter.list({ continuationToken: page.continuationToken });
+    expect(end.isTruncated).toBe(false);
+    expect(end).not.toHaveProperty('continuationToken');
+    expect(calls.map(row => row.ContinuationToken)).toEqual([undefined, token]);
+  });
+});
+
 describe('S3 bucket usage', () => {
   it('shares a complete two-page read among 32 callers and starts the TTL at completion', async ({ onTestFinished }) => {
     const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);

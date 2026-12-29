@@ -8,11 +8,13 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { offlinePnpmWorkspace, packageManager } from '../../apps/omnitron/test/helpers/workspace-pnpm.js';
 
 const require = createRequire(import.meta.url);
 const sdk = new URL('../../apps/omnitron/bin/sdk.js', import.meta.url);
 
 async function fixture() {
+  const workspace = offlinePnpmWorkspace(['packages/*']);
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'sdk-watch-')));
   const source = path.join(root, 'sdk'), consumer = path.join(root, 'consumer');
   const pkg = path.join(source, 'packages/probe');
@@ -21,10 +23,10 @@ async function fixture() {
     await fs.mkdir(path.join(directory, 'node_modules/.bin'), { recursive: true });
     await fs.writeFile(path.join(directory, '.gitignore'), 'node_modules/\n.omnitron/\n.turbo/\ndist/\n');
     await fs.writeFile(path.join(directory, 'package.json'), JSON.stringify({
-      name: path.basename(directory), private: true, type: 'module', packageManager: 'pnpm@12.16.1',
+      name: path.basename(directory), private: true, type: 'module', packageManager,
       ...(directory === consumer && { dependencies: { '@omnitron-dev/probe': '1.0.0' } }),
     }));
-    await fs.writeFile(path.join(directory, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n');
+    await fs.writeFile(path.join(directory, 'pnpm-workspace.yaml'), workspace);
     await fs.writeFile(path.join(directory, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\nimporters:\n  .: {}\n  packages/probe: {}\n");
     await fs.writeFile(path.join(directory, 'turbo.json'), JSON.stringify({
       globalDependencies: ['tsconfig*.json', 'scripts/build-package.sh', 'tooling/**/*.js'],
@@ -73,30 +75,57 @@ async function waitFor(check, message, budget = 12_000) {
   assert.fail(message);
 }
 
-test('the ordinary SDK watcher converges when native notifications are lost, coalesces edits and closes on abort', { timeout: 60_000 }, async t => {
-  // fs.watch can successfully subscribe without delivering later events. The
-  // SDK must still consume real changes, not merely pass a mocked callback.
-  const dropped = t.mock.method(nativeFs, 'watch', () => Object.assign(new EventEmitter(), { close() {} }));
-  const spawn = childProcess.spawn, spawned = [];
-  const processes = t.mock.method(childProcess, 'spawn', (...args) => { spawned.push(args); return spawn(...args); });
-  syncBuiltinESMExports();
-  t.after(() => { dropped.mock.restore(); processes.mock.restore(); syncBuiltinESMExports(); });
-  const { watchSdk } = await import(sdk.href);
+async function startWatcher(t) {
   const f = await fixture();
+  const controller = new AbortController(), messages = [], errors = [], spawned = [];
+  let failure, running;
+  // Never let this disposable SDK contact a developer's running installation.
+  const { OMNITRON_HOME, OMNITRON_SOCKET } = process.env;
+  process.env.OMNITRON_HOME = path.join(f.root, 'no-owner');
+  delete process.env.OMNITRON_SOCKET;
+  t.after(async () => {
+    controller.abort();
+    try {
+      await fs.rm(f.barrier, { force: true });
+      await running;
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+      for (const [key, value] of Object.entries({ OMNITRON_HOME, OMNITRON_SOCKET })) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      await fs.rm(f.root, { recursive: true, force: true });
+    }
+  });
+
+  // Native subscriptions succeed but lose every notification. Keep the
+  // actual polling, task graph, pnpm processes and filesystem changes.
+  t.mock.method(nativeFs, 'watch', () => Object.assign(new EventEmitter(), { close() {} }));
+  const spawn = childProcess.spawn;
+  t.mock.method(childProcess, 'spawn', (...args) => { spawned.push(args); return spawn(...args); });
+  syncBuiltinESMExports();
+  const { watchSdk } = await import(sdk.href);
   await import('node:sqlite');
   await delay(0);
-  const controller = new AbortController(), messages = [], errors = [];
   t.mock.method(console, 'log', (...args) => messages.push(args.join(' ')));
   t.mock.method(console, 'error', (...args) => errors.push(args.join(' ')));
-  let failure;
-  const running = watchSdk(f.profile, undefined, controller.signal).catch(error => { failure = error; });
+  running = watchSdk(f.profile, undefined, controller.signal).catch(error => { failure = error; });
   const completed = () => messages.filter(message => /^Development SDK build /.test(message)).length;
   const assertHealthy = () => { assert.equal(failure, undefined); assert.deepEqual(errors, []); };
-  t.after(async () => { controller.abort(); await running; await fs.rm(f.root, { recursive: true, force: true }); });
-  await waitFor(() => completed() === 1 || failure || errors.length, 'initial SDK build did not finish');
-  assertHealthy();
-  // The first pnpm invocation can add its manager document to the lockfile.
-  // Let that legitimate input event settle before measuring an idle interval.
+  let expected = 0;
+  const expectBuild = async message => {
+    expected++;
+    await waitFor(() => completed() === expected || failure || errors.length, message);
+    assertHealthy();
+  };
+  await expectBuild('initial SDK build did not finish');
+  return { f, spawned, expectBuild, controller, running, completed, errors, assertHealthy, failed: () => failure };
+}
+
+test('the SDK watcher coalesces edits and ignores unrelated changes without native notifications', { timeout: 60_000 }, async t => {
+  const { f, spawned, expectBuild } = await startWatcher(t);
+  // Allow initial filesystem notifications to settle before measuring idleness.
   await delay(1800);
   const idleProcesses = spawned.length;
   await delay(1400);
@@ -104,8 +133,7 @@ test('the ordinary SDK watcher converges when native notifications are lost, coa
 
   nativeFs.writeFileSync(path.join(f.pkg, 'src/index.js'), 'changed');
   nativeFs.writeFileSync(path.join(f.pkg, 'src/new.css'), '.new { color: red; }');
-  await waitFor(() => completed() === 2 || failure || errors.length, 'lost native events left the SDK stale');
-  assertHealthy();
+  await expectBuild('lost native events left the SDK stale');
   assert.equal((await f.readBuilds()).length, 2, 'one edit burst must create one build');
   assert.match(await f.output(), /changed/);
   assert.match(await f.output(), /new\.css/);
@@ -113,8 +141,7 @@ test('the ordinary SDK watcher converges when native notifications are lost, coa
   await fs.writeFile(path.join(f.pkg, 'replacement.tmp'), 'atomic replacement');
   nativeFs.renameSync(path.join(f.pkg, 'replacement.tmp'), path.join(f.pkg, 'src/index.js'));
   nativeFs.rmSync(path.join(f.pkg, 'src/new.css'));
-  await waitFor(() => completed() === 3 || failure || errors.length, 'atomic replacement and deletion were not rebuilt');
-  assertHealthy();
+  await expectBuild('atomic replacement and deletion were not rebuilt');
   assert.deepEqual((await f.readBuilds()).at(-1), { 'index.js': 'atomic replacement' });
 
   // Root config matters; generated output, dependencies, unrelated packages
@@ -127,46 +154,46 @@ test('the ordinary SDK watcher converges when native notifications are lost, coa
   await fs.writeFile(path.join(f.source, 'README.md'), 'ignored');
   await delay(1800);
   assert.equal((await f.readBuilds()).length, 3, 'generated and unselected paths must not trigger builds');
+});
+
+test('the SDK watcher follows compiler inputs, shared tools and new glob matches', { timeout: 60_000 }, async t => {
+  const { f, expectBuild } = await startWatcher(t);
   await fs.writeFile(path.join(f.source, 'tsconfig.base.json'), '{"compilerOptions":{}}\n');
-  await waitFor(() => completed() === 4 || failure || errors.length, 'SDK root configuration was not rebuilt');
-  assertHealthy();
+  await expectBuild('SDK root configuration was not rebuilt');
   await fs.writeFile(path.join(f.pkg, 'tsconfig.build.json'), '{"compilerOptions":{}}\n');
-  await waitFor(() => completed() === 5 || failure || errors.length, 'package configuration was not rebuilt');
-  assertHealthy();
+  await expectBuild('package configuration was not rebuilt');
   await fs.writeFile(path.join(f.source, 'scripts/build-package.sh'), '# changed shared compiler script\n');
-  await waitFor(() => completed() === 6 || failure || errors.length, 'shared compiler script was not rebuilt');
-  assertHealthy();
+  await expectBuild('shared compiler script was not rebuilt');
   await fs.writeFile(f.generator, f.renderer.replace(' + suffix;', ' + suffix + "export const generator = 2;\\n";'));
-  await waitFor(() => completed() === 7 || failure || errors.length, 'package-local generator was not rebuilt');
-  assertHealthy();
+  await expectBuild('package-local generator was not rebuilt');
   assert.match(await f.output(), /export const generator = 2/);
   await fs.writeFile(path.join(f.source, 'tooling/shared.js'), 'export const suffix = "export const shared = 3;\\n";\n');
-  await waitFor(() => completed() === 8 || failure || errors.length, 'declared shared script was not rebuilt');
-  assertHealthy();
+  await expectBuild('declared shared script was not rebuilt');
   assert.match(await f.output(), /export const shared = 3/);
   await fs.mkdir(path.join(f.source, 'tooling/new-directory'));
   await fs.writeFile(path.join(f.source, 'tooling/new-directory/first.js'), 'export const first = true;\n');
-  await waitFor(() => completed() === 9 || failure || errors.length, 'first input in a new glob-matching directory was not rebuilt');
-  assertHealthy();
+  await expectBuild('first input in a new glob-matching directory was not rebuilt');
   await fs.mkdir(path.join(f.pkg, 'dist-source'));
   await fs.writeFile(path.join(f.pkg, 'dist-source/input.js'), 'export const input = true;\n');
-  await waitFor(() => completed() === 10 || failure || errors.length, 'an output exclusion hid a similarly named source directory');
-  assertHealthy();
+  await expectBuild('an output exclusion hid a similarly named source directory');
+});
 
+test('the SDK watcher replaces an interrupted generation and closes on abort', { timeout: 60_000 }, async t => {
+  const { f, completed, controller, running, failed, errors, assertHealthy } = await startWatcher(t);
   // Edits arriving while a real build is blocked must survive its completion.
   await fs.writeFile(f.barrier, 'hold only this fixture build');
   await fs.writeFile(path.join(f.pkg, 'src/index.js'), 'first generation');
-  await waitFor(async () => (await f.readBuilds()).length === 11 || failure || errors.length, 'fixture build did not reach its barrier');
+  await waitFor(async () => (await f.readBuilds()).length === 2 || failed() || errors.length, 'fixture build did not reach its barrier');
   assertHealthy();
   nativeFs.writeFileSync(path.join(f.pkg, 'src/index.js'), 'second generation');
   nativeFs.writeFileSync(path.join(f.pkg, 'src/last.json'), '{"complete":true}');
   await delay(1400);
   await fs.rm(f.barrier);
-  await waitFor(() => completed() === 11 || failure || errors.length > 1, 'a source edit was lost during the previous build');
+  await waitFor(() => completed() === 2 || failed() || errors.length > 1, 'a source edit was lost during the previous build');
   assert.equal(errors.length, 1, 'the interrupted input generation must not receive a successful checkpoint');
   assert.match(errors.pop(), /SDK build inputs changed/);
   assertHealthy();
-  assert.equal((await f.readBuilds()).length, 12, 'the stale build must be replaced by one build of the queued inputs');
+  assert.equal((await f.readBuilds()).length, 3, 'the stale build must be replaced by one build of the queued inputs');
   assert.deepEqual((await f.readBuilds()).at(-1), { 'index.js': 'second generation', 'last.json': '{"complete":true}' });
   assert.match(await f.output(), /second generation/);
 

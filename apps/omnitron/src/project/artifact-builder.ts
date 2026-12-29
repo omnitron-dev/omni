@@ -239,6 +239,24 @@ export class ArtifactBuilder {
     return this.buildWithSession(entry, options);
   }
 
+  private async releasePackage(appDir: string) {
+    const workspace = await fs.promises.realpath(this.projectRoot);
+    const source = await fs.promises.realpath(appDir);
+    const sourceDirectory = path.relative(workspace, source) || '.';
+    return { workspace, source, sourceDirectory, directory: sourceDirectory.split(path.sep).join('/') };
+  }
+
+  /** Use the same physical package as packing, even before dist exists. */
+  async preflightRecovery(entry: IEcosystemAppEntry, commit: string,
+    programs: readonly import('../release/migration-programs.js').MigrationProgramInput[] = []) {
+    if (entry.releaseFrom || !entry.bootstrap) return;
+    const appDir = this.resolveAppDir(entry, true);
+    if (!appDir) throw Error(`Cannot resolve app directory for ${entry.name}`);
+    const { workspace, directory } = await this.releasePackage(appDir);
+    const { preflightRecovery } = await import('../release/application-closure.js');
+    await preflightRecovery(entry, { workspace, directory, commit, programs });
+  }
+
   private async buildWithSession(
     entry: IEcosystemAppEntry, options?: BuildOptions, session?: PackSession, pipeline?: ReleasePipeline,
   ): Promise<ArtifactInfo> {
@@ -590,9 +608,7 @@ export class ArtifactBuilder {
     const staging = await io.mkdtemp(path.join(os.tmpdir(), 'omnitron-closure-'));
     try {
       const relativeScript = entry.script && path.relative(appDir, resolveAppPath(this.projectRoot, entry, entry.script));
-      const workspace = await io.realpath(this.projectRoot), source = await io.realpath(appDir);
-      const sourceDirectory = path.relative(workspace, source) || '.';
-      const directory = sourceDirectory.split(path.sep).join('/');
+      const { workspace, source, sourceDirectory, directory } = await this.releasePackage(appDir);
       const recovery = await stageApplicationClosure(source, staging, entry, roots, verifyPackage, pipeline?.copied,
         projectCommit === undefined ? undefined : { workspace, directory, commit: projectCommit, programs });
       const { describeReleaseLaunch } = await import('../release/local-installation.js');

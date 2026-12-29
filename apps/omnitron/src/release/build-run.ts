@@ -704,18 +704,39 @@ async function buildRelease(
   // five red each time and `connect ETIMEDOUT` to containers that were up.
   // Recording the load turns the next hour in a diff into one glance.
   const configDirectory = path.join(plan.repositoryDir, projectPrefix);
-  const readConfig = async () => {
-    const { loadEcosystemConfig } = await import('../config/loader.js');
-    const ecosystem = await loadEcosystemConfig(configDirectory, 'release');
-    return { ...ecosystem, stacks: resolveProjectStacks(ecosystem, configDirectory, projectName) };
-  };
-  const scopedConfig = selectTests || options.captureFor ? await readConfig() : undefined;
-  const targetStack = options.forStack && scopedConfig?.stacks[options.forStack];
-  if (scopedConfig && options.forStack && !targetStack)
+  const { loadEcosystemConfig } = await import('../config/loader.js');
+  const ecosystem = await loadEcosystemConfig(configDirectory, 'release');
+  const config = { ...ecosystem, stacks: resolveProjectStacks(ecosystem, configDirectory, projectName) };
+  const targetStack = options.forStack && config.stacks[options.forStack];
+  if (options.forStack && !targetStack)
     throw Error('Cannot resolve required checks for stack ' + options.forStack);
   if (options.captureFor && (!targetStack || targetStack.type !== 'remote' || targetStack.nodes?.length !== 1 ||
       targetStack.nodes[0]?.nodeId !== options.captureFor))
     throw Error('The committed stack must declare exactly the requested remote recipient');
+  // A rejected Git graph cannot produce a sealed release. Check it before
+  // spending a full gate run, and still rebuild it from Git when packing.
+  stillWanted();
+  const { ArtifactBuilder } = await import('../project/artifact-builder.js');
+  const { releaseBuildEntries } = await import('./artifact-volumes.js');
+  const { declaredMigrationPrograms } = await import('./migration-programs.js');
+  const apps = releaseBuildEntries(config);
+  const localApps = apps.filter(app => !app.releaseFrom);
+  const migrationPrograms = declaredMigrationPrograms(config, options.forStack);
+  const artifactsLog = path.join(logs, 'artifacts.log');
+  const builder = new ArtifactBuilder(plan.projectDir, path.join(releaseRoot, 'artifacts'), {
+    info: (msg) => fs.appendFileSync(artifactsLog, `${msg}\n`),
+  });
+  for (const app of localApps) {
+    if (!app.bootstrap) continue;
+    stillWanted();
+    say(`checking recovery inputs for ${app.name}`, 48);
+    try {
+      await builder.preflightRecovery(app, projectSha, migrationPrograms.get(app.name));
+    } catch (cause) {
+      throw Error(`${app.name}: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+    }
+  }
+  stillWanted();
   const testPlan = selectTests?.((targetStack && targetStack.release?.requiredGates) || []);
   if (testPlan) say(`Tests ${mode}: ${testPlan.selected.length} gates selected, ${testPlan.omitted.length} omitted` +
     (testPlan.base ? ' from ' + testPlan.base : ''), 49, { testPlan });
@@ -771,7 +792,6 @@ async function buildRelease(
   }
 
   stillWanted();
-  const config = scopedConfig ?? await readConfig();
 
   const provenance = {
     id,
@@ -816,20 +836,11 @@ async function buildRelease(
 
   // 5. The artifacts, by the same builder a deployment uses.
   say('packing artifacts', 84, { gates });
-  const artifactsLog = path.join(logs, 'artifacts.log');
-  const { ArtifactBuilder } = await import('../project/artifact-builder.js');
-  const { releaseBuildEntries } = await import('./artifact-volumes.js');
-  const apps = releaseBuildEntries(config);
-  const { declaredMigrationPrograms } = await import('./migration-programs.js');
-  const migrationPrograms = declaredMigrationPrograms(config, options.forStack);
-  const builder = new ArtifactBuilder(plan.projectDir, path.join(releaseRoot, 'artifacts'), {
-    info: (msg) => fs.appendFileSync(artifactsLog, `${msg}\n`),
-  });
   let integrityFailure: unknown;
   const imported = await importReleaseArtifacts(apps.filter(app => app.releaseFrom), path.join(releaseRoot, 'artifacts'),
     undefined, producerGateRequirements(config, options.forStack));
   const releaseCheckouts = [plan.repositoryDir, ...(plan.omniDir ? [plan.omniDir] : [])];
-  const packed = await builder.buildAll(apps.filter(app => !app.releaseFrom), {
+  const packed = await builder.buildAll(localApps, {
     releaseCheckouts, projectCommit: projectSha, freshRelease: true, env, migrationPrograms,
     ...(registry && { verifyFrameworkPackage: async (name, directory) => {
       try { await registry.verifyPackage(name, directory); }

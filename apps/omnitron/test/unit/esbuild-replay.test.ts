@@ -109,6 +109,31 @@ describe('isolated esbuild replay', () => {
     expect(result.externals).toEqual(['node:crypto']);
   });
 
+  it.each(['handler', 'bootstrap', 'migration'] as const)('distinguishes process property names from runtime references in %s', async kind => {
+    const source = [
+      'export class Queue {',
+      '  private process(id: string) { return { process: id }; }',
+      '  run(id: string) { const { process: result } = this.process(id); return result; }',
+      '}',
+      'export const value = { process: process.env.NAME }.process;',
+    ].join('\n');
+    const result = await replay({ [main]: source }, { kind });
+    expect(result.affectedInputs).toEqual([main]);
+    expect(Buffer.from(result.bytes).toString()).toContain('this.process(id)');
+  });
+
+  it.each([
+    'export const x = { process };', 'export const x = { process: process };',
+    'const { process } = obj;', 'const { process: x = process } = obj;',
+    'export const x = { [process]: true };', 'export const x = obj[process];',
+    'export const x = globalThis.process;', 'if (false) process.exit(1);',
+    'export const run = () => process.execPath;', 'import process from "node:process";',
+    '@Inject(process.platform) export class Job {}',
+  ])('identifies the offending handler input for %s', async code => {
+    await expect(replay({ [main]: "import './driver.ts';", [own]: code }, { kind: 'handler' }))
+      .rejects.toThrow(/Unsupported esbuild runtime reference: (process|globalThis).*handler.*apps\/server\/src\/driver\.ts/);
+  });
+
   it.each([
     "if (false) { await import('pg') }", "const get = (s: string) => import(s);",
     "if (false) { require('pg'); }", 'const run = require;', 'const fn = eval;',

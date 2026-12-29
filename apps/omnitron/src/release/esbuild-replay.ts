@@ -65,7 +65,7 @@ function property(node: SyntaxNode | undefined, object: unknown) {
 
 // Inspect original syntax, including branches the optimizer will remove. This
 // is a static loader policy, not an assertion that untrusted JS is sandboxed.
-function checkSyntax(root: object, kind: EsbuildReplayOptions['kind']) {
+function checkSyntax(root: object, kind: EsbuildReplayOptions['kind'], file: string) {
   const stack: { item: unknown; parent?: SyntaxNode; grandparent?: SyntaxNode }[] = [{ item: root }];
   while (stack.length) {
     const { item, parent, grandparent } = stack.pop()!;
@@ -76,16 +76,19 @@ function checkSyntax(root: object, kind: EsbuildReplayOptions['kind']) {
     if (type === 'ImportExpression' || (type === 'MetaProperty' &&
         (kind !== 'handler' || (node['meta'] as SyntaxNode)['name'] !== 'import' || property(parent, node) !== 'url')) ||
         field?.['name'] === 'constructor' || field?.['value'] === 'constructor')
-      throw Error('Unsupported esbuild module loader');
+      throw Error(`Unsupported esbuild module loader in ${kind} ${file}`);
     if (type === 'Identifier') {
       const name = node['name'] as string;
       const key = !parent?.['computed'] && (parent?.['key'] === node || parent?.['property'] === node);
+      // A method name or obj.process names a property. A shorthand
+      // { process } also reads the identifier, even when key === value.
+      const processKey = key && !parent?.['shorthand'];
       const environment = name === 'process' && property(parent, node) === 'env' &&
         (kind !== 'migration' || typeof property(grandparent, parent) === 'string');
       if ((loaders.has(name) && !(key && (name === 'module' || name === 'exports'))) ||
-          (name === 'process' && !environment) ||
+          (name === 'process' && !processKey && !environment) ||
           (name === 'globalThis' && !(kind === 'handler' && property(parent, node) === 'fetch')))
-        throw Error('Unsupported esbuild runtime reference: ' + name);
+        throw Error(`Unsupported esbuild runtime reference: ${name} in ${kind} ${file}`);
     }
     for (const child of Object.values(node)) {
       if (child && typeof child === 'object') stack.push({ item: child, parent: node, ...(parent && { grandparent: parent }) });
@@ -96,7 +99,7 @@ function checkSyntax(root: object, kind: EsbuildReplayOptions['kind']) {
 // TypeScript's transform retains legacy class/member/parameter decorators.
 // Acorn cannot parse the @ token. Parse the complete call separately at the
 // parser-reported position, check its arguments and preserve source offsets.
-function parseModule(source: string, kind: EsbuildReplayOptions['kind']) {
+function parseModule(source: string, kind: EsbuildReplayOptions['kind'], file: string) {
   let text = source;
   let budget = 32 * 1024 * 1024;
   for (;;) {
@@ -109,7 +112,7 @@ function parseModule(source: string, kind: EsbuildReplayOptions['kind']) {
       const next = tail.search(/\n[ \t]*@/);
       const call = parseExpressionAt(next < 0 ? tail : tail.slice(0, next), 0, syntax);
       if (call.type !== 'CallExpression' || call.callee.type !== 'Identifier') throw error;
-      checkSyntax(call, kind);
+      checkSyntax(call, kind, file);
       text = text.slice(0, at) + ' '.repeat(call.end + 1) + tail.slice(call.end);
     }
   }
@@ -125,8 +128,8 @@ function imports(bytes: Buffer, file: string, kind: EsbuildReplayOptions['kind']
   // Node 26 only exposes strip mode, which rejects non-erasable syntax.
   const transform = stripTypeScriptTypes as (code: string, options: { mode: 'strip' | 'transform' }) => string;
   const mode = Number.parseInt(process.versions.node, 10) < 26 ? 'transform' : 'strip';
-  const program = parseModule(transform(text, { mode }), kind);
-  checkSyntax(program, kind);
+  const program = parseModule(transform(text, { mode }), kind, file);
+  checkSyntax(program, kind, file);
   const names: string[] = [];
   for (const item of program.body) {
     if (item.type !== 'ImportDeclaration' && item.type !== 'ExportAllDeclaration' && item.type !== 'ExportNamedDeclaration')

@@ -136,6 +136,18 @@ describe('declared migration program provenance', () => {
     f.write('portal/apps/api/node_modules/@omnitron-dev/titan/index.js', 'throw Error("Do not execute dependencies");');
     f.git('add', '.'); f.git('commit', '-qm', 'select esbuild');
     const commit = f.git('rev-parse', 'HEAD');
+    // Before any compilation, the selected Git graph (not the current
+    // checkout) decides whether the gate run can produce a sealed package.
+    const source = 'portal/apps/api/src/bootstrap.ts';
+    f.write(source, 'export const runtime = process.execPath;');
+    f.git('add', source); f.git('commit', '-qm', 'unsupported runtime');
+    const invalid = f.git('rev-parse', 'HEAD');
+    await expect(builder.preflightRecovery(entry, commit, [program])).resolves.toBeUndefined();
+    f.git('checkout', commit, '--', source);
+    await expect(builder.preflightRecovery(entry, invalid, [program]))
+      .rejects.toThrow('Unsupported esbuild runtime reference: process in bootstrap apps/api/src/bootstrap.ts');
+    expect(fs.existsSync(path.join(pkg, entry.bootstrap))).toBe(false);
+    expect(fs.readdirSync(path.join(f.root, 'artifacts'))).toEqual([]);
     await build({ absWorkingDir: pkg, entryPoints: [profile.bootstrap, program.source], platform: 'node', target: 'node24',
       format: 'esm', bundle: true, packages: 'external', outbase: 'src', outdir: 'dist' });
     const options = { skipBuild: true, freshRelease: true, releaseCheckouts: [f.root], projectCommit: commit,

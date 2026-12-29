@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { isDeepStrictEqual } from 'node:util';
 import type { IEcosystemAppEntry } from '../config/types.js';
+import type { RecoverySource } from './esbuild-recovery.js';
 import { installedGraph, materializeGraph } from './installed-graph.js';
 import { verifyPublishedImports } from './published-imports.js';
 import { frameworkDependencyDigest, releaseTreeDigest } from './runtime-provenance.js';
@@ -19,17 +20,9 @@ interface ApplicationClosure {
   payloadSha256: string;
 }
 
-type RecoverySource = Omit<Parameters<typeof import('./esbuild-recovery.js').sealEsbuildRecovery>[0], 'payload'>;
-
 /** A build script may change the staged manifest. Neither adding nor removing
  * the recovery declaration there may change the policy selected by Git. */
-async function sealRecovery(payload: string, entry: IEcosystemAppEntry, source?: RecoverySource) {
-  const staged = JSON.parse(await fs.readFile(path.join(payload, 'package.json'), 'utf8'));
-  const declared = Object.hasOwn(staged, 'omnitronEsbuildRecovery');
-  if (!source) {
-    if (declared) throw Error('Esbuild recovery requires a pinned release commit');
-    return undefined;
-  }
+async function requiresRecovery(entry: IEcosystemAppEntry, source: RecoverySource, staged?: Record<string, unknown>) {
   const { commit, workspace, directory, programs } = source;
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit) ||
       (directory !== '.' && directory.split('/').some(part => !part || part === '.' || part === '..')))
@@ -37,12 +30,31 @@ async function sealRecovery(payload: string, entry: IEcosystemAppEntry, source?:
   const { readLocalGit } = await import('./workspace-source.js');
   const name = path.posix.join(directory, 'package.json');
   const tracked = JSON.parse(await readLocalGit(workspace, ['cat-file', 'blob', commit + ':./' + name]));
-  if (!declared && !Object.hasOwn(tracked, 'omnitronEsbuildRecovery')) return undefined;
-  if (!declared || !isDeepStrictEqual(staged.omnitronEsbuildRecovery, tracked.omnitronEsbuildRecovery))
+  const declared = Object.hasOwn(tracked, 'omnitronEsbuildRecovery');
+  if (staged !== undefined && (declared !== Object.hasOwn(staged, 'omnitronEsbuildRecovery') ||
+      !isDeepStrictEqual(staged['omnitronEsbuildRecovery'], tracked.omnitronEsbuildRecovery)))
     throw Error('Esbuild recovery declaration differs from Git');
+  if (!declared) return false;
   if (!entry.bootstrap || entry.requestOnlyEntry !== undefined)
     throw Error('Esbuild recovery requires one bootstrap without an alternate launch');
   if (!programs.length) throw Error('Esbuild recovery requires declared migration programs');
+  return true;
+}
+
+/** Source-only check. Sealing must replay again and verify the actual staged bytes. */
+export async function preflightRecovery(entry: IEcosystemAppEntry, source: RecoverySource) {
+  if (!await requiresRecovery(entry, source)) return;
+  const { replayRecoverySource } = await import('./esbuild-recovery.js');
+  if (!await replayRecoverySource(source)) throw Error('Missing esbuild recovery declaration');
+}
+
+async function sealRecovery(payload: string, entry: IEcosystemAppEntry, source?: RecoverySource) {
+  const staged = JSON.parse(await fs.readFile(path.join(payload, 'package.json'), 'utf8'));
+  if (!source) {
+    if (Object.hasOwn(staged, 'omnitronEsbuildRecovery')) throw Error('Esbuild recovery requires a pinned release commit');
+    return undefined;
+  }
+  if (!await requiresRecovery(entry, source, staged)) return undefined;
   const { sealEsbuildRecovery } = await import('./esbuild-recovery.js');
   const proof = await sealEsbuildRecovery({ ...source, payload: await fs.realpath(payload) });
   if (!proof) throw Error('Missing esbuild recovery proof');

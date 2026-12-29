@@ -1289,6 +1289,16 @@ GIT_ALLOW_PROTOCOL=file pnpm --dir apps/omnitron exec vitest run --maxWorkers=1 
 
 For new releases, the esbuild profile accepts a shared bootstrap or a
 literal process module selected by the default `defineSystem` export.
+After workspace preparation, `omnitron release build` checks the pinned
+Git inputs of local bootstraps that declare `omnitronEsbuildRecovery`
+before running the project's release gates. An unsupported runtime
+reference reports the application, input kind and workspace-relative file.
+An ordinary method such as `this.process(id)` does not read Node's
+`process` global. A shorthand `{ process }`, a computed key `[process]`
+or a call to `process.exit()` still fails the check. At packaging time
+the issuer independently replays the graph again and verifies the staged
+output and dependencies before writing the receipt.
+
 Use the offline `reviewEsbuildInputs` API to check feasibility before
 issuing three new releases. It reads Git objects, runs the verifier's own
 compiler in memory and never executes the application, SDK imports or

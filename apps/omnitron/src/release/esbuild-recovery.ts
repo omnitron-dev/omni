@@ -56,13 +56,22 @@ async function evidence(payload: string, entries: EsbuildEntries) {
   return { bytes, sha256: digest(bytes), toolchainSha256: receipt.toolchainSha256, ...pins };
 }
 
-export async function sealEsbuildRecovery(input: {
-  workspace: string; directory: string; commit: string; payload: string; programs: readonly MigrationProgramInput[];
-}) {
-  const { workspace, directory, commit, payload, programs } = input;
+export interface RecoverySource {
+  workspace: string;
+  directory: string;
+  commit: string;
+  programs: readonly MigrationProgramInput[];
+}
+
+export async function replayRecoverySource({ workspace, directory, commit, programs }: RecoverySource) {
   const { root, configuration } = await releaseLocation(workspace);
-  const entries = await rebuildEntries({ repository: root, workspace: configuration || '.', directory, commit },
+  return rebuildEntries({ repository: root, workspace: configuration || '.', directory, commit },
     migrationEntries(programs));
+}
+
+export async function sealEsbuildRecovery(input: RecoverySource & { payload: string }) {
+  const { payload } = input;
+  const entries = await replayRecoverySource(input);
   if (!entries) return undefined;
   const { bytes, sha256, toolchainSha256, dependenciesSha256 } = await evidence(payload, entries);
   await fs.writeFile(path.join(payload, receiptName), bytes, { flag: 'wx', mode: 0o600 });

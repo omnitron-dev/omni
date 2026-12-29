@@ -17,7 +17,7 @@ async function commit(directory: string) {
   return command(directory, 'git', 'rev-parse', 'HEAD');
 }
 
-it('builds from declared and explicit sources when the nominal developer SDK is absent', async () => {
+async function linkedConsumerFixture() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'linked-source-release-')); cleanup.push(root);
   const origin = path.join(root, 'selected-origin'), project = path.join(root, 'consumer');
   await fs.mkdir(origin); await fs.mkdir(project);
@@ -57,6 +57,31 @@ it('builds from declared and explicit sources when the nominal developer SDK is 
     resolveStack: (scope: { project: string; stack: string }) => scope,
   } as unknown as InstanceType<typeof ProjectRegistry>);
   const { runReleaseBuild } = await import('../../src/release/build-run.js');
+  return { root, origin, project, sha, nominal, runReleaseBuild };
+}
+
+it('rejects a local esbuild recovery bootstrap without migration programs before gates or packing', async () => {
+  const { project, sha, runReleaseBuild } = await linkedConsumerFixture();
+  const worker = path.join(project, 'services/regional/worker');
+  const manifest = path.join(worker, 'package.json');
+  const profile = { protocol: 1, bootstrap: 'src/main.ts', externals: ['node:crypto'] };
+  await fs.writeFile(manifest, JSON.stringify({ ...JSON.parse(await fs.readFile(manifest, 'utf8')),
+    type: 'module', omnitronEsbuildRecovery: profile }));
+  await fs.mkdir(path.join(worker, 'src'));
+  await fs.writeFile(path.join(worker, profile.bootstrap), "export { randomUUID } from 'node:crypto';");
+  await fs.writeFile(path.join(project, 'omnitron.config.mjs'),
+    "export default {apps:[{name:'worker',cwd:'services/regional/worker',bootstrap:'dist/main.js'}]};");
+  const projectCommit = await commit(project);
+  const phases: string[] = [];
+  await expect(runReleaseBuild('consumer', { tests: 'all', forStack: 'production', projectCommit, omniCommit: sha },
+    phase => phases.push(phase.phase))).rejects.toThrow('worker: Esbuild recovery requires declared migration programs');
+  expect(phases).toContain('checking recovery inputs for worker');
+  expect(phases).not.toContainEqual(expect.stringMatching(/^Gate 1\b/));
+  expect(phases).not.toContain('packing artifacts');
+}, 120_000);
+
+it('builds from declared and explicit sources when the nominal developer SDK is absent', async () => {
+  const { root, origin, project, sha, nominal, runReleaseBuild } = await linkedConsumerFixture();
   const phases: string[] = [];
   const result = await runReleaseBuild('consumer', { tests: 'all', omniCommit: sha, keepSource: true }, phase => phases.push(phase.phase));
   expect(result.manifestSha256).toBe(createHash('sha256').update(await fs.readFile(result.manifestPath)).digest('hex'));

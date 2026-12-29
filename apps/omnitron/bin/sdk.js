@@ -1855,19 +1855,34 @@ function matchesServingOwner(attempt, receipt, status, live, startReview, recove
 }
 
 function matchesRunningOwner(attempt, receipt, status, live, startReview, recovery = 'ready') {
-  const { execution } = status;
+  return runningOwnerMismatch(attempt, receipt, status, live, startReview, recovery) === null;
+}
+
+// Use the same decision for admission and diagnostics. Return fixed reasons
+// only, never the observed identifiers, paths or contents of a receipt.
+function runningOwnerMismatch(attempt, receipt, status, live, startReview, recovery = 'ready') {
+  if (attempt.protocol !== 1 || attempt.mode !== 'registry' || attempt.state !== 'confirmed' ||
+      attempt.target?.workingTree !== true || attempt.target.infrastructure !== 'preserve' || attempt.stopIntent)
+    return 'unconfirmed preserve launch';
+  const execution = status?.execution;
+  if (execution?.mode !== 'resident' || execution.phase !== 'active') return 'inactive owner';
+  if (execution.connection?.status !== 'connected') return 'owner disconnected';
+  if (execution.supervision?.type !== 'independent') return 'independent supervision unavailable';
+  if (execution.recovery?.status !== recovery) return 'unexpected recovery state';
+  if (!execution.owner?.id || execution.owner.id !== receipt.acceptance.ownerId) return 'owner identity mismatch';
+  if (!Number.isSafeInteger(execution.epoch) || execution.epoch < 1) return 'invalid owner epoch';
+  if (!Number.isFinite(execution.observedAgeMs) || execution.observedAgeMs < 0) return 'invalid owner observation age';
+  if (execution.observedAgeMs > 5000) return 'stale owner observation';
   const startup = execution.consoleStartup;
-  return attempt.protocol === 1 && attempt.mode === 'registry' && attempt.state === 'confirmed' &&
-    attempt.target.workingTree === true && attempt.target.infrastructure === 'preserve' && !attempt.stopIntent &&
-    execution.mode === 'resident' && execution.phase === 'active' && execution.connection?.status === 'connected' &&
-    execution.supervision?.type === 'independent' && execution.recovery?.status === recovery &&
-    execution.owner?.id === receipt.acceptance.ownerId && Number.isSafeInteger(execution.epoch) && execution.epoch >= 1 &&
-    Number.isFinite(execution.observedAgeMs) && execution.observedAgeMs >= 0 && execution.observedAgeMs <= 5000 &&
-    startup?.state === 'ready' && startup.required === true && startup.review?.direction === 'target' &&
-    startup.review.digest === receipt.digest && typeof startReview === 'string' && /^[a-f0-9]{64}$/.test(startReview) &&
-    live.infrastructureReview === startReview &&
-    [status.build, execution.ownerBuild, execution.supervision.guardianBuild].every(build =>
-      build?.commit === receipt.plan.target.commit && build.dirty === false);
+  if (startup?.state !== 'ready' || startup.required !== true) return 'console not ready';
+  if (startup.review?.direction !== 'target' || startup.review.digest !== receipt.digest) return 'console review mismatch';
+  if (typeof startReview !== 'string' || !/^[a-f0-9]{64}$/.test(startReview) ||
+      live.infrastructureReview !== startReview) return 'preserve review mismatch';
+  const matchesBuild = build => build?.commit === receipt.plan.target.commit && build?.dirty === false;
+  if (!matchesBuild(status.build)) return 'controller build mismatch';
+  if (!matchesBuild(execution.ownerBuild)) return 'owner build mismatch';
+  if (!matchesBuild(execution.supervision.guardianBuild)) return 'guardian build mismatch';
+  return null;
 }
 
 function matchesServingGenerations(attempt, live, status, binding, generations) {
@@ -1996,7 +2011,6 @@ function stackProcessInventory(status, live, generations) {
 // stays unchanged. Re-read only the status, never the dependency scan or
 // any start operation. A different process invalidates the observation.
 async function readyRegistryOwner(client, attempt, receipt, live, startReview, { duringReview = false } = {}) {
-  const ownerMatches = duringReview ? matchesRunningOwner : matchesServingOwner;
   const generationsMatch = duringReview ? matchesRunningGenerations : matchesServingGenerations;
   const deadline = performance.now() + 60_000;
   let previous;
@@ -2011,7 +2025,9 @@ async function readyRegistryOwner(client, attempt, receipt, live, startReview, {
     if (pending || previous) {
       const generations = new Map(live.apps.map(a => [a.handleKey, a.generation]));
       const stop = retainedStopId(live.stopOperation);
-      if (!stop || !ownerMatches(attempt, receipt, status, live, startReview, pending ? 'pending' : 'ready') ||
+      const reason = runningOwnerMismatch(attempt, receipt, status, live, startReview, pending ? 'pending' : 'ready');
+      if (reason) throw Error('The registry owner changed while waiting for readiness: ' + reason);
+      if (!stop || (!duringReview && live.health?.status !== 'healthy') ||
           !generationsMatch(attempt, live, status, { stop }, generations))
         throw Error('The registry owner or application generations changed while waiting for readiness');
       const current = { epoch: status.execution.epoch, ...stackProcessInventory(status, live, generations) };
@@ -3134,11 +3150,8 @@ export async function reattestRegistrySdk(projectDirectory, stack, revision, { c
           requireMeasuredStack(live);
           const registration = await registryRegistration(root, service, project, live, launch.scope, true);
           const status = await readyRegistryOwner(client, attempt, receipt, live, startReview, { duringReview: true });
-          if (!matchesRunningOwner(attempt, receipt, status, live, startReview)) {
-            const reason = live.infrastructureReview !== startReview ? 'preserve review mismatch'
-              : status.execution?.observedAgeMs > 5000 ? 'stale owner observation' : 'runtime identity or readiness mismatch';
-            throw Error('The accepted local owner is not ready for stack reattestation: ' + reason);
-          }
+          const reason = runningOwnerMismatch(attempt, receipt, status, live, startReview);
+          if (reason) throw Error('The accepted local owner is not ready for stack reattestation: ' + reason);
           const sample = { attempt, receipt, live, registration, status, startReview, view: await client.getWatchStatus() };
           const identity = registryStackIdentity(sample);
           if (pinned && !isDeepStrictEqual(pinned, identity))

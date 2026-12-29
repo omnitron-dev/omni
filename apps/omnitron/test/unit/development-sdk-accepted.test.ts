@@ -615,6 +615,25 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
     if (!changedLaunch) {
       const check = () => sdk.reattestRegistrySdk(checkout, 'dev', revision, { check: true });
       ports.files.mockClear();
+      const unavailable = structuredClone(status);
+      unavailable.execution.connection.status = 'disconnected';
+      const wrongBuild = structuredClone(status);
+      wrongBuild.execution.supervision.guardianBuild.commit = old.commit;
+      const stalePending = structuredClone(pending);
+      stalePending.execution.observedAgeMs = 5001;
+      const invalidAge = structuredClone(status);
+      invalidAge.execution.observedAgeMs = Number.NaN;
+      for (const [sample, reason] of [
+        [unavailable, 'owner disconnected'],
+        [wrongBuild, 'guardian build mismatch'],
+        [stalePending, 'stale owner observation'],
+        [invalidAge, 'invalid owner observation age'],
+      ] as const) {
+        observe.mockResolvedValueOnce(status).mockResolvedValueOnce(sample);
+        await expect(check()).rejects.toThrow(reason);
+      }
+      expect(ports.files).not.toHaveBeenCalled();
+      expect(await proofs()).toEqual([]);
       const partial = failedProbe();
       partial.health.apps[1]!.status = 'unknown';
       Object.assign(partial.apps[1]!, { health: 'unknown' });

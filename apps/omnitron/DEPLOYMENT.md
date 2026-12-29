@@ -104,6 +104,16 @@ Any conflicting evidence stops admission. Repeated warnings never extend
 the deadline. Diagnostic text stays private. Where the daemon provides them,
 `endedAt` (Unix milliseconds), `stalledMs` and `cpuMs` help diagnose delays.
 
+For periodic stalls, compare those times with the existing flow history
+before requesting another inventory. A `mesh.disk@1` source for the Linux
+root volume reads capacity over the pinned management link. The controller
+asks the host to measure the filesystem containing `/etc/os-release` and
+requires an exact `/` mount. A missing anchor, different mount or changed
+peer makes the observation unavailable. Other mounts request the disk
+section on the registered peer and retain the same freshness and identity
+checks. Older peers may include their full inventory in that response.
+Neither a missing sample nor a partial snapshot establishes health.
+
 For an existing receiver that predates direct plans, use the separate
 [receiver qualification and registration](../../.xec/host-update/README.md#independent-receiver-inventory)
 before the window. Bind the four previous-installation pins with

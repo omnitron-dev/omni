@@ -42,7 +42,8 @@ import type { AuthService } from './auth.service.js';
 import type { NodeCheckConfig } from './remote-ops.service.js';
 import type { FleetHistoryConfig, IMeshNodeStatus, INodeIndicators, INodeSyncStatus, INodeRelayStats, INodeClusterState, INodeDaemonAnswer,
   INodeUpgradePlan, INodeRolloutStart } from '../shared/dto/nodes.js';
-import type { SystemSnapshot } from '../shared/dto/system-info.js';
+import type { CapacitySnapshot, DiskSnapshot, SystemSnapshot } from '../shared/dto/system-info.js';
+import type { HostInspection } from '../shared/dto/host-inspection.js';
 import type { DaemonStatusDto, AggregatedHealthDto, AggregatedMetricsDto } from '../config/types.js';
 import type { ISyncStatus } from '../shared/dto/project.js';
 import type { SyncService } from './sync.service.js';
@@ -108,6 +109,7 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
     private readonly audit?: import('./audit.service.js').AuditService | undefined,
     private readonly hostSnapshot?: () => Promise<SystemSnapshot>,
     private readonly auth?: Pick<AuthService, 'validateSession'>,
+    private readonly hostDisks?: () => Promise<DiskSnapshot>,
   ) {}
 
   /** Set the health worker proxy after the worker is spawned */
@@ -864,6 +866,36 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
     return r.ok
       ? { nodeId: data.nodeId, reachable: true, error: null, status: r.value?.status ?? null, indicators: r.value?.indicators ?? {} }
       : { nodeId: data.nodeId, reachable: false, error: r.error, status: null, indicators: {} };
+  }
+
+  /** An authenticated Linux peer can measure / even before it understands a section selector. */
+  private async readLinuxRoot(nodeId: string): Promise<CapacitySnapshot> {
+    const target = this.nodeManager.peerReviewTarget(nodeId);
+    if (!this.slaveConnector) throw Error('This daemon has no mesh connector');
+    const read = this.slaveConnector.pinnedService(target.host, target.port, nodeId, target.managementIdentity, 'OmnitronInfra');
+    // inspectHostServices also measures file size. Never pass a directory or a caller-provided path.
+    // A separate /etc or /usr must not be mistaken for the root volume.
+    const anchor = '/etc/os-release';
+    const timestamp = Date.now();
+    const result = await read('inspectHostServices', { services: {}, paths: [anchor] }) as HostInspection;
+    const row = result?.paths?.[0];
+    if (this.nodeManager.meshIdentity(nodeId) !== target.pin || !Array.isArray(result?.paths) ||
+        result.paths.length !== 1 || row?.path !== anchor || row.exists !== true || row.disk?.mount !== '/')
+      throw Error('Cannot confirm the registered Linux root filesystem');
+    return { timestamp, unanswered: {}, disks: [{ mount: '/', size: row.disk.sizeBytes, available: row.disk.availBytes }] };
+  }
+
+  /** Internal flow reader. Older peers answer the same section request with the complete inventory. */
+  async readNodeDisks(nodeId: string, scope: 'root' | 'mounts'): Promise<CapacitySnapshot> {
+    const node = this.nodeManager.getNode(nodeId);
+    if (scope === 'root' && node && !node.isLocal && node.status?.os?.platform === 'linux') return this.readLinuxRoot(nodeId);
+    const answer = await this.askNode<DiskSnapshot>(nodeId, 'OmnitronSystemInfo', 'getSnapshot',
+      [{ fresh: true, section: 'disks' }], this.hostDisks ?? null);
+    if (!answer.ok) throw Error(`Disk observation for ${nodeId}: ${answer.error}`);
+    const { timestamp, disks, unanswered } = answer.value ?? {};
+    if (!Number.isSafeInteger(timestamp) || !Array.isArray(disks) || !unanswered || typeof unanswered !== 'object')
+      throw Error(`Invalid disk observation from ${nodeId}`);
+    return { timestamp, disks, unanswered };
   }
 
   /** Fixed read-only mesh operation. A failed remote read must retain its target. */

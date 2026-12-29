@@ -1,9 +1,9 @@
-import { readSystemSnapshot, type SystemSnapshot } from '../shared/dto/system-info.js';
+import { readSystemSnapshot, type CapacitySnapshot } from '../shared/dto/system-info.js';
 import { maxFlowNodes, type FlowDefinition } from '../shared/dto/flows.js';
 
 export interface FlowMesh {
   identity(nodeId: string): string;
-  snapshot(nodeId: string): Promise<SystemSnapshot>;
+  snapshot(nodeId: string, scope: 'root' | 'mounts'): Promise<CapacitySnapshot>;
 }
 
 export function meshSourceIds(definition: FlowDefinition): string[] {
@@ -19,7 +19,7 @@ export function meshSourceIds(definition: FlowDefinition): string[] {
 /** Only the named volume on the reviewed, authenticated peer can supply these numbers. */
 export async function readMeshDisk(mesh: FlowMesh | undefined, nodeId: string, mount: string, pin?: string) {
   if (!mesh || !pin || mesh.identity(nodeId) !== pin) throw Error('The reviewed mesh node is unavailable or changed');
-  const snapshot = await mesh.snapshot(nodeId);
+  const snapshot = await mesh.snapshot(nodeId, mount === '/' ? 'root' : 'mounts');
   if (mesh.identity(nodeId) !== pin) throw Error('The mesh node changed while reading its disk');
   if (readSystemSnapshot(snapshot).timing !== 'current' || Object.hasOwn(snapshot.unanswered ?? {}, 'disks'))
     throw Error('The mesh node has no current disk observation');

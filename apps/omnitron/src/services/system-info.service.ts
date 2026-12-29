@@ -29,8 +29,9 @@ import { OWN_BUILD } from '../shared/build-stamp.js';
 import si from 'systeminformation';
 import type { ILogger } from '@omnitron-dev/titan/module/logger';
 import type { DaemonRole } from '../config/types.js';
-import type { SnapshotSection, SystemSnapshot } from '../shared/dto/system-info.js';
+import type { DiskSnapshot, SnapshotSection, SystemSnapshot } from '../shared/dto/system-info.js';
 import { readHostStorage, storageSnapshot } from '../monitoring/host-storage.js';
+import { readLinuxNetwork } from './system-network.js';
 
 // =============================================================================
 // Types
@@ -135,7 +136,7 @@ const DEFAULT_READERS: SectionReaders = {
   memory: () => si.mem(),
   disks: () => si.fsSize(),
   storage: async () => storageSnapshot(await readHostStorage()),
-  network: async () => {
+  network: process.platform === 'linux' ? readLinuxNetwork : async () => {
     const [interfaces, stats] = await Promise.all([si.networkInterfaces(), si.networkStats('*')]);
     return { interfaces: Array.isArray(interfaces) ? interfaces : [interfaces], stats };
   },
@@ -150,6 +151,13 @@ export interface SystemInfoOptions {
   readers?: Partial<SectionReaders>;
   budgetMs?: number;
   refreshAfterMs?: number;
+}
+
+function volumes(data: si.Systeminformation.FsSizeData[]): SystemSnapshot['disks'] {
+  return data.filter(d => d.size > 0).map(d => ({
+    fs: d.fs, type: d.type, size: d.size, used: d.used,
+    available: d.available, usedPercent: d.use, mount: d.mount,
+  }));
 }
 
 export class SystemInfoService {
@@ -186,6 +194,18 @@ export class SystemInfoService {
     if (!this.last || (fresh && Date.now() - this.last.timestamp >= this.refreshAfterMs)) return this.collect();
     if (Date.now() - this.last.timestamp >= this.refreshAfterMs) void this.collect().catch(() => undefined);
     return this.last;
+  }
+
+  /** Share only the outstanding disk read. Never prime the full inventory cache with a partial answer. */
+  async getDiskSnapshot(): Promise<DiskSnapshot> {
+    const started = Date.now();
+    const disks = await this.questions.disks.ask(this.budgetMs);
+    const timestamp = Date.now();
+    return {
+      timestamp, collectedMs: timestamp - started,
+      disks: disks.ok ? volumes(disks.value) : [],
+      unanswered: disks.ok ? {} : { disks: disks.why },
+    };
   }
 
   private collect(): Promise<SystemSnapshot> {
@@ -281,17 +301,7 @@ export class SystemInfoService {
         swapUsed: mem?.swapused ?? 0,
       },
 
-      disks: diskData
-        .filter((d) => d.size > 0)
-        .map((d) => ({
-          fs: d.fs,
-          type: d.type,
-          size: d.size,
-          used: d.used,
-          available: d.available,
-          usedPercent: d.use,
-          mount: d.mount,
-        })),
+      disks: volumes(diskData),
 
       network: {
         rateAvailable,

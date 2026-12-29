@@ -11,9 +11,10 @@
  * nearly every snapshot cold.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 
 import { SystemInfoService, type SectionReaders } from '../../src/services/system-info.service.js';
+import { SystemInfoRpcService } from '../../src/services/system-info.rpc-service.js';
 
 const logger: any = { debug() {}, info() {}, warn() {}, error() {}, trace() {}, fatal() {}, child: () => logger };
 
@@ -43,6 +44,35 @@ function hungDocker() {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe('a system page that waited for Docker', () => {
+  it('shares an active disk question and keeps the full inventory separate', async () => {
+    const network = vi.fn(quiet.network);
+    const disks = vi.fn<SectionReaders['disks']>().mockResolvedValue([
+      { fs: 'dev', mount: '/', size: 100, used: 80, use: 80, available: 20, type: 'ext4' } as never,
+    ]);
+    const rpc = new SystemInfoRpcService(new SystemInfoService(logger, 'master', { readers: { ...quiet, network, disks } }));
+    const query = () => rpc.getSnapshot({ fresh: true, section: 'disks' });
+    const batch = await Promise.all(Array.from({ length: 32 }, query));
+    expect(disks).toHaveBeenCalledTimes(1);
+    expect(network).not.toHaveBeenCalled();
+    expect(batch.every(s => !('network' in s) && s.disks[0]?.available === 20)).toBe(true);
+    const [all, part] = await Promise.all([rpc.getSnapshot(), query()]);
+    expect(part.disks).toEqual(all.disks);
+    expect(disks).toHaveBeenCalledTimes(2);
+    expect(network).toHaveBeenCalledTimes(1);
+    await query();
+    expect(disks).toHaveBeenCalledTimes(3);
+    expect(await rpc.getSnapshot()).toBe(all);
+  });
+  it('does not retry an outstanding timed-out disk read or mistake a failure for an empty volume', async () => {
+    const disks = vi.fn(() => new Promise<never>(() => {}));
+    const service = new SystemInfoService(logger, 'master', { readers: { ...quiet, disks }, budgetMs: 15 });
+    for (let n = 0; n < 2; n++) {
+      const sample = await service.getDiskSnapshot();
+      expect(sample.unanswered.disks).toMatch(/did not answer/);
+      expect(sample.disks).toEqual([]);
+    }
+    expect(disks).toHaveBeenCalledTimes(1);
+  });
   it('coalesces fresh requests and distinguishes an unmeasured rate from measured zero', async () => {
     let reads = 0;
     const network: SectionReaders['network'] = async () => ({

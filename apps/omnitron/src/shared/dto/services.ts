@@ -170,7 +170,7 @@ import type { FleetNode, FleetSummary, NodeRegistration, NodeRole } from './flee
 export type { RegisteredDeploymentTarget } from './pipelines.js';
 import type { Pipeline, PipelineCatalogPage, PipelineCatalogQuery, PipelineSummary, PipelineDef, PipelineRun, PipelineRunSummary, PipelineWorkspace, PreparePipelineRun, StartPipelineRun } from './pipelines.js';
 import type { Trace, TraceSpan, TraceFilter, ServiceMapEntry } from './traces.js';
-import type { SystemSnapshot } from './system-info.js';
+import type { DiskSnapshot, SystemSnapshot } from './system-info.js';
 import type { BackupInfo, BackupPassEntry } from './backups.js';
 import type { K8sPod, K8sDeployment, K8sService } from './kubernetes.js';
 import type { HealthReport, PlatformHealthReport } from './health.js';
@@ -711,7 +711,8 @@ export interface IOmnitronTracesService {
 
 /** Host snapshot: OS, CPU, memory, disks, network, daemon runtime. */
 export interface IOmnitronSystemInfoService {
-  getSnapshot(options?: { fresh?: boolean }): Promise<SystemSnapshot>;
+  getSnapshot(options: { fresh: true; section: 'disks' }): Promise<DiskSnapshot>;
+  getSnapshot(options?: { fresh?: boolean; section?: never }): Promise<SystemSnapshot>;
 }
 
 // ============================================================================

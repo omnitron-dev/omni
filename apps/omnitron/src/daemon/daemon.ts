@@ -1549,7 +1549,8 @@ export class OmnitronDaemon {
         this.terminalRpcService = new TerminalRpcService(nodeManager, nodeAuth, daemonStateStore, audit, dc.terminal);
         await this.app.netron.peer.exposeService(this.terminalRpcService);
       }
-      const nodeManagerRpcService = new NodeManagerRpcService(nodeManager, audit, () => systemInfoService.getSnapshot({ fresh: true }), nodeAuth);
+      const nodeManagerRpcService = new NodeManagerRpcService(nodeManager, audit,
+        () => systemInfoService.getSnapshot({ fresh: true }), nodeAuth, () => systemInfoService.getDiskSnapshot());
       nodeManagerRpcService.setLocalDaemon(rpcService);
       // The deployer reaches nodes through the same SSH implementation as the
       // health checks — the only one that can present a stored password or a
@@ -1836,7 +1837,7 @@ export class OmnitronDaemon {
         const nodeReader = this.nodeManagerRpcService;
         const mesh = nodeRegistry && nodeReader ? {
           identity: (id: string) => nodeRegistry.meshIdentity(id),
-          snapshot: (nodeId: string) => nodeReader.getNodeSystemSnapshot({ nodeId }),
+          snapshot: (nodeId: string, scope: 'root' | 'mounts') => nodeReader.readNodeDisks(nodeId, scope),
         } : undefined;
         const scope = flowWorkspaceReader(projectService, mesh);
         const admit = async () => {

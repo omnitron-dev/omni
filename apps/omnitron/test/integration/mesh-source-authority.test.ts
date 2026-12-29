@@ -100,7 +100,7 @@ describe('controller authority on the TCP mesh', () => {
       timestamp: Date.now(), daemon: { pid: 54 }, unanswered: {},
       disks: [{ mount: '/data', size: 200, available: free }],
     }));
-    await host.peer.exposeService(new SystemInfoRpcService({ getSnapshot: disk } as unknown as SystemInfoService));
+    await host.peer.exposeService(new SystemInfoRpcService({ getDiskSnapshot: disk } as unknown as SystemInfoService));
     await join(await mintServiceToken(secret, 'controller'), nodeId);
     const registry = {
       getNode: (id: string) => id === nodeId ? { id, isLocal: false, host: '127.0.0.1', daemonPort: port } : null,
@@ -109,7 +109,7 @@ describe('controller authority on the TCP mesh', () => {
     const nodes = new NodeManagerRpcService(registry as never);
     nodes.setSlaveConnector(controller);
     const mesh = { identity: (id: string) => { if (id !== nodeId) throw Error('Unknown node'); return pin; },
-      snapshot: (id: string) => nodes.getNodeSystemSnapshot({ nodeId: id }) };
+      snapshot: (id: string, scope: 'root' | 'mounts') => nodes.readNodeDisks(id, scope) };
     const scope = flowWorkspaceReader({} as never, mesh);
     const folder = await mkdtemp(joinPath(tmpdir(), 'mesh-flow-'));
     const file = joinPath(folder, 'controller.sqlite');

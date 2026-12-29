@@ -121,8 +121,14 @@ export interface SystemSnapshot {
   };
 }
 
+/** A disk poll never needs the network, container or hardware inventory. */
+export type DiskSnapshot = Pick<SystemSnapshot, 'timestamp' | 'collectedMs' | 'disks' | 'unanswered'>;
+export type CapacitySnapshot = Pick<DiskSnapshot, 'timestamp' | 'unanswered'> & {
+  disks: Pick<DiskSnapshot['disks'][number], 'mount' | 'size' | 'available'>[];
+};
+
 /** Collection normally completes within 3 s and Console polls every 5 s. */
-export function readSystemSnapshot(snapshot: SystemSnapshot, now = Date.now()) {
+export function readSystemSnapshot(snapshot: Pick<SystemSnapshot, 'timestamp' | 'unanswered'>, now = Date.now()) {
   const ageMs = now - snapshot.timestamp;
   const timing = !Number.isFinite(ageMs) ? 'unknown' : ageMs < -15_000 ? 'clock-skew' : ageMs > 15_000 ? 'stale' : 'current';
   const missing = Object.entries(snapshot.unanswered ?? {});

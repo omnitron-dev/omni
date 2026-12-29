@@ -138,16 +138,16 @@ export class FlowRuntime {
     await this.deps.admit();
     if (this.closed || this.paused) return;
     const due = this.ledger.due();
-    // A slow peer must not hold up the other disks. Bound concurrent work and reuse its snapshot for every mount.
+    // A root-only reading cannot answer a request for a separate mount.
     const snapshots = new Map<string, ReturnType<FlowMesh['snapshot']>>();
     const mesh = this.deps.mesh;
     const batchMesh: FlowMesh | undefined = mesh && {
       identity: (id) => mesh.identity(id),
-      snapshot(id) {
-        const key = id + ':' + mesh.identity(id);
+      snapshot(id, scope) {
+        const key = id + ':' + mesh.identity(id) + ':' + scope;
         let snapshot = snapshots.get(key);
         if (!snapshot) {
-          snapshot = mesh.snapshot(id);
+          snapshot = mesh.snapshot(id, scope);
           snapshots.set(key, snapshot);
         }
         return snapshot;

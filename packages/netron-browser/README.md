@@ -83,6 +83,16 @@ HTTP network retries require both configured retry policy and `idempotent: true`
 
 Mark only operations safe to repeat. For example, an application using automatic recovery for a read can call `client.invoke('Catalog', 'list', [], { idempotent: true })`. Commands with side effects need server-side deduplication or reconciliation before retrying an unknown outcome.
 
+## Sharing a connection across tabs
+
+Use `createLeaderElection({ lockName, channelName })` with the same names on each tab. Subscribe to `onRoleChange` to open the shared connection on promotion and close it on demotion. Read `role` for the current value. Call `dispose()` during teardown and close any connection you still own.
+
+The browser adapter posts a heartbeat every five seconds on a separate channel. Followers report `leaderStatus` as `unknown` initially, `alive` on receipt and `stale` after three missed intervals. Use `onLeaderStatusChange` for transitions. All tabs should use the same positive integer `heartbeatIntervalMs`. For an injected `channel`, provide a separate `heartbeatChannel` to enable observations. Application messages pass through unchanged.
+
+A delayed tab may still hold the Web Lock. Only a lock grant promotes a coordinated participant. On `pagehide` or `freeze`, the tab releases its lock or withdraws its request and pauses messaging. It rejoins the queue on return. A silent holder that never receives a lifecycle event can block promotion until the browser releases its lock.
+
+Missing Web Locks or BroadcastChannel cause setup to throw by default. Pass `fallback: 'single-tab'` to allow each affected tab to lead independently with local delivery only. Check `mode` for `single-tab` or `coordinated`. Once coordination starts, a rejected lock request leaves the participant a follower.
+
 ## Documentation
 
 [Client guides](docs/README.md) · [Public API](src/index.ts) · [Package exports](package.json) · [Omni](../../README.md)

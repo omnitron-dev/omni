@@ -1,17 +1,8 @@
 /**
  * Leader-election primitive — types.
  *
- * The election is parameterised over two injectable adapters so it
- * can run in three environments:
- *   1. Production browser — Web Locks + BroadcastChannel
- *      (`createBrowserAdapters()` returns the natives).
- *   2. SSR / Node — neither API exists; the consumer must inject
- *      a stub or accept that role will stay 'follower' forever.
- *   3. Tests — in-process stubs (one tab → one election instance)
- *      simulate cross-tab coordination via shared registries.
- *
- * This module is types-only. Behaviour lives in `election.ts` +
- * adapter modules.
+ * Browsers use Web Locks and BroadcastChannel. Other environments can
+ * supply adapters or explicitly opt into an isolated single-tab fallback.
  */
 
 /**
@@ -32,12 +23,13 @@ export interface ILeaderLock {
    * until the returned promise resolves — election keeps this
    * promise pending for its full leader tenure.
    *
-   * Returns a function that releases the lock if not yet released.
-   * Idempotent.
+   * An aborted signal withdraws a queued request. A holder releases
+   * explicitly. Adapters must settle the promise when ownership ends.
    */
   acquire(
     name: string,
     onAcquired: (release: () => void) => Promise<void>,
+    signal?: AbortSignal,
   ): Promise<void>;
 }
 
@@ -65,6 +57,9 @@ export interface ILeaderChannel {
  */
 export type LeaderRole = 'leader' | 'follower';
 
+/** A missed heartbeat is only an observation. It never grants the lock. */
+export type LeaderStatus = 'unknown' | 'alive' | 'stale';
+
 export interface LeaderElectionOptions {
   /**
    * Identifier shared across participants. Same `lockName` →
@@ -78,18 +73,22 @@ export interface LeaderElectionOptions {
    * a bus.
    */
   readonly channelName: string;
-  /**
-   * Optional adapters. Defaults: `createWebLocksAdapter()` /
-   * `createBroadcastChannelAdapter(channelName)`. The browser-
-   * native defaults throw `LeaderElectionUnavailableError` on
-   * construction when the underlying API is missing — inject a
-   * stub to opt into a single-participant "always leader" mode.
-   */
+  /** Missing browser APIs throw by default. The fallback leads only this tab and never joins a bus. */
+  readonly fallback?: 'single-tab';
+  /** Interval in milliseconds, default 5000. Followers report stale after three missed intervals. */
+  readonly heartbeatIntervalMs?: number;
+  /** Optional replacements for the browser adapters. */
   readonly lock?: ILeaderLock;
   readonly channel?: ILeaderChannel;
+  /** A separate control bus. Supply it with a custom channel to observe heartbeats. */
+  readonly heartbeatChannel?: ILeaderChannel;
 }
 
 export interface LeaderElectionHandle {
+  readonly mode: 'coordinated' | 'single-tab';
+  readonly leaderStatus: LeaderStatus;
+  /** Subscribe to changes in observed liveness, independently of lock ownership. */
+  onLeaderStatusChange(handler: (status: LeaderStatus) => void): () => void;
   /**
    * Current role. Read synchronously after construction; subscribe
    * to `onRoleChange` for transitions.
@@ -104,8 +103,8 @@ export interface LeaderElectionHandle {
   onRoleChange(handler: (role: LeaderRole) => void): () => void;
   /**
    * Send a message to all participants on the same channel —
-   * leader AND followers (including self). Self-delivery is
-   * synchronous via a local re-dispatch so the leader can apply
+   * leader AND followers (including self). Self-delivery uses
+   * a microtask for local re-dispatch so the leader can apply
    * its own writes through the same pipeline as remote writes.
    */
   broadcast(data: unknown): void;
@@ -117,7 +116,7 @@ export interface LeaderElectionHandle {
   onMessage(handler: (data: unknown) => void): () => void;
   /**
    * Tear down. Releases the lock (if leader), closes the channel,
-   * and rejects any in-flight role transitions. Idempotent —
+   * and withdraws pending requests. Idempotent —
    * concurrent calls share the same teardown.
    */
   dispose(): Promise<void>;

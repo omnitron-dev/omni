@@ -42,4 +42,5 @@ export type {
   LeaderElectionHandle,
   LeaderElectionOptions,
   LeaderRole,
+  LeaderStatus,
 } from './types.js';

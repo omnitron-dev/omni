@@ -346,4 +346,5 @@ export type {
   LeaderElectionHandle,
   LeaderElectionOptions,
   LeaderRole,
+  LeaderStatus,
 } from './leader-election/index.js';

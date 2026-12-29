@@ -615,6 +615,11 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
     if (!changedLaunch) {
       const check = () => sdk.reattestRegistrySdk(checkout, 'dev', revision, { check: true });
       ports.files.mockClear();
+      const partial = failedProbe();
+      partial.health.apps[1]!.status = 'unknown';
+      Object.assign(partial.apps[1]!, { health: 'unknown' });
+      getStack.mockResolvedValueOnce(read()).mockResolvedValueOnce(partial);
+      await expect(check()).rejects.toThrow('incomplete or stale');
       // localStack reads the selection once before the owner observations.
       const failAtReview = () => getStack.mockResolvedValueOnce(read()).mockResolvedValueOnce(failedProbe());
       const stale = read();
@@ -628,6 +633,7 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
       expect(ports.files).not.toHaveBeenCalled();
       getStack.mockClear();
       failAtReview();
+      observe.mockResolvedValueOnce(status).mockResolvedValueOnce(pending);
       ports.files.mockImplementationOnce(() => { getStack.mockResolvedValueOnce(failedProbe()); });
       await expect(check()).resolves.toMatchObject({ digest: preview.digest });
       expect(getStack).toHaveBeenCalledTimes(8);

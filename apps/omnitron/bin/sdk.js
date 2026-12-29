@@ -1992,10 +1992,12 @@ function stackProcessInventory(status, live, generations) {
   return { roles, processes };
 }
 
-// Infrastructure sweeps can briefly report pending while a healthy stack
+// Infrastructure sweeps can briefly report pending while the stack
 // stays unchanged. Re-read only the status, never the dependency scan or
 // any start operation. A different process invalidates the observation.
-async function readyRegistryOwner(client, attempt, receipt, live, startReview) {
+async function readyRegistryOwner(client, attempt, receipt, live, startReview, { duringReview = false } = {}) {
+  const ownerMatches = duringReview ? matchesRunningOwner : matchesServingOwner;
+  const generationsMatch = duringReview ? matchesRunningGenerations : matchesServingGenerations;
   const deadline = performance.now() + 60_000;
   let previous;
   for (;;) {
@@ -2009,8 +2011,8 @@ async function readyRegistryOwner(client, attempt, receipt, live, startReview) {
     if (pending || previous) {
       const generations = new Map(live.apps.map(a => [a.handleKey, a.generation]));
       const stop = retainedStopId(live.stopOperation);
-      if (!stop || !matchesServingOwner(attempt, receipt, status, live, startReview, pending ? 'pending' : 'ready') ||
-          !matchesServingGenerations(attempt, live, status, { stop }, generations))
+      if (!stop || !ownerMatches(attempt, receipt, status, live, startReview, pending ? 'pending' : 'ready') ||
+          !generationsMatch(attempt, live, status, { stop }, generations))
         throw Error('The registry owner or application generations changed while waiting for readiness');
       const current = { epoch: status.execution.epoch, ...stackProcessInventory(status, live, generations) };
       if (previous && !isDeepStrictEqual(previous, current))
@@ -2021,6 +2023,20 @@ async function readyRegistryOwner(client, attempt, receipt, live, startReview) {
     await new Promise(resolve => setTimeout(resolve, Math.min(1000, Math.max(0, deadline - performance.now()))));
   }
   throw Error('Registry SDK owner readiness remained pending');
+}
+
+// Stack health prioritizes an unhealthy member over an unknown one. Only
+// wait out a failed measurement when every local member was actually seen.
+function requireMeasuredStack(live) {
+  const rows = live.health?.apps;
+  const known = new Set(['healthy', 'degraded', 'unhealthy']);
+  const statuses = new Map(Array.isArray(rows) ? rows.map(row => [row.name, row.status]) : []);
+  if (!Array.isArray(rows) || !rows.length || statuses.size !== rows.length || rows.length !== live.apps.length ||
+      rows.some(row => row.node !== 'local' || !known.has(row.status)) ||
+      live.apps.some(app => app.health !== statuses.get(app.name)) ||
+      live.health.status !== (rows.some(row => row.status === 'unhealthy') ? 'unhealthy' :
+        rows.some(row => row.status === 'degraded') ? 'degraded' : 'healthy'))
+    throw Error('Stack health is incomplete or stale during registry SDK verification');
 }
 
 function scopedWatches(view, generations, receipt, scope) {
@@ -3115,8 +3131,9 @@ export async function reattestRegistrySdk(projectDirectory, stack, revision, { c
         let lastFailure = -Infinity;
         const observe = async () => {
           const live = await service.getStack({ project, stack });
+          requireMeasuredStack(live);
           const registration = await registryRegistration(root, service, project, live, launch.scope, true);
-          const status = await readyRegistryOwner(client, attempt, receipt, live, startReview);
+          const status = await readyRegistryOwner(client, attempt, receipt, live, startReview, { duringReview: true });
           if (!matchesRunningOwner(attempt, receipt, status, live, startReview)) {
             const reason = live.infrastructureReview !== startReview ? 'preserve review mismatch'
               : status.execution?.observedAgeMs > 5000 ? 'stale owner observation' : 'runtime identity or readiness mismatch';
@@ -3130,7 +3147,7 @@ export async function reattestRegistrySdk(projectDirectory, stack, revision, { c
           const at = Date.parse(live.health.observedAt);
           if (live.health.status === 'unhealthy' || live.health.status === 'degraded')
             lastFailure = Math.max(lastFailure, at);
-          else if (live.health.status !== 'healthy' || !live.apps.every(app => app.health === 'healthy') || at <= lastFailure)
+          else if (at <= lastFailure)
             throw Error('Stack health is incomplete or stale during registry SDK verification');
           return sample;
         };

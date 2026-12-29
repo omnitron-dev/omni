@@ -7,6 +7,7 @@
  */
 
 import { Module } from '@omnitron-dev/titan/decorators';
+import { Scope } from '@omnitron-dev/titan/nexus';
 import { METRICS_SERVICE_TOKEN, METRICS_OPTIONS_TOKEN, METRICS_STORAGE_TOKEN } from './tokens.js';
 import { MetricsService } from './metrics.service.js';
 import { MemoryMetricsStorage } from './storage.js';
@@ -40,7 +41,7 @@ export class TitanMetricsModule {
         METRICS_STORAGE_TOKEN,
         {
           useFactory: (): IMetricsStorage => new MemoryMetricsStorage(),
-          scope: 'singleton',
+          scope: Scope.Singleton,
         },
       ]);
     }
@@ -57,7 +58,7 @@ export class TitanMetricsModule {
           return svc;
         },
         inject: [METRICS_OPTIONS_TOKEN, METRICS_STORAGE_TOKEN],
-        scope: 'singleton',
+        scope: Scope.Singleton,
       },
     ]);
 
@@ -104,7 +105,7 @@ export class TitanMetricsModule {
             },
             inject: [METRICS_OPTIONS_TOKEN],
           },
-          scope: 'singleton',
+          scope: Scope.Singleton,
         },
       ],
 
@@ -118,7 +119,7 @@ export class TitanMetricsModule {
             return svc;
           },
           inject: [METRICS_OPTIONS_TOKEN, METRICS_STORAGE_TOKEN],
-          scope: 'singleton',
+          scope: Scope.Singleton,
         },
       ],
     ];

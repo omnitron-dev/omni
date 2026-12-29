@@ -12,6 +12,73 @@ import { SQLiteMetricsStorage, type MetricsDatabase } from '../src/sql-storage.j
 
 afterEach(() => vi.useRealTimers());
 
+it.each(['next tick', 'stop and restart'])('rejects an older worker snapshot after a newer result (%s)', async mode => {
+  vi.useFakeTimers();
+  type Workers = Array<{ app: string; pid: number; requests: number; errors: number; status: string }>;
+  const old = Promise.withResolvers<Workers>(), fresh = Promise.withResolvers<Workers>();
+  const getMetrics = vi.fn().mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise);
+  const drainChildSamples = vi.fn().mockResolvedValue([]);
+  const registry = new MetricsRegistry();
+  const collector = new MetricsCollector(registry, 'daemon',
+    { enabled: true, interval: 100, process: false, system: true, rpc: true, custom: true }, { getMetrics, drainChildSamples });
+  collector.start();
+  try {
+    if (mode === 'next tick') await vi.advanceTimersByTimeAsync(100);
+    else { collector.stop(); collector.start(); }
+    expect(getMetrics).toHaveBeenCalledTimes(2);
+    fresh.resolve([{ app: 'api', pid: 9, requests: 3, errors: 0, status: 'online' }]);
+    await vi.advanceTimersByTimeAsync(0);
+    const latest = registry.toPrometheusText();
+    expect(Object.fromEntries(collector.drain().map(row => [row.name, row.value]))).toEqual({
+      app_instances: 1, rpc_requests_total: 3, rpc_errors_total: 0, app_status: 1,
+    });
+    old.resolve([
+      { app: 'api', pid: 2, requests: 19, errors: 4, status: 'online' },
+      { app: 'api', pid: 3, requests: 26, errors: 5, status: 'stopped' },
+    ]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(registry.toPrometheusText()).toBe(latest);
+    expect(collector.drain()).toEqual([]);
+    expect(drainChildSamples).toHaveBeenCalledOnce();
+  } finally { collector.stop(); }
+});
+
+it('accepts ordered slow polls and out-of-order deltas only while their collection run is active', async () => {
+  vi.useFakeTimers();
+  const poll = Promise.withResolvers<Array<{ app: string; requests: number }>>();
+  const next = Promise.withResolvers<Array<{ app: string; requests: number }>>();
+  const batch = (value: number) => [{ app: 'api', samples: [
+    { name: 'rpc_requests_total', timestamp: Date.now(), value, labels: { app: 'api', method: 'list' } },
+  ] }];
+  const first = Promise.withResolvers<ReturnType<typeof batch>>(), last = Promise.withResolvers<ReturnType<typeof batch>>();
+  const drainChildSamples = vi.fn().mockReturnValueOnce(first.promise).mockResolvedValueOnce(batch(2)).mockReturnValueOnce(last.promise);
+  const registry = new MetricsRegistry();
+  const collector = new MetricsCollector(registry, 'daemon',
+    { enabled: true, interval: 100, process: false, system: true, rpc: true, custom: true }, {
+      getMetrics: vi.fn().mockReturnValueOnce(poll.promise).mockReturnValueOnce(next.promise).mockResolvedValue([{ app: 'api', requests: 3 }]),
+      drainChildSamples,
+    });
+  collector.start();
+  try {
+    await vi.advanceTimersByTimeAsync(100);
+    poll.resolve([{ app: 'api', requests: 1 }]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(registry.toPrometheusText()).toContain('rpc_requests_total{app="api",source="child"} 1');
+    next.resolve([{ app: 'api', requests: 2 }]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(registry.toPrometheusText()).toContain('rpc_requests_total{app="api",method="list"} 2');
+    first.resolve(batch(1));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(drainChildSamples).toHaveBeenCalledTimes(3);
+    expect(registry.toPrometheusText()).toContain('rpc_requests_total{app="api",method="list"} 3');
+    collector.stop();
+    collector.drain();
+    last.resolve(batch(99));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(collector.drain()).toEqual([]);
+  } finally { collector.stop(); }
+});
+
 it('sums concurrent workers per app without accumulating polls or retaining PID identities', async () => {
   vi.useFakeTimers();
   const registry = new MetricsRegistry(undefined, 8);

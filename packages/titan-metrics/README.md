@@ -40,6 +40,8 @@ Use `service.getRegistry().getSeriesStatus()` to read `activeSeries`, `maxSeries
 
 `registry.snapshot()` reports live values with the read timestamp and emits a sum and count per histogram. `service.getSnapshot()` reads the latest stored observations per application. When using the process collector, supply one row per process per poll. The collector emits one sample per reported metric and app with labels `app` and `source="child"`. It sums CPU, memory and absolute RPC totals across current workers, counts instances, and reports the youngest uptime. CPU may exceed 100% and process replacement may lower totals. If any status is supplied, all workers must report online for `app_status` to equal 1. Missing measurements emit no new value. Per-method RPC deltas remain available in series queries without replacing the app totals.
 
+If polls overlap, a late result cannot replace a newer published snapshot or start a second drain for it. Independent batches of method deltas can arrive in any order within a run. Stopping the collector invalidates all outstanding results, including those arriving after a restart.
+
 ## SQLite retention
 
 The first automatic check runs within 30 seconds of startup. Each pass deletes one page of samples older than `retention.maxAge` using the timestamp index. The page starts at 64 rows and adjusts between 1 and 256 based on elapsed time. A slow disk can still delay a single statement.

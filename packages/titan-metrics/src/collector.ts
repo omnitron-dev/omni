@@ -97,8 +97,14 @@ function childSnapshots(children: ChildMetrics[]): Map<string, ChildSnapshot> {
  */
 const COLLECTOR_BUFFER_CAP = 50_000;
 
+interface CollectionRun {
+  issued: number;
+  published: number;
+}
+
 export class MetricsCollector {
   private timer: ReturnType<typeof setInterval> | null = null;
+  private run: CollectionRun | null = null;
   private prevCpu: CpuSnapshot | null = null;
   /**
    * Drain buffer, used as a ring once it reaches `COLLECTOR_BUFFER_CAP`.
@@ -127,20 +133,22 @@ export class MetricsCollector {
   // -------------------------------------------------------------------------
 
   start(): void {
-    if (!this.config.enabled || this.timer) return;
+    if (!this.config.enabled || this.run) return;
+    const run = { issued: 0, published: 0 };
+    this.run = run;
     // Initial snapshot for CPU delta
     const usage = process.cpuUsage();
     this.prevCpu = { user: usage.user, system: usage.system, hrtime: process.hrtime() };
-    // First collection immediately
-    void this.collect();
-    this.timer = setInterval(() => void this.collect(), this.config.interval);
+    this.timer = setInterval(() => void this.collect(run), this.config.interval);
     // Ensure timer doesn't prevent exit
     if (this.timer && typeof this.timer === 'object' && 'unref' in this.timer) {
       this.timer.unref();
     }
+    void this.collect(run);
   }
 
   stop(): void {
+    this.run = null;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -167,18 +175,21 @@ export class MetricsCollector {
   // Collection
   // -------------------------------------------------------------------------
 
-  private async collect(): Promise<void> {
+  private async collect(run: CollectionRun): Promise<void> {
+    if (run !== this.run) return;
+    const poll = ++run.issued;
     const now = Date.now();
 
     if (this.config.process) {
       this.collectProcessMetrics(now);
     }
     if (this.config.system && this.orchestrator?.getMetrics) {
-      await this.collectChildMetrics(now);
+      await this.collectChildMetrics(now, run, poll);
+      if (run !== this.run || poll < run.published) return;
     }
     // Drain pre-built MetricSample[] from children (push-via-pull pattern)
     if (this.config.system && this.orchestrator?.drainChildSamples) {
-      await this.collectChildSamples();
+      await this.collectChildSamples(run);
     }
   }
 
@@ -217,10 +228,15 @@ export class MetricsCollector {
   // Child process metrics (via orchestrator)
   // -------------------------------------------------------------------------
 
-  private async collectChildMetrics(now: number): Promise<void> {
+  private async collectChildMetrics(now: number, run: CollectionRun, poll: number): Promise<void> {
     if (!this.orchestrator?.getMetrics) return;
     try {
-      const apps = childSnapshots(await this.orchestrator.getMetrics());
+      const children = await this.orchestrator.getMetrics();
+      // Compare with the last published poll. A slow provider can have a
+      // newer request in flight on every tick, even when replies are ordered.
+      if (run !== this.run || poll < run.published) return;
+      const apps = childSnapshots(children);
+      run.published = poll;
       for (const [app, child] of apps) {
         const labels = { app, source: 'child' };
         this.push({ name: 'app_instances', value: child.instances, timestamp: now, labels });
@@ -263,10 +279,13 @@ export class MetricsCollector {
   // Child samples (push-via-pull — rich MetricSample[] from children)
   // -------------------------------------------------------------------------
 
-  private async collectChildSamples(): Promise<void> {
+  private async collectChildSamples(run: CollectionRun): Promise<void> {
     if (!this.orchestrator?.drainChildSamples) return;
     try {
       const batches = await this.orchestrator.drainChildSamples();
+      // Drained batches carry independent deltas. Keep every batch from this
+      // run even if another poll finished first.
+      if (run !== this.run) return;
       for (const batch of batches) {
         for (const sample of batch.samples) {
           this.push(sample);

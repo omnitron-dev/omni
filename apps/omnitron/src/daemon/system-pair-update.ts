@@ -190,7 +190,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
   };
   const accept = async (plan: RuntimeUpdatePlan, direction: Direction, observation: RuntimeObservation,
     stage: (value: PairObservationStage) => void, checkHealth: (live: RuntimeUpdateIdentity, targets: RuntimeUpdateStack[]) => void
-  ): Promise<RuntimeUpdateAcceptance> => {
+  ): Promise<{ current: RuntimeUpdateIdentity; acceptance: RuntimeUpdateAcceptance }> => {
     bind(plan);
     const invoke: RuntimeUpdateCall = args => call(args, { timeoutMs: observation.remaining(), signal: observation.signal });
     const { current, status } = await read('verify', invoke, stage);
@@ -255,7 +255,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
           (receipt.phase === 'accepted' && !isDeepStrictEqual(receipt.acceptance, acceptance)))
         throw new RuntimeObservationConflict('Serving evidence does not match the original system pair receipt');
     }
-    return acceptance;
+    return { current, acceptance };
   };
 
   return {
@@ -408,12 +408,15 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
     async accept(plan, direction, inspectOnly) {
       const monitor = !inspectOnly && direction === 'target' && plan.systemPair?.direct && options.operation === 'apply';
       let failure: CandidateFailure | undefined;
+      let healthy: Awaited<ReturnType<typeof accept>> | undefined;
       const verify = async (observation: RuntimeObservation) => {
         let stage: PairObservationStage = 'binding';
         const previous = failure;
+        const prior = healthy;
         failure = undefined;
+        healthy = undefined;
         try {
-          return await accept(plan, direction, observation, value => { stage = value; }, (identity, stacks) => {
+          const sample = await accept(plan, direction, observation, value => { stage = value; }, (identity, stacks) => {
             if (!monitor || (identity.applicationChildren?.length ?? 0) !== (plan.before.applicationChildren?.length ?? 0)) return;
             failure = observeCandidateFailure(plan.stacks, identity, stacks, performance.now(), previous);
             if (!failure) return;
@@ -423,6 +426,19 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
             refused = failure;
             throw new RuntimeObservationConflict('Replacement generations remained unhealthy for at least 30 seconds');
           });
+          // Keep the native rollback authority until two consecutive full observations
+          // agree. The outer observer supplies the interval and the single deadline.
+          if (!inspectOnly && plan.systemPair?.direct) {
+            if (!prior) {
+              healthy = structuredClone(sample);
+              throw new RuntimeObservationPending('stability', 'Confirming healthy system pair and application generations');
+            }
+            try { sameIdentity(prior.current, sample.current); }
+            catch (error) { throw new RuntimeObservationUnconfirmed('Serving identity changed during confirmation', error); }
+            if (!isDeepStrictEqual(prior.acceptance, sample.acceptance))
+              throw new RuntimeObservationUnconfirmed('Serving generations changed during confirmation');
+          }
+          return sample.acceptance;
         } catch (error) {
           if (error instanceof RuntimeObservationConflict || error instanceof RuntimeObservationPending ||
               error instanceof RuntimeObservationUnconfirmed) throw error;

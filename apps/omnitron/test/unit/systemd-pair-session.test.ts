@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Readable } from 'node:stream';
+import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { forwardHash, forwardPlan } from '../../src/daemon/system-pair-forward.js';
 import { runtimeUpdatePlanDigest } from '../../src/daemon/runtime-update.js';
@@ -11,7 +12,9 @@ import * as residentService from '../../src/commands/service-resident-pair.js';
 import * as platform from '../../src/commands/systemd-pair.js';
 import * as native from '../../src/commands/systemd-pair-driver.js';
 import * as groups from '../../src/daemon/system-guardian-cgroup.js';
-import { checkActiveReceipt, directTerminalRecord, recordPairEffect, transitionSession } from '../../src/commands/systemd-pair-session.js';
+import { checkActiveReceipt, directPreparation, directTerminalRecord, recordPairEffect, transitionSession } from '../../src/commands/systemd-pair-session.js';
+import * as serviceRecords from '../../src/commands/service-record.js';
+import * as pairSessions from '../../src/commands/systemd-pair-session.js';
 import { parsePairPlan } from '../../src/commands/systemd-pair-plan.js';
 import { executePairTask, pairFrames, type PairTask, type NativeRequest } from '../../src/commands/systemd-pair-worker.js';
 import { pairFailureSite, systemTransitionCommand, workerProperties } from '../../src/commands/systemd-pair-transition.js';
@@ -45,6 +48,17 @@ it('projects only fixed observation stages from the unconfirmed worker boundary'
   expect(pairFailureSite('attest', trace)).toBe('attest system-pair-update:360');
   expect(pairFailureSite(null, trace.replace('system-pair-update', 'system-pair-admission')))
     .toBe('worker system-pair-admission:360');
+});
+
+it('records only known stage names on worker preparation refusals', () => {
+  const mkdir = vi.spyOn(fs, 'mkdirSync').mockImplementation(() => { throw Error('reached journal'); });
+  try {
+    const record = (suffix: string) =>
+      pairSessions.recordPairRefusal('a'.repeat(64), 2, 'worker system-pair-update:360 [' + suffix + ']');
+    expect(() => record('unexpected')).toThrow('Invalid system pair diagnostic');
+    expect(() => record('restart-snapshot')).toThrow('reached journal');
+    expect(mkdir).toHaveBeenCalledOnce();
+  } finally { mkdir.mockRestore(); }
 });
 
 function fixture(project: boolean | 'retained' | 'direct' = false) {
@@ -116,8 +130,9 @@ function fixture(project: boolean | 'retained' | 'direct' = false) {
     handle({ method: 'result', digest, phase: 'prepared', plan: real });
     expect(session.result()).toMatchObject({ phase: 'prepared', review: digest, applications: 2 });
     expect(effects).toEqual([]);
+    return session.result()!;
   };
-  return { bind, open, task, phase, real, prepare, effects, store, digest, resident, plan, idleTarget };
+  return { bind, open, task, phase, raw, real, prepare, effects, store, digest, resident, plan, idleTarget };
 }
 
 function completedFixture() {
@@ -543,6 +558,108 @@ describe('Independent operator and instance protocol', () => {
   });
 });
 
+describe('independent direct preparation acknowledgement', () => {
+  function prepared() {
+    const f = fixture('direct');
+    const result = f.prepare();
+    const task = f.task('prepare');
+    const operator = ['node', 'operator', 'plan'];
+    const snapshot = { identity: token, prepared: { protocol: 1 as const, digest: f.digest, plan: f.real } };
+    const read = vi.spyOn(platform, 'readPairPreparation').mockImplementation(() => structuredClone(snapshot));
+    let proof: Buffer | undefined;
+    const storage = {
+      read: () => proof,
+      append: vi.fn((_id: string, body: Buffer) => { proof = body; }),
+      load: f.store.load,
+    };
+    const fence = { owner: 'original', backend: 'original' };
+    const wait = vi.spyOn(groups, 'observeServiceFence').mockImplementation(async (_, inspect) => {
+      await inspect();
+      return structuredClone(fence);
+    });
+    const observe = () => directPreparation(f.plan, site, task, operator, undefined, storage);
+    const confirm = () => directPreparation(f.plan, site, task, operator, result, storage);
+    return { ...f, observe, confirm, result, task, operator, storage, read, wait, snapshot, fence };
+  }
+
+  it('never acknowledges a native entry alone, then recovers the exact result without dispatch or writing', async () => {
+    const f = prepared();
+    await expect(f.observe()).rejects.toThrow('No confirmed preparation');
+    expect(f.read).not.toHaveBeenCalled();
+    expect(f.wait).not.toHaveBeenCalled();
+    expect(f.storage.append).not.toHaveBeenCalled();
+    expect(() => pairSessions.requireFreshDirectPreparation(f.task, f.storage)).not.toThrow();
+    await expect(f.confirm()).resolves.toStrictEqual(f.result);
+    expect(() => pairSessions.requireFreshDirectPreparation(f.task, f.storage)).toThrow('already acknowledged');
+    await expect(f.observe()).resolves.toStrictEqual(f.result);
+    await expect(f.observe()).resolves.toStrictEqual(f.result);
+    await expect(f.confirm()).rejects.toThrow('already acknowledged');
+    expect(f.storage.append).toHaveBeenCalledTimes(1);
+    expect(f.wait).toHaveBeenCalledTimes(3);
+    expect(f.wait).toHaveBeenCalledWith([f.real.before.ownerPid, ...f.real.before.retiredPids], expect.any(Function));
+    expect(f.effects).toEqual([]);
+  });
+
+  it.each(['operator', 'account', 'revision', 'entry', 'started', 'summary', 'resident', 'replaced', 'plan', 'live', 'during'])
+  ('rejects replay after %s drift', async variant => {
+    const f = prepared();
+    await f.confirm();
+    const entry = f.store.load(f.digest)!;
+    if (variant === 'operator') f.operator[2] = 'other';
+    if (variant === 'account') f.task.uid++;
+    if (variant === 'revision') f.task.request.revision++;
+    if (variant === 'entry') recordPairEffect(entry, f.store.save)({ action: 'stop', role: 'backend', direction: 'previous' }, false);
+    if (variant === 'started') f.store.save({ ...entry, started: {} });
+    if (variant === 'resident') f.store.save({ ...entry, resident: { ...entry.resident, review: 'a'.repeat(64) } });
+    if (variant === 'summary') {
+      const saved = JSON.parse(f.storage.read()!.toString('utf8'));
+      saved.result.containers++;
+      f.storage.read = () => Buffer.from(JSON.stringify(saved));
+    }
+    if (variant === 'replaced') f.snapshot.identity = 'a'.repeat(64);
+    if (variant === 'plan') f.snapshot.prepared.plan.before.backendPid++;
+    if (variant === 'live') f.fence.backend = 'restarted';
+    if (variant === 'during') f.read.mockReturnValueOnce(structuredClone(f.snapshot)).mockReturnValueOnce({ ...f.snapshot, identity: 'changed' });
+    await expect(f.observe()).rejects.toThrow();
+    expect(f.storage.append).toHaveBeenCalledTimes(1);
+    expect(f.effects).toEqual([]);
+  });
+
+  it('accepts no review or legacy path and only reads under the original lock', async () => {
+    const f = fixture('direct');
+    const options = { account: site.account, instance: site.home, state: site.state, revision: '20',
+      plan: '/admin/host.json', hostReview: f.plan.hostReview };
+    const release = vi.fn();
+    const lock = vi.spyOn(platform, 'lockSystemPair').mockReturnValue(release);
+    await expect(systemTransitionCommand('observe-prepare', { ...options, review: token })).rejects.toThrow('exact review');
+    await expect(systemTransitionCommand('observe-prepare', { ...options, recoveryReview: token })).rejects.toThrow('exact review');
+    expect(lock).not.toHaveBeenCalled();
+    const legacy = systemPairPlanFixture();
+    const files = vi.spyOn(serviceRecords, 'readOwnedServiceBytes').mockReturnValue(Buffer.from(JSON.stringify(legacy.raw)));
+    await expect(systemTransitionCommand('observe-prepare', { ...options, hostReview: legacy.real.systemPair!.hostReview }))
+      .rejects.toThrow('Only a direct publication');
+    files.mockReturnValue(Buffer.from(JSON.stringify(f.raw)));
+    const base = site.home + '/runtime/releases/' + f.plan.request.owner;
+    vi.spyOn(platform.systemPairHost, 'identity').mockReturnValue({ uid: 999, gid: 999, group: 'worker', machine: 'machine' });
+    vi.spyOn(platform.systemPairHost, 'unit').mockImplementation(role => renderSystemdUnit({ scope: 'system', execPath: base + '/node',
+      entryPath: base + '/packages/0/dist/daemon/managed-entry.js', workdir: base + '/packages/0', path: '/usr/bin:/bin',
+      args: [role], nodeArgs: [], stderrLog: '/tmp/test', identity: { user: site.account, home: '/var/lib/sample' },
+      environment: { OMNITRON_HOME: site.home }, ...(role === 'owner' && { restart: false, forceKill: false }) })
+      .replace('[Service]\n', '[Service]\nTemporaryFileSystem=/srv:mode=0755\nBindPaths=/var/lib/fixture:/srv/fixture\n'));
+    const observe = vi.spyOn(pairSessions, 'directPreparation').mockImplementation(async () => {
+      await Promise.resolve();
+      expect(release).toHaveBeenCalledTimes(1);
+      throw Error('No confirmed preparation');
+    });
+    const start = vi.spyOn(pairSessions, 'transitionSession').mockImplementation(() => { throw Error('No worker'); });
+    await expect(systemTransitionCommand('observe-prepare', options)).rejects.toThrow('No confirmed preparation');
+    expect(lock).toHaveBeenLastCalledWith(site.account, true);
+    expect(release).toHaveBeenCalledTimes(2);
+    expect(observe).toHaveBeenCalledWith(f.plan, site, expect.objectContaining(f.task('prepare')), expect.arrayContaining([options.plan]));
+    expect(start).not.toHaveBeenCalled();
+  });
+});
+
 it.each(['accepted', 'rolled-back', 'aborted'])('ties the direct %s receipt to the exact native and instance journals', phase => {
   const f = fixture('direct');
   f.prepare();
@@ -580,6 +697,8 @@ it('reports only the explicit flock collision as pending and never permits dispa
   });
   await expect(systemTransitionCommand('observe', options)).resolves.toEqual({ phase: 'pending' });
   expect(run).toHaveBeenCalledExactlyOnceWith(['--exclusive', '--nonblock', '--conflict-exit-code=79', '3'], 17);
+  const { review: _review, ...prepare } = options;
+  await expect(systemTransitionCommand('observe-prepare', prepare)).resolves.toEqual({ phase: 'pending' });
   await expect(systemTransitionCommand('apply', options)).rejects.toBeInstanceOf(platform.SystemPairBusy);
   for (const problem of [{ status: 1 }, { status: 79, signal: 'SIGTERM' }, { status: 79, signal: null, code: 'EIO' }]) {
     run.mockImplementationOnce(() => { throw Object.assign(Error('broken lock'), problem); });

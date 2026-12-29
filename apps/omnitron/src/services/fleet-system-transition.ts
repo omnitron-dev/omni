@@ -17,9 +17,9 @@ import type { RemoteDeployer } from './remote-deployer.service.js';
 
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 export const transitionRequest = z.strictObject({
-  operation: z.enum(['prepare', 'apply', 'recover', 'observe']), inboxId: z.string().regex(inboxIdPattern),
+  operation: z.enum(['prepare', 'apply', 'recover', 'observe', 'observe-prepare']), inboxId: z.string().regex(inboxIdPattern),
   manifest: digest, recipientReview: digest, revision: z.int().positive().max(Number.MAX_SAFE_INTEGER - 2), review: digest.optional(),
-}).refine(q => (q.operation === 'prepare') === (q.review === undefined));
+}).refine(q => (q.operation === 'prepare' || q.operation === 'observe-prepare') === (q.review === undefined));
 const receipt = z.strictObject({
   phase: z.enum(['prepared', 'accepted', 'rolled-back', 'aborted']),
   nativeReview: digest, residentReview: digest, review: digest, hostReview: digest,
@@ -43,7 +43,7 @@ export function checkTransitionReply({ q, binding, prepared }: Input, reply: unk
   if (result.hostReview !== binding.hostReview || result.applications !== binding.apps.length ||
       result.containers !== binding.resources.containers.length ||
       !isDeepStrictEqual([...result.stacks].sort(), binding.stacks) ||
-      (q.operation === 'prepare' ? result.phase !== 'prepared' :
+      (q.operation === 'prepare' || q.operation === 'observe-prepare' ? result.phase !== 'prepared' :
         result.phase === 'prepared' || q.operation === 'recover' && result.phase === 'accepted' ||
         !prepared || result.review !== q.review ||
         !isDeepStrictEqual({ ...result, phase: 'prepared' }, prepared)))
@@ -135,7 +135,13 @@ export async function loadTransition(request: Request, home?: string): Promise<I
   const { dir } = delivery;
   const initial: Request = { operation: 'prepare', inboxId, manifest, recipientReview, revision };
   const input: Input = { q, binding, delivery };
-  if (q.operation !== 'prepare') {
+  if (q.operation === 'observe-prepare') {
+    if (binding.ownerCommit !== binding.backendCommit) throw Error('Only direct preparation supports observation');
+    requireRecord(dir, attempt('prepare'), initial);
+    const journal = await readTransitionJournal(initial, home);
+    if (journal.pending !== 'prepare' && journal.phase !== 'prepared')
+      throw Error('Only an unconsumed direct preparation may be observed');
+  } else if (q.operation !== 'prepare') {
     requireRecord(dir, attempt('prepare'), initial);
     const prepared = checkTransitionReply({ ...input, q: initial }, JSON.parse(read(dir, outcome('prepare')).toString('utf8')));
     if (prepared.review !== q.review) throw Error('Use the original prepared transition digest');
@@ -187,8 +193,10 @@ export async function runFleetTransition(request: Request, authority: Authority,
   await deployer.admitMaintenanceRuntime(target, b.receiverArtifact);
   await confirm();
   await authority.audit(q, 'requested');
-  const observing = q.operation === 'observe';
+  const observing = q.operation === 'observe' || q.operation === 'observe-prepare';
+  const originalOperation = q.operation === 'observe-prepare' ? 'prepare' : 'apply';
   const direct = q.operation === 'apply' && input.binding.ownerCommit === input.binding.backendCommit;
+  const confirmUnderLease = direct || (q.operation === 'prepare' && input.binding.ownerCommit === input.binding.backendCommit);
   let issued = false;
   let acquired = false;
   try {
@@ -196,16 +204,16 @@ export async function runFleetTransition(request: Request, authority: Authority,
       acquired = true;
       await confirm();
       // The original controller may have finished while the observer was
-      // acquiring its lease. Reuse only that fully audited apply outcome.
-      if (observing && present(dir, confirmed('apply'))) {
+      // acquiring its lease. Reuse only that fully audited outcome.
+      if (observing && present(dir, confirmed(originalOperation))) {
         if (!isDeepStrictEqual(await loadTransition(q, home), input)) throw Error('The observed selection changed');
-        const prior = checkTransitionReply(input, JSON.parse(read(dir, outcome('apply')).toString('utf8')));
-        requireRecord(dir, confirmed('apply'), { request: { ...q, operation: 'apply' }, result: prior });
+        const prior = checkTransitionReply(input, JSON.parse(read(dir, outcome(originalOperation)).toString('utf8')));
+        requireRecord(dir, confirmed(originalOperation), { request: { ...q, operation: originalOperation }, result: prior });
         await confirm();
         await authority.audit(q, prior.phase);
         return prior;
       }
-      const inspection = q.operation === 'recover' || observing ? 'inspect-return' : 'inspect';
+      const inspection = q.operation === 'recover' || q.operation === 'observe' ? 'inspect-return' : 'inspect';
       const check = await deployer.readFromNode(target, deliveryCommand(delivery, inspection), fleetTransitionTiming.inspection);
       await confirm();
       if (check.code !== 0 || Buffer.byteLength(check.stdout) > 65536) throw Error('Missing passive inspection');
@@ -261,30 +269,32 @@ export async function runFleetTransition(request: Request, authority: Authority,
         checkDeliveryReply(delivery, 'inspect', original.data);
       }
       if (observing) {
-        const original = { ...q, operation: 'apply' as const };
+        const original: Request = { ...q, operation: originalOperation };
         const recheck = async () => {
           await confirm();
           if (!isDeepStrictEqual(await loadTransition(q, home), input))
             throw Error('Outstanding direct transition changed during observation');
+          if (originalOperation === 'prepare' && present(path.dirname(dir), selectionFile(delivery, checked)))
+            throw Error('The observed preparation has already been consumed');
         };
         await recheck();
-        if (present(dir, outcome('apply'))) requireRecord(dir, outcome('apply'), checked);
-        else recordDelivery(dir, outcome('apply'), compact(checked));
+        if (present(dir, outcome(originalOperation))) requireRecord(dir, outcome(originalOperation), checked);
+        else recordDelivery(dir, outcome(originalOperation), compact(checked));
         await authority.audit(original, checked.phase);
         await authority.audit(q, checked.phase);
         await recheck();
-        requireRecord(dir, outcome('apply'), checked);
-        recordDelivery(dir, confirmed('apply'), compact({ request: original, result: checked }));
+        requireRecord(dir, outcome(originalOperation), checked);
+        recordDelivery(dir, confirmed(originalOperation), compact({ request: original, result: checked }));
         return checked;
       }
       recordDelivery(dir, outcome(q.operation), compact(checked));
       // Keep direct confirmation inside the lease so an observer cannot
       // race the original audit or append a second confirmation.
-      if (direct) {
+      if (confirmUnderLease) {
         await confirm();
         await authority.audit(q, checked.phase);
         await confirm();
-        recordDelivery(dir, confirmed('apply'), compact({ request: q, result: checked }));
+        recordDelivery(dir, confirmed(q.operation), compact({ request: q, result: checked }));
       }
       return checked;
     }).catch((error: unknown) => {
@@ -292,7 +302,7 @@ export async function runFleetTransition(request: Request, authority: Authority,
       throw error;
     });
     await confirm();
-    if (observing || direct) {
+    if (observing || confirmUnderLease) {
       if (result.phase === 'pending') await authority.audit(q, 'pending');
       return result;
     }
@@ -303,7 +313,7 @@ export async function runFleetTransition(request: Request, authority: Authority,
     return result;
   } catch {
     await authority.audit(q, 'unconfirmed');
-    if (observing) throw Error('The original direct apply could not be confirmed by its independent operator');
+    if (observing) throw Error('The original direct ' + originalOperation + ' could not be confirmed by its independent operator');
     throw Error(issued ? 'Transition unconfirmed. Inspect the original host and operator receipts. Do not repeat the request.'
       : 'System transition refused before dispatch. Verify the original delivery, registration and selection.');
   }

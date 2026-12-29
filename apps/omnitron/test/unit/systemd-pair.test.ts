@@ -1,12 +1,71 @@
 import { expect, it } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { renderSystemdUnit, OWNER_SYSTEMD_UNIT, SYSTEMD_UNIT } from '../../src/commands/service-units.js';
 import { guardianStopProperties } from '../../src/daemon/system-guardian-unit.js';
-import { systemPairCommand, type PairSystem, type SystemPairRequest } from '../../src/commands/systemd-pair.js';
+import { readPairPreparation, systemPairCommand, type PairSystem, type SystemPairRequest } from '../../src/commands/systemd-pair.js';
 
 const request: SystemPairRequest = { account: 'resident', home: '/private/instance', state: '/var/lib/sample-state',
   from: { owner: 'a'.repeat(64), backend: 'b'.repeat(64) }, to: { owner: 'c'.repeat(64), backend: 'd'.repeat(64) }, record: 'e'.repeat(64) };
 type Role = 'owner' | 'backend';
 const names = { owner: OWNER_SYSTEMD_UNIT, backend: SYSTEMD_UNIT };
+
+it.skipIf(!process.getuid)('binds private preparation bytes to their publication and rejects any consumed attempt', () => {
+  const runtime = fs.mkdtempSync(path.join(os.tmpdir(), 'pair-preparation-'));
+  const dir = path.join(runtime, 'local-updates');
+  const write = (file: string, value: object) => fs.writeFileSync(file, JSON.stringify(value), { mode: 0o600 });
+  const id = (data: object) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
+  const plan = { protocol: 1, instance: request.home };
+  const digest = id(plan);
+  const resident = 'a'.repeat(64);
+  const file = path.join(dir, 'prepared.json');
+  const prior = path.join(dir, 'current.json');
+  const receipt = path.join(runtime, 'resident-pair.json');
+  const prepared = { protocol: 1, digest, plan };
+  const read = () => readPairPreparation(request, process.getuid!(), digest, resident, (_site, _uid, fn) => fn(dir, runtime));
+  try {
+    fs.mkdirSync(dir, { mode: 0o700 });
+    write(path.join(runtime, 'state.db'), {});
+    write(file, prepared);
+    const first = read();
+    expect(first.prepared).toEqual(prepared);
+    expect(read()).toStrictEqual(first);
+    fs.renameSync(file, file + '.old');
+    write(file, prepared);
+    expect(read().identity).not.toBe(first.identity);
+    fs.chmodSync(file, 0o644);
+    expect(read).toThrow('Unsafe');
+    fs.unlinkSync(file);
+    fs.symlinkSync(file + '.old', file);
+    expect(read).toThrow('Unsafe');
+    fs.unlinkSync(file);
+    fs.linkSync(file + '.old', file);
+    expect(read).toThrow('Unsafe');
+    fs.unlinkSync(file + '.old');
+    for (const marker of [path.join(dir, digest + '.json'), path.join(runtime, 'resident-pair-' + resident + '.original'),
+      path.join(runtime, 'resident-pair-' + resident + '.receipt')]) {
+      write(marker, {});
+      expect(read).toThrow('unconsumed');
+      fs.unlinkSync(marker);
+    }
+    write(prior, { ...prepared, phase: 'aborted' });
+    expect(read).toThrow('unconsumed');
+    const previous = { protocol: 1, digest: id({}), plan: {} };
+    write(prior, { ...previous, phase: 'draining' });
+    expect(read).toThrow('unconsumed');
+    write(prior, { ...previous, phase: 'accepted' });
+    const accepted = read();
+    write(receipt, { protocol: 1, review: resident, phase: 'restored' });
+    expect(read).toThrow('unconsumed');
+    write(receipt, { protocol: 1, review: 'e'.repeat(64), phase: 'applying' });
+    expect(read).toThrow('unconsumed');
+    write(receipt, { protocol: 1, review: 'e'.repeat(64), phase: 'applied' });
+    expect(read().identity).not.toBe(accepted.identity);
+  } finally { fs.rmSync(runtime, { recursive: true, force: true }); }
+});
+
 function render(role: Role, id: string) {
   const root = request.home + '/runtime/releases/' + id;
   return renderSystemdUnit({ scope: 'system', execPath: root + '/node', workdir: root + '/packages/0',

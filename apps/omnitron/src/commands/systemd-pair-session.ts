@@ -7,11 +7,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { RuntimeApplicationChild, RuntimeUpdateIdentity, RuntimeUpdatePlan, RuntimeUpdateReceipt } from '../shared/dto/runtime-update.js';
 import { runtimeUpdatePlanDigest } from '../daemon/runtime-update.js';
+import { pairObservationStages } from '../shared/system-pair-observation.js';
 import { checkForwardReceipt, forwardHash, forwardPlan } from '../daemon/system-pair-forward.js';
 import { readOwnedServiceBytes } from './service-record.js';
 import { assertTargetGeneration, inspectTransition, nativePairDigest, pairDriver, type NativePairSite, type PairJournal } from './systemd-pair-driver.js';
 import { assertPairPlan, checkApplicationChildren, type PairPlan } from './systemd-pair-plan.js';
-import { readPairReceipt, systemPairHost } from './systemd-pair.js';
+import { readPairPreparation, readPairReceipt, systemPairHost } from './systemd-pair.js';
 import type { ResidentPairReview } from './service-resident-pair.js';
 import type { IdleEvidence, NativeRequest, PairTask } from './systemd-pair-worker.js';
 
@@ -30,8 +31,8 @@ interface RecordFile {
   effects: { intent: Parameters<PairJournal>[0]; completed: boolean }[];
 }
 
-function requirePairDirectory() {
-  fs.mkdirSync(root, { mode: 0o700, recursive: true });
+function requirePairDirectory(create = true) {
+  if (create) fs.mkdirSync(root, { mode: 0o700, recursive: true });
   const stat = fs.lstatSync(root);
   if (stat.uid || (stat.mode & 0o077) || !stat.isDirectory() || fs.realpathSync(root) !== root)
     throw Error('Invalid system pair journal directory');
@@ -40,8 +41,10 @@ function requirePairDirectory() {
 /** A transport error can hide the worker's refusal. Store only an allowlisted
  * source location, outside the namespace of usable transition reviews. */
 export function recordPairRefusal(hostReview: string, revision: number, location: string) {
+  const diagnostic = /^worker system-pair-update:[1-9]\d{0,5} \[([a-z-]+)\]$/.exec(location);
   if (!hash(hostReview) || !Number.isSafeInteger(revision) || revision < 1 ||
-      !/^[a-zA-Z]{1,32}(?: [a-z-]{1,48}:[1-9]\d{0,5})?$/.test(location))
+      (!/^[a-zA-Z]{1,32}(?: [a-z-]{1,48}:[1-9]\d{0,5})?$/.test(location) &&
+        !pairObservationStages.some(stage => stage === diagnostic?.[1])))
     throw Error('Invalid system pair diagnostic');
   requirePairDirectory();
   const file = path.join(root, 'refusal-' + hostReview + '-' + randomUUID() + '.json');
@@ -68,8 +71,8 @@ export function forwardMarker(digest: string, stage: 'prepared' | 'authorized' |
     throw Error('The administrator forward journal does not match the observed evidence');
 }
 
-export function pairStore() {
-  requirePairDirectory();
+export function pairStore(create = true) {
+  requirePairDirectory(create);
   const file = (id: string) => {
     if (!hash(id)) throw Error('Use the complete system pair review');
     return path.join(root, id + '.json');
@@ -209,6 +212,87 @@ export interface TransitionResult {
 }
 
 const evidenceHash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+const preparations = {
+  read(id: string) {
+    const file = path.join(root, 'prepared-' + id + '.json');
+    if (!fs.lstatSync(file, { throwIfNoEntry: false })) return undefined;
+    requirePairDirectory(false);
+    return readOwnedServiceBytes(file, 0, 1024 * 1024, true);
+  },
+  load(review: string) {
+    if (fs.lstatSync(path.join(root, 'completed-' + review + '.json'), { throwIfNoEntry: false }))
+      throw Error('The direct preparation already has an outcome');
+    return pairStore(false).load(review);
+  },
+  append(id: string, bytes: Buffer) {
+    requirePairDirectory(false);
+    fs.writeFileSync(path.join(root, 'prepared-' + id + '.json'), bytes, { flag: 'wx', mode: 0o600, flush: true });
+    const dir = fs.openSync(root, 'r');
+    try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
+  },
+};
+
+const preparationKey = (task: PairTask) => evidenceHash([task.hostReview, task.request.revision]);
+
+/** Check before a second worker could replace the original prepared.json. */
+export function requireFreshDirectPreparation(task: PairTask, journal = preparations) {
+  if (journal.read(preparationKey(task))) throw Error('This direct preparation is already acknowledged');
+}
+
+/** A native entry alone is written before the worker exits. Only a successful
+ * supervisor may acknowledge it. Reconstruct that exact acknowledgement
+ * under the same operator lock, without invoking the worker or its database. */
+export async function directPreparation(binding: PairPlan, site: NativePairSite, task: PairTask, operator: string[],
+  completed?: TransitionResult, journal = preparations) {
+  const { hostReview, request } = task;
+  if (task.operation !== 'prepare' || task.review !== undefined || task.recoveryReview !== undefined || task.resident ||
+      request.previousBackend || request.owner !== request.backend || request.guardian !== request.owner ||
+      task.instance !== site.home || hostReview !== binding.hostReview || !hash(hostReview))
+    throw Error('Expected an unconsumed direct preparation request');
+  const id = preparationKey(task);
+  const saved = journal.read(id);
+  // Only lock contention indicates an operator still in flight. Once we
+  // own its lock, an absent acknowledgement gives no authority to proceed.
+  if (!saved && !completed) throw Error('No confirmed preparation under the exclusive system pair lock');
+  if (saved && completed) throw Error('This direct preparation is already acknowledged');
+  const result: TransitionResult = completed ?? JSON.parse(saved!.toString('utf8')).result;
+  if (!hash(result?.review)) throw Error('Invalid direct preparation result');
+  const entry = journal.load(result.review);
+  if (!entry || entry.protocol !== 1 || entry.hostReview !== hostReview || entry.review !== result.review ||
+      !isDeepStrictEqual(entry.site, site) || !hash(entry.token) || !isDeepStrictEqual(entry.effects, []) || Object.hasOwn(entry, 'started'))
+    throw Error('Missing or consumed direct preparation entry');
+  checkResident(entry.resident, task);
+  const read = () => readPairPreparation(site, task.uid, entry.review, entry.resident.review);
+  const snapshot = read();
+  const { prepared } = snapshot;
+  const plan = prepared?.plan;
+  const nativeReview = nativePairDigest(entry.token, entry.resident, hostReview);
+  if (!plan || !isDeepStrictEqual(prepared, { protocol: 1, digest: entry.review, plan }) ||
+      runtimeUpdatePlanDigest(plan) !== entry.review || plan.instance !== site.home ||
+      plan.before.revision !== request.revision || plan.systemPair?.nativeReview !== nativeReview ||
+      plan.systemPair.residentReview !== entry.resident.review || !isDeepStrictEqual(plan.before.applicationChildren, entry.applicationChildren))
+    throw Error('The instance no longer has this prepared direct plan');
+  assertPairPlan(binding, plan);
+  const expected = { review: entry.review, hostReview, nativeReview, residentReview: entry.resident.review, phase: 'prepared',
+    stacks: plan.stacks.map(stack => stack.project + '/' + stack.stack),
+    applications: plan.stacks.reduce((sum, stack) => sum + stack.apps.length, 0),
+    containers: plan.infrastructure.containers.length };
+  if (!isDeepStrictEqual(result, expected)) throw Error('The direct preparation summary changed');
+  const driver = pairDriver(site, entry.resident, entry.token, () => { throw Error('Observation cannot dispatch'); });
+  const before = plan.before;
+  const pids = [before.ownerPid, ...before.retiredPids, ...pairCompilers(before).map(item => item.pid),
+    ...(before.applicationChildren ?? []).map(item => item.pid)];
+  const live = await observeServiceFence(pids, () => driver.attest(before));
+  if (!isDeepStrictEqual(journal.load(entry.review), entry) || !isDeepStrictEqual(snapshot, read()))
+    throw Error('Direct preparation changed during observation');
+  const bytes = Buffer.from(JSON.stringify({ schema: 1, operator, site, taskSha256: evidenceHash(task), result: expected,
+    nativeSha256: evidenceHash(entry), instanceSha256: snapshot.identity, liveSha256: evidenceHash(live) }));
+  if (saved) {
+    if (!saved.equals(bytes)) throw Error('Direct preparation evidence changed');
+  } else journal.append(id, bytes);
+  return expected;
+}
 
 /** A terminal receipt is independent of SSH stdout. Bind it to the original
  * administrator journal AND the current instance receipt. A new selection,

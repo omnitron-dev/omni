@@ -5,25 +5,35 @@ import { isDeepStrictEqual as same } from 'node:util';
 import { platformDeployment as platform } from '../../apps/omnitron/src/shared/host-deployment-policy.ts';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { setTimeout as delay } from 'node:timers/promises';
-import { transitionTransportCode } from '../../apps/omnitron/src/shared/fleet-transition-timing.ts';
 import { privateFile } from '../release/stack-auto.js';
 import { saveEvidence } from '../evidence.js';
 import { prepareDelivery } from '../commands/host-delivery.js';
 import { certifiedHost, digest, verifyStage } from './inventory.js';
 import { directInputs, hostPlan, receiverQualification } from './plan.js';
 import { verifyOperator } from './operator.js';
-import { hostAuto } from './auto.js';
+import { hostAuto, interrupted } from './auto.js';
 
 const hash = v => createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const fleet = (...args) => ['fleet', 'rollout', ...args];
-const read = async file => {
+const text = async file => {
   await privateFile(file);
   if ((await fs.stat(file)).size > 1024 * 1024) throw Error('Deployment evidence too large');
-  return JSON.parse(await fs.readFile(file, 'utf8'));
+  return fs.readFile(file, 'utf8');
 };
-const existing = file => read(file).catch(error => {
+const read = async file => JSON.parse(await text(file));
+const missing = error => {
   if (error.code !== 'ENOENT') throw error;
-});
+};
+const existing = file => read(file).catch(missing);
+
+async function localManifest(file, expected) {
+  const bytes = await text(file).catch(missing);
+  if (bytes === undefined) return;
+  const value = JSON.parse(bytes);
+  if (!same(value, expected) || bytes !== JSON.stringify(value, null, 2) + '\n' || (await fs.stat(file)).nlink !== 1)
+    throw Error('Different local import for the recorded inbox');
+  return createHash('sha256').update(bytes).digest('hex');
+}
 
 async function preflight(p, s) {
   const [a, c] = await directInputs(p, s);
@@ -89,11 +99,51 @@ export async function deploy(file, { dryRun }, services) {
   const history = path.join(directory, 'operation.json');
   const transition = path.join(directory, 'transition.json');
   const policy = hash(initial);
-  const pin = async () => {
+  const authorize = async () => {
     signal?.throwIfAborted();
-    if (hash(await read(file)) !== policy ||
-        !same(await call(fleet('delivery-recipient', nodeId), 30_000), { nodeId, endpointSha256, sshFingerprint }))
+    if (hash(await read(file)) !== policy)
       throw Error('Deployment authorization or node registration changed');
+    signal?.throwIfAborted();
+  };
+  // Retry just one read under its original deadline. In particular, never
+  // restart the certificate window or discard previously observed inventory.
+  const observe = async (operation, timeout, guard = pin) => {
+    const deadline = performance.now() + timeout;
+    for (let attempt = 0; ; attempt++) {
+      signal?.throwIfAborted();
+      const remaining = Math.ceil(deadline - performance.now());
+      if (remaining <= 0) throw Error('Deployment observation deadline expired');
+      try { return await operation(remaining); }
+      catch (error) {
+        signal?.throwIfAborted();
+        const ms = 1000 * 2 ** attempt;
+        if (attempt >= 3 || !interrupted(error) || performance.now() + ms >= deadline) throw error;
+        progress('Deployment observation interrupted. Rechecking in ' + ms + ' ms');
+        await (services.wait ?? delay)(ms, undefined, { signal });
+        const budget = Math.ceil(deadline - performance.now());
+        if (budget <= 0) throw error;
+        await guard(budget);
+      }
+    }
+  };
+  const pin = async (timeout = 30_000) => {
+    await authorize();
+    const registered = await observe(ms => call(fleet('delivery-recipient', nodeId), ms),
+      Math.min(timeout, 30_000), authorize);
+    await authorize();
+    if (!same(registered, { nodeId, endpointSha256, sshFingerprint }))
+      throw Error('Deployment authorization or node registration changed');
+  };
+  const inspect = (args, timeout) => observe(ms => call(args, ms), timeout);
+  const observations = { ...services, call: inspect };
+  // hostPlan and prepareDelivery also read through releaseCommand. Keep
+  // their save/check and import passes single-shot, including local writes.
+  if (services.run) observations.run = (cwd, executable, args, options) => {
+    if (executable === 'omnitron' && (same(args, ['--json', ...fleet('status', requestId)]) ||
+        same(args, ['--json', ...fleet('delivery-recipient', nodeId)]) ||
+        same(args, ['--json', 'remote', 'status', nodeId])))
+      return observe(timeoutMs => services.run(cwd, executable, args, { ...options, timeoutMs }), options.timeoutMs);
+    return services.run(cwd, executable, args, options);
   };
   const execute = async () => {
     const current = await existing(active);
@@ -108,6 +158,31 @@ export async function deploy(file, { dryRun }, services) {
     const record = async changes => {
       log = { ...log, ...changes };
       await saveEvidence(history, log);
+    };
+    const intent = async (changes, delivery) => {
+      const previous = log;
+      const owner = { requestId, policy };
+      if (!delivery && current?.requestId === requestId && current.terminal === 'not-dispatched')
+        await saveEvidence(active, owner);
+      await record(changes);
+      const owns = async () => same(await read(active), owner) && same(await read(history), log);
+      try {
+        if (delivery) progress('Delivering passive ' + delivery.kind + ' · ' + delivery.entry.inboxId);
+        await pin();
+        if (delivery && await delivery.manifest() !== delivery.entry.manifest)
+          throw Error('Local import changed before delivery');
+        if (!await owns()) throw Error('Deployment intent changed before dispatch');
+        signal?.throwIfAborted();
+      } catch (error) {
+        // Under the node lock only this pre-dispatch refusal proves no RPC
+        // was issued. A crash or any error after handoff retains the intent.
+        if (await owns()) {
+          await saveEvidence(history, { ...previous, phase: (delivery?.kind ?? 'stage') + '-not-dispatched' });
+          // Only a refused first stage leaves no earlier remote work to own.
+          if (!delivery) await saveEvidence(active, { ...owner, terminal: 'not-dispatched' });
+        }
+        throw error;
+      }
     };
     const done = async phase => {
       await record({ terminal: phase });
@@ -128,6 +203,8 @@ export async function deploy(file, { dryRun }, services) {
           if (args[2] === 'system-transition' && ['prepare', 'apply'].includes(args[3])) {
             if (log.terminal) throw Error('A terminal deployment cannot be dispatched again');
             await pin();
+            if (!same(await read(transition), binding)) throw Error('Transition binding changed');
+            signal?.throwIfAborted();
           }
           return call(args, timeout);
         }, progress, signal, services.wait);
@@ -152,7 +229,7 @@ export async function deploy(file, { dryRun }, services) {
       }
     };
     if (log?.plan?.verified) return activate();
-    const { a, c, sample } = await (services.preflight ?? preflight)(p, services);
+    const { a, c, sample } = await (services.preflight ?? preflight)(p, observations);
     if (dryRun) return { ...describe(log?.phase ?? 'qualified'), stacks: p.stacks, previous: a.commit, dryRun: true };
     if (!log) {
       await pin();
@@ -163,58 +240,54 @@ export async function deploy(file, { dryRun }, services) {
     if (log.source !== hash(sample)) throw Error('The starting host inventory changed during deployment');
     const deliver = async kind => {
       const isPlan = kind === 'plan';
-      const entry = log[kind];
+      let entry = log[kind];
       if (entry.verified) return;
       const { inboxId } = entry;
+      const binding = path.join(root, '.release-artifacts', 'host-delivery', inboxId + '.json');
+      const manifest = () => localManifest(binding, { schema: 1, inboxId, account, instance, state, operatorReview,
+        receiverArtifact, nodeId, endpointSha256, sshFingerprint, ...(isPlan && { planReview: log.review.planReview }) });
       if (!entry.manifest) {
         await pin();
-        // After a lost import reply recover only the exact local digest. The
-        // mandatory review below still requires Fleet's sealed catalog copy.
-        const binding = path.join(root, '.release-artifacts', 'host-delivery', inboxId + '.json');
-        const previous = await existing(binding);
-        if (previous) {
-          if (!same(previous, { schema: 1, inboxId, account, instance, state, operatorReview, receiverArtifact,
-            nodeId, endpointSha256, sshFingerprint, ...(isPlan && { planReview: log.review.planReview }) }))
-            throw Error('Different local import for the recorded inbox');
-          entry.manifest = createHash('sha256').update(JSON.stringify(previous, null, 2) + '\n').digest('hex');
-        } else {
-          const imported = await (services.prepareDelivery ?? prepareDelivery)(nodeId, {
-            inboxId, account, instance, state, operatorDirectory, operatorReview, receiverArtifact,
-            ...(isPlan && { planReview: log.review.planReview, hostReview: log.review.hostReview }),
-          }, services);
-          if (imported.inboxId !== inboxId || imported.nodeId !== nodeId || !digest(imported.manifest) ||
-              imported.phase !== 'imported-locally' || imported.activationAuthorized !== false)
+        entry.manifest = await manifest();
+        if (!entry.manifest) {
+          let imported, lost;
+          try {
+            imported = await (services.prepareDelivery ?? prepareDelivery)(nodeId, {
+              inboxId, account, instance, state, operatorDirectory, operatorReview, receiverArtifact,
+              ...(isPlan && { planReview: log.review.planReview, hostReview: log.review.hostReview }),
+            }, { ...services, run: observations.run });
+          } catch (error) {
+            signal?.throwIfAborted();
+            if (!interrupted(error)) throw error;
+            lost = error;
+          }
+          // importBound writes this binding before the import. Its exact
+          // digest selects the sealed catalog for review, never a second import.
+          entry.manifest = await manifest();
+          if (lost && !entry.manifest) throw lost;
+          if (!lost && (imported?.inboxId !== inboxId || imported.nodeId !== nodeId || imported.binding !== binding ||
+              !digest(imported.manifest) || imported.manifest !== entry.manifest ||
+              imported.phase !== 'imported-locally' || imported.activationAuthorized !== false))
             throw Error('No matching local delivery receipt');
-          entry.manifest = imported.manifest;
+          await pin();
         }
         await record({ [kind]: entry });
       }
-      const invoke = operation => call(fleet('delivery', operation, inboxId, '--manifest', entry.manifest,
-        ...(operation === 'review' ? [] : ['--review', entry.review])), 1_800_000);
-      const recipient = await invoke('review');
+      const delivery = operation => fleet('delivery', operation, inboxId, '--manifest', entry.manifest,
+        ...(operation === 'review' ? [] : ['--review', entry.review]));
+      const recipient = await inspect(delivery('review'), 1_800_000);
       if (!digest(recipient?.review) || recipient.phase !== 'reviewed' || recipient.activationAuthorized !== false ||
           ['nodeId', 'machineSha256', 'ownerUnitSha256', 'guardianUnitSha256', 'endpointSha256', 'sshFingerprint',
             'operatorReview', 'account', 'instance', 'state'].some(key => recipient.recipient?.[key] !== p[key]) ||
           entry.review && entry.review !== recipient.review || isPlan && recipient.review !== log.operator.review)
         throw Error('Refusing delivery to a different site, service or operator');
       if (!entry.review) {
-        await pin();
-        entry.review = recipient.review;
-        await record({ [kind]: entry, phase: kind + '-requested' });
-        progress('Delivering passive ' + kind + ' · ' + inboxId);
-        try { await invoke(kind); }
+        entry = { ...entry, review: recipient.review };
+        await intent({ [kind]: entry, phase: kind + '-requested' }, { kind, entry, manifest });
+        try { await call(delivery(kind), 1_800_000); }
         catch { signal?.throwIfAborted(); progress('Checking original delivery ' + inboxId); }
       }
-      let result;
-      for (let i = 0; ; i++) {
-        try { result = await invoke('inspect'); break; }
-        catch (error) {
-          signal?.throwIfAborted();
-          if (i >= 3 || transitionTransportCode(error) === undefined) throw error;
-          await (services.wait ?? delay)(1000 * 2 ** i, undefined, { signal });
-          await pin();
-        }
-      }
+      const result = await inspect(delivery('inspect'), 1_800_000);
       if (result?.phase !== kind + '-verified' || result.review !== entry.review || result.inboxId !== inboxId ||
           result.activationAuthorized !== false || !same(result.recipient, recipient.recipient) ||
           isPlan && (result.planReview !== log.review.planReview || result.hostReview !== log.review.hostReview))
@@ -223,15 +296,14 @@ export async function deploy(file, { dryRun }, services) {
       await record({ [kind]: entry, phase: result.phase });
     };
     if (!log.stageRequested) {
-      await pin();
-      await record({ stageRequested: true, phase: 'stage-requested' });
+      await intent({ stageRequested: true, phase: 'stage-requested' });
       try { await services.stage(p); }
       catch { signal?.throwIfAborted(); progress('Inspecting original Fleet request ' + requestId); }
     }
-    verifyStage(await call(fleet('status', requestId, '--wait'), 1_800_000), requestId, sample, a, c);
+    verifyStage(await inspect(fleet('status', requestId, '--wait'), 1_800_000), requestId, sample, a, c);
     await deliver('operator');
     if (!log.review) {
-      const review = await preview(p, log.operator, directory, services);
+      const review = await preview(p, log.operator, directory, observations);
       await record({ review, phase: 'rechecked' });
     }
     await deliver('plan');

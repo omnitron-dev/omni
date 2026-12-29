@@ -159,9 +159,10 @@ export async function systemDeliveryCommand(operation: string, options: Delivery
   let unlock;
   try { unlock = lockSystemPair(options.account); }
   catch (error) {
-    // A supervised direct apply can still own the native lock after SSH
-    // disconnects. This is not an operator receipt or authority to recover.
-    if (operation === 'inspect-return' && error instanceof SystemPairBusy)
+    // The original direct operation may still hold the native lock after
+    // disconnect. Only a pinned plan inspection can report this as pending.
+    if ((operation === 'inspect-return' || (operation === 'inspect' && options.planReview && options.review)) &&
+        error instanceof SystemPairBusy)
       return { phase: 'pending' as const, review: options.review!, planReview: options.planReview! };
     throw error;
   }

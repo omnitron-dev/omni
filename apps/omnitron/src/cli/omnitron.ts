@@ -460,7 +460,7 @@ service.command('system-preview').allowExcessArguments(false)
   });
 
 service.command('system-transition <operation>').allowExcessArguments(false)
-  .description('Prepare, apply, observe, reconcile or recover a Linux system service transition. Use review-forward, resume-forward and verify-forward for an externally replaced empty pair')
+  .description('Prepare, observe-prepare, apply, observe, reconcile or recover a Linux system service transition. Use review-forward, resume-forward and verify-forward for an externally replaced empty pair')
   .requiredOption('--account <name>', 'Dedicated service account')
   .requiredOption('--instance <path>', 'Private instance home in the service mount view')
   .requiredOption('--state <path>', 'Physical instance directory')
@@ -1317,7 +1317,7 @@ rollout.command('system-preview <inboxId>').allowExcessArguments(false)
   });
 
 rollout.command('system-transition <operation> <inboxId>').allowExcessArguments(false)
-  .description('Prepare, apply, observe a detached direct apply, recover or read local journal status for a delivered Linux transition')
+  .description('Prepare, observe-prepare, apply, observe a detached direct apply, recover or read local journal status for a delivered Linux transition')
   .requiredOption('--manifest <sha256>', 'Digest returned by the local plan delivery import')
   .requiredOption('--recipient-review <sha256>', 'Original administrative recipient digest from delivery review')
   .requiredOption('--revision <number>', 'Reviewed native selection revision')

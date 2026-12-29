@@ -28,15 +28,17 @@ export async function fleetSystemTransition(operation: string, inboxId: string, 
     const nodes = await client.service<IOmnitronNodesService>('OmnitronNodes');
     awaitingReceipt = true;
     const response = await nodes.transitionSystemPair(request);
-    if (operation === 'observe') {
+    if (operation === 'observe' || operation === 'observe-prepare') {
       const journal = await readTransitionJournal({ operation: 'prepare', inboxId, manifest: request.manifest,
         recipientReview: request.recipientReview, revision: request.revision });
       const waiting = isDeepStrictEqual(response, { phase: 'pending' });
       if (waiting && !journal.pending) await loadTransition(request);
-      if (journal.receipt?.review !== request.review || (waiting ? journal.pending !== 'apply' &&
-        !['accepted', 'rolled-back', 'aborted'].includes(journal.phase)
-        : !isDeepStrictEqual(checkTransitionReply(input, response), journal.receipt) || journal.phase !== response.phase))
-        throw Error('The observed direct apply does not match the original controller journal');
+      const preparing = operation === 'observe-prepare';
+      const outstanding = journal.pending === (preparing ? 'prepare' : 'apply');
+      const terminal = preparing ? journal.phase === 'prepared' : ['accepted', 'rolled-back', 'aborted'].includes(journal.phase);
+      if ((!preparing && journal.receipt?.review !== request.review) || (waiting ? !outstanding && !terminal
+        : !terminal || !isDeepStrictEqual(checkTransitionReply(input, response), journal.receipt) || journal.phase !== response.phase))
+        throw Error('The observed direct operation does not match the original controller journal');
       if (!emitJson(journal)) emitInfo(JSON.stringify(journal, null, 2));
       return;
     }

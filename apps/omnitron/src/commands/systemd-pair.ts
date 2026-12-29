@@ -6,6 +6,7 @@ import { readOwnedServiceBytes, serviceReadFlags } from './service-record.js';
 import { readServiceDefinition } from './service-definition.js';
 import { environmentLine, OWNER_SYSTEMD_UNIT, SYSTEMD_UNIT, unitValue } from './service-units.js';
 import { checkGuardianStopEffects, guardianStopProperties } from '../daemon/system-guardian-unit.js';
+import type { PreparedRuntimeUpdate, RuntimeUpdateReceipt } from '../shared/dto/runtime-update.js';
 
 type Role = 'owner' | 'backend';
 type Pair = Record<Role, string>;
@@ -131,17 +132,63 @@ export function systemInstanceAnchor(state: string, uid: number): string {
   return readPrivateRuntime({ state }, uid, (_directory, anchor) => anchor);
 }
 
-export function readPairReceipt(request: SystemPairRequest, uid: number, archive?: string): unknown {
-  if (archive !== undefined && !/^[a-f0-9]{64}$/.test(archive)) throw Error('Invalid archived review');
+function readPairUpdates<T>(request: Pick<SystemPairRequest, 'state'>, uid: number, read: (dir: string, runtime: string) => T): T {
   return readPrivateRuntime(request, uid, directory => {
     const updates = fs.openSync(directory + '/local-updates', serviceReadFlags | fs.constants.O_DIRECTORY);
     try {
       const stat = fs.fstatSync(updates);
       if (stat.uid !== uid || (stat.mode & 0o077)) throw Error('Invalid instance update directory');
-      const bytes = readOwnedServiceBytes('/proc/self/fd/' + updates + '/' + (archive ?? 'current') + '.json', uid, 4 * 1024 * 1024, true);
-      try { return JSON.parse(bytes.toString('utf8')); }
-      catch { throw Error('Malformed instance update receipt'); }
+      return read('/proc/self/fd/' + updates, directory);
     } finally { fs.closeSync(updates); }
+  });
+}
+
+function parseUpdate(bytes: Buffer): unknown {
+  try { return JSON.parse(bytes.toString('utf8')); }
+  catch { throw Error('Malformed instance update receipt'); }
+}
+
+export function readPairReceipt(request: SystemPairRequest, uid: number, archive?: string): unknown {
+  if (archive !== undefined && !/^[a-f0-9]{64}$/.test(archive)) throw Error('Invalid archived review');
+  return readPairUpdates(request, uid, dir =>
+    parseUpdate(readOwnedServiceBytes(dir + '/' + (archive ?? 'current') + '.json', uid, 4 * 1024 * 1024, true)));
+}
+
+/** A prepared plan can be replaced even with identical bytes. Bind its
+ * publication, the registry inode and the preceding update, without opening
+ * the service account's SQLite database as the administrator. */
+export function readPairPreparation(site: Pick<SystemPairRequest, 'state'>, uid: number, review: string, resident: string,
+  updates = readPairUpdates) {
+  if (!plainPath(site.state) || !digest.test(review) || !digest.test(resident)) throw Error('Invalid preparation review');
+  return updates(site, uid, (dir, runtime) => {
+    const exists = (file: string) => fs.lstatSync(file, { throwIfNoEntry: false });
+    const stamp = (file: string, mutable = false) => {
+      const stat = fs.lstatSync(file, { bigint: true });
+      if (!stat.isFile() || stat.uid !== BigInt(uid) || stat.nlink !== 1n || stat.mode & 0o077n)
+        throw Error('Unsafe system pair preparation file');
+      return [stat.dev, stat.ino, ...(mutable ? [] : [stat.ctimeNs, stat.size])].join(':');
+    };
+    const read = (file: string) => {
+      const identity = stamp(file);
+      const data = readOwnedServiceBytes(file, uid, 4 * 1024 * 1024, true);
+      if (identity !== stamp(file)) throw Error('System pair preparation changed while being read');
+      return { identity, sha256: hash(data), value: parseUpdate(data) };
+    };
+    const prepared = read(dir + '/prepared.json');
+    const current = exists(dir + '/current.json') ? read(dir + '/current.json') : null;
+    const prior = current?.value as RuntimeUpdateReceipt | undefined;
+    const publication = exists(runtime + '/resident-pair.json') ? read(runtime + '/resident-pair.json') : null;
+    const previous = publication?.value as { protocol: number; review: string; phase: string } | undefined;
+    if (exists(dir + '/' + review + '.json') || exists(runtime + '/resident-pair-' + resident + '.original') ||
+        exists(runtime + '/resident-pair-' + resident + '.receipt') ||
+        publication && (previous?.protocol !== 1 || !digest.test(previous.review) || previous.review === resident ||
+          !['applied', 'restored'].includes(previous.phase)) ||
+        current && (prior?.protocol !== 1 || !digest.test(prior.digest) || prior.digest === review ||
+          !['accepted', 'rolled-back', 'aborted'].includes(prior.phase) || !prior.plan || hash(JSON.stringify(prior.plan)) !== prior.digest))
+      throw Error('System pair preparation is no longer unconsumed');
+    const identity = hash(JSON.stringify([stamp(runtime + '/state.db', true), prepared.identity, prepared.sha256,
+      current?.identity, current?.sha256, publication?.identity, publication?.sha256]));
+    return { identity, prepared: prepared.value as PreparedRuntimeUpdate };
   });
 }
 
@@ -285,12 +332,13 @@ export function claimSystemPairLock(fd: number, run: (args: string[], fd: number
   }
 }
 
-export function lockSystemPair(account: string) {
+export function lockSystemPair(account: string, existingOnly = false) {
   if (!accountName.test(account)) throw Error('Invalid system account');
   host.identity(account);
   // flock inherits this open file description. The parent retains it across both OS operations.
   const lock = '/run/omnitron-system-pair';
-  fs.mkdirSync(lock, { recursive: true, mode: 0o700 });
+  if (!existingOnly) fs.mkdirSync(lock, { recursive: true, mode: 0o700 });
+  else if (!fs.lstatSync(lock, { throwIfNoEntry: false })) throw Error('No existing system pair preparation lock');
   const fd = fs.openSync(lock, serviceReadFlags | fs.constants.O_DIRECTORY);
   try {
     const stat = fs.fstatSync(fd);

@@ -93,10 +93,11 @@ async function hostFixture(t, direct = false) {
     assert.deepEqual(argv, ['--json', 'fleet', 'rollout', 'system-transition', operation, policy.inboxId,
       '--manifest', policy.manifest, '--recipient-review', policy.recipientReview, '--revision', '91',
       ...(['apply', 'observe'].includes(operation) ? ['--review', review] : [])]);
-    if (operation === 'observe') {
+    if (operation === 'observe' || operation === 'observe-prepare') {
       assert.equal(direct, true);
+      assert.equal(operation, journal.pending === 'prepare' ? 'observe-prepare' : 'observe');
       state.observed = (state.observed ?? 0) + 1;
-      return ok(state.onObserve?.(journal) ?? journal);
+      return ok(state.onObserve?.(journal, receipt) ?? journal);
     }
     if (operation === 'status') {
       if (state.readFailure?.()) return JSON.stringify({ ok: false, code: state.readCode, error: 'controller unavailable' });
@@ -112,6 +113,7 @@ async function hostFixture(t, direct = false) {
       journal.phase = operation === 'prepare' ? 'prepared' : state.terminal ?? 'accepted';
       journal.receipt = { ...receipt, phase: journal.phase };
     }
+    if (state.dispatchFailure) throw state.dispatchFailure(operation);
     if (state.lost) throw Object.assign(Error('lost'), { code: 'ECONNRESET' });
     if (state.timeout) return JSON.stringify({ ok: false, error: 'lost RPC', code: 408 });
     if (direct && journal.phase === 'rolled-back')
@@ -145,6 +147,63 @@ test('host-auto recovers a lost command response from the same durable result wi
   ctx.lost = true;
   await ctx.invoke();
   assert.equal((await ctx.apply()).phase, 'accepted');
+  assert.deepEqual(ctx.mutations, ['prepare', 'apply']);
+});
+
+test('host-auto recognizes Xec process transport statuses before reads and after either durable dispatch', async t => {
+  const ctx = await hostFixture(t, true);
+  let interrupted = 0;
+  ctx.readFailure = () => {
+    if (!interrupted++) throw new ReleaseCommandError('omnitron', 'ETIMEDOUT', '', '');
+  };
+  ctx.dispatchFailure = op => new ReleaseCommandError('omnitron', op === 'prepare' ? 'EPIPE' : 'ECONNRESET', '', 'transport');
+  assert.equal((await ctx.invoke()).phase, 'prepared');
+  assert.equal((await ctx.apply()).stableObservations, 2);
+  assert.deepEqual(ctx.mutations, ['prepare', 'apply']);
+  assert.equal(ctx.observed, undefined);
+});
+
+for (const [kind, reply] of [
+  ['successful receipt', { ok: true, data: { phase: 'accepted' }, code: 'EPIPE' }],
+  ['refusal with a receipt', { ok: false, data: { phase: 'accepted' }, code: 'EPIPE' }],
+  ['authorization refusal', { ok: false, code: 'DENIED' }],
+  ['truncated receipt', '{"ok":true'],
+]) test('host-auto rejects contradictory evidence behind a transport status: ' + kind, async t => {
+  const ctx = await hostFixture(t, true);
+  ctx.pending = true;
+  ctx.dispatchFailure = () => new ReleaseCommandError('omnitron', 'EPIPE',
+    typeof reply === 'string' ? reply : JSON.stringify(reply), '');
+  ctx.onObserve = (journal, receipt) => {
+    journal.phase = 'prepared';
+    journal.receipt = { ...receipt, phase: 'prepared' };
+    delete journal.pending;
+  };
+  await assert.rejects(ctx.invoke(), /command failed/);
+  assert.deepEqual(ctx.mutations, ['prepare']);
+});
+
+test('host-auto accepts an exact remote acknowledgement after an unconfirmed Fleet command', async t => {
+  const ctx = await hostFixture(t, true);
+  ctx.pending = true;
+  ctx.dispatchFailure = () => new ReleaseCommandError('omnitron', 1, '',
+    JSON.stringify({ ok: false, error: 'Transition unconfirmed' }));
+  ctx.onObserve = (journal, receipt) => {
+    journal.phase = 'prepared';
+    journal.receipt = { ...receipt, phase: 'prepared' };
+    delete journal.pending;
+  };
+  assert.equal((await ctx.invoke()).phase, 'prepared');
+  assert.deepEqual(ctx.mutations, ['prepare']);
+});
+
+for (const phase of ['aborted', 'rolled-back']) test('host-auto confirms the actual Fleet refusal envelope for ' + phase, async t => {
+  const ctx = await hostFixture(t, true);
+  await ctx.invoke();
+  ctx.terminal = phase;
+  // emitJson(result, summary) writes a refusal with data to stdout and exits 1.
+  ctx.dispatchFailure = () => new ReleaseCommandError('omnitron', 1,
+    JSON.stringify({ ok: false, data: ctx.journal.receipt, error: 'System transition apply returned ' + phase }), '');
+  await assert.rejects(ctx.apply(), { code: phase === 'aborted' ? 'HOST_ABORT_VERIFIED' : 'HOST_ROLLBACK_VERIFIED' });
   assert.deepEqual(ctx.mutations, ['prepare', 'apply']);
 });
 
@@ -213,6 +272,33 @@ test('host-auto refuses direct plan and pin drift, including a conflicting build
   await ctx.invoke();
   ctx.registration.endpointSha256 = '6'.repeat(64);
   await assert.rejects(ctx.apply(), /registration/);
+  assert.deepEqual(ctx.mutations, ['prepare']);
+});
+
+test('host-auto follows a lost preparation on the original node before dispatching exactly one apply', async t => {
+  const ctx = await hostFixture(t, true);
+  ctx.pending = ctx.lost = true;
+  ctx.onObserve = (journal, receipt) => {
+    if (ctx.observed === 1) return;
+    journal.receipt = { ...receipt, phase: 'prepared' };
+    journal.phase = 'prepared';
+    delete journal.pending;
+  };
+  assert.equal((await ctx.invoke()).receipt.review, ctx.review);
+  assert.equal(ctx.observed, 2);
+  ctx.pending = ctx.lost = false;
+  assert.equal((await ctx.apply()).stableObservations, 2);
+  assert.deepEqual(ctx.mutations, ['prepare', 'apply']);
+});
+
+test('host-auto will not advance on another operation or a preparation absent from its controller', async t => {
+  const ctx = await hostFixture(t, true);
+  ctx.pending = ctx.lost = true;
+  const status = phase => (journal, receipt) => ({ ...journal, pending: undefined, phase, receipt: { ...receipt, phase } });
+  ctx.onObserve = status('accepted');
+  await assert.rejects(ctx.invoke(), /Different remote operation/);
+  ctx.onObserve = status('prepared');
+  await assert.rejects(ctx.invoke(), /absent from the controller/);
   assert.deepEqual(ctx.mutations, ['prepare']);
 });
 

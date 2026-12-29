@@ -207,6 +207,25 @@ it.each(['lost', 'invalid', 'session changed'])('does not replay a request when 
   expect(client.disconnect).toHaveBeenCalledOnce();
 });
 
+it.each(['prepared', 'pending', 'consumed', 'different'])('checks preparation observation against the local journal: %s', async phase => {
+  const { result } = fixture('prepared');
+  const journal = phase === 'pending' ? { phase: 'unconfirmed', pending: 'prepare' }
+    : phase === 'consumed' ? { phase: 'unconfirmed', pending: 'apply', receipt: result }
+      : { phase: 'prepared', receipt: phase === 'different' ? { ...result, review: manifest } : result };
+  service.readTransitionJournal.mockResolvedValue(journal);
+  if (phase === 'pending') client.transitionSystemPair.mockResolvedValueOnce({ phase: 'pending' });
+  await fleetSystemTransition('observe-prepare', inboxId, options);
+  expect(client.transitionSystemPair).toHaveBeenCalledExactlyOnceWith({ operation: 'observe-prepare', inboxId,
+    manifest, recipientReview, revision: 24 });
+  if (phase === 'prepared' || phase === 'pending') {
+    expect(output.emitJson).toHaveBeenCalledExactlyOnceWith(journal);
+    expect(output.emitError).not.toHaveBeenCalled();
+  } else {
+    expect(output.emitJson).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
+  }
+});
+
 it.each(['accepted', 'rolled-back', 'aborted', 'pending'] as const)('reads the controller journal after direct observation: %s', async phase => {
   const waiting = phase === 'pending';
   const { result } = fixture(waiting ? 'prepared' : phase);

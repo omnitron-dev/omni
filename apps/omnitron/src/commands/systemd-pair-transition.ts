@@ -7,7 +7,7 @@ import { observationFailure, pairObservationStages } from '../shared/system-pair
 import { readOwnedServiceBytes } from './service-record.js';
 import { parsePairPlan } from './systemd-pair-plan.js';
 import { systemPairUnit, systemPairHost, lockSystemPair, SystemPairBusy, type SystemPairRequest } from './systemd-pair.js';
-import { directTerminal, recordPairRefusal, transitionSession } from './systemd-pair-session.js';
+import { directPreparation, directTerminal, recordPairRefusal, requireFreshDirectPreparation, transitionSession } from './systemd-pair-session.js';
 import { pairFrames, type NativeRequest, type PairTask } from './systemd-pair-worker.js';
 import type { NativePairSite } from './systemd-pair-driver.js';
 
@@ -135,18 +135,19 @@ async function supervise(task: PairTask, properties: string[], session: ReturnTy
 
 export async function systemTransitionCommand(operation: string, options: TransitionOptions) {
   const { account, instance, state, revision, hostReview, review } = options;
-  if ((operation !== 'prepare' && operation !== 'apply' && operation !== 'observe' && operation !== 'recover' && operation !== 'reconcile' &&
+  const observingPreparation = operation === 'observe-prepare';
+  if ((operation !== 'prepare' && !observingPreparation && operation !== 'apply' && operation !== 'observe' && operation !== 'recover' && operation !== 'reconcile' &&
         operation !== 'review-forward' && operation !== 'resume-forward' && operation !== 'verify-forward') ||
       (operation === 'resume-forward' || operation === 'verify-forward'
         ? !/^[0-9a-f]{64}$/.test(options.recoveryReview ?? '') || options.recoveryReview === review : options.recoveryReview !== undefined) ||
       !/^[1-9]\d*$/.test(revision) || !Number.isSafeInteger(Number(revision)) ||
-      (operation === 'prepare' ? review !== undefined : !/^[0-9a-f]{64}$/.test(review ?? '')) ||
+      (operation === 'prepare' || observingPreparation ? review !== undefined : !/^[0-9a-f]{64}$/.test(review ?? '')) ||
       !plain(instance) || !plain(state) || !plain(options.plan))
     throw Error('Use the exact review, instance and selection revision. Forward boot requires a separate review');
   let release;
-  try { release = lockSystemPair(account); }
+  try { release = lockSystemPair(account, observingPreparation); }
   catch (error) {
-    if (operation === 'observe' && error instanceof SystemPairBusy) return { phase: 'pending' as const };
+    if ((operation === 'observe' || observingPreparation) && error instanceof SystemPairBusy) return { phase: 'pending' as const };
     throw error;
   }
   try {
@@ -165,9 +166,11 @@ export async function systemTransitionCommand(operation: string, options: Transi
         throw Error('Direct transitions require an independent systemd operator with argument expansion disabled');
     }
     if (operation === 'observe' && !direct) throw Error('Only a direct publication has a durable apply result');
+    if (observingPreparation && !direct) throw Error('Only a direct publication has a durable preparation result');
     const { uid, gid, group } = systemPairHost.identity(account);
     const site = { account, home: instance, state };
-    const task: PairTask = { operation: operation === 'observe' ? 'apply' : operation, uid, gid, instance, request: { ...binding.request, revision: Number(revision),
+    const task: PairTask = { operation: observingPreparation ? 'prepare' : operation === 'observe' ? 'apply' : operation,
+      uid, gid, instance, request: { ...binding.request, revision: Number(revision),
       ...(binding.previousBackend && { previousBackend: binding.previousBackend }) },
       classicParents: binding.apps.filter(app => app.native).map(app => app.handleKey).sort(),
       hostReview, stackReviews: binding.stackReviews, ...(review && { review }),
@@ -175,10 +178,13 @@ export async function systemTransitionCommand(operation: string, options: Transi
       ...(binding.projects && { projects: binding.projects }) };
     const properties = workerProperties(site, task.request, group);
     const operator = [process.execPath, fileURLToPath(import.meta.url), options.plan];
+    if (observingPreparation) return await directPreparation(binding, site, task, operator);
+    if (direct && operation === 'prepare') requireFreshDirectPreparation(task);
     if (operation === 'observe') return directTerminal(site, task, operator);
     if (direct && operation === 'apply' && directTerminal(site, task, operator).phase !== 'pending')
       throw Error('A terminal result already exists for this direct transition');
     const result = await supervise(task, properties, transitionSession(binding, site, task));
+    if (direct && operation === 'prepare') return await directPreparation(binding, site, task, operator, result);
     if (direct && operation === 'apply') directTerminal(site, task, operator, result);
     return result;
   } finally { release(); }

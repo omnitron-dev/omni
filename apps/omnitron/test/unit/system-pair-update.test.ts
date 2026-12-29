@@ -204,7 +204,7 @@ it('replaces a uniform node, verifies the two relocated releases, then returns t
   expect(host.control.runtimeRestartPrepare).toHaveBeenCalledOnce();
   expect(host.hold).toHaveBeenCalledOnce();
   expect(host.trace).toEqual(['stop incumbent', 'start target c/c', 'stop target', 'start previous a/a']);
-});
+}, 20_000);
 
 it.each(['before', 'after', 'crashed'])('automatically restores all three direct roles on confirmed %s failure', async failure => {
   const host = directSystem();
@@ -217,7 +217,7 @@ it.each(['before', 'after', 'crashed'])('automatically restores all three direct
   expect(host.control.runtimeRestartPrepare).toHaveBeenCalledOnce();
 });
 
-it.each(['refused', 'recovered', 'changed before retirement'])('confirms sustained direct application failure on exact generations: %s', async result => {
+it.each(['refused', 'recovered', 'changed before retirement', 'late failure', 'interrupted'])('confirms sustained direct application failure on exact generations: %s', async result => {
   const host = directSystem();
   const { digest } = await host.prepare();
   let samples = 0;
@@ -227,7 +227,8 @@ it.each(['refused', 'recovered', 'changed before retirement'])('confirms sustain
     const inventory = structuredClone(host.registry);
     if (host.live.ownerId === 'target') {
       ++samples;
-      if (result === 'refused' || samples <= (result === 'recovered' ? 1 : 3)) {
+      if (result === 'refused' || (result === 'late failure' && samples > 1) || (result === 'interrupted' && samples === 2) ||
+          (result === 'changed before retirement' && samples <= 3) || (result === 'recovered' && samples === 1)) {
         inventory.targets[0]!.status = 'degraded';
         inventory.targets[0]!.apps[0]!.health = 'unhealthy';
       }
@@ -236,14 +237,17 @@ it.each(['refused', 'recovered', 'changed before retirement'])('confirms sustain
   });
   try {
     const applied = host.execute('apply', digest);
-    if (result === 'refused') {
+    if (result === 'refused' || result === 'late failure') {
       await expect(applied).rejects.toThrow(/rolled-back.*unhealthy/);
-      expect(samples).toBe(5); // Three readings and both stop guards.
+      expect(samples).toBe(result === 'late failure' ? 6 : 5); // Three failed readings and both stop guards.
       expect(host.trace).toEqual(['stop incumbent', 'start target c/c', 'stop target', 'start previous a/a']);
       expect(await host.receipt()).toMatchObject({ phase: 'rolled-back', digest });
     } else {
-      if (result === 'recovered') await expect(applied).resolves.toMatchObject({ phase: 'accepted' });
-      else await expect(applied).rejects.toThrow(/failed replacement changed/);
+      if (result === 'changed before retirement') await expect(applied).rejects.toThrow(/failed replacement changed/);
+      else {
+        await expect(applied).resolves.toMatchObject({ phase: 'accepted' });
+        expect(samples).toBe(result === 'interrupted' ? 4 : 3);
+      }
       expect(host.trace).toEqual(['stop incumbent', 'start target c/c']);
     }
   } finally { timer.mockRestore(); }

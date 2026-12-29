@@ -533,7 +533,7 @@ it('checks the registration after inspection and refuses an unbound return', asy
   expect(issue).toHaveBeenCalledTimes(2);
 });
 
-async function directCase() {
+async function directCase(losePreparation = false) {
   const { home, request, send, final, channel, authority, steps } = await setup(true, true);
   await send();
   steps.length = 0;
@@ -554,10 +554,15 @@ async function directCase() {
       if (host.busy) return reply({ phase: 'pending', review, planReview: delivery.b.planReview });
       return reply(inspect[1] === 'inspect-return' ? { ...final, phase: 'return-verified' } : final);
     }
-    const op = /'system-transition' '(prepare|apply|observe)'/.exec(command)![1]!;
+    const op = /'system-transition' '(prepare|apply|observe|observe-prepare)'/.exec(command)![1]!;
     steps.push(op);
     expect(command).toContain("'" + final.node + "' '" + final.cli + "'");
+    if (op === 'prepare' && losePreparation) throw Error('SSH disconnected');
     if (op === 'prepare') return reply(prepared);
+    if (op === 'observe-prepare') {
+      expect(command).not.toMatch(/--review|systemd-run/);
+      return host.pending ? reply({ phase: 'pending' }) : reply({ ...prepared, ...host.reply });
+    }
     expect(command).toContain("'--review' '" + prepared.review + "'");
     if (op === 'observe') {
       expect(command).not.toContain('systemd-run');
@@ -572,10 +577,41 @@ async function directCase() {
     return { code: host.phase === 'accepted' ? 0 : 1, stdout: '', stderr: '' };
   };
   const run = (q: FleetTransitionRequest) => runFleetTransition(q, authority, { ...channel, readFromNode: read }, home);
-  await run(prepare);
-  return { steps, run, host, apply, observe, channel, authority, dir: delivery.dir,
+  if (losePreparation) await expect(run(prepare)).rejects.toThrow('unconfirmed');
+  else await run(prepare);
+  return { steps, run, host, prepare, prepared, apply, observe, channel, authority, dir: delivery.dir,
     journal: () => readTransitionJournal(prepare, home) };
 }
+
+it('confirms a lost native preparation under a new lease without preparing twice or consuming the selection', async () => {
+  const { host, run, prepare, prepared, apply, journal, steps, authority } = await directCase(true);
+  const observer = { ...prepare, operation: 'observe-prepare' } as const;
+  await expect(run({ ...observer, review: prepared.review })).rejects.toThrow();
+  await expect(run({ ...observer, revision: 25 })).rejects.toThrow();
+  await expect(run(prepare)).rejects.toThrow();
+  await expect(run(apply)).rejects.toThrow();
+  host.busy = true;
+  await expect(run(observer)).resolves.toEqual({ phase: 'pending' });
+  host.busy = false;
+  host.pending = true;
+  await expect(run(observer)).resolves.toEqual({ phase: 'pending' });
+  host.pending = false;
+  host.reply = { hostReview: sha('wrong') };
+  await expect(run(observer)).rejects.toThrow();
+  expect(await journal()).toMatchObject({ phase: 'unconfirmed', pending: 'prepare' });
+  host.reply = {};
+  await expect(run(observer)).resolves.toEqual(prepared);
+  expect(authority.audit).toHaveBeenCalledWith(prepare, 'prepared');
+  expect(await journal()).toMatchObject({ phase: 'prepared', receipt: prepared });
+  const before = [...steps];
+  await expect(run(observer)).resolves.toEqual(prepared);
+  expect(steps.filter(step => step === 'observe-prepare')).toEqual(before.filter(step => step === 'observe-prepare'));
+  host.lost = false;
+  await expect(run(apply)).resolves.toMatchObject({ phase: 'accepted' });
+  await expect(run(observer)).rejects.toThrow();
+  expect(steps.filter(step => step === 'prepare')).toHaveLength(1);
+  expect(steps.filter(step => step === 'apply')).toHaveLength(1);
+});
 
 for (const phase of ['accepted', 'rolled-back', 'aborted']) {
   it.each([true, false])('certifies a direct ' + phase + ' once from systemd (SSH lost: %s)', async lost => {

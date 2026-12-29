@@ -415,6 +415,8 @@ jobs:
             test/integration/preserved-postgres-owner.test.ts \
             test/integration/preserved-postgres-partitions.test.ts \
             test/integration/preserved-postgres.test.ts \
+            test/integration/release-migration-worker.test.ts \
+            test/integration/telemetry-reset.test.ts \
             test/unit/registry-cli-graph.test.ts
       # Balance the long offline rehearsal across the existing runners. The
       # package runner has a full build and no concurrent application suite.

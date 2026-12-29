@@ -34,15 +34,17 @@ test('only the built packages runner stages signed PostgreSQL 17 in a private di
   assert.match(verify.run, /unset TEST_DATABASE_URL DATABASE_URL/);
 });
 
-test('the Unix-socket suite covers preserved integrations, Titan PostgreSQL specs, the graph and probe', () => {
+test('the Unix-socket suite covers all private PostgreSQL integrations, Titan specs, the graph and probe', () => {
   const fixture = read('packages/titan-database/test/migration/private-postgres.ts');
   for (const option of ["listen_addresses = ''", 'unix_socket_permissions = 0700', '--auth-host=reject']) {
     assert.ok(fixture.includes(option), option);
   }
   const integration = 'apps/omnitron/test/integration/';
-  const cases = readdirSync(new URL(integration, root)).filter(file => /^preserved-.*\.test\.ts$/.test(file))
+  const cases = readdirSync(new URL(integration, root)).filter(file => file.endsWith('.test.ts') &&
+      (file.startsWith('preserved-') || read(integration + file).includes('privatePostgres(')))
     .map(file => integration + file);
-  assert.ok(cases.length >= 5);
+  assert.ok(cases.includes(integration + 'release-migration-worker.test.ts'));
+  assert.ok(cases.includes(integration + 'telemetry-reset.test.ts'));
   const titan = 'packages/titan-database/test/';
   const specs = readdirSync(new URL(titan, root), { recursive: true })
     .filter(file => file.endsWith('.postgres.spec.ts'));

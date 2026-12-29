@@ -1,15 +1,16 @@
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { Client } from 'pg';
-import { expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { privatePostgres } from '../../../../packages/titan-database/test/migration/private-postgres.js';
 import { validateReleaseLedgers } from '../../src/project/release-ledger.js';
 import type { ReleaseMigrationLedger } from '../../src/shared/dto/project.js';
 
-// Explicitly opt in with a freshly initialized private PG17.12 cluster.
-// Never use the project's test database, a default socket or any TCP endpoint.
-const socket = process.env['OMNITRON_TEST_RELEASE_SOCKET'];
+// Only accept the binaries. The test always creates its own cluster and never
+// connects to a caller-provided socket, database URL or TCP endpoint.
+const bin = process.env['TITAN_TEST_PG_BIN'];
 const root = resolve(import.meta.dirname, '../..');
 const worker = join(root, 'src/services/release-migration-worker.ts');
 const port = 55488, user = 'qa_migration', database = 'qa_release';
@@ -30,17 +31,18 @@ async function empty(db: Client) {
   expect(result.rows).toEqual([{ n: 0 }]);
 }
 
-async function inspect(client: Client, host: string, target: string): Promise<string> {
+async function inspect(client: Client, host: string, target: string, version: string,
+  databases = ['postgres', database]): Promise<string> {
   const { rows: [identity] } = await client.query(`
     select system_identifier::text as system, current_setting('unix_socket_directories') as socket,
       current_database() = $1 and current_user = 'qa_migration'
       and inet_server_addr() is null and inet_client_addr() is null
-      and current_setting('server_version_num') = '170012' and current_setting('port') = '55488'
+      and current_setting('server_version_num') = $2 and current_setting('port') = '55488'
       and current_setting('listen_addresses') = '' and current_setting('transaction_read_only') = 'on'
       and extract(epoch from now()) - (system_identifier >> 32) between 0 and 7200
       and (select array_agg(datname::text order by datname) from pg_catalog.pg_database where not datistemplate)
-        = array['postgres','qa_release'] as isolated
-    from pg_catalog.pg_control_system()`, [target]);
+        = $3::text[] as isolated
+    from pg_catalog.pg_control_system()`, [target, version, databases]);
   if (identity?.isolated !== true || realpathSync(identity.socket) !== host || !/^\d+$/.test(identity.system))
     throw Error('Use a newly initialized, private QA release cluster');
   await empty(client);
@@ -79,16 +81,42 @@ function invoke(host: string, system: string, ledger: ReleaseMigrationLedger,
   return events.filter(event => event.pid !== undefined);
 }
 
-it.skipIf(socket === undefined)('pins verification, migration and confirmation to a private PostgreSQL session and the approved program', async () => {
-  const host = privateSocket(socket!);
+describe.skipIf(!bin)('release migration worker', () => {
+  const cluster = privatePostgres(bin!);
+  let host: string, version: string, system: string;
+  beforeAll(async () => {
+    if (!bin || !isAbsolute(bin)) throw Error('Expected the private PostgreSQL 17 binary directory');
+    const release = execFileSync(join(bin, 'postgres'), ['--version'], { encoding: 'utf8' });
+    const minor = /^postgres \(PostgreSQL\) 17\.(\d{1,4})\b/.exec(release)?.[1];
+    if (!minor) throw Error('Expected PostgreSQL 17');
+    version = '17' + minor.padStart(4, '0');
+    host = privateSocket((await cluster.start({ port, user })).host);
+    // Creating a database copies the template on disk. Keep this separate
+    // from the short read-only probes and the worker execution deadline.
+    const setup = new Client({ host, port, user, database: 'postgres', ssl: false, connectionTimeoutMillis: 5000,
+      options: '-c default_transaction_read_only=on -c statement_timeout=30000' });
+    try {
+      await setup.connect();
+      system = await inspect(setup, host, 'postgres', version, ['postgres']);
+      await setup.query('set default_transaction_read_only = off');
+      await setup.query('create database qa_release');
+    } finally { await setup.end(); }
+  }, 60_000);
+  afterAll(() => cluster.stop());
+
+  it('pins verification, migration and confirmation to a private PostgreSQL session and the approved program',
+    () => verifyPrograms(host, version, system), 60_000);
+});
+
+async function verifyPrograms(host: string, version: string, system: string) {
   const client = (name: string) => new Client({ host, port, user, database: name, ssl: false, connectionTimeoutMillis: 5000,
     options: '-c default_transaction_read_only=on -c statement_timeout=5000' });
   const target = client(database), control = client('postgres');
   try {
-    await target.connect();
     await control.connect();
-    const system = await inspect(target, host, database);
-    expect(await inspect(control, host, 'postgres')).toBe(system);
+    await target.connect();
+    expect(await inspect(target, host, database, version)).toBe(system);
+    expect(await inspect(control, host, 'postgres', version)).toBe(system);
     const first = { app: 'api', service: 'postgres', database, program,
       executed: [], pending: [{ name: '001_probe', checksum: 'fixture-v1' }] };
     const second = { ...first, program: other, pending: [{ name: '001_probe', checksum: 'second-v1' }] };
@@ -127,4 +155,4 @@ it.skipIf(socket === undefined)('pins verification, migration and confirmation t
   } finally {
     await Promise.all([target.end(), control.end()]);
   }
-}, 60_000);
+}

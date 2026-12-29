@@ -12,19 +12,21 @@ export function privatePostgres(bin: string) {
   let socket: string | undefined;
   let issued = false;
   return {
-    async start() {
+    async start({ user = 'postgres', port = 5432 } = {}) {
       if (socket || !isAbsolute(bin) || !isAbsolute(tmpdir())) throw Error('Expected a fresh private PostgreSQL fixture');
+      if (!/^[a-z_][a-z0-9_]*$/.test(user) || !Number.isInteger(port) || port < 1 || port > 65535)
+        throw Error('Invalid private PostgreSQL fixture identity');
       socket = await mkdtemp(join(tmpdir(), 'titan-pg-'));
       const data = join(socket, 'data');
-      await run(join(bin, 'initdb'), ['-D', data, '-U', 'postgres', '--no-locale', '--encoding=UTF8',
+      await run(join(bin, 'initdb'), ['-D', data, '-U', user, '--no-locale', '--encoding=UTF8',
         '--auth-local=trust', '--auth-host=reject', '--no-sync']);
       await appendFile(join(data, 'postgresql.conf'), [
         '', "listen_addresses = ''", "unix_socket_directories = '" + socket.replaceAll("'", "''") + "'",
-        'unix_socket_permissions = 0700', 'port = 5432', "shared_buffers = '8MB'", 'max_connections = 12', '',
+        'unix_socket_permissions = 0700', 'port = ' + port, "shared_buffers = '8MB'", 'max_connections = 12', '',
       ].join('\n'));
       issued = true;
       await run(join(bin, 'pg_ctl'), ['-D', data, '-l', join(socket, 'log'), '-w', 'start']);
-      return { host: socket, port: 5432, user: 'postgres', database: 'postgres', ssl: false };
+      return { host: socket, port, user, database: 'postgres', ssl: false };
     },
     async stop() {
       if (!socket) return;

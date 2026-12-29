@@ -1,5 +1,35 @@
 import { test, expect, stubInventory } from './fixtures.mjs';
 
+test('on a phone an unanswered daemon check stays distinct from a confirmed outage and recovery', async ({ page, url }) => {
+  await stubInventory(page, {
+    'OmnitronDaemon.status': new Error('No inventory response'),
+    'OmnitronDaemon.ping': new Error('Ping timed out'),
+  });
+  let health = 'unreachable';
+  await page.route('**/api/health', route => health === 'unreachable'
+    ? route.abort('timedout') : route.fulfill({ json: { status: health } }));
+  await page.setViewportSize({ width: 320, height: 740 });
+  await page.goto(url + '/workspace.html');
+  const bar = page.getByRole('group', { name: /^Infrastructure status:/ });
+  const warning = page.getByRole('alert').filter({ hasText: /daemon/i });
+  await expect(warning).toContainText('did not answer');
+  await expect(bar).toHaveAccessibleName(/^Infrastructure status: unknown, applications unknown/);
+  await expect(bar.getByText('Unknown', { exact: true })).toBeInViewport();
+  const retry = warning.getByRole('button', { name: 'Retry' });
+  await expect(retry).toBeInViewport();
+  health = 'offline';
+  await retry.click();
+  await expect(warning).toContainText('Daemon offline');
+  await expect(bar).toHaveAccessibleName(/^Infrastructure status: offline, applications unknown/);
+  await expect(bar.getByText('Offline', { exact: true })).toBeInViewport();
+  health = 'online';
+  await retry.click();
+  await expect(warning).toHaveCount(0);
+  await expect(bar).toHaveAccessibleName(/^Infrastructure status: online, applications unknown/);
+  await expect(bar.getByText('Online', { exact: true })).toBeInViewport();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+});
+
 test('the project directory identifies a workspace once and explains its registered stacks', async ({ page, url }) => {
   const project = {
     name: 'catalog', displayName: 'Catalog', path: '/workspace/catalog', registeredAt: '2026-01-01T00:00:00Z',

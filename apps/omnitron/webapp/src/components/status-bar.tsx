@@ -7,7 +7,7 @@ import { stackApps, stackCounts, stackNodes, stacksInScope } from 'src/utils/sta
  * Auto-refreshes via polling (10s without WS, 30s with WS) + instant on WS events.
  */
 
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { Link as RouterLink } from 'react-router-dom';
 import { useAccess } from 'src/auth/access';
 import Box from '@mui/material/Box';
@@ -15,6 +15,7 @@ import Typography from '@mui/material/Typography';
 import { alpha } from '@mui/material/styles';
 import { daemon, alerts, nodes as nodesRpc } from 'src/netron/client';
 import { useRealtimeStore } from 'src/stores/realtime.store';
+import { useBackendStatusStore } from 'src/stores/backend-status.store';
 import { isAccessDenied } from 'src/utils/rpc-error';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { useProjectStore, useActiveProjectStacks } from 'src/stores/project.store';
@@ -103,6 +104,7 @@ function StatusLabel({ label, value }: { label: string; value: string | number }
 
 interface StatusData {
   daemonOnline: boolean;
+  lastReachedAt: number | null;
   appsCurrent: boolean;
   appsKnown: boolean;
   appsOnline: number;
@@ -143,6 +145,12 @@ function StatusBarReader({ docked, showStatus, showNodes, showStacks, showAlerts
   });
   const wsConnected = useRealtimeStore((s) => s.connected);
   const lastEvent = useRealtimeStore((s) => s.lastEvent);
+  const seen = useRef(lastEvent);
+  const active = useRef(false);
+  useLayoutEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
   const initializeRealtime = useRealtimeStore((s) => s.initialize);
   // Fleet status is visible on every authenticated route, including direct
   // entry into Access or Terminal where no page owns an event subscription.
@@ -161,17 +169,21 @@ function StatusBarReader({ docked, showStatus, showNodes, showStacks, showAlerts
   // not establish that the backend is offline: use the independent ping,
   // and mark retained application counts as stale.
   const { data, refresh } = usePolledResource<StatusData>(
-    async () => {
+    async (previous) => {
+      // An event queued during a slow poll may run after visibility changed.
+      if (previous && document.visibilityState === 'hidden') return previous;
       const [status, , nodesList, alertsResult] = await Promise.allSettled([
-        showStatus ? daemon.status() : null,
+        showStatus ? daemon.status().then(value => ({ value, at: Date.now() })) : null,
         activeProject && showStacks ? fetchStacks(activeProject) : null,
         showNodes && !activeProject ? nodesRpc.listNodes() : null,
         showAlerts ? alerts.getSummary() : null,
       ]);
 
-      const st = status.status === 'fulfilled' ? status.value : null;
-      // Liveness is public even when the caller cannot read daemon inventory.
-      const reachable = st ? true : await daemon.ping().then(() => true, () => false);
+      const response = status.status === 'fulfilled' ? status.value : null;
+      const st = response?.value;
+      // The reader may have left while the other requests settled.
+      const reachedAt = st ? response.at : active.current && document.visibilityState !== 'hidden'
+        ? await daemon.ping().then(() => Date.now(), () => null) : null;
       const nd = nodesList.status === 'fulfilled' ? nodesList.value : null;
       const al = alertsResult.status === 'fulfilled' ? alertsResult.value : null;
 
@@ -194,7 +206,8 @@ function StatusBarReader({ docked, showStatus, showNodes, showStacks, showAlerts
       if (al) lastKnown.current.firingAlerts = al.firing;
 
       return {
-        daemonOnline: reachable,
+        daemonOnline: reachedAt !== null,
+        lastReachedAt: reachedAt ?? previous?.lastReachedAt ?? null,
         appsCurrent: !!apps,
         appsKnown: lastKnown.current.appsKnown,
         appsOnline: lastKnown.current.appsOnline,
@@ -220,7 +233,10 @@ function StatusBarReader({ docked, showStatus, showNodes, showStacks, showAlerts
   // left the alert count exactly as it was, until the 30-second poll came
   // round. The one event the chip exists for was the one it ignored.
   useEffect(() => {
-    if (!lastEvent) return;
+    // The initial poll and the poll on visibility return cover earlier events.
+    if (seen.current === lastEvent) return;
+    seen.current = lastEvent;
+    if (!lastEvent || document.visibilityState === 'hidden') return;
     const ch = lastEvent.channel;
     if (!(ch.startsWith('app.') || ch.startsWith('alert.') || ch.startsWith('daemon.') || ch.startsWith('stack.'))) {
       return;
@@ -228,7 +244,15 @@ function StatusBarReader({ docked, showStatus, showNodes, showStacks, showAlerts
     void refresh();
   }, [lastEvent, refresh]);
 
+  // A missed ping cannot establish an outage. Only the shared health
+  // observation can report offline, and a newer successful RPC supersedes it.
+  const daemonState = useBackendStatusStore(({ status, lastChecked }) => {
+    if ((status === 'online' || status === 'offline') && lastChecked !== null &&
+        (data?.lastReachedAt == null || lastChecked > data.lastReachedAt)) return status;
+    return data?.daemonOnline ? 'online' : 'unknown';
+  });
   if (!data) return null;
+  const online = daemonState === 'online';
   const showApps = activeProject ? showStacks : showStatus;
   const selected = inventory ? stacksInScope(inventory, activeStack) : null;
   const currentInventory = selected && (!activeStack || selected.length) ? selected : null;
@@ -249,7 +273,8 @@ function StatusBarReader({ docked, showStatus, showNodes, showStacks, showAlerts
 
   return (
     <Box
-      aria-label={`Infrastructure status: ${data.daemonOnline ? 'online' : 'offline'}${showApps ? `, applications ${appCount}` : ''}${showNodes ? `, nodes ${nodeCount}` : ''}${showAlerts ? `, ${alertCount}` : ''}`}
+      role="group"
+      aria-label={`Infrastructure status: ${daemonState}${showApps ? `, applications ${appCount}` : ''}${showNodes ? `, nodes ${nodeCount}` : ''}${showAlerts ? `, ${alertCount}` : ''}`}
       sx={{
         position: docked ? 'relative' : 'fixed',
         bottom: 0,
@@ -279,8 +304,8 @@ function StatusBarReader({ docked, showStatus, showNodes, showStacks, showAlerts
     >
       {/* Daemon status */}
       <StatusItem>
-        <Dot color={data.daemonOnline ? '#22c55e' : '#ef4444'} pulse={data.daemonOnline} />
-        <StatusText highlight={data.daemonOnline}>{data.daemonOnline ? 'Online' : 'Offline'}</StatusText>
+        <Dot color={online ? '#22c55e' : daemonState === 'offline' ? '#ef4444' : 'warning.main'} pulse={online} />
+        <StatusText highlight={online}>{online ? 'Online' : daemonState === 'offline' ? 'Offline' : 'Unknown'}</StatusText>
       </StatusItem>
 
       {/* Separator */}
@@ -331,7 +356,7 @@ function StatusBarReader({ docked, showStatus, showNodes, showStacks, showAlerts
       <Box sx={{ flex: 1 }} />
 
       {/* Uptime */}
-      {data.daemonOnline && data.uptimeMs > 0 && (
+      {online && data.uptimeMs > 0 && (
         <StatusItem priority="detail">
           <StatusLabel label="Uptime" value={formatUptimeMs(data.uptimeMs)} />
         </StatusItem>

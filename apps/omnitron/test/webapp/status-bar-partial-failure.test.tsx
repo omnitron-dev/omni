@@ -21,6 +21,7 @@ import { type ReactElement } from 'react';
 import userEvent from '@testing-library/user-event';
 import { render as renderView, screen, waitFor, act } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
+import { useBackendStatusStore } from '../../webapp/src/stores/backend-status.store.js';
 
 const can = vi.fn((_permission: string) => true);
 let principal = 'reader-1';
@@ -75,6 +76,7 @@ const alertChip = () =>
   screen.queryAllByText((_content, el) => /^\d+ alerts?$/.test(el?.textContent?.trim() ?? ''));
 
 beforeEach(() => {
+  useBackendStatusStore.setState(useBackendStatusStore.getInitialState());
   can.mockReturnValue(true);
   principal = 'reader-1';
   activeProject = null;
@@ -92,6 +94,103 @@ beforeEach(() => {
 });
 
 describe('StatusBar', () => {
+  it('does not infer offline from a timeout and follows independent health observations', async () => {
+    status.mockRejectedValue(new Error('Inventory timeout'));
+    ping.mockRejectedValue(new Error('Ping timeout'));
+    getSummary.mockResolvedValue({ firing: 0 });
+    render(<StatusBar />);
+    await screen.findByRole('group', { name: /Infrastructure status: unknown, applications unknown/ });
+    expect(screen.getByText('Unknown')).toBeVisible();
+    act(() => useBackendStatusStore.setState({ status: 'offline', lastChecked: Date.now() }));
+    expect(screen.getByLabelText(/Infrastructure status: offline/)).toHaveTextContent('Offline');
+    act(() => useBackendStatusStore.setState({ status: 'degraded', lastChecked: Date.now() }));
+    expect(screen.getByLabelText(/Infrastructure status: unknown/)).toHaveTextContent('Unknown');
+    act(() => useBackendStatusStore.setState({ status: 'online', lastChecked: Date.now() }));
+    expect(screen.getByLabelText(/Infrastructure status: online, applications unknown/)).toHaveTextContent('Online');
+  });
+
+  it('does not start a fallback ping after the reader leaves during the inventory request', async () => {
+    let fail!: () => void;
+    status.mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject(new Error('timeout')); }));
+    getSummary.mockResolvedValue({ firing: 0 });
+    const { unmount } = render(<StatusBar />);
+    expect(status).toHaveBeenCalledOnce();
+    unmount();
+    await act(async () => { fail(); });
+    expect(ping).not.toHaveBeenCalled();
+  });
+
+  it('does not revive an old offline observation after a successful RPC and a later timeout', async () => {
+    useBackendStatusStore.setState({ status: 'offline', lastChecked: Date.now() - 500 });
+    getSummary.mockResolvedValue({ firing: 0 });
+    const { rerender } = render(<StatusBar />);
+    await screen.findByRole('group', { name: /Infrastructure status: online/ });
+    status.mockRejectedValueOnce(new Error('timeout'));
+    ping.mockRejectedValueOnce(new Error('timeout'));
+    realtime = { connected: true, lastEvent: { channel: 'app.started' } };
+    rerender(<StatusBar />);
+    await screen.findByRole('group', { name: /Infrastructure status: unknown/ });
+  });
+
+  it('ignores existing events on mount and account changes, then observes new events', async () => {
+    realtime = { connected: true, lastEvent: { channel: 'alert.fired' } };
+    getSummary.mockResolvedValue({ firing: 0 });
+    const { rerender } = render(<StatusBar />);
+    await screen.findByLabelText(/Infrastructure status: online/);
+    expect(status).toHaveBeenCalledOnce();
+    principal = 'reader-2';
+    rerender(<StatusBar />);
+    await screen.findByLabelText(/Infrastructure status: online/);
+    expect(status).toHaveBeenCalledTimes(2);
+    realtime = { connected: true, lastEvent: { channel: 'alert.fired' } };
+    getSummary.mockResolvedValue({ firing: 1 });
+    rerender(<StatusBar />);
+    await screen.findByLabelText(/View 1 firing alert/);
+    expect(status).toHaveBeenCalledTimes(3);
+  });
+
+  it('ignores hidden deployment progress and refreshes once when the tab returns', async () => {
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    try {
+      getSummary.mockResolvedValue({ firing: 0 });
+      const { rerender } = render(<StatusBar />);
+      await screen.findByLabelText(/Infrastructure status: online/);
+      visibility.mockReturnValue('hidden');
+      act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+      realtime = { connected: true, lastEvent: { channel: 'stack.deploy_progress' } };
+      rerender(<StatusBar />);
+      expect(status).toHaveBeenCalledOnce();
+      visibility.mockReturnValue('visible');
+      getSummary.mockResolvedValue({ firing: 2 });
+      act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+      await screen.findByLabelText(/View 2 firing alerts/);
+      expect(status).toHaveBeenCalledTimes(2);
+    } finally { visibility.mockRestore(); }
+  });
+
+  it('does not dispatch a queued refresh or a fallback ping once hidden', async () => {
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    try {
+      let fail!: () => void;
+      status.mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject(new Error('timeout')); }));
+      getSummary.mockResolvedValue({ firing: 0 });
+      const { rerender } = render(<StatusBar />);
+      realtime = { connected: true, lastEvent: { channel: 'app.started' } };
+      rerender(<StatusBar />);
+      visibility.mockReturnValue('hidden');
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+        fail();
+      });
+      expect(status).toHaveBeenCalledOnce();
+      expect(ping).not.toHaveBeenCalled();
+      visibility.mockReturnValue('visible');
+      act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+      await screen.findByRole('group', { name: /Infrastructure status: online/ });
+      expect(status).toHaveBeenCalledTimes(2);
+    } finally { visibility.mockRestore(); }
+  });
+
   it('distinguishes unanswered node and alert reads from verified empty responses', async () => {
     listNodes.mockRejectedValueOnce(new Error('Node registry offline')).mockResolvedValue([]);
     getSummary.mockRejectedValueOnce(new Error('Alert count offline')).mockResolvedValue({ firing: 0 });

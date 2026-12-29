@@ -70,20 +70,29 @@ serves, then the operator checks both startup paths. Xec compares the plan
 twice and requires the complete stack and retained resource inventory.
 Only then can it submit the exact prepared review for one system interruption.
 The owner, guardian and backend switch together. The previous system is the
-return target. A confirmed failed launch or repeated explicit unhealthy
-observations over at least 30 seconds on the same new generation can trigger
-automatic return. A return exits unsuccessfully even after two healthy
-baseline observations. Acceptance requires the new owner, an advanced epoch,
-new healthy generations without restarts and two stable observations.
+return target. The native operator keeps rollback available through two
+complete consecutive checks, at least two seconds apart. Both must agree on
+the owner, process inventory, controller, applications, release bindings and
+retained infrastructure. An incomplete observation resets the sequence.
+A confirmed failed launch or three explicit unhealthy observations over
+at least 30 seconds on the same new generation can trigger automatic return.
+The operator also verifies the restored pair twice. The controller checks
+the serving roles, epoch and generations independently. A verified return
+exits unsuccessfully so automation cannot promote a failed release.
 
 The private journal under `.release-artifacts/deployment` binds one request
-to its Fleet stage, passive inboxes and controller receipt. Rerun the original
-command after transport loss. On a direct application of a host plan, the
-system service manager owns the operator independently of the SSH client.
-Xec reads the controller journal and, for a pending application, requests
-an observation of that same operation under a fresh lease. It checks the
-remote result against the original review and the confirmed controller
-record. An aborted operation can release its policy only after the original
+to its Fleet stage, passive inboxes and controller receipt. Xec retries
+interrupted reads within their original deadline. A lost import reply can
+be recovered from the exact binding and Fleet catalog. For direct updates,
+Xec follows a pending preparation or application under a fresh lease. The
+installed operator supports `observe-prepare` and `observe`. Preparation
+requires a receipt from the successful supervisor, the unchanged instance
+plan and the original live processes. A held lock reports work in progress.
+An idle operator with no receipt cannot authorize a switch. During application
+the system service manager owns the operator independently of the SSH client.
+The controller matches the remote result against its original review and
+audit record. After a controller process interruption the same command
+uses these records again. An aborted operation can release its policy only after the original
 service inventory is observed unchanged. A changed policy, missing evidence
 or an unconfirmed mutation prevents another dispatch. Keep the journal and the
 controller records for reconciliation. Never assign a new UUID to bypass
@@ -97,12 +106,12 @@ placement before issuing anything for a newer Git tip. Build, transfer and
 recipient checks may run while the old release serves.
 
 ```sh
-pnpm exec xec update stack-auto "$POLICY" --dry-run
-pnpm exec xec update stack-auto "$POLICY"
+pnpm exec xec update deploy "$POLICY" --dry-run
+pnpm exec xec update deploy "$POLICY"
 ```
 
-The dry run is optional. A watcher can prepare in advance with
-`--watch --until prepare`. A preparation worker cannot own activation.
+The dry run is optional. A separate `stack-auto` watcher can prepare in
+advance with `--watch --until prepare`. A preparation worker cannot own activation.
 For changes that require a new migration or infrastructure, review the
 [transition and recovery requirements](HOST-UPGRADES.md#automatic-updates-from-the-local-release-branch).
 
@@ -116,13 +125,21 @@ failed checks. A read failure cannot by itself trigger a rollback. A
 return requires proof of a failed launch owned by the original review and
 a verified reverse transition. An interrupted return keeps its own review.
 
-For a project with a dispatch record, resuming the same command checks
-the original placement and the controller's durable attempt number.
+For a project with a dispatch record, the command can continue once per
+direction after an interrupted request. It checks the original placement
+and the controller's durable attempt number. A registered start is joined
+through the recorded owner. An unregistered attempt requires the same
+unused counter and unchanged policy, placement and running applications.
 The controller claims the attempt before admission and checks ownership
 again in the transaction that records the operation. A delayed earlier
 request cannot register a second stop. A registered operation resumes
 through its existing journal. When an older controller has no dispatch
 record, absence of a reply alone cannot prove that a request is safe to repeat.
+Both preserved launches and full reconciliations require three fresh healthy
+observations at least five seconds apart. Intermediate observations can
+break the sequence. A crashed process requires positive evidence of the
+same failed generation from the owner, no surviving child and a controller
+review tying the reverse plan to that launch.
 
 A matching project commit only counts as current when the serving manifest
 also proves the expected SDK revision. A pool without a main PID must have
@@ -201,6 +218,14 @@ dependencies. Online process status alone cannot authorize business actions.
 
 ## Local shutdown and infrastructure ownership
 
+For an unchanged development installation, `local-auto` compares the complete
+infrastructure and launch reviews with the last acceptance. A stack whose
+normal startup uses reconciliation can participate alongside a preserved
+stack only when its existing working tree has a verified one-time preserve
+review. An automatic update cannot change either startup policy. Reusable
+dependency graphs are verified against the effective installer configuration,
+toolchain and source inputs across operator sessions.
+
 An infrastructure sweep can temporarily put the owner's recovery
 certificate into `pending`. When a retained SDK or preservation review
 requires a shutdown inventory, Xec waits up to 60 seconds on each side of
@@ -210,7 +235,7 @@ It does not repeat admission, the SDK scan or the stop. A failed read,
 conflicting work, changed process inventory or expired deadline blocks
 the transition before shutdown. Final private inventory checks still apply.
 
-## Outstanding delivery boundaries
+## When automatic admission stops
 
 * A crash after local intent and before dispatch cannot be distinguished
   from a lost remote reply without a recipient receipt. Query the original

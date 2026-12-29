@@ -79,7 +79,7 @@ async function fixture(t) {
         launchId: generation, artifactSha256: hash(r.release) } }],
       launchConfirmation: { ...selectedRelease, nodeId: scope.nodeId, apps: [appInfo] } };
   };
-  let current = serving(first);
+  let current = serving(first), measurement = 0;
   const ref = receipt => ({ release: receipt.release, prepared: receipt.digest });
   const plan = (next, back) => ({ ...scope, ...ref(next), rollback: ref(back),
     stop: { digest: hash('stop') }, digest: hash(next.release + back.release) });
@@ -87,7 +87,11 @@ async function fixture(t) {
   const operation = (plan, phase) => ({ nodeId: scope.nodeId, phase, release: plan.release,
     manifestSha256: prepared.get(plan.release).receipt.manifestSha256, review: plan.digest, rollbackRelease: plan.rollback.release });
   const projects = {
-    getStack: async () => current,
+    getStack: async () => current.deploymentOperation?.phase === 'confirmed' ? {
+      ...current, launchConfirmation: { ...current.launchConfirmation, confirmedAt: new Date(0).toISOString() },
+      health: { status: 'healthy', observedAt: new Date(++measurement * 5000).toISOString(),
+        apps: [{ name: app, status: 'healthy' }] },
+    } : current,
     getProject: async () => ({ name: scope.project, path: repository }),
     listRemoteReleasePreparations: async () => [...prepared.values()].map(({ receipt }) => ({
       ...scope, release: receipt.release, manifestSha256: receipt.manifestSha256, state: 'prepared',
@@ -611,6 +615,22 @@ test('automatic return requires the controller to bind the failed launch, with n
   assert.equal(invocations.at(-1), reverse.digest);
 });
 
+test('a full reconciliation without migrations also monitors the initial success and verifies the return', async t => {
+  const { projects, forward, first, second, plan, serving, select, run, operation, starts } = await fixture(t);
+  const reverse = plan(first, second);
+  projects.checkRelease = async r => ({ ok: true, deployment: r.release === first.release ? reverse : forward });
+  const probes = observeLaunch(projects, (info, i) =>
+    info.selectedRelease.id === second.release && i > 1 ? { status: 'unhealthy' } : {});
+  projects.deployReviewedRelease = async r => {
+    starts.push(r.release);
+    const returning = r.release === first.release;
+    select(serving(returning ? first : second, operation(returning ? reverse : forward, 'confirmed')));
+  };
+  await assert.rejects(run({ transition: 'reconcile' }), /rollback confirmed: one/);
+  assert.ok(probes() >= 8);
+  assert.deepEqual(starts, ['two', 'one']);
+});
+
 function observeLaunch(projects, sample) {
   const get = projects.getStack;
   let i = 0;
@@ -654,6 +674,78 @@ async function retained(t, sample, transition = 'preserve') {
   };
   return { ...f, reverse, probes };
 }
+
+async function crashedLaunch(t) {
+  const f = await retained(t);
+  f.reverse.recoveryOf = f.forward.digest;
+  const get = f.projects.getStack;
+  f.projects.getStack = async request => {
+    const info = await get(request);
+    if (info.deploymentOperation?.review !== f.forward.digest) return info;
+    const node = 'host:9700', handle = 'sample/deployed/api';
+    info.type = 'remote';
+    info.status = 'degraded';
+    info.deploymentOperation.stopId = 'owned-stop';
+    info.stopOperation = { id: 'owned-stop', deploymentReview: f.forward.digest, phase: 'stopped',
+      intentCommitted: true, completedAt: new Date(0).toISOString() };
+    info.launchConfirmation.node = node;
+    info.launchConfirmation.apps[0].handle = handle;
+    const [app] = info.apps;
+    Object.assign(app, { status: 'crashed', pid: null, restarts: 2, handleKey: handle, health: 'not-running' });
+    const process = { name: handle, generation: app.generation, pid: null, status: app.status, restarts: app.restarts, release: app.release };
+    const owner = { nodeKey: node, appsObserved: true, infrastructureObserved: true, errors: [], infrastructure: { ready: true },
+      observedAt: info.health.observedAt, apps: [{ name: app.name, expected: true, process }] };
+    info.placements = [owner];
+    info.health = { observedAt: null, status: 'not-running', apps: [{ name: app.name, node, status: 'not-running' }] };
+    f.change?.(info, owner, process);
+    return info;
+  };
+  return f;
+}
+
+test('a confirmed generation observed crashed on its owner can return only on an explicit inverse review', async t => {
+  const f = await crashedLaunch(t);
+  delete f.reverse.recoveryOf;
+  await assert.rejects(f.run(), /No verified return/);
+  assert.deepEqual(f.starts, ['two']);
+  f.reverse.recoveryOf = f.forward.digest;
+  await assert.rejects(f.run(), /rollback confirmed: one/);
+  assert.deepEqual(f.starts, ['two', 'one']);
+  assert.deepEqual(f.copied, ['two']);
+  assert.ok(f.probes() >= 12);
+});
+
+test('a crash needs fresh owner inventory without a changed generation, missing row, stop or live child', async t => {
+  const f = await crashedLaunch(t);
+  f.change = (_, owner) => { owner.observedAt = new Date(5000).toISOString(); };
+  await assert.rejects(f.run(), /Insufficient stable/);
+  for (f.change of [
+    (_, owner) => { owner.appsObserved = false; },
+    (_, owner) => { owner.apps[0].process = null; },
+    (_, owner) => { owner.nodeKey = 'replaced'; },
+    (_, owner, process) => { process.generation = 'replaced'; },
+    (_, owner, process) => { process.processes = [{ status: 'online', pid: 22 }]; },
+    (info, owner, process) => { info.apps[0].status = process.status = 'stopped'; },
+    info => { info.status = 'stopping'; },
+    info => { info.stopOperation.id = 'different'; },
+  ]) await assert.rejects(f.run(), /did not confirm a crash|no longer match/);
+  assert.deepEqual(f.starts, ['two']);
+});
+
+test('the saved return cannot stop a recovered process or a different crash', async t => {
+  const f = await crashedLaunch(t);
+  await interruptSavedReturn(f);
+  f.change = (info, owner, process) => { info.apps[0].restarts = process.restarts = 3; };
+  await assert.rejects(f.run(), /health evidence changed/);
+  f.change = (info, owner, process) => {
+    info.apps[0].pid = process.pid = info.launchConfirmation.apps[0].pid;
+    info.apps[0].status = process.status = 'online';
+    info.health.status = info.health.apps[0].status = info.apps[0].health = 'healthy';
+    info.health.observedAt = owner.observedAt;
+  };
+  await assert.rejects(f.run(), /health evidence changed/);
+  assert.deepEqual(f.starts, ['two']);
+});
 
 test('a preserved partial launch returns through a fresh application stop on the same owner', async t => {
   const { projects, forward, reverse, first, second, serving, select, run, operation, starts } = await retained(t);
@@ -735,7 +827,7 @@ async function interruptSavedReturn({ projects, policy, forward, reverse, run, s
     if (entry.intent.returnOf === forward.digest && entry.intent.review === reverse.digest)
       throw Error('Interrupted after saving return');
     info.name = scope.stack;
-    info.status = info.stopOperation ? 'stopped' : 'running';
+    info.status ??= info.stopOperation ? 'stopped' : 'running';
     info.apps[0].env = { PRIVATE: 'fixture-sensitive-value' };
     if (info.health) info.health.apps[0].checks = [{ name: 'http', status: 'fail', message: 'fixture-sensitive-value' }];
     return info;
@@ -1356,6 +1448,44 @@ test('an in-flight reviewed launch is observed to completion without reissuing t
   assert.deepEqual(starts, [forward.digest]);
 });
 
+for (const returning of [false, true]) {
+  test('a lost acknowledgement rejoins the controller-owned ' + (returning ? 'return' : 'start') + ' in one invocation', async t => {
+    const f = await retained(t, info => returning && info.selectedRelease.id === 'two' ? { status: 'unhealthy' } : {});
+    const { projects, first, second, forward, reverse, run, starts, select, serving, operation, issued, copied } = f;
+    const affected = returning ? first : second;
+    const pending = returning ? reverse : forward;
+    const admission = projects.checkRelease;
+    projects.checkRelease = async r => {
+      const result = await admission(r);
+      if (r.release !== affected.release) return result;
+      return starts.includes(affected.release) ? { ...result, deploymentPhase: 'starting' } :
+        { ...result, dispatch: { protocol: 1, review: pending.digest, attempt: 0 } };
+    };
+    projects.dispatchReviewedRelease = async r => {
+      assert.deepEqual(r.dispatch, { protocol: 1, review: pending.digest, attempt: 0 });
+      starts.push(r.release);
+      select({ ...serving(affected, operation(pending, 'starting')), launchConfirmation: null });
+      throw Object.assign(Error('lost during acknowledgement'), { code: 'EPIPE' });
+    };
+    const launch = projects.deployReviewedRelease;
+    let joins = 0;
+    projects.deployReviewedRelease = async r => {
+      if (r.release !== affected.release) return launch(r);
+      assert.equal(r.review, pending.digest);
+      assert.equal(r.infrastructure, 'preserve');
+      assert.equal(r.dispatch, undefined);
+      joins++;
+      select(serving(affected, operation(pending, 'confirmed')));
+    };
+    if (returning) await assert.rejects(run(), /rollback confirmed: one/);
+    else assert.equal((await run()).state, 'confirmed');
+    assert.equal(joins, 1);
+    assert.deepEqual(starts, returning ? ['two', 'one'] : ['two']);
+    assert.deepEqual(issued, [second.commit]);
+    assert.deepEqual(copied, ['two']);
+  });
+}
+
 test('a lost reply for the reviewed return is observed without a second return or deployment', async t => {
   const { projects, run, starts, forward, reverse, requests } = await retainedRefusal(t);
   const get = projects.getStack;
@@ -1436,6 +1566,94 @@ test('a different journal during reconnect cannot be overwritten by a late confi
   assert.deepEqual(starts, ['two']);
 });
 
+for (const change of ['generation', 'offline', 'error', 'scope', 'missing sample', 'unready']) {
+  test('an early observation cannot hide a change in ' + change + ' during verification', async t => {
+    const { projects, run, starts } = await retained(t);
+    const get = projects.getStack;
+    let samples = 0;
+    projects.getStack = async request => {
+      const info = await get(request);
+      if (!starts.length) return info;
+      info.health.observedAt = new Date([5000, 7000, 10000, 15000, 20000][samples++]).toISOString();
+      if (samples === 2) {
+        if (change === 'generation') info.apps[0].generation = 'unrelated';
+        if (change === 'offline') info.apps[0].status = 'stopped';
+        if (change === 'error') info.deploymentOperation.error = 'refused';
+        if (change === 'scope') info.runtimeScope = { project: scope.project, stack: 'changed' };
+        if (change === 'missing sample') info.health.apps = [];
+        if (change === 'unready') info.infrastructure.ready = false;
+      }
+      return info;
+    };
+    if (change === 'missing sample' || change === 'unready') {
+      assert.equal((await run()).state, 'confirmed');
+      assert.equal(samples, 5);
+    } else {
+      await assert.rejects(run(), /changed during verification|no longer match/);
+      assert.equal(samples, 2);
+    }
+    assert.deepEqual(starts, ['two']);
+  });
+}
+
+test('a policy replacement after review cannot authorize the original stop', async t => {
+  const { run, policy, projects, starts } = await retained(t);
+  const policyFile = join(policy.directory, 'policy.json');
+  await writeFile(policyFile, JSON.stringify(policy), { mode: 0o600 });
+  const check = projects.checkRelease;
+  projects.checkRelease = async request => {
+    const result = await check(request);
+    await writeFile(policyFile, JSON.stringify({ ...policy, destination: 'other/.omnitron/releases' }));
+    return result;
+  };
+  await assert.rejects(run({ policyFile }), /Policy changed/);
+  assert.deepEqual(starts, []);
+});
+
+test('a policy replaced during issue cannot authorize delivery', async t => {
+  const { run, policy, second, starts, copied } = await retained(t);
+  const policyFile = join(policy.directory, 'policy.json');
+  await writeFile(policyFile, JSON.stringify(policy), { mode: 0o600 });
+  await assert.rejects(run({ policyFile, issue: async () => {
+    await writeFile(policyFile, JSON.stringify({ ...policy, destination: 'other/.omnitron/releases' }));
+    return { ...second, role: 'candidate', sdk };
+  } }), /Policy changed/);
+  assert.deepEqual(copied, []);
+  assert.deepEqual(starts, []);
+});
+
+test('an unsubmitted saved review still requires the original healthy placement after a restart', async t => {
+  const { projects, first, run, serving, select, starts, policy } = await retained(t);
+  const check = projects.checkRelease, get = projects.getStack;
+  let interrupt = true;
+  projects.checkRelease = async request => {
+    const result = await check(request);
+    projects.getStack = async scope => {
+      if (interrupt) throw Error('interrupted before stop');
+      return get(scope);
+    };
+    return result;
+  };
+  await assert.rejects(run(), /interrupted before stop/);
+  const file = placementFile(policy), saved = await readFile(file, 'utf8');
+  assert.equal(JSON.parse(saved).submitted, undefined);
+  interrupt = false;
+  for (const change of ['generation', 'scope', 'unready', 'unhealthy']) {
+    const current = serving(first);
+    if (change === 'generation') current.apps[0].pid = current.launchConfirmation.apps[0].pid = 22;
+    if (change === 'scope') current.runtimeScope = { project: scope.project, stack: 'changed' };
+    if (change === 'unready') current.infrastructure.ready = false;
+    if (change === 'unhealthy') current.apps[0].health = 'unhealthy';
+    select(current);
+    await assert.rejects(run(), /serving generation/);
+    assert.equal(await readFile(file, 'utf8'), saved);
+    assert.deepEqual(starts, []);
+  }
+  select(serving(first));
+  assert.equal((await run()).state, 'confirmed');
+  assert.deepEqual(starts, ['two']);
+});
+
 test('a different serving generation after admission blocks the first stop', async t => {
   const { projects, first, run, serving, select, starts } = await retained(t);
   const check = projects.checkRelease;
@@ -1473,6 +1691,30 @@ test('a lost admission read repeats only the review and a changed recovery canno
   assert.deepEqual(issued, [second.commit]);
   assert.deepEqual(copied, [second.release]);
   assert.deepEqual(starts, [forward.digest]);
+});
+
+test('update deploy follows the project branch through one build, one delivery and a verified return', async t => {
+  const { Command } = createRequire(import.meta.resolve('@xec-sh/cli'))('commander');
+  const { policy, run, starts, issued, copied, second } =
+    await retained(t, info => info.selectedRelease.id === 'two' ? { status: 'unhealthy' } : {});
+  const file = join(policy.directory, 'project.json');
+  const document = { ...policy, schema: 1 };
+  await writeFile(file, JSON.stringify(document), { mode: 0o600 });
+  const invoke = async () => {
+    const program = new Command();
+    command(program, { root: policy.directory, stackAuto: async (path, values) => {
+      assert.equal(path, file);
+      assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), document);
+      assert.deepEqual(values, { dryRun: false });
+      return run(values);
+    } });
+    return program.parseAsync(['update', 'deploy', 'project.json'], { from: 'user' });
+  };
+  await assert.rejects(invoke(), /rollback confirmed/);
+  await assert.rejects(invoke(), /already rolled back/);
+  assert.deepEqual(starts, ['two', 'one']);
+  assert.deepEqual(issued, [second.commit]);
+  assert.deepEqual(copied, ['two']);
 });
 
 test('a confirmed but repeatedly unhealthy generation returns once on the exact preserved pair', async t => {

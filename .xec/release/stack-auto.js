@@ -218,7 +218,12 @@ export async function updateBranch(policy, services, options = {}) {
   const observe = () => inspect(() => projects.getStack(scope));
   const review = (incumbent, next, commit) => inspect(() =>
     reviewSwitch(projects, profile, incumbent, next, policy.recoveries?.[commit], pipelines, transition));
-  const resume = async (entry, admitted, verifyServing) => {
+  const verifyPolicy = async () => {
+    if (options.policyFile) await privateFile(options.policyFile);
+    if (pin !== hash(policy) || (options.policyFile && pin !== hash(await read(options.policyFile) ?? null)))
+      throw Error('Policy changed during a deployment');
+  };
+  const resume = async (entry, admitted) => {
     if (entry.pin !== pin) throw Error('Policy changed during a deployment');
     if (entry.submitted !== undefined && entry.submitted !== entry.intent.review)
       throw Error('Dispatch differs from the recorded deployment review');
@@ -226,20 +231,30 @@ export async function updateBranch(policy, services, options = {}) {
       transition: entry.intent.transition === undefined ? 'reconcile' : entry.intent.transition };
     if (entry.intent.transition !== transition) throw Error('Resume requires the original transition mode');
     const verify = async () => {
-      if (pin !== hash(policy) || hash(await read(active) ?? null) !== hash(entry))
+      await verifyPolicy();
+      if (hash(await read(active) ?? null) !== hash(entry))
         throw Error('The recorded deployment changed during observation');
+    };
+    // Until the controller has registered the request, a new invocation
+    // needs the very same healthy source as the original caller.
+    const verifyServing = info => {
+      const { serving } = entry;
+      if (!serving || !isDeepStrictEqual(info.runtimeScope, serving.runtimeScope) ||
+          !isDeepStrictEqual(requireServing(info, serving, profile), serving.running))
+        throw Error('The serving generation changed before the reviewed stop');
     };
     const record = async (intent, submitted) => {
       await verify();
       entry = { ...entry, intent, submitted };
       await saveEvidence(active, entry);
+      await verify();
     };
     const stale = async attempt => {
       try { return await head() !== entry.commit; }
       catch (error) {
         // Only this invocation's first pre-dispatch check proves no request
         // was sent. A resumed journal may already have lost its reply.
-        if (published && admitted && attempt === 0) {
+        if (published && admitted && attempt === 0 && entry.submitted === undefined) {
           await verify();
           await saveEvidence(active, { ...entry, state: 'superseded' });
         }
@@ -369,6 +384,7 @@ export async function updateBranch(policy, services, options = {}) {
       const pipeline = Pipeline.create('stack-update');
       const started = new Map();
       pipeline.step('issue', { run: async () => {
+        await verifyPolicy();
         const issued = state.issued ?? await issue(profile, builder, pipelines, state, save, progress, incumbent);
         if (issued.commit !== commit || issued.sdk !== builder.sdk || issued.role !== 'candidate')
           throw Error('Issuer returned an unexpected source');
@@ -378,6 +394,7 @@ export async function updateBranch(policy, services, options = {}) {
         pipeline.step('deliver', { dependsOn: ['issue'], run: async () => {
           if (await stale()) return;
           if (!state.target) {
+            await verifyPolicy();
             const publication = await stage(profile, state.issued, destination, {
               projects, files, resume: true, ...(stageDirectGateway && { stageDirectGateway }),
               ...(options.stageGatewayLua && { stageGatewayLua: true }), ...retry,
@@ -425,12 +442,12 @@ export async function updateBranch(policy, services, options = {}) {
           ...(until === 'build' ? { state: 'issued' } : { state: 'prepared', prepared: next.digest }) };
       }
       if (!intent) throw Error('Missing release deployment admission');
-      const entry = { state: 'deploying', pin, commit, intent };
+      await verifyPolicy();
+      const serving = { release: incumbent.release, manifestSha256: incumbent.manifestSha256,
+        runtimeScope: current.runtimeScope, running };
+      const entry = { state: 'deploying', pin, commit, intent, serving };
       await saveEvidence(active, entry);
-      const response = await resume(entry, next, info => {
-        if (!isDeepStrictEqual(requireServing(info, incumbent, profile), running))
-          throw Error('The serving generation changed before the reviewed stop');
-      });
+      const response = await resume(entry, next);
       // A published request has one target. Once confirmed, a later change
       // to the advertised branch cannot change the outcome of that request.
       if (response && (published || response.commit === await head())) return response;
@@ -463,7 +480,7 @@ export async function stackAuto(file, values) {
         const pipelines = await service('OmnitronPipelines');
         const files = values.until === 'build' || values.dryRun ? undefined : await service('OmnitronFiles');
         const response = await updateBranch(policy, { projects, pipelines, files }, {
-          watch: values.watch, dryRun: values.dryRun, until: values.until, transition: values.transition,
+          policyFile: file, watch: values.watch, dryRun: values.dryRun, until: values.until, transition: values.transition,
           stageDirectGateway: values.stageDirectGateway, stageGatewayLua: values.stageGatewayLua,
           retryCapacity: values.retryCapacity, retryPreflight: values.retryPreflight, progress,
           reviewInstallation: values.reviewInstallation, retryInstallation: values.retryInstallation,

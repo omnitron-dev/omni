@@ -34,12 +34,15 @@ async function fixture() {
   const serving = ({ release: id, manifestSha256 }) => {
     const app = { name: 'api', generation: id, pid: 10 };
     return { selectedRelease: { id, manifestSha256 }, infrastructure: { ready: true },
-      launchConfirmation: { id, manifestSha256, nodeId: scope.nodeId, apps: [app] },
-      apps: [{ ...app, status: 'online', health: 'healthy', release: { state: 'confirmed', releaseId: id, manifestSha256 } }] };
+      launchConfirmation: { id, manifestSha256, nodeId: scope.nodeId, confirmedAt: new Date(0).toISOString(), apps: [app] },
+      apps: [{ ...app, status: 'online', health: 'healthy', release: { state: 'confirmed', releaseId: id, manifestSha256,
+        launchId: app.generation } }] };
   };
   const state = { current: serving(from), requests: [], stops: 0, store };
+  let sample = 0;
   const projects = {
-    getStack: async () => state.current,
+    getStack: async () => ({ ...state.current, health: { status: 'healthy', observedAt: new Date(++sample * 5000).toISOString(),
+      apps: [{ name: 'api', status: 'healthy' }] } }),
     getProject: async () => ({ name: scope.project, path: profile.repository }),
     listRemoteReleasePreparations: async () => [{ ...scope, release: to.release, preparedDigest: to.digest,
       manifestSha256: to.manifestSha256, fileTransferId: 'file', state: 'prepared', producer: { gates: [{ status: 'passed' }] } }],
@@ -65,8 +68,41 @@ async function fixture() {
     state.submitted = submitted;
     if (state.crash) throw Error('interrupted before send');
   }, () => {}, { admitted: state.submitted ? undefined : to,
-    submitted: state.submitted, verify: async () => {}, stale: async () => !!state.stale });
+    submitted: state.submitted, verify: async () => {}, stale: async () => !!state.stale, wait: async () => {} });
   return { state, projects };
+}
+
+test('the same invocation closes a transport gap before registration using only the unconsumed counter', async () => {
+  const { state, projects } = await fixture();
+  const send = projects.dispatchReviewedRelease;
+  let delayed;
+  projects.dispatchReviewedRelease = async request => {
+    if (delayed) return send(request);
+    delayed = request;
+    throw Object.assign(Error('missing request'), { code: 'ECONNRESET' });
+  };
+  assert.equal((await state.run()).running.confirmed, true);
+  assert.deepEqual(state.requests, [delayed]);
+  assert.equal(state.stops, 1);
+  await assert.rejects(send(delayed), /already consumed or registered/);
+  assert.equal(state.stops, 1);
+});
+
+for (const change of ['consumed', 'stale', 'different generation', 'repeated loss', 'denied']) {
+  test('automatic dispatch reconciliation stops on ' + change, async () => {
+    const { state, projects } = await fixture();
+    projects.dispatchReviewedRelease = async request => {
+      state.requests.push(request);
+      if (change === 'consumed') claimDispatch(state.store, key, review, request.dispatch);
+      if (change === 'stale') state.stale = true;
+      if (change === 'different generation') state.current.apps[0].generation = 'external';
+      throw Object.assign(Error('uncertain'), { code: change === 'denied' ? 403 : 'ECONNRESET' });
+    };
+    await assert.rejects(state.run(), /uncertain|not visible|branch changed|dispatch/i);
+    assert.deepEqual(state.requests.map(r => r.dispatch.attempt), change === 'repeated loss' ? [0, 0] : [0]);
+    assert.equal(state.stops, 0);
+    assert.equal(state.submitted, review);
+  });
 }
 
 test('a crash after saving submitted and before the RPC resumes once under the original review', async () => {
@@ -114,7 +150,8 @@ test('a delayed first RPC, failover and the new command cannot register twice', 
   assert.throws(() => claimDispatch(store, key, review, { ...replacement, attempt: 2 }), /registered/);
 });
 
-for (const reason of ['legacy', 'different branch', 'different generation', 'missing owner evidence', 'changed review', 'counter jump']) {
+for (const reason of ['legacy', 'different branch', 'different generation', 'missing owner evidence', 'changed review', 'counter jump',
+  'different runtime scope', 'unready infrastructure', 'unhealthy app']) {
   test('a pending call remains fenced on ' + reason, async () => {
     const { state, projects } = await fixture();
     state.crash = true;
@@ -124,6 +161,9 @@ for (const reason of ['legacy', 'different branch', 'different generation', 'mis
     if (reason === 'legacy') delete state.intent.dispatch;
     if (reason === 'different branch') state.stale = true;
     if (reason === 'different generation') state.current.apps[0].generation = 'changed';
+    if (reason === 'different runtime scope') state.current.runtimeScope = { project: scope.project, stack: 'changed' };
+    if (reason === 'unready infrastructure') state.current.infrastructure.ready = false;
+    if (reason === 'unhealthy app') state.current.apps[0].health = 'unhealthy';
     if (reason === 'missing owner evidence') delete admission.dispatch;
     if (reason === 'changed review') admission.dispatch.review = hash('other');
     if (reason === 'counter jump') admission.dispatch.attempt = 2;

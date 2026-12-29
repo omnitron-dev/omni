@@ -79,7 +79,9 @@ export async function pinnedSource(projects, profile, ref) {
 
 export function requireServing(info, receipt, profile) {
   const running = runningRelease(info, receipt, profile.nodeId);
-  if (!running.confirmed || (info.deploymentOperation && info.deploymentOperation.phase !== 'confirmed'))
+  const op = info.deploymentOperation;
+  if (!running.confirmed || (info.status !== undefined && info.status !== 'running') ||
+      (info.health && info.health.status !== 'healthy') || (op && (op.phase !== 'confirmed' || op.error || op.startRefusal)))
     throw Error('A healthy serving generation is required. A stopped or unrelated deployment will not be restarted');
   return running;
 }
@@ -204,14 +206,57 @@ function failedMeasurements(info) {
   return measurements;
 }
 
+// An offline app yields no failed probe. Accept only a positive observation of
+// the same crashed handle on the pinned owner. An absent process, an explicit
+// stop or a surviving child does not establish this condition.
+function launchSample(info, launch, target) {
+  if (!info.apps.some(app => app.status === 'crashed')) {
+    const complete = completeObservation(info, launch, target);
+    return { complete, stamp: Date.parse(info.health?.observedAt),
+      measurements: complete ? failedMeasurements(info) : new Map() };
+  }
+  const [owner] = info.placements ?? [];
+  const stop = info.stopOperation, op = info.deploymentOperation;
+  const reject = () => { throw Error('The owner did not confirm a crash of the accepted launch'); };
+  if (info.type !== 'remote' || info.status !== 'degraded' || !launch.node || info.placements?.length !== 1 || owner?.nodeKey !== launch.node ||
+      owner.appsObserved !== true || owner.infrastructureObserved !== true || owner.errors?.length !== 0 ||
+      owner.infrastructure?.ready !== true || info.infrastructure?.ready !== true ||
+      !op.stopId || stop?.id !== op.stopId || stop.deploymentReview !== op.review || stop.phase !== 'stopped' ||
+      !stop.completedAt || stop.intentCommitted !== true || stop.error || !['not-running', 'unhealthy'].includes(info.health?.status) ||
+      [owner.apps, info.health.apps, launch.apps].some(rows => rows?.length !== info.apps.length) ||
+      new Set(info.apps.map(a => a.name)).size !== info.apps.length) reject();
+  const crashed = [];
+  for (const app of info.apps) {
+    const original = launch.apps.find(a => a.name === app.name);
+    const row = owner.apps.find(a => a.name === app.name), process = row?.process;
+    const sample = info.health.apps.find(a => a.name === app.name && a.node === launch.node);
+    if (!app.generation || !app.handleKey || original?.generation !== app.generation || original.handle !== app.handleKey ||
+        row?.expected !== true || process?.name !== app.handleKey || process.generation !== app.generation ||
+        process.status !== app.status || process.pid !== app.pid || !isDeepStrictEqual(process.release, app.release) ||
+        app.release?.launchId !== app.generation || !matchesLaunchRelease(app, target.release, target.manifestSha256) ||
+        !sample || sample.status !== app.health) reject();
+    if (app.status === 'online' && app.health === 'healthy' && matchesLaunchProcess(info, app, original)) continue;
+    if (app.status !== 'crashed' || app.pid !== null || app.health !== 'not-running' ||
+        !Number.isSafeInteger(process.restarts) || process.restarts < 0 || process.restarts !== app.restarts ||
+        process.processes?.some(p => p.pid !== null || !['stopped', 'errored', 'crashed'].includes(p.status))) reject();
+    crashed.push([app.name, app.generation, app.restarts]);
+  }
+  const stamp = Date.parse(owner.observedAt);
+  if (!(stamp > Date.parse(launch.confirmedAt))) reject();
+  const key = JSON.stringify(['owner-crash', op.stopId, crashed]);
+  return { complete: true, crashed: true, stamp, measurements: new Map([[key, stamp]]) };
+}
+
 function requireFailedLaunch(info, failure, intent, profile, target) {
   const op = info.deploymentOperation;
-  const measurements = failedMeasurements(info);
-  if (!owns(op, intent, profile) || op.phase !== 'confirmed' || op.manifestSha256 !== target.manifestSha256 ||
-      op.recoveryRunId !== intent.recovery?.runId ||
+  if (!owns(op, intent, profile) || op.phase !== 'confirmed' || op.error || op.startRefusal || op.manifestSha256 !== target.manifestSha256 ||
+      op.recoveryRunId !== intent.recovery?.runId || op.stopId !== failure.stopId ||
+      !isDeepStrictEqual(failure.runtimeScope, info.runtimeScope) ||
       info.selectedRelease?.id !== target.release || info.selectedRelease.manifestSha256 !== target.manifestSha256 ||
-      !isDeepStrictEqual(failure.launch, info.launchConfirmation) ||
-      !(Date.parse(info.health?.observedAt) >= failure.stamp) || !completeObservation(info, failure.launch, target) ||
+      !isDeepStrictEqual(failure.launch, info.launchConfirmation))
+    throw Error('The failed generation is no longer unhealthy or its health evidence changed');
+  const { stamp, measurements, complete, crashed } = launchSample(info, failure.launch, target);
+  if (!complete || crashed !== failure.crashed || !(stamp >= failure.stamp) ||
       !failure.failed.some(({ key, measuredAt, count }) => count >= 3 && measurements.get(key) >= measuredAt))
     throw Error('The failed generation is no longer unhealthy or its health evidence changed');
 }
@@ -220,29 +265,32 @@ function requireFailedLaunch(info, failure, intent, profile, target) {
 // application. Require consecutive fresh answers for the same frozen launch.
 async function settle(observe, profile, intent, target, initial, wait, now) {
   const { nodeId } = profile;
-  const monitor = intent.transition || intent.recovery || intent.postWriteReturn;
   let info = initial, healthy = 0, failures = new Map();
   const launch = initial.launchConfirmation;
   let last = Date.parse(launch?.observedAt ?? launch?.confirmedAt);
   const deadline = now() + 180_000;
   for (let i = 0; i <= 36 && now() <= deadline; i++) {
     const op = info.deploymentOperation;
-    if (!owns(op, intent, profile) || op.phase !== 'confirmed' || op.manifestSha256 !== target.manifestSha256 ||
-        op.recoveryRunId !== intent.recovery?.runId ||
+    if (!owns(op, intent, profile) || op.phase !== 'confirmed' || op.error || op.startRefusal ||
+        !isDeepStrictEqual(info.runtimeScope, initial.runtimeScope) || op.manifestSha256 !== target.manifestSha256 ||
+        op.recoveryRunId !== intent.recovery?.runId || op.stopId !== initial.deploymentOperation.stopId ||
         info.selectedRelease?.id !== target.release || info.selectedRelease.manifestSha256 !== target.manifestSha256 ||
         !launch || !isDeepStrictEqual(info.launchConfirmation, launch) || launch.id !== target.release ||
         launch.manifestSha256 !== target.manifestSha256 || launch.nodeId !== nodeId)
       throw Error('Deployment changed during verification');
+    // Check identity and completeness even on a cached or early reading.
+    // Only the increment of a streak depends on the sampling interval.
+    const { complete, stamp, measurements, crashed } = launchSample(info, launch, target);
+    if (crashed && intent.transition === 'seamless') throw Error('A live handoff cannot reverse a partial allocation');
     const running = runningRelease(info, target, nodeId);
-    if (!monitor && running.confirmed) return { running };
-    const stamp = Date.parse(info.health?.observedAt);
-    if (monitor && Number.isFinite(stamp) && stamp - last >= 5000) {
+    // A full stop with unchanged migrations needs the same stability window
+    // as a preserved update. The first healthy reading may precede a failure.
+    if (Number.isFinite(stamp) && stamp - last >= 5000) {
       last = stamp;
-      const complete = completeObservation(info, launch, target);
       healthy = complete && running.confirmed && info.health.status === 'healthy' ? healthy + 1 : 0;
       if (healthy >= 3) return { running };
       const next = new Map();
-      if (complete) for (const [key, measuredAt] of failedMeasurements(info)) {
+      for (const [key, measuredAt] of measurements) {
         const prior = failures.get(key);
         if (measuredAt === null) continue;
         if (!prior) next.set(key, { key, measuredAt, count: 1 });
@@ -251,13 +299,13 @@ async function settle(observe, profile, intent, target, initial, wait, now) {
       }
       failures = next;
       const failed = [...failures.values()].filter(item => item.count >= 3);
-      if (!intent.returnOf && failed.length) return { failure: { launch, stamp, failed } };
-    } else if (monitor) {
-      if (!Number.isFinite(stamp) || stamp < last || info.health.status !== 'healthy') healthy = 0;
-      if (!Number.isFinite(stamp) || stamp < last || info.health.status !== 'unhealthy') failures.clear();
+      if (!intent.returnOf && failed.length) return { failure: { launch, stamp, failed,
+        runtimeScope: info.runtimeScope, stopId: op.stopId, ...(crashed && { crashed }) } };
+    } else {
+      if (!complete || !running.confirmed || !Number.isFinite(stamp) || stamp < last || info.health.status !== 'healthy') healthy = 0;
+      if (!complete || !Number.isFinite(stamp) || stamp < last) failures.clear();
       else {
-        const observed = failedMeasurements(info);
-        for (const [key, prior] of failures) if (!(observed.get(key) >= prior.measuredAt)) failures.delete(key);
+        for (const [key, prior] of failures) if (!(measurements.get(key) >= prior.measuredAt)) failures.delete(key);
       }
     }
     if (i === 36 || now() >= deadline) break;
@@ -352,10 +400,12 @@ function requireReturnCause(info, intent, profile) {
 
 function placementIdentity(info) {
   return structuredClone({
+    runtimeScope: pick(info.runtimeScope, 'project stack'),
+    ready: info.infrastructure?.ready, health: info.health?.status,
     selection: info.selectedRelease, launch: info.launchConfirmation,
     stop: pick(info.stopOperation, 'id phase deploymentReview supersededAt'),
     operation: info.deploymentOperation,
-    apps: info.apps?.map(app => pick(app, 'name status pid generation')),
+    apps: info.apps?.map(app => pick(app, 'name status pid generation health')),
   });
 }
 
@@ -373,7 +423,7 @@ export async function handoff(profile, projects, intent, save, progress, options
   const observe = (until, interrupted) => read(() => projects.getStack(scope), until, interrupted);
   const target = options.admitted ?? await read(() => pinnedSource(projects, profile, intent.target));
   if (!matches(target, intent.target)) throw Error('Deployment source changed');
-  let dispatch;
+  let dispatch, checkpoint;
   const submit = async () => {
     signal?.throwIfAborted();
     progress({ phase: intent.returnOf ? 'rollback' : 'deploy', release: target.release, review: intent.review });
@@ -385,14 +435,28 @@ export async function handoff(profile, projects, intent, save, progress, options
     else await projects.deployReviewedRelease(request);
   };
   let lastError, failure, refusal, submitted, deadline;
+  // After observation alone cannot settle a lost reply, re-open exactly one
+  // fenced submission per direction. An unregistered request may compete only
+  // for its still-unused counter. A registered request joins the same owner.
+  const following = options.follow?.review === intent.review;
+  const follow = async registered => {
+    if (!checkpoint || following || !transportFailure(lastError)) throw lastError;
+    signal?.throwIfAborted();
+    await options.verify();
+    progress({ phase: 'reconcile-dispatch', review: intent.review, registered });
+    return handoff(profile, projects, checkpoint, save, progress, {
+      ...options, admitted: undefined, submitted: intent.review, follow: { review: intent.review, registered },
+    });
+  };
   for (let attempt = 0; ; attempt++) {
     const info = await observe(deadline);
     const owned = owns(info.deploymentOperation, intent, profile);
     if (submitted && !owned) {
       // The first reply may be lost before the operation becomes observable.
       // Wait only while the previous placement is still exactly the same.
-      if (transportFailure(lastError) && attempt < 4 && now() < deadline &&
+      if (transportFailure(lastError) && now() < deadline &&
           isDeepStrictEqual(submitted, placementIdentity(info))) {
+        if (attempt >= 4) return follow(false);
         await wait();
         continue;
       }
@@ -417,6 +481,9 @@ export async function handoff(profile, projects, intent, save, progress, options
     if (!options.admitted || submitted || (options.submitted && !owned)) {
       const { plan, phase, dispatch: next } = await read(() => admittedDeployment(projects, profile, target, intent.recovery, intent.transition), deadline);
       if (phase === 'planned') eligible = next;
+      if (following && !submitted && (owned ? phase !== info.deploymentOperation.phase :
+          options.follow.registered || !isDeepStrictEqual(next, intent.dispatch)))
+        throw Error('The deployment dispatch changed during reconciliation');
       if (intent.transition && owned &&
           info.deploymentOperation.phase === 'starting' && !['starting', 'confirmed'].includes(phase))
         throw Error('The controller did not retain its submitted start');
@@ -429,7 +496,7 @@ export async function handoff(profile, projects, intent, save, progress, options
     }
     if (submitted) {
       if (attempt >= 4) {
-        if (transportFailure(lastError)) throw lastError;
+        if (transportFailure(lastError)) return follow(true);
         break;
       }
       await wait();
@@ -464,13 +531,14 @@ export async function handoff(profile, projects, intent, save, progress, options
       }
       requireReturnCause(current, intent, profile);
     }
-    // Fence the call before sending. This invocation may only observe
-    // its result. A resumed command consumes a counter under controller CAS.
+    // Fence the call before sending. Persist the counter and exact placement
+    // so a delayed RPC and its continuation cannot both register.
     submitted = placementIdentity(info);
     signal?.throwIfAborted();
     if (!owned && eligible && intent.dispatch) {
       dispatch = eligible;
-      await save({ ...intent, dispatch, placement }, intent.review);
+      checkpoint = { ...intent, dispatch, placement };
+      await save(checkpoint, intent.review);
     } else if (options.submitted) await options.verify();
     else await save(intent, intent.review);
     try {
@@ -493,7 +561,7 @@ export async function handoff(profile, projects, intent, save, progress, options
     throw lastError ?? Error('Cannot prove a failed launch owned by this operation');
   const fallback = await read(() => pinnedSource(projects, profile, intent.fallback));
   const { plan, phase, dispatch: returnDispatch } = await read(() => admittedDeployment(projects, profile, fallback, undefined, intent.transition));
-  if (phase !== 'planned' || (plan.recoveryOf !== intent.review && (!failure || plan.recoveryOf !== undefined)) || !matches(target, plan.rollback) ||
+  if (phase !== 'planned' || (plan.recoveryOf !== intent.review && (!failure || failure.crashed || plan.recoveryOf !== undefined)) || !matches(target, plan.rollback) ||
       plan.postWriteRecovery || !hash(plan.stop?.digest)) throw Error('No verified return from this failed launch');
   if (plan.reuseStopId !== (observed && intent.transition === 'preserve' ? observed.stopId : undefined))
     throw Error('The return does not match the confirmed application stop');
@@ -508,11 +576,9 @@ export async function handoff(profile, projects, intent, save, progress, options
   const cause = { manifestSha256: target.manifestSha256, recoveryRunId: intent.recovery?.runId,
     plan: intent.plan, status: returnStatus(current),
     ...(failure ? { failure } : observed ? { refusal: observed } : { partial: true }) };
-  // Carry the observation policy through a restart without submitting the
-  // forward migration authority as part of the return request.
+  // Keep the forward migration authority out of the return request.
   const reverse = { review: plan.digest, stop: plan.stop.digest, target: intent.fallback, plan, cause,
     ...(returnDispatch && { dispatch: returnDispatch }),
-    ...(intent.recovery && { postWriteReturn: true }),
     fallback: intent.target, returnOf: intent.review, ...reverseProof };
   requireReturnCause(current, reverse, profile);
   await save(reverse);

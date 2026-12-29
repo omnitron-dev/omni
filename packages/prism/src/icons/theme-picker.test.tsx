@@ -1,4 +1,4 @@
-import { forwardRef } from 'react';
+import { act, createContext, forwardRef, lazy, memo, Suspense } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { cleanup, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -110,6 +110,64 @@ describe('theme chooser artwork', () => {
       expect(() => selectPrismIcons(profile, ['themePicker'])).toThrow(/invalid Prism icon component/i);
     }
     expect(selectPrismIcons(Object.create({ themePicker: Palette }), ['themePicker'])).toEqual({});
+  });
+
+  it('rejects non-artwork element types, broken and circular wrappers before rendering', () => {
+    const context = createContext(null);
+    const circular = { $$typeof: Symbol.for('react.memo'), compare: null, type: {} };
+    circular.type = circular;
+    const init = vi.fn();
+    for (const invalid of [
+      context,
+      context.Consumer,
+      { getModuleId: 0 },
+      { $$typeof: Symbol.for('react.client.reference') },
+      { $$typeof: Symbol.for('react.forward_ref'), render: null },
+      { ...memo(Palette), type: context.Consumer },
+      { ...memo(Palette), compare: true },
+      circular,
+      { $$typeof: Symbol.for('react.lazy') },
+      { $$typeof: Symbol.for('react.lazy'), _init: init, _payload: { _status: -1, _result: null } },
+      { $$typeof: Symbol.for('react.lazy'), _init: init, _payload: { _status: 1, _result: {} } },
+    ]) {
+      const icons = { themePicker: invalid } as unknown as PrismIconSet;
+      expect(() => selectPrismIcons(icons, ['themePicker'])).toThrow('Invalid Prism icon component for themePicker');
+      expect(() =>
+        renderToStaticMarkup(
+          <PrismIconProvider icons={icons}>
+            <ThemePickerIcon />
+          </PrismIconProvider>
+        )
+      ).toThrow('Invalid Prism icon component for themePicker');
+    }
+    expect(init).not.toHaveBeenCalled();
+  });
+
+  it('preserves memo and lazy component identity without fetching at selection time', async () => {
+    const artwork = memo(Palette);
+    let finish!: () => void;
+    const pending = new Promise<{ default: typeof artwork }>((resolve) => {
+      finish = () => resolve({ default: artwork });
+    });
+    const load = vi.fn(() => pending);
+    const icon = memo(lazy(load));
+    const icons = { themePicker: icon };
+    const select = () => selectPrismIcons(icons, ['themePicker']).themePicker;
+    expect(select()).toBe(icon);
+    expect(load).not.toHaveBeenCalled();
+    const view = (
+      <PrismIconProvider icons={icons}>
+        <ThemePickerIcon titleAccess="Picker" />
+      </PrismIconProvider>
+    );
+    render(<Suspense fallback="loading">{view}</Suspense>);
+    expect(screen.getByText('loading')).toBeVisible();
+    expect(select()).toBe(icon);
+    await act(async () => finish());
+    expect(screen.getByRole('img', { name: 'Picker' })).toHaveAttribute('data-artwork', 'palette');
+    expect(select()).toBe(icon);
+    expect(renderToStaticMarkup(view)).toContain('data-artwork="palette"');
+    expect(load).toHaveBeenCalledTimes(1);
   });
 
   it('keeps keyboard selection and focus when storage is blocked and the theme changes', async () => {

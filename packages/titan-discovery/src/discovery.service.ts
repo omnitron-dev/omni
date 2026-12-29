@@ -14,7 +14,7 @@ import { EventEmitter } from '@omnitron-dev/eventemitter';
 import os from 'node:os';
 import { Injectable, Inject, Optional } from '@omnitron-dev/titan/decorators';
 import { Errors } from '@omnitron-dev/titan/errors';
-import { safeJsonParseWithFallback } from '@omnitron-dev/titan/utils';
+import { PeriodicProbe, safeJsonParseWithFallback } from '@omnitron-dev/titan/utils';
 import type { ILogger } from '@omnitron-dev/titan/module/logger';
 import {
   type NodeInfo,
@@ -34,9 +34,7 @@ const DEFAULT_HEARTBEAT_TTL = 15000;
 const DEFAULT_REDIS_PREFIX = 'titan:discovery';
 const DEFAULT_PUBSUB_CHANNEL = 'titan:discovery:events';
 
-// NOTE: Lua script would be loaded here from register-heartbeat.lua
-// For testing purposes, using inline implementation or placeholder
-// This avoids issues with ts-jest transpilation of __dirname/__filename
+// Each heartbeat writes the node, its lease and its index entry in one Redis EVAL.
 const REGISTER_HEARTBEAT_SCRIPT = `
 -- Redis Lua script for atomic heartbeat registration
 -- KEYS: nodeKey, heartbeatKey, nodesIndexKey
@@ -76,7 +74,12 @@ export class DiscoveryService implements IDiscoveryService, ILifecycle {
   private nodeId: string;
   private address: string;
   private services: ServiceInfo[];
-  private heartbeatTimer?: NodeJS.Timeout;
+  private startup?: Promise<void>;
+  private heartbeatProbe?: PeriodicProbe;
+  private heartbeat?: Promise<void>;
+  private heartbeatRevision = 0;
+  private pendingRegistration?: string;
+  private wakeRetry?: () => void;
   private options: Required<DiscoveryOptions>;
   private subscriber?: Redis;
   private messageHandler?: (channel: string, message: string) => void;
@@ -145,15 +148,30 @@ export class DiscoveryService implements IDiscoveryService, ILifecycle {
     if (this.stopped) {
       throw Errors.conflict('Cannot start a stopped DiscoveryService');
     }
+    this.startup ??= this.startDiscovery().catch(error => {
+      this.startup = undefined;
+      throw error;
+    });
+    return this.startup;
+  }
 
+  private async startDiscovery(): Promise<void> {
     // Set up PubSub if enabled
     if (this.options.pubSubEnabled) {
       await this.setupPubSub();
     }
 
     // Start heartbeat if not in client mode
-    if (!this.options.clientMode) {
-      await this.startHeartbeat();
+    if (!this.options.clientMode && !this.stopped) {
+      await this.publishHeartbeat();
+      if (this.stopped) return;
+      this.heartbeatProbe = new PeriodicProbe({
+        intervalMs: this.options.heartbeatInterval,
+        task: () => this.publishHeartbeat(),
+        onError: error => this.logger.error({ error }, 'Heartbeat failed'),
+        unref: true,
+      });
+      this.heartbeatProbe.start();
       this.logger.info('DiscoveryService started');
     }
   }
@@ -167,16 +185,11 @@ export class DiscoveryService implements IDiscoveryService, ILifecycle {
     }
 
     this.stopped = true;
+    this.heartbeatProbe?.stop();
+    this.wakeRetry?.();
 
     this.shutdownPromise = (async () => {
       this.logger.info(`Initiating graceful shutdown for node '${this.nodeId}'`);
-
-      // Stop heartbeat timer
-      if (this.heartbeatTimer) {
-        clearInterval(this.heartbeatTimer);
-        this.heartbeatTimer = undefined;
-        this.logger.debug('Heartbeat timer stopped');
-      }
 
       // Deregister node
       try {
@@ -184,6 +197,10 @@ export class DiscoveryService implements IDiscoveryService, ILifecycle {
           await this.deregisterNode(this.nodeId);
           this.registered = false;
           this.logger.info(`Node '${this.nodeId}' deregistered successfully`);
+        } else if (this.pendingRegistration) {
+          // Queue cleanup behind the first EVAL on the same connection now.
+          // Its late reply must never delete a replacement or publish an event.
+          await this.removeNode(this.pendingRegistration);
         }
       } catch (error) {
         this.logger.error({ error }, `Error deregistering node '${this.nodeId}'`);
@@ -215,12 +232,13 @@ export class DiscoveryService implements IDiscoveryService, ILifecycle {
    * Register a node with given services
    */
   async registerNode(nodeId: string, address: string, services: ServiceInfo[]): Promise<void> {
+    if (nodeId && nodeId !== this.nodeId) this.registered = false;
     this.nodeId = nodeId || this.nodeId;
     this.address = address || this.address;
     this.services = services || this.services;
 
     if (!this.options.clientMode) {
-      await this.publishHeartbeat();
+      await this.publishHeartbeat(true);
     }
   }
 
@@ -228,6 +246,13 @@ export class DiscoveryService implements IDiscoveryService, ILifecycle {
    * Deregister a node
    */
   async deregisterNode(nodeId: string): Promise<void> {
+    await this.removeNode(nodeId);
+    if (this.options.pubSubEnabled) {
+      await this.publishEvent('NODE_DEREGISTERED', nodeId);
+    }
+  }
+
+  private async removeNode(nodeId: string): Promise<void> {
     const prefix = this.options.redisPrefix;
     const nodeKey = `${prefix}:nodes:${nodeId}`;
     const heartbeatKey = `${prefix}:heartbeat:${nodeId}`;
@@ -239,11 +264,6 @@ export class DiscoveryService implements IDiscoveryService, ILifecycle {
     pipeline.srem(nodesIndexKey, nodeId);
 
     await pipeline.exec();
-
-    // Publish deregistration event
-    if (this.options.pubSubEnabled) {
-      await this.publishEvent('NODE_DEREGISTERED', nodeId);
-    }
   }
 
   /**
@@ -406,30 +426,33 @@ export class DiscoveryService implements IDiscoveryService, ILifecycle {
     this.eventEmitter.off('discovery:event', handler);
   }
 
-  /**
-   * Start periodic heartbeat
-   */
-  private async startHeartbeat(): Promise<void> {
-    if (this.options.clientMode) {
-      this.logger.debug('Heartbeat disabled in client mode');
-      return;
+  // PeriodicProbe drops overlapping ticks. Explicit registration changes must
+  // also join an outstanding write, but need a follow-up with the latest data.
+  private publishHeartbeat(changed = false): Promise<void> {
+    if (this.stopped || this.options.clientMode) return Promise.resolve();
+    if (changed) {
+      this.heartbeatRevision++;
+      this.wakeRetry?.();
     }
-
-    // Publish initial heartbeat and wait for it
-    await this.publishHeartbeat();
-
-    // Set up periodic heartbeat
-    this.heartbeatTimer = setInterval(() => this.publishHeartbeat(), this.options.heartbeatInterval);
+    this.heartbeat ??= this.drainHeartbeats();
+    return this.heartbeat;
   }
 
-  /**
-   * Publish heartbeat to Redis
-   */
-  private async publishHeartbeat(): Promise<void> {
-    if (this.stopped || this.options.clientMode) {
-      return;
+  private async drainHeartbeats(): Promise<void> {
+    try {
+      while (!this.stopped) {
+        const revision = this.heartbeatRevision;
+        await this.writeHeartbeat(revision);
+        if (revision === this.heartbeatRevision) return;
+      }
+    } finally {
+      this.heartbeat = undefined;
+      this.pendingRegistration = undefined;
     }
+  }
 
+  private async writeHeartbeat(revision: number): Promise<void> {
+    const current = () => !this.stopped && revision === this.heartbeatRevision;
     const prefix = this.options.redisPrefix;
     const nodeKey = `${prefix}:nodes:${this.nodeId}`;
     const heartbeatKey = `${prefix}:heartbeat:${this.nodeId}`;
@@ -439,9 +462,10 @@ export class DiscoveryService implements IDiscoveryService, ILifecycle {
     const maxRetries = this.options.maxRetries;
     let lastError: Error | undefined;
 
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    for (let attempt = 1; attempt <= maxRetries && current(); attempt++) {
       try {
-        // Execute Lua script atomically
+        // The command may already have taken effect before the reply arrives.
+        if (!this.registered) this.pendingRegistration = this.nodeId;
         await this.redis.eval(
           REGISTER_HEARTBEAT_SCRIPT,
           3,
@@ -456,7 +480,9 @@ export class DiscoveryService implements IDiscoveryService, ILifecycle {
           this.options.heartbeatTTL.toString()
         );
 
-        // Determine event type
+        // An old acknowledgement cannot register a replacement node or
+        // announce newer services which this write did not contain.
+        if (!current()) return;
         const eventType = this.registered ? 'NODE_UPDATED' : 'NODE_REGISTERED';
 
         // Update registration status
@@ -476,18 +502,25 @@ export class DiscoveryService implements IDiscoveryService, ILifecycle {
 
         return;
       } catch (error) {
+        if (!current()) return;
         lastError = error as Error;
         this.logger.warn({ error, attempt }, 'Heartbeat attempt failed');
 
         if (attempt < maxRetries) {
-          // Exponential backoff
-          await new Promise((resolve) => setTimeout(resolve, this.options.retryDelay * Math.pow(2, attempt - 1)));
+          await new Promise<void>(resolve => {
+            const timer = setTimeout(resolve, this.options.retryDelay * Math.pow(2, attempt - 1));
+            this.wakeRetry = () => {
+              clearTimeout(timer);
+              resolve();
+            };
+          });
+          this.wakeRetry = undefined;
         }
       }
     }
 
     // All retries failed
-    this.logger.error({ error: lastError }, `All ${maxRetries} heartbeat attempts failed`);
+    if (current()) this.logger.error({ error: lastError }, `All ${maxRetries} heartbeat attempts failed`);
   }
 
   /**
@@ -516,6 +549,7 @@ export class DiscoveryService implements IDiscoveryService, ILifecycle {
 
     // Subscribe to discovery channel
     await this.subscriber.subscribe(this.options.pubSubChannel);
+    if (this.stopped) return;
 
     // Store message handler reference for proper cleanup
     this.messageHandler = (channel: string, message: string) => {
@@ -758,8 +792,8 @@ export class DiscoveryService implements IDiscoveryService, ILifecycle {
       this.services.push(service);
 
       // Trigger immediate heartbeat to update Redis
-      if (this.registered && !this.options.clientMode) {
-        await this.publishHeartbeat();
+      if (this.registered || this.heartbeat) {
+        await this.publishHeartbeat(true);
       }
     }
   }
@@ -771,8 +805,8 @@ export class DiscoveryService implements IDiscoveryService, ILifecycle {
     this.services = this.services.filter((s) => s.name !== serviceName);
 
     // Trigger immediate heartbeat to update Redis
-    if (this.registered && !this.options.clientMode) {
-      await this.publishHeartbeat();
+    if (this.registered || this.heartbeat) {
+      await this.publishHeartbeat(true);
     }
   }
 
@@ -783,8 +817,8 @@ export class DiscoveryService implements IDiscoveryService, ILifecycle {
     this.services = [...services];
 
     // Trigger immediate heartbeat to update Redis
-    if (this.registered && !this.options.clientMode) {
-      await this.publishHeartbeat();
+    if (this.registered || this.heartbeat) {
+      await this.publishHeartbeat(true);
     }
   }
 
@@ -795,8 +829,8 @@ export class DiscoveryService implements IDiscoveryService, ILifecycle {
     this.address = address;
 
     // Trigger immediate heartbeat to update Redis
-    if (this.registered && !this.options.clientMode) {
-      await this.publishHeartbeat();
+    if (this.registered || this.heartbeat) {
+      await this.publishHeartbeat(true);
     }
   }
 

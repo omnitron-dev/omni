@@ -11,7 +11,7 @@ import { command } from '../commands/update.js';
 import { within } from '@xec-sh/core';
 import { readCommandResult } from '../../apps/omnitron/src/shared/command-result.ts';
 import { normalizeIngressApplication, normalizeIngressSettings } from '../../apps/omnitron/src/infrastructure/host-ingress-config.ts';
-import { holdIngress, planIngressHold, restoreIngress } from './ingress-maintenance.js';
+import { holdIngress, planIngressHold, planRehold, restoreIngress } from './ingress-maintenance.js';
 import { deployOwner, ownerReleaseApproval } from './owner-deploy.js';
 
 const hash = data => createHash('sha256').update(JSON.stringify(data)).digest('hex');
@@ -77,7 +77,7 @@ function fixture({ wrapperJournal = false } = {}) {
       assert.ok(['apply', 'restore'].includes(operation));
       if (!wrapperJournal) assert.deepEqual(intents.get(operation),
         { schema: 1, kind: 'ingress-maintenance', review: f.plan.review, operation });
-      if (restore) assert.deepEqual(request, { owner, fromGeneration: before,
+      if (restore) assert.deepEqual(request, { owner, fromGeneration: generation(state.sequence - 1, original),
         expectedGeneration: current, expectedOwnerRevision: hash(state.apps[0]) });
       state.apps = structuredClone(apps);
       const nextGeneration = generation(++state.sequence, apps);
@@ -570,7 +570,8 @@ test('an unconfirmed public response can be rechecked without deploying or reope
   const d = await deployment(t);
   const { external } = d.adapter;
   d.adapter.external = async () => false;
-  await assert.rejects(d.run(), /Public owner acceptance is unconfirmed/);
+  await assert.rejects(d.run(), error => /Public owner acceptance is unconfirmed/.test(error.message) &&
+    error.ingress.state === 'open' && error.ingress.generation === generation(9, d.f.original));
   assert.equal((await d.run(true)).state, 'pending');
   d.adapter.external = external;
   assert.equal((await d.run()).state, 'accepted');
@@ -726,5 +727,117 @@ test('a nonzero candidate exit only permits return on independent confirmation',
       assert.deepEqual(d.sent.map(x => x.operation), ['candidate']);
       assert.deepEqual(d.f.effects(), ['apply']);
     }
+  }
+});
+
+test('rehold uses a fresh CAS and journal on precisely the restored routes, even after a lost reply', async () => {
+  const f = await fixture({ wrapperJournal: true }).prepare();
+  await holdIngress(f);
+  await restoreIngress(f);
+  const plan = await planRehold(f);
+  assert.equal(plan.expectedGeneration, f.plan.restoredGeneration);
+  assert.equal(plan.expectedOwnerRevision, f.plan.expectedOwnerRevision);
+  assert.equal(plan.holdOwnerRevision, f.plan.holdOwnerRevision);
+  assert.equal(plan.fence, f.plan.fence);
+  assert.notEqual(plan.review, f.plan.review);
+  assert.deepEqual(f.effects(), ['apply', 'restore']);
+  await assert.rejects(holdIngress({ ...f, plan }));
+  const next = fixture();
+  const invoke = async (operation, request) => {
+    const value = await f.invoke(operation, request);
+    if (operation === 'apply') throw lost();
+    return value;
+  };
+  const scoped = { plan, invoke, claim: next.claim, probe: f.probe };
+  const result = await holdIngress(scoped);
+  assert.equal(result.generation, plan.holdGeneration);
+  assert.deepEqual(await holdIngress(scoped), result);
+  assert.equal(next.intents.get('apply').review, plan.review);
+  assert.equal(f.intents.get('apply').review, f.plan.review);
+  assert.deepEqual(f.effects(), ['apply', 'restore', 'apply']);
+  assert.deepEqual(f.state.apps[1], f.original[1]);
+});
+
+test('rehold rejects another generation, owner revision, takeover or maintenance revision before validation', async () => {
+  const f = await fixture().prepare();
+  await holdIngress(f);
+  await assert.rejects(planRehold(f), /does not prove/);
+  await restoreIngress(f);
+  const body = { ...f.plan };
+  delete body.review;
+  const calls = f.calls.length;
+  for (const change of [{ expectedOwnerRevision: hash('different owner') }, { holdOwnerRevision: hash('other routes') }]) {
+    const changed = { ...body, ...change };
+    await assert.rejects(planRehold({ invoke: f.invoke, plan: { ...changed, review: hash(changed) } }),
+      /does not prove|routes changed/);
+  }
+  const invoke = async op => ({ ...await f.invoke(op), takeover: { generation: 'another' } });
+  await assert.rejects(planRehold({ invoke, plan: f.plan }), /does not prove/);
+  f.state.sequence++;
+  await assert.rejects(planRehold(f), /does not prove/);
+  assert.deepEqual(f.calls.slice(calls), ['status', 'status', 'status', 'status']);
+});
+
+async function publicRejection(t, fault) {
+  const d = await qualifiedDeployment(t);
+  const { dispatch, observe, ready, invoke } = d.adapter;
+  const proofs = new Map();
+  d.adapter.invoke = async (operation, data) => {
+    const reply = await invoke(operation, data);
+    if (fault === 'lost' && d.f.state.sequence === 10 && operation === 'apply') throw lost();
+    return reply;
+  };
+  d.adapter.dispatch = async intent => {
+    if (intent.operation === 'candidate') return dispatch(intent);
+    d.sent.push(intent);
+    if (fault === 'lost') throw lost();
+  };
+  d.adapter.observe = async intent => {
+    if (intent.operation === 'candidate') return observe(intent);
+    assert.deepEqual(intent, d.sent[1]);
+    return { ...intent, phase: 'accepted', evidence: hash('new recovery success') };
+  };
+  d.adapter.ready = async receipt => receipt.operation === 'candidate'
+    ? ready(receipt) : receipt.evidence === hash('new recovery success');
+  d.adapter.external = async outcome => {
+    if (outcome.operation === 'recovery' && fault !== 'both') return true;
+    const proof = { ...outcome, acceptedEvidence: outcome.evidence, evidence: hash(outcome.operation + ' public failed'),
+      phase: 'failed', observedGeneration: generation(d.f.state.sequence, d.f.original),
+      ownerRevision: d.policy.expectedOwnerRevision,
+      ...(outcome.operation === 'candidate' && { returnReview: d.policy.recovery }) };
+    proofs.set(outcome.operation, structuredClone(proof));
+    if (fault === 'wrong-generation') proof.observedGeneration = d.policy.expectedGeneration;
+    return proof;
+  };
+  let readings = 0;
+  d.adapter.observeFailure = async proof => {
+    if (fault === 'stale' && ++readings === 2) return null;
+    return proofs.get(proof.operation);
+  };
+  return d;
+}
+
+test('a proven public failure holds the restored route before exactly one compatible return', async t => {
+  for (const fault of ['lost', 'both']) {
+    const d = await publicRejection(t, fault);
+    for (let run = 0; run < 2; run++) {
+      await assert.rejects(d.run(), error => fault === 'both'
+        ? error.ingress?.state === 'held' && /Public recovery failed/.test(error.message)
+        : error.ingress?.state === 'open' && /rollback confirmed/.test(error.message));
+      assert.deepEqual(d.f.effects(), ['apply', 'restore', 'apply', 'restore', ...(fault === 'both' ? ['apply'] : [])]);
+      assert.deepEqual(d.sent.map(x => x.operation), ['candidate', 'recovery']);
+      assert.notEqual(d.sent[0].ingress, d.sent[1].ingress);
+      assert.equal(d.sent[1].failure, hash('candidate public failed'));
+      assert.deepEqual(d.f.state.apps[1], d.f.original[1]);
+    }
+  }
+});
+
+test('a stale public failure or a different restored generation cannot cause a second hold', async t => {
+  for (const fault of ['stale', 'wrong-generation']) {
+    const d = await publicRejection(t, fault);
+    await assert.rejects(d.run(), /not independently confirmed/);
+    assert.deepEqual(d.f.effects(), ['apply', 'restore']);
+    assert.deepEqual(d.sent.map(x => x.operation), ['candidate']);
   }
 });

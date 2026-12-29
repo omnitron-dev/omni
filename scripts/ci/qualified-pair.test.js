@@ -28,7 +28,7 @@ async function fixture(t, edit = {}) {
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const storeRoot = join(root, 'store'), marker = join(root, 'executed');
   const recipient = { nodeId: randomUUID(), project: 'suite', stack: 'live', ownerSha256: hash('owner'), target };
-  const producer = issue('producer-v1', 'a', ['build', 'test', 'test:native']);
+  const producer = issue(edit.producerId ?? 'producer-v1', 'a', ['build', 'test', 'test:native']);
   const apps = [{ app: 'worker', producerApp: 'processor' }, { app: 'assets', producerApp: 'site' }];
   const files = (id, app) => join(storeRoot, id, 'artifacts', app + '-1.tar.gz');
   await fs.mkdir(join(storeRoot, producer.id, 'artifacts'), { recursive: true });
@@ -73,8 +73,52 @@ async function fixture(t, edit = {}) {
     const { pin } = await save(c);
     return { storeRoot, sdk, producer: original.pin, consumer: pin, apps, recipient };
   };
-  return { plan: await consumer(), observed: structuredClone(recipient), consumer, marker, files };
+  return { plan: await consumer(edit.consumerId), observed: structuredClone(recipient), consumer, marker, files };
 }
+
+const prior = 'src/database/migrations/059_history.migration.ts', latest = 'migrations/060_view.sql';
+const approved = { [prior]: hash('original source'), [latest]: hash('latest source') };
+
+async function migrationPairs(t, first, second, directory = 'processor') {
+  const consumer = c => { c.migrations = Object.fromEntries(Object.entries(approved).map(([file, sum]) => ['processor/' + file, sum])); };
+  const { plan, observed } = await fixture(t, { consumer, producer: p => { p.artifacts[0].packageSource.migrations = first; } });
+  const { plan: rollback } = await fixture(t, { consumer, producerId: 'return-source', consumerId: 'return-target',
+    producer: p => Object.assign(p.artifacts[0].packageSource, { directory, migrations: second }) });
+  for (const { id } of [rollback.producer, rollback.consumer])
+    await fs.cp(join(rollback.storeRoot, id), join(plan.storeRoot, id), { recursive: true });
+  return { plans: [plan, { ...rollback, storeRoot: plan.storeRoot, recipient: observed }], observed };
+}
+
+test('two independent producers require the full externally approved migration filenames and exact Git digests', async t => {
+  const { plans, observed } = await migrationPairs(t, approved, approved);
+  for (const other of [undefined, null, [], {}, { [latest]: approved[latest] },
+    { ...approved, [prior]: hash('different') }, { ...approved, 'migrations/061.sql': hash('extra') }]) {
+    for (const plan of plans) {
+      if (other !== undefined) plan.apps[0].migrations = other;
+    }
+    await assert.rejects(verifyQualifiedPairs(plans, observed), /approved history/);
+  }
+  for (const plan of plans) plan.apps[0].migrations = { [latest]: approved[latest], [prior]: approved[prior] };
+  const evidence = await verifyQualifiedPairs(plans, observed);
+  for (const pair of evidence.pairs) assert.deepEqual(pair.artifacts[0].migrations, approved);
+});
+
+test('an identical omission on both sides cannot use the consumer workspace as migration history', async t => {
+  for (const missing of [{ [latest]: approved[latest] }, {}]) {
+    const { plans, observed } = await migrationPairs(t, missing, missing);
+    for (const plan of plans) plan.apps[0].migrations = approved;
+    await assert.rejects(verifyQualifiedPairs(plans, observed), /approved history/);
+  }
+});
+
+test('individually matching histories must agree across pairs on both package owner and files', async t => {
+  for (const [files, directory] of [[{ [latest]: approved[latest] }, 'processor'], [approved, 'different-package'], [{}, 'processor']]) {
+    const { plans, observed } = await migrationPairs(t, approved, files, directory);
+    plans[0].apps[0].migrations = approved;
+    plans[1].apps[0].migrations = files;
+    await assert.rejects(verifyQualifiedPairs(plans, observed), /different migration owners/);
+  }
+});
 
 test('reads both sealed archives and the imported static payload without writes or evaluation', async t => {
   const { plan, observed, marker } = await fixture(t);

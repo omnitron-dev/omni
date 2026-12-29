@@ -208,6 +208,13 @@ inputs in the approving system and retain the approval independently.
 Reversing the pairs invalidates it. Artifact verification confers no
 permission to activate a release.
 
+For applications with file migrations, supply `apps[].migrations` in
+each pair. Map every package-relative path to the SHA-256 of its exact
+Git bytes from a separately approved history. Both directions must match
+that history. Deriving the reference from either candidate can miss a
+shared omission. A script migration also requires the project to verify
+its executable registry and the database ledger in preflight.
+
 | Adapter operation | Required evidence |
 | --- | --- |
 | `authority`, `recipient` | Independently verify request, registered owner, node and approval. Store-backed requests also require `qualified: true` and a freshly observed recipient, including the stable owner hash and Linux runtime target. |
@@ -215,6 +222,19 @@ permission to activate a release.
 | `invoke`, `probe` | Use the native host ingress status, validate, apply and restore operations. Probe every domain over authenticated HTTPS without redirects. Expect 503, Retry-After 60 and Cache-Control no-store only for the held application. |
 | `dispatch`, `observe` | Record one intent per direction. Obtain the exact intent, phase and evidence digest independently from the owner. Only a confirmed candidate failure with a matching `returnReview` permits a return. Bind that failure digest to the return. |
 | `ready`, `external` | Confirm application, schema, data, permissions and static assets privately before restoring the route. Verify public service afterwards and recheck the observed ingress generation and owner revision. |
+
+`external` returns true for acceptance. A false or interrupted observation
+allows bounded reads. A definitive external failure instead returns the
+accepted operation receipt with phase `failed`, a new evidence digest, the
+previous digest as `acceptedEvidence`, `observedGeneration`, `ownerRevision`
+and, for a candidate, its `returnReview`. Independently confirm this via
+`observeFailure(proof, signal)`. Xec then validates the restored revision,
+its neighbours and the exact generation, records a fresh maintenance
+intent and verifies the 503 again before a single compatible return.
+If the return itself has a proven public failure, the affected route
+stays in maintenance. An inconclusive public observation leaves the
+existing route unchanged. Read the reported ingress state and generation
+before interpreting a nonzero exit.
 
 The journal survives lost replies. An uncertain start permits observations
 of the original request only. A verified rollback reopens the route and

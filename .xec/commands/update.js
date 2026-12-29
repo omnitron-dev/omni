@@ -378,7 +378,10 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
       if (input?.kind === 'platform') return runUpdate('deploy', file, { dryRun }, options);
       if (input?.kind === 'owner') {
         const { deployOwner } = await import('../host-update/owner-deploy.js');
-        const outcome = await deployOwner(file, { dryRun }, options.ownerAdapter);
+        const outcome = await deployOwner(file, { dryRun }, options.ownerAdapter).catch(error => {
+          if (error?.ingress) console.error(JSON.stringify({ state: 'failed', ingress: error.ingress }));
+          throw error;
+        });
         console.log(JSON.stringify(outcome));
         return outcome;
       }

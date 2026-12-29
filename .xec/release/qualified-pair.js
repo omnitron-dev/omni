@@ -55,7 +55,8 @@ function validate(input, observed, api) {
   validatePin(consumer, api);
   if (producer.id === consumer.id || producer.manifestSha256 === consumer.manifestSha256 ||
       !Array.isArray(apps) || !apps.length || apps.length > 256 ||
-      apps.some(item => !fields(item, ['app', 'producerApp']) || !api.isReleaseId(item.app) || !api.isReleaseId(item.producerApp)) ||
+      apps.some(item => !fields(item, ['app', 'producerApp', ...(item?.migrations === undefined ? [] : ['migrations'])]) ||
+        !api.isReleaseId(item.app) || !api.isReleaseId(item.producerApp)) ||
       new Set(apps.map(item => item.app)).size !== apps.length)
     throw Error('Expected a distinct producer, consumer and complete application mapping');
   if (!fields(recipient, ['nodeId', 'project', 'stack', 'ownerSha256', 'target']) ||
@@ -185,20 +186,32 @@ async function readIssue(pin, input, api, watch, producer, signal) {
   return loaded;
 }
 
-function pairEvidence(input, producer, consumer, api) {
+function pairEvidence(input, producer, consumer, api, history) {
   const records = consumer.manifest.imports;
   if (records?.length !== 1 || records[0].sha256 !== producer.manifestSha256 ||
       hash(records[0].manifestJson) !== producer.manifestSha256 || consumer.files.length !== input.apps.length)
     throw Error('Expected exactly one matching embedded producer and the full consumer inventory');
-  const required = new Map(input.apps.map(item => [item.app, item.producerApp]));
+  const required = new Map(input.apps.map(item => [item.app, item]));
   const artifacts = api.releaseArtifactOrigins(consumer.manifest, consumer.manifestSha256).map(source => {
     const { app, artifact, chain, origin } = source;
-    const original = producer.manifest.artifacts.find(item => item.app === required.get(app));
+    const expected = required.get(app);
+    const original = producer.manifest.artifacts.find(item => item.app === expected?.producerApp);
     const destination = consumer.files.find(item => item.app === app);
     if (chain.length !== 1 || chain[0].release !== producer.id || chain[0].manifestSha256 !== producer.manifestSha256 ||
         !original || !equal(artifact, original) || destination.sha256 !== original.sha256 || destination.bytes !== original.bytes)
       throw Error('Application differs from its directly qualified producer');
-    return { app, producerApp: original.app, version: destination.version, origin };
+    // Independent approval covers exact package-relative Git filenames and
+    // their source SHA-256, never a consumer workspace or a database checksum.
+    // Two otherwise valid releases can both omit the same historical file.
+    const { directory, migrations } = original.packageSource;
+    const paths = Object.keys(migrations);
+    if (!equal(expected.migrations === undefined ? {} : expected.migrations, migrations) ||
+        paths.some(path => !/(?:^|\/)migrations\/[^/]+\.(?:ts|mts|js|mjs|sql)$/.test(path) ||
+          /\p{Cc}/u.test(path) || path.split('/').some(part => part.toLowerCase() === '.git')))
+      throw Error('File migrations differ from the approved history for ' + app);
+    if (paths.length) history.set(app, { repo: producer.manifest.project.repo, directory, migrations });
+    return { app, producerApp: original.app, version: destination.version, origin,
+      ...(expected.migrations !== undefined && { migrations }) };
   });
   return { producer: input.producer, consumer: input.consumer, artifacts };
 }
@@ -231,12 +244,16 @@ export async function verifyQualifiedPairs(inputs, observedRecipient, { signal }
     observedFiles.set(file, { stamp, directory });
     return stamp;
   };
+  let baseline;
   await watch(plans[0].storeRoot, true);
   for (const input of plans) {
     if (!producers.has(input.producer.id))
       producers.set(input.producer.id, await readIssue(input.producer, input, api, watch, true, signal));
     const consumer = await readIssue(input.consumer, input, api, watch, false, signal);
-    pairs.push(pairEvidence(input, producers.get(input.producer.id), consumer, api));
+    const history = new Map();
+    pairs.push(pairEvidence(input, producers.get(input.producer.id), consumer, api, history));
+    if (baseline && !equal(history, baseline)) throw Error('Qualified pairs have different migration owners or histories');
+    baseline ??= history;
   }
   for (const [file, { directory }] of observedFiles) await watch(file, directory);
   signal?.throwIfAborted();

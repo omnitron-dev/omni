@@ -85,11 +85,27 @@ export async function planIngressHold({ invoke, owner, expectedGeneration, expec
   const s = await observe(invoke, selected);
   if (s.generation !== expectedGeneration || s.ownerRevision !== expectedOwnerRevision)
     throw Error('The approved ingress generation or owner revision changed');
+  return validateHold(invoke, s);
+}
+
+// Only after the owner proved a public failure for the accepted release.
+// The caller verifies the original claims and saves the new plan under a
+// separate journal scope before using holdIngress and restoreIngress again.
+export async function planRehold({ invoke, plan: input }) {
+  const prior = checked(input);
+  const s = await observe(invoke, prior.owner);
+  confirm(s, prior, false);
+  if (hash(s.held) !== prior.holdOwnerRevision) throw Error('The reviewed maintenance routes changed');
+  return validateHold(invoke, s);
+}
+
+async function validateHold(invoke, s) {
+  const expectedGeneration = s.generation;
   const plan = review(s);
   const result = await invoke('validate', { ...manifest(s.held), expectedGeneration,
     preparedOwnerRevision: plan.holdOwnerRevision });
   if (!same(result, { valid: true, generation: expectedGeneration, candidateGeneration: plan.holdGeneration,
-    owner: selected, reservedPorts: s.app.reservedPorts, domains: s.app.routes.flatMap(route => route.domains),
+    owner: s.app.owner, reservedPorts: s.app.reservedPorts, domains: s.app.routes.flatMap(route => route.domains),
     nativeConfigValidated: true, ownerRevision: plan.holdOwnerRevision }))
     throw Error('Native ingress validation does not confirm the exact maintenance plan');
   return plan;

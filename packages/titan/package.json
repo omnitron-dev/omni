@@ -118,7 +118,7 @@
     "test": "vitest run",
     "test:node": "vitest run",
     "test:bun": "bun test test/runtime/bun-all.test.ts",
-    "test:deno": "deno test --no-check --allow-read --allow-write --allow-env --allow-sys --allow-net --unstable-sloppy-imports test/runtime/deno-all.test.ts",
+    "test:deno": "deno task test",
     "test:all": "npm run test:node && npm run test:bun && npm run test:deno",
     "test:coverage": "vitest run --coverage",
     "clean": "rm -rf dist",

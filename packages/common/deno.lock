@@ -1,6 +1,7 @@
 {
   "version": "5",
   "remote": {
+    "https://deno.land/std@0.208.0/async/delay.ts": "a6142eb44cdd856b645086af2b811b1fcce08ec06bb7d50969e6a872ee9b8659",
     "https://deno.land/std@0.208.0/data_structures/_binary_search_node.ts": "8d99dd95901d73a0edbe105826ef7ce0e1111ce184d2d0410dbfda172c9ebf35",
     "https://deno.land/std@0.208.0/data_structures/_red_black_node.ts": "040cdc47e2aee8c92ef3c0bb5526f25e2b6cbfef6ae86f159fe077e70722f0ca",
     "https://deno.land/std@0.208.0/data_structures/binary_search_tree.ts": "4e802f02125c45e17cd71ae1a2a9dedff8d3a31df0585a9d7ce1fbcf46960c20",
@@ -21,10 +22,11 @@
   "workspace": {
     "packageJson": {
       "dependencies": [
-        "npm:@types/bun@latest",
-        "npm:@types/node@25.6.0",
-        "npm:typescript@^7.0.2",
-        "npm:vitest@5"
+        "npm:@types/bun@1.5.0",
+        "npm:@types/node@26.6.12",
+        "npm:@typescript/typescript6@^6.0.2",
+        "npm:typescript@^7.1.2",
+        "npm:vitest@^5.1.2"
       ]
     }
   }

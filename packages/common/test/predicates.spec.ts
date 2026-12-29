@@ -215,8 +215,9 @@ describe('predicates', () => {
       })(1, 2, 3);
 
       // DOM-like objects (if available)
-      if (typeof document !== 'undefined') {
-        expect(isPlainObject(document.createElement('div'))).toBe(false);
+      const dom: unknown = Reflect.get(globalThis, 'document');
+      if (dom && typeof dom === 'object' && 'createElement' in dom && typeof dom.createElement === 'function') {
+        expect(isPlainObject(dom.createElement('div'))).toBe(false);
       }
 
       // String and Number wrapper objects

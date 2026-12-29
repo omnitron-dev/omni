@@ -356,29 +356,27 @@ describe('Precision Constants', () => {
 // ============================================================================
 
 describe('Edge Cases', () => {
-  it('refuses an absent amount rather than reading it as zero', () => {
+  for (const absent of ['', '  ', null, undefined]) {
     // A missing amount is not an amount of zero. The old behaviour turned a
     // failed lookup, an absent column or a dropped field into a free
     // transfer, silently — `addDecimals('', '5')` was `'5.000000000000'`
     // and nothing anywhere said which operand had gone missing.
-    for (const absent of ['', '  ', null, undefined]) {
-      expect(() => addDecimals(absent as unknown as string, '5'), String(absent)).toThrow(
-        /Not a decimal/
-      );
-    }
-  });
+    it(`refuses an absent amount (${JSON.stringify(absent)}) instead of reading it as zero`, () => {
+      expect(() => addDecimals(absent as unknown as string, '5')).toThrow(/Not a decimal/);
+    });
+  }
 
-  it('refuses a string that is not a decimal, however BigInt would read it', () => {
+  for (const junk of ['0x10', '0b101', '0o17', '1e5', '1.2.3', '+1.5', '.5', '5.', 'abc']) {
     // `BigInt` accepts hex, octal and binary literals, and the padded digits
     // made '0x10' one of them: `addDecimals('0x10', '0')` used to return
     // '4503.599627370496'. A sixteen-character string that is not a number,
     // read as four and a half thousand coins.
-    for (const junk of ['0x10', '0b101', '0o17', '1e5', '1.2.3', '+1.5', '.5', '5.', 'abc']) {
-      expect(() => addDecimals(junk, '0'), junk).toThrow(/Not a decimal/);
+    it(`refuses the non-decimal string "${junk}"`, () => {
+      expect(() => addDecimals(junk, '0')).toThrow(/Not a decimal/);
       // The validator always said so; the parser is what did not ask it.
-      expect(isValidDecimal(junk), junk).toBe(false);
-    }
-  });
+      expect(isValidDecimal(junk)).toBe(false);
+    });
+  }
 
   it('handles string with extra whitespace', () => {
     expect(addDecimals(' 10.5 ', ' 20.5 ')).toBe('31.000000000000');
@@ -437,20 +435,18 @@ describe('round / floor / ceil below zero', () => {
     expect(ceilDecimal('1.1', 0)).toBe('2.000000000000');
   });
 
-  it('agrees with Math for every tenth across zero', () => {
-    // A property, because three hand-picked negatives is how the originals
-    // passed: they were all positive.
-    // `+ 0` on both sides: this library never emits a negative zero (pinned
-    // below), and `Math.ceil(-0.9)` is `-0`, which `Object.is` separates.
-    for (let tenths = -30; tenths <= 30; tenths += 1) {
-      const value = (tenths / 10).toFixed(1);
-      expect(Number(roundDecimal(value, 0)) + 0, `round ${value}`).toBe(
+  for (let tenths = -30; tenths <= 30; tenths += 1) {
+    const value = (tenths / 10).toFixed(1);
+    it(`agrees with Math for rounding ${value}`, () => {
+      // `+ 0` on both sides: this library never emits a negative zero (pinned
+      // below), and `Math.ceil(-0.9)` is `-0`, which `Object.is` separates.
+      expect(Number(roundDecimal(value, 0)) + 0).toBe(
         Math.sign(tenths) * Math.round(Math.abs(tenths) / 10) + 0
       );
-      expect(Number(floorDecimal(value, 0)) + 0, `floor ${value}`).toBe(Math.floor(tenths / 10) + 0);
-      expect(Number(ceilDecimal(value, 0)) + 0, `ceil ${value}`).toBe(Math.ceil(tenths / 10) + 0);
-    }
-  });
+      expect(Number(floorDecimal(value, 0)) + 0).toBe(Math.floor(tenths / 10) + 0);
+      expect(Number(ceilDecimal(value, 0)) + 0).toBe(Math.ceil(tenths / 10) + 0);
+    });
+  }
 
   it('does not throw when asked for more places than the value carries', () => {
     // `10n ** BigInt(negative)` is a RangeError about exponents, which is not
@@ -555,11 +551,11 @@ describe('precision must be a whole count of digits', () => {
     expect(() => formatDecimal('1', Number.NaN)).toThrow(/non-negative integer/);
   });
 
-  it('refuses a fractional or negative scale', () => {
-    for (const bad of [1.5, -1, Number.POSITIVE_INFINITY]) {
-      expect(() => addDecimals('1', '1', bad), String(bad)).toThrow(/non-negative integer/);
-    }
-  });
+  for (const bad of [1.5, -1, Number.POSITIVE_INFINITY]) {
+    it(`refuses the invalid scale ${bad}`, () => {
+      expect(() => addDecimals('1', '1', bad)).toThrow(/non-negative integer/);
+    });
+  }
 
   it('still accepts every scale a coin actually has', () => {
     expect(addDecimals('1', '1', 0)).toBe('2');

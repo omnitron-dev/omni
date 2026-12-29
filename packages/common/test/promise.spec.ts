@@ -58,7 +58,7 @@ describe('delay', () => {
     // exit code with no failing test attached to it.
     const pending = delay(1);
     expect(pending).toBeInstanceOf(Promise);
-    await pending;
+    expect(await pending).toBeUndefined();
   });
 
   it('should be delayed', async () => {
@@ -479,17 +479,19 @@ describe('finally', () => {
 });
 
 describe('retry', () => {
-  it.each(['sync', 'async'])('propagates a report failure without repeating a successful %s operation', async (mode) => {
-    const failure = new Error('report failed');
-    const write = vi.fn(() => mode === 'async' ? Promise.resolve('written') : 'written');
-    const report = vi.fn((message: string) => {
-      if (message.startsWith('Success')) throw failure;
-    });
+  for (const mode of ['sync', 'async']) {
+    it(`propagates a report failure without repeating a successful ${mode} operation`, async () => {
+      const failure = new Error('report failed');
+      const write = vi.fn(() => mode === 'async' ? Promise.resolve('written') : 'written');
+      const report = vi.fn((message: string) => {
+        if (message.startsWith('Success')) throw failure;
+      });
 
-    await expect(retry(write, { name: 'save', max: 3, backoffBase: 0, report })).rejects.toBe(failure);
-    expect(write).toHaveBeenCalledTimes(1);
-    expect(report.mock.calls.map(([message]) => message)).toEqual(['Attempt save #1', 'Success save #1']);
-  });
+      await expect(retry(write, { name: 'save', max: 3, backoffBase: 0, report })).rejects.toBe(failure);
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(report.mock.calls.map(([message]) => message)).toEqual(['Attempt save #1', 'Success save #1']);
+    });
+  }
 
   it('should handle synchronous functions', async () => {
     let count = 0;

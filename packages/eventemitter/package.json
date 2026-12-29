@@ -14,9 +14,10 @@
     "build": "../../scripts/build-package.sh -p ./tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.typecheck.json",
     "test": "vitest run",
+    "test:node": "vitest run",
     "test:bun": "bun test test/runtime/bun-all.test.ts",
-    "test:deno": "deno test --allow-read --allow-write --allow-env test/runtime/deno.test.ts",
-    "test:all": "./scripts/test-all-runtimes.sh"
+    "test:deno": "deno task test",
+    "test:all": "npm run test:node && npm run test:bun && npm run test:deno"
   },
   "devDependencies": {
     "@types/node": "26.6.12",

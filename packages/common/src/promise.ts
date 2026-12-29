@@ -42,23 +42,22 @@ export const defer = <T = any>(): Required<Deferred<T>> => {
   return { promise, resolve, reject };
 };
 
-/**
- * Returns a promise that will be resolved after given milliseconds
- *
- * @template T
- * @param {number} ms delay in milliseconds
- * @param {T} [value] resolving value
- * @param {object} [options] Additional options
- * @param {boolean} [options.unref] Whether to allow the process to exit if only the timeout remains
- * @returns {Promise<T>} A promise that resolves with the given value after the specified delay
- */
-export const delay = <T>(ms: number, value?: T, options?: { unref?: boolean }): Promise<T> =>
-  new Promise((resolve) => {
+interface DelayOptions {
+  /** Allow the process to exit when only this timer remains. */
+  unref?: boolean;
+}
+
+/** Resolve after the given milliseconds with the supplied value, or undefined if omitted. */
+export function delay<T>(ms: number, value: T, options?: DelayOptions): Promise<T>;
+export function delay<T = void>(ms: number, value?: T, options?: DelayOptions): Promise<T | undefined>;
+export function delay<T>(ms: number, value?: T, options?: DelayOptions): Promise<T | undefined> {
+  return new Promise((resolve) => {
     const timer = setTimeout(resolve, ms, value);
-    if (options?.unref && typeof (timer as any).unref === 'function') {
-      (timer as any).unref();
+    if (options?.unref && typeof timer === 'object' && typeof timer.unref === 'function') {
+      timer.unref();
     }
   });
+}
 
 interface TimeoutOptions {
   unref?: boolean;

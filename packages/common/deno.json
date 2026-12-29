@@ -11,7 +11,6 @@
     "vitest": "../testing/dist/runtime/deno-adapter.js"
   },
   "compilerOptions": {
-    "allowJs": true,
     "lib": ["deno.window"],
     "strict": true
   },
@@ -44,7 +43,7 @@
     "exclude": ["test/runtime/bun.test.ts", "test/runtime/node.test.ts", "test/runtime/bun-all.test.ts"]
   },
   "tasks": {
-    "test": "deno test --allow-read --allow-write --allow-env --unstable-sloppy-imports",
+    "test": "deno test --frozen --allow-read --allow-write --allow-env --unstable-sloppy-imports",
     "fmt": "deno fmt",
     "lint": "deno lint",
     "check": "deno check src/**/*.ts test/**/*.ts"

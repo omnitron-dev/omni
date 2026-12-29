@@ -1,0 +1,24 @@
+{
+  "imports": {
+    "@omnitron-dev/access/permissions": "../../../access/dist/permissions.js",
+    "@omnitron-dev/eventemitter": "../../../eventemitter/dist/index.js",
+    "@omnitron-dev/common": "../../../common/dist/index.js",
+    "@omnitron-dev/msgpack": "../../../msgpack/dist/index.js",
+    "@omnitron-dev/msgpack/smart-buffer": "../../../msgpack/dist/smart-buffer.js",
+    "@omnitron-dev/netron-protocol": "../../../netron-protocol/dist/index.js",
+    "@omnitron-dev/netron-http-core": "../../../netron-http-core/dist/index.js",
+    "buffer": "npm:buffer@6.0.3",
+    "glob": "npm:glob@15.0.20",
+    "ipaddr.js": "npm:ipaddr.js@2.5.0",
+    "long": "npm:long@5.3.2",
+    "pino": "npm:pino@10.4.0",
+    "pino-pretty": "npm:pino-pretty@13.2.0",
+    "readable-stream": "npm:readable-stream@4.8.0",
+    "reflect-metadata": "npm:reflect-metadata@0.2.2",
+    "semver": "npm:semver@7.8.6",
+    "ws": "npm:ws@8.23.4",
+    "yaml": "npm:yaml@2.9.1",
+    "zod": "npm:zod@4.6.7",
+    "events": "node:events"
+  }
+}

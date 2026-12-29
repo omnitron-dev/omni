@@ -1,16 +1,16 @@
 {
   "tasks": {
-    "test": "deno test --allow-read --allow-write --allow-env --unstable-sloppy-imports test/runtime/deno.test.ts",
-    "test:watch": "deno test --allow-read --allow-write --allow-env --unstable-sloppy-imports --watch test/runtime/deno.test.ts",
+    "test": "deno test --frozen --allow-read --allow-write --allow-env test/runtime/deno.test.ts",
+    "test:watch": "deno test --frozen --allow-read --allow-write --allow-env --watch test/runtime/deno.test.ts",
     "fmt": "deno fmt",
     "lint": "deno lint",
     "check": "deno check src/*.ts test/runtime/deno.test.ts"
   },
   "imports": {
-    "@omnitron-dev/common": "../common/src/index.ts"
+    "@omnitron-dev/common": "../common/dist/index.js"
   },
+  "unstable": ["sloppy-imports"],
   "compilerOptions": {
-    "allowJs": true,
     "lib": ["deno.window"],
     "strict": true
   },

@@ -166,6 +166,61 @@ export function assertLocalIdle(status: RuntimeUpdateStatusObservation) {
   if (execution.recovery?.status !== 'ready') throw new RuntimeObservationUnconfirmed(execution.recovery?.reason || 'The current recovery certificate is unavailable');
 }
 
+/** A periodic infrastructure sweep can invalidate a certificate on either
+ * side of a slow SDK scan. Only poll public status, never the scan or admission.
+ * The private owner inventory and process lifetimes are still required at stop. */
+export function observeShutdownStatus(plan: RuntimeUpdatePlan,
+  read: (observation: RuntimeObservation) => Promise<RuntimeUpdateStatusObservation>,
+  progress: (message: string) => void, budget = PROCESS_REVIEW_WAIT_MS, interval = 500) {
+  const { before } = plan;
+  const apps = new Map(plan.stacks.flatMap(stack => stack.apps.map(app => [app.handleKey, app] as const)));
+  const pids = new Set(before.retiredPids);
+  pids.delete(before.backendPid);
+  pids.delete(before.guardianPid);
+  let initial: unknown[] | undefined;
+  return observeRuntimeUntil(async observation => {
+    let status: RuntimeUpdateStatusObservation;
+    try { status = await read(observation); }
+    catch (error) {
+      // Only the recovery field of an otherwise complete status proves pending.
+      if (error instanceof RuntimeObservationPending)
+        throw new RuntimeObservationUnconfirmed('Cannot observe ownership before shutdown', error);
+      throw error;
+    }
+    observation.remaining();
+    const execution = status?.execution;
+    if (execution?.blockers?.backupOperations !== 0 || status.pid !== before.backendPid ||
+        execution.owner?.id !== before.ownerId || execution.owner.pid !== before.ownerPid ||
+        execution.supervision?.guardianPid !== before.guardianPid ||
+        before.processInventory && execution.epoch !== before.processInventory.epoch)
+      throw new RuntimeObservationConflict('Controller or ownership changed before shutdown');
+    if (!Array.isArray(status.apps) || status.appsTotal !== status.apps.length ||
+        new Set(status.apps.map(app => app.name)).size !== status.apps.length ||
+        status.appsOnline !== status.apps.filter(app => app.status === 'online').length)
+      throw new RuntimeObservationConflict('Incomplete application observation before shutdown');
+    const missing = new Set(apps.keys());
+    const processes = status.apps.map(({ name, generation, pid, status: state, mode, instances, restarts, processes: rows }) => {
+      const app = apps.get(name);
+      missing.delete(name);
+      if ((app ? app.status !== state || app.generation !== (generation ?? null) || app.pid !== pid : state !== 'stopped') ||
+          pid !== null && !pids.has(pid) || rows?.some(child => child.pid !== null && !pids.has(child.pid)))
+        throw new RuntimeObservationConflict('Application or worker identity changed before shutdown');
+      const children = rows?.map(child => ({
+        name: child.name, type: child.type, pid: child.pid, status: child.status,
+        instances: child.instances, declaredInstances: child.declaredInstances, restarts: child.restarts,
+      })).sort((a, b) => a.name.localeCompare(b.name));
+      return { name, generation, pid, state, mode, instances, restarts, children };
+    }).sort((a, b) => a.name.localeCompare(b.name));
+    if ([...missing].some(key => apps.get(key)!.status !== 'stopped') || initial && !isDeepStrictEqual(initial, processes))
+      throw new RuntimeObservationConflict('Application inventory changed before shutdown');
+    initial ??= processes;
+    if (execution.recovery?.status === 'pending' && !before.processInventory)
+      throw new RuntimeObservationUnconfirmed('Cannot wait for ownership without a reviewed process inventory');
+    assertLocalIdle(status);
+    return status;
+  }, budget, 'Ownership did not settle before shutdown', interval, progress);
+}
+
 type RestartProbeStatus = Pick<Awaited<ReturnType<BackendControlService['status']>>,
   'pid' | 'instanceHome' | 'retired' | 'ticketId' | 'runtimeRestartProtocol' | 'runtimeRestartAdmissionProtocol'> &
   { runtime: BackendRuntimeStatus };
@@ -492,6 +547,8 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
   });
   const observeCall = <T>(args: readonly string[], observation?: RuntimeObservation): Promise<T> =>
     call<T>(args, observation ? { timeoutMs: observation.remaining(), signal: observation.signal } : undefined);
+  const shutdownStatus = (plan: RuntimeUpdatePlan) => observeShutdownStatus(plan,
+    observation => observeCall<RuntimeUpdateStatusObservation>(['status'], observation), progress);
   const consoleState = async (observation?: RuntimeObservation, reviewPublication = false) => {
     const state = await getContainerState(consoleContainerName(home), { orThrow: true, fullId: true });
     const running = state?.status === 'running';
@@ -592,7 +649,8 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
     if (!live) return undefined;
     // The byte scan can outlast an owner or a worker. Never publish the old
     // observation as evidence for a registration or generation that moved.
-    const status = await observeCall<RuntimeUpdateStatusObservation>(['status'], observation);
+    const status = phase === 'shutdown' ? await shutdownStatus(plan)
+      : await observeCall<RuntimeUpdateStatusObservation>(['status'], observation);
     const fresh = await inventory(status, observation);
     assertRegistryInventory(phase, live, fresh);
     for (const stack of plan.stacks) if (stack.registrySdk) verifyScope(fresh, stack);
@@ -1021,9 +1079,9 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
         const infra = await coldPreview(plan.target.artifact);
         if (!isDeepStrictEqual(infra, plan.infrastructure)) throw Error('Cold-start infrastructure changed before shutdown');
       }
-      let status = await call<RuntimeUpdateStatusObservation>(['status']);
+      let status: RuntimeUpdateStatusObservation;
       if (plan?.stacks.some(stack => stack.preservationRenewal || stack.registrySdk)) {
-        assertLocalIdle(status);
+        status = await shutdownStatus(plan);
         const observed = await inventory(status);
         status = await checkRegistry(plan, 'shutdown', observed) ?? status;
         for (const prior of plan.stacks.filter(stack => stack.preservationRenewal)) {
@@ -1032,7 +1090,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
               !isDeepStrictEqual(current.runtimeScope, prior.runtimeScope) || current.path !== prior.path)
             throw Error('Saved preservation changed before shutdown for ' + projectKey(prior));
         }
-      }
+      } else status = await call<RuntimeUpdateStatusObservation>(['status']);
       if (rollbackPlan) {
         const stacks = await inventory(status);
         assertRollbackStackScope(rollbackPlan, stacks);

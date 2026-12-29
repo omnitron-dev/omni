@@ -103,6 +103,17 @@ Pooled child restart counters may be unavailable. Run the service-specific
 functional checks separately, including any checks that require external
 dependencies. Online process status alone cannot authorize business actions.
 
+## Local shutdown and infrastructure ownership
+
+An infrastructure sweep can temporarily put the owner's recovery
+certificate into `pending`. When a retained SDK or preservation review
+requires a shutdown inventory, Xec waits up to 60 seconds on each side of
+the SDK check. It reads status again only for that explicit state, with
+the same controller, owner, guardian, epoch and process identities.
+It does not repeat admission, the SDK scan or the stop. A failed read,
+conflicting work, changed process inventory or expired deadline blocks
+the transition before shutdown. Final private inventory checks still apply.
+
 ## Outstanding delivery boundaries
 
 * A crash after local intent and before dispatch cannot be distinguished

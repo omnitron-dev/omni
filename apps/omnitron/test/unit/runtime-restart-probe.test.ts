@@ -1,10 +1,11 @@
 import { setImmediate } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import { DEFAULT_ECOSYSTEM } from '../../src/config/defaults.js';
-import { admitRestartOnce, observeRestartProbe } from '../../src/daemon/runtime-update-host.js';
+import { admitRestartOnce, observeRestartProbe, observeShutdownStatus } from '../../src/daemon/runtime-update-host.js';
+import { RuntimeObservationPending, type RuntimeObservation } from '../../src/daemon/runtime-observation.js';
 import { runtimeUpdatePlanDigest } from '../../src/daemon/runtime-update.js';
 import type { BackendRuntimeStatus } from '../../src/shared/dto/backend.js';
-import type { RuntimeRestartConfiguration, RuntimeUpdatePlan } from '../../src/shared/dto/runtime-update.js';
+import type { RuntimeRestartConfiguration, RuntimeUpdatePlan, RuntimeUpdateStatusObservation } from '../../src/shared/dto/runtime-update.js';
 
 const plan: RuntimeUpdatePlan = {
   protocol: 1, instance: '/fixture', stackAdmissionProtocol: 1, backupOperations: [],
@@ -168,4 +169,129 @@ it('treats failure to read status as unconfirmed even when the error resembles a
     .rejects.toMatchObject({ code: 'RUNTIME_OBSERVATION_UNCONFIRMED' });
   expect(read).toHaveBeenCalledOnce();
   expect(probe).not.toHaveBeenCalled();
+});
+
+const shutdownPlan: RuntimeUpdatePlan = {
+  ...plan,
+  before: { ...plan.before, retiredPids: [22, 23, 31, 32, 33] },
+  stacks: [{
+    project: 'sample', stack: 'dev', runtimeScope: { project: 'sample', stack: 'dev' },
+    path: '/sample', enabled: true, status: 'running', infrastructureMode: 'preserve', infrastructureReview: null,
+    startReview: 'a'.repeat(64), selection: { kind: 'working-tree' }, savedSelection: { kind: 'working-tree' },
+    apps: [{ name: 'app', handleKey: 'sample/dev/app', generation: 'original', pid: 31,
+      health: 'healthy', status: 'online', release: null }],
+  }],
+};
+
+function publicStatus(recovery: 'ready' | 'pending' | 'unavailable' = 'ready'): RuntimeUpdateStatusObservation {
+  const { runtime, pid } = status(recovery);
+  return {
+    pid, execution: runtime, appsTotal: 1, appsOnline: 1,
+    apps: [{
+      name: 'sample/dev/app', generation: 'original', pid: 31, mode: 'bootstrap', status: 'online', instances: 1,
+      cpu: 0, memory: 0, uptime: 1, restarts: 0, port: null, critical: true,
+      processes: [{ name: 'pool', type: 'worker', status: 'online', pid: 32, instances: 2, declaredInstances: 2,
+        cpu: 0, memory: 0, uptime: 1, restarts: null }],
+    }],
+  };
+}
+
+it('waits for the same reviewed processes on both sides of a single SDK scan', async () => {
+  const fresh = publicStatus();
+  fresh.apps[0]!.uptime++;
+  fresh.apps[0]!.processes![0]!.memory++;
+  const read = vi.fn(async () => fresh)
+    .mockResolvedValueOnce(publicStatus('pending')).mockResolvedValueOnce(publicStatus())
+    .mockResolvedValueOnce(publicStatus('pending'));
+  const progress = vi.fn();
+  const ready = () => observeShutdownStatus(shutdownPlan, read, progress, 1000, 1);
+  const scan = vi.fn(async (_live: RuntimeUpdateStatusObservation) => {});
+  const service = { status: vi.fn(async () => status()), runtimeRestartPrepare: vi.fn(async () => configuration) };
+  await admitRestartOnce(shutdownPlan, runtimeUpdatePlanDigest(shutdownPlan), configuration, service, progress);
+  await scan(await ready());
+  expect(await ready()).toBe(fresh);
+  expect(read).toHaveBeenCalledTimes(4);
+  expect(scan).toHaveBeenCalledOnce();
+  expect(service.runtimeRestartPrepare).toHaveBeenCalledOnce();
+  expect(progress).toHaveBeenCalledTimes(2);
+});
+
+const drift: Array<[string, (value: RuntimeUpdateStatusObservation) => void]> = [
+  ['controller PID', value => { value.pid++; }],
+  ['owner', value => { value.execution!.owner!.id = 'replacement'; }],
+  ['owner PID', value => { value.execution!.owner!.pid++; }],
+  ['epoch', value => { value.execution!.epoch = 8; }],
+  ['guardian PID', value => { value.execution!.supervision!.guardianPid++; }],
+  ['backup', value => { value.execution!.blockers.backupOperations = 1; }],
+  ['other work', value => { value.execution!.blockers.pipelineRuns++; }],
+  ['unavailable certificate', value => { value.execution!.recovery!.status = 'unavailable'; }],
+  ['application PID', value => { value.apps[0]!.pid = 33; }],
+  ['generation', value => { value.apps[0]!.generation = 'next'; }],
+  ['missing application', value => { value.apps = []; value.appsTotal = value.appsOnline = 0; }],
+  ['foreign worker', value => { value.apps[0]!.processes![0]!.pid = 99; }],
+  ['different pool representative', value => { value.apps[0]!.processes![0]!.pid = 33; }],
+  ['pool membership', value => { value.apps[0]!.processes![0]!.instances--; }],
+];
+
+it.each(drift)('refuses %s while waiting for the shutdown certificate', async (_, change) => {
+  const changed = publicStatus('pending');
+  change(changed);
+  const read = vi.fn(async () => publicStatus())
+    .mockResolvedValueOnce(publicStatus('pending')).mockResolvedValueOnce(changed);
+  await expect(observeShutdownStatus(shutdownPlan, read, vi.fn(), 1000, 1)).rejects.toThrow();
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+it('refuses a changed generation even if the certificate just became ready', async () => {
+  const ready = publicStatus();
+  ready.apps[0]!.generation = 'next';
+  const read = vi.fn(async () => ready).mockResolvedValueOnce(publicStatus('pending'));
+  await expect(observeShutdownStatus(shutdownPlan, read, vi.fn(), 1000, 1)).rejects.toMatchObject({
+    code: 'RUNTIME_OBSERVATION_CONFLICT',
+  });
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+it('never retries a cancelled or rejected shutdown read', async () => {
+  const cancelled = new AbortController();
+  cancelled.abort();
+  for (const error of [cancelled.signal.reason, new RuntimeObservationPending('controller', 'No status', 23)]) {
+    const read = vi.fn(async () => publicStatus()).mockRejectedValueOnce(error);
+    await expect(observeShutdownStatus(shutdownPlan, read, vi.fn(), 1000, 1)).rejects.toThrow();
+    expect(read).toHaveBeenCalledOnce();
+  }
+});
+
+it('does not wait on a legacy receipt without a reviewed execution epoch', async () => {
+  const legacy = structuredClone(shutdownPlan);
+  delete legacy.before.processInventory;
+  const read = vi.fn(async () => publicStatus()).mockResolvedValueOnce(publicStatus('pending'));
+  await expect(observeShutdownStatus(legacy, read, vi.fn(), 1000, 1)).rejects.toMatchObject({
+    code: 'RUNTIME_OBSERVATION_UNCONFIRMED',
+  });
+  expect(read).toHaveBeenCalledOnce();
+});
+
+it('times out instead of advancing while the certificate remains pending', async () => {
+  const read = vi.fn(async () => publicStatus('pending'));
+  const progress = vi.fn();
+  await expect(observeShutdownStatus(shutdownPlan, read, progress, 40, 5)).rejects.toMatchObject({
+    code: 'RUNTIME_OBSERVATION_TIMEOUT', details: { lastObservation: { stage: 'controller', pid: 23 } },
+  });
+  expect(progress).toHaveBeenCalledOnce();
+});
+
+it('cancels the outstanding status read at the deadline and ignores a late ready sample', async () => {
+  const late = Promise.withResolvers<RuntimeUpdateStatusObservation>();
+  const read = vi.fn((_observation: RuntimeObservation) => late.promise).mockResolvedValueOnce(publicStatus('pending'));
+  const next = vi.fn();
+  const waiting = observeShutdownStatus(shutdownPlan, read, vi.fn(), 100, 1).then(next);
+  await expect(waiting).rejects.toMatchObject({
+    code: 'RUNTIME_OBSERVATION_TIMEOUT', details: { lastObservation: { stage: 'controller', pid: 23 } },
+  });
+  expect(read.mock.calls[1]![0].signal.aborted).toBe(true);
+  late.resolve(publicStatus());
+  await setImmediate();
+  expect(next).not.toHaveBeenCalled();
+  expect(read).toHaveBeenCalledTimes(2);
 });

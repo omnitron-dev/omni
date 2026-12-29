@@ -71,7 +71,9 @@ Each `AuthenticationClient` owns its default in-memory token storage. Pass an ex
 
 A logout or a replacement session supersedes an unfinished token refresh. An earlier HTTP 401 cannot clear the new session or request a retry with its credentials. `watchAuthScope(auth, onChange)` observes authorization changes and returns an unsubscribe function. An application that changes its active organization outside Netron must also rotate its query cache scope.
 
-On HTTP 429 and 503, a valid `Retry-After` header is exposed as `retryAfterMs` on the thrown error. The RPC body's `details.retryAfter` remains in seconds. The React query layer waits for the longer delay. The default HTTP RetryManager policy requires `idempotent: true` before retrying either status, since a handler may already have performed the operation.
+On HTTP 429 and 503, a valid `Retry-After` header is exposed as `retryAfterMs` on the thrown error (type `HttpRefusalError`). Missing or malformed headers leave `retryAfterMs` unset. The RPC body's `details.retryAfter` remains in seconds. The React query layer waits for the longer delay. The default HTTP RetryManager policy requires `idempotent: true` before retrying either status, since a handler may already have performed the operation.
+
+The client accepts gateway refusals on 429 and 503 with `success: false`, a nested error code and message, and no RPC ID or result. Titan's flat transport refusal uses `error: true` without an ID, success flag or result. An RPC response must carry the exact request ID.
 
 `invoke` accepts a local `signal` and `timeout`. The transport deadline starts before request middleware and covers discovery, retries, backoff, body consumption and response middleware. Middleware can shorten this budget. A disconnect cancels pending invocations, including those still waiting to send. They cannot resume over a replacement connection. HTTP cancellation aborts Fetch. WebSocket cancellation releases the pending call and ignores a late reply. Neither can undo work already admitted by the server.
 

@@ -53,7 +53,7 @@ export type {
 
 // Main client exports
 export { NetronClient, createClient, HttpClient, WebSocketClient } from './client/index.js';
-export type { HttpClientOptions, WebSocketClientOptions, TaskHandler } from './client/index.js';
+export type { HttpClientOptions, HttpRefusalError, WebSocketClientOptions, TaskHandler } from './client/index.js';
 
 // Multi-backend client exports
 export { MultiBackendClient, createMultiBackendClient, BackendClient, BackendPool } from './client/index.js';

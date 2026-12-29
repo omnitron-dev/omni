@@ -78,13 +78,24 @@ export interface HttpClientOptions {
  */
 type Answer = HttpResponseMessage & { httpStatus?: number; retryAfterMs?: number; preRpc401?: boolean };
 
-/** What a failed call throws. */
-type RefusalError = Error & { code?: unknown; details?: unknown; status?: number; retryAfterMs?: number };
+/** A refused HTTP invocation. Application details keep their original units. */
+export interface HttpRefusalError extends Error {
+  code?: string | number;
+  details?: unknown;
+  /** HTTP status when the response was outside the 2xx range. */
+  status?: number;
+  /** Delay in milliseconds from Retry-After on HTTP 429 or 503. */
+  retryAfterMs?: number;
+}
+
+function isRetryStatus(status: number | undefined): boolean {
+  return status === 429 || status === 503;
+}
 
 // A proxy can refuse work before Netron sees the request. Its Retry-After
 // remains independent of the application's structured error details.
 function retryWindow(response: Response): number | undefined {
-  if (response.status !== 429 && response.status !== 503) return undefined;
+  if (!isRetryStatus(response.status)) return undefined;
   return parseRetryAfterMs(response.headers?.get?.('Retry-After'));
 }
 
@@ -105,8 +116,8 @@ function retryWindow(response: Response): number | undefined {
  * application's error, a number from titan's — because callers compare it.
  * `details` and `status` come beside it, never in its place.
  */
-function refusal(answer: Answer): RefusalError {
-  const error: RefusalError = new Error(answer.error?.message || 'Method invocation failed');
+function refusal(answer: Answer): HttpRefusalError {
+  const error: HttpRefusalError = new Error(answer.error?.message || 'Method invocation failed');
   error.code = answer.error?.code;
   if (answer.error?.details !== undefined) error.details = answer.error.details;
   if (answer.httpStatus !== undefined) error.status = answer.httpStatus;
@@ -135,13 +146,22 @@ function isErrorBody(value: unknown): value is NonNullable<HttpResponseMessage['
 /** Validate the envelope, not application data: callers still own their result schema. */
 function parseAnswer(value: unknown, requestId: string, response: Response): Answer {
   const status = response.ok ? undefined : response.status;
-  // Titan's pre-RPC transport errors have no RPC id and cannot carry a result.
-  if (!response.ok && isRecord(value) && value.error === true && isErrorBody(value)) {
+  // Neither pre-RPC form can carry a result or replace an explicit id, even
+  // if the id is null or empty. Titan's flat refusal has no RPC success flag.
+  const uncorrelated = !response.ok && isRecord(value) &&
+    !('id' in value) && !('data' in value) && !('result' in value);
+  if (isRecord(value) && value.error === true) {
+    if (!uncorrelated || 'success' in value || !isErrorBody(value)) {
+      throw invalidResponse('Invalid pre-RPC transport refusal', status);
+    }
     return {
       id: requestId, success: false, error: value, httpStatus: status,
-      preRpc401: status === 401 && (value.code === 401 || value.code === '401' || value.code === 'UNAUTHORIZED') &&
-        !('id' in value) && !('success' in value) && !('data' in value),
+      preRpc401: status === 401 && (value.code === 401 || value.code === '401' || value.code === 'UNAUTHORIZED'),
     };
+  }
+  // A gateway can report overload before it has read the RPC id.
+  if (uncorrelated && isRetryStatus(status) && value.success === false && isErrorBody(value.error)) {
+    return { id: requestId, success: false, error: value.error, httpStatus: status };
   }
   if (value === undefined && !response.ok) {
     return { id: requestId, success: false, error: {

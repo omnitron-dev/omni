@@ -170,6 +170,7 @@ export function createClient(options: NetronClientOptions): NetronClient {
 // Re-export client classes and options
 export { HttpClient, WebSocketClient };
 export type { HttpClientOptions, WebSocketClientOptions, TaskHandler };
+export type { HttpRefusalError } from './http-client.js';
 
 // Multi-backend exports
 export { MultiBackendClient, createMultiBackendClient, BackendClient, BackendPool };

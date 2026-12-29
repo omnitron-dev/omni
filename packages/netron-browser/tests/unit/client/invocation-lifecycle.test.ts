@@ -140,6 +140,97 @@ describe('invocation lifetime', () => {
 });
 describe('RPC envelope authority', () => {
   it.each([
+    [503, 'SERVICE_UNAVAILABLE', true],
+    [503, 'MAINTENANCE', false],
+    [429, 429, false],
+  ] as const)('preserves an uncorrelated gateway rejection on HTTP %i (%s) without replay', async (status, code, read) => {
+    let calls = 0;
+    const error = { code, message: 'Please wait', details: { retryAfter: 5 } };
+    const host = await server((req, res) => {
+      calls++;
+      req.resume();
+      res.writeHead(status, { 'Content-Type': 'application/json', 'Retry-After': '2' });
+      res.end(JSON.stringify({ success: false, error }));
+    });
+    const client = new MultiBackendClient({ baseUrl: host.url, backends: { site: { path: '', http: { retry: true } } } });
+    try {
+      await expect(client.invoke('site', 'Catalog', read ? 'list' : 'append', [], { idempotent: read }))
+        .rejects.toMatchObject({ ...error, status, retryAfterMs: 2000 });
+      expect(calls).toBe(1);
+    } finally { await client.destroy(); await host.close(); }
+  });
+  it.each([
+    ['0', 0],
+    ['Thu, 01 Jan 1970 00:00:03 GMT', 2000],
+    ['Thu, 01 Jan 1970 00:00:00 GMT', 0],
+    ['-2', undefined],
+    ['2.5', undefined],
+    ['2 seconds', undefined],
+    [undefined, undefined],
+  ] as const)('handles Retry-After %s independently of the gateway error', async (header, expected) => {
+    vi.spyOn(Date, 'now').mockReturnValue(1000);
+    const error = { code: 'BUSY', message: 'Busy' };
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ success: false, error }, {
+      status: 503, headers: header === undefined ? {} : { 'retry-after': header },
+    })));
+    const call = new NetronClient({ url: 'https://example.test' }).invoke('Catalog', 'append');
+    await expect(call).rejects.toMatchObject({ status: 503, ...error });
+    if (expected === undefined) await expect(call).rejects.not.toHaveProperty('retryAfterMs');
+    else await expect(call).rejects.toHaveProperty('retryAfterMs', expected);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it.each([
+    [503, { id: 'other', success: false }],
+    [429, { id: null, success: false }],
+    [503, { success: false, data: null }],
+    [503, { success: false, result: 'unexpected' }],
+    [503, { success: false, error: { code: 'BUSY' } }],
+    [503, { success: true }],
+    [200, { success: false }],
+    [401, { success: false }],
+  ] as const)('keeps envelope checks for HTTP %i with %j', async (status, envelope) => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      error: { code: 'BUSY', message: 'Busy' }, ...envelope,
+    }, { status, headers: { 'Retry-After': '2' } })));
+    const client = new HttpClient({ url: 'https://example.test', retry: true });
+    const call = client.invoke('Catalog', 'list', [], { idempotent: true });
+    await expect(call).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
+    await expect(call).rejects.not.toHaveProperty('retryAfterMs');
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it.each([
+    [503, { id: 'other' }],
+    [429, { id: null }],
+    [503, { success: false }],
+    [401, { data: null }],
+    [401, { result: 'unexpected' }],
+  ] as const)('rejects a flat HTTP %i refusal mixed with RPC fields %j', async (status, fields) => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      error: true, code: String(status), message: 'Refused', ...fields,
+    }, { status, headers: { 'Retry-After': '2' } })));
+    const client = new HttpClient({ url: 'https://example.test', retry: true });
+    client.use(async ctx => { ctx.metadata.set('auth:retry', true); }, {}, MiddlewareStage.ERROR);
+    const call = client.invoke('Catalog', 'append', []);
+    await expect(call).rejects.toMatchObject({ code: 'INVALID_RESPONSE', status });
+    await expect(call).rejects.not.toHaveProperty('retryAfterMs');
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it('rejects a flat refusal disguised as a correlated RPC success', async () => {
+    scriptedResponse(id => ({ id, success: true, data: 'unexpected', error: true, code: 503, message: 'Refused' }));
+    await expect(new HttpClient({ url: 'https://example.test' }).invoke('Catalog', 'append', []))
+      .rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it.each(['pre-RPC', 'RPC'])('retains Retry-After on existing %s rejections', async kind => {
+    const error = { code: 'BUSY', message: 'Busy' };
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => Response.json(kind === 'RPC'
+      ? { id: JSON.parse(init.body).id, success: false, error }
+      : { error: true, ...error }, { status: 503, headers: { 'Retry-After': '2' } })));
+    const client = new HttpClient({ url: 'https://example.test' });
+    await expect(client.invoke('Catalog', 'append', [])).rejects.toMatchObject({ ...error, status: 503, retryAfterMs: 2000 });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it.each([
     ['missing success', (id: string) => ({ id, data: 'must not escape' })],
     ['truthy success', (id: string) => ({ id, success: 'yes', data: 'must not escape' })],
     ['missing id', () => ({ success: true, data: 'must not escape' })],

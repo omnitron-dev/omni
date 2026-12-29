@@ -1,6 +1,6 @@
 import { assertOperationId } from '@xec-sh/core';
 import { createHash } from 'node:crypto';
-import { OperationJournal, hasOperationJournal } from '../execution/operation-journal.js';
+import { OperationJournal, OperationJournalView, hasOperationJournal } from '../execution/operation-journal.js';
 import { recoveryState } from '../daemon/recovery-state.js';
 import type { DaemonStateStore } from '../daemon/daemon-state-store.service.js';
 import type { OperationReceipt } from '../shared/dto/execution-operations.js';
@@ -14,6 +14,12 @@ const key = (scope: StackExecutionScope) => JSON.stringify([scope.project, scope
 const owns = (receipt: OperationReceipt, scope: StackExecutionScope) => receipt.kind === 'migration' &&
   receipt.resources.some(resource => resource.kind === 'stack-migration' && resource.project === scope.project && resource.stack === scope.stack);
 
+const migrationResources = (request: StackExecutionScope, prepared: PreparedStackMigrations) => [{ kind: 'stack-migration', name: 'migrations', project: request.project, stack: request.stack },
+  ...prepared.sdk.workspaces.map((identity, index) => ({ kind: index === 0 ? 'sdk-consumer' : 'sdk-source', name: JSON.stringify(identity) })),
+  ...[...new Set(prepared.plan.map(item => item.target.database))].map(name => ({
+    kind: 'database', name, project: request.project, stack: request.stack,
+  })), ...prepared.endpoints.map(name => ({ kind: 'database-endpoint', name }))];
+
 /** Admission and durable non-replay around the existing migration executor. */
 export class StackMigrations {
   private journal?: OperationJournal;
@@ -22,11 +28,26 @@ export class StackMigrations {
   private operations() { return this.journal ??= new OperationJournal(this.store, recoveryState); }
 
   assertIdle(scope?: StackExecutionScope): void {
-    if (scope ? this.active.has(key(scope)) : this.active.size > 0)
-      throw Error('Stack migrations are in progress; wait for their receipt');
+    this.checkIdle(scope, () => this.operations());
+  }
+
+  private checkIdle(scope: StackExecutionScope | undefined, journal: () => OperationJournalView): void {
+    const active = scope ? this.active.get(key(scope)) : this.active.values().next().value;
+    if (active) throw Error('Stack migrations are in progress; wait for operation ' + active);
     if (!hasOperationJournal(this.store)) return;
-    if (this.operations().pending().some(receipt => receipt.kind === 'migration' && (!scope || owns(receipt, scope))))
-      throw Error('A stack migration outcome is unconfirmed; inspect its operation and database history before further lifecycle changes');
+    const pending = journal().pending().find(receipt => receipt.kind === 'migration' && (!scope || owns(receipt, scope)));
+    if (pending) throw Error('A stack migration outcome is unconfirmed; inspect operation ' + pending.id + ' and database history before further lifecycle changes');
+  }
+
+  /** A running stack must see conflicts before receiving a stop recommendation.
+   * This read neither owns SDK resources nor reserves any operation ID. */
+  async review(scope: StackExecutionScope, inspect: () => Promise<PreparedStackMigrations>): Promise<StackMigrationReview> {
+    const view = new OperationJournalView(this.store);
+    this.checkIdle(scope, () => view);
+    const prepared = await inspect();
+    this.checkIdle(scope, () => view);
+    view.assertAvailable('migration', migrationResources(scope, prepared));
+    return prepared.review;
   }
 
   read(scope: StackExecutionScope, id: string): OperationReceipt | null {
@@ -74,11 +95,7 @@ export class StackMigrations {
           const prepared = await inspect();
           if (prepared.review.digest !== request.review || !prepared.review.stopped)
             throw Error('Stack migration review changed or applications are not fully stopped; inspect again');
-          const resources = [{ kind: 'stack-migration', name: 'migrations', project: request.project, stack: request.stack },
-            ...prepared.sdk.workspaces.map((identity, index) => ({ kind: index === 0 ? 'sdk-consumer' : 'sdk-source', name: JSON.stringify(identity) })),
-            ...[...new Set(prepared.plan.map(item => item.target.database))].map(name => ({
-              kind: 'database', name, project: request.project, stack: request.stack,
-            })), ...prepared.endpoints.map(name => ({ kind: 'database-endpoint', name }))];
+          const resources = migrationResources(request, prepared);
           const admitted = this.operations().prepare({ id: request.operationId, kind: 'migration', resources, inputDigest: request.review });
           receipt = admitted.receipt;
           if (!admitted.created) return receipt;

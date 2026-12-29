@@ -434,3 +434,67 @@ it('reviews a nested SDK importer and binds its linked package and transitive co
   await fs.writeFile(path.join(importer, 'package.json'), '{"name":"web"}');
   await expect(inspectMigrationDependencies(plan, sdk)).rejects.toThrow('packed boundary');
 });
+
+function reviewedBackup(journal: OperationJournal, project: string, database: string, endpoint: string) {
+  const { receipt } = journal.prepare({ id: randomUUID(), kind: 'backup', inputDigest: 'b'.repeat(64), resources: [
+    { kind: 'database', project, stack: 'dev', name: database },
+    { kind: 'database-endpoint', name: endpoint },
+  ] });
+  const running = journal.transition(receipt.id, receipt.revision, 'running');
+  const sent = journal.recordExecution(receipt.id, running.revision,
+    { type: 'docker-container', operationId: receipt.id, daemonId: 'fixture-daemon' });
+  const unknown = journal.transition(receipt.id, sent.revision, 'unknown', { code: 'BACKUP_EXECUTION_UNCONFIRMED' });
+  return journal.acknowledgeUnknownBackup(receipt.id, unknown.revision, 'operator', 'Allow another backup');
+}
+
+it.each(['logical database', 'SQL endpoint', 'native container'])('refuses reviewed uncertainty on the %s before requesting a stop', async overlap => {
+  const f = await fixture();
+  const journal = new OperationJournal(f.store, new RecoveryState());
+  const prior = reviewedBackup(journal, overlap === 'logical database' ? scope.project : 'other', 'api',
+    JSON.stringify([overlap === 'SQL endpoint' ? '127.0.0.1:25432' : overlap === 'native container' ? 'd'.repeat(64) : 'elsewhere', 'api']));
+  const before = recoveryState.token();
+  const writes = vi.spyOn(f.store, 'kvSetSync');
+  for (const phase of ['running', 'stopped']) {
+    f.execution.phase = phase;
+    f.app.status = phase === 'running' ? 'online' : 'stopped';
+    await expect(f.service.reviewStackMigrations({ ...scope, app: 'api' })).rejects.toMatchObject({
+      code: 'OPERATION_CONFLICT', message: expect.stringContaining('Unknown backup ' + prior.id),
+    });
+  }
+  expect(journal.reviewed()).toEqual([prior]); expect(journal.pending()).toEqual([]);
+  expect(writes).not.toHaveBeenCalled(); expect(recoveryState.token()).toBe(before);
+  expect(sql).not.toHaveBeenCalled(); expect(readiness).not.toHaveBeenCalled(); expect(f.instance.holdForPreservation).not.toHaveBeenCalled();
+});
+
+it('reviews an unrelated target without acquiring holds, and rejects a matching live claim by ID', async () => {
+  const f = await fixture();
+  const journal = new OperationJournal(f.store, new RecoveryState());
+  const unrelated = reviewedBackup(journal, 'other', 'api', 'other-endpoint');
+  const busy = journal.prepare({ id: randomUUID(), kind: 'backup', inputDigest: 'b'.repeat(64),
+    resources: [{ kind: 'database', project: scope.project, stack: 'elsewhere', name: 'api' }] }).receipt;
+  f.execution.phase = 'running'; f.app.status = 'online';
+  const hold = vi.spyOn(recoveryState, 'hold');
+  const before = recoveryState.token();
+  await expect(f.service.reviewStackMigrations(scope)).resolves.toMatchObject({ stopped: false, digest: null });
+  const conflict = journal.prepare({ id: randomUUID(), kind: 'backup', inputDigest: 'c'.repeat(64),
+    resources: [{ kind: 'database-endpoint', name: JSON.stringify(['127.0.0.1:25432', 'api']) }] }).receipt;
+  await expect(f.service.reviewStackMigrations(scope)).rejects.toMatchObject({
+    code: 'OPERATION_CONFLICT', message: 'Resource is held by operation ' + conflict.id,
+  });
+  expect(hold).not.toHaveBeenCalled(); expect(recoveryState.token()).toBe(before);
+  expect(journal.reviewed()).toEqual([unrelated]); expect(journal.pending()).toEqual(expect.arrayContaining([busy, conflict]));
+  expect(sql).not.toHaveBeenCalled(); expect(readiness).not.toHaveBeenCalled();
+});
+
+it('a competing claim arriving after dry-run is still checked by final admission', async () => {
+  const f = await fixture(), input = await request(f);
+  const journal = new OperationJournal(f.store, new RecoveryState());
+  const conflict = journal.prepare({ id: randomUUID(), kind: 'backup', inputDigest: 'd'.repeat(64),
+    resources: [{ kind: 'database', ...scope, name: 'api' }] }).receipt;
+  await expect(f.service.migrateStack(input)).rejects.toMatchObject({
+    code: 'OPERATION_CONFLICT', message: 'Resource is held by operation ' + conflict.id,
+  });
+  expect(journal.pending()).toEqual([conflict]);
+  expect(journal.read(input.operationId)).toBeNull();
+  expect(sql).not.toHaveBeenCalled(); expect(readiness).not.toHaveBeenCalled();
+});

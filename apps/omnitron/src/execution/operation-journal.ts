@@ -96,9 +96,12 @@ function resourceKey(resource: OperationResource): string {
 function normalizeIntent(value: OperationIntent): OperationIntent {
   if (!object(value)) invalid('Invalid operation intent');
   assertOperationId(value['id']);
-  if (typeof value['kind'] !== 'string' || !KIND.test(value['kind']) || typeof value['inputDigest'] !== 'string' || !DIGEST.test(value['inputDigest']) || !Array.isArray(value['resources']) ||
-      value['resources'].length === 0 || value['resources'].length > 32) invalid('Invalid operation intent');
-  const resources = value['resources'].map(resource => {
+  if (typeof value['kind'] !== 'string' || !KIND.test(value['kind']) || typeof value['inputDigest'] !== 'string' || !DIGEST.test(value['inputDigest'])) invalid('Invalid operation intent');
+  return { id: value['id'].toLowerCase(), kind: value['kind'], inputDigest: value['inputDigest'], resources: normalizeResources(value['resources']) };
+}
+function normalizeResources(value: unknown): OperationResource[] {
+  if (!Array.isArray(value) || !value.length || value.length > 32) invalid('Invalid operation intent');
+  const resources = value.map(resource => {
     if (!object(resource)) invalid('Invalid operation resource');
     exactKeys(resource, ['kind', 'project', 'stack', 'name']);
     if (typeof resource['kind'] !== 'string' || !KIND.test(resource['kind']) || !label(resource['name']) ||
@@ -110,7 +113,7 @@ function normalizeIntent(value: OperationIntent): OperationIntent {
       ...(resource['project'] === undefined ? {} : { project: resource['project'] as string, stack: resource['stack'] as string }) };
   }).sort((a, b) => { const left = resourceKey(a), right = resourceKey(b); return left < right ? -1 : left > right ? 1 : 0; });
   if (new Set(resources.map(resourceKey)).size !== resources.length) invalid('Duplicate operation resource');
-  return { id: value['id'].toLowerCase(), kind: value['kind'], inputDigest: value['inputDigest'], resources };
+  return resources;
 }
 function checkArtifact(value: unknown): asserts value is OperationArtifact {
   if (!object(value)) invalid('Invalid operation artifact');
@@ -208,15 +211,11 @@ export function certifiedIdleOperationDigest(rows: Iterable<{ key: string; value
   return digest.digest('hex');
 }
 
-export class OperationJournal {
-  constructor(private readonly store: DaemonStateStore, private readonly recovery: RecoveryState) {
-    // Restore fences before the backend can certify its startup state.
-    for (const receipt of this.pending()) this.hold(receipt);
-    this.reviewed(); // Validate retained restore fences before admitting work.
-  }
+/** Inspect claims without restoring recovery holds or creating a journal record. */
+export class OperationJournalView {
+  constructor(protected readonly store: DaemonStateStore) {}
 
-  private hold(receipt: OperationIntent): void { this.recovery.hold(`${PREFIX}${receipt.id}`, `${receipt.kind} (${receipt.id})`); }
-  private index(): ActiveIndex {
+  protected index(): ActiveIndex {
     const value = this.store.kvGetSync<unknown>(INDEX, { strict: true });
     if (value === null) return { protocol: 1, claims: {} };
     if (!object(value) || ![1, 2, 3].includes(value['protocol'] as number) || !object(value['claims'])) invalid('Invalid active operation index');
@@ -230,11 +229,11 @@ export class OperationJournal {
     }
     return value as ActiveIndex;
   }
-  private claims(index: ActiveIndex, receipt: OperationReceipt): void {
+  protected claims(index: ActiveIndex, receipt: OperationReceipt): void {
     if (receipt.resources.some(resource => index.claims[resourceKey(resource)] !== receipt.id)) invalid('Operation resource claim is missing');
   }
 
-  private reviewedIndex(): string[] {
+  protected reviewedIndex(): string[] {
     const value = this.store.kvGetSync<unknown>(REVIEWED, { strict: true });
     if (value === null) return [];
     if (!Array.isArray(value) || new Set(value).size !== value.length) invalid('Invalid reviewed backup index');
@@ -273,6 +272,39 @@ export class OperationJournal {
     }).deferred();
   }
 
+  /** One consistent read, including reviewed uncertainty which no longer
+   * appears in active claims. It grants no authority to start an operation. */
+  assertAvailable(kind: string, resources: readonly OperationResource[]): void {
+    if (!KIND.test(kind)) invalid('Invalid operation intent');
+    const normalized = normalizeResources(resources);
+    this.store.initSync().transaction(() => {
+      this.assertUnclaimed(this.index(), kind, normalized);
+    }).deferred();
+  }
+
+  protected assertUnclaimed(index: ActiveIndex, kind: string, resources: readonly OperationResource[]): void {
+    if (kind !== 'backup') {
+      const keys = new Set(resources.map(resourceKey));
+      const reviewed = this.reviewed().find(previous => previous.resources.some(resource => keys.has(resourceKey(resource))));
+      if (reviewed) throw new OperationJournalError('OPERATION_CONFLICT', `Unknown backup ${reviewed.id} still blocks non-backup effects; reconcile its execution first`);
+    }
+    for (const resource of resources) {
+      const owner = index.claims[resourceKey(resource)];
+      if (owner) throw new OperationJournalError('OPERATION_CONFLICT', `Resource is held by operation ${owner}`);
+    }
+  }
+}
+
+export class OperationJournal extends OperationJournalView {
+  constructor(store: DaemonStateStore, private readonly recovery: RecoveryState) {
+    super(store);
+    // Restore fences before the backend can certify its startup state.
+    for (const receipt of this.pending()) this.hold(receipt);
+    this.reviewed(); // Validate retained restore fences before admitting work.
+  }
+
+  private hold(receipt: OperationIntent): void { this.recovery.hold(`${PREFIX}${receipt.id}`, `${receipt.kind} (${receipt.id})`); }
+
   prepare(value: OperationIntent): { receipt: OperationReceipt; created: boolean } {
     const intent = normalizeIntent(value);
     let created = false;
@@ -286,15 +318,7 @@ export class OperationJournal {
         if (!TERMINAL.has(prior.state) && !prior.review) { this.claims(index, prior); this.hold(prior); }
         return prior;
       }
-      if (intent.kind !== 'backup') {
-        const keys = new Set(intent.resources.map(resourceKey));
-        const reviewed = this.reviewed().find(previous => previous.resources.some(resource => keys.has(resourceKey(resource))));
-        if (reviewed) throw new OperationJournalError('OPERATION_CONFLICT', `Unknown backup ${reviewed.id} still blocks non-backup effects; reconcile its execution first`);
-      }
-      for (const resource of intent.resources) {
-        const owner = index.claims[resourceKey(resource)];
-        if (owner) throw new OperationJournalError('OPERATION_CONFLICT', `Resource is held by operation ${owner}`);
-      }
+      this.assertUnclaimed(index, intent.kind, intent.resources);
       this.hold(intent);
       const now = new Date().toISOString();
       const next: OperationReceipt = { ...intent, protocol: 1, revision: 1, state: 'prepared', createdAt: now, updatedAt: now };

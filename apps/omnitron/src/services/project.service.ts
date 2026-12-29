@@ -8830,8 +8830,7 @@ export class ProjectService extends EventEmitter {
    * Normalized presets are the authority for opt-in, including legacy sugar.
    */
   async reviewStackMigrations(scope: StackExecutionScope & { app?: string }): Promise<StackMigrationReview> {
-    this.migrations.assertIdle(scope);
-    return (await this.prepareStackMigrations(scope)).review;
+    return this.migrations.review(scope, () => this.prepareStackMigrations(scope));
   }
 
   /** SDK writers share their filesystem lock with migrations. This owner-side

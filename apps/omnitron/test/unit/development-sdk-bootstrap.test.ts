@@ -940,7 +940,8 @@ it.each(['@fixture/kit@1.0.0', '@fixture/kit@^1.0.0'])(
     expect(await filesystemSnapshot(root)).toEqual(before);
   }, 45_000);
 
-it.each(['removed override', 'changed override', 'changed selector', 'stale manifest', 'stale importer', 'changed settings'])(
+it.each(['removed override', 'changed override', 'changed selector', 'stale manifest', 'stale importer',
+  'non-local specifier for local resolution', 'changed settings'])(
   'refuses a stale effective registry graph without changing files: %s', async drift => {
     await installOverriddenRegistry();
     const settings = path.join(consumer, 'pnpm-workspace.yaml');
@@ -958,21 +959,29 @@ it.each(['removed override', 'changed override', 'changed selector', 'stale mani
       manifest.dependencies['@fixture/kit'] = '2.0.0';
       await write(file, manifest);
     }
-    if (drift === 'stale importer') {
-      await fs.writeFile(path.join(consumer, 'pnpm-lock.yaml'), (await distribution())!.replace('specifier: file:../../vendor/kit.tgz', 'specifier: ^3.0.0'));
-      // pnpm 12 dry-run exits successfully even when the frozen lock is stale.
-      // Its exit code is not an admission verdict.
-      const { stdout } = await exec('pnpm', ['install', '--dry-run', '--frozen-lockfile', '--lockfile-only',
+    const nonLocal = drift === 'non-local specifier for local resolution';
+    if (drift === 'stale importer' || nonLocal) {
+      const lock = (await distribution())!;
+      const changed = nonLocal
+        ? lock.replace('specifier: file:../../vendor/kit.tgz', 'specifier: ^3.0.0')
+        : lock.replace('specifier: 0.3.5', 'specifier: ^0.3.5');
+      expect(changed).not.toBe(lock);
+      await fs.writeFile(path.join(consumer, 'pnpm-lock.yaml'), changed);
+      // A dry run reports ordinary importer drift without failing. The pinned
+      // pnpm rejects a non-local specifier resolving to a local tarball earlier.
+      const probe = exec('pnpm', ['install', '--dry-run', '--frozen-lockfile', '--lockfile-only',
         '--ignore-scripts', '--ignore-pnpmfile', '--offline', '--frozen-store'], { cwd: consumer });
-      expect(stdout).toContain('^3.0.0 -> file:../../vendor/kit.tgz');
+      if (nonLocal) await expect(probe).rejects.toThrow('ERR_PNPM_LOCAL_SUBDEP_NOT_ALLOWED');
+      else expect((await probe).stdout).toContain('^0.3.5 -> 0.3.5');
     }
     const before = await filesystemSnapshot(root);
     await expect(inspectSdk(consumer)).rejects.toThrow(/frozen registry lock validation failed/i);
-    if (drift === 'stale importer') {
+    if (drift === 'stale importer' || nonLocal) {
       const failure = await exec(process.execPath, [path.resolve(import.meta.dirname, '../../bin/sdk.js'),
         'status', '--project-dir', consumer]).then(() => { throw Error('Stale CLI status unexpectedly succeeded'); }, error => error);
       expect(failure.stderr).toContain('ERR_PNPM_OUTDATED_LOCKFILE');
-      expect(failure.stderr).toContain('apps/client');
+      if (nonLocal) expect(failure.stderr).toContain('apps/client');
+      expect(failure.stderr).toContain(nonLocal ? '@fixture/kit' : '@omnitron-dev/lumen');
       expect(failure.stderr).toContain('Frozen registry lock validation failed');
     }
     expect(await filesystemSnapshot(root)).toEqual(before);

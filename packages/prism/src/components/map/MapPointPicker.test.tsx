@@ -70,12 +70,13 @@ it('rejects the sky without selecting a horizon or clearing the input, while all
     clear = vi.fn();
   render(<MapPointPicker value={selected} onChange={change} onClear={clear} />);
   click(sample(120));
+  click(sample(100.1));
   click(sample(NaN));
   click({ ...sample(50), lngLat: { lng: 50, lat: Infinity } });
   expect(change).not.toHaveBeenCalled();
   expect(clear).not.toHaveBeenCalled();
   expect(screen.getByText('2.00000, 25.00000')).toBeVisible();
-  click(sample(99.75));
+  click({ ...sample(99.75), point: { x: 99.751, y: 2 } });
   expect(change).toHaveBeenCalledExactlyOnceWith({ lng: 99.75, lat: 2 });
   act(() => load());
   fireEvent.click(screen.getByRole('button', { name: 'Select map centre' }));
@@ -115,9 +116,10 @@ it.each(['mouse', 'touch'])('rejects a %s drag beyond the globe and keeps the or
   };
   drag(110);
   drag(99);
+  drag(96.1);
   drag(70, 115);
   expect(change).not.toHaveBeenCalled();
-  expect(pin.setLngLat.mock.calls).toEqual([[selected], [selected], [selected]]);
+  expect(pin.setLngLat.mock.calls).toEqual([[selected], [selected], [selected], [selected]]);
   drag(90);
   expect(change).toHaveBeenCalledExactlyOnceWith({ lng: 94, lat: 2 });
   view.unmount();

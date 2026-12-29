@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { placeMapLabels, type MapLabelRect } from './label-placement.js';
+import { placeMapLabels, placeMapLabelsOnMap, type MapLabelRect } from './label-placement.js';
 
 const rect = (left: number, top: number, right: number, bottom: number) => ({ left, top, right, bottom });
 const label = (id: string | number, ...bounds: MapLabelRect[]) => ({
@@ -56,6 +56,26 @@ describe('placeMapLabels', () => {
     expect(result.hitTest(0, -1)).toBeUndefined();
   });
 
+  it('filters invisible symbols before collisions and uses one frame for rendering, queries and hits', () => {
+    const box = rect(10, 10, 90, 30);
+    const first = { ...label(1, box), opacity: 0 };
+    const candidates = [
+      first,
+      { ...label('hidden', box), opacity: NaN },
+      { ...label('1', box), opacity: 0.2 },
+      label('covered', box),
+    ];
+    const frame = placeMapLabels(candidates, viewport);
+    expect(frame.placements.map((p) => p.id)).toEqual(['1']);
+    expect([1, 'hidden', '1', 'covered', undefined].filter((id) => frame.getPlacement(id))).toEqual(['1']);
+    expect(frame.getPlacement('1')).toBe(frame.hitTest(12, 15));
+    first.opacity = 1;
+    const next = placeMapLabels(candidates, viewport);
+    expect(next.hitTest(12, 15)?.id).toBe(1);
+    expect(next.getPlacement('1')).toBeUndefined();
+    expect(frame.getPlacement(1)).toBeUndefined();
+  });
+
   it('leaves all cells free when the last cell rejects an anchor', () => {
     const result = placeMapLabels(
       [label(1, rect(319, 567, 320, 568)), label(2, viewport), label(3, rect(0, 0, 70, 30))],
@@ -97,5 +117,66 @@ describe('placeMapLabels', () => {
     const { placements, hitTest } = placeMapLabels([...labels, ...copies], rect(0, 0, 64, 64));
     expect(placements).toHaveLength(labels.length);
     expect(labels.every(({ id }, i) => hitTest(i % 64, Math.floor(i / 64))?.id === id)).toBe(true);
+  });
+});
+
+describe('placeMapLabelsOnMap', () => {
+  function surface() {
+    const container = document.createElement('div');
+    const canvas = document.createElement('canvas');
+    container.append(canvas);
+    // A high-DPI canvas offset from the window and scaled independently on each axis.
+    canvas.width = 780;
+    canvas.height = 960;
+    Object.defineProperties(canvas, { clientWidth: { value: 390 }, clientHeight: { value: 480 } });
+    canvas.getBoundingClientRect = () => new DOMRect(20, 50, 780, 720);
+    const addControl = (box: DOMRect) => {
+      const element = document.createElement('div');
+      container.append(element);
+      element.getBoundingClientRect = () => box;
+      return element;
+    };
+    return { map: { getContainer: () => container, getCanvas: () => canvas }, addControl };
+  }
+
+  it('measures controls at 390 CSS pixels and selects an alternative outside controls and edge clearance', () => {
+    const { map, addControl } = surface();
+    const nav = addControl(new DOMRect(700, 50, 100, 135)); // x = 340..390, y = 0..90
+    nav.className = 'maplibregl-ctrl maplibregl-ctrl-group';
+    addControl(new DOMRect(40, 710, 200, 45)).setAttribute('data-prism-map-control', '');
+    const route = rect(250, 15, 338, 35);
+    const candidates = [
+      label('station', rect(310, 100, 383, 120), rect(251, 15, 339, 35), route),
+      label('blocked', rect(348, 10, 360, 20)),
+      label('custom', rect(15, 450, 95, 470)),
+      label('overlay', rect(100, 200, 140, 220)),
+    ];
+    const options = { edgePadding: 8, controlPadding: 2, exclusions: [rect(95, 190, 160, 220)] };
+    const result = placeMapLabelsOnMap(candidates, map, options);
+    expect(result.placements).toEqual([{ id: 'station', anchor: 'anchor-2', bounds: route }]);
+    expect(result.hitTest(300, 20)).toBe(result.getPlacement('station'));
+    expect(result.hitTest(350, 19)).toBeUndefined();
+    nav.remove();
+    const next = placeMapLabelsOnMap(candidates, map, options);
+    expect(next.getPlacement('station')?.anchor).toBe('anchor-1');
+    expect(next.hitTest(350, 19)?.id).toBe('blocked');
+    expect(next.hitTest(350, 20)).toBeUndefined();
+    expect(result.getPlacement('blocked')).toBeUndefined();
+  });
+
+  it('ignores collapsed controls and produces no stale selections for a collapsed map', () => {
+    const { map, addControl } = surface();
+    addControl(new DOMRect(50, 80, 0, 0)).className = 'maplibregl-ctrl';
+    const labels = [label(0, rect(10, 10, 25, 25))];
+    expect(placeMapLabelsOnMap(labels, map, { controlPadding: 10 }).getPlacement(0)?.id).toBe(0);
+    expect(placeMapLabelsOnMap(labels, map, { edgePadding: 195 }).placements).toHaveLength(0);
+    for (const value of [-1, Infinity, NaN]) {
+      expect(() => placeMapLabelsOnMap(labels, map, { controlPadding: value })).toThrow(RangeError);
+      expect(() => placeMapLabelsOnMap(labels, map, { edgePadding: value })).toThrow(RangeError);
+    }
+    map.getCanvas().getBoundingClientRect = () => new DOMRect();
+    const empty = placeMapLabelsOnMap(labels, map);
+    expect(empty.getPlacement(0)).toBeUndefined();
+    expect(empty.hitTest(15, 15)).toBeUndefined();
   });
 });

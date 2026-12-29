@@ -16,8 +16,14 @@ export type { MapPointPickerProps, MapPointPickerValue, MapPointPickerLabels } f
 export { MapCoverageLayer } from './MapCoverageLayer.js';
 export type { MapCoverageLayerProps, CoveragePoint } from './MapCoverageLayer.js';
 
-export { placeMapLabels } from './label-placement.js';
-export type { MapLabelCandidate, MapLabelPlacement, MapLabelRect } from './label-placement.js';
+export { placeMapLabels, placeMapLabelsOnMap } from './label-placement.js';
+export type {
+  MapLabelCandidate,
+  MapLabelLayout,
+  MapLabelOptions,
+  MapLabelPlacement,
+  MapLabelRect,
+} from './label-placement.js';
 
 export { isMapPoint, normalizeMapPoint } from './coordinates.js';
 export { Source as MapSource, Layer as MapLayer, Popup as MapPopup, useMap } from 'react-map-gl/maplibre';

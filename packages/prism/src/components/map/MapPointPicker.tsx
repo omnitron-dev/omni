@@ -30,7 +30,9 @@ function onSurface(map: MapEngine, pixel: Pixel | undefined, location: MapPointP
   // Compare in CSS pixels before longitude wrapping. Ocean and empty layers
   // are valid hits, so a rendered-feature query would lose real selections.
   const projected = map.project(location);
-  return Math.hypot(projected.x - pixel.x, projected.y - pixel.y) <= 0.5;
+  // MapLibre and the marker both keep fractional pixels. Allow numerical
+  // round-off without accepting a half-pixel band of sky along the horizon.
+  return Math.hypot(projected.x - pixel.x, projected.y - pixel.y) <= 0.01;
 }
 
 type Drag = { marker: MapMarker; dx: number; dy: number; anchor?: Pixel; released?: boolean };

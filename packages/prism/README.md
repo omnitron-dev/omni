@@ -377,8 +377,8 @@ import { MapMarker } from '@omnitron-dev/prism/components/map';
 For custom labels, use `placeMapLabels` with measured rectangles in the same
 CSS pixel coordinates as the map pointer. Include the text halo and any
 required gap in each rectangle. List higher-priority features first and give
-each one its preferred anchor followed by alternatives. The first occurrence
-of each ID takes priority. Rectangles may touch. Hits include the left and
+each one its preferred anchor followed by alternatives. The first visible
+candidate for each ID takes priority. Rectangles may touch. Hits include the left and
 top edges and exclude the right and bottom edges.
 
 ```ts
@@ -396,10 +396,35 @@ const layout = placeMapLabels(
 const selected = layout.hitTest(250, 20)?.id;
 ```
 
-Draw only `layout.placements`. Use the same layout for hits on that frame.
-Recompute after a camera, size, controls or font change. A transparent
-MapLibre symbol can still be returned by feature queries. Filter out hidden
-features when sending labels to a symbol layer.
+With a mounted MapLibre map or Prism `MapRef`, `placeMapLabelsOnMap` measures
+the canvas and the map's controls, including custom elements marked with
+`data-prism-map-control` inside the map container. Supply projected bounds
+in the CSS pixels returned by `map.project()`. Set each candidate's `opacity`
+to its resolved text opacity for the frame. Zero or invalid opacity excludes
+the label from placement and selection.
+
+```ts
+import { placeMapLabelsOnMap } from '@omnitron-dev/prism/components/map';
+
+const frame = placeMapLabelsOnMap(candidates, map, {
+  edgePadding: 8,
+  controlPadding: 4,
+  exclusions: [floatingPanelBounds],
+});
+const visible = labelFeatures.filter((feature) => frame.getPlacement(feature.id));
+const selected = frame.hitTest(event.point.x, event.point.y)?.id;
+```
+
+Draw only `frame.placements` at their chosen anchors. Use the same frame for
+hit testing. Recompute after a camera, size, controls, opacity or font change.
+The helper leaves the base map style intact. If you draw your own symbol layer,
+send only the filtered features to it. MapLibre can still return transparent
+symbols from an unfiltered layer.
+
+The optional browser regression runs on a WebGL-capable Chromium with no
+network access. In this package run
+`PRISM_MAP_BROWSER=1 pnpm exec vitest run src/components/map/map-labels-browser.test.ts`.
+Set `PRISM_CHROMIUM_PATH` to use a local Chrome executable.
 
 `MapPlaceSearch` accepts an optional string or numeric `searchKey`. Change it
 when switching search providers, languages or access scopes. This cancels

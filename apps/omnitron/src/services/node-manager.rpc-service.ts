@@ -888,7 +888,11 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
   /** Internal flow reader. Older peers answer the same section request with the complete inventory. */
   async readNodeDisks(nodeId: string, scope: 'root' | 'mounts'): Promise<CapacitySnapshot> {
     const node = this.nodeManager.getNode(nodeId);
-    if (scope === 'root' && node && !node.isLocal && node.status?.os?.platform === 'linux') return this.readLinuxRoot(nodeId);
+    // The health cache can be empty after a controller restart or a missed host probe.
+    // Never use an expensive inventory to discover the OS during a root poll.
+    const platform = node?.status?.os?.platform?.toLowerCase();
+    if (scope === 'root' && node && !node.isLocal && (!platform || platform === 'linux'))
+      return this.readLinuxRoot(nodeId);
     const answer = await this.askNode<DiskSnapshot>(nodeId, 'OmnitronSystemInfo', 'getSnapshot',
       [{ fresh: true, section: 'disks' }], this.hostDisks ?? null);
     if (!answer.ok) throw Error(`Disk observation for ${nodeId}: ${answer.error}`);

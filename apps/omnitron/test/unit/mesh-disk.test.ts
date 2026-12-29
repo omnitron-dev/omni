@@ -7,9 +7,9 @@ const volume = { mount: '/data', available: 0, size: 100 };
 const snapshot = (changes = {}) =>
   ({ timestamp: Date.now(), disks: [volume], unanswered: {}, ...changes }) as SystemSnapshot;
 describe('observations used to control a mesh flow', () => {
-  function linux() {
+  function linux(status: { os?: { platform: string } } | null = { os: { platform: 'linux' } }) {
     const registry = {
-      getNode: () => ({ isLocal: false, host: 'peer', daemonPort: 9700, status: { os: { platform: 'linux' } } }),
+      getNode: () => ({ isLocal: false, host: 'peer', daemonPort: 9700, status }),
       meshIdentity: () => 'enrolled',
       peerReviewTarget: () => ({ host: 'peer', port: 9700, pin: 'enrolled', managementIdentity: 'management' }),
       setSlaveConnector() {},
@@ -36,6 +36,14 @@ describe('observations used to control a mesh flow', () => {
     expect(invokeOnSlave).toHaveBeenCalledExactlyOnceWith('peer', 9700, 'OmnitronSystemInfo', 'getSnapshot',
       [{ fresh: true, section: 'disks' }], { expectedNodeId: 'worker' });
     expect(read).not.toHaveBeenCalled();
+  });
+  it('keeps the root poll narrow on a cold controller and after a missed OS probe', async () => {
+    for (const status of [null, {}, { os: { platform: 'Linux' } }]) {
+      const { mesh, read, invokeOnSlave } = linux(status);
+      expect((await readMeshDisk(mesh, 'worker', '/', 'enrolled')).totalBytes).toBe(1024);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(invokeOnSlave).not.toHaveBeenCalled();
+    }
   });
   it('rejects ambiguous, stale or unbound root readings without surveying a different target', async () => {
     const { mesh, read, path, registry, invokeOnSlave } = linux();

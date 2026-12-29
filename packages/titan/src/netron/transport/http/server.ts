@@ -36,6 +36,7 @@ import {
 import type { MethodContract } from '../../../validation/contract.js';
 import { validateMethodInput as validateInputAgainstContract, resolveMethodContract } from '../../validate-input.js';
 import type { HttpRequestContext, HttpRequestHints } from './types.js';
+import { limitHttpTimeout } from './request-budget.js';
 import { detectRuntime, generateRequestId, getQualifiedName } from '../../utils.js';
 import { selectServiceName } from '../../service-selection.js';
 import { generateUuidV7 } from '../../../utils/id.js';
@@ -388,6 +389,10 @@ export class HttpServer extends EventEmitter implements ITransportServer {
 
   /** Requests in flight to a method that holds its caller. */
   private readonly heldRequests = new WeakSet<Request>();
+  // A timeout ends the HTTP exchange. A handler may still be unwinding its
+  // transaction, so shutdown must continue to count the original admission.
+  private readonly interrupted = new WeakMap<Request, Promise<unknown>[]>();
+  private finishing = 0;
 
   // OPTIMIZATION: Request timeout configuration
   private requestTimeoutMs: number;
@@ -1048,9 +1053,20 @@ export class HttpServer extends EventEmitter implements ITransportServer {
     const gate = this.netronPeer?.netron?.inbound;
     if (gate && !gate.enter()) return this.createShuttingDownResponse(request);
     try {
+      if (this.isDraining) return this.createShuttingDownResponse(request);
       return await handle();
     } finally {
-      gate?.leave();
+      const work = this.interrupted.get(request);
+      if (work) {
+        this.interrupted.delete(request);
+        this.finishing++;
+        void Promise.allSettled(work).then(() => {
+          this.finishing--;
+          gate?.leave();
+        });
+      } else {
+        gate?.leave();
+      }
     }
   }
 
@@ -1150,6 +1166,7 @@ export class HttpServer extends EventEmitter implements ITransportServer {
     context: NetronMiddlewareContext,
     request: Request,
     handler: () => Promise<unknown>,
+    check: () => void,
   ): Promise<unknown> {
     const methodName = context.methodName;
     if (!methodName) throw Errors.internal('Invocation method is missing');
@@ -1160,13 +1177,17 @@ export class HttpServer extends EventEmitter implements ITransportServer {
       methodName,
       transport: 'http',
       requestId: context.metadata.get('requestId') as string | undefined,
+      signal: context.signal,
+      deadline: context.deadline,
       auth: context.metadata.get('authContext') as AuthContext | undefined,
     }, () => {
       const auth = getCurrentInvocationContext()?.auth;
       if (auth) context.metadata.set('authContext', auth);
       const consume = async () => {
+        check();
         const result = await handler();
-        return isAsyncGenerator(result) ? this.collectAsyncGeneratorValues(result) : result;
+        check();
+        return isAsyncGenerator(result) ? this.collectAsyncGeneratorValues(result, check) : result;
       };
       const invoke = () => runWithTokenIssuanceContext(context.metadata, consume, { requestHeaders }) as Promise<unknown>;
       return this.options.invocationWrapper ? this.options.invocationWrapper(context.metadata, invoke) : invoke();
@@ -1177,7 +1198,7 @@ export class HttpServer extends EventEmitter implements ITransportServer {
    * Handle simple invocation without middleware (fast-path)
    * This is called when no auth, CORS, or custom middleware is needed
    */
-  private async handleSimpleInvocation(request: Request, message: HttpRequestMessage, node?: NodeJsonReply): Promise<Response> {
+  private async handleSimpleInvocation(request: Request, message: HttpRequestMessage, started: number, node?: NodeJsonReply): Promise<Response> {
     try {
       // Get service descriptor
       const service = this.findService(message.service);
@@ -1199,35 +1220,21 @@ export class HttpServer extends EventEmitter implements ITransportServer {
       this.noteHeld(method, request);
       const serviceName = getQualifiedName(service.name, service.version);
 
-      // Validate input using consolidated helper and get transformed data
-      const validatedInput = this.validateMethodInput(message.input, method.contract);
-
       // Create minimal handler context (no middleware)
       const metadata = new Map<string, unknown>();
       metadata.set('requestId', message.id);
       metadata.set('serviceName', serviceName);
       metadata.set('methodName', message.method);
-      const handlerContext: MethodHandlerContext = {
-        context: message.context,
-        hints: message.hints,
-        request,
-        middleware: {
-          peer: this.netronPeer!,
-          serviceName,
-          methodName: message.method,
-          input: validatedInput,
-          metadata,
-          timing: { start: performance.now(), middlewareTimes: new Map() },
-        },
+      const context: NetronMiddlewareContext = {
+        peer: this.netronPeer!,
+        serviceName,
+        methodName: message.method,
+        input: message.input,
+        metadata,
+        timing: { start: performance.now(), middlewareTimes: new Map() },
       };
-
-      // Execute method directly with validated input (includes defaults)
-      const methodStart = performance.now();
-      const executeHandler = () => method.handler(validatedInput, handlerContext);
-
-      const result = await this.executeInvocation(handlerContext.middleware!, request, executeHandler);
-
-      const serverTime = Math.round(performance.now() - methodStart);
+      const result = await this.invokeMethod(request, message, context, method, started, false);
+      const serverTime = metadata.get('serverTime') as number;
 
       // Build minimal response
       const hints: {
@@ -1363,20 +1370,6 @@ export class HttpServer extends EventEmitter implements ITransportServer {
     const requestStartTime = performance.now();
     let message: HttpRequestMessage;
 
-    // OPTIMIZATION: Connection draining - reject new requests during shutdown
-    if (this.isDraining) {
-      const requestId = request.headers.get('X-Request-ID') || generateRequestId();
-      return this.createErrorResponse(
-        new TitanError({
-          code: ErrorCode.SERVICE_UNAVAILABLE,
-          message: 'Server is shutting down',
-          requestId,
-        }),
-        requestId,
-        request
-      );
-    }
-
     try {
       message = await request.json();
     } catch (error) {
@@ -1463,7 +1456,7 @@ export class HttpServer extends EventEmitter implements ITransportServer {
       this.globalPipeline.hasMiddleware(MiddlewareStage.POST_INVOKE);
 
     if (!hasAuth && !needsCors && !hasNetronAuth && !hasInvocationMiddleware) {
-      const response = await this.handleSimpleInvocation(request, message, node);
+      const response = await this.handleSimpleInvocation(request, message, requestStartTime, node);
       // Log response if logging enabled
       if (this.options.logging && this.netronPeer?.logger) {
         const duration = Math.round(performance.now() - requestStartTime);
@@ -1550,43 +1543,7 @@ export class HttpServer extends EventEmitter implements ITransportServer {
         context.metadata.set('serviceInstance', service.instance);
       }
 
-      // Execute middleware pipeline
-      await this.globalPipeline.execute(context, MiddlewareStage.PRE_PROCESS);
-      await this.globalPipeline.execute(context, MiddlewareStage.PRE_INVOKE);
-
-      // Execute method handler with timeout protection
-      // OPTIMIZATION: Prevents hanging requests from consuming resources indefinitely
-      const executeHandler = async () => {
-        // Validate input using consolidated helper and get transformed data
-        const validatedInput = this.validateMethodInput(message.input, method.contract);
-
-        // Update context with validated input
-        context.input = validatedInput;
-
-        // Create method handler context
-        const handlerContext: MethodHandlerContext = {
-          context: message.context,
-          hints: message.hints,
-          request,
-          middleware: context,
-        };
-
-        // Execute method with timing using validated input (includes defaults)
-        const methodStart = performance.now();
-        const result = await this.executeInvocation(context, request, () => method.handler(validatedInput, handlerContext));
-
-        context.output = result;
-        context.result = result; // For middleware compatibility
-        context.metadata.set('serverTime', Math.round(performance.now() - methodStart));
-      };
-
-      // OPTIMIZATION: Execute handler with timeout to prevent hanging requests
-      // Expected improvement: Prevents resource exhaustion from slow/stuck handlers
-      const timeoutMs = message.hints?.timeout || this.requestTimeoutMs;
-      await this.executeWithTimeout(executeHandler(), timeoutMs, message.id);
-
-      // Execute POST_INVOKE middleware (result caching, response transformation)
-      await this.globalPipeline.execute(context, MiddlewareStage.POST_INVOKE);
+      await this.invokeMethod(request, message, context, method, requestStartTime, true);
 
       // T#176 — Apply the configured token transport to any tokens the
       // handler issued/cleared via auth/token-issuance helpers. Cookie
@@ -1825,7 +1782,9 @@ export class HttpServer extends EventEmitter implements ITransportServer {
     req: HttpRequestMessage,
     request: Request,
     fallbackContext: HttpRequestContext | undefined,
-    setCookies: string[]
+    setCookies: string[],
+    started: number,
+    previous?: Promise<unknown>,
   ): Promise<unknown> {
     const service = this.findService(req.service);
     const method = service?.methods.get(req.method);
@@ -1876,24 +1835,7 @@ export class HttpServer extends EventEmitter implements ITransportServer {
       context.metadata.set('serviceInstance', service.instance);
     }
 
-    await this.globalPipeline.execute(context, MiddlewareStage.PRE_PROCESS);
-    await this.globalPipeline.execute(context, MiddlewareStage.PRE_INVOKE);
-
-    const validatedInput = this.validateMethodInput(req.input, method.contract);
-    context.input = validatedInput;
-
-    const handlerContext: MethodHandlerContext = {
-      context: req.context,
-      hints: req.hints,
-      request,
-      middleware: context,
-    };
-
-    const result = await this.executeInvocation(context, request, () => method.handler(validatedInput, handlerContext));
-
-    context.output = result;
-    context.result = result;
-    await this.globalPipeline.execute(context, MiddlewareStage.POST_INVOKE);
+    await this.invokeMethod(request, req, context, method, started, true, previous);
 
     // The token transport, as on a single invoke. It was never applied here:
     // a handler that called `issueTokens()` inside a batch set no cookie and
@@ -1911,6 +1853,7 @@ export class HttpServer extends EventEmitter implements ITransportServer {
   }
 
   private async handleBatchRequest(request: Request, key: string, receipt: RateLimitResult): Promise<Response> {
+    const started = performance.now();
     let payload: unknown;
     let invalid = 'Invalid batch request format';
     try {
@@ -1959,7 +1902,7 @@ export class HttpServer extends EventEmitter implements ITransportServer {
       const promises = batchRequest.requests.map(async (req) => {
         try {
           // Same execution path as a single invoke — see `invokeBatched`.
-          const result = await this.invokeBatched(req, request, batchRequest.context, batchSetCookies);
+          const result = await this.invokeBatched(req, request, batchRequest.context, batchSetCookies, started);
 
           batchHints.successCount++;
           return {
@@ -2003,8 +1946,10 @@ export class HttpServer extends EventEmitter implements ITransportServer {
       // Process sequentially
       for (const req of batchRequest.requests) {
         try {
-          // Same execution path as a single invoke — see `invokeBatched`.
-          const result = await this.invokeBatched(req, request, batchRequest.context, batchSetCookies);
+          // A timed-out handler can still be unwinding a transaction. Keep
+          // the next item's own timer running while it waits for that work.
+          const previous = this.interrupted.get(request)?.at(-1);
+          const result = await this.invokeBatched(req, request, batchRequest.context, batchSetCookies, started, previous);
 
           batchHints.successCount++;
           batchResponse.responses.push({
@@ -2831,13 +2776,13 @@ export class HttpServer extends EventEmitter implements ITransportServer {
       const checkInterval = 100;
 
       // Wait for active requests to complete
-      while (this.metrics.activeRequests > 0 && Date.now() - startTime < timeoutMs) {
+      while (this.metrics.activeRequests + this.finishing > 0 && Date.now() - startTime < timeoutMs) {
         await new Promise((r) => setTimeout(r, checkInterval));
       }
 
-      if (this.metrics.activeRequests > 0 && this.netronPeer?.logger) {
+      if (this.metrics.activeRequests + this.finishing > 0 && this.netronPeer?.logger) {
         this.netronPeer.logger.warn(
-          { activeRequests: this.metrics.activeRequests, elapsed: Date.now() - startTime },
+          { activeRequests: this.metrics.activeRequests, finishing: this.finishing, elapsed: Date.now() - startTime },
           'Drain timeout reached with active requests still pending'
         );
       }
@@ -3075,33 +3020,81 @@ export class HttpServer extends EventEmitter implements ITransportServer {
     return clientETags.some((clientETag) => clientETag === normalizedServer);
   }
 
-  /**
-   * Execute a promise with timeout protection
-   * OPTIMIZATION: Prevents hanging requests from consuming resources indefinitely
-   * Expected improvement: ~100% protection against resource exhaustion from slow handlers
-   */
-  private async executeWithTimeout<T>(promise: Promise<T>, timeoutMs: number, requestId: string): Promise<T> {
-    let timeoutId: NodeJS.Timeout;
+  /** Each batch member owns its timer. Waiting in a sequential batch counts
+   * against the original request budget, just like parsing and middleware. */
+  private async invokeMethod(
+    request: Request,
+    message: HttpRequestMessage,
+    context: NetronMiddlewareContext & { output?: unknown },
+    method: MethodDescriptor,
+    started: number,
+    middleware: boolean,
+    previous?: Promise<unknown>,
+  ): Promise<unknown> {
+    const timeout = Math.min(limitHttpTimeout(this.requestTimeoutMs, message.hints?.timeout), 2_147_483_647);
+    const deadline = timeout > 0 ? started + timeout : undefined;
+    const controller = new AbortController();
+    const signal = controller.signal;
+    Object.defineProperties(context, { signal: { value: signal }, deadline: { value: deadline } });
 
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      timeoutId = setTimeout(() => {
-        reject(
-          new TitanError({
-            code: ErrorCode.REQUEST_TIMEOUT,
-            message: `Request timed out after ${timeoutMs}ms`,
-            requestId,
-          })
-        );
-      }, timeoutMs);
-    });
-
+    let rejectCancellation!: (error: TitanError) => void;
+    const cancellation = new Promise<never>((_, reject) => { rejectCancellation = reject; });
+    const interrupt = () => {
+      if (signal.aborted) return;
+      const error = new TitanError({
+        code: ErrorCode.REQUEST_TIMEOUT,
+        message: request.signal.aborted ? 'Request interrupted' : `Request timed out after ${timeout}ms`,
+        requestId: message.id,
+      });
+      // An abort listener can synchronously resolve or reject the handler.
+      // Settle the transport first so it cannot publish that late response.
+      rejectCancellation(error);
+      controller.abort(error);
+    };
+    const check = () => {
+      if (request.signal.aborted || (deadline !== undefined && performance.now() >= deadline)) interrupt();
+      signal.throwIfAborted();
+    };
+    const run = async () => {
+      if (previous) await Promise.allSettled([previous]);
+      check();
+      if (middleware) {
+        await this.globalPipeline.execute(context, MiddlewareStage.PRE_PROCESS);
+        check();
+        await this.globalPipeline.execute(context, MiddlewareStage.PRE_INVOKE);
+        check();
+      }
+      const input = this.validateMethodInput(message.input, method.contract);
+      context.input = input;
+      const handlerContext: MethodHandlerContext = {
+        context: message.context, hints: message.hints, request, middleware: context,
+      };
+      const methodStart = performance.now();
+      const result = await this.executeInvocation(context, request, () => method.handler(input, handlerContext), check);
+      check();
+      context.output = result;
+      context.result = result;
+      context.metadata.set('serverTime', Math.round(performance.now() - methodStart));
+      if (middleware) {
+        await this.globalPipeline.execute(context, MiddlewareStage.POST_INVOKE);
+        check();
+      }
+      return context.output;
+    };
+    request.signal.addEventListener('abort', interrupt, { once: true });
+    if (request.signal.aborted) interrupt();
+    const timer = deadline === undefined ? undefined : setTimeout(interrupt, Math.ceil(deadline - performance.now()));
+    const work = run();
     try {
-      const result = await Promise.race([promise, timeoutPromise]);
-      clearTimeout(timeoutId!);
-      return result;
-    } catch (error) {
-      clearTimeout(timeoutId!);
-      throw error;
+      return await Promise.race([cancellation, work]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      request.signal.removeEventListener('abort', interrupt);
+      if (signal.aborted) {
+        const pending = this.interrupted.get(request);
+        if (pending) pending.push(work);
+        else this.interrupted.set(request, [work]);
+      }
     }
   }
 
@@ -3267,7 +3260,7 @@ export class HttpServer extends EventEmitter implements ITransportServer {
    * // Throws: "Async generator exceeded maximum item limit (10000 items)"
    * ```
    */
-  private async collectAsyncGeneratorValues(generator: AsyncGenerator<unknown>): Promise<unknown[]> {
+  private async collectAsyncGeneratorValues(generator: AsyncGenerator<unknown>, check: () => void): Promise<unknown[]> {
     // DEFENSIVE: Validate generator exists and is an async generator
     if (!generator || !isAsyncGenerator(generator)) {
       this.netronPeer?.logger?.warn(
@@ -3283,6 +3276,7 @@ export class HttpServer extends EventEmitter implements ITransportServer {
     try {
       // Collect values from the generator with size limit enforcement
       for await (const value of generator) {
+        check();
         // SECURITY: Check limit before adding to prevent memory exhaustion attacks
         if (values.length >= limit) {
           // Log the security event

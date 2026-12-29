@@ -25,6 +25,7 @@ import {
 } from './types.js';
 import { HttpInterface } from './interface.js';
 import { HttpTransportClient } from './client.js';
+import { beginHttpRequest } from './request-budget.js';
 import { FluentInterface, HttpCacheManager, RetryManager, type QueryOptions } from './fluent-interface/index.js';
 
 /**
@@ -330,7 +331,7 @@ export class HttpRemotePeer extends AbstractPeer {
   /**
    * Send HTTP request
    */
-  private async sendHttpRequest<T>(method: string, path: string, body?: unknown): Promise<T> {
+  private async sendHttpRequest<T>(method: string, path: string, body: HttpRequestMessage): Promise<T> {
     if (!this.isConnected) throw NetronErrors.connectionClosed('http', 'HTTP peer closed');
     const url = `${this.baseUrl}${path}`;
     const headers: Record<string, string> = {
@@ -339,17 +340,15 @@ export class HttpRemotePeer extends AbstractPeer {
       ...this.defaultOptions.headers,
     };
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), this.defaultOptions.timeout!);
+    const request = beginHttpRequest(body, this.defaultOptions, this.lifetime.signal);
 
     try {
       const response = await fetch(url, {
         method,
         headers,
-        body: body ? JSON.stringify(body) : undefined,
-        signal: AbortSignal.any([controller.signal, this.lifetime.signal]),
+        body: request.encode(),
+        signal: request.signal,
       });
-
 
       this.logger.debug({ status: response.status, ok: response.ok }, '[HTTP Peer] Got HTTP response');
 
@@ -365,19 +364,22 @@ export class HttpRemotePeer extends AbstractPeer {
         throw parseHttpError(response.status, errorBody, responseHeaders);
       }
 
-      return await response.json();
+      const result = await response.json();
+      request.assertActive();
+      return result;
     } catch (error) {
       if (this.lifetime.signal.aborted) throw NetronErrors.connectionClosed('http', 'HTTP peer closed');
-      if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
+      request.assertActive();
+      if (error instanceof Error && error.name === 'AbortError') {
         throw new TitanError({
           code: ErrorCode.REQUEST_TIMEOUT,
-          message: `Request timeout after ${this.defaultOptions.timeout}ms`,
+          message: `Request timeout after ${request.timeout}ms`,
         });
       }
 
       throw error;
     } finally {
-      clearTimeout(timeoutId);
+      request.dispose();
     }
   }
 

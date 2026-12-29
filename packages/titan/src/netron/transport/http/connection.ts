@@ -11,6 +11,7 @@ import { type ITransportConnection, ConnectionState, type TransportOptions } fro
 import type { Definition } from '../../definition.js';
 import { TitanError, ErrorCode, NetronErrors } from '../../../errors/index.js';
 import { HttpRequestMessage, HttpResponseMessage, createRequestMessage, isHttpResponseMessage } from './types.js';
+import { beginHttpRequest } from './request-budget.js';
 
 /**
  * Maximum payload size for JSON messages (10MB).
@@ -132,7 +133,9 @@ export class HttpConnection extends EventEmitter implements ITransportConnection
     try { msg = JSON.parse(buffer.toString()); }
     catch { return; } // Raw non-JSON transport messages are not HTTP requests.
     if (msg && typeof msg === 'object' && (msg.type === 'request' || msg.service)) {
-      const request = createRequestMessage(msg.service || '__system', msg.method || msg.type, msg.input || msg.data);
+      const request = createRequestMessage(msg.service || '__system', msg.method || msg.type, msg.input || msg.data, {
+        hints: msg.hints?.timeout === undefined ? undefined : { timeout: msg.hints.timeout },
+      });
       // A valid request must report a remote refusal or transport failure.
       const response = await this.sendRequestMessage(request);
       this.emit('message', Buffer.from(JSON.stringify(response)), true);
@@ -151,7 +154,9 @@ export class HttpConnection extends EventEmitter implements ITransportConnection
     if (data && typeof data === 'object') {
       if (data.service && data.method) {
         // This is a service invocation
-        const request = createRequestMessage(data.service, data.method, data.input || data.args || data.params);
+        const request = createRequestMessage(data.service, data.method, data.input || data.args || data.params, {
+          hints: data.hints?.timeout === undefined ? undefined : { timeout: data.hints.timeout },
+        });
 
         const response = await this.sendRequestMessage(request);
 
@@ -195,7 +200,7 @@ export class HttpConnection extends EventEmitter implements ITransportConnection
   /**
    * Send HTTP request
    */
-  private async sendHttpRequest<T>(method: string, path: string, body?: any): Promise<T> {
+  private async sendHttpRequest<T>(method: string, path: string, body: HttpRequestMessage): Promise<T> {
     if (this._state !== ConnectionState.CONNECTED) {
       throw NetronErrors.connectionClosed('http', 'Connection is not established');
     }
@@ -207,22 +212,16 @@ export class HttpConnection extends EventEmitter implements ITransportConnection
       ...this.options?.headers,
     };
 
-    const timeout = this.options?.timeout || 30000;
-    const controller = new AbortController();
-    this.inFlight.add(controller);
-
-    const timeoutId = setTimeout(() => {
-      controller.abort();
-    }, timeout);
+    const request = beginHttpRequest(body, this.options);
+    this.inFlight.add(request.controller);
 
     try {
       const response = await fetch(url, {
         method,
         headers,
-        body: body ? JSON.stringify(body) : undefined,
-        signal: controller.signal,
+        body: request.encode(),
+        signal: request.signal,
       });
-
 
       if (!response.ok) {
         const responseHeaders: Record<string, string> = {};
@@ -236,20 +235,22 @@ export class HttpConnection extends EventEmitter implements ITransportConnection
         throw parseHttpError(response.status, errorBody, responseHeaders);
       }
 
-      return await response.json();
+      const result = await response.json();
+      request.assertActive();
+      return result;
     } catch (error: any) {
-
-      if (error.name === 'AbortError') {
+      request.assertActive();
+      if (error?.name === 'AbortError') {
         throw new TitanError({
           code: ErrorCode.REQUEST_TIMEOUT,
-          message: `Request timeout after ${timeout}ms`,
+          message: `Request timeout after ${request.timeout}ms`,
         });
       }
 
       throw error;
     } finally {
-      clearTimeout(timeoutId);
-      this.inFlight.delete(controller);
+      request.dispose();
+      this.inFlight.delete(request.controller);
     }
   }
 
@@ -263,21 +264,21 @@ export class HttpConnection extends EventEmitter implements ITransportConnection
     }
 
     const startTime = Date.now();
-    const controller = new AbortController();
-    this.inFlight.add(controller);
-    const timer = setTimeout(() => controller.abort(), this.options.timeout || 30000);
+    const request = beginHttpRequest(undefined, this.options);
+    this.inFlight.add(request.controller);
 
     try {
       // Use discovery endpoint as a lightweight ping (with path prefix support)
       const discoverPath = this.buildPath('/discover');
       const response = await fetch(`${this.baseUrl}${discoverPath}`, {
         method: 'GET',
-        signal: controller.signal,
+        signal: request.signal,
         headers: {
           'Content-Type': 'application/json',
         },
       });
 
+      request.assertActive();
       if (!response.ok) {
         throw NetronErrors.connectionFailed(
           'http',
@@ -289,14 +290,15 @@ export class HttpConnection extends EventEmitter implements ITransportConnection
       const rtt = Date.now() - startTime;
       return rtt;
     } catch (error) {
+      request.assertActive();
       throw NetronErrors.connectionFailed(
         'http',
         this.baseUrl,
         error instanceof Error ? error : new Error(String(error))
       );
     } finally {
-      clearTimeout(timer);
-      this.inFlight.delete(controller);
+      request.dispose();
+      this.inFlight.delete(request.controller);
     }
   }
 

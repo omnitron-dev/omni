@@ -27,6 +27,9 @@ export interface NetronMiddlewareContext {
   readonly transport?: string;
   readonly serviceTransports?: readonly string[];
   readonly memberTransports?: readonly string[];
+  /** Per-invocation cancellation and local performance.now() deadline, when supplied by the transport. */
+  readonly signal?: AbortSignal;
+  readonly deadline?: number;
 
   // Service invocation
   serviceName?: string;

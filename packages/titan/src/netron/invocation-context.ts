@@ -15,6 +15,10 @@ export interface NetronInvocationContext {
   readonly transport?: string;
   readonly peerId?: string;
   readonly requestId?: string;
+  /** Cooperative cancellation for this invocation, including caller disconnects. */
+  readonly signal?: AbortSignal;
+  /** Local performance.now() deadline in milliseconds. Never send this clock value to another process. */
+  readonly deadline?: number;
   readonly auth?: InvocationAuthContext;
 }
 

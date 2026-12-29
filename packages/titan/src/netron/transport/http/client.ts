@@ -7,6 +7,7 @@
 
 import { HttpConnection } from './connection.js';
 import { HttpRemotePeer } from './peer.js';
+import { beginHttpRequest } from './request-budget.js';
 import type { INetron } from '../../types.js';
 import type { TransportOptions } from '../types.js';
 import {
@@ -133,10 +134,7 @@ export class HttpTransportClient {
   private async sendRequest(message: HttpRequestMessage): Promise<HttpResponseMessage> {
     const invokePath = this.buildPath('/netron/invoke');
     const url = `${this.baseUrl}${invokePath}`;
-    const timeout = message.hints?.timeout || this.options?.timeout || 30000;
-
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), timeout);
+    const request = beginHttpRequest(message, this.options, this.lifetime.signal);
 
     try {
       const response = await fetch(url, {
@@ -146,17 +144,19 @@ export class HttpTransportClient {
           Accept: 'application/json',
           ...this.options?.headers,
         },
-        body: JSON.stringify(message),
-        signal: AbortSignal.any([controller.signal, this.lifetime.signal]),
+        body: request.encode(),
+        signal: request.signal,
       });
 
       let body: unknown;
       try {
         const reply: HttpResponseMessage = await response.json();
+        request.assertActive();
         if (response.ok && reply?.success) return reply;
         body = reply;
       } catch (error) {
-        if (response.ok || (error instanceof Error && error.name === 'AbortError')) throw error;
+        if (response.ok || request.signal.aborted || error instanceof TitanError ||
+            (error instanceof Error && error.name === 'AbortError')) throw error;
         body = { message: `HTTP ${response.status}: ${response.statusText}` };
       }
 
@@ -165,6 +165,7 @@ export class HttpTransportClient {
       throw parseHttpError(response.status, body, headers);
     } catch (error: unknown) {
       if (this.lifetime.signal.aborted) throw NetronErrors.connectionClosed('http', 'HTTP client closed');
+      request.assertActive();
       if (error instanceof TitanError) throw error;
 
       if (error instanceof Error && error.name === 'AbortError') {
@@ -173,7 +174,7 @@ export class HttpTransportClient {
           success: false,
           error: {
             code: getErrorName(ErrorCode.REQUEST_TIMEOUT),
-            message: `Request timeout after ${timeout}ms`,
+            message: `Request timeout after ${request.timeout}ms`,
           },
         };
       }
@@ -187,7 +188,7 @@ export class HttpTransportClient {
         },
       };
     } finally {
-      clearTimeout(timeoutId);
+      request.dispose();
     }
   }
 

@@ -57,6 +57,14 @@ can safely overlap a previous attempt. The provider owns cancellation and
 cleanup of unpublished results. Another attempt can return the same object.
 Use `async: true` on a wrapped async factory to prevent synchronous resolution.
 
+### HTTP invocation deadlines
+
+Netron applies the shorter positive value of the server's `requestTimeout` and the caller's `hints.timeout` in milliseconds. Setting the server limit to zero disables that limit. A positive caller hint still applies. Each batch item has its own deadline measured from the start of the batch, including time spent waiting for earlier items. Sequential handlers remain ordered even when a previous handler takes time to stop.
+
+In a handler, read `getCurrentInvocationContext()` from `@omnitron-dev/titan/netron`. The optional `deadline` uses the local `performance.now()` clock. Pass the optional `signal` to operations that accept cancellation. Node Netron HTTP clients automatically inherit cancellation and send only the remaining relative timeout to downstream services.
+
+An expired invocation reports HTTP 408, or an individual error in a batch. A client disconnect also aborts the signal. A timed-out write can still commit if its driver ignores cancellation. Check its outcome before retrying. Shutdown tracks the handler until it settles or the drain limit expires.
+
 ### Measuring HTTP admission under load
 
 Run [the loopback test](test/netron/http-load.spec.ts) from `packages/titan`. Its default run uses 256 distinct readers. This command exercises a million reader keys with up to 64 requests in flight and retains their rate-limit windows until the final assertions.

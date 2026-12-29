@@ -98,6 +98,14 @@ No application code, private settings or package contents go to a second host.
 
 ### Automatic updates from the local release branch
 
+The [deployment audit](DEPLOYMENT.md) describes the dispatch boundary,
+recovery rules and the separate procedure for a platform update.
+During activation, Xec records submission before invoking the controller.
+On a lost reply it observes the original review. An absent controller
+operation is inconclusive even if the previous release still looks healthy.
+Run the ordinary command with the original policy to inspect an interrupted
+handoff. Do not delete the placement journal to force a retry.
+
 Run from the built controller checkout. A single command follows the registered
 branch to a confirmed launch. Add `--watch` for a long-running foreground process
 that checks the branch every 30 seconds. The operator owns this trigger. No Git
@@ -1176,6 +1184,10 @@ subsequent transition review.
 
 #### Reviewed transition of a live dedicated system pair
 
+For an already delivered, verified schema 4 plan, [host-auto](DEPLOYMENT.md#delivered-linux-platform)
+drives this phase and observes the replacement. Use one coordinator for
+the entire transition. The commands below describe the underlying operations.
+
 After Fleet confirms the separate plan delivery, use the **plan** inbox ID
 and its import manifest. The recipient review identifies the administrative
 binding from delivery. The selection revision comes from the current
@@ -1194,6 +1206,18 @@ inside the approved interruption window.
 ```sh
 omnitron --json fleet rollout system-transition apply "${pair[@]}" --review "$TRANSITION_REVIEW"
 ```
+
+Read the controller journal with the same selection and no transition review.
+
+```sh
+omnitron --json fleet rollout system-transition status "${pair[@]}"
+```
+
+This reads the local delivery and transition records without contacting
+the host. A completed operator reply is only confirmed after the final
+registration and audit checks. An unconfirmed intent cannot grant a retry.
+An older journal without the final acknowledgement needs independent
+inspection. Never synthesize that acknowledgement.
 
 Each operation uses a registered administrative lease. Fleet checks the
 original delivery before preparation and application. It records intent on

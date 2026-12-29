@@ -132,7 +132,7 @@ jobs:
             test/orchestrator/process-pool-resize.spec.ts test/orchestrator/watch-policy.spec.ts test/integration/pool-resize-http.test.ts \
             test/unit/scale-command.test.ts test/integration/orchestrator.test.ts test/integration/execution-connection.test.ts
       - name: Rehearse package publication against a loopback registry
-        run: node --test scripts/ci/release.test.mjs scripts/ci/xec-qualification.test.mjs scripts/ci/xec-update.test.mjs scripts/ci/xec-sdk-watch.test.js apps/omnitron/test/runtime/runtime-update.test.mjs apps/omnitron/test/runtime/local-stack-inventory.test.mjs apps/omnitron/test/runtime/runtime-update-cli.test.mjs scripts/ci/xec-native-delivery.test.mjs scripts/ci/package-imports.test.mjs scripts/ci/dependency-audit.test.js
+        run: node --test scripts/ci/release.test.mjs scripts/ci/xec-qualification.test.mjs scripts/ci/xec-update.test.mjs scripts/ci/local-runtime-space.test.mjs scripts/ci/xec-sdk-watch.test.js apps/omnitron/test/runtime/runtime-update.test.mjs apps/omnitron/test/runtime/local-stack-inventory.test.mjs apps/omnitron/test/runtime/runtime-update-cli.test.mjs scripts/ci/xec-native-delivery.test.mjs scripts/ci/package-imports.test.mjs scripts/ci/dependency-audit.test.js
       - name: Verify registered node transfers and native chain observations
         run: |
           node --import tsx --test .xec/*/export.test.js
@@ -171,8 +171,15 @@ jobs:
           test/unit/an-auth-method-with-no-way-to-supply-it.test.ts
           test/unit/node-registration-input.test.ts
           test/unit/remote-migration-input.test.ts
+          test/unit/fleet-delivery.test.ts
+          test/unit/fleet-system-transition-wiring.test.ts
           test/unit/deployment-preserves-running-files.test.ts
           test/unit/an-audit-command-that-hid-what-the-trail-knew.test.ts
+      - name: Check SDK activation against running peers and retained launches
+        working-directory: apps/omnitron
+        run: |
+          pnpm exec vitest run --maxWorkers=1 test/unit/development-sdk-accepted.test.ts
+          pnpm exec vitest run --maxWorkers=1 test/unit/development-sdk-bootstrap.test.ts -t 'running peer'
       - name: SQLite permissions preserve concurrent storage
         run: pnpm --filter @omnitron-dev/omnitron test:private-storage
       - name: Cluster takeover, installed application recovery and recipient authority

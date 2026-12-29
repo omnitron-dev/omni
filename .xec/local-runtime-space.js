@@ -14,6 +14,7 @@ export async function checkCacheVolume(directory) {
   const volume = await fs.lstat(mount).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
   if (!volume?.isDirectory() || volume.dev === (await fs.stat('/Volumes')).dev)
     throw Error('Local runtime volume is not mounted at ' + mount);
+  return { mount, dev: volume.dev };
 }
 
 async function available(directory) {
@@ -26,29 +27,40 @@ async function available(directory) {
 
 /** A sparse disk image can run out of backing space before its own filesystem fills. */
 export async function localBuildSpace(base, phase = 'checkout') {
-  await checkCacheVolume(base);
+  const volume = await checkCacheVolume(base);
   const cacheFreeBytes = await available(base);
   const backing = process.env.OMNITRON_DEV_CACHE_BACKING;
-  let backingFreeBytes;
+  let backingFreeBytes, intermediate, intermediateFreeBytes;
   if (backing) {
-    if (!path.isAbsolute(backing) || await fs.realpath(backing) !== backing || !(await fs.lstat(backing)).isDirectory())
+    const info = path.isAbsolute(backing) && await fs.realpath(backing) === backing && await fs.lstat(backing);
+    if (!info || !info.isDirectory())
       throw Error('OMNITRON_DEV_CACHE_BACKING must name a physical directory');
     await checkCacheVolume(backing);
     backingFreeBytes = await available(backing);
+    // A cache mounted inside another image can fill that intermediate
+    // filesystem even while the cache and physical backing have space.
+    if (volume && volume.dev !== info.dev && volume.dev !== (await fs.stat(base)).dev) {
+      intermediate = volume.mount;
+      intermediateFreeBytes = await available(intermediate);
+    }
   }
-  const freeBytes = Math.min(cacheFreeBytes, backingFreeBytes ?? cacheFreeBytes);
+  const freeBytes = Math.min(cacheFreeBytes, backingFreeBytes ?? Infinity, intermediateFreeBytes ?? Infinity);
   const requiredBytes = reserveBytes + remainingMiB[phase] * MiB;
-  return { cacheFreeBytes, ...(backing && { backing, backingFreeBytes }), freeBytes,
-    reserveBytes, requiredBytes, sufficient: freeBytes >= requiredBytes };
+  return { cacheFreeBytes, ...(backing && { backing, backingFreeBytes }),
+    ...(intermediate && { intermediate, intermediateFreeBytes }),
+    freeBytes, reserveBytes, requiredBytes, sufficient: freeBytes >= requiredBytes };
 }
 
 export function requireBuildSpace(base, phase, space) {
   if (space.sufficient) return;
-  const location = space.backingFreeBytes < space.cacheFreeBytes ? space.backing : base;
+  const location = space.freeBytes === space.cacheFreeBytes ? base
+    : space.freeBytes === space.backingFreeBytes ? space.backing : space.intermediate;
+  const hint = location === space.intermediate
+    ? 'Check free space on the intermediate volume containing the nested cache mount.'
+    : 'Inspect xec update local-cleanup --status with the same cache.';
   throw Error('Insufficient space for local runtime ' + phase + ' on ' + location + ': ' +
     Math.floor(space.freeBytes / MiB) + ' MiB available, ' + space.requiredBytes / MiB +
-    ' MiB required including ' + space.reserveBytes / MiB +
-    ' MiB reserve. Inspect xec update local-cleanup --status with the same cache.');
+    ' MiB required including ' + space.reserveBytes / MiB + ' MiB reserve. ' + hint);
 }
 
 /** Cancel only the producer. Keep its workspace lock until Xec has settled the command. */

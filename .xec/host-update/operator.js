@@ -12,6 +12,22 @@ import { checkRoundTrip, reviewInputs } from './system-transition.js';
 import { checkForwardProof } from './forward-proof.js';
 import builds from './system-transition-builds.json' with { type: 'json' };
 
+// A passive Fleet stage does not qualify a native system-pair replacement.
+// Detect unsupported builds before the expensive host and archive reviews.
+export function operatorCoverage(owner, backend, candidate) {
+  const state = !owner ? 'missing-handoff-chain'
+    : !isDeepStrictEqual([owner, backend], builds.slice(0, 2)) ? 'unrehearsed-predecessors'
+      : candidate.commit !== builds[2].commit ? 'unrehearsed-target'
+        : !isDeepStrictEqual(candidate, builds[2]) ? 'unrehearsed-artifact' : 'matched';
+  return { state, target: builds[2].commit };
+}
+
+export function requireOperatorCoverage(coverage) {
+  if (coverage.state !== 'matched')
+    throw Error('HOST_OPERATOR_UNQUALIFIED: ' + coverage.state + '. The independent operator was rehearsed through ' +
+      coverage.target + '. Retain the serving installation and qualify this exact transition before dispatch.');
+}
+
 const proofName = 'system-transition-proof.json';
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const encode = value => Buffer.from(JSON.stringify(value, null, 2) + '\n');

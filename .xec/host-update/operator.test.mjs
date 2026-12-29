@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { prepareOperator, describePlan, savePlanDescriptor } from './operator.js';
+import { prepareOperator, describePlan, savePlanDescriptor, operatorCoverage, requireOperatorCoverage } from './operator.js';
 import { forwardProof } from './forward-proof.js';
 import { command } from '../commands/host-operator.js';
 import { command as hostCommand } from '../commands/host-update.js';
@@ -14,6 +14,20 @@ import builds from './system-transition-builds.json' with { type: 'json' };
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const encode = value => JSON.stringify(value, null, 2) + '\n';
 const operator = 'a'.repeat(40), intent = randomUUID(), operatorDigest = 'd'.repeat(64);
+
+test('system-pair coverage distinguishes a single handoff, different artifacts and the exact rehearsed chain', () => {
+  const [a, b, c] = builds;
+  assert.doesNotThrow(() => requireOperatorCoverage(operatorCoverage(a, b, c)));
+  for (const [owner, backend, candidate, reason] of [
+    [null, b, c, 'missing-handoff-chain'], [b, a, c, 'unrehearsed-predecessors'],
+    [a, b, { ...c, commit: 'a'.repeat(40) }, 'unrehearsed-target'],
+    [a, b, { ...c, attempt: c.attempt + 1 }, 'unrehearsed-artifact'],
+  ]) {
+    const result = operatorCoverage(owner, backend, candidate);
+    assert.equal(result.state, reason);
+    assert.throws(() => requireOperatorCoverage(result), /HOST_OPERATOR_UNQUALIFIED/);
+  }
+});
 
 async function setup(t) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'operator-')));

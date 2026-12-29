@@ -9,7 +9,7 @@ import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { saveEvidence } from '../evidence.js';
 import { gitFor, stackProfile, stackTransition, verifiedPreparation } from './stack.js';
 import { issueCandidate, renewIssuer, sourceTip, validateIssuer } from './stack-issuer.js';
-import { handoff, pinnedSource, requireServing, reviewSwitch } from './stack-handoff.js';
+import { handoff, pinnedSource, readDeployment, requireServing, reviewSwitch } from './stack-handoff.js';
 import { deliver, inspectRefusedDelivery } from './deliver.js';
 
 const sha = value => typeof value === 'string' && /^[0-9a-f]{40}$/.test(value);
@@ -214,13 +214,24 @@ export async function updateBranch(policy, services, options = {}) {
   const pin = hash(policy);
   const active = placementFile(policy);
   const signal = getExecutionSignal();
-  const resume = async (entry, admitted) => {
+  const inspect = query => readDeployment(query, { signal, progress, wait: options.wait, now: options.now });
+  const observe = () => inspect(() => projects.getStack(scope));
+  const review = (incumbent, next, commit) => inspect(() =>
+    reviewSwitch(projects, profile, incumbent, next, policy.recoveries?.[commit], pipelines, transition));
+  const resume = async (entry, admitted, verifyServing) => {
     if (entry.pin !== pin) throw Error('Policy changed during a deployment');
+    if (entry.submitted !== undefined && entry.submitted !== entry.intent.review)
+      throw Error('Dispatch differs from the recorded deployment review');
     if (dryRun) return { state: 'pending', commit: entry.commit, review: entry.intent.review,
       transition: entry.intent.transition === undefined ? 'reconcile' : entry.intent.transition };
     if (entry.intent.transition !== transition) throw Error('Resume requires the original transition mode');
-    const record = async intent => {
-      entry.intent = intent;
+    const verify = async () => {
+      if (pin !== hash(policy) || hash(await read(active) ?? null) !== hash(entry))
+        throw Error('The recorded deployment changed during observation');
+    };
+    const record = async (intent, submitted) => {
+      await verify();
+      entry = { ...entry, intent, submitted };
       await saveEvidence(active, entry);
     };
     const stale = async attempt => {
@@ -228,13 +239,16 @@ export async function updateBranch(policy, services, options = {}) {
       catch (error) {
         // Only this invocation's first pre-dispatch check proves no request
         // was sent. A resumed journal may already have lost its reply.
-        if (published && admitted && attempt === 0)
+        if (published && admitted && attempt === 0) {
+          await verify();
           await saveEvidence(active, { ...entry, state: 'superseded' });
+        }
         throw error;
       }
     };
     const outcome = await handoff(profile, projects, entry.intent, record, progress,
-      { stale, wait: options.wait, admitted });
+      { stale, wait: options.wait, now: options.now, admitted, submitted: entry.submitted, verify, verifyServing });
+    await verify();
     if (outcome.superseded) {
       await saveEvidence(active, { ...entry, state: 'superseded' });
       return;
@@ -256,7 +270,7 @@ export async function updateBranch(policy, services, options = {}) {
       signal?.throwIfAborted();
       const commit = await head();
       if (!sha(commit)) throw Error('A full Git commit is required');
-      const current = await projects.getStack(scope);
+      const current = await observe();
       if (!current.selectedRelease?.id || current.launchConfirmation?.nodeId !== nodeId)
         throw Error('No serving placement for this registered recipient');
       const unchanged = await currentManifest(policy, projects, current, commit);
@@ -264,7 +278,7 @@ export async function updateBranch(policy, services, options = {}) {
         if (await head() !== commit) continue;
         return unchanged;
       }
-      const { receipt: incumbent } = await verifiedPreparation(projects, profile, current.selectedRelease.id);
+      const { receipt: incumbent } = await inspect(() => verifiedPreparation(projects, profile, current.selectedRelease.id));
       const running = requireServing(current, incumbent, profile);
       if (incumbent.commit === commit) {
         if (await head() !== commit) continue;
@@ -288,7 +302,7 @@ export async function updateBranch(policy, services, options = {}) {
         const evidence = await installationEvidence(policy, services, state, incumbent, running, attemptId, reviewing ? undefined : prior);
         if (prior !== undefined && !isDeepStrictEqual(prior, evidence)) throw Error('Installation review changed');
         if (await head() !== commit || !isDeepStrictEqual(await read(file), state) ||
-            !isDeepStrictEqual(requireServing(await projects.getStack(scope), incumbent, profile), running))
+            !isDeepStrictEqual(requireServing(await observe(), incumbent, profile), running))
           throw Error('The source or serving generation changed during review');
         signal?.throwIfAborted();
         if (reviewing) {
@@ -308,7 +322,7 @@ export async function updateBranch(policy, services, options = {}) {
         return { ...scope, nodeId, commit, state: 'queued', runId: state.runId, predecessor: runId };
       }
       const verifyCandidate = async receipt => {
-        const next = receipt ?? await pinnedSource(projects, profile, state.target);
+        const next = receipt ?? await inspect(() => pinnedSource(projects, profile, state.target));
         if (next.digest !== state.target.prepared || next.release !== state.issued.release ||
             next.commit !== commit || next.manifestSha256 !== state.issued.manifestSha256 ||
             next.declarationsSha256 !== state.issued.declarationsSha256) throw Error('Recipient differs from issuer');
@@ -321,9 +335,9 @@ export async function updateBranch(policy, services, options = {}) {
         // The checkpoint alone says nothing about the live selector or
         // retained inventory. Obtain the same read-only admission as apply.
         const next = await verifyCandidate();
-        const intent = await reviewSwitch(projects, profile, incumbent, next, policy.recoveries?.[commit], pipelines, transition);
+        const intent = await review(incumbent, next, commit);
         if (await head() !== commit || !isDeepStrictEqual(await read(file), state) ||
-            !isDeepStrictEqual(requireServing(await projects.getStack(scope), incumbent, profile), running))
+            !isDeepStrictEqual(requireServing(await observe(), incumbent, profile), running))
           throw Error('The source or serving generation changed during review');
         return { ...summary, release: next.release, review: intent.review, stop: intent.stop,
           rollback: intent.fallback.release, ...(intent.preservation && { preservation: intent.preservation }) };
@@ -380,9 +394,8 @@ export async function updateBranch(policy, services, options = {}) {
       if (!until) {
         pipeline.step('admit', { dependsOn: ['deliver'], run: async () => {
           if (await stale()) return;
-          requireServing(await projects.getStack(scope), incumbent, profile);
-          const recovery = policy.recoveries?.[commit];
-          intent = await reviewSwitch(projects, profile, incumbent, next, recovery, pipelines, transition);
+          requireServing(await observe(), incumbent, profile);
+          intent = await review(incumbent, next, commit);
         } });
       }
       const built = await pipeline.run({ commit }, { signal, onEvent(event) {
@@ -410,7 +423,10 @@ export async function updateBranch(policy, services, options = {}) {
       if (!intent) throw Error('Missing release deployment admission');
       const entry = { state: 'deploying', pin, commit, intent };
       await saveEvidence(active, entry);
-      const response = await resume(entry, next);
+      const response = await resume(entry, next, info => {
+        if (!isDeepStrictEqual(requireServing(info, incumbent, profile), running))
+          throw Error('The serving generation changed before the reviewed stop');
+      });
       // A published request has one target. Once confirmed, a later change
       // to the advertised branch cannot change the outcome of that request.
       if (response && (published || response.commit === await head())) return response;
@@ -427,7 +443,7 @@ export async function stackAuto(file, values) {
   const signal = getExecutionSignal();
   const { createDaemonClient } = await import('../../apps/omnitron/dist/daemon/daemon-client.js');
   const progress = event => console.error(JSON.stringify(event));
-  let last, failures = 0;
+  let last;
   do {
     const policy = values.watch
       ? await waitForAutomationInputs(() => loadAutomation(file), progress, signal)
@@ -438,9 +454,10 @@ export async function stackAuto(file, values) {
     if (commit !== last) {
       const client = createDaemonClient(undefined, 60 * 60_000);
       try {
-        const projects = await client.service('OmnitronProject');
-        const pipelines = await client.service('OmnitronPipelines');
-        const files = values.until === 'build' || values.dryRun ? undefined : await client.service('OmnitronFiles');
+        const service = name => readDeployment(() => client.service(name), { progress, signal });
+        const projects = await service('OmnitronProject');
+        const pipelines = await service('OmnitronPipelines');
+        const files = values.until === 'build' || values.dryRun ? undefined : await service('OmnitronFiles');
         const response = await updateBranch(policy, { projects, pipelines, files }, {
           watch: values.watch, dryRun: values.dryRun, until: values.until, transition: values.transition,
           stageDirectGateway: values.stageDirectGateway, stageGatewayLua: values.stageGatewayLua,
@@ -449,19 +466,12 @@ export async function stackAuto(file, values) {
         });
         console.log(JSON.stringify(response));
         last = response.commit;
-        failures = 0;
       } catch (error) {
         signal?.throwIfAborted();
-        const transient = /ECONNRESET|ECONNREFUSED|ETIMEDOUT|socket hang up|connection (closed|lost)|mesh disconnected/i.test(error.message);
-        if (transient && failures < 3 && values.retryInstallation === undefined) {
-          progress({ phase: 'reconnect', commit, attempt: ++failures });
-        } else {
-          if (!values.watch) throw error;
-          progress({ phase: 'blocked', commit, message: error.message });
-          failures = 0;
-        }
+        if (!values.watch) throw error;
+        progress({ phase: 'blocked', commit, message: error.message });
       } finally { await client.disconnect(); }
     }
-    if (failures || values.watch) await sleep(failures ? 2000 * 2 ** (failures - 1) : 30_000, undefined, { signal });
-  } while (failures || values.watch);
+    if (values.watch) await sleep(30_000, undefined, { signal });
+  } while (values.watch);
 }

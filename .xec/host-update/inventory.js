@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import semver from 'semver';
 import { BACKEND_ACTIVITY_COUNTERS } from '../../apps/omnitron/src/shared/dto/backend.ts';
 import { validReleaseConsumer } from '../../apps/omnitron/src/shared/release-consumer.ts';
@@ -68,6 +69,12 @@ export class HostRecoveryPending extends Error {
 
 /** Public status is a PID sample. Multi-worker pools still need an owner stop review. */
 export function inventory(status, node, previous, servingBackend) {
+  const { sample, recovery } = inspect(status, node, previous, servingBackend);
+  if (recovery === 'pending') throw new HostRecoveryPending(sample);
+  return sample;
+}
+
+function inspect(status, node, previous, servingBackend) {
   if (!status) throw Error('No registered receiver status');
   const { execution, roles, nodeId, target } = status;
   if (!uuid(nodeId) || !component(target) || (node !== nodeId && node !== target) ||
@@ -113,8 +120,54 @@ export function inventory(status, node, previous, servingBackend) {
   const stacks = [...new Set(apps.map(app => app.name.slice(0, app.name.lastIndexOf('/'))))].sort();
   const sample = { nodeId, target, ownerId: owner.id, epoch: execution.epoch, version, pids, stacks, apps,
     ...(servingBackend && { versions }) };
-  if (recovery === 'pending') throw new HostRecoveryPending(sample);
-  return sample;
+  return { sample, recovery };
+}
+
+function drift(previous, current) {
+  if (previous.nodeId !== current.nodeId || previous.target !== current.target) return 'registered receiver';
+  if (previous.ownerId !== current.ownerId) return 'owner identity';
+  if (previous.epoch !== current.epoch) return 'owner epoch';
+  if (previous.version !== current.version || !isDeepStrictEqual(previous.versions, current.versions) ||
+      !isDeepStrictEqual(previous.pids, current.pids)) return 'service roles';
+  if (previous.apps?.some((app, i) => app.generation !== current.apps[i]?.generation)) return 'running generations';
+  if (!isDeepStrictEqual(previous, current)) return 'application inventory';
+}
+
+// Both callbacks must be read-only. Validate even a pending sample before
+// waiting so a changing site cannot become the new implicit baseline.
+export async function certifiedHost(read, validate, expected, signal, { now = () => performance.now(), wait = delay } = {}) {
+  let first, deadline;
+  const budget = () => {
+    signal?.throwIfAborted();
+    if (deadline === undefined) return 60_000;
+    const remaining = Math.ceil(deadline - now());
+    if (remaining <= 0) {
+      const error = Error('HOST_RECOVERY_PENDING: no ready certificate confirmed within 30s. Inspect remote status and the existing operation. Retry only the same observation.');
+      error.code = 'HOST_RECOVERY_PENDING';
+      throw error;
+    }
+    return remaining;
+  };
+  for (;;) {
+    budget();
+    const input = await read(budget);
+    signal?.throwIfAborted();
+    const { sample, recovery } = inspect(input.status, input.node, input.previous, input.serving);
+    const result = await validate(input, sample);
+    if (first && !isDeepStrictEqual(first.receipts, input.receipts))
+      throw Error('Fleet receipts changed while awaiting receiver recovery');
+    const changed = first && drift(first.host, sample);
+    if (changed) throw Error('Receiver ' + changed + ' changed while awaiting recovery');
+    const mismatch = expected && drift(expected, sample);
+    if (mismatch) throw Error('Host plan changed because the receiver inventory changed during qualification: ' + mismatch);
+    budget();
+    if (recovery === 'ready') return result;
+    if (!first) {
+      first = { host: sample, receipts: input.receipts };
+      deadline = now() + 30_000;
+    }
+    await wait(Math.min(1000, budget()), undefined, { signal });
+  }
 }
 
 export function verifyStage(rollout, id, host, previous, candidate, afterBackend = false) {

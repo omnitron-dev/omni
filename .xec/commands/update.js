@@ -19,6 +19,7 @@ import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { saveEvidence } from '../evidence.js';
 import { isDeepStrictEqual } from 'node:util';
 import { qualificationSample } from '../host-update/plan.js';
+import { hostAuto } from '../host-update/auto.js';
 import { localAuto } from '../local-auto.js';
 import { controllerEnvironment } from '../controller-cli.js';
 
@@ -91,13 +92,13 @@ async function runUpdate(operation, target, values, options) {
       throw new UserError('Some build workspaces still require cleanup. Inspect xec update local-cleanup --status.');
     return report;
   }
-  const invoke = async (executable, prefix, argv, signal) => {
+  const invoke = async (executable, prefix, argv, signal, timeoutMs) => {
     let response, failure;
     const observe = operation === 'local-sync' && argv[2] !== 'status';
     const executeCommand = observe ? withRuntimeUpdateProgress(run, progress) : run;
     try { response = await executeCommand(root, executable, [...prefix, '--json', ...argv], {
       ...(executable === 'omnitron' && { env: controllerEnvironment() }),
-      timeoutMs: observe ? 60 * 60_000 : 30 * 60_000, ...(signal && { signal }),
+      timeoutMs: timeoutMs ?? (observe ? 60 * 60_000 : 30 * 60_000), ...(signal && { signal }),
     }); }
     catch (error) {
       if (!(error instanceof ReleaseCommandError)) throw error;
@@ -107,6 +108,7 @@ async function runUpdate(operation, target, values, options) {
     try { return readCommandResult(response, argv.join(' '), failure ? failure.status || 1 : 0, failure); }
     catch (error) {
       if (!(error instanceof CommandResultError)) throw error;
+      if (operation === 'host-auto') throw error;
       const reply = error.reply;
       if (reply?.ok === true) output(JSON.stringify(reply.data, null, 2));
       else if (reply && Object.keys(reply).some(key => !['ok', 'error'].includes(key))) output(JSON.stringify(reply, null, 2));
@@ -121,6 +123,11 @@ async function runUpdate(operation, target, values, options) {
     const executable = runtime ? path.join(runtime, 'node') : values.cli ?? 'omnitron';
     const prefix = candidate ? [path.join(candidate, 'cli/omnitron.js')] : [];
     const call = argv => invoke(executable, prefix, argv, signal);
+    if (operation === 'host-auto') {
+      const cancellation = getExecutionSignal();
+      return hostAuto(path.resolve(root, target), values,
+        (argv, timeout) => invoke(executable, prefix, argv, cancellation, timeout), progress, cancellation, options.wait);
+    }
     if (operation === 'local-stage') return call(['backend', 'install', runtime]);
     if (operation === 'local-sync') {
       if (!inspection) {
@@ -291,6 +298,15 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .action((profile, options) => planStackRecovery(profile, options));
   const transitionOption = () => program.createOption('--transition <mode>',
     'Keep infrastructure by default (preserve), require verified overlap (seamless), or allow a full stop (reconcile)').choices(stackTransitions);
+  update.command('host-auto <policy>').allowExcessArguments(false)
+    .description('Prepare or follow a delivered Linux host transition and verify the replacement twice')
+    .addOption(program.createOption('--dry-run', 'Read the registered controller journal without dispatch').conflicts('review'))
+    .option('--review <digest>', 'Apply the exact prepared transition once or follow its existing receipt')
+    .action((file, values, cmd) => {
+      const dryRun = values.dryRun || cmd.optsWithGlobals().dryRun;
+      if (dryRun && values.review !== undefined) throw new UserError('A dry run cannot activate a host transition');
+      return runUpdate('host-auto', file, { ...values, dryRun }, options);
+    });
   update.command('stack-auto <policy>').description('Converge a registered stack to its pinned local Git branch through the reviewed issuer and controller')
     .allowExcessArguments(false)
     .option('--dry-run', 'Read Git, preparation and serving evidence without submitting any work')
@@ -310,7 +326,13 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .addOption(program.createOption('--retry-installation <digest>', 'Retry the reviewed preparation once on the same Files publication, staging only statics for a gateway refusal')
       .conflicts(['watch', 'transition', 'dryRun', 'retryCapacity', 'retryPreflight', 'reviewInstallation']))
     .option('--watch', 'Follow new commits and continue interrupted work until cancelled')
-    .action((file, values) => stackAuto(path.resolve(file), values));
+    .action((file, values, cmd) => {
+      const dryRun = values.dryRun || cmd.optsWithGlobals().dryRun;
+      if (dryRun && (values.watch || values.until || values.retryPreflight || values.retryCapacity ||
+          values.reviewInstallation || values.retryInstallation || values.stageDirectGateway || values.stageGatewayLua))
+        throw new UserError('A dry run cannot prepare, follow or retry a stack update');
+      return stackAuto(path.resolve(file), { ...values, dryRun });
+    });
   update.command('stack <profile> <release>').description('Review a published stack replacement or continue its exact reviewed operation')
     .allowExcessArguments(false)
     .addOption(transitionOption())

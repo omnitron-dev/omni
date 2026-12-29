@@ -8,7 +8,7 @@ import test from 'node:test';
 import { releaseCommand } from '@xec-sh/ops/release';
 import { command } from '../../.xec/commands/update.js';
 import { installationEvidence, placementFile, updateBranch, waitForAutomationInputs } from '../../.xec/release/stack-auto.js';
-import { reviewSwitch } from '../../.xec/release/stack-handoff.js';
+import { readDeployment, reviewSwitch } from '../../.xec/release/stack-handoff.js';
 import { preservationFor } from '../../.xec/release/stack.js';
 import { bindIssuer, buildRun, capacitySuccessor, issuerTemplate, servingSdkReceipt, snapshot, stagePublisher } from '../../.xec/release/stack-issuer.js';
 
@@ -1128,6 +1128,263 @@ test('the original launch must yield three different healthy observations after 
   await run({ transition: 'preserve' });
   assert.ok(probes() >= 7);
   assert.deepEqual(starts, ['two']);
+});
+
+test('the first stalled observation honours cancellation and its own deadline without reissuing', async () => {
+  let reads = 0;
+  const stalled = () => { reads++; return new Promise(() => {}); };
+  const controller = new AbortController();
+  const pending = readDeployment(stalled, { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  let elapsed = 0;
+  await assert.rejects(readDeployment(stalled, { now: () => (elapsed++ ? 179_999 : 0) }), /observation deadline/);
+  assert.equal(reads, 2);
+});
+
+test('deployment read retries require transport codes and stop at the deadline or cancellation', async () => {
+  const timeout = Object.assign(Error('lost'), { code: 408 });
+  const cycle = Error('cycle');
+  cycle.cause = cycle;
+  for (const error of [
+    Error('ECONNRESET connection lost timed out after 1s'), cycle,
+    Object.assign(Error('denied', { cause: timeout }), { code: 403 }),
+    Object.assign(Error('ECONNRESET'), { code: 503 }),
+    Object.assign(Error('timeout'), { code: 'ETIMEDOUT', cause: { code: 'UNAUTHORIZED' } }),
+    Object.assign(Error('timeout'), { name: 'AbortError', code: 'ETIMEDOUT' }),
+  ]) {
+    let calls = 0;
+    await assert.rejects(readDeployment(async () => { calls++; throw error; },
+      { wait: () => assert.fail('unexpected retry'), progress: noop }), err => err === error);
+    assert.equal(calls, 1);
+  }
+  let calls = 0, elapsed = 0;
+  const read = async () => { calls++; throw timeout; };
+  const delays = [];
+  await assert.rejects(readDeployment(read, { now: () => elapsed, wait: ms => delays.push(ms), progress: noop }), timeout);
+  assert.equal(calls, 4);
+  assert.deepEqual(delays, [2000, 4000, 8000]);
+  await assert.rejects(readDeployment(read, { now: () => elapsed, wait: () => { elapsed += 30_000; }, progress: noop }),
+    /observation deadline/);
+  assert.equal(calls, 5);
+  const controller = new AbortController();
+  await assert.rejects(readDeployment(read, { signal: controller.signal, wait: () => controller.abort(), progress: noop }),
+    { name: 'AbortError' });
+  assert.equal(calls, 6);
+});
+
+test('lost deploy and observation replies recover by reading the frozen launch without a second dispatch', async t => {
+  const { projects, run, starts, issued, copied, probes, second } = await retained(t);
+  const observe = projects.getStack;
+  let interrupted = 0;
+  projects.getStack = async request => {
+    if (starts.length && probes() === 2 && interrupted++ < 2) {
+      const cause = interrupted === 1 ? { name: 'TransportLostError', code: 503 } : { code: 'ECONNRESET' };
+      throw Error('wrapper', { cause });
+    }
+    return observe(request);
+  };
+  const events = [];
+  assert.equal((await run({ progress: event => events.push(event) })).state, 'confirmed');
+  assert.deepEqual(events.filter(e => e.phase === 'reconnect').map(e => e.attempt), [1, 2]);
+  assert.equal(probes(), 5);
+  assert.deepEqual(starts, ['two']);
+  assert.deepEqual(issued, [second.commit]);
+  assert.deepEqual(copied, ['two']);
+});
+
+test('a transient disconnect breaks a failure streak and cached health can recover after one minute', async t => {
+  const { projects, run, starts, probes } = await retained(t, (_, i) =>
+    i <= 3 ? { status: 'unhealthy' } : i <= 16 ? { status: 'degraded' } : {});
+  const observe = projects.getStack;
+  let interrupted = false;
+  projects.getStack = async request => {
+    if (!interrupted && probes() === 2) {
+      interrupted = true;
+      throw Object.assign(Error('read failed'), { code: 'REQUEST_TIMEOUT' });
+    }
+    return observe(request);
+  };
+  assert.equal((await run()).state, 'confirmed');
+  assert.equal(probes(), 19);
+  assert.deepEqual(starts, ['two']);
+});
+
+for (const phase of ['confirmed', 'starting']) {
+  test('a stalled deployment reply follows the journal without a second launch or return in ' + phase, async t => {
+    const { projects, run, starts, forward, second, serving, select, operation, policy } = await retained(t);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    projects.deployReviewedRelease = async request => {
+      starts.push(request.review);
+      const next = serving(second, operation(forward, phase));
+      if (phase === 'starting') next.launchConfirmation = null;
+      select(next);
+      queueMicrotask(() => t.mock.timers.tick(180_000));
+      return new Promise(() => {});
+    };
+    projects.checkRelease = async () => ({ ok: true, deployment: forward,
+      ...(starts.length && { deploymentPhase: phase }) });
+    if (phase === 'confirmed') assert.equal((await run()).state, 'confirmed');
+    else {
+      await assert.rejects(run(), /reply overdue/);
+      assert.equal(JSON.parse(await readFile(placementFile(policy), 'utf8')).submitted, forward.digest);
+    }
+    assert.deepEqual(starts, [forward.digest]);
+  });
+}
+
+test('a delayed deployment journal can catch up after a timeout without repeating the mutation', async t => {
+  const { projects, run, starts, policy, forward, operation, select, serving, second } = await retained(t);
+  const observe = projects.getStack;
+  let polls = 0;
+  projects.deployReviewedRelease = async request => {
+    starts.push(request.review);
+    assert.equal(JSON.parse(await readFile(placementFile(policy), 'utf8')).submitted, forward.digest);
+    throw Object.assign(Error('missing reply'), { code: 408 });
+  };
+  projects.getStack = async request => {
+    if (starts.length && ++polls === 2) select(serving(second, operation(forward, 'confirmed')));
+    return observe(request);
+  };
+  assert.equal((await run()).state, 'confirmed');
+  assert.deepEqual(starts, [forward.digest]);
+});
+
+test('an in-flight reviewed launch is observed to completion without reissuing the deployment', async t => {
+  const { projects, run, starts, forward, second, serving, select, operation } = await retained(t);
+  const get = projects.getStack;
+  let polls = 0;
+  projects.deployReviewedRelease = async request => {
+    starts.push(request.review);
+    select({ ...serving(second, operation(forward, 'starting')), launchConfirmation: null });
+    throw Object.assign(Error('busy'), { code: 408 });
+  };
+  projects.checkRelease = async () => ({ ok: true, deployment: forward, ...(starts.length && { deploymentPhase: 'starting' }) });
+  projects.getStack = async request => {
+    if (starts.length && ++polls === 3) select(serving(second, operation(forward, 'confirmed')));
+    return get(request);
+  };
+  assert.equal((await run()).state, 'confirmed');
+  assert.deepEqual(starts, [forward.digest]);
+});
+
+test('a lost reply for the reviewed return is observed without a second return or deployment', async t => {
+  const { projects, run, starts, forward, reverse, requests } = await retainedRefusal(t);
+  const get = projects.getStack;
+  let interrupted = false;
+  projects.getStack = async request => {
+    if (!interrupted && starts.length === 2) {
+      interrupted = true;
+      throw Object.assign(Error('read failed'), { code: 408 });
+    }
+    return get(request);
+  };
+  await assert.rejects(run(), /rollback confirmed: one/);
+  assert.equal(interrupted, true);
+  assert.deepEqual(requests.map(request => request.review), [forward.digest, reverse.digest]);
+  assert.deepEqual(starts, ['two', 'one']);
+});
+
+test('a deadline or denied read after dispatch retains the journal and cannot authorize rollback', async t => {
+  const { projects, run, policy, starts } = await retained(t);
+  const get = projects.getStack;
+  let reads = 0, clock = 0;
+  const denied = Object.assign(Error('ETIMEDOUT'), { code: 403, cause: { code: 'EPIPE' } });
+  projects.getStack = async request => {
+    if (starts.length) {
+      if (++reads === 1) throw Object.assign(Error('no reply'), { code: 'ETIMEDOUT' });
+      throw denied;
+    }
+    return get(request);
+  };
+  await assert.rejects(run({ wait: () => { clock += 31_000; }, now: () => clock }), /observation deadline/);
+  const file = placementFile(policy);
+  const pending = await readFile(file, 'utf8');
+  assert.equal(JSON.parse(pending).state, 'deploying');
+  await assert.rejects(run(), err => err === denied);
+  assert.equal(reads, 2);
+  assert.equal(await readFile(file, 'utf8'), pending);
+  projects.getStack = get;
+  assert.equal((await run()).state, 'confirmed');
+  assert.deepEqual(starts, ['two']);
+});
+
+test('unknown dispatch remains pending on a later invocation even when the local branch has moved', async t => {
+  const { projects, run, starts, policy, add, second, issued, copied } = await retained(t);
+  projects.deployReviewedRelease = async request => {
+    starts.push(request.release);
+    throw Object.assign(Error('uncertain'), { code: 'ETIMEDOUT' });
+  };
+  await assert.rejects(run(), /uncertain/);
+  const file = placementFile(policy), pending = await readFile(file, 'utf8');
+  assert.equal(JSON.parse(pending).state, 'deploying');
+  await add('three');
+  await assert.rejects(run(), /submitted deployment is not visible/);
+  assert.equal(await readFile(file, 'utf8'), pending);
+  assert.deepEqual(starts, ['two']);
+  assert.deepEqual(issued, [second.commit]);
+  assert.deepEqual(copied, ['two']);
+});
+
+test('a different journal during reconnect cannot be overwritten by a late confirmation', async t => {
+  const { projects, run, starts, policy } = await retained(t);
+  const file = placementFile(policy), get = projects.getStack;
+  let interrupted = false;
+  projects.getStack = async request => {
+    if (!interrupted && starts.length) {
+      interrupted = true;
+      throw Object.assign(Error('transport'), { code: 'EPIPE' });
+    }
+    return get(request);
+  };
+  let other;
+  await assert.rejects(run({ wait: async () => {
+    other = JSON.parse(await readFile(file, 'utf8'));
+    other.intent.review = hash('another operation');
+    await writeFile(file, JSON.stringify(other));
+  } }), /recorded deployment changed/);
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), other);
+  await assert.rejects(run(), /Dispatch differs/);
+  assert.deepEqual(starts, ['two']);
+});
+
+test('a different serving generation after admission blocks the first stop', async t => {
+  const { projects, first, run, serving, select, starts } = await retained(t);
+  const check = projects.checkRelease;
+  projects.checkRelease = async request => {
+    const result = await check(request), changed = serving(first);
+    changed.apps[0].pid++;
+    changed.launchConfirmation.apps[0].pid++;
+    select(changed);
+    return result;
+  };
+  await assert.rejects(run(), /serving generation changed/);
+  assert.deepEqual(starts, []);
+});
+
+test('a lost admission read repeats only the review and a changed recovery cannot resume the stop', async t => {
+  const { projects, run, issued, copied, starts, select, serving, forward, first, second, operation } = await retained(t);
+  const check = projects.checkRelease;
+  let reviews = 0;
+  projects.checkRelease = async request => {
+    if (!reviews++) throw Object.assign(Error('lost'), { code: 'ECONNREFUSED' });
+    return check(request);
+  };
+  projects.deployReviewedRelease = async request => {
+    starts.push(request.review);
+    select(serving(first, { ...operation(forward, 'stopping'), recoveryRunId: randomUUID() }));
+    throw Object.assign(Error('lost'), { code: 'ECONNRESET' });
+  };
+  await assert.rejects(run(), /different release evidence/);
+  await assert.rejects(run(), /different release evidence/);
+  select(serving(first, operation(forward, 'unknown')));
+  await assert.rejects(run(), /different release evidence/);
+  select(serving(first, { ...operation(forward, 'stopping'), error: 'stop failed' }));
+  await assert.rejects(run(), /failed stop/);
+  assert.equal(reviews, 2);
+  assert.deepEqual(issued, [second.commit]);
+  assert.deepEqual(copied, [second.release]);
+  assert.deepEqual(starts, [forward.digest]);
 });
 
 test('a confirmed but repeatedly unhealthy generation returns once on the exact preserved pair', async t => {

@@ -72,7 +72,7 @@ it.each([
   const q = { operation, inboxId, ...options, revision: 24, ...prepared };
   await fleetSystemTransition(operation, inboxId, { ...options, ...prepared });
   expect(service.loadTransition).toHaveBeenCalledExactlyOnceWith(q);
-  expect(connect).toHaveBeenCalledExactlyOnceWith(undefined, 30 * 60_000);
+  expect(connect).toHaveBeenCalledExactlyOnceWith(undefined, 50 * 60_000);
   expect(client.service).toHaveBeenCalledExactlyOnceWith('OmnitronNodes');
   expect(client.transitionSystemPair).toHaveBeenCalledExactlyOnceWith(q);
   expect(service.runFleetTransition).toHaveBeenCalledExactlyOnceWith(q, expect.any(Object), deployer);
@@ -138,6 +138,14 @@ it('stops before dispatch on failed audit or a changed session or registration',
   record.mockImplementationOnce(() => { manager.meshIdentity.mockReturnValue('replacement'); });
   await expect(invoke()).rejects.toThrow('Registration changed');
   expect(dispatch).not.toHaveBeenCalled();
+});
+
+it.each([408, 'ETIMEDOUT', 'REQUEST_TIMEOUT'])('preserves only the transport code %s on a lost acknowledgement', async code => {
+  fixture();
+  client.transitionSystemPair.mockRejectedValueOnce(Object.assign(Error('disconnected'), { code, details: { internal: true } }));
+  await fleetSystemTransition('apply', inboxId, { ...options, review });
+  expect(output.emitError).toHaveBeenCalledExactlyOnceWith({ message: expect.stringContaining('Do not repeat'), code });
+  expect(client.transitionSystemPair).toHaveBeenCalledTimes(1);
 });
 
 it('reports an unavailable daemon before invoking the transition', async () => {

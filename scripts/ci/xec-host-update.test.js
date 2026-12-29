@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { command } from '../../.xec/commands/host-update.js';
+import { certifiedHost } from '../../.xec/host-update/inventory.js';
 import { qualificationSample } from '../../.xec/host-update/plan.js';
 import { publicationMarker } from '../../.xec/release/published.js';
 import policy from '../../.xec/release-policy.mjs';
@@ -525,6 +526,139 @@ test('a finished backend rollout cannot substitute for a staged rollout or hide 
 });
 
 const stack = ['--stack', 'sample/prod'];
+
+test('ordinary qualification detects a different serving inventory around CI even for the same revision', async t => {
+  const { root, baseline, candidate, status } = await fixture(t);
+  const observe = async sample => qualificationSample(root, { node: status.target, baseline: path.join(baseline.dir, 'NATIVE.json') },
+    candidate, async args => {
+      assert.deepEqual(args, ['remote', 'status', status.target]);
+      return sample;
+    });
+  const before = await observe(status);
+  assert.doesNotMatch(JSON.stringify(before), /never export/);
+  status.execution.observedAgeMs++;
+  assert.deepEqual(await observe(status), before);
+  for (const change of [
+    value => { value.execution.owner.id = randomUUID(); },
+    value => { value.execution.epoch++; },
+    value => { value.apps[0].generation = randomUUID(); },
+    value => { value.apps[0].restarts++; },
+    value => { value.apps[0].processes[0].pid++; },
+  ]) {
+    const next = structuredClone(status);
+    change(next);
+    assert.notDeepEqual(await observe(next), before);
+  }
+});
+
+test('a fully observed target stops repeated qualification and host planning without claiming acceptance', async t => {
+  const { invoke, root, candidate, status, baseline, receipts } = await fixture(t);
+  const { commit } = candidate;
+  status.version = version;
+  for (const role of [status.build, ...Object.values(status.roles)]) Object.assign(role, { version, commit });
+  const expected = { code: 'HOST_TARGET_OBSERVED' };
+  await assert.rejects(qualificationSample(root, { node: status.target, baseline: path.join(baseline.dir, 'NATIVE.json') },
+    { version, commit }, async () => status), expected);
+  await assert.rejects(invoke('system', ...stack, '--save'), expected);
+  await assert.rejects(fs.access(receipts), { code: 'ENOENT' });
+  status.roles.guardian.dirty = true;
+  await assert.rejects(invoke('system', '--dry-run'), /clean baseline/);
+});
+
+test('a transient pending certificate replays only the Fleet and status reads on the same saved plan', async t => {
+  const calls = [];
+  const { invoke, status, samples } = await fixture(t, (tool, args) => { calls.push([tool, args[0], args[1]].join(' ')); });
+  const saved = await invoke('system', ...stack, '--save');
+  const normal = calls.splice(0);
+  const pending = structuredClone(status);
+  pending.execution.recovery.status = 'pending';
+  pending.execution.observedAgeMs++;
+  samples.push(pending, status, pending, status);
+  const report = await invoke('system', ...stack, '--check', saved.digest);
+  assert.equal(report.mode, 'rechecked');
+  assert.equal(report.digest, saved.digest);
+  assert.deepEqual(report.plan, saved.plan);
+  assert.equal(report.plan.activationAuthorized, false);
+  assert.equal(samples.length, 0);
+  assert.deepEqual(calls.filter(c => !c.startsWith('omnitron ')), normal.filter(c => !c.startsWith('omnitron ')));
+  assert.deepEqual(calls.filter(c => c.startsWith('omnitron ')), Array(4).fill(['omnitron --json fleet', 'omnitron --json remote']).flat());
+  const changed = structuredClone(pending);
+  changed.execution.epoch++;
+  samples.push(changed);
+  await assert.rejects(invoke('system', ...stack, '--check', saved.digest), /plan changed.*owner epoch/);
+});
+
+test('only pending on an idle, valid and unchanged receiver is retryable', async t => {
+  const { status, baseline, stage, invoke, samples, fleetSamples, receipts } = await fixture(t);
+  const pending = structuredClone(status);
+  pending.execution.recovery.status = 'pending';
+  const invalid = structuredClone(stage);
+  invalid.targets[0].candidate = baseline.runtime;
+  fleetSamples.push(invalid);
+  samples.push(pending);
+  await assert.rejects(invoke('system', ...stack, '--save'), /runtime hashes differ/);
+  const input = { status: pending, node: status.target, previous: baseline.commit, receipts: { stage } };
+  const ready = { ...input, status };
+  const expected = await certifiedHost(async () => ready, (_, sample) => sample);
+  for (const initial of [input, ready]) {
+    const changed = structuredClone(initial);
+    changed.status.execution.epoch++;
+    await assert.rejects(certifiedHost(async () => changed, (_, sample) => sample, expected, undefined, {
+      wait: async () => assert.fail('known drift must not be retried'),
+    }), /receiver inventory changed.*owner epoch/);
+  }
+  for (const [change, message] of [
+    [value => { value.status.execution.epoch++; }, /owner epoch changed/],
+    [value => { value.status.apps[0].restarts++; }, /application inventory changed/],
+    [value => { value.receipts.stage.updatedAt = '2026-12-31'; }, /Fleet receipts changed/],
+    [value => { value.status.execution.blockers.fileTransfers = 1; }, /busy or unknown/],
+    [value => { value.status.execution.recovery.status = 'unavailable'; }, /certificate is unavailable/],
+    [value => { value.status.roles.owner.dirty = true; }, /clean baseline for owner/],
+  ]) {
+    const next = structuredClone(input);
+    next.status.execution.recovery.status = 'ready';
+    change(next);
+    const queue = [input, next];
+    await assert.rejects(certifiedHost(async () => queue.shift(), () => {}, undefined, undefined, { wait: async () => {} }), message);
+    assert.equal(queue.length, 0);
+  }
+  await assert.rejects(fs.access(receipts), { code: 'ENOENT' });
+});
+
+test('pending recovery has a monotonic deadline with capped read timeouts and cancellation', async t => {
+  const { status, baseline, stage } = await fixture(t);
+  status.execution.recovery.status = 'pending';
+  const input = { status, node: status.target, previous: baseline.commit, receipts: { stage } };
+  const budgets = [];
+  const read = async budget => {
+    budgets.push(budget());
+    return input;
+  };
+  let time = 0;
+  await assert.rejects(certifiedHost(read, () => {}, undefined, undefined,
+    { now: () => time, wait: async ms => { time += ms; } }), { code: 'HOST_RECOVERY_PENDING' });
+  assert.equal(time, 30_000);
+  assert.equal(budgets.length, 30);
+  assert.deepEqual([budgets[0], budgets[1], budgets.at(-1)], [60_000, 29_000, 1000]);
+  time = 0;
+  const late = structuredClone(input);
+  late.status.execution.recovery.status = 'ready';
+  await assert.rejects(certifiedHost(async () => {
+    if (!time) return input;
+    time += 29_000;
+    return late;
+  }, () => {}, undefined, undefined, { now: () => time, wait: async ms => { time += ms; } }),
+  { code: 'HOST_RECOVERY_PENDING' });
+  const controller = new AbortController();
+  await assert.rejects(certifiedHost(read, () => {}, undefined, controller.signal, {
+    wait: async () => controller.abort(),
+  }), { name: 'AbortError' });
+  assert.equal(budgets.length, 31);
+  await assert.rejects(certifiedHost(async () => { throw Error('lost status reply'); }, () => {}, undefined, undefined, {
+    wait: async () => assert.fail('uncertain read cannot be retried'),
+  }), /lost status reply/);
+});
+
 for (const scope of ['system', 'user']) test('host plan for ' + scope + ' is repeatable and read only', async t => {
   const { invoke, receipts, status } = await fixture(t);
   const app = status.apps[0];

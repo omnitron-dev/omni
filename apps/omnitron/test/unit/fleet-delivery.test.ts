@@ -8,7 +8,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { checkDeliveryReply, deliverToRegisteredHost } from '../../src/services/fleet-delivery.js';
 import { importDelivery, loadDelivery, sha, type DeliveryRequest } from '../../src/services/fleet-delivery-inputs.js';
 import { stageFenceRecipient } from '../../src/services/legacy-stage-fence.js';
-import { loadTransition, runFleetTransition } from '../../src/services/fleet-system-transition.js';
+import { loadTransition, readTransitionJournal, runFleetTransition } from '../../src/services/fleet-system-transition.js';
 import type { FleetTransitionRequest } from '../../src/shared/dto/nodes.js';
 import { runWithAuth } from '../../src/services/auth-context.js';
 import { NodeManagerRpcService } from '../../src/services/node-manager.rpc-service.js';
@@ -259,6 +259,88 @@ async function transitionCase() {
   const run = (q: FleetTransitionRequest) => runFleetTransition(q, authority, { ...channel, readFromNode: read }, home);
   return { run, issue, observe, result, apply, prepare, recover, steps, home, authority, pin, final };
 }
+
+it('reconstructs the operation from the private controller journal without a second dispatch', async () => {
+  const { run, steps, home, prepare, apply, recover, result } = await transitionCase();
+  const read = () => readTransitionJournal(prepare, home);
+  expect(await read()).toMatchObject({ phase: 'delivered', manifest: prepare.manifest, revision: 24 });
+  expect(steps).toEqual([]);
+  await run(prepare);
+  expect(await read()).toMatchObject({ phase: 'prepared', receipt: { ...result, phase: 'prepared' } });
+  await expect(readTransitionJournal({ ...prepare, revision: 25 }, home)).rejects.toThrow();
+  await expect(readTransitionJournal({ ...prepare, manifest: sha('other') }, home)).rejects.toThrow();
+  await run(apply);
+  const confirmed = await read();
+  expect(confirmed).toMatchObject({ phase: 'accepted', receipt: { ...result, phase: 'accepted' } });
+  expect(await read()).toEqual(confirmed);
+  expect(steps.filter(op => op === 'apply')).toHaveLength(1);
+  await run(recover);
+  expect(await read()).toMatchObject({ phase: 'rolled-back', receipt: { phase: 'rolled-back' } });
+});
+
+it('never selects another apply after a lost response or a crash between controller writes', async () => {
+  const { run, home, issue, prepare, apply } = await transitionCase();
+  const { delivery } = await loadTransition(prepare, home);
+  await run(prepare);
+  issue.mockImplementationOnce(() => { throw Error('disconnected'); });
+  await expect(run(apply)).rejects.toThrow('unconfirmed');
+  const read = () => readTransitionJournal(prepare, home);
+  expect(await read()).toMatchObject({ phase: 'unconfirmed', pending: 'apply' });
+  fs.unlinkSync(path.join(delivery.dir, 'transition-apply-attempt.json'));
+  expect(await read()).toMatchObject({ phase: 'unconfirmed', pending: 'apply' });
+  expect(issue).toHaveBeenCalledTimes(2);
+});
+
+it('retains an audited abort of a return before the first effect without authorizing another return', async () => {
+  const { run, issue, prepare, apply, recover, result, home } = await transitionCase();
+  await run(prepare);
+  issue.mockImplementationOnce(() => { throw Error('lost'); });
+  await expect(run(apply)).rejects.toThrow('unconfirmed');
+  issue.mockReturnValueOnce({ code: 1, data: { ...result, phase: 'aborted' } });
+  expect(await run(recover)).toMatchObject({ phase: 'aborted' });
+  expect(await readTransitionJournal(prepare, home)).toMatchObject({ phase: 'aborted' });
+  await expect(run(recover)).rejects.toThrow('already dispatched');
+});
+
+it('requires the final prepare audit even for direct apply', async () => {
+  const { run, prepare, apply, home, steps, authority } = await transitionCase();
+  authority.audit.mockResolvedValueOnce(undefined).mockRejectedValueOnce(Error('audit unavailable'));
+  await expect(run(prepare)).rejects.toThrow('unconfirmed');
+  await expect(run(apply)).rejects.toThrow();
+  expect(await readTransitionJournal(prepare, home)).toMatchObject({ phase: 'unconfirmed', pending: 'prepare' });
+  expect(steps).not.toContain('apply');
+});
+
+it('does not promote a native result after a failed final audit to an accepted transition', async () => {
+  const { run, home, authority, prepare, apply, recover, steps } = await transitionCase();
+  await run(prepare);
+  authority.audit.mockResolvedValueOnce(undefined).mockRejectedValueOnce(Error('audit unavailable'));
+  await expect(run(apply)).rejects.toThrow('unconfirmed');
+  expect(await readTransitionJournal(prepare, home)).toMatchObject({
+    phase: 'unconfirmed', pending: 'apply', receipt: { phase: 'prepared' },
+  });
+  await expect(run(apply)).rejects.toThrow('already dispatched');
+  expect(steps.filter(op => op === 'apply')).toHaveLength(1);
+  await run(recover);
+  expect(await readTransitionJournal(prepare, home)).toMatchObject({ phase: 'rolled-back' });
+});
+
+it('rejects incomplete, forged and orphaned journal results', async () => {
+  const { run, home, prepare, apply } = await transitionCase();
+  const { delivery } = await loadTransition(prepare, home);
+  const read = () => readTransitionJournal(prepare, home);
+  await run(prepare);
+  await run(apply);
+  const output = path.join(delivery.dir, 'transition-apply-result.json');
+  const original = fs.readFileSync(output, 'utf8');
+  fs.writeFileSync(output, JSON.stringify({ ...JSON.parse(original), applications: 9999 }));
+  await expect(read()).rejects.toThrow('receipt');
+  fs.writeFileSync(output, original);
+  fs.unlinkSync(path.join(delivery.dir, 'transition-apply-attempt.json'));
+  await expect(read()).rejects.toThrow('Inconsistent');
+  fs.unlinkSync(path.join(delivery.dir, 'verified.json'));
+  await expect(read()).rejects.toThrow();
+});
 
 it('binds every issued transition to its own passive inspection and prepared receipt', async () => {
   const { run, result, steps, prepare, apply, recover } = await transitionCase();

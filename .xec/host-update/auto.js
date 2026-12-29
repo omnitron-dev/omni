@@ -1,0 +1,184 @@
+import { readFile } from 'node:fs/promises';
+import { isDeepStrictEqual } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
+import { privateFile } from '../release/stack-auto.js';
+import { fleetTransitionTiming, transitionTransportCode } from '../../apps/omnitron/src/shared/fleet-transition-timing.ts';
+import { certifiedHost, component, digest, uuid } from './inventory.js';
+
+const commit = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
+const fields = ['schema', 'inboxId', 'manifest', 'recipientReview', 'revision', 'hostReview', 'nodeId', 'targetCommit'];
+
+async function readPolicy(file) {
+  await privateFile(file);
+  const policy = JSON.parse(await readFile(file, 'utf8'));
+  if (policy?.schema !== 1 || !isDeepStrictEqual(Object.keys(policy).sort(), [...fields].sort()) ||
+      !uuid(policy.inboxId) || !uuid(policy.nodeId) || !commit(policy.targetCommit) ||
+      ![policy.manifest, policy.recipientReview, policy.hostReview].every(digest) ||
+      !Number.isSafeInteger(policy.revision) || policy.revision <= 0 || policy.revision > Number.MAX_SAFE_INTEGER - 2)
+    throw Error('Expected one exact delivered Linux plan, recipient and selection');
+  return policy;
+}
+
+function verifyJournal(policy, journal) {
+  const { phase, pending, receipt, source, ownerCommit, backendCommit } = journal ?? {};
+  if (fields.some(key => journal?.[key] !== policy[key]) || !commit(ownerCommit) || ownerCommit === policy.targetCommit ||
+      backendCommit !== policy.targetCommit || journal.version !== source?.version ||
+      !digest(journal?.endpointSha256) || !journal.sshFingerprint || source?.nodeId !== policy.nodeId ||
+      !component(source.target) || !Array.isArray(source.apps) || !source.apps.length || !Array.isArray(source.stacks) || !source.stacks.length ||
+      !['delivered', 'unconfirmed', 'prepared', 'accepted', 'aborted', 'rolled-back'].includes(phase) ||
+      (phase === 'unconfirmed' ? !['prepare', 'apply', 'recover'].includes(pending) : pending !== undefined))
+    throw Error('Controller journal does not match the selected host transition');
+  if (phase === 'delivered' || pending === 'prepare') {
+    if (receipt !== undefined) throw Error('Unexpected transition result');
+  } else if (receipt?.hostReview !== policy.hostReview || ![receipt.review, receipt.nativeReview, receipt.residentReview].every(digest) ||
+      receipt.applications !== source.apps.length || !Number.isSafeInteger(receipt.containers) || receipt.containers < 0 ||
+      !isDeepStrictEqual([...receipt.stacks].sort(), source.stacks) ||
+      (pending ? !['prepared', 'accepted'].includes(receipt.phase) : receipt.phase !== phase))
+    throw Error('Unconfirmed transition result or workload inventory');
+  return journal;
+}
+
+function verifyReplacement(journal, sample) {
+  const { source, version } = journal;
+  if (sample.target !== source.target || sample.version !== version || sample.ownerId === source.ownerId ||
+      sample.epoch <= source.epoch || !isDeepStrictEqual(sample.stacks, source.stacks) || sample.apps.length !== source.apps.length)
+    throw Error('Unexpected owner, epoch, platform version or set of stacks after replacement');
+  const prior = new Set(source.apps.map(app => app.generation));
+  const apps = new Map(source.apps.map(app => [app.name, app]));
+  const shape = ({ name, instances, critical, mode, origin, children }) => ({
+    name, instances, critical, mode, origin, children: children.map(({ name, type, instances }) => ({ name, type, instances })),
+  });
+  for (const app of sample.apps) {
+    if (!apps.has(app.name) || prior.has(app.generation) || app.restarts !== 0 ||
+        app.children.some(child => child.restarts !== null && child.restarts !== 0) ||
+        !isDeepStrictEqual(shape(app), shape(apps.get(app.name))))
+      throw Error('Unexpected application generation, restart, process layout or release for ' + app.name);
+  }
+}
+
+// One controller journal owns the operation. Neither a CLI exit code nor a
+// network failure authorizes a second dispatch. Recovery has a separate review.
+export async function hostAuto(file, options, call, progress, signal, wait = delay) {
+  const policy = await readPolicy(file);
+  const { inboxId, manifest, recipientReview, revision, nodeId, targetCommit } = policy;
+  const args = op => ['fleet', 'rollout', 'system-transition', op, inboxId, '--manifest', manifest,
+    '--recipient-review', recipientReview, '--revision', String(revision)];
+  // The command channel may reconnect during boot. Retry observations only.
+  // Keep a single deadline for all attempts and never retry a semantic refusal.
+  let gaps = 0;
+  const inspect = async (argv, timeout) => {
+    const deadline = performance.now() + timeout;
+    for (let attempt = 0; ; attempt++) {
+      signal?.throwIfAborted();
+      const remaining = Math.floor(deadline - performance.now());
+      if (remaining <= 0) throw Error('Host observation deadline expired');
+      try { return await call(argv, remaining); }
+      catch (error) {
+        signal?.throwIfAborted();
+        const delayMs = 1000 * 2 ** attempt;
+        if (transitionTransportCode(error) === undefined || attempt >= 3 ||
+            performance.now() + delayMs >= deadline) throw error;
+        gaps++;
+        progress('Host observation interrupted. Rechecking in ' + delayMs + ' ms');
+        await wait(delayMs, undefined, { signal });
+      }
+    }
+  };
+  const read = async (timeout = 30_000) => verifyJournal(policy, await inspect(args('status'), timeout));
+  const checkPin = async journal => {
+    const { endpointSha256, sshFingerprint } = journal;
+    if (!isDeepStrictEqual(policy, await readPolicy(file)) ||
+        !isDeepStrictEqual(await inspect(['fleet', 'rollout', 'delivery-recipient', nodeId], 30_000),
+          { nodeId, endpointSha256, sshFingerprint }))
+      throw Error('Host policy or registration changed');
+  };
+  const observe = async (journal, applied, expected) => certifiedHost(async budget => ({
+    status: await inspect(['remote', 'status', journal.source.target], budget()), node: nodeId,
+    previous: applied ? targetCommit : journal.ownerCommit,
+    ...(!applied && { serving: { commit: journal.backendCommit, version: journal.source.version } }),
+  }), ({ status }, sample) => {
+    if (applied) {
+      if (status.build?.commit !== targetCommit || status.build.dirty !== false)
+        throw Error('Target build does not match the reviewed publication');
+      verifyReplacement(journal, sample);
+    }
+    return sample;
+  }, expected, signal);
+  let journal = await read();
+  await checkPin(journal);
+  const review = options.review;
+  const checkReview = () => {
+    if (review !== undefined && (!digest(review) || journal.receipt?.review !== review))
+      throw Error('Use the exact prepared transition review for this inbox');
+  };
+  checkReview();
+  const report = () => ({ nodeId, targetCommit, inboxId, phase: journal.phase,
+    ...(journal.pending && { pending: journal.pending }), ...(journal.receipt && { receipt: journal.receipt }) });
+  if (options.dryRun) return report();
+  const follow = async (operation, prior, failure) => {
+    // Include all journal reads in the budget, including the final one.
+    const deadline = performance.now() + 20_000;
+    const unresolved = () => Error('Unconfirmed ' + operation + ' for ' + inboxId +
+      '. Inspect operator receipts. No automatic redispatch.', { cause: failure });
+    for (let attempt = 0; ; attempt++) {
+      signal?.throwIfAborted();
+      const remaining = Math.floor(deadline - performance.now());
+      if (remaining <= 0) throw unresolved();
+      const current = await read(remaining);
+      if (performance.now() >= deadline) throw unresolved();
+      const { receipt, phase, pending } = current;
+      const stable = item => ({ ...item, phase: null, receipt: null, pending: null });
+      if (!isDeepStrictEqual(stable(current), stable(prior)) || prior.receipt &&
+          !isDeepStrictEqual({ ...receipt, phase: prior.receipt.phase }, prior.receipt))
+        throw Error('Transition identity or prepared receipt changed while following the operation');
+      if (phase !== 'unconfirmed') {
+        if (phase !== (operation === 'prepare' ? 'prepared' : 'accepted'))
+          throw Error('Host ' + operation + ' ended in ' + phase + '. No automatic redispatch.' +
+            (failure ? ' ' + failure.message : ''), { cause: failure });
+        return current;
+      }
+      const pause = Math.min(2000, Math.floor(deadline - performance.now()));
+      if (pending !== operation || attempt === 10 || pause <= 0) throw unresolved();
+      await wait(pause, undefined, { signal });
+    }
+  };
+  if (journal.phase === 'unconfirmed') {
+    if (journal.pending === 'recover') throw Error('An unresolved recovery owns this transition');
+    journal = await follow(journal.pending, journal);
+  }
+  if (journal.phase === 'delivered' || (journal.phase === 'prepared' && review)) {
+    const operation = review ? 'apply' : 'prepare';
+    progress('Host ' + operation + ' · ' + inboxId);
+    await observe(journal, false, journal.source);
+    await checkPin(journal);
+    if (!isDeepStrictEqual(journal, await read())) throw Error('Journal changed before dispatch');
+    signal?.throwIfAborted();
+    let reply, failure;
+    try { reply = await call([...args(operation), ...(review ? ['--review', review] : [])], fleetTransitionTiming.client); }
+    catch (error) { signal?.throwIfAborted(); failure = error; }
+    journal = await follow(operation, journal, failure);
+    if (failure && transitionTransportCode(failure) === undefined)
+      throw Error('Controller recorded ' + journal.phase + ' but command failed. Inspect this same inbox. ' + failure.message, { cause: failure });
+    if (!failure && !isDeepStrictEqual(reply, journal.receipt)) throw Error('Command reply differs from the controller record');
+    checkReview();
+  }
+  if (journal.phase === 'prepared') {
+    await checkPin(journal);
+    return report();
+  }
+  if (journal.phase !== 'accepted') throw Error('Host transition ended in ' + journal.phase + '. No automatic redispatch.');
+  let first;
+  for (let round = 0; round < 3; round++) {
+    first = await observe(journal, true, first);
+    const start = gaps;
+    await wait(2000, undefined, { signal });
+    if (!isDeepStrictEqual(journal, await read())) throw Error('Transition changed during the stability window');
+    const second = await observe(journal, true, first);
+    await checkPin(journal);
+    if (!isDeepStrictEqual(journal, await read())) throw Error('Transition changed during the final observations');
+    if (gaps === start) return { ...report(), stableObservations: 2,
+      current: { ownerId: second.ownerId, epoch: second.epoch,
+        generations: second.apps.map(({ name, generation }) => ({ name, generation })) } };
+  }
+  throw Error('Host observations were interrupted. Recheck the existing acceptance.');
+}

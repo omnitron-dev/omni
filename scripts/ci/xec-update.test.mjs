@@ -7,7 +7,7 @@ import test from 'node:test';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { releaseCommand, ReleaseCommandError } from '@xec-sh/ops/release';
 import { command as registerUpdate, receiverQualification } from '../../.xec/commands/update.js';
@@ -42,6 +42,209 @@ async function runUpdate(args, options = {}) {
   await program.parseAsync(['update', ...args], { from: 'user' });
   return outputs.length ? JSON.parse(outputs.at(-1)) : undefined;
 }
+
+
+async function hostFixture(t) {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'host-auto-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const { inventory } = await import('../../.xec/host-update/inventory.js');
+  const policy = { schema: 1, nodeId: randomUUID(), inboxId: randomUUID(), revision: 91,
+    manifest: 'a'.repeat(64), recipientReview: 'b'.repeat(64), hostReview: 'c'.repeat(64), targetCommit: 'd'.repeat(40) };
+  const file = path.join(root, 'plan.json');
+  await fs.writeFile(file, JSON.stringify(policy), { mode: 0o600 });
+  const registration = { nodeId: policy.nodeId, endpointSha256: 'e'.repeat(64), sshFingerprint: 'SHA256:' + 'z'.repeat(43) };
+  const initial = 'a'.repeat(40), serving = policy.targetCommit;
+  const status = (owner, backend, version, epoch) => {
+    const role = (pid, commit) => ({ pid: pid + 100 * epoch, commit, version, dirty: false });
+    const roles = { backend: role(1, backend), owner: role(2, owner), guardian: role(3, owner) };
+    return { nodeId: policy.nodeId, target: 'sample', version, pid: roles.backend.pid, roles,
+      build: roles.backend, errors: [], appsTotal: 1, appsOnline: 1,
+      execution: { owner: { id: randomUUID(), pid: roles.owner.pid }, epoch, mode: 'resident', phase: 'active',
+        handoffSupported: true, connection: { status: 'connected' }, observedAgeMs: 100, recovery: { status: 'ready' },
+        supervision: { type: 'independent', guardianPid: roles.guardian.pid, ownerUnit: 'omnitron-owner.service',
+          backendUnit: 'omnitron-daemon.service' },
+        blockers: { backupOperations: 0, pipelineRuns: 0, fileTransfers: 0, releaseBuilds: 0, terminalSessions: 0 } },
+      apps: [{ name: 'demo/main/app', critical: true, instances: 1, mode: 'classic', status: 'online', pid: epoch * 100 + 4,
+        generation: randomUUID(), restarts: 0, release: { state: 'unreported' } }] };
+  };
+  const before = status(initial, serving, '1.0.2', 1);
+  before.roles.owner.version = before.roles.guardian.version = '1.0.0';
+  const after = status(policy.targetCommit, policy.targetCommit, '1.0.2', 2);
+  const source = inventory(before, policy.nodeId, initial, { commit: serving, version: before.version });
+  const journal = { ...policy, ...registration, source, ownerCommit: initial, backendCommit: serving,
+    phase: 'delivered', version: after.version };
+  const review = '0'.repeat(64);
+  const receipt = { hostReview: policy.hostReview, review, residentReview: '4'.repeat(64),
+    nativeReview: '5'.repeat(64), stacks: source.stacks, applications: 1, containers: 2 };
+  const mutations = [], state = { journal, before, after, registration, mutations, file, policy, review, liveReads: 0 };
+  const run = async (cwd, program, argv, options) => {
+    assert.equal(cwd, root);
+    assert.equal(program, 'omnitron');
+    const ok = data => JSON.stringify({ ok: true, data });
+    if (argv[1] === 'remote') {
+      assert.deepEqual(argv, ['--json', 'remote', 'status', before.target]);
+      state.liveReads++;
+      if (state.drop?.(state.liveReads)) throw Object.assign(Error('connection'), { code: 'ECONNRESET' });
+      return ok(journal.phase === 'accepted' ? after : before);
+    }
+    if (argv[3] === 'delivery-recipient') return ok(registration);
+    const operation = argv[4];
+    assert.deepEqual(argv, ['--json', 'fleet', 'rollout', 'system-transition', operation, policy.inboxId,
+      '--manifest', policy.manifest, '--recipient-review', policy.recipientReview, '--revision', '91',
+      ...(operation === 'apply' ? ['--review', review] : [])]);
+    if (operation === 'status') {
+      if (state.readFailure?.()) return JSON.stringify({ ok: false, code: state.readCode, error: 'controller unavailable' });
+      if (journal.phase === 'unconfirmed') state.readBudgets?.push(options.timeoutMs);
+      return ok(journal);
+    }
+    mutations.push(operation);
+    assert.ok(['prepare', 'apply'].includes(operation));
+    if (state.pending) {
+      journal.phase = 'unconfirmed';
+      journal.pending = operation;
+    } else {
+      journal.phase = operation === 'prepare' ? 'prepared' : state.terminal ?? 'accepted';
+      journal.receipt = { ...receipt, phase: journal.phase };
+    }
+    if (state.lost) throw Object.assign(Error('lost'), { code: 'ECONNRESET' });
+    if (state.timeout) return JSON.stringify({ ok: false, error: 'lost RPC', code: 408 });
+    return ok(journal.receipt);
+  };
+  state.invoke = (...args) => runUpdate(['host-auto', file, ...args], { root, run,
+    wait: async () => { state.onWait?.(); } });
+  state.apply = () => state.invoke('--review', review);
+  return state;
+}
+
+test('host-auto observes a pinned journal, dispatches once, and verifies two stable replacement samples', async t => {
+  const ctx = await hostFixture(t);
+  assert.equal((await ctx.invoke('--dry-run')).phase, 'delivered');
+  await assert.rejects(ctx.apply(), /prepared/);
+  assert.deepEqual(ctx.mutations, []);
+  assert.equal((await ctx.invoke()).phase, 'prepared');
+  assert.equal((await ctx.invoke()).phase, 'prepared');
+  await assert.rejects(ctx.invoke('--review', 'd'.repeat(64)), /prepared/);
+  const response = await ctx.apply();
+  assert.equal(response.stableObservations, 2);
+  assert.equal(response.current.generations[0].generation, ctx.after.apps[0].generation);
+  assert.deepEqual(await ctx.apply(), response);
+  assert.equal(ctx.liveReads, 6);
+  assert.deepEqual(ctx.mutations, ['prepare', 'apply']);
+});
+
+test('host-auto recovers a lost command response from the same durable result with no duplicate mutation', async t => {
+  const ctx = await hostFixture(t);
+  ctx.lost = true;
+  await ctx.invoke();
+  assert.equal((await ctx.apply()).phase, 'accepted');
+  assert.deepEqual(ctx.mutations, ['prepare', 'apply']);
+});
+
+test('host-auto repeats only interrupted reads and requires two uninterrupted current samples', async t => {
+  const ctx = await hostFixture(t);
+  await ctx.invoke();
+  let interrupted = false;
+  ctx.lost = true;
+  ctx.readCode = 408;
+  ctx.readFailure = () => {
+    if (ctx.journal.phase !== 'accepted' || interrupted) return false;
+    interrupted = true;
+    return true;
+  };
+  ctx.drop = n => n === 4;
+  assert.equal((await ctx.apply()).stableObservations, 2);
+  assert.equal(ctx.liveReads, 7);
+  assert.equal(interrupted, true);
+  assert.deepEqual(ctx.mutations, ['prepare', 'apply']);
+});
+
+test('host-auto stops on persistent observation loss or a semantic refusal without issuing a command', async t => {
+  const ctx = await hostFixture(t);
+  let reads = 0;
+  ctx.readFailure = () => ++reads;
+  ctx.readCode = 'DENIED';
+  await assert.rejects(ctx.invoke(), /controller unavailable/);
+  assert.equal(reads, 1);
+  ctx.readCode = 408;
+  await assert.rejects(ctx.invoke(), /controller unavailable/);
+  assert.equal(reads, 5);
+  assert.deepEqual(ctx.mutations, []);
+});
+
+test('host-auto handles a structured CLI timeout without repeating the native command', async t => {
+  const ctx = await hostFixture(t);
+  ctx.timeout = true;
+  await ctx.invoke();
+  assert.equal((await ctx.apply()).phase, 'accepted');
+  assert.deepEqual(ctx.mutations, ['prepare', 'apply']);
+});
+
+test('a top-level Xec dry run never issues a platform or project update', async t => {
+  const ctx = await hostFixture(t);
+  for (const args of [['host-auto', ctx.file, '--review', ctx.review], ['stack-auto', ctx.file, '--until', 'prepare']]) {
+    const cmd = new Command().option('--dry-run').exitOverride();
+    registerUpdate(cmd, { run() { throw Error('unexpected dispatch'); } });
+    await assert.rejects(cmd.parseAsync(['--dry-run', 'update', ...args], { from: 'user' }), /dry run cannot/);
+  }
+});
+
+test('host-auto does not convert pending to permission to issue, even on a later invocation', async t => {
+  const ctx = await hostFixture(t);
+  await ctx.invoke();
+  ctx.pending = ctx.lost = true;
+  ctx.readBudgets = [];
+  await assert.rejects(ctx.apply(), /Unconfirmed apply/);
+  assert.ok(ctx.readBudgets.length > 1);
+  assert.ok(ctx.readBudgets.every((ms, i, list) => ms > 0 && ms <= (i ? list[i - 1] : 20_000)));
+  assert.equal((await ctx.invoke('--dry-run')).pending, 'apply');
+  await assert.rejects(ctx.apply(), /Unconfirmed apply/);
+  ctx.journal.pending = 'recover';
+  await assert.rejects(ctx.apply(), /recovery/);
+  assert.deepEqual(ctx.mutations, ['prepare', 'apply']);
+});
+
+test('host-auto refuses a different controller, source generation, registration or policy before dispatch', async t => {
+  const ctx = await hostFixture(t);
+  await ctx.invoke();
+  const saved = ctx.before.apps[0].generation;
+  ctx.before.apps[0].generation = randomUUID();
+  await assert.rejects(ctx.apply(), /changed/);
+  ctx.before.apps[0].generation = saved;
+  ctx.journal.hostReview = '5'.repeat(64);
+  await assert.rejects(ctx.apply(), /journal/);
+  ctx.journal.hostReview = ctx.policy.hostReview;
+  ctx.registration.endpointSha256 = '4'.repeat(64);
+  await assert.rejects(ctx.apply(), /registration/);
+  await fs.chmod(ctx.file, 0o644);
+  await assert.rejects(ctx.apply(), /owner-only/);
+  assert.deepEqual(ctx.mutations, ['prepare']);
+});
+
+for (const terminal of ['aborted', 'rolled-back']) test('host-auto preserves ' + terminal + ' without a fresh dispatch', async t => {
+  const ctx = await hostFixture(t);
+  await ctx.invoke();
+  ctx.terminal = terminal;
+  await assert.rejects(ctx.apply(), new RegExp(terminal));
+  await assert.rejects(ctx.apply(), new RegExp(terminal));
+  assert.deepEqual(ctx.mutations, ['prepare', 'apply']);
+});
+
+test('host-auto rejects stale acceptance, restart, owner drift and a return during the stability window', async t => {
+  const ctx = await hostFixture(t);
+  await ctx.invoke();
+  const app = ctx.after.apps[0], generation = app.generation;
+  app.generation = ctx.before.apps[0].generation;
+  await assert.rejects(ctx.apply(), /generation/);
+  app.generation = generation;
+  app.restarts++;
+  await assert.rejects(ctx.apply(), /restart/);
+  app.restarts = 0;
+  ctx.onWait = () => { ctx.after.execution.owner.id = randomUUID(); };
+  await assert.rejects(ctx.apply(), /changed/);
+  ctx.onWait = () => { ctx.journal.phase = ctx.journal.receipt.phase = 'rolled-back'; };
+  await assert.rejects(ctx.apply(), /changed/);
+  assert.deepEqual(ctx.mutations, ['prepare', 'apply']);
+});
 
 test('update help and validation are owned by the registered native command tree', async () => {
   const output = [];

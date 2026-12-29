@@ -8,6 +8,68 @@ const hash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const identity = receipt => ({ release: receipt.release, prepared: receipt.digest });
 const matches = (source, ref) => source.release === ref?.release && source.digest === ref.prepared;
 
+// Netron reports a lost in-flight call as TransportLostError (503), not
+// permission to send the request again. An application 503 is not equivalent.
+function transportFailure(error) {
+  let transient = false;
+  for (let depth = 0; error && typeof error === 'object'; error = error.cause) {
+    if (++depth > 8 || error.name === 'AbortError') return false;
+    const { code, name } = error;
+    if (code == null) continue;
+    if ([408, 'REQUEST_TIMEOUT', 'ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'EPIPE'].includes(code) ||
+        ([503, 'SERVICE_UNAVAILABLE'].includes(code) && ['TransportLostError', 'TransportError'].includes(name)))
+      transient = true;
+    else return false;
+  }
+  return transient;
+}
+
+// Bound the caller's wait without treating cancellation as a remote refusal.
+// The original call can still settle, so a write must be reconciled by ID.
+async function awaitReply(call, signal, remaining, expired) {
+  signal?.throwIfAborted();
+  if (remaining <= 0) throw expired();
+  let timer, cancel;
+  try {
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(expired()), remaining);
+      cancel = () => reject(signal.reason);
+      signal?.addEventListener('abort', cancel, { once: true });
+    });
+    return await Promise.race([call(), timeout]);
+  } finally {
+    clearTimeout(timer);
+    if (cancel) signal?.removeEventListener('abort', cancel);
+  }
+}
+
+// Only pass observations here. Retained daemon service handles resolve the
+// current peer on each invocation. Never repeat a Pipeline, Files or deploy RPC.
+export async function readDeployment(query, { progress, signal, wait = delay => sleep(delay, undefined, { signal }),
+  now = () => performance.now(), verify, until = Infinity }, interrupted) {
+  // The daemon client also serves long-running builds. A first observation
+  // must not inherit the builder's one-hour timeout or ignore cancellation.
+  const started = now();
+  const first = Math.min(started + 180_000, until);
+  const deadline = Math.min(started + 30_000, until);
+  for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted();
+    try {
+      const remaining = (attempt ? deadline : first) - now();
+      return await awaitReply(query, signal, remaining, () => Error('Deployment observation deadline expired'));
+    } catch (error) {
+      signal?.throwIfAborted();
+      const delay = 2000 * 2 ** attempt;
+      if (attempt >= 3 || !transportFailure(error) || now() + delay >= deadline) throw error;
+      interrupted?.();
+      progress({ phase: 'reconnect', attempt: attempt + 1 });
+      await wait(delay);
+      signal?.throwIfAborted();
+      await verify?.();
+    }
+  }
+}
+
 export async function pinnedSource(projects, profile, ref) {
   const { receipt } = await verifiedPreparation(projects, profile, ref.release, ref.luaPreparation);
   if (!matches(receipt, ref)) throw Error('The original prepared source changed');
@@ -155,16 +217,17 @@ function requireFailedLaunch(info, failure, intent, profile, target) {
 
 // A failed read, repeated cached data and a warning are not proof of a failed
 // application. Require consecutive fresh answers for the same frozen launch.
-async function settle(projects, profile, intent, target, initial, wait) {
-  const { project, stack, nodeId } = profile;
+async function settle(observe, profile, intent, target, initial, wait, now) {
+  const { nodeId } = profile;
   const monitor = intent.transition || intent.recovery || intent.postWriteReturn;
   let info = initial, healthy = 0, failures = new Map();
   const launch = initial.launchConfirmation;
   let last = Date.parse(launch?.observedAt ?? launch?.confirmedAt);
-  for (let i = 0; i <= 12; i++) {
+  const deadline = now() + 180_000;
+  for (let i = 0; i <= 36 && now() <= deadline; i++) {
     const op = info.deploymentOperation;
     if (!owns(op, intent, profile) || op.phase !== 'confirmed' || op.manifestSha256 !== target.manifestSha256 ||
-        (intent.recovery && op.recoveryRunId !== intent.recovery.runId) ||
+        op.recoveryRunId !== intent.recovery?.runId ||
         info.selectedRelease?.id !== target.release || info.selectedRelease.manifestSha256 !== target.manifestSha256 ||
         !launch || !isDeepStrictEqual(info.launchConfirmation, launch) || launch.id !== target.release ||
         launch.manifestSha256 !== target.manifestSha256 || launch.nodeId !== nodeId)
@@ -196,9 +259,14 @@ async function settle(projects, profile, intent, target, initial, wait) {
         for (const [key, prior] of failures) if (!(observed.get(key) >= prior.measuredAt)) failures.delete(key);
       }
     }
-    if (i === 12) break;
+    if (i === 36 || now() >= deadline) break;
     await wait();
-    info = await projects.getStack({ project, stack });
+    if (now() > deadline) break;
+    info = await observe(deadline, () => {
+      // A gap cannot connect two streaks of successes or failures.
+      healthy = 0;
+      failures.clear();
+    });
   }
   throw Error('Insufficient stable health evidence. Retaining the controller confirmation');
 }
@@ -281,15 +349,28 @@ function requireReturnCause(info, intent, profile) {
     throw Error('The owner no longer confirms the partial launch');
 }
 
+function placementIdentity(info) {
+  return structuredClone({
+    selection: info.selectedRelease, launch: info.launchConfirmation,
+    stop: pick(info.stopOperation, 'id phase deploymentReview supersededAt'),
+    operation: info.deploymentOperation,
+    apps: info.apps?.map(app => pick(app, 'name status pid generation')),
+  });
+}
+
 // A controller acknowledgement can be lost after any phase. Reuse only the
 // original review; its native journal joins in-flight work, and observes a
 // submitted start without starting it twice.
 export async function handoff(profile, projects, intent, save, progress, options = {}) {
-  const { project, stack, nodeId } = profile;
+  const { project, stack } = profile;
   const scope = { project, stack };
   const signal = getExecutionSignal();
-  const wait = options.wait ?? (() => sleep(5000, undefined, { signal }));
-  const target = options.admitted ?? await pinnedSource(projects, profile, intent.target);
+  const wait = options.wait ?? ((delay = 5000) => sleep(delay, undefined, { signal }));
+  const now = options.now ?? (() => performance.now());
+  const read = (query, until, interrupted) => readDeployment(query,
+    { progress, signal, wait, now, verify: options.verify, until }, interrupted);
+  const observe = (until, interrupted) => read(() => projects.getStack(scope), until, interrupted);
+  const target = options.admitted ?? await read(() => pinnedSource(projects, profile, intent.target));
   if (!matches(target, intent.target)) throw Error('Deployment source changed');
   const submit = async () => {
     signal?.throwIfAborted();
@@ -299,13 +380,28 @@ export async function handoff(profile, projects, intent, save, progress, options
       ...(intent.transition && { infrastructure: intent.transition }),
       ...(intent.recovery && { recovery: intent.recovery }) });
   };
-  let lastError, failure, refusal;
-  for (let attempt = 0; attempt < 4; attempt++) {
-    const info = await projects.getStack(scope);
+  let lastError, failure, refusal, submitted, deadline;
+  for (let attempt = 0; ; attempt++) {
+    const info = await observe(deadline);
+    const owned = owns(info.deploymentOperation, intent, profile);
+    if (submitted && !owned) {
+      // The first reply may be lost before the operation becomes observable.
+      // Wait only while the previous placement is still exactly the same.
+      if (transportFailure(lastError) && attempt < 4 && now() < deadline &&
+          isDeepStrictEqual(submitted, placementIdentity(info))) {
+        await wait();
+        continue;
+      }
+      throw lastError ?? Error('Another operation owns this placement');
+    }
     refusal = refusedBeforeLaunch(info, intent, profile, target);
     if (refusal) break;
-    if (owns(info.deploymentOperation, intent, profile) && info.deploymentOperation.phase === 'confirmed') {
-      const result = await settle(projects, profile, intent, target, info, wait);
+    if (owned && (!['stopping', 'stopped', 'selecting', 'selected', 'starting', 'confirmed'].includes(info.deploymentOperation.phase) ||
+        info.deploymentOperation.error || info.deploymentOperation.recoveryRunId !== intent.recovery?.runId ||
+        (info.deploymentOperation.manifestSha256 !== undefined && info.deploymentOperation.manifestSha256 !== target.manifestSha256)))
+      throw Error('The controller reported a failed stop or different release evidence');
+    if (owned && info.deploymentOperation.phase === 'confirmed') {
+      const result = await settle(observe, profile, intent, target, info, wait, now);
       const { running } = result;
       if (running) return { running, receipt: target, rolledBack: !!intent.returnOf };
       failure = result.failure;
@@ -313,44 +409,58 @@ export async function handoff(profile, projects, intent, save, progress, options
     }
     // The initial caller has just obtained the complete controller admission.
     // After interruption, re-read the exact stored operation before continuing.
-    if (!options.admitted || attempt > 0) {
-      const { plan, phase } = await admittedDeployment(projects, profile, target, intent.recovery, intent.transition);
-      if (intent.transition && owns(info.deploymentOperation, intent, profile) &&
+    if (!options.admitted || submitted) {
+      const { plan, phase } = await read(() => admittedDeployment(projects, profile, target, intent.recovery, intent.transition), deadline);
+      if (intent.transition && owned &&
           info.deploymentOperation.phase === 'starting' && !['starting', 'confirmed'].includes(phase))
         throw Error('The controller did not retain its submitted start');
       if (plan.digest !== intent.review || plan.stop?.digest !== intent.stop ||
-          (intent.returnOf && !owns(info.deploymentOperation, intent, profile) &&
+          (intent.returnOf && !owned &&
            (plan.recoveryOf !== intent.plan?.recoveryOf || plan.reuseStopId !== intent.plan?.reuseStopId)) ||
           !isDeepStrictEqual(preservationFor(plan, intent.transition, intent.returnOf ? intent.cause : undefined).preservation, intent.preservation) ||
           plan.rollback.release !== intent.fallback.release || plan.rollback.prepared !== intent.fallback.prepared)
         throw Error('The saved deployment review was superseded');
     }
+    if (submitted) {
+      if (attempt >= 4) {
+        if (transportFailure(lastError)) throw lastError;
+        break;
+      }
+      await wait();
+      continue;
+    }
     // Re-read the branch after the final admission, immediately before the
     // first mutation. Once the stop is recorded we always finish that operation.
-    if (!intent.returnOf && !owns(info.deploymentOperation, intent, profile) && options.stale && await options.stale(attempt))
-      return { superseded: true };
-    if (intent.returnOf && !owns(info.deploymentOperation, intent, profile)) {
-      const current = !options.admitted || attempt > 0 ? await projects.getStack(scope) : info;
-      if (!owns(current.deploymentOperation, intent, profile)) requireReturnCause(current, intent, profile);
-      else continue;
+    if (!owned && options.submitted) {
+      if (!intent.returnOf) await options.stale?.(attempt);
+      throw Error('The submitted deployment is not visible. Retaining its original review');
     }
-    try { await submit(); } catch (error) { lastError = error; }
+    if (!intent.returnOf && !owned) {
+      options.verifyServing?.(info);
+      if (options.stale && await options.stale(attempt)) return { superseded: true };
+    }
+    if (intent.returnOf && !owned) {
+      const current = !options.admitted || attempt > 0 ? await observe() : info;
+      if (owns(current.deploymentOperation, intent, profile)) {
+        if (attempt >= 4) throw Error('The return owner changed repeatedly before dispatch');
+        continue;
+      }
+      requireReturnCause(current, intent, profile);
+    }
+    // Fence an ambiguous outcome before sending. This invocation may only
+    // observe it. A later resume must first find the original controller owner.
+    submitted = placementIdentity(info);
     signal?.throwIfAborted();
-    const after = await projects.getStack(scope);
-    const op = after.deploymentOperation;
-    if (!owns(op, intent, profile)) throw lastError ?? Error('Another operation owns this placement');
-    refusal = refusedBeforeLaunch(after, intent, profile, target);
-    if (refusal) break;
-    if (op.phase === 'confirmed') {
-      const result = await settle(projects, profile, intent, target, after, wait);
-      const { running } = result;
-      if (running) return { running, receipt: target, rolledBack: !!intent.returnOf };
-      failure = result.failure;
-      break;
-    }
-    await wait();
+    if (options.submitted) await options.verify();
+    else await save(intent, intent.review);
+    try {
+      await awaitReply(submit, signal, 180_000, () => Object.assign(
+        Error('Deployment reply overdue. Retaining the original review for observation.'), { code: 'ETIMEDOUT' }));
+    } catch (error) { lastError = error; }
+    signal?.throwIfAborted();
+    deadline = now() + 30_000;
   }
-  const latest = await projects.getStack(scope);
+  const latest = await observe();
   const op = latest.deploymentOperation;
   if (intent.returnOf) throw lastError ?? Error('Cannot reverse a return');
   const observed = refusedBeforeLaunch(latest, intent, profile, target);
@@ -361,8 +471,8 @@ export async function handoff(profile, projects, intent, save, progress, options
        op.recoveryRunId !== intent.recovery?.runId ||
        latest.selectedRelease?.id !== target.release || latest.selectedRelease.manifestSha256 !== target.manifestSha256))
     throw lastError ?? Error('Cannot prove a failed launch owned by this operation');
-  const fallback = await pinnedSource(projects, profile, intent.fallback);
-  const { plan, phase } = await admittedDeployment(projects, profile, fallback, undefined, intent.transition);
+  const fallback = await read(() => pinnedSource(projects, profile, intent.fallback));
+  const { plan, phase } = await read(() => admittedDeployment(projects, profile, fallback, undefined, intent.transition));
   if (phase !== 'planned' || (plan.recoveryOf !== intent.review && (!failure || plan.recoveryOf !== undefined)) || !matches(target, plan.rollback) ||
       plan.postWriteRecovery || !hash(plan.stop?.digest)) throw Error('No verified return from this failed launch');
   if (plan.reuseStopId !== (observed && intent.transition === 'preserve' ? observed.stopId : undefined))
@@ -374,7 +484,7 @@ export async function handoff(profile, projects, intent, save, progress, options
       previous.nextRoute !== back.previousRoute || previous.previousRoute !== back.nextRoute))
     throw Error('The return no longer matches the reviewed owner, infrastructure or release pair');
   // A fresh review can outlast a transient incident.
-  const current = await projects.getStack(scope);
+  const current = await observe();
   const cause = { manifestSha256: target.manifestSha256, recoveryRunId: intent.recovery?.runId,
     plan: intent.plan, status: returnStatus(current),
     ...(failure ? { failure } : observed ? { refusal: observed } : { partial: true }) };
@@ -385,5 +495,5 @@ export async function handoff(profile, projects, intent, save, progress, options
     fallback: intent.target, returnOf: intent.review, ...reverseProof };
   requireReturnCause(current, reverse, profile);
   await save(reverse);
-  return handoff(profile, projects, reverse, save, progress, { ...options, admitted: fallback });
+  return handoff(profile, projects, reverse, save, progress, { ...options, submitted: undefined, admitted: fallback });
 }

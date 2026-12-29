@@ -1,12 +1,10 @@
 import { createDaemonClient } from '../daemon/daemon-client.js';
-import { checkTransitionReply, loadTransition, transitionRequest } from '../services/fleet-system-transition.js';
+import { checkTransitionReply, loadTransition, readTransitionJournal, transitionRequest } from '../services/fleet-system-transition.js';
 import { fleetTransitionSucceeded } from '../shared/dto/nodes.js';
+import { fleetTransitionTiming, transitionTransportCode } from '../shared/fleet-transition-timing.js';
 import type { IOmnitronNodesService } from '../shared/dto/services.js';
 import { requireDaemon } from './daemon-required.js';
 import { emitError, emitInfo, emitJson } from './output.js';
-
-// The operator may take 25 minutes. Leave time for registration checks and the final audit.
-const TRANSITION_TIMEOUT = 30 * 60_000;
 
 export async function fleetSystemTransition(operation: string, inboxId: string, options: {
   manifest: string; recipientReview: string; revision: string; review?: string;
@@ -16,9 +14,15 @@ export async function fleetSystemTransition(operation: string, inboxId: string, 
   try {
     if (typeof options.revision !== 'string' || !/^[1-9]\d*$/.test(options.revision) ||
         !Number.isSafeInteger(Number(options.revision))) throw Error('Use a positive integer selection revision');
-    const request = transitionRequest.parse({ ...options, operation, inboxId, revision: Number(options.revision) });
+    const request = transitionRequest.parse({ ...options, operation: operation === 'status' ? 'prepare' : operation,
+      inboxId, revision: Number(options.revision) });
+    if (operation === 'status') {
+      const journal = await readTransitionJournal(request);
+      if (!emitJson(journal)) emitInfo(JSON.stringify(journal, null, 2));
+      return;
+    }
     const input = await loadTransition(request);
-    client = createDaemonClient(undefined, TRANSITION_TIMEOUT);
+    client = createDaemonClient(undefined, fleetTransitionTiming.rpc);
     if (!(await requireDaemon(client, 'cannot verify the system transition'))) { process.exitCode = 1; return; }
     const nodes = await client.service<IOmnitronNodesService>('OmnitronNodes');
     awaitingReceipt = true;
@@ -31,7 +35,9 @@ export async function fleetSystemTransition(operation: string, inboxId: string, 
     } else if (!emitJson(result)) emitInfo(summary);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    emitError(awaitingReceipt ? message + ' Check the original instance and operator receipts. Do not repeat the request.' : message);
+    const reason = awaitingReceipt ? message + ' Check the original instance and operator receipts. Do not repeat the request.' : message;
+    const code = awaitingReceipt ? transitionTransportCode(error) : undefined;
+    emitError(code === undefined ? reason : { message: reason, code });
     process.exitCode = 1;
   } finally {
     await client?.disconnect();

@@ -1,4 +1,5 @@
 import { observeApplicationChildren } from './system-pair-children.js';
+import { fleetTransitionTiming } from '../shared/fleet-transition-timing.js';
 import { observationFailure, type PairObservationStage } from '../shared/system-pair-observation.js';
 import { pairCompilers } from '../shared/system-pair-compilers.js';
 import path from 'node:path';
@@ -407,7 +408,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
         }
       };
       const observe = inspectOnly ? withRuntimeObservation : observeRuntimeUntil;
-      return observe(verify, 15 * 60_000, 'System pair acceptance remains unconfirmed');
+      return observe(verify, fleetTransitionTiming.observation, 'System pair acceptance remains unconfirmed');
     },
   };
 }

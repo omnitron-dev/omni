@@ -50,7 +50,13 @@ pnpm exec xec host-update "$VERSION" --node "$NODE" --scope "$SCOPE" \
 ```
 
 Inspect `plan.host`, `unlisted`, `absent`, `unreported` and `remaining`. The dry
-run lists every observed stack. To save a local assessment, replace
+run also reports `operatorBuilds.state`. Only `matched` identifies the three
+exact builds covered by the independent rehearsal. A match does not approve
+an interruption. A missing handoff chain or an unrehearsed build requires
+its own qualification. An operator check rejects those inputs before
+remote observation and archive validation. See the [deployment paths](../../apps/omnitron/DEPLOYMENT.md).
+
+The dry run lists every observed stack. To save a local assessment, replace
 `--dry-run` with `--save` and add one `--stack PROJECT/STACK` for each affected
 stack. For example, use `--stack example/site --stack example/mail` for two
 stacks. Any missing or extra stack prevents saving. A stack that cannot be
@@ -67,6 +73,35 @@ drift with a new dry run. For reused builds, the review records both the origina
 producer in `origin` and the selected release in `origin.consumer`. Changing or
 losing the selection invalidates the review even if the process still runs the
 same bytes. The check never dispatches another CI workflow.
+
+### Check a pending certificate
+
+Inspect the existing rollout and the registered receiver in the operator terminal.
+
+```sh
+pnpm exec xec update status "$ROLLOUT"
+omnitron --json remote status "$NODE"
+```
+
+Check `execution.recovery.status`, `execution.blockers`, the three role stamps
+and the running application generations. For a pending recovery certificate on
+an otherwise valid, idle receiver, `host-update` repeats just the Fleet and
+remote status reads. Each check allows up to 30 seconds from its first pending
+sample, with one second between reads. A changed receipt, owner, epoch, role or application
+ends the review immediately. An unavailable certificate, an incomplete read
+or other activity also stops the review.
+
+If `HOST_RECOVERY_PENDING` persists, inspect the same node and rollout. Once
+ready, repeat the same review with the retained inputs and the original
+`--check DIGEST` if saved. There is no need to stage another build or start CI.
+If all three role stamps already match the candidate, `HOST_TARGET_OBSERVED`
+stops a repeat qualification or review. Verify the existing operation receipt
+and workload health separately. Role stamps alone cannot confirm acceptance.
+
+For the initial `update qualify`, Xec compares the serving inventory before
+and after CI, including the owner, epoch, application generations and restarts.
+It requires a ready certificate at each observation. A mismatch stops the
+command even when the receiver name and release revision still match.
 
 ## Review a completed backend handoff
 

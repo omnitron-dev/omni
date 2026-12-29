@@ -1278,7 +1278,7 @@ rollout.command('delivery <operation> <inboxId>').allowExcessArguments(false)
   });
 
 rollout.command('system-transition <operation> <inboxId>').allowExcessArguments(false)
-  .description('Prepare, apply or recover a Linux service transition using the delivered plan inbox')
+  .description('Prepare, apply, recover or read local journal status for a delivered Linux transition')
   .requiredOption('--manifest <sha256>', 'Digest returned by the local plan delivery import')
   .requiredOption('--recipient-review <sha256>', 'Original administrative recipient digest from delivery review')
   .requiredOption('--revision <number>', 'Reviewed native selection revision')

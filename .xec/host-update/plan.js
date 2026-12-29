@@ -12,10 +12,10 @@ import { githubQualification } from '../github-qualification.mjs';
 import { retainNativeRuntime } from '../native-delivery.mjs';
 import policy from '../release-policy.mjs';
 import { publishedPlatform } from '../release/published.js';
-import { component, digest, inventory, uuid, verifyStage } from './inventory.js';
+import { certifiedHost, component, digest, inventory, uuid, verifyStage } from './inventory.js';
 import { compareStackReviews } from './stack-reviews.js';
 import { observedDispatch } from './observed-dispatch.js';
-import { describePlan, savePlanDescriptor } from './operator.js';
+import { describePlan, operatorCoverage, requireOperatorCoverage, savePlanDescriptor } from './operator.js';
 import { compareProjectReviews } from './project-reviews.js';
 
 const positive = number => Number.isSafeInteger(number) && number > 0;
@@ -114,6 +114,20 @@ export function receiverQualification(status, baseline, release) {
   return { commit: release.commit, previous: commit, node: version, previousQualification, name: 'Native handoff' };
 }
 
+// All three stamps can show the target after a lost response. That is a reason
+// to inspect the previous operation, never proof of a completed activation.
+function rejectObservedTarget(status, node, { version, commit }) {
+  if (!version || status?.version !== version || !uuid(status.nodeId) ||
+      (status.nodeId !== node && status.target !== node) || status.build?.commit !== commit ||
+      status.build.dirty !== false || !['backend', 'owner', 'guardian'].every(name => {
+        const role = status.roles?.[name];
+        return role?.version === version && role.commit === commit && role.dirty === false;
+      })) return;
+  const error = Error('HOST_TARGET_OBSERVED: all three roles already report this candidate. Check the existing operation and service health before any further action.');
+  error.code = 'HOST_TARGET_OBSERVED';
+  throw error;
+}
+
 export async function qualificationSample(root, values, release, call) {
   const { node, baseline: file, ownerBaseline: ownerFile, backendRollout } = values;
   const chained = ownerFile !== undefined || backendRollout !== undefined;
@@ -122,9 +136,13 @@ export async function qualificationSample(root, values, release, call) {
     throw Error('Supply both --owner-baseline NATIVE.json and --backend-rollout for a previous backend handoff');
   const baseline = chained ? await native(path.dirname(path.resolve(root, file))) : await evidence(path.resolve(root, file));
   const status = await call(['remote', 'status', node]);
+  rejectObservedTarget(status, node, release);
   if (!chained) {
     const context = receiverQualification(status, baseline, release);
-    return { context, baseline, nodeId: status.nodeId };
+    // update qualify compares both samples around CI. A new owner or a
+    // restarted application can have the same commit and registered node ID.
+    const host = inventory(status, node, baseline.commit);
+    return { context, baseline, nodeId: host.nodeId, host };
   }
   const owner = await native(path.dirname(path.resolve(root, ownerFile)));
   if (baseline.previous !== owner.commit || owner.commit === release.commit || baseline.commit === release.commit ||
@@ -172,6 +190,8 @@ export async function hostPlan(version, values, options = {}) {
   const baseline = await native(receiverDir), candidate = await native(targetDir);
   const ownerDir = chained && path.dirname(path.resolve(root, ownerFile));
   const ownerBaseline = chained && await native(ownerDir);
+  const operatorBuilds = operatorCoverage(ownerBaseline, baseline, candidate);
+  if (operator) requireOperatorCoverage(operatorBuilds);
   if (chained && (baseline.previous !== ownerBaseline.commit || ownerBaseline.commit === candidate.commit ||
       ownerBaseline.node !== baseline.node || ownerBaseline.arch !== baseline.arch ||
       [baseline.runtime, candidate.runtime].includes(ownerBaseline.runtime) ||
@@ -182,15 +202,18 @@ export async function hostPlan(version, values, options = {}) {
   const receipt = hash => path.join(root, '.release-artifacts', 'host-update', hash + '.json');
   const saved = check && await evidence(receipt(check));
   if (check && planDigest(saved) !== check) throw Error('Saved host plan digest differs');
-  const call = async args => readCommandResult(await run(root, 'omnitron', ['--json', ...args],
-    { signal, timeoutMs: 60_000, env: controllerEnvironment() }), args.join(' '));
-  const observe = async () => {
+  const read = async budget => {
+    const call = async args => readCommandResult(await run(root, 'omnitron', ['--json', ...args],
+      { signal, timeoutMs: budget(), env: controllerEnvironment() }), args.join(' '));
     const fleet = chained && await call(['fleet', 'rollout', 'status', backendRollout]);
     const stage = await call(['fleet', 'rollout', 'status', rollout]);
     const status = await call(['remote', 'status', node]);
+    rejectObservedTarget(status, node, { version, commit: candidate.commit });
     const serving = afterBackend ? { version, commit: candidate.commit }
       : chained ? { version: status?.version, commit: baseline.commit } : undefined;
-    const host = inventory(status, node, chained ? ownerBaseline.commit : baseline.commit, serving);
+    return { status, node, previous: chained ? ownerBaseline.commit : baseline.commit, serving, receipts: { fleet, stage } };
+  };
+  const validate = ({ status, receipts: { fleet, stage } }, host) => {
     verifyStage(stage, rollout, host, baseline, candidate, afterBackend);
     if (afterBackend || chained) {
       if (chained) verifyStage(fleet, backendRollout, host, ownerBaseline, baseline, true);
@@ -210,29 +233,33 @@ export async function hostPlan(version, values, options = {}) {
         } else observed.pair.stage = { id, createdAt, updatedAt };
         observed.pair.target = { owner: c, guardian: c, backend: c };
       }
-      if (reviews.length) {
-        const reports = [];
-        for (const file of reviews) {
-          signal?.throwIfAborted();
-          reports.push(await evidence(path.resolve(root, file)));
-        }
-        observed.pair.stackReviews = await compareStackReviews(host, observed.pair, reports, baseline.runtime);
-        if (projectReview.length) {
-          const inputs = [];
-          for (const [i, file] of projectReview.entries()) {
-            signal?.throwIfAborted();
-            inputs.push({ report: await evidence(path.resolve(root, file)),
-              acceptance: projectAcceptance[i], archive: projectArchive[i] });
-          }
-          observed.pair.projects = await compareProjectReviews(root, host, observed.pair, inputs, signal);
-        }
-      }
       return observed;
     }
     const context = receiverQualification(status, baseline, candidate);
     return { host, context };
   };
-  const observed = await observe();
+  const observe = async expected => {
+    const observed = await certifiedHost(read, validate, expected, signal);
+    if (reviews.length) {
+      const reports = [];
+      for (const file of reviews) {
+        signal?.throwIfAborted();
+        reports.push(await evidence(path.resolve(root, file)));
+      }
+      observed.pair.stackReviews = await compareStackReviews(observed.host, observed.pair, reports, baseline.runtime);
+      if (projectReview.length) {
+        const inputs = [];
+        for (const [i, file] of projectReview.entries()) {
+          signal?.throwIfAborted();
+          inputs.push({ report: await evidence(path.resolve(root, file)),
+            acceptance: projectAcceptance[i], archive: projectArchive[i] });
+        }
+        observed.pair.projects = await compareProjectReviews(root, observed.host, observed.pair, inputs, signal);
+      }
+    }
+    return observed;
+  };
+  const observed = await observe(saved?.host);
   const { host, context, pair } = observed;
   const unlisted = host.stacks.filter(name => !stack.includes(name));
   const absent = stack.filter(name => !host.stacks.includes(name)).sort();
@@ -276,7 +303,7 @@ export async function hostPlan(version, values, options = {}) {
     await qualify(directory, build, { commit: build.commit, previous: build.previous, node: context.node },
       { id: build.runId, attempt: build.attempt });
   }
-  if (!isDeepStrictEqual(await observe(), observed))
+  if (!isDeepStrictEqual(await observe(host), observed))
     throw Error('Receiver roles, epoch or application inventory changed during qualification');
   const plan = { schema: completedChain ? 4 : chained ? 3 : pair ? 2 : 1, kind: 'linux-host-readiness', activationAuthorized: false, requestedScope: scope,
     rollout, publication, qualification, baseline, candidate, host, ...prior, ...(pair && { pair }) };
@@ -288,11 +315,11 @@ export async function hostPlan(version, values, options = {}) {
   let delivery;
   if (operator) {
     delivery = await describePlan(receipt(hash), { digest: hash, mode, plan }, values.operatorDirectory, values.operatorReview);
-    if (!isDeepStrictEqual(await observe(), observed)) throw Error('Receiver changed while verifying operator inputs');
+    if (!isDeepStrictEqual(await observe(host), observed)) throw Error('Receiver changed while verifying operator inputs');
     signal?.throwIfAborted();
     await savePlanDescriptor(path.join(root, '.release-artifacts', 'host-update', delivery.sha256 + '.plan.json'), delivery);
   }
-  return { digest: hash, mode, plan, unlisted, absent, ...(delivery && { delivery }),
+  return { digest: hash, mode, plan, unlisted, absent, operatorBuilds, ...(delivery && { delivery }),
     unreported: host.apps.filter(app => app.origin.state === 'unreported').map(app => app.name),
     remaining: [...(pair ? ['Confirm the current and prior native selections, revision and sealed runtime of each process',
       'Rehearse restoring the original owner and guardian with the updated backend'] : []),

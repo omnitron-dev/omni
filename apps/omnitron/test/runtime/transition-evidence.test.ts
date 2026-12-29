@@ -71,6 +71,10 @@ it('identifies known pre-stop observations without echoing unknown reasons', () 
   const summarize = (error: string) => receiptSummary(JSON.stringify({ protocol: 1, digest, phase: 'aborted',
     phaseEnteredAt: { draining: 'private', aborted: 'private' }, error }), digest);
   expect(summarize('Execution mutations have not settled').original).toBe('recovery-busy');
+  const timeout = 'System pair acceptance remains unconfirmed after 900000 ms. Last pending observation in ';
+  expect(summarize(timeout + 'applications — private').original).toBe('timeout-applications');
+  expect(summarize(timeout + 'controller (PID 417) — private').original).toBe('timeout-controller');
+  expect(summarize(timeout + 'custom-private — private').original).toBe('other');
   expect(summarize('System backup admission did not return a confirmed reply').original).toBe('admission-unconfirmed');
   expect(summarize('The system pair or its inventory changed').original).toBe('identity-changed');
   expect(summarize('Execution mutations have not settled private')).toEqual({ phase: 'aborted',

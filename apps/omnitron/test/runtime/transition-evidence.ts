@@ -44,7 +44,18 @@ export function receiptSummary(raw: string, digest: string) {
   const record = JSON.parse(raw);
   if (!/^[a-f0-9]{64}$/.test(digest) || record?.digest !== digest || record.protocol !== 1 ||
       !phases.includes(record.phase)) throw Error('Missing current transition receipt');
-  const reason = (message: unknown) => typeof message === 'string' ? reasons.get(message) ?? 'other' : null;
+  const reason = (message: unknown) => {
+    if (typeof message !== 'string') return null;
+    const prefix = 'System pair acceptance remains unconfirmed after ' + fleetTransitionTiming.observation + ' ms';
+    if (message === prefix) return 'observation-timeout';
+    if (message.startsWith(prefix + '. Last pending observation in ')) {
+      const detail = message.slice((prefix + '. Last pending observation in ').length);
+      for (const stage of ['controller', 'backup', 'applications', 'stability', 'health']) {
+        if (detail.startsWith(stage + ' — ') || detail.startsWith(stage + ' (PID ')) return 'timeout-' + stage;
+      }
+    }
+    return reasons.get(message) ?? 'other';
+  };
   return { phase: record.phase, entered: phases.filter(name => Object.hasOwn(record.phaseEnteredAt ?? {}, name)),
     original: reason(record.error), recovery: reason(record.recoveryError),
     restoreAttempted: record.restoreAttempted === true, retirementRecorded: !!record.rollbackOwner };

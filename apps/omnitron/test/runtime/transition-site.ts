@@ -1,6 +1,6 @@
 import '@xec-sh/cli/globals';
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -112,7 +112,11 @@ export async function setupTransitionSite({ a, b, c, operator }: Runtimes,
     for (const [unit, bodies] of installed) {
       const file = unitDirectory + '/' + unit;
       const info = await fs.lstat(file);
-      assert(info.uid === 0 && info.isFile() && info.nlink === 1 && bodies.includes(await fs.readFile(file, 'utf8')));
+      assert(info.uid === 0 && info.isFile() && info.nlink === 1 && !(info.mode & 0o022));
+      // The operator may have failed after publishing a private unit. Verify
+      // ownership and the exact known bytes before removing our fixture.
+      const sum = (await root('/usr/bin/sha256sum', '--', file)).trim();
+      assert(bodies.some(body => sum === createHash('sha256').update(body).digest('hex') + '  ' + file));
       if (started) {
         assert.equal(await property(unit, 'FragmentPath'), file);
         assert.equal(await property(unit, 'User'), account);
@@ -298,6 +302,15 @@ export async function setupTransitionSite({ a, b, c, operator }: Runtimes,
       await privateJson(file + '.refuse', { review });
       return async () => user('/usr/bin/head', '-c', '1025', file + '.refused');
     };
+    const checkPublishedUnits = async () => {
+      for (const [unit, bodies] of installed) {
+        const file = unitDirectory + '/' + unit;
+        const info = await fs.lstat(file);
+        assert(info.uid === 0 && info.isFile() && info.nlink === 1 && (info.mode & 0o7777) === 0o644,
+          'A replacement changed the original system unit permissions');
+        assert(bodies.includes(await fs.readFile(file, 'utf8')));
+      }
+    };
     const nativeReceipt = (review: string) => {
       if (!/^[a-f0-9]{64}$/.test(review)) throw Error('Invalid native transition review');
       return root('/usr/bin/head', '-c', '1048577', '/var/lib/omnitron-system-pair/' + review + '.json');
@@ -361,7 +374,7 @@ export async function setupTransitionSite({ a, b, c, operator }: Runtimes,
       return user('/usr/bin/head', '-c', '4194304', runtime + '/local-updates/' + digest + '.json');
     };
     return { account, instance, state: instance, run, close, switchBackend, registration, receipt, nativeReceipt, armRefusal,
-      losePair, historicReceipt, forwardMarker };
+      losePair, historicReceipt, forwardMarker, checkPublishedUnits };
   } catch (error) {
     try { await close(); } catch (cleanup) { throw new AggregateError([error, cleanup], 'CI setup and cleanup failed'); }
     throw error;

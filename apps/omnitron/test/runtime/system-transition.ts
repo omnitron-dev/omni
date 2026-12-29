@@ -236,6 +236,7 @@ const exercise = async () => {
         });
         // service system-transition exits 1 after a successful automatic
         // return. Only observe can distinguish that from an operator error.
+        console.log(JSON.stringify({ stage: prefix + '-operator-exit', code: result.exitCode }));
         assert.equal(result.exitCode, prefix === 'automatic' ? 1 : 0, 'Unexpected independent operator exit');
         assert.equal(result.stdout.trim(), '', 'Service inherited an administrative output channel');
         installed.operation = 'observe';
@@ -249,8 +250,7 @@ const exercise = async () => {
       });
     };
     const invoke = async (operation: Operation, phase: string, review?: string) => {
-      const reply = await dispatch(operation, review);
-      if (reply.exitCode !== 0 || review && JSON.parse(reply.stdout)?.data?.phase !== phase) {
+      const diagnose = async () => {
         if (review) {
           try {
             console.log(JSON.stringify({ stage: 'instance-receipt', ...receiptSummary(await site.receipt(), review) }));
@@ -260,9 +260,22 @@ const exercise = async () => {
           } catch { mark('native-receipt-unavailable'); }
         }
         await reportGroupCounts().catch(() => mark('group-sample-unavailable'));
-        throw Error(operation + ' failed on the isolated host: ' + (reply.stdout || reply.stderr).slice(-1024));
+      };
+      let response;
+      try {
+        const reply = await dispatch(operation, review);
+        if (reply.exitCode !== 0) throw Error('Transition command refused');
+        response = JSON.parse(reply.stdout);
+        if (!response?.ok || response?.data?.phase !== phase) throw Error('Unexpected transition reply');
+        if (direct && (operation === 'apply' || operation === 'recover')) await site.checkPublishedUnits();
+      } catch {
+        // A supervisor failure can precede observe, so read the two journals
+        // here too. They contain private runtime inputs. Only print summaries.
+        mark(prefix + '-' + operation + '-unconfirmed');
+        await diagnose();
+        throw Error(operation + ' failed on the isolated host');
       }
-      const { ok, data } = JSON.parse(reply.stdout);
+      const { ok, data } = response;
       assert.equal(ok, true);
       assert.equal(data.phase, phase);
       assert.equal(data.hostReview, hostReview);
@@ -431,6 +444,9 @@ const exercise = async () => {
 };
 try {
   await exercise();
-} finally {
-  await site.close();
+} catch (error) {
+  mark('exercise-failed');
+  try { await site.close(); } catch { mark('fixture-cleanup-failed'); }
+  throw error;
 }
+await site.close();

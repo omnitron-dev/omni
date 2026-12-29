@@ -220,6 +220,35 @@ export interface PairSystem {
   attest(role: Role, pid: number, request: SystemPairRequest, uid: number, gid: number, mounts: ReadOnlyMount[]): void;
 }
 
+// A supervised operator runs under UMask=0077. Keep that mask for every
+// private file. Only the verified unit must retain its previous readers.
+export function replaceReviewedUnit(directory: string, role: Role, before: string, after: string) {
+  const file = path.join(directory, units[role]), temporary = path.join(directory, '.omnitron-' + randomUUID());
+  const owner = process.geteuid!();
+  const original = fs.lstatSync(file, { bigint: true });
+  if (!original.isFile() || original.uid !== BigInt(owner) || original.nlink !== 1n ||
+      (original.mode & 0o7133n) !== 0n || !(original.mode & 0o400n))
+    throw Error('Unexpected system unit owner, type or permissions');
+  const mode = Number(original.mode & 0o644n);
+  const fd = fs.openSync(temporary, 'wx', 0o600);
+  try {
+    try {
+      fs.writeFileSync(fd, after);
+      const created = fs.fstatSync(fd, { bigint: true });
+      if (created.gid !== original.gid) fs.fchownSync(fd, owner, Number(original.gid));
+      fs.fchmodSync(fd, mode);
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
+    const matches = readOwnedServiceBytes(file, owner, 128 * 1024).equals(Buffer.from(before));
+    const now = fs.lstatSync(file, { bigint: true });
+    if (!matches || original.ino !== now.ino || original.dev !== now.dev || original.ctimeNs !== now.ctimeNs)
+      throw Error('The system unit changed before installation');
+    fs.renameSync(temporary, file);
+    const dir = fs.openSync(directory, 'r');
+    try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
+  } finally { fs.rmSync(temporary, { force: true }); }
+}
+
 const host: PairSystem = {
   identity(account) {
     if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0)
@@ -258,15 +287,7 @@ const host: PairSystem = {
     throw Error('An absolute application directory is required');
   },
   replace(role, before, after) {
-    const file = path.join(system, units[role]), temporary = path.join(system, '.omnitron-' + randomUUID());
-    const fd = fs.openSync(temporary, 'wx', 0o644);
-    try {
-      try { fs.writeFileSync(fd, after); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-      if (host.unit(role) !== before) throw Error('The system unit changed before installation');
-      fs.renameSync(temporary, file);
-      const dir = fs.openSync(system, 'r');
-      try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
-    } finally { fs.rmSync(temporary, { force: true }); }
+    replaceReviewedUnit(system, role, before, after);
   },
   reload() { control(['daemon-reload']); },
   start(role) { control(['start', units[role]]); },

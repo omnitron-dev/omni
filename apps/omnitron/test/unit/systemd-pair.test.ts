@@ -5,7 +5,42 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { renderSystemdUnit, OWNER_SYSTEMD_UNIT, SYSTEMD_UNIT } from '../../src/commands/service-units.js';
 import { guardianStopProperties } from '../../src/daemon/system-guardian-unit.js';
-import { readPairPreparation, systemPairCommand, type PairSystem, type SystemPairRequest } from '../../src/commands/systemd-pair.js';
+import { readPairPreparation, replaceReviewedUnit, systemPairCommand, type PairSystem, type SystemPairRequest } from '../../src/commands/systemd-pair.js';
+
+it.skipIf(process.platform === 'win32').each([0o644, 0o640, 0o600])(
+  'preserves the exact unit permissions %i during replacement and return', mode => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'unit-mode-'));
+    try {
+      for (const role of ['owner', 'backend'] as const) {
+        const file = path.join(directory, role === 'owner' ? OWNER_SYSTEMD_UNIT : SYSTEMD_UNIT);
+        fs.writeFileSync(file, 'original');
+        fs.chmodSync(file, mode);
+        const { uid, gid } = fs.statSync(file);
+        for (const [before, after] of [['original', 'replacement'], ['replacement', 'original']] as const) {
+          replaceReviewedUnit(directory, role, before, after);
+          expect(fs.statSync(file)).toMatchObject({ uid, gid, nlink: 1 });
+          expect(fs.statSync(file).mode & 0o7777).toBe(mode);
+          expect(fs.readFileSync(file, 'utf8')).toBe(after);
+        }
+      }
+    } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+  },
+);
+
+it.skipIf(process.platform === 'win32')('refuses unexpected or changed units without leaving a temporary file', () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'unit-refusal-'));
+  const file = path.join(directory, OWNER_SYSTEMD_UNIT);
+  try {
+    fs.writeFileSync(file, 'current');
+    for (const mode of [0o666, 0o744, 0o644]) {
+      fs.chmodSync(file, mode);
+      expect(() => replaceReviewedUnit(directory, 'owner', mode === 0o644 ? 'stale' : 'current', 'new')).toThrow();
+      expect(fs.readdirSync(directory)).toEqual([OWNER_SYSTEMD_UNIT]);
+      expect(fs.statSync(file).mode & 0o7777).toBe(mode);
+      expect(fs.readFileSync(file, 'utf8')).toBe('current');
+    }
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
 
 const request: SystemPairRequest = { account: 'resident', home: '/private/instance', state: '/var/lib/sample-state',
   from: { owner: 'a'.repeat(64), backend: 'b'.repeat(64) }, to: { owner: 'c'.repeat(64), backend: 'd'.repeat(64) }, record: 'e'.repeat(64) };

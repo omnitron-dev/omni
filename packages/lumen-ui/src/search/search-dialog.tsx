@@ -8,6 +8,22 @@ import { getLumenSearchMessages, type LumenSearchMessages } from './messages.js'
 import { PagefindAdapter } from './pagefind-adapter.js';
 import { NetronAdapter, type NetronSearchClient } from './netron-adapter.js';
 
+export interface LumenSearchTarget {
+  /** Explicit availability in the requested locale, independent of URL conventions. */
+  translationMissing?: boolean;
+  /** Raw element ID, without the leading #. Validated against the published page. */
+  anchor?: string;
+  /** IDs in the published, audience-specific page. Also validates existing fragments. */
+  anchors?: ReadonlySet<string>;
+}
+
+export interface LumenSearchSelection {
+  url: string;
+  title: string;
+  translationMissing?: boolean;
+  sectionMissing?: boolean;
+}
+
 export interface LumenSearchDialogProps {
   /** Controlled open state */
   open?: boolean;
@@ -32,8 +48,10 @@ export interface LumenSearchDialogProps {
   maxResults?: number;
   /** Delay for new queries in milliseconds. Local repeats are immediate. */
   debounceMs?: number;
+  /** Read the current publication manifest for either search source. */
+  describeResult?: (result: { id: string; url: string; title: string }, locale: string) => LumenSearchTarget | undefined;
   /** Callback when result is selected */
-  onSelectResult?: (result: { url: string; title: string }) => void;
+  onSelectResult?: (result: LumenSearchSelection) => void;
   className?: string;
 }
 
@@ -227,6 +245,31 @@ export function parseSearchSnippet(snippet: string): React.ReactNode[] {
   return nodes;
 }
 
+/** A stale fragment must not take the user to a different section with a similar title. */
+export function resolveSearchSelection(
+  result: { title: string; url: string }, target?: LumenSearchTarget,
+): LumenSearchSelection {
+  const url = sanitizeSearchResultUrl(result.url);
+  const selection: LumenSearchSelection = { title: result.title, url };
+  if (!target) return selection;
+  if (target.translationMissing !== undefined) selection.translationMissing = target.translationMissing;
+  const hash = url.indexOf('#');
+  if (target.anchor === undefined && (hash < 0 || !target.anchors)) return selection;
+  const page = hash < 0 ? url : url.slice(0, hash);
+  if (url !== '#' && !/^mailto:/i.test(url)) {
+    try {
+      const id = target.anchor ?? decodeURIComponent(url.slice(hash + 1));
+      if (id && target.anchors?.has(id)) {
+        return { ...selection, url: page + '#' + encodeURIComponent(id), sectionMissing: false };
+      }
+    } catch (error) {
+      // A malformed escape or an unpaired surrogate invalidates just this link.
+      if (!(error instanceof URIError)) throw error;
+    }
+  }
+  return { ...selection, url: page || '#', sectionMissing: true };
+}
+
 export function LumenSearchDialogContent({
   onClose,
   initialQuery = '',
@@ -238,6 +281,7 @@ export function LumenSearchDialogContent({
   rpcClient,
   maxResults = 10,
   debounceMs = 100,
+  describeResult,
   onSelectResult,
 }: Omit<LumenSearchDialogProps, 'open' | 'className' | 'returnFocusRef'>): React.JSX.Element {
   const language = useLumenLocale(locale);
@@ -370,16 +414,24 @@ export function LumenSearchDialogContent({
             '@media (forced-colors: active)': { bgcolor: 'Highlight', color: 'HighlightText' },
           } }}>
           {results.map((result, index) => {
-            const safeUrl = sanitizeSearchResultUrl(result.url);
+            const selection = resolveSearchSelection(result, describeResult?.({
+              id: result.id, title: result.title, url: result.url,
+            }, language));
+            const notices = [
+              selection.translationMissing && text.translationMissing,
+              selection.sectionMissing && text.sectionMissing,
+            ].filter(Boolean).join(' · ');
             const snippetNodes = result.snippet ? parseSearchSnippet(result.snippet) : [];
             return <ListItem key={result.id} disablePadding className="lumen-search-result-item">
-              <ListItemButton component="a" href={safeUrl} className="lumen-search-result-link"
+              <ListItemButton component="a" href={selection.url} className="lumen-search-result-link"
                 onKeyDown={event => moveResultFocus(event, index)} sx={{ borderRadius: 1, alignItems: 'flex-start' }}
                 onClick={() => {
-                  onSelectResult?.({ url: safeUrl, title: result.title });
+                  onSelectResult?.(selection);
                   onClose?.();
                 }}>
-                <ListItemText primary={result.title} secondary={snippetNodes.length ? snippetNodes : undefined}
+                <ListItemText primary={notices ? <>{result.title}
+                  <Typography component="span" variant="caption" color="text.secondary" sx={{ display: 'block' }}>{notices}</Typography>
+                </> : result.title} secondary={snippetNodes.length ? snippetNodes : undefined}
                   slotProps={{ secondary: { sx: { display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: 3, overflow: 'hidden' } } }} />
               </ListItemButton>
             </ListItem>;
@@ -406,6 +458,7 @@ export function LumenSearchDialog({
   rpcClient,
   maxResults = 10,
   debounceMs = 100,
+  describeResult,
   onSelectResult,
   className,
 }: LumenSearchDialogProps): React.JSX.Element | null {
@@ -428,7 +481,8 @@ export function LumenSearchDialog({
     <DialogContent sx={{ p: { xs: 2, sm: 3 }, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
       <LumenSearchDialogContent onClose={onClose} initialQuery={initialQuery} defaultTab={defaultTab}
         locale={language} messages={messages} debounceMs={debounceMs} pagefindLanguage={pagefindLanguage}
-        pagefindUrl={pagefindUrl} rpcClient={rpcClient} maxResults={maxResults} onSelectResult={onSelectResult} />
+        pagefindUrl={pagefindUrl} rpcClient={rpcClient} maxResults={maxResults} describeResult={describeResult}
+        onSelectResult={onSelectResult} />
     </DialogContent>
   </Dialog>;
 }

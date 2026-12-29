@@ -208,6 +208,29 @@ The `/runtime`, `/layout`, `/blocks` and `/search` entries expose their correspo
 
 ## Localized search
 
+Pass `describeResult(result, locale)` to the search dialog to attach
+publication data to both Pagefind and semantic results. Use stable element
+IDs and the set of anchors actually published for the reader. The dialog
+rechecks cached hits against the current description. For example, a
+publication with an English source and no Russian translation can provide
+the following description for its search result.
+
+```tsx
+const anchors = new Set(['installation', 'requirements']);
+<LumenSearchDialog
+  describeResult={({ url }, locale) => url.split('#')[0] === '/guide/'
+    ? { anchor: 'installation', anchors, translationMissing: locale === 'ru' }
+    : undefined}
+/>
+```
+
+Supply the raw ID without a hash, or omit `anchor` and provide `anchors` to
+check an existing fragment. An absent or malformed section links to the page
+with an explicit warning. The selection callback gets the same URL and
+`sectionMissing` flag. `translationMissing` comes from the description and
+is independent of the URL. Use the exported `resolveSearchSelection` for
+the same behavior in custom result lists. The dialog performs no extra fetch.
+
 While a new request is pending the list is inert and contains no links from earlier queries. Exact title and H1 matches come first. Uppercase abbreviations in titles and H1s also match, including `Domain Name System (DNS)`, `ＤＮＳ（名前解決）` and `DNS — Domain Name System`. A page matching both its title and H1 appears once.
 
 Pagefind can match a short indexed word at the beginning of a much longer query. For a single Latin or Cyrillic word of six or more characters (including digits), Lumen checks the first half of the word, rounded down, against the title and marked excerpt. If the excerpt has no marks, the hit is retained. This heuristic can hide heavily inflected forms. Filtering never fetches extra fragments to fill the list.

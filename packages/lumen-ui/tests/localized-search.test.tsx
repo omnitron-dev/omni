@@ -5,11 +5,23 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, it, expect, vi } from 'vitest';
 import { LumenContext, defaultLumenContextValue } from '../src/hydration/context.js';
-import { PagefindAdapter, LumenSearchDialogContent, getLumenSearchMessages } from '../src/search/index.js';
+import { PagefindAdapter, LumenSearchDialogContent, getLumenSearchMessages, resolveSearchSelection } from '../src/search/index.js';
 
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+it('checks published fragments once and keeps invalid results on the document', () => {
+  const target = { anchors: new Set(['a#b', 'a%23b']) };
+  const select = (url: string) => resolveSearchSelection({ url, title: 'Page' }, target);
+  expect(select('/docs?a=1#a%23b')).toEqual({ url: '/docs?a=1#a%23b', title: 'Page', sectionMissing: false });
+  expect(select('/docs#a%2523b').url).toBe('/docs#a%2523b');
+  for (const fragment of ['%zz', '%FF', 'old', '']) {
+    expect(select('/docs#' + fragment)).toEqual({ url: '/docs', title: 'Page', sectionMissing: true });
+  }
+  expect(select('/docs')).toEqual({ url: '/docs', title: 'Page' });
+  expect(resolveSearchSelection({ url: '/docs', title: 'Page' }, { anchor: 'a#b' }).sectionMissing).toBe(true);
 });
 
 it.each([
@@ -146,6 +158,79 @@ it('replaces results and errors on a locale change, and never displays a superse
     await render('fr', 3);
     expect(host.querySelector('[role=alert]')?.textContent).toBe(getLumenSearchMessages('fr').localError);
     expect(host.textContent).not.toContain('private diagnostic');
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});
+
+it.each([
+  ['ru', 'Нет перевода', 'Раздел недоступен'],
+  ['en', 'Translation missing', 'Section unavailable'],
+])('selects only published sections in %s without browser storage', async (locale, translation, unavailable) => {
+  vi.stubGlobal('localStorage', locale === 'ru' ? undefined : new Proxy({}, {
+    get() { throw new DOMException('Storage is blocked', 'SecurityError'); },
+  }));
+  const page = '/guide?edition=2&view=full';
+  const anchor = 'раздел-1';
+  const first = { id: 'one', url: page + '#obsolete', title: 'First' };
+  const second = { id: 'two', url: page + '#old', title: 'Second' };
+  vi.spyOn(PagefindAdapter.prototype, 'init').mockResolvedValue(true);
+  const search = vi.spyOn(PagefindAdapter.prototype, 'search')
+    .mockResolvedValue([first, second].map(hit => ({ ...hit, excerpt: '' })));
+  const describeResult = vi.fn(({ id }: { id: string }, _locale: string) => ({
+    anchor, anchors: new Set(id === first.id ? [anchor] : ['another']), translationMissing: true,
+  }));
+  const onSelectResult = vi.fn();
+  const host = document.createElement('div');
+  host.addEventListener('click', event => event.preventDefault());
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  const props = { locale, initialQuery: 'guide', debounceMs: 0, onSelectResult };
+  try {
+    await act(async () => root.render(<LumenSearchDialogContent {...props} describeResult={describeResult} />));
+    await act(async () => vi.waitFor(() => expect(search).toHaveBeenCalledOnce()));
+    const links = host.querySelectorAll('a');
+    expect(links).toHaveLength(2);
+    expect(describeResult).toHaveBeenCalledWith(first, locale);
+    expect(describeResult).toHaveBeenCalledWith(second, locale);
+    const href = page + '#' + encodeURIComponent(anchor);
+    expect(links[0]!.getAttribute('href')).toBe(href);
+    expect(links[1]!.getAttribute('href')).toBe(page);
+    for (const link of links) expect(link.textContent).toContain(translation);
+    expect(links[0]!.textContent).not.toContain(unavailable);
+    expect(links[1]!.textContent).toContain(unavailable);
+
+    await act(async () => {
+      const input = host.querySelector('input')!;
+      input.focus();
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(links[0]);
+    await act(async () => {
+      const link = document.activeElement as HTMLAnchorElement;
+      // happy-dom does not synthesize the browser's default link activation.
+      if (link.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))) link.click();
+    });
+    expect(onSelectResult).toHaveBeenCalledExactlyOnceWith({
+      url: href, title: first.title, translationMissing: true, sectionMissing: false,
+    });
+    await act(async () => { links[1]!.click(); });
+    expect(onSelectResult).toHaveBeenNthCalledWith(2, {
+      url: page, title: second.title, translationMissing: true, sectionMissing: true,
+    });
+
+    // The same cached hits must preserve their original URL and payload when
+    // no publication manifest is supplied.
+    await act(async () => root.render(<LumenSearchDialogContent {...props} />));
+    expect(search).toHaveBeenCalledOnce();
+    expect(host.textContent).not.toContain(unavailable);
+    expect(host.textContent).not.toContain(translation);
+    const original = host.querySelector('a')!;
+    expect(original.getAttribute('href')).toBe(first.url);
+    await act(async () => { original.click(); });
+    expect(onSelectResult.mock.calls[2]).toEqual([{ url: first.url, title: first.title }]);
+    expect(onSelectResult).toHaveBeenCalledTimes(3);
   } finally {
     await act(async () => root.unmount());
     host.remove();

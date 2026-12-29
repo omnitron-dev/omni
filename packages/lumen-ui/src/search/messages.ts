@@ -14,6 +14,8 @@ export interface LumenSearchMessages {
   prompt: string;
   hint: string;
   matches: string;
+  translationMissing: string;
+  sectionMissing: string;
   results: string;
   navigate: string;
   open: string;
@@ -28,6 +30,7 @@ type Catalog = Omit<LumenSearchMessages, 'resultCount'> & {
 
 const catalogs: Record<string, Catalog> = {
   en: {
+    translationMissing: 'Translation missing', sectionMissing: 'Section unavailable',
     dialog: 'Search documentation', query: 'Search query', placeholder: 'Search documentation...', close: 'Close search',
     source: 'Search source', local: 'Local Docs', semantic: 'Semantic AI',
     loading: 'Searching…', unavailable: 'Search unavailable',
@@ -38,6 +41,7 @@ const catalogs: Record<string, Catalog> = {
     counts: { one: '# result', other: '# results' }, noResults: q => `No results found for "${q}".`,
   },
   ru: {
+    translationMissing: 'Нет перевода', sectionMissing: 'Раздел недоступен',
     dialog: 'Поиск по документации', query: 'Поисковый запрос', placeholder: 'Найти в документации…', close: 'Закрыть поиск',
     source: 'Источник поиска', local: 'Документация', semantic: 'Смысловой поиск',
     loading: 'Идёт поиск…', unavailable: 'Поиск недоступен',
@@ -49,6 +53,7 @@ const catalogs: Record<string, Catalog> = {
     noResults: q => `По запросу «${q}» ничего не найдено.`,
   },
   uk: {
+    translationMissing: 'Немає перекладу', sectionMissing: 'Розділ недоступний',
     dialog: 'Пошук у документації', query: 'Пошуковий запит', placeholder: 'Знайти в документації…', close: 'Закрити пошук',
     source: 'Джерело пошуку', local: 'Документація', semantic: 'Семантичний пошук',
     loading: 'Пошук…', unavailable: 'Пошук недоступний',
@@ -60,6 +65,7 @@ const catalogs: Record<string, Catalog> = {
     noResults: q => `За запитом «${q}» нічого не знайдено.`,
   },
   de: {
+    translationMissing: 'Übersetzung fehlt', sectionMissing: 'Abschnitt nicht verfügbar',
     dialog: 'Dokumentation durchsuchen', query: 'Suchanfrage', placeholder: 'Dokumentation durchsuchen…', close: 'Suche schließen',
     source: 'Suchquelle', local: 'Dokumentation', semantic: 'Semantische Suche',
     loading: 'Suche läuft…', unavailable: 'Suche nicht verfügbar',
@@ -70,6 +76,7 @@ const catalogs: Record<string, Catalog> = {
     counts: { one: '# Ergebnis', other: '# Ergebnisse' }, noResults: q => `Keine Ergebnisse für „${q}“.`,
   },
   es: {
+    translationMissing: 'Sin traducción', sectionMissing: 'Sección no disponible',
     dialog: 'Buscar en la documentación', query: 'Consulta de búsqueda', placeholder: 'Buscar en la documentación…', close: 'Cerrar búsqueda',
     source: 'Fuente de búsqueda', local: 'Documentación', semantic: 'Búsqueda semántica',
     loading: 'Buscando…', unavailable: 'Búsqueda no disponible',
@@ -80,6 +87,7 @@ const catalogs: Record<string, Catalog> = {
     counts: { one: '# resultado', other: '# resultados' }, noResults: q => `No hay resultados para «${q}».`,
   },
   fr: {
+    translationMissing: 'Traduction manquante', sectionMissing: 'Section indisponible',
     dialog: 'Rechercher dans la documentation', query: 'Requête de recherche', placeholder: 'Rechercher dans la documentation…', close: 'Fermer la recherche',
     source: 'Source de recherche', local: 'Documentation', semantic: 'Recherche sémantique',
     loading: 'Recherche en cours…', unavailable: 'Recherche indisponible',
@@ -90,6 +98,7 @@ const catalogs: Record<string, Catalog> = {
     counts: { one: '# résultat', other: '# résultats' }, noResults: q => `Aucun résultat pour «\u00a0${q}\u00a0».`,
   },
   ja: {
+    translationMissing: '未翻訳', sectionMissing: 'セクションを表示できません',
     dialog: 'ドキュメントを検索', query: '検索キーワード', placeholder: 'ドキュメントを検索…', close: '検索を閉じる',
     source: '検索対象', local: 'ドキュメント', semantic: 'セマンティック検索',
     loading: '検索中…', unavailable: '検索できません',
@@ -100,6 +109,7 @@ const catalogs: Record<string, Catalog> = {
     counts: { other: '検索結果 # 件' }, noResults: q => `「${q}」に一致する結果はありません。`,
   },
   zh: {
+    translationMissing: '暂无翻译', sectionMissing: '章节不可用',
     dialog: '搜索文档', query: '搜索关键词', placeholder: '搜索文档…', close: '关闭搜索',
     source: '搜索来源', local: '文档', semantic: '语义搜索',
     loading: '正在搜索…', unavailable: '搜索不可用',

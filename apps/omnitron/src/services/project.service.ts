@@ -138,7 +138,8 @@ import type {
   AppStatus,
   OmnitronAppConfig,
 } from '../config/types.js';
-import type { InfrastructureConfig, IServiceRequirement, PostgresDatabaseConfig } from '../infrastructure/types.js';
+import { DEFAULT_PORT_BIND_HOST, type InfrastructureConfig, type IServiceRequirement, type PostgresDatabaseConfig } from '../infrastructure/types.js';
+import { LOCAL_INFRA_HOST } from '../shared/local-infra-host.js';
 import type {
   GatewayModuleRequest,
   IProjectInfo,
@@ -263,6 +264,35 @@ function deploymentArtifacts(release: LoadedRelease, apps: readonly { name: stri
 function sameLaunchCode(actual: IEcosystemAppEntry, expected: IEcosystemAppEntry): boolean {
   if (!expected.releaseRoot) return !actual.releaseRoot;
   return actual.bootstrap === expected.bootstrap && actual.script === expected.script && actual.releaseRoot === expected.releaseRoot;
+}
+
+/** A migration can claim a container and still run against an overridden URL.
+ * Only a unique, verified local PostgreSQL publication can retire a prior binding. */
+function nativeMigrationDatabase(scope: StackExecutionScope & { app?: string }, plan: PreparedStackMigrations['plan'],
+  { definition, review }: Awaited<ReturnType<StackInfrastructureManager['inspectPreservedBindings']>>): PreparedStackMigrations['nativeDatabase'] {
+  const item = plan[0];
+  if (!scope.app || plan.length !== 1 || !item || item.target.app !== scope.app || !review.digest) return undefined;
+  const { target, database, env } = item;
+  const postgres = Object.entries(definition.normalizedServices).filter(([, service]) => service._preset === 'postgres');
+  const databases = postgres[0]?.[1]._presetConfig?.['databases'];
+  if (postgres.length !== 1 || postgres[0]?.[0] !== target.service || !databases || typeof databases !== 'object' ||
+      Array.isArray(databases) || !Object.hasOwn(databases, target.database) || database.database !== target.database) return undefined;
+  const declared = definition.containers.filter(value => value.labels['omnitron.service'] === target.service);
+  const container = declared[0];
+  if (declared.length !== 1 || !container || container.labels['omnitron.managed'] !== 'true' ||
+      container.labels['omnitron.project'] !== scope.project || container.labels['omnitron.stack'] !== scope.stack ||
+      container.labels['omnitron.app'] || container.labels['omnitron.internal']) return undefined;
+  const observed = review.containers.filter(value => value.name === container.name);
+  const id = observed[0]?.id, port = container.ports[0], network = container.network;
+  if (observed.length !== 1 || !id || !/^[a-f0-9]{64}$/.test(id) || review.containers.some(value => value.id === id && value.name !== container.name) ||
+      !network || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,254}$/.test(network) || /^(host|none|container)$/i.test(network) ||
+      container.ports.length !== 1 || !port || port.container !== 5432 || !Number.isSafeInteger(port.host) || port.host < 1 || port.host > 65535 ||
+      ![LOCAL_INFRA_HOST, '0.0.0.0'].includes(port.bindHost ?? DEFAULT_PORT_BIND_HOST)) return undefined;
+  if (database.host !== LOCAL_INFRA_HOST || database.port !== port.host || database.connectionString !== env['DATABASE_URL']) return undefined;
+  const url = new URL(database.connectionString);
+  if (url.hostname !== LOCAL_INFRA_HOST || Number(url.port || 5432) !== port.host || url.pathname !== '/' + target.database ||
+      url.search || url.hash || url.href !== database.connectionString) return undefined;
+  return { id, hostPort: port.host, network };
 }
 
 /** Whether two paths name one directory — symlinks and `..` resolved. */
@@ -8983,9 +9013,10 @@ export class ProjectService extends EventEmitter {
     const targets = plan.map(({ target, program }) => ({ app: target.app, service: target.service, database: target.database,
       mode: target.mode, program: target.sealed ? target.release : target.source, sourceSha256: program }));
     const digest = stopped ? migrationReviewDigest({ scope: { project: scope.project, stack: scope.stack, app: scope.app }, configuration, selection, owner, execution, stop, plan, endpoints, sdk, dependencies, infrastructure: bindings.review.digest }) : null;
+    const nativeDatabase = nativeMigrationDatabase(scope, plan, bindings);
     return { review: { protocol: 1, project: scope.project, stack: scope.stack, ...(scope.app && { app: scope.app }),
       digest, stopped, ...(!stopped && { reason: 'Stop every application with --keep-infrastructure before applying migrations' }), targets },
-    plan, endpoints: [...new Set(endpoints)], sdk };
+    plan, endpoints: [...new Set(endpoints)], sdk, ...(nativeDatabase && { nativeDatabase }) };
   }
 
   private async runStackMigrations(

@@ -1154,6 +1154,8 @@ export interface StackMigrationReview {
   project: string;
   stack: string;
   app?: string;
+  /** Only the migration endpoint is isolated. The backup outcome is still unknown. */
+  retiredBackup?: { id: string; revision: number; evidenceSha256: string };
   digest: string | null;
   stopped: boolean;
   reason?: string;

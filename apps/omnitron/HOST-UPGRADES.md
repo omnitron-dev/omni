@@ -1964,6 +1964,25 @@ For a local command whose leader exited while a descendant retained a pipe,
 Xec reports uncertainty instead of signalling a potentially reused process
 group. Such an operation cannot grant update admission.
 
+### A reviewed dump on a retired PostgreSQL container
+
+For a single local application, run `omnitron infra migrate <app> --stack <project>/<stack> --dry-run`
+while the stack is running. A previously reviewed unknown dump without a recorded
+job ID can pass this check only when its original database namespace is gone.
+The owner verifies the same Engine, an empty exact Xec operation label search,
+absence of the old container in a complete inventory and a healthy replacement
+created after the review. The declared service, resolved loopback URL, database,
+network and published PostgreSQL port must agree. A missing or ambiguous
+observation blocks the migration before any stop is recommended.
+
+The optional `retiredBackup` entry identifies the old receipt and its revision
+and binds the evidence to the migration digest. A running stack still receives
+no executable digest. After the normal stop with preserved infrastructure,
+review again. The owner repeats inspection at admission and around readiness,
+and compares the reviewed receipts inside the claim transaction. A fresh
+backup or a changed target can block admission. The historical outcome stays
+`unknown`, restore remains fenced and no archive is certified by this check.
+
 These ownership APIs require Xec 0.13 or newer. Source qualification against a
 private Core build is not npm compatibility or permission to activate a runtime
 still declaring Xec 0.12.

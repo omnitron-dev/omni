@@ -16,6 +16,7 @@ import { StackInfrastructureManager } from '../../src/infrastructure/stack-infra
 import { captureBootstrapMetadata } from '../../src/project/bootstrap-metadata.js';
 import { recoveryState, RecoveryState } from '../../src/daemon/recovery-state.js';
 import { OperationJournal, assertOperationJournalCompatibility } from '../../src/execution/operation-journal.js';
+import { observeRetiredDockerBackup } from '../../src/execution/retired-docker-backup.js';
 import { StackMigrations } from '../../src/project/stack-migrations.js';
 import * as provenance from '../../src/release/runtime-provenance.js';
 import { inspectMigrationDependencies } from '../../src/services/migration-execution.js';
@@ -26,6 +27,7 @@ import { BackupService } from '../../src/services/backup.service.js';
 import type { StackMigrationRequest } from '../../src/shared/dto/project.js';
 const { sql, readiness, native, preserved } = vi.hoisted(() => ({ sql: vi.fn(), readiness: vi.fn(), native: vi.fn(), preserved: vi.fn() }));
 vi.mock('../../src/services/migration-process.js', () => ({ executeLocalMigration: sql }));
+vi.mock('../../src/execution/retired-docker-backup.js', () => ({ observeRetiredDockerBackup: vi.fn() }));
 vi.mock('../../src/services/wait-for-postgres.js', () => ({ waitForPostgres: readiness }));
 vi.mock('../../src/infrastructure/container-runtime.js', async original => ({
   ...await original<typeof import('../../src/infrastructure/container-runtime.js')>(), getContainerState: native,
@@ -34,6 +36,8 @@ vi.mock('../../src/infrastructure/existing-containers.js', async original => ({
   ...await original<typeof import('../../src/infrastructure/existing-containers.js')>(), reviewExistingContainers: preserved,
 }));
 const cleanups: Array<() => Promise<void>> = [];
+const observeRetired = vi.mocked(observeRetiredDockerBackup);
+afterEach(() => { observeRetired.mockReset(); });
 afterEach(async () => { vi.restoreAllMocks(); for (const cleanup of cleanups.splice(0)) await cleanup(); sql.mockReset(); readiness.mockReset(); native.mockReset(); preserved.mockReset(); });
 const scope = { project: 'example', stack: 'dev' }, handle = 'example/dev/api';
 function deferred() { let release!: () => void; const promise = new Promise<void>(resolve => { release = resolve; }); return { promise, release }; }
@@ -496,5 +500,217 @@ it('a competing claim arriving after dry-run is still checked by final admission
   });
   expect(journal.pending()).toEqual([conflict]);
   expect(journal.read(input.operationId)).toBeNull();
+  expect(sql).not.toHaveBeenCalled(); expect(readiness).not.toHaveBeenCalled();
+});
+
+const selectedApi = { ...scope, app: 'api' };
+const ineligible = ['current container', 'short ID', 'different endpoint database', 'known job ID', 'other failure'] as const;
+function bindPostgres(f: Awaited<ReturnType<typeof fixture>>, bindHost = '127.0.0.1') {
+  const postgres = { name: 'example-dev-postgres', network: 'example-dev_default',
+    labels: { 'omnitron.service': 'postgres', 'omnitron.project': scope.project, 'omnitron.stack': scope.stack, 'omnitron.managed': 'true' },
+    ports: [{ host: 25432, container: 5432, bindHost }] };
+  const containers = [postgres];
+  f.internals.infraManager.inspectPreservedBindings = async () => ({
+    allocation: f.allocation, definition: { normalizedServices: f.services, containers }, review: f.observation,
+  });
+  return { postgres, containers };
+}
+async function retiredBackupFixture(change?: typeof ineligible[number]) {
+  const f = await fixture(), journal = new OperationJournal(f.store, new RecoveryState());
+  const { postgres, containers } = bindPostgres(f);
+  const currentId = f.observation.containers[0]!.id;
+  const previousId = change === 'current container' ? currentId : 'c'.repeat(change === 'short ID' ? 12 : 64);
+  const endpoint = JSON.stringify([previousId, change === 'different endpoint database' ? 'other' : 'api']);
+  const { receipt } = journal.prepare({ id: randomUUID(), kind: 'backup', inputDigest: 'b'.repeat(64), resources: [
+    { kind: 'database', ...scope, name: 'api' }, { kind: 'database-endpoint', name: endpoint },
+  ] });
+  const running = journal.transition(receipt.id, receipt.revision, 'running');
+  const daemonId = 'fixture-daemon';
+  const intent = journal.recordExecution(receipt.id, running.revision,
+    { type: 'docker-container', operationId: receipt.id, daemonId });
+  const next = change === 'known job ID'
+    ? journal.recordExecution(receipt.id, intent.revision, { ...intent.execution!, id: 'e'.repeat(64) })
+    : journal.transition(receipt.id, intent.revision, 'cancelling');
+  const unknown = journal.transition(receipt.id, next.revision, 'unknown',
+    { code: change === 'other failure' ? 'BACKUP_FAILED' : 'BACKUP_EXECUTION_UNCONFIRMED' });
+  const prior = journal.acknowledgeUnknownBackup(receipt.id, unknown.revision, 'operator', 'Creation outcome unknown');
+  const reviewedAt = prior.review!.at;
+  const createdAt = new Date(Date.parse(reviewedAt) + 1).toISOString();
+  const evidence = { createdAt, startedAt: createdAt, network: postgres.network };
+  observeRetired.mockResolvedValue(evidence);
+  return { ...f, journal, prior, evidence, postgres, containers,
+    expected: { daemonId, operationId: prior.id, previousId, currentId, reviewedAt, hostPort: 25432 } };
+}
+
+it('binds the retired network to a read-only migration review and retains the original restore fence after SQL', async () => {
+  const f = await retiredBackupFixture();
+  const before = recoveryState.token(), writes = vi.spyOn(f.store, 'kvSetSync');
+  f.execution.phase = 'running'; f.app.status = 'online';
+  await expect(f.service.reviewStackMigrations(selectedApi)).resolves.toMatchObject({ stopped: false, digest: null });
+  expect(observeRetired).toHaveBeenCalledWith(f.expected);
+  f.execution.phase = 'stopped'; f.app.status = 'stopped';
+  const review = await f.service.reviewStackMigrations(selectedApi);
+  expect(review).toMatchObject({ stopped: true, digest: expect.stringMatching(/^[a-f0-9]{64}$/),
+    retiredBackup: { id: f.prior.id, revision: 6, evidenceSha256: expect.stringMatching(/^[a-f0-9]{64}$/) } });
+  expect(await f.service.reviewStackMigrations(selectedApi)).toEqual(review);
+  expect(writes).not.toHaveBeenCalled(); expect(recoveryState.token()).toBe(before);
+  expect(sql).not.toHaveBeenCalled(); expect(readiness).not.toHaveBeenCalled();
+  expect(f.instance.holdForPreservation).not.toHaveBeenCalled();
+  const request = { ...selectedApi, operationId: randomUUID(), review: review.digest! };
+  observeRetired.mockClear();
+  const receipt = await f.service.migrateStack(request);
+  expect(receipt).toMatchObject({ state: 'succeeded', inputDigest: review.digest });
+  expect(observeRetired).toHaveBeenCalledWith(f.expected);
+  expect(await f.service.migrateStack(request)).toEqual(receipt);
+  expect(sql).toHaveBeenCalledTimes(2); expect(readiness).toHaveBeenCalledOnce();
+  const reopened = new OperationJournal(f.store, new RecoveryState());
+  expect(reopened.pending()).toEqual([]); expect(reopened.reviewed()).toEqual([f.prior]);
+  expect(reopened.read(f.prior.id)).toEqual(f.prior);
+  expect(() => reopened.prepare({ id: randomUUID(), kind: 'restore', inputDigest: 'a'.repeat(64),
+    resources: receipt.resources.filter(resource => resource.kind === 'database') })).toThrow(f.prior.id);
+});
+
+it.each(ineligible)('does not waive a reviewed backup for a %s', async change => {
+  const f = await retiredBackupFixture(change);
+  await expect(f.service.reviewStackMigrations(selectedApi)).rejects.toMatchObject({ code: 'OPERATION_CONFLICT' });
+  expect(observeRetired).not.toHaveBeenCalled();
+  expect(sql).not.toHaveBeenCalled(); expect(readiness).not.toHaveBeenCalled();
+  expect(f.journal.reviewed()).toEqual([f.prior]);
+});
+
+it.each(['implicit app', 'two programs', 'external host', 'different port', 'connection options', 'other bind address',
+  'other container port', 'other stack', 'missing network', 'ambiguous PostgreSQL services', 'absent database',
+  'duplicate declaration', 'duplicate observation', 'shared ID'] as const)(
+  'keeps the backup fence without a single bound local PostgreSQL target (%s)', async change => {
+    const f = await retiredBackupFixture();
+    const env = f.config.stacks.dev.settings.appEnv.api;
+    if (change === 'two programs') {
+      const owner = f.config.stacks.dev.infrastructure.postgres.databases.api;
+      await fs.writeFile(path.join(f.cwd, 'src/database/second.ts'), 'export default {};');
+      owner.migrate = [owner.migrate, { ...owner.migrate, config: 'src/database/second.ts', releaseConfig: 'dist/database/second.js' }];
+    }
+    if (change === 'external host') env.DATABASE_URL = 'postgres://u:p@db.example:25432/api';
+    if (change === 'different port') env.DATABASE_URL = 'postgres://u:p@127.0.0.1:25433/api';
+    if (change === 'connection options') env.DATABASE_URL = 'postgres://u:p@127.0.0.1:25432/api?sslmode=require';
+    if (change === 'other bind address') f.postgres.ports[0]!.bindHost = '192.0.2.1';
+    if (change === 'other container port') f.postgres.ports[0]!.container = 5433;
+    if (change === 'other stack') f.postgres.labels['omnitron.stack'] = 'other';
+    if (change === 'missing network') f.postgres.network = '';
+    if (change === 'ambiguous PostgreSQL services') f.services['secondary'] = f.services['postgres']!;
+    if (change === 'absent database') f.services['postgres']!._presetConfig = { databases: {} };
+    if (change === 'duplicate declaration') f.containers.push({ ...f.postgres, name: 'another-postgres' });
+    const observed = f.observation.containers[0]!;
+    if (change === 'duplicate observation') f.observation.containers.push({ ...observed, id: 'a'.repeat(64) });
+    if (change === 'shared ID') f.observation.containers.push({ ...observed, name: 'another-postgres' });
+    await expect(f.service.reviewStackMigrations(change === 'implicit app' ? scope : selectedApi))
+      .rejects.toMatchObject({ code: 'OPERATION_CONFLICT' });
+    expect(observeRetired).not.toHaveBeenCalled();
+    expect(sql).not.toHaveBeenCalled(); expect(readiness).not.toHaveBeenCalled();
+    expect(f.journal.reviewed()).toEqual([f.prior]);
+  });
+
+it('keeps ordinary review digests independent of optional retirement binding metadata', async () => {
+  const f = await fixture();
+  const before = await f.service.reviewStackMigrations(selectedApi);
+  const { postgres } = bindPostgres(f, '0.0.0.0');
+  const prepared = await f.internals.prepareStackMigrations(selectedApi);
+  expect(prepared.nativeDatabase).toEqual({ id: 'd'.repeat(64), hostPort: 25432, network: postgres.network });
+  expect(await f.service.reviewStackMigrations(selectedApi)).toEqual(before);
+  expect(observeRetired).not.toHaveBeenCalled();
+});
+
+it('refuses a healthy replacement on a different network than the preserved database', async () => {
+  const f = await retiredBackupFixture();
+  observeRetired.mockResolvedValue({ ...f.evidence, network: 'another_default' });
+  await expect(f.service.reviewStackMigrations(selectedApi)).rejects.toThrow();
+  expect(observeRetired).toHaveBeenCalledWith(f.expected);
+  expect(f.journal.reviewed()).toEqual([f.prior]);
+  expect(sql).not.toHaveBeenCalled(); expect(readiness).not.toHaveBeenCalled();
+});
+
+it('cannot use the public migration summary as journal authority, including after serialization', async () => {
+  const f = await retiredBackupFixture();
+  const review = await f.service.reviewStackMigrations(selectedApi);
+  expect(review.retiredBackup?.id).toBe(f.prior.id);
+  const input = { id: randomUUID(), kind: 'migration', resources: f.prior.resources, inputDigest: review.digest! };
+  const copy = JSON.parse(JSON.stringify(review));
+  expect(() => f.journal.prepare(input, copy)).toThrow(/isolation changed/);
+  expect(() => f.journal.prepare({ ...input, kind: 'restore' }, copy)).toThrow(/isolation changed/);
+  expect(f.journal.read(input.id)).toBeNull();
+  expect(f.journal.reviewed()).toEqual([f.prior]);
+});
+
+it('a new active backup remains exclusive even after the prior network is confirmed retired', async () => {
+  const f = await retiredBackupFixture();
+  const review = await f.service.reviewStackMigrations(selectedApi);
+  const { receipt } = f.journal.prepare({ id: randomUUID(), kind: 'backup', inputDigest: 'e'.repeat(64),
+    resources: f.prior.resources.filter(resource => resource.kind === 'database') });
+  const input = { ...selectedApi, review: review.digest!, operationId: randomUUID() };
+  await expect(f.service.migrateStack(input)).rejects.toThrow('Resource is held by operation ' + receipt.id);
+  expect(f.journal.read(input.operationId)).toBeNull();
+  expect(f.journal.pending()).toEqual([receipt]);
+  expect(f.journal.reviewed()).toEqual([f.prior]);
+  expect(sql).not.toHaveBeenCalled();
+});
+
+it('changes both digests when only the observed replacement start changes and refuses the earlier review', async () => {
+  const f = await retiredBackupFixture();
+  const first = await f.service.reviewStackMigrations(selectedApi);
+  observeRetired.mockResolvedValue({ ...f.evidence, startedAt: new Date(Date.parse(f.evidence.startedAt) + 1).toISOString() });
+  const second = await f.service.reviewStackMigrations(selectedApi);
+  expect(second.retiredBackup?.evidenceSha256).not.toBe(first.retiredBackup?.evidenceSha256);
+  expect(second.digest).not.toBe(first.digest);
+  const request = { ...selectedApi, review: first.digest!, operationId: randomUUID() };
+  await expect(f.service.migrateStack(request)).rejects.toThrow(/review changed/);
+  expect(f.journal.read(request.operationId)).toBeNull();
+  expect(sql).not.toHaveBeenCalled(); expect(readiness).not.toHaveBeenCalled();
+});
+
+it('refuses unconfirmed inventory before recommending a stop and rechecks it after a successful review', async () => {
+  const f = await retiredBackupFixture();
+  const unconfirmed = new Error('Could not confirm retirement of the Docker backup network namespace');
+  observeRetired.mockRejectedValueOnce(unconfirmed);
+  f.execution.phase = 'running'; f.app.status = 'online';
+  await expect(f.service.reviewStackMigrations(selectedApi)).rejects.toThrow();
+  f.execution.phase = 'stopped'; f.app.status = 'stopped';
+  const review = await f.service.reviewStackMigrations(selectedApi);
+  observeRetired.mockRejectedValue(unconfirmed);
+  const request = { ...selectedApi, review: review.digest!, operationId: randomUUID() };
+  await expect(f.service.migrateStack(request)).rejects.toThrow();
+  expect(f.journal.read(request.operationId)).toBeNull();
+  expect(f.journal.reviewed()).toEqual([f.prior]);
+  expect(sql).not.toHaveBeenCalled(); expect(readiness).not.toHaveBeenCalled();
+});
+
+it('stops before mutating SQL if the backup label reappears during readiness', async () => {
+  const f = await retiredBackupFixture();
+  const review = await f.service.reviewStackMigrations(selectedApi);
+  readiness.mockImplementationOnce(async () => {
+    observeRetired.mockRejectedValue(new Error('Could not confirm retirement of the Docker backup network namespace'));
+  });
+  const receipt = await f.service.migrateStack({ ...selectedApi, review: review.digest!, operationId: randomUUID() });
+  expect(receipt).toMatchObject({ state: 'failed', code: 'MIGRATION_PREFLIGHT_FAILED' });
+  expect(readiness).toHaveBeenCalledOnce();
+  expect(sql).toHaveBeenCalledOnce(); expect(sql.mock.calls[0]?.[2]).toEqual({ validate: true });
+  expect(f.journal.reviewed()).toEqual([f.prior]); expect(f.journal.pending()).toEqual([]);
+});
+
+it('does not reuse retirement evidence for another unknown backup admitted at the journal write boundary', async () => {
+  const f = await retiredBackupFixture(), review = await f.service.reviewStackMigrations(selectedApi);
+  const operationId = randomUUID(), write = f.store.kvUpdateSync.bind(f.store);
+  let competing: ReturnType<typeof reviewedBackup> | undefined;
+  vi.spyOn(f.store, 'kvUpdateSync').mockImplementation((key, update) => {
+    // Commit a second reviewed backup after all asynchronous inspection and
+    // immediately before the migration opens its SQLite transaction.
+    if (key === 'execution.operation.' + operationId && !competing)
+      competing = reviewedBackup(f.journal, scope.project, 'api', JSON.stringify([f.expected.previousId, 'api']));
+    return write(key, update);
+  });
+  await expect(f.service.migrateStack({ ...selectedApi, review: review.digest!, operationId })).rejects.toMatchObject({
+    code: 'OPERATION_CONFLICT',
+  });
+  expect(competing).toBeDefined();
+  expect(f.journal.reviewed()).toEqual(expect.arrayContaining([f.prior, competing]));
+  expect(f.journal.read(operationId)).toBeNull();
   expect(sql).not.toHaveBeenCalled(); expect(readiness).not.toHaveBeenCalled();
 });

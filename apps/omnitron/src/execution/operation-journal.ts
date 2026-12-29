@@ -10,6 +10,7 @@ import {
 } from '@xec-sh/core';
 import type { DaemonStateStore } from '../daemon/daemon-state-store.service.js';
 import type { RecoveryState } from '../daemon/recovery-state.js';
+import { consumeMigrationIsolation, type MigrationIsolation } from './migration-isolation.js';
 import type {
   OperationArtifact, OperationIntent, OperationReceipt, OperationResource, OperationState,
 } from '../shared/dto/execution-operations.js';
@@ -241,13 +242,18 @@ export class OperationJournalView {
     return value;
   }
 
-  /** Reviewed uncertainty remains visible and fences every non-backup effect. */
+  /** Reviewed uncertainty remains visible even when a replacement DB is isolated. */
   reviewed(): OperationReceipt[] {
     return this.store.initSync().transaction(() => this.reviewedIndex().map(id => {
       const receipt = this.read(id);
       if (!receipt?.review || receipt.state !== 'unknown') invalid('Reviewed backup index references an invalid receipt');
       return receipt;
     })).deferred();
+  }
+
+  reviewedConflicts(resources: readonly OperationResource[]): OperationReceipt[] {
+    const keys = new Set(resources.map(resourceKey));
+    return this.reviewed().filter(previous => previous.resources.some(resource => keys.has(resourceKey(resource))));
   }
 
   read(id: string): OperationReceipt | null {
@@ -274,19 +280,26 @@ export class OperationJournalView {
 
   /** One consistent read, including reviewed uncertainty which no longer
    * appears in active claims. It grants no authority to start an operation. */
-  assertAvailable(kind: string, resources: readonly OperationResource[]): void {
+  assertAvailable(kind: string, resources: readonly OperationResource[], isolation?: MigrationIsolation): void {
     if (!KIND.test(kind)) invalid('Invalid operation intent');
     const normalized = normalizeResources(resources);
     this.store.initSync().transaction(() => {
-      this.assertUnclaimed(this.index(), kind, normalized);
+      this.assertUnclaimed(this.index(), kind, normalized, isolation);
     }).deferred();
   }
 
-  protected assertUnclaimed(index: ActiveIndex, kind: string, resources: readonly OperationResource[]): void {
-    if (kind !== 'backup') {
-      const keys = new Set(resources.map(resourceKey));
-      const reviewed = this.reviewed().find(previous => previous.resources.some(resource => keys.has(resourceKey(resource))));
-      if (reviewed) throw new OperationJournalError('OPERATION_CONFLICT', `Unknown backup ${reviewed.id} still blocks non-backup effects; reconcile its execution first`);
+  protected assertUnclaimed(index: ActiveIndex, kind: string, resources: readonly OperationResource[],
+    isolation?: MigrationIsolation, inputDigest?: string): void {
+    if (kind !== 'backup' || isolation) {
+      const conflicts = this.reviewedConflicts(resources);
+      if (isolation) {
+        // Compare the entire conflict set inside the claim transaction, including
+        // the case where a reviewed receipt disappeared during inspection.
+        if (kind !== 'migration' || !consumeMigrationIsolation(this, isolation, resources, conflicts, inputDigest))
+          throw new OperationJournalError('OPERATION_CONFLICT', 'Migration isolation changed; inspect the backup and database again');
+      } else if (conflicts.length) {
+        throw new OperationJournalError('OPERATION_CONFLICT', `Unknown backup ${conflicts[0]!.id} still blocks non-backup effects; reconcile its execution first`);
+      }
     }
     for (const resource of resources) {
       const owner = index.claims[resourceKey(resource)];
@@ -305,7 +318,7 @@ export class OperationJournal extends OperationJournalView {
 
   private hold(receipt: OperationIntent): void { this.recovery.hold(`${PREFIX}${receipt.id}`, `${receipt.kind} (${receipt.id})`); }
 
-  prepare(value: OperationIntent): { receipt: OperationReceipt; created: boolean } {
+  prepare(value: OperationIntent, isolation?: MigrationIsolation): { receipt: OperationReceipt; created: boolean } {
     const intent = normalizeIntent(value);
     let created = false;
     const receipt = this.store.kvUpdateSync<OperationReceipt>(PREFIX + intent.id, current => {
@@ -318,7 +331,7 @@ export class OperationJournal extends OperationJournalView {
         if (!TERMINAL.has(prior.state) && !prior.review) { this.claims(index, prior); this.hold(prior); }
         return prior;
       }
-      this.assertUnclaimed(index, intent.kind, intent.resources);
+      this.assertUnclaimed(index, intent.kind, intent.resources, isolation, intent.inputDigest);
       this.hold(intent);
       const now = new Date().toISOString();
       const next: OperationReceipt = { ...intent, protocol: 1, revision: 1, state: 'prepared', createdAt: now, updatedAt: now };

@@ -1,6 +1,7 @@
 import { assertOperationId } from '@xec-sh/core';
 import { createHash } from 'node:crypto';
-import { OperationJournal, OperationJournalView, hasOperationJournal } from '../execution/operation-journal.js';
+import { OperationJournal, OperationJournalError, OperationJournalView, hasOperationJournal } from '../execution/operation-journal.js';
+import { proveMigrationIsolation, type NativeMigrationDatabase } from '../execution/migration-isolation.js';
 import { recoveryState } from '../daemon/recovery-state.js';
 import type { DaemonStateStore } from '../daemon/daemon-state-store.service.js';
 import type { OperationReceipt } from '../shared/dto/execution-operations.js';
@@ -9,7 +10,13 @@ import type { StackExecutionScope } from '../shared/dto/stack-execution.js';
 import { executeMigrationPlan, type LocalMigrationPlan } from '../services/migration-execution.js';
 import { withMigrationSdk, releaseTerminalMigrationSdk, type MigrationSdkInspection } from '../../bin/sdk.js';
 
-export interface PreparedStackMigrations { review: StackMigrationReview; plan: LocalMigrationPlan; endpoints: string[]; sdk: MigrationSdkInspection }
+export interface PreparedStackMigrations {
+  review: StackMigrationReview;
+  plan: LocalMigrationPlan;
+  endpoints: string[];
+  sdk: MigrationSdkInspection;
+  nativeDatabase?: NativeMigrationDatabase;
+}
 const key = (scope: StackExecutionScope) => JSON.stringify([scope.project, scope.stack]);
 const owns = (receipt: OperationReceipt, scope: StackExecutionScope) => receipt.kind === 'migration' &&
   receipt.resources.some(resource => resource.kind === 'stack-migration' && resource.project === scope.project && resource.stack === scope.stack);
@@ -19,6 +26,23 @@ const migrationResources = (request: StackExecutionScope, prepared: PreparedStac
   ...[...new Set(prepared.plan.map(item => item.target.database))].map(name => ({
     kind: 'database', name, project: request.project, stack: request.stack,
   })), ...prepared.endpoints.map(name => ({ kind: 'database-endpoint', name }))];
+
+/** Rebuild from the owner's current plan at every barrier, including after
+ * PostgreSQL readiness. No authority is accepted from the review request. */
+async function inspectMigration(view: OperationJournalView, scope: StackExecutionScope & { app?: string },
+  inspect: () => Promise<PreparedStackMigrations>) {
+  const prepared = await inspect();
+  const resources = migrationResources(scope, prepared);
+  const native = prepared.nativeDatabase;
+  const selected = native && scope.app && prepared.plan.length === 1 && prepared.plan[0]?.target.app === scope.app;
+  const isolation = selected
+    ? await proveMigrationIsolation(view, resources, native, prepared.review.digest).catch(error => {
+      if (error instanceof OperationJournalError) throw error;
+      throw new OperationJournalError('OPERATION_CONFLICT', 'Could not prove isolation from the reviewed backup; inspect the Docker engine and database binding');
+    }) : undefined;
+  const review = isolation ? { ...prepared.review, digest: isolation.digest, retiredBackup: isolation.retiredBackup } : prepared.review;
+  return { ...prepared, review, resources, isolation };
+}
 
 /** Admission and durable non-replay around the existing migration executor. */
 export class StackMigrations {
@@ -41,12 +65,12 @@ export class StackMigrations {
 
   /** A running stack must see conflicts before receiving a stop recommendation.
    * This read neither owns SDK resources nor reserves any operation ID. */
-  async review(scope: StackExecutionScope, inspect: () => Promise<PreparedStackMigrations>): Promise<StackMigrationReview> {
+  async review(scope: StackExecutionScope & { app?: string }, inspect: () => Promise<PreparedStackMigrations>): Promise<StackMigrationReview> {
     const view = new OperationJournalView(this.store);
     this.checkIdle(scope, () => view);
-    const prepared = await inspect();
+    const prepared = await inspectMigration(view, scope, inspect);
     this.checkIdle(scope, () => view);
-    view.assertAvailable('migration', migrationResources(scope, prepared));
+    view.assertAvailable('migration', prepared.resources, prepared.isolation);
     return prepared.review;
   }
 
@@ -84,7 +108,7 @@ export class StackMigrations {
     this.assertIdle(request);
     this.active.set(key(request), request.operationId);
     try {
-      const before = await inspect();
+      const before = await inspectMigration(this.operations(), request, inspect);
       if (!before.review.stopped || before.review.digest !== request.review)
         throw Error('Stack migration review changed or applications are not fully stopped; inspect again');
       await drain();
@@ -92,18 +116,18 @@ export class StackMigrations {
         journal: this.store.dbPath, read: () => this.operations().read(request.operationId) }, async hold => {
         let receipt: OperationReceipt | undefined, started = false;
         try {
-          const prepared = await inspect();
+          const prepared = await inspectMigration(this.operations(), request, inspect);
           if (prepared.review.digest !== request.review || !prepared.review.stopped)
             throw Error('Stack migration review changed or applications are not fully stopped; inspect again');
-          const resources = migrationResources(request, prepared);
-          const admitted = this.operations().prepare({ id: request.operationId, kind: 'migration', resources, inputDigest: request.review });
+          const admitted = this.operations().prepare({ id: request.operationId, kind: 'migration', resources: prepared.resources,
+            inputDigest: request.review }, prepared.isolation);
           receipt = admitted.receipt;
           if (!admitted.created) return receipt;
           await hold.retain(); // Durable SDK source fence precedes any child.
           receipt = this.operations().transition(receipt.id, receipt.revision, 'running');
           await executeMigrationPlan(prepared.plan, {
             inspect: async () => {
-              const current = await inspect();
+              const current = await inspectMigration(this.operations(), request, inspect);
               if (!current.review.stopped || current.review.digest !== request.review)
                 throw Error('Stack, stop receipt or migration binding changed before execution');
               return current.plan;

@@ -159,8 +159,19 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
     signal.throwIfAborted();
     return artifact;
   };
+  // Only a local-sync preflight requires the producer to follow HEAD. Pinned
+  // readers retain their full primary checks; staging can finish a fixed input.
+  const superseded = async () => {
+    if (!prepareInWorkspace) return false;
+    signal.throwIfAborted();
+    const changed = await commit() !== revision;
+    signal.throwIfAborted();
+    return changed;
+  };
+  const stale = () => Error('The development checkout changed during runtime preparation. Prepare the current commit again');
   let job, candidate, failure, prepared;
   const prepare = () => withKernelFileLock(destination + '.lock', async () => {
+    if (await superseded()) throw stale();
     const saved = await resolveLocalRuntime(base, revision, instance);
     if (saved) {
       // Verify a pinned reader under its use lock, including an installation
@@ -208,12 +219,16 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
       await command(source, 'git', ['fetch', '--quiet', '--no-tags', '--depth=1', '--', root, revision]);
       await command(source, 'git', ['checkout', '--quiet', '--detach', revision]);
       checkedOut();
-      await withLocalDependencies({ base, stage, env, command, signal, progress }, async (checkout, buildEnv) => {
+      if (await superseded()) throw stale(); // Do not move the previous dependency slot for an obsolete checkout.
+      // Return normally on drift so verified dependencies are detached and
+      // their receipt is published. Cancellation and build failures still throw.
+      const result = await withLocalDependencies({ base, stage, env, command, signal, progress }, async (checkout, buildEnv) => {
         const execute = (exe, args, execution, timeout) => command(checkout, exe, args, execution, buildEnv, timeout);
         const phase = (name, exe, args) => runBuildPhase(base, name, signal, execution =>
           execute(exe, args, execution, name === 'seal' ? sealMs : workspaceOperationMs));
         await execute(process.execPath, ['--input-type=module', '--eval',
           "import { assertBuildDependencies } from './.xec/release-policy.mjs'; await assertBuildDependencies(process.cwd());"]);
+        if (await superseded()) return 'superseded';
         progress('Building backend, Console and their dependencies');
         await phase('build', 'pnpm', ['exec', 'turbo', 'run', 'build',
           '--filter=@omnitron-dev/omnitron', '--filter=@omnitron/console']);
@@ -221,9 +236,12 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
         for (const outputDir of ['apps/omnitron/dist', 'apps/omnitron/webapp/dist'])
           await execute(process.execPath, ['apps/omnitron/scripts/stamp-build.mjs', outputDir]);
         if ((await execute('git', ['status', '--porcelain'])).trim()) throw Error('Local build changed its source checkout');
+        if (await superseded()) return 'superseded';
         progress('Sealing native runtime');
         await phase('seal', process.execPath, ['apps/omnitron/scripts/freeze-backend.mjs', 'apps/omnitron', output]);
       });
+      signal.throwIfAborted();
+      if (result === 'superseded') throw stale();
       progress('Verifying sealed local runtime');
       const artifact = await verify(output);
       requireBuildSpace(base, 'publish', await localBuildSpace(base, 'publish'));

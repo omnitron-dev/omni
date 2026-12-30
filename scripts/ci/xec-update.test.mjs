@@ -1069,6 +1069,110 @@ async function finalizationFixture(t, hooks = {}) {
 }
 
 const finalizationOptions = { skip: !['linux', 'darwin'].includes(process.platform), timeout: 10_000 };
+test('local sync skips stale Turbo and freeze work without losing the verified graph on retry', finalizationOptions, async t => {
+  const first = 'a'.repeat(40), second = 'b'.repeat(40), latest = 'c'.repeat(40);
+  const { cache, run } = await finalizationFixture(t, { commit: latest });
+  const root = await fs.realpath(cache), instance = path.join(root, 'independent');
+  const inherited = process.env;
+  process.env = { HOME: root, PATH: [root, '/usr/bin', '/bin'].join(path.delimiter) };
+  t.after(() => { process.env = inherited; });
+  await fs.writeFile(path.join(root, 'pnpm'), 'test binary', { mode: 0o700 });
+  const files = { 'package.json': '{"packageManager":"pnpm@12.16.1"}', 'pnpm-workspace.yaml': 'nodeLinker: hoisted\n',
+    'pnpm-lock.yaml': "lockfileVersion: '9.0'\n" };
+  let head = first, checkedOut;
+  const events = [], progress = [];
+  const execute = async (cwd, exe, args, options) => {
+    if (exe === 'git' && args[0] === 'rev-parse') {
+      assert.equal(cwd, root); // The detached build tree cannot tell us whether HEAD moved.
+      return head;
+    }
+    if (args[0] === 'checkout') {
+      checkedOut = args.at(-1);
+      for (const [name, content] of Object.entries(files)) await fs.writeFile(path.join(cwd, name), content);
+    }
+    if (args[0] === 'ls-files') return Object.keys(files).join('\0') + '\0';
+    if (exe === 'pnpm') {
+      if (args[0] === '--version') return '12.16.1';
+      if (args[0] === 'install') {
+        events.push('install');
+        await fs.mkdir(path.join(cwd, 'node_modules'));
+        await fs.writeFile(path.join(cwd, 'node_modules/example'), 'checked');
+      } else {
+        assert.equal(args[1], 'turbo');
+        assert.notEqual(checkedOut, first, 'ran Turbo after HEAD moved during dependency validation');
+        events.push('turbo');
+        head = latest;
+      }
+      return '';
+    }
+    if (args[2]?.includes('assertBuildDependencies')) {
+      assert.equal(await fs.readFile(path.join(cwd, 'node_modules/example'), 'utf8'), 'checked');
+      if (head === first) head = second;
+    }
+    if (args[0]?.endsWith('/freeze-backend.mjs')) {
+      assert.equal(checkedOut, latest, 'froze a superseded checkout');
+      events.push('freeze');
+    }
+    return run(cwd, exe, args, options);
+  };
+  const prepare = () => withLocalRuntime(root, cache, execute, line => progress.push(line), async dist => {
+    events.push('prepare');
+    const source = path.resolve(dist, '../../..');
+    const { sha256: artifact } = await verifyRuntimeArtifact(source);
+    await fs.cp(source, path.join(instance, 'runtime/releases', artifact), { recursive: true });
+    return { plan: { instance, target: { commit: latest, artifact } } };
+  }, { ...defer, prepareInWorkspace: true, instance });
+  for (const commit of [first, second]) {
+    await assert.rejects(prepare(), /checkout changed during runtime preparation/);
+    assert.equal(await resolveLocalRuntime(root, commit, instance), null);
+    assert.deepEqual(events, commit === first ? ['install'] : ['install', 'turbo']);
+  }
+  assert.equal((await prepare()).plan.target.commit, latest);
+  assert.deepEqual(events, ['install', 'turbo', 'turbo', 'freeze', 'prepare']);
+  assert.equal(progress.filter(line => line.startsWith('Reusing verified locked dependencies')).length, 2);
+});
+
+test('local sync detects a stale waiting producer and preserves cancellation during a HEAD probe', finalizationOptions, async t => {
+  const { cache, run } = await finalizationFixture(t);
+  const controller = new AbortController();
+  let head = 'd'.repeat(40), cancel = false;
+  const execute = async (cwd, exe, args, options) => {
+    if (args[0] === 'rev-parse') {
+      if (cancel && head !== 'd'.repeat(40)) controller.abort(Error('cancelled during HEAD probe'));
+      return head;
+    }
+    if (!cancel && args[0] === 'status') head = 'a'.repeat(40);
+    if (!cancel && exe !== 'git') assert.fail('started an outdated producer');
+    if (exe === 'pnpm' && args[0] === 'exec') head = 'b'.repeat(40);
+    if (args[0]?.endsWith('/freeze-backend.mjs')) assert.fail('sealed stale work');
+    return run(cwd, exe, args, options);
+  };
+  const prepare = () => withLocalRuntime(cache, cache, execute, () => {}, () => assert.fail('installed stale work'),
+    { ...defer, prepareInWorkspace: true });
+  await assert.rejects(prepare(), /checkout changed during runtime preparation/);
+  head = 'd'.repeat(40);
+  cancel = true;
+  await assert.rejects(within({ signal: controller.signal }, prepare), /cancelled during HEAD probe/);
+});
+
+test('a pinned reader still requires primary main when consuming a completed build', finalizationOptions, async t => {
+  const readerCommit = 'd'.repeat(40);
+  const { cache, run } = await finalizationFixture(t, { commit: readerCommit });
+  const root = await fs.realpath(cache);
+  let head = readerCommit;
+  const execute = async (cwd, exe, args, options) => {
+    if (args[0] === 'branch') return 'main';
+    if (args[0] === 'rev-parse') return args.includes('--absolute-git-dir') ? path.join(root, '.git') : head;
+    if (exe === 'pnpm' && args[0] === 'exec') head = 'e'.repeat(40);
+    return run(cwd, exe, args, options);
+  };
+  const read = () => withLocalRuntime(root, cache, execute, () => {}, () => 'used', { ...defer, readerCommit });
+  await assert.rejects(read(), /reader must be the current primary main/);
+  assert.ok(await resolveLocalRuntime(root, readerCommit));
+  head = readerCommit;
+  assert.equal(await read(), 'used');
+});
+
 test('full local verification budgets both passes and cancellation fences cached and fresh runtimes', finalizationOptions, async t => {
   const controller = new AbortController();
   const cached = new AbortController();

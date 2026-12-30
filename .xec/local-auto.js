@@ -168,6 +168,7 @@ export async function synchronizeDevelopment({ head, ancestor, sync, progress, v
   await ancestor(previous.plan.target.commit, commit);
   const candidate = await sync({});
   const review = automaticReview(previous, candidate, commit);
+  if (dryRun) same(await head(), commit, 'source revision');
   progress('Dev restart ' + JSON.stringify(review));
   if (dryRun) return { state: 'reviewed', ...review };
   const latest = await sync({ status: true });

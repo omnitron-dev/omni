@@ -204,6 +204,17 @@ test('an accepted receipt alone never proves the live CLI, roles, generations or
   assert.equal(calls.filter(c => c.review).length, 1);
 });
 
+test('dry run withholds a plan when HEAD changes during preparation', async () => {
+  const { review, calls } = fixture();
+  const shown = [];
+  await assert.rejects(synchronizeDevelopment({
+    ...review, dryRun: true, progress: line => shown.push(line),
+    head: async () => calls.some(call => !call.status) ? old : revision,
+  }), /source revision/);
+  assert.deepEqual(calls, [{ status: true }, {}]);
+  assert.deepEqual(shown, []);
+});
+
 test('review never applies after a changed head, parallel plan or dry run', async () => {
   for (const mode of ['head', 'plan', 'dry', 'non-descendant', 'stale approval']) {
     const { review, calls, input } = fixture();

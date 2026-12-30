@@ -252,9 +252,17 @@ export function orderReplicaRepairs(
   policy: StackCapacity,
   placements: NodeApplicationPlacement[],
   observed: IStackInfo,
-  now: number
+  now: number,
+  migrations: readonly { app: string }[] = []
 ) {
-  const members = placements.filter((p) => policy.apps.every((name) => p.apps.some((app) => app.name === name)));
+  // A separate migration program may share a host with a live replica.
+  // Moving that host would let consumers start before its migration runs.
+  const owners = new Set(migrations.map((request) => request.app));
+  const members = placements.filter(
+    (p) =>
+      !p.apps.some((app) => owners.has(app.name)) &&
+      policy.apps.every((name) => p.apps.some((app) => app.name === name))
+  );
   const empty = new Set(members.filter((p) => vacant(policy, stackNodeKey(p.node.host, p.node.port), observed, now)));
   if (!empty.size) return placements;
   const ordered = [...empty, ...members.filter((p) => !empty.has(p))];

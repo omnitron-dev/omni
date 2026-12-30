@@ -7990,7 +7990,8 @@ export class ProjectService extends EventEmitter {
     const migrationRequests = requestedMigrations({ ...declaredServices, ...normalizedInfra });
     if (!preservation) validateMigrationOwners(migrationRequests, appEntries);
     const policy = stackConfig.capacity;
-    const placements = orderMigrationPlacements(preservation ? [] : migrationRequests,
+    const activeMigrations = preservation ? [] : migrationRequests;
+    const placements = orderMigrationPlacements(activeMigrations,
       resolveNodePlacements(stackConfig, appEntries), policy !== undefined);
     const capacitySpec = policy !== undefined ? topologySpec(stackConfig, appEntries) : undefined;
     if (capacitySpec && policy !== undefined) checkCapacity(policy, capacitySpec, this.daemonStateStore.selectNodesSync());
@@ -8164,7 +8165,7 @@ export class ProjectService extends EventEmitter {
         try {
         // Deploy to each node: provision slave → deploy artifacts → connect
         const ordered = policy === undefined ? placements : orderReplicaRepairs(policy, placements,
-          await this.withRemoteAppStatuses(projectName, this.getStack(projectName, stackName)), Date.now());
+          await this.withRemoteAppStatuses(projectName, this.getStack(projectName, stackName)), Date.now(), activeMigrations);
         for (const { node, apps: nodeApps } of ordered) {
           const selectedNames = new Set(nodeApps.map(app => app.name));
           const nodeArtifacts = artifacts.filter(artifact => selectedNames.has(artifact.app));
@@ -8357,7 +8358,7 @@ export class ProjectService extends EventEmitter {
             const results = await this.deployer.deployToStack([target], nodeArtifacts, projectName, {
               apps: nodeApps,
               appEnv,
-              migrations: preservation ? [] : migrationRequests.filter(request => selectedNames.has(request.app)),
+              migrations: activeMigrations.filter(request => selectedNames.has(request.app)),
               stack: stackName,
               gatewayNeedsHostTcp: !preservation && needsHostGatewayRule(nodeInfra, declaredServices['gateway']),
               ...(preservation && release?.placement && release.ownerFingerprint && { preservedOwner: release.ownerFingerprint }),

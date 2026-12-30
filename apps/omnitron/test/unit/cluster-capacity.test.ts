@@ -195,6 +195,28 @@ describe('cluster capacity', () => {
     expect(orderMigrationPlacements([migration], placements)).toEqual(placements);
     expect(() => orderMigrationPlacements([migration], placements, true)).toThrow(/exactly one/);
   });
+  it('keeps a live co-located migration owner first even if this delays the rollout', () => {
+    const requests = [
+      {
+        app: 'migrator',
+        service: 'sql',
+        database: 'api',
+        mode: 'config' as const,
+        source: 'src/migrate.ts',
+        release: 'dist/migrate.js',
+      },
+    ];
+    const live = { node: first, apps: [...apps, { name: 'migrator', script: 'migrate.js' }] };
+    const spare = { node: nodes[1]!, apps };
+    const placements = orderMigrationPlacements(requests, [spare, live], true);
+    const v = view();
+    v.placements![1]!.apps.forEach((app) => {
+      app.process = null;
+    });
+    const ordered = orderReplicaRepairs(policy, placements, v, now, requests);
+    expect(ordered).toEqual([live, spare]);
+    expect(() => assertRolloutCapacity(policy, spec, ordered[0]!.node, v, registry, excluded, now)).toThrow(/paused/);
+  });
   it('fills all three vacancies on a five-to-eight host expansion before rolling a serving host', () => {
     const v = view();
     const larger = { ...policy, peakConnections: 28800, peakRequestsPerSecond: 3000 };

@@ -2373,7 +2373,8 @@ export class OrchestratorService extends EventEmitter {
         const candidate = await this.buildService.prepareWatchBuild(name, bootstrap, captured.definition, this.devMode, revision);
         try {
           assertCurrent();
-          if (metadataSourceChanged(captured.metadata)) throw new BootstrapSourceChanged();
+          if (metadataSourceChanged(captured.metadata) ||
+              (captured.inputs && candidate.result.declarationInputs !== captured.inputs)) throw new BootstrapSourceChanged();
           // No await between publication and stop admission. Pass this exact
           // build to the child even if another save arrives during drain.
           candidate.commit();
@@ -2885,7 +2886,9 @@ export class OrchestratorService extends EventEmitter {
 
   private async readLaunchDefinition(entry: IEcosystemAppEntry, bootstrapAbsPath: string, revision?: object) {
     try {
-      return await readBootstrapMetadata(bootstrapAbsPath, this.devMode && !entry.releaseRoot, 60_000, entry.releaseRoot);
+      const dev = this.devMode && !entry.releaseRoot;
+      const watch = dev && bootstrapAbsPath.endsWith('.ts') && this.allowsWatch(entry) && !this.executionBusy(entry.name);
+      return await readBootstrapMetadata(bootstrapAbsPath, dev, 60_000, entry.releaseRoot, undefined, watch);
     } catch (err) {
       if (revision && err instanceof BootstrapSourceChanged) this.buildService?.retryWatch(entry.name, revision);
       else if (revision) this.buildService?.rejectWatchBuild(entry.name, revision);
@@ -2904,7 +2907,8 @@ export class OrchestratorService extends EventEmitter {
       try {
         captured = await this.readLaunchDefinition(entry, bootstrap);
         await this.prepareBootstrapBuild(entry, bootstrap, captured.definition);
-        if (this.devMode && !entry.releaseRoot && metadataSourceChanged(captured.metadata))
+        if (this.devMode && !entry.releaseRoot && (metadataSourceChanged(captured.metadata) ||
+            (captured.inputs && this.buildResults.get(entry.name)?.declarationInputs !== captured.inputs)))
           throw new BootstrapSourceChanged();
         return captured;
       } catch (error) {

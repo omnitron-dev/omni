@@ -52,17 +52,19 @@ export class BootstrapSourceChanged extends Error {
   constructor() { super('Bootstrap changed during declaration capture; retry against a stable revision'); }
 }
 
-export async function readBootstrapMetadata(bootstrap: string, devMode = false, timeoutMs = 30_000, releaseRoot?: string, isolated?: IsolatedModuleReader): Promise<{
-  metadata: BootstrapMetadata; definition: IAppDefinition;
+export async function readBootstrapMetadata(bootstrap: string, devMode = false, timeoutMs = 30_000, releaseRoot?: string, isolated?: IsolatedModuleReader, watch = false): Promise<{
+  metadata: BootstrapMetadata; definition: IAppDefinition; inputs?: string;
 }> {
   const source = bootstrapDefinitionSource(bootstrap, devMode);
   const before = hash(fs.readFileSync(source));
+  let inputs: string | undefined;
   const definition = await loadBootstrapConfig(bootstrap, { devMode, freshModuleGraph: { timeoutMs },
+    ...(watch && { onInputs: (digest: string) => { inputs = digest; } }),
     ...(releaseRoot && { releaseRoot }), ...(isolated && { isolated }) });
   const metadata = captureBootstrapMetadata(bootstrap, source, definition);
   if (metadata.source.sha256 !== before || bootstrapDefinitionSource(bootstrap, devMode) !== source)
     throw new BootstrapSourceChanged();
-  return { metadata, definition };
+  return { metadata, definition, ...(inputs && { inputs }) };
 }
 
 /** FULL SQLite commit; independent of backend handoff checkpoints and process-local import caches. */

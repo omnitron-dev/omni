@@ -23,7 +23,7 @@ import type { OutputFile } from 'esbuild';
 import { ResilientHandle, type ResetInfo } from '@omnitron-dev/titan/utils';
 import type { IAppDefinition } from '../config/types.js';
 import type { SourceWatchBuild } from '../shared/dto/services.js';
-import { externalizeNonRelativePlugin } from './runtime-package-resolution.js';
+import { bootstrapInputs, externalizeNonRelativePlugin } from './runtime-package-resolution.js';
 
 // =============================================================================
 // Types
@@ -36,6 +36,8 @@ export interface BuildResult {
   modulePaths: Map<string, string>;
   /** Inputs that determine the process entry graph, independent of bundle bytes. */
   sourceSignature?: string;
+  /** Ephemeral provenance for the watched declaration, never persisted. */
+  declarationInputs?: string;
 }
 
 export interface PreparedWatchBuild {
@@ -650,8 +652,10 @@ export class BuildService {
         return scans.filter(scan => scan.status === 'fulfilled').map(scan => scan.value);
       });
       assertCurrent();
+      const map = refreshed[0]!.files.find(file => file.path === entries[0]!.output + '.map');
       const result = {
         bootstrapPath: entries[0]!.output,
+        ...(map && { declarationInputs: bootstrapInputs(map) }),
         modulePaths: new Map(definition.processes.map((process, index) => [process.name, entries[index + 1]!.output])),
         sourceSignature: this.sourceSignature(bootstrapAbsPath, definition, sourceMaps),
       };

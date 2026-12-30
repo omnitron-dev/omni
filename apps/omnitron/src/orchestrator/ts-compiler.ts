@@ -10,7 +10,7 @@ import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { externalizeNonRelativePlugin } from './runtime-package-resolution.js';
+import { bootstrapInputs, externalizeNonRelativePlugin } from './runtime-package-resolution.js';
 
 export interface BootstrapOutput {
   outputUrl: string;
@@ -105,7 +105,7 @@ async function borrowReaderOutput() {
   }
 }
 
-export async function compileBootstrap(sourcePath: string, reader = false): Promise<BootstrapOutput> {
+export async function compileBootstrap(sourcePath: string, reader = false, onInputs?: (digest: string) => void): Promise<BootstrapOutput> {
   const absSource = path.resolve(sourcePath);
   const sourceDir = path.dirname(absSource);
   const outputPath = temporaryPath(absSource);
@@ -119,7 +119,7 @@ export async function compileBootstrap(sourcePath: string, reader = false): Prom
     format: 'esm',
     platform: 'node',
     target: 'node22',
-    sourcemap: false,
+    sourcemap: onInputs ? 'external' : false,
     // The definition reader must compile source workspace dependencies just as
     // the worker builder does. Built SDK packages stay external in both paths.
     plugins: [externalizeNonRelativePlugin()],
@@ -135,6 +135,11 @@ export async function compileBootstrap(sourcePath: string, reader = false): Prom
 
   const output = result.outputFiles.find(file => file.path === outputPath);
   if (!output) throw Error('Missing compiled bootstrap');
+  if (onInputs) {
+    const map = result.outputFiles.find(file => file.path === outputPath + '.map');
+    if (!map) throw Error('Missing compiled bootstrap map');
+    onInputs(bootstrapInputs(map));
+  }
   const owned = reader ? await borrowReaderOutput() : reserve(outputPath);
   try {
     fs.writeFileSync(owned.fd, output.contents);

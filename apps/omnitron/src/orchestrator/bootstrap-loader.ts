@@ -95,6 +95,8 @@ function canLoadTypeScript(): boolean {
 export interface LoadBootstrapOptions {
   /** @internal The isolated bootstrap reader uses its parent's output lease. */
   reader?: true;
+  /** @internal Require a compiled declaration bound to its bundled sources. */
+  onInputs?: (digest: string) => void;
   /** Complete environment for a fresh offline declaration read. */
   isolated?: IsolatedModuleReader;
   /** An admitted installed release; library discovery cannot leave this root. */
@@ -143,10 +145,18 @@ export async function loadBootstrapConfig(
     const env = withClosureLibraryPath(undefined, options.releaseRoot
       ? { verifiedRoot: options.releaseRoot } : [resolved], options.isolated?.env ?? process.env);
     const ownOutput = resolved.endsWith('.ts') && (await import('./ts-compiler.js')).ownReaderOutput;
-    const definition = await readInFreshProcess({ entryPath: moduleReaderEntry(import.meta.url, 'bootstrap-loader-child'),
-      args: [resolved, options.devMode ? 'development' : 'production'], timeoutMs, label: 'the definition',
+    const answer = await readInFreshProcess({ entryPath: moduleReaderEntry(import.meta.url, 'bootstrap-loader-child'),
+      args: [resolved, options.onInputs ? 'watch' : options.devMode ? 'development' : 'production'], timeoutMs, label: 'the definition',
       ...(ownOutput && { onChild: child => ownOutput(resolved, child) }),
       ...(env && { env }), ...(options.isolated && { isolated: options.isolated }) });
+    let definition = answer;
+    if (options.onInputs) {
+      const captured = answer as { definition: unknown; inputs?: string };
+      if (typeof captured?.inputs !== 'string' || !/^[a-f0-9]{64}$/.test(captured.inputs))
+        throw new Error('Missing watched bootstrap inputs');
+      options.onInputs(captured.inputs);
+      definition = captured.definition;
+    }
     assertDefinition(definition, bootstrapPath);
     // As every dev load has done: the cache is not read, and is left holding
     // the latest read for a production load of the same path.
@@ -163,7 +173,13 @@ export async function loadBootstrapConfig(
   let importUrl: string;
   let compiled: BootstrapOutput | undefined;
 
-  if (canLoadTypeScript()) {
+  if (options?.onInputs) {
+    // The watched declaration must use the worker compiler even under tsx.
+    // A stale dist fallback would describe a different worker graph.
+    const { compileBootstrap } = await import('./ts-compiler.js');
+    compiled = await compileBootstrap(resolved, options.reader, options.onInputs);
+    importUrl = compiled.outputUrl;
+  } else if (canLoadTypeScript()) {
     // Child process with tsx or Bun: load source directly
     importUrl = options?.devMode
       ? `${pathToFileURL(resolved).href}?t=${Date.now()}`

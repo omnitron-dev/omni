@@ -38,6 +38,16 @@ const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 const loaderUrl = pathToFileURL(path.join(packageRoot, 'src/orchestrator/bootstrap-loader.ts')).href;
 
 const made: string[] = [];
+function devOrchestrator(root: string) {
+  const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), child: () => logger };
+  const service = new OrchestratorService(logger as never, {} as never, {
+    getExecutionIntent: () => ({ phase: 'running', revision: 0 }),
+    getStackIntent: () => ({ phase: 'running', revision: 0 }),
+  } as never, root);
+  service.devMode = true;
+  return service as any;
+}
+
 afterEach(() => {
   for (const dir of made.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -159,24 +169,15 @@ describe('a definition read after a package it imports gained an export', () => 
     // follows the read: the build service is where the definition is handed
     // on, so that is where it is looked at, and where the start stops.
     const seen: Array<{ processes: Array<{ name: string }> }> = [];
-    const self = {
-      devMode: true,
-      cwd: p.root,
-      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
-      buildResults: new Map(),
-      handles: new Map(),
-      prepareBootstrapBuild: (OrchestratorService.prototype as any).prepareBootstrapBuild,
-      buildService: {
-        isWatching: () => false,
-        unwatchApp: async () => {},
-        buildApp: async (_app: string, _bootstrap: string, definition: { processes: Array<{ name: string }> }) => {
-          seen.push(definition);
-          throw new Error('stopped once the definition was read');
-        },
+    const service = devOrchestrator(p.root);
+    service.buildService = {
+      isWatching: () => false,
+      buildAndWatchApp: async (_app: string, _bootstrap: string, definition: { processes: Array<{ name: string }> }) => {
+        seen.push(definition);
+        throw new Error('stopped once the definition was read');
       },
     };
-    const launch = (OrchestratorService.prototype as any).launchBootstrapMode;
-    const start = () => launch.call(self, { name: 'probe', bootstrap: p.definition }, { markStarting: vi.fn() }, {});
+    const start = () => service.launchBootstrapMode({ name: 'probe', bootstrap: p.definition }, { markStarting: vi.fn() }, {});
 
     await expect(start()).rejects.toThrow('stopped once the definition was read');
     p.writeKit(KIT_AFTER);
@@ -313,11 +314,10 @@ describe('a definition that does not load', () => {
     const p = project();
     p.writeKit(KIT_BEFORE);
     p.writeDefinition(`import { a } from '@probe/kit';\nvoid a;\nthrow new Error('the probe will not be read');\n`);
-    const self = { devMode: true, cwd: p.root, logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } };
-    const launch = (OrchestratorService.prototype as any).launchBootstrapMode;
+    const service = devOrchestrator(p.root);
 
     await expect(
-      launch.call(self, { name: 'probe', bootstrap: p.definition }, { markStarting: vi.fn() }, {}),
+      service.launchBootstrapMode({ name: 'probe', bootstrap: p.definition }, { markStarting: vi.fn() }, {}),
     ).rejects.toThrow(`Could not load probe's definition from ${p.definition}: the probe will not be read`);
   }, 60_000);
 

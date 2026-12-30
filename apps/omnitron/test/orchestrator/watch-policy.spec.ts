@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fork, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OrchestratorService } from '../../src/orchestrator/orchestrator.service.js';
 import { AppHandle } from '../../src/orchestrator/app-handle.js';
@@ -68,11 +69,11 @@ describe('rolling reload admission', () => {
 });
 
 describe('watch policy at execution time', () => {
-  it.each(['capture', 'publish', 'syntax'])('only retries a racing edit at %s, keeping the serving generation', async stage => {
+  it.each(['capture', 'publish', 'import', 'syntax'])('only retries a racing edit at %s, keeping the serving generation', async stage => {
     const { service, internals, add } = harness();
     const entry = { name: 'sample/dev/web', bootstrap: '/fixture/bootstrap.ts' };
     const handle = add(entry);
-    const candidate = { commit: vi.fn(), discard: vi.fn() };
+    const candidate = { result: { declarationInputs: 'new' }, commit: vi.fn(), discard: vi.fn() };
     const revision = {};
     const retryWatch = vi.fn();
     internals.buildService = { isWatching: () => true, watchRevision: () => revision, prepareWatchBuild: async () => candidate,
@@ -81,12 +82,14 @@ describe('watch policy at execution time', () => {
     const read = vi.spyOn(metadata, 'readBootstrapMetadata');
     if (stage === 'publish') read.mockResolvedValue({ definition: { processes: [] },
       metadata: { source: { path: entry.bootstrap, sha256: 'old' } } } as never);
+    else if (stage === 'import') read.mockResolvedValue({ definition: { processes: [] }, inputs: 'old',
+      metadata: metadata.captureBootstrapMetadata(entry.bootstrap, import.meta.filename, {}) } as never);
     else read.mockRejectedValue(stage === 'capture' ? new metadata.BootstrapSourceChanged() : new SyntaxError('syntax'));
     try {
       await expect(service.restartAfterChange(entry.name)).rejects.toThrow(/declaration capture|syntax/);
       expect(retryWatch.mock.calls).toEqual(stage === 'syntax' ? [] : [[entry.name, revision]]);
       expect(internals.buildService.rejectWatchBuild.mock.calls).toEqual(stage === 'syntax' ? [[entry.name, revision]] : []);
-      expect(candidate.discard).toHaveBeenCalledTimes(stage === 'publish' ? 1 : 0);
+      expect(candidate.discard).toHaveBeenCalledTimes(stage === 'publish' || stage === 'import' ? 1 : 0);
       expect(candidate.commit).not.toHaveBeenCalled();
       expect(stop).not.toHaveBeenCalled();
       expect(handle.status).toBe('online');
@@ -245,6 +248,43 @@ describe('definition ownership during an in-flight restart', () => {
 });
 
 describe('shared source edits, real esbuild and real child processes', () => {
+  it('binds the cold workers to the declaration bundled from imported TypeScript', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omnitron-cold-import-'));
+    cleanups.push(async () => fs.rmSync(root, { recursive: true, force: true }));
+    const { internals, service, add } = harness();
+    const entry = { name: 'sample', bootstrap: path.join(root, 'bootstrap.ts') };
+    add(entry);
+    const write = (name: string, text: string) => fs.writeFileSync(path.join(root, name), text);
+    write('package.json', '{"type":"module"}');
+    write('bootstrap.ts', "import { target } from './settings.js';" +
+      "export default {name:'sample',version:'1',processes:[{name:'worker',module:target}]};");
+    write('settings.ts', "export const target: string = './first.ts';");
+    write('first.ts', "export const value: string = 'first-worker';");
+    write('next.ts', "export const value: string = 'next-worker';");
+
+    // Only move the save into the gap. The definition reader and both esbuild
+    // contexts are real, and the same bootstrap.ts bytes survive both reads.
+    const prepare = internals.prepareBootstrapBuild.bind(internals);
+    let edited = false;
+    internals.prepareBootstrapBuild = (...args: unknown[]) => {
+      if (!edited) {
+        edited = true;
+        write('settings.ts', "export const target: string = './next.ts';");
+      }
+      return prepare(...args);
+    };
+    const captured = await internals.prepareInitialGraph(entry, entry.bootstrap);
+    const graph = internals.buildResults.get(entry.name);
+    internals.confirmBootstrapWatch(entry.name);
+    const { build } = await service.inspectSourceWatch(entry.name);
+    const { default: bundled } = await import(pathToFileURL(graph.bootstrapPath).href);
+    const { value } = await import(pathToFileURL(graph.modulePaths.get('worker')).href);
+    expect({ declared: captured.definition.processes[0].module, bundled: bundled.processes[0].module,
+      worker: value, state: build?.state }).toEqual({
+      declared: './next.ts', bundled: './next.ts', worker: 'next-worker', state: 'stable',
+    });
+  }, 10_000);
+
   it.each(['replace', 'remove', 'keep-editing'])('never admits a mixed cold graph during %s', async edit => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omnitron-watch-cold-'));
     cleanups.push(async () => fs.rmSync(root, { recursive: true, force: true }));

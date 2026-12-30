@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { isBuiltin } from 'node:module';
 import { pathToFileURL } from 'node:url';
@@ -6,6 +7,23 @@ import { moduleResolve } from 'import-meta-resolve';
 import type { Plugin } from 'esbuild';
 
 const nodeConditions = new Set(['node', 'import', 'module-sync', 'node-addons']);
+
+/** Compare inputs actually used by esbuild, not fresh reads of paths that may
+ * have changed again. The isolated reader and the worker emit to different
+ * directories, so resolve source labels relative to their respective maps. */
+export function bootstrapInputs(map: { path: string; text: string }): string {
+  const { sources, sourcesContent } = JSON.parse(map.text);
+  if (!Array.isArray(sources) || !Array.isArray(sourcesContent) || sources.length !== sourcesContent.length)
+    throw new Error('Missing bootstrap source contents');
+  const hash = createHash('sha256');
+  for (const [index, source] of sources.entries()) {
+    if (typeof source !== 'string' || typeof sourcesContent[index] !== 'string')
+      throw new Error('Incomplete bootstrap source map');
+    hash.update(path.resolve(path.dirname(map.path), source)).update('\0')
+      .update(createHash('sha256').update(sourcesContent[index]).digest());
+  }
+  return hash.digest('hex');
+}
 
 /** One package policy for definition reads, process builds and watched rebuilds.
  * Source workspace entries must be compiled, including their relative imports

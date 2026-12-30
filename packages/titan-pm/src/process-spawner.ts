@@ -63,26 +63,30 @@ interface IWorkerContext {
   dependencies?: Record<string, any>;
 }
 
-/**
- * Unified worker handle implementation
- */
-/**
- * Worker handle for spawned processes.
- *
- * Lifecycle observability: pre-fix the underlying `child.on('exit')`
- * handler in `setupMessageHandlers` was a dead-end (private
- * `_status` flip + DEBUG log only). The supervisor never learned
- * about crashed workers and omnitron mis-reported "online" for
- * processes that had been dead for hours. Routing exits through a
- * proper EventEmitter `exit` event with a typed payload restores
- * the lifecycle observability the supervisor's `process:crash`
- * pathway was already wired to consume.
- */
-/**
- * How much of a child's pre-capture output to hold. Generous enough for a
- * full application boot at debug level, small enough that a runaway child
- * whose logs nobody is consuming cannot grow the parent's heap.
- */
+/** Transfer cleanup ownership to the manager without exposing a live worker in error records. */
+export class UnconfirmedSpawn extends Error {
+  #handle?: IWorkerHandle;
+  readonly #processId: string;
+  readonly details: unknown;
+
+  constructor(handle: IWorkerHandle, cause: unknown) {
+    super(`Worker exit unconfirmed after failed spawn: ${cause instanceof Error ? cause.message : 'startup failed'}`, { cause });
+    this.name = 'UnconfirmedSpawn';
+    this.#handle = handle;
+    this.#processId = handle.id;
+    this.details = cause && typeof cause === 'object' && 'details' in cause ? cause.details : undefined;
+  }
+
+  takeHandle(): IWorkerHandle {
+    const handle = this.#handle;
+    if (!handle) throw Error('Worker cleanup ownership was already transferred');
+    this.#handle = undefined;
+    return handle;
+  }
+
+  get processId(): string { return this.#processId; }
+}
+
 /**
  * Does connecting to this socket path get REFUSED?
  *
@@ -162,22 +166,8 @@ export function hasExited(child: ChildProcess): boolean {
 /**
  * Stop a child and VERIFY it stopped: SIGTERM, wait, SIGKILL, wait, report.
  *
- * Used by the spawn-error path, which used to hand-roll
- *
- *     child.kill('SIGTERM');
- *     setTimeout(() => { if (!child.killed) child.kill('SIGKILL'); }, 3000);
- *
- * whose escalation could never fire (see `hasExited`) and which verified
- * nothing afterwards. A child that ignores SIGTERM therefore survived the
- * cleanup, while the `finally` below released the spawner's claim on it — so
- * it belonged to nobody, kept its listen port, and every replacement failed
- * with EADDRINUSE. Observed on a live daemon: an app reported `crashed` with
- * no pid while its own child, parented to that same daemon, answered on the
- * port.
- *
- * Returns true when the child is gone. A false is a leak the caller should
- * surface rather than swallow — the process is still out there holding
- * whatever it held.
+ * Only true confirms exit. On false or rejection the caller retains ownership
+ * of the worker, which may still hold its resources.
  */
 export async function killChildAndVerify(
   child: ChildProcess,
@@ -561,7 +551,8 @@ export class WorkerHandle extends EventEmitter implements IWorkerHandle {
 
   isAlive(): boolean {
     if (this.isWorkerThread) {
-      const _worker = this.worker as Worker;
+      // A failed startup may still own a live thread until termination completes.
+      if (this._status === ProcessStatus.FAILED) return (this.worker as Worker).threadId !== -1;
       return this._status === ProcessStatus.RUNNING;
     } else {
       const child = this.worker as ChildProcess;
@@ -677,10 +668,12 @@ export class WorkerHandle extends EventEmitter implements IWorkerHandle {
   }
 
   private setupMessageHandlers(): void {
+    // A late ready message cannot turn a retained cleanup handle into a service.
+    const acceptReady = this._status !== ProcessStatus.FAILED;
     if (this.isWorkerThread) {
       const worker = this.worker as Worker;
       worker.on('message', (data) => {
-        if (data && typeof data === 'object' && 'type' in data && data.type === 'ready') {
+        if (acceptReady && data && typeof data === 'object' && 'type' in data && data.type === 'ready') {
           this._status = ProcessStatus.RUNNING;
         }
         this.messageHandlers.forEach((handler) => handler(data));
@@ -706,7 +699,7 @@ export class WorkerHandle extends EventEmitter implements IWorkerHandle {
       const child = this.worker as ChildProcess;
 
       child.on('message', (data) => {
-        if (data && typeof data === 'object' && 'type' in data && data.type === 'ready') {
+        if (acceptReady && data && typeof data === 'object' && 'type' in data && data.type === 'ready') {
           this._status = ProcessStatus.RUNNING;
         }
         this.messageHandlers.forEach((handler) => handler(data));
@@ -827,33 +820,8 @@ export class ProcessSpawner implements IProcessSpawner {
 
   /** Socket paths this spawner created, so cleanup removes only its own. */
   private readonly ownSockets = new Set<string>();
-  /**
-   * Pids of spawns that are IN FLIGHT — forked, not yet settled.
-   *
-   * Recorded at `fork()`, where the pid first exists, and dropped the moment
-   * `spawn()` returns or throws. Anything that asks "is this process ours?"
-   * during a startup gets the wrong answer from every other registry in this
-   * package, because every other registry is written after the child reports
-   * ready.
-   *
-   * omnitron's orphan janitor is the caller that made this necessary: it
-   * sweeps `ps` for fork-workers, kills any whose pid the orchestrator does
-   * not claim, and could not claim a child that was still starting. Its only
-   * protection was a 60-second age threshold, described in its own docstring
-   * as a "safe envelope for slow init paths" — and on 2026-09-11, under a
-   * load average of 88, main's http child needed 86-103 seconds just to
-   * import its module graph. The janitor killed it on every attempt, the
-   * supervisor restarted it, and the loop fed itself.
-   *
-   * IN FLIGHT is the whole of the contract, and the first version of this got
-   * it wrong: holding the pid until the process EXITED also covered every
-   * child a failed spawn abandoned without killing, which is precisely what
-   * the janitor exists to reap. Twenty-six of them accumulated during that
-   * crash loop, one still holding port 3001 and answering RPC for an
-   * orchestrator that had forgotten it. After the spawn settles, a live child
-   * is either in the WorkerHandle registry — the janitor's other channel — or
-   * it is a leak.
-   */
+  /** Protect starting children from the orphan sweep until spawn transfers
+   * ownership through its result or UnconfirmedSpawn, or verifies exit. */
   private readonly forkedPids = new Set<number>();
 
   /** One stale-socket sweep per spawner, started on the first unix spawn. */
@@ -989,6 +957,7 @@ export class ProcessSpawner implements IProcessSpawner {
 
     let worker: Worker | ChildProcess | undefined;
     let netronClient: NetronClient | null = null;
+    let actualServiceName = serviceName, actualServiceVersion = serviceVersion;
     let outputHandle: WorkerHandle | undefined;
     const early: Array<{ line: string; stream: 'stdout' | 'stderr'; context: ProcessOutputContext }> = [];
     let earlyBytes = 0;
@@ -1056,8 +1025,8 @@ export class ProcessSpawner implements IProcessSpawner {
 
       // Use the child's reported service name/version (from @Process decorator)
       // if available, falling back to the spawn options
-      const actualServiceName = readyInfo.serviceName || serviceName;
-      const actualServiceVersion = readyInfo.serviceVersion || serviceVersion;
+      actualServiceName = readyInfo.serviceName || serviceName;
+      actualServiceVersion = readyInfo.serviceVersion || serviceVersion;
 
       // waitForReady() confirmed the child sent 'ready' — process is running.
       // Pass RUNNING as initial status since the message was already consumed.
@@ -1125,36 +1094,28 @@ export class ProcessSpawner implements IProcessSpawner {
         return handle;
       }
     } catch (error) {
-      // Cleanup on error — kill the child process to prevent zombies
-      try {
-        if (!worker) {
-          // Worker was never spawned — nothing to clean up
-        } else if (useWorkerThreads) {
-          await (worker as Worker).terminate();
-        } else {
-          const child = worker as ChildProcess;
-          if (child.pid) {
-            // Awaited, and verified. The previous version fired SIGTERM and
-            // scheduled an escalation behind `if (!child.killed)`, which can
-            // never be true once a signal has been sent — so a child that
-            // ignored SIGTERM outlived the cleanup while the `finally` below
-            // released our claim on it.
-            const gone = await killChildAndVerify(child, this.logger, { serviceName, processId });
-            if (!gone) {
-              this.logger.error(
-                { serviceName, processId, pid: child.pid },
-                'Child survived SIGKILL after a failed spawn — it still holds whatever it held ' +
-                  '(ports, locks). It is parented to this process, so the orphan sweep will not ' +
-                  'see it: it needs the abandoned-child sweep.'
-              );
-            }
+      let retained: WorkerHandle | undefined;
+      if (worker) {
+        let confirmed = false;
+        try {
+          if (useWorkerThreads) {
+            const thread = worker as Worker;
+            const code = await thread.terminate();
+            confirmed = typeof code === 'number' || thread.threadId === -1;
+          } else {
+            confirmed = await killChildAndVerify(worker as ChildProcess, this.logger, { serviceName, processId });
           }
+        } catch (killError) {
+          this.logger.error({ error: killError, serviceName, processId }, 'Worker cleanup failed during startup');
         }
-      } catch (killError) {
-        this.logger.error(
-          { error: killError, serviceName, processId },
-          'Failed to kill worker process during error cleanup'
-        );
+        if (!confirmed) {
+          retained = new WorkerHandle(
+            processId, worker, null, transport.url!, actualServiceName, actualServiceVersion,
+            this.logger, useWorkerThreads, undefined, ProcessStatus.FAILED, transport,
+            this.config.forwardChildLogs ?? true, true
+          );
+          outputHandle = retained;
+        }
       }
 
       if (netronClient) {
@@ -1169,16 +1130,15 @@ export class ProcessSpawner implements IProcessSpawner {
 
       // A process exit precedes pipe EOF. Give the pipes a turn to deliver the tail.
       await new Promise<void>(resolve => setImmediate(resolve));
-      if (error instanceof Error) (error as Error & { details?: object }).details = {
-        ...((error as Error & { details?: object }).details ?? {}), ...tails,
+      // Do not mutate a possibly frozen transport error before transferring ownership.
+      const failure = retained ? new UnconfirmedSpawn(retained, error) : error;
+      if (failure instanceof Error) (failure as Error & { details?: object }).details = {
+        ...((failure as Error & { details?: object }).details ?? {}), ...tails,
         outputCaptured: !!options.onOutput,
       };
-      throw error;
+      throw failure;
     } finally {
-      // The spawn has settled. From here the WorkerHandle registry is the
-      // authority on whether this child is ours; keeping the in-flight claim
-      // any longer would shield an abandoned child from the orphan janitor,
-      // which is the one thing the janitor exists to catch.
+      // A live worker now travels with the result or UnconfirmedSpawn.
       this.releaseForkClaim((worker as ChildProcess | undefined)?.pid);
     }
   }

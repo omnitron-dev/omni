@@ -36,7 +36,7 @@ import { ProcessPool } from './process-pool.js';
 import { ProcessSupervisor } from './process-supervisor.js';
 import { ProcessWorkflow } from './process-workflow.js';
 import { ServiceProxyHandler } from './service-proxy.js';
-import { ProcessSpawnerFactory } from './process-spawner.js';
+import { ProcessSpawnerFactory, UnconfirmedSpawn } from './process-spawner.js';
 import { generateUuidV7 } from '@omnitron-dev/titan/utils';
 import type { IProcessSpawner } from './types.js';
 import { ProcessRegistry } from './process-registry.js';
@@ -248,6 +248,15 @@ export class ProcessManager extends EventEmitter implements IProcessManager {
         // management client. The strategy comes from the manager config.
         isolation: this.config.isolation,
         sandbox: mergedOptions.security?.isolation,
+      }).catch((error: unknown) => {
+        // Keep an unconfirmed process out of discovery, but take ownership
+        // before releasing the in-flight barrier to a waiting kill().
+        if (error instanceof UnconfirmedSpawn) {
+          const handle = error.takeHandle();
+          this.workers.set(processId, handle);
+          if (typeof handle.pid === 'number') processInfo.pid = handle.pid;
+        }
+        throw error;
       });
       // Settles only after the handle is in hand AND any kill that arrived
       // meanwhile has been honoured, so a `kill()` awaiting this promise
@@ -658,10 +667,9 @@ export class ProcessManager extends EventEmitter implements IProcessManager {
     try {
       await handle.terminate();
     } catch (error) {
-      this.logger.warn(
-        { error, processId, name: processInfo.name },
-        'Failed to terminate a child that was stopped while starting'
-      );
+      // The waiting kill() must retry termination, not infer exit from an
+      // empty registry. Keep this handle out of service discovery.
+      throw new UnconfirmedSpawn(handle, error);
     }
     const aborted = new Error(
       `Process '${processInfo.name}' was stopped while it was still starting`

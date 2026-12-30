@@ -27,6 +27,7 @@ import type {
 import { SupervisionStrategy, RestartDecision } from './types.js';
 import { computeBackoff } from '@omnitron-dev/titan/utils';
 import { RestartWindow } from './restart-window.js';
+import { UnconfirmedSpawn } from './process-spawner.js';
 
 import { SUPERVISOR_METADATA_KEY } from './decorators.js';
 
@@ -69,6 +70,8 @@ export class ProcessSupervisor extends EventEmitter {
   private stopPromise?: Promise<void>;
   // A group replacement owns every affected name through the last spawn.
   private readonly replacements = new Map<string, Promise<void>>();
+  // Owned by PM but never published as a running child or a service proxy.
+  private readonly unconfirmed = new Map<string, string>();
   private crashHandler: ((info: IProcessInfo, error: Error) => void) | null = null;
 
   /**
@@ -175,7 +178,7 @@ export class ProcessSupervisor extends EventEmitter {
   private async stopInternal(joinRecovery: boolean): Promise<void> {
     // Join startup even after a partial failure. It may still own earlier children.
     if (this.startPromise) await this.startPromise.catch(() => undefined);
-    if (!this.isStarted && !this.children.size && !this.crashHandler && !this.recoveryPromise) {
+    if (!this.isStarted && !this.children.size && !this.unconfirmed.size && !this.crashHandler && !this.recoveryPromise) {
       this.isStopping = false;
       return;
     }
@@ -199,7 +202,7 @@ export class ProcessSupervisor extends EventEmitter {
     // Attempt every child, retain failed ownership, and keep recovery disabled
     // until a retry has confirmed the entire supervisor is down.
     const failures: unknown[] = [];
-    for (const name of Array.from(this.children.keys()).reverse()) {
+    for (const name of [...this.children.keys(), ...this.unconfirmed.keys()].reverse()) {
       try { await this.stopChild(name); } catch (error) { failures.push(error); }
     }
     if (failures.length) {
@@ -363,6 +366,7 @@ export class ProcessSupervisor extends EventEmitter {
 
       this.emit('child:started', name);
     } catch (error) {
+      if (error instanceof UnconfirmedSpawn) this.unconfirmed.set(name, error.processId);
       this.logger.error({ err: error, child: name }, 'Failed to start child process');
 
       // Report optional and critical failures before applying their policies.
@@ -378,6 +382,7 @@ export class ProcessSupervisor extends EventEmitter {
   }
 
   private async stopChild(name: string): Promise<void> {
+    if (this.unconfirmed.has(name)) return this.confirmTermination(name);
     const child = this.children.get(name);
     if (!child) return;
 
@@ -405,6 +410,14 @@ export class ProcessSupervisor extends EventEmitter {
       this.logger.error({ err: error, child: name }, 'Failed to stop child process');
       throw error;
     }
+  }
+
+  private async confirmTermination(name: string): Promise<void> {
+    const id = this.unconfirmed.get(name);
+    if (!id) return;
+    if (!await this.manager.kill(id, 'SIGTERM', { shutdownTimeout: this.desired.get(name)?.shutdownTimeout }))
+      throw Error(`Cannot confirm termination of failed startup for '${name}'`);
+    this.unconfirmed.delete(name);
   }
 
   // ============================================================================
@@ -619,6 +632,11 @@ export class ProcessSupervisor extends EventEmitter {
     // Reserve the group synchronously. An earlier repair may still be publishing
     // a child, so join it before reading any of the group's process identities.
     const operation = Promise.allSettled(prior).then(async () => {
+      // A failed handshake may have left a job owner alive. Confirm its exit
+      // before touching a healthy sibling, even on a group restart.
+      for (const [name] of entries) {
+        if (this.unconfirmed.has(name)) await this.confirmTermination(name);
+      }
       if (stopAllFirst) {
         for (const [name] of entries) await this.stopChild(name);
       }

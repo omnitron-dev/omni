@@ -202,6 +202,21 @@ describe('DaemonClient.ensureConnected', () => {
 });
 
 describe('RemoteDaemonClient.ensureConnected', () => {
+  it('only overrides the TCP request budget when explicitly provided', async () => {
+    const { createRemoteDaemonClient } = await freshClients();
+    netron.setTransportOptions.mockClear();
+    for (const budget of [undefined, 30_000]) {
+      const client = createRemoteDaemonClient('10.0.0.5', 9700, budget);
+      const service = client.service('OmnitronDaemon');
+      (await nextHandshake())();
+      await service;
+      await client.disconnect();
+      if (budget === undefined) expect(netron.setTransportOptions).not.toHaveBeenCalled();
+    }
+    expect(netron.setTransportOptions).toHaveBeenCalledOnce();
+    expect(netron.setTransportOptions).toHaveBeenCalledWith('tcp', { requestTimeout: 30_000 });
+  });
+
   it('opens one connection for two concurrent callers', async () => {
     // Same shape over TCP, in the same file, with the same defect — the kind
     // that gets fixed in one copy and left in the other.

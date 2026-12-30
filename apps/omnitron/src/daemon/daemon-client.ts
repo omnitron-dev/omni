@@ -358,9 +358,10 @@ export class DaemonClient implements IDaemonService {
 export class RemoteDaemonClient {
   private readonly connection: RpcConnection;
 
-  constructor(host: string, port: number) {
+  constructor(host: string, port: number, requestTimeout?: number) {
     this.connection = new RpcConnection(`tcp://${host}:${port}`, netron => {
       netron.registerTransport('tcp', () => new TcpTransport());
+      if (requestTimeout !== undefined) netron.setTransportOptions('tcp', { requestTimeout });
     });
   }
 
@@ -396,6 +397,6 @@ export function createDaemonClient(socketPath?: string, requestTimeout?: number,
   return new DaemonClient(socketPath ?? getEnv().OMNITRON_SOCKET ?? DEFAULT_SOCKET_PATH, requestTimeout, connectTimeout);
 }
 
-export function createRemoteDaemonClient(host: string, port: number): RemoteDaemonClient {
-  return new RemoteDaemonClient(host, port);
+export function createRemoteDaemonClient(host: string, port: number, requestTimeout?: number): RemoteDaemonClient {
+  return new RemoteDaemonClient(host, port, requestTimeout);
 }

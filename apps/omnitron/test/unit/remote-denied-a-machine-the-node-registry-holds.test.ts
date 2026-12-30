@@ -94,6 +94,7 @@ const nodesService = {
 
 /** Every direct dial, and what the far end does with it. */
 const dials: string[] = [];
+const requestTimeouts: Array<number | undefined> = [];
 let directAnswers = false;
 
 vi.mock('../../src/daemon/daemon-client.js', () => ({
@@ -104,9 +105,10 @@ vi.mock('../../src/daemon/daemon-client.js', () => ({
     service: async () => nodesService,
     disconnect: async () => {},
   }),
-  createRemoteDaemonClient: (host: string, port: number) => ({
+  createRemoteDaemonClient: (host: string, port: number, requestTimeout?: number) => ({
     async service() {
       dials.push(`${host}:${port}`);
+      requestTimeouts.push(requestTimeout);
       if (!directAnswers) throw new Error(`Connection timeout to tcp://${host}:${port} via tcp`);
       return {
         status: async () => ({ version: '0.2.0', pid: 42, uptime: 1000, apps: [], totalCpu: 0, totalMemory: 0 }),
@@ -128,6 +130,7 @@ beforeEach(() => {
   printed = '';
   writes.length = 0;
   dials.length = 0;
+  requestTimeouts.length = 0;
   servers = [];
   directAnswers = false;
   for (const fn of Object.values(nodesService)) fn.mockClear();
@@ -299,6 +302,63 @@ describe('remote status', () => {
     expect(process.exitCode).toBe(1);
     expect(text()).toContain(fallback ? 'route changed' : 'health unavailable');
     expect(writes).toEqual([]);
+  });
+
+  it('allows direct aggregate checks to finish without slowing the inventory read', async () => {
+    servers = [{ alias: 'standalone', host: '198.51.100.4', port: 9700, tags: [] }];
+    directAnswers = true;
+    await remoteStatusCommand('standalone', { health: true });
+    expect(requestTimeouts).toEqual([30_000, undefined]);
+    expect(text()).toContain('Health  unhealthy');
+  });
+
+  it('explains both failed routes in human output without echoing the endpoint', async () => {
+    nodesService.getNodeDaemonHealth.mockRejectedValueOnce(
+      Object.assign(Error('private arguments'), { code: 'PEER_METHOD_NOT_FOUND' }));
+    await remoteStatusCommand('sample-test', { health: true });
+    expect(process.exitCode).toBe(1);
+    expect(text()).toContain('mesh: method unavailable');
+    expect(text()).toContain('direct: connection timed out');
+    expect(text()).not.toMatch(/private|203\.0\.113/);
+    expect(nodesService.getNodeDaemonStatus).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['health', { code: 408, message: 'private', details: { args: ['private'] } }, 'REQUEST_TIMEOUT'],
+    ['health', { code: 500, message: 'private timed out after 2s' }, 'RPC_ERROR'],
+    ['health', { code: 'private', message: 'private' }, 'RPC_ERROR'],
+    ['status', { code: 403, message: 'private' }, 'ACCESS_DENIED'],
+  ] as const)('reports only bounded causes for a failed %s via JSON (%j)', async (stage, error, reason) => {
+    setEnvOverride({ OMNITRON_OUTPUT: 'json' });
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const read = stage === 'health' ? nodesService.getNodeDaemonHealth : nodesService.getNodeDaemonStatus;
+      read.mockRejectedValueOnce(error);
+      await remoteStatusCommand('sample-test', { health: true });
+      expect(process.exitCode).toBe(1);
+      expect(stdout).not.toHaveBeenCalled();
+      expect(stderr).toHaveBeenCalledOnce();
+      const raw = String(stderr.mock.calls[0]![0]);
+      expect(raw).not.toMatch(/private|203\.0\.113/);
+      expect(JSON.parse(raw)).toMatchObject({ ok: false, target: 'sample-test', stage, cli,
+        causes: { mesh: reason, direct: 'CONNECT_TIMEOUT' } });
+    } finally { stdout.mockRestore(); stderr.mockRestore(); }
+  });
+
+  it.each([
+    [{ reachable: false, error: 'Slave private not connected', answer: null }, 'connection unavailable'],
+    [{ reachable: true, error: null, answer: null }, 'invalid response'],
+    [{ reachable: true, error: 'ACCESS_DENIED', answer: hostHealth }, 'access denied'],
+    [{ reachable: true, error: null, answer: { ...hostHealth, ok: false, error: 'private' } }, 'invalid response'],
+    [{ reachable: true, error: null, answer: { timestamp: 1 } }, 'invalid response'],
+  ] as const)('rejects unsuccessful relay replies (%#)', async (result, cause) => {
+    nodesService.getNodeDaemonHealth.mockResolvedValueOnce({ nodeId: SAMPLE_TEST, ...result } as never);
+    await remoteStatusCommand('sample-test', { health: true });
+    expect(process.exitCode).toBe(1);
+    expect(text()).toContain('mesh: ' + cause);
+    expect(text()).not.toMatch(/private|203\.0\.113/);
+    expect(nodesService.getNodeDaemonStatus).not.toHaveBeenCalled();
   });
 
   it('does not write servers.json — a status is a read', async () => {

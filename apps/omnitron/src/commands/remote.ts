@@ -16,7 +16,8 @@ import { ServerRegistry } from '../infrastructure/server-registry.js';
 import { NO_MACHINES_MESSAGE, type KnownMachine } from '../infrastructure/known-machines.js';
 import { createRemoteDaemonClient } from '../daemon/daemon-client.js';
 import { formatStatus } from '../shared/format.js';
-import { MeshAsker, askMachine, knownMachines } from './fleet-asking.js';
+import { MeshAsker, askMachine, knownMachines, type MachineAnswer } from './fleet-asking.js';
+import { daemonReadFailure, readFailures } from '../shared/daemon-read-failure.js';
 import { formatCheckedAt, formatDaemon } from './node.js';
 import { emitError } from './output.js';
 import { beginStatus, printDaemonStatus } from './status-display.js';
@@ -178,6 +179,18 @@ export async function remoteRestartCommand(alias: string, app: string): Promise<
   }
 }
 
+// A transport success (including an RPC error envelope) is not a health
+// report. An unhealthy verdict, however, is a valid observation.
+function isHealthReport(report: AggregatedHealthDto | null): boolean {
+  const verdict = (value: unknown) => value === 'healthy' || value === 'unhealthy' || value === 'degraded';
+  const checks = (items: unknown) => Array.isArray(items) && items.every(item => typeof item?.name === 'string'
+    && (item.status === 'pass' || item.status === 'warn' || item.status === 'fail'));
+  return !!report && typeof report === 'object' && !('error' in report) && !('ok' in report && report.ok === false)
+    && Number.isFinite(report.timestamp) && verdict(report.overall) && verdict(report.daemon?.status)
+    && checks(report.daemon?.indicators) && !!report.apps && typeof report.apps === 'object' && !Array.isArray(report.apps)
+    && Object.values(report.apps).every(app => verdict(app?.status) && checks(app?.checks));
+}
+
 /**
  * Ask one known machine's daemon what it is running.
  *
@@ -190,12 +203,19 @@ export async function remoteRestartCommand(alias: string, app: string): Promise<
 export async function remoteStatusCommand(alias: string, options: { health?: boolean } = {}): Promise<void> {
   const cli = await beginStatus();
   const mesh = new MeshAsker();
+  const unavailable = (stage: 'health' | 'status', result: MachineAnswer<unknown>) => {
+    const causes = result.failures ?? { [result.via ?? 'rpc']: 'INVALID_RESPONSE' as const };
+    const reason = Object.entries(causes).map(([route, code]) => `${route}: ${readFailures[code]}`).join(', ');
+    process.exitCode = 1;
+    emitError(`Remote ${stage} unavailable for ${alias} (${reason})`, { cli, target: alias, stage, causes });
+  };
   try {
     const { machines, nodesUnavailable } = await knownMachines();
     const machine = findMachine(alias, machines);
     if (!machine) {
       process.exitCode = 1;
       if (emitError(`No machine '${alias}' in servers.json or the node registry.`, { cli, target: alias })) return;
+      if (options.health) return;
       if (nodesUnavailable) log.warn(`  ${nodesUnavailable}`);
       if (machines.length > 0) log.info(`Known: ${machines.map((m) => `${m.name} (${m.host}:${m.port})`).join(', ')}`);
       return;
@@ -204,19 +224,28 @@ export async function remoteStatusCommand(alias: string, options: { health?: boo
     // Health can wait for application probes. Read the owner inventory last,
     // so a launch that changed during the probes is visible to the caller.
     const health = options.health ? await askMachine<AggregatedHealthDto>(machine, 'health', mesh) : undefined;
-    if (health && !health.value) throw Error('Remote health unavailable for ' + machine.name);
+    if (health && !isHealthReport(health.value)) return unavailable('health', health);
     const answer = await askMachine<DaemonStatusDto>(machine, 'status', mesh);
+    if (health && (!answer.value || !Array.isArray(answer.value.apps) || 'error' in answer.value
+      || ('ok' in answer.value && answer.value.ok === false))) return unavailable('status', answer);
     const address = `${machine.host}:${machine.port}`;
     if (!answer.value) {
       emitError(`${machine.name} (${address}) — no answer: ${answer.error ?? 'unknown reason'}`, { cli, target: machine.name });
       process.exitCode = 1;
       return;
     }
-    if (health && health.via !== answer.via) throw Error('Remote route changed during the health check');
+    if (health && health.via !== answer.via) {
+      process.exitCode = 1;
+      emitError('Remote route changed during the health check', { cli, target: alias, code: 'ROUTE_CHANGED' });
+      return;
+    }
     printDaemonStatus(cli, { target: machine.name, nodeId: machine.nodeId ?? null, address, via: answer.via },
       answer.value, health?.value ?? undefined);
   } catch (err) {
-    emitError(err, { cli, target: alias });
+    if (options.health) {
+      const code = daemonReadFailure(err);
+      emitError(`Remote health unavailable for ${alias} (${readFailures[code]})`, { cli, target: alias, code });
+    } else emitError(err, { cli, target: alias });
     process.exitCode = 1;
   } finally {
     await mesh.close();

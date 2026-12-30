@@ -27,6 +27,7 @@ import { ServerRegistry } from '../infrastructure/server-registry.js';
 import { mergeKnownMachines, type KnownMachine, type NodeLike } from '../infrastructure/known-machines.js';
 import type { IDaemonService, IOmnitronNodesService, ServerInfoDto } from '../shared/dto/services.js';
 import type { INodeWithStatus, IMeshNodeStatus } from '../shared/dto/nodes.js';
+import { daemonReadFailure, readFailures, type ReadFailure } from '../shared/daemon-read-failure.js';
 
 export type FleetQuestion = 'status' | 'health' | 'metrics';
 
@@ -35,6 +36,14 @@ export interface MachineAnswer<T> {
   /** How it was reached — `null` when it was not. */
   readonly via: 'direct' | 'mesh' | null;
   readonly error: string | null;
+  readonly failures?: { mesh?: ReadFailure; direct?: ReadFailure };
+}
+
+function failedRead(question: FleetQuestion, route: 'mesh' | 'direct', error: unknown): MachineAnswer<never> {
+  const reason = daemonReadFailure(error);
+  const message = typeof error === 'string' ? error : (error as Error | null)?.message;
+  return { value: null, via: null, failures: { [route]: reason },
+    error: question === 'health' ? readFailures[reason] : message ?? readFailures[reason] };
 }
 
 /**
@@ -135,7 +144,7 @@ export class MeshAsker {
   async ask<T>(nodeId: string, question: FleetQuestion): Promise<MachineAnswer<T>> {
     try {
       const nodes = await this.service();
-      if (typeof nodes === 'string') return { value: null, via: null, error: nodes };
+      if (typeof nodes === 'string') return failedRead(question, 'mesh', nodes);
       const answer =
         question === 'status'
           ? await nodes.getNodeDaemonStatus({ nodeId })
@@ -143,11 +152,12 @@ export class MeshAsker {
             ? await nodes.getNodeDaemonHealth({ nodeId })
             : await nodes.getNodeDaemonMetrics({ nodeId });
 
-      return answer.reachable
-        ? { value: answer.answer as T, via: 'mesh', error: null }
-        : { value: null, via: null, error: answer.error };
+      if (answer?.nodeId !== nodeId) return failedRead(question, 'mesh', 'INVALID_RESPONSE');
+      if (answer.reachable !== true || answer.error != null || answer.answer == null)
+        return failedRead(question, 'mesh', answer.error ?? 'INVALID_RESPONSE');
+      return { value: answer.answer as T, via: 'mesh', error: null };
     } catch (err) {
-      return { value: null, via: null, error: (err as Error).message };
+      return failedRead(question, 'mesh', err);
     }
   }
 
@@ -163,7 +173,7 @@ export async function askMachine<T>(
   machine: { host: string; port: number; nodeId?: string | undefined },
   question: FleetQuestion,
   mesh: MeshAsker,
-  dial: (host: string, port: number) => ReturnType<typeof createRemoteDaemonClient> = createRemoteDaemonClient,
+  dial: typeof createRemoteDaemonClient = createRemoteDaemonClient,
 ): Promise<MachineAnswer<T>> {
   // A node the mesh reaches through a tunnel: its port is known to be shut,
   // so the mesh goes first and the dial is only the last resort.
@@ -173,8 +183,11 @@ export async function askMachine<T>(
     if (askedMesh.via) return askedMesh;
   }
 
-  const client = dial(machine.host, machine.port);
-  let directError: string;
+  // Direct TCP otherwise expires at 5s. The aggregate can spend 15s on
+  // owner reads, 5s on independent readiness and 5s on daemon indicators.
+  // Leave the connection deadline and the mesh's longer RPC budget alone.
+  const client = question === 'health' ? dial(machine.host, machine.port, 30_000) : dial(machine.host, machine.port);
+  let direct: MachineAnswer<never>;
   try {
     const daemon = await client.service<IDaemonService>('OmnitronDaemon');
     const value =
@@ -183,17 +196,16 @@ export async function askMachine<T>(
         : question === 'health'
           ? await daemon.getHealth({})
           : await daemon.getMetrics({});
-    return { value: value as T, via: 'direct', error: null };
+    if (value != null) return { value: value as T, via: 'direct', error: null };
+    direct = failedRead(question, 'direct', 'INVALID_RESPONSE');
   } catch (err) {
-    directError = (err as Error).message;
+    direct = failedRead(question, 'direct', err);
   } finally {
     await client.disconnect();
   }
 
-  if (!machine.nodeId) return { value: null, via: null, error: directError };
+  if (!machine.nodeId) return direct;
   // Asked already, first: a second call would say the same thing again.
-  if (askedMesh) return { value: null, via: null, error: askedMesh.error ?? directError };
-
-  const relayed = await mesh.ask<T>(machine.nodeId, question);
-  return relayed.via ? relayed : { value: null, via: null, error: relayed.error ?? directError };
+  const relayed = askedMesh ?? await mesh.ask<T>(machine.nodeId, question);
+  return relayed.via ? relayed : { ...relayed, failures: { ...relayed.failures, ...direct.failures } };
 }

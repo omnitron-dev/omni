@@ -32,6 +32,7 @@ import type {
   SshKeyInfo,
 } from './node-manager.service.js';
 import { describeError } from '../shared/describe-error.js';
+import { daemonReadFailure } from '../shared/daemon-read-failure.js';
 import { daemonPrincipal } from './daemon-principal.js';
 import { isSshHostFingerprint } from './node-host-key.js';
 import type { KernelRolloutService } from './kernel-rollout.service.js';
@@ -815,13 +816,15 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
   ): Promise<{ ok: true; value: T } | { ok: false; error: string }> {
     const node = this.nodeManager.getNode(nodeId);
     if (!node) return { ok: false, error: 'No such node' };
+    const reason = (error: unknown) => service === 'OmnitronDaemon' && method === 'getHealth'
+      ? daemonReadFailure(error) : (error as Error | null)?.message ?? 'RPC failed';
 
     if (node.isLocal) {
       if (!local) return { ok: false, error: `${service} is not wired on this daemon` };
       try {
         return { ok: true, value: await local() };
       } catch (err) {
-        return { ok: false, error: (err as Error).message };
+        return { ok: false, error: reason(err) };
       }
     }
 
@@ -830,7 +833,7 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
       const value = (await this.slaveConnector.invokeOnSlave(node.host, node.daemonPort, service, method, args, { expectedNodeId: nodeId })) as T;
       return { ok: true, value };
     } catch (err) {
-      return { ok: false, error: (err as Error).message };
+      return { ok: false, error: reason(err) };
     }
   }
 
@@ -962,9 +965,9 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
       return answer as T;
     } : null;
     const r = await this.askNode<T>(nodeId, 'OmnitronDaemon', method, args, local);
-    return r.ok
-      ? { nodeId, reachable: true, error: null, answer: r.value ?? null }
-      : { nodeId, reachable: false, error: r.error, answer: null };
+    if (!r.ok) return { nodeId, reachable: false, error: r.error, answer: null };
+    if (r.value == null) return { nodeId, reachable: false, error: 'INVALID_RESPONSE', answer: null };
+    return { nodeId, reachable: true, error: null, answer: r.value };
   }
 
   /**

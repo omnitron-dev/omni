@@ -52,4 +52,21 @@ describe('local node daemon readers', () => {
     expect(await service.getNodeDaemonHealth({ nodeId: 'local' })).toMatchObject({ reachable: false, answer: null });
     expect(await service.getNodeDaemonStatus({ nodeId: 'missing' })).toMatchObject({ reachable: false, error: 'No such node' });
   });
+  it('categorizes health failures at the relay before dropping the error code or returning private fields', async () => {
+    const { service, daemon } = fixture();
+    const invokeOnSlave = vi.fn().mockRejectedValueOnce({ code: 403, message: 'private', details: { args: ['private'] } })
+      .mockRejectedValueOnce(Error('Execution read getHealth timed out; application state is unknown'))
+      .mockResolvedValueOnce(null);
+    service.setSlaveConnector({ invokeOnSlave } as never);
+    for (const error of ['ACCESS_DENIED', 'OWNER_TIMEOUT', 'INVALID_RESPONSE']) {
+      expect(await service.getNodeDaemonHealth({ nodeId: 'remote' })).toEqual({
+        nodeId: 'remote', reachable: false, answer: null, error,
+      });
+    }
+    expect(invokeOnSlave).toHaveBeenCalledWith('remote', 9700, 'OmnitronDaemon', 'getHealth', [{}], { expectedNodeId: 'remote' });
+    daemon.getHealth.mockRejectedValueOnce(null);
+    expect(await service.getNodeDaemonHealth({ nodeId: 'local' })).toEqual({
+      nodeId: 'local', reachable: false, answer: null, error: 'RPC_ERROR',
+    });
+  });
 });

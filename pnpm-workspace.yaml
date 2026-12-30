@@ -11,18 +11,18 @@ overrides:
   "glob@10": ^15.0.20
   "htmlparser2@10.1.0>domutils": 4.1.2
   "mysql2@3.27.0>sql-escaper": 1.10.6
-  "@kysera/audit": 0.10.7
-  "@kysera/core": 0.10.7
-  "@kysera/dal": 0.10.7
-  "@kysera/dialects": 0.10.7
-  "@kysera/executor": 0.10.7
-  "@kysera/infra": 0.10.7
-  "@kysera/migrations": 0.10.7
-  "@kysera/repository": 0.10.7
-  "@kysera/rls": 0.10.7
-  "@kysera/soft-delete": 0.10.7
-  "@kysera/testing": 0.10.7
-  "@kysera/timestamps": 0.10.7
+  "@kysera/audit": 0.10.8
+  "@kysera/core": 0.10.8
+  "@kysera/dal": 0.10.8
+  "@kysera/dialects": 0.10.8
+  "@kysera/executor": 0.10.8
+  "@kysera/infra": 0.10.8
+  "@kysera/migrations": 0.10.8
+  "@kysera/repository": 0.10.8
+  "@kysera/rls": 0.10.8
+  "@kysera/soft-delete": 0.10.8
+  "@kysera/testing": 0.10.8
+  "@kysera/timestamps": 0.10.8
   web-worker: 1.5.0
   rollup-plugin-dts: 6.5.1
   "@typescript-eslint/eslint-plugin": 8.79.0
@@ -37,11 +37,11 @@ overrides:
   "@types/react": 19.3.4
   mdast-util-to-markdown@2: 2.2.6
   react-router-dom: 7.18.8
-  "@xec-sh/core": 0.13.10
-  "@xec-sh/kit": 0.13.10
-  "@xec-sh/loader": 0.13.10
-  "@xec-sh/ops": 0.13.10
-  "@xec-sh/ssh": 0.13.10
+  "@xec-sh/core": 0.13.11
+  "@xec-sh/kit": 0.13.11
+  "@xec-sh/loader": 0.13.11
+  "@xec-sh/ops": 0.13.11
+  "@xec-sh/ssh": 0.13.11
 patchedDependencies:
   "@mui/material@9.6.0": patches/mui-material@9.6.0.patch
   picomatch@4.0.7: patches/picomatch@4.0.7.patch
@@ -69,24 +69,24 @@ minimumReleaseAgeExclude:
   - "@isaacs/nonrecursive-glob-match@1.1.13 || 1.1.14"
   - path-scurry@4.1.6 || 4.1.8
   - systeminformation@6.6.2
-  - "@kysera/audit@0.10.7"
-  - "@kysera/core@0.10.7"
-  - "@kysera/dal@0.10.7"
-  - "@kysera/dialects@0.10.7"
-  - "@kysera/executor@0.10.7"
-  - "@kysera/infra@0.10.7"
-  - "@kysera/migrations@0.10.7"
-  - "@kysera/repository@0.10.7"
-  - "@kysera/rls@0.10.7"
-  - "@kysera/soft-delete@0.10.7"
-  - "@kysera/testing@0.10.7"
-  - "@kysera/timestamps@0.10.7"
-  - "@xec-sh/core@0.13.10"
-  - "@xec-sh/kit@0.13.10"
-  - "@xec-sh/loader@0.13.10"
-  - "@xec-sh/ops@0.13.10"
-  - "@xec-sh/ssh@0.13.10"
-  - "@xec-sh/cli@0.13.10"
+  - "@kysera/audit@0.10.8"
+  - "@kysera/core@0.10.8"
+  - "@kysera/dal@0.10.8"
+  - "@kysera/dialects@0.10.8"
+  - "@kysera/executor@0.10.8"
+  - "@kysera/infra@0.10.8"
+  - "@kysera/migrations@0.10.8"
+  - "@kysera/repository@0.10.8"
+  - "@kysera/rls@0.10.8"
+  - "@kysera/soft-delete@0.10.8"
+  - "@kysera/testing@0.10.8"
+  - "@kysera/timestamps@0.10.8"
+  - "@xec-sh/core@0.13.11"
+  - "@xec-sh/kit@0.13.11"
+  - "@xec-sh/loader@0.13.11"
+  - "@xec-sh/ops@0.13.11"
+  - "@xec-sh/ssh@0.13.11"
+  - "@xec-sh/cli@0.13.11"
   - glob@15.0.15 || 15.0.20
   - minimatch@11.0.27 || 11.0.31
   - "@shikijs/core@4.8.3"

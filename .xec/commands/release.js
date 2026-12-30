@@ -125,7 +125,7 @@ async function runRelease(version, operation, values, source = defaultRoot, gith
     shipping ? await import('@xec-sh/ops/release') : {};
   if (shipping && (typeof shipRelease !== 'function' || typeof verifyPublishedRelease !== 'function' ||
       typeof omnitronRegistryCommand !== 'function' || omnitronRegistry !== projectRegistry))
-    throw Error('Complete publication requires the @xec-sh/ops 0.13.10 release API. Install the reviewed lockfile first.');
+    throw Error('Complete publication requires the @xec-sh/ops 0.13.11 release API. Install the reviewed lockfile first.');
   // A qualified operator may supply its own public Ops namespace. It owns
   // only the tag preflight. The original publisher still verifies every PUT.
   const tagOps = ancestor ? preparedReleaseOps ?? await import('@xec-sh/ops/release') : undefined;

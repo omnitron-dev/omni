@@ -5,11 +5,11 @@ import path from 'node:path';
 import test from 'node:test';
 import { assertBuildDependencies } from '../../.xec/release-policy.mjs';
 
-const version = '0.13.10';
+const version = '0.13.11';
 const app = 'apps/omnitron';
 const scopes = [
-  [app, 'dependencies', { core: '^0.13.10', ssh: '^0.13.10', kit: '^0.13.10', loader: '^0.13.10', ops: '^0.13.10' }],
-  ['.', 'devDependencies', { cli: version, kit: '^0.13.10', ops: version }],
+  [app, 'dependencies', { core: '^0.13.11', ssh: '^0.13.11', kit: '^0.13.11', loader: '^0.13.11', ops: '^0.13.11' }],
+  ['.', 'devDependencies', { cli: version, kit: '^0.13.11', ops: version }],
 ];
 
 async function fixture(t) {
@@ -41,10 +41,10 @@ test('rejects declarations allowing an older contract even when all installed Xe
   const { root, declare } = await fixture(t);
   for (const [workspace, section, entries] of scopes) {
     for (const pkg of Object.keys(entries)) {
-      await declare(workspace, section, { ...entries, [pkg]: '^0.13.9' });
+      await declare(workspace, section, { ...entries, [pkg]: '^0.13.10' });
       await assert.rejects(assertBuildDependencies(root), error =>
-        error.message.includes(workspace + ' requires @xec-sh/' + pkg + ' ^0.13.10') &&
-        error.message.includes('declared ^0.13.9'));
+        error.message.includes(workspace + ' requires @xec-sh/' + pkg + ' ^0.13.11') &&
+        error.message.includes('declared ^0.13.10'));
     }
     await declare(workspace, section, entries);
   }
@@ -54,9 +54,9 @@ test('rejects stale installations in every runtime and release workspace even af
   const { root, install } = await fixture(t);
   for (const [workspace, , entries] of scopes) {
     for (const pkg of Object.keys(entries)) {
-      await install(workspace, pkg, '0.13.9');
+      await install(workspace, pkg, '0.13.10');
       await assert.rejects(assertBuildDependencies(root), error =>
-        error.message.includes(workspace + ' resolves @xec-sh/' + pkg + '@0.13.9'));
+        error.message.includes(workspace + ' resolves @xec-sh/' + pkg + '@0.13.10'));
       await install(workspace, pkg, version);
     }
   }
@@ -65,8 +65,8 @@ test('rejects stale installations in every runtime and release workspace even af
 test('reports each declared and resolved input without creating build state', async t => {
   const { root, expected, install } = await fixture(t);
   assert.deepEqual(await assertBuildDependencies(root), expected);
-  await install(app, 'core', '0.13.11');
-  expected[0].installed = '0.13.11';
+  await install(app, 'core', '0.13.12');
+  expected[0].installed = '0.13.12';
   assert.deepEqual(await assertBuildDependencies(root), expected);
   assert.deepEqual((await fs.readdir(root)).sort(), ['apps', 'node_modules', 'package.json']);
 });
@@ -74,16 +74,16 @@ test('reports each declared and resolved input without creating build state', as
 test('rejects a substituted package and versions outside either the exact pin or the SDK range', async t => {
   const { root, install } = await fixture(t);
   await install(app, 'core', version, '@foreign/core');
-  await assert.rejects(assertBuildDependencies(root), /resolves @xec-sh\/core@0\.13\.10/);
+  await assert.rejects(assertBuildDependencies(root), /resolves @xec-sh\/core@0\.13\.11/);
   await install(app, 'core', '0.14.0');
   await assert.rejects(assertBuildDependencies(root), /resolves @xec-sh\/core@0\.14\.0/);
   await install(app, 'core', version);
-  await install('.', 'ops', '0.13.11');
-  await assert.rejects(assertBuildDependencies(root), /resolves @xec-sh\/ops@0\.13\.11.*declares 0\.13\.10/);
+  await install('.', 'ops', '0.13.12');
+  await assert.rejects(assertBuildDependencies(root), /resolves @xec-sh\/ops@0\.13\.12.*declares 0\.13\.11/);
 });
 
 test('requires a direct SSH declaration even when the package is resolvable', async t => {
   const { root, declare } = await fixture(t);
   await declare(app, 'dependencies', { ...scopes[0][2], ssh: undefined });
-  await assert.rejects(assertBuildDependencies(root), /requires @xec-sh\/ssh \^0\.13\.10.*missing/);
+  await assert.rejects(assertBuildDependencies(root), /requires @xec-sh\/ssh \^0\.13\.11.*missing/);
 });

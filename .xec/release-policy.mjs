@@ -7,7 +7,7 @@ import semver from 'semver';
 import { registry } from './release/registry-reader.js';
 
 // Align the runtime and the release driver on the shared managed registry contract.
-const xecRange = '^0.13.10';
+const xecRange = '^0.13.11';
 const policy = {
   repository: 'omnitron-dev/omni',
   branch: 'main',

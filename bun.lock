@@ -17,9 +17,9 @@
         "@types/pg": "^8.23.1",
         "@types/semver": "^7.8.0",
         "@typescript/native": "npm:typescript@^7.1.2",
-        "@xec-sh/cli": "0.13.10",
-        "@xec-sh/kit": "^0.13.10",
-        "@xec-sh/ops": "0.13.10",
+        "@xec-sh/cli": "0.13.11",
+        "@xec-sh/kit": "^0.13.11",
+        "@xec-sh/ops": "0.13.11",
         "add": "^2.0.9",
         "eslint": "10.17.0",
         "eslint-plugin-perfectionist": "^5.14.0",
@@ -60,11 +60,11 @@
         "@pnpm/config.reader": "1102.4.0",
         "@pnpm/network.auth-header": "1101.1.20",
         "@pnpm/network.fetch": "1100.1.27",
-        "@xec-sh/core": "^0.13.10",
-        "@xec-sh/kit": "^0.13.10",
-        "@xec-sh/loader": "^0.13.10",
-        "@xec-sh/ops": "^0.13.10",
-        "@xec-sh/ssh": "^0.13.10",
+        "@xec-sh/core": "^0.13.11",
+        "@xec-sh/kit": "^0.13.11",
+        "@xec-sh/loader": "^0.13.11",
+        "@xec-sh/ops": "^0.13.11",
+        "@xec-sh/ssh": "^0.13.11",
         "acorn": "8.19.2",
         "better-sqlite3": "^13.2.0",
         "commander": "^15.1.0",
@@ -584,7 +584,7 @@
       "name": "@omnitron-dev/testing",
       "version": "0.4.44",
       "dependencies": {
-        "@kysera/testing": "^0.10.7",
+        "@kysera/testing": "^0.10.8",
         "@types/node": "^26.6.12",
         "kysely": "^0.29.10",
         "zod": "^4.6.7",
@@ -629,7 +629,7 @@
       "name": "@omnitron-dev/titan",
       "version": "0.4.44",
       "dependencies": {
-        "@kysera/rls": "^0.10.7",
+        "@kysera/rls": "^0.10.8",
         "@omnitron-dev/access": "workspace:*",
         "@omnitron-dev/common": "workspace:*",
         "@omnitron-dev/eventemitter": "workspace:*",
@@ -705,17 +705,17 @@
       "name": "@omnitron-dev/titan-database",
       "version": "0.4.44",
       "dependencies": {
-        "@kysera/audit": "^0.10.7",
-        "@kysera/core": "^0.10.7",
-        "@kysera/dal": "^0.10.7",
-        "@kysera/dialects": "^0.10.7",
-        "@kysera/executor": "^0.10.7",
-        "@kysera/infra": "^0.10.7",
-        "@kysera/migrations": "^0.10.7",
-        "@kysera/repository": "^0.10.7",
-        "@kysera/rls": "^0.10.7",
-        "@kysera/soft-delete": "^0.10.7",
-        "@kysera/timestamps": "^0.10.7",
+        "@kysera/audit": "^0.10.8",
+        "@kysera/core": "^0.10.8",
+        "@kysera/dal": "^0.10.8",
+        "@kysera/dialects": "^0.10.8",
+        "@kysera/executor": "^0.10.8",
+        "@kysera/infra": "^0.10.8",
+        "@kysera/migrations": "^0.10.8",
+        "@kysera/repository": "^0.10.8",
+        "@kysera/rls": "^0.10.8",
+        "@kysera/soft-delete": "^0.10.8",
+        "@kysera/timestamps": "^0.10.8",
         "@omnitron-dev/eventemitter": "workspace:*",
         "@types/better-sqlite3": "^9.6.0",
         "kysely": "^0.29.10",
@@ -1067,18 +1067,18 @@
     "@babel/helper-compilation-targets@7.29.7": {
       "semver": "7.8.6",
     },
-    "@kysera/audit": "0.10.7",
-    "@kysera/core": "0.10.7",
-    "@kysera/dal": "0.10.7",
-    "@kysera/dialects": "0.10.7",
-    "@kysera/executor": "0.10.7",
-    "@kysera/infra": "0.10.7",
-    "@kysera/migrations": "0.10.7",
-    "@kysera/repository": "0.10.7",
-    "@kysera/rls": "0.10.7",
-    "@kysera/soft-delete": "0.10.7",
-    "@kysera/testing": "0.10.7",
-    "@kysera/timestamps": "0.10.7",
+    "@kysera/audit": "0.10.8",
+    "@kysera/core": "0.10.8",
+    "@kysera/dal": "0.10.8",
+    "@kysera/dialects": "0.10.8",
+    "@kysera/executor": "0.10.8",
+    "@kysera/infra": "0.10.8",
+    "@kysera/migrations": "0.10.8",
+    "@kysera/repository": "0.10.8",
+    "@kysera/rls": "0.10.8",
+    "@kysera/soft-delete": "0.10.8",
+    "@kysera/testing": "0.10.8",
+    "@kysera/timestamps": "0.10.8",
     "@types/react": "19.3.4",
     "@typescript-eslint/eslint-plugin": "8.79.0",
     "@typescript-eslint/parser": "8.79.0",
@@ -1087,11 +1087,11 @@
     "@typescript-eslint/typescript-estree": "8.79.0",
     "@typescript-eslint/utils": "8.79.0",
     "@typescript-eslint/visitor-keys": "8.79.0",
-    "@xec-sh/core": "0.13.10",
-    "@xec-sh/kit": "0.13.10",
-    "@xec-sh/loader": "0.13.10",
-    "@xec-sh/ops": "0.13.10",
-    "@xec-sh/ssh": "0.13.10",
+    "@xec-sh/core": "0.13.11",
+    "@xec-sh/kit": "0.13.11",
+    "@xec-sh/loader": "0.13.11",
+    "@xec-sh/ops": "0.13.11",
+    "@xec-sh/ssh": "0.13.11",
     "glob@10": {
       ".": "^15.0.20",
     },
@@ -1387,29 +1387,29 @@
 
     "@keyv/serialize": ["@keyv/serialize@1.1.1", "https://registry.omnitron.dev/@keyv/serialize/-/serialize-1.1.1.tgz", {}, "sha512-dXn3FZhPv0US+7dtJsIi2R+c7qWYiReoEh5zUntWCf4oSpMNib8FDhSoed6m3QyZdx5hK7iLFkYk3rNxwt8vTA=="],
 
-    "@kysera/audit": ["@kysera/audit@0.10.7", "https://registry.omnitron.dev/@kysera/audit/-/audit-0.10.7.tgz", { "dependencies": { "@kysera/core": "0.10.7" }, "peerDependencies": { "@kysera/executor": "0.10.7", "@kysera/repository": "0.10.7", "kysely": ">=0.29.0", "zod": "^4.3.6" }, "optionalPeers": ["@kysera/repository", "zod"] }, "sha512-9YuYyXoqQBU2hTrVkXKwNR2Bg5YF9jnRG5Yy044mlLHvTGrzGPF11AdyGTuIjpMBJU4WN8fNiQof+VaRRVqAaw=="],
+    "@kysera/audit": ["@kysera/audit@0.10.8", "https://registry.omnitron.dev/@kysera/audit/-/audit-0.10.8.tgz", { "dependencies": { "@kysera/core": "0.10.8" }, "peerDependencies": { "@kysera/executor": "0.10.8", "@kysera/repository": "0.10.8", "kysely": ">=0.29.0", "zod": "^4.3.6" }, "optionalPeers": ["@kysera/repository", "zod"] }, "sha512-Ghv8HELUzDcwsPmH8BNwVpVQeKgtDID24qUgJEFJdLs95lHRsABQMCOBLlwzd96NsOQSYheuYtQGmn3uRWWz8w=="],
 
-    "@kysera/core": ["@kysera/core@0.10.7", "https://registry.omnitron.dev/@kysera/core/-/core-0.10.7.tgz", { "dependencies": { "@kysera/executor": "0.10.7" }, "peerDependencies": { "kysely": ">=0.29.0" } }, "sha512-L3CEBn9+euTZ96IuezHO+gH8lYptFkUO1M+czCqXNhmMkN83oXdUjTGFYnAFjc4vxb8YSbuffIjwdKCRR8UKnw=="],
+    "@kysera/core": ["@kysera/core@0.10.8", "https://registry.omnitron.dev/@kysera/core/-/core-0.10.8.tgz", { "dependencies": { "@kysera/executor": "0.10.8" }, "peerDependencies": { "kysely": ">=0.29.0" } }, "sha512-0BCXrHE+WgZzxa0pFIP99mpPxLGCy70rZUqsI47ZZp2MLz+HCSiyTk9O66Zl/I2CCZpw/dPMGOBvdn4jdLm0rQ=="],
 
-    "@kysera/dal": ["@kysera/dal@0.10.7", "https://registry.omnitron.dev/@kysera/dal/-/dal-0.10.7.tgz", { "dependencies": { "@kysera/core": "0.10.7", "@kysera/executor": "0.10.7" }, "peerDependencies": { "kysely": ">=0.29.0" } }, "sha512-mrsa7uUIpRBa18gCHvRmfgP3ZNgcI28AmLasRqkLmfkUilEw03BRDKklu71/j9jO58bEn87zeR4N5IdxN+WQqQ=="],
+    "@kysera/dal": ["@kysera/dal@0.10.8", "https://registry.omnitron.dev/@kysera/dal/-/dal-0.10.8.tgz", { "dependencies": { "@kysera/core": "0.10.8", "@kysera/executor": "0.10.8" }, "peerDependencies": { "kysely": ">=0.29.0" } }, "sha512-7sl/sPEAzH0v7zu8Lz1zbOdNc3xp9b0P4Iw3mvEiLVTqi6dO6MFrh3FYu9GazyFZwnZpIqH3BjtxmziUQ/gTRw=="],
 
-    "@kysera/dialects": ["@kysera/dialects@0.10.7", "https://registry.omnitron.dev/@kysera/dialects/-/dialects-0.10.7.tgz", { "dependencies": { "@kysera/core": "0.10.7" }, "peerDependencies": { "kysely": ">=0.29.0" } }, "sha512-dVngwtCjeJp7k5/C7Ys999/gPfsA84sMJWt9p0dtLhhBPRAkd+AcIa/m9spToTM6r/s8/3w2J32eylA2+G5o7w=="],
+    "@kysera/dialects": ["@kysera/dialects@0.10.8", "https://registry.omnitron.dev/@kysera/dialects/-/dialects-0.10.8.tgz", { "dependencies": { "@kysera/core": "0.10.8" }, "peerDependencies": { "kysely": ">=0.29.0" } }, "sha512-RT6YCKGE98LRpd+p1ePLahkBAy5ec2UqhNmRW3XIhW/6c/6EMeuBFRgO4quFA6zVxfB0+9RflBcs0957FJx6OQ=="],
 
-    "@kysera/executor": ["@kysera/executor@0.10.7", "https://registry.omnitron.dev/@kysera/executor/-/executor-0.10.7.tgz", { "peerDependencies": { "kysely": ">=0.29.0" } }, "sha512-1Q3n1Ab3JgNgvsgPOZ7SYmURmd7cLrij4du8SlT8CwEWn2u/JTF1GhNQx1svCVHaTE8gefAzpzqtdivzTChEdg=="],
+    "@kysera/executor": ["@kysera/executor@0.10.8", "https://registry.omnitron.dev/@kysera/executor/-/executor-0.10.8.tgz", { "peerDependencies": { "kysely": ">=0.29.0" } }, "sha512-5oEdmr9sQcOoysWTMfFzE0v9RO8AdUiULPwXTptp9PkvYH6IQWHd2pfF3+P7p9z8qgCutTp9maTdQ+UWWBGfeA=="],
 
-    "@kysera/infra": ["@kysera/infra@0.10.7", "https://registry.omnitron.dev/@kysera/infra/-/infra-0.10.7.tgz", { "dependencies": { "@kysera/core": "0.10.7" }, "peerDependencies": { "kysely": ">=0.29.0" } }, "sha512-+G9X0d+kv28tiVEhkmK2tt6k9n5puOSEJWCudWRgZPzpiU1BQghZuC5OQXozBOcTw8BSLm/HpMBpzAOY6gGh1g=="],
+    "@kysera/infra": ["@kysera/infra@0.10.8", "https://registry.omnitron.dev/@kysera/infra/-/infra-0.10.8.tgz", { "dependencies": { "@kysera/core": "0.10.8" }, "peerDependencies": { "kysely": ">=0.29.0" } }, "sha512-M1ZTn4Qqp0UTxP7oBK13vn/Z8gTxjhMhyEawxSlx1VIZy4uU5uSfht4ZLFfMCeUj0I/Eqzcc0qT1NimRIVUd9Q=="],
 
-    "@kysera/migrations": ["@kysera/migrations@0.10.7", "https://registry.omnitron.dev/@kysera/migrations/-/migrations-0.10.7.tgz", { "dependencies": { "@kysera/core": "0.10.7" }, "peerDependencies": { "kysely": ">=0.29.0", "zod": "^4.3.6" } }, "sha512-uswNo34i/1LOM9ZDUe8ZHmlU/tv6EjIm0JYj9qVpdpzElflPdsP88V6XeVBRUmnNJPNm1vlkz5k20HoAy4o3DA=="],
+    "@kysera/migrations": ["@kysera/migrations@0.10.8", "https://registry.omnitron.dev/@kysera/migrations/-/migrations-0.10.8.tgz", { "dependencies": { "@kysera/core": "0.10.8" }, "peerDependencies": { "kysely": ">=0.29.0", "zod": "^4.3.6" } }, "sha512-ph/0pd7HgP/cLT0XEUvJzIOTFXgaEtrxcyLR2Q4C3mPAsTI/Q/U16Zzifkwu2Rxap7y0+UsIRKKP6uxkqBvt2Q=="],
 
-    "@kysera/repository": ["@kysera/repository@0.10.7", "https://registry.omnitron.dev/@kysera/repository/-/repository-0.10.7.tgz", { "dependencies": { "@kysera/core": "0.10.7", "@kysera/dal": "0.10.7", "@kysera/executor": "0.10.7" }, "peerDependencies": { "kysely": ">=0.29.0", "zod": "^4.3.6" }, "optionalPeers": ["zod"] }, "sha512-GeoUO9/lOgGYcjwqTM4Bz0qfmsCTm2/FiC4zkLph6KCLxK2L7Owt5PQyA4+IqGORYnJRdLmKTXhT7zVB7x3Wng=="],
+    "@kysera/repository": ["@kysera/repository@0.10.8", "https://registry.omnitron.dev/@kysera/repository/-/repository-0.10.8.tgz", { "dependencies": { "@kysera/core": "0.10.8", "@kysera/dal": "0.10.8", "@kysera/executor": "0.10.8" }, "peerDependencies": { "kysely": ">=0.29.0", "zod": "^4.3.6" }, "optionalPeers": ["zod"] }, "sha512-IxZ+ap3OeZ5Xc0/By2I2iUaGIBL33U8LuMngIyUxpOuqlWhNQXZ8+3PFmsTnB9RSXBccXu2GNgOt3ZZZ/SJHGQ=="],
 
-    "@kysera/rls": ["@kysera/rls@0.10.7", "https://registry.omnitron.dev/@kysera/rls/-/rls-0.10.7.tgz", { "dependencies": { "@kysera/core": "0.10.7" }, "peerDependencies": { "@kysera/executor": "0.10.7", "@kysera/repository": "0.10.7", "kysely": ">=0.29.0", "zod": "^4.3.6" }, "optionalPeers": ["@kysera/repository", "zod"] }, "sha512-39v4CgTlZCaL+yyubKCaHOguKFBA3P8pFEmHA1fbbWU3VLmAxus1/lwMG8yFknGfjCn306IqYBeR2yd6tFNgWg=="],
+    "@kysera/rls": ["@kysera/rls@0.10.8", "https://registry.omnitron.dev/@kysera/rls/-/rls-0.10.8.tgz", { "dependencies": { "@kysera/core": "0.10.8" }, "peerDependencies": { "@kysera/executor": "0.10.8", "@kysera/repository": "0.10.8", "kysely": ">=0.29.0", "zod": "^4.3.6" }, "optionalPeers": ["@kysera/repository", "zod"] }, "sha512-XGHEqgvJukXhuzvHP8vI2FBIT7UauK0lSJpkGo42kISjlU5TxhCpKpWy/vDTGt07jAlfcS3tPtxC8cM8eO1yZA=="],
 
-    "@kysera/soft-delete": ["@kysera/soft-delete@0.10.7", "https://registry.omnitron.dev/@kysera/soft-delete/-/soft-delete-0.10.7.tgz", { "dependencies": { "@kysera/core": "0.10.7" }, "peerDependencies": { "@kysera/executor": "0.10.7", "kysely": ">=0.29.0", "zod": "^4.3.6" }, "optionalPeers": ["zod"] }, "sha512-nuOTX27CcPaoMojGclpIQljNXj4bkocyIQFTM4g//1sSfljvxwgzCzuJF+Sw7gWxVn5cjm0sxcO6WkFJdAvmQQ=="],
+    "@kysera/soft-delete": ["@kysera/soft-delete@0.10.8", "https://registry.omnitron.dev/@kysera/soft-delete/-/soft-delete-0.10.8.tgz", { "dependencies": { "@kysera/core": "0.10.8" }, "peerDependencies": { "@kysera/executor": "0.10.8", "kysely": ">=0.29.0", "zod": "^4.3.6" }, "optionalPeers": ["zod"] }, "sha512-0lzJbN8qX/GBIqZS9jHJD2DkI/DAA9MDTQYbTdojhZTiZ/3kGHwnuRaAeUqeiGDaHaRJKzWbmcsh6kNwmicfrQ=="],
 
-    "@kysera/testing": ["@kysera/testing@0.10.7", "https://registry.omnitron.dev/@kysera/testing/-/testing-0.10.7.tgz", { "dependencies": { "@kysera/core": "0.10.7" }, "peerDependencies": { "@kysera/executor": "0.10.7", "better-sqlite3": ">=9.0.0", "kysely": ">=0.29.0" }, "optionalPeers": ["@kysera/executor", "better-sqlite3"] }, "sha512-b9/ubX6Vy92miMPACVAq/F77BrvPkUn9wUIZ970W9nUAfhS4M+rx79ZLJisJSOcsN8bux0YZvyK7ugdqCQmCPw=="],
+    "@kysera/testing": ["@kysera/testing@0.10.8", "https://registry.omnitron.dev/@kysera/testing/-/testing-0.10.8.tgz", { "dependencies": { "@kysera/core": "0.10.8" }, "peerDependencies": { "@kysera/executor": "0.10.8", "better-sqlite3": ">=9.0.0", "kysely": ">=0.29.0" }, "optionalPeers": ["@kysera/executor", "better-sqlite3"] }, "sha512-JK4hDevkxXEN1vo/BY3zsc9BgaGnfOu9gLIerkruSEdISwkUuJZvFC1hXEavBLG+VHvXiR0xyPIobu04S7wxHg=="],
 
-    "@kysera/timestamps": ["@kysera/timestamps@0.10.7", "https://registry.omnitron.dev/@kysera/timestamps/-/timestamps-0.10.7.tgz", { "dependencies": { "@kysera/core": "0.10.7" }, "peerDependencies": { "@kysera/executor": "0.10.7", "@kysera/repository": "0.10.7", "kysely": ">=0.29.0", "zod": "^4.3.6" }, "optionalPeers": ["@kysera/repository", "zod"] }, "sha512-dO/CO+WamgwPV+za7llkvHOrtdIJwDF19YpquC8SwkcuLxj30YrO05DHTzTRY08lZE3tPWwreepIgDMTnphS+Q=="],
+    "@kysera/timestamps": ["@kysera/timestamps@0.10.8", "https://registry.omnitron.dev/@kysera/timestamps/-/timestamps-0.10.8.tgz", { "dependencies": { "@kysera/core": "0.10.8" }, "peerDependencies": { "@kysera/executor": "0.10.8", "@kysera/repository": "0.10.8", "kysely": ">=0.29.0", "zod": "^4.3.6" }, "optionalPeers": ["@kysera/repository", "zod"] }, "sha512-qzvnyuxn1ITy1vK+uuLnvHNP1AxEl0XSrZhpOAd9ztAtl0C1ynmRJk1eKSLnVNK/PGDVat7JwVf1uNJRlnUKug=="],
 
     "@lezer/common": ["@lezer/common@1.5.4", "https://registry.omnitron.dev/@lezer/common/-/common-1.5.4.tgz", {}, "sha512-xt3Q4z64xM+xhg4M7NXqw1N//1O74bUFo5kz6fwMeC4qwxSuRdwkYSmjcqCEEKYkNw5e67f2hcNqBoNERAEU0w=="],
 
@@ -2207,17 +2207,17 @@
 
     "@vitest/utils": ["@vitest/utils@5.1.2", "https://registry.omnitron.dev/@vitest/utils/-/utils-5.1.2.tgz", { "dependencies": { "@vitest/pretty-format": "5.1.2", "convert-source-map": "^2.0.0", "tinyrainbow": "^3.2.0" } }, "sha512-SledZ6XVTrtJlEs3ecDbuFWddjmc4QFCs1biOOaLjZGn6EHRwZuTJxgRN8KjHEb6a79XRIEdH9BtbFFXVelQKQ=="],
 
-    "@xec-sh/cli": ["@xec-sh/cli@0.13.10", "https://registry.omnitron.dev/@xec-sh/cli/-/cli-0.13.10.tgz", { "dependencies": { "@xec-sh/core": "0.13.10", "@xec-sh/kit": "0.13.10", "@xec-sh/loader": "0.13.10", "@xec-sh/ops": "0.13.10", "commander": "15.1.0", "fs-extra": "11.4.1", "glob": "15.0.15", "js-yaml": "5.6.1", "yaml": "2.9.1", "zod": "4.6.7" }, "bin": { "xec": "bin/xec" } }, "sha512-7wWTZtI40CU+AefR24h3Zlm++Oo2fDjs5RfJu/6zxM9BckWK33VPkA2HY2gY8uBSRiVAyy+FTB7vjFUDik/SLA=="],
+    "@xec-sh/cli": ["@xec-sh/cli@0.13.11", "https://registry.omnitron.dev/@xec-sh/cli/-/cli-0.13.11.tgz", { "dependencies": { "@xec-sh/core": "0.13.11", "@xec-sh/kit": "0.13.11", "@xec-sh/loader": "0.13.11", "@xec-sh/ops": "0.13.11", "commander": "^15.1.0", "fs-extra": "^11.4.1", "glob": "15.0.20", "js-yaml": "^5.6.2", "yaml": "^2.9.1", "zod": "^4.6.7" }, "bin": { "xec": "bin/xec" } }, "sha512-rmSj3cs+hqLrS/tIEiAanW7X4WUGtT1hYRu4LVDi9RNP7CFGO7DsVlyfS5OhFZxRFNTFIFifzrVBwm4/T2iPOA=="],
 
-    "@xec-sh/core": ["@xec-sh/core@0.13.10", "https://registry.omnitron.dev/@xec-sh/core/-/core-0.13.10.tgz", { "dependencies": { "@xec-sh/ssh": "0.13.10" } }, "sha512-tbQ8ZdbTyeC1hgQ+gcnMtNrZ6O4c0j8tJ9NmXPEnzaQ6o6i9zTPv93xe41fLVFC3ce8rHbufPdMquQ74+HIXag=="],
+    "@xec-sh/core": ["@xec-sh/core@0.13.11", "https://registry.omnitron.dev/@xec-sh/core/-/core-0.13.11.tgz", { "dependencies": { "@xec-sh/ssh": "0.13.11" } }, "sha512-q76y63G9noYLvYz30a4eVAdI+UIkDESSP+z8sbq0xJxSACopHXMQXrf6G81+8V97Ixu64cvgZFGKWL8ZrpDIBg=="],
 
-    "@xec-sh/kit": ["@xec-sh/kit@0.13.10", "https://registry.omnitron.dev/@xec-sh/kit/-/kit-0.13.10.tgz", {}, "sha512-IkHknUupYgxTZTdR1sPpPtRJUgwcLexMiy/piF1EiQOruACmypmjw8MPAiMxQzhGRw0lJtcYAFwHGn2b8Tj3Dw=="],
+    "@xec-sh/kit": ["@xec-sh/kit@0.13.11", "https://registry.omnitron.dev/@xec-sh/kit/-/kit-0.13.11.tgz", {}, "sha512-KTPlToQ3QT05KpPkQ5LMKirIz6Wt44U848niyGgULAFp35+DxV9saOSUwht1nc836Sny3zNnP2yKce34EvUFfQ=="],
 
-    "@xec-sh/loader": ["@xec-sh/loader@0.13.10", "https://registry.omnitron.dev/@xec-sh/loader/-/loader-0.13.10.tgz", { "dependencies": { "@xec-sh/kit": "0.13.10", "esbuild": "0.28.2" } }, "sha512-VTRG8bQkp9L0GdknGtMBjU/yHRjsQrwD1dq7+8SgbnkrMIa3XzmwdmJFJlmR/WWMNl7WYNnlQfkxVandRmRdPQ=="],
+    "@xec-sh/loader": ["@xec-sh/loader@0.13.11", "https://registry.omnitron.dev/@xec-sh/loader/-/loader-0.13.11.tgz", { "dependencies": { "@xec-sh/kit": "0.13.11", "esbuild": "^0.28.2" } }, "sha512-JrN+N6q7nvl1acsZi36DmIb6H4fZgRsy4Z0kIwPiN6oHuaENcwVrxXB4fRj5zF1DtmLZskeMJuusC48wD2cNCA=="],
 
-    "@xec-sh/ops": ["@xec-sh/ops@0.13.10", "https://registry.omnitron.dev/@xec-sh/ops/-/ops-0.13.10.tgz", { "dependencies": { "@xec-sh/core": "0.13.10", "@xec-sh/kit": "0.13.10", "@xec-sh/loader": "0.13.10", "dotenv": "18.0.10", "fs-extra": "11.4.1", "glob": "15.0.15", "js-yaml": "5.6.1", "parse5": "8.1.1", "semver": "7.8.6", "yaml": "2.9.1", "zod": "4.6.7" } }, "sha512-95F/HUUSoPpGO7DvuLF03C9YofFESUXLHErzSS0fVJo7j9+07BUBFN54oEgy03/ytpgq7Ys9vVVAP1pUNRnH2w=="],
+    "@xec-sh/ops": ["@xec-sh/ops@0.13.11", "https://registry.omnitron.dev/@xec-sh/ops/-/ops-0.13.11.tgz", { "dependencies": { "@xec-sh/core": "0.13.11", "@xec-sh/kit": "0.13.11", "@xec-sh/loader": "0.13.11", "dotenv": "^18.0.10", "fs-extra": "^11.4.1", "glob": "15.0.20", "js-yaml": "^5.6.2", "parse5": "8.1.1", "semver": "^7.8.6", "yaml": "2.9.1", "zod": "^4.6.7" } }, "sha512-KsVNDjRgpXszBcVDXx0cMun+93R2TKL9Gsra50ZMs7802B0/fGMZG1/tKNlIyoxr1yyxBWtpER4u9wq5n5yNyQ=="],
 
-    "@xec-sh/ssh": ["@xec-sh/ssh@0.13.10", "https://registry.omnitron.dev/@xec-sh/ssh/-/ssh-0.13.10.tgz", {}, "sha512-muliPTBej/QiB+dPEyKYvCrykkIHuN1+FVKEZ2LM8nIYHkem5W8IM2/SIoB1TAlqmJNInnfNpEMRVnwe7cye0w=="],
+    "@xec-sh/ssh": ["@xec-sh/ssh@0.13.11", "https://registry.omnitron.dev/@xec-sh/ssh/-/ssh-0.13.11.tgz", {}, "sha512-v+wvLgUvTOSdbT4Unuo5QBgxA54NSWHKo3jns84YrvZFQeyuIZcW46wB/j29J3MWfkATNruSbZLyP+J/iJcigw=="],
 
     "@xterm/addon-fit": ["@xterm/addon-fit@0.11.0", "https://registry.omnitron.dev/@xterm/addon-fit/-/addon-fit-0.11.0.tgz", {}, "sha512-jYcgT6xtVYhnhgxh3QgYDnnNMYTcf8ElbxxFzX0IZo+vabQqSPAjC3c1wJrKB5E19VwQei89QCiZZP86DCPF7g=="],
 
@@ -2849,7 +2849,7 @@
 
     "js-tokens": ["js-tokens@10.0.3", "https://registry.omnitron.dev/js-tokens/-/js-tokens-10.0.3.tgz", {}, "sha512-hnxC4JqFGFv1VxK/R5b7j+0IrrwQlaGkMk/QDe6Ft3J58/5EPrsIMuvjwoxGwtemG98IKH0XtgE1nBOxfImggA=="],
 
-    "js-yaml": ["js-yaml@5.6.1", "https://registry.omnitron.dev/js-yaml/-/js-yaml-5.6.1.tgz", { "dependencies": { "argparse": "3.0.4" }, "bin": { "js-yaml": "bin/js-yaml.mjs" } }, "sha512-4JvNA7WykflevZVCbqF7eXF6rlAf6MJnjaHtglP4ZL5IILblKtqDvlrQPoGZ9UayRXn+C8SRMCMj7YV7YJlPrw=="],
+    "js-yaml": ["js-yaml@5.6.2", "https://registry.omnitron.dev/js-yaml/-/js-yaml-5.6.2.tgz", { "dependencies": { "argparse": "^3.0.3" }, "bin": { "js-yaml": "bin/js-yaml.mjs" } }, "sha512-sdRI1lX9CcF2TGbGBgpzy7A4+IBwOKVtasPmXuU/L/vrW2IJABgSUpsZu0+N1OoSSsIgarWLaFCR7VvqQv2/5w=="],
 
     "jsdom": ["jsdom@31.3.0", "https://registry.omnitron.dev/jsdom/-/jsdom-31.3.0.tgz", { "dependencies": { "@exodus/bytes": "^1.16.0", "bcp-47": "^3.0.1", "bcp-47-match": "^3.0.0", "character-entities": "^2.0.2", "data-urls": "^8.0.0", "decimal.js": "^10.6.0", "html-encoding-sniffer": "^7.0.0", "is-potential-custom-element-name": "^1.0.1", "lru-cache": "^11.6.0", "parse5": "^8.1.1", "parse5-parser-stream": "^8.1.1", "saxes": "^6.0.0", "tough-cookie": "^6.1.1", "undici": "^8.14.1", "w3c-xmlserializer": "^6.0.0", "webidl-conversions": "^8.0.1", "whatwg-mimetype": "^5.0.0", "whatwg-url": "^17.3.2", "xml-name-validator": "^5.0.0" }, "peerDependencies": { "@napi-rs/canvas": "^1.0.13" }, "optionalPeers": ["@napi-rs/canvas"] }, "sha512-hyf2HAV7ephSEDFJmJDEgNqPb303dTULcAgSJWnbNMzSd1Rcaj/CNZ6NUKnA3b59WvlMnq4jufTJ1x9TNY1fmQ=="],
 
@@ -3817,10 +3817,6 @@
 
     "@vitest/ui/fflate": ["fflate@0.8.3", "https://registry.omnitron.dev/fflate/-/fflate-0.8.3.tgz", {}, "sha512-tbZNuJrLwGUp3zshBtdy4W+ORxZuIh8a5ilyIEQDC5rY1f3U20JMry0Ll3WBzU58EZKsEuJFXhb5gwv8CsPvgA=="],
 
-    "@xec-sh/cli/glob": ["glob@15.0.15", "https://registry.omnitron.dev/glob/-/glob-15.0.15.tgz", { "dependencies": { "minimatch": "11.0.27", "path-scurry": "4.1.6" } }, "sha512-pCsvw1D5SH+xXpdQlJvTeWpC7KaiRK0B5odOKqhtRa5UgOOWlsfdT62vjwNqALiNhRpsy9EY9WhlkTmdtE2lZg=="],
-
-    "@xec-sh/ops/glob": ["glob@15.0.15", "https://registry.omnitron.dev/glob/-/glob-15.0.15.tgz", { "dependencies": { "minimatch": "11.0.27", "path-scurry": "4.1.6" } }, "sha512-pCsvw1D5SH+xXpdQlJvTeWpC7KaiRK0B5odOKqhtRa5UgOOWlsfdT62vjwNqALiNhRpsy9EY9WhlkTmdtE2lZg=="],
-
     "@xyflow/react/zustand": ["zustand@5.1.0", "https://registry.omnitron.dev/zustand/-/zustand-5.1.0.tgz", { "peerDependencies": { "@types/react": "19.3.3", "immer": ">=9.0.6", "react": "19.3.1", "use-sync-external-store": ">=1.2.0" }, "optionalPeers": ["@types/react", "immer", "react", "use-sync-external-store"] }, "sha512-ciJZlP48M1PTQbVQq81CGVFxHTLpZNrFjKqwjtCU34AWuXTZT/jrF3p9+fI84Cf1eSCMLapxqBy/SNTfwOBuqA=="],
 
     "acorn-walk/acorn": ["acorn@8.19.0", "https://registry.omnitron.dev/acorn/-/acorn-8.19.0.tgz", { "bin": { "acorn": "bin/acorn" } }, "sha512-oJlA3XiRm7Cyk6qFD2Jn8ak9B7jSy0qy00ADO3+8dpT0LSjFihQYv4C02LFCSYJV3Q37xYwwRy5m+IpIiUzqWw=="],
@@ -3957,14 +3953,6 @@
 
     "@vitest/runner/@vitest/utils/@vitest/pretty-format": ["@vitest/pretty-format@4.1.11", "https://registry.omnitron.dev/@vitest/pretty-format/-/pretty-format-4.1.11.tgz", { "dependencies": { "tinyrainbow": "3.2.0" } }, "sha512-yiZzPbGTS9Sr/JpFl8zHrcIkAofNbFV6k21vIgQN/cY/oxZeXhJv5sc/MBJ5jFKWmWs+oJHw0UXLZjmf931+Vw=="],
 
-    "@xec-sh/cli/glob/minimatch": ["minimatch@11.0.27", "https://registry.omnitron.dev/minimatch/-/minimatch-11.0.27.tgz", { "dependencies": { "@isaacs/nonrecursive-glob-match": "1.1.13", "brace-expansion": "5.1.6" } }, "sha512-HQaSFmoT5Cy7s1cXEk2XeYHHywac41rzs7TKboATQgUyaXmgEt+V+MEBknUdMkDTSaEdjUm4UPmOCrWUafR9/Q=="],
-
-    "@xec-sh/cli/glob/path-scurry": ["path-scurry@4.1.6", "https://registry.omnitron.dev/path-scurry/-/path-scurry-4.1.6.tgz", {}, "sha512-s/ShmLvkGuw2IJ86bTLN+/CdttmMGWtmRjpgeaWCgisossA+iAxvIGuwaQvmTjNap7GXDgoN6Dan+X9G7z8I1g=="],
-
-    "@xec-sh/ops/glob/minimatch": ["minimatch@11.0.27", "https://registry.omnitron.dev/minimatch/-/minimatch-11.0.27.tgz", { "dependencies": { "@isaacs/nonrecursive-glob-match": "1.1.13", "brace-expansion": "5.1.6" } }, "sha512-HQaSFmoT5Cy7s1cXEk2XeYHHywac41rzs7TKboATQgUyaXmgEt+V+MEBknUdMkDTSaEdjUm4UPmOCrWUafR9/Q=="],
-
-    "@xec-sh/ops/glob/path-scurry": ["path-scurry@4.1.6", "https://registry.omnitron.dev/path-scurry/-/path-scurry-4.1.6.tgz", {}, "sha512-s/ShmLvkGuw2IJ86bTLN+/CdttmMGWtmRjpgeaWCgisossA+iAxvIGuwaQvmTjNap7GXDgoN6Dan+X9G7z8I1g=="],
-
     "bun-types/@types/node/undici-types": ["undici-types@8.9.0", "https://registry.omnitron.dev/undici-types/-/undici-types-8.9.0.tgz", {}, "sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg=="],
 
     "cytoscape-fcose/cose-base/layout-base": ["layout-base@2.0.1", "https://registry.omnitron.dev/layout-base/-/layout-base-2.0.1.tgz", {}, "sha512-dp3s92+uNI1hWIpPGH3jK2kxE2lMjdXdr+DH8ynZHpd6PUlH6x6cbuXnoMmiNumznqaNO31xu9e79F0uuZ0JFg=="],
@@ -3990,9 +3978,5 @@
     "split-string/extend-shallow/is-extendable": ["is-extendable@1.0.1", "https://registry.omnitron.dev/is-extendable/-/is-extendable-1.0.1.tgz", { "dependencies": { "is-plain-object": "2.0.4" } }, "sha512-arnXMxT1hhoKo9k1LZdmlNyJdDDfy2v0fXjFlmok4+i8ul/6WlbVge9bhM74OpNPQPMGUToDtz+KXa1PneJxOA=="],
 
     "through2/readable-stream/string_decoder": ["string_decoder@0.10.31", "https://registry.omnitron.dev/string_decoder/-/string_decoder-0.10.31.tgz", {}, "sha512-ev2QzSzWPYmy9GuqfIVildA4OdcGLeFZQrq5ys6RtiuF+RQQiZWr8TZNyAcuVXyQRYfEO+MsoB/1BuQVhOJuoQ=="],
-
-    "@xec-sh/cli/glob/minimatch/@isaacs/nonrecursive-glob-match": ["@isaacs/nonrecursive-glob-match@1.1.13", "https://registry.omnitron.dev/@isaacs/nonrecursive-glob-match/-/nonrecursive-glob-match-1.1.13.tgz", {}, "sha512-ap2HdFYRGVOtvlEWco4U6rroKG8eFIjVCZPggbCBzctGQ/b/U6AFpfYiQazEkpo7aHxf6e7rJjjuRttbcgCylQ=="],
-
-    "@xec-sh/ops/glob/minimatch/@isaacs/nonrecursive-glob-match": ["@isaacs/nonrecursive-glob-match@1.1.13", "https://registry.omnitron.dev/@isaacs/nonrecursive-glob-match/-/nonrecursive-glob-match-1.1.13.tgz", {}, "sha512-ap2HdFYRGVOtvlEWco4U6rroKG8eFIjVCZPggbCBzctGQ/b/U6AFpfYiQazEkpo7aHxf6e7rJjjuRttbcgCylQ=="],
   }
 }

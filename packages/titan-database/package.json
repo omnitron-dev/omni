@@ -67,21 +67,21 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@kysera/audit": "^0.10.7",
-    "@kysera/core": "^0.10.7",
-    "@kysera/dialects": "^0.10.7",
-    "@kysera/executor": "^0.10.7",
-    "@kysera/infra": "^0.10.7",
-    "@kysera/migrations": "^0.10.7",
-    "@kysera/repository": "^0.10.7",
-    "@kysera/rls": "^0.10.7",
-    "@kysera/soft-delete": "^0.10.7",
-    "@kysera/timestamps": "^0.10.7",
+    "@kysera/audit": "^0.10.8",
+    "@kysera/core": "^0.10.8",
+    "@kysera/dialects": "^0.10.8",
+    "@kysera/executor": "^0.10.8",
+    "@kysera/infra": "^0.10.8",
+    "@kysera/migrations": "^0.10.8",
+    "@kysera/repository": "^0.10.8",
+    "@kysera/rls": "^0.10.8",
+    "@kysera/soft-delete": "^0.10.8",
+    "@kysera/timestamps": "^0.10.8",
     "@omnitron-dev/eventemitter": "workspace:*",
     "@types/better-sqlite3": "^9.6.0",
     "kysely": "^0.29.10",
     "zod": "^4.6.7",
-    "@kysera/dal": "^0.10.7"
+    "@kysera/dal": "^0.10.8"
   },
   "peerDependencies": {
     "@omnitron-dev/titan": "workspace:*",

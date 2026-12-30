@@ -77,7 +77,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@kysera/testing": "^0.10.7",
+    "@kysera/testing": "^0.10.8",
     "@types/node": "^26.6.12",
     "kysely": "^0.29.10",
     "zod": "^4.6.7"

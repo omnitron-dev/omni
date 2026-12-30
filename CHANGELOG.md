@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Prism tables support labelled, collapsible row groups. The Console overview groups processes by their registered project, with issue counts, online totals and a separate section for unassigned processes. Switch to List to compare all applications by resource use.
 - The Linux host client runs the selected CLI under the service account from an administrative login.
-
+- Settings and Backups support direct tab links, browser history and permission changes.
 - Prism exports `EmptyConfig` and `DashboardBlockLabels` from `@omnitron-dev/prism/blocks`.
 - `omnitron backend select --check` lists applications that need a new delivery or a receipt inspection before a user service changes owners.
 - Xec can qualify a direct Linux system update on Node 22.23.4 or 24.10.0 using two consecutive native build receipts for the same Node version.
@@ -21,7 +21,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Console navigation keeps the current workspace and filter when returning from an application. Page headings, mobile focus and missing routes follow the same conventions across sections.
 - Settings loads sessions on demand. Metrics and Dashboard Builder share a history reader, and changing the time range no longer refetches inventory, log counts and storage status.
 - Omnitron uses published Xec 0.13.11 and Kysera 0.10.8. The independently verified Linux file operator retains its own version pin.
-
 - Fleet reuses verified deliveries, records the staging request at dispatch under the controller lock and resumes reviewed service changes from the saved plan. CI prepares the receiver inventory once. Xec and Fleet check the same recipient review.
 - A verified owner can reuse a sealed application installation without repeating SSH checks. After a keep stop and owner replacement, an explicit preserve review can restart the selected release.
 - Omnitron samples application processes once per polling cycle. Overlapping polls no longer launch duplicate samplers. The metrics registry reports the exact values committed by replication.
@@ -32,7 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A stopped registry SDK replacement verifies an independent rollback snapshot and the previous launch record before replacing the consumer. Existing receipts keep their original identity checks.
 - Project status only polls the selected scope. Returning to the application list restores the original row, filters and collapsed project sections.
-
+- Project registration reviews explain which files and resources remain, and why removal is blocked. Command hints stay within narrow screens.
+- Remote status reports bounded failure categories for mesh and direct connections. Direct health requests can now wait for the aggregate application checks.
 - Supervised updates support systemd 249 and pass command arguments literally. If the execution owner is temporarily busy, the updater rechecks its status before stopping services. A changed owner or active operation still blocks the update.
 - A checkout stack can finish stopping after its routes have been withdrawn. Omnitron checks the serving gateway, the old listener and domain ownership before cleanup. Automatic startup refuses a conflicting route.
 - Fleet rejects reused preparations and mismatched replacement operators. Recovery preserves the original refusal and reports the rollback stage when an observation fails.

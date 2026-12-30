@@ -61,6 +61,10 @@ describe('parseSchedule — cron', () => {
 });
 
 describe('parseSchedule — presets and intervals', () => {
+  it.each(['constructor', '__proto__'])('rejects inherited properties as intervals: %s', spec => {
+    expect(() => parseSchedule(spec)).toThrow(ScheduleParseError);
+  });
+
   it('keeps the word forms existing schedules are stored as', () => {
     expect(parseSchedule('hourly')).toMatchObject({ kind: 'interval', intervalMs: 3_600_000 });
     expect(parseSchedule('daily')).toMatchObject({ kind: 'interval', intervalMs: 86_400_000 });

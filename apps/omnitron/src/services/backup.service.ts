@@ -29,6 +29,7 @@ import { assertReviewedBackupCompletion } from '../shared/backup-admission.js';
 import type { ExecutionResourceObservation } from '@xec-sh/core';
 import type { BackupTransferFailure, PipelineOptions } from './backup-pipeline.js';
 import { getEnv } from '../shared/env-config.js';
+import { databaseFreshness, type BackupIndexEntry } from './backup-freshness.js';
 import { resolveOmnitronPgConfig } from '../database/connection.js';
 import { ensurePrivateDir, sealFile, sealDirContents } from '../shared/private-files.js';
 import { dumpToFile, publishBackupSnapshot, restoreFromFile, formatBackupSize, formatUtc, resolveBackupId, resolveBackupTimeout } from './backup-pipeline.js';
@@ -1207,32 +1208,39 @@ export class BackupService {
     } catch (error) { admission = { status: 'unconfirmed', reason: reasonOf(error) }; }
     const specs = await this.listSchedules();
     const passes = this.lastPasses();
+    const { stacks, inventoryIncomplete } = this.surveyStacks();
+    const index = Object.keys(specs).length || stacks.some(stack => stack.databases.length) ? this.backupIndex() : [];
+    const plans = new Map<string, SchedulePlan | null>();
     const schedules: BackupScheduleStatus[] = Object.entries(specs).map(([target, spec]) => {
       let schedule: string | null = null;
       let error: string | undefined;
+      const armed = this.schedules.has(target);
       try {
-        schedule = describeSchedule(parseSchedule(spec));
+        const plan = parseSchedule(spec);
+        schedule = describeSchedule(plan);
+        plans.set(target, armed ? plan : null);
       } catch (err) {
+        plans.set(target, null);
         error = (err as Error).message;
       }
-      const last = this.lastBackupOf(target);
+      const last = this.lastBackupOf(target, index);
       return {
         target,
         spec,
         schedule,
         ...(error ? { error } : {}),
-        armed: this.schedules.has(target),
+        armed,
         lastPass: passes[target] ?? null,
         lastBackupAt: last === null ? null : new Date(last).toISOString(),
         nextRunAt: this.schedules.get(target)?.nextRunAt ?? null,
       };
     });
-    const { stacks } = this.surveyStacks();
     for (const stack of stacks) {
       const excluded = stack.databases.filter(db => this.excludesScheduledDatabase(`${stack.project}/${stack.stack}/${db}`));
       if (excluded.length) stack.excludedFromSchedules = excluded;
     }
     return { databaseTimeoutMs: this.databaseTimeoutMs, scheduledDatabaseExclusions: [...this.scheduledDatabaseExclusions],
+      databaseFreshness: databaseFreshness(stacks, inventoryIncomplete, plans, index, Date.now()),
       ...(admission && { admission }), schedules, stacks };
   }
 
@@ -1587,18 +1595,24 @@ export class BackupService {
     return turn;
   }
 
+  /** One snapshot per status response, independent of the number of schedules. */
+  private backupIndex(): BackupIndexEntry[] | null {
+    try {
+      return this.store.selectBackupsSync().map(row => ({
+        app: row.app, bytes: row.size_bytes, at: Date.parse(row.created_at), meta: metadataOf(row.metadata) ?? {},
+      }));
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * When `target` last produced a backup, by the index — the newest row among
    * the artefacts that target writes: `full` → the ones only it produces;
    * `all` → any stack database; a database → that database. Null when none.
    */
-  private lastBackupOf(target: string): number | null {
-    let rows: ReturnType<DaemonStateStore['selectBackupsSync']>;
-    try {
-      rows = this.store.selectBackupsSync();
-    } catch {
-      return null;
-    }
+  private lastBackupOf(target: string, rows = this.backupIndex()): number | null {
+    if (!rows) return null;
     const fullOnly = new Set<string>(FULL_BACKUP_ARTEFACTS);
     // `<project>/<stack>/<db>` counts that stack's rows, and rows from before
     // the stack was recorded; a bare name counts every row of that name.
@@ -1607,7 +1621,7 @@ export class BackupService {
     const stackOf = parts.length === 3 ? { project: parts[0], stack: parts[1] } : null;
     let newest: number | null = null;
     for (const row of rows) {
-      const meta = metadataOf(row.metadata);
+      const { meta, at } = row;
       const counts =
         target === 'full' ? fullOnly.has(row.app)
         : target === 'all'
@@ -1617,7 +1631,6 @@ export class BackupService {
         : row.app === name &&
           (!stackOf || !meta.project || (meta.project === stackOf.project && meta.stack === stackOf.stack));
       if (!counts) continue;
-      const at = Date.parse(row.created_at);
       if (Number.isFinite(at) && (newest === null || at > newest)) newest = at;
     }
     return newest;
@@ -1932,16 +1945,17 @@ export class BackupService {
    * printed «Found 380 backup(s)» and `backup schedules` «all hourly».
    * Remote stacks are still not dumped from here; they are now named.
    */
-  private surveyStacks(): { databases: StackDbResolution[]; stacks: BackupStackCoverage[] } {
+  private surveyStacks(): { databases: StackDbResolution[]; stacks: BackupStackCoverage[]; inventoryIncomplete: boolean } {
     const databases: StackDbResolution[] = [];
     const stacks: BackupStackCoverage[] = [];
     const projects = this.projects;
-    if (!projects) return { databases, stacks };
+    if (!projects) return { databases, stacks, inventoryIncomplete: true };
+    let inventoryIncomplete = false;
     try {
       const infraManager = projects.getInfraManager();
       for (const p of projects.listProjectRegistrations()) {
         let running: string[] = [];
-        try { running = projects.getRunningStacks(p.name); } catch { continue; }
+        try { running = projects.getRunningStacks(p.name); } catch { inventoryIncomplete = true; continue; }
         running = [...new Set([...running, ...this.resourceInstances().filter(item => item.project === p.name).map(item => item.stack)])];
         for (const stack of running) {
           const infra = infraManager.getInstance(p.name, stack);
@@ -1975,9 +1989,10 @@ export class BackupService {
         }
       }
     } catch (err) {
+      inventoryIncomplete = true;
       this.logger.warn({ err: (err as Error).message }, 'Failed to resolve stack DB topology for backup');
     }
-    return { databases, stacks };
+    return { databases, stacks, inventoryIncomplete };
   }
 
   /** Why a running stack's databases cannot be reached from this host. */

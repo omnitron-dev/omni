@@ -111,8 +111,25 @@ export interface BackupScheduleStatus {
   nextRunAt: string | null;
 }
 
+/** Completion times recorded for stack PostgreSQL databases. This does not
+ * attest that archive files still exist, are readable or can be restored. */
+export interface BackupDatabaseFreshness {
+  source: 'postgres-index';
+  checkedAt: string;
+  inventoryIncomplete: boolean;
+  unreachableStacks: number;
+  /** The six counters below partition the locally inventoried databases. */
+  withinSchedule: number;
+  overdue: number;
+  missing: number;
+  unscheduled: number;
+  excluded: number;
+  unconfirmed: number;
+}
+
 /** Everything `backup schedules` and `backup list` need beyond the index rows. */
 export interface BackupStatus {
+  databaseFreshness?: BackupDatabaseFreshness;
   /** Effective deadline for each PostgreSQL dump or restore, in milliseconds. */
   databaseTimeoutMs: number;
   /** Exact host schedule exclusions, including targets that are currently offline. */

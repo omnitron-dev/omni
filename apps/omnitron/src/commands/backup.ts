@@ -291,7 +291,7 @@ export async function backupListCommand(): Promise<void> {
         log.warn(`Last '${s.target}' pass: ${describePass(s.lastPass)}`);
       }
     }
-    reportCoverage(status.stacks);
+    reportCoverage(status);
   } catch (err) {
     emitError(err);
     process.exitCode = 1;
@@ -315,7 +315,16 @@ function qualifiedName(r: any, name: string): string {
  * covered» on the master, while the test stack's databases — on another
  * machine — were in none of them.
  */
-function reportCoverage(stacks: any[] | undefined): void {
+function reportCoverage({ stacks, databaseFreshness: freshness }: BackupStatus): void {
+  if (freshness) {
+    const message = `PostgreSQL backup index at ${formatUtc(freshness.checkedAt)} (archive files not verified) — ` +
+      `${freshness.withinSchedule} within schedule, ${freshness.overdue} overdue, ${freshness.missing} missing, ` +
+      `${freshness.unscheduled} unscheduled, ${freshness.excluded} excluded, ${freshness.unconfirmed} unconfirmed, ` +
+      `${freshness.unreachableStacks} unreachable stacks` + (freshness.inventoryIncomplete ? ', inventory incomplete' : '');
+    if (freshness.inventoryIncomplete || freshness.unreachableStacks || freshness.overdue || freshness.missing ||
+      freshness.unscheduled || freshness.unconfirmed) log.warn(message);
+    else log.info(message);
+  }
   const list = stacks ?? [];
   if (list.length === 0) return;
   log.info('\nRunning stacks:');
@@ -323,11 +332,11 @@ function reportCoverage(stacks: any[] | undefined): void {
     const name = `${s.project}/${s.stack}`;
     if (s.notBackedUp) log.warn(`  ${name}: not backed up — ${s.notBackedUp}`);
     else if (s.excludedFromSchedules?.length) {
-      const included = s.databases.filter((db: string) => !s.excludedFromSchedules.includes(db));
+      const included = s.databases.filter(db => !s.excludedFromSchedules?.includes(db));
       if (included.length) log.info(`  ${name}: eligible for scheduled backup — ${included.join(', ')}`);
       log.info(`  ${name}: manual backup only — ${s.excludedFromSchedules.join(', ')}`);
     }
-    else if (s.databases?.length) log.info(`  ${name}: backed up — ${s.databases.join(', ')}`);
+    else if (s.databases?.length) log.info(`  ${name}: eligible for scheduled backup — ${s.databases.join(', ')}`);
     else log.info(`  ${name}: no databases`);
   }
 }
@@ -408,7 +417,7 @@ export async function backupSchedulesCommand(): Promise<void> {
     const schedules: any[] = status.schedules ?? [];
     if (schedules.length === 0) {
       log.info('No backup schedules configured');
-      reportCoverage(status.stacks);
+      reportCoverage(status);
       return;
     }
     // "all hourly" said what was configured, and nothing about whether it
@@ -432,7 +441,7 @@ export async function backupSchedulesCommand(): Promise<void> {
         log.info(`      next run   ${formatUtc(s.nextRunAt)} (in ${formatAge(Date.parse(s.nextRunAt) - Date.now())})`);
       }
     }
-    reportCoverage(status.stacks);
+    reportCoverage(status);
   } catch (err) {
     emitError(err);
     process.exitCode = 1;

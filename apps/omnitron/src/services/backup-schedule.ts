@@ -68,7 +68,8 @@ export function parseSchedule(spec: string): SchedulePlan {
   const trimmed = String(spec ?? '').trim();
   if (!trimmed) throw new ScheduleParseError(spec, 'it is empty');
 
-  const preset = PRESETS[trimmed.toLowerCase()];
+  const word = trimmed.toLowerCase();
+  const preset = Object.hasOwn(PRESETS, word) ? PRESETS[word] : undefined;
   if (preset !== undefined) return { kind: 'interval', intervalMs: preset, spec: trimmed };
 
   if (isBareInteger(trimmed)) {

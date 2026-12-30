@@ -230,7 +230,7 @@ type AdmittedRelease = LoadedRelease & {
     prepared?: PreparedApplications;
     provisioning?: PlacementProvisionIntent | undefined };
 };
-type StartInfrastructure = { mode: 'reconcile' | 'preserve'; review: string | undefined; explicitReconcile: boolean;
+type StartInfrastructure = { mode: 'reconcile' | 'preserve'; review: string | undefined; explicitReconcile: boolean; explicitPreserve?: true;
   cold?: ColdStartPermit; retained?: RuntimeRestartStack; deploymentReview?: string };
 
 class LocalReleaseStopRequired extends Error {}
@@ -2742,7 +2742,12 @@ export class ProjectService extends EventEmitter {
         const material = preservedLaunchMaterial({ project, stack: stackName, registeredAt: registration.registeredAt, path: registration.path,
           definition: stack, entries: retained?.entries ?? entries, declarations: [...definitions], environment },
         release?.manifestSha256 ?? null, remote?.receipt.digest, entries);
+        // A standalone keep-stop can outlive an owner rotation. A review from
+        // before that stop or for the previous application runtime cannot resume it.
+        const kept = remote && this.keptReleaseStop({ project, stack: stackName }, remote.receipt.digest);
+        if (kept && remote) await this.verifyKeptRelease(kept, report, remote.admitted);
         report.digest = stackDefinitionFingerprint([...material,
+          ...(kept ? [['stopped-release/v1', kept, remote?.admitted.ownerFingerprint]] : []),
           report.targets.map(target => [target.node, target.applicationOnly ? 'application-only' : target.infrastructure!.digest]),
         ]);
         if (context.prior && report.targets.length === 1 && report.targets[0]?.node === 'local' && report.targets[0].infrastructure?.digest)
@@ -2803,6 +2808,7 @@ export class ProjectService extends EventEmitter {
     const retained = cold ? (await this.retainedRestartConfiguration())?.stacks.find(value => value.project === projectName && value.stack === stackName) : undefined;
     if (cold && batch?.configuration && !retained) throw Error('Stack has no retained restart configuration');
     const infrastructure: StartInfrastructure = { mode, review: review ?? undefined, explicitReconcile: opts?.infrastructure === 'reconcile',
+      ...(opts?.infrastructure === 'preserve' && opts.review && { explicitPreserve: true as const }),
       ...(deployment && { deploymentReview: deployment }), ...(cold && { cold }), ...(retained && { retained }) };
     const automatic = opts?.source === 'boot' || opts?.source === 'auto-resume';
     const selection = JSON.stringify([opts?.release, opts?.workingTree === true, opts?.reinstall === true, infrastructure, automatic]);
@@ -2939,8 +2945,12 @@ export class ProjectService extends EventEmitter {
     if (retained && (infrastructure?.mode !== 'preserve' || infrastructure.review !== retained.forward ||
         infrastructure.deploymentReview !== route?.sourceStop.deploymentReview || bound?.admitted.ownerFingerprint !== retained.owner))
       throw Error('The preserved placement requires its exact deployment, owner and start review');
+    const scope = { project: projectName, stack: stackName };
+    const kept = route?.selected && bound && source === 'operator' && infrastructure?.explicitPreserve &&
+      !allowDirty && !reinstall && !workingTree && !infrastructure.cold && !infrastructure.deploymentReview &&
+      releaseId === route.selected.release ? this.keptReleaseStop(scope, bound.receipt.digest) : undefined;
     if (route?.selected && route.from.nodeId === route.selected.nodeId)
-      await this.checkReceiverStart({ project: projectName, stack: stackName }, route, undefined, !!retained);
+      await this.checkReceiverStart(scope, route, kept?.ack.execution, kept ? 'stopped-release' : !!retained);
 
     let preservation: StackStartReview | undefined;
     if (infrastructure?.mode === 'reconcile' && !infrastructure.explicitReconcile && this.infrastructurePolicy(projectName, stackName, stackConfig))
@@ -3006,6 +3016,10 @@ export class ProjectService extends EventEmitter {
             throw Error('Active release placement changed before deployment');
           if (bound) {
             const verified = await this.preparedRemoteRelease(projectName, stackName, requested, bound.receipt.digest);
+            if (kept && (!isDeepStrictEqual(this.keptReleaseStop(scope, bound.receipt.digest), kept) ||
+                verified.admitted.ownerFingerprint !== bound.admitted.ownerFingerprint))
+              throw Error('The execution owner or application stop changed after review');
+            if (kept) await this.checkReceiverStart(scope, route, kept.ack.execution, 'stopped-release');
             if (retained && verified.admitted.ownerFingerprint !== retained.owner)
               throw Error('The execution owner changed during preserved deployment');
             if (!isDeepStrictEqual(readPrepared(), prepared)) throw Error('Prepared installations changed before deployment');
@@ -3614,10 +3628,15 @@ export class ProjectService extends EventEmitter {
                   (receipt.authority?.epoch !== target.permit.epoch || receipt.authority.nodeId !== target.plan.audience!.nodeId ||
                    receipt.authority.clusterId !== target.plan.audience!.clusterId))) throw new Error('Invalid node stop acknowledgement');
             item.outcome = 'stopped'; item.operationId = receipt.operationId; item.observedAt = receipt.observedAt;
-            if (keepInfrastructure && deployment) {
+            if (keepInfrastructure) {
               const inventory = provisionedInventory(target.plan.containers);
-              if (!inventory) throw Error('Missing original container inventory for preserved deployment');
-              item.retainedInventory = inventory;
+              if (!inventory && deployment) throw Error('Missing original container inventory for preserved deployment');
+              // An owner restart can discard stopped handles. Only carry forward a
+              // complete membership attested by the plan, receipt and active release.
+              const apps = targets.placement?.confirmation?.apps.map(app => app.handle).sort();
+              if (inventory && (deployment || (apps?.length && target.plan.execution?.phase === 'running' &&
+                  isDeepStrictEqual(target.plan.execution.apps.map(app => app.name).sort(), apps) &&
+                  isDeepStrictEqual(receipt.applications?.stopped.slice().sort(), apps)))) item.retainedInventory = inventory;
             }
             if (target.plan.execution && receipt.applications?.operationId === receipt.operationId &&
                 receipt.applications.project === target.plan.execution.project && receipt.applications.stack === target.plan.execution.stack &&
@@ -4293,9 +4312,51 @@ export class ProjectService extends EventEmitter {
     return { nodeId, registeredAt: target.registeredAt };
   }
 
+  /** Only an ordinary, completed stop of this already active placement can
+   * authorize a same-release restart. Deployment and HA stops have separate owners. */
+  private keptReleaseStop(scope: StackExecutionScope, prepared: string) {
+    if (this.clusterStop) return;
+    const stop = this.daemonStateStore.kvGetSync<StackStopProgress>('stack:' + stackExecutionKey(scope) + ':last-stop', { strict: true });
+    if (!stop?.id || stop.phase !== 'stopped' || !stop.intentCommitted || !stop.keepInfrastructure || stop.supersededAt ||
+        stop.deploymentReview || stop.returnedFrom || !stop.completedAt || stop.nodes.length !== 1) return;
+    const { placement, nodes } = new StackTargets(this.daemonStateStore).inspect(scope);
+    const selected = placement?.selected, node = nodes[0], ack = stop.nodes[0];
+    if (!placement?.activated || !placement.confirmation || placement.handoff || !selected || selected.prepared !== prepared ||
+        placement.from.nodeId !== selected.nodeId || placement.sourceStop.id === stop.id ||
+        nodes.length !== 1 || !node?.applications || node.nodeId !== selected.nodeId || node.host !== selected.host || node.port !== selected.port ||
+        ack?.outcome !== 'stopped' || !ack.operationId || !ack.observedAt || ack.authority || ack.nodeId !== selected.nodeId || !ack.retainedInventory ||
+        ack.node !== stackNodeKey(selected.host, selected.port) || !/^[a-f0-9]{64}$/.test(ack.definition ?? '') ||
+        ack.execution?.project !== scope.project || ack.execution.stack !== 'deployed' ||
+        !Number.isSafeInteger(ack.execution.revision) || ack.execution.revision < 1) return;
+    return { stopId: stop.id, placement: placement.receipt.digest, selected, ack, apps: placement.confirmation.apps.map(app => app.handle).sort() };
+  }
+
+  private async verifyKeptRelease(kept: NonNullable<ReturnType<ProjectService['keptReleaseStop']>>,
+    review: StackStartReview, release: AdmittedRelease): Promise<void> {
+    const { selected, ack, apps } = kept, scope = { project: review.project, stack: review.stack };
+    const target = review.targets[0], native = target?.infrastructure;
+    if (review.targets.length !== 1 || target?.node !== ack.node || !native || !isDeepStrictEqual(native.scope, scope) ||
+        !Array.isArray(native.checks) || native.checks.some(check => check.state !== 'pass') ||
+        provisionedInventory(native.containers) !== ack.retainedInventory || release.manifestSha256 !== selected.manifestSha256 ||
+        !/^[a-f0-9]{64}$/.test(release.ownerFingerprint ?? '') || !apps.length ||
+        !isDeepStrictEqual(release.files.map(file => ProjectService.handleKey(scope.project, 'deployed', file.app)).sort(), apps))
+      throw Error('The preserved release does not match the stopped recipient or its reviewed infrastructure');
+
+    const request = { ...scope, applications: true, keepInfrastructure: true };
+    const observed = await this.callStackTarget(scope, selected, 'OmnitronProject', 'inspectNodeStackStop', request) as NodeStackStopInventory;
+    this.validateStopInventory(request, observed);
+    const current = stackStopReview(scope, [{ node: ack.node, inventory: observed }], true).targets[0];
+    if (observed.provisioned || current?.definitionSha256 !== ack.definition || current?.inventorySha256 !== ack.retainedInventory ||
+        !isDeepStrictEqual(current?.runtime, { ...ack.execution, phase: 'stopped' }) ||
+        (current?.applications?.length && !isDeepStrictEqual(current.applications.slice().sort(), apps)) ||
+        !isDeepStrictEqual(this.keptReleaseStop(scope, selected.prepared), kept))
+      throw Error('The stopped application allocation or retained containers changed before restart');
+  }
+
   /** Verify a returning receiver before publishing files, reconciling containers or running migrations. */
   private async checkReceiverStart(scope: StackExecutionScope, placement: RemotePlacement,
-    runtime: StackExecutionScope | undefined = placement.sourceStop.nodes[0]?.execution, retainedStop: boolean | 'running-preserved' = false): Promise<void> {
+    runtime: StackExecutionScope | undefined = placement.sourceStop.nodes[0]?.execution,
+    retainedStop: boolean | 'running-preserved' | 'stopped-release' = false): Promise<void> {
     let reason: keyof typeof stackStartRefusals;
     const request = runtime && { project: runtime.project, stack: runtime.stack };
     try {
@@ -4307,8 +4368,9 @@ export class ProjectService extends EventEmitter {
       if (policy.mode !== 'preserve' || typeof policy.refreshDeclarations !== 'boolean' ||
           ![policy.saved, policy.current].every(value => value === null || (typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)))) throw Error();
       reason = 'infrastructure-review-required';
-      if (retainedStop === true && policy.saved === null && policy.current === null && !policy.refreshDeclarations) return;
-      if (policy.saved !== null) {
+      if ((retainedStop === true || retainedStop === 'stopped-release') &&
+          policy.saved === null && policy.current === null && !policy.refreshDeclarations) return;
+      if (policy.saved !== null && retainedStop !== 'stopped-release') {
         if (policy.current === policy.saved && !policy.refreshDeclarations) return;
         reason = policy.refreshDeclarations ? 'declarations-refresh-required' : 'infrastructure-review-changed';
       }

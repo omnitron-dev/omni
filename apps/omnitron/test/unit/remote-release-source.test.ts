@@ -939,7 +939,8 @@ describe('prepared source of one registered remote release', () => {
     const directGateway = registrationMode === 'retained-installation' || gatewayLua;
     let managementIdentity = f.recipient().managementIdentity;
     const partial = registrationMode === 'retained-partial';
-    const retainedDeployment = registrationMode === 'retained' || partial || directGateway || handoff;
+    const restart = registrationMode === 'retained-restart';
+    const retainedDeployment = registrationMode === 'retained' || restart || partial || directGateway || handoff;
     const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
     const store = new DaemonStateStore(log as never, path.join(root, 'placement-' + registrationMode + '.db'));
     Object.assign(service, { daemonStateStore: store });
@@ -993,6 +994,7 @@ describe('prepared source of one registered remote release', () => {
     let failFrontend = false;
     let retained: StoppedReleaseEvidence | undefined;
     let receiverMode: 'reconcile' | 'preserve' = 'reconcile';
+    let cold = false;
     let nativeReview = 'd'.repeat(64);
     let overlap: { owner: string; inventory: string } | undefined;
     let route = '4'.repeat(64);
@@ -1085,9 +1087,11 @@ describe('prepared source of one registered remote release', () => {
         ...(receiverMode === 'preserve' && { saved: retainedDeployment && inv.execution.phase === 'running' ? '6'.repeat(64) : null,
           current: retainedDeployment && inv.execution.phase === 'running' ? '6'.repeat(64) : null, refreshDeclarations: false }) };
       const hold = body?.keepInfrastructure ? { keepInfrastructure: true } : {};
-      if (method === 'inspectNodeStackStop') return { ...structuredClone(inv), ...hold, ...(body?.stoppedReleaseFor && retained && { stoppedRelease: retained }) };
+      if (method === 'inspectNodeStackStop') return { ...structuredClone(inv), ...hold,
+        ...(cold && { execution: { ...inv.execution, apps: [] } }),
+        ...(body?.stoppedReleaseFor && retained && { stoppedRelease: retained }) };
       if (method === 'prepareNodeStackStop') return { ...structuredClone(inv),
-        ...hold, operationId: qualified || directGateway || partial || ['deployment', 'retained'].includes(registrationMode) ? 'reviewed-stop-' + inv.execution.revision : 'replacement-stop' };
+        ...hold, operationId: qualified || directGateway || partial || restart || ['deployment', 'retained'].includes(registrationMode) ? 'reviewed-stop-' + inv.execution.revision : 'replacement-stop' };
       if (method === 'executeNodeStackStop') {
         if (body?.keepInfrastructure) receiverMode = 'preserve';
         inv.execution.revision++;
@@ -2119,6 +2123,56 @@ describe('prepared source of one registered remote release', () => {
           await expect(rpc.deployReviewedRelease(confirm)).resolves.toMatchObject({ deploymentOperation: { phase: 'confirmed' } });
           expect(inspect).toHaveBeenCalledOnce();
           expect(launches).toHaveLength(2);
+          if (restart) {
+            const review = () => service.reviewStackStart(scope.project, scope.stack, { release: second, infrastructure: 'preserve' });
+            const before = await review();
+            const shutdown = await service.reviewStackStop(scope.project, scope.stack, true);
+            await service.stopStack(scope.project, scope.stack, shutdown.digest!, true);
+            const held = store.kvGetSync<import('../../src/shared/dto/project.js').StackStopProgress>(stopKey)!;
+            expect(held.nodes[0]!.retainedInventory).toBe(shutdown.targets[0]!.inventorySha256);
+            const previous = await review();
+            expect(previous.digest).toBeTruthy();
+            expect(previous.digest).not.toBe(before.digest);
+            const name = inv.execution.apps[0]!.name;
+            inv.execution.apps[0]!.name = 'sample/deployed/extra';
+            expect((await review()).digest).toBeNull();
+            inv.execution.apps[0]!.name = name;
+            // The new execution owner has the durable stopped intent but no old app handles.
+            cold = true;
+            const next = await f.owner();
+            Object.assign(next.applicationRuntime.execution, { ownerId: 'cold', pid: 88, epoch: 3 });
+            f.owner.mockResolvedValue(next);
+            const fresh = await review();
+            expect(fresh.digest).toMatch(/^[a-f0-9]{64}$/);
+            expect(fresh.digest).not.toBe(previous.digest);
+            const start = (review: string) => service.startStack(scope.project, scope.stack,
+              { source: 'operator', release: second, infrastructure: 'preserve', review });
+            await expect(service.startStack(scope.project, scope.stack,
+              { source: 'operator', release: second, infrastructure: 'preserve' })).rejects.toThrow(/review/i);
+            await expect(start(previous.digest!)).rejects.toThrow(/review/i);
+            inv.execution.revision++;
+            await expect(start(fresh.digest!)).rejects.toThrow(/review/i);
+            inv.execution.revision--;
+            inv.containers[0]!.id = '8'.repeat(64);
+            expect((await review()).digest).toBeNull();
+            inv.containers[0]!.id = '7'.repeat(64);
+            inv.definition = '9'.repeat(64);
+            expect((await review()).digest).toBeNull();
+            inv.definition = 'b'.repeat(64);
+            const legacy = structuredClone(held);
+            delete legacy.nodes[0]!.retainedInventory;
+            store.kvSetSync(stopKey, legacy);
+            await expect(start(fresh.digest!)).rejects.toThrow(/review/i);
+            store.kvSetSync(stopKey, held);
+            expect(launches).toHaveLength(2);
+            await start(fresh.digest!);
+            expect(stopCount()).toBe(2);
+            expect(launches).toHaveLength(3);
+            expect(launches[2]!.commit).toBe(launches[1]!.commit);
+            expect(launches[2]!.provisioning).toBeUndefined();
+            expect(journal.inspect(scope).placement?.selected?.release).toBe(second);
+            return;
+          }
           const back = await rpc.checkRelease({ ...keep, release: id });
           expect(back, back.because).toMatchObject({ ok: true, deployment: { prepared: ready.digest, rollback: { prepared: plan.prepared },
             preservation: { forward: proof.rollback, rollback: proof.forward, owner: proof.owner, inventory: proof.inventory } } });
@@ -2313,7 +2367,7 @@ describe('prepared source of one registered remote release', () => {
 
   // Every placement verifies real Git checkouts and launches isolated declaration readers.
   it.each(['original', 'changed', 'deployment', 'migration', 'legacy', 'unacknowledged', 'qualified', 'cold-refusal',
-    'retained', 'retained-partial', 'retained-installation', 'retained-gateway', 'retained-gateway-roundtrip', 'seamless'])(
+    'retained', 'retained-restart', 'retained-partial', 'retained-installation', 'retained-gateway', 'retained-gateway-roundtrip', 'seamless'])(
     'routes a selected placement with a %s registered declaration', exercisePlacement, 120_000);
 
   it('refuses a source digest on the mutating public start before resolving the incumbent stack', async () => {

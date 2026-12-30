@@ -3208,9 +3208,8 @@ export class ProjectService extends EventEmitter {
 
     let reach: NodeReach | null = null;
     try {
-      this.assertStackMutable(stackConfig.managedOrigin ?? { project: projectName, stack: stackName });
+      this.assertStackMutable(stackConfig.managedOrigin ?? scope);
       if (stackConfig.type === 'local') {
-        const scope = { project: projectName, stack: stackName };
         const automatic = source === 'boot' || source === 'auto-resume';
         const startMode = automatic ? 'automatic' : infrastructure?.explicitReconcile ? 'reconcile' : 'start';
         const enable = () => this.orchestrator.enableStackExecution(scope, { automatic });
@@ -4315,10 +4314,10 @@ export class ProjectService extends EventEmitter {
   /** Only an ordinary, completed stop of this already active placement can
    * authorize a same-release restart. Deployment and HA stops have separate owners. */
   private keptReleaseStop(scope: StackExecutionScope, prepared: string) {
-    if (this.clusterStop) return;
+    if (this.clusterStop) return undefined;
     const stop = this.daemonStateStore.kvGetSync<StackStopProgress>('stack:' + stackExecutionKey(scope) + ':last-stop', { strict: true });
     if (!stop?.id || stop.phase !== 'stopped' || !stop.intentCommitted || !stop.keepInfrastructure || stop.supersededAt ||
-        stop.deploymentReview || stop.returnedFrom || !stop.completedAt || stop.nodes.length !== 1) return;
+        stop.deploymentReview || stop.returnedFrom || !stop.completedAt || stop.nodes.length !== 1) return undefined;
     const { placement, nodes } = new StackTargets(this.daemonStateStore).inspect(scope);
     const selected = placement?.selected, node = nodes[0], ack = stop.nodes[0];
     if (!placement?.activated || !placement.confirmation || placement.handoff || !selected || selected.prepared !== prepared ||
@@ -4327,7 +4326,7 @@ export class ProjectService extends EventEmitter {
         ack?.outcome !== 'stopped' || !ack.operationId || !ack.observedAt || ack.authority || ack.nodeId !== selected.nodeId || !ack.retainedInventory ||
         ack.node !== stackNodeKey(selected.host, selected.port) || !/^[a-f0-9]{64}$/.test(ack.definition ?? '') ||
         ack.execution?.project !== scope.project || ack.execution.stack !== 'deployed' ||
-        !Number.isSafeInteger(ack.execution.revision) || ack.execution.revision < 1) return;
+        !Number.isSafeInteger(ack.execution.revision) || ack.execution.revision < 1) return undefined;
     return { stopId: stop.id, placement: placement.receipt.digest, selected, ack, apps: placement.confirmation.apps.map(app => app.handle).sort() };
   }
 

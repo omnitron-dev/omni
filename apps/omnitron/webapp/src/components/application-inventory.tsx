@@ -57,7 +57,8 @@ function ProjectHeading({ app, summary, collapsed, onToggle }: {
       <FolderIcon aria-hidden sx={{ color: 'text.secondary', fontSize: 18, display: { xs: 'none', sm: 'block' } }} />
       <Typography component="span" variant="subtitle2" sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>{name}</Typography>
       <Stack component="span" direction="row" useFlexGap sx={{ ml: 'auto', gap: 1.5, alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-        {summary.issues > 0 && <Typography component="span" variant="caption" sx={{ fontWeight: 600, whiteSpace: 'nowrap', color: 'warning.dark' }}>
+        {summary.issues > 0 && <Typography component="span" variant="caption" sx={{ fontWeight: 600, whiteSpace: 'nowrap',
+          color: theme => theme.palette.mode === 'dark' ? theme.palette.warning.light : theme.palette.warning.dark }}>
           {summary.issues} {summary.issues === 1 ? 'issue' : 'issues'}
         </Typography>}
         <Typography component="span" variant="caption" color="text.secondary" sx={{ whiteSpace: 'nowrap' }}>

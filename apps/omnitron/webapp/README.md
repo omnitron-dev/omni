@@ -37,12 +37,22 @@ is still available. A failed refresh keeps the last list visible for reference.
 Refresh successfully before opening or changing a registration.
 
 Use **Settings** to review the registered path. The actions menu includes
-**Import stacks** and **Remove project** when permitted. A change to the
-catalogue invalidates an open path edit or removal review. Close the dialog,
+**Import stacks** and **Remove registration** when permitted. Removing a
+registration clears the catalogue entry and its enabled stack selection.
+Files, releases, volumes and backups remain. Review routes and infrastructure
+before removing a registration. The dialog explains any blocking condition.
+A catalogue change invalidates an open path edit or removal review. Close the dialog,
 refresh and review the registration again. On older controllers that cannot
 check the reviewed revision, path settings are read-only and removal is unavailable.
 
 ### Find a deployment
+
+In the system **Overview**, **By project** groups applications by their registered
+workspace. Processes without a verified owner appear under **Unassigned processes**.
+Each heading shows how many matching applications are online, including matches
+on other pages. Open or close a group with Enter or Space. Search opens matching
+groups. Switch to **List** to compare CPU, memory or restarts across projects.
+Returning from an application restores the view and the collapsed groups.
 
 In **Applications**, search by application, stack, runtime handle or PID.
 Combine terms to distinguish deployments with the same name. For example,
@@ -202,6 +212,14 @@ If your rights change, a rejected read removes the retained result.
 In **Nodes**, set the host, SSH port, account and sign-in method before choosing a key or entering a password. Changing any of these fields clears credentials entered in the form. A newly discovered key is never selected automatically. When you edit an existing destination, **Save** requires an explicit credential for the new destination.
 
 Renaming a node keeps its current credentials. To replace a protected key, enter the new passphrase or explicitly confirm that the new key needs none. Losing access to key discovery clears the selection and its passphrase while preserving the rest of the draft.
+
+### Return to an account or backup tab
+
+Use browser Back and Forward to revisit tabs. You can bookmark
+`/settings?tab=sessions`, `/settings?tab=security` and
+`/settings?tab=notifications`. Backup links include `/backups?tab=archives`
+and `/backups?tab=operations`. The account opening a link needs access to
+that tab. The page selects an available section when access changes.
 
 ### Check backups before maintenance
 

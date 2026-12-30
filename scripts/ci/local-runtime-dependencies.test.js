@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { releaseCommand } from '@xec-sh/ops/release';
-import { withLocalDependencies } from '../../.xec/local-runtime-dependencies.js';
+import { preparationTimer, withLocalDependencies } from '../../.xec/local-runtime-dependencies.js';
 import { withLocalRuntime } from '../../.xec/local-runtime.js';
 import { runtimeArtifactDigest, verifyRuntimeArtifact } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
 
@@ -94,6 +94,38 @@ test('new sources get only previously sealed dependencies, including private pac
   });
   assert.equal(f.installs, 1);
   assert.ok(f.events.some(x => x.includes('Reusing verified locked dependencies')));
+});
+
+test('dependency progress separates attachment and both walks without exposing paths or cache keys', supported, async t => {
+  const f = await fixture(t);
+  const root = await f.prepare(cwd => cwd);
+  const receipts = () => fs.readFile(path.dirname(f.modules) + '.json', 'utf8').then(text => JSON.parse(text).receipt);
+  const original = await receipts();
+  const totals = () => f.events.filter(line => line.startsWith('Local preparation '))
+    .map(line => line.replace(/ elapsedMs=\d+/, ''));
+  const scan = [
+    'Local preparation seal bytes done entries=7 files=4 bytes=' + (14 + Buffer.byteLength(root)),
+    'Local preparation seal metadata done entries=7 total=7',
+  ];
+  assert.deepEqual(totals(), ['Local preparation dependency inputs done', ...scan]);
+  f.events.length = 0;
+  await f.prepare();
+  assert.deepEqual(totals(), ['Local preparation dependency inputs done', 'Local preparation attach done roots=2', ...scan]);
+  assert.equal(f.installs, 1);
+  assert.deepEqual(await receipts(), original);
+});
+
+test('preparation progress throttles intermediate counts and always reports completion', t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const lines = [];
+  const report = preparationTimer(line => lines.push(line), 'seal bytes');
+  now = 29_999; report(false);
+  now = 30_000; report(false);
+  now = 30_001; report(false);
+  report();
+  assert.deepEqual(lines, ['Local preparation seal bytes running elapsedMs=30000', 'Local preparation seal bytes done elapsedMs=30001']);
+  assert.doesNotThrow(() => preparationTimer(() => { throw Error('observer failed'); }, 'attach')());
 });
 
 test('bounded reads reproduce the v1 digest for empty files, chunk boundaries and aliases', supported, async t => {
@@ -382,7 +414,7 @@ test('local-runtime performs one real offline frozen install and two separate so
     { env: process.env, envMode: 'replace' });
   const git = (...args) => releaseCommand(repo, 'git', args);
   await git('init', '--quiet');
-  const events = [];
+  const events = [], progress = [];
   let revision, contents;
   const run = async (cwd, exe, args, opts) => {
     if (exe === 'git' || exe === '/bin/rm') return releaseCommand(cwd, exe, args, opts);
@@ -419,7 +451,8 @@ test('local-runtime performs one real offline frozen install and two separate so
     await git('add', '.');
     await git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--no-gpg-sign', '--quiet', '-m', contents);
     revision = await git('rev-parse', 'HEAD');
-    await withLocalRuntime(repo, cache, run, () => {}, async () => 'staged', { instance: path.join(root, 'instance') });
+    await withLocalRuntime(repo, cache, run, line => progress.push(line), async () => 'staged', { instance: path.join(root, 'instance') });
   }
   assert.deepEqual(events, ['install', 'check', 'seal', 'check', 'seal']);
+  assert.equal(progress.filter(line => /^Local preparation checkout done elapsedMs=\d+$/.test(line)).length, 2);
 });

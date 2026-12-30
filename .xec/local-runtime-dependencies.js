@@ -178,10 +178,28 @@ async function missingWorkspaceBinary(source, file, target, dest, executables) {
   return false;
 }
 
+// Keep progress separate from the receipt and report only at batch boundaries.
+// A failed observer must not turn a verified cache hit into another install.
+export function preparationTimer(progress, stage, counts = () => '') {
+  const start = performance.now();
+  let next = start + 30_000;
+  return (done = true) => {
+    const now = performance.now();
+    if (!done && now < next) return;
+    next = now + 30_000;
+    const line = 'Local preparation ' + stage + (done ? ' done' : ' running') +
+      ' elapsedMs=' + Math.round(now - start) + counts();
+    try { progress(line); } catch { /* Diagnostic output is optional. */ }
+  };
+}
+
 // The receipt is for the graph *before* Turbo runs. Never bless post-build
 // changes. Check every file, mode, link and name before executing a hit.
-async function seal(source, roots, signal, executables) {
+async function seal(source, roots, signal, executables, progress) {
   const graph = hash(), metadata = [], links = new Map();
+  let files = 0, totalBytes = 0n;
+  const scanned = preparationTimer(progress, 'seal bytes', () =>
+    ' entries=' + metadata.length + ' files=' + files + ' bytes=' + totalBytes);
   const pending = roots.map(dir => path.join(dir, 'node_modules'));
   const device = (await inspect(source)).dev;
   // settle drains every read before a position is reused in the next batch.
@@ -215,6 +233,8 @@ async function seal(source, roots, signal, executables) {
       }
       buffers[index] ??= Buffer.allocUnsafe(chunkSize + 1);
       row.push(await bytes(file, stat, signal, { buffer: buffers[index] }));
+      files++;
+      totalBytes += stat.size;
     } else throw Error('Unsupported dependency entry');
     return { row };
   };
@@ -226,16 +246,24 @@ async function seal(source, roots, signal, executables) {
       graph.update(JSON.stringify(row)).update('\0');
       if (children) for (const child of children) pending.push(child);
     }
+    if (i < pending.length) scanned(false);
   }
   const aliases = [...links.values()];
   if (aliases.some(link => link.remaining)) throw Error('External dependency hard link');
   graph.update(JSON.stringify(aliases.map(link => link.names.sort()).sort((a, b) => a[0] < b[0] ? -1 : 1)));
+  scanned();
+  let checked = 0;
+  const rechecked = preparationTimer(progress, 'seal metadata', () =>
+    ' entries=' + checked + ' total=' + metadata.length);
   for (let i = 0; i < metadata.length; i += 16) {
     signal.throwIfAborted();
     await settle(metadata.slice(i, i + 16), async ([file, before]) => {
       if (stamp(await inspect(file)) !== before) throw Error('Dependency changed during inspection');
     });
+    checked = Math.min(i + 16, metadata.length);
+    if (checked < metadata.length) rechecked(false);
   }
+  rechecked();
   return graph.digest('hex');
 }
 
@@ -263,9 +291,10 @@ async function acquire(base, stage) {
   return { slot, previous, receipt, publish: receipt => writePrivateRecord(owner, { ...identity, receipt }) };
 }
 
-async function attach(source, previous, receipt, input, signal) {
+async function attach(source, previous, receipt, input, signal, progress) {
   if (receipt?.key !== input.key || !Array.isArray(receipt.indices) || !receipt.indices.includes(0)) return false;
   const moved = [];
+  const attached = preparationTimer(progress, 'attach', () => ' roots=' + moved.length);
   try {
     for (const index of receipt.indices) {
       signal.throwIfAborted();
@@ -275,7 +304,8 @@ async function attach(source, previous, receipt, input, signal) {
       await fs.rename(dir, target);
       moved.push([dir, target]);
     }
-    if (receipt.digest !== await seal(source, receipt.indices.map(i => input.roots[i]), signal, input.executables))
+    attached();
+    if (receipt.digest !== await seal(source, receipt.indices.map(i => input.roots[i]), signal, input.executables, progress))
       throw Error('Dependency snapshot changed');
     return true;
   } catch {
@@ -285,7 +315,7 @@ async function attach(source, previous, receipt, input, signal) {
   }
 }
 
-async function capture(source, input, signal) {
+async function capture(source, input, signal, progress) {
   const indices = [];
   for (const [i, root] of input.roots.entries()) {
     const dir = path.join(source, root, 'node_modules');
@@ -296,7 +326,7 @@ async function capture(source, input, signal) {
     indices.push(i);
   }
   if (!indices.includes(0)) return;
-  const digest = await seal(source, indices.map(i => input.roots[i]), signal, input.executables);
+  const digest = await seal(source, indices.map(i => input.roots[i]), signal, input.executables, progress);
   return { key: input.key, indices, digest };
 }
 
@@ -328,14 +358,16 @@ export async function withLocalDependencies({ base, stage, env, command, signal,
     await install(checkout);
     return build(checkout);
   }
+  const inspected = preparationTimer(progress, 'dependency inputs');
   const cache = await acquire(base, stage);
   const source = path.join(cache.slot, 'source');
   env.OMNITRON_HOME = path.join(cache.slot, 'home');
   await fs.rename(checkout, source);
   try {
     const input = await inputs(source, env, (exe, args, childEnv) => command(source, exe, args, signal, childEnv), signal);
+    inspected();
     let receipt;
-    if (input && await runBuildPhase(base, 'install', signal, execution => attach(source, cache.previous, cache.receipt, input, execution))) {
+    if (input && await runBuildPhase(base, 'install', signal, execution => attach(source, cache.previous, cache.receipt, input, execution, progress))) {
       receipt = cache.receipt;
       progress('Reusing verified locked dependencies from an earlier local build');
     } else {
@@ -343,7 +375,7 @@ export async function withLocalDependencies({ base, stage, env, command, signal,
         ? 'Installed dependency tree could not be verified' : 'Locked dependency inputs changed');
       await install(source, input?.installEnv);
       if (input) {
-        try { receipt = await runBuildPhase(base, 'build', signal, execution => capture(source, input, execution)); }
+        try { receipt = await runBuildPhase(base, 'build', signal, execution => capture(source, input, execution, progress)); }
         catch (error) {
           signal.throwIfAborted();
           const details = ['External dependency link', 'External dependency hard link', 'Foreign dependency entry',

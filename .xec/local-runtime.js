@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { getExecutionSignal } from '@xec-sh/core';
 import { buildInWorkspace, cleanWorkspace, physicalCache, queueRuntimeCopy, scheduleLocalCleanup, syncDirectory, workspaceLockSeconds, workspaceOperationMs } from './local-runtime-cleanup.js';
-import { withLocalDependencies } from './local-runtime-dependencies.js';
+import { preparationTimer, withLocalDependencies } from './local-runtime-dependencies.js';
 import { localBuildSpace, requireBuildSpace, runBuildPhase } from './local-runtime-space.js';
 import { developmentCacheDirectory } from '../apps/omnitron/bin/sdk-transition.js';
 import { OMNITRON_HOME } from '../apps/omnitron/src/config/defaults.ts';
@@ -203,9 +203,11 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
       const command = (cwd, exe, args, execution = signal, childEnv = env, timeoutMs = workspaceOperationMs) =>
         run(cwd, exe, args, { env: childEnv, envMode: 'replace', timeoutMs, signal: execution });
       progress('Preparing local runtime ' + revision);
+      const checkedOut = preparationTimer(progress, 'checkout');
       await command(source, 'git', ['init', '--quiet']);
       await command(source, 'git', ['fetch', '--quiet', '--no-tags', '--depth=1', '--', root, revision]);
       await command(source, 'git', ['checkout', '--quiet', '--detach', revision]);
+      checkedOut();
       await withLocalDependencies({ base, stage, env, command, signal, progress }, async (checkout, buildEnv) => {
         const execute = (exe, args, execution, timeout) => command(checkout, exe, args, execution, buildEnv, timeout);
         const phase = (name, exe, args) => runBuildPhase(base, name, signal, execution =>

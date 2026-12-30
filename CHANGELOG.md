@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.44] - 2026-12-30
+
 ### Added
 
 - Prism supports named Material UI locales through `PrismProvider.muiLocale` and `createPrismThemeWithLocale`. The `@omnitron-dev/prism/components/field/upload` entry provides file upload fields without date pickers.

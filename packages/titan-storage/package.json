@@ -1,6 +1,6 @@
 {
   "name": "@omnitron-dev/titan-storage",
-  "version": "0.4.43",
+  "version": "0.4.44",
   "description": "Object storage adapters and lifecycle integration for Titan applications",
   "type": "module",
   "main": "dist/index.js",

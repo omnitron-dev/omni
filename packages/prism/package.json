@@ -1,6 +1,6 @@
 {
   "name": "@omnitron-dev/prism",
-  "version": "0.4.43",
+  "version": "0.4.44",
   "description": "Design System Constructor - High-level UI building blocks for complex frontends",
   "type": "module",
   "tsup": {

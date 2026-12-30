@@ -75,6 +75,10 @@ export interface SourceWatchBuild {
   accepted: number;
 }
 
+/** Read-only owner observation. Does not carry paths, control receipts or authorization to act. */
+export type SourceWatchReading = { observedAt: number; definitionRevision: number } &
+  (SourceWatchBuild | { state: 'disabled' | 'suspended' | 'unavailable' });
+
 export interface SourceWatchObservation {
   name: string;
   online: boolean;

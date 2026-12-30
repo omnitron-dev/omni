@@ -135,18 +135,20 @@ describe('the orchestrator asks every process of the app, by the name the operat
       resolveAppName: (name: string) => OrchestratorService.prototype.resolveAppName.call(self as never, name),
     };
     const getHealth = (name?: string) => OrchestratorService.prototype.getHealth.call(self as never, name);
-    return { getHealth, asked, handle, handles: self.handles };
+    return { getHealth, asked, handle, handles: self.handles, monitor: self.readinessMonitor };
   };
 
   it('binds the sample to the owner handle even for children unaware of generations', async () => {
     const o = orchestratorWith({ http: answer('healthy') });
     Object.assign(o.handle, { generation: 'original' });
     expect((await o.getHealth())['sample/dev/main']).toMatchObject({ status: 'healthy', generation: 'original' });
+    const probe = vi.spyOn(o.monitor, 'isConfigured');
     const pending = o.getHealth();
     o.handles.set('sample/dev/main', Object.assign({}, o.handle, { generation: 'replacement' }));
     const sample = (await pending)['sample/dev/main'];
     expect(sample).toMatchObject({ status: 'degraded', generation: 'original' });
     expect(sample?.checks[0]?.message).toContain('measurement_superseded');
+    expect(probe).not.toHaveBeenCalled();
   });
 
   it('invalidates a reading if worker membership changes during a probe', async () => {
@@ -155,6 +157,66 @@ describe('the orchestrator asks every process of the app, by the name the operat
     const pending = o.getHealth();
     handle.releaseRevision++;
     expect((await pending)['sample/dev/main']).toMatchObject({ status: 'degraded', generation: 'current' });
+  });
+
+  it('preserves the age of cached owner readiness when a bootstrap worker has just answered', async () => {
+    const o = orchestratorWith({ http: answer('healthy') });
+    vi.spyOn(o.monitor, 'isConfigured').mockReturnValue(true);
+    const cached = { ...answer('healthy'), timestamp: Date.now() - 45_000 };
+    vi.spyOn(o.monitor, 'check').mockResolvedValue(cached);
+    expect((await o.getHealth())['sample/dev/main']?.timestamp).toBe(cached.timestamp);
+  });
+
+  it('starts the next app as soon as one of four probe slots is free', async () => {
+    const o = orchestratorWith({ http: answer('healthy') });
+    o.handles.clear();
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>(resolve => { releaseFirst = resolve; });
+    const starts: number[] = [];
+    let active = 0;
+    let peak = 0;
+    for (let i = 0; i < 7; i++) {
+      o.handles.set(`app-${i}`, { ...o.handle, supervisor: { ...o.handle.supervisor, getChildHealth: async () => {
+        starts.push(i);
+        peak = Math.max(peak, ++active);
+        if (i === 0) await gate;
+        else await Promise.resolve();
+        active--;
+        return answer('healthy');
+      } } });
+    }
+    const pending = o.getHealth();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const beforeRelease = [...starts];
+    releaseFirst();
+    const result = await pending;
+    expect(beforeRelease).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    expect(starts).toEqual(beforeRelease);
+    expect(peak).toBe(4);
+    expect(Object.values(result).map(app => app?.status)).toEqual(Array(7).fill('healthy'));
+  });
+
+  it('stops dispatching when a probe rejects even after other slots become free', async () => {
+    const o = orchestratorWith({ http: answer('healthy') });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const starts: number[] = [];
+    o.handles.clear();
+    for (let i = 0; i < 6; i++) {
+      o.handles.set(`app-${i}`, { ...o.handle, supervisor: { ...o.handle.supervisor, getChildHealth: async () => {
+        starts.push(i);
+        if (i === 0) throw Error('probe failed');
+        await gate;
+        return answer('healthy');
+      } } });
+    }
+    try {
+      await expect(o.getHealth()).rejects.toThrow('probe failed');
+    } finally {
+      release();
+    }
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(starts).toEqual([0, 1, 2, 3]);
   });
 
   it('rechecks an earlier batch when a slower sibling observes a replacement', async () => {
@@ -264,7 +326,8 @@ describe('the report keeps the daemon apart from the apps', () => {
   it('forwards only generations supplied by the measuring owner', async () => {
     const current = { ...answer('healthy'), generation: 'original' };
     const out = await rpcWith({ api: current, worker: answer('healthy') }).getHealth({});
-    expect(out.apps['api']).toMatchObject({ status: 'healthy', generation: 'original' });
+    expect(out.apps['api']).toMatchObject({ status: 'healthy', generation: 'original', observedAt: current.timestamp });
+    expect(out.apps['api']?.observedAt).not.toBe(out.timestamp);
     expect(out.apps['worker']).not.toHaveProperty('generation');
   });
 

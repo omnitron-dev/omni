@@ -30,6 +30,27 @@ function harness() {
   return { service, internals, add };
 }
 
+describe('development inventory', () => {
+  it('reports edits and serving state together for the same binding without carrying control data', () => {
+    const { service, internals, add } = harness();
+    const app = add({ name: 'sample/dev/api', script: 'server.js' });
+    add({ name: 'sample/dev/client', script: 'client.js', watch: false });
+    const watchStatus = vi.fn(() => ({ state: 'failed', attempt: 5, accepted: 4 }));
+    internals.fileWatcher = { watchStatus };
+    const registration = { name: app.name, generation: app.generation, definitionRevision: app.definitionRevision, directory: '/source' };
+    expect(service.list()[0]!.watch).toBeUndefined();
+    expect(service.list({ watchedApps: [{ ...registration, generation: 'old' }] })[0]!.watch?.state).toBe('unavailable');
+    expect(watchStatus).not.toHaveBeenCalled();
+    const [server, client] = service.list({ watchedApps: [registration] });
+    expect(server).toMatchObject({ status: 'online', generation: app.generation });
+    expect(server!.watch).toEqual({ state: 'failed', attempt: 5, accepted: 4, observedAt: expect.any(Number), definitionRevision: 0 });
+    expect(client!.watch?.state).toBe('disabled');
+    expect(watchStatus).toHaveBeenCalledTimes(1);
+    service.devMode = false;
+    expect(service.list({ watchedApps: [registration] })[0]!.watch).toBeUndefined();
+  });
+});
+
 describe('rolling reload admission', () => {
   function fixture() {
     const { service, internals, add } = harness();

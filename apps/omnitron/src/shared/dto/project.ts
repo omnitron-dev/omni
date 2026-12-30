@@ -958,6 +958,7 @@ export interface ISyncStatus {
 }
 
 export interface IStackAppStatus {
+  watch?: import('./services.js').SourceWatchReading;
   /** Observed health of all physical replicas, independent of process status. */
   health?: StackHealthObservation['status'];
   release?: import('../../config/types.js').RuntimeReleaseEvidence;

@@ -351,6 +351,7 @@ export class DaemonRpcService implements IDaemonService {
       apps[name] = health
         ? {
             ...(health.generation !== undefined && { generation: health.generation }),
+            ...(Number.isFinite(health.timestamp) && { observedAt: health.timestamp }),
             ...failedProbeEvidence(health),
             status: health.status,
             checks: health.checks.map((c) => ({ name: c.name, status: c.status, ...(c.message ? { message: c.message } : {}) })),

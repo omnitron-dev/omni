@@ -1018,6 +1018,8 @@ export type RuntimeReleaseEvidence = {
 } | { state: 'unreported' | 'modified'; reason: string; releaseId?: string };
 
 export interface ProcessInfoDto {
+  /** Last source observation for this development process and generation. */
+  watch?: import('../shared/dto/services.js').SourceWatchReading;
   /** Public ownership on a workspace-aware controller read. Null identifies an unassigned process. */
   workspace?: import('../shared/dto/project.js').RuntimeStackScope | null;
   release?: RuntimeReleaseEvidence;
@@ -1156,6 +1158,8 @@ export interface AggregatedHealthDto {
     {
       /** Owner launch generation captured before probing. Older owners omit it. */
       generation?: string;
+      /** Timestamp of the owner's reading, which can predate a cached reply. */
+      observedAt?: number;
       /** Distinct owner probe times survive cached remote reads. */
       failedProbes?: import('../shared/dto/project.js').FailedReadinessProbe[];
       status: 'healthy' | 'degraded' | 'unhealthy';

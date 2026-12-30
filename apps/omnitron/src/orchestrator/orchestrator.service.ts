@@ -349,10 +349,10 @@ export class OrchestratorService extends EventEmitter {
     return handle;
   }
 
-  private sourceBuild(handle: AppHandle): SourceWatchBuild | undefined {
+  private sourceBuild(handle: AppHandle, mode: 'verify' | 'observe' = 'verify'): SourceWatchBuild | undefined {
     const name = handle.name;
     const build = handle.entry.bootstrap
-      ? this.buildService?.watchBuildStatus(name)
+      ? this.buildService?.watchBuildStatus(name, mode)
       : this.fileWatcher?.watchStatus(name);
     if (!build) return undefined;
     const restart = this.restartCoalescer.get(name);
@@ -2566,12 +2566,31 @@ export class OrchestratorService extends EventEmitter {
   // Information
   // ============================================================================
 
-  list(filter?: { prefix?: string }): ProcessInfoDto[] {
+  list(filter?: { prefix?: string; watchedApps?: readonly WatchedApplication[] }): ProcessInfoDto[] {
     let handles = Array.from(this.handles.values());
     if (filter?.prefix) {
       handles = handles.filter((h) => h.name.startsWith(filter.prefix!));
     }
-    return handles.map((h) => this.toProcessInfo(h));
+    // Sample once at the owner boundary. Ordinary lifecycle reads do not need
+    // the registration walk or the published output metadata checks.
+    const registrations = filter?.watchedApps && this.devMode
+      ? new Map(filter.watchedApps.map(item => [item.name, item])) : null;
+    const observedAt = Date.now();
+    return handles.map(handle => {
+      const info = this.toProcessInfo(handle);
+      if (!registrations) return info;
+      const registration = registrations.get(handle.name);
+      const reading = { observedAt, definitionRevision: handle.definitionRevision };
+      if (!this.watchPolicyAllows(handle.entry)) info.watch = { ...reading, state: 'disabled' };
+      else if (!this.allowsWatch(handle.entry)) {
+        info.watch = { ...reading, state: this.watchReceipts.get(handle.name)?.phase === 'suspended' ? 'suspended' : 'unavailable' };
+      }
+      else {
+        const build = registration && this.sameWatchBinding(registration) && this.sourceBuild(handle, 'observe');
+        info.watch = build ? { ...reading, ...build } : { ...reading, state: 'unavailable' };
+      }
+      return info;
+    });
   }
 
   getApp(name: string): ProcessInfoDto | null {
@@ -2719,6 +2738,7 @@ export class OrchestratorService extends EventEmitter {
         const answers: Array<readonly [string, IHealthStatus | null]> = await Promise.all(
           supervisor.getChildNames().map(async (child) => [child, await supervisor.getChildHealth(child)] as const),
         );
+        if (!current()) return;
         for (const [pool, instance] of handle.topologyPools) {
           answers.push([pool, poolHealth((instance as unknown as { metrics?: IPoolMetrics }).metrics)] as const);
         }
@@ -2728,7 +2748,7 @@ export class OrchestratorService extends EventEmitter {
           ? await this.readinessMonitor.check(handle, entry, handle.healthRunId) : undefined;
         if (readiness) answers.push(['readiness', readiness]);
         const health = handle.status !== 'online' ? notRunningHealth(handle.status)
-          : answers.length > 0 ? combineProcessHealth(answers) : null;
+          : answers.length > 0 ? combineProcessHealth(answers, readiness?.timestamp) : null;
         // Process aggregation has its own clock. Only owner probes can attest
         // distinct failures, even if a child returns similarly named fields.
         result[appName] = health && handle.status === 'online' && readiness?.failedProbes
@@ -2750,10 +2770,21 @@ export class OrchestratorService extends EventEmitter {
         }
       }
     };
-    // Keep a fleet of failed endpoints from serializing the entire health response.
-    for (let offset = 0; offset < entries.length; offset += 4) await Promise.all(entries.slice(offset, offset + 4).map(measure));
+    // Reuse a free slot without waiting for unrelated slow probes.
+    // Claim each entry synchronously and stop dispatching if a probe rejects.
+    let next = 0;
+    let failed = false;
+    const run = async () => {
+      try {
+        while (!failed && next < entries.length) await measure(entries[next++]!);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, entries.length) }, run));
 
-    // An earlier batch can change while a slower peer is being measured.
+    // An earlier reading can change while a slower peer is being measured.
     for (const { appName, handle, generation, current } of entries) {
       if (!current()) {
         result[appName] = { timestamp: Date.now(), status: 'degraded', checks: [{ name: 'readiness', status: 'warn',

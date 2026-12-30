@@ -113,7 +113,8 @@ export class ExecutionHostService {
     const afterEvent = data.afterEvent ?? this.acknowledgedEvent;
     if (!Number.isSafeInteger(afterEvent) || afterEvent < 0 || afterEvent > this.lastEvent) throw new Error('Invalid execution event cursor');
     const ids = new Set<string>();
-    const apps = this.orchestrator.list().map(info => {
+    const watchedApps = this.orchestrator.getWatchedApps();
+    const apps = this.orchestrator.list({ watchedApps }).map(info => {
       const handle = this.orchestrator.getHandle(info.name)!;
       const children = handle.supervisor?.getChildNames().map(name => {
         const raw: unknown = handle.supervisor!.getChildProcessId(name);
@@ -164,7 +165,7 @@ export class ExecutionHostService {
       protocol: 1, ownerVersion: CLI_VERSION, ownerBuild: OWN_BUILD, capabilities: OWNER_CAPABILITIES, revision: ++this.revision, status: this.fence.status(), workers,
       runtime: { node: process.version, abi: process.versions.modules, platform: process.platform, arch: process.arch },
       devMode: this.orchestrator.devMode, watchEnabled: this.orchestrator.devMode,
-      watchedApps: this.orchestrator.getWatchedApps(),
+      watchedApps,
       events: this.events.filter(event => event.sequence > afterEvent), lastEvent: this.lastEvent,
       acknowledgedEvent: this.acknowledgedEvent,
       droppedEvents: Math.max(0, oldest - afterEvent - 1),

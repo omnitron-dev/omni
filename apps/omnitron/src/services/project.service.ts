@@ -9950,24 +9950,19 @@ export class ProjectService extends EventEmitter {
       }
     }
 
+    const observedApp = (name: string, running: ReturnType<OrchestratorService['list']>[number]): IStackAppStatus => ({
+      name, handleKey: running.name, status: running.status, pid: running.pid, instances: running.instances,
+      uptime: running.uptime, restarts: running.restarts, cpu: running.cpu, memory: running.memory,
+      port: running.port ?? null,
+      ...(running.generation !== undefined && { generation: running.generation }),
+      ...(running.release && { release: running.release }),
+      ...(config.type === 'local' && running.watch && { watch: running.watch }),
+    });
     const apps: IStackAppStatus[] = configuredApps.map((entry) => {
       const running = runningByName.get(entry.name);
       if (running) {
         runningByName.delete(entry.name);
-        return {
-          name: entry.name,
-          handleKey: running.name,
-          status: running.status,
-          pid: running.pid,
-          instances: running.instances,
-          uptime: running.uptime,
-          restarts: running.restarts,
-          cpu: running.cpu,
-          memory: running.memory,
-          port: running.port ?? null,
-          ...(running.generation !== undefined && { generation: running.generation }),
-          ...(running.release && { release: running.release }),
-        };
+        return observedApp(entry.name, running);
       }
       // App is configured but not running
       return {
@@ -9986,20 +9981,7 @@ export class ProjectService extends EventEmitter {
 
     // Include any running apps not in config (shouldn't happen, but be safe)
     for (const [name, running] of runningByName) {
-      apps.push({
-        name,
-        handleKey: running.name,
-        status: running.status,
-        pid: running.pid,
-        instances: running.instances,
-        uptime: running.uptime,
-        restarts: running.restarts,
-        cpu: running.cpu,
-        memory: running.memory,
-        port: running.port ?? null,
-        ...(running.generation !== undefined && { generation: running.generation }),
-        ...(running.release && { release: running.release }),
-      });
+      apps.push(observedApp(name, running));
     }
 
     // Populate real node connectivity from SlaveConnector

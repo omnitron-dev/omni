@@ -559,9 +559,13 @@ export class BuildService {
     session.failed = true;
   }
 
-  watchBuildStatus(appName: string): SourceWatchBuild | undefined {
+  watchBuildStatus(appName: string, mode: 'verify' | 'observe' = 'verify'): SourceWatchBuild | undefined {
     const session = this.watchHandles.get(appName);
     if (!session || session.closed) return undefined;
+    return this.readWatchSession(session, mode);
+  }
+
+  private readWatchSession(session: WatchSession, mode: 'verify' | 'observe'): SourceWatchBuild {
     const snapshot = (state: SourceWatchBuild['state']) =>
       ({ state, attempt: session.attempt, accepted: session.accepted });
     if (session.busy || session.initial || session.timer || session.registering?.size ||
@@ -574,8 +578,17 @@ export class BuildService {
     const stamps = session.published && this.publications.get(session.published)?.stamps;
     if (!stamps || !session.acknowledged || observed.some((hash, i) => hash !== session.acknowledged![i]))
       return snapshot('pending');
+    // A background inventory must never touch output files or acknowledge
+    // a build. Only an explicit check or the build itself verifies the stamps.
+    if (mode === 'observe') return snapshot(session.accepted === session.attempt ? 'stable' : 'pending');
     for (const [file, stamp] of stamps) {
-      if (!stamp || outputStamp(file) !== stamp) return snapshot('failed');
+      if (!stamp || outputStamp(file) !== stamp) {
+        // An inventory cannot keep reporting a publication already rejected
+        // by a strict read. A fresh commit supplies new stamps and clears this.
+        session.failed = true;
+        delete session.acknowledged;
+        return snapshot('failed');
+      }
     }
     // A no-op rebuild is accepted only for the same complete serving graph.
     session.accepted = session.attempt;
@@ -887,7 +900,10 @@ export class BuildService {
               // bytes are unchanged, this rebuild was a no-op (some upstream
               // file's mtime moved without altering the bundle) — suppress
               // the restart entirely.
-              if (!recovering && nextHash && nextHash === lastBundleHash) return;
+              if (!recovering && nextHash && nextHash === lastBundleHash) {
+                if (!explicitRebuilds && session.acknowledged) this.readWatchSession(session, 'verify');
+                return;
+              }
               lastBundleHash = nextHash;
               // This caller will launch these exact outputs after rebuild()
               // resolves. A separate watched build still gets its own event.

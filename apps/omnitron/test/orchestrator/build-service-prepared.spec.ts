@@ -40,6 +40,26 @@ async function fixture() {
 }
 
 describe('transactional source watch', () => {
+  it('reads the last accepted attempt without stat calls or consuming a pending change', async () => {
+    const f = await fixture();
+    expect(f.service.acceptWatchBuild('sample', f.initial)).toBe(true);
+    const observe = () => f.service.watchBuildStatus('sample', 'observe')!;
+    const accepted = observe();
+    const stat = vi.spyOn(fs, 'lstatSync');
+    try {
+      expect(observe()).toEqual({ ...accepted, state: 'stable' });
+      expect(stat).not.toHaveBeenCalled();
+      expect(f.service.watchBuildStatus('sample')).toEqual(accepted);
+      expect(stat).toHaveBeenCalled();
+    } finally {
+      stat.mockRestore();
+    }
+    f.write('worker.ts', 'export default "new";');
+    await vi.waitFor(() => expect(f.changed).toHaveBeenCalled(), { timeout: 3000 });
+    expect(observe()).toMatchObject({ state: 'pending', accepted: accepted.accepted });
+    expect(observe().attempt).toBeGreaterThan(accepted.attempt);
+  });
+
   it('binds every accepted watch output to one owner launch and checks registration again', async () => {
     const f = await fixture();
     const status = () => f.service.watchBuildStatus('sample')!;
@@ -56,7 +76,13 @@ describe('transactional source watch', () => {
     expect(f.service.acceptWatchBuild('sample', f.initial)).toBe(true);
     fs.appendFileSync(f.initial.modulePaths.get('worker')!, '// drift');
     expect(status().state).toBe('failed');
+    expect(f.service.watchBuildStatus('sample', 'observe')?.state).toBe('failed');
     expect(f.service.acceptWatchBuild('sample', f.initial)).toBe(false);
+    const repaired = await f.prepare();
+    repaired.commit();
+    expect(f.service.watchBuildStatus('sample', 'observe')?.state).toBe('pending');
+    expect(f.service.acceptWatchBuild('sample', repaired.result)).toBe(true);
+    expect(f.service.watchBuildStatus('sample', 'observe')?.state).toBe('stable');
   });
 
   it.each([
@@ -76,7 +102,7 @@ describe('transactional source watch', () => {
       esbuild.context({ ...options, plugins: [pause, ...options.plugins!] }) };
     (f.service as any).esbuildHandle = { use: (run: (engine: unknown) => unknown) => run(engine) };
     const launched = await f.service.buildAndWatchApp('sample', f.bootstrap, f.definition, f.changed);
-    const status = () => f.service.watchBuildStatus('sample')!;
+    const status = () => f.service.watchBuildStatus('sample', 'observe')!;
     hold = true;
     try {
       f.write('worker.ts', source);

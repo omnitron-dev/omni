@@ -432,6 +432,7 @@ jobs:
           node test/runtime/installed-runtime-context.mjs dist dist ../.. --reconcile-stack
           pnpm exec vitest run --maxWorkers 2 test/integration/execution-connection.test.ts
           node test/runtime/execution-host.mjs dist
+          node test/runtime/development-watch-recovery.js dist
       # Owns a unique Compose project and tears it down on success or failure.
       # The Console test command selects UI tests already included by the Omnitron suite.
       # Packages are already built; keep forced tests without rebuilding prerequisites.

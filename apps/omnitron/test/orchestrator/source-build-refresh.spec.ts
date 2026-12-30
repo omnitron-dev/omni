@@ -121,6 +121,7 @@ describe('source launch freshness', () => {
         options.plugins
           .find((plugin: any) => plugin.name === 'rebuild-notify')
           .setup({
+            onResolve: vi.fn(),
             onEnd: (callback: typeof onEnd) => {
               onEnd = callback;
             },
@@ -130,15 +131,18 @@ describe('source launch freshness', () => {
           complete = resolve;
         });
         const emit = (text: string) => {
-          fs.writeFileSync(options.outfile, text);
-          onEnd({ errors: [] });
+          const result = { errors: [], outputFiles: ['', '.map'].map(ext => ({
+            path: options.outfile + ext, text, contents: Buffer.from(text),
+          })) };
+          onEnd(result);
+          return result;
         };
         contexts.push({ emit, complete });
         return {
           watch: async () => emit('initial'),
           rebuild: async () => {
             await pending;
-            emit('explicit');
+            return emit('explicit');
           },
           dispose: async () => {},
         };
@@ -160,7 +164,7 @@ describe('source launch freshness', () => {
     expect(changed).toHaveBeenCalledOnce();
     expect(refreshed).toBe(false);
     contexts[1]!.complete();
-    await pending;
+    await expect(pending).rejects.toThrow('changed during preparation');
     await vi.advanceTimersByTimeAsync(1000);
     expect(changed).toHaveBeenCalledOnce();
   });

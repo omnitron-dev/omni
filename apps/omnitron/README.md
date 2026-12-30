@@ -1742,7 +1742,9 @@ During a switch, the CLI reports how long it spends reading the initial state, c
 
 In watch mode the SDK rebuilds changed packages. With `--stack dev`, Omnitron records the owner's receipt for each watched application that uses the changed SDK. An application such as a Vite server can declare `watch: false` and manage its own reloads. The CLI checks each binding against the stack declaration and reports applications that manage their own reloads separately.
 
-To edit the source of one running application while keeping its current generation online, suspend its existing owner registration. Use the full name reported by the owner.
+For a running development application, the execution owner reads the bootstrap declaration and prepares all process bundles before stopping the serving generation. A missing module or failed build leaves the current PID, executables and watch registration in place. Save the corrected dependency or create the missing file to trigger another build. The replacement uses the prepared files without a second compilation. Classic TypeScript entries follow the same compile-before-stop rule. For classic JavaScript, Node checks the entry file's syntax. These checks do not predict runtime failures such as a refused database connection after launch.
+
+To defer even successful edits, suspend the application's existing owner registration. Use the full name reported by the owner.
 
 ```sh
 omnitron --json watch status example/dev/worker

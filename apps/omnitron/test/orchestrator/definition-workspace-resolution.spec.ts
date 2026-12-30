@@ -107,16 +107,19 @@ describe('one workspace source policy for definitions and worker builds', () => 
     expect(output).toContain('node_modules/%40fixture/built/index.js');
     expect(output).not.toContain('prebuilt-runtime-value');
     expect(output).not.toContain('@fixture/kit');
-    // Remove the preceding build to verify that watch registration publishes
-    // every output before the caller can start its workers.
+    // Only an explicit successful preparation may publish watched outputs.
     const outputs = [result.bootstrapPath, ...result.modulePaths.values()];
     for (const file of outputs) fs.unlinkSync(file);
     let changes = 0;
     await builder.watchApp('probe', f.bootstrap, definition, () => { changes++; });
+    expect(outputs.some(file => fs.existsSync(file))).toBe(false);
+    await builder.rebuildApp('probe');
     expect(outputs.every(file => fs.existsSync(file))).toBe(true);
     expect(plainRead(result.bootstrapPath, false).name).toBe(definition.name);
     f.change('watched');
     await expect.poll(() => changes, { timeout: 10_000 }).toBeGreaterThan(0);
+    expect(plainRead(result.bootstrapPath, false).name).toBe(definition.name);
+    await builder.rebuildApp('probe');
     expect(plainRead(result.bootstrapPath, false).name).toBe('watched-prebuilt-runtime-value');
     expect(plainRead(f.bootstrap, true).name).toBe('watched-prebuilt-runtime-value');
   }, 45_000);
@@ -137,6 +140,7 @@ describe('one workspace source policy for definitions and worker builds', () => 
     await builder.watchApp('linked', bootstrap, definition, () => { changes++; });
     f.change('linked-watch');
     await expect.poll(() => changes, { timeout: 10_000 }).toBeGreaterThan(0);
+    await builder.rebuildApp('linked');
     expect(plainRead(result.bootstrapPath, false).name).toBe('linked-watch-prebuilt-runtime-value');
     expect(plainRead(bootstrap, true).name).toBe('linked-watch-prebuilt-runtime-value');
     expect(fs.readlinkSync(linked)).toBe(f.project);

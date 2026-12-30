@@ -98,6 +98,33 @@ async function fixture() {
 }
 
 describe('classic watches follow the authoritative application lifecycle', () => {
+  it('keeps serving on invalid syntax and applies the next valid save on the same subscription', async () => {
+    const f = await fixture();
+    const entry = f.application('stable');
+    const script = path.join(entry.cwd!, entry.script!);
+    const source = fs.readFileSync(script, 'utf8');
+    const original = await f.owner.startApp(entry);
+    const before = await f.currentHttp(entry);
+    const subscription = f.subscriptions[0]!;
+    const attempts = vi.spyOn(f.owner, 'restartAfterChange');
+    fs.writeFileSync(script, 'const broken = ;');
+    subscription.emit('change', 'main.cjs');
+    await vi.waitFor(() => expect(attempts).toHaveBeenCalledTimes(1), { timeout: 5000 });
+    await expect(attempts.mock.results[0]!.value).rejects.toThrow(/syntax check/);
+    expect(await f.currentHttp(entry)).toEqual(before);
+    expect(f.owner.getHandle(entry.name)).toBe(original);
+    expect(subscription.close).not.toHaveBeenCalled();
+    f.revise(entry, 'repaired');
+    fs.writeFileSync(script, source);
+    subscription.emit('change', 'main.cjs');
+    await vi.waitFor(async () => {
+      const current = await f.currentHttp(entry);
+      expect(current.revision).toBe('repaired');
+      expect(current.pid).not.toBe(before.pid);
+    }, { timeout: 8000 });
+    expect(f.boots(entry)).toHaveLength(2);
+  }, 15000);
+
   it('holds one observed registration, revokes queued events and resumes its same live generation', async () => {
     const f = await fixture();
     const target = f.application('target'), other = f.application('neighbour', 'docs/dev/neighbour');

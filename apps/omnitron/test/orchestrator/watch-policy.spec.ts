@@ -29,6 +29,31 @@ function harness() {
 }
 
 describe('watch policy at execution time', () => {
+  it.each(['redefine', 'disable', 'stop'])('discards an in-flight build on %s before the serving process is drained', async action => {
+    const { service, internals, add } = harness();
+    const entry = { name: 'sample/dev/web', bootstrap: '/fixture/bootstrap.ts' };
+    const handle = add(entry);
+    const candidate = { commit: vi.fn(), discard: vi.fn() };
+    const build = Promise.withResolvers<typeof candidate>();
+    const prepare = vi.fn(() => build.promise);
+    internals.buildService = { isWatching: () => true, watchRevision: () => ({}), prepareWatchBuild: prepare,
+      unwatchApp: vi.fn(), dispose: vi.fn() };
+    internals.readLaunchDefinition = vi.fn(async () => ({ definition: { processes: [] } }));
+    const stop = vi.spyOn(internals, 'stopAppQueued');
+    const refresh = service.restartAfterChange(entry.name);
+    await vi.waitFor(() => expect(prepare).toHaveBeenCalledOnce());
+    if (action === 'redefine') await service.redefineApp(entry.name, { ...entry, env: { VERSION: '2' } });
+    if (action === 'disable') await service.setWatchMode(false);
+    if (action === 'stop') internals.appStopIntents.set(entry.name, { revision: 1, stopped: true });
+    build.resolve(candidate);
+    await expect(refresh).rejects.toThrow(/changed while preparing|stop/i);
+    expect(candidate.commit).not.toHaveBeenCalled();
+    expect(candidate.discard).toHaveBeenCalledOnce();
+    expect(stop).not.toHaveBeenCalled();
+    expect(service.getHandle(entry.name)).toBe(handle);
+    expect(handle.status).toBe('online');
+  });
+
   it('revokes a queued automatic restart even after watch is enabled again', async () => {
     vi.useFakeTimers();
     const { service, internals, add } = harness();
@@ -283,6 +308,10 @@ describe('shared source edits, real esbuild and real child processes', () => {
     await vi.waitFor(() => expect(restart).toHaveBeenCalledTimes(1), { timeout: 10000 });
     expect(internals.buildService).toBe(buildService);
     expect(service.getWatchedApps().map(app => app.name)).toEqual(['source']);
+    // The restart above is a spy. The watcher must not publish on its own.
+    expect(fs.existsSync(path.join(root, '.omnitron-build/bootstrap.js.map'))).toBe(false);
+    const candidate = await buildService.prepareWatchBuild('source', bootstrap, definition, true);
+    candidate.commit();
     expect(fs.existsSync(path.join(root, '.omnitron-build/bootstrap.js.map'))).toBe(true);
     const sealed = add({ name: 'sealed', script: 'main.js', releaseRoot: '/installed/release' });
     await service.restartAfterChange(sealed.name);
@@ -301,11 +330,15 @@ describe('shared source edits, real esbuild and real child processes', () => {
     const definition = { name: 'probe', version: '1.0.0', processes: [] };
     const service = new BuildService(true), callback = vi.fn();
     cleanups.push(() => service.dispose());
+    const initial = await service.buildApp('probe', source, definition);
+    const bytes = fs.readFileSync(initial.bootstrapPath, 'utf8');
     await service.watchApp('probe', source, definition, callback);
     await pause(300);
+    const revision = service.watchRevision('probe');
     fs.writeFileSync(source, 'export default 2;');
     const output = path.join(root, '.omnitron-build/bootstrap.js');
-    await vi.waitFor(() => expect(fs.readFileSync(output, 'utf8')).toContain('= 2'), { timeout: 5000, interval: 10 });
+    await vi.waitFor(() => expect(service.watchRevision('probe')).not.toBe(revision), { timeout: 5000, interval: 10 });
+    expect(fs.readFileSync(output, 'utf8')).toBe(bytes);
     await service.unwatchApp('probe');
     await pause(1000);
     expect(callback).not.toHaveBeenCalled();
@@ -313,7 +346,6 @@ describe('shared source edits, real esbuild and real child processes', () => {
     await service.unwatchApp('probe');
     await pending;
     expect(service.isWatching('probe')).toBe(false);
-    const bytes = fs.readFileSync(output, 'utf8');
     fs.writeFileSync(source, 'export default 3;');
     await pause(1000);
     expect(fs.readFileSync(output, 'utf8')).toBe(bytes);

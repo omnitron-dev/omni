@@ -85,7 +85,8 @@ import { validRollbackQuery, type RollbackInspection } from '../runtime/rollback
 import { verifyLaunchRelease } from '../release/runtime-provenance.js';
 import { withClosureLibraryPath } from '../release/closure-library-path.js';
 import { parsePsBatch, type ProcessSample } from './ps-metrics.js';
-import { launchClassic } from './classic-launcher.js';
+import { launchClassic, prepareClassicWatch } from './classic-launcher.js';
+import type { BootstrapOutput } from './ts-compiler.js';
 import { resolveStartupOrder, resolveShutdownOrder } from './dependency-resolver.js';
 import { buildRestartPolicy } from '../supervisor/restart-policy.js';
 
@@ -115,7 +116,7 @@ const TOPOLOGY_EXPOSE_POLL_MS = 250;
 import { ServiceRouter } from './service-router.js';
 import { ApplicationTopology } from './application-topology.js';
 import { clearCacheFor } from './bootstrap-loader.js';
-import { readBootstrapMetadata } from '../project/bootstrap-metadata.js';
+import { metadataSourceChanged, readBootstrapMetadata } from '../project/bootstrap-metadata.js';
 
 /** Levels a pino logger accepts. A child is spawned with nothing else. */
 const PINO_LEVELS = new Set(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']);
@@ -140,6 +141,11 @@ import { combineProcessTraffic } from './app-traffic.js';
 import type { StateStore } from '../daemon/state-store.js';
 import { CLI_VERSION } from '../config/defaults.js';
 import { applicationBootstrapRuntime } from './application-runtime.js';
+
+interface WatchLaunch {
+  bootstrap?: Awaited<ReturnType<typeof readBootstrapMetadata>> & { build: BuildResult };
+  script?: BootstrapOutput;
+}
 
 interface InstalledLaunch {
   binding: InstalledAppBinding;
@@ -1184,6 +1190,10 @@ export class OrchestratorService extends EventEmitter {
   }
 
   async startApp(entry: IEcosystemAppEntry, config?: IEcosystemConfig): Promise<AppHandle> {
+    return this.admitStart(entry, config);
+  }
+
+  private async admitStart(entry: IEcosystemAppEntry, config?: IEcosystemConfig, prepared?: WatchLaunch): Promise<AppHandle> {
     assertApplicationInstances(entry);
     const stopGeneration = this.stopGeneration;
     if (this.stoppingApps) throw new Error('Application stop is in progress; new starts are not admitted');
@@ -1227,7 +1237,7 @@ export class OrchestratorService extends EventEmitter {
     // (or in-flight) now waits its turn instead of racing through
     // and leaving an orphan supervisor.
     const promise = this.lifecycleQueue.enqueue(entry.name, 'start', () =>
-      this.startAppInternal(entry, config),
+      this.startAppInternal(entry, config, undefined, undefined, prepared),
     ).finally(() => {
       if (this.startingApps.get(entry.name) === promise) this.startingApps.delete(entry.name);
     });
@@ -1236,7 +1246,7 @@ export class OrchestratorService extends EventEmitter {
   }
 
   private async startAppInternal(entry: IEcosystemAppEntry, config?: IEcosystemConfig, installed?: InstalledAppBinding,
-    standby?: InstalledStandby): Promise<AppHandle> {
+    standby?: InstalledStandby, prepared?: WatchLaunch): Promise<AppHandle> {
     if (standby ? standbyName(standby.permit) !== entry.name : standbyScope(entry.name))
       throw Error('Invalid standby admission');
     standby?.check();
@@ -1385,8 +1395,8 @@ export class OrchestratorService extends EventEmitter {
         handle.release = await verifyLaunchRelease(entry, handle.generation, [installedExecutable(entry, this.cwd)]);
         requireInstalledBinding(handle.release, installedEntryRevision(entry, cfg, this.cwd), installed);
       }
-      const launch = mode === 'classic' ? await this.launchClassicMode(entry, handle, cfg, installed)
-        : await this.launchBootstrapMode(entry, handle, cfg, installed);
+      const launch = mode === 'classic' ? await this.launchClassicMode(entry, handle, cfg, installed, prepared)
+        : await this.launchBootstrapMode(entry, handle, cfg, installed, prepared?.bootstrap);
       if (standby) {
         standby.check();
         if (handle.status !== 'online') throw Error('Standby did not become ready');
@@ -1977,7 +1987,7 @@ export class OrchestratorService extends EventEmitter {
     }
     this.clearCoolDown(canonical);
     const restart = this.restartCoalescer.get(canonical);
-    if (restart) {
+    if (restart && !preserveWatch) {
       restart.manualSerial = 0;
       restart.watchSerial = 0;
       restart.cooldownUntil = 0;
@@ -2274,21 +2284,6 @@ export class OrchestratorService extends EventEmitter {
   }
 
   /**
-   * Internal restart hot path — assumes coalescer has cleared us to proceed.
-   *
-   * Architecture note (Fix #247): we deliberately do NOT tear down the
-   * esbuild watch or invalidate buildResults here. The watch is what
-   * triggered us in the first place — its bundle is already fresh, and
-   * disposing the context creates a window where the next save can be
-   * missed (esbuild's metafile doesn't carry over between contexts).
-   *
-   * `launchBootstrapMode` sees the live buildResult + watch and refreshes
-   * its incremental contexts before spawning. A live watch alone does not
-   * prove dependency freshness after a package installation. The
-   * bootstrap-config cache is cleared because changes to `bootstrap.ts`
-   * (topology definition) need to take effect on the next start.
-   */
-  /**
    * Start an app this daemon already supervises, using the entry its handle
    * carries.
    *
@@ -2315,21 +2310,62 @@ export class OrchestratorService extends EventEmitter {
     const entry = handle.entry;
     const definitionRevision = handle.definitionRevision;
 
-    if (this.devMode && entry.bootstrap) {
-      clearCacheFor(path.resolve(entry.cwd ?? this.cwd, entry.bootstrap));
-    }
-
-    const stopped = this.stopAppQueued(name, false, 10_000, true);
-    const intent = this.appStopIntents.get(name);
+    const priorIntent = this.appStopIntents.get(name);
     const generation = this.stopGeneration;
-    await stopped;
-    if (this.stoppingApps || generation !== this.stopGeneration || intent !== this.appStopIntents.get(name)) {
-      throw new Error('Application stop interrupted restart');
+    const watching = handle.status === 'online' && this.allowsWatch(entry);
+    const bootstrap = entry.bootstrap && path.resolve(entry.cwd ?? this.cwd, entry.bootstrap);
+    if (this.devMode && bootstrap && !entry.releaseRoot) clearCacheFor(bootstrap);
+    const assertCurrent = () => {
+      this.assertAppStartAllowed(name);
+      if (this.stoppingApps || generation !== this.stopGeneration || priorIntent !== this.appStopIntents.get(name) ||
+          priorIntent?.stopped || this.handles.get(name) !== handle || handle.status !== 'online' ||
+          handle.entry !== entry || handle.definitionRevision !== definitionRevision || !this.allowsWatch(entry) ||
+          this.executionBusy(name)) {
+        throw new Error(`Application '${name}' changed while preparing its build; cancelled restart`);
+      }
+    };
+
+    // Compile all changed inputs before stop admission. A failed save neither
+    // drains the serving process nor consumes its runtime crash budget.
+    let prepared: WatchLaunch | undefined;
+    try {
+      if (watching && bootstrap && this.buildService?.isWatching(name)) {
+        const revision = this.buildService.watchRevision(name);
+        const captured = await this.readLaunchDefinition(entry, bootstrap);
+        const candidate = await this.buildService.prepareWatchBuild(name, bootstrap, captured.definition, this.devMode, revision);
+        try {
+          assertCurrent();
+          if (metadataSourceChanged(captured.metadata)) throw Error('Bootstrap changed while preparing its build');
+          // No await between publication and stop admission. Pass this exact
+          // build to the child even if another save arrives during drain.
+          candidate.commit();
+          prepared = { bootstrap: { ...captured, build: candidate.result } };
+          this.buildResults.set(name, candidate.result);
+          this.bootstrapSources.set(name, { path: bootstrap, definition: captured.definition });
+        } catch (error) {
+          candidate.discard();
+          throw error;
+        }
+      } else if (watching && !bootstrap && entry.script && this.fileWatcher?.isWatching(entry)) {
+        const script = await prepareClassicWatch(entry, this.cwd);
+        if (script) prepared = { script };
+        assertCurrent();
+      }
+
+      const stopped = this.stopAppQueued(name, false, 10_000, true);
+      const intent = this.appStopIntents.get(name);
+      await stopped;
+      if (this.stoppingApps || generation !== this.stopGeneration || intent !== this.appStopIntents.get(name)) {
+        throw new Error('Application stop interrupted restart');
+      }
+      if (this.handles.get(name) !== handle || handle.definitionRevision !== definitionRevision || handle.entry !== entry) {
+        throw new Error(`Application '${name}' definition changed while stopping; restart was cancelled. Inspect the current definition and start it explicitly.`);
+      }
+      return prepared ? await this.admitStart(entry, undefined, prepared) : this.startApp(entry);
+    } finally {
+      // launchClassic takes ownership at fork. Earlier cancellations leave it here.
+      prepared?.script?.release();
     }
-    if (this.handles.get(name) !== handle || handle.definitionRevision !== definitionRevision || handle.entry !== entry) {
-      throw new Error(`Application '${name}' definition changed while stopping; restart was cancelled. Inspect the current definition and start it explicitly.`);
-    }
-    return this.startApp(entry);
   }
 
   private getCoalescerState(name: string) {
@@ -2830,12 +2866,16 @@ export class OrchestratorService extends EventEmitter {
     handle: AppHandle,
     config: IEcosystemConfig,
     installed?: InstalledAppBinding,
+    prepared?: WatchLaunch,
   ): Promise<InstalledAppBinding | undefined> {
     handle.release = await verifyLaunchRelease(entry, handle.generation, [installedExecutable(entry, this.cwd)]);
     const launch = entry.releaseRoot || installed || handle.release.state === 'confirmed'
       ? requireInstalledBinding(handle.release, installedEntryRevision(entry, config, this.cwd), installed) : undefined;
-    const child = await launchClassic(entry, handle, this.cwd, this.logger, this.childLogForwarder(entry.name, handle),
-      Boolean(installed), drained => this.pm.trackOutput?.(drained));
+    const forward = this.childLogForwarder(entry.name, handle);
+    const script = prepared?.script;
+    if (prepared) delete prepared.script;
+    const child = await launchClassic(entry, handle, this.cwd, this.logger, forward,
+      Boolean(installed), drained => this.pm.trackOutput?.(drained), script);
 
     child.on('exit', (code, signal) => {
       if (handle.status === 'stopping') {
@@ -2851,17 +2891,23 @@ export class OrchestratorService extends EventEmitter {
     return launch;
   }
 
-  /**
-   * Launch bootstrap app via PM ProcessSupervisor.
-   *
-   * Every defineSystem() has a nonempty process topology. Omnitron creates
-   * its supervised children and worker pools in the declared startup order.
-   */
+  private async readLaunchDefinition(entry: IEcosystemAppEntry, bootstrapAbsPath: string) {
+    try {
+      return await readBootstrapMetadata(bootstrapAbsPath, this.devMode && !entry.releaseRoot, 60_000, entry.releaseRoot);
+    } catch (err) {
+      throw new Error(
+        `Could not load ${entry.name}'s definition from ${bootstrapAbsPath}: ${(err as Error).message}`,
+        { cause: err },
+      );
+    }
+  }
+
   private async launchBootstrapMode(
     entry: IEcosystemAppEntry,
     handle: AppHandle,
     config: IEcosystemConfig,
     installed?: InstalledAppBinding,
+    prepared?: WatchLaunch['bootstrap'],
   ): Promise<InstalledAppBinding | undefined> {
     handle.markStarting();
 
@@ -2875,28 +2921,10 @@ export class OrchestratorService extends EventEmitter {
     // back is data, which is all the daemon reads of it — here, in the build
     // service and in the stack resolver; the app's own processes load the
     // definition themselves, functions and all.
-    let topology: IProcessEntry[];
-    let definition: IAppDefinition;
-    try {
-      const captured = await readBootstrapMetadata(bootstrapAbsPath, this.devMode && !entry.releaseRoot, 60_000, entry.releaseRoot);
-      definition = captured.definition;
-      handle.bootstrapMetadata = captured.metadata;
-      topology = definition.processes;
-    } catch (err) {
-      // Refused, with the reason. This fell back to «single-process mode» at
-      // warn — but every definition declares its topology (IAppDefinition:
-      // `processes` is required), so the fallback started the app in a shape
-      // it was never written for. Measured 2026-09-23 on the master: payments
-      // and messaging, whose definitions failed to load («Parameter
-      // decorators only work when experimental decorators are enabled»), were
-      // started that way and died on «Dependency 'AuthModule:JWTService' not
-      // found» and a module path that single mode could not resolve — the
-      // operator saw those, and the cause sat one line up at warn.
-      throw new Error(
-        `Could not load ${entry.name}'s definition from ${bootstrapAbsPath}: ${(err as Error).message}`,
-        { cause: err },
-      );
-    }
+    const captured = prepared ?? await this.readLaunchDefinition(entry, bootstrapAbsPath);
+    let definition = captured.definition;
+    handle.bootstrapMetadata = captured.metadata;
+    const topology = definition.processes;
 
     // The app's `config/default.json`, read on every start and put on a COPY
     // of the definition. This wrote the section onto the loader's cached
@@ -2970,9 +2998,9 @@ export class OrchestratorService extends EventEmitter {
     if (installed && this.buildResults.has(entry.name)) {
       throw new Error('Installed stack start cannot use a development build');
     }
-    if (!installed) await this.prepareBootstrapBuild(entry, bootstrapAbsPath, definition);
+    if (!installed && !prepared) await this.prepareBootstrapBuild(entry, bootstrapAbsPath, definition);
 
-    const buildResult = this.buildResults.get(entry.name);
+    const buildResult = prepared?.build ?? this.buildResults.get(entry.name);
     // Use bundled bootstrap path for topology import when available
     const effectiveBootstrapPath = buildResult?.bootstrapPath ?? bootstrapAbsPath;
     const executionPaths = [bootstrapAbsPath,

@@ -11,7 +11,9 @@ import { OutputCapture, type ProcessOutputHandler } from '@omnitron-dev/titan-pm
  * 3. Timeout fallback (assumes ready after N seconds)
  */
 
-import { fork, type ChildProcess } from 'node:child_process';
+import { execFile, fork, type ChildProcess } from 'node:child_process';
+import { stat } from 'node:fs/promises';
+import { promisify } from 'node:util';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -22,7 +24,35 @@ import type { BootstrapOutput } from './ts-compiler.js';
 import type { ILogger } from '@omnitron-dev/titan/module/logger';
 import { withClosureLibraryPath } from '../release/closure-library-path.js';
 const READY_TIMEOUT = 30_000;
+const run = promisify(execFile);
 
+function classicSource(entry: IEcosystemAppEntry, cwd: string) {
+  const directory = path.resolve(cwd, entry.cwd ?? '.');
+  return { directory, script: path.resolve(directory, entry.script!) };
+}
+
+async function compileClassic(script: string) {
+  const { compileBootstrap } = await import('./ts-compiler.js');
+  return compileBootstrap(script);
+}
+
+/** Check the candidate while its predecessor still serves. The caller owns
+ * the bundle until launchClassic is called, including a cancelled stop. */
+export async function prepareClassicWatch(entry: IEcosystemAppEntry, cwd: string): Promise<BootstrapOutput | undefined> {
+  const { directory, script } = classicSource(entry, cwd);
+  if (!(await stat(script)).isFile()) throw Error('Classic entry must be a file: ' + script);
+  if (script.endsWith('.ts')) return compileClassic(script);
+  // Let the same Node executable choose ESM or CommonJS from the real path.
+  // Do not inherit NODE_OPTIONS which can run preloads even under --check.
+  try {
+    await run(process.execPath, ['--check', script], { cwd: directory, env: {}, timeout: 10_000 });
+  } catch (cause) {
+    throw Error('Node syntax check failed for ' + script, { cause });
+  }
+  return undefined;
+}
+
+/** Takes ownership of prepared on entry, even if setup fails before fork. */
 export async function launchClassic(
   entry: IEcosystemAppEntry,
   handle: AppHandle,
@@ -34,51 +64,39 @@ export async function launchClassic(
   },
   requireReady = false,
   trackOutput?: (drained: Promise<void>) => void,
+  prepared?: BootstrapOutput,
 ): Promise<ChildProcess> {
-  cwd = path.resolve(cwd, entry.cwd ?? '.');
-  let scriptPath = path.resolve(cwd, entry.script!);
-
-  const runId = randomUUID();
-  const heartbeat = entry.readiness?.probes.find((probe) => probe.type === 'heartbeat');
-  const spawnEnv = withClosureLibraryPath(entry.env, entry.releaseRoot
-    ? { verifiedRoot: entry.releaseRoot } : [cwd, scriptPath]);
-  const env: Record<string, string | undefined> = {
-    ...process.env,
-    ...spawnEnv,
-    OMNITRON_MANAGED: '1',
-    OMNITRON_APP_NAME: entry.name,
-    OMNITRON_RUN_ID: runId,
-    OMNITRON_HEALTH_FILE: heartbeat?.type === 'heartbeat' ? path.resolve(cwd, heartbeat.file) : undefined,
-  };
-
-  let compiled: BootstrapOutput | undefined;
-  if (scriptPath.endsWith('.ts')) {
-    try {
-      const { compileBootstrap } = await import('./ts-compiler.js');
-      compiled = await compileBootstrap(scriptPath);
-    } catch {
-      logger.warn({ app: entry.name }, 'Could not compile classic script — falling back to tsx');
-    }
-  }
-
-  // `detached: true` puts the child in its own process group with
-  // pgid === pid. On stop we send the signal to `-pid` so the entire
-  // group (the child plus any grandchildren it forks: ffmpeg, docker,
-  // worker pools, etc.) is reaped together. Without this, a classic-
-  // mode app that itself spawns long-lived helpers leaves orphans
-  // holding ports after `omnitron stop`. The janitor only sweeps
-  // `fork-worker.js`, so classic-mode grandchildren survive forever.
-  //
-  // We do NOT call `child.unref()` — the daemon must remain
-  // responsible for the child's lifecycle, so it should keep
-  // appearing in `daemon.pid` accounting.
+  let compiled = prepared;
+  let runId: string;
   let child: ChildProcess;
   try {
+    const { directory, script } = classicSource(entry, cwd);
+    runId = randomUUID();
+    const heartbeat = entry.readiness?.probes.find((probe) => probe.type === 'heartbeat');
+    const spawnEnv = withClosureLibraryPath(entry.env, entry.releaseRoot
+      ? { verifiedRoot: entry.releaseRoot } : [directory, script]);
+    const env: Record<string, string | undefined> = {
+      ...process.env,
+      ...spawnEnv,
+      OMNITRON_MANAGED: '1',
+      OMNITRON_APP_NAME: entry.name,
+      OMNITRON_RUN_ID: runId,
+      OMNITRON_HEALTH_FILE: heartbeat?.type === 'heartbeat' ? path.resolve(directory, heartbeat.file) : undefined,
+    };
+    if (!compiled && script.endsWith('.ts')) {
+      try {
+        compiled = await compileClassic(script);
+      } catch {
+        logger.warn({ app: entry.name }, 'Could not compile classic script — falling back to tsx');
+      }
+    }
     handle.healthRunId = runId;
     handle.markStarting();
-    if (compiled) scriptPath = fileURLToPath(compiled.outputUrl);
+    const scriptPath = compiled ? fileURLToPath(compiled.outputUrl) : script;
+    // Detach the process group so stop can reap grandchildren via -pid.
+    // Keep the child referenced for daemon lifecycle accounting.
     child = fork(scriptPath, [], {
-      cwd,
+      cwd: directory,
       env,
       stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
       detached: true,

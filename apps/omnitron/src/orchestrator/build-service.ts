@@ -18,7 +18,8 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import type { OutputFile } from 'esbuild';
 import { ResilientHandle, type ResetInfo } from '@omnitron-dev/titan/utils';
 import type { IAppDefinition } from '../config/types.js';
 import { externalizeNonRelativePlugin } from './runtime-package-resolution.js';
@@ -36,17 +37,38 @@ export interface BuildResult {
   sourceSignature?: string;
 }
 
+export interface PreparedWatchBuild {
+  result: BuildResult;
+  commit(): void;
+  discard(): void;
+}
+
+interface WatchEntry {
+  source: string;
+  output: string;
+  candidates?: string[];
+}
+
 interface WatchHandle {
-  rebuild: () => Promise<void>;
+  entry: WatchEntry;
+  rebuild: () => Promise<OutputFile[]>;
   dispose: () => Promise<void>;
 }
 
 interface WatchSession {
+  bootstrap: string;
+  definition: IAppDefinition;
+  sourceMaps: boolean;
+  pending: WatchHandle[];
+  revision: object;
+  busy: boolean;
+  discard?: () => void;
   closed: boolean;
   handles: WatchHandle[];
   ready: Promise<void>;
   timer: NodeJS.Timeout | null;
   firstChangeAt: number;
+  notify: () => void;
 }
 
 function escapeForRegex(s: string): string {
@@ -87,15 +109,8 @@ function hashFileSafe(filePath: string): string | null {
  * a downstream `verify-bundle-portability.sh` CI gate can refuse to
  * ship anything still containing `/Users/`, `/home/`, or `C:\\`.
  */
-function patchCreateRequireInOutput(outPath: string, entrySourcePath: string): void {
-  let content: string;
-  try {
-    content = fs.readFileSync(outPath, 'utf8');
-  } catch {
-    return;
-  }
-
-  if (!content.includes('createRequire')) return;
+function patchCreateRequire(content: string, entrySourcePath: string): string {
+  if (!content.includes('createRequire')) return content;
 
   // Find the app root (where package.json lives) from the entry source path
   let appRoot = path.dirname(entrySourcePath);
@@ -140,7 +155,7 @@ function patchCreateRequireInOutput(outPath: string, entrySourcePath: string): v
     // patching — better to leave the relative require in place and
     // let it fail at runtime with a recognizable error than to bake
     // a malformed literal into the bundle.
-    return;
+    return content;
   }
 
   // Replace every relative require to package.json with the inlined
@@ -166,9 +181,68 @@ function patchCreateRequireInOutput(outPath: string, entrySourcePath: string): v
     pkgInline,
   );
 
-  if (patched !== content) {
-    fs.writeFileSync(outPath, patched, 'utf8');
-  }
+  return patched;
+}
+
+function patchCreateRequireInOutput(outPath: string, entrySourcePath: string): void {
+  const content = fs.readFileSync(outPath, 'utf8');
+  const patched = patchCreateRequire(content, entrySourcePath);
+  if (patched !== content) fs.writeFileSync(outPath, patched, 'utf8');
+}
+
+// Stage on the output filesystem. No live executable is replaced until
+// every file exists. Keep original inodes until the last rename succeeds.
+function stageOutputs(files: OutputFile[]) {
+  const nonce = randomUUID();
+  const staged = files.map(({ path: target }) => {
+    const prefix = path.join(path.dirname(target), '.' + nonce);
+    return { target, candidate: prefix + '.next.' + path.basename(target),
+      backup: prefix + '.old.' + path.basename(target), saved: false, published: false };
+  });
+  const discard = () => {
+    for (const file of staged) {
+      try {
+        if (!file.published) fs.rmSync(file.candidate, { force: true });
+        if (file.saved) fs.rmSync(file.backup, { force: true });
+      } catch (error) {
+        // Cleanup cannot turn a fully published generation into a failed commit.
+        console.error('[BuildService] failed to clean up staged output:', (error as Error).message);
+      }
+    }
+  };
+  try {
+    for (const [index, file] of staged.entries())
+      fs.writeFileSync(file.candidate, files[index]!.contents, { flag: 'wx' });
+  } catch (error) { discard(); throw error; }
+  return {
+    discard,
+    publish() {
+      try {
+        for (const file of staged) {
+          if (!fs.existsSync(file.target)) continue;
+          fs.linkSync(file.target, file.backup);
+          file.saved = true;
+        }
+        for (const file of staged) {
+          fs.renameSync(file.candidate, file.target);
+          file.published = true;
+        }
+      } catch (error) {
+        const failures = [error];
+        for (const file of staged) {
+          if (!file.published) continue;
+          try {
+            if (file.saved) {
+              file.saved = false; // Preserve the backup if restoration itself fails.
+              fs.renameSync(file.backup, file.target);
+            } else fs.unlinkSync(file.target);
+          } catch (rollback) { failures.push(rollback); }
+        }
+        if (failures.length > 1) throw new AggregateError(failures, 'Failed to restore previous build after publication error');
+        throw error;
+      }
+    },
+  };
 }
 
 // =============================================================================
@@ -310,10 +384,13 @@ export class BuildService {
     const previous = this.unwatchApp(appName);
     const session: WatchSession = {
       closed: false, handles: [], ready: Promise.resolve(), timer: null, firstChangeAt: 0,
+      notify: () => debouncedOnChange(),
+      bootstrap: bootstrapAbsPath, definition, sourceMaps, pending: [], revision: {}, busy: false,
     };
     this.watchHandles.set(appName, session);
     const debouncedOnChange = () => {
       if (session.closed) return;
+      session.revision = {};
       if (session.firstChangeAt === 0) session.firstChangeAt = Date.now();
       if (session.timer) clearTimeout(session.timer);
       const wait = Math.min(750, Math.max(0, 5_000 - (Date.now() - session.firstChangeAt)));
@@ -327,17 +404,9 @@ export class BuildService {
       await previous;
       if (session.closed) return;
       await this.esbuildHandle.use(async (esbuild) => {
-        const outDir = path.join(this.resolveAppDir(bootstrapAbsPath), '.omnitron-build');
-        fs.mkdirSync(outDir, { recursive: true });
-        const entries = [
-          [bootstrapAbsPath, path.join(outDir, 'bootstrap.js')],
-          ...definition.processes.map((proc) => [
-            this.resolveModuleSource(bootstrapAbsPath, proc.module), path.join(outDir, `${proc.name}.js`),
-          ]),
-        ];
-        for (const [source, output] of entries) {
+        for (const entry of this.watchEntries(bootstrapAbsPath, definition)) {
           if (session.closed) break;
-          session.handles.push(await this.createWatchContext(esbuild, source!, output!, debouncedOnChange, sourceMaps, initialBuild));
+          session.handles.push(await this.createWatchContext(esbuild, entry, session, sourceMaps, initialBuild));
         }
       });
     })();
@@ -359,42 +428,124 @@ export class BuildService {
     this.watchHandles.delete(appName);
     session.closed = true;
     if (session.timer) clearTimeout(session.timer);
+    session.discard?.();
     await session.ready.catch(() => {});
-    await Promise.all(session.handles.map((handle) => handle.dispose()));
+    await Promise.all([...session.handles, ...session.pending].map((handle) => handle.dispose()));
   }
 
   isWatching(appName: string): boolean {
     return this.watchHandles.has(appName);
   }
 
-  /** Re-resolve every entry before launch, including dependencies replaced by an install. */
-  async rebuildApp(appName: string): Promise<void> {
-    const startedAt = Date.now();
-    let ok = false;
+  /** Capture before reading bootstrap metadata, including across re-registration. */
+  watchRevision(appName: string): object | undefined {
+    return this.watchHandles.get(appName)?.revision;
+  }
+
+  /** Prepare a complete generation while the previous executable stays live.
+   * The caller confirms its application generation and commits before drain.
+   * Watch notifications never publish files into a prepared session. */
+  async prepareWatchBuild(
+    appName: string, bootstrapAbsPath: string, definition: IAppDefinition, sourceMaps = this.isDev,
+    revision = this.watchRevision(appName),
+  ): Promise<PreparedWatchBuild> {
+    const session = this.watchHandles.get(appName);
+    if (!session || session.bootstrap !== bootstrapAbsPath || session.sourceMaps !== sourceMaps)
+      throw new Error(`No matching prepared source context for '${appName}'`);
+    if (session.busy) throw new Error(`Source refresh already pending for '${appName}'`);
+    session.busy = true;
+    const started = Date.now();
+    const assertCurrent = () => {
+      if (session.closed || this.watchHandles.get(appName) !== session || revision !== session.revision)
+        throw new Error(`Source context for '${appName}' changed during preparation`);
+    };
     try {
-      const session = this.watchHandles.get(appName);
-      if (!session) throw new Error(`No source build context for '${appName}'`);
       await session.ready;
-      const assertCurrent = () => {
-        if (session.closed || this.watchHandles.get(appName) !== session)
-          throw new Error(`Source build context for '${appName}' changed during refresh`);
-      };
       assertCurrent();
-      // Pending notifications predate the refresh and are consumed by it.
-      // Later automatic builds still notify, including on an entry whose
-      // explicit rebuild finishes before another entry's rebuild does.
       if (session.timer) clearTimeout(session.timer);
       session.timer = null;
       session.firstChangeAt = 0;
-      const results = await Promise.allSettled(session.handles.map(handle => handle.rebuild()));
-      const failures = results.filter(result => result.status === 'rejected').map(result => result.reason);
-      if (failures.length) throw new AggregateError(failures,
-        `Source rebuild failed for '${appName}': ${failures.map(error => String(error)).join('; ')}`);
+      const entries = this.watchEntries(bootstrapAbsPath, definition);
+      const matches = (handle: WatchHandle, entry: WatchEntry) =>
+        handle.entry.source === entry.source && handle.entry.output === entry.output;
+      const unused = session.pending.filter(handle => !entries.some(entry => matches(handle, entry)));
+      session.pending = session.pending.filter(handle => !unused.includes(handle));
+      await Promise.all(unused.map(handle => handle.dispose()));
       assertCurrent();
-      ok = true;
-    } finally {
-      this.recordBuildResult(appName, 'rebuild', Date.now() - startedAt, ok);
+      const refreshed = await this.esbuildHandle.use(async engine => {
+        const scans = await Promise.allSettled(entries.map(async entry => {
+          let handle = [...session.handles, ...session.pending].find(item => matches(item, entry));
+          if (!handle) {
+            handle = await this.createWatchContext(engine, entry, session, sourceMaps, 'baseline', true);
+            if (session.closed) {
+              await handle.dispose();
+              throw new Error('Watch closed during source preparation');
+            }
+            // The new graph may fail to compile. Keep watching it for a fix,
+            // without releasing the previous graph until successful commit.
+            session.pending.push(handle);
+          }
+          const files = await handle.rebuild();
+          if (files.length !== (sourceMaps ? 2 : 1) || !files.some(file => file.path === entry.output) ||
+              sourceMaps && !files.some(file => file.path === entry.output + '.map'))
+            throw new Error(`Incomplete build of '${entry.source}'`);
+          return { handle, files };
+        }));
+        const errors = scans.filter(scan => scan.status === 'rejected').map(scan => scan.reason);
+        if (errors.length) throw new AggregateError(errors,
+          `Source rebuild failed for '${appName}': ${errors.map(String).join('; ')}`);
+        return scans.filter(scan => scan.status === 'fulfilled').map(scan => scan.value);
+      });
+      assertCurrent();
+      const result = {
+        bootstrapPath: entries[0]!.output,
+        modulePaths: new Map(definition.processes.map((process, index) => [process.name, entries[index + 1]!.output])),
+        sourceSignature: this.sourceSignature(bootstrapAbsPath, definition, sourceMaps),
+      };
+      const handles = refreshed.map(scan => scan.handle);
+      const staged = stageOutputs(refreshed.flatMap(scan => scan.files));
+      const discard = () => {
+        if (session.discard !== discard) return;
+        delete session.discard;
+        session.busy = false;
+        staged.discard();
+      };
+      session.discard = discard;
+      const commit = () => {
+        if (session.discard !== discard) throw new Error('Source preparation is no longer current');
+        let ok = false;
+        try {
+          assertCurrent();
+          staged.publish();
+          const previous = session.handles;
+          session.handles = handles;
+          session.definition = definition;
+          session.pending = [];
+          for (const handle of previous) {
+            if (!handles.includes(handle)) void handle.dispose().catch(error => {
+              console.error('[BuildService] failed to retire watch context:', (error as Error).message);
+            });
+          }
+          ok = true;
+        } finally {
+          discard();
+          this.recordBuildResult(appName, 'rebuild', Date.now() - started, ok);
+        }
+      };
+      return { result, commit, discard };
+    } catch (error) {
+      session.busy = false;
+      this.recordBuildResult(appName, 'rebuild', Date.now() - started, false);
+      throw error;
     }
+  }
+
+  /** Re-resolve every entry before launch, including dependencies replaced by an install. */
+  async rebuildApp(appName: string): Promise<void> {
+    const session = this.watchHandles.get(appName);
+    if (!session) throw new Error(`No source build context for '${appName}'`);
+    const next = await this.prepareWatchBuild(appName, session.bootstrap, session.definition, session.sourceMaps);
+    next.commit();
   }
 
   async dispose(): Promise<void> {
@@ -404,6 +555,20 @@ export class BuildService {
   // ===========================================================================
   // Private
   // ===========================================================================
+
+  private watchEntries(bootstrap: string, definition: IAppDefinition): WatchEntry[] {
+    const dir = path.join(this.resolveAppDir(bootstrap), '.omnitron-build');
+    fs.mkdirSync(dir, { recursive: true });
+    const entries: WatchEntry[] = [{ source: bootstrap, output: path.join(dir, 'bootstrap.js') }];
+    for (const process of definition.processes) {
+      const output = path.join(dir, process.name + '.js');
+      if (path.dirname(output) !== dir || entries.some(entry => entry.output === output))
+        throw new Error(`Invalid or duplicate source build output '${process.name}'`);
+      const source = path.resolve(path.dirname(bootstrap), process.module);
+      entries.push({ source, output, candidates: this.moduleCandidates(source) });
+    }
+    return entries;
+  }
 
   private async buildEntry(esbuild: any, entryPath: string, outPath: string, sourceMaps: boolean): Promise<void> {
     const result = await esbuild.build({
@@ -439,12 +604,13 @@ export class BuildService {
 
   private async createWatchContext(
     esbuild: any,
-    entryPath: string,
-    outPath: string,
-    onRebuild: () => void,
+    entry: WatchEntry,
+    session: WatchSession,
     sourceMaps: boolean,
     initialBuild: 'reconcile' | 'baseline',
+    candidate = false,
   ): Promise<WatchHandle> {
+    const { source: entryPath, output: outPath, candidates } = entry;
     // Self-healing wrapper: when esbuild reports build errors that
     // reference lines past the current source's EOF, the watch
     // context's metafile has gone stale (a file was edited+saved
@@ -462,6 +628,8 @@ export class BuildService {
     let recreation: Promise<void> | null = null;
     let recreationTimer: NodeJS.Immediate | null = null;
     let explicitRebuilds = 0;
+    let failed = false;
+    let first: { error: Error | undefined; files: OutputFile[] } | undefined;
     // SHA-1 of the previous successful bundle output. If a rebuild produces
     // byte-identical bytes (input mtime touched without an actual content
     // change — common with atime updates, IDE re-saves, formatter idempotency,
@@ -472,10 +640,11 @@ export class BuildService {
     // Keep the previous executable fingerprint before the initial rebuild.
     let lastBundleHash = initialBuild === 'baseline' ? null : hashFileSafe(outPath);
 
-    const buildOptions = (onFirstBuild?: (error?: Error) => void): unknown => ({
+    const buildOptions = (onFirstBuild?: (error?: Error, files?: OutputFile[]) => void): unknown => ({
       absWorkingDir: path.dirname(entryPath),
       entryPoints: [entryPath],
       outfile: outPath,
+      write: false,
       bundle: true,
       format: 'esm',
       platform: 'node',
@@ -486,13 +655,30 @@ export class BuildService {
         {
           name: 'rebuild-notify',
           setup: (build: any) => {
+            // String-valued process modules are not imports of bootstrap.ts.
+            // Track all candidate paths even when their directory is missing.
+            if (candidates) build.onResolve({ filter: /.*/ }, (args: { kind: string }) =>
+              args.kind === 'entry-point' ? {
+                path: candidates.find(file => fs.existsSync(file)) ?? entryPath,
+                watchFiles: candidates,
+              } : undefined);
             let isInitialBuild = true;
             build.onEnd((result: any) => {
               if (disposed) return;
+              const recovering = failed;
+              failed = result.errors.length > 0;
+              let nextHash: string | null = null;
+              if (failed && !isInitialBuild && !explicitRebuilds) session.revision = {};
               if (result.errors.length === 0) {
                 try {
-                  patchCreateRequireInOutput(outPath, entryPath);
+                  const js = (result.outputFiles as OutputFile[]).find(file => file.path === outPath);
+                  if (!js) throw new Error(`Missing watched output ${outPath}`);
+                  const text = js.text;
+                  const patched = patchCreateRequire(text, entryPath);
+                  if (patched !== text) js.contents = Buffer.from(patched);
+                  nextHash = createHash('sha1').update(js.contents).digest('hex');
                 } catch (error) {
+                  failed = true;
                   if (isInitialBuild) onFirstBuild?.(error instanceof Error ? error : new Error(String(error)));
                   throw error;
                 }
@@ -511,11 +697,12 @@ export class BuildService {
               }
               if (isInitialBuild) {
                 isInitialBuild = false;
-                onFirstBuild?.(result.errors.length ? new Error(result.errors.map((e: { text: string }) => e.text).join('\n')) : undefined);
+                onFirstBuild?.(result.errors.length ? new Error(result.errors.map((e: { text: string }) => e.text).join('\n')) : undefined,
+                  result.outputFiles);
                 // A new context without a prior executable only establishes
                 // its baseline. An existing executable must be reconciled.
-                if (lastBundleHash === null) {
-                  if (result.errors.length === 0) lastBundleHash = hashFileSafe(outPath);
+                if (lastBundleHash === null && !recovering) {
+                  lastBundleHash = nextHash;
                   return;
                 }
               }
@@ -524,12 +711,11 @@ export class BuildService {
               // bytes are unchanged, this rebuild was a no-op (some upstream
               // file's mtime moved without altering the bundle) — suppress
               // the restart entirely.
-              const nextHash = hashFileSafe(outPath);
-              if (nextHash && nextHash === lastBundleHash) return;
+              if (!recovering && nextHash && nextHash === lastBundleHash) return;
               lastBundleHash = nextHash;
               // This caller will launch these exact outputs after rebuild()
               // resolves. A separate watched build still gets its own event.
-              if (explicitRebuilds === 0) onRebuild();
+              if (explicitRebuilds === 0) session.notify();
             });
           },
         },
@@ -553,20 +739,32 @@ export class BuildService {
       return recreation;
     };
 
-    // watch() returns before esbuild publishes its initial outputs. The child
-    // verifies its file across import, so start it only after that watched build.
+    // watch() returns before the initial compilation. Use its outputs once
+    // for a new candidate instead of immediately compiling the entry again.
     let finishFirstBuild!: (error?: Error) => void;
     const firstBuild = new Promise<Error | undefined>(resolve => { finishFirstBuild = resolve; });
-    currentCtx = await esbuild.context(buildOptions(finishFirstBuild));
+    currentCtx = await esbuild.context(buildOptions((error, files) => {
+      if (candidate) first = { error, files: files ?? [] };
+      finishFirstBuild(error);
+    }));
     try {
       await currentCtx.watch();
       const error = await firstBuild;
-      if (error) throw error;
+      // A pending entry remains watched after a failed first compile. Its
+      // first successful build must wake the transaction even at the old hash.
+      if (error && !candidate && !fs.existsSync(outPath)) throw error;
     }
     catch (error) { disposed = true; await currentCtx.dispose(); throw error; }
 
     return {
+      entry,
       rebuild: async () => {
+        if (first) {
+          const captured = first;
+          first = undefined;
+          if (captured.error) throw captured.error;
+          return captured.files;
+        }
         explicitRebuilds += 1;
         try {
           if (recreationTimer) {
@@ -575,8 +773,9 @@ export class BuildService {
             await recreate();
           } else await recreation;
           if (disposed || !currentCtx) throw new Error(`Source build context for '${entryPath}' is unavailable`);
-          await currentCtx.rebuild();
+          const result = await currentCtx.rebuild();
           if (disposed) throw new Error(`Source build context for '${entryPath}' was disposed during refresh`);
+          return result?.outputFiles ?? [];
         } finally {
           explicitRebuilds -= 1;
         }
@@ -656,28 +855,18 @@ export class BuildService {
     const bootstrapDir = path.dirname(bootstrapAbsPath);
     const resolved = path.resolve(bootstrapDir, moduleRef);
 
-    // Try .ts version first (source), fall back to original
-    const tsPath = resolved.replace(/\.js$/, '.ts');
-    if (fs.existsSync(tsPath)) {
-      return tsPath;
-    }
-
-    // Try without extension + .ts
-    const withoutExt = resolved.replace(/\.(js|mjs|cjs)$/, '');
-    const tsPath2 = withoutExt + '.ts';
-    if (fs.existsSync(tsPath2)) {
-      return tsPath2;
-    }
-
-    // Fall back to original path
-    if (fs.existsSync(resolved)) {
-      return resolved;
-    }
+    const candidates = this.moduleCandidates(resolved);
+    const found = candidates.find(file => fs.existsSync(file));
+    if (found) return found;
 
     throw new Error(
       `Cannot resolve module source for '${moduleRef}' from ${bootstrapAbsPath}. ` +
-      `Tried: ${tsPath}, ${resolved}`
+      `Tried: ${candidates.join(', ')}`
     );
+  }
+
+  private moduleCandidates(resolved: string): string[] {
+    return [...new Set([resolved.replace(/\.js$/, '.ts'), resolved.replace(/\.(js|mjs|cjs)$/, '') + '.ts', resolved])];
   }
 
   /** A watch recompiles existing entry points; it cannot add/remove or retarget them. */

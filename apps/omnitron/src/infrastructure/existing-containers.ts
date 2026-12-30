@@ -1,10 +1,10 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { isDeepStrictEqual } from 'node:util';
-import { mountSourceMatches } from './owned-container.js';
-import { healthDurationNs as duration } from './container-lifecycle.js';
+import { mountSourceMatches, ownedContainerId } from './owned-container.js';
+import { DEFAULT_STARTUP_MS, healthDurationNs as duration, laterContainerStart } from './container-lifecycle.js';
 import { currentInstanceProbe } from './health-recovery.js';
-import { containerObservation, containerResources, containerSpecHash, inspectStackContainerOwnership } from './container-runtime.js';
+import { containerObservation, containerResources, containerSpecHash, inspectStackContainerOwnership, startContainer } from './container-runtime.js';
 import { DEFAULT_PORT_BIND_HOST, type ContainerState, type InfrastructureState, type ResolvedContainer } from './types.js';
 import { stackDefinitionFingerprint } from '../project/node-stack-stop.js';
 import type { ExistingInfrastructureReview } from '../shared/dto/project.js';
@@ -88,13 +88,14 @@ function healthMismatch(desired: ResolvedContainer, native: Native, image: Nativ
   return requiresHealth && health?.Status !== 'healthy' ? 'native health is not ready' : null;
 }
 
-function configurationMismatch(desired: ResolvedContainer, native: Native, image: Native, moduleAttested = false): string | null {
+function configurationMismatch(desired: ResolvedContainer, native: Native, image: Native, moduleAttested = false,
+  lostEndpoint = false): string | null {
   const config = native['Config'], runtime = native['HostConfig'];
   if (!config || !runtime || !image['Config'] || image['Id'] !== native['Image']) return 'native configuration is incomplete';
   if (!/^sha256:[a-f0-9]{64}$/.test(image['Id'] ?? '')) return 'native image identity is unavailable';
   if (!/^[a-f0-9]{64}$/.test(native['Id'] ?? '') || native['Name'] !== '/' + desired.name) return 'native container identity differs';
   if (typeof native['State']?.StartedAt !== 'string' || !Number.isFinite(Date.parse(native['State'].StartedAt))) return 'native restart generation is unavailable';
-  if (native['State']?.Status !== 'running' || native['State']?.Running !== true) return 'container is not running';
+  if (!lostEndpoint && (native['State']?.Status !== 'running' || native['State']?.Running !== true)) return 'container is not running';
   if (config['Image'] !== desired.image) return 'image reference differs';
   if (desired.stopTimeoutSeconds !== undefined && config.StopTimeout !== desired.stopTimeoutSeconds) return 'native stop timeout differs';
   if ((config.User ?? '') !== (image['Config'].User ?? '') || (config.WorkingDir ?? '') !== (image['Config'].WorkingDir ?? '') ||
@@ -122,8 +123,11 @@ function configurationMismatch(desired: ResolvedContainer, native: Native, image
   const wantedPorts = sorted(desired.ports.map(p => [p.container + '/tcp', host(p.bindHost ?? DEFAULT_PORT_BIND_HOST), String(p.host)]));
   const actualPorts = (bindings: Native | undefined) => sorted(Object.entries(bindings ?? {}).flatMap(([port, portBindings]) =>
     (portBindings as Native[] | null)?.map(binding => [port, host(binding['HostIp']), binding['HostPort']]) ?? []));
+  // Docker withdraws published endpoints on exit. HostConfig must still
+  // declare every binding, even before a controlled start of the same ID.
+  const published = actualPorts(native['NetworkSettings']?.Ports);
   if (!isDeepStrictEqual(wantedPorts, actualPorts(runtime.PortBindings)) ||
-      !isDeepStrictEqual(wantedPorts, actualPorts(native['NetworkSettings']?.Ports))) return 'published ports differ';
+      ((!lostEndpoint || published.length) && !isDeepStrictEqual(wantedPorts, published))) return 'published ports differ';
   if (!Array.isArray(native['Mounts'])) return 'native mounts are unavailable';
   if (!mountsMatch(desired.volumes, native['Mounts'], runtime, image['Config'])) return 'volume identity or mount permissions differ';
   const network = desired.network ?? 'bridge';
@@ -131,8 +135,9 @@ function configurationMismatch(desired: ResolvedContainer, native: Native, image
   const namedBridge = (name: unknown) => typeof name === 'string' && /^[a-z0-9][a-z0-9_.-]*_default$/.test(name);
   const movedHostDatabase = desired.labels['omnitron.internal'] === 'true' && desired.labels['omnitron.service'] === 'omnitron-pg' &&
     namedBridge(runtime.NetworkMode) && namedBridge(network);
-  if ((runtime.NetworkMode !== network && !movedHostDatabase) ||
-      !/^[a-f0-9]{64}$/.test(native['NetworkSettings']?.Networks?.[network]?.NetworkID ?? '') ||
+  const endpoint = native['NetworkSettings']?.Networks?.[network];
+  if ((runtime.NetworkMode !== network && !movedHostDatabase) || !endpoint ||
+      (!(lostEndpoint && endpoint.NetworkID === '') && !/^[a-f0-9]{64}$/.test(endpoint.NetworkID ?? '')) ||
       Object.keys(native['NetworkSettings'].Networks).length !== 1) return 'network attachment differs';
   const [restart, attempts] = (desired.restart || 'no').split(':');
   if ((runtime.RestartPolicy?.['Name'] || 'no') !== restart || runtime.RestartPolicy?.MaximumRetryCount !== Number(attempts ?? 0))
@@ -309,6 +314,74 @@ export function reviewPreservedInventory(scope: { project: string; stack: string
     if (current.digest !== preservationDigest(desired, current)) throw new PreservedDeclarationChanged();
   }
   return { digest: previous.digest, containers: structuredClone(previous.containers) };
+}
+
+/** A daemon can lose a process while restoring its container inventory.
+ * A stopped member alone, a changed IP or a failing probe is not evidence
+ * of this event. Require a sibling's new native start in the same restore
+ * window. Never create, replace or restart anything here. */
+export async function recoverPreservedExit(scope: { project: string; stack: string }, desired: readonly ResolvedContainer[],
+  approved: ExistingInfrastructureReview, previousStarts: ReadonlyMap<string, string>, beforeStart: () => void,
+  probes = existingContainerProbes, start = startContainer): Promise<string | undefined> {
+  const { containers } = reviewPreservedInventory(scope, desired, approved);
+  const ids = containers.map(c => c.id);
+  if (ids.length < 2 || ids.some(id => !previousStarts.has(id))) return;
+  const read = async () => {
+    const members = await probes.inspect(ids);
+    if (members.length !== ids.length || !members.some(c => c['State']?.Status === 'exited')) return;
+    const ownership = await probes.inventory(scope, desired.map(c => c.name));
+    if (!isDeepStrictEqual(approved.retainedIngress, ownership.retained) || ownership.containers.length !== ids.length ||
+        containers.some(c => !ownership.containers.some(o => c.id === o.id && c.name === o.name))) return;
+    return members;
+  };
+  const members = await read();
+  if (!members) return;
+  const boots: string[] = [];
+  const exits: Array<{ id: string; finished: string }> = [];
+  const now = Date.now();
+  for (const { name, id, fingerprint } of containers) {
+    const declaration = desired.find(c => c.name === name)!;
+    const member = members.find(c => c['Id'] === id);
+    if (!member || ownedContainerId(declaration, containerObservation(member, name, true)) !== id) return;
+    const state = member['State'];
+    const previous = previousStarts.get(id)!;
+    const started = state?.StartedAt;
+    if (!(Date.parse(previous) > 0 && Date.parse(started) <= now) ||
+        state.Dead || state.Paused || state.Restarting) return;
+    const exited = state.Status === 'exited';
+    if (exited) {
+      const finished = state.FinishedAt;
+      if (state.Running !== false || started !== previous || state.ExitCode !== 255 ||
+          state.OOMKilled !== false || state.Error !== '' || !['unless-stopped', 'always'].includes(declaration.restart) ||
+          !laterContainerStart(finished, started) || Date.parse(finished) > now) return;
+      exits.push({ id, finished });
+    } else if (started !== previous) {
+      if (!laterContainerStart(started, previous)) return;
+      boots.push(started);
+    } else if (nativeFingerprint(member) !== fingerprint) return;
+    // Health may still be warming. The full passing review is required
+    // later, before publishing any new generation to the monitor.
+    const image = await probes.image(declaration.image);
+    const attested = declaration.labels['omnitron.service'] === 'gateway' && !!declaration.configDigest &&
+      await (await import('./gateway-checkout.js')).verifyStoppedGateway(
+        scope, declaration, id, fingerprint, member['Config']?.Labels?.['omnitron.spec-hash'], previous);
+    if (configurationMismatch(declaration, member, image, attested, exited)) return;
+  }
+  const lost = exits[0];
+  if (!lost || !exits.every(exit => boots.some(boot => laterContainerStart(boot, exit.finished) &&
+      Date.parse(boot) - Date.parse(exit.finished) <= DEFAULT_STARTUP_MS))) return;
+  // Re-inspect all IDs after the image and checkout reads. Ignore only
+  // changing health samples, never exit intent, endpoints or creation labels.
+  const stamp = (c: Native) => {
+    const { Health: _health, ...state } = c['State'];
+    return [nativeFingerprint(c), c['Name'], c['Config'].Labels?.['omnitron.spec-hash'], state];
+  };
+  const initial = members.map(stamp);
+  const confirmed = await read();
+  if (!confirmed || !isDeepStrictEqual(initial, confirmed.map(stamp))) return;
+  beforeStart();
+  await start(lost.id);
+  return lost.id;
 }
 
 /** Only controlled, path-free diagnostics may cross the start review boundary. */

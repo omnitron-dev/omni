@@ -712,7 +712,9 @@ stack
 
 stack
   .command('revalidate <project> <stack>')
+  .allowExcessArguments(false)
   .description('Review preserved local containers after a Docker restart without starting applications')
+  .option('--checkout-restart', 'Recover unchanged checkout gateway workers on a previous local backend')
   .option('--review <sha256>', 'Apply the exact reviewed observation after another native inspection')
   .structuredAction(async (projectName, stackName, options) => {
     const { stackRevalidateCommand } = await import('../commands/stack.js');

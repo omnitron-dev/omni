@@ -197,6 +197,20 @@ export class StackInfrastructureManager {
   }
 
   @RecoveryMutation()
+  async inspectPreservedRestart(scope: { project: string; stack: string }, owner: InfrastructureService,
+    planned: ResolvedContainer[], guard: () => void) {
+    const { project, stack } = scope;
+    return this.mutateStack(project + '/' + stack, () => {
+      const allocation = this.getPortAllocation(project, stack);
+      return owner.inspectPreservedRestart(scope, planned, () => {
+        if (!allocation || this.getInstance(project, stack) !== owner || this.getPortAllocation(project, stack) !== allocation)
+          throw Error('Retained allocation changed during Docker recovery');
+        guard();
+      });
+    });
+  }
+
+  @RecoveryMutation()
   async revalidatePreservation(scope: { project: string; stack: string }, owner: InfrastructureService,
     previous: string, current: string, commit: () => void, checkout?: import('./gateway-checkout.js').CheckoutTransition): Promise<void> {
     const { project, stack } = scope;

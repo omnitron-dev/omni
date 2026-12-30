@@ -74,7 +74,7 @@ describe('local preservation revalidation', () => {
   const managers: StackInfrastructureManager[] = [];
   afterEach(() => { for (const manager of managers.splice(0)) manager.dispose(); });
 
-  async function restarted(unified = false) {
+  async function restarted(unified = false, retainedStarts = false) {
     const f = fixture();
     const manager = new StackInfrastructureManager(logger);
     managers.push(manager);
@@ -83,8 +83,10 @@ describe('local preservation revalidation', () => {
     f.service.nodeStackStop = { busy: false, assertMutable: vi.fn() };
     const stack = f.config.stacks.dev;
     stack.infrastructure = unified ? { services: { redis: { preset: 'redis' } } } : { redis: {} };
-    const state = { generation: 'a', id: '1', unhealthy: false, ingress: false };
+    const state = { generation: 'a', id: '1', unhealthy: false, ingress: false, startedAt: '2026-08-02T10:00:00.000000001Z' };
     native.review.mockImplementation(async (desired: ResolvedContainer[]) => {
+      if (retainedStarts) native.services.mockImplementation(() => Object.fromEntries(desired.map(({ name }) =>
+        [name, { name, containerId: state.id.repeat(64), startedAt: state.startedAt, status: 'running' }])));
       const result = observation();
       result.containers = desired.map(({ name }) => ({ name, id: state.id.repeat(64), fingerprint: state.generation.repeat(64) }));
       result.checks = desired.map(({ name }) => ({ code: 'infrastructure.preserved', state: 'pass', resource: name, message: 'Verified' }));
@@ -105,6 +107,67 @@ describe('local preservation revalidation', () => {
     const starts = vi.spyOn(f.service, 'startStack');
     return { ...f, rpc, owner, state, manager, saved, policy, provisions, preserves, starts };
   }
+
+  async function recovering() {
+    const f = await restarted(false, true);
+    const registration = { ...f.service.registry.get(), name: scope.project, enabledStacks: [scope.stack] };
+    f.service.registry.get = () => registration;
+    f.service.registry.listRegistrations = () => [registration];
+    f.service.resumeBackoff = new Map();
+    f.service.reconcilingStacks = true;
+    const runtime = { config: f.config.stacks.dev, status: 'running', startedAt: 1, infraService: f.owner };
+    f.service.stackStates.set('sample/dev', runtime);
+    f.state.startedAt = '2026-08-02T10:00:00.000000002Z';
+    const tick = async () => {
+      await (f.owner as any).healthSweep();
+      await f.service.reconcileEnabledStacks();
+    };
+    return { ...f, tick, runtime, registration };
+  }
+
+  it('recovers later starts through the enabled reconciler without restarting applications, then goes idle', async () => {
+    const f = await recovering();
+    const inspect = vi.spyOn(f.manager, 'inspectPreservedRestart');
+    const next = await f.service.reviewStackStart(scope.project, scope.stack);
+    await f.tick();
+    expect(f.owner.getState().ready).toBe(true);
+    expect(f.policy()).toBe(next.digest);
+    expect(f.policy()).not.toBe(f.saved.digest);
+    expect(f.owner.needsRestartRecovery()).toBe(false);
+    await f.tick();
+    expect(inspect).toHaveBeenCalledTimes(1);
+    for (const call of [f.provisions, f.preserves, f.starts, f.service.runStackMigrations, f.service.orchestrator.startApp])
+      expect(call).not.toHaveBeenCalled();
+  });
+
+  it.each(['same start', 'older', 'replacement', 'unhealthy', 'disabled', 'stopping', 'held'])(
+    'does not authorize an automatic repair on %s', async reason => {
+      const f = await recovering();
+      if (reason === 'same start') f.state.startedAt = '2026-08-02T10:00:00.000000001Z';
+      if (reason === 'older') f.state.startedAt = '2026-08-01T10:00:00Z';
+      if (reason === 'replacement') f.state.id = '2';
+      if (reason === 'unhealthy') f.state.unhealthy = true;
+      if (reason === 'disabled') f.registration.enabledStacks = [];
+      if (reason === 'stopping') f.runtime.status = 'stopping';
+      if (reason === 'held') f.service.nodeStackStop.busy = true;
+      await f.tick();
+      expect(f.owner.getState().ready).toBe(false);
+      expect(f.policy()).toBe(f.saved.digest);
+      expect(f.starts).not.toHaveBeenCalled();
+    });
+
+  it('waits through incomplete observations and preserves separate application launch approval', async () => {
+    const f = await recovering();
+    f.state.unhealthy = true;
+    await f.tick();
+    expect(f.owner.getState().ready).toBe(false);
+    f.state.unhealthy = false;
+    fs.appendFileSync(f.script, '\n// changed locally');
+    await f.tick();
+    expect(f.owner.getState().ready).toBe(true);
+    expect(f.policy()).toBe(f.saved.digest);
+    expect(f.starts).not.toHaveBeenCalled();
+  });
 
   async function restartReview(unified = false) {
     const f = await restarted(unified);

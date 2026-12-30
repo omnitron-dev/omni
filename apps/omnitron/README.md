@@ -554,6 +554,30 @@ This mode requires foreground execution with the committed framework settings. I
 
 ## After a local Docker restart
 
+The controller checks enabled local checkout stacks that were running when Docker
+went away. It keeps applications running while Docker restores their preserved
+containers. Stopped or disabled stacks stay inactive. A change in a container's
+native fingerprint requires a later Docker `StartedAt` for the same ID. Unchanged
+members must still have their approved start times. The controller waits for the
+whole inventory to pass its native checks before accepting a new observation.
+
+One Docker restore failure can leave a previously running container exited with
+code 255. For a retained `always` or `unless-stopped` member, Omnitron can start
+the existing ID if its start time still matches, Docker reports no OOM or
+error, and a sibling restarted after that exit within the two-minute startup
+window. It verifies the allocation, declarations, images, ingress and ownership
+again before starting the member. An isolated exit or a failed probe does not
+authorize a start. No containers are recreated.
+
+For a previously reloaded checkout gateway the controller also verifies the
+read-only mounted tree, the confirmed Lua bytes and the rendered configuration
+against the new worker group. It keeps the original source and target commits
+in the receipt. Changes outside the gateway tree can be present in the checkout.
+Recovery sends no reload signal and does not grant permission to run changed
+application code.
+
+### Inspect or confirm a pending observation
+
 If the same preserved containers are healthy again but a backend handoff reports
 a changed generation, an administrator can review them on the running controller.
 
@@ -574,6 +598,27 @@ container observation replaced. For `separate-review-required`, confirmation
 updates monitoring alone. Review the launch separately with
 `omnitron stack start acme dev --infrastructure preserve --dry-run` before
 any restart. The running backend must support `stack revalidate`.
+
+### Upgrading a controller that predates gateway recovery
+
+An older controller may refuse the inspection because its confirmed gateway
+workers belong to the previous Docker start. From a clean primary `main`
+checkout, set `OMNITRON_DEV_CACHE` to the absolute development cache directory.
+Use the sealed CLI from the commit being installed to verify the current owner.
+
+```sh
+pnpm exec xec update revalidate acme dev --reader-commit <full-commit> --dry-run
+pnpm exec xec update revalidate acme dev --reader-commit <full-commit> --review <digest-from-preview>
+```
+
+The first command runs `stack revalidate acme dev --checkout-restart` through
+the sealed CLI. Check the project, stack, owner, epoch, backend PID, container
+IDs and start times. Confirmation rechecks that authority, archives the
+previous gateway receipt and records the verified workers. The running controller
+then confirms the new observation through its own revalidation API. If the
+gateway receipt was recorded but confirmation was interrupted, inspect ordinary
+`omnitron stack revalidate acme dev` before continuing. Once the monitor agrees,
+prepare the local update with `pnpm exec xec update local-sync`.
 
 ## Reloading a gateway Lua module from a local checkout
 

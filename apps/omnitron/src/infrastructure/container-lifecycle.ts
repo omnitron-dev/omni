@@ -1,6 +1,14 @@
+import { isCheckoutGatewayStartedAt } from '../shared/dto/project.js';
+
 /** All startup durations are milliseconds. Docker reports each incarnation's own StartedAt. */
 export const DEFAULT_STARTUP_MS = 120_000;
 export const MAX_STARTUP_MS = 24 * 60 * 60_000;
+
+/** Docker emits variable-width UTC fractions. Date.parse alone drops nanoseconds. */
+export function laterContainerStart(current: string, previous: string) {
+  const instant = (s: string) => s.slice(0, 19) + s.slice(20, -1).padEnd(9, '0');
+  return isCheckoutGatewayStartedAt(current) && isCheckoutGatewayStartedAt(previous) && instant(current) > instant(previous);
+}
 
 /** Exact units used by Docker inspection and by the generated probe deadline. */
 export const healthDurationNs = (value: string | undefined): number | undefined => {

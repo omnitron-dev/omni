@@ -1491,10 +1491,10 @@ export class ProjectService extends EventEmitter {
     return this.withInfrastructureOwnership(() => this.refreshInfrastructureOwnershipOnce(projectName, stackName));
   }
 
-  private async withInfrastructureOwnership<T>(work: () => Promise<T>): Promise<T> {
+  private async withInfrastructureOwnership<T>(work: () => Promise<T>, fromReconciler = false): Promise<T> {
     this.migrations.assertIdle();
     if (this.ownershipFrozen || this.resumingInstalled || this.rereading?.size || this.incomingReleases?.size || this.remoteDeployments?.size ||
-        this.startsInFlight.size || this.stopsInFlight.size || this.nodeStackStop.busy || this.reconcilingStacks)
+        this.startsInFlight.size || this.stopsInFlight.size || this.nodeStackStop.busy || (this.reconcilingStacks && !fromReconciler))
       throw new Error('Project lifecycle ownership is changing; retry the infrastructure refresh after it settles');
     this.ownershipFrozen = true;
     try { return await work(); }
@@ -2401,6 +2401,10 @@ export class ProjectService extends EventEmitter {
 
   /** Recheck Docker after a restart without entering the application lifecycle. */
   async revalidateStack(scope: RuntimeStackScope, review?: string): Promise<StackRevalidation> {
+    return this.revalidateLocalInventory(scope, review);
+  }
+
+  private async revalidateLocalInventory(scope: RuntimeStackScope, review?: string, recovering?: InfrastructureService): Promise<StackRevalidation> {
     return this.withInfrastructureOwnership(async () => {
       await this.requireNoColdBatch();
       const runtime = await this.resolveProjectStack(scope, { readOnly: true });
@@ -2417,7 +2421,27 @@ export class ProjectService extends EventEmitter {
       if (!savedStart || !owner || !this.infraManager.getPortAllocation(project, stack))
         throw Error('A retained local allocation and an approved preserve start are required');
       const prior: { digest: string; start?: string } = { digest: owner.reviewRevalidation(runtime).digest };
-      const start = await this.reviewStackStartIntent(project, stack, { infrastructure: 'preserve' }, { prior });
+      const assertCurrent = () => {
+        this.migrations.assertIdle();
+        this.nodeStackStop.assertMutable(runtime);
+        const registration = this.registry.get(project);
+        if (registration?.registeredAt !== registeredAt || !isDeepStrictEqual(this.registry.resolveStack(scope), runtime) ||
+            this.getLoadedConfig(project) !== config || this.placement(project, stack) || this.infraManager.getInstance(project, stack) !== owner ||
+            this.infrastructurePolicy(project, stack, declaration)?.review !== savedStart)
+          throw Error('Stack registration or authority changed during revalidation');
+        if (recovering) {
+          const state = this.stackStates.get(project + '/' + stack);
+          if (recovering !== owner || !registration.enabledStacks?.includes(stack) || !state?.startedAt ||
+              (state.status !== 'running' && state.status !== 'degraded') || state.infrastructureStartFailed ||
+              this.localSelection(project, stack).read().release || this.clusterStop)
+            throw Error('Automatic recovery requires a running enabled local checkout');
+        }
+      };
+      if (recovering) assertCurrent();
+      const start = await this.reviewStackStartIntent(project, stack, { infrastructure: 'preserve' }, { prior,
+        ...(recovering && { checkout: (planned: CheckoutChange['planned']) =>
+          this.infraManager.inspectPreservedRestart(runtime, owner, planned, assertCurrent) }),
+      });
       const target = start.targets[0];
       const observed = target?.infrastructure;
       if (start.targets.length !== 1 || target?.node !== 'local' || !start.digest || !prior.start || !observed?.digest)
@@ -2429,22 +2453,17 @@ export class ProjectService extends EventEmitter {
       const digest = stackDefinitionFingerprint(['omnitron/stack-revalidation/v1', registeredAt, evidence]);
       const fingerprints = new Map(previous.containers.map(item => [item.id, item.fingerprint]));
       const containers = observed.containers.map(({ name, id, fingerprint }) => ({ name, id, changed: fingerprints.get(id) !== fingerprint }));
-      if (review !== undefined) {
-        if (review !== digest) throw Error('Stack revalidation changed after review. Request a fresh preview.');
+      if (review !== undefined || recovering) {
+        if (!recovering && review !== digest) throw Error('Stack revalidation changed after review. Request a fresh preview.');
         await this.infraManager.revalidatePreservation(runtime, owner, previous.digest, observed.digest, () => {
-          this.migrations.assertIdle();
-          this.nodeStackStop.assertMutable(runtime);
-          if (this.registry.get(project)?.registeredAt !== registeredAt || !isDeepStrictEqual(this.registry.resolveStack(scope), runtime) ||
-              this.getLoadedConfig(project) !== config || this.placement(project, stack) || this.infraManager.getInstance(project, stack) !== owner ||
-              this.infrastructurePolicy(project, stack, declaration)?.review !== savedStart)
-            throw Error('Stack registration or authority changed during revalidation');
+          assertCurrent();
           // The old start must be reproducible with only the native receipt substituted.
           // A new script, environment or selection still needs an independent start review.
           if (launch === 'renew') this.renewPreservedStart(runtime, savedStart, evidence.currentStart);
         });
       }
-      return { protocol: 1, ...evidence, containers, digest, applied: review !== undefined };
-    });
+      return { protocol: 1, ...evidence, containers, digest, applied: !!recovering || review !== undefined };
+    }, !!recovering);
   }
 
   /** Explicitly reload one already-mounted local module. Unlike a release
@@ -7161,6 +7180,7 @@ export class ProjectService extends EventEmitter {
   private async reconcileEnabledStacks(): Promise<void> {
     // Collect the divergence set first — cheap, no I/O.
     const pending: Array<{ project: string; stack: string }> = [];
+    const retained: Array<{ scope: RuntimeStackScope; owner: InfrastructureService }> = [];
     for (const project of this.registry.listRegistrations()) {
       for (const stackName of project.enabledStacks ?? []) {
         const state = this.stackStates.get(`${project.name}/${stackName}`);
@@ -7172,6 +7192,11 @@ export class ProjectService extends EventEmitter {
         // 'degraded' means mostly-up — restarting the whole stack over it
         // would churn healthy apps; per-app recovery owns that case.
         if (status === 'running' || status === 'starting' || status === 'stopping' || status === 'degraded') {
+          if ((status === 'running' || status === 'degraded') && state?.startedAt && state.config.type === 'local' &&
+              !state.config.managedOrigin && !state.infrastructureStartFailed && ownsStackInfrastructure(state.config)) {
+            const owner = this.infraManager.getInstance(project.name, stackName);
+            if (owner?.needsRestartRecovery()) retained.push({ scope: { project: project.name, stack: stackName }, owner });
+          }
           continue;
         }
         pending.push({ project: project.name, stack: stackName });
@@ -7182,6 +7207,18 @@ export class ProjectService extends EventEmitter {
       const backoff = this.resumeBackoff.get(`${project}/${stack}`);
       return !backoff || now >= backoff.nextAt;
     });
+    // A preserved application graph stays live across Docker outages. Repair
+    // its retained infrastructure independently of application supervision.
+    for (const { scope, owner } of retained) {
+      try {
+        const { containers, launch } = await this.revalidateLocalInventory(scope, undefined, owner);
+        this.logger.info({ scope, launch, count: containers.length }, 'Retained Docker generation recovered');
+      } catch {
+        // A failed or warming observation remains visible in stack status.
+        // Retry on the next scheduled tick, never fall through to startStack.
+        this.logger.debug({ scope }, 'Preserved infrastructure is not yet eligible for automatic recovery');
+      }
+    }
     if (due.length === 0) return;
 
     // Infrastructure admission belongs to startStack, including ownership and

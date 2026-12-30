@@ -168,6 +168,27 @@ for (const [label, argv, extra] of [
   assert.deepEqual(output, [data]);
 });
 
+test('checkout renewal uses only the sealed reader and binds the response to scope, mode and review', async t => {
+  const { invoke, node, cli, calls, output } = await sealedReader(t);
+  const args = ['update', 'revalidate', 'sample', 'dev', '--reader-commit', reader];
+  const command = [cli, '--json', 'stack', 'revalidate', 'sample', 'dev', '--checkout-restart'];
+  const data = { protocol: 1, scope: { project: 'sample', stack: 'dev' }, digest, applied: false };
+  const answer = () => JSON.stringify({ ok: true, data });
+  for (const argv of [args.with(2, 'sample/other'), args.with(5, 'main'), [...args, '--dry-run', '--review', digest],
+    ['--dry-run', ...args, '--review', digest], [...args, '--review', 'bad']]) await assert.rejects(invoke(argv, answer));
+  assert.equal(calls.length, 0);
+  await invoke(args, answer);
+  assert.deepEqual(calls[0].slice(0, 3), [root, node, command]);
+  const apply = [...args, '--review', digest];
+  await assert.rejects(invoke(apply, answer), /Unconfirmed/);
+  data.applied = true;
+  await invoke(apply, answer);
+  assert.deepEqual(calls[2].slice(0, 3), [root, node, [...command, '--review', digest]]);
+  data.scope.stack = 'other';
+  await assert.rejects(invoke(apply, answer), /Unconfirmed/);
+  assert.equal(output.length, 2);
+});
+
 test('reader selection requires an exact SHA, explicit mode and absolute development cache', async t => {
   const { invoke, calls, state } = await sealedReader(t);
   for (const argv of [pinned, [...pinned.with(-1, reader.slice(1)), '--dry-run'],

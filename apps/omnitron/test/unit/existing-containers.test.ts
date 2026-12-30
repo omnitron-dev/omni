@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { existingContainerMismatch, existingContainerProbes, inspectExistingInfrastructure, nativeFingerprint, preservationDigest,
-  preservationIssues, reconcileLegacyContainer, reviewExistingContainers, verifyGatewayCreation } from '../../src/infrastructure/existing-containers.js';
+  preservationIssues, reconcileLegacyContainer, recoverPreservedExit, reviewExistingContainers, verifyGatewayCreation } from '../../src/infrastructure/existing-containers.js';
 import { InfrastructureService } from '../../src/infrastructure/infrastructure.service.js';
 import { stackServiceObservation } from '../../src/infrastructure/provisioning-outcome.js';
 import { stackDefinitionFingerprint } from '../../src/project/node-stack-stop.js';
@@ -36,6 +36,97 @@ function fixture() {
       async () => ({ containers: [{ name: desired.name, id: native.Id }] })) };
   return { desired, native, image, probes };
 }
+
+describe('retained container after an Engine outage', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+  async function lostMember() {
+    vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-11T00:03:00Z'));
+    const { desired, image, native } = fixture();
+    const peer = structuredClone(native);
+    const sibling = structuredClone(desired);
+    sibling.name += '-peer';
+    sibling.ports[0]!.host += 1;
+    peer.HostConfig.PortBindings['5432/tcp'][0]!.HostPort = '5545';
+    peer.NetworkSettings.Ports['5432/tcp'][0]!.HostPort = '5545';
+    peer.Name = '/' + sibling.name;
+    peer.Id = 'b'.repeat(64);
+    const scope = { project: 'sample', stack: 'dev' };
+    const members = [native, peer];
+    const declarations = [desired, sibling];
+    const identities = members.map(c => ({ name: c.Name.slice(1), id: c.Id }));
+    const probes = { inspect: vi.fn(async () => members), image: vi.fn(async () => image),
+      inventory: vi.fn(async () => ({ containers: identities })) };
+    const approved = await reviewExistingContainers(declarations, probes, scope);
+    expect(approved.digest).toBeTruthy();
+    const prior = new Map(members.map(c => [c.Id, c.State.StartedAt]));
+    const exit = Object.assign(native.State, { Status: 'exited', Running: false, ExitCode: 255,
+      Error: '', OOMKilled: false, FinishedAt: '2026-11-11T00:00:00Z' });
+    Object.assign(native.NetworkSettings, { Ports: {} });
+    native.NetworkSettings.Networks[desired.network!]!.NetworkID = '';
+    peer.State.StartedAt = '2026-11-11T00:00:19Z';
+    peer.State.Health.Status = 'starting';
+    const guard = vi.fn(), start = vi.fn(async (_id: string) => {});
+    const recover = () => recoverPreservedExit(scope, declarations, approved, prior, guard, probes, start);
+    return { desired, native, peer, exit, prior, probes, guard, start, recover };
+  }
+
+  it('starts the original full ID under the owner fence while siblings are warming, without accepting an exited review', async () => {
+    const { desired, native, probes, recover, start, guard } = await lostMember();
+    expect(existingContainerMismatch(desired, native, await probes.image())).toBe('container is not running');
+    await expect(recover()).resolves.toBe(native.Id);
+    expect(guard).toHaveBeenCalledOnce();
+    expect(guard).toHaveBeenCalledBefore(start);
+    expect(start).toHaveBeenCalledExactlyOnceWith(native.Id);
+  });
+
+  it.each([0, 1, 137, 143])('does not undo a stop with exit code %d', async code => {
+    const { exit, recover, start } = await lostMember();
+    exit.ExitCode = code;
+    expect(await recover()).toBeUndefined();
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it.each(['network only', 'other epoch', 'reverse order', 'no earlier start', 'another ID', 'OOM', 'engine error', 'wrong policy',
+    'new volume', 'wrong binding', 'lost network', 'changed peer', 'second inspection', 'lost ownership'] as const)(
+    'refuses automatic start on %s', async problem => {
+      const { desired, native, peer, prior, exit, probes, recover, guard, start } = await lostMember();
+      switch (problem) {
+        case 'network only':
+          peer.State.StartedAt = prior.get(peer.Id)!;
+          peer.NetworkSettings.Networks[desired.network!]!.IPAddress = '172.20.0.3';
+          break;
+        case 'other epoch': peer.State.StartedAt = '2026-11-11T00:02:30Z'; break;
+        case 'reverse order':
+          exit.FinishedAt = '2026-11-11T00:00:00.000000012Z';
+          peer.State.StartedAt = '2026-11-11T00:00:00.000000011Z';
+          break;
+        case 'no earlier start': prior.delete(peer.Id); break;
+        case 'another ID': native.Id = 'f'.repeat(64); break;
+        case 'OOM': exit.OOMKilled = true; break;
+        case 'engine error': exit.Error = 'unknown'; break;
+        case 'wrong policy': native.HostConfig.RestartPolicy.Name = 'no'; break;
+        case 'new volume': native.Mounts[0]!.Name = 'other'; break;
+        case 'wrong binding': native.HostConfig.PortBindings['5432/tcp'][0]!.HostPort = '1234'; break;
+        case 'lost network': native.NetworkSettings.Networks = {}; break;
+        case 'changed peer': peer.HostConfig.Memory = 512; break;
+        case 'lost ownership': probes.inventory.mockResolvedValue({ containers: [] }); break;
+        case 'second inspection':
+          probes.inspect.mockResolvedValueOnce(structuredClone([native, peer]));
+          exit.ExitCode = 0;
+          break;
+      }
+      expect(await recover()).toBeUndefined();
+      expect(guard).not.toHaveBeenCalled();
+      expect(start).not.toHaveBeenCalled();
+    });
+
+  it('does not dispatch after relinquishing ownership', async () => {
+    const { recover, guard, start } = await lostMember();
+    guard.mockImplementation(() => { throw Error('retired'); });
+    await expect(recover()).rejects.toThrow('retired');
+    expect(start).not.toHaveBeenCalled();
+  });
+});
 
 it('verifies the enforced stop timeout separately from first health policy', () => {
   const { desired, native, image } = fixture();

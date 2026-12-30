@@ -15,6 +15,7 @@ import { StackInfrastructureManager } from '../../src/infrastructure/stack-infra
 import { InfrastructureService } from '../../src/infrastructure/infrastructure.service.js';
 import { containerSpecHash } from '../../src/infrastructure/container-runtime.js';
 import { existingContainerProbes } from '../../src/infrastructure/existing-containers.js';
+import { recoverCheckoutGateway, reviewCheckoutRestart, verifyStoppedGateway } from '../../src/infrastructure/gateway-checkout.js';
 import { gatewayLocation } from '../../src/infrastructure/gateway-lua-selection.js';
 import { observeGateway, reloadMountedGateway } from '../../src/infrastructure/gateway-reload.js';
 import { mountedConfigDigest } from '../../src/infrastructure/service-resolver.js';
@@ -582,6 +583,100 @@ it('rejects stale workers, changed native lifetime, an edited tree and an active
 
 const newStart = '2026-11-13T00:00:00.123456789Z';
 const nextStart = '2026-11-13T00:00:00.123456790Z';
+
+async function restartedCheckout() {
+  const f = await fixture();
+  const plan = await f.rpc.reloadCheckoutGateway(f.forward);
+  await f.rpc.reloadCheckoutGateway({ ...f.forward, review: plan.digest });
+  const baseline = f.owner.gatewayBaseline(scope), desired = f.owner.getDefinition().containers;
+  const prior = JSON.parse(fs.readFileSync(f.journal, 'utf8'));
+  f.native.State.StartedAt = newStart;
+  f.db.State.StartedAt = nextStart;
+  f.state.worker++;
+  const preview = () => reviewCheckoutRestart(scope, desired, baseline);
+  const recover = (verify = async () => {}, digest?: string) => recoverCheckoutGateway(scope, desired, baseline, verify, digest);
+  return { ...f, prior, baseline, desired, preview, recover };
+}
+
+it('renews only the same checkout after Docker restart and resumes a lost monitor update without another HUP', async () => {
+  const f = await restartedCheckout();
+  expect((await f.start()).digest).toBeNull();
+  const plan = await f.preview();
+  expect(plan?.containers).toEqual([
+    { name: 'sample-dev-db', id: f.db.Id, startedAt: nextStart },
+    { name: 'sample-dev-gateway', id, startedAt: newStart },
+  ]);
+  expect(JSON.parse(fs.readFileSync(f.journal, 'utf8'))).toEqual(f.prior);
+  await expect(f.recover(undefined, '0'.repeat(64))).rejects.toThrow(/review changed/);
+  expect(await f.recover(undefined, plan!.digest)).toBe(true);
+  const current = JSON.parse(fs.readFileSync(f.journal, 'utf8'));
+  expect(current).toMatchObject({ phase: 'confirmed', operation: plan!.digest, to: f.prior.to,
+    group: { id, startedAt: newStart, workers: [{ pid: f.state.worker }] },
+    restart: { baseline: f.baseline.digest, previousNative: f.prior.native, current: plan!.current } });
+  expect(JSON.parse(fs.readFileSync(join(f.journal, '..', 'checkout-' + current.history.previous + '.json'), 'utf8'))).toEqual(f.prior);
+  expect(await f.recover()).toBe(false);
+  expect(await f.preview()).toBeNull();
+  expect(f.owner.gatewayBaseline(scope)).toEqual(f.baseline);
+  const revalidation = await f.rpc.revalidateStack(scope);
+  expect(revalidation.current).toBe(plan!.current);
+  await f.rpc.revalidateStack({ ...scope, review: revalidation.digest });
+  expect(f.policy()).toBe((await f.start()).digest);
+  f.checkout(f.reverse.targetCommit);
+  const back = await f.rpc.reloadCheckoutGateway(f.reverse);
+  await f.rpc.reloadCheckoutGateway({ ...f.reverse, review: back.digest });
+  expect(f.policy()).toBe((await f.start()).digest);
+  expect(reloadMountedGateway).toHaveBeenCalledTimes(2);
+});
+
+it('never repairs an ordinary worker change or a changed peer, label, rendered config, mounted tree or pending receipt', async () => {
+  const f = await restartedCheckout();
+  const label = f.native.Config.Labels['omnitron.spec-hash'];
+  const stopped = () => verifyStoppedGateway(scope, f.desired[0]!, id, f.prior.native, label, f.prior.group.startedAt);
+  expect(await stopped()).toBe(true);
+  await expect(verifyStoppedGateway(scope, f.desired[0]!, id, f.prior.native, label, newStart)).rejects.toThrow();
+  f.native.State.StartedAt = f.prior.group.startedAt;
+  await expect(f.recover()).rejects.toThrow(/later start/);
+  f.native.State.StartedAt = '2025-01-01T00:00:00Z';
+  await expect(f.recover()).rejects.toThrow(/later start/);
+  f.native.State.StartedAt = newStart;
+  f.native.Config.Labels['omnitron.spec-hash'] = '0'.repeat(16);
+  await expect(f.recover()).rejects.toThrow(/creation label/);
+  f.native.Config.Labels['omnitron.spec-hash'] = label;
+  const peer = f.db.Id;
+  f.db.Id = '8'.repeat(64);
+  await expect(f.recover()).rejects.toThrow(/identities/);
+  f.db.Id = peer;
+  f.db.State.Health.Status = 'unhealthy';
+  await expect(f.recover()).rejects.toThrow(/health/);
+  f.db.State.Health.Status = 'healthy';
+  f.state.config = 'd'.repeat(64);
+  await expect(f.recover()).rejects.toThrow(/configuration/);
+  f.state.config = f.prior.group.configSha256;
+  let checks = 0;
+  await expect(f.recover(async () => { if (++checks === 2) f.state.worker++; })).rejects.toThrow(/during confirmation/);
+  f.write('lua/rule.lua', 'drift');
+  await expect(stopped()).rejects.toThrow(/checkout bytes/);
+  await expect(f.recover()).rejects.toThrow(/checkout bytes/);
+  expect(JSON.parse(fs.readFileSync(f.journal, 'utf8'))).toEqual(f.prior);
+  f.checkout(f.forward.targetCommit);
+  fs.writeFileSync(f.journal, JSON.stringify({ ...f.prior, phase: 'requested' }));
+  await expect(f.recover()).rejects.toThrow(/reconciliation/);
+  expect(reloadMountedGateway).toHaveBeenCalledTimes(1);
+});
+
+it('uses the immutable creation label and initial binds when no module was selected', async () => {
+  const f = await fixture();
+  f.checkout(f.forward.sourceCommit);
+  const label = f.native.Config.Labels['omnitron.spec-hash'];
+  const baseline = f.owner.gatewayBaseline(scope);
+  const stopped = () => verifyStoppedGateway(scope, f.desired(), id, baseline.containers.find(c => c.id === id)!.fingerprint,
+    label, f.native.State.StartedAt);
+  expect(await stopped()).toBe(false);
+  expect(await reviewCheckoutRestart(scope, f.owner.getDefinition().containers, baseline)).toBeNull();
+  f.checkout(f.forward.targetCommit);
+  await expect(stopped()).rejects.toThrow(/label/);
+  expect(fs.existsSync(f.journal)).toBe(false);
+});
 
 it('jointly reviews the entire restarted stack, preserves the original receipt and returns on the new lifetime', async () => {
   const f = await fixture();

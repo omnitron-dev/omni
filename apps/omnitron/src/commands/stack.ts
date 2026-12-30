@@ -209,10 +209,21 @@ export async function stackProgressCommand(project: string, stack?: string): Pro
   finally { await client.disconnect(); }
 }
 
-export async function stackRevalidateCommand(project: string, stack: string, options: { review?: string }): Promise<void> {
-  const client = createDaemonClient(undefined, LONG_REQUEST_TIMEOUT);
+export async function stackRevalidateCommand(project: string, stack: string, options: { review?: string; checkoutRestart?: boolean }): Promise<void> {
+  const socket = options.checkoutRestart ? (await import('../config/defaults.js')).instanceLifecycleSocket() : undefined;
+  const client = createDaemonClient(socket, LONG_REQUEST_TIMEOUT);
   try {
     const service = await client.service<IProjectRpcService>('OmnitronProject');
+    if (options.checkoutRestart) {
+      const { revalidateCheckoutRestart } = await import('./checkout-restart.js');
+      const address = await (await client.service<BackendRpcService>('OmnitronBackend')).controlAddress();
+      const control = await privateControlClient<BackendControlService>(address.socket, 'OmnitronBackendControl', LONG_REQUEST_TIMEOUT);
+      try {
+        const report = await revalidateCheckoutRestart(service, control.service, { project, stack }, options.review);
+        if (!emitJson(report)) emitInfo(JSON.stringify(report, null, 2));
+        return;
+      } finally { await control.close(); }
+    }
     const report = await service.revalidateStack({ project, stack, ...(options.review !== undefined && { review: options.review }) });
     if (emitJson(report)) return;
     emitInfo('Preserved infrastructure for ' + report.runtime.project + '/' + report.runtime.stack);

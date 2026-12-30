@@ -129,7 +129,7 @@ async function runUpdate(operation, target, values, options) {
     const observe = operation === 'local-sync' && argv[2] !== 'status';
     const executeCommand = observe ? withRuntimeUpdateProgress(run, progress) : run;
     try { response = await executeCommand(root, executable, [...prefix, '--json', ...argv], {
-      ...((executable === 'omnitron' || operation === 'reattest') && { env: controllerEnvironment() }),
+      ...((executable === 'omnitron' || ['reattest', 'revalidate'].includes(operation)) && { env: controllerEnvironment() }),
       timeoutMs: timeoutMs ?? (observe ? 60 * 60_000 : 30 * 60_000), ...(signal && { signal }),
     }); }
     catch (error) {
@@ -140,13 +140,35 @@ async function runUpdate(operation, target, values, options) {
     try { return readCommandResult(response, argv.join(' '), failure ? failure.status || 1 : 0, failure); }
     catch (error) {
       if (!(error instanceof CommandResultError)) throw error;
-      if (['deploy', 'host-auto', 'reattest'].includes(operation)) throw error;
+      if (['deploy', 'host-auto', 'reattest', 'revalidate'].includes(operation)) throw error;
       const reply = error.reply;
       if (reply?.ok === true) output(JSON.stringify(reply.data, null, 2));
       else if (reply && Object.keys(reply).some(key => !['ok', 'error'].includes(key))) output(JSON.stringify(reply, null, 2));
       throw new UserError(error.message, { exitCode: error.exitCode });
     }
   };
+  const invokeReader = async (readerCommit, argv) => withLocalRuntime(root, cache, run, progress, async (dist, execution) => {
+    const runtime = path.resolve(dist, '../../..');
+    const node = path.join(runtime, 'node'), cli = path.join(dist, 'cli/omnitron.js');
+    const stamp = await fs.readJson(path.join(dist, 'BUILD.json'));
+    if (stamp.commit !== readerCommit || stamp.dirty !== false || dist !== path.join(runtime, 'packages/0/dist') ||
+        await realpath(node) !== node || await realpath(cli) !== cli)
+      throw new UserError('The sealed CLI does not match the requested reader');
+    execution.throwIfAborted();
+    return invoke(node, [cli], argv, execution);
+  }, { readerCommit });
+  if (operation === 'revalidate') {
+    const { readerCommit, stack, review } = values;
+    if (!component(target) || !component(stack) || !gitSha(readerCommit) || !cache || !path.isAbsolute(cache) || (values.dryRun && review))
+      throw new UserError('Use revalidate <project> <stack> --reader-commit <clean main SHA> [--dry-run | --review <digest>] with an absolute OMNITRON_DEV_CACHE');
+    const reply = await invokeReader(readerCommit, ['stack', 'revalidate', target, stack, '--checkout-restart',
+      ...(review ? ['--review', review] : [])]);
+    if (reply?.protocol !== 1 || reply.scope?.project !== target || reply.scope?.stack !== stack ||
+        reply.applied !== !!review || !/^[a-f0-9]{64}$/.test(reply.digest) || (review && reply.digest !== review))
+      throw new UserError('Unconfirmed checkout restart. Inspect stack revalidate before continuing.');
+    output(JSON.stringify(reply, null, 2));
+    return reply;
+  }
   if (operation === 'reattest') {
     if (!target || !component(values.stack) || !gitSha(values.revision) || (values.dryRun && values.review))
       throw new UserError('Use reattest <project-dir> --stack <name> --revision <40-character sha> [--dry-run | --review <digest>]');
@@ -161,18 +183,8 @@ async function runUpdate(operation, target, values, options) {
     const argv = ['sdk', 'reattest', '--project-dir', directory,
       '--stack', values.stack, '--revision', values.revision,
       ...(values.dryRun ? ['--check'] : values.review ? ['--review', values.review] : [])];
-    const read = async (dist, execution) => {
-      const runtime = path.resolve(dist, '../../..');
-      const node = path.join(runtime, 'node'), cli = path.join(dist, 'cli/omnitron.js');
-      const stamp = await fs.readJson(path.join(dist, 'BUILD.json'));
-      if (stamp.commit !== readerCommit || stamp.dirty !== false || dist !== path.join(runtime, 'packages/0/dist') ||
-          await realpath(node) !== node || await realpath(cli) !== cli)
-        throw new UserError('The sealed CLI does not match the requested reader');
-      execution.throwIfAborted();
-      return invoke(node, [cli], argv, execution);
-    };
     const response = readerCommit === undefined ? await invoke('omnitron', [], argv, signal)
-      : await withLocalRuntime(root, cache, run, progress, read, { readerCommit });
+      : await invokeReader(readerCommit, argv);
     await confirmReattestation(response, directory, values);
     output(JSON.stringify(response, null, 2));
     return response;
@@ -488,6 +500,13 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .option('--cache-dir <directory>', 'Private retained build directory')
     .option('--status', 'Show workspace receipts without running cleanup')
     .action(values => runUpdate('local-cleanup', undefined, values, options));
+  update.command('revalidate <project> <stack>').description('Review a restarted checkout gateway on the previous local controller')
+    .allowExcessArguments(false)
+    .requiredOption('--reader-commit <sha>', 'Read through the sealed CLI at this exact clean primary main commit')
+    .option('--dry-run', 'Preview the preserved containers and current gateway workers')
+    .option('--review <digest>', 'Confirm the exact checkout restart and renew the previous controller observation')
+    .action((project, stack, values, command) => runUpdate('revalidate', project,
+      { ...values, stack, dryRun: values.dryRun || command.optsWithGlobals().dryRun }, options));
   update.command('reattest <project-dir>').description('Confirm one new preserve launch on the accepted registry SDK')
     .allowExcessArguments(false)
     .requiredOption('--stack <name>', 'Local application stack')

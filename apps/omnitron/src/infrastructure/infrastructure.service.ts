@@ -57,7 +57,7 @@ import {
   containerResourcesMatch,
 } from './container-runtime.js';
 import { summariseProvisioning, describeProvisioning, retainProvisioningObservation } from './provisioning-outcome.js';
-import { remainingStartupMs, startupBudget } from './container-lifecycle.js';
+import { laterContainerStart, remainingStartupMs, startupBudget } from './container-lifecycle.js';
 import {
   OMNITRON_PG_PORT,
   OMNITRON_PG_USER,
@@ -120,6 +120,9 @@ export type OnContainerCreated = (name: string, id: string) => void;
 
 export class InfrastructureService {
   private preservation: ExistingInfrastructureReview | undefined;
+  // Live observations may be incomplete during an Engine outage. Only an
+  // accepted inventory can replace the starts used to prove a later lifetime.
+  private readonly approvedStarts = new Map<string, string>();
   // Preserve the original authority for handoff and rollback. A freshly proved
   // canonical observation is local to this monitor and this exact approval.
   private readonly handoffObservations = new WeakMap<ExistingInfrastructureReview, ExistingInfrastructureReview>();
@@ -403,10 +406,9 @@ export class InfrastructureService {
       const { review: observed, state } = await inspectExistingInfrastructure(candidate.containers, undefined, scope ?? this.preservation?.scope);
       if (!observed.digest || observed.digest !== review) throw new Error('Native infrastructure changed after review; nothing was provisioned');
       this.replaceDefinitionFrom(candidate);
-      this.preservation = observed;
+      this.acceptPreserved(observed, state);
       this.preservationPending = false;
       delete this.state.preservationIssues;
-      Object.assign(this.state, state);
       this.startHealthMonitor();
       return structuredClone(observed);
     } finally { this.definitionChanging = false; }
@@ -439,6 +441,69 @@ export class InfrastructureService {
     return structuredClone(this.handoffObservations.get(this.preservation!) ?? this.preservation!);
   }
 
+  private acceptPreserved(review: ExistingInfrastructureReview, state: InfrastructureState) {
+    this.preservation = review;
+    this.approvedStarts.clear();
+    for (const { name, id } of review.containers) {
+      const current = state.services[name];
+      if (current?.containerId === id && current.startedAt) this.approvedStarts.set(id, current.startedAt);
+    }
+    Object.assign(this.state, state);
+  }
+
+  needsRestartRecovery(): boolean {
+    return !!this.preservation?.digest && !!this.state.preservationIssues?.length &&
+      this.approvedStarts.size === this.desiredContainers.length && this.approvedStarts.size > 0 &&
+      !this.preservationPending && !this.ownershipFrozen && !this.monitoringRelinquished && !!this.healthTimer;
+  }
+
+  /** Called only for an enabled local stack under the lifecycle and allocation
+   * fences. Never adopt a replacement or promote an unhealthy observation. */
+  async inspectPreservedRestart(scope: { project: string; stack: string }, planned: ResolvedContainer[], check: () => void) {
+    if (!this.needsRestartRecovery()) throw Error('No retained restart is pending');
+    const baseline = this.gatewayBaseline(scope);
+    reviewPreservedInventory(scope, planned, baseline);
+    this.ownershipFrozen = true;
+    try {
+      await Promise.all([...this.activeSweeps, ...this.reconcileTasks.values()]);
+      const guard = () => {
+        check();
+        if (!isDeepStrictEqual(this.gatewayBaseline(scope), baseline)) throw Error('Preserved inventory changed');
+      };
+      guard();
+      const { recoverPreservedExit } = await import('./existing-containers.js');
+      const resumed = await recoverPreservedExit(scope, planned, baseline, this.approvedStarts, guard);
+      if (resumed) {
+        this.logger.info({ scope }, 'Started a retained container missed by Docker, awaiting readiness');
+        throw Error('Waiting for the retained container to become ready');
+      }
+      const previous = new Map(baseline.containers.map(c => [c.id, c.fingerprint]));
+      const verifyStarts = (observed: ExistingInfrastructureReview['containers'], starts: ReadonlyMap<string, string | undefined>) => {
+        guard();
+        if (observed.length !== previous.size || starts.size !== previous.size)
+          throw Error('Incomplete native start inventory');
+        for (const { id, fingerprint } of observed) {
+          const before = this.approvedStarts.get(id);
+          const after = starts.get(id);
+          if (!before || !after || (fingerprint === previous.get(id) ? after !== before : !laterContainerStart(after, before)))
+            throw Error('Native drift does not represent a newer start of the same container');
+        }
+      };
+      const { recoverCheckoutGateway } = await import('./gateway-checkout.js');
+      await recoverCheckoutGateway(scope, planned, baseline, async ({ containers }, observed) =>
+        verifyStarts(observed, new Map(containers.map(c => [c.id, c.startedAt]))));
+      const { review, state } = await inspectExistingInfrastructure(planned, undefined, scope);
+      if (!review.digest || review.digest === baseline.digest || !state.ready)
+        throw Error('No healthy new generation of the retained inventory');
+      reviewPreservedInventory(scope, planned, baseline, review);
+      verifyStarts(review.containers, new Map(review.containers.map(({ name, id }) => {
+        const current = state.services[name];
+        return [id, current?.containerId === id ? current.startedAt : undefined];
+      })));
+      return review;
+    } finally { this.ownershipFrozen = false; }
+  }
+
   /** A failed last inspection or policy write leaves both monitor receipts intact. */
   async revalidatePreservation(scope: { project: string; stack: string }, previous: string, current: string, commit: () => void,
     checkout?: import('./gateway-checkout.js').CheckoutTransition): Promise<void> {
@@ -468,9 +533,8 @@ export class InfrastructureService {
       }
       commit();
       if (checkout) this.desiredContainers = desired;
-      this.preservation = review;
+      this.acceptPreserved(review, state);
       delete this.state.preservationIssues;
-      Object.assign(this.state, state);
     } finally { this.ownershipFrozen = false; }
   }
 
@@ -609,10 +673,10 @@ export class InfrastructureService {
     service.janitorNetworks = [...snapshot.janitorNetworks];
     service.unhealthyEvidence = new Map(snapshot.unhealthyEvidence ?? []);
     service.restartBackoff = new Map(snapshot.restartBackoff);
-    Object.assign(service.state, validated.state);
+    if (snapshot.preservation) service.acceptPreserved(snapshot.preservation, validated.state);
+    else Object.assign(service.state, validated.state);
     service.usingGlobalOmnitronPg = snapshot.usingGlobalOmnitronPg;
     service.handoffMonitoring = snapshot.monitoring;
-    service.preservation = snapshot.preservation;
     if (service.preservation && validated.canonicalObservation)
       service.handoffObservations.set(service.preservation, validated.canonicalObservation);
     service.preservationPending = snapshot.preservationPending === true;

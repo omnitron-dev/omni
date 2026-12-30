@@ -14,6 +14,42 @@ import type { ComponentsConfig } from '../../types/theme.js';
 import { getDensityMultiplier, getGreyChannel } from './theme-utils.js';
 
 /**
+ * Opt in on the Dialog root with sx={mobileDialogSheetSx}. Target only its
+ * own scroll="paper" surface, including when a child dialog disables portals.
+ */
+export function mobileDialogSheetSx(theme: Theme) {
+  return {
+    [theme.breakpoints.down('sm')]: {
+      '& > .MuiDialog-scrollPaper > .MuiDialog-paper:not(.MuiDialog-paperFullScreen)': {
+        alignSelf: 'flex-end',
+        boxSizing: 'border-box',
+        margin: 0,
+        marginBottom: 'env(keyboard-inset-height, 0px)',
+        width: '100%',
+        maxWidth: 'none',
+        height: 'auto',
+        maxHeight: 'min(90dvh, calc(min(100%, 100dvh) - max(16px, env(safe-area-inset-top, 0px)) - env(keyboard-inset-height, 0px)))',
+        borderRadius: 0,
+        borderTopLeftRadius: 2,
+        borderTopRightRadius: 2,
+        paddingBottom: 'env(safe-area-inset-bottom, 0px)',
+        paddingInline: 'max(env(safe-area-inset-left, 0px), env(safe-area-inset-right, 0px))',
+        '& > .MuiDialogContent-root': {
+          minHeight: 0,
+          overflowY: 'auto',
+          overscrollBehavior: 'contain',
+        },
+        '& > .MuiDialogActions-root': {
+          flexShrink: 0,
+          flexWrap: 'wrap',
+          '& > *': { minWidth: 0, maxWidth: '100%', overflowWrap: 'anywhere' },
+        },
+      },
+    },
+  } as const;
+}
+
+/**
  * Bundle of dialog-family component overrides. Spread into the
  * top-level `Components<Theme>` map.
  */

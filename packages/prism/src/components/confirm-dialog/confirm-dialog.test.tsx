@@ -8,11 +8,78 @@
  * already in flight.
  */
 
-import { describe, it, expect, vi } from 'vitest';
+import { useState } from 'react';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import type { Window as HappyWindow } from 'happy-dom';
+import { ThemeProvider } from '@mui/material/styles';
+import Dialog from '@mui/material/Dialog';
+import DialogContent from '@mui/material/DialogContent';
+import DialogActions from '@mui/material/DialogActions';
 
-import { ConfirmDialog, DeleteDialog } from './confirm-dialog.js';
+import { createPrismTheme } from '../../theme/create-theme.js';
+import { ConfirmDialog, DeleteDialog, mobileDialogSheetSx } from './index.js';
+
+describe('mobile dialog sheets', () => {
+  const viewport = (window as unknown as HappyWindow).happyDOM;
+  const original = window.innerWidth;
+  const theme = createPrismTheme();
+  afterEach(() => viewport.setWindowSize({ width: original }));
+
+  it('opts into a short sheet without replacing custom styles or the original focus target', async () => {
+    viewport.setWindowSize({ width: 360 });
+    const user = userEvent.setup();
+    function Example() {
+      const [open, setOpen] = useState(false);
+      return <>
+        <button onClick={() => setOpen(true)}>Edit</button>
+        <ConfirmDialog open={open} mobileSheet title="Leave?" content="Discard draft?"
+          sx={[{ '& .MuiDialog-paper': { outlineOffset: '3px' } }]}
+          onClose={() => setOpen(false)} onConfirm={() => {}} />
+      </>;
+    }
+    render(<ThemeProvider theme={theme}><Example /></ThemeProvider>);
+    const trigger = screen.getByRole('button', { name: 'Edit' });
+    await user.click(trigger);
+    const dialog = screen.getByRole('dialog', { name: 'Leave?' });
+    expect(dialog).toHaveAccessibleDescription('Discard draft?');
+    expect(getComputedStyle(dialog).alignSelf).toBe('flex-end');
+    expect(getComputedStyle(dialog).height).toBe('auto');
+    expect(getComputedStyle(dialog).outlineOffset).toBe('3px');
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(trigger).toHaveFocus());
+  });
+
+  it('keeps the ordinary dialog layout unless the caller opts in', () => {
+    viewport.setWindowSize({ width: 360 });
+    render(<ThemeProvider theme={theme}><ConfirmDialog open onClose={() => {}} onConfirm={() => {}} /></ThemeProvider>);
+    expect(getComputedStyle(screen.getByRole('dialog')).alignSelf).not.toBe('flex-end');
+  });
+
+  it.each([
+    { width: 320, fullScreen: false, scroll: 'paper', sheet: true },
+    { width: 320, fullScreen: true, scroll: 'paper', sheet: false },
+    { width: 320, fullScreen: false, scroll: 'body', sheet: false },
+    { width: 960, fullScreen: false, scroll: 'paper', sheet: false },
+  ] as const)('respects dialog layout at $width, fullScreen=$fullScreen, scroll=$scroll', ({ width, fullScreen, scroll, sheet }) => {
+    viewport.setWindowSize({ width });
+    render(
+      <ThemeProvider theme={theme}>
+        <Dialog open fullScreen={fullScreen} scroll={scroll} sx={mobileDialogSheetSx}>
+          <DialogContent>Long form</DialogContent>
+          <DialogActions><button>Close</button></DialogActions>
+        </Dialog>
+      </ThemeProvider>
+    );
+    const paper = screen.getByRole('dialog');
+    expect(getComputedStyle(paper).alignSelf === 'flex-end').toBe(sheet);
+    if (sheet) {
+      expect(getComputedStyle(screen.getByText('Long form')).overscrollBehavior).toBe('contain');
+      expect(getComputedStyle(screen.getByRole('button').parentElement!).flexShrink).toBe('0');
+    }
+  });
+});
 
 describe('ConfirmDialog', () => {
   it('renders the title and message and wires them for assistive technology', () => {

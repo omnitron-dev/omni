@@ -12,6 +12,8 @@ import type { ReactNode, ReactElement, SyntheticEvent, ComponentProps, KeyboardE
 import { useState, useCallback, Children, isValidElement, useMemo, useId, useRef, useLayoutEffect } from 'react';
 import MuiTabs from '@mui/material/Tabs';
 import MuiTab from '@mui/material/Tab';
+import NativeSelect from '@mui/material/NativeSelect';
+import { useTheme, type Breakpoint } from '@mui/material/styles';
 import Box from '@mui/material/Box';
 import IconButton from '@mui/material/IconButton';
 import { CloseIcon } from '../../icons/controls.js';
@@ -28,6 +30,8 @@ export interface TabItem {
   icon?: ReactElement;
   /** Tab content */
   content?: ReactNode;
+  /** ID of an external panel controlled by this tab when content is omitted. */
+  panelId?: string;
   /** Override Tabs.panelTabIndex for this panel. */
   panelTabIndex?: 0 | -1;
   /** Disabled state */
@@ -61,6 +65,12 @@ export interface TabsProps extends Omit<ComponentProps<typeof MuiTabs>, 'onChang
   children?: ReactNode;
   /** Keep the contents of hidden panels mounted. The panel elements always exist for aria-controls. */
   keepMounted?: boolean;
+  /**
+   * Show a native select when the space left for navigation (excluding action)
+   * is narrower than this theme breakpoint or pixel width. Pass aria-label or
+   * aria-labelledby for the picker. Closable tabs retain their close controls.
+   */
+  compactBelow?: Breakpoint | number;
   /** Active panel tab stop. Defaults to 0. Use -1 when the first content is already focusable. */
   panelTabIndex?: 0 | -1;
   /**
@@ -71,6 +81,46 @@ export interface TabsProps extends Omit<ComponentProps<typeof MuiTabs>, 'onChang
    * past the action area without breaking.
    */
   action?: ReactNode;
+}
+
+// Observe only the flex slot. Measuring the labels themselves can oscillate
+// between modes, and window width misses sidebars and adjacent actions.
+function useCompactNavigation(below: TabsProps['compactBelow']) {
+  const theme = useTheme();
+  const threshold = typeof below === 'string' ? theme.breakpoints.values[below] : below;
+  const slot = useRef<HTMLDivElement>(null);
+  const transferFocus = useRef(false);
+  const [narrow, setNarrow] = useState(false);
+  const compact = Boolean(threshold && narrow);
+
+  useLayoutEffect(() => {
+    const node = slot.current;
+    if (!node || !threshold) return;
+    const measure = (width: number) => {
+      if (width <= 0) return; // hidden panel or non-layout environment
+      transferFocus.current = node.contains(node.ownerDocument.activeElement);
+      setNarrow(width < threshold);
+    };
+    measure(node.getBoundingClientRect().width);
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry) measure(entry.contentRect.width);
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [threshold]);
+
+  useLayoutEffect(() => {
+    const node = slot.current;
+    if (transferFocus.current && node && node.ownerDocument.activeElement === node.ownerDocument.body) {
+      const target = node.querySelector<HTMLElement>('select, [role="tab"][aria-selected="true"]') ??
+        node.querySelector<HTMLElement>('[role="tab"]:not(:disabled):not([aria-disabled="true"])');
+      target?.focus({ preventScroll: true });
+    }
+    transferFocus.current = false;
+  }, [compact]);
+
+  return { compact, slot };
 }
 
 /**
@@ -107,6 +157,7 @@ export function Tabs({
   onClose,
   children,
   keepMounted = false,
+  compactBelow,
   panelTabIndex = 0,
   action,
   sx,
@@ -136,15 +187,20 @@ export function Tabs({
     return items;
   }, [tabs, children]);
 
-  const firstEnabled = tabItems.find((item) => !item.disabled)?.value;
+  const first = tabItems.find((item) => !item.disabled);
+  const firstEnabled = first?.value;
   const [internalValue, setInternalValue] = useState(defaultValue ?? firstEnabled);
-  const currentAvailable = tabItems.some((item) => item.value === internalValue && !item.disabled);
-  const value = controlledValue ?? (currentAvailable ? internalValue : firstEnabled);
+  const requested = controlledValue ?? internalValue;
+  const active = tabItems.find((item) => item.value === requested && !item.disabled) ??
+    (controlledValue === undefined ? first : undefined);
+  const value = active?.value;
   const id = useId();
   // ARIA references are whitespace-separated. Preserve identity across reordering
   // even when values include spaces or repeat in a different Tabs instance.
   const tabId = (key: string) => `${id}-tab-${encodeURIComponent(key)}`;
-  const panelId = (key: string) => `${id}-panel-${encodeURIComponent(key)}`;
+  const panelId = (tab: TabItem) => tab.content === undefined
+    ? tab.panelId || undefined
+    : `${id}-panel-${encodeURIComponent(tab.value)}`;
   const tabRefs = useRef(new Map<string, HTMLElement>());
   const closing = useRef<{ value: string; next?: string } | null>(null);
 
@@ -190,6 +246,127 @@ export function Tabs({
   // its own active-tab indicator track and that's the only line
   // we want under the strip.
   const hasAction = action !== undefined && action !== null && action !== false;
+  const { compact, slot } = useCompactNavigation(
+    onClose && tabItems.some((tab) => tab.closable) ? undefined : compactBelow
+  );
+
+  // A native single-select otherwise silently shows the first option. A tab
+  // value can be any string, including the empty string.
+  let placeholder = id;
+  if (compact && !active) {
+    while (tabItems.some(tab => tab.value === placeholder)) placeholder += '-';
+  }
+  const navigation = compact ? (
+    <NativeSelect
+      fullWidth
+      disabled={firstEnabled === undefined}
+      value={value ?? placeholder}
+      // The native picker remains the only control. Its closed text cannot
+      // wrap, so let the selected label size the touch target.
+      startAdornment={active && (
+        <Box component="span" aria-hidden="true" sx={{
+          minWidth: 0, overflowWrap: 'anywhere', whiteSpace: 'normal', py: 1, paddingInlineEnd: '32px',
+        }}>{active.label}</Box>
+      )}
+      inputProps={{
+        'aria-label': muiProps['aria-label'] ?? active?.label ?? 'Select tab',
+        'aria-labelledby': muiProps['aria-labelledby'],
+        'aria-controls': active && panelId(active),
+        title: active?.label,
+      }}
+      onChange={(event) => {
+        const selected = event.target.value;
+        if (selected !== value && tabItems.some((tab) => !tab.disabled && tab.value === selected)) {
+          handleChange(event, selected);
+        }
+      }}
+      sx={{
+        minWidth: 0, minHeight: 44,
+        '& select': active
+          ? { position: 'absolute', inset: 0, width: '100%', height: '100%', boxSizing: 'border-box', opacity: 0 }
+          : { minWidth: 0 },
+        '&:focus-within': { outline: '2px solid', outlineColor: 'primary.main', outlineOffset: -2 },
+      }}
+    >
+      {!active && <option disabled value={placeholder}>Select tab</option>}
+      {tabItems.map((tab) => (
+        <option key={tab.value} value={tab.value} disabled={tab.disabled}>
+          {tab.label}
+        </option>
+      ))}
+    </NativeSelect>
+  ) : (
+    <MuiTabs
+      value={value ?? false}
+      onChange={handleChange}
+      {...muiProps}
+      sx={[{ flex: 1, minWidth: 0 }, ...(Array.isArray(sx) ? sx : [sx])]}
+    >
+      {tabItems.map((tab) => {
+        const closable = Boolean(tab.closable && onClose);
+        return (
+          <MuiTab
+            key={tab.value}
+            ref={(element: HTMLElement | null) => {
+              if (element) tabRefs.current.set(tab.value, element);
+              else tabRefs.current.delete(tab.value);
+            }}
+            component={closable ? 'div' : 'button'}
+            id={tabId(tab.value)}
+            aria-controls={panelId(tab)}
+            aria-label={tab.label}
+            aria-keyshortcuts={closable && !tab.closeDisabled ? 'Delete' : undefined}
+            value={tab.value}
+            label={
+              closable ? (
+                <Box
+                  component="span"
+                  sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5, minWidth: 0, maxWidth: '100%' }}
+                >
+                  <Box component="span" sx={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {tab.label}
+                  </Box>
+                  <IconButton
+                    component="button"
+                    type="button"
+                    size="small"
+                    tabIndex={-1}
+                    aria-label={tab.closeLabel ?? `Close ${tab.label}`}
+                    title={tab.closeLabel ?? `Close ${tab.label}`}
+                    disabled={tab.disabled || tab.closeDisabled}
+                    sx={{ p: 0.25, flexShrink: 0, color: 'text.secondary' }}
+                    onMouseDown={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                    }}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      requestClose(tab);
+                    }}
+                    onKeyDown={(event) => event.stopPropagation()}
+                  >
+                    <CloseIcon sx={{ fontSize: 16 }} />
+                  </IconButton>
+                </Box>
+              ) : (
+                tab.label
+              )
+            }
+            icon={tab.icon}
+            iconPosition="start"
+            disabled={tab.disabled}
+            onKeyDown={(event: KeyboardEvent<HTMLElement>) => {
+              if (event.key === 'Delete' && closable && !tab.closeDisabled) {
+                event.preventDefault();
+                event.stopPropagation();
+                requestClose(tab);
+              }
+            }}
+          />
+        );
+      })}
+    </MuiTabs>
+  );
 
   return (
     <Box sx={{ width: '100%', minWidth: 0, flexShrink: 0 }}>
@@ -202,76 +379,11 @@ export function Tabs({
           minWidth: 0,
         }}
       >
-        <MuiTabs
-          value={value ?? false}
-          onChange={handleChange}
-          {...muiProps}
-          sx={[{ flex: 1, minWidth: 0 }, ...(Array.isArray(sx) ? sx : [sx])]}
-        >
-          {tabItems.map((tab) => {
-            const closable = Boolean(tab.closable && onClose);
-            return (
-              <MuiTab
-                key={tab.value}
-                ref={(element: HTMLElement | null) => {
-                  if (element) tabRefs.current.set(tab.value, element);
-                  else tabRefs.current.delete(tab.value);
-                }}
-                component={closable ? 'div' : 'button'}
-                id={tabId(tab.value)}
-                aria-controls={tab.content === undefined ? undefined : panelId(tab.value)}
-                aria-label={tab.label}
-                aria-keyshortcuts={closable && !tab.closeDisabled ? 'Delete' : undefined}
-                value={tab.value}
-                label={
-                  closable ? (
-                    <Box
-                      component="span"
-                      sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5, minWidth: 0, maxWidth: '100%' }}
-                    >
-                      <Box component="span" sx={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {tab.label}
-                      </Box>
-                      <IconButton
-                        component="button"
-                        type="button"
-                        size="small"
-                        tabIndex={-1}
-                        aria-label={tab.closeLabel ?? `Close ${tab.label}`}
-                        title={tab.closeLabel ?? `Close ${tab.label}`}
-                        disabled={tab.disabled || tab.closeDisabled}
-                        sx={{ p: 0.25, flexShrink: 0, color: 'text.secondary' }}
-                        onMouseDown={(event) => {
-                          event.preventDefault();
-                          event.stopPropagation();
-                        }}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          requestClose(tab);
-                        }}
-                        onKeyDown={(event) => event.stopPropagation()}
-                      >
-                        <CloseIcon sx={{ fontSize: 16 }} />
-                      </IconButton>
-                    </Box>
-                  ) : (
-                    tab.label
-                  )
-                }
-                icon={tab.icon}
-                iconPosition="start"
-                disabled={tab.disabled}
-                onKeyDown={(event: KeyboardEvent<HTMLElement>) => {
-                  if (event.key === 'Delete' && closable && !tab.closeDisabled) {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    requestClose(tab);
-                  }
-                }}
-              />
-            );
-          })}
-        </MuiTabs>
+        {compactBelow === undefined ? navigation : (
+          <Box ref={slot} sx={{ flex: 1, minWidth: 0 }}>
+            {navigation}
+          </Box>
+        )}
         {hasAction && (
           <Box
             sx={{
@@ -296,10 +408,11 @@ export function Tabs({
         return (
           <Box
             key={tab.value}
-            role="tabpanel"
+            role={compact ? 'region' : 'tabpanel'}
             hidden={!isActive}
-            id={panelId(tab.value)}
-            aria-labelledby={tabId(tab.value)}
+            id={panelId(tab)}
+            aria-label={compact ? tab.label : undefined}
+            aria-labelledby={compact ? undefined : tabId(tab.value)}
             tabIndex={isActive ? (tab.panelTabIndex ?? panelTabIndex) : -1}
             sx={{
               pt: 2,

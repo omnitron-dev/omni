@@ -1,9 +1,179 @@
-import { describe, it, expect, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { act, render, screen, fireEvent } from '@testing-library/react';
+import { renderToString } from 'react-dom/server';
 import userEvent from '@testing-library/user-event';
 import { TabPanel, Tabs } from './tabs.js';
 
 describe('Tabs', () => {
+  describe('compact navigation', () => {
+    afterEach(() => vi.unstubAllGlobals());
+
+    // Resize the available navigation slot without changing the viewport.
+    function observeWidth() {
+      const callbacks = new Set<ResizeObserverCallback>();
+      vi.stubGlobal('ResizeObserver', class {
+        constructor(private callback: ResizeObserverCallback) {}
+        observe() { callbacks.add(this.callback); }
+        unobserve() { callbacks.delete(this.callback); }
+        disconnect() { callbacks.delete(this.callback); }
+      });
+      return (width: number) => act(() => {
+        for (const callback of [...callbacks]) {
+          callback([{ contentRect: { width } } as ResizeObserverEntry], {} as ResizeObserver);
+        }
+      });
+    }
+
+    it('keeps panel identity, text and focus through narrow, wide and narrow layouts', () => {
+      const resize = observeWidth();
+      const onChange = vi.fn();
+      const label = 'A very long title '.repeat(10).trim();
+      render(
+        <Tabs compactBelow="sm" aria-label="Sections" keepMounted onChange={onChange} action={<button>Create</button>}>
+          <TabPanel value="guide" label="Guide">Read this first</TabPanel>
+          <TabPanel value="later" label="Later" disabled>Coming soon</TabPanel>
+          <TabPanel value="edit" label={label}><input aria-label="Draft" /></TabPanel>
+        </Tabs>
+      );
+      const action = screen.getByRole('button', { name: 'Create' });
+      const input = screen.getByLabelText('Draft');
+      resize(320);
+      const select = screen.getByRole('combobox', { name: 'Sections' });
+      expect(screen.queryByRole('tablist')).toBeNull();
+      expect(screen.getByRole('option', { name: 'Later' })).toBeDisabled();
+      fireEvent.change(select, { target: { value: 'later' } });
+      expect(onChange).not.toHaveBeenCalled();
+      fireEvent.change(select, { target: { value: 'edit' } });
+      const region = screen.getByRole('region', { name: label });
+      expect(select).toHaveAttribute('aria-controls', region.id);
+      expect(select).toHaveAttribute('title', label);
+      expect(region).not.toHaveAttribute('aria-labelledby');
+      fireEvent.change(input, { target: { value: 'Unfinished' } });
+      input.focus();
+      resize(1280);
+      expect(screen.getByRole('tabpanel', { name: label })).toBe(region);
+      expect(screen.getByRole('tab', { selected: true })).toHaveAttribute('aria-controls', region.id);
+      expect(input).toHaveFocus();
+      resize(320);
+      expect(screen.getByRole('combobox', { name: 'Sections' })).toHaveValue('edit');
+      expect(screen.getByRole('region', { name: label })).toBe(region);
+      expect(screen.getByLabelText('Draft')).toBe(input);
+      expect(input).toHaveFocus();
+      expect(input).toHaveValue('Unfinished');
+      expect(screen.getByRole('button', { name: 'Create' })).toBe(action);
+      expect(onChange).toHaveBeenCalledExactlyOnceWith('edit');
+    });
+
+    it('links external panels through the 808px breakpoint without changing selection or focus', () => {
+      const resize = observeWidth();
+      const onChange = vi.fn();
+      const draw = (value: string) => <>
+        <Tabs value={value} compactBelow={808} aria-label="Sections" onChange={onChange} tabs={[
+          { value: 'external', label: 'External', panelId: 'external-panel' },
+          { value: 'inline', label: 'Inline', panelId: 'external-panel', content: 'Inline content' },
+          { value: 'plain', label: 'Plain' },
+        ]} />
+        <section id="external-panel" aria-label="External content" hidden={value !== 'external'} />
+      </>;
+      const { rerender } = render(draw('external'));
+      resize(808);
+      const external = screen.getByRole('region', { name: 'External content' });
+      const tab = screen.getByRole('tab', { name: 'External', selected: true });
+      expect(tab).toHaveAttribute('aria-controls', external.id);
+      expect(screen.getByRole('tab', { name: 'Plain' })).not.toHaveAttribute('aria-controls');
+      const inlineId = screen.getByRole('tab', { name: 'Inline' }).getAttribute('aria-controls');
+      expect(inlineId).not.toBe(external.id);
+      tab.focus();
+      resize(807);
+      const picker = screen.getByRole('combobox', { name: 'Sections' });
+      expect(picker).toHaveFocus();
+      expect(picker).toHaveAttribute('aria-controls', external.id);
+      rerender(draw('inline'));
+      expect(screen.getByRole('region', { name: 'Inline' }).id).toBe(inlineId);
+      expect(picker).toHaveAttribute('aria-controls', inlineId);
+      rerender(draw('plain'));
+      expect(picker).not.toHaveAttribute('aria-controls');
+      rerender(draw('external'));
+      resize(808);
+      const restored = screen.getByRole('tab', { name: 'External', selected: true });
+      expect(restored).toHaveFocus();
+      expect(restored).toHaveAttribute('aria-controls', external.id);
+      expect(onChange).not.toHaveBeenCalled();
+    });
+
+    it('uses one controlled selection and transfers navigation focus only when the control changes', () => {
+      const resize = observeWidth();
+      const onChange = vi.fn();
+      const draw = (value: string) => (
+        <Tabs value={value} compactBelow={480} aria-label="Sections" onChange={onChange}
+          tabs={[{ value: '', label: 'Home' }, { value: 'edit', label: 'Edit' }]} />
+      );
+      const { rerender } = render(draw(''));
+      resize(480);
+      screen.getByRole('tab', { name: 'Home' }).focus();
+      resize(479);
+      const picker = screen.getByRole('combobox', { name: 'Sections' });
+      expect(picker).toHaveFocus();
+      expect(picker).not.toHaveAttribute('aria-controls');
+      expect(picker).toHaveValue('');
+      fireEvent.change(picker, { target: { value: 'edit' } });
+      expect(picker).toHaveValue('');
+      rerender(draw('edit'));
+      expect(picker).toHaveValue('edit');
+      resize(480);
+      expect(screen.getByRole('tab', { name: 'Edit', selected: true })).toHaveFocus();
+      expect(onChange).toHaveBeenCalledExactlyOnceWith('edit');
+    });
+
+    it.each(['removed', 'disabled'])('does not impersonate the first tab after a controlled selection is %s', reason => {
+      const resize = observeWidth();
+      const onChange = vi.fn();
+      const home = { value: '', label: 'Home', content: 'Home panel' };
+      const editor = { value: 'edit', label: 'Edit', content: 'Editor' };
+      const draw = (available: boolean, value = 'edit') => (
+        <Tabs value={value} compactBelow="sm" aria-label="Sections" onChange={onChange}
+          tabs={available ? [home, editor] : reason === 'disabled' ? [home, { ...editor, disabled: true }] : [home]} />
+      );
+      const { rerender } = render(draw(true));
+      resize(320);
+      const picker = screen.getByRole('combobox', { name: 'Sections' });
+      expect(picker).toHaveValue('edit');
+      rerender(draw(false));
+      expect(picker).not.toHaveValue('');
+      expect(picker).not.toHaveValue('edit');
+      expect(picker).not.toHaveAttribute('aria-controls');
+      expect(screen.queryByRole('region')).toBeNull();
+      expect(onChange).not.toHaveBeenCalled();
+      picker.focus();
+      resize(1024);
+      expect(screen.queryByRole('tab', { selected: true })).toBeNull();
+      expect(screen.queryByRole('tabpanel')).toBeNull();
+      expect(screen.getByRole('tab', { name: 'Home' })).toHaveFocus();
+      resize(320);
+      const mobile = screen.getByRole('combobox', { name: 'Sections' });
+      fireEvent.change(mobile, { target: { value: '' } });
+      expect(onChange).toHaveBeenCalledExactlyOnceWith('');
+      rerender(draw(false, ''));
+      expect(mobile).toHaveValue('');
+      expect(screen.getByRole('region', { name: 'Home' })).toHaveTextContent('Home panel');
+    });
+
+    it('hydrates the server strip before measuring and never drops a close action', () => {
+      const resize = observeWidth();
+      const tabs = [{ value: 'edit', label: 'Edit', content: 'Draft', closable: true }];
+      const sections = <Tabs compactBelow="sm" aria-label="Sections" tabs={tabs} />;
+      const container = document.body.appendChild(document.createElement('div'));
+      container.innerHTML = renderToString(sections);
+      const panel = screen.getByRole('tabpanel', { name: 'Edit' });
+      const { rerender } = render(sections, { container, hydrate: true });
+      resize(320);
+      expect(screen.getByRole('region', { name: 'Edit' })).toBe(panel);
+      rerender(<Tabs compactBelow="sm" aria-label="Sections" tabs={tabs} onClose={() => {}} />);
+      expect(screen.getByRole('button', { name: 'Close Edit' })).toBeVisible();
+      expect(screen.getByRole('tabpanel', { name: 'Edit' })).toBe(panel);
+    });
+  });
+
   describe('individual closure', () => {
     it('requests closure of an inactive tab without selecting it or nesting buttons', () => {
       const onClose = vi.fn(),

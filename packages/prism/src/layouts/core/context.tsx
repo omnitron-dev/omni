@@ -52,6 +52,25 @@ function navPathname(href: string): string {
   return href.split(/[?#]/, 1)[0].replace(/\/+$/, '') || '/';
 }
 
+/** The sidebar, top bar and open sections must agree, including filtered lists. */
+export function navItemCurrent(item: LayoutNavItem, pathname: string): 'page' | 'location' | undefined {
+  if (!item.path) return undefined;
+  if (item.current !== undefined) return item.current || undefined;
+
+  const cleanPath = navPathname(pathname);
+  const itemPath = item.path.startsWith('/') ? navPathname(item.path) : item.path;
+  if (itemPath === cleanPath) return 'page';
+  if (item.selectionPrefix) {
+    const prefixes = Array.isArray(item.selectionPrefix) ? item.selectionPrefix : [item.selectionPrefix];
+    if (prefixes.some((p) => cleanPath.startsWith(p))) return 'location';
+  }
+  return item.deepMatch !== false && itemPath !== '/' && cleanPath.startsWith(itemPath + '/') ? 'location' : undefined;
+}
+
+function isNavItemActive(item: LayoutNavItem, pathname: string): boolean {
+  return !!navItemCurrent(item, pathname);
+}
+
 // =============================================================================
 // PROVIDER
 // =============================================================================
@@ -160,32 +179,6 @@ export function LayoutProvider({ children, initialConfig, persistKey }: LayoutPr
     setOpenItems((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]));
   }, []);
 
-  // Check if a single nav item is active based on pathname
-  const isNavItemActive = useCallback((item: LayoutNavItem, pathname: string): boolean => {
-    // No path means not activatable
-    if (!item.path) return false;
-
-    const cleanPath = navPathname(pathname);
-    const itemPath = item.path.startsWith('/') ? navPathname(item.path) : item.path;
-
-    // Exact match
-    if (itemPath === cleanPath) return true;
-
-    // Selection prefix match. Accepts a single string or an array
-    // — array form lets one nav item span disjoint URL spaces
-    // (e.g. "/communities" + "/c/" for the Communities entry).
-    if (item.selectionPrefix) {
-      const prefixes = Array.isArray(item.selectionPrefix)
-        ? item.selectionPrefix
-        : [item.selectionPrefix];
-      if (prefixes.some((p) => cleanPath.startsWith(p))) {
-        return true;
-      }
-    }
-
-    return item.deepMatch !== false && itemPath !== '/' && cleanPath.startsWith(itemPath + '/');
-  }, []);
-
   // Check if any nested item is active (recursive)
   const isNestedItemActive = useCallback(
     (items: LayoutNavItem[] | undefined, pathname: string): boolean => {
@@ -207,11 +200,8 @@ export function LayoutProvider({ children, initialConfig, persistKey }: LayoutPr
 
       return items.some(checkItem);
     },
-    [isNavItemActive]
+    []
   );
-
-  // Auto-close drawer on mobile when navigating
-  // This would typically be connected to router events
 
   // Context value
   const contextValue = useMemo<LayoutContextValue>(
@@ -244,7 +234,6 @@ export function LayoutProvider({ children, initialConfig, persistKey }: LayoutPr
       isItemOpen,
       toggleItem,
       isNestedItemActive,
-      isNavItemActive,
     ]
   );
 

@@ -6,8 +6,10 @@ import { PanelLayout } from './panel-layout.js';
 import { DashboardLayout } from './dashboard/layout.js';
 import { useSettingsStore } from '../state/stores/settings.js';
 
+const viewport = (window as unknown as HappyWindow).happyDOM;
 let desktop = true;
 beforeEach(() => {
+  viewport.setWindowSize({ width: 1440 });
   useSettingsStore.getState().reset();
   vi.stubGlobal(
     'matchMedia',
@@ -28,9 +30,78 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  viewport.setWindowSize({ width: 1024 });
   desktop = true;
 });
 const labels = { expand: 'Expand contents', collapse: 'Collapse contents', close: 'Close contents' };
+const groupedNav = [
+  { id: 'workspace', subheader: 'Workspace', items: [
+    { id: 'home', title: 'Home', path: '/' },
+    { id: 'search', title: 'Search', path: '/search' },
+  ] },
+  { id: 'data', subheader: 'Data', collapsible: true, items: [
+    { id: 'orders', title: 'Orders', path: '/orders?status=open' },
+    { id: 'stock', title: 'Inventory', path: '/stock' },
+  ] },
+  { id: 'read', subheader: 'Help', collapsible: true, items: [
+    { id: 'docs', title: 'Documents', path: '/docs' },
+  ] },
+];
+
+describe('dashboard navigation groups', () => {
+  it('leaves ordinary and single-link groups accessible, and keeps every compact link', () => {
+    render(<MemoryRouter><DashboardLayout navData={groupedNav} /></MemoryRouter>);
+    expect(screen.getByLabelText('Home')).toHaveAttribute('aria-current', 'page');
+    expect(screen.getByLabelText('Search')).toBeVisible();
+    expect(screen.getByLabelText('Documents')).toBeVisible();
+    expect(screen.queryByLabelText('Orders')).toBeNull();
+    const data = screen.getByRole('button', { name: 'Data' });
+    const list = document.getElementById(data.getAttribute('aria-controls')!);
+    expect(data).toHaveAttribute('aria-expanded', 'false');
+    expect(list).toHaveAttribute('hidden');
+    fireEvent.click(data);
+    expect(data).toHaveAttribute('aria-expanded', 'true');
+    expect(within(list!).getByLabelText('Orders')).toHaveAttribute('href', '/orders?status=open');
+    fireEvent.click(data);
+    fireEvent.click(screen.getByLabelText('Collapse sidebar'));
+    expect(screen.queryByRole('button', { name: 'Data' })).toBeNull();
+    expect(screen.getByLabelText('Orders')).toBeVisible();
+    expect(screen.getByLabelText('Inventory')).toBeVisible();
+    fireEvent.click(screen.getByLabelText('Expand sidebar'));
+    expect(screen.queryByLabelText('Orders')).toBeNull();
+  });
+
+  it('opens a filtered list on direct entry and follows the router into a detail page', async () => {
+    render(
+      <MemoryRouter initialEntries={['/orders/?status=open']}>
+        <DashboardLayout navData={groupedNav}><Link to="/stock/2">Inspect</Link></DashboardLayout>
+      </MemoryRouter>
+    );
+    expect(screen.getByLabelText('Orders')).toHaveAttribute('aria-current', 'page');
+    fireEvent.click(screen.getByRole('link', { name: 'Inspect' }));
+    await waitFor(() => expect(screen.getByLabelText('Inventory')).toHaveAttribute('aria-current', 'location'));
+    expect(screen.getByLabelText('Orders')).not.toHaveAttribute('aria-current');
+  });
+
+  it('honors router-owned selection in the mobile drawer and on the rail', () => {
+    desktop = false;
+    viewport.setWindowSize({ width: 360 });
+    const nav = [...groupedNav, { id: 'team', subheader: 'Team', collapsible: true, items: [
+      { id: 'staff', title: 'Staff', path: '/staff', current: 'location' as const },
+      { id: 'teams', title: 'Teams', path: '/teams', current: false as const },
+    ] }];
+    render(<MemoryRouter initialEntries={['/teams']}><DashboardLayout navData={nav} /></MemoryRouter>);
+    fireEvent.click(screen.getByLabelText('Open menu'));
+    const drawer = within(screen.getByRole('dialog', { name: 'Main navigation' }));
+    expect(drawer.getByLabelText('Staff')).toHaveAttribute('aria-current', 'location');
+    expect(drawer.getByLabelText('Teams')).not.toHaveAttribute('aria-current');
+    expect(drawer.queryByLabelText('Orders')).toBeNull();
+    fireEvent.click(drawer.getByRole('button', { name: 'Data' }));
+    expect(drawer.getByLabelText('Orders')).toHaveAttribute('href', '/orders?status=open');
+    expect(screen.getAllByLabelText('Orders')).toHaveLength(2);
+  });
+});
+
 function RoutedPanel(props: React.ComponentProps<typeof PanelLayout>) {
   const location = useLocation();
   return <PanelLayout {...props} navigationKey={location.key} />;
@@ -160,9 +231,6 @@ it('exposes compact navigation without replacing the editable document or its pa
 });
 
 describe('dashboard logo variants', () => {
-  const viewport = (window as unknown as HappyWindow).happyDOM;
-  beforeEach(() => viewport.setWindowSize({ width: 1440 }));
-  afterEach(() => viewport.setWindowSize({ width: 1024 }));
   const fullLogo = (
     <Link to="/" aria-label="Full project wordmark">
       app.

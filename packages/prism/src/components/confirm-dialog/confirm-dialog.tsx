@@ -17,6 +17,7 @@ import DialogContentText from '@mui/material/DialogContentText';
 import DialogActions from '@mui/material/DialogActions';
 import Button from '@mui/material/Button';
 import type { SxProps, Theme } from '@mui/material/styles';
+import { mobileDialogSheetSx } from '../../theme/components/Dialog.js';
 
 // =============================================================================
 // TYPES
@@ -45,6 +46,8 @@ export interface ConfirmDialogProps {
   disabled?: boolean;
   /** Maximum width of dialog */
   maxWidth?: 'xs' | 'sm' | 'md' | 'lg' | 'xl' | false;
+  /** Fit the content in a bottom sheet below the theme's sm breakpoint. */
+  mobileSheet?: boolean;
   /** Additional styles for dialog */
   sx?: SxProps<Theme>;
 }
@@ -98,6 +101,7 @@ export function ConfirmDialog({
   loading = false,
   disabled = false,
   maxWidth = 'xs',
+  mobileSheet = false,
   sx,
 }: ConfirmDialogProps): ReactNode {
   const titleId = useId();
@@ -140,7 +144,7 @@ export function ConfirmDialog({
       fullWidth
       aria-labelledby={titleId}
       aria-describedby={content ? descriptionId : undefined}
-      sx={sx}
+      sx={mobileSheet ? [mobileDialogSheetSx, ...(Array.isArray(sx) ? sx : [sx ?? {}])] : sx}
     >
       <DialogTitle id={titleId}>{title}</DialogTitle>
 

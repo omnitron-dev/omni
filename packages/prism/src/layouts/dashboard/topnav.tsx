@@ -13,7 +13,7 @@ import { styled, alpha } from '@mui/material/styles';
 import Box from '@mui/material/Box';
 import type { SxProps, Theme, Breakpoint } from '@mui/material';
 import { Link as RouterLink, useLocation } from 'react-router-dom';
-import { useNavActive } from '../core/context.js';
+import { navItemCurrent } from '../core/context.js';
 import { ARIA_LABELS } from '../../core/accessibility/index.js';
 import { LAYOUT_CSS_VARS, type LayoutNavData, type LayoutNavItem } from '../types.js';
 
@@ -97,8 +97,8 @@ interface DefaultTopnavItemProps {
 
 function DefaultTopnavItem({ item }: DefaultTopnavItemProps): ReactNode {
   const { pathname } = useLocation();
-  const { isItemActive } = useNavActive(pathname);
-  const active = isItemActive(item);
+  const current = navItemCurrent(item, pathname);
+  const active = !!current;
 
   return (
     <Box
@@ -107,7 +107,7 @@ function DefaultTopnavItem({ item }: DefaultTopnavItemProps): ReactNode {
       role="menuitem"
       tabIndex={0}
       aria-disabled={item.disabled || undefined}
-      aria-current={active ? 'page' : undefined}
+      aria-current={current}
       sx={(theme) => ({
         display: 'flex',
         alignItems: 'center',

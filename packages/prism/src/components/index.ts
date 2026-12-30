@@ -100,6 +100,7 @@ export {
 export {
   ConfirmDialog,
   DeleteDialog,
+  mobileDialogSheetSx,
   type ConfirmDialogProps,
   type DeleteDialogProps,
 } from './confirm-dialog/index.js';

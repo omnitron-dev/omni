@@ -116,6 +116,8 @@ export interface LayoutNavItem {
   allowedRoles?: string[];
   /** Required permissions for visibility */
   allowedPermissions?: string[];
+  /** Router-resolved selection. False excludes a match, omission uses the path matcher. */
+  current?: 'page' | 'location' | false;
   /** Deep match for active state (match child paths) */
   deepMatch?: boolean;
   /** Badge for "new" or count indicators */
@@ -154,6 +156,8 @@ export interface LayoutNavSection {
   id: string;
   /** Section subheader text */
   subheader?: string;
+  /** Fold inactive groups in the sidebar. Single links and icon-only rails stay visible. */
+  collapsible?: boolean;
   /** Items in this section */
   items: LayoutNavItem[];
 }

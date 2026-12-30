@@ -83,6 +83,36 @@ Public component subpaths provide lazy-loading boundaries. Import the documented
 
 ## Shared application controls
 
+In `DashboardLayout`, set `collapsible: true` on a navigation section with
+a `subheader` to fold inactive groups. The sidebar and mobile drawer share
+the expanded groups. A current section, a single link, and all icons in
+the compact rail stay visible. A router can supply `current: 'page'` for
+an exact destination, `'location'` for its parent or `false` to reject
+a match. Omit `current` to keep the built-in path matching.
+
+For short decisions on phones, import `ConfirmDialog` or `mobileDialogSheetSx`
+from `@omnitron-dev/prism/components/confirm-dialog`. Set `mobileSheet` on a
+`ConfirmDialog` or `DeleteDialog`. For a custom form, apply the same style
+to the root of a Material UI dialog.
+
+```tsx
+<ConfirmDialog mobileSheet open={open} title="Discard changes?" onClose={cancel} onConfirm={discard} />
+
+<Dialog open={open} onClose={cancel} scroll="paper" sx={mobileDialogSheetSx}>
+  <DialogTitle>Edit question</DialogTitle>
+  <DialogContent>{fields}</DialogContent>
+  <DialogActions>{actions}</DialogActions>
+</Dialog>
+```
+
+Replace mobile sizing and positioning in `slotProps.paper.sx` with the
+root `sx={mobileDialogSheetSx}`. Keep other paper props, transitions and
+focus handling. With existing root styles, use `sx={[mobileDialogSheetSx, styles]}`.
+Below `sm` the sheet fits its contents up to 90% of the dynamic viewport,
+accounts for safe areas and the keyboard inset, and scrolls the content
+between the heading and actions. Desktop, `fullScreen` and `scroll="body"`
+keep their existing layout.
+
 Use `ReviewDialog` from `@omnitron-dev/prism/components/confirm-dialog`
 when a decision depends on a long report or a document history. Put the
 report in `children` and the final buttons in `actions`. The heading and
@@ -117,6 +147,10 @@ bundle size.
 `LoadingScreen` accepts a branded progress indicator through `slots.progress`. Its existing layout and motion behavior allow applications to share the loading component while supplying their own identity. Use `EmptyContent` for an empty result with a title, description and optional action.
 
 `Tabs` accepts a `tabs` array or `TabPanel` children. An uncontrolled strip starts on the first enabled tab or the supplied `defaultValue`. If its selected tab disappears or becomes disabled, the strip selects an available panel. Pass `value` and `onChange` when the surrounding application owns selection.
+
+Use `<Tabs compactBelow="sm" aria-label="Settings" keepMounted>` to show a native select when the space left for the strip after `action` falls below the theme breakpoint. A number such as `compactBelow={480}` sets the threshold in pixels. Resizing preserves the panel, its focus and the current selection without calling `onChange`. In compact mode the active panel is a named region. Strips with close buttons keep their tabs at every width.
+
+Import `Tabs` from `@omnitron-dev/prism/components/tabs`. With controlled selection, a missing or disabled value leaves every panel inactive until the caller selects an enabled value. For external panels, give each item a stable `panelId` matching its panel's DOM id, omit `content` and let the page set `hidden` on inactive panels. Name each region with a persistent heading or `aria-label` so it remains accessible when the tab strip changes to a picker.
 
 The active panel is a keyboard tab stop by default, so readers can reach static text with Tab. For panels that start with a link or control, set `panelTabIndex={-1}` on `Tabs` to move directly to that control. Override this per panel with `TabItem.panelTabIndex` or `<TabPanel tabIndex={0}>`. Each tab with content keeps its `aria-controls` target while hidden. Set `keepMounted` to preserve the contents and their state across switches. Omit `content` for a navigation strip with externally rendered content.
 

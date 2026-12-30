@@ -1,4 +1,4 @@
-import { CloseIcon } from '../../icons/controls.js';
+import { ChevronDownIcon, ChevronUpIcon, CloseIcon } from '../../icons/controls.js';
 /**
  * Dashboard Sidenav
  *
@@ -9,7 +9,7 @@ import { CloseIcon } from '../../icons/controls.js';
  * @module layouts/dashboard/sidenav
  */
 
-import { Fragment, useEffect, type ReactNode } from 'react';
+import { Fragment, useEffect, useId, type ReactNode } from 'react';
 import { styled, alpha, useTheme } from '@mui/material/styles';
 import Drawer from '@mui/material/Drawer';
 import useMediaQuery from '@mui/material/useMediaQuery';
@@ -26,7 +26,7 @@ import Divider from '@mui/material/Divider';
 import Tooltip from '@mui/material/Tooltip';
 import type { SxProps, Theme, Breakpoint } from '@mui/material';
 import { Link as RouterLink, useLocation } from 'react-router-dom';
-import { useLayoutContext, useNavActive } from '../core/context.js';
+import { navItemCurrent, useLayoutContext } from '../core/context.js';
 import { dashboardLabels, type DashboardLabels } from './labels.js';
 import { ARIA_LABELS } from '../../core/accessibility/index.js';
 import { DRAWER_WIDTHS, HEADER_HEIGHTS, LAYOUT_CSS_VARS, type LayoutNavData } from '../types.js';
@@ -154,48 +154,7 @@ export function Sidenav({
       {/* Navigation content */}
       <NavContent>
         <NavScrollArea>
-          {navData?.map((section, idx) => (
-            <Fragment key={section.id}>
-              {/* Collapsed-mode section separator. Lives as a sibling
-                  of the two surrounding `<List>`s rather than inside
-                  the next list's `subheader` slot — `<List>` adds a
-                  symmetric 8px padding top + bottom, and a subheader
-                  divider would have that 8px above it but nothing
-                  below, leaving the divider line ~3× closer to the
-                  next icon than to the previous one. As a sibling
-                  both surrounding paddings contribute equally to
-                  top and bottom, so the divider sits visually
-                  centred between the two icon clusters. */}
-              {!showText && idx > 0 && <Divider sx={{ mx: 1.5 }} />}
-              <List
-                subheader={
-                  showText && section.subheader ? (
-                    <ListSubheader
-                      disableSticky
-                      sx={{
-                        px: 2.5,
-                        py: 1.5,
-                        typography: 'overline',
-                        color: 'text.secondary',
-                        bgcolor: 'transparent',
-                      }}
-                    >
-                      {section.subheader}
-                    </ListSubheader>
-                  ) : null
-                }
-                sx={{ px: showText ? 1 : 0.5 }}
-              >
-                {section.items.map((item) =>
-                  renderNavItem ? (
-                    renderNavItem(item, 0)
-                  ) : (
-                    <NavItemWithActive key={item.id} item={item} showText={showText} depth={0} />
-                  )
-                )}
-              </List>
-            </Fragment>
-          ))}
+          <NavSections navData={navData} renderNavItem={renderNavItem} showText={showText} />
         </NavScrollArea>
 
         {/* Footer area */}
@@ -292,41 +251,88 @@ export function MobileSidenav({
 
       {/* Navigation */}
       <Box component="nav" role="navigation" aria-label={ariaLabel} sx={{ flex: 1, overflow: 'auto' }}>
-        {navData?.map((section) => (
-          <List
-            key={section.id}
-            subheader={
-              section.subheader ? (
-                <ListSubheader
-                  disableSticky
-                  sx={{
-                    px: 2.5,
-                    py: 1.5,
-                    typography: 'overline',
-                    color: 'text.secondary',
-                    bgcolor: 'transparent',
-                  }}
-                >
-                  {section.subheader}
-                </ListSubheader>
-              ) : null
-            }
-            sx={{ px: 1 }}
-          >
-            {section.items.map((item) =>
-              renderNavItem ? (
-                renderNavItem(item, 0)
-              ) : (
-                <NavItemWithActive key={item.id} item={item} showText depth={0} />
-              )
-            )}
-          </List>
-        ))}
+        <NavSections navData={navData} renderNavItem={renderNavItem} showText />
       </Box>
 
       {/* Footer */}
       {footer && <Box sx={{ p: 2 }}>{footer}</Box>}
     </Drawer>
+  );
+}
+
+// =============================================================================
+// SECTION DISCLOSURES
+// =============================================================================
+
+type SectionsProps = Pick<SidenavProps, 'navData' | 'renderNavItem'> & { showText: boolean };
+
+/** The rail and drawer share open groups. A compact rail always has all icons. */
+function NavSections({ navData, renderNavItem, showText }: SectionsProps) {
+  return navData?.map((section, index) => {
+    const grouped = showText && section.collapsible && section.subheader && section.items.length > 1;
+    const links = section.items.map((item) => renderNavItem ? renderNavItem(item, 0) : (
+      <li key={item.id}><DefaultNavItem item={item} showText={showText} /></li>
+    ));
+    if (grouped) return <NavGroup key={section.id} section={section}>{links}</NavGroup>;
+
+    return (
+      <Fragment key={section.id}>
+        {!showText && index > 0 && <Divider sx={{ mx: 1.5 }} />}
+        <List
+          aria-label={section.subheader}
+          subheader={showText && section.subheader && !section.collapsible ? (
+            <ListSubheader
+              disableSticky
+              sx={{ px: 2.5, py: 1.5, typography: 'overline', color: 'text.secondary', bgcolor: 'transparent' }}
+            >
+              {section.subheader}
+            </ListSubheader>
+          ) : null}
+          sx={{ px: showText ? 1 : 0.5 }}
+        >
+          {links}
+        </List>
+      </Fragment>
+    );
+  });
+}
+
+function NavGroup({ section, children }: { section: LayoutNavData[number]; children: ReactNode }) {
+  const id = useId();
+  const { pathname } = useLocation();
+  const { isItemOpen, toggleItem, isNestedItemActive } = useLayoutContext();
+  const key = 'section:' + section.id;
+  const current = isNestedItemActive(section.items, pathname);
+  const expanded = current || isItemOpen(key);
+  return (
+    <Box sx={{ px: 1 }}>
+      {current ? (
+        <ListSubheader component="div" disableSticky sx={{
+          display: 'flex', alignItems: 'center', minHeight: 44, typography: 'overline', color: 'text.secondary', bgcolor: 'transparent',
+        }}>
+          {section.subheader}
+        </ListSubheader>
+      ) : (
+        <ListItemButton
+          component="button"
+          type="button"
+          aria-expanded={expanded}
+          aria-controls={id}
+          onClick={() => toggleItem(key)}
+          sx={{
+            width: '100%', minHeight: 44, borderRadius: 1, justifyContent: 'space-between',
+            typography: 'overline', color: 'text.secondary',
+            '&:focus-visible': { outline: '2px solid currentColor', outlineOffset: -2 },
+          }}
+        >
+          {section.subheader}
+          {expanded ? <ChevronUpIcon fontSize="small" /> : <ChevronDownIcon fontSize="small" />}
+        </ListItemButton>
+      )}
+      <List id={id} disablePadding aria-label={section.subheader} hidden={!expanded}>
+        {expanded && children}
+      </List>
+    </Box>
   );
 }
 
@@ -337,16 +343,15 @@ export function MobileSidenav({
 interface DefaultNavItemProps {
   item: LayoutNavData[number]['items'][number];
   showText: boolean;
-  depth: number;
-  active?: boolean;
-  current?: 'page' | 'location';
 }
 
 /**
  * Default nav item with react-router Link and active state detection.
  * Supports collapsed (icon-only) mode with tooltip.
  */
-function DefaultNavItem({ item, showText, depth, active, current }: DefaultNavItemProps): ReactNode {
+function DefaultNavItem({ item, showText }: DefaultNavItemProps): ReactNode {
+  const current = navItemCurrent(item, useLocation().pathname);
+  const active = !!current;
   const button = (
     <ListItemButton
       component={item.path ? RouterLink : 'div'}
@@ -359,7 +364,7 @@ function DefaultNavItem({ item, showText, depth, active, current }: DefaultNavIt
       sx={(theme) => ({
         minHeight: 44,
         borderRadius: 1,
-        pl: showText ? depth * 2 + 2 : undefined,
+        '&:focus-visible': { outline: '2px solid currentColor', outlineOffset: -2 },
         // Collapsed mode: center icon
         ...(!showText && {
           justifyContent: 'center',
@@ -417,26 +422,4 @@ function DefaultNavItem({ item, showText, depth, active, current }: DefaultNavIt
   }
 
   return button;
-}
-
-/**
- * Wrapper that resolves active state for DefaultNavItem.
- * Separated to avoid re-creating hooks for custom renderNavItem.
- */
-function NavItemWithActive({ item, showText, depth }: Omit<DefaultNavItemProps, 'active'>): ReactNode {
-  const { pathname } = useLocation();
-  const { isItemActive } = useNavActive(pathname);
-  const active = isItemActive(item);
-  return (
-    <DefaultNavItem
-      key={item.id}
-      item={item}
-      showText={showText}
-      depth={depth}
-      active={active}
-      current={
-        active ? (pathname.replace(/\/$/, '') === item.path?.replace(/\/$/, '') ? 'page' : 'location') : undefined
-      }
-    />
-  );
 }

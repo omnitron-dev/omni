@@ -194,6 +194,11 @@ it('reports owner-bound controller apps before a user service stop without block
   expect(JSON.stringify(report)).not.toContain(root);
   await expect(preview('prior', 'user')).resolves.not.toHaveProperty('ownerActions');
   await expect(preview('candidate', 'system')).resolves.not.toHaveProperty('ownerActions');
+  vi.spyOn(PidManager.prototype, 'getPid').mockReturnValue(null);
+  const journal = new BackendRecoveryJournal(target.execution);
+  try { journal.publish(target.observedRecord); } finally { await journal.close(); }
+  await expect(preview('candidate', 'user')).resolves.toMatchObject({ coverage: 'certified-declarations',
+    ownerActions: [{ ...origin, app: 'api', action: 'redeliver' }] });
   await fs.unlink(path.join(root, '.omnitron-release.json'));
   await expect(preview('candidate', 'user')).resolves.toMatchObject({ ownerActions: [{ ...origin, app: 'api', action: 'inspect-receipt' }] });
   expect(target.prepare).not.toHaveBeenCalled();

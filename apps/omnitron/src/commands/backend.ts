@@ -137,6 +137,12 @@ async function previewOwnerChange(artifact: BackendArtifact, { projects }: Backe
 
 export async function coldStartPreview(artifact: BackendArtifact, config: typeof DEFAULT_DAEMON_CONFIG, home: string, serviceScope?: ServiceScope) {
   if (artifact.coldInfrastructureProtocol !== 1) return { coverage: 'unavailable', reason: 'Candidate predates cold infrastructure preview' } as const;
+  const preview = async (record: Parameters<typeof previewBackendColdStart>[1],
+    coverage: 'reviewed-declarations' | 'certified-declarations' | 'historical-declarations') => {
+    const native = await previewBackendColdStart(artifact, record);
+    const ownerActions = serviceScope === 'user' ? await previewOwnerChange(artifact, record.state.projects) : [];
+    return { coverage, capturedAt: record.createdAt, ...native, ...(ownerActions.length && { ownerActions }) };
+  };
   const pid = new PidManager(expandPath(config.pidFile)).getPid();
   if (pid !== null) {
     // A live review can observe owned backups without cancelling them. Never
@@ -154,10 +160,7 @@ export async function coldStartPreview(artifact: BackendArtifact, config: typeof
       const review = await control.service.handoffReview();
       assertBackendHandoffReview(review, { pid, entry: status.entry, instanceHome: home,
         ownerId: status.runtime.owner?.id, epoch: status.runtime.epoch });
-      const native = await previewBackendColdStart(artifact, review.record);
-      const ownerActions = serviceScope === 'user' ? await previewOwnerChange(artifact, review.record.state.projects) : [];
-      return { coverage: 'reviewed-declarations' as const, capturedAt: review.record.createdAt, ...native,
-        ...(ownerActions.length && { ownerActions }) };
+      return await preview(review.record, 'reviewed-declarations');
     } finally { await control.close(); }
   }
   const directory = executionDirectory(config);
@@ -172,9 +175,7 @@ export async function coldStartPreview(artifact: BackendArtifact, config: typeof
     const record = evidence?.status === 'ready' ? evidence.record : evidence?.previous;
     if (!record) return { coverage: 'unavailable', reason: 'No recorded infrastructure declaration' } as const;
     if (checkpointInstanceHome(record) !== home) throw Error('Cold infrastructure preview belongs to another instance');
-    const native = await previewBackendColdStart(artifact, record);
-    return { coverage: evidence?.status === 'ready' ? 'certified-declarations' : 'historical-declarations',
-      capturedAt: record.createdAt, ...native } as const;
+    return await preview(record, evidence?.status === 'ready' ? 'certified-declarations' : 'historical-declarations');
   } finally { await journal.close(); }
 }
 

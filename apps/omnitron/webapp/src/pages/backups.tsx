@@ -8,6 +8,7 @@ import { Tabs } from '@omnitron-dev/prism/components/tabs';
 import { RefreshIcon } from 'src/assets/icons';
 import { useAccess } from 'src/auth/access';
 import { Breadcrumbs } from 'src/components/page-breadcrumbs';
+import { usePageTab } from 'src/hooks/use-page-tab';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { backups } from 'src/netron/client';
 
@@ -139,7 +140,7 @@ function Reading<T>({ read, children }: { read: () => Promise<T>; children: (dat
 
 export default function BackupsPage() {
   const { can } = useAccess();
-  const [selected, select] = useState('');
+  const [selected, select] = usePageTab('status');
   const tabs = [
     { value: 'status', label: 'Coverage', allowed: can('OmnitronBackups.getBackupStatus'),
       content: <Reading read={() => backups.getBackupStatus()}>{status => <Coverage status={status} />}</Reading> },

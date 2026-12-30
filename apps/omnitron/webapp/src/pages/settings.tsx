@@ -26,6 +26,8 @@ import { Alert, FormAlert } from '@omnitron-dev/prism/components/alert';
 import { TabPanel, Tabs } from '@omnitron-dev/prism/components/tabs';
 import { Table, type TableColumn } from '@omnitron-dev/prism/components/table';
 import { useAuthStore, type ConsoleUser } from 'src/auth/store';
+import { useAccess } from 'src/auth/access';
+import { usePageTab } from 'src/hooks/use-page-tab';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { auth } from 'src/netron/client';
 import { formatDateShort, timeAgo } from 'src/utils/formatters';
@@ -87,6 +89,7 @@ function InfoRow({ label, value, mono }: { label: string; value: React.ReactNode
 // =============================================================================
 
 function GeneralSection({ user }: { user: ConsoleUser }) {
+  const { can } = useAccess();
   return (
     <Stack spacing={2}>
     <Card variant="outlined" sx={{ ...cardSx, maxWidth: 480 }}>
@@ -100,7 +103,7 @@ function GeneralSection({ user }: { user: ConsoleUser }) {
         </Stack>
       </CardContent>
     </Card>
-    <BackendRuntimeCard />
+    {can('OmnitronBackend.status') && <BackendRuntimeCard />}
     </Stack>
   );
 }
@@ -180,6 +183,8 @@ function SecuritySection() {
 // =============================================================================
 
 function SessionsSection({ active }: { active: boolean }) {
+  const { can } = useAccess();
+  const canRevoke = can('OmnitronAuth.signOut');
   const [error, setError] = useState<string | null>(null);
   const [revoking, setRevoking] = useState(false);
   // Reconcile with the server after revocation, or on the next visit if the tab is hidden.
@@ -258,7 +263,7 @@ function SessionsSection({ active }: { active: boolean }) {
       label: 'Actions',
       align: 'center',
       render: (session) =>
-        session.current ? null : (
+        session.current || !canRevoke ? null : (
           <IconButton
             size="small"
             color="error"
@@ -278,7 +283,7 @@ function SessionsSection({ active }: { active: boolean }) {
       <CardHeader slotProps={{ subheader: { variant: 'caption' }, title: { variant: 'subtitle1', fontWeight: 700 } }}
         title="Active Sessions"
         subheader={revoking ? 'Revoking…' : loading ? 'Loading…' : list.error ? 'Session list unavailable' : `${sessions.length} active session${sessions.length !== 1 ? 's' : ''}`}
-        action={others.length > 1 ? <Button size="small" color="error" variant="text" onClick={() => revoke(others)} sx={{ fontSize: '0.7rem' }}>Revoke All Others</Button> : undefined}
+        action={canRevoke && others.length > 1 ? <Button size="small" color="error" variant="text" onClick={() => revoke(others)} sx={{ fontSize: '0.7rem' }}>Revoke All Others</Button> : undefined}
       />
       {error && <FormAlert sx={{ mx: 2, mb: 1 }} onClose={() => setError(null)}>{error}</FormAlert>}
       {list.error ? <FormAlert sx={{ mx: 2, mb: 1 }}>{list.error}</FormAlert> : <Table<OmnitronActiveSession>
@@ -377,8 +382,14 @@ function NotificationsSection() {
 
 export default function SettingsPage() {
   const user = useAuthStore(s => s.user);
-  const [tab, setTab] = useState('general');
+  const { can } = useAccess();
+  const [requested, setTab] = usePageTab('general');
   if (!user) return null;
+
+  const canChangePassword = can('OmnitronAuth.changePassword');
+  const canReadSessions = can('OmnitronAuth.getActiveSessions');
+  const tab = requested === 'notifications' || (requested === 'security' && canChangePassword)
+    || (requested === 'sessions' && canReadSessions) ? requested : 'general';
 
   return (
     <Stack spacing={2}>
@@ -387,12 +398,12 @@ export default function SettingsPage() {
         <TabPanel value="general" label="General">
           {tab === 'general' && <GeneralSection user={user} />}
         </TabPanel>
-        <TabPanel value="security" label="Security">
+        {canChangePassword && <TabPanel value="security" label="Security">
           <SecuritySection />
-        </TabPanel>
-        <TabPanel value="sessions" label="Sessions">
+        </TabPanel>}
+        {canReadSessions && <TabPanel value="sessions" label="Sessions">
           <SessionsSection active={tab === 'sessions'} />
-        </TabPanel>
+        </TabPanel>}
         <TabPanel value="notifications" label="Notifications">
           {tab === 'notifications' && <NotificationsSection />}
         </TabPanel>

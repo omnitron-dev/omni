@@ -1,24 +1,28 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, createMemoryRouter, RouterProvider } from 'react-router-dom';
 import SettingsPage from './settings';
 
-const { status, sessions, signOut, state } = vi.hoisted(() => ({
+const { status, sessions, signOut, state, grants } = vi.hoisted(() => ({
   status: vi.fn(), sessions: vi.fn(), signOut: vi.fn(),
+  grants: new Set<string>(),
   state: { user: { id: 'one', username: 'user', displayName: 'Operator', role: 'reader' } },
 }));
 vi.mock('src/auth/store', () => ({ useAuthStore: (select: (s: typeof state) => unknown) => select(state) }));
-vi.mock('src/auth/access', () => ({ useAccess: () => ({ can: () => false }) }));
+vi.mock('src/auth/access', () => ({ useAccess: () => ({ can: (method: string) => grants.has(method) }) }));
 vi.mock('src/netron/client', () => ({
   backendRuntime: { status }, auth: { getActiveSessions: sessions, signOut },
 }));
 
-const view = () => <MemoryRouter><SettingsPage /></MemoryRouter>;
+const view = (path = '/settings') => <MemoryRouter initialEntries={[path]}><SettingsPage /></MemoryRouter>;
 const selectTab = (name: string) => fireEvent.click(screen.getByRole('tab', { name }));
 
 beforeEach(() => {
   vi.resetAllMocks();
+  grants.clear();
+  grants.add('OmnitronBackend.status').add('OmnitronAuth.getActiveSessions')
+    .add('OmnitronAuth.signOut').add('OmnitronAuth.changePassword');
   state.user.id = 'one';
   status.mockResolvedValue({ mode: 'resident' });
   sessions.mockResolvedValue([]);
@@ -26,6 +30,51 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+});
+
+it('opens linked sessions without polling General and follows browser history', async () => {
+  const router = createMemoryRouter([{ path: '/settings', element: <SettingsPage /> }], {
+    initialEntries: ['/settings?source=menu&tab=sessions#profile'],
+  });
+  render(<RouterProvider router={router} />);
+  expect(screen.getByRole('tab', { name: 'Sessions', selected: true })).toBeTruthy();
+  expect(status).not.toHaveBeenCalled();
+  expect(sessions).toHaveBeenCalledTimes(1);
+  selectTab('Notifications');
+  await screen.findByRole('tab', { name: 'Notifications', selected: true });
+  expect(router.state.location).toMatchObject({ search: '?source=menu&tab=notifications', hash: '#profile' });
+  await act(() => router.navigate(-1));
+  expect(screen.getByRole('tab', { name: 'Sessions', selected: true })).toBeTruthy();
+  expect(sessions).toHaveBeenCalledTimes(2);
+  await act(() => router.navigate(1));
+  expect(screen.getByRole('tab', { name: 'Notifications', selected: true })).toBeTruthy();
+  expect(status).not.toHaveBeenCalled();
+  selectTab('General');
+  await screen.findByRole('tab', { name: 'General', selected: true });
+  expect(router.state.location.search).toBe('?source=menu');
+});
+
+it('grants session reading separately from revocation and does not read a forbidden tab', async () => {
+  grants.clear();
+  const path = '/settings?tab=sessions';
+  const page = render(view(path));
+  expect(screen.getByRole('tab', { name: 'General', selected: true })).toBeTruthy();
+  expect(screen.queryByRole('tab', { name: 'Security' })).toBeNull();
+  expect(screen.queryByRole('tab', { name: 'Sessions' })).toBeNull();
+  expect(status).not.toHaveBeenCalled();
+  expect(sessions).not.toHaveBeenCalled();
+  grants.add('OmnitronAuth.getActiveSessions');
+  sessions.mockResolvedValue(['first', 'second'].map(id => ({
+    id, current: false, createdAt: new Date(), expiresAt: new Date(),
+  })));
+  page.rerender(view(path));
+  await screen.findByText('2 active sessions');
+  expect(screen.queryByRole('button', { name: /revoke/i })).toBeNull();
+  grants.clear();
+  page.rerender(view(path));
+  expect(screen.queryByText('2 active sessions')).toBeNull();
+  expect(status).not.toHaveBeenCalled();
+  expect(sessions).toHaveBeenCalledTimes(1);
 });
 
 it('polls only visible execution control and loads sessions once per visit', async () => {

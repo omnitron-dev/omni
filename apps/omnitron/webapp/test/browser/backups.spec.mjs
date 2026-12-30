@@ -38,6 +38,7 @@ test('Backups reads only the selected panel and distinguishes archive origin, em
   await page.screenshot({ path: test.info().outputPath('backup-coverage.png') });
   expect(reads).toEqual(['status']);
   await page.getByRole('tab', { name: 'Archives' }).click();
+  await expect(page).toHaveURL(url + '/backups?tab=archives');
   await expect(page.getByText('Origin unrecorded')).toBeVisible();
   await expect(page.getByText('demo/dev', { exact: true })).toBeVisible();
   await page.getByRole('searchbox').fill('dev');
@@ -46,6 +47,7 @@ test('Backups reads only the selected panel and distinguishes archive origin, em
   await expect(page.getByText('unknown-origin')).toBeHidden();
   await expect(page.getByText(/never-render/)).toHaveCount(0);
   await page.getByRole('tab', { name: 'Operations' }).click();
+  await expect(page).toHaveURL(url + '/backups?tab=operations');
   await expect(page.getByText('attempt-01')).toBeVisible();
   await expect(page.getByText(/outcome still unknown/)).toBeVisible();
   await expect(page.getByText('private diagnostic')).toHaveCount(0);
@@ -66,7 +68,7 @@ test('archive access alone never reads status or operations and failed refresh h
     'OmnitronBackups.listBackups': () => unavailable ? new Error('private diagnostic')
       : [{ database: 'demo', id: 'stored', size: 100, createdAt: time }],
   });
-  await page.goto(url + '/backups');
+  await page.goto(url + '/backups?tab=operations');
   await expect(page.getByText('stored', { exact: true })).toBeAttached();
   await expect(page.getByRole('tab', { name: /Coverage|Operations/ })).toHaveCount(0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);

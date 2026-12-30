@@ -59,6 +59,40 @@ describe('transactional source watch', () => {
     expect(f.service.acceptWatchBuild('sample', f.initial)).toBe(false);
   });
 
+  it.each([
+    ['export default "original";\n// no change\n', 'stable'],
+    ['export default "different";', 'pending'],
+    ['export default ;', 'failed'],
+  ])('acknowledges a launch during compilation only after matching output (%s → %s)', async (source, expected) => {
+    const f = workspace();
+    const esbuild = await import('esbuild');
+    let hold = false;
+    let release: (() => void) | undefined;
+    const pause: Plugin = { name: 'pause-worker', setup(build) {
+      if (path.basename(build.initialOptions.outfile!) !== 'worker.js') return;
+      build.onEnd(() => hold ? new Promise<void>(resolve => { release = resolve; }) : undefined);
+    } };
+    const engine = { context: (options: BuildOptions) =>
+      esbuild.context({ ...options, plugins: [pause, ...options.plugins!] }) };
+    (f.service as any).esbuildHandle = { use: (run: (engine: unknown) => unknown) => run(engine) };
+    const launched = await f.service.buildAndWatchApp('sample', f.bootstrap, f.definition, f.changed);
+    const status = () => f.service.watchBuildStatus('sample')!;
+    hold = true;
+    try {
+      f.write('worker.ts', source);
+      await vi.waitFor(() => expect(release).toBeDefined(), { timeout: 3000 });
+      expect(f.service.acceptWatchBuild('sample', launched)).toBe(false);
+      expect(status()).toMatchObject({ state: 'pending', accepted: 0 });
+    } finally {
+      hold = false;
+      release?.();
+    }
+    if (expected === 'pending') await vi.waitFor(() => expect(f.changed).toHaveBeenCalledOnce(), { timeout: 3000 });
+    await vi.waitFor(() => expect(status().state).toBe(expected), { timeout: 3000 });
+    if (expected !== 'pending') expect(f.changed).not.toHaveBeenCalled();
+    expect(status().accepted).toBe(expected === 'stable' ? status().attempt : 0);
+  }, 8000);
+
   it('retains the accepted generation across a failure and waits for acknowledgement of the whole fix', async () => {
     const f = await fixture();
     const status = () => f.service.watchBuildStatus('sample')!;

@@ -498,7 +498,7 @@ export class OrchestratorService extends EventEmitter {
     }
     const apps = [...this.handles.values()].filter(handle => {
       if (handle.entry.bootstrap || !this.allowsWatch(handle.entry) || this.executionBusy(handle.name)) return false;
-      if (handle.status === 'online' && !this.appStopIntents.get(handle.name)?.stopped) return true;
+      if ((handle.status === 'online' || handle.status === 'starting') && !this.appStopIntents.get(handle.name)?.stopped) return true;
       // An internal restart keeps its existing source subscription and pending
       // edits. Re-arming fs.watch on every child generation loses macOS events.
       return !['crashed', 'errored'].includes(handle.status) &&
@@ -561,7 +561,7 @@ export class OrchestratorService extends EventEmitter {
     const entry = handle.entry;
     const definitionRevision = handle.definitionRevision;
     const generation = handle.generation;
-    const attempt = !entry.bootstrap ? this.fileWatcher?.watchStatus(canonical)?.attempt : undefined;
+    const attempt = expected && !entry.bootstrap ? this.fileWatcher?.watchStatus(canonical)?.attempt : undefined;
     const result = await this.restartAppCoalesced(canonical, true, 'watch');
     if (handle.definitionRevision !== definitionRevision || result.entry !== entry ||
         result.generation === generation || result.status !== 'online') {
@@ -1395,6 +1395,8 @@ export class OrchestratorService extends EventEmitter {
     const mode = entry.bootstrap ? 'bootstrap' : 'classic';
     const carriedWatch = mode === 'classic' && this.fileWatcher?.isWatching(entry);
     const handle = new AppHandle(entry, mode);
+    // Arm classic subscriptions before the child can read any source.
+    if (mode === 'classic') handle.markStarting();
     if (standby) this.standby.set(handle, standby);
     // The restart budget belongs to the APP, not to this handle instance.
     // Every start replaces the handle, so a counter that starts at zero here
@@ -1404,6 +1406,7 @@ export class OrchestratorService extends EventEmitter {
     if (existing) { handle.restarts = existing.restarts; handle.restartWindow = existing.restartWindow; }
     this.handles.set(entry.name, handle);
     this.syncClassicWatches();
+    const initialWatch = mode === 'classic' && !carriedWatch ? this.fileWatcher?.watchStatus(entry.name)?.attempt : undefined;
 
     // Arm metrics sampling here — the one place an app enters the registry.
     //
@@ -1491,10 +1494,8 @@ export class OrchestratorService extends EventEmitter {
       throw failure;
     } finally {
       this.syncClassicWatches();
-      if (mode === 'classic' && !carriedWatch && handle.status === 'online' && this.handles.get(entry.name) === handle) {
-        const attempt = this.fileWatcher?.watchStatus(entry.name)?.attempt;
-        this.fileWatcher?.acceptWatchBuild(entry.name, attempt);
-      }
+      if (mode === 'classic' && handle.status === 'online' && this.handles.get(entry.name) === handle)
+        this.fileWatcher?.ready(entry.name, initialWatch);
     }
   }
 
@@ -2895,6 +2896,27 @@ export class OrchestratorService extends EventEmitter {
     }
   }
 
+  /** Re-read once if the declaration changed while preparing the first graph.
+   * Do this before applying environment values or starting any process. */
+  private async prepareInitialGraph(entry: IEcosystemAppEntry, bootstrap: string) {
+    for (let attempt = 0; ; attempt++) {
+      let captured: Awaited<ReturnType<typeof readBootstrapMetadata>> | undefined;
+      try {
+        captured = await this.readLaunchDefinition(entry, bootstrap);
+        await this.prepareBootstrapBuild(entry, bootstrap, captured.definition);
+        if (this.devMode && !entry.releaseRoot && metadataSourceChanged(captured.metadata))
+          throw new BootstrapSourceChanged();
+        return captured;
+      } catch (error) {
+        // A file rename can make the old graph fail before the post-build check.
+        if (attempt || !(error instanceof BootstrapSourceChanged ||
+          (error instanceof Error && error.cause instanceof BootstrapSourceChanged) ||
+          (captured && this.devMode && !entry.releaseRoot && metadataSourceChanged(captured.metadata)))) throw error;
+        clearCacheFor(bootstrap);
+      }
+    }
+  }
+
   private async launchBootstrapMode(
     entry: IEcosystemAppEntry,
     handle: AppHandle,
@@ -2914,7 +2936,10 @@ export class OrchestratorService extends EventEmitter {
     // back is data, which is all the daemon reads of it — here, in the build
     // service and in the stack resolver; the app's own processes load the
     // definition themselves, functions and all.
-    const captured = prepared ?? await this.readLaunchDefinition(entry, bootstrapAbsPath);
+    if (installed && this.buildResults.has(entry.name))
+      throw new Error('Installed stack start cannot use a development build');
+    const captured = prepared ?? (installed ? await this.readLaunchDefinition(entry, bootstrapAbsPath)
+      : await this.prepareInitialGraph(entry, bootstrapAbsPath));
     let definition = captured.definition;
     handle.bootstrapMetadata = captured.metadata;
     const topology = definition.processes;
@@ -2985,13 +3010,6 @@ export class OrchestratorService extends EventEmitter {
         );
       }
     }
-
-    // Build all entry points via esbuild (dev mode bundles from source .ts)
-    //
-    if (installed && this.buildResults.has(entry.name)) {
-      throw new Error('Installed stack start cannot use a development build');
-    }
-    if (!installed && !prepared) await this.prepareBootstrapBuild(entry, bootstrapAbsPath, definition);
 
     const buildResult = prepared?.build ?? this.buildResults.get(entry.name);
     // Use bundled bootstrap path for topology import when available

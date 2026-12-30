@@ -99,10 +99,12 @@ async function waitForVersion(version) {
 const published = () => Promise.all(['bootstrap.js', 'probe.js'].map(async name =>
   createHash('sha256').update(await fs.readFile(path.join(cwd, '.omnitron-build', name))).digest('hex')));
 
+let lastRejectedAttempt = 0;
 // Poll beyond esbuild's debounce and the post-online restart cooldown. During a
 // rejected edit even one failed HTTP call, missing watch or changed PID fails.
 async function continuous(expected, bundles, stage, state = 'failed') {
   const end = performance.now() + 4000;
+  const deadline = end + 11_000;
   for (let requests = 1; ; requests++) {
     assert.deepEqual(await observe(), expected, stage);
     assert.deepEqual(await published(), bundles, stage + ' changed a published bundle');
@@ -110,9 +112,19 @@ async function continuous(expected, bundles, stage, state = 'failed') {
       const status = await client.orchestrator.inspectSourceWatch(entry.name);
       assert.ok(status.online, stage);
       assert.equal(status.registration?.generation, expected.generation, stage);
+      // A previous failure cannot prove that the next edit was observed.
+      if (state === 'failed' && performance.now() < deadline &&
+          (status.build?.state !== state || status.build.attempt <= lastRejectedAttempt)) {
+        await delay(150);
+        continue;
+      }
       assert.equal(status.build?.state, state, stage);
       assert.ok(status.build.accepted > 0, stage);
-      if (state === 'failed') assert.ok(status.build.attempt > status.build.accepted, stage);
+      if (state === 'failed') {
+        assert.ok(status.build.attempt > status.build.accepted, stage);
+        assert.ok(status.build.attempt > lastRejectedAttempt, stage);
+        lastRejectedAttempt = status.build.attempt;
+      }
       return requests;
     }
     await delay(150);

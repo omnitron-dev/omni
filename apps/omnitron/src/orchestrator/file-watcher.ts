@@ -213,6 +213,14 @@ export class FileWatcher {
     return true;
   }
 
+  /** A timer can expire after fork but before the first ready message. */
+  ready(name: string, initial: number | undefined): void {
+    const app = this.apps.get(name);
+    if (!app) return;
+    if (initial !== undefined) this.acceptWatchBuild(name, initial);
+    if (!app.debounceTimer && app.pendingFiles.size) void this.triggerRestart(app);
+  }
+
   /** Get list of watched apps and their directories */
   getWatchedApps(): Array<{ name: string; directory: string }> {
     return Array.from(this.apps.values()).map((a) => ({
@@ -408,7 +416,7 @@ export class FileWatcher {
   private async triggerRestart(app: WatchedApp): Promise<void> {
     if (!this.running || this.apps.get(app.entry.name) !== app) return;
     // A timer that expires during restart leaves its files for the hand-off.
-    if (app.restarting || !app.pendingFiles.size) return;
+    if (app.restarting || !app.pendingFiles.size || this.orchestrator.getHandle?.(app.entry.name)?.status === 'starting') return;
 
     const attempt = app.attempt;
     const changedFiles = [...app.pendingFiles];
@@ -421,9 +429,6 @@ export class FileWatcher {
         changedFiles.length <= 3
           ? changedFiles.join(', ')
           : `${changedFiles.slice(0, 3).join(', ')} +${changedFiles.length - 3} more`;
-
-      // Initial starts have no subscription. Retained subscriptions during an
-      // internal restart feed the owner's coalescer, including its stop phase.
 
       this.logger.info({ app: app.entry.name, files: filesDisplay, count: changedFiles.length }, 'File change detected — restarting');
 

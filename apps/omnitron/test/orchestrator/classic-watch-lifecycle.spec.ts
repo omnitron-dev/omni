@@ -274,6 +274,53 @@ describe('classic watches follow the authoritative application lifecycle', () =>
     expect(f.owner.getHandle(second.name)?.pid).toBe(pid);
   });
 
+  it.each(['continue', 'stop'])('tracks a single save after the first read but before ready (%s)', async action => {
+    const f = await fixture();
+    const site = f.application('one');
+    f.revise(site, 'one', true);
+    const starting = f.owner.startApp(site);
+    await Promise.race([starting, vi.waitFor(() => expect(f.boots(site)).toHaveLength(1), { timeout: 10000 })]);
+    const first = f.boots(site)[0]!;
+    expect(f.owner.getAppStatus(site.name)).toBe('starting');
+    const response = await fetch(first.url, { signal: AbortSignal.timeout(1000) });
+    expect(await response.json()).toEqual({ pid: first.pid, revision: 'one' });
+
+    // One write, no event replay after IPC readiness. The old owner only
+    // armed its first subscription *after* this edit, then declared it stable.
+    const subscription = f.subscriptions[0];
+    f.revise(site, 'two');
+    subscription?.emit('change', 'revision.json');
+    const pending = await f.owner.inspectSourceWatch(site.name);
+    await new Promise(resolve => setTimeout(resolve, 30)); // past the 10ms debounce
+    const stopping = action === 'stop' ? f.owner.stopApp(site.name) : undefined;
+    fs.writeFileSync(path.join(site.cwd!, 'release-one'), 'ready');
+    const original = await starting;
+    if (stopping) {
+      await stopping;
+      expect(subscription).toBeDefined();
+      expect(subscription!.close).toHaveBeenCalledTimes(1);
+      subscription!.emit('change', 'revision.json');
+      await new Promise(resolve => setTimeout(resolve, 60));
+      expect(f.owner.getAppStatus(site.name)).toBe('stopped');
+      expect(f.owner.getWatchedApps()).toEqual([]);
+      expect(f.boots(site)).toEqual([first]);
+      return;
+    }
+
+    const current = await f.owner.inspectSourceWatch(site.name);
+    if (current.registration?.generation === original.generation) expect(current.build?.state).not.toBe('stable');
+    expect(subscription).toBeDefined();
+    expect(pending.build).toMatchObject({ state: 'pending', accepted: 0 });
+    await vi.waitFor(async () => {
+      const { build, registration } = await f.owner.inspectSourceWatch(site.name);
+      expect(registration?.generation).not.toBe(original.generation);
+      expect(build).toMatchObject({ state: 'stable', attempt: pending.build!.attempt, accepted: pending.build!.attempt });
+      expect((await f.currentHttp(site)).revision).toBe('two');
+    }, { timeout: 10000 });
+    expect(f.boots(site).map(boot => boot.revision).sort()).toEqual(['one', 'two']);
+    expect(f.subscriptions).toHaveLength(1);
+  });
+
   it('keeps the native subscription and the trailing edit while a replacement child awaits readiness', async () => {
     const f = await fixture();
     const site = f.application('initial');

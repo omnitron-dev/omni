@@ -531,11 +531,20 @@ export class BuildService {
         session.published && session.published !== result ||
         !this.canReuseBuild(result, session.bootstrap, session.definition, session.sourceMaps) ||
         session.handles.length !== session.definition.processes.length + 1) return false;
-    const observed = session.handles.map(handle => handle.observed());
-    if (session.handles.some(({ entry }, i) => !publication.stamps.has(entry.output) || observed[i] !== hashFileSafe(entry.output)))
-      return false;
+    // The owner launched the published files. An automatic compile may be in
+    // flight when it reports online. Keep those digests, never the pending
+    // marker, so an identical onEnd can settle without another restart.
+    const launched: string[] = [];
+    for (const handle of session.handles) {
+      const output = handle.entry.output;
+      if (!publication.stamps.has(output)) return false;
+      const digest = hashFileSafe(output);
+      const observed = handle.observed();
+      if (!digest || (observed !== 'pending' && observed !== digest)) return false;
+      launched.push(digest);
+    }
     session.published = result;
-    session.acknowledged = observed;
+    session.acknowledged = launched;
     return this.watchBuildStatus(appName)?.state === 'stable';
   }
 

@@ -245,6 +245,39 @@ describe('definition ownership during an in-flight restart', () => {
 });
 
 describe('shared source edits, real esbuild and real child processes', () => {
+  it.each(['replace', 'remove', 'keep-editing'])('never admits a mixed cold graph during %s', async edit => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omnitron-watch-cold-'));
+    cleanups.push(async () => fs.rmSync(root, { recursive: true, force: true }));
+    const { internals, add } = harness();
+    const bootstrap = path.join(root, 'bootstrap.ts');
+    const entry = { name: 'sample', bootstrap };
+    add(entry);
+    const definition = (module: string) => ({ name: entry.name, version: '1', processes: [{ name: 'worker', module }] });
+    const write = (module: string) => fs.writeFileSync(bootstrap, 'export default ' + JSON.stringify(definition(module)));
+    write('./first.ts');
+    fs.writeFileSync(path.join(root, 'first.ts'), 'export const value = "first-worker";');
+    fs.writeFileSync(path.join(root, 'next.ts'), 'export const value = "next-worker";');
+    let reads = 0;
+    internals.readLaunchDefinition = async () => {
+      const current = definition(reads === 0 ? './first.ts' : './next.ts');
+      const observed = metadata.captureBootstrapMetadata(bootstrap, bootstrap, current);
+      if (++reads === 1) {
+        write('./next.ts');
+        if (edit === 'remove') fs.unlinkSync(path.join(root, 'first.ts'));
+      } else if (edit === 'keep-editing') write('./first.ts');
+      return { definition: current, metadata: observed };
+    };
+    const capture = internals.prepareInitialGraph(entry, bootstrap);
+    if (edit === 'keep-editing') await expect(capture).rejects.toThrow(metadata.BootstrapSourceChanged);
+    else {
+      expect((await capture).definition).toEqual(definition('./next.ts'));
+      const graph = internals.buildResults.get(entry.name);
+      expect(fs.readFileSync(graph.bootstrapPath, 'utf8')).toContain('./next.ts');
+      expect(fs.readFileSync(graph.modulePaths.get('worker'), 'utf8')).toContain('next-worker');
+    }
+    expect(reads).toBe(2);
+  });
+
   it('preserves watch:false apps, reconfigures live builds and drains a stopped app without affecting its neighbour', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omnitron-watch-policy-'));
     cleanups.push(async () => fs.rmSync(root, { recursive: true, force: true }));

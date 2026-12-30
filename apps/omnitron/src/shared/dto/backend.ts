@@ -26,7 +26,7 @@ export interface BackendRuntimeStatus {
     observedAt: string | null;
     error: string | null;
   };
-  recovery?: { status: 'pending' | 'ready' | 'unavailable'; at: string | null; reason: string | null };
+  recovery?: { status: 'pending' | 'ready' | 'unavailable'; at: string | null; reason: string | null; code?: 'execution-busy' };
   /** Control-plane recovery readiness is independent of a Console boot attempt.
    * An unconfirmed attempt never grants permission to repeat publication. */
   consoleStartup?: {

@@ -1,4 +1,5 @@
 import type { BackendArtifact } from './backend-candidate.js';
+import type { BackendRuntimeStatus } from '../shared/dto/backend.js';
 import { BACKEND_SHUTDOWN_INVALIDATION, BackendRecoveryJournal, type BackendRecoveryRecord } from './backend-recovery-journal.js';
 import { recoveryState, RecoveryBusyError } from './recovery-state.js';
 import type { ExecutionClient } from './execution-client.js';
@@ -11,6 +12,8 @@ import type { ExecutionSnapshot } from './execution-host.js';
 import { withControlDeadline } from './private-control-client.js';
 
 interface RecoverySource { watchConfig: IEcosystemConfig; projects: ProjectService; infrastructure: InfrastructureService | null }
+type RecoveryStatus = NonNullable<BackendRuntimeStatus['recovery']>;
+class ExecutionBusyError extends RecoveryBusyError {}
 
 /** Certify quiet controller state without draining public ingress or Docker. */
 export class BackendRecoveryMonitor {
@@ -22,7 +25,7 @@ export class BackendRecoveryMonitor {
   private capturePromise: Promise<void> | null = null;
   private closed = false;
   private lastRecord: string | null = null;
-  private state: { status: 'pending' | 'ready' | 'unavailable'; at: string | null; reason: string | null } = {
+  private state: RecoveryStatus = {
     status: 'pending', at: null, reason: 'Waiting for a stable ownership snapshot',
   };
 
@@ -34,15 +37,15 @@ export class BackendRecoveryMonitor {
     this.detach = recoveryState.attach(reason => {
       this.journal.invalidate(reason);
       this.lastRecord = null;
-      this.state = { ...this.state, status: 'pending', reason: `Ownership mutation: ${reason}` };
+      this.state = { at: this.state.at, status: 'pending', reason: `Ownership mutation: ${reason}` };
     });
   }
 
-  status() {
+  status(): RecoveryStatus {
     const pending = recoveryState.pendingOperations();
     // A completed reconciler tick must not obscure a still-running backup.
     // This observation changes no journal or admission fence.
-    if (this.state.status === 'pending' && pending.length) return { ...this.state,
+    if (this.state.status === 'pending' && pending.length) return { at: this.state.at, status: 'pending',
       reason: `Waiting for ownership operations: ${pending.map(({ reason, count }) =>
         count > 1 ? `${reason} (${count})` : reason).join('; ')}` };
     return { ...this.state };
@@ -83,9 +86,11 @@ export class BackendRecoveryMonitor {
 
   /** Caller must bracket this read with the canonical ownership token and
    * controlled owner observations. It never publishes a ready certificate. */
-  snapshotRecord(owner: ExecutionSnapshot, source: RecoverySource): BackendRecoveryRecord {
-    if (this.closed || owner.status.phase !== 'active' || owner.status.inFlight !== 0)
-      throw new RecoveryBusyError('Execution mutations have not settled');
+  snapshotRecord(owner: ExecutionSnapshot, source?: RecoverySource): BackendRecoveryRecord {
+    if (this.closed || owner.status.phase !== 'active') throw new RecoveryBusyError('Execution owner is not active');
+    if (!Number.isSafeInteger(owner.status.inFlight) || owner.status.inFlight < 0) throw Error('Invalid execution mutation count');
+    if (owner.status.inFlight > 0) throw new ExecutionBusyError('Execution mutations have not settled');
+    source ??= this.snapshot();
     return { ...backendSnapshot({ protocol: 1, watchConfig: source.watchConfig,
       projects: source.projects.captureRecoveryState(), infrastructure: source.infrastructure?.captureRecoveryState() ?? null,
       executionInventory: owner.inventoryDigest }, this.config, this.artifact.entry, this.startedAt),
@@ -98,8 +103,7 @@ export class BackendRecoveryMonitor {
     if (token === null) return;
     try {
       const owner = await this.execution.recoverySnapshot();
-      if (owner.status.phase !== 'active' || owner.status.inFlight !== 0) throw new RecoveryBusyError('Execution mutations have not settled');
-      const record = this.snapshotRecord(owner, this.snapshot());
+      const record = this.snapshotRecord(owner);
       if (this.closed || !recoveryState.unchanged(token)) return;
       const serialized = JSON.stringify(record);
       if (serialized !== this.lastRecord) {
@@ -109,8 +113,10 @@ export class BackendRecoveryMonitor {
       this.state = { status: 'ready', at: new Date().toISOString(), reason: null };
       runtimeDiagnostics.resolve('execution.recovery-checkpoint');
     } catch (error) {
-      if (!this.closed) {
-        this.state = { ...this.state, status: error instanceof RecoveryBusyError ? 'pending' : 'unavailable', reason: error instanceof Error ? error.message : String(error) };
+      if (!this.closed && recoveryState.unchanged(token)) {
+        this.state = { at: this.state.at, status: error instanceof RecoveryBusyError ? 'pending' : 'unavailable',
+          reason: error instanceof Error ? error.message : String(error),
+          ...(error instanceof ExecutionBusyError && { code: 'execution-busy' }) };
         if (error instanceof RecoveryBusyError) {
           // Sampling drains and this monitor can share a five-second period.
           // One offset retry avoids repeatedly observing the same brief mutation,

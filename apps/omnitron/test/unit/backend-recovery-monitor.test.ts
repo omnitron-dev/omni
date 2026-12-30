@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import { BackendRecoveryMonitor } from '../../src/daemon/backend-recovery-monitor.js';
 import { BackendRecoveryJournal } from '../../src/daemon/backend-recovery-journal.js';
@@ -15,7 +16,7 @@ afterEach(async () => {
 
 function fixture(inFlight: () => number) {
   vi.useFakeTimers(); vi.setSystemTime(0);
-  const root = fs.mkdtempSync('/tmp/omni-checkpoint-'); fs.chmodSync(root, 0o700);
+  const root = fs.mkdtempSync(`${tmpdir()}/omni-checkpoint-`); fs.chmodSync(root, 0o700);
   const snapshot = vi.fn(async () => ({ status: { phase: 'active', inFlight: inFlight(),
     controller: { ownerId: 'owner', controllerId: 'backend', epoch: 1 } }, inventoryDigest: 'c'.repeat(64) }));
   const monitor = new BackendRecoveryMonitor(root, { runtimeHash: 'a'.repeat(64), entry: '/test/entry.js' } as never,
@@ -54,14 +55,41 @@ it.each([false, true])('re-reads the same owner after a busy snapshot (inventory
 it('certifies between brief mutations aligned with the normal sampling period', async () => {
   const { monitor, journal, snapshot } = fixture(() => Date.now() % 5000 < 100 ? 1 : 0);
   await monitor.start();
-  expect(monitor.status().status).toBe('pending');
+  expect(monitor.status()).toMatchObject({ status: 'pending', code: 'execution-busy' });
   expect(journal.read()?.status).toBe('invalid');
   await vi.advanceTimersByTimeAsync(250);
   expect(monitor.status().status).toBe('ready');
+  expect(monitor.status()).not.toHaveProperty('code');
   expect(journal.read()?.status).toBe('ready');
   await vi.advanceTimersByTimeAsync(5000);
   expect(monitor.status().status).toBe('ready');
   expect(snapshot).toHaveBeenCalledTimes(4);
+});
+
+it('publishes execution-busy only for the current active owner with in-flight work', async () => {
+  const { monitor, snapshot } = fixture(() => 1);
+  await monitor.capture(false);
+  expect(monitor.status().code).toBe('execution-busy');
+  recoveryState.run('backup', () => expect(monitor.status()).not.toHaveProperty('code'));
+  expect(monitor.status()).not.toHaveProperty('code');
+  const owner = await snapshot();
+  snapshot.mockResolvedValueOnce({ ...owner, status: { ...owner.status, phase: 'stopping' } });
+  await monitor.capture(false);
+  expect(monitor.status()).toMatchObject({ status: 'pending', reason: 'Execution owner is not active' });
+  expect(monitor.status()).not.toHaveProperty('code');
+  await monitor.capture(false);
+  expect(monitor.status().code).toBe('execution-busy');
+  snapshot.mockRejectedValueOnce(Error('Execution mutations have not settled'));
+  await monitor.capture(false);
+  expect(monitor.status().status).toBe('unavailable');
+  expect(monitor.status()).not.toHaveProperty('code');
+});
+
+it('does not publish a stale busy code after concurrent invalidation', async () => {
+  const { monitor } = fixture(() => recoveryState.run('reconcile', () => 1));
+  await monitor.capture(false);
+  expect(monitor.status()).toMatchObject({ status: 'pending', reason: 'Ownership mutation: reconcile' });
+  expect(monitor.status()).not.toHaveProperty('code');
 });
 
 it('keeps a busy owner uncertified, bounds extra queries and cancels retries on close', async () => {

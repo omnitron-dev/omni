@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { runSystemPairUpdate, type SystemPairUpdateOptions } from '../../src/daemon/system-pair-update.js';
+import { assertLocalIdle } from '../../src/daemon/runtime-update-host.js';
 import { readRuntimeUpdateReceipt } from '../../src/daemon/runtime-update.js';
 import { observeCandidateFailure } from '../../src/daemon/system-pair-update-observation.js';
 import { RuntimeObservationUnconfirmed } from '../../src/daemon/runtime-observation.js';
@@ -202,6 +203,65 @@ it('rechecks direct boot support on apply even after a successful preview', asyn
   await expect(host.execute('apply', digest)).rejects.toThrow(/direct system pair restart configuration/);
   expect(host.trace).toEqual([]);
 });
+
+it.each([
+  ['legacy', null, 4],
+  ['code', null, 4],
+  ['unknown code', /Execution mutations have not settled/, 1],
+  ['epoch', /ownership changed/, 2],
+  ['reason', /Another pending reason/, 2],
+  ['busy backup', /ownership changed/, 1],
+  ['unknown', /Another pending reason/, 1],
+  ['unavailable', /Execution mutations have not settled/, 1],
+  ['transport', /Execution mutations have not settled/, 1],
+  ['timeout', /Ownership did not settle before shutdown/, 2],
+] as const)('only polls public status after direct admission (%s)', async (outcome, error, expectedSamples) => {
+  const host = directSystem();
+  const { digest, plan } = await host.prepare();
+  const { call } = host.options;
+  const { pid, runtime } = await host.control.status();
+  const apps = plan.stacks.flatMap(stack => stack.apps.map(app => ({ ...app, name: app.handleKey, restarts: 0 })));
+  let samples = 0;
+  let privateReads = 0;
+  live.pair.mockImplementation(async (_, status: RuntimeUpdateStatusObservation) => {
+    if (status.execution) { assertLocalIdle(status); privateReads++; }
+    return structuredClone(host.live);
+  });
+  host.options.call = async <T>(args: readonly string[], options?: Parameters<typeof call>[1]) => {
+    if (args[0] !== 'status' || !host.control.runtimeRestartPrepare.mock.calls.length || host.trace.length)
+      return call<T>(args, options);
+    const followUp = ++samples % 2 === 0;
+    if (followUp) {
+      expect(options?.timeoutMs).toBeGreaterThan(0);
+      expect(options?.timeoutMs).toBeLessThanOrEqual(5_000);
+      expect(options?.signal?.aborted).toBe(false);
+      if (outcome === 'timeout') return new Promise<T>((_, reject) =>
+        options!.signal!.addEventListener('abort', () => reject(options!.signal!.reason), { once: true }));
+    }
+    const busy = 'Execution mutations have not settled';
+    if (outcome === 'transport') throw Error(busy);
+    const reason = outcome === 'unknown' || followUp && outcome === 'reason' ? 'Another pending reason' : followUp ? null : busy;
+    const recovery = !followUp && outcome === 'code' ? { status: 'pending', at: null, code: 'execution-busy', reason: 'Reworded' }
+      : { status: outcome === 'unavailable' ? 'unavailable' : reason ? 'pending' : 'ready', at: null, reason,
+        ...(outcome === 'unknown code' && { code: 'future' }) };
+    const execution = { ...runtime, epoch: followUp && outcome === 'epoch' ? runtime.epoch + 1 : runtime.epoch,
+      blockers: { ...runtime.blockers, backupOperations: outcome === 'busy backup' ? 1 : 0 },
+      recovery };
+    return { pid, execution, appsTotal: apps.length, appsOnline: apps.length, apps } as T;
+  };
+  if (!error) {
+    await expect(host.execute('apply', digest)).resolves.toMatchObject({ phase: 'accepted' });
+    expect(privateReads).toBe(2);
+    expect(host.trace).toEqual(['stop incumbent', 'start target c/c']);
+  } else {
+    await expect(host.execute('apply', digest)).rejects.toThrow(error);
+    expect(privateReads).toBe(0);
+    expect(host.control.runtimeRestartRelease).toHaveBeenCalledExactlyOnceWith({ planDigest: digest });
+    expect(host.trace).toEqual([]);
+  }
+  expect(samples).toBe(expectedSamples);
+  expect(host.control.runtimeRestartPrepare).toHaveBeenCalledOnce();
+}, 10_000);
 
 it('replaces a uniform node, verifies the two relocated releases, then returns through the old registered startup', async () => {
   const host = directSystem();

@@ -18,7 +18,7 @@ import { assertCleanManagedShutdown } from './owner-reconciliation.js';
 import { RuntimeObservationConflict, RuntimeObservationPending, RuntimeObservationUnconfirmed,
   observeRuntimeUntil, observeStartingController, withRuntimeObservation, type RuntimeObservation } from './runtime-observation.js';
 import { readRuntimeUpdateReceipt, runRuntimeUpdate, runtimeUpdatePlanDigest, type RuntimeUpdateActions } from './runtime-update.js';
-import { assertRetiringOwnerExited, assertRollbackStackScope, reviewRuntimeInfrastructure,
+import { assertRetiringOwnerExited, assertRollbackStackScope, observeShutdownStatus, reviewRuntimeInfrastructure,
   withServingRollbackAdmission, type RuntimeUpdateCall } from './runtime-update-host.js';
 import { assertSystemPairRestart, createSystemPairAdmission, validatePairRevision } from './system-pair-admission.js';
 import { verifyPairPreservation } from './system-pair-handoff.js';
@@ -96,6 +96,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
   const releases = path.join(home, 'runtime/releases');
   const retained = options.previousBackend !== undefined;
   let refused: CandidateFailure | undefined;
+  let admitted: RuntimeUpdatePlan | undefined;
   const projects = options.projects && structuredClone(options.projects);
   const stops = new Map(options.stackReviews.map(review => [review.stack, { ...review }]));
   if (!stops.size || stops.size !== options.stackReviews.length || options.stackReviews.some(review =>
@@ -120,11 +121,26 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
         plan.stacks.some(stack => stack.preservationRenewal || stack.selection.kind !== (projectFor(stack) ? 'working-tree' : 'release')))
       throw Error('The receipt does not authorize this system pair operation');
   };
-  // Only the private snapshot can wait for in-flight work on the same
-  // retiring inventory. Acceptance already has its own observation budget.
-  const read = async (mode: 'prepare' | 'verify', invoke: RuntimeUpdateCall = call, stage?: (value: PairObservationStage) => void) => {
+  const read = async (mode: 'prepare' | 'verify', invoke: RuntimeUpdateCall = call,
+    stage?: (value: PairObservationStage) => void, retiring?: RuntimeUpdatePlan) => {
     stage?.('controller');
-    const status = await observeStartingController(() => invoke<RuntimeUpdateStatusObservation>(['status']));
+    let status = await observeStartingController(() => invoke<RuntimeUpdateStatusObservation>(['status']));
+    if (retiring && status?.execution?.recovery?.status === 'pending') {
+      // Include the first sample in the inventory fence. Only public status may repeat.
+      let initial: RuntimeUpdateStatusObservation | undefined = status;
+      status = await observeShutdownStatus(retiring, async observation => {
+        const sample = initial ?? await invoke<RuntimeUpdateStatusObservation>(['status'], {
+          timeoutMs: observation.remaining(), signal: observation.signal,
+        });
+        initial = undefined;
+        const recovery = sample?.execution?.recovery;
+        // Older controllers (.43) report only the reason. Never reinterpret a new code.
+        if (recovery?.status === 'pending' && ('code' in recovery
+          ? recovery.code !== 'execution-busy' : recovery.reason !== 'Execution mutations have not settled'))
+          throw new RuntimeObservationUnconfirmed(recovery.reason || 'Unknown pending recovery observation');
+        return sample;
+      }, () => {}, 5_000, 250);
+    }
     stage?.('processes');
     const current: RuntimeUpdateIdentity = await observeSystemPair(home, status, invoke, mode);
     stage?.('children');
@@ -318,6 +334,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
         await batch.admit(plan, digest);
         await batch.validateStop(plan, digest);
       });
+      admitted = plan;
     },
     async releaseAdmission(plan, digest, requested) {
       bind(plan);
@@ -328,7 +345,10 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
       const plan = forward ?? rollback;
       if (!plan || (forward && rollback)) throw Error('A single system pair direction is required');
       bind(plan);
-      const { current, status } = await read('prepare');
+      const retiring = forward === admitted ? forward : undefined;
+      admitted = undefined; // A later isPreviousServing check must not wait on the old admission.
+      const beforeStop = () => read('prepare', call, undefined, retiring);
+      const { current, status } = await beforeStop();
       sameIdentity(serving(previous), current);
       if (rollback) requireReplacement(plan, current, 'target');
       else sameIdentity(plan.before, current);
@@ -351,7 +371,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
           throw Error('Infrastructure changed while preparing to retire the system pair');
       }
       await verifyReturn(plan);
-      sameIdentity(current, (await read('prepare')).current);
+      sameIdentity(current, (await beforeStop()).current);
     },
     async isPreviousServing(this: RuntimeUpdateActions, plan) {
       try {

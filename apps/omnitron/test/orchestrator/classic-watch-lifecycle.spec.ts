@@ -105,12 +105,22 @@ describe('classic watches follow the authoritative application lifecycle', () =>
     const source = fs.readFileSync(script, 'utf8');
     const original = await f.owner.startApp(entry);
     const before = await f.currentHttp(entry);
+    const status = () => f.owner.inspectSourceWatch(entry.name);
+    const initial = await status();
+    expect(initial.build?.state).toBe('stable');
+    expect(initial.build!.accepted).toBe(initial.build!.attempt);
     const subscription = f.subscriptions[0]!;
     const attempts = vi.spyOn(f.owner, 'restartAfterChange');
     fs.writeFileSync(script, 'const broken = ;');
     subscription.emit('change', 'main.cjs');
+    const pending = await status();
+    expect(pending.build).toMatchObject({ state: 'pending', accepted: initial.build!.accepted });
+    expect(pending.build!.attempt).toBeGreaterThan(initial.build!.attempt);
     await vi.waitFor(() => expect(attempts).toHaveBeenCalledTimes(1), { timeout: 5000 });
     await expect(attempts.mock.results[0]!.value).rejects.toThrow(/syntax check/);
+    await vi.waitFor(async () => expect(await status()).toMatchObject({
+      online: true, registration: initial.registration, build: { ...pending.build, state: 'failed' },
+    }));
     expect(await f.currentHttp(entry)).toEqual(before);
     expect(f.owner.getHandle(entry.name)).toBe(original);
     expect(subscription.close).not.toHaveBeenCalled();
@@ -121,6 +131,11 @@ describe('classic watches follow the authoritative application lifecycle', () =>
       const current = await f.currentHttp(entry);
       expect(current.revision).toBe('repaired');
       expect(current.pid).not.toBe(before.pid);
+      const fixed = await status();
+      expect(fixed.build?.state).toBe('stable');
+      expect(fixed.build!.accepted).toBe(fixed.build!.attempt);
+      expect(fixed.build!.accepted).toBeGreaterThan(pending.build!.attempt);
+      expect(fixed.registration?.generation).not.toBe(initial.registration!.generation);
     }, { timeout: 8000 });
     expect(f.boots(entry)).toHaveLength(2);
   }, 15000);
@@ -155,7 +170,10 @@ describe('classic watches follow the authoritative application lifecycle', () =>
     const resumed = await changeSourceWatch(rpc, 'resume', target.name, held.id);
     expect(resumed).toEqual({ ...held, phase: 'resumed', resumedAt: expect.any(String) });
     expect(held.phase).toBe('suspended');
-    expect((await rpc.inspectSourceWatch({ name: target.name })).registration).toEqual(previous.registration);
+    const reattached = await rpc.inspectSourceWatch({ name: target.name });
+    expect(reattached.registration).toEqual(previous.registration);
+    expect(reattached.build).toMatchObject({ state: 'failed', accepted: 0 });
+    expect(reattached.build!.attempt).toBeGreaterThan(previous.build!.attempt);
     expect(await rpc.suspendSourceWatch(request)).toEqual(resumed);
     expect(await rpc.inspectSourceWatch({ name: other.name })).toEqual(siblingWatch);
     await expect(rpc.suspendSourceWatch({ ...request, id: randomUUID() })).rejects.toThrow(/different watch suspension/);

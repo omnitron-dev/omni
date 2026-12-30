@@ -28,6 +28,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { ILogger } from '@omnitron-dev/titan/module/logger';
 import type { IEcosystemConfig, IEcosystemAppEntry, IWatchConfig } from '../config/types.js';
+import type { SourceWatchBuild } from '../shared/dto/services.js';
 import type { OrchestratorService } from './orchestrator.service.js';
 
 /** Directories/patterns to always ignore */
@@ -84,10 +85,15 @@ const WATCH_EXTENSIONS = new Set([
   '.sql',
 ]);
 
+// An execution owner can replace its entire FileWatcher on disable/enable.
+// Reusing an observation number would make a re-armed subscription look unchanged.
+let nextObservation = 0;
+
 interface WatchedApp {
   entry: IEcosystemAppEntry;
   configuration: string;
-  observationRevision: number;
+  attempt: number;
+  accepted: number;
   watchDir: string;
   watchers: fs.FSWatcher[];
   debounceTimer: NodeJS.Timeout | null;
@@ -121,16 +127,7 @@ export class FileWatcher {
   stop(): void {
     this.running = false;
 
-    for (const [, app] of this.apps) {
-      for (const w of app.watchers) w.close();
-      app.watchers = [];
-      if (app.debounceTimer) {
-        clearTimeout(app.debounceTimer);
-        app.debounceTimer = null;
-      }
-    }
-
-    this.apps.clear();
+    for (const name of this.apps.keys()) this.removeApp(name);
     this.logger.info('File watcher stopped');
   }
 
@@ -146,9 +143,9 @@ export class FileWatcher {
     const app = this.apps.get(name);
     if (!app) return;
 
-    for (const w of app.watchers) w.close();
-    if (app.debounceTimer) clearTimeout(app.debounceTimer);
     this.apps.delete(name);
+    if (app.debounceTimer) clearTimeout(app.debounceTimer);
+    for (const w of app.watchers) w.close();
     this.logger.debug({ app: name }, 'Stopped watching app');
   }
 
@@ -159,7 +156,7 @@ export class FileWatcher {
     if (app.debounceTimer) clearTimeout(app.debounceTimer);
     app.debounceTimer = null;
     app.pendingFiles.clear();
-    app.observationRevision++;
+    app.attempt = ++nextObservation;
   }
 
   /** Reconcile subscriptions against the owner's current application handles. */
@@ -197,6 +194,23 @@ export class FileWatcher {
 
   private watchConfiguration(entry: IEcosystemAppEntry): string {
     return JSON.stringify([entry.watch, entry.cwd, entry.script, entry.bootstrap]);
+  }
+
+  /** Synchronous snapshot of delivered events, including the debounce window. */
+  watchStatus(name: string): SourceWatchBuild | undefined {
+    const app = this.apps.get(name);
+    if (!this.running || !app) return undefined;
+    const { attempt, accepted } = app;
+    const pending = app.restarting || app.debounceTimer !== null || app.pendingFiles.size > 0;
+    return { attempt, accepted, state: pending ? 'pending' : attempt === accepted ? 'stable' : 'failed' };
+  }
+
+  /** The owner confirms the exact observation that led to a live generation. */
+  acceptWatchBuild(name: string, attempt: number | undefined): boolean {
+    const app = this.apps.get(name);
+    if (!this.running || !app || app.attempt !== attempt || app.debounceTimer || app.pendingFiles.size) return false;
+    app.accepted = attempt;
+    return true;
   }
 
   /** Get list of watched apps and their directories */
@@ -262,7 +276,9 @@ export class FileWatcher {
       // Keep the configuration that created these native resources. The owner
       // can accept a redefinition using the same mutated entry object.
       configuration: this.watchConfiguration(entry),
-      observationRevision: 0,
+      // Registration alone cannot certify edits made while watch was off.
+      attempt: ++nextObservation,
+      accepted: 0,
       watchDir: dirs[0]!, // primary directory for display
       watchers: [],
       debounceTimer: null,
@@ -375,6 +391,7 @@ export class FileWatcher {
     // Ignore irrelevant files
     if (this.shouldIgnore(filename, app.extraIgnore)) return;
 
+    app.attempt = ++nextObservation;
     app.pendingFiles.add(filename);
 
     // Debounce: wait for rapid changes to settle
@@ -390,24 +407,11 @@ export class FileWatcher {
 
   private async triggerRestart(app: WatchedApp): Promise<void> {
     if (!this.running || this.apps.get(app.entry.name) !== app) return;
-    // Don't stack restarts — but don't discard the work either.
-    //
-    // This branch used to `clear()` the pending set before returning, which
-    // is the opposite of what its own comment promised. The `finally` below
-    // re-triggers only `if (app.pendingFiles.size > 0)`, so wiping the set
-    // here guaranteed that follow-up never happened: every edit made while a
-    // restart was in flight was dropped, and the app kept running the code
-    // from before those edits with no indication anything had been missed.
-    //
-    // Leaving the set intact is what makes the existing `finally` hand-off
-    // work: the in-flight restart picks the changes up when it completes.
-    if (app.restarting) {
-      return;
-    }
+    // A timer that expires during restart leaves its files for the hand-off.
+    if (app.restarting || !app.pendingFiles.size) return;
 
+    const attempt = app.attempt;
     const changedFiles = [...app.pendingFiles];
-    const observedEntry = app.entry;
-    const observedRevision = app.observationRevision;
     app.pendingFiles.clear();
     app.restarting = true;
 
@@ -418,7 +422,6 @@ export class FileWatcher {
           ? changedFiles.join(', ')
           : `${changedFiles.slice(0, 3).join(', ')} +${changedFiles.length - 3} more`;
 
-      if (app.entry !== observedEntry || app.observationRevision !== observedRevision) return;
       // Initial starts have no subscription. Retained subscriptions during an
       // internal restart feed the owner's coalescer, including its stop phase.
 
@@ -456,9 +459,9 @@ export class FileWatcher {
       }
 
       try {
-        if (!this.running || this.apps.get(app.entry.name) !== app) return;
+        if (!this.running || this.apps.get(app.entry.name) !== app || app.attempt !== attempt) return;
         const receipt = await this.orchestrator.restartAfterChange(appName);
-        if (receipt) this.logger.info({ app: appName }, 'Restart complete');
+        if (receipt && this.acceptWatchBuild(app.entry.name, attempt)) this.logger.info({ app: appName }, 'Restart complete');
         else this.logger.debug({ app: appName }, 'Source refresh was cancelled or not confirmed');
       } catch (err) {
         const message = (err as Error).message;
@@ -490,8 +493,9 @@ export class FileWatcher {
     } finally {
       app.restarting = false;
 
-      // If more changes accumulated during restart, trigger again
-      if (app.pendingFiles.size > 0) {
+      // A live debounce timer still owns the next batch. Starting it here
+      // would consume an unfinished save and let its timer restart twice.
+      if (app.pendingFiles.size > 0 && app.debounceTimer === null) {
         void this.triggerRestart(app);
       }
     }

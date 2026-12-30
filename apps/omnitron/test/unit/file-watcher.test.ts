@@ -550,6 +550,107 @@ describe('FileWatcher', () => {
     );
   });
 
+  describe('classic source observations', () => {
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    it('records each eligible change before debounce and accepts only a confirmed refresh', async () => {
+      const w = startWatcher();
+      const status = () => w.watchStatus('test-app')!;
+      expect(status()).toMatchObject({ accepted: 0, state: 'failed' });
+      expect(w.acceptWatchBuild('test-app', status().attempt)).toBe(true);
+      const initial = status();
+      expect(initial).toMatchObject({ attempt: initial.accepted, state: 'stable' });
+      w.emit('src/service.test.ts');
+      expect(status()).toEqual(initial);
+      w.emit('src/service.ts');
+      const first = status().attempt;
+      expect(first).toBeGreaterThan(initial.attempt);
+      w.emit('src/service.ts');
+      const second = status().attempt;
+      expect(second).toBeGreaterThan(first);
+      expect(w.acceptWatchBuild('test-app', first)).toBe(false);
+      expect(w.acceptWatchBuild('test-app', second)).toBe(false);
+      expect(status()).toEqual({ attempt: second, accepted: initial.accepted, state: 'pending' });
+      expect(restartMock()).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(status()).toEqual({ attempt: second, accepted: initial.accepted, state: 'failed' });
+      restartMock().mockRejectedValueOnce(new Error('invalid source')).mockResolvedValueOnce({});
+      w.emit('src/service.ts');
+      await vi.advanceTimersByTimeAsync(50);
+      expect(status()).toMatchObject({ accepted: initial.accepted, state: 'failed' });
+      w.emit('src/service.ts');
+      const repaired = status().attempt;
+      await vi.advanceTimersByTimeAsync(50);
+      expect(status()).toEqual({ attempt: repaired, accepted: repaired, state: 'stable' });
+      expect(restartMock()).toHaveBeenCalledTimes(3);
+    });
+
+    it('keeps a later edit pending until its own debounce ends, then restarts exactly once', async () => {
+      let finish!: () => void;
+      restartMock().mockReturnValueOnce(new Promise(resolve => { finish = () => resolve({}); })).mockResolvedValue({});
+      const w = startWatcher();
+      const status = () => w.watchStatus('test-app')!;
+      w.emit('src/first.ts');
+      const first = status().attempt;
+      await vi.advanceTimersByTimeAsync(50);
+      expect(status().state).toBe('pending');
+      w.emit('src/second.ts');
+      const second = status().attempt;
+      finish();
+      await vi.advanceTimersByTimeAsync(49);
+      expect(w.acceptWatchBuild('test-app', first)).toBe(false);
+      expect(status()).toEqual({ attempt: second, accepted: 0, state: 'pending' });
+      expect(restartMock()).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(restartMock()).toHaveBeenCalledTimes(2);
+      expect(status()).toEqual({ attempt: second, accepted: second, state: 'stable' });
+    });
+
+    it('cannot confirm a new watcher using a receipt from before a global disable', () => {
+      const old = startWatcher();
+      const previous = old.watchStatus('test-app')!.attempt;
+      expect(old.acceptWatchBuild('test-app', previous)).toBe(true);
+      old.stop();
+      const current = startWatcher();
+      expect(current.watchStatus('test-app')!.attempt).toBeGreaterThan(previous);
+      expect(current.acceptWatchBuild('test-app', previous)).toBe(false);
+      expect(current.acceptWatchBuild('test-app', undefined)).toBe(false);
+      expect(current.watchStatus('test-app')).toMatchObject({ accepted: 0, state: 'failed' });
+    });
+
+    it.each(['stop', 'remove', 'revoke'])('invalidates queued edits and late receipts on %s', async action => {
+      const entry = { name: 'test-app', script: path.join(srcDir, 'bootstrap.ts') };
+      const w = startWatcher(50, [entry]);
+      const status = () => w.watchStatus(entry.name);
+      const baseline = status()!.attempt;
+      expect(w.acceptWatchBuild(entry.name, baseline)).toBe(true);
+      let finish!: () => void;
+      restartMock().mockReturnValueOnce(new Promise(resolve => { finish = () => resolve({}); }));
+      w.emit('src/first.ts');
+      await vi.advanceTimersByTimeAsync(50);
+      w.emit('src/second.ts');
+      const queued = status()!.attempt;
+      if (action === 'revoke') {
+        w.revokePending(entry.name);
+      } else {
+        if (action === 'stop') w.stop();
+        else w.removeApp(entry.name);
+        expect(status()).toBeUndefined();
+        if (action === 'stop') w.start();
+        else w.addApp(entry);
+      }
+      const current = status()!.attempt;
+      expect(current).toBeGreaterThan(queued);
+      finish();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(restartMock()).toHaveBeenCalledTimes(1);
+      expect(status()).toEqual({ attempt: current, accepted: action === 'revoke' ? baseline : 0, state: 'failed' });
+      expect(w.acceptWatchBuild(entry.name, queued)).toBe(false);
+      expect(logger.info).not.toHaveBeenCalledWith({ app: entry.name }, 'Restart complete');
+    });
+  });
+
   // --- The in-flight queue -----------------------------------------------
 
   it('does not drop changes that arrive while a restart is in flight', async () => {

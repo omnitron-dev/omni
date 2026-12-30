@@ -87,9 +87,13 @@ describe('source launch freshness', () => {
     f.repair();
     expect(f.builder.canReuseBuild(initial, f.bootstrap, f.definition)).toBe(true);
     await internal.prepareBootstrapBuild(entry, f.bootstrap, f.definition);
-    expect(internal.buildResults.get(entry.name)).toBe(initial);
-    expect(await f.read(initial.bootstrapPath)).toBe(2);
-    expect(await f.read(initial.modulePaths.get('worker'))).toBe(2);
+    const refreshed = internal.buildResults.get(entry.name);
+    expect(refreshed).not.toBe(initial);
+    expect(refreshed.bootstrapPath).toBe(initial.bootstrapPath);
+    expect(await f.read(refreshed.bootstrapPath)).toBe(2);
+    expect(await f.read(refreshed.modulePaths.get('worker'))).toBe(2);
+    expect(f.builder.acceptWatchBuild(entry.name, initial)).toBe(false);
+    expect(f.builder.acceptWatchBuild(entry.name, refreshed)).toBe(true);
   });
 
   it('does not schedule a duplicate restart for an explicitly refreshed dependency', async () => {

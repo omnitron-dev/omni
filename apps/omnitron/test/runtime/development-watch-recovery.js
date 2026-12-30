@@ -79,7 +79,14 @@ async function waitForVersion(version) {
   while (performance.now() < deadline) {
     try {
       const current = await observe();
-      if (current?.version === version) return current;
+      if (current?.version === version) {
+        const status = await client.orchestrator.inspectSourceWatch(entry.name);
+        if (status.online && status.registration?.generation === current.generation && status.build?.state === 'stable') {
+          assert.ok(status.build.accepted > 0);
+          assert.equal(status.build.accepted, status.build.attempt);
+          return current;
+        }
+      }
     } catch (error) {
       // During the successful switch there can be a short gap between workers.
       if (!['ENOENT', 'ECONNREFUSED', 'ECONNRESET'].includes(error.code)) throw error;
@@ -94,12 +101,20 @@ const published = () => Promise.all(['bootstrap.js', 'probe.js'].map(async name 
 
 // Poll beyond esbuild's debounce and the post-online restart cooldown. During a
 // rejected edit even one failed HTTP call, missing watch or changed PID fails.
-async function continuous(expected, bundles, stage) {
+async function continuous(expected, bundles, stage, state = 'failed') {
   const end = performance.now() + 4000;
   for (let requests = 1; ; requests++) {
     assert.deepEqual(await observe(), expected, stage);
     assert.deepEqual(await published(), bundles, stage + ' changed a published bundle');
-    if (performance.now() >= end) return requests;
+    if (performance.now() >= end) {
+      const status = await client.orchestrator.inspectSourceWatch(entry.name);
+      assert.ok(status.online, stage);
+      assert.equal(status.registration?.generation, expected.generation, stage);
+      assert.equal(status.build?.state, state, stage);
+      assert.ok(status.build.accepted > 0, stage);
+      if (state === 'failed') assert.ok(status.build.attempt > status.build.accepted, stage);
+      return requests;
+    }
     await delay(150);
   }
 }
@@ -162,7 +177,7 @@ try {
   const updated = await waitForVersion('updated');
   assert.notEqual(updated.pid, repaired.pid);
   assert.notEqual(updated.generation, repaired.generation);
-  await continuous(updated, await published(), 'Unexpected duplicate restart');
+  await continuous(updated, await published(), 'Unexpected duplicate restart', 'stable');
   assert.equal(await fs.readFile(bootstrap, 'utf8'), topology('next'));
   console.log(JSON.stringify({ test: 'development-watch-recovery', build: OWN_BUILD, owner: owner.pid,
     initial, repaired, updated, successfulDuringErrors: { missing, invalid, existing, unresolved } }));

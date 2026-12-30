@@ -76,7 +76,7 @@ describe('watch policy at execution time', () => {
     const revision = {};
     const retryWatch = vi.fn();
     internals.buildService = { isWatching: () => true, watchRevision: () => revision, prepareWatchBuild: async () => candidate,
-      retryWatch, dispose: vi.fn() };
+      retryWatch, rejectWatchBuild: vi.fn(), dispose: vi.fn() };
     const stop = vi.spyOn(internals, 'stopAppQueued');
     const read = vi.spyOn(metadata, 'readBootstrapMetadata');
     if (stage === 'publish') read.mockResolvedValue({ definition: { processes: [] },
@@ -85,6 +85,7 @@ describe('watch policy at execution time', () => {
     try {
       await expect(service.restartAfterChange(entry.name)).rejects.toThrow(/declaration capture|syntax/);
       expect(retryWatch.mock.calls).toEqual(stage === 'syntax' ? [] : [[entry.name, revision]]);
+      expect(internals.buildService.rejectWatchBuild.mock.calls).toEqual(stage === 'syntax' ? [[entry.name, revision]] : []);
       expect(candidate.discard).toHaveBeenCalledTimes(stage === 'publish' ? 1 : 0);
       expect(candidate.commit).not.toHaveBeenCalled();
       expect(stop).not.toHaveBeenCalled();

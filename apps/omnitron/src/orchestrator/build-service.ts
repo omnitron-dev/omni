@@ -22,6 +22,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { OutputFile } from 'esbuild';
 import { ResilientHandle, type ResetInfo } from '@omnitron-dev/titan/utils';
 import type { IAppDefinition } from '../config/types.js';
+import type { SourceWatchBuild } from '../shared/dto/services.js';
 import { externalizeNonRelativePlugin } from './runtime-package-resolution.js';
 
 // =============================================================================
@@ -51,6 +52,8 @@ interface WatchEntry {
 
 interface WatchHandle {
   entry: WatchEntry;
+  /** Latest executable hash, or pending/failed while there is no valid result. */
+  observed(): string;
   rebuild: () => Promise<OutputFile[]>;
   dispose: () => Promise<void>;
 }
@@ -61,6 +64,11 @@ interface WatchSession {
   sourceMaps: boolean;
   pending: WatchHandle[];
   revision: object;
+  attempt: number;
+  accepted: number;
+  failed: boolean;
+  published?: BuildResult;
+  acknowledged?: string[];
   busy: boolean;
   discard?: () => void;
   closed: boolean;
@@ -71,6 +79,15 @@ interface WatchSession {
   timer: NodeJS.Timeout | null;
   firstChangeAt: number;
   notify: () => void;
+}
+
+// A same-name replacement or an in-place edit revokes the retained digest.
+// Inspect only metadata on the normal owner status path.
+function outputStamp(file: string): string | null {
+  try {
+    const s = fs.lstatSync(file, { bigint: true });
+    return s.isFile() ? [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':') : null;
+  } catch { return null; }
 }
 
 function escapeForRegex(s: string): string {
@@ -294,6 +311,8 @@ export interface BuildServiceTelemetry {
 }
 
 export class BuildService {
+  private watchAttempt = 0;
+  private readonly publications = new WeakMap<BuildResult, { app: string; stamps: Map<string, string | null> }>();
   private readonly watchHandles = new Map<string, WatchSession>();
   private readonly isDev: boolean;
   private readonly telemetry: BuildServiceTelemetry;
@@ -385,6 +404,7 @@ export class BuildService {
           sourceSignature: this.sourceSignature(bootstrapAbsPath, definition, sourceMaps),
         };
       });
+      this.rememberPublication(_appName, result, sourceMaps);
       ok = true;
       return result;
     } finally {
@@ -401,12 +421,14 @@ export class BuildService {
     const session: WatchSession = {
       closed: false, handles: [], ready: previous, timer: null, firstChangeAt: 0,
       notify: () => debouncedOnChange(),
+      attempt: ++this.watchAttempt, accepted: 0, failed: false,
       bootstrap: bootstrapAbsPath, definition, sourceMaps, pending: [], revision: {}, busy: false,
     };
     this.watchHandles.set(appName, session);
     const debouncedOnChange = () => {
       if (session.closed) return;
       session.revision = {};
+      session.attempt = ++this.watchAttempt;
       if (session.firstChangeAt === 0) session.firstChangeAt = Date.now();
       if (session.timer) clearTimeout(session.timer);
       const wait = Math.min(750, Math.max(0, 5_000 - (Date.now() - session.firstChangeAt)));
@@ -490,6 +512,65 @@ export class BuildService {
     return this.watchHandles.has(appName);
   }
 
+  private rememberPublication(app: string, result: BuildResult, sourceMaps: boolean): void {
+    const stamps = new Map<string, string | null>();
+    for (const output of [result.bootstrapPath, ...result.modulePaths.values()]) {
+      stamps.set(output, outputStamp(output));
+      if (sourceMaps) stamps.set(output + '.map', outputStamp(output + '.map'));
+    }
+    this.publications.set(result, { app, stamps });
+  }
+
+  /** Confirm only the graph actually admitted by the owner. A watch reattached
+   * to an existing process still needs its original publication receipt. */
+  acceptWatchBuild(appName: string, result: BuildResult): boolean {
+    const session = this.watchHandles.get(appName);
+    const publication = this.publications.get(result);
+    if (!session || publication?.app !== appName || session.closed || session.busy || session.failed || session.timer ||
+        session.pending.length || session.registering?.size ||
+        session.published && session.published !== result ||
+        !this.canReuseBuild(result, session.bootstrap, session.definition, session.sourceMaps) ||
+        session.handles.length !== session.definition.processes.length + 1) return false;
+    const observed = session.handles.map(handle => handle.observed());
+    if (session.handles.some(({ entry }, i) => !publication.stamps.has(entry.output) || observed[i] !== hashFileSafe(entry.output)))
+      return false;
+    session.published = result;
+    session.acknowledged = observed;
+    return this.watchBuildStatus(appName)?.state === 'stable';
+  }
+
+  /** Failure to read the declaration precedes the compiler's own callbacks. */
+  rejectWatchBuild(appName: string, revision: object | undefined): void {
+    const session = this.watchHandles.get(appName);
+    if (!session || session.closed || session.revision !== revision) return;
+    session.attempt = ++this.watchAttempt;
+    session.revision = {};
+    session.failed = true;
+  }
+
+  watchBuildStatus(appName: string): SourceWatchBuild | undefined {
+    const session = this.watchHandles.get(appName);
+    if (!session || session.closed) return undefined;
+    const snapshot = (state: SourceWatchBuild['state']) =>
+      ({ state, attempt: session.attempt, accepted: session.accepted });
+    if (session.busy || session.initial || session.timer || session.registering?.size ||
+        session.handles.length !== session.definition.processes.length + 1) return snapshot('pending');
+    const observed = session.handles.map(handle => handle.observed());
+    if (observed.includes('pending') || session.pending.some(handle => handle.observed() === 'pending'))
+      return snapshot('pending');
+    if (session.failed || observed.includes('failed')) return snapshot('failed');
+    if (session.pending.length) return snapshot('pending');
+    const stamps = session.published && this.publications.get(session.published)?.stamps;
+    if (!stamps || !session.acknowledged || observed.some((hash, i) => hash !== session.acknowledged![i]))
+      return snapshot('pending');
+    for (const [file, stamp] of stamps) {
+      if (!stamp || outputStamp(file) !== stamp) return snapshot('failed');
+    }
+    // A no-op rebuild is accepted only for the same complete serving graph.
+    session.accepted = session.attempt;
+    return snapshot('stable');
+  }
+
   /** Capture before reading bootstrap metadata, including across re-registration. */
   watchRevision(appName: string): object | undefined {
     return this.watchHandles.get(appName)?.revision;
@@ -515,6 +596,7 @@ export class BuildService {
       throw new Error(`No matching prepared source context for '${appName}'`);
     if (session.busy) throw new Error(`Source refresh already pending for '${appName}'`);
     session.busy = true;
+    session.attempt = ++this.watchAttempt;
     const kind = session.handles.length ? 'rebuild' : 'build';
     const started = Date.now();
     const assertCurrent = () => {
@@ -581,6 +663,10 @@ export class BuildService {
         try {
           assertCurrent();
           staged.publish();
+          this.rememberPublication(appName, result, sourceMaps);
+          session.published = result;
+          delete session.acknowledged;
+          session.failed = false;
           const previous = session.handles;
           session.handles = handles;
           session.definition = definition;
@@ -592,12 +678,14 @@ export class BuildService {
           }
           ok = true;
         } finally {
+          if (!ok && revision === session.revision) session.failed = true;
           discard();
           this.recordBuildResult(appName, kind, Date.now() - started, ok);
         }
       };
       return { result, commit, discard };
     } catch (error) {
+      if (revision === session.revision) session.failed = true;
       session.busy = false;
       this.recordBuildResult(appName, kind, Date.now() - started, false);
       throw error;
@@ -605,11 +693,12 @@ export class BuildService {
   }
 
   /** Re-resolve every entry before launch, including dependencies replaced by an install. */
-  async rebuildApp(appName: string): Promise<void> {
+  async rebuildApp(appName: string): Promise<BuildResult> {
     const session = this.watchHandles.get(appName);
     if (!session) throw new Error(`No source build context for '${appName}'`);
     const next = await this.prepareWatchBuild(appName, session.bootstrap, session.definition, session.sourceMaps);
     next.commit();
+    return next.result;
   }
 
   async dispose(): Promise<void> {
@@ -692,6 +781,7 @@ export class BuildService {
     let recreation: Promise<void> | null = null;
     let recreationTimer: NodeJS.Immediate | null = null;
     let explicitRebuilds = 0;
+    let compiling = false;
     let failed = false;
     let first: { error: Error | undefined; files: OutputFile[] } | undefined;
     // SHA-1 of the previous successful bundle output. If a rebuild produces
@@ -726,12 +816,19 @@ export class BuildService {
                 path: candidates.find(file => fs.existsSync(file)) ?? entryPath,
                 watchFiles: candidates,
               } : undefined);
+            build.onStart?.(() => {
+              if (disposed || session.closed) return;
+              compiling = true;
+              session.attempt = ++this.watchAttempt;
+            });
             let isInitialBuild = true;
             build.onEnd((result: any) => {
               if (disposed || session.closed) return;
+              compiling = false;
               const recovering = failed;
               failed = result.errors.length > 0;
               let nextHash: string | null = null;
+              if (failed) session.failed = true;
               if (failed && !isInitialBuild && !explicitRebuilds) session.revision = {};
               if (result.errors.length === 0) {
                 try {
@@ -743,6 +840,8 @@ export class BuildService {
                   nextHash = createHash('sha1').update(js.contents).digest('hex');
                 } catch (error) {
                   failed = true;
+                  session.failed = true;
+                  if (!isInitialBuild && !explicitRebuilds) session.revision = {};
                   if (isInitialBuild) onFirstBuild?.(error instanceof Error ? error : new Error(String(error)));
                   throw error;
                 }
@@ -825,6 +924,10 @@ export class BuildService {
 
     return {
       entry,
+      observed: () => {
+        if (compiling || recreation || recreationTimer || explicitRebuilds) return 'pending';
+        return failed || disposed || !currentCtx || !lastBundleHash ? 'failed' : lastBundleHash;
+      },
       rebuild: async () => {
         if (first) {
           const captured = first;

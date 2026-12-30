@@ -68,10 +68,18 @@ export interface SourceWatchReceipt {
   resumedAt?: string;
 }
 
+/** Owner-local sequence numbers. Registration identity stays independent of edits. */
+export interface SourceWatchBuild {
+  state: 'pending' | 'stable' | 'failed';
+  attempt: number;
+  accepted: number;
+}
+
 export interface SourceWatchObservation {
   name: string;
   online: boolean;
   registration: WatchedApplication | null;
+  build?: SourceWatchBuild;
   receipt: SourceWatchReceipt | null;
   sameBinding: boolean;
 }

@@ -40,7 +40,7 @@ import type { ProcessOutputContext } from '@omnitron-dev/titan-pm';
 import { withTimeout } from '@omnitron-dev/titan/utils';
 import { ReadinessMonitor, type ReadinessMeasurement } from '../health/readiness.js';
 import { FileWatcher } from './file-watcher.js';
-import type { ResumeSourceWatch, SourceChangeRequest, SourceRefreshReceipt, SourceWatchObservation, SourceWatchReceipt, SuspendSourceWatch, WatchedApplication } from '../shared/dto/services.js';
+import type { ResumeSourceWatch, SourceChangeRequest, SourceRefreshReceipt, SourceWatchBuild, SourceWatchObservation, SourceWatchReceipt, SuspendSourceWatch, WatchedApplication } from '../shared/dto/services.js';
 import fs from 'node:fs';
 import { readDeclaredConfig, withDeclaredConfig } from '../project/declared-config.js';
 import path from 'node:path';
@@ -349,11 +349,30 @@ export class OrchestratorService extends EventEmitter {
     return handle;
   }
 
+  private sourceBuild(handle: AppHandle): SourceWatchBuild | undefined {
+    const name = handle.name;
+    const build = handle.entry.bootstrap
+      ? this.buildService?.watchBuildStatus(name)
+      : this.fileWatcher?.watchStatus(name);
+    if (!build) return undefined;
+    const restart = this.restartCoalescer.get(name);
+    if (this.stoppingApps || this.executionBusy(name) || this.lifecycleQueue.isBusy(name) ||
+        restart?.inFlight || (restart && Math.max(restart.manualSerial, restart.watchSerial) > restart.firedSerial))
+      return { ...build, state: 'pending' };
+    // Redefinition changes the next launch while the old generation keeps serving.
+    if (handle.status !== 'online' || handle.definitionRevision || this.appStopIntents.get(name)?.stopped)
+      return { ...build, state: 'failed' };
+    return build;
+  }
+
   async inspectSourceWatch(name: string): Promise<SourceWatchObservation> {
     if (typeof name !== 'string' || !name || name.length > 1024 || name.trim() !== name)
       throw Errors.badRequest('An exact registered application name is required');
     const receipt = this.watchReceipts.get(name) ?? null;
-    return { name, online: this.handles.get(name)?.status === 'online', registration: this.getWatchedApps().find(app => app.name === name) ?? null,
+    const handle = this.handles.get(name);
+    const registration = this.getWatchedApps().find(app => app.name === name) ?? null;
+    const build = registration && handle && this.sourceBuild(handle);
+    return { name, online: handle?.status === 'online', registration, ...(build && { build }),
       receipt: structuredClone(receipt), sameBinding: Boolean(receipt && this.sameWatchBinding(receipt.source)) };
   }
 
@@ -417,6 +436,7 @@ export class OrchestratorService extends EventEmitter {
         if (!saved || !this.buildService) throw Errors.conflict('The retained source build is unavailable');
         await this.buildService.watchApp(request.name, saved.path, saved.definition,
           this.bootstrapChangeListener(request.name), this.devMode, 'baseline');
+        this.confirmBootstrapWatch(request.name);
       } else this.fileWatcher?.addApp(handle.entry);
       this.activeWatchHandle(receipt.source);
       const active = this.getWatchedApps().find(app => app.name === request.name);
@@ -505,6 +525,14 @@ export class OrchestratorService extends EventEmitter {
     }
     if (this.buildService.isWatching(name)) return;
     await this.buildService.watchApp(name, source.path, source.definition, this.bootstrapChangeListener(name), this.devMode);
+    this.confirmBootstrapWatch(name);
+  }
+
+  private confirmBootstrapWatch(name: string): void {
+    const result = this.buildResults.get(name);
+    const handle = this.handles.get(name);
+    if (result && handle?.status === 'online' && !handle.definitionRevision)
+      this.buildService?.acceptWatchBuild(name, result);
   }
 
   private bootstrapChangeListener(name: string): () => void {
@@ -533,6 +561,7 @@ export class OrchestratorService extends EventEmitter {
     const entry = handle.entry;
     const definitionRevision = handle.definitionRevision;
     const generation = handle.generation;
+    const attempt = !entry.bootstrap ? this.fileWatcher?.watchStatus(canonical)?.attempt : undefined;
     const result = await this.restartAppCoalesced(canonical, true, 'watch');
     if (handle.definitionRevision !== definitionRevision || result.entry !== entry ||
         result.generation === generation || result.status !== 'online') {
@@ -548,6 +577,7 @@ export class OrchestratorService extends EventEmitter {
       if (expected) throw Errors.conflict(`Source refresh of '${canonical}' has no matching online observation`);
       return undefined;
     }
+    if (attempt !== undefined) this.fileWatcher?.acceptWatchBuild(canonical, attempt);
     return { process, source };
   }
 
@@ -1363,6 +1393,7 @@ export class OrchestratorService extends EventEmitter {
     if (entry.releaseRoot && !installed) await this.discardSourceBuild(entry.name);
 
     const mode = entry.bootstrap ? 'bootstrap' : 'classic';
+    const carriedWatch = mode === 'classic' && this.fileWatcher?.isWatching(entry);
     const handle = new AppHandle(entry, mode);
     if (standby) this.standby.set(handle, standby);
     // The restart budget belongs to the APP, not to this handle instance.
@@ -1460,6 +1491,10 @@ export class OrchestratorService extends EventEmitter {
       throw failure;
     } finally {
       this.syncClassicWatches();
+      if (mode === 'classic' && !carriedWatch && handle.status === 'online' && this.handles.get(entry.name) === handle) {
+        const attempt = this.fileWatcher?.watchStatus(entry.name)?.attempt;
+        this.fileWatcher?.acceptWatchBuild(entry.name, attempt);
+      }
     }
   }
 
@@ -2852,6 +2887,7 @@ export class OrchestratorService extends EventEmitter {
       return await readBootstrapMetadata(bootstrapAbsPath, this.devMode && !entry.releaseRoot, 60_000, entry.releaseRoot);
     } catch (err) {
       if (revision && err instanceof BootstrapSourceChanged) this.buildService?.retryWatch(entry.name, revision);
+      else if (revision) this.buildService?.rejectWatchBuild(entry.name, revision);
       throw new Error(
         `Could not load ${entry.name}'s definition from ${bootstrapAbsPath}: ${(err as Error).message}`,
         { cause: err },
@@ -2972,6 +3008,8 @@ export class OrchestratorService extends EventEmitter {
     const admission = launch ? this.installedSpawnAdmission(handle, entry, config, executionPaths, launch) : undefined;
 
     await this.launchTopology(entry, handle, config, effectiveBootstrapPath, topology, buildResult, admission);
+    if (buildResult && this.handles.get(entry.name) === handle && handle.status === 'online' && !handle.definitionRevision)
+      this.buildService?.acceptWatchBuild(entry.name, buildResult);
     const retained = this.installedLaunches.get(handle);
     if (retained?.membership) {
       retained.membership.active = true;
@@ -3011,7 +3049,8 @@ export class OrchestratorService extends EventEmitter {
       const reusable = existing && watch && this.buildService.isWatching(entry.name) &&
         this.buildService.canReuseBuild(existing, bootstrapAbsPath, definition, this.devMode);
       if (reusable) {
-        await this.buildService.rebuildApp(entry.name);
+        const result = await this.buildService.rebuildApp(entry.name);
+        this.buildResults.set(entry.name, result);
       } else {
         // The initial esbuild watch produces the first launch as well. Only
         // unwatched sources need a separate one-shot compilation.

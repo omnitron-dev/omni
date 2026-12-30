@@ -40,6 +40,113 @@ async function fixture() {
 }
 
 describe('transactional source watch', () => {
+  it('binds every accepted watch output to one owner launch and checks registration again', async () => {
+    const f = await fixture();
+    const status = () => f.service.watchBuildStatus('sample')!;
+    expect(status()).toMatchObject({ state: 'pending', accepted: 0 });
+    expect(f.service.acceptWatchBuild('sample', { ...f.initial })).toBe(false);
+    expect(f.service.acceptWatchBuild('sample', f.initial)).toBe(true);
+    const first = status();
+    expect(first).toEqual({ state: 'stable', attempt: first.attempt, accepted: first.attempt });
+    await f.service.unwatchApp('sample');
+    expect(status()).toBeUndefined();
+    await f.service.watchApp('sample', f.bootstrap, f.definition, f.changed, true, 'baseline');
+    expect(status().state).toBe('pending');
+    expect(status().attempt).toBeGreaterThan(first.attempt);
+    expect(f.service.acceptWatchBuild('sample', f.initial)).toBe(true);
+    fs.appendFileSync(f.initial.modulePaths.get('worker')!, '// drift');
+    expect(status().state).toBe('failed');
+    expect(f.service.acceptWatchBuild('sample', f.initial)).toBe(false);
+  });
+
+  it('retains the accepted generation across a failure and waits for acknowledgement of the whole fix', async () => {
+    const f = await fixture();
+    const status = () => f.service.watchBuildStatus('sample')!;
+    expect(f.service.acceptWatchBuild('sample', f.initial)).toBe(true);
+    const { accepted } = status();
+    f.write('worker.ts', 'export default ;');
+    await vi.waitFor(() => expect(status().state).toBe('failed'), { timeout: 3000 });
+    expect(status().attempt).toBeGreaterThan(accepted);
+    expect(status().accepted).toBe(accepted);
+    expect(f.changed).not.toHaveBeenCalled();
+    expect(f.outputs()).toEqual(f.previous);
+    f.write('bootstrap.ts', 'export default "another definition";');
+    f.write('worker.ts', 'export default "original";');
+    await vi.waitFor(() => expect(status().state).toBe('pending'), { timeout: 3000 });
+    await vi.waitFor(() => expect(f.changed).toHaveBeenCalledOnce(), { timeout: 3000 });
+    const candidate = await f.prepare();
+    expect(status()).toMatchObject({ state: 'pending', accepted });
+    candidate.commit();
+    expect(status()).toMatchObject({ state: 'pending', accepted });
+    expect(f.service.acceptWatchBuild('sample', f.initial)).toBe(false);
+    expect(f.service.acceptWatchBuild('sample', candidate.result)).toBe(true);
+    const final = status();
+    expect(final.state).toBe('stable');
+    expect(final.accepted).toBe(final.attempt);
+    expect(final.accepted).toBeGreaterThan(accepted);
+  }, 10000);
+
+  it('keeps failed metadata separate from a stale cancellation and an unchanged executable', async () => {
+    const f = await fixture();
+    const status = () => f.service.watchBuildStatus('sample')!;
+    expect(f.service.acceptWatchBuild('sample', f.initial)).toBe(true);
+    const initial = status();
+    fs.appendFileSync(f.bootstrap, '\n// same executable\n');
+    await vi.waitFor(() => {
+      expect(status().attempt).toBeGreaterThan(initial.attempt);
+      expect(status().state).toBe('stable');
+    }, { timeout: 3000 });
+    const revision = f.service.watchRevision('sample');
+    f.service.rejectWatchBuild('sample', revision);
+    expect(status().state).toBe('failed');
+    expect(status().attempt).toBeGreaterThan(status().accepted);
+    f.service.retryWatch('sample', f.service.watchRevision('sample'));
+    const pending = status();
+    expect(pending.state).toBe('pending');
+    f.service.rejectWatchBuild('sample', revision);
+    expect(status()).toEqual(pending);
+    const next = await f.service.rebuildApp('sample');
+    expect(status().state).toBe('pending');
+    expect(f.service.acceptWatchBuild('sample', next)).toBe(true);
+    expect(status().state).toBe('stable');
+  });
+
+  it('keeps cancelled topology changes pending and rejects an outdated launch after a metadata failure', async () => {
+    const f = await fixture();
+    const status = () => f.service.watchBuildStatus('sample')!;
+    expect(f.service.acceptWatchBuild('sample', f.initial)).toBe(true);
+    f.write('additional.ts', 'export default "new";');
+    const added = await f.prepare({ ...f.definition, processes: [
+      ...f.definition.processes, { name: 'additional', module: './additional.ts' },
+    ] });
+    added.discard();
+    expect(status().state).toBe('pending');
+    expect(f.service.acceptWatchBuild('sample', f.initial)).toBe(false);
+    const candidate = await f.prepare();
+    f.service.rejectWatchBuild('sample', f.service.watchRevision('sample'));
+    expect(candidate.commit).toThrow('changed during preparation');
+    expect(status().state).toBe('failed');
+    expect(f.outputs()).toEqual(f.previous);
+  });
+
+  it('keeps a failure until owner confirmation when a fix emits identical bytes', async () => {
+    const f = await fixture();
+    const status = () => f.service.watchBuildStatus('sample')!;
+    expect(f.service.acceptWatchBuild('sample', f.initial)).toBe(true);
+    const accepted = status().accepted;
+    f.write('worker.ts', 'export default ;');
+    await vi.waitFor(() => expect(status().state).toBe('failed'), { timeout: 3000 });
+    fs.appendFileSync(f.bootstrap, '\n// unchanged bootstrap output\n');
+    f.write('worker.ts', 'export default "original";');
+    await vi.waitFor(() => expect(f.changed).toHaveBeenCalledOnce(), { timeout: 3000 });
+    expect(status()).toMatchObject({ state: 'failed', accepted });
+    expect(f.service.acceptWatchBuild('sample', f.initial)).toBe(false);
+    const next = await f.service.rebuildApp('sample');
+    expect(status()).toMatchObject({ state: 'pending', accepted });
+    expect(f.service.acceptWatchBuild('sample', next)).toBe(true);
+    expect(status().state).toBe('stable');
+  }, 8000);
+
   it('compiles each watched entry once at cold start and publishes the initial graph once', async () => {
     const f = workspace();
     f.definition.processes.push({ name: 'second', module: './second.js' });

@@ -25,6 +25,8 @@ export async function watchCommand(action: 'status' | 'suspend' | 'resume', name
       const status: SourceWatchObservation = await client.inspectSourceWatch({ name });
       if (!emitJson(status)) {
         emitInfo(`${name} · ${status.online ? 'online' : 'not online'} · ${status.registration ? 'watch registered' : 'watch inactive'}`);
+        if (status.build)
+          emitInfo(`Source build ${status.build.state} · attempt ${status.build.attempt} · accepted ${status.build.accepted || 'none'}`);
         if (status.receipt) emitInfo(`${status.receipt.id} · ${status.receipt.phase} · ${status.sameBinding ? 'same binding' : 'previous binding'}`);
       }
       return;

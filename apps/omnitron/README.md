@@ -1748,6 +1748,8 @@ The first watched build uses the output of the watcher itself. Later builds keep
 
 `omnitron reload <app>` replaces supervised children one at a time. If a replacement fails, changes identity during its health check or fails to report healthy within 30 seconds, the command stops before touching the next child. Inspect the failed child and its external side effects before retrying. A single listener can be unavailable during replacement. Classic applications and `reload all` use restart.
 
+`omnitron --json watch status <app>` reports the serving process and the most recent source observation separately. `online` can remain true while `build.state` is `failed`. The worker keeps serving the accepted version. `pending` includes the delay between a file event and a rebuild, queued work and activation. `stable` confirms the latest observed work for the current generation. The owner numbers attempts locally. Compare `build.attempt` and `build.accepted` only within that owner and registration. Zero means the owner has yet to confirm an output for this subscription. A missing build observation gives no evidence of stability. Readiness probes still determine whether the application can serve traffic.
+
 To defer even successful edits, suspend the application's existing owner registration. Use the full name reported by the owner.
 
 ```sh

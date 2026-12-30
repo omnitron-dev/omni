@@ -13,13 +13,16 @@ import { executionDirectory } from '../daemon/execution-launcher.js';
 import { readSavedDaemonConfig, savedDaemonOverrides } from '../config/saved.js';
 import { assertBackendMigrationsCompatible, backendSchemaScope, previewBackendColdStart, type BackendArtifact } from '../daemon/backend-candidate.js';
 import { BackendRecoveryJournal } from '../daemon/backend-recovery-journal.js';
-import { assertBackendHandoffAdmission, assertBackendHandoffReview, checkpointInstanceHome } from '../daemon/backend-handoff-types.js';
+import { assertBackendHandoffAdmission, assertBackendHandoffReview, checkpointInstanceHome, type BackendHandoffState } from '../daemon/backend-handoff-types.js';
 import { readPrivateRecord } from '../daemon/execution-journal.js';
 import { privateControlClient } from '../daemon/private-control-client.js';
 import { observeRuntimeUntil, RuntimeObservationPending } from '../daemon/runtime-observation.js';
 import type { BackendControlService } from '../daemon/backend-control.js';
 import { readManagedRuntime } from '../daemon/managed-runtime.js';
 import { recoverBackendAfterCrash } from '../daemon/backend-crash-recovery.js';
+import { readInstalledReleaseReceipt } from '../release/installed-origin.js';
+import { resolveStackApps } from '../release/stack-installation.js';
+import type { ServiceScope } from '../shared/dto/runtime-update.js';
 
 export async function backendSchemaPrepareCommand(directory: string, options: { fromPlan?: string } = {}): Promise<void> {
   try {
@@ -112,7 +115,27 @@ export async function backendInstallationCommand(options: { recovery?: boolean }
   finally { await installation?.close(); }
 }
 
-export async function coldStartPreview(artifact: BackendArtifact, config: typeof DEFAULT_DAEMON_CONFIG, home: string) {
+// A user service can retain its owner while selecting a new backend. Report
+// only the work needed if the candidate also becomes the execution owner.
+async function previewOwnerChange(artifact: BackendArtifact, { projects }: BackendHandoffState['projects']) {
+  const actions: Array<{ project: string; stack: string; app: string; action: 'redeliver' | 'inspect-receipt' }> = [];
+  for (const [, { config }] of projects) {
+    for (const stack of Object.values(config.stacks ?? {})) {
+      if (stack.type !== 'local' || !stack.managedOrigin || stack.infrastructureOwnership !== 'controller') continue;
+      const { project, stack: source } = stack.managedOrigin;
+      for (const { name: app, releaseRoot } of resolveStackApps(stack, config)) {
+        if (!releaseRoot) continue;
+        const receipt = path.isAbsolute(releaseRoot) && await fs.realpath(releaseRoot).then(readInstalledReleaseReceipt).catch(() => null);
+        if (!receipt) actions.push({ project, stack: source, app, action: 'inspect-receipt' });
+        else if (receipt.version === 2 && receipt.ownerPackage !== path.dirname(artifact.directory))
+          actions.push({ project, stack: source, app, action: 'redeliver' });
+      }
+    }
+  }
+  return actions;
+}
+
+export async function coldStartPreview(artifact: BackendArtifact, config: typeof DEFAULT_DAEMON_CONFIG, home: string, serviceScope?: ServiceScope) {
   if (artifact.coldInfrastructureProtocol !== 1) return { coverage: 'unavailable', reason: 'Candidate predates cold infrastructure preview' } as const;
   const pid = new PidManager(expandPath(config.pidFile)).getPid();
   if (pid !== null) {
@@ -132,7 +155,9 @@ export async function coldStartPreview(artifact: BackendArtifact, config: typeof
       assertBackendHandoffReview(review, { pid, entry: status.entry, instanceHome: home,
         ownerId: status.runtime.owner?.id, epoch: status.runtime.epoch });
       const native = await previewBackendColdStart(artifact, review.record);
-      return { coverage: 'reviewed-declarations' as const, capturedAt: review.record.createdAt, ...native };
+      const ownerActions = serviceScope === 'user' ? await previewOwnerChange(artifact, review.record.state.projects) : [];
+      return { coverage: 'reviewed-declarations' as const, capturedAt: review.record.createdAt, ...native,
+        ...(ownerActions.length && { ownerActions }) };
     } finally { await control.close(); }
   }
   const directory = executionDirectory(config);
@@ -171,7 +196,8 @@ export async function backendSelectCommand(id: string, checkOnly = false, option
       }
       // Managed cold startup reads this instance's persisted role. Other launch
       // modes may override it and must retain the conservative comparison.
-      const scope = await readManagedRuntime(registry.home) ? backendSchemaScope(config) : 'all';
+      const managed = await readManagedRuntime(registry.home);
+      const scope = managed ? backendSchemaScope(config) : 'all';
       let schema: Awaited<ReturnType<typeof import('../daemon/schema-transition.js').validateSchemaTransitionForSelection>> | undefined;
       if (options.schemaPlan && (!selected || config.role !== 'master'))
         throw new Error('Applied schema selection requires an installed master runtime');
@@ -182,12 +208,12 @@ export async function backendSelectCommand(id: string, checkOnly = false, option
           schema = await validateSchemaTransitionForSelection(options.schemaPlan, previous, artifact, registry);
         } else await assertBackendMigrationsCompatible(previous.directory, artifact.directory, scope);
       }
-      return { selected, scope, config, artifact, schema };
+      return { selected, scope, config, artifact, schema, serviceScope: managed?.scope };
     };
     if (checkOnly) {
       await registry.inspect(async () => {
-        const { selected, scope, artifact, config, schema } = await check();
-        const infrastructure = await coldStartPreview(artifact, config, registry.home);
+        const { selected, scope, artifact, config, schema, serviceScope } = await check();
+        const infrastructure = await coldStartPreview(artifact, config, registry.home, serviceScope);
         const confirmed = registry.settledSelection({ allowEmpty: true });
         if (confirmed?.revision !== selected?.revision || confirmed?.current !== selected?.current) throw new Error('Runtime selection changed during the check');
         if (!emitJson({ checked: true, current: selected?.current ?? null, candidate: id, schemaScope: scope, coldStackAdmissionProtocol: artifact.coldStackAdmissionProtocol ?? null,
@@ -198,6 +224,10 @@ export async function backendSelectCommand(id: string, checkOnly = false, option
           emitInfo(`Runtime selection and ${scope} migrations verified for ${id}.`);
           if ('containers' in infrastructure) {
             emitInfo(`Cold stack preview from ${infrastructure.coverage} at ${infrastructure.capturedAt}. Startup rechecks current declarations and native containers.`);
+            if ('ownerActions' in infrastructure && infrastructure.ownerActions) {
+              emitInfo('Retain the execution owner for a backend-only change. Using this candidate as owner requires action on the source controller.');
+              for (const item of infrastructure.ownerActions) emitInfo(`${item.project}/${item.stack}/${item.app}: ${item.action}`);
+            }
             const database = infrastructure.controlPlaneDatabase;
             if (database) emitInfo('Control-plane PostgreSQL: ' + database.action + (database.action === 'move-network'
               ? ` (${database.move.from} → ${database.move.to}, ${database.move.restartsPostgres ? 'PostgreSQL process restart; ' : ''}same container and volume, published SQL cluster ${database.move.systemId ?? 'unverified'})` : database.action === 'hold' ? ' — ' + database.reason : ''));

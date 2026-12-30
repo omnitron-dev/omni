@@ -11,6 +11,9 @@ import { certifiedHost, component, digest, requireHostHealth, uuid } from './inv
 const commit = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 const fields = ['schema', 'inboxId', 'manifest', 'recipientReview', 'revision', 'hostReview', 'nodeId', 'targetCommit'];
 const noReceipt = reply => reply?.ok === false && !Object.hasOwn(reply, 'data');
+// Raw process output can include private worker diagnostics. Only relay decoded CLI errors.
+const diagnostic = error => error instanceof ReleaseCommandError
+  ? transitionTransportCode({ code: error.status }) ?? 'No CLI receipt' : error.message;
 
 // Controller commands may already have a decoded failure. Raw Xec failures
 // carry the transport code in status only when no CLI receipt was returned.
@@ -154,13 +157,13 @@ export async function hostAuto(file, options, call, progress, signal, wait = del
     ...(journal.pending && { pending: journal.pending }), ...(journal.receipt && { receipt: journal.receipt }) });
   if (options.dryRun) return report();
   let confirmedRemotely = false;
-  const follow = async (operation, prior, failure) => {
+  const follow = async (operation, prior) => {
     const preparing = operation === 'prepare';
     const direct = (preparing || operation === 'apply') && prior.ownerCommit === prior.backendCommit;
     // Include all journal reads in the budget, including the final one.
     const deadline = performance.now() + (direct ? fleetTransitionTiming.client : 20_000);
     const unresolved = () => Error('Unconfirmed ' + operation + ' for ' + inboxId +
-      '. Inspect operator receipts. No automatic redispatch.', { cause: failure });
+      '. Inspect operator receipts. No automatic redispatch.');
     for (let attempt = 0; ; attempt++) {
       signal?.throwIfAborted();
       const remaining = Math.floor(deadline - performance.now());
@@ -175,8 +178,7 @@ export async function hostAuto(file, options, call, progress, signal, wait = del
       if (phase !== 'unconfirmed') {
         if (direct && !preparing && ['aborted', 'rolled-back'].includes(phase)) return current;
         if (phase !== (operation === 'prepare' ? 'prepared' : 'accepted'))
-          throw Error('Host ' + operation + ' ended in ' + phase + '. No automatic redispatch.' +
-            (failure ? ' ' + failure.message : ''), { cause: failure });
+          throw Error('Host ' + operation + ' ended in ' + phase + '. No automatic redispatch.');
         return current;
       }
       // The native service may spend the entire operator budget verifying
@@ -223,7 +225,13 @@ export async function hostAuto(file, options, call, progress, signal, wait = del
     let reply, failure;
     try { reply = await call([...args(operation), ...(review ? ['--review', review] : [])], fleetTransitionTiming.client); }
     catch (error) { signal?.throwIfAborted(); failure = error; }
-    journal = await follow(operation, journal, failure);
+    try { journal = await follow(operation, journal); }
+    catch (observation) {
+      signal?.throwIfAborted();
+      if (!failure) throw observation;
+      throw Error('Host ' + operation + ' request for ' + inboxId + ' failed. ' + diagnostic(failure) +
+        '\nObservation failed. ' + diagnostic(observation), { cause: failure });
+    }
     // Fleet emitJson(result, summary) sets ok=false for an unsuccessful
     // update. Both envelopes must carry the exact audited return receipt.
     const returned = ['aborted', 'rolled-back'].includes(journal.phase) && failure?.exitCode === 1 &&
@@ -232,7 +240,7 @@ export async function hostAuto(file, options, call, progress, signal, wait = del
     const unreported = confirmedRemotely && failure?.code === 'CLI_RESULT_UNCONFIRMED' &&
       noReceipt(failure.reply) && failure.reply.code === undefined && typeof failure.reply.error === 'string';
     if (failure && !returned && !unreported && !interrupted(failure))
-      throw Error('Controller recorded ' + journal.phase + ' but command failed. Inspect this same inbox. ' + failure.message, { cause: failure });
+      throw Error('Controller recorded ' + journal.phase + ' but command failed. Inspect this same inbox. ' + diagnostic(failure), { cause: failure });
     if (!failure && !isDeepStrictEqual(reply, journal.receipt)) throw Error('Command reply differs from the controller record');
     checkReview();
   }

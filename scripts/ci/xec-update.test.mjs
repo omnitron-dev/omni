@@ -194,6 +194,56 @@ for (const [kind, reply] of [
   assert.deepEqual(ctx.mutations, ['prepare']);
 });
 
+test('host-auto permits an explicit resume of the same delivered inbox after refusal before dispatch', async t => {
+  const ctx = await hostFixture(t, true);
+  ctx.pending = true;
+  ctx.dispatchFailure = () => {
+    ctx.journal.phase = 'delivered';
+    delete ctx.journal.pending;
+    return new ReleaseCommandError('omnitron', 1,
+      JSON.stringify({ ok: false, error: 'System transition refused before dispatch' }), '');
+  };
+  await assert.rejects(ctx.invoke(), /refused before dispatch[\s\S]*ended in delivered/);
+  assert.equal((await ctx.invoke('--dry-run')).phase, 'delivered');
+  assert.deepEqual(ctx.mutations, ['prepare']);
+  ctx.pending = false;
+  ctx.dispatchFailure = undefined;
+  assert.equal((await ctx.invoke()).phase, 'prepared');
+  assert.deepEqual(ctx.mutations, ['prepare', 'prepare']);
+  assert.equal(ctx.observed, undefined);
+});
+
+test('host-auto reports the original prepare failure alongside a refused observation without reissuing', async t => {
+  const ctx = await hostFixture(t, true);
+  ctx.pending = true;
+  const refused = error => new ReleaseCommandError('omnitron', 1, JSON.stringify({ ok: false, error }), 'private stderr');
+  ctx.dispatchFailure = () => refused('Operator requires a supported systemd-run');
+  ctx.onObserve = () => { throw refused('No independent acknowledgement'); };
+  await assert.rejects(ctx.invoke(), error => {
+    assert.match(error.message, /systemd-run[\s\S]*No independent acknowledgement/);
+    assert.ok(error.message.includes(ctx.policy.inboxId));
+    assert.doesNotMatch(error.message, /private stderr/);
+    assert.match(error.cause.message, /systemd-run/);
+    return true;
+  });
+  assert.equal((await ctx.invoke('--dry-run')).pending, 'prepare');
+  await assert.rejects(ctx.invoke(), /No independent acknowledgement/);
+  assert.deepEqual(ctx.mutations, ['prepare']);
+});
+
+test('host-auto reports a lost prepare transport without exposing raw process output', async t => {
+  const ctx = await hostFixture(t, true);
+  ctx.pending = true;
+  ctx.dispatchFailure = () => new ReleaseCommandError('omnitron', 'EPIPE', '', 'private stderr');
+  ctx.onObserve = () => { throw Error('No acknowledgement'); };
+  await assert.rejects(ctx.invoke(), error => {
+    assert.match(error.message, /EPIPE[\s\S]*No acknowledgement/);
+    assert.doesNotMatch(error.message, /private stderr/);
+    return true;
+  });
+  assert.deepEqual(ctx.mutations, ['prepare']);
+});
+
 test('host-auto accepts an exact remote acknowledgement after an unconfirmed Fleet command', async t => {
   const ctx = await hostFixture(t, true);
   ctx.pending = true;

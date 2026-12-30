@@ -25,6 +25,7 @@ import type { OperationReceipt } from '../../src/shared/dto/execution-operations
 import { backendConfigurationDigest, type BackendBootRecord } from '../../src/daemon/backend-handoff-types.js';
 import { PidManager } from '../../src/daemon/pid-manager.js';
 import { coldStartPreview } from '../../src/commands/backend.js';
+import { writeInstalledReleaseReceipt } from '../../src/release/installed-origin.js';
 import type { BackendArtifact } from '../../src/daemon/backend-candidate.js';
 import { prepareSchemaTransition, applySchemaTransition } from '../../src/daemon/schema-transition.js';
 
@@ -165,6 +166,38 @@ it('refuses an inventory change after database inspection without saving a schem
 });
 
 const coldArtifact = { coldInfrastructureProtocol: 1, runtimeHash: 'a'.repeat(64) } as BackendArtifact;
+
+it('reports owner-bound controller apps before a user service stop without blocking a backend handoff or system pair transfer', async () => {
+  const target = await fixture(true, false);
+  vi.spyOn(PidManager.prototype, 'getPid').mockReturnValue(target.status.pid);
+  mocks.coldPreview.mockResolvedValue({ digest: 'c'.repeat(64), containers: [] });
+  const root = path.join(await fs.realpath(target.root), 'private-install');
+  await fs.mkdir(root);
+  const sha = 'a'.repeat(64), commit = 'e'.repeat(40);
+  await writeInstalledReleaseReceipt(root, {
+    version: 2, root, ownerPackage: '/prior/packages/0', nodeOptions: '', treeSha256: sha,
+    target: { platform: 'linux', arch: 'x64', node: 'v22.23.4', abi: '127', executableSha256: sha, libc: 'glibc' },
+    origin: { releaseId: 'r1', manifestSha256: sha, artifactSha256: sha, artifactBytes: 1, app: 'api', frameworkCommit: commit },
+    installedFrameworkCommit: commit, frameworkContentUnchanged: true, artifactPayloadUnchanged: true,
+  });
+  const origin = { project: 'example', stack: 'production' };
+  target.observedRecord.state.projects.projects.push(['allocation', { loadedAt: 1, config: { ...DEFAULT_ECOSYSTEM,
+    stacks: { deployed: { type: 'local', infrastructureOwnership: 'controller', managedOrigin: origin, apps: ['api', 'disabled', 'source'] } },
+    apps: [{ name: 'api', releaseRoot: root }, { name: 'disabled', enabled: false, releaseRoot: root },
+      { name: 'source' }, { name: 'elsewhere', releaseRoot: root }],
+  } }]);
+  target.admission.configuration.sha256 = backendConfigurationDigest(target.observedRecord, target.observedRecord.registryDigest);
+  const preview = (owner: string, scope: 'system' | 'user') => coldStartPreview(
+    { ...coldArtifact, directory: `/${owner}/packages/0/dist` }, target.record.daemonConfig, target.home, scope);
+  const report = await preview('candidate', 'user');
+  expect(report).toMatchObject({ ownerActions: [{ ...origin, app: 'api', action: 'redeliver' }] });
+  expect(JSON.stringify(report)).not.toContain(root);
+  await expect(preview('prior', 'user')).resolves.not.toHaveProperty('ownerActions');
+  await expect(preview('candidate', 'system')).resolves.not.toHaveProperty('ownerActions');
+  await fs.unlink(path.join(root, '.omnitron-release.json'));
+  await expect(preview('candidate', 'user')).resolves.toMatchObject({ ownerActions: [{ ...origin, app: 'api', action: 'inspect-receipt' }] });
+  expect(target.prepare).not.toHaveBeenCalled();
+});
 
 it('previews current infrastructure during backup without certifying recovery or cancelling work', async () => {
   const target = await fixture();

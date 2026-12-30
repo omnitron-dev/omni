@@ -399,9 +399,20 @@ export async function deploy(file, { dryRun, review: unitReview }, services) {
       await record({ [kind]: entry, phase: result.phase });
     };
     if (!log.stageRequested) {
-      await intent({ stageRequested: true, phase: 'stage-requested' });
-      try { await services.stage(p, builds); }
-      catch { signal?.throwIfAborted(); progress('Inspecting original Fleet request ' + requestId); }
+      // Import and controller lock acquisition can fail before any Fleet
+      // request exists. Pin the recipient and journal only at dispatch.
+      let dispatched = false;
+      try {
+        await services.stage(p, builds, async () => {
+          await intent({ stageRequested: true, phase: 'stage-requested' });
+          dispatched = true;
+        });
+      } catch (error) {
+        if (!dispatched) throw error;
+        signal?.throwIfAborted();
+        progress('Inspecting original Fleet request ' + requestId);
+      }
+      if (!dispatched) throw Error('Fleet stage did not record a dispatch intent');
     }
     verifyStage(await inspect(fleet('status', requestId, '--wait'), 1_800_000), requestId, sample, a, c);
     await deliver('operator');

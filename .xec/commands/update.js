@@ -189,9 +189,9 @@ async function runUpdate(operation, target, values, options) {
       const cancellation = getExecutionSignal();
       return deploy(path.resolve(root, target), values, { root, run, progress, signal: cancellation,
         call: (args, timeout) => invoke(executable, prefix, args, cancellation, timeout),
-        stage: (p, builds) => {
+        stage: (p, builds, beforeStage) => {
           const input = { node: [p.nodeId], requestId: p.requestId, runtime: [p.runtime], managedRegistry: p.managedRegistry };
-          return runUpdate('plan', p.version, input, { ...options, progress: () => {}, onProgress: progress,
+          return runUpdate('plan', p.version, input, { ...options, progress: () => {}, onProgress: progress, beforeStage,
             published: (cwd, version) => stagePublication(builds, cwd, version, input) });
         },
       });
@@ -277,8 +277,9 @@ async function runUpdate(operation, target, values, options) {
           const socket = path.resolve(root, process.env.OMNITRON_SOCKET ?? DEFAULT_SOCKET_PATH);
           const locks = path.join(path.dirname(socket), '.xec-locks');
           await mkdir(locks, { recursive: true, mode: 0o700 });
-          plan = await withKernelFileLock(path.join(locks, path.basename(socket) + '.stage.lock'), () => {
+          plan = await withKernelFileLock(path.join(locks, path.basename(socket) + '.stage.lock'), async () => {
             signal.throwIfAborted();
+            await options.beforeStage?.();
             return call(['fleet', 'rollout', 'plan', commit, ...values.node, '--stage', '--wait', '--request-id', id]);
           }, 30 * 60);
           if (plan?.id !== id || plan.commit !== commit || plan.state !== 'planned') throw Error('Controller did not confirm the requested plan');
@@ -287,7 +288,7 @@ async function runUpdate(operation, target, values, options) {
         if (event.type === 'step-start') progress(event.step + ' · running');
         if (event.type === 'step-complete') progress(event.step + ' · ' + (event.result.success ? 'complete' : event.result.error));
       } });
-      if (!result.success) throw Error('Update preparation failed. Inspect xec update status ' + id + '\n' +
+      if (!result.success) throw Error('Update preparation failed.' + (options.beforeStage ? '' : ' Inspect xec update status ' + id) + '\n' +
         result.steps.filter(step => !step.success).map(step => step.error).join('\n'));
       return { ...plan, publication: release };
     }

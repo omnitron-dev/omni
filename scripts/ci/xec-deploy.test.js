@@ -39,7 +39,11 @@ async function setup(t) {
   const actions = [], imports = new Map(), fault = {};
   let accepted = false;
   const services = { root, progress() {}, wait: async () => {}, preflight: async () => ({ sample, a, c }),
-    async stage() { actions.push('stage'); if (fault.lost) throw Error('timeout'); },
+    async stage(_policy, _builds, beforeStage) {
+      await beforeStage();
+      actions.push('stage');
+      if (fault.lost) throw Error('timeout');
+    },
     async prepareDelivery(nodeId, input) {
       imports.set(input.inboxId, input);
       const { inboxId, account, instance, state, receiverArtifact, operatorReview, planReview } = input;
@@ -173,9 +177,9 @@ test('deploy binds a separate handoff intent across preflight, combined review a
   const { preflight, plan, stage } = ctx.services;
   const seen = [], builds = [];
   let staged;
-  ctx.services.stage = (p, inputs) => {
+  ctx.services.stage = (p, inputs, beforeStage) => {
     staged = inputs;
-    return stage(p);
+    return stage(p, inputs, beforeStage);
   };
   ctx.services.preflight = async (p, services) => {
     seen.push(['preflight', p.handoffIntent]);
@@ -682,6 +686,41 @@ for (const fault of ['transport', 'semantic', 'cancel', 'pin']) {
     assert.deepEqual(ctx.actions, ['stage']);
   });
 }
+
+test('an import or stage lock refusal leaves the same request resumable without polling an absent plan', async t => {
+  const ctx = await setup(t), { root, p } = ctx, { call } = ctx.services;
+  const history = path.join(root, '.release-artifacts', 'deployment', p.nodeId, p.requestId, 'operation.json');
+  const runtime = path.join(root, 'runtime'), locks = path.join(root, '.xec-locks');
+  t.mock.property(process, 'env', { ...process.env, OMNITRON_SOCKET: path.join(root, 'daemon.sock') });
+  await fs.mkdir(path.join(runtime, 'packages/0/dist'), { recursive: true });
+  await fs.writeFile(path.join(runtime, 'packages/0/dist/BUILD.json'), JSON.stringify({ commit: p.targetCommit, dirty: false }));
+  const events = [];
+  ctx.services.call = args => {
+    if (args[2] === 'status') events.push('status');
+    return call(args);
+  };
+  ctx.services.stage = async (_policy, _builds, beforeStage) => {
+    const program = new Command().exitOverride();
+    command(program, { root, beforeStage, progress() {}, published: async () => ({ commit: p.targetCommit }),
+      run: async (_, tool, args) => {
+        assert.equal(tool, 'omnitron');
+        events.push(args[3]);
+        if (events.length === 1) throw Error('catalog unavailable');
+        if (args[3] === 'plan') throw Error('reply lost');
+        return JSON.stringify({ ok: true, data: [] });
+      } });
+    await program.parseAsync(['update', 'plan', p.version, '--runtime', runtime, '--node', p.nodeId,
+      '--request-id', p.requestId], { from: 'user' });
+  };
+  await assert.rejects(ctx.run(), /catalog unavailable/);
+  await fs.writeFile(locks, 'occupied');
+  await assert.rejects(ctx.run(), /EEXIST/);
+  assert.equal(JSON.parse(await fs.readFile(history)).stageRequested, undefined);
+  assert.deepEqual(events, ['import', 'import']);
+  await fs.unlink(locks);
+  assert.equal((await ctx.run()).phase, 'accepted');
+  assert.deepEqual(events, ['import', 'import', 'import', 'plan', 'status']);
+});
 
 for (const kind of ['stage', 'operator', 'plan']) test('a pre-dispatch refusal leaves ' + kind + ' resumable', async t => {
   const ctx = await setup(t), { call } = ctx.services;

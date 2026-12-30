@@ -1,3 +1,6 @@
+import { EventEmitter } from 'node:events';
+import { createNullLogger } from '@omnitron-dev/titan/module/logger';
+import { ProcessSupervisor, SupervisionStrategy, type IProcessManager } from '@omnitron-dev/titan-pm';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Application, ApplicationState, Module } from '@omnitron-dev/titan';
@@ -28,6 +31,106 @@ function bootstrap(hooks: NonNullable<IAppDefinition['hooks']>) {
 }
 
 describe('application bootstrap before PM has installed its shutdown hook', () => {
+  it.each([
+    { strategy: SupervisionStrategy.ONE_FOR_ALL, repair: true },
+    { strategy: SupervisionStrategy.ONE_FOR_ONE, repair: false },
+  ])('disposes a failed afterCreate once and drains its sibling once ($strategy, repair=$repair)', async ({ strategy, repair }) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const failure = Error('afterCreate failed');
+    const cleanup: string[] = [];
+    const resourceClosed = ['opened', 'beforeStop', 'disposed', 'afterStop'];
+    class Pool {
+      dispose() { cleanup.push('disposed'); }
+    }
+    // The adapter owns durable idempotency. A single effect must not hide a second call.
+    const operation = '49649697-00c4-4054-b871-a3e330461764';
+    const calls: string[] = [], committed = new Set<string>(), drained: string[] = [];
+    const job = Promise.withResolvers<void>();
+    let failed: BootstrapProcess | undefined;
+    const definition: IAppDefinition = {
+      name: 'fixture', version: '1.0.0', processes: [
+        { name: 'jobs', module: './worker.js', hooks: {
+          async afterStart() {
+            calls.push(operation);
+            committed.add(operation);
+            setTimeout(job.resolve, 6_000);
+          },
+          async beforeStop() { await job.promise; drained.push(operation); },
+        } },
+        { name: 'http', module: './worker.js', hooks: {
+          async afterCreate(app: Application) {
+            if (failed) return;
+            app.container.register(Pool, { useClass: Pool });
+            app.container.resolve(Pool);
+            cleanup.push('opened');
+            throw failure;
+          },
+          async beforeStop() { cleanup.push('beforeStop'); throw Error('stop failed'); },
+          async afterStop() { cleanup.push('afterStop'); },
+        } },
+      ],
+    };
+    vi.spyOn(loader, 'loadBootstrapConfig').mockResolvedValue(definition);
+    vi.spyOn(runtime, 'importRuntimeModule').mockImplementation(async runtimeContext => ({
+      moduleFile: { default: WorkerModule }, runtimeContext,
+    }));
+
+    // Only replace OS spawning. The supervisor still owns order, recovery and stop.
+    let counter = 0;
+    const workers = new Map<string, BootstrapProcess>();
+    const manager = Object.assign(new EventEmitter(), {
+      async spawn(processName: string) {
+        const worker = new BootstrapProcess();
+        try {
+          await worker.init({ bootstrapPath: join(import.meta.dirname, 'bootstrap.js'), processName });
+        } catch (error) { failed = worker; throw error; }
+        const id = processName + ++counter;
+        workers.set(id, worker);
+        return { __processId: id };
+      },
+      async getHealth(id: string) { return workers.get(id)!.checkHealth(); },
+      async kill(id: string) {
+        const worker = workers.get(id)!;
+        workers.delete(id);
+        await worker.shutdown();
+      },
+    });
+    const supervisor = ProcessSupervisor.fromConfig(manager as unknown as IProcessManager, {
+      children: definition.processes.map(({ name }) => ({ name, process: name })),
+      strategy, backoff: { type: 'fixed', initial: 5_000, max: 5_000 },
+    }, createNullLogger());
+    const rejected = vi.fn();
+    supervisor.on('child:start-failed', rejected);
+    try {
+      await supervisor.start();
+      expect(rejected).toHaveBeenCalledWith('http', failure);
+      expect([...committed]).toEqual([operation]);
+      expect(cleanup).toEqual(resourceClosed);
+      await Promise.all([failed!.shutdown(), failed!.shutdown()]);
+      expect(await failed!.checkHealth()).toMatchObject({ status: 'unhealthy' });
+      const jobs = supervisor.getChildProcessId('jobs');
+      if (repair) await supervisor.restartChild('http');
+      const repaired = supervisor.getChildProcessId('http');
+      expect(Boolean(repaired)).toBe(repair);
+      await vi.advanceTimersByTimeAsync(6_000);
+      await vi.waitFor(() => expect(workers.size).toBe(2));
+      expect(calls).toEqual([operation]);
+      expect(drained).toEqual([]);
+      expect(cleanup).toEqual(resourceClosed);
+      expect(supervisor.getRestartCount('http')).toBe(repair ? 0 : 1);
+      expect(supervisor.getChildProcessId('jobs')).toBe(jobs);
+      if (repair) expect(supervisor.getChildProcessId('http')).toBe(repaired);
+      expect(await supervisor.getChildHealth('http')).toMatchObject({ status: 'healthy' });
+    } finally {
+      job.resolve();
+      vi.useRealTimers();
+      await supervisor.stop();
+    }
+    expect(drained).toEqual([operation]);
+    expect(workers.size).toBe(0);
+    expect(cleanup).toEqual([...resourceClosed, 'beforeStop', 'afterStop']);
+  });
+
   it('stops a running app once when afterStart fails and preserves that failure through cleanup', async () => {
     const failure = Error('afterStart failed');
     const stop = vi.spyOn(Application.prototype, 'stop');

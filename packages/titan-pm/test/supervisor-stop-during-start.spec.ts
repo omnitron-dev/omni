@@ -17,7 +17,7 @@
 import { describe, it, expect, vi } from 'vitest';
 
 import { ProcessSupervisor } from '../src/process-supervisor.js';
-import { SupervisionStrategy } from '../src/types.js';
+import { RestartDecision, SupervisionStrategy } from '../src/types.js';
 import type { IProcessManager } from '../src/types.js';
 
 const noopLogger: any = {
@@ -30,7 +30,7 @@ const noopLogger: any = {
   child: () => noopLogger,
 };
 
-function createMockManager(spawnGate?: Promise<void>) {
+function createMockManager(spawnGate?: Promise<void>, onFirstSpawn?: () => void) {
   const listeners = new Map<string, Array<(...args: any[]) => void>>();
   let nextId = 1;
 
@@ -52,8 +52,10 @@ function createMockManager(spawnGate?: Promise<void>) {
       for (const fn of [...(listeners.get(event) ?? [])]) fn(...args);
     },
     spawn: vi.fn(async (cls: any) => {
+      const id = nextId++;
+      if (id === 1) onFirstSpawn?.();
       if (spawnGate) await spawnGate;
-      return { __processId: `pm-${nextId++}`, __cls: cls?.name ?? cls };
+      return { __processId: `pm-${id}`, __cls: cls?.name ?? cls };
     }),
     kill: vi.fn(async () => true),
     pool: vi.fn(),
@@ -67,7 +69,86 @@ function createMockManager(spawnGate?: Promise<void>) {
 
 class FakeProcess {}
 
+describe('ProcessSupervisor lifecycle reentry', () => {
+  it.each(['start', 'stop'] as const)('tracks the first spawn before it can call %s()', async operation => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let nested!: Promise<void>;
+    const manager = createMockManager(release.promise, () => {
+      nested = supervisor[operation]();
+      entered.resolve();
+    });
+    const supervisor = ProcessSupervisor.fromConfig(manager, {
+      children: [{ name: 'worker', process: FakeProcess }],
+    }, noopLogger);
+
+    const starting = supervisor.start();
+    await entered.promise;
+    release.resolve();
+    await Promise.all([starting, nested]);
+    if (operation === 'start') await supervisor.stop();
+    expect(manager.spawn).toHaveBeenCalledOnce();
+    expect(manager.kill).toHaveBeenCalledExactlyOnceWith('pm-1');
+    expect(manager.off).toHaveBeenCalledOnce();
+    expect(supervisor.running).toBe(false);
+    expect(supervisor.getChildNames()).toEqual([]);
+  });
+
+  it.each(['stop', 'policy'])('joins a stop requested by the shutdown listener (%s)', async origin => {
+    const manager = createMockManager();
+    const supervisor = ProcessSupervisor.fromConfig(manager, {
+      children: [{ name: 'worker', process: FakeProcess }],
+      onChildCrash: async () => RestartDecision.SHUTDOWN,
+    }, noopLogger);
+    const draining = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<boolean>();
+    vi.mocked(manager.kill).mockImplementationOnce(() => {
+      draining.resolve();
+      return release.promise;
+    });
+    let shutdowns = 0;
+    let nested!: Promise<void>;
+    supervisor.on('shutdown', () => {
+      if (++shutdowns === 1) nested = supervisor.stop();
+    });
+    await supervisor.start();
+    let first: Promise<void> | undefined;
+    if (origin === 'stop') first = supervisor.stop();
+    else manager.emit('process:crash', { id: 'pm-1' }, Error('crash'));
+    await draining.promise;
+    const joined = supervisor.stop();
+    release.resolve(true);
+    await Promise.all([first, nested, joined]);
+    expect(shutdowns).toBe(1);
+    expect(manager.kill).toHaveBeenCalledExactlyOnceWith('pm-1');
+    expect(manager.off).toHaveBeenCalledOnce();
+    expect(supervisor.running).toBe(false);
+    expect(supervisor.getChildNames()).toEqual([]);
+  });
+});
+
 describe('ProcessSupervisor — stop() during an in-flight start()', () => {
+  it('keeps ownership after a partial critical start until stop has completed', async () => {
+    const manager = createMockManager();
+    const supervisor = ProcessSupervisor.fromConfig(manager, {
+      children: [
+        { name: 'worker', process: FakeProcess },
+        { name: 'api', process: FakeProcess, critical: true },
+      ],
+    }, noopLogger);
+    const spawn = vi.mocked(manager.spawn).getMockImplementation()!;
+    vi.mocked(manager.spawn).mockImplementationOnce(spawn).mockRejectedValueOnce(Error('boot failed'));
+    await expect(supervisor.start()).rejects.toThrow('boot failed');
+    await expect(supervisor.start()).rejects.toThrow(/partially started/);
+    expect(manager.spawn).toHaveBeenCalledTimes(2);
+    await supervisor.stop();
+    expect(manager.kill).toHaveBeenCalledExactlyOnceWith('pm-1');
+    await supervisor.start();
+    expect(supervisor.getChildNames()).toEqual(['worker', 'api']);
+    await supervisor.stop();
+    expect(manager.kill).toHaveBeenCalledTimes(3);
+  });
+
   it('tears the children down instead of resolving as a no-op', async () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {

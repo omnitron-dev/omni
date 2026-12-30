@@ -120,8 +120,13 @@ describe('T#59 — supervisor T2 regressions', () => {
       // Now the THIRD request must reject with PoolBackpressureError.
       // Pre-T#59 it fell through to `selectWorker()` and silently
       // routed to the saturated worker.
-      await expect(pool.execute('bar')).rejects.toBeInstanceOf(PoolBackpressureError);
-      await pool.destroy();
+      try {
+        await expect(pool.execute('bar')).rejects.toBeInstanceOf(PoolBackpressureError);
+      } finally {
+        // No real request owns this marker to release it before drain.
+        workerInfo.processing.delete('phantom-1');
+        await pool.destroy();
+      }
     });
   });
 
@@ -229,12 +234,7 @@ describe('T#59 — supervisor T2 regressions', () => {
       const { manager } = createMockManager();
       const m = manager as any;
       class FakeProcess {}
-      // Stateful crash handler: child 'a' escalates (kicking off
-      // ONE_FOR_ALL teardown); every other crash returns RESTART so
-      // it WOULD respawn the sibling if not gated by the
-      // isEscalating flag we're testing. The custom handler also
-      // sidesteps the framework default's `maxRestarts || 3` 0-falsy
-      // fallback.
+      // Once 'a' retires the group, no sibling should reach its restart policy.
       const handler = async (child: any) =>
         child.name === 'a' ? RestartDecision.ESCALATE : RestartDecision.RESTART;
       const supervisor = ProcessSupervisor.fromConfig(
@@ -253,11 +253,7 @@ describe('T#59 — supervisor T2 regressions', () => {
       );
       await supervisor.start();
 
-      // Track restart events — pre-fix the mid-escalation crash for
-      // sibling C would fire `child:restart` for C as the crash
-      // handler ran `performRestart` against a child the escalation
-      // loop was about to stop. Post-fix, the isEscalating flag
-      // drops the crash before handleChildCrash runs.
+      // A crash during teardown remains observable without issuing a restart.
       const restartEvents: string[] = [];
       supervisor.on('child:restart', (name: string) => restartEvents.push(name));
 

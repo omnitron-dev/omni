@@ -30,6 +30,12 @@ import { RestartWindow } from './restart-window.js';
 
 import { SUPERVISOR_METADATA_KEY } from './decorators.js';
 
+interface PendingRecovery {
+  info: ISupervisorChild;
+  error: Error;
+  wake: PromiseWithResolvers<void>;
+}
+
 /**
  * Process supervisor for managing child processes with restart strategies.
  *
@@ -48,42 +54,22 @@ import { SUPERVISOR_METADATA_KEY } from './decorators.js';
  */
 export class ProcessSupervisor extends EventEmitter {
   private children = new Map<string, { info: ISupervisorChild; proxy: any }>();
-  private childDefinitions = new Map<string, ISupervisorChild>();
-  private failedChildren = new Map<string, { info: ISupervisorChild; error: Error }>();
-  private pendingRecovery = new Map<string, { info: ISupervisorChild; error: Error }>();
+  // Desired children stay in declaration order across failed starts and partial
+  // drains. Only a policy retiring a group or a supervisor stop removes them.
+  private desired = new Map<string, ISupervisorChild>();
+  private pendingRecovery = new Map<string, PendingRecovery>();
   private recoveryPromise: Promise<void> | null = null;
   /** Reverse lookup map for O(1) processId -> name resolution */
   private readonly processIdToName = new Map<string, string>();
   private restartCounts = new Map<string, number>();
   private restartWindows = new Map<string, RestartWindow>();
   private isStarted = false;
-  /**
-   * In-flight start promise so concurrent `start()` calls join the
-   * same async operation instead of racing through `setupMonitoring()`
-   * twice and registering duplicate crash handlers (T#59).
-   */
-  private startPromise: Promise<void> | null = null;
-  /**
-   * `true` once `stop()` has begun, BEFORE any child has been removed.
-   * The crash handler reads this flag and refuses to restart anyone
-   * whose crash arrives while the supervisor is mid-shutdown. Without
-   * this gate, a child crashing during stop() would be `performRestart`-ed
-   * — the supervisor brought it back up moments before tearing the
-   * whole tree down. (T#59)
-   */
   private isStopping = false;
-  /**
-   * `true` for the duration of an ONE_FOR_ALL / REST_FOR_ONE escalation
-   * teardown. Mirrors `isStopping` semantics but scoped to the
-   * escalation loop — once escalation finishes, regular crash-handling
-   * resumes. Without this gate, `stopChild(sibling)` inside the
-   * escalation loop synthesises a `process:crash` event from the
-   * manager when SIGTERM lands, the crash handler re-enters
-   * `performRestart`, and the supervisor restarts a sibling we're
-   * trying to kill. (T#62)
-   */
-  private isEscalating = false;
-  private crashHandler: ((info: IProcessInfo, error: Error) => Promise<void>) | null = null;
+  private startPromise?: Promise<void>;
+  private stopPromise?: Promise<void>;
+  // A group replacement owns every affected name through the last spawn.
+  private readonly replacements = new Map<string, Promise<void>>();
+  private crashHandler: ((info: IProcessInfo, error: Error) => void) | null = null;
 
   /**
    * Pre-resolved children for config-based creation (set by fromConfig).
@@ -93,15 +79,6 @@ export class ProcessSupervisor extends EventEmitter {
 
   /** Custom crash handler from config */
   private configCrashHandler: ((child: ISupervisorChild, error: Error) => Promise<RestartDecision>) | null = null;
-
-  /**
-   * Pending backoff-sleep wakers tracked so `stop()` can wake every
-   * in-flight `performRestart` immediately rather than letting them
-   * run out their (potentially 30s) delay during shutdown. Each
-   * entry is the timer handle + a `resolve` callback into the
-   * sleeping promise. (T#60)
-   */
-  private pendingBackoffSleeps = new Set<{ timer: NodeJS.Timeout; resolve: () => void }>();
 
   constructor(
     private readonly manager: IProcessManager,
@@ -151,27 +128,16 @@ export class ProcessSupervisor extends EventEmitter {
   // Lifecycle
   // ============================================================================
 
-  /**
-   * Start the supervisor and all child processes.
-   *
-   * T#59: idempotent against concurrent calls. The pre-T#59 guard was
-   * `if (this.isStarted) return` BEFORE the children loop, with
-   * `this.isStarted = true` AFTER it — two concurrent `start()` calls
-   * both passed the guard, both called `setupMonitoring()` (registering
-   * two crash handlers on the manager), and both ran the children loop
-   * (every child got spawned twice). Tracking the in-flight promise
-   * makes concurrent callers join the same operation.
-   */
-  async start(): Promise<void> {
-    if (this.startPromise) {
-      await this.startPromise;
-      return;
-    }
-    if (this.isStarted) return;
-    this.startPromise = this.doStart().finally(() => {
-      this.startPromise = null;
+  start(): Promise<void> {
+    if (this.isStopping || this.stopPromise) return Promise.reject(new Error('Cannot start a stopping supervisor'));
+    if (this.startPromise) return this.startPromise;
+    if (this.isStarted) return Promise.resolve();
+    if (this.crashHandler) return Promise.reject(new Error('Stop the partially started supervisor before retrying'));
+    // Publish the operation before manager callbacks can synchronously re-enter.
+    this.startPromise = Promise.resolve().then(() => this.doStart()).finally(() => {
+      this.startPromise = undefined;
     });
-    await this.startPromise;
+    return this.startPromise;
   }
 
   private async doStart(): Promise<void> {
@@ -179,24 +145,9 @@ export class ProcessSupervisor extends EventEmitter {
 
     // Resolve children: config-based or decorator-based
     const childrenMap = this.configChildren ?? this.getDecoratorChildren();
-    this.childDefinitions = new Map(childrenMap);
+    this.desired = new Map(childrenMap);
 
-    // T#52: register the crash handler BEFORE starting any children.
-    // The historical order was:
-    //
-    //     for (...children) await startChild(...);
-    //     setupMonitoring();         //  ← too late
-    //
-    // A child that started successfully but exited within milliseconds
-    // (config error, missing port, instant assertion failure) fired its
-    // `process:crash` event before `setupMonitoring()` registered the
-    // listener — the crash was lost. `children.set(name, ...)` had
-    // already happened, so the supervisor thought the process was
-    // running while the OS process was already gone. Subsequent
-    // restarts depended on user-driven `restartChild()`, and
-    // `processIdToName` ended up pointing at a dead pid that would
-    // never produce another event. Registering first means every
-    // process:crash from t=0 reaches the handler.
+    // Watch from the first spawn. A sibling may crash before startup finishes.
     this.setupMonitoring();
 
     // Start child processes in order
@@ -208,52 +159,27 @@ export class ProcessSupervisor extends EventEmitter {
     this.beginRecovery();
   }
 
-  /**
-   * Stop the supervisor and all child processes.
-   *
-   * T#59: sets `isStopping = true` BEFORE doing anything else so the
-   * crash handler (which can fire any time before the manager-level
-   * `off()` takes effect) refuses to restart children that die during
-   * shutdown. Without this gate, a child crashing in the window
-   * between `stop()` start and `stopChild(name)` for itself would be
-   * `performRestart`-ed by the crash handler, racing the very stop
-   * loop that was tearing it down.
-   */
-  private stopPromise: Promise<void> | undefined;
-
   stop(): Promise<void> {
+    return this.beginStop(true);
+  }
+
+  private beginStop(joinRecovery: boolean): Promise<void> {
     if (this.stopPromise) return this.stopPromise;
-    this.stopPromise = this.stopInternal(true).finally(() => { this.stopPromise = undefined; });
+    this.isStopping = true;
+    this.stopPromise = Promise.resolve().then(() => this.stopInternal(joinRecovery)).finally(() => {
+      this.stopPromise = undefined;
+    });
     return this.stopPromise;
   }
 
   private async stopInternal(joinRecovery: boolean): Promise<void> {
-    // A stop() issued while start() is still in flight used to read
-    // `isStarted === false` — the flag `doStart()` only assigns after its last
-    // child has spawned — conclude there was nothing to stop and return. The
-    // children already spawned kept running, the rest went on spawning, the
-    // crash handler stayed registered, and the caller was told the supervisor
-    // was down. T#59 fixed the concurrent-START half of this shape; this is the
-    // other half.
-    //
-    // Gate the crash handler first, then let the start finish so `this.children`
-    // is complete before the teardown loop reads it — stopping children while
-    // more are still being spawned is the very race T#52/T#60 closed elsewhere.
-    if (this.startPromise) {
-      this.isStopping = true;
-      await this.startPromise.catch(() => undefined);
-    }
-
-    // Nothing was ever started, and nothing was left half-started by a start()
-    // that threw.
-    if (!this.isStarted && this.children.size === 0 && !this.crashHandler && !this.recoveryPromise) {
-      this.failedChildren.clear();
-      this.pendingRecovery.clear();
+    // Join startup even after a partial failure. It may still own earlier children.
+    if (this.startPromise) await this.startPromise.catch(() => undefined);
+    if (!this.isStarted && !this.children.size && !this.crashHandler && !this.recoveryPromise) {
       this.isStopping = false;
       return;
     }
 
-    this.isStopping = true;
     this.logger.info({ supervisor: this.SupervisorClass.name }, 'Stopping supervisor');
     this.emit('shutdown');
 
@@ -262,19 +188,13 @@ export class ProcessSupervisor extends EventEmitter {
       this.crashHandler = null;
     }
 
-    // T#60: wake every in-flight backoff sleep so the
-    // `performRestart` paths exit immediately via the
-    // `isStopping` check, instead of letting them run out
-    // their full (potentially 30s) delay during teardown.
-    for (const sleep of this.pendingBackoffSleeps) {
-      clearTimeout(sleep.timer);
-      sleep.resolve();
-    }
-    this.pendingBackoffSleeps.clear();
-    this.pendingRecovery.clear();
+    for (const name of this.pendingRecovery.keys()) this.cancelRecovery(name);
     // A restart may already be waiting for a child to become ready. Join it
     // before taking the shutdown inventory, so no late child escapes stop().
     if (joinRecovery) await this.recoveryPromise;
+    // Targeted repairs may run outside the recovery loop. A failed drain retains
+    // its child, so the shutdown inventory below still attempts its cleanup.
+    await Promise.allSettled(new Set(this.replacements.values()));
 
     // Attempt every child, retain failed ownership, and keep recovery disabled
     // until a retry has confirmed the entire supervisor is down.
@@ -287,42 +207,26 @@ export class ProcessSupervisor extends EventEmitter {
     }
 
     this.isStarted = false;
-    this.failedChildren.clear();
+    this.desired.clear();
     this.pendingRecovery.clear();
     this.isStopping = false;
   }
 
-  /**
-   * Sleep for `delayMs`, but resolve immediately if `stop()` is
-   * called. The sleeper enters its handle into `pendingBackoffSleeps`
-   * so `stop()` can clear the timer and resolve the promise without
-   * waiting for the timeout to fire (T#60).
-   */
-  private sleepCancellableOnStop(delayMs: number): Promise<void> {
-    return new Promise<void>((resolve) => {
-      // Register the entry first so `stop()` can resolve it
-      // even if the host process schedules unusually.
-      const entry: { timer: NodeJS.Timeout; resolve: () => void } = {
-        timer: undefined as unknown as NodeJS.Timeout,
-        resolve: () => {
-          this.pendingBackoffSleeps.delete(entry);
-          resolve();
-        },
-      };
-      entry.timer = setTimeout(entry.resolve, delayMs);
-      this.pendingBackoffSleeps.add(entry);
-    });
+  // A pending decision and its backoff belong to just one failure. A targeted
+  // repair supersedes both before the replacement starts, even if it too fails.
+  private cancelRecovery(name: string): void {
+    const failure = this.pendingRecovery.get(name);
+    this.pendingRecovery.delete(name);
+    failure?.wake.resolve();
   }
 
-  /**
-   * Restart a specific child
-   */
-  async restartChild(name: string): Promise<void> {
-    const definition = this.children.get(name)?.info ?? this.failedChildren.get(name)?.info;
-    if (!definition) return;
-
-    await this.stopChild(name);
-    await this.startChild(name, definition);
+  restartChild(name: string): Promise<void> {
+    const current = this.replacements.get(name);
+    if (current) return current;
+    if (!this.isStarted || this.isStopping) return Promise.resolve();
+    const definition = this.desired.get(name);
+    if (!definition) return Promise.resolve();
+    return this.replace([[name, definition]], false);
   }
 
   // ============================================================================
@@ -437,8 +341,7 @@ export class ProcessSupervisor extends EventEmitter {
       }
 
       this.children.set(name, { info: childDef, proxy });
-      this.failedChildren.delete(name);
-      this.pendingRecovery.delete(name);
+      this.cancelRecovery(name);
       // P1-D — DO NOT reset `restartCounts` on successful start.
       // Pre-fix this zeroed the counter every time a child came back
       // up, so a crash → quick-restart → 2s of life → crash → restart
@@ -462,15 +365,9 @@ export class ProcessSupervisor extends EventEmitter {
     } catch (error) {
       this.logger.error({ err: error, child: name }, 'Failed to start child process');
 
-      // T#60: surface every startup failure as an event. Pre-T#60 the
-      // non-critical / optional path swallowed the error in silence —
-      // listeners had no way to know a child never came up. Critical
-      // children still rethrow (start() rolls back the whole tree),
-      // but we emit BEFORE rethrowing so subscribers get the signal
-      // regardless of caller behavior.
+      // Report optional and critical failures before applying their policies.
       this.emit('child:start-failed', name, error as Error);
 
-      this.failedChildren.set(name, { info: childDef, error: error as Error });
       // Required critical startup still fails the supervisor immediately.
       // Once running, failed restarts consume the same budget as crashes.
       if (!this.isStarted && !childDef.optional && childDef.critical) {
@@ -515,29 +412,15 @@ export class ProcessSupervisor extends EventEmitter {
   // ============================================================================
 
   private setupMonitoring(): void {
-    this.crashHandler = async (info: IProcessInfo, error: Error) => {
+    this.crashHandler = (info: IProcessInfo, error: Error) => {
       try {
-        // T#59: drop crash events that arrive while we're tearing
-        // the supervisor down. The pre-T#59 handler still ran
-        // `performRestart` on these, racing the stop loop — a
-        // shut-down child would briefly come back online before
-        // being killed again moments later. Emitting `child:crash`
-        // (without restart) preserves observability for tests that
-        // assert on the event.
-        if (this.isStopping || this.isEscalating) {
-          const name = this.processIdToName.get(info.id);
-          if (name) this.emit('child:crash', name, error);
-          return;
-        }
         const name = this.processIdToName.get(info.id);
-        if (name) {
-          const child = this.children.get(name);
-          if (child) {
-            this.emit('child:crash', name, error);
-            this.queueRecovery(name, child.info, error);
-            await this.recoveryPromise;
-          }
-        }
+        if (!name) return;
+        const child = this.children.get(name);
+        if (!child) return;
+        this.emit('child:crash', name, error);
+        // A duplicate report must not push the original deadline back.
+        if (!this.pendingRecovery.has(name)) this.queueRecovery(name, child.info, error);
       } catch (handlerError) {
         this.logger.error({ err: handlerError, originalError: String(error) }, 'Error in crash handler');
       }
@@ -547,15 +430,17 @@ export class ProcessSupervisor extends EventEmitter {
   }
 
   private queueRecovery(name: string, info: ISupervisorChild, error: Error): void {
-    if (this.isStopping || this.isEscalating) return;
-    this.pendingRecovery.set(name, { info, error });
+    if (this.isStopping || !this.desired.has(name)) return;
+    this.cancelRecovery(name);
+    this.pendingRecovery.set(name, { info, error, wake: Promise.withResolvers<void>() });
     this.beginRecovery();
   }
 
   /** One recovery loop also serializes ONE_FOR_ALL/REST_FOR_ONE sibling changes. */
   private beginRecovery(): void {
-    if (this.recoveryPromise || !this.isStarted || this.isStopping || this.isEscalating || !this.pendingRecovery.size) return;
-    this.recoveryPromise = this.drainRecovery().catch((error: unknown) => {
+    if (this.recoveryPromise || !this.isStarted || this.isStopping || !this.pendingRecovery.size) return;
+    // A policy may synchronously report a peer failure. Reserve the loop first.
+    this.recoveryPromise = Promise.resolve().then(() => this.drainRecovery()).catch((error: unknown) => {
       this.logger.error({ err: error }, 'Supervisor recovery failed');
     }).finally(() => {
       this.recoveryPromise = null;
@@ -564,33 +449,55 @@ export class ProcessSupervisor extends EventEmitter {
   }
 
   private async drainRecovery(): Promise<void> {
-    while (this.isStarted && !this.isStopping && !this.isEscalating && this.pendingRecovery.size) {
+    while (this.isStarted && !this.isStopping && this.pendingRecovery.size) {
       const [name, failure] = this.pendingRecovery.entries().next().value!;
-      this.pendingRecovery.delete(name);
+      const replacing = this.replacements.get(name);
+      if (replacing) {
+        // A crash from a draining PID is superseded at publication. A crash
+        // from its replacement must still be handled once startup completes.
+        await replacing.catch(() => undefined);
+        continue;
+      }
       try {
-        await this.handleChildCrash(name, failure.info, failure.error);
+        await this.handleChildCrash(name, failure);
       } catch (error) {
         this.logger.error({ err: error, child: name, originalError: String(failure.error) }, 'Error in crash handler');
         this.emit('child:recovery-stopped', name,
           new Error(`Recovery policy failed: ${error instanceof Error ? error.message : String(error)}`, { cause: error }));
+      } finally {
+        if (this.pendingRecovery.get(name) === failure) this.pendingRecovery.delete(name);
       }
     }
   }
 
-  private async handleChildCrash(name: string, childDef: ISupervisorChild, error: Error): Promise<void> {
+  private async handleChildCrash(name: string, failure: PendingRecovery): Promise<void> {
+    const { info: childDef, error } = failure;
     this.logger.error({ err: error, child: name }, 'Child process crashed');
 
-    const decision = await this.getRestartDecision(name, childDef, error);
+    // A policy may never settle. Release the serial recovery loop on a
+    // targeted repair or stop, still observing a late rejection from the policy.
+    let decision: RestartDecision | void;
+    try {
+      decision = await Promise.race([this.getRestartDecision(name, childDef, error), failure.wake.promise]);
+    } catch (cause) {
+      // Only an obsolete policy can be ignored. Once a restart has been
+      // admitted its own errors must still reach child:recovery-stopped.
+      if (this.pendingRecovery.get(name) !== failure) return;
+      throw cause;
+    }
+    if (this.pendingRecovery.get(name) !== failure) return;
 
     switch (decision) {
       case RestartDecision.RESTART:
-        await this.performRestart(name, childDef);
+        await this.performRestart(name, failure);
         break;
       case RestartDecision.ESCALATE:
-        await this.escalateFailure(name, childDef, error);
+        await this.escalateFailure(name, error);
         break;
       case RestartDecision.SHUTDOWN:
-        await this.shutdownAll();
+        this.logger.info('Shutting down supervisor due to child failure');
+        // A shutdown originating in this loop cannot join its own promise.
+        if (!this.stopPromise) await this.beginStop(false);
         break;
       case RestartDecision.IGNORE:
       default:
@@ -644,66 +551,36 @@ export class ProcessSupervisor extends EventEmitter {
     return RestartDecision.RESTART;
   }
 
-  private async performRestart(name: string, _childDef: ISupervisorChild): Promise<void> {
+  private async performRestart(name: string, failure: PendingRecovery): Promise<void> {
     const strategy = this.options.strategy || SupervisionStrategy.ONE_FOR_ONE;
 
     const count = (this.restartCounts.get(name) || 0) + 1;
     const window = this.options.window || 60_000;
     const recentCount = this.restartWindow(name).recent(window) + 1;
 
-    // T#53: honour `options.backoff` between the crash and the
-    // respawn. The historical path was `restartChild(name)` with no
-    // delay — a child crashing 3× in 100ms produced 3 respawns in
-    // 100ms, hammering the OS and starving the sliding-window budget
-    // before it could trip. Default backoff (300ms exponential
-    // capped at 30s) prevents that without affecting the happy path
-    // of a single isolated crash.
-    //
-    // T#60: the backoff sleep is now cancellable and isStopping-aware.
-    // Pre-T#60 the sleep was uncancellable — a `stop()` issued during
-    // a 30s backoff had to wait the full 30s before the supervisor
-    // teardown completed, AND when the sleep finally resolved it
-    // proceeded to spawn the child during/after shutdown (no
-    // `isStopping` check on the post-sleep path). Now we:
-    //   1. Track the timer so `stop()` can wake the sleep early.
-    //   2. Re-check `isStopping` after the sleep before restarting.
     const delayMs = this.computeBackoffDelay(recentCount);
     if (delayMs > 0) {
       this.logger.debug({ child: name, count, recentCount, delayMs }, 'Backing off before restart');
-      await this.sleepCancellableOnStop(delayMs);
+      const timer = setTimeout(failure.wake.resolve, delayMs);
+      try {
+        await failure.wake.promise;
+      } finally {
+        clearTimeout(timer);
+      }
     }
-    // T#62: also bail if escalation woke this sleep early — the sibling
-    // is being torn down by the escalation loop and must not be
-    // brought back up by a stale restart we scheduled before the
-    // escalation began.
-    if (this.isStopping || this.isEscalating || !this.isStarted) {
-      this.logger.debug(
-        { child: name, count },
-        'Skipping post-backoff restart — supervisor is stopping',
-      );
-      return;
-    }
+    if (this.pendingRecovery.get(name) !== failure || this.isStopping || !this.isStarted) return;
+    this.pendingRecovery.delete(name);
 
     // Charge the attempt only once the cancellable wait admitted a real restart.
     this.restartWindow(name).record(window);
     this.restartCounts.set(name, count);
+    // Reserve every affected name before a restart listener can request a
+    // second repair. Independent children may still be repaired concurrently.
+    const replacing = strategy === SupervisionStrategy.ONE_FOR_ALL || strategy === SupervisionStrategy.REST_FOR_ONE
+      ? this.replace(this.affectedChildren(name, strategy), strategy === SupervisionStrategy.ONE_FOR_ALL)
+      : this.restartChild(name);
     this.emit('child:restart', name, count);
-
-    switch (strategy) {
-      case SupervisionStrategy.ONE_FOR_ONE:
-      case SupervisionStrategy.SIMPLE_ONE_FOR_ONE:
-        await this.restartChild(name);
-        break;
-      case SupervisionStrategy.ONE_FOR_ALL:
-        await this.restartAll();
-        break;
-      case SupervisionStrategy.REST_FOR_ONE:
-        await this.restartRestForOne(name);
-        break;
-      default:
-        await this.restartChild(name);
-        break;
-    }
+    await replacing;
   }
 
   /**
@@ -731,131 +608,61 @@ export class ProcessSupervisor extends EventEmitter {
     return computeBackoff(restartCount, this.options.backoff);
   }
 
-  private async restartAll(): Promise<void> {
-    const children = this.restartEntries();
-    for (const [name] of children) {
-      await this.stopChild(name);
+  private replace(entries: Array<[string, ISupervisorChild]>, stopAllFirst: boolean): Promise<void> {
+    const prior = new Set<Promise<void>>();
+    for (const [name] of entries) {
+      this.cancelRecovery(name);
+      const active = this.replacements.get(name);
+      if (active) prior.add(active);
     }
-    for (const [name, definition] of children) {
-      if (this.isStopping) break;
-      await this.startChild(name, definition);
-    }
+
+    // Reserve the group synchronously. An earlier repair may still be publishing
+    // a child, so join it before reading any of the group's process identities.
+    const operation = Promise.allSettled(prior).then(async () => {
+      if (stopAllFirst) {
+        for (const [name] of entries) await this.stopChild(name);
+      }
+      for (const [name, definition] of entries) {
+        if (this.isStopping || !this.desired.has(name)) return;
+        if (!stopAllFirst) await this.stopChild(name);
+        if (this.isStopping || !this.desired.has(name)) return;
+        await this.startChild(name, definition);
+      }
+    }).finally(() => {
+      for (const [name] of entries) {
+        if (this.replacements.get(name) === operation) this.replacements.delete(name);
+      }
+    });
+    for (const [name] of entries) this.replacements.set(name, operation);
+    return operation;
   }
 
-  private async restartRestForOne(failedChild: string): Promise<void> {
-    const children = this.restartEntries();
-    const failedIndex = children.findIndex(([name]) => name === failedChild);
-    if (failedIndex === -1) return;
+  private affectedChildren(failed: string, strategy: SupervisionStrategy): Array<[string, ISupervisorChild]> {
+    const entries = [...this.desired];
+    if (strategy === SupervisionStrategy.ONE_FOR_ALL) return entries;
+    const index = entries.findIndex(([name]) => name === failed);
+    return index < 0 ? [] : entries.slice(index);
+  }
 
-    for (let i = failedIndex; i < children.length; i++) {
-      const entry = children[i];
-      if (!entry) continue;
-      const [name, definition] = entry;
-      if (this.isStopping) break;
-      await this.stopChild(name);
-      await this.startChild(name, definition);
+  private async escalateFailure(name: string, error: Error): Promise<void> {
+    const strategy = this.options.strategy ?? SupervisionStrategy.ONE_FOR_ONE;
+    const retired = strategy === SupervisionStrategy.ONE_FOR_ALL || strategy === SupervisionStrategy.REST_FOR_ONE
+      ? this.affectedChildren(name, strategy) : [];
+    // Retire the affected names before notifying listeners. Other siblings can
+    // still report crashes while these children are draining.
+    for (const [child] of retired) {
+      this.desired.delete(child);
+      this.cancelRecovery(child);
     }
-  }
-
-  private restartEntries(): Array<[string, ISupervisorChild]> {
-    const definitions = new Map(this.childDefinitions);
-    for (const [name, child] of this.children) definitions.set(name, child.info);
-    for (const [name, child] of this.failedChildren) definitions.set(name, child.info);
-    return [...definitions].filter(([name]) => this.children.has(name) || this.failedChildren.has(name));
-  }
-
-  /**
-   * A child has exhausted its restart budget. The supervisor's strategy
-   * dictates whether siblings live on or share the failure:
-   *
-   *   ONE_FOR_ONE / SIMPLE_ONE_FOR_ONE — siblings are independent;
-   *     emit and continue.
-   *   ONE_FOR_ALL — children are a unit; if one is dead, the whole
-   *     subtree is dead. Stop everyone (no restart — the whole budget
-   *     is exhausted, restart would just churn).
-   *   REST_FOR_ONE — children form a chain; the failed one and
-   *     everything started after it depend on it being healthy.
-   *     Stop the failed child and every sibling that came after.
-   *
-   * Mirrors OTP supervisor escalation semantics. Without this, the
-   * `strategy` setting silently changed behavior on the *restart* path
-   * but not on the *give-up* path — leaving siblings running in an
-   * inconsistent state when their dependency had been declared dead.
-   */
-  private async escalateFailure(name: string, _childDef: ISupervisorChild, error: Error): Promise<void> {
     this.logger.error({ child: name, error }, 'Child failure escalated');
     this.emit('escalate', name, error);
-
-    const strategy = this.options.strategy ?? SupervisionStrategy.ONE_FOR_ONE;
-    // ONE_FOR_ONE / SIMPLE_ONE_FOR_ONE never touch siblings, so the
-    // race the `isEscalating` flag closes (T#62) doesn't exist for
-    // them — exit early before paying the flag-flip cost.
-    if (strategy !== SupervisionStrategy.ONE_FOR_ALL &&
-        strategy !== SupervisionStrategy.REST_FOR_ONE) {
-      return;
+    for (const [child] of retired) {
+      const replacing = this.replacements.get(child);
+      if (replacing) await replacing.catch(() => undefined);
+      await this.stopChild(child).catch(err =>
+        this.logger.error({ err, child }, 'Error stopping sibling during escalation')
+      );
     }
-
-    // T#62: gate the crash handler off for the duration of the
-    // sibling teardown. Without this flag, every `stopChild(sibling)`
-    // call below makes the manager emit `process:crash` when the
-    // SIGTERM lands, the still-armed crash handler re-enters
-    // `handleChildCrash` → `performRestart`, and the supervisor
-    // restarts a sibling we're trying to kill (and may even race
-    // a second escalation off the second crash). Also wake any
-    // in-flight `performRestart` backoff sleeps so a sibling that
-    // was about to restart from an earlier crash exits via the
-    // post-sleep `isEscalating` check instead of waking into a
-    // partially-stopped tree. Mirrors the `stop()` cancellation
-    // pattern from T#60.
-    this.isEscalating = true;
-    for (const sleep of this.pendingBackoffSleeps) {
-      clearTimeout(sleep.timer);
-      sleep.resolve();
-    }
-    this.pendingBackoffSleeps.clear();
-
-    try {
-      if (strategy === SupervisionStrategy.ONE_FOR_ALL) {
-        // T#59: snapshot the names BEFORE the stop loop. `stopChild`
-        // calls `this.children.delete(name)`, which mutates the map
-        // the legacy `for (const [siblingName] of this.children)` loop
-        // was iterating — JS Map iteration with concurrent deletion
-        // skips the entry that was just removed AND any entry the
-        // iterator advanced past while the previous stopChild was
-        // awaiting. Result: siblings silently survived an escalation
-        // that was supposed to stop them.
-        const siblings = this.restartEntries().map(([childName]) => childName);
-        this.logger.warn({ child: name, strategy, stopping: siblings }, 'Stopping all siblings per ONE_FOR_ALL escalation');
-        for (const siblingName of siblings) {
-          this.pendingRecovery.delete(siblingName);
-          await this.stopChild(siblingName).catch((err) =>
-            this.logger.error({ err, child: siblingName }, 'Error stopping sibling during escalation')
-          );
-        }
-      } else {
-        // REST_FOR_ONE
-        const order = this.restartEntries().map(([childName]) => childName);
-        const failedIndex = order.indexOf(name);
-        if (failedIndex === -1) return;
-        const tail = order.slice(failedIndex);
-        this.logger.warn({ child: name, strategy, stopping: tail }, 'Stopping failed + later siblings per REST_FOR_ONE escalation');
-        for (const siblingName of tail) {
-          this.pendingRecovery.delete(siblingName);
-          await this.stopChild(siblingName).catch((err) =>
-            this.logger.error({ err, child: siblingName }, 'Error stopping sibling during escalation')
-          );
-        }
-      }
-    } finally {
-      this.isEscalating = false;
-    }
-  }
-
-  private async shutdownAll(): Promise<void> {
-    this.logger.info('Shutting down supervisor due to child failure');
-    this.emit('shutdown');
-    // A shutdown decision can originate inside the recovery loop itself.
-    await this.stopInternal(false);
   }
 
   // ============================================================================

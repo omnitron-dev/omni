@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import childProcess from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -48,6 +49,115 @@ const inventory = () => ({ root, source,
   paths: [output, modules, path.join(root, 'pnpm-lock.yaml'), ...['built.json', 'install.json', 'active.json'].map(name => path.join(state, name))],
   guards: [path.join(source, 'package.json')] });
 const prepare = () => prepareSdkTransition(inventory());
+
+// Only the OS boundary is simulated. Read, seal and validate the actual SDK
+// proof and ownership receipts in the fixture directory.
+function macVolume() {
+  const disk = {
+    dev: 91n, uuid: '1c77b342-735f-41c1-b1fb-797b20f4c682' as string | undefined,
+    name: 'disk91s1', probes: 0, mismatch: false, invalid: false, disconnect: false,
+  };
+  vi.spyOn(os, 'platform').mockReturnValue('darwin');
+  const lstat = fs.lstat;
+  vi.spyOn(fs, 'lstat').mockImplementation((async (file: string, options?: { bigint?: boolean }) => {
+    if (file === '/dev/' + disk.name)
+      return { isBlockDevice: () => true, rdev: disk.dev, ino: 7n, ctimeNs: 1n };
+    const value = await lstat(file, options);
+    if (options?.bigint && value.isDirectory() && String(file).startsWith(temporary + '/'))
+      return Object.assign(value, { dev: disk.dev });
+    return value;
+  }) as typeof lstat);
+  vi.spyOn(childProcess, 'execFile').mockImplementation(((file: string, args: string[], _options: unknown,
+    callback: (error: Error | null, data: string, stderr: string) => void) => {
+    let result;
+    if (file === '/usr/bin/stat') {
+      expect(args.slice(0, 2)).toEqual(['-f', '%Sd']);
+      result = disk.name + '\n';
+    } else if (file === '/usr/sbin/diskutil') {
+      expect(args).toEqual(['info', '-plist', '/dev/' + disk.name]);
+      disk.probes++;
+      result = 'fixture-plist';
+    } else {
+      expect(file).toBe('/usr/bin/plutil');
+      expect(args).toEqual(['-convert', 'json', '-o', '-', '-']);
+      result = JSON.stringify({ DeviceIdentifier: disk.name, DeviceNode: disk.mismatch ? '/dev/other' : '/dev/' + disk.name,
+        FilesystemType: 'apfs', VolumeUUID: disk.uuid, MountPoint: temporary });
+      if (disk.disconnect) disk.dev++;
+    }
+    return { stdin: { on() {}, end(input: string) {
+      expect(input).toBe(file === '/usr/bin/plutil' ? 'fixture-plist' : '');
+      callback(disk.invalid ? Error('unavailable') : null, result, '');
+    } } };
+  }) as unknown as typeof childProcess.execFile);
+  return disk;
+}
+
+it('recognizes a remounted APFS volume once per pass and still verifies installed bytes and guards', async () => {
+  const disk = macVolume();
+  const transition = await prepare();
+  expect(transition.proof.roots[0]?.identity).toEqual({ volumeUUID: disk.uuid!.toUpperCase(), inode: expect.any(String) });
+  expect(disk.probes).toBe(2); // Inventory and independent verification, including all destination parents.
+  await beginSdkTransition(transition);
+  await finishSdkTransition(transition, true);
+  disk.dev = 92n;
+  disk.name = 'disk92s3';
+  disk.probes = 0;
+  const verify = () => verifySdkInstallation(root, transition.journal.id);
+  await verify();
+  expect(disk.probes).toBe(1);
+  await saveSdkBuildCheckpoint(root, { schema: 3 });
+  await verify();
+  await fs.writeFile(path.join(output, 'index.js'), 'unowned bytes');
+  await expect(verify()).rejects.toThrow('installed SDK tree');
+  await fs.writeFile(path.join(output, 'index.js'), 'old executable bytes');
+  await fs.writeFile(path.join(source, 'package.json'), '{}');
+  await expect(verify()).rejects.toThrow('inputs changed');
+});
+
+it.each(['UUID', 'missing UUID', 'invalid UUID', 'unavailable', 'device', 'disconnect', 'inode'])(
+  'refuses APFS %s drift even with the original device number', async drift => {
+    const disk = macVolume();
+    const transition = await prepare();
+    if (drift === 'UUID') disk.uuid = '88758fed-49ac-4227-a5d0-adbef17e56fd';
+    if (drift === 'missing UUID') disk.uuid = undefined;
+    if (drift === 'invalid UUID') disk.uuid = '00000000-0000-0000-0000-000000000000';
+    if (drift === 'unavailable') disk.invalid = true;
+    if (drift === 'device') disk.mismatch = true;
+    if (drift === 'disconnect') disk.disconnect = true;
+    if (drift === 'inode') { await fs.rename(source, source + '-old'); await fs.mkdir(source); }
+    await expect(beginSdkTransition(transition)).rejects.toThrow(/replaced|volume/i);
+    expect((await sdkTransitionStatus(root))?.phase).toBe('prepared');
+  });
+
+it('keeps SDK receipts without a volume UUID strictly bound to the original device and inode', async () => {
+  const disk = macVolume();
+  disk.uuid = undefined;
+  const transition = await prepare();
+  expect(transition.proof.roots[0]?.identity).toEqual({ device: '91', inode: expect.any(String) });
+  expect((await sdkTransitionStatus(root, true))?.phase).toBe('prepared');
+  disk.dev = 92n;
+  disk.uuid = '1c77b342-735f-41c1-b1fb-797b20f4c682';
+  await expect(sdkTransitionStatus(root, true)).rejects.toThrow('workspace directory was replaced');
+  await expect(recoverSdkTransition(root)).rejects.toThrow('workspace directory was replaced');
+});
+
+it('retains the recovery staging identity across an APFS remount after displacement', async () => {
+  const disk = macVolume();
+  const transition = await prepare();
+  await beginSdkTransition(transition); await mutate(); await finishSdkTransition(transition, false);
+  const rename = fs.rename;
+  const injected = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+    await rename(from, to);
+    if (String(from) === output) throw Error('interrupted restore');
+  });
+  await expect(recoverSdkTransition(root)).rejects.toThrow('interrupted restore');
+  injected.mockRestore();
+  disk.dev = 92n;
+  disk.name = 'disk92s3';
+  await recoverSdkTransition(root);
+  expect(await fs.readFile(path.join(output, 'index.js'), 'utf8')).toBe('old executable bytes');
+  expect((await sdkTransitionStatus(root, true))?.phase).toBe('restored');
+});
 
 it.each(['same', 'changed', 'damaged'] as const)('retains independent SDK module bytes with a %s prior tree', async kind => {
   const prior = await prepare();

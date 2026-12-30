@@ -2,6 +2,7 @@
 // source/build qualification: a restored legacy checkpoint gains no new proof.
 import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
+import childProcess from 'node:child_process';
 import path from 'node:path';
 import os from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
@@ -15,12 +16,70 @@ const inside = (root, file) => file === root || file.startsWith(root + path.sep)
 const state = root => path.join(root, '.omnitron/dev-sdk/transition.json');
 const absent = error => { if (error.code === 'ENOENT') return null; throw error; };
 const stat = file => fs.lstat(file, { bigint: true }).catch(absent);
-const identity = value => ({ device: String(value.dev), inode: String(value.ino) });
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 const TREE_CONCURRENCY = 4;
 const FILE_CONCURRENCY = 16;
 const measureFile = pLimit(FILE_CONCURRENCY);
 const measureTree = pLimit(TREE_CONCURRENCY);
+
+// No shell, PATH lookup, inherited development hooks or caller-selected device.
+function volumeCommand(file, args, input = '') {
+  return new Promise((resolve, reject) => {
+    const child = childProcess.execFile(file, args, {
+      cwd: '/', env: { LC_ALL: 'C', PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
+      encoding: 'utf8', timeout: 5000, maxBuffer: 256 * 1024,
+    }, (error, output, stderr) => {
+      if (error || stderr) reject(Error('Cannot inspect the SDK directory volume'));
+      else resolve(output);
+    });
+    child.stdin?.on('error', reject);
+    child.stdin?.end(input);
+  });
+}
+
+async function apfsVolume(directory, dev) {
+  const name = (await volumeCommand('/usr/bin/stat', ['-f', '%Sd', directory])).trim();
+  // Virtual filesystems without a local disk keep the strict device binding.
+  if (name === '???') return null;
+  if (!/^disk\d+(?:s\d+)*$/.test(name)) throw Error('Invalid SDK volume device name');
+  const node = '/dev/' + name;
+  const device = await stat(node);
+  if (!device?.isBlockDevice() || device.rdev !== dev) throw Error('SDK volume device changed');
+  const plist = await volumeCommand('/usr/sbin/diskutil', ['info', '-plist', node]);
+  const info = JSON.parse(await volumeCommand('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '-'], plist));
+  if (info?.DeviceIdentifier !== name || info.DeviceNode !== node ||
+      typeof info.MountPoint !== 'string' || !path.isAbsolute(info.MountPoint))
+    throw Error('SDK volume does not match the mounted device');
+  if (info.FilesystemType !== 'apfs' || !Object.hasOwn(info, 'VolumeUUID')) return null;
+  if (typeof info.VolumeUUID !== 'string' ||
+      !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(info.VolumeUUID) ||
+      !/[1-9a-f]/i.test(info.VolumeUUID)) throw Error('Invalid SDK volume UUID');
+  return { node, device, volumeUUID: info.VolumeUUID.toUpperCase() };
+}
+
+// The block-device number can change when macOS reattaches the same APFS
+// volume. Bind new receipts to the filesystem UUID even if the number did
+// not change. Old receipts can only prove their original device and inode.
+// Share probes per device within one inventory or verification pass only.
+function directoryIdentities() {
+  const volumes = new Map();
+  return async (directory, recorded = undefined) => {
+    const before = await stat(directory);
+    if (!before?.isDirectory() || !path.isAbsolute(directory)) throw Error('Missing SDK directory: ' + directory);
+    const inode = String(before.ino);
+    const legacy = { device: String(before.dev), inode };
+    if (os.platform() !== 'darwin' || (recorded && !Object.hasOwn(recorded, 'volumeUUID'))) return legacy;
+    if (!volumes.has(before.dev)) volumes.set(before.dev, apfsVolume(directory, before.dev));
+    const volume = await volumes.get(before.dev);
+    const current = volume && await stat(volume.node);
+    const after = await stat(directory);
+    if (!after?.isDirectory() || after.dev !== before.dev || after.ino !== before.ino ||
+        (volume && (!current?.isBlockDevice() || current.rdev !== before.dev ||
+          current.ino !== volume.device.ino || current.ctimeNs !== volume.device.ctimeNs)))
+      throw Error('SDK directory volume changed during inspection');
+    return volume ? { volumeUUID: volume.volumeUUID, inode } : legacy;
+  };
+}
 
 // Drain every admitted operation before reporting a failure. The caller may
 // remove its private staging directory only after all writers have finished.
@@ -121,17 +180,18 @@ async function space(directory, bytes) {
   if (available.bavail * available.bsize < bytes + 64 * 1024 ** 2)
     throw Error('Insufficient free space for SDK transition in ' + directory);
 }
-async function verifyRoots(proof) {
+async function verifyRoots(proof, identify = directoryIdentities()) {
   for (const root of proof.roots) {
     await physical(root.path);
-    if (!same(identity(await stat(root.path)), root.identity)) throw Error('SDK workspace directory was replaced: ' + root.path);
+    if (!same(await identify(root.path, root.identity), root.identity)) throw Error('SDK workspace directory was replaced: ' + root.path);
   }
 }
 async function verifyLocations(proof) {
-  await verifyRoots(proof);
+  const identify = directoryIdentities();
+  await verifyRoots(proof, identify);
   for (const entry of proof.entries) {
     const parent = path.dirname(entry.path); await physical(parent);
-    if (!same(identity(await stat(parent)), entry.parent)) throw Error('SDK destination parent was replaced: ' + parent);
+    if (!same(await identify(parent, entry.parent), entry.parent)) throw Error('SDK destination parent was replaced: ' + parent);
   }
 }
 async function verifyGuards(proof, signal) {
@@ -514,8 +574,9 @@ export async function prepareSdkTransition({ root, source, paths, guards, progre
   await sdkDirectory(cache); await owned(cache, true, false);
   await owned(path.dirname(state(root)), true, false);
   const id = randomUUID(), roots = [];
+  const identify = directoryIdentities();
   for (const directory of [root, source]) {
-    await physical(directory); roots.push({ path: directory, identity: identity(await stat(directory)) });
+    await physical(directory); roots.push({ path: directory, identity: await identify(directory) });
   }
   // Parents are never created by recovery. Reject unknown installation layouts
   // before any build or package-manager repair rather than guessing ownership.
@@ -527,7 +588,7 @@ export async function prepareSdkTransition({ root, source, paths, guards, progre
   const entries = await settledMap(unique, TREE_CONCURRENCY, async file => {
     const parent = path.dirname(file);
     await physical(parent);
-    return { path: file, parent: identity(await stat(parent)), before: await measure(file, signal) };
+    return { path: file, parent: await identify(parent), before: await measure(file, signal) };
   });
   if (serving) {
     const recorded = new Map(previous.proof.entries.map((entry, i) => [entry.path, previous.journal.owned?.[i]]));
@@ -729,10 +790,11 @@ export async function saveSdkBuildCheckpoint(root, checkpoint) {
   const index = selected?.proof.entries.findIndex(entry => entry.path === file) ?? -1;
   let tracked = false;
   if (selected?.journal.phase === 'committed' && index >= 0 && selected.journal.owned?.[index]) {
-    await verifyRoots(selected.proof);
+    const identify = directoryIdentities();
+    await verifyRoots(selected.proof, identify);
     const entry = selected.proof.entries[index];
     await physical(path.dirname(file));
-    if (!same(identity(await stat(path.dirname(file))), entry.parent)) throw Error('SDK checkpoint parent was replaced');
+    if (!same(await identify(path.dirname(file), entry.parent), entry.parent)) throw Error('SDK checkpoint parent was replaced');
     if (!same(await measure(file), selected.journal.owned[index]))
       throw Error('SDK checkpoint changed outside its committed selection; its recovery evidence was preserved');
     tracked = true;
@@ -775,22 +837,23 @@ export async function recoverSdkTransition(root) {
         throw Error('SDK recovery preserved files changed outside the transition: ' + entry.path);
     }
     journal.phase = 'restoring'; await atomic(state(root), journal);
+    const identify = directoryIdentities();
     for (const [index, entry] of proof.entries.entries()) {
       // Check source bytes once before and after the complete restore. Rehashing
       // every dependency/source guard for every output makes recovery quadratic.
-      await verifyRoots(proof); await physical(path.dirname(entry.path));
-      if (!same(identity(await stat(path.dirname(entry.path))), entry.parent)) throw Error('SDK destination parent was replaced');
+      await verifyRoots(proof, identify); await physical(path.dirname(entry.path));
+      if (!same(await identify(path.dirname(entry.path), entry.parent), entry.parent)) throw Error('SDK destination parent was replaced');
       if (same(await measure(entry.path), entry.before)) continue;
       let work = journal.restoration[index];
       if (!work) {
         await space(path.dirname(entry.path), entry.before.bytes);
         const directory = path.join(path.dirname(entry.path), '.sdk-recover-' + journal.id + '-' + index);
         await fs.mkdir(directory, { mode: 0o700 });
-        work = journal.restoration[index] = { directory, identity: identity(await stat(directory)) };
+        work = journal.restoration[index] = { directory, identity: await identify(directory) };
         await atomic(state(root), journal);
       }
       if (work.directory !== path.join(path.dirname(entry.path), '.sdk-recover-' + journal.id + '-' + index) ||
-          !same(identity(await stat(work.directory)), work.identity)) throw Error('SDK recovery staging directory changed');
+          !same(await identify(work.directory, work.identity), work.identity)) throw Error('SDK recovery staging directory changed');
       await owned(work.directory, true);
       const before = path.join(work.directory, 'before'), displaced = path.join(work.directory, 'displaced');
       if (!entry.before.absent && !same(await measure(before), entry.before)) {
@@ -817,8 +880,9 @@ export async function recoverSdkTransition(root) {
   journal.phase = 'restored'; await atomic(state(root), journal);
   // Displaced trees remain owned by this receipt, not silently adopted by any
   // future operation. The immutable before-image stays on the development disk.
+  const identify = directoryIdentities();
   for (const [index, work] of Object.entries(journal.restoration)) {
-    if (same(identity(await stat(work.directory)), work.identity) &&
+    if (same(await identify(work.directory, work.identity), work.identity) &&
         same(await measure(path.join(work.directory, 'displaced')), journal.owned[index]))
       await fs.rm(work.directory, { recursive: true });
   }

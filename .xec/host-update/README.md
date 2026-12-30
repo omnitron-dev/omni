@@ -321,15 +321,30 @@ Ordinary mixed and forward recovery exercises use the separate
 [transition chain](system-transition-builds.json). Direct handoffs supply
 their own two receipts. Neither path qualifies a receiver installation.
 
-For each installation use the original archive and receipts from
-`host-operator` for the **receiver** build. Keep the separate operator
-that was delivered during its rehearsal in a different directory. Download
-`receiver-proof.json` from the matching successful systemd job's
-`receiver-inventory-<intent>-<attempt>` artifact into a private directory.
-Verify the artifact identity, run, attempt and digest before import. Both
-the native handoff and the full delivery rehearsal must identify the same
-original archive. The import validates both receipts before publishing an
-immutable catalog entry. It does not connect to a host.
+For each installation collect the **receiver** build in a new directory
+under a physical private parent owned by the caller (mode `0700`). Keep the
+independent operator delivered during the rehearsal in a different directory.
+
+```sh
+pnpm exec xec host-operator "$RECEIVER_COMMIT" --native-run "$RECEIVER_NATIVE_RUN" \
+  --proof-run "$DELIVERY_RUN" --output "$RECEIVER_DIR"
+```
+
+For a successful `delivery=true` job the command also retrieves
+`receiver-proof.json` from `receiver-inventory-<intent>-<attempt>`. It checks
+that both receipts have distinct GitHub artifact IDs and ZIP digests and that
+these identities still match after download. The catalog admission check
+binds the proof to the native archive, the exact system proof, the pinned
+delivery operator and both extra returns. The four operator files stay in
+`$RECEIVER_DIR`. The adjacent `$RECEIVER_DIR.receiver.json` is created with
+mode `0600` and an existing path causes refusal.
+
+Review the returned `rehearsal` and `receiver` identities independently.
+`receiver.id` and `receiver.digest` identify the GitHub artifact. For import
+use the top-level `sha256` as `RECEIVER_OPERATOR_REVIEW`, `receiver.file` as
+`PROOF` and `receiver.sha256` for the exact JSON bytes as `PROOF_SHA256`.
+The import rechecks both receipts before publishing an immutable catalog
+entry. Neither step connects to a host.
 
 ```sh
 omnitron --json fleet rollout import-receiver-catalog "$RECEIVER_DIR" \

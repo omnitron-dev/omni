@@ -11,6 +11,7 @@ import { command } from '../commands/host-operator.js';
 import { command as hostCommand } from '../commands/host-update.js';
 import builds from './system-transition-builds.json' with { type: 'json' };
 import receiverBuilds from './receiver-builds.json' with { type: 'json' };
+import release from './linux-fs.json' with { type: 'json' };
 import qualified from '../../apps/omnitron/src/shared/qualified-system-operator.json' with { type: 'json' };
 
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -56,9 +57,11 @@ async function setup(t, chain = builds) {
     assert.equal(command, 'gh');
     if (args[0] === 'run') {
       assert.deepEqual(args.slice(0, 3), ['run', 'download', '13']);
-      if (state.forward && args.at(-3) === state.receipt.name) {
+      if (state.receipt && args.at(-3) === state.receipt.name) {
         assert.equal(path.dirname(args.at(-1)), output);
-        await fs.writeFile(path.join(args.at(-1), 'forward-proof.json'), encode(state.forward));
+        const kind = state.receiver ? 'receiver' : 'forward';
+        await fs.writeFile(path.join(args.at(-1), kind + '-proof.json'), encode(state[kind]));
+        await state.afterProof?.(args.at(-1));
         if (state.moved) state.receipt.id++;
         return '';
       }
@@ -75,7 +78,7 @@ async function setup(t, chain = builds) {
       return JSON.stringify({ total_count: jobs.length, jobs });
     }
     assert.ok(args[1].endsWith('/runs/13/artifacts?per_page=100'));
-    const artifacts = [artifact, state.receipt].filter(Boolean);
+    const artifacts = [artifact, state.receipt, state.duplicate].filter(Boolean);
     return JSON.stringify({ total_count: artifacts.length, artifacts });
   };
   const provider = {
@@ -134,18 +137,118 @@ test('qualify the independent operator on the receiver chain before a pin rotati
   }
 });
 
-test('choose the historical receiver chain for the independently completed delivery job', async t => {
-  const delivery = async () => {
-    const f = await setup(t, receiverBuilds);
-    f.job.steps.push(...['Fetch the independent operator and compare both qualification receipts',
-      'Preserve the independently verified receiver identity'].map(name => ({ name, conclusion: 'success' })));
-    return f;
+async function deliveryHost(t) {
+  const f = await setup(t, receiverBuilds);
+  f.job.steps.push(...['Fetch the independent operator and compare both qualification receipts',
+    'Preserve the independently verified receiver identity'].map(name => ({ name, conclusion: 'success' })));
+  f.receipt = { ...f.artifact, id: 32, name: 'receiver-inventory-' + intent + '-2',
+    workflow_run: { ...f.artifact.workflow_run, run_attempt: 2, head_branch: 'main' }, digest: 'sha256:' + sha('receiver zip') };
+  const [owner, backend, target] = receiverBuilds;
+  const { mixed, retained, finalRevision } = f.proof;
+  const entry = { commit: operator, platform: 'linux', arch: 'x64', nodeVersion: target.node,
+    artifact: operatorDigest, archive: f.native.archive, bytes: f.native.bytes };
+  const verifier = { name: '@xec-sh/linux-fs', version: release.version, source: release.source, integrity: release.integrity,
+    runId: release.runId, attempt: release.attempt, platform: entry.platform, arch: entry.arch, sha256: release.sha256['verify-tree-x64'] };
+  const descriptor = { schema: 1, kind: 'receiver-inventory', activationAuthorized: false,
+    readerArtifact: target.runtime, catalogReview: '', entry, verifier, manifestSha256: sha('manifest'),
+    tree: { schema: 1, sha256: sha('tree'), entries: 7, bytes: 512 } };
+  const trip = name => ({ hostReview: sha(name + '-host'), review: sha(name), stacks: 3, applications: 3,
+    revisions: [...retained.revisions] });
+  const evidence = { mode: 'passive-install', confirmations: ['source', 'source', 'installed'], selected: false,
+    operatorReview: qualified.review, repeat: trip('repeat'), delivered: trip('delivered') };
+  // Recompute every dependent digest so a substituted input cannot be rejected
+  // merely because a fixture retained a stale checksum.
+  f.seal = () => {
+    descriptor.catalogReview = sha(JSON.stringify(entry) + '\n');
+    const review = sha(JSON.stringify(descriptor));
+    f.proof.resultSha256 = sha(JSON.stringify({ schema: 2, operator: operatorDigest, owner: owner.runtime,
+      backend: backend.runtime, target: target.runtime, applied: true, restored: true, mixed, retained, finalRevision,
+      delivery: evidence.operatorReview, receiverReview: review, additional: [evidence.repeat, evidence.delivered],
+      confirmations: evidence.confirmations }));
+    f.receiver = { schema: 1, activationAuthorized: false, review, descriptor, evidence, systemProofSha256: sha(encode(f.proof)) };
   };
-  const valid = await delivery();
-  assert.equal((await valid.prepare()).descriptor.operatorDigest, operatorDigest);
+  f.seal();
+  return f;
+}
+
+test('delivery collects exactly the passive proof accepted by the catalog from an unrelated cwd', async t => {
+  const f = await deliveryHost(t);
+  const { Command } = createRequire(import.meta.resolve('@xec-sh/cli'))('commander');
+  const cli = new Command().exitOverride();
+  let result;
+  command(cli, { ...f.options, progress: line => { result = JSON.parse(line); } });
+  const cwd = process.cwd();
+  try {
+    process.chdir(f.root);
+    await cli.parseAsync(['host-operator', operator, '--native-run', '11', '--proof-run', '13',
+      '--output', f.output], { from: 'user' });
+  } finally { process.chdir(cwd); }
+  assert.equal(result.descriptor.operatorDigest, operatorDigest);
+  assert.equal(result.descriptor.activationAuthorized, false);
+  assert.deepEqual(result.receiver, { file: f.output + '.receiver.json', sha256: sha(encode(f.receiver)),
+    digest: f.receipt.digest, id: f.receipt.id });
+  assert.equal(await fs.readFile(result.receiver.file, 'utf8'), encode(f.receiver));
+  const stat = await fs.stat(result.receiver.file);
+  assert.equal(stat.mode & 0o777, 0o600);
+  assert.equal(stat.nlink, 1);
+  assert.deepEqual((await fs.readdir(f.root)).sort(), ['inputs', 'inputs.receiver.json']);
+  assert.deepEqual((await fs.readdir(f.output)).sort(),
+    ['NATIVE.json', 'operator.json', 'runtime.tgz', 'system-transition-proof.json']);
+});
+
+test('delivery refuses a missing, ambiguous, replaced or unrelated receiver artifact', async t => {
+  for (const change of [
+    f => { delete f.receipt; }, f => { f.receipt.expired = true; },
+    f => { f.duplicate = { ...f.receipt, id: 33 }; }, f => { f.receipt.id = f.artifact.id; },
+    f => { f.receipt.digest = f.artifact.digest; }, f => { f.receipt.workflow_run.run_attempt++; },
+    f => { f.receipt.workflow_run.head_sha = qualified.commit; }, f => { f.moved = true; },
+    f => { f.afterProof = () => { f.workflow.run_attempt++; }; },
+    f => { f.afterProof = () => { f.receipt.digest = 'sha256:' + sha('different'); }; },
+    f => { f.afterProof = dir => fs.writeFile(path.join(dir, 'extra'), 'unexpected'); },
+    f => { f.job.steps.push(f.job.steps.at(-2)); },
+  ]) {
+    const f = await deliveryHost(t);
+    change(f);
+    await assert.rejects(f.prepare(), /artifact|changed|receiver proof files|passive receiver/);
+    assert.deepEqual(await fs.readdir(f.root), []);
+  }
+});
+
+test('delivery binds the receiver to the exact native archive, operator pin and both returns', async t => {
+  for (const change of [
+    f => { f.receiver.descriptor.entry.archive = sha('other archive'); f.seal(); },
+    f => { f.receiver.descriptor.readerArtifact = receiverBuilds[1].runtime; f.seal(); },
+    f => { f.receiver.evidence.operatorReview = sha('unapproved'); f.seal(); },
+    f => { f.receiver.evidence.selected = true; f.seal(); },
+    f => { f.receiver.evidence.delivered = f.receiver.evidence.repeat; f.seal(); },
+    f => { f.receiver.evidence.repeat.revisions[2]++; f.seal(); },
+    f => { f.receiver.systemProofSha256 = sha('other proof'); },
+    f => { f.proof.resultSha256 = sha('other result'); f.receiver.systemProofSha256 = sha(encode(f.proof)); },
+  ]) {
+    const f = await deliveryHost(t);
+    change(f);
+    await assert.rejects(f.prepare(), /receiver|independent|Invalid input/i);
+    assert.equal(f.downloaded, 1);
+    assert.deepEqual(await fs.readdir(f.root), []);
+  }
+});
+
+test('a colliding receiver sidecar is never followed or overwritten', async t => {
+  for (const link of [false, true]) {
+    const f = await deliveryHost(t);
+    const file = f.output + '.receiver.json';
+    f.afterProof = () => link ? fs.symlink('absent', file) : fs.writeFile(file, 'existing');
+    await assert.rejects(f.prepare(), { code: 'EEXIST' });
+    assert.deepEqual(await fs.readdir(f.root), ['inputs.receiver.json']);
+    if (link) assert.equal(await fs.readlink(file), 'absent');
+    else assert.equal(await fs.readFile(file, 'utf8'), 'existing');
+  }
+});
+
+test('choose the historical receiver chain for the independently completed delivery job', async t => {
   for (const change of [f => { f.proof.builds = builds; }, f => { f.proof.builds[2].archive = builds[2].archive; },
     f => { f.job.steps.pop(); }]) {
-    const f = await delivery();
+    const f = await deliveryHost(t);
     change(f);
     await assert.rejects(f.prepare(), /builds|passive receiver/);
     assert.equal(f.downloaded, 0);

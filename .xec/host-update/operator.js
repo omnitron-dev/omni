@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -89,6 +89,26 @@ async function inspectOperator(directory, expected, signal) {
     proofSha256: hash(bytes) };
 }
 
+// Use the same read-only admission check as fleet rollout import-receiver-catalog.
+// Stage beside the final proof so the check also covers its physical parent.
+async function saveReceiver(file, bytes, result, signal) {
+  const { tsImport } = await import('tsx/esm/api');
+  const { receiverCatalogReview } = await tsImport(
+    '../../apps/omnitron/src/services/fleet-receiver-inputs.ts', import.meta.url);
+  const pending = path.join(path.dirname(file), '.' + randomUUID() + '.tmp');
+  const handle = await fs.open(pending, 'wx', 0o600);
+  try {
+    try {
+      await handle.writeFile(bytes, { signal });
+      await handle.sync();
+    } finally { await handle.close(); }
+    receiverCatalogReview(result.directory, result.sha256, pending, hash(bytes));
+    signal?.throwIfAborted();
+    // Never replace an existing file, directory or dangling symlink.
+    await fs.link(pending, file);
+  } finally { await fs.unlink(pending); }
+}
+
 // Resolve only completed historical runs. There is no workflow dispatch, host
 // connection, operator installation or service request in this command.
 export async function prepareOperator(operator, values, options = {}) {
@@ -129,7 +149,10 @@ export async function prepareOperator(operator, values, options = {}) {
     const job = matching?.[0];
     return matching?.length === 1 && job?.run_id === runId && job.run_attempt === attempt && job.head_sha === operator &&
       job.status === 'completed' && job.conclusion === 'success' &&
-      steps.every(label => job.steps?.filter(step => step.name === label && step.conclusion === 'success').length === 1);
+      steps.every(label => {
+        const named = job.steps?.filter(step => step.name === label);
+        return named?.length === 1 && named[0].conclusion === 'success';
+      });
   };
   if (jobs.total_count !== required || jobs.jobs?.length !== required ||
       !successful('systemd', [direct ? 'Exercise the direct replacement and return to the source pair' :
@@ -141,7 +164,11 @@ export async function prepareOperator(operator, values, options = {}) {
   // The independent operator and any receiver that actually exercised it
   // share one immutable rehearsal chain. Choose it before downloading or
   // interpreting any artifact. Never fall back to another predecessor.
-  const delivery = successful('systemd', ['Fetch the independent operator and compare both qualification receipts']);
+  const deliveryStep = 'Fetch the independent operator and compare both qualification receipts';
+  const markers = jobs.jobs.find(job => job.name === 'systemd').steps.filter(step => step.name === deliveryStep);
+  if (markers.length > 1 || markers.some(step => !['success', 'skipped'].includes(step.conclusion)))
+    throw Error('Ambiguous passive receiver qualification');
+  const delivery = successful('systemd', [deliveryStep]);
   const independent = successful('systemd', ['Verify the independent operator on the receiver chain']);
   if (independent !== (values.receiverOperator === true) ||
       independent && (delivery || direct || forward || !successful('systemd', ['Preserve the independently verified receiver identity'])))
@@ -157,21 +184,28 @@ export async function prepareOperator(operator, values, options = {}) {
   if (evidence.id !== nativeRun || !natural(evidence.attempt) || evidence.commit !== operator || evidence.workflowCommit !== operator)
     throw Error('Native handoff differs from the requested operator');
   const name = 'system-transition-' + intent + '-' + attempt;
-  const forwardName = 'forward-recovery-' + intent + '-' + attempt;
-  const artifact = async (expectedName = name) => {
+  const kind = delivery ? 'receiver' : forward ? 'forward' : undefined;
+  const extraName = kind && (delivery ? 'receiver-inventory-' : 'forward-recovery-') + intent + '-' + attempt;
+  const artifacts = async () => {
     const list = await api('/artifacts?per_page=100');
-    const rows = list.artifacts?.filter(row => row.name === expectedName);
-    const row = rows?.[0];
-    if (list.total_count !== list.artifacts?.length || rows?.length !== 1 || !natural(row.id) || row.expired !== false ||
-        row.workflow_run?.head_sha !== operator || row.workflow_run.id !== runId ||
-        !natural(row.size_in_bytes) || row.size_in_bytes > 1024 ** 2 || !/^sha256:[a-f0-9]{64}$/.test(row.digest))
-      throw Error('Missing or ambiguous transition proof artifact');
-    return { id: row.id, digest: row.digest };
+    const select = expectedName => {
+      const rows = list.artifacts?.filter(row => row.name === expectedName);
+      const row = rows?.[0];
+      if (list.total_count !== list.artifacts?.length || rows?.length !== 1 || !natural(row.id) || row.expired !== false ||
+          row.workflow_run?.head_sha !== operator || row.workflow_run.id !== runId ||
+          row.workflow_run.run_attempt !== undefined && row.workflow_run.run_attempt !== attempt ||
+          row.workflow_run.head_branch !== undefined && row.workflow_run.head_branch !== policy.branch ||
+          !natural(row.size_in_bytes) || row.size_in_bytes > 1024 ** 2 ||
+          typeof row.digest !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(row.digest))
+        throw Error('Missing or ambiguous transition proof artifact');
+      return { id: row.id, digest: row.digest, size: row.size_in_bytes };
+    };
+    const primary = select(name), secondary = extraName && select(extraName);
+    if (secondary && (secondary.digest === primary.digest || secondary.id === primary.id))
+      throw Error('Expected separate artifact identities');
+    return { primary, secondary };
   };
-  const reviewed = await artifact();
-  const recovered = forward && await artifact(forwardName);
-  if (recovered && (recovered.digest === reviewed.digest || recovered.id === reviewed.id))
-    throw Error('Expected separate artifact identities');
+  const reviewed = await artifacts();
   const expected = { operator, runId, attempt, intent, builds, nativeRun, nativeAttempt: evidence.attempt };
   await fs.mkdir(output, { mode: 0o700 });
   try {
@@ -181,13 +215,14 @@ export async function prepareOperator(operator, values, options = {}) {
     const binding = transitionProof(proof, operator, runId, attempt, intent, builds);
     if (!isDeepStrictEqual(await fs.readdir(output), [proofName])) throw Error('Unexpected transition proof files');
     let extra;
-    if (recovered) {
-      const scratch = await fs.mkdtemp(path.join(output, 'forward-'));
-      await run(root, 'gh', ['run', 'download', String(runId), '--repo', policy.repository, '--name', forwardName, '--dir', scratch],
+    if (extraName) {
+      const scratch = await fs.mkdtemp(path.join(output, kind + '-'));
+      const filename = kind + '-proof.json';
+      await run(root, 'gh', ['run', 'download', String(runId), '--repo', policy.repository, '--name', extraName, '--dir', scratch],
         { timeoutMs: 60_000, signal });
-      if (!isDeepStrictEqual(await fs.readdir(scratch), ['forward-proof.json'])) throw Error('Unexpected forward proof files');
-      extra = await readFile(path.join(scratch, 'forward-proof.json'), false, signal);
-      checkForwardProof(extra, binding);
+      if (!isDeepStrictEqual(await fs.readdir(scratch), [filename])) throw Error('Unexpected ' + kind + ' proof files');
+      extra = await readFile(path.join(scratch, filename), false, signal);
+      if (forward) checkForwardProof(extra, binding);
       await fs.rm(scratch, { recursive: true });
     }
     await provider.downloadNative(context, evidence, output);
@@ -197,23 +232,25 @@ export async function prepareOperator(operator, values, options = {}) {
     const latest = await provider.native(context, { runId: nativeRun, workflowCommit: operator });
     if (latest.id !== nativeRun || latest.commit !== operator || latest.workflowCommit !== operator ||
         latest.attempt !== evidence.attempt) throw Error('Native qualification changed during preparation');
+    const observed = await artifacts();
     const current = await api('');
     if (['id', 'run_attempt', 'status', 'conclusion', 'head_sha', 'display_title', 'path', 'event', 'head_branch']
-      .some(key => current[key] !== status[key]) || !isDeepStrictEqual(reviewed, await artifact()) ||
-        recovered && !isDeepStrictEqual(recovered, await artifact(forwardName)))
+      .some(key => current[key] !== status[key]) || !isDeepStrictEqual(reviewed, observed))
       throw Error('Transition proof changed during preparation');
     signal?.throwIfAborted();
     const bytes = JSON.stringify(descriptor);
     if (pinned && (hash(bytes) !== qualified.review || descriptor.operatorDigest !== qualified.artifact))
       throw Error('The independent delivery operator differs from its pinned review');
     await fs.writeFile(path.join(output, 'operator.json'), bytes, { mode: 0o600, flag: 'wx' });
-    const result = { directory: output, sha256: hash(bytes), descriptor, rehearsal: { runId, attempt, ...reviewed } };
+    const { id, digest } = reviewed.primary;
+    const result = { directory: output, sha256: hash(bytes), descriptor, rehearsal: { runId, attempt, id, digest } };
     if (!extra) return result;
     // The base installer requires exactly four files. Keep the additional
     // receipt beside that directory, with its own non-overwriting publication.
-    const file = output + '.forward.json';
-    await fs.writeFile(file, extra, { mode: 0o600, flag: 'wx', flush: true });
-    return { ...result, forward: { file, sha256: hash(extra), ...recovered } };
+    const file = output + '.' + kind + '.json';
+    if (delivery) await saveReceiver(file, extra, result, signal);
+    else await fs.writeFile(file, extra, { mode: 0o600, flag: 'wx', flush: true });
+    return { ...result, [kind]: { file, sha256: hash(extra), id: reviewed.secondary.id, digest: reviewed.secondary.digest } };
   } catch (error) {
     await fs.rm(output, { recursive: true, force: true });
     throw error;

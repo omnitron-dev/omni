@@ -1492,6 +1492,28 @@ stack with healthy new generations, the exact infrastructure, unchanged
 archives and a matching administrator acceptance. A failed observation
 does not authorize another boot. Retain the original Fleet history separately.
 
+#### CLI for a dedicated Linux service account
+
+When the administrative login and the service have different homes, a global
+npm binary can open a dormant second installation. Inspect both units, their
+user and working directories, the account database and the selected CLI under
+the service home. Keep the independent maintenance receiver for supervisor
+operations. Do not start or migrate a second daemon to fix a command on PATH.
+
+Create one unprivileged client entry point for the host with
+`pnpm exec xec host-client --account USER --uid UID --home HOME --output FILE`.
+Use absolute paths and the observed UID. Publish the file to an unused staging
+path through Omnitron Files. Install a root-owned copy in the destination
+directory with mode 0750 and the service group. Match its SHA-256 to the
+command output **before** execution. Check that its `--json status` returns the
+serving PIDs, epoch, applications and versions. Replace only the identified
+obsolete command atomically and repeat that check through the normal PATH.
+
+The entry point executes the selected launcher as the service account. A
+later upgrade changes that launcher automatically. A change to the service
+UID or home requires a new entry point. Do not symlink a root command
+directly to a service-writable executable.
+
 #### Cold maintenance of a registered dedicated system pair
 
 Use a root-owned CLI installation and Node executable for the administrative

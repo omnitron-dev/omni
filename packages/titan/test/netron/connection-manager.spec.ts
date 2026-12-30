@@ -167,6 +167,135 @@ describe('ConnectionManager', () => {
       expect(factory).not.toHaveBeenCalled();
     });
 
+    it.each(['before', 'after'])('waits for an ongoing removal with disconnect %s close resolves', async order => {
+      vi.useFakeTimers();
+      manager = new ConnectionManager(logger as any);
+      manager.start();
+      const conn = new MockTransportConnection();
+      const gate = Promise.withResolvers<void>();
+      const close = vi.spyOn(conn, 'close').mockImplementation(() => {
+        if (order === 'before') conn.emit('disconnect');
+        return gate.promise;
+      });
+      const removed = vi.fn();
+      manager.on('connection:removed', removed);
+      manager.addConnection('peer', conn);
+      const removal = manager.removeConnection(conn.id, 'manual');
+      const stopped = manager.stop();
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(manager.getState()).toBe(ConnectionManagerState.STOPPING);
+        expect(close).toHaveBeenCalledTimes(1);
+      } finally { gate.resolve(); }
+      await Promise.all([removal, stopped]);
+      if (order === 'after') conn.emit('disconnect');
+      expect(removed).toHaveBeenCalledTimes(1);
+      expect(conn.listenerCount('disconnect')).toBe(0);
+      expect(conn.listenerCount('error')).toBe(0);
+      expect(conn.listenerCount('data')).toBe(0);
+      expect(manager.getStats()).toMatchObject({ totalConnections: 0, totalBytesSent: 1000, totalBytesReceived: 2000 });
+    });
+
+    it('shares shutdown even when disconnect synchronously requests another stop', async () => {
+      manager = new ConnectionManager(logger as any);
+      const conn = new MockTransportConnection();
+      const close = vi.spyOn(conn, 'close');
+      manager.addConnection('peer', conn);
+      let nested: Promise<void> | undefined;
+      manager.once('connection:removed', () => { nested = manager.stop(); });
+      const stopped = manager.stop();
+      expect(nested).toBe(stopped);
+      await stopped;
+      expect(close).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['disconnect', 'resolved', 'remove', 'stop', 'cancel'])(
+      'owns a delayed health close and reconnects only when requested (%s)',
+      async outcome => {
+        vi.useFakeTimers();
+        manager = new ConnectionManager(logger as any, {
+          maxMissedHeartbeats: 1, reconnect: { baseDelay: 1, jitterFactor: 0 },
+        });
+        manager.start();
+        const conn = new MockTransportConnection();
+        const gate = Promise.withResolvers<void>();
+        const close = vi.spyOn(conn, 'close').mockReturnValue(gate.promise);
+        const ping = vi.spyOn(conn, 'ping').mockRejectedValueOnce(new Error('offline'));
+        const factory = vi.fn().mockResolvedValue(new MockTransportConnection());
+        const reconnecting = vi.fn();
+        manager.on('connection:reconnecting', reconnecting);
+        const managed = manager.addConnection('peer', conn, factory)!;
+        let joined: Promise<void> | undefined;
+        try {
+          await manager.forceHealthCheck();
+          expect(managed.state).toBe(ManagedConnectionState.CLOSING);
+          await manager.forceHealthCheck();
+          expect(ping).toHaveBeenCalledTimes(1);
+          expect(manager.checkout('peer')).toBeNull();
+          expect(manager.acquireConnection('peer', conn)).toBeNull();
+          expect(manager.assignPeer(conn.id, 'other')).toBe(false);
+          if (outcome === 'remove') joined = manager.removeConnection(conn.id, 'manual');
+          if (outcome === 'stop') joined = manager.stop();
+          if (outcome === 'cancel') manager.cancelReconnect('peer');
+          if (outcome !== 'resolved') conn.emit('disconnect');
+          expect(close).toHaveBeenCalledTimes(1);
+        } finally { gate.resolve(); }
+        await joined;
+        await vi.advanceTimersByTimeAsync(0);
+        conn.emit('disconnect');
+        await vi.advanceTimersByTimeAsync(1);
+        const count = outcome === 'resolved' || outcome === 'disconnect' ? 1 : 0;
+        expect(reconnecting).toHaveBeenCalledTimes(count);
+        expect(factory).toHaveBeenCalledTimes(count);
+        expect(managed.state).toBe(ManagedConnectionState.CLOSED);
+        expect(conn.listenerCount('disconnect')).toBe(0);
+      },
+    );
+
+    it('keeps the original transport unavailable when its health close rejects without disconnect', async () => {
+      vi.useFakeTimers();
+      manager = new ConnectionManager(logger as any, { maxMissedHeartbeats: 1 });
+      manager.start();
+      const conn = new MockTransportConnection();
+      const factory = vi.fn();
+      vi.spyOn(conn, 'ping').mockRejectedValueOnce(new Error('offline'));
+      vi.spyOn(conn, 'close').mockRejectedValueOnce(new Error('close refused'));
+      const managed = manager.addConnection('peer', conn, factory)!;
+      await manager.forceHealthCheck();
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(manager.getConnection(conn.id)).toBe(managed);
+      expect(manager.checkout('peer')).toBeNull();
+      expect(factory).not.toHaveBeenCalled();
+      await manager.forceHealthCheck();
+      expect(managed.state).toBe(ManagedConnectionState.HEALTHY);
+    });
+
+    it('retires a stalled heartbeat timer and resolves its check on stop before reusing the ID', async () => {
+      vi.useFakeTimers();
+      const baseline = vi.getTimerCount();
+      manager = new ConnectionManager(logger as any, { maxMissedHeartbeats: 1 });
+      manager.start();
+      const first = new MockTransportConnection('same');
+      const ping = Promise.withResolvers<number>();
+      vi.spyOn(first, 'ping').mockReturnValue(ping.promise);
+      const unhealthy = vi.fn();
+      manager.on('connection:unhealthy', unhealthy);
+      manager.addConnection('peer', first);
+      const settled = vi.fn();
+      const pending = manager.forceHealthCheck().then(settled);
+      await manager.stop();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(baseline);
+      expect(settled).toHaveBeenCalledOnce();
+      manager.start();
+      const next = manager.addConnection('peer', new MockTransportConnection('same'))!;
+      ping.reject(new Error('late failure'));
+      await pending;
+      expect(unhealthy).not.toHaveBeenCalled();
+      expect(next.state).toBe(ManagedConnectionState.HEALTHY);
+      expect(manager.getStats().healthCheckSuccessRate).toBe(1);
+    });
+
     it('bounds failed attempts even when no connection was ever established', async () => {
       vi.useFakeTimers();
       manager = new ConnectionManager(logger as any, { reconnect: { baseDelay: 1, jitterFactor: 0, maxAttempts: 3 } }); manager.start();
@@ -190,6 +319,144 @@ describe('ConnectionManager', () => {
       await vi.advanceTimersByTimeAsync(1);
       expect(close).toHaveBeenCalledTimes(1);
       expect(manager.getStats().totalConnections).toBe(0);
+    });
+
+    it.each(['checked out', 'returned', 'reissued', 'leased'])(
+      'ignores a background ping timeout after the connection is %s',
+      async (use) => {
+        vi.useFakeTimers();
+        manager = new ConnectionManager(logger as any, { maxMissedHeartbeats: 1 });
+        manager.start();
+        const conn = new MockTransportConnection();
+        const ping = vi.spyOn(conn, 'ping').mockReturnValueOnce(new Promise<number>(() => {}));
+        const close = vi.spyOn(conn, 'close');
+        const unhealthy = vi.fn();
+        manager.on('connection:unhealthy', unhealthy);
+        const managed = manager.addConnection('peer', conn, vi.fn())!;
+        manager.checkout('peer');
+        manager.checkin(conn.id);
+
+        await vi.advanceTimersByTimeAsync(15_000);
+        expect(ping).toHaveBeenCalledTimes(1);
+        if (use === 'leased') {
+          expect(manager.acquireConnection('peer', conn)).toBe(managed);
+        } else {
+          expect(manager.checkout('peer')).toBe(managed);
+          if (use !== 'checked out') manager.checkin(conn.id);
+          if (use === 'reissued') expect(manager.checkout('peer')).toBe(managed);
+        }
+        await vi.advanceTimersByTimeAsync(5_000);
+
+        expect(close).not.toHaveBeenCalled();
+        expect(unhealthy).not.toHaveBeenCalled();
+        expect(managed.missedHeartbeats).toBe(0);
+        expect(managed.state).toBe(use === 'returned' ? ManagedConnectionState.IDLE : ManagedConnectionState.IN_USE);
+        expect(manager.getStats().healthCheckSuccessRate).toBe(1);
+      },
+    );
+
+    it.each(['while idle', 'after checkout'])('ignores a late ping success overtaken by a failed probe %s', async (use) => {
+      manager = new ConnectionManager(logger as any);
+      const conn = new MockTransportConnection();
+      let finish!: (rtt: number) => void;
+      vi.spyOn(conn, 'ping').mockReturnValueOnce(new Promise<number>((resolve) => { finish = resolve; }));
+      const managed = manager.addConnection('peer', conn)!;
+      const pending = manager.forceHealthCheck();
+      if (use === 'after checkout') {
+        expect(manager.checkout('peer')).toBe(managed);
+        manager.checkin(conn.id);
+      }
+      conn.setFailPing(true);
+      await manager.forceHealthCheck();
+      expect(managed.missedHeartbeats).toBe(1);
+      finish(1);
+      await pending;
+      expect(managed.missedHeartbeats).toBe(1);
+      expect(manager.getStats().healthCheckSuccessRate).toBe(0);
+    });
+
+    it.each(['success', 'failure'])('discards a ping %s after a newer transport error', async (result) => {
+      manager = new ConnectionManager(logger as any, { maxMissedHeartbeats: 1 });
+      const conn = new MockTransportConnection();
+      const close = vi.spyOn(conn, 'close');
+      const recovered = vi.fn();
+      manager.on('connection:recovered', recovered);
+      const managed = manager.addConnection('peer', conn, vi.fn())!;
+      conn.setFailPing(result === 'failure');
+      const pending = manager.forceHealthCheck();
+      conn.emit('error', new Error('transport failed'));
+      await pending;
+      expect(managed.state).toBe(ManagedConnectionState.UNHEALTHY);
+      expect(managed.missedHeartbeats).toBe(0);
+      expect(recovered).not.toHaveBeenCalled();
+      expect(close).not.toHaveBeenCalled();
+
+      conn.setFailPing(false);
+      await manager.forceHealthCheck();
+      expect(recovered).toHaveBeenCalledTimes(1);
+      expect(manager.getStats().healthCheckSuccessRate).toBe(1);
+    });
+
+    it('counts a successful ping once even when the recovery listener throws', async () => {
+      manager = new ConnectionManager(logger as any, { maxMissedHeartbeats: 1 });
+      const conn = new MockTransportConnection();
+      const close = vi.spyOn(conn, 'close');
+      const managed = manager.addConnection('peer', conn, vi.fn())!;
+      conn.emit('error', new Error('transport failed'));
+      const recovered = vi.fn(() => { throw new Error('observer failed'); });
+      manager.on('connection:recovered', recovered);
+      await manager.forceHealthCheck();
+      expect(recovered).toHaveBeenCalledTimes(1);
+      expect(managed.state).toBe(ManagedConnectionState.HEALTHY);
+      expect(managed.missedHeartbeats).toBe(0);
+      expect(manager.getStats().healthCheckSuccessRate).toBe(1);
+      expect(close).not.toHaveBeenCalled();
+    });
+
+    it('still replaces a failed transport when the unhealthy listener throws', async () => {
+      vi.useFakeTimers();
+      manager = new ConnectionManager(logger as any, {
+        maxMissedHeartbeats: 1, reconnect: { baseDelay: 1, jitterFactor: 0 },
+      });
+      manager.start();
+      const conn = new MockTransportConnection();
+      const replacement = new MockTransportConnection();
+      const factory = vi.fn().mockResolvedValue(replacement);
+      const unhealthy = vi.fn(() => { throw new Error('observer failed'); });
+      manager.on('connection:unhealthy', unhealthy);
+      manager.addConnection('peer', conn, factory);
+      conn.setFailPing(true);
+      await manager.forceHealthCheck();
+      expect(unhealthy).toHaveBeenCalledTimes(1);
+      expect(manager.getConnection(conn.id)).toBeUndefined();
+      expect(manager.getStats().healthCheckSuccessRate).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(factory).toHaveBeenCalledTimes(1);
+      expect(manager.getConnection(replacement.id)?.connection).toBe(replacement);
+    });
+
+    it.each(['borrowed', 'returned'])('retains a connection %s by an idle listener', async (use) => {
+      vi.useFakeTimers();
+      manager = new ConnectionManager(logger as any, { poolSize: 0, idleTimeout: 5, cleanupInterval: 10 });
+      manager.start();
+      const conn = new MockTransportConnection();
+      const close = vi.spyOn(conn, 'close');
+      const managed = manager.addConnection('peer', conn)!;
+      const borrow = vi.fn(() => {
+        const selected = manager.checkout('peer');
+        if (use === 'returned') manager.checkin(conn.id);
+        return selected;
+      });
+      manager.once('connection:idle', borrow);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(borrow).toHaveReturnedWith(managed);
+      expect(close).not.toHaveBeenCalled();
+      expect(manager.getConnection(conn.id)).toBe(managed);
+      expect(managed.state).toBe(use === 'returned' ? ManagedConnectionState.IDLE : ManagedConnectionState.IN_USE);
+      if (use === 'returned') {
+        await vi.advanceTimersByTimeAsync(10);
+        expect(close).toHaveBeenCalledTimes(1);
+      }
     });
 
     it('retains the configured idle spares and never reclaims leased RPC connections', async () => {

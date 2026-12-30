@@ -283,6 +283,8 @@ export class ConnectionManager extends EventEmitter {
    * rounds) now live in the shared {@link PeriodicProbe}.
    */
   private healthCheckProbe?: PeriodicProbe;
+  private readonly probes = new WeakMap<ManagedConnection, { cancel?: () => void }>();
+  private readonly closing = new Map<ManagedConnection, { done: Promise<void>; reconnect: boolean }>();
   private cleanupTimer?: NodeJS.Timeout;
   private reconnectTimers: Map<string, NodeJS.Timeout> = new Map();
   private reconnectAttempts = new Map<string, number>();
@@ -372,7 +374,10 @@ export class ConnectionManager extends EventEmitter {
    */
   stop(): Promise<void> {
     if (this.stopPromise) return this.stopPromise;
-    this.stopPromise = this.doStop().finally(() => { this.stopPromise = undefined; });
+    // A synchronous disconnect listener may call stop again during doStop.
+    const stopped = Promise.withResolvers<void>();
+    this.stopPromise = stopped.promise.finally(() => { this.stopPromise = undefined; });
+    stopped.resolve(this.doStop());
     return this.stopPromise;
   }
 
@@ -401,10 +406,10 @@ export class ConnectionManager extends EventEmitter {
     this.reconnectGenerations.clear();
     this.reconnectAttempts.clear();
 
-    // Close all connections gracefully
-    const closePromises: Promise<void>[] = [];
-    for (const [_id, managed] of this.connections) {
-      closePromises.push(this.closeConnection(managed, 'manager_shutdown'));
+    // A transport can emit disconnect and leave the pool before close resolves.
+    const closePromises = new Set(Array.from(this.closing.values(), close => close.done));
+    for (const managed of this.connections.values()) {
+      closePromises.add(this.closeConnection(managed, 'manager_shutdown'));
     }
 
     await Promise.allSettled(closePromises);
@@ -437,7 +442,8 @@ export class ConnectionManager extends EventEmitter {
     if (this.state === ConnectionManagerState.STOPPING) return null;
     // Duplicate transport IDs must never overwrite another live connection.
     const existing = this.connections.get(connection.id);
-    if (existing) return existing.connection === connection && existing.peerId === peerId ? existing : null;
+    if (existing) return existing.connection === connection && existing.peerId === peerId &&
+      existing.state !== ManagedConnectionState.CLOSING ? existing : null;
     // Check global limit
     if (this.connections.size >= this.config.maxTotalConnections) {
       this.logger.warn(
@@ -500,17 +506,17 @@ export class ConnectionManager extends EventEmitter {
    */
   acquireConnection(peerId: string, connection: ITransportConnection): ManagedConnection | null {
     const managed = this.addConnection(peerId, connection);
-    if (managed) {
-      managed.state = ManagedConnectionState.IN_USE;
-      managed.checkedOutBy = 'netron';
-    }
+    if (!managed || this.connections.get(managed.id) !== managed || managed.state === ManagedConnectionState.CLOSING) return null;
+    this.cancelProbe(managed);
+    managed.state = ManagedConnectionState.IN_USE;
+    managed.checkedOutBy = 'netron';
     return managed;
   }
 
   /** Bind an admitted socket to its handshake identity without releasing its slot. */
   assignPeer(connectionId: string, peerId: string): boolean {
     const managed = this.connections.get(connectionId);
-    if (!managed) return false;
+    if (!managed || managed.state === ManagedConnectionState.CLOSING) return false;
     if (managed.peerId === peerId) return true;
     const target = this.peerConnections.get(peerId);
     if ((target?.size ?? 0) >= this.config.maxConnectionsPerPeer) {
@@ -534,6 +540,7 @@ export class ConnectionManager extends EventEmitter {
    * @returns Managed connection or null if none available
    */
   checkout(peerId: string, checkoutId?: string): ManagedConnection | null {
+    if (this.state === ConnectionManagerState.STOPPING) return null;
     const peerConns = this.peerConnections.get(peerId);
     if (!peerConns || peerConns.size === 0) {
       return null;
@@ -546,6 +553,7 @@ export class ConnectionManager extends EventEmitter {
         managed &&
         (managed.state === ManagedConnectionState.HEALTHY || managed.state === ManagedConnectionState.IDLE)
       ) {
+        this.cancelProbe(managed);
         managed.state = ManagedConnectionState.IN_USE;
         managed.lastActivity = Date.now();
         managed.reuseCount++;
@@ -835,6 +843,9 @@ export class ConnectionManager extends EventEmitter {
    * Cancel pending reconnection for a peer
    */
   cancelReconnect(peerId: string): void {
+    for (const [managed, close] of this.closing) {
+      if (managed.peerId === peerId) close.reconnect = false;
+    }
     this.reconnectGenerations.delete(peerId);
     this.reconnectAttempts.delete(peerId);
     const timer = this.reconnectTimers.get(peerId);
@@ -861,9 +872,10 @@ export class ConnectionManager extends EventEmitter {
     // Track errors
     const onError = (error: Error) => {
       if (this.connections.get(managed.id) !== managed || managed.state === ManagedConnectionState.CLOSING) return;
-      this.logger.error({ connectionId: managed.id, error }, 'Connection error');
+      this.cancelProbe(managed);
       if (managed.state !== ManagedConnectionState.IN_USE) managed.state = ManagedConnectionState.UNHEALTHY;
-      this.emit('connection:unhealthy', managed);
+      this.logger.error({ connectionId: managed.id, error }, 'Connection error');
+      this.notifyHealth('connection:unhealthy', managed);
     };
 
     // Track data for metrics
@@ -895,14 +907,26 @@ export class ConnectionManager extends EventEmitter {
    */
   private handleConnectionDisconnect(managed: ManagedConnection, reason?: string): void {
     if (this.connections.get(managed.id) !== managed) return;
-    const intentional = managed.state === ManagedConnectionState.CLOSING;
+    const close = this.closing.get(managed);
     this.logger.info({ connectionId: managed.id, peerId: managed.peerId, reason }, 'Connection disconnected');
     this.forgetConnection(managed, reason ?? 'disconnected');
 
     // Self-heal: if the connection was registered with a factory and
     // reconnection is enabled, kick off the recovery loop now.
-    if (!intentional && managed.connectionFactory && this.config.reconnect.enabled) {
+    if ((!close || close.reconnect) && managed.connectionFactory && this.config.reconnect.enabled) {
       this.scheduleReconnect(managed.peerId, managed.connectionFactory);
+    }
+  }
+
+  // Keep synchronous listener exceptions outside ping accounting and self-healing.
+  private notifyHealth(
+    event: 'connection:unhealthy' | 'connection:recovered' | 'connection:idle',
+    managed: ManagedConnection,
+  ): void {
+    try {
+      this.emit(event, managed);
+    } catch (error) {
+      this.logger.warn({ connectionId: managed.id, event, error }, 'Connection listener failed');
     }
   }
 
@@ -929,27 +953,44 @@ export class ConnectionManager extends EventEmitter {
     await Promise.allSettled(healthCheckPromises);
   }
 
-  /**
-   * Check health of a single connection
-   */
+  private cancelProbe(managed: ManagedConnection): void {
+    const probe = this.probes.get(managed);
+    this.probes.delete(managed);
+    probe?.cancel?.();
+  }
+
+  /** Check health of a single connection. */
   private async checkConnectionHealth(managed: ManagedConnection, now: number): Promise<void> {
-    this.totalHealthChecks++;
+    // A checkout can start and finish during one ping. A forced health check
+    // can also overtake the timer. Only the newest idle probe may act.
+    this.cancelProbe(managed);
+    const deadline = Promise.withResolvers<undefined>();
+    const timer = setTimeout(() => deadline.reject(new Error('Heartbeat timeout')), this.config.heartbeatTimeout);
+    const probe: { cancel?: () => void } = {
+      cancel() { clearTimeout(timer); deadline.resolve(undefined); },
+    };
+    this.probes.set(managed, probe);
+    const current = () => this.connections.get(managed.id) === managed &&
+      this.probes.get(managed) === probe &&
+      managed.state !== ManagedConnectionState.IN_USE &&
+      managed.state !== ManagedConnectionState.CLOSING &&
+      managed.state !== ManagedConnectionState.CLOSED;
 
-    let heartbeatTimer: NodeJS.Timeout | null = null;
+    let result: { ok: true; rtt: number } | { ok: false; error: unknown };
     try {
-      // Perform ping with timeout (T#50: timer cleared on race-win).
-      const rtt = await Promise.race([
-        managed.connection.ping(),
-        new Promise<never>((_, reject) => {
-          heartbeatTimer = setTimeout(
-            () => reject(new Error('Heartbeat timeout')),
-            this.config.heartbeatTimeout,
-          );
-        }),
-      ]);
-      if (heartbeatTimer) { clearTimeout(heartbeatTimer); heartbeatTimer = null; }
-      if (this.connections.get(managed.id) !== managed) return;
+      const rtt = await Promise.race([managed.connection.ping(), deadline.promise]);
+      if (rtt === undefined) return;
+      result = { ok: true, rtt };
+    } catch (error) {
+      result = { ok: false, error };
+    } finally {
+      clearTimeout(timer);
+      delete probe.cancel;
+    }
 
+    if (!current()) return;
+    this.totalHealthChecks++;
+    if (result.ok) {
       // Successful heartbeat
       managed.lastHeartbeat = now;
       managed.missedHeartbeats = 0;
@@ -958,21 +999,20 @@ export class ConnectionManager extends EventEmitter {
       // Recover if was unhealthy
       if (managed.state === ManagedConnectionState.UNHEALTHY) {
         managed.state = ManagedConnectionState.HEALTHY;
-        this.emit('connection:recovered', managed);
-        this.logger.info({ connectionId: managed.id, rtt }, 'Connection recovered');
+        this.notifyHealth('connection:recovered', managed);
+        this.logger.info({ connectionId: managed.id, rtt: result.rtt }, 'Connection recovered');
       }
-    } catch (error) {
-      if (this.connections.get(managed.id) !== managed) return;
+    } else {
       // Failed heartbeat
       managed.missedHeartbeats++;
       this.logger.warn(
-        { connectionId: managed.id, missedHeartbeats: managed.missedHeartbeats, error },
+        { connectionId: managed.id, missedHeartbeats: managed.missedHeartbeats, error: result.error },
         'Heartbeat failed'
       );
 
-      if (managed.missedHeartbeats >= this.config.maxMissedHeartbeats) {
+      if (current() && managed.missedHeartbeats >= this.config.maxMissedHeartbeats) {
         managed.state = ManagedConnectionState.UNHEALTHY;
-        this.emit('connection:unhealthy', managed);
+        this.notifyHealth('connection:unhealthy', managed);
         this.logger.error(
           { connectionId: managed.id, missedHeartbeats: managed.missedHeartbeats },
           'Connection marked unhealthy'
@@ -983,17 +1023,15 @@ export class ConnectionManager extends EventEmitter {
         // tear down the dead connection so handleConnectionDisconnect
         // schedules a fresh reconnect — instead of leaving the peer
         // marooned in UNHEALTHY state forever.
-        if (managed.connectionFactory && this.config.reconnect.enabled) {
-          managed.connection.close().catch((closeErr) => {
+        if (managed.connectionFactory && this.config.reconnect.enabled && current()) {
+          this.closeConnection(managed, 'heartbeat_timeout', true).catch((closeErr) => {
             this.logger.debug(
               { connectionId: managed.id, error: closeErr },
-              'Error closing unhealthy connection — disconnect handler will recover'
+              'Error closing unhealthy connection'
             );
           });
         }
       }
-    } finally {
-      if (heartbeatTimer) clearTimeout(heartbeatTimer);
     }
   }
 
@@ -1002,7 +1040,7 @@ export class ConnectionManager extends EventEmitter {
    */
   private cleanupIdleConnections(): void {
     const now = Date.now();
-    const toRemove: string[] = [];
+    const toRemove: ManagedConnection[] = [];
     const remaining = new Map(Array.from(this.peerConnections, ([peer, connections]) => [peer, connections.size]));
 
     for (const [id, managed] of this.connections) {
@@ -1017,7 +1055,7 @@ export class ConnectionManager extends EventEmitter {
         // Keep at least poolSize connections per peer
         const count = remaining.get(managed.peerId) ?? 0;
         if (count > this.config.poolSize) {
-          toRemove.push(id);
+          toRemove.push(managed);
           remaining.set(managed.peerId, count - 1);
           this.logger.debug(
             { connectionId: id, peerId: managed.peerId, idleTime },
@@ -1027,44 +1065,67 @@ export class ConnectionManager extends EventEmitter {
       }
     }
 
-    // Remove idle connections
-    for (const id of toRemove) {
-      const managed = this.connections.get(id);
-      if (managed) {
-        this.emit('connection:idle', managed);
-        this.closeConnection(managed, 'idle_timeout').catch((err) => {
-          this.logger.error({ connectionId: id, err }, 'Error during idle cleanup');
-        });
-      }
+    // Idle listeners may synchronously check out, return or replace a candidate.
+    const stillIdle = (managed: ManagedConnection) => this.connections.get(managed.id) === managed &&
+      (managed.state === ManagedConnectionState.IDLE || managed.state === ManagedConnectionState.HEALTHY) &&
+      now - managed.lastActivity > this.config.idleTimeout &&
+      (this.peerConnections.get(managed.peerId)?.size ?? 0) > this.config.poolSize;
+    let removedCount = 0;
+    for (const managed of toRemove) {
+      if (!stillIdle(managed)) continue;
+      this.notifyHealth('connection:idle', managed);
+      if (!stillIdle(managed)) continue;
+      removedCount++;
+      this.closeConnection(managed, 'idle_timeout').catch((err) => {
+        this.logger.error({ connectionId: managed.id, err }, 'Error during idle cleanup');
+      });
     }
 
-    if (toRemove.length > 0) {
-      this.logger.info({ removedCount: toRemove.length }, 'Idle connections cleaned up');
+    if (removedCount > 0) {
+      this.logger.info({ removedCount }, 'Idle connections cleaned up');
     }
   }
 
-  /**
-   * Close a managed connection gracefully
-   */
-  private async closeConnection(managed: ManagedConnection, reason: string): Promise<void> {
-    if (managed.state === ManagedConnectionState.CLOSING || managed.state === ManagedConnectionState.CLOSED) {
-      return;
+  /** Publish ownership before close can synchronously emit disconnect. */
+  private closeConnection(managed: ManagedConnection, reason: string, reconnect = false): Promise<void> {
+    const pending = this.closing.get(managed);
+    if (pending) {
+      if (!reconnect) pending.reconnect = false;
+      return pending.done;
     }
+    if (this.connections.get(managed.id) !== managed) return Promise.resolve();
 
+    const completion = Promise.withResolvers<void>();
+    const done = completion.promise.finally(() => { this.closing.delete(managed); });
+    this.closing.set(managed, { done, reconnect });
     managed.state = ManagedConnectionState.CLOSING;
+    this.cancelProbe(managed);
+    completion.resolve(this.finishClose(managed, reason, reconnect));
+    return done;
+  }
 
+  private async finishClose(managed: ManagedConnection, reason: string, reconnect: boolean): Promise<void> {
     try {
-      await managed.connection.close(1000, reason);
+      if (reconnect) await managed.connection.close();
+      else await managed.connection.close(1000, reason);
     } catch (error) {
       this.logger.warn({ connectionId: managed.id, error }, 'Error closing connection');
-    } finally {
-      this.forgetConnection(managed, reason);
-      this.logger.debug({ connectionId: managed.id, reason }, 'Connection closed');
+      // A failed health-driven close without a disconnect is not proof that
+      // the transport is gone. Leave it unavailable until the next probe.
+      if (this.closing.get(managed)?.reconnect && this.connections.get(managed.id) === managed) {
+        managed.state = ManagedConnectionState.UNHEALTHY;
+        return;
+      }
     }
+    // A transport may resolve without emitting disconnect, or emit it later.
+    // The identity check makes both paths dispose and reconnect at most once.
+    this.handleConnectionDisconnect(managed, reason);
+    this.logger.debug({ connectionId: managed.id, reason }, 'Connection closed');
   }
 
   private forgetConnection(managed: ManagedConnection, reason: string): void {
     if (this.connections.get(managed.id) !== managed) return;
+    this.cancelProbe(managed);
     this.detachHandlers.get(managed.id)?.();
     this.detachHandlers.delete(managed.id);
     const metrics = this.readMetrics(managed);

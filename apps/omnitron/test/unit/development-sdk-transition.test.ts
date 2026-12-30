@@ -55,6 +55,7 @@ const prepare = () => prepareSdkTransition(inventory());
 function macVolume() {
   const disk = {
     dev: 91n, uuid: '1c77b342-735f-41c1-b1fb-797b20f4c682' as string | undefined,
+    sourceDevice: undefined as bigint | undefined,
     name: 'disk91s1', probes: 0, mismatch: false, invalid: false, disconnect: false,
   };
   vi.spyOn(os, 'platform').mockReturnValue('darwin');
@@ -64,7 +65,7 @@ function macVolume() {
       return { isBlockDevice: () => true, rdev: disk.dev, ino: 7n, ctimeNs: 1n };
     const value = await lstat(file, options);
     if (options?.bigint && value.isDirectory() && String(file).startsWith(temporary + '/'))
-      return Object.assign(value, { dev: disk.dev });
+      return Object.assign(value, { dev: file === source ? disk.sourceDevice ?? disk.dev : disk.dev });
     return value;
   }) as typeof lstat);
   vi.spyOn(childProcess, 'execFile').mockImplementation(((file: string, args: string[], _options: unknown,
@@ -137,8 +138,8 @@ it('keeps SDK receipts without a volume UUID strictly bound to the original devi
   expect((await sdkTransitionStatus(root, true))?.phase).toBe('prepared');
   disk.dev = 92n;
   disk.uuid = '1c77b342-735f-41c1-b1fb-797b20f4c682';
-  await expect(sdkTransitionStatus(root, true)).rejects.toThrow('workspace directory was replaced');
-  await expect(recoverSdkTransition(root)).rejects.toThrow('workspace directory was replaced');
+  await expect(sdkTransitionStatus(root, true)).rejects.toThrow('device changed without a recorded volume UUID');
+  await expect(recoverSdkTransition(root)).rejects.toThrow('device changed without a recorded volume UUID');
 });
 
 it('retains the recovery staging identity across an APFS remount after displacement', async () => {
@@ -246,6 +247,51 @@ async function servingRegistry() {
   return { name, snapshot, evidence, stopped, binding, payload, lock, receipt, previous, stage, admit,
     next: { ...start, applications, stop: stopped.stop } };
 }
+
+it('replaces a stopped consumer independently of a remounted legacy proof checkout and recovers its bytes', async () => {
+  const disk = macVolume();
+  const uuid = disk.uuid;
+  disk.uuid = undefined;
+  const { snapshot, stopped, binding, payload, lock, receipt, previous, admit } = await servingRegistry();
+  disk.sourceDevice = 99n;
+  disk.uuid = uuid;
+  expect(await sdkTransitionStatus(root)).not.toHaveProperty('receiptSha256');
+  expect((await sdkTransitionStatus(root, false, true))?.receiptSha256)
+    .toBe(createHash('sha256').update(previous).digest('hex'));
+  await expect(verifySdkInstallation(root, snapshot.serving.id)).rejects.toThrow('without a recorded volume UUID');
+  await fs.writeFile(lock, 'next');
+  const inputs = { ...snapshot, stopped, intent: binding.review, guards: binding.guards };
+  await expect(prepareSdkTransition({ ...inputs, source })).rejects.toThrow('independent checkout');
+  await fs.writeFile(payload, 'unowned');
+  await expect(prepareSdkTransition(inputs)).rejects.toThrow('differs from the confirmed outputs');
+  await fs.writeFile(payload, 'serving');
+  const selection = await prepareSdkTransition(inputs);
+  expect(await fs.readFile(receipt)).toEqual(previous);
+  expect(selection.proof.roots.map((item: { path: string }) => item.path)).toEqual([root, snapshot.source]);
+  expect(selection.proof.roots[1].identity.volumeUUID).toBe(uuid!.toUpperCase());
+  await expect(beginSdkTransition(selection, { stopped: { ...stopped, stop: 'prior-stop' }, admit }))
+    .rejects.toThrow('confirmed SDK stop');
+  expect(await fs.readFile(receipt)).toEqual(previous);
+  await beginSdkTransition(selection, { stopped, admit });
+  await fs.writeFile(payload, 'failed install');
+  await finishSdkTransition(selection, false);
+  disk.dev = 92n;
+  disk.name = 'disk92s2';
+  await recoverSdkTransition(root);
+  expect(await fs.readFile(payload, 'utf8')).toBe('serving');
+  expect(await fs.readFile(lock, 'utf8')).toBe('next');
+  expect((await sdkTransitionStatus(root, true))?.phase).toBe('restored');
+});
+
+it('rejects a changed consumer device even for an independent stopped registry replacement', async () => {
+  const disk = macVolume();
+  disk.uuid = undefined;
+  const { snapshot, stopped, binding, receipt, previous } = await servingRegistry();
+  disk.dev++;
+  await expect(prepareSdkTransition({ ...snapshot, stopped, intent: binding.review, guards: binding.guards }))
+    .rejects.toThrow('without a recorded volume UUID');
+  expect(await fs.readFile(receipt)).toEqual(previous);
+});
 
 it('discards an unissued registry snapshot when final admission detects a changed consumer', async () => {
   const { snapshot, previous, receipt, payload } = await servingRegistry();

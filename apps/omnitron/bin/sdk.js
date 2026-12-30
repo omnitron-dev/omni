@@ -932,7 +932,9 @@ async function verifyDistributionConsumer(base, configurations, running) {
     throw Error('The running consumer revision or lock changed during verification');
 }
 
-async function verifyRunningConsumers(root, source, preview = false) {
+async function verifyRunningConsumers(root, source, preview = false, retired) {
+  const protectedDirectories = retired ? [root, source, retired] : [root, source];
+  const overlaps = directory => protectedDirectories.some(target => inside(target, directory) || inside(directory, target));
   const { createDaemonClient, LONG_REQUEST_TIMEOUT } = await import('@omnitron-dev/omnitron/operations');
   const client = createDaemonClient(undefined, LONG_REQUEST_TIMEOUT);
   try {
@@ -950,7 +952,6 @@ async function verifyRunningConsumers(root, source, preview = false) {
       for (const directory of directories) {
         const physical = await fs.realpath(directory);
         const selected = await profileStatus(physical);
-        const overlaps = directory => [source, root].some(target => inside(target, directory) || inside(directory, target));
         if (overlaps(physical) || selected && (overlaps(await fs.realpath(selected.source)) || Object.values(selected.links).some(overlaps)))
           throw Error(`Stop ${project.name}/${running.map(item => item.name).join(', ')} before changing shared SDK outputs`);
         if (selected) await verifyLinks(physical, selected);
@@ -966,9 +967,9 @@ async function verifyRunningConsumers(root, source, preview = false) {
   } finally { await client.disconnect(); }
 }
 
-async function requireSourceStopped(root, source, stack) {
+async function requireSourceStopped(root, source, stack, retired) {
   await requireStopped(root, stack);
-  if (stack || await hasSdkOwnerSocket()) await verifyRunningConsumers(root, source);
+  if (stack || await hasSdkOwnerSocket()) await verifyRunningConsumers(root, source, false, retired);
 }
 
 async function recordedStores(directory) {
@@ -1127,15 +1128,28 @@ async function verifyDistributionCheckout(directory, revision) {
 // covered by the normal distribution review.
 async function registryPreparation(root, candidate, plan, after) {
   const { stack, start } = plan;
-  const transition = await sdkTransitionStatus(root);
+  const direct = start && !plan.snapshot;
+  const transition = await sdkTransitionStatus(root, false, direct);
   const record = stack ? await startAttempt(root, stack) : undefined;
   const serving = transition?.launch ? { id: transition.id, launch: transition.launch } : undefined;
+  if (direct && !serving) return;
   let stopped, owner;
   if (serving) {
     if (record?.attempt?.state !== 'confirmed' || !isDistributionAttempt(record.attempt))
       throw Error('A confirmed previous SDK launch is required for registry preparation');
     const launch = acknowledgedLaunch(root, stack, record.scope, record.attempt);
     assertDistributionReceipt(root, transition, record.attempt, launch);
+    if (direct) {
+      if (inside(transition.source, plan.before.directory) || inside(plan.before.directory, transition.source))
+        throw Error('Use an independent checkout of the currently installed registry distribution');
+      // Never open a writer in a retired checkout. Its device identity may no
+      // longer be provable. Leave unresolved source holds for their owner.
+      await sdkReuseWorkspaceIdentity(transition.source);
+      const hold = await fs.lstat(path.join(statePath(transition.source), 'pending-selection')).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (hold) throw Error('Resolve the previous SDK checkout hold before replacing its launch');
+    }
     const expected = record.attempt.distribution;
     if (expected.lock !== plan.before.lock || expected.framework !== plan.before.framework ||
         expected.imports !== plan.before.imports || !isDeepStrictEqual(expected.release, plan.before.release))
@@ -1170,6 +1184,7 @@ async function registryPreparation(root, candidate, plan, after) {
       owner = { project, scope: state.runtimeScope, applications, attempts: record.sha256 };
     } finally { await client.disconnect(); }
   }
+  if (direct) return { serving, stopped, retired: transition.source, predecessor: transition.receiptSha256 };
   const { stdout } = await exec('git', ['--no-replace-objects', 'rev-parse', '--verify', plan.after.revision + '^{tree}'], { cwd: candidate });
   const { framework, imports, pnpm, lock, release } = plan.after;
   const installation = await moduleConfiguration(candidate);
@@ -1184,6 +1199,10 @@ async function registryPreparation(root, candidate, plan, after) {
 async function registryInventory(root, change, signal) {
   const { source, preparation } = change;
   const inventory = await selectionInventory(root, source, undefined, signal, change);
+  // A direct replacement already has the next committed manifests and
+  // final stop. Seal all guards and the review in the first snapshot.
+  if (preparation.stopped && !change.plan.snapshot)
+    return { root, source, ...inventory, stopped: preparation.stopped, serving: preparation.serving, intent: change.digest };
   // Retained inputs and both immutable archive sets stay fixed. The live
   // manifests are replaced with the reviewed tree before the one-shot claim.
   const guards = inventory.guards.filter(file => !inside(root, file));
@@ -1263,7 +1282,6 @@ async function distributionChange(root, values, channel) {
     after: after.identity, installed: await installation(), abi: process.versions.modules };
   if (start) plan.start = await distributionLaunchPlan(root, stack);
   if (values.prepared) plan.snapshot = sha256(values.prepared);
-  const digest = sha256(JSON.stringify(plan));
   const verifyInputs = async () => {
     for (const side of [before, after]) {
       await side.verify();
@@ -1284,7 +1302,12 @@ async function distributionChange(root, values, channel) {
   };
   const snapshot = () => registryPreparation(root, candidate, plan, after);
   await verifyBefore();
-  const preparation = values.prepare || values.prepared ? await snapshot() : undefined;
+  // Keep a confirmed registry launch fenced until its independent rollback
+  // image is complete, even when the snapshot is made after the owner stop.
+  const direct = channel === 'registry' && oldRelease && plan.start;
+  const preparation = values.prepare || values.prepared || direct ? await snapshot() : undefined;
+  if (preparation?.predecessor) plan.predecessor = preparation.predecessor;
+  const digest = sha256(JSON.stringify(plan));
   if (values.prepare && preparation.serving)
     await verifySdkInstallation(root, preparation.serving.id);
   const admit = async () => {
@@ -1306,10 +1329,11 @@ async function distributionChange(root, values, channel) {
 
 async function changeSelection(root, source, stack, profile, signal, operation, prepared, archiveChange) {
   const sourceState = await prepareState(source);
+  const retired = archiveChange?.preparation?.retired;
   return exclusively(sourceState, async () => {
     await assertSourceAvailable(root);
     await assertSourceAvailable(source);
-    await requireSourceStopped(root, source, stack);
+    await requireSourceStopped(root, source, stack, retired);
     const retentionStarted = performance.now();
     let phaseStarted = retentionStarted, previousPhase = 'discovery';
     const evidence = archiveChange?.preparation ? await registryInventory(root, archiveChange, signal) : archiveChange
@@ -1343,7 +1367,7 @@ async function changeSelection(root, source, stack, profile, signal, operation, 
           if ((await preparationInputs(root, source, current, signal, stack)).intent !== evidence.intent)
             throw Error('SDK preparation inputs changed before selection');
         }
-        await requireSourceStopped(root, source, stack);
+        await requireSourceStopped(root, source, stack, retired);
         if (!archiveChange && evidence.stopped && !isDeepStrictEqual(await acceptedDistributionStop(root, stack, signal), evidence.stopped))
           throw Error('The accepted SDK stop changed during preparation');
         await archiveChange?.admit();

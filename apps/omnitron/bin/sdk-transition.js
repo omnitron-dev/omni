@@ -183,7 +183,11 @@ async function space(directory, bytes) {
 async function verifyRoots(proof, identify = directoryIdentities()) {
   for (const root of proof.roots) {
     await physical(root.path);
-    if (!same(await identify(root.path, root.identity), root.identity)) throw Error('SDK workspace directory was replaced: ' + root.path);
+    const current = await identify(root.path, root.identity);
+    if (same(current, root.identity)) continue;
+    if (root.identity?.device && current.device !== root.identity.device && current.inode === root.identity.inode)
+      throw Error('SDK workspace device changed without a recorded volume UUID. The old receipt cannot identify the volume: ' + root.path);
+    throw Error('SDK workspace directory was replaced: ' + root.path);
   }
 }
 async function verifyLocations(proof) {
@@ -234,11 +238,12 @@ async function readProof(journal) {
   return proof;
 }
 
-export async function sdkTransitionStatus(root, verify = false) {
+export async function sdkTransitionStatus(root, verify = false, includeDigest = false) {
   const selected = await load(root);
   if (selected && verify) await verifyGuards(selected.proof);
   if (selected?.journal.phase === 'superseded') await sdkAdoptionTransition(root);
   return selected && { id: selected.journal.id, phase: selected.journal.phase, source: selected.proof.source,
+    ...(includeDigest && { receiptSha256: hash(selected.raw) }),
     ...(selected.journal.launch && { launch: selected.journal.launch, review: selected.proof.preparation?.intent }),
     ...(selected.journal.phase === 'superseded' && { adoption: { review: selected.journal.adoption.review,
       launch: 'unconfirmed', history: selected.journal.adoption.history } }) };
@@ -570,6 +575,15 @@ async function retainEntry(entry, destination, previous, pool) {
 export async function prepareSdkTransition({ root, source, paths, guards, progress, detached = false, intent, signal, stopped, serving, validate }) {
   signal?.throwIfAborted();
   const previous = await predecessor(root, detached && intent && stopped, detached && intent && serving);
+  if (serving && stopped) {
+    // A stopped registry replacement retains only the confirmed consumer.
+    // The retired proof checkout is neither a source of bytes nor a write target.
+    const prior = previous.proof;
+    if (inside(prior.source, source) || inside(source, prior.source) ||
+        prior.entries.some(entry => !inside(root, entry.path)))
+      throw Error('Registry replacement requires an independent checkout and consumer-only outputs');
+    await verifyLocations({ roots: [prior.roots[0]], entries: prior.entries });
+  }
   const cache = await transitionCache(root, source);
   await sdkDirectory(cache); await owned(cache, true, false);
   await owned(path.dirname(state(root)), true, false);

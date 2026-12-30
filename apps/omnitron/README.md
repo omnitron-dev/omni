@@ -1785,6 +1785,32 @@ restore the previous dependencies with applications stopped. Git changes and
 database migrations remain separate. For uncertain launch results, inspect
 `sdk status` and `sdk reconcile --stack dev --check` before any further action.
 
+### Replacing a registry SDK after a proof volume was remounted
+
+New APFS receipts bind the volume UUID and directory inode. Older receipts
+bind the original device number and inode. A new device number with the same
+inode cannot prove the former volume's identity. Keep the old receipts and
+archives intact. Matching files alone cannot authorize reattestation or
+restoration through the old receipt.
+
+When only the former proof checkout has this problem, a confirmed registry
+consumer can move to a **different** verified distribution. Keep the retired
+checkout and its coordination directory available, without an outstanding
+selection. Use a separate clean `PREVIOUS` checkout of the currently installed
+distribution. Verify the current installation and both release directories,
+then obtain a new application-only stop with infrastructure preserved. Commit
+the tested next inputs in the registered project. Run both registry commands
+above from that project, omitting `--prepared "$TOKEN"` from each. Use the
+digest from this new check.
+
+This path retains the previous launch fence while it verifies the consumer
+and saves its rollback image after the stop. It never transfers the retired
+checkout's identity to the new proof. A different consumer directory, changed
+output, stale stop or conflicting selection prevents admission. Allow space
+for the full installed trees in the development cache. After a confirmed
+rollback, restore the matching Git inputs separately and check `sdk status`
+before reviewing a new start. Restoration alone does not confirm a launch.
+
 ## Pipelines pinned to releases
 
 A pipeline step with `kind: 'release'` binds a registered project, stack, application, immutable producer artifact and package-relative JavaScript entry. It uses the verified resident owner's Node, rather than storing an installation directory or generated shell command in the definition. A new owner installation can therefore preserve the pipeline's identity and history.

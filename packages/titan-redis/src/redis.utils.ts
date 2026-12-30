@@ -32,11 +32,9 @@ export function getClientNamespace(options: { namespace?: string } | undefined |
 }
 
 /**
- * Resilience-critical ioredis defaults. These ARE the ioredis defaults
- * already, but pin them explicitly so the contract is visible at the
- * call site — the rest of titan relies on these behaviors for self-
- * healing across reconnects, and a future ioredis version flipping a
- * default would silently break that contract.
+ * Titan's reconnect policy. Public option conversion can produce own
+ * properties with value undefined. Default only those fields so an
+ * explicit false, zero or null still reaches the driver.
  *
  *   - autoResubscribe: re-issue SUBSCRIBE/PSUBSCRIBE for every channel
  *     and pattern that was active before the disconnect. Without this,
@@ -52,23 +50,31 @@ export function getClientNamespace(options: { namespace?: string } | undefined |
  *   - showFriendlyErrorStack: keep the originating call site in error
  *     stacks (small per-error allocation cost, large debugging win).
  */
-const RESILIENCE_DEFAULTS = {
-  enableReadyCheck: true,
-  maxRetriesPerRequest: 3,
-  showFriendlyErrorStack: true,
-  autoResubscribe: true,
-  autoResendUnfulfilledCommands: true,
-} as const;
+function resilienceOptions(options: InternalRedisClientOptions, defaults?: InternalRedisClientOptions) {
+  const {
+    enableReadyCheck = defaults?.enableReadyCheck ?? true,
+    maxRetriesPerRequest = defaults?.maxRetriesPerRequest === undefined ? 3 : defaults.maxRetriesPerRequest,
+    showFriendlyErrorStack = defaults?.showFriendlyErrorStack ?? true,
+    autoResubscribe = defaults?.autoResubscribe ?? true,
+    autoResendUnfulfilledCommands = defaults?.autoResendUnfulfilledCommands ?? true,
+  } = options;
+  return { enableReadyCheck, maxRetriesPerRequest, showFriendlyErrorStack, autoResubscribe, autoResendUnfulfilledCommands };
+}
 
 export function createRedisClient(options: InternalRedisClientOptions = {}): InternalRedisClient {
   if (options.cluster) {
     if (!options.cluster.nodes || options.cluster.nodes.length === 0) {
       throw Errors.badRequest('Cluster configuration requires nodes');
     }
+    // Cluster routes commands through its node clients. Their Redis
+    // options live under redisOptions, separate from cluster settings.
+    const cluster = options.cluster.options;
+    const nodeOptions = cluster?.redisOptions ?? {};
     return new Cluster(options.cluster.nodes, {
-      ...RESILIENCE_DEFAULTS,
       ...options,
-      ...options.cluster.options,
+      ...cluster,
+      enableReadyCheck: cluster?.enableReadyCheck ?? options.enableReadyCheck ?? true,
+      redisOptions: { ...nodeOptions, ...resilienceOptions(nodeOptions, options) },
       lazyConnect: options.lazyConnect ?? true,
     });
   }
@@ -76,8 +82,8 @@ export function createRedisClient(options: InternalRedisClientOptions = {}): Int
   const redisOptions = {
     host: options.host || 'localhost',
     port: options.port || 6379,
-    ...RESILIENCE_DEFAULTS,
     ...options,
+    ...resilienceOptions(options),
     lazyConnect: options.lazyConnect ?? true,
   };
 

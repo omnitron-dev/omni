@@ -16,8 +16,52 @@
 
 import { describe, it, expect } from 'vitest';
 
-import { createRedisClient } from '../src/redis.utils.js';
+import { createRedisClient, isCluster } from '../src/redis.utils.js';
 import { toInternalClientOptions } from '../src/redis.types.js';
+
+describe('resilience defaults after public option conversion', () => {
+  it.each([undefined, 'redis://127.0.0.1:6399/7'])('preserves omitted settings for %s', (url) => {
+    const client = createRedisClient(toInternalClientOptions({ url, lazyConnect: true }));
+    try {
+      expect(client.options).toMatchObject({ maxRetriesPerRequest: 3, showFriendlyErrorStack: true });
+    } finally {
+      client.disconnect();
+    }
+  });
+
+  it.each([null, 0, 5])('keeps an explicit retry limit of %s and disabled options', (maxRetriesPerRequest) => {
+    const client = createRedisClient(toInternalClientOptions({
+      lazyConnect: true, maxRetriesPerRequest, autoResubscribe: false, showFriendlyErrorStack: false,
+    }));
+    try {
+      expect(client.options).toMatchObject({ maxRetriesPerRequest, autoResubscribe: false, showFriendlyErrorStack: false });
+    } finally {
+      client.disconnect();
+    }
+  });
+
+  it('applies the same policy to cluster connections and respects overrides on individual nodes', () => {
+    const options = toInternalClientOptions({
+      lazyConnect: true, autoResubscribe: false, cluster: { nodes: [{ host: '127.0.0.1', port: 6399 }] },
+    });
+    const client = createRedisClient(options);
+    try {
+      if (!isCluster(client)) throw new Error('Expected a cluster');
+      expect(client.options.redisOptions).toMatchObject({ maxRetriesPerRequest: 3, autoResubscribe: false });
+    } finally {
+      client.disconnect();
+    }
+    const override = createRedisClient({
+      ...options, cluster: { nodes: options.cluster!.nodes, options: { redisOptions: { maxRetriesPerRequest: null } } },
+    });
+    try {
+      if (!isCluster(override)) throw new Error('Expected a cluster');
+      expect(override.options.redisOptions).toMatchObject({ maxRetriesPerRequest: null, autoResubscribe: false });
+    } finally {
+      override.disconnect();
+    }
+  });
+});
 
 describe('connection string', () => {
   it('decides host, port and database', async () => {

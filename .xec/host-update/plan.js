@@ -161,6 +161,10 @@ export async function qualificationSample(root, values, release, call) {
   return { context: transition(baseline, release), baseline, nodeId: host.nodeId, host, owner, pair };
 }
 
+// A deployment can use its in-memory preflight once to draft a passive
+// plan. JSON, a resumed command and the independent check cannot reuse it.
+const drafts = new WeakMap();
+
 // Verify the full qualification *before* creating a stage. The later live
 // plan still binds the exact stage, all previews and the receiver inventory.
 export async function directInputs(p, { root, run, signal }) {
@@ -178,13 +182,19 @@ export async function directInputs(p, { root, run, signal }) {
   const publication = await publishedPlatform(root, version, { managedRegistry, run });
   if (candidate.commit !== publication.commit) throw Error('Unexpected direct release');
   const context = transition(baseline, candidate);
-  await verifyQualification(root, run, { ...context, publication, observeOnly: true, signal },
+  const qualification = await verifyQualification(root, run, { ...context, publication, observeOnly: true, signal },
     baseline, candidate, to, handoffIntent, true);
   for (const [directory, build] of [[from, baseline], [to, candidate]]) {
     await qualify(directory, build, { commit: build.commit, previous: build.previous, node: context.node },
       { id: build.runId, attempt: build.attempt });
   }
-  return [baseline, candidate];
+  const builds = [baseline, candidate];
+  if (uuid(p.nodeId) && uuid(p.requestId)) {
+    const inputs = { root, version, node: p.nodeId, rollout: p.requestId, managedRegistry, handoffIntent,
+      baselineFile: file, target: runtime, baseline, candidate };
+    drafts.set(builds, { inputs: structuredClone(inputs), publication, qualification });
+  }
+  return builds;
 }
 
 export async function hostPlan(version, values, options = {}) {
@@ -225,6 +235,15 @@ export async function hostPlan(version, values, options = {}) {
       (await fs.realpath(target)) !== target) throw Error('Use the retained NATIVE.json and physical runtime returned by xec update qualify');
   const receiverDir = path.dirname(baselineFile), targetDir = path.dirname(target);
   const baseline = await native(receiverDir), candidate = await native(targetDir);
+  let draft;
+  if (options.preflightBuilds !== undefined) {
+    draft = drafts.get(options.preflightBuilds);
+    drafts.delete(options.preflightBuilds);
+    if (!draft || !direct || !values.save || check || !isDeepStrictEqual(draft.inputs, {
+      root, version, node, rollout, managedRegistry: values.managedRegistry, handoffIntent,
+      baselineFile, target, baseline, candidate,
+    })) throw Error('Deployment preflight differs from the current native inputs or request');
+  }
   const ownerDir = chained && path.dirname(path.resolve(root, ownerFile));
   const ownerBaseline = chained && await native(ownerDir);
   const operatorBuilds = direct ? { state: 'requires-direct-rehearsal', target: candidate.commit }
@@ -319,7 +338,7 @@ export async function hostPlan(version, values, options = {}) {
     throw Error('Supply three runtime previews for every running stack before saving the mixed review');
   if (chained && (values.save || check) && !pair.projects && host.apps.some(app => app.origin.state === 'unreported'))
     throw Error('Every unreported application needs a whole-stack project review');
-  const publication = await publishedPlatform(root, version, { managedRegistry: values.managedRegistry, run });
+  const publication = draft?.publication ?? await publishedPlatform(root, version, { managedRegistry: values.managedRegistry, run });
   if (candidate.commit !== publication.commit) throw Error('Staged runtime differs from the published release');
   let prior;
   if (chained) {
@@ -342,11 +361,11 @@ export async function hostPlan(version, values, options = {}) {
       ownerBaseline, baseline, receiverDir);
     prior = { ownerBaseline, backendPublication, backendQualification };
   }
-  const qualification = await verifyQualification(root, run,
+  const qualification = draft?.qualification ?? await verifyQualification(root, run,
     { ...context, publication, observeOnly: true, signal }, baseline, candidate, targetDir, handoffIntent, direct);
-  // Rehash each archive and extracted tree exactly once, including the build
-  // shared by the two CI transitions. Avoid concurrent disk reads.
-  const builds = [[receiverDir, baseline], [targetDir, candidate]];
+  // Only the passive draft consumes preflight. The delivery check always
+  // rehashes the archives and trees, bracketed by live observations.
+  const builds = draft ? [] : [[receiverDir, baseline], [targetDir, candidate]];
   if (chained) builds.unshift([ownerDir, ownerBaseline]);
   for (const [directory, build] of builds) {
     signal?.throwIfAborted();

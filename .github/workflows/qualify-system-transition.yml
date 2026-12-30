@@ -187,7 +187,20 @@ jobs:
           fi
       - name: Recheck native trees and the transition result
         if: matrix.exercise == 'systemd'
-        run: pnpm exec xec run .xec/qualify-system-transition.mjs verify
+        run: |
+          set -euo pipefail
+          pnpm exec xec run .xec/qualify-system-transition.mjs verify
+          if [[ "$CHECK_DELIVERY" == true ]]; then
+            # Deploy reuses this descriptor and the pinned Xec helper. Check the
+            # published representation against the exact inputs exercised above.
+            proof="$RUNNER_TEMP/receiver-proof.json"
+            jq -ecj '.descriptor' "$proof" | cmp - "$RUNNER_TEMP/receiver-input/receiver.json"
+            jq -e --arg commit "$GITHUB_SHA" --arg review "$RECEIVER_REVIEW" \
+              --arg verifier "$(sha256sum "$RUNNER_TEMP/receiver-input/verify-tree" | cut -d' ' -f1)" \
+              --slurpfile system "$RUNNER_TEMP/system-transition-proof.json" '
+              .review == $review and .descriptor.verifier.sha256 == $verifier and
+              .descriptor.entry.commit == $commit and .descriptor.entry.artifact == $system[0].operatorDigest' "$proof"
+          fi
       - name: Verify the independent operator on the receiver chain
         if: inputs.receiver_operator
         run: |

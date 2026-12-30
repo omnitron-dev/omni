@@ -7,7 +7,7 @@ import { shellEscape } from '../shared/shell-escape.js';
 import { stageFenceRecipient } from './legacy-stage-fence.js';
 import { recordDelivery, sha } from './fleet-delivery-inputs.js';
 import { loadReceiver, type ReceiverRequest } from './fleet-receiver-inputs.js';
-import { bootstrapReceiver } from './receiver-bootstrap.js';
+import { bootstrapReceiver, type ReceiverStep } from './receiver-bootstrap.js';
 import type { DeployTarget, RemoteDeployer } from './remote-deployer.service.js';
 
 type Input = Awaited<ReturnType<typeof loadReceiver>>;
@@ -82,12 +82,15 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
   if (b.previous) await deployer.admitMaintenanceRuntime(target, b.previous.artifact);
   await confirm();
   await authority.audit(q, 'requested');
+  let step: ReceiverStep | 'installation record' | 'node lease' | 'final confirmation' = 'installation record';
   try {
     const install = { ...q, operation: 'install' as const };
     if (q.operation === 'inspect') checkAttempt(dir, install, !!b.previous);
+    step = 'node lease';
     await confirm();
     await deployer.underLease(target, 'passive receiver ' + b.inboxId, async () => {
       await bootstrapReceiver(q.operation, b.inboxId, descriptor, {
+        step: name => { step = name; },
         run: async args => {
           await confirm();
           const reply = await deployer.readReceiverOutput(target, args.map(shellEscape).join(' '), 300_000);
@@ -111,6 +114,7 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
           await confirm();
         },
       }, input.previous);
+      step = 'final confirmation';
       await confirm();
       verifyPrevious(input);
       if (q.operation !== 'review') verifyInstallation(dir, install, result, true);
@@ -120,7 +124,8 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
     return result;
   } catch {
     await authority.audit(q, 'unconfirmed');
-    throw Error(q.operation === 'install' ? 'Installation unconfirmed. Inspect the original ID. Do not repeat install.'
-      : 'No verified passive receiver observation');
+    const failure = q.operation === 'install' ? 'Installation unconfirmed. Inspect the original ID. Do not repeat install.'
+      : 'No verified passive receiver observation.';
+    throw Error(`${failure} Failed at ${step}.`);
   }
 }

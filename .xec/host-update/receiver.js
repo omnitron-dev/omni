@@ -75,8 +75,8 @@ export async function projectCatalogModes(root, signal) {
   await visit(root, 0);
 }
 
-export async function prepareReceiver(home, values) {
-  const { readerArtifact, receiverArtifact, catalogReview, catalogEntry, linuxFs, output } = values;
+export async function openReceiverCatalog(home, values) {
+  const { readerArtifact, receiverArtifact, catalogReview, catalogEntry, output } = values;
   const signal = getExecutionSignal();
   if (!digest(readerArtifact) || !digest(receiverArtifact) || readerArtifact === receiverArtifact ||
       !path.isAbsolute(home) || await fs.realpath(home) !== home ||
@@ -99,8 +99,6 @@ export async function prepareReceiver(home, values) {
   // Import only the separately verified local SDK. Never run the Linux candidate.
   const local = name => import(pathToFileURL(path.join(reader, 'packages/0/dist', name)).href);
   const { resolveKernelBuild } = await local('services/kernel-catalog.js');
-  const { sha256File } = await local('release/portable-archive.js');
-  const { extractFrozenArchive } = await local('release/frozen-installation.js');
   async function resolve() {
     signal?.throwIfAborted();
     const found = await resolveKernelBuild(entry.commit, entry, home);
@@ -109,20 +107,10 @@ export async function prepareReceiver(home, values) {
     return found.archive;
   }
 
-  return withTreeVerifier(linuxFs, entry.arch, async ({ work, describe, verifier, binary }) => {
-    const archive = path.join(work, 'runtime.tgz');
-    await fs.copyFile(await resolve(), archive, fs.constants.COPYFILE_EXCL);
-    if (await sha256File(archive) !== entry.archive || (await fs.stat(archive)).size !== entry.bytes)
-      throw Error('Private snapshot differs from the reviewed catalog');
-    const root = path.join(work, 'runtime');
-    await fs.mkdir(root, { mode: 0o700 });
-    await extractFrozenArchive(archive, root);
-    await projectCatalogModes(root, signal);
-    const inventory = await describeReceiver(root, entry, describe, signal);
-    await resolve();
+  async function save(verifier, binary, { manifestSha256, tree }) {
     await inspected.assertUnchanged();
     const descriptor = { schema: 1, kind: 'receiver-inventory', activationAuthorized: false,
-      readerArtifact, catalogReview, entry, verifier, ...inventory };
+      readerArtifact, catalogReview, entry, verifier, manifestSha256, tree };
     const bytes = Buffer.from(JSON.stringify(descriptor));
     signal?.throwIfAborted();
     await fs.mkdir(output, { mode: 0o700 });
@@ -135,5 +123,26 @@ export async function prepareReceiver(home, values) {
       await fs.rm(output, { recursive: true, force: true });
       throw error;
     }
+  }
+  return { entry, signal, local, resolve, save };
+}
+
+// The CI delivery job produces the inventory once, before publishing its proof.
+export async function buildReceiverInventory(home, values) {
+  const { entry, signal, local, resolve, save } = await openReceiverCatalog(home, values);
+  const { sha256File } = await local('release/portable-archive.js');
+  const { extractFrozenArchive } = await local('release/frozen-installation.js');
+  return withTreeVerifier(values.linuxFs, entry.arch, async ({ work, describe, verifier, binary }) => {
+    const archive = path.join(work, 'runtime.tgz');
+    await fs.copyFile(await resolve(), archive, fs.constants.COPYFILE_EXCL);
+    if (await sha256File(archive) !== entry.archive || (await fs.stat(archive)).size !== entry.bytes)
+      throw Error('Private snapshot differs from the reviewed catalog');
+    const root = path.join(work, 'runtime');
+    await fs.mkdir(root, { mode: 0o700 });
+    await extractFrozenArchive(archive, root);
+    await projectCatalogModes(root, signal);
+    const inventory = await describeReceiver(root, entry, describe, signal);
+    await resolve();
+    return save(verifier, binary, inventory);
   }, signal);
 }

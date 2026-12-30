@@ -59,7 +59,8 @@ async function receiverRequest(root, p) {
 }
 
 async function preflight(p, s) {
-  const [a, c] = await directInputs(p, s);
+  const builds = await directInputs(p, s);
+  const [a, c] = builds;
   await verifyOperator(p.operatorDirectory, p.operatorReview, [a, c]);
   const sample = await certifiedHost(async budget => ({
     status: await s.call(['remote', 'status', p.nodeId, '--health'], budget()), node: p.nodeId, previous: a.commit,
@@ -74,10 +75,10 @@ async function preflight(p, s) {
     return host;
   }, undefined, s.signal, { wait: s.wait,
     onStall: () => s.progress('Waiting for the serving daemon to confirm healthy event-loop reports') });
-  return { a, c, sample };
+  return { a, c, sample, builds };
 }
 
-async function preview(p, operator, directory, services) {
+async function preview(p, operator, directory, services, preflightBuilds) {
   const stackReview = [];
   let revision;
   for (const key of p.stacks) {
@@ -99,7 +100,7 @@ async function preview(p, operator, directory, services) {
     projectReview: p.projects.map(x => x.report), projectArchive: p.projects.map(x => x.archive),
     projectAcceptance: p.projects.map(x => x.acceptance), projectPins: p.projects };
   const plan = services.plan ?? hostPlan;
-  const saved = await plan(p.version, { ...input, save: true }, services);
+  const saved = await plan(p.version, { ...input, save: true }, { ...services, preflightBuilds });
   const checked = await plan(p.version, { ...input, check: saved.digest, operatorDirectory: p.operatorDirectory,
     operatorReview: p.operatorReview }, services);
   if (checked.mode !== 'rechecked' || !digest(checked.digest) || !digest(checked.delivery?.sha256) ||
@@ -258,7 +259,7 @@ export async function deploy(file, { dryRun }, services) {
       }
     };
     if (log?.plan?.verified) return activate();
-    const { a, c, sample } = await (services.preflight ?? preflight)(p, observations);
+    const { a, c, sample, builds } = await (services.preflight ?? preflight)(p, observations);
     const receiver = p.receiverInstall && await receiverRequest(root, p);
     if (log?.receiverConflict) throw Error('Conflicting receiver installation receipt requires reconciliation');
     if (receiver && !log?.receiverRequested)
@@ -367,7 +368,7 @@ export async function deploy(file, { dryRun }, services) {
     verifyStage(await inspect(fleet('status', requestId, '--wait'), 1_800_000), requestId, sample, a, c);
     await deliver('operator');
     if (!log.review) {
-      const review = await preview(p, log.operator, directory, observations);
+      const review = await preview(p, log.operator, directory, observations, builds);
       await record({ review, phase: 'rechecked' });
     }
     await deliver('plan');

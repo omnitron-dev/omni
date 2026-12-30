@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { runtimeArtifactDigest } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
-import { checkCatalogEntry, describeReceiver, prepareReceiver, projectCatalogModes } from './receiver.js';
+import { checkCatalogEntry, describeReceiver, buildReceiverInventory, projectCatalogModes } from './receiver.js';
 import { checkedTree, readInput, sha256, verifyTreeReply, withTreeVerifier } from './tree-verifier.js';
 import pin from './linux-fs.json' with { type: 'json' };
 
@@ -61,8 +61,8 @@ test('candidate cannot be its own reader or supply a catalog in another slot', a
   await fs.writeFile(catalogEntry, receipt);
   const values = { catalogEntry, catalogReview: sha256(receipt), readerArtifact: entry.artifact,
     receiverArtifact: entry.artifact, output: path.join(home, 'output') };
-  await assert.rejects(prepareReceiver(home, values), /separate trusted/);
-  await assert.rejects(prepareReceiver(home, { ...values, readerArtifact: entry.archive }), /outside/);
+  await assert.rejects(buildReceiverInventory(home, values), /separate trusted/);
+  await assert.rejects(buildReceiverInventory(home, { ...values, readerArtifact: entry.archive }), /outside/);
   assert.deepEqual(await fs.readdir(home), ['build.json']);
 });
 

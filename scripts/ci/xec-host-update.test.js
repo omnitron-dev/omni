@@ -904,6 +904,48 @@ test('direct stages reject mixed handoffs, partial stack evidence, resource drif
   await assert.rejects(check(), /running generations/);
 });
 
+test('deploy reuses preflight only for one draft, then rechecks publication and native bytes before delivery', async t => {
+  const { root, run, status, stage, baseline, candidate, inputs } = await directFixture(t, true);
+  const app = status.apps[0];
+  app.release = { state: 'confirmed', launchId: app.generation, releaseId: 'r', artifactSha256: '1'.repeat(64),
+    manifestSha256: '2'.repeat(64), treeSha256: '3'.repeat(64) };
+  const p = { version, baseline: path.join(baseline.dir, 'NATIVE.json'), runtime: path.join(candidate.dir, 'runtime'),
+    targetCommit: candidate.commit, nodeId: status.nodeId, requestId: stage.id };
+  const plan = { ...p, direct: true, scope: 'system', node: p.nodeId, rollout: p.requestId,
+    stack: ['sample/prod'], stackReview: inputs };
+  const calls = [];
+  const services = { root, run: (cwd, tool, args, options) => {
+    calls.push(tool);
+    return run(cwd, tool, args, options);
+  } };
+  const preflightBuilds = await directInputs(p, services);
+  const draft = builds => hostPlan(version, { ...plan, save: true }, { ...services, preflightBuilds: builds });
+  calls.length = 0;
+  const saved = await draft(preflightBuilds);
+  assert.ok(calls.length > 0 && calls.every(tool => tool === 'omnitron'));
+  assert.equal(saved.plan.activationAuthorized, false);
+  await assert.rejects(draft(preflightBuilds), /preflight/);
+  await assert.rejects(draft(structuredClone(preflightBuilds)), /preflight/);
+  const check = () => hostPlan(version, { ...plan, check: saved.digest }, services);
+  assert.equal((await check()).mode, 'rechecked');
+  assert.ok(calls.includes('npm') && calls.includes('gh'));
+  const fresh = await directInputs(p, services);
+  await assert.rejects(hostPlan(version, { ...plan, check: saved.digest },
+    { ...services, preflightBuilds: fresh }), /preflight/);
+  const another = await directInputs(p, services);
+  await assert.rejects(hostPlan(version, { ...plan, save: true, managedRegistry: true },
+    { ...services, preflightBuilds: another }), /preflight/);
+  const stale = await directInputs(p, services);
+  const file = path.join(candidate.dir, 'NATIVE.json');
+  await write(file, { ...stale[1], attempt: 2 });
+  await assert.rejects(draft(stale), /preflight/);
+  await write(file, stale[1]);
+  await fs.appendFile(path.join(p.runtime, 'packages/0/dist/BUILD.json'), ' ');
+  await assert.rejects(check(), /runtime tree digest differs/);
+  await fs.appendFile(path.join(baseline.dir, 'runtime.tgz'), '?');
+  await assert.rejects(check(), /archive checksum differs/);
+});
+
 test('direct qualification and the delivered plan cover the same two builds and current stack generations', async t => {
   const { root, run, status, stage, baseline, candidate, reports, inputs, receipts } = await directFixture(t, true);
   const p = { version, baseline: path.join(baseline.dir, 'NATIVE.json'),

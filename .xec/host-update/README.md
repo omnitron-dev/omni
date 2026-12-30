@@ -362,13 +362,21 @@ Use those published bytes, including when building on another architecture.
 pnpm exec xec host-receiver "$CONTROLLER_HOME" \
   --reader-artifact "$READER_SHA256" --receiver-artifact "$RECEIVER_SHA256" \
   --catalog-entry "$CATALOG_BUILD_JSON" --catalog-review "$RECEIPT_SHA256" \
+  --operator-directory "$RECEIVER_DIR" --operator-review "$RECEIVER_OPERATOR_REVIEW" \
+  --qualification "$PROOF" --qualification-sha256 "$PROOF_SHA256" \
   --linux-fs "$RELEASED_LINUX_FS_TGZ" --output "$NEW_PRIVATE_DIRECTORY"
 ```
 
-This command works offline. It checks the local SDK, resolves and rechecks
-the exact kernel catalog entry, and unpacks a private copy. It verifies the
-native digest and the original manifest around the Xec inventory. The output
-contains a non-executable `verify-tree` and a compact `receiver.json`. Review
+The delivery workflow builds the Linux tree inventory once in CI and binds it
+to the native archive and system transition in `receiver-proof.json`. The
+offline command checks the local SDK, verifies both proofs with the installed
+reader and hashes the compressed catalog archive. It keeps the qualified tree,
+manifest and verifier intact and substitutes only the local reader identity.
+Missing or inconsistent evidence stops delivery. The controller skips runtime
+extraction and traversal. Reuse the output for every recipient of the same
+build on this controller. Each recipient still checks its installed tree.
+
+The output contains a non-executable `verify-tree` and a compact `receiver.json`. Review
 the SHA-256 of that file independently. It binds the reader, catalog, helper,
 target architecture, manifest and tree. The result alone grants no right to
 install or select a receiver.
@@ -427,6 +435,6 @@ and separately checks the native protocol. The final observation must show
 an unselected maintenance installation with no activation. This does not
 approve a backend handoff or a maintenance window.
 
-To test both packaged helpers locally,
+For development tests of both packaged helpers and the CI inventory import,
 set `XEC_LINUX_FS_ARCHIVE` to the absolute package path when running
-`node --test .xec/host-update/receiver.test.mjs`.
+`node --test .xec/host-update/receiver.test.mjs .xec/host-update/qualified-receiver.test.mjs`.

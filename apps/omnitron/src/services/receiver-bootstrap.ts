@@ -3,7 +3,13 @@ import type { loadReceiver } from './fleet-receiver-inputs.js';
 
 type Inventory = Awaited<ReturnType<typeof loadReceiver>>['descriptor'];
 type Operation = 'review' | 'install' | 'inspect';
+// Fixed labels only. Never forward command output, paths or exception text to Fleet.
+export type ReceiverStep = 'host platform' | 'administrator directory' | 'previous directories'
+  | 'previous release' | 'maintenance directory or staging slot' | 'release slot' | 'available space'
+  | 'staging' | 'verifier transfer' | 'archive transfer' | 'archive extraction' | 'source tree'
+  | 'source runtime' | 'passive install' | 'installed directories' | 'installed tree' | 'installed runtime';
 interface IO {
+  step?(name: ReceiverStep): void;
   run(args: string[]): Promise<{ stdout: string; stderr: string; code: number }>;
   begin(): void;
   authorizeExtension?(): void;
@@ -50,9 +56,11 @@ export async function bootstrapReceiver(operation: Operation, id: string, d: Inv
   const stat = (file: string, expected: string) =>
     expect('0:0:' + expected + '\n', '/usr/bin/stat', '-c', '%u:%g:%a:%F', '--', file);
   const physical = (dir: string) => expect(dir + '\n', '/usr/bin/realpath', '-e', '--', dir);
-  const privateDirectory = async (dir: string) => {
-    await physical(dir);
-    await stat(dir, '700:directory');
+  const privateDirectories = async (...dirs: string[]) => {
+    // GNU realpath and stat return one line for each operand, in order. Check
+    // the entire reply before executing anything below these directories.
+    await expect(dirs.join('\n') + '\n', '/usr/bin/realpath', '-e', '--', ...dirs);
+    await expect('0:0:700:directory\n'.repeat(dirs.length), '/usr/bin/stat', '-c', '%u:%g:%a:%F', '--', ...dirs);
   };
   const digest = (file: string, expected: string) =>
     expect(expected + '  ' + file + '\n', '/usr/bin/sha256sum', '--', file);
@@ -86,40 +94,55 @@ export async function bootstrapReceiver(operation: Operation, id: string, d: Inv
     // Recheck its original verifier and tree before executing even its read-only CLI.
     const priorStage = '/root/.omnitron-receiver-' + previous.inboxId;
     const prior = releases + '/' + previous.descriptor.entry.artifact;
-    for (const dir of [priorStage, home, home + '/runtime', releases]) await privateDirectory(dir);
+    io.step?.('previous directories');
+    await privateDirectories(priorStage, home, home + '/runtime', releases);
+    io.step?.('previous release');
     await verify(prior, previous.descriptor, priorStage + '/verify-tree');
     await protocol(prior, previous.descriptor.entry);
     await passive(prior);
   };
-  const vacant = () => silent('/usr/bin/find', releases, '-maxdepth', '1', '-name', entry.artifact, '-print');
+  const vacant = () => {
+    io.step?.('release slot');
+    return silent('/usr/bin/find', releases, '-maxdepth', '1', '-name', entry.artifact, '-print');
+  };
 
+  io.step?.('host platform');
   await expect('Linux x86_64\n', '/usr/bin/uname', '-sm');
-  await privateDirectory('/root');
+  io.step?.('administrator directory');
+  await privateDirectories('/root');
   await checkPrevious();
   if (operation !== 'inspect') {
-    for (const file of previous ? [stage] : [home, stage])
-      await silent('/usr/bin/find', '/root', '-maxdepth', '1', '-name', file.slice(6), '-print');
+    io.step?.('maintenance directory or staging slot');
+    await silent('/usr/bin/find', '/root', '-maxdepth', '1', '(',
+      ...(previous ? [] : ['-name', home.slice(6), '-o']), '-name', stage.slice(6), ')', '-print');
     if (previous) await vacant();
+    io.step?.('available space');
     const space = await run('/usr/bin/df', '-B1', '--output=avail', '/root');
     const remaining = Number(space.trim().split('\n')[1]);
     if (!Number.isSafeInteger(remaining) || remaining < entry.bytes + 2 * tree.bytes + 1024 ** 3)
       throw Error('Insufficient storage for an independent receiver');
     if (operation === 'review') return;
+    io.step?.('staging');
     io.begin();
     await silent('/usr/bin/mkdir', '-m', '0700', '--', stage);
-    await privateDirectory(stage);
+    await privateDirectories(stage);
+    io.step?.('verifier transfer');
     await io.upload('binary', helper);
     await stat(helper, '600:regular file');
     await digest(helper, verifier.sha256);
     await silent('/usr/bin/chmod', '0500', '--', helper);
+    io.step?.('archive transfer');
     await io.upload('archive', archive);
     await stat(archive, '600:regular file');
     await digest(archive, entry.archive);
+    io.step?.('archive extraction');
     await silent('/usr/bin/mkdir', '-m', '0755', '--', source);
     await silent('/usr/bin/tar', '--no-same-owner', '-xzpf', archive, '-C', source);
+    io.step?.('source tree');
     await verify(source);
     if (!previous) await silent('/usr/bin/mkdir', '-m', '0700', '--', home);
-    await privateDirectory(home);
+    await privateDirectories(home);
+    io.step?.('source runtime');
     await protocol(source);
     await verify(source);
     if (previous) {
@@ -129,6 +152,7 @@ export async function bootstrapReceiver(operation: Operation, id: string, d: Inv
       await vacant();
       io.authorizeExtension!();
     }
+    io.step?.('passive install');
     const result = await cli(source, 'backend', 'install', source);
     if (result.id !== entry.artifact || result.directory !== installed || result.selected !== false)
       throw Error('No matching passive installation receipt');
@@ -136,9 +160,11 @@ export async function bootstrapReceiver(operation: Operation, id: string, d: Inv
 
   // Inspection must work after loss of the install reply. Never unpack,
   // chmod, select, or invoke the original installer during reconciliation.
-  await privateDirectory(stage);
-  await privateDirectory(home);
+  io.step?.('installed directories');
+  await privateDirectories(stage, home);
+  io.step?.('installed tree');
   await verify(installed);
+  io.step?.('installed runtime');
   await protocol(installed);
   await passive(installed);
   if (operation === 'install') await checkPrevious();

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { verifyRuntimeArtifact } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
-import { prepareReceiver, checkCatalogEntry } from './receiver.js';
+import { buildReceiverInventory, checkCatalogEntry } from './receiver.js';
 import { checkedTree, readInput, sha256 } from './tree-verifier.js';
 import release from './linux-fs.json' with { type: 'json' };
 import transitionBuilds from './system-transition-builds.json' with { type: 'json' };
@@ -75,7 +75,7 @@ export async function stageInventory(temp, source, revision, artifact, readerDir
   if (entry.artifact !== artifact || entry.commit !== revision) throw Error('Unexpected receiver catalog import');
   const catalogEntry = path.join(slot(home, revision, reader), 'build.json');
   const catalogReview = sha256(await readInput(catalogEntry, 4096));
-  const result = await prepareReceiver(home, { catalogEntry, catalogReview, readerArtifact: reader.runtime,
+  const result = await buildReceiverInventory(home, { catalogEntry, catalogReview, readerArtifact: reader.runtime,
     receiverArtifact: artifact, linuxFs, output });
   await readInventory(temp, revision, artifact, result.review, delivery);
 }

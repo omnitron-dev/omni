@@ -56,9 +56,10 @@ function fixture(registrationId: string = randomUUID(), build = 'a') {
     const inventory = old ? prior.descriptor : descriptor;
     switch (cmd) {
       case '/usr/bin/uname': return 'Linux x86_64\n';
-      case '/usr/bin/realpath': return last + '\n';
-      case '/usr/bin/stat': return '0:0:' + (last.endsWith('.tgz') ? '600:regular file'
-        : last.endsWith('verify-tree') ? (old || executable ? '500' : '600') + ':regular file' : '700:directory') + '\n';
+      case '/usr/bin/realpath': return args.slice(args.indexOf('--') + 1).join('\n') + '\n';
+      case '/usr/bin/stat': return args.slice(args.indexOf('--') + 1).map(file =>
+        '0:0:' + (file.endsWith('.tgz') ? '600:regular file'
+          : file.endsWith('verify-tree') ? (old || executable ? '500' : '600') + ':regular file' : '700:directory') + '\n').join('');
       case '/usr/bin/df': return 'Avail\n9876543210\n';
       case '/usr/bin/find': case '/usr/bin/mkdir': case '/usr/bin/tar': return '';
       case '/usr/bin/chmod': executable = true; return '';
@@ -145,6 +146,32 @@ it.each(['wrong architecture', 'existing store', 'no space', 'helper', 'archive'
     if (['existing store', 'wrong architecture', 'no space'].includes(fault)) expect(f.uploads).toEqual([]);
   });
 
+it('checks both vacant names in a single find without changing the installation', async () => {
+  const f = fixture();
+  await f.send('review');
+  const list = f.steps.filter(command => command.includes("'/usr/bin/find'"));
+  expect(list).toHaveLength(1);
+  expect(list[0]).toContain(`'(' '-name' '.omnitron-maintenance' '-o' '-name' '.omnitron-receiver-${f.b.inboxId}' ')' '-print'`);
+  expect(f.uploads).toEqual([]);
+});
+
+it.each(['truncated', 'reordered', 'wrong mode', 'transport'])('rejects %s directory observations and reports the stage only', async fault => {
+  const f = await extension();
+  f.alter.mockImplementation((cmd, out) => {
+    if (!cmd.includes('/runtime/releases')) return out;
+    if (cmd.includes('/realpath')) {
+      if (fault === 'truncated') return out.split('\n').slice(0, 3).join('\n') + '\n';
+      if (fault === 'reordered') return out.trimEnd().split('\n').reverse().join('\n') + '\n';
+      if (fault === 'transport') throw Error('private endpoint details');
+    }
+    if (fault === 'wrong mode' && cmd.includes('/stat')) return out.replace('700', '770');
+    return out;
+  });
+  await expect(f.send('review')).rejects.toThrow(/^No verified passive receiver observation\. Failed at previous directories\.$/);
+  expect(f.uploads).toEqual([]);
+  expect(f.steps.some(command => command.includes('/verify-tree'))).toBe(false);
+});
+
 it('keeps the original intent after a lost reply and reconciles by inspection only', async () => {
   const f = fixture();
   const { review } = await f.send('review');
@@ -174,6 +201,7 @@ it('adds a distinct passive release, preserving both the earlier tree and its im
   const receipt = path.join(f.previous.dir, 'verified.json');
   const before = fs.readFileSync(receipt);
   const approved = await f.send('review');
+  expect(f.steps.filter(s => s.includes("'/usr/bin/stat'") && s.includes('/runtime/releases') && !s.includes('verify-tree'))).toHaveLength(1);
   expect(approved.previousArtifact).toBe(f.pin.artifact);
   expect(f.uploads).toEqual([]);
   expect(() => checkReceiverReply(f.input, { ...approved, previousArtifact: sha('other') })).toThrow();

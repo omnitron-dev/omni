@@ -106,12 +106,13 @@ test('deploy binds a separate handoff intent across preflight, save, recheck and
   const ctx = await setup(t);
   const handoffIntent = randomUUID();
   const { preflight, plan } = ctx.services;
-  const seen = [];
+  const seen = [], builds = [];
   ctx.services.preflight = async (p, services) => {
     seen.push(['preflight', p.handoffIntent]);
-    return preflight(p, services);
+    return { ...await preflight(p, services), builds };
   };
   ctx.services.plan = async (version, opts, services) => {
+    assert.equal(services.preflightBuilds, opts.check ? undefined : builds);
     seen.push([opts.check ? 'check' : 'save', opts.handoffIntent]);
     const result = await plan(version, opts, services);
     result.plan.qualification = { intent: handoffIntent, verifiedJob: 71 };

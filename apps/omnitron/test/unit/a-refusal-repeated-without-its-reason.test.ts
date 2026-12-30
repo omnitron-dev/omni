@@ -117,6 +117,36 @@ async function metricReceiver() {
 describe('metric transaction timing', () => {
   afterEach(() => { vi.restoreAllMocks(); });
 
+  it('applies raw observations to their defined families and binds authenticated node labels', async () => {
+    const { db, service } = await metricReceiver();
+    try {
+      const registry = new MetricsRegistry([1, 5]);
+      registry.define({ name: 'duration', type: 'histogram', help: 'Seconds' });
+      registry.define({ name: 'calls', type: 'counter', help: 'Calls' });
+      service.setMetricsRegistry(registry);
+      const observations = [['duration', 2], ['duration', 4], ['calls', 2], ['calls', 3], ['cpu_percent', 42]] as const;
+      const entries: SyncBatch['entries'] = observations.map(([name, value], index) => ({
+        id: String(index), category: 'metrics', createdAt: '2026-09-14T00:00:00Z',
+        payload: { name, value, app: 'payments', labels: { node: 'spoofed', region: 'eu' } },
+      }));
+      const batch = { nodeId: 'edge-7', batchId: 'observations', entries,
+        checksum: createHash('sha256').update(JSON.stringify(entries)).digest('hex') };
+      const ids = entries.map(entry => entry.id);
+      expect(await service.receiveBatch(batch)).toMatchObject({ committedIds: ids, failedIds: [] });
+      // A successful replay must not increment counters or histograms a second time.
+      expect(await service.receiveBatch(batch)).toMatchObject({ duplicateIds: ids, failedIds: [] });
+      const labels = 'app="payments",node="edge-7",region="eu"';
+      const scrape = registry.toPrometheusText();
+      expect(scrape).toContain(`duration_bucket{${labels},le="1"} 0`);
+      expect(scrape).toContain(`duration_bucket{${labels},le="5"} 2`);
+      expect(scrape).toContain(`duration_sum{${labels}} 6`);
+      expect(scrape).toContain(`duration_count{${labels}} 2`);
+      expect(scrape).toContain(`calls{${labels}} 5`);
+      expect(scrape).toContain(`cpu_percent{${labels}} 42`);
+      expect(scrape).not.toContain('spoofed');
+    } finally { await db.destroy(); }
+  });
+
   it('waits for the commit reply and excludes pool acquisition from a fresh page', async () => {
     const { db, database, service, beforeCommit, record } = await metricReceiver();
     let release!: () => void;

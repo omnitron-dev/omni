@@ -18,7 +18,6 @@
  * to get wrong.
  */
 
-import { MetricsRegistry } from '@omnitron-dev/titan-metrics';
 import { afterEach, describe, it, expect, beforeEach } from 'vitest';
 
 import { LogCollectorService } from '../../src/services/log-collector.service.js';
@@ -93,29 +92,6 @@ const silentLogger: any = {
 };
 
 describe('committed remote metric exposition', () => {
-  it('applies raw observations to their defined families and binds authenticated node labels', () => {
-    const registry = new MetricsRegistry([1, 5]);
-    registry.define({ name: 'duration', type: 'histogram', help: 'Seconds' });
-    registry.define({ name: 'calls', type: 'counter', help: 'Calls' });
-    const svc = new SyncService({} as never, silentLogger, 'master-1', 'master', undefined as never);
-    svc.setMetricsRegistry(registry);
-    const ingest = (svc as unknown as { recordMetrics(nodeId: string, entries: unknown[]): void });
-    const observations = [['duration', 2], ['duration', 4], ['calls', 2], ['calls', 3], ['cpu_percent', 42]] as const;
-    ingest.recordMetrics('edge-7', observations.map(([name, value], index) => ({
-      id: String(index), category: 'metrics', createdAt: '2026-09-14T00:00:00Z',
-      payload: { name, value, app: 'payments', labels: { node: 'spoofed', region: 'eu' } },
-    })));
-    const labels = 'app="payments",node="edge-7",region="eu"';
-    const scrape = registry.toPrometheusText();
-    expect(scrape).toContain(`duration_bucket{${labels},le="1"} 0`);
-    expect(scrape).toContain(`duration_bucket{${labels},le="5"} 2`);
-    expect(scrape).toContain(`duration_sum{${labels}} 6`);
-    expect(scrape).toContain(`duration_count{${labels}} 2`);
-    expect(scrape).toContain(`calls{${labels}} 5`);
-    expect(scrape).toContain(`cpu_percent{${labels}} 42`);
-    expect(scrape).not.toContain('spoofed');
-  });
-
   it('refuses a batch that does not say which node it came from', async () => {
     const svc = new SyncService({} as never, silentLogger, 'master-1', 'master', undefined as never);
     for (const nodeId of ['', '   ', undefined as unknown as string]) {

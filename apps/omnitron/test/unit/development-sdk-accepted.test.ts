@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -500,6 +500,10 @@ it.each(['epoch', 'child', 'definition'] as const)('requires a distinct review a
 const ports = vi.hoisted(() => ({
   service: vi.fn(), client: vi.fn(), status: vi.fn(), files: vi.fn(), runtimeFiles: vi.fn(), archive: vi.fn(),
 }));
+vi.mock('node:child_process', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return { ...actual, spawn: vi.fn(actual.spawn) };
+});
 vi.mock('@omnitron-dev/omnitron/operations', () => ({
   createDaemonClient: ports.client, assertExecutionCapabilities: vi.fn(), LONG_REQUEST_TIMEOUT: 120_000,
 }));
@@ -608,9 +612,18 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
     const pending = structuredClone(status);
     pending.execution.recovery.status = 'pending';
     observe.mockResolvedValueOnce(status).mockResolvedValueOnce(pending);
+    vi.mocked(spawn).mockClear();
     await sdk.sdkCommand([...args, '--check']);
     const preview = JSON.parse(String(log.mock.calls.at(-1)![0]));
     expect(preview).toMatchObject({ state: 'reviewed', revision, confirmed: names });
+    // Count actual child launches. Each settings pair checks its own pin,
+    // including the final read after verifying the installed files.
+    const calls = vi.mocked(spawn).mock.calls.filter(([program]) => program === 'pnpm').map(([, argv]) => argv);
+    expect(calls.filter(args => args?.includes('--version'))).toHaveLength(8);
+    expect(calls.filter(args => args?.includes('list'))).toHaveLength(4);
+    for (const setting of ['nodeLinker', 'virtualStoreDir'])
+      expect(calls.filter(args => args?.includes(setting))).toHaveLength(2);
+    expect(calls).toHaveLength(18);
     expect(ports.files).toHaveBeenCalledTimes(1);
     expect(ports.runtimeFiles).toHaveBeenCalledTimes(1);
     const proofs = async () => (await fs.readdir(state(checkout))).filter(name => name.startsWith('registry-review-'));
@@ -771,6 +784,13 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
     }
     expect(start).not.toHaveBeenCalled();
     expect(stop).not.toHaveBeenCalled();
+    // The next inspection of the same workspace must observe a changed pin.
+    vi.stubEnv('OMNITRON_SDK_INSPECTION_PNPM', '');
+    await json(path.join(checkout, 'package.json'), { ...manifest, packageManager: 'pnpm@0.0.1' });
+    vi.mocked(spawn).mockClear();
+    await expect(sdk.inspectSdk(checkout)).rejects.toThrow('exact project package-manager pin');
+    expect(vi.mocked(spawn).mock.calls.filter(([program]) => program === 'pnpm'))
+      .toEqual([['pnpm', expect.arrayContaining(['--version']), expect.anything()]]);
   } finally {
     log.mockRestore();
     vi.unstubAllEnvs();

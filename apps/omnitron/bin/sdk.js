@@ -210,9 +210,18 @@ async function inspectionPnpmVersion(root, signal) {
   // Recovery and reuse bind the writer's actual pnpm for both workspaces.
   return (await inspectionPnpm(root, signal, false)).version;
 }
-async function readOnlyPnpm(root, args, signal, capture = true) {
+async function inspectionCommands(root, signal) {
   const { program } = await inspectionPnpm(root, signal);
-  return command(program, [...inspectionPnpmOptions, ...args], root, capture, signal);
+  return (args, capture = true) => command(program, [...inspectionPnpmOptions, ...args], root, capture, signal);
+}
+async function readOnlyPnpm(root, args, signal, capture = true) {
+  const run = await inspectionCommands(root, signal);
+  return run(args, capture);
+}
+async function readPnpmSettings(root, keys, signal) {
+  // Only simultaneous reads of the same workspace share a pin check.
+  const run = await inspectionCommands(root, signal);
+  return Promise.all(keys.map(async key => JSON.parse(await run(['--config.lockfile=false', 'config', 'get', key, '--json']))));
 }
 
 async function inventory(root) {
@@ -238,9 +247,7 @@ function frameworkDependencies(manifest, development = false) {
       !manifest.optionalDependencies?.[name] && !(development && manifest.devDependencies?.[name]))).sort();
 }
 async function moduleConfiguration(root) {
-  const settings = await Promise.all(['nodeLinker', 'virtualStoreDir'].map(async key => JSON.parse(await readOnlyPnpm(
-    root, ['--config.lockfile=false', 'config', 'get', key, '--json']
-  ))));
+  const settings = await readPnpmSettings(root, ['nodeLinker', 'virtualStoreDir']);
   return { nodeLinker: settings[0] ?? 'isolated', virtualStoreDir: path.resolve(root, settings[1] ?? 'node_modules/.pnpm') };
 }
 async function consumerInputs(root, consumers) {
@@ -411,7 +418,7 @@ async function committedSdkFile(root, head, file) {
     { cwd: root, maxBuffer: 64 * 1024 * 1024 })).stdout;
 }
 
-async function distributionChannel(root, distribution) {
+async function distributionChannel(root, graph) {
   const working = (await readJson(path.join(root, 'package.json'))).omnitron?.release?.frameworkInput;
   const head = await checkoutRevision(root);
   let policy;
@@ -419,7 +426,7 @@ async function distributionChannel(root, distribution) {
     policy = JSON.parse(await committedSdkFile(root, head, 'package.json')).omnitron?.release?.frameworkInput;
   if (policy !== undefined && policy !== working) throw Error('The working SDK distribution policy differs from the committed project');
   if (working !== undefined && working !== 'registry' && working !== 'vendored') throw Error('Unsupported omnitron.release.frameworkInput');
-  const fileKey = Object.keys(applicationDocument(distribution)?.packages ?? {}).find(key => key.startsWith(scope) && key.includes('@file:'));
+  const fileKey = Object.keys(graph?.packages ?? {}).find(key => key.startsWith(scope) && key.includes('@file:'));
   return { mode: policy ?? working ?? (typeof head === 'string' && fileKey ? 'vendored' : 'registry'), head, fileKey };
 }
 
@@ -428,7 +435,7 @@ async function distributionBaseline(root, distribution, consumers, required, cha
   const graph = applicationDocument(distribution);
   if (!graph) throw Error('The distribution lock contains package-manager metadata only; restore the application lock before selecting its SDK distribution.');
   const { importers = {}, packages = {}, snapshots = {} } = graph;
-  const { mode, head, fileKey } = channel ?? await distributionChannel(root, distribution);
+  const { mode, head, fileKey } = channel ?? await distributionChannel(root, graph);
   if (required && required !== mode) throw Error(`This project uses the ${mode} SDK distribution. Use sdk ${mode} to restore it.`);
   if (mode === 'vendored' && (typeof head !== 'string' || !fileKey || await committedSdkFile(root, head, 'pnpm-lock.yaml') !== distribution))
     throw Error('Vendored SDK installation requires a committed file: lockfile matching the working tree');
@@ -740,8 +747,7 @@ async function sourceHasPnpmHooks(source, signal) {
       if (error.code === 'ENOENT') return null; throw error;
     })) return true;
   }
-  const configured = await Promise.all(['pnpmfile', 'globalPnpmfile', 'configDependencies'].map(async key =>
-    JSON.parse(await readOnlyPnpm(source, ['--config.lockfile=false', 'config', 'get', key, '--json'], signal))));
+  const configured = await readPnpmSettings(source, ['pnpmfile', 'globalPnpmfile', 'configDependencies'], signal);
   return configured.some(value => value && (typeof value !== 'object' || Object.keys(value).length > 0));
 }
 
@@ -3518,7 +3524,7 @@ export async function sdkCommand(argv) {
       if (rebindReason(previous, selected, desired)) {
         let baseline;
         if (!previous && !interrupted) {
-          const channel = await distributionChannel(root, distribution);
+          const channel = await distributionChannel(root, applicationDocument(distribution));
           if (channel.mode === 'vendored') {
             const consumers = await inventory(root);
             baseline = await distributionBaseline(root, distribution, consumers, 'vendored', channel);

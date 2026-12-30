@@ -447,8 +447,9 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
         } catch (error) {
           if (error instanceof RuntimeObservationConflict || error instanceof RuntimeObservationPending ||
               error instanceof RuntimeObservationUnconfirmed) throw error;
-          const reason = options.operation === 'reconcile' ? observationFailure(stage) : 'Unconfirmed system pair observation';
-          throw new RuntimeObservationUnconfirmed(reason, error);
+          // Persist the bounded stage even if the worker exits before it can
+          // reply. No RPC text or host inventory belongs in the receipt.
+          throw new RuntimeObservationUnconfirmed(observationFailure(stage), error);
         }
       };
       const observe = inspectOnly ? withRuntimeObservation : observeRuntimeUntil;

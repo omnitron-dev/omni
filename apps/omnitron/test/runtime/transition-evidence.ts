@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fleetTransitionTiming } from '../../src/shared/fleet-transition-timing.js';
+import { observationFailure, pairObservationStages } from '../../src/shared/system-pair-observation.js';
 import type { IStackInfo } from '../../src/shared/dto/project.js';
 import type { RuntimeUpdateReceipt, SystemPairProject } from '../../src/shared/dto/runtime-update.js';
 import { HostRecoveryPending, inventory } from '../../../../.xec/host-update/inventory.js';
@@ -37,6 +38,7 @@ const reasons = new Map([
   ['A reviewed application failed on startup', 'application'],
   ['Replacement generations remained unhealthy for at least 30 seconds', 'sustained-refusal'],
   ['Unconfirmed system pair observation', 'observation'],
+  ...pairObservationStages.map((stage): [string, string] => [observationFailure(stage), 'observation-' + stage]),
 ]);
 
 const applicationWaits = new Map([

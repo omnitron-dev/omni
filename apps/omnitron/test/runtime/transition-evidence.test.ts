@@ -96,6 +96,9 @@ it('identifies known pre-stop observations without echoing unknown reasons', () 
   expect(summarize(timeout + 'custom-private — private').original).toBe('other');
   expect(summarize('System backup admission did not return a confirmed reply').original).toBe('admission-unconfirmed');
   expect(summarize('The system pair or its inventory changed').original).toBe('identity-changed');
+  expect(summarize('Unconfirmed system pair observation [working-start]').original).toBe('observation-working-start');
+  expect(summarize('Unconfirmed system pair observation [private]').original).toBe('other');
+  expect(summarize('Unconfirmed system pair observation [control] private').original).toBe('other');
   expect(summarize('Execution mutations have not settled private')).toEqual({ phase: 'aborted',
     entered: ['draining', 'aborted'], original: 'other', recovery: null, restoreAttempted: false, retirementRecorded: false });
 });

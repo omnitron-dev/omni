@@ -115,9 +115,36 @@ export async function observePairCompilers(home: string, artifact: string, owner
     const hash = createHash('sha256');
     for await (const bytes of fd.createReadStream({ autoClose: false })) hash.update(bytes);
     await seal.assertUnchanged();
+    let observed = extraChildren(ownerPid, workers);
+    // A metrics query can spawn a helper while the seal is being checked.
+    // Wait only for additions to disappear. Never replace the proved PID set.
+    if (!isDeepStrictEqual(observed, pids)) {
+      const deadline = performance.now() + 1500;
+      const original = [{ pid: ownerPid, life: owner }, ...children,
+        ...known.map(pid => ({ pid, life: readProcessLifetime(pid) }))];
+      const unchanged = () => original.every(({ pid, life }) => {
+        const current = readProcessLifetime(pid);
+        return life.state === 'alive' && current.state === 'alive' && current.identity === life.identity;
+      });
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const members = new Set(observed);
+        if (members.size <= pids.length || !pids.every(pid => members.has(pid)) ||
+            !unchanged() || performance.now() >= deadline)
+          throw Error('System pair compiler changed during observation');
+        await delay(50);
+        observed = extraChildren(ownerPid, workers);
+        if (!unchanged() || performance.now() >= deadline)
+          throw Error('System pair compiler changed during observation');
+        if (isDeepStrictEqual(observed, pids)) break;
+      }
+      if (!isDeepStrictEqual(observed, pids)) throw Error('System pair compiler changed during observation');
+      await seal.assertUnchanged();
+      observed = extraChildren(ownerPid, workers);
+      if (!unchanged()) throw Error('System pair compiler changed during observation');
+    }
     const parent = readProcessLifetime(ownerPid);
     if (parent.state !== 'alive' || parent.identity !== owner.identity ||
-        !isDeepStrictEqual(extraChildren(ownerPid, workers), pids))
+        !isDeepStrictEqual(observed, pids))
       throw Error('System pair compiler changed during observation');
     const sha256 = hash.digest('hex');
     return children.map(({ pid, life }) => {

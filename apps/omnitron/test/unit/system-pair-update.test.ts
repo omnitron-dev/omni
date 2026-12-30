@@ -444,6 +444,24 @@ it.each(['before', 'after', 'crashed'])('restores both stacks on confirmed failu
   expect(host.trace.at(-1)).toBe('start previous a/b');
 });
 
+it('retains only the failed observation stage when confirming a direct return and never repeats the return', async () => {
+  const host = directSystem();
+  const { digest } = await host.prepare();
+  await host.execute('apply', digest);
+  live.pair.mockImplementation(async () => {
+    if (host.trace.at(-1) === 'start previous a/a') throw Error('private fixture value');
+    return structuredClone(host.live);
+  });
+  await expect(host.execute('recover', digest)).rejects.toThrow(/Unconfirmed system pair observation \[processes\]/);
+  const failed = await host.receipt();
+  expect(failed).toMatchObject({ phase: 'recovery-required', restoreAttempted: true,
+    recoveryError: 'Unconfirmed system pair observation [processes]' });
+  expect(JSON.stringify(failed)).not.toContain('private fixture value');
+  live.pair.mockImplementation(async () => structuredClone(host.live));
+  await expect(host.execute('recover', digest)).resolves.toMatchObject({ phase: 'rolled-back' });
+  expect(host.trace).toEqual(['stop incumbent', 'start target c/c', 'stop target', 'start previous a/a']);
+});
+
 it('reconciles a lost native start acknowledgement without issuing another start or stop', async () => {
   const host = system();
   const { digest } = await host.prepare();

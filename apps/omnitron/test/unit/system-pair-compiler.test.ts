@@ -10,6 +10,11 @@ import type { RuntimeUpdateStatusObservation } from '../../src/shared/dto/runtim
 import { observePairCompilers } from '../../src/daemon/system-pair-compiler.js';
 
 vi.mock('@omnitron-dev/common/process-identity', () => ({ readProcessLifetime: vi.fn() }));
+const pause = vi.hoisted(() => vi.fn<(ms: number) => Promise<void>>());
+vi.mock('node:timers/promises', async original => ({
+  ...await original<typeof import('node:timers/promises')>(),
+  setTimeout: pause,
+}));
 
 const owner = 81, worker = 82, pid = 83;
 const born = (n: number) => '01234567-1234-4567-89ab-abcdef012345:' + n;
@@ -20,6 +25,7 @@ let home: string;
 let onArguments: (() => void) | undefined;
 
 beforeEach(() => {
+  pause.mockReset().mockResolvedValue(undefined);
   Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
   home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pair-compiler-')));
   vi.mocked(readProcessLifetime).mockReset().mockImplementation(n => ({ state: 'alive', identity: born(n) }));
@@ -121,6 +127,68 @@ it('rechecks ambiguous membership before proving the remaining child', async () 
   write(children, pid + ' ');
   await expect(result).resolves.toMatchObject([{ pid, lifetime: born(pid) }]);
   expect(readProcessLifetime).not.toHaveBeenCalledWith(94);
+});
+
+async function lateHelper() {
+  const site = await fixture();
+  onArguments = () => {
+    onArguments = undefined;
+    write(site.children, pid + ' 94');
+  };
+  return site;
+}
+
+it('waits for a late helper to leave without adopting it or changing the compiler proof', async () => {
+  const { children, observe } = await lateHelper();
+  pause.mockImplementationOnce(async () => { write(children, String(pid)); });
+  await expect(observe()).resolves.toEqual([{ pid, lifetime: born(pid), version, packageIndex: 2,
+    sha256: createHash('sha256').update(bytes).digest('hex') }]);
+  expect(pause.mock.calls).toEqual([[50]]);
+  expect(readProcessLifetime).not.toHaveBeenCalledWith(94);
+});
+
+it('bounds the wait for a persistent late helper', async () => {
+  const { observe } = await lateHelper();
+  await expect(observe()).rejects.toThrow('compiler changed');
+  expect(pause.mock.calls).toEqual([[50], [50], [50]]);
+});
+
+it('rejects a restored set if the observation resumed after the deadline', async () => {
+  const { children, observe } = await lateHelper();
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+  pause.mockImplementationOnce(async () => {
+    write(children, String(pid));
+    clock.mockReturnValue(1500);
+  });
+  await expect(observe()).rejects.toThrow('compiler changed');
+  expect(pause).toHaveBeenCalledTimes(1);
+});
+
+it.each([owner, worker, pid])('refuses PID reuse of %i while a late helper exits', async changed => {
+  const { children, observe } = await lateHelper();
+  pause.mockImplementationOnce(async () => {
+    write(children, String(pid));
+    vi.mocked(readProcessLifetime).mockImplementation(n =>
+      ({ state: 'alive', identity: born(n === changed ? n + 1 : n) }));
+  });
+  await expect(observe()).rejects.toThrow('compiler changed');
+  expect(pause).toHaveBeenCalledTimes(1);
+});
+
+it('stops waiting immediately if an original compiler disappears', async () => {
+  const { children, observe } = await lateHelper();
+  pause.mockImplementationOnce(async () => { write(children, '94 95'); });
+  await expect(observe()).rejects.toThrow('compiler changed');
+  expect(pause).toHaveBeenCalledTimes(1);
+});
+
+it('revalidates the seal after a late helper leaves', async () => {
+  const { root, children, observe } = await lateHelper();
+  pause.mockImplementationOnce(async () => {
+    write(children, String(pid));
+    write(root + '/packages/0/late.txt', 'changed');
+  });
+  await expect(observe()).rejects.toThrow('changed after verification');
 });
 
 it('stops discovery if the owner changes while the set is ambiguous', async () => {

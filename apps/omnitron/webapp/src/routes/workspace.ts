@@ -25,7 +25,8 @@ export function workspaceLocation({ pathname, search = '' }: { pathname: string;
   const stackDetail = page[0] === 'stacks' && page.length === 2;
   const appDetail = page[0] === 'apps' && page.length === 3;
   const stack = project && (stackDetail || appDetail ? segment(page[1]) : new URLSearchParams(search).get('stack') || null);
-  const invalid = inProject && (!project || ((stackDetail || appDetail) && !stack));
+  // Repeated inner separators are not interchangeable with a single slash in React Router.
+  const invalid = /\/\/+[^/]/.test(pathname) || (inProject && (!project || ((stackDetail || appDetail) && !stack)));
   return { project, stack, pagePath: '/' + page.join('/'), stackDetail, appDetail, invalid };
 }
 

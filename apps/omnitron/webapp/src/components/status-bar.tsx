@@ -1,50 +1,23 @@
-import { useWorkspace } from 'src/routes/workspace';
+import { consoleRoute } from 'src/routes/navigation';
 import { stackApps, stackCounts, stackNodes, stacksInScope } from 'src/utils/stack-inventory';
-/**
- * Status Bar — Fixed bottom bar with real-time system health
- *
- * Displays: daemon status, project context, apps, nodes, alerts, connection, uptime
- * Auto-refreshes via polling (10s without WS, 30s with WS) + instant on WS events.
- */
-
-import { useState, useEffect, useLayoutEffect, useRef } from 'react';
-import { Link as RouterLink } from 'react-router-dom';
+import { useEffect, useLayoutEffect, useMemo, useRef } from 'react';
+import { isDeploymentInFlight } from '@omnitron-dev/omnitron/release-reading';
+import { Link as RouterLink, useLocation } from 'react-router-dom';
 import { useAccess } from 'src/auth/access';
 import Box from '@mui/material/Box';
 import Typography from '@mui/material/Typography';
-import { alpha } from '@mui/material/styles';
 import { daemon, alerts, nodes as nodesRpc } from 'src/netron/client';
 import { useRealtimeStore } from 'src/stores/realtime.store';
 import { useBackendStatusStore } from 'src/stores/backend-status.store';
 import { isAccessDenied } from 'src/utils/rpc-error';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
-import { useProjectStore, useActiveProjectStacks } from 'src/stores/project.store';
+import { useProjectStore } from 'src/stores/project.store';
 import { tally } from 'src/utils/app-address';
 
-// =============================================================================
-// Helpers
-// =============================================================================
+const tabVisible = () => document.visibilityState !== 'hidden';
 
-function Dot({ color, pulse }: { color: string; pulse?: boolean }) {
-  return (
-    <Box
-      sx={{
-        width: 6,
-        height: 6,
-        borderRadius: '50%',
-        bgcolor: color,
-        flexShrink: 0,
-        ...(pulse && {
-          boxShadow: `0 0 4px ${color}`,
-          animation: 'pulse 2s ease-in-out infinite',
-          '@keyframes pulse': {
-            '0%, 100%': { opacity: 1 },
-            '50%': { opacity: 0.5 },
-          },
-        }),
-      }}
-    />
-  );
+function Dot({ color }: { color: string }) {
+  return <Box aria-hidden sx={{ width: 6, height: 6, borderRadius: '50%', bgcolor: color, flexShrink: 0 }} />;
 }
 
 /** Format milliseconds to human-readable uptime */
@@ -61,11 +34,11 @@ function formatUptimeMs(ms: number): string {
   return `${minutes}m`;
 }
 
-function StatusItem({ children, priority }: { children: React.ReactNode; priority?: 'detail' | 'extra' | 'context' }) {
+function StatusItem({ children, priority }: { children: React.ReactNode; priority?: 'detail' | 'extra' | 'context' | 'apps' }) {
   return (
     <Box
       data-priority={priority}
-      sx={{ display: 'flex', alignItems: 'center', gap: 0.5, flexShrink: 0, whiteSpace: 'nowrap', minWidth: 0 }}
+      sx={{ display: 'flex', alignItems: 'center', gap: 0.5, flexShrink: priority === 'context' || priority === 'apps' ? 1 : 0, whiteSpace: 'nowrap', minWidth: 0 }}
     >
       {children}
     </Box>
@@ -78,6 +51,8 @@ function StatusText({ children, highlight }: { children: React.ReactNode; highli
       variant="caption"
       sx={{
         fontSize: 'inherit',
+        textOverflow: 'ellipsis',
+        overflow: 'hidden',
         color: highlight ? 'text.primary' : 'text.secondary',
         fontWeight: highlight ? 600 : 400,
       }}
@@ -98,178 +73,160 @@ function StatusLabel({ label, value }: { label: string; value: string | number }
   );
 }
 
-// =============================================================================
-// Types
-// =============================================================================
-
-interface StatusData {
-  daemonOnline: boolean;
+interface InventoryObservation {
+  reached: boolean;
   lastReachedAt: number | null;
-  appsCurrent: boolean;
-  appsKnown: boolean;
-  appsOnline: number;
-  appsTotal: number;
-  nodesOnline: number;
-  nodesTotal: number | null;
-  nodesCurrent: boolean;
-  firingAlerts: number | null;
-  alertsCurrent: boolean;
+  apps: ReturnType<typeof tally> | null;
+  stale: boolean;
   uptimeMs: number;
-  version: string;
-  pid: number;
-  lastFetch: number;
 }
 
-// =============================================================================
-// Status Bar
-// =============================================================================
-
 export function StatusBar({ docked = false }: { docked?: boolean }) {
-  const { project, stack } = useWorkspace();
   const { can, snapshot } = useAccess();
+  const { pathname, search } = useLocation();
+  const { project, stack, invalid } = consoleRoute(pathname, search);
+  if (!snapshot || invalid) return null;
   const showStatus = can('OmnitronDaemon.status');
   const showStacks = can('OmnitronProject.listStacks');
-  const showNodes = can('OmnitronNodes.listNodes') && (!project || showStacks);
+  const showNodes = can('OmnitronNodes.listNodes');
   const showAlerts = can('OmnitronAlerts.getSummary') && can('OmnitronAlerts.getActiveAlerts');
-  const key = JSON.stringify([snapshot?.userId, project, stack, showStatus, showNodes, showStacks, showAlerts]);
-  return <StatusBarReader key={key} docked={docked} showStatus={showStatus} showNodes={showNodes}
+  // A different reader must never see another reader's observations, even for one frame.
+  const key = JSON.stringify([snapshot.userId, showStatus, showNodes, showStacks, showAlerts]);
+  return <StatusBarReader key={key} activeProject={project} activeStack={stack} docked={docked} showStatus={showStatus} showNodes={showNodes}
     showStacks={showStacks} showAlerts={showAlerts} />;
 }
 
-type StatusBarGrants = { docked: boolean; showStatus: boolean; showNodes: boolean; showStacks: boolean; showAlerts: boolean };
+type StatusBarProps = {
+  activeProject: string | null;
+  activeStack: string | null;
+  docked: boolean;
+  showStatus: boolean;
+  showNodes: boolean;
+  showStacks: boolean;
+  showAlerts: boolean;
+};
 
-function StatusBarReader({ docked, showStatus, showNodes, showStacks, showAlerts }: StatusBarGrants) {
-  // Retain observations across a failed poll only within this reader's grants and workspace.
-  const lastKnown = useRef<Pick<StatusData, 'nodesOnline' | 'nodesTotal' | 'firingAlerts' | 'appsOnline' | 'appsTotal' | 'appsKnown'>>({
-    nodesOnline: 0, nodesTotal: null, firingAlerts: null, appsOnline: 0, appsTotal: 0, appsKnown: false,
+function StatusBarReader({
+  activeProject, activeStack, docked, showStatus, showNodes: canReadNodes, showStacks, showAlerts,
+}: StatusBarProps) {
+  const wsConnected = useRealtimeStore(s => s.connected);
+  const lastEvent = useRealtimeStore(({ lastEvent: event }) => {
+    if (!event) return null;
+    const { channel } = event;
+    if (channel === 'stack.deploy_progress') {
+      const status = (event.data as { status?: string } | null)?.status;
+      return status && !isDeploymentInFlight(status) ? event : null;
+    }
+    if (channel === 'daemon.inbox_changed' || channel === 'app.health_changed') return null;
+    return channel.startsWith('app.') || channel.startsWith('stack.') || channel.startsWith('alert.')
+      || channel.startsWith('daemon.') || channel.startsWith('node.went_') ? event : null;
   });
-  const wsConnected = useRealtimeStore((s) => s.connected);
-  const lastEvent = useRealtimeStore((s) => s.lastEvent);
   const seen = useRef(lastEvent);
-  const active = useRef(false);
-  useLayoutEffect(() => {
-    active.current = true;
-    return () => { active.current = false; };
-  }, []);
-  const initializeRealtime = useRealtimeStore((s) => s.initialize);
-  // Fleet status is visible on every authenticated route, including direct
-  // entry into Access or Terminal where no page owns an event subscription.
+  const initializeRealtime = useRealtimeStore(s => s.initialize);
   useEffect(initializeRealtime, [initializeRealtime]);
-  const { project: activeProject, stack: activeStack } = useWorkspace();
+
+  const showApps = activeProject ? showStacks : showStatus;
+  const showNodes = canReadNodes && (!activeProject || showStacks);
+  const project = showStacks ? activeProject : null;
   const fetchStacks = useProjectStore(s => s.fetchStacks);
-  const inventory = useProjectStore(s => activeProject ? s.stacksByProject?.[activeProject] : undefined);
-  const inventoryError = useProjectStore(s => activeProject ? s.stackReadErrors?.[activeProject] : null);
+  const inventory = useProjectStore(s => project ? s.stacksByProject[project] : undefined);
+  const inventoryError = useProjectStore(s => project ? s.stackReadErrors[project] : null);
+  const intervalMs = wsConnected ? 30_000 : 10_000;
+  const reader = useRef(0);
+  useLayoutEffect(() => () => { reader.current++; }, [activeProject]);
 
-  // The status bar sits on every page, so its loop is the one that runs the
-  // most — and it was the last hand-written one: three RPCs every ten seconds
-  // from a hidden tab, forever, with no guard against a slow daemon making
-  // them overlap.
-  //
-  // Application inventory depends on the resident owner. Its failure does
-  // not establish that the backend is offline: use the independent ping,
-  // and mark retained application counts as stale.
-  const { data, refresh } = usePolledResource<StatusData>(
-    async (previous) => {
-      // An event queued during a slow poll may run after visibility changed.
-      if (previous && document.visibilityState === 'hidden') return previous;
-      const [status, , nodesList, alertsResult] = await Promise.allSettled([
-        showStatus ? daemon.status().then(value => ({ value, at: Date.now() })) : null,
-        activeProject && showStacks ? fetchStacks(activeProject) : null,
-        showNodes && !activeProject ? nodesRpc.listNodes() : null,
-        showAlerts ? alerts.getSummary() : null,
-      ]);
-
-      const response = status.status === 'fulfilled' ? status.value : null;
-      const st = response?.value;
-      // The reader may have left while the other requests settled.
-      const reachedAt = st ? response.at : active.current && document.visibilityState !== 'hidden'
-        ? await daemon.ping().then(() => Date.now(), () => null) : null;
-      const nd = nodesList.status === 'fulfilled' ? nodesList.value : null;
-      const al = alertsResult.status === 'fulfilled' ? alertsResult.value : null;
-
-      // These RPCs settle independently. A rejected grant invalidates only
-      // its own cached count, even if other readings timed out.
-      if (status.status === 'rejected' && isAccessDenied(status.reason))
-        Object.assign(lastKnown.current, { appsKnown: false, appsOnline: 0, appsTotal: 0 });
-      if (nodesList.status === 'rejected' && isAccessDenied(nodesList.reason))
-        Object.assign(lastKnown.current, { nodesOnline: 0, nodesTotal: null });
-      if (alertsResult.status === 'rejected' && isAccessDenied(alertsResult.reason))
-        lastKnown.current.firingAlerts = null;
-      const apps = st?.apps ?? null;
-      if (apps) Object.assign(lastKnown.current, tally(apps), { appsKnown: true });
-
-      // A sub-query that failed contributes nothing rather than zero.
-      if (nodesList.status === 'fulfilled' && Array.isArray(nd)) {
-        lastKnown.current.nodesOnline = nd.filter(node => node.status?.omnitronConnected).length;
-        lastKnown.current.nodesTotal = nd.length;
-      }
-      if (al) lastKnown.current.firingAlerts = al.firing;
-
-      return {
-        daemonOnline: reachedAt !== null,
-        lastReachedAt: reachedAt ?? previous?.lastReachedAt ?? null,
-        appsCurrent: !!apps,
-        appsKnown: lastKnown.current.appsKnown,
-        appsOnline: lastKnown.current.appsOnline,
-        appsTotal: lastKnown.current.appsTotal,
-        nodesOnline: lastKnown.current.nodesOnline,
-        nodesTotal: lastKnown.current.nodesTotal,
-        nodesCurrent: Array.isArray(nd),
-        firingAlerts: lastKnown.current.firingAlerts,
-        alertsCurrent: al != null,
-        uptimeMs: st?.uptime ?? 0,
-        version: st?.version ?? '',
-        pid: st?.pid ?? 0,
-        lastFetch: Date.now(),
+  // One inventory per workspace. A stack choice only filters the existing project observation.
+  const { data, refresh: refreshInventory } = usePolledResource<InventoryObservation>(
+    async previous => {
+      const generation = reader.current;
+      const observation: InventoryObservation = {
+        reached: false, lastReachedAt: previous?.lastReachedAt ?? null,
+        apps: previous?.apps ?? null, stale: true, uptimeMs: 0,
       };
+      if (!tabVisible()) return previous ?? observation;
+      if (project) {
+        observation.reached = (await fetchStacks(project)) != null;
+      } else if (showApps) {
+        try {
+          const status = await daemon.status();
+          observation.reached = true;
+          if (status.apps) {
+            observation.apps = tally(status.apps);
+            observation.stale = false;
+          }
+          observation.uptimeMs = status.uptime;
+        } catch (err) {
+          if (isAccessDenied(err)) return { ...observation, apps: null };
+        }
+      }
+      // Failed inventory is not evidence of an outage. Never start a second RPC for a retired reader.
+      if (!observation.reached && reader.current === generation && tabVisible() &&
+          useBackendStatusStore.getState().status !== 'online') {
+        observation.reached = await daemon.ping().then(() => true, () => false);
+      }
+      if (observation.reached) observation.lastReachedAt = Date.now();
+      return observation;
     },
-    { intervalMs: wsConnected ? 30_000 : 10_000 }
+    { intervalMs: showApps ? intervalMs : null, resourceKey: activeProject }
   );
 
-  // Instant re-fetch on relevant WS events.
-  //
-  // `alert.` is in the list of channels that trigger this, and the body used
-  // to refresh only the daemon status — so an alert firing woke the bar and
-  // left the alert count exactly as it was, until the 30-second poll came
-  // round. The one event the chip exists for was the one it ignored.
+  // Each source retains its own last success on a transient error and drops it on access denial.
+  const { data: fleet, error: nodeError, refresh: refreshNodes } = usePolledResource<{ online: number; total: number } | null>(
+    async previous => {
+      if (!tabVisible()) return previous;
+      const list = await nodesRpc.listNodes();
+      return { online: list.filter(node => node.status?.omnitronConnected).length, total: list.length };
+    },
+    { intervalMs, enabled: showNodes && !activeProject }
+  );
+  const { data: firing, error: alertError, refresh: refreshAlerts } = usePolledResource<number | null>(
+    async previous => !tabVisible() ? previous : (await alerts.getSummary()).firing,
+    { intervalMs, enabled: showAlerts }
+  );
+
   useEffect(() => {
-    // The initial poll and the poll on visibility return cover earlier events.
     if (seen.current === lastEvent) return;
     seen.current = lastEvent;
-    if (!lastEvent || document.visibilityState === 'hidden') return;
-    const ch = lastEvent.channel;
-    if (!(ch.startsWith('app.') || ch.startsWith('alert.') || ch.startsWith('daemon.') || ch.startsWith('stack.'))) {
-      return;
+    if (!lastEvent || !tabVisible()) return;
+    const channel = lastEvent.channel;
+    const daemonChanged = channel.startsWith('daemon.');
+    const nodesChanged = channel.startsWith('node.went_');
+    if (showAlerts && (daemonChanged || channel.startsWith('alert.'))) void refreshAlerts();
+    if (showNodes && !activeProject && (daemonChanged || nodesChanged)) void refreshNodes();
+    if (daemonChanged || showApps && (channel.startsWith('app.') || channel.startsWith('stack.') || (activeProject && nodesChanged))) {
+      void refreshInventory();
     }
-    void refresh();
-  }, [lastEvent, refresh]);
+  }, [lastEvent, activeProject, showAlerts, showNodes, showApps, refreshAlerts, refreshNodes, refreshInventory]);
 
-  // A missed ping cannot establish an outage. Only the shared health
-  // observation can report offline, and a newer successful RPC supersedes it.
+  // Only independent health observations can report offline. Newer successful reads supersede them.
   const daemonState = useBackendStatusStore(({ status, lastChecked }) => {
     if ((status === 'online' || status === 'offline') && lastChecked !== null &&
         (data?.lastReachedAt == null || lastChecked > data.lastReachedAt)) return status;
-    return data?.daemonOnline ? 'online' : 'unknown';
+    return data?.reached ? 'online' : 'unknown';
   });
-  if (!data) return null;
   const online = daemonState === 'online';
-  const showApps = activeProject ? showStacks : showStatus;
-  const selected = inventory ? stacksInScope(inventory, activeStack) : null;
-  const currentInventory = selected && (!activeStack || selected.length) ? selected : null;
-  const selectedApps = currentInventory ? stackApps(currentInventory) : null;
-  const nodes = showNodes && currentInventory ? stackNodes(currentInventory) : null;
+  const { currentInventory, runningStacks, totalStacks, unknownStacks, observedApps, unknownApps, nodes } = useMemo(() => {
+    const selected = inventory ? stacksInScope(inventory, activeStack) : null;
+    const currentInventory = selected && (!activeStack || selected.length) ? selected : null;
+    const apps = currentInventory && stackApps(currentInventory);
+    return {
+      currentInventory,
+      ...stackCounts(currentInventory ?? []),
+      observedApps: apps && tally(apps),
+      unknownApps: apps?.filter(app => app.status === 'unknown').length ?? 0,
+      nodes: showNodes && currentInventory ? stackNodes(currentInventory) : null,
+    };
+  }, [inventory, activeStack, showNodes]);
   const unknownNodes = nodes?.filter(node => node.connected === null).length ?? 0;
   const nodeCount = activeProject
     ? nodes ? `${nodes.filter(node => node.connected).length}/${nodes.length}${inventoryError ? ' stale' : unknownNodes ? ` · ${unknownNodes} unknown` : ''}` : 'unknown'
-    : data.nodesTotal === null ? 'unknown' : `${data.nodesOnline}/${data.nodesTotal}${data.nodesCurrent ? '' : ' stale'}`;
-  const alertCount = data.firingAlerts === null ? 'Alerts unknown'
-    : `${data.firingAlerts} ${activeProject ? 'fleet ' : ''}alert${data.firingAlerts === 1 ? '' : 's'}${data.alertsCurrent ? '' : ' stale'}`;
+    : fleet == null ? 'unknown' : `${fleet.online}/${fleet.total}${nodeError ? ' stale' : ''}`;
+  const alertCount = firing === null ? 'Alerts unknown'
+    : `${firing} ${activeProject ? 'fleet ' : ''}alert${firing === 1 ? '' : 's'}${alertError ? ' stale' : ''}`;
   const nodeNames = nodes?.map(node => `${node.name} (${node.connected === null ? 'unknown' : node.connected ? 'connected' : 'disconnected'})`).join(', ');
-  const unknownApps = selectedApps?.filter(app => app.status === 'unknown').length ?? 0;
-  const observedApps = selectedApps ? tally(selectedApps) : null;
   const appCount = activeProject
     ? observedApps ? `${observedApps.appsOnline}/${observedApps.appsTotal}${inventoryError ? ' stale' : unknownApps ? ` · ${unknownApps} unknown` : ''}` : 'unknown'
-    : data.appsKnown ? `${data.appsOnline}/${data.appsTotal}${data.appsCurrent ? '' : ' stale'}` : 'unknown';
+    : data?.apps ? `${data.apps.appsOnline}/${data.apps.appsTotal}${data.stale ? ' stale' : ''}` : 'unknown';
 
   return (
     <Box
@@ -286,8 +243,7 @@ function StatusBarReader({ docked, showStatus, showNodes, showStacks, showAlerts
         minWidth: 0,
         overflow: 'hidden',
         containerType: 'inline-size',
-        bgcolor: (theme) => alpha(theme.palette.background.default, 0.96),
-        backdropFilter: 'blur(12px)',
+        bgcolor: 'background.default',
         borderTop: '1px solid',
         borderColor: 'divider',
         display: 'flex',
@@ -295,7 +251,8 @@ function StatusBarReader({ docked, showStatus, showNodes, showStacks, showAlerts
         px: { xs: 1, sm: 2 },
         gap: { xs: 1, md: 2.5 },
         zIndex: (theme) => theme.zIndex.appBar,
-        fontSize: '0.68rem',
+        fontSize: '0.75rem',
+        fontVariantNumeric: 'tabular-nums',
         userSelect: 'none',
         '@container (max-width: 800px)': { '& [data-priority="detail"]': { display: 'none' } },
         '@container (max-width: 600px)': { '& [data-priority="context"]': { display: 'none' } },
@@ -304,35 +261,40 @@ function StatusBarReader({ docked, showStatus, showNodes, showStacks, showAlerts
     >
       {/* Daemon status */}
       <StatusItem>
-        <Dot color={online ? '#22c55e' : daemonState === 'offline' ? '#ef4444' : 'warning.main'} pulse={online} />
+        <Dot color={online ? 'success.main' : daemonState === 'offline' ? 'error.main' : 'warning.main'} />
         <StatusText highlight={online}>{online ? 'Online' : daemonState === 'offline' ? 'Offline' : 'Unknown'}</StatusText>
       </StatusItem>
 
-      {/* Separator */}
-      <Box sx={{ width: '1px', height: 12, bgcolor: 'divider' }} />
-
-      {/* Project context */}
-      {showStacks && <ProjectStackIndicator />}
+      {project && (
+        <StatusItem priority="context">
+          <StatusText>
+            {project}{activeStack && ` / ${activeStack}`}{' '}
+            <span title={unknownStacks ? `${unknownStacks} stack states unknown` : 'Running / configured stacks'}>
+              ({currentInventory ? `${runningStacks}/${totalStacks}` : 'unknown'} stacks{inventoryError ? ' · stale' : unknownStacks > 0 ? ' · unknown' : ''})
+            </span>
+          </StatusText>
+        </StatusItem>
+      )}
 
       {/* Apps */}
-      {showApps && <StatusItem>
+      {showApps && <StatusItem priority="apps">
         <StatusLabel label="Apps" value={appCount} />
       </StatusItem>}
 
       {/* Nodes */}
-      {showNodes && (activeProject || data.nodesTotal !== 0 || !data.nodesCurrent) && (
+      {showNodes && (activeProject || fleet?.total !== 0 || nodeError) && (
         <StatusItem priority="extra">
           <Box component="span" title={nodeNames || undefined}><StatusLabel label="Nodes" value={nodeCount} /></Box>
         </StatusItem>
       )}
 
       {/* Alerts */}
-      {showAlerts && !data.firingAlerts && !data.alertsCurrent && <StatusItem><StatusText>{alertCount}</StatusText></StatusItem>}
-      {showAlerts && data.firingAlerts != null && data.firingAlerts > 0 && (
+      {showAlerts && (firing == null || !firing && alertError) && <StatusItem><StatusText>{alertCount}</StatusText></StatusItem>}
+      {showAlerts && firing != null && firing > 0 && (
         <Box
           component={RouterLink}
           to="/alerts#firing"
-          aria-label={`View ${data.firingAlerts} firing ${data.firingAlerts === 1 ? 'alert' : 'alerts'} across all workspaces${data.alertsCurrent ? '' : ' (last available count)'}`}
+          aria-label={`View ${firing} firing ${firing === 1 ? 'alert' : 'alerts'} across all workspaces${alertError ? ' (last available count)' : ''}`}
           sx={{
             display: 'inline-flex', alignItems: 'center', gap: 0.5, minHeight: 24, px: 0.5,
             whiteSpace: 'nowrap', flexShrink: 0, borderRadius: 0.5, textDecoration: 'none',
@@ -348,7 +310,7 @@ function StatusBarReader({ docked, showStatus, showNodes, showStacks, showAlerts
 
       {/* Connection type */}
       <StatusItem priority="extra">
-        <Dot color={wsConnected ? '#3b82f6' : '#6b7280'} />
+        <Dot color={wsConnected ? 'info.main' : 'text.disabled'} />
         <StatusText>{wsConnected ? 'Live' : 'Polling'}</StatusText>
       </StatusItem>
 
@@ -356,95 +318,11 @@ function StatusBarReader({ docked, showStatus, showNodes, showStacks, showAlerts
       <Box sx={{ flex: 1 }} />
 
       {/* Uptime */}
-      {online && data.uptimeMs > 0 && (
+      {online && data && data.uptimeMs > 0 && (
         <StatusItem priority="detail">
           <StatusLabel label="Uptime" value={formatUptimeMs(data.uptimeMs)} />
         </StatusItem>
       )}
-
-      {/* Server clock */}
-      <DaemonClock serverTimestamp={data.lastFetch} />
-
-      {/* Cmd+K */}
-      <Box
-        data-priority="detail"
-        sx={{
-          px: 0.75,
-          py: 0.1,
-          borderRadius: 0.5,
-          border: '1px solid',
-          borderColor: 'divider',
-          fontSize: 'inherit',
-          color: 'text.disabled',
-          lineHeight: 1,
-        }}
-      >
-        ⌘K
-      </Box>
     </Box>
-  );
-}
-
-// =============================================================================
-// Project + Stack Context
-// =============================================================================
-
-/**
- * Server clock — syncs offset with daemon timestamp, ticks locally.
- * On each status fetch, we compute the delta between server and client time.
- * Between fetches, we tick locally with that offset applied.
- */
-function DaemonClock({ serverTimestamp }: { serverTimestamp: number }) {
-  const [offset] = useState(() => (serverTimestamp ? serverTimestamp - Date.now() : 0));
-  const [now, setNow] = useState(() => Date.now() + offset);
-
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now() + offset), 1000);
-    return () => clearInterval(timer);
-  }, [offset]);
-
-  const d = new Date(now);
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mm = String(d.getMinutes()).padStart(2, '0');
-  const ss = String(d.getSeconds()).padStart(2, '0');
-
-  return (
-    <StatusItem priority="detail">
-      <StatusText>
-        {hh}:{mm}:{ss}
-      </StatusText>
-    </StatusItem>
-  );
-}
-
-function ProjectStackIndicator() {
-  const { project: activeProject, stack: activeStack } = useWorkspace();
-  const stacks = useActiveProjectStacks();
-
-  const stale = useProjectStore(s => activeProject ? s.stackReadErrors?.[activeProject] : null);
-  const known = useProjectStore(s => !!activeProject && s.stacksByProject[activeProject] !== undefined);
-  const { runningStacks, totalStacks, unknownStacks } = stackCounts(stacksInScope(stacks, activeStack));
-  if (!activeProject) return null;
-
-  return (
-    <StatusItem priority="context">
-      <StatusText>
-        <Box component="span" sx={{ color: 'text.primary', fontWeight: 600 }}>
-          {activeProject}
-        </Box>
-        {activeStack && (
-          <Box component="span" sx={{ color: 'info.main' }}>
-            {' '}
-            / {activeStack}
-          </Box>
-        )}
-        {(
-          <span title={unknownStacks ? `${unknownStacks} stack states unknown` : 'Running / configured stacks'}>
-            {' '}
-            ({known ? `${runningStacks}/${totalStacks}` : 'unknown'} stacks{stale ? ' · stale' : unknownStacks > 0 ? ' · unknown' : ''})
-          </span>
-        )}
-      </StatusText>
-    </StatusItem>
   );
 }

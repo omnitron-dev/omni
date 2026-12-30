@@ -21,7 +21,7 @@ it('connects every list and overview to its own protected route in each workspac
   const children = routes[0]!.children!;
   const nested = children.find(route => route.path === 'projects/:project')!;
   for (const scope of [system, project]) {
-    const pages = (scope.project ? nested.children! : children).filter(route => !route.path?.includes(':'));
+    const pages = (scope.project ? nested.children! : children).filter(route => !route.path?.includes(':') && route.path !== '*');
     const matched = links(consoleNavigation(scope, () => true)).map(path => {
       const current = new URL(path!, 'https://console.invalid');
       expect(workspaceLocation(current)).toMatchObject(scope);
@@ -46,7 +46,9 @@ it('keeps detail-only grants on the exact resource without exposing its catalogu
   ];
   for (const [path, permission] of details) {
     const location = new URL(path, 'https://console.invalid');
-    expect(matchRoutes(createRoutesFromElements(protectedRoutes), location), path).not.toBeNull();
+    const matched = matchRoutes(createRoutesFromElements(protectedRoutes), location);
+    expect(matched?.at(-1)?.route.path, path).not.toBe('*');
+    expect(matched, path).not.toBeNull();
     const scope = workspaceLocation(location);
     const can = (grant: RpcPermission) => grant === permission;
     expect(links(consoleNavigation(scope, can, location.pathname, location.search)), path).toContain(path);
@@ -158,6 +160,30 @@ it('offers a permitted exit from a revoked bookmark without fetching the detail 
   await waitFor(() => expect(rpc.project.getProjectApps).toHaveBeenCalledWith({ project: 'Example' }), { timeout: 10_000 });
   expect(rpc.daemon.getApp).not.toHaveBeenCalled();
   expect(localStorage.getItem(key)).toBe(JSON.stringify({ Example: '/projects/Example/apps?stack=East' }));
+});
+
+it('keeps a broken project link in its workspace and offers only a readable parent', async () => {
+  const key = 'omnitron_workspace_routes:reader';
+  const saved = JSON.stringify({ Example: '/projects/Example/apps?stack=West' });
+  localStorage.setItem(key, saved);
+  rpc.access.describe.mockResolvedValue(grants('OmnitronProject.getProjectApps'));
+  rpc.project.getProjectApps.mockResolvedValue([]);
+  visit('/projects/Example/apps/old?tab=logs&stack=untrusted');
+  const exit = await screen.findByRole('link', { name: 'Open Applications' });
+  expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Page not found');
+  expect(exit.getAttribute('href')).toBe('/projects/Example/apps');
+  expect(screen.getAllByRole('link')).toEqual([exit]);
+  expect(localStorage.getItem(key)).toBe(saved);
+  expect(rpc.project.getProjectApps).not.toHaveBeenCalled();
+  fireEvent.click(exit);
+  await waitFor(() => expect(rpc.project.getProjectApps).toHaveBeenCalledWith({ project: 'Example' }));
+});
+
+it('does not promote an invalid detail URL into a link for a detail-only reader', () => {
+  const can = (grant: RpcPermission) => grant === 'OmnitronNodes.getNodeDaemonStatus';
+  expect(links(consoleNavigation(system, can, '/nodes/unrecognized', '?node=east'))).toEqual(['/settings']);
+  expect(consoleRoute('/projects//stacks').invalid).toBe(true);
+  expect(consoleRoute('/projects/Example/apps/old').stackFilter).toBe(false);
 });
 
 it('checks both audit capabilities before asking whether the ledger is available', async () => {

@@ -1,11 +1,12 @@
 import { useEffect } from 'react';
 import { useLocation, Link } from 'react-router-dom';
 import { useAccess } from 'src/auth/access';
-import { stackHref, workspaceHref, workspaceLocation } from 'src/routes/workspace';
+import { consoleRoute } from 'src/routes/navigation';
+import { stackHref, workspaceHref } from 'src/routes/workspace';
 import Box from '@mui/material/Box';
 import { Breadcrumbs as PrismBreadcrumbs, type BreadcrumbsProps } from '@omnitron-dev/prism/components/breadcrumbs';
 
-/** One navigation trail per page; the accessible title does not consume workspace. */
+/** Prism renders the current page once, with its ancestors above the title. */
 export function Breadcrumbs({
   heading,
   links = [],
@@ -17,7 +18,9 @@ export function Breadcrumbs({
 }: BreadcrumbsProps & { active?: boolean }) {
   const title = heading || links.at(-1)?.name || 'Console';
   const { pathname, search } = useLocation();
-  const { project, stack, stackDetail } = workspaceLocation({ pathname, search });
+  const route = consoleRoute(pathname, search);
+  const { project, stackDetail } = route;
+  const stack = route.invalid ? null : route.stack;
   const { can } = useAccess();
   const overview = can('OmnitronDaemon.status');
   const here = pathname + search;
@@ -40,27 +43,18 @@ export function Breadcrumbs({
     if (active) document.title = scopedTitle;
   }, [scopedTitle, active]);
   return (
-    <>
-      <Box
-        component="h1"
-        sx={{
-          position: 'absolute',
-          width: '1px',
-          height: '1px',
-          p: 0,
-          m: '-1px',
-          overflow: 'hidden',
-          clip: 'rect(0, 0, 0, 0)',
-          whiteSpace: 'nowrap',
-          border: 0,
-        }}
-      >
-        {title}
-      </Box>
-      <Box data-keyboard-region="Page tools" tabIndex={-1} sx={{ minWidth: 0, flexShrink: 0 }}>
+    <Box data-keyboard-region="Page tools" tabIndex={-1} sx={{ minWidth: 0, flexShrink: 0 }}>
       <PrismBreadcrumbs
         {...props}
-        slotProps={{ ...props.slotProps, breadcrumbs: { 'aria-label': 'Breadcrumb', ...props.slotProps?.breadcrumbs } }}
+        heading={title}
+        slotProps={{
+          ...props.slotProps,
+          breadcrumbs: { 'aria-label': 'Breadcrumb', ...props.slotProps?.breadcrumbs },
+          content: {
+            ...props.slotProps?.content,
+            style: { flexDirection: 'column-reverse', gap: 2, ...props.slotProps?.content?.style },
+          },
+        }}
         links={navigation}
         linkComponent={Link}
         action={
@@ -71,14 +65,13 @@ export function Breadcrumbs({
         sx={[
           {
             minWidth: 0,
-            flexShrink: 0,
-            '& .MuiBreadcrumbs-ol': { rowGap: 0.5 },
-            '& .MuiBreadcrumbs-li': { minWidth: 0 },
+            '& h1': { fontSize: { xs: '1.125rem', sm: '1.375rem' }, fontWeight: 600, lineHeight: 1.3 },
+            '& .MuiBreadcrumbs-ol': { rowGap: 0.25 },
+            '& .MuiBreadcrumbs-li > *': { fontSize: '0.75rem', lineHeight: 1.5 },
           },
           ...(Array.isArray(sx) ? sx : [sx]),
         ]}
       />
-      </Box>
-    </>
+    </Box>
   );
 }

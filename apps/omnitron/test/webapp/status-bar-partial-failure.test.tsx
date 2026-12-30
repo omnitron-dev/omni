@@ -3,12 +3,8 @@
 /**
  * What the status bar says when one of its three queries fails.
  *
- * It rebuilds its whole state on every poll from `Promise.allSettled`, so a
- * sub-query that rejected used to contribute `0`. The bar renders the nodes
- * and alerts chips only when the count is above zero, so a failing
- * `alerts.getSummary()` made the alert chip disappear — and a chip that is
- * not there reads as "nothing is firing", which is a claim rather than a
- * silence, on the one surface an operator glances at from every page.
+ * The bar polls three independent resources. A failed request must never
+ * be displayed as a verified zero.
  *
  * Carrying the last known count forward can show an alert that has since
  * cleared. That direction is the safe one: a stale count sends someone to the
@@ -24,8 +20,8 @@ import '@testing-library/jest-dom/vitest';
 import { useBackendStatusStore } from '../../webapp/src/stores/backend-status.store.js';
 
 const can = vi.fn((_permission: string) => true);
-let principal = 'reader-1';
-vi.mock('src/auth/access', () => ({ useAccess: () => ({ can, snapshot: { userId: principal } }) }));
+let principal: string | null = 'reader-1';
+vi.mock('src/auth/access', () => ({ useAccess: () => ({ can, snapshot: principal ? { userId: principal } : null }) }));
 const render = (ui: ReactElement) => renderView(ui, { wrapper: ({ children }) => <MemoryRouter initialEntries={[activeProject ? '/projects/' + activeProject : '/']}>{children}</MemoryRouter> });
 const status = vi.fn();
 const ping = vi.fn();
@@ -57,7 +53,7 @@ vi.mock('src/stores/project.store', () => ({
  * realtime event. Driving it here keeps the test at millisecond scale and
  * exercises the path that matters.
  */
-let realtime: { connected: boolean; lastEvent: { channel: string } | null } = {
+let realtime: { connected: boolean; lastEvent: { channel: string; data?: { status: string } } | null } = {
   connected: true,
   lastEvent: null,
 };
@@ -94,6 +90,30 @@ beforeEach(() => {
 });
 
 describe('StatusBar', () => {
+  it('does not request inventory for an unverified reader or missing destination', () => {
+    principal = null;
+    const { unmount } = render(<StatusBar />);
+    unmount();
+    principal = 'reader-1';
+    renderView(<MemoryRouter initialEntries={['/projects/example/apps/missing']}>
+      <StatusBar />
+    </MemoryRouter>);
+    expect(status).not.toHaveBeenCalled();
+    expect(ping).not.toHaveBeenCalled();
+    expect(fetchStacks).not.toHaveBeenCalled();
+    expect(getSummary).not.toHaveBeenCalled();
+    expect(listNodes).not.toHaveBeenCalled();
+  });
+
+  it('uses the shared online observation when inventory is unavailable', async () => {
+    useBackendStatusStore.setState({ status: 'online', lastChecked: Date.now() });
+    status.mockRejectedValue(new Error('No inventory'));
+    getSummary.mockResolvedValue({ firing: 0 });
+    render(<StatusBar />);
+    await screen.findByLabelText(/Infrastructure status: online, applications unknown, nodes 0\/0/);
+    expect(ping).not.toHaveBeenCalled();
+  });
+
   it('does not infer offline from a timeout and follows independent health observations', async () => {
     status.mockRejectedValue(new Error('Inventory timeout'));
     ping.mockRejectedValue(new Error('Ping timeout'));
@@ -146,7 +166,27 @@ describe('StatusBar', () => {
     getSummary.mockResolvedValue({ firing: 1 });
     rerender(<StatusBar />);
     await screen.findByLabelText(/View 1 firing alert/);
-    expect(status).toHaveBeenCalledTimes(3);
+    expect(getSummary).toHaveBeenCalledTimes(3);
+    expect(status).toHaveBeenCalledTimes(2);
+    expect(listNodes).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not refetch inventory, nodes or alerts during deployment progress', async () => {
+    getSummary.mockResolvedValue({ firing: 0 });
+    const { rerender } = render(<StatusBar />);
+    await screen.findByLabelText(/Infrastructure status: online/);
+    for (let index = 0; index < 10; index++) {
+      realtime = { connected: true, lastEvent: { channel: 'stack.deploy_progress' } };
+      rerender(<StatusBar />);
+    }
+    expect(status).toHaveBeenCalledOnce();
+    expect(getSummary).toHaveBeenCalledOnce();
+    expect(listNodes).toHaveBeenCalledOnce();
+    realtime = { connected: true, lastEvent: { channel: 'stack.deploy_progress', data: { status: 'success' } } };
+    rerender(<StatusBar />);
+    await waitFor(() => expect(status).toHaveBeenCalledTimes(2));
+    expect(getSummary).toHaveBeenCalledOnce();
+    expect(listNodes).toHaveBeenCalledOnce();
   });
 
   it('ignores hidden deployment progress and refreshes once when the tab returns', async () => {
@@ -198,7 +238,13 @@ describe('StatusBar', () => {
     await screen.findByLabelText(/nodes unknown, Alerts unknown/);
     realtime = { connected: true, lastEvent: { channel: 'alert.resolved' } };
     rerender(<StatusBar />);
+    await screen.findByLabelText(/nodes unknown, 0 alerts/);
+    expect(listNodes).toHaveBeenCalledOnce();
+    realtime = { connected: true, lastEvent: { channel: 'node.went_online' } };
+    rerender(<StatusBar />);
     await screen.findByLabelText(/nodes 0\/0, 0 alerts/);
+    expect(getSummary).toHaveBeenCalledTimes(2);
+    expect(status).toHaveBeenCalledOnce();
   });
 
   it('opens the firing list with the keyboard from the system workspace', async () => {
@@ -387,12 +433,12 @@ it('denied poll results erase just the corresponding status counts', async () =>
   getSummary.mockResolvedValueOnce({ firing: 3 }).mockRejectedValueOnce(refusal);
   const { rerender } = render(<StatusBar />);
   await screen.findByLabelText(/applications 1\/1, nodes 1\/1, 3 alerts/);
-  realtime = { connected: true, lastEvent: { channel: 'alert.fired' } };
+  realtime = { connected: true, lastEvent: { channel: 'daemon.started' } };
   rerender(<StatusBar />);
   await screen.findByLabelText(/applications unknown, nodes 1\/1 stale, Alerts unknown/);
   listNodes.mockRejectedValueOnce({ status: 401 });
   getSummary.mockResolvedValueOnce({ firing: 4 });
-  realtime = { connected: true, lastEvent: { channel: 'app.started' } };
+  realtime = { connected: true, lastEvent: { channel: 'daemon.started' } };
   rerender(<StatusBar />);
   await screen.findByLabelText(/nodes unknown, 4 alerts/);
 });

@@ -1,5 +1,5 @@
 import { lazy, Suspense } from 'react';
-import { Routes, Route, Navigate } from 'react-router-dom';
+import { Routes, Route } from 'react-router-dom';
 import { LoadingScreen } from '@omnitron-dev/prism/components/loading-screen';
 import { AuthGuard, GuestGuard } from 'src/auth/guard';
 import { ConsoleLayout } from 'src/layouts/console-layout';
@@ -88,6 +88,8 @@ export const protectedRoutes = (
       <Route path="stacks" element={<Page><StacksPage /></Page>} />
       <Route path="stacks/:name" element={<Page><StackDetailPage /></Page>} />
     </Route>
+    {/* Keep a broken link in its workspace without replacing the last readable bookmark. */}
+    <Route path="*" element={null} />
   </Route>
 );
 
@@ -111,9 +113,6 @@ export function Router() {
       </Route>
 
       {protectedRoutes}
-
-      {/* Catch-all */}
-      <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
   );
 }

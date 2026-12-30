@@ -49,6 +49,29 @@ it('keeps a healthy route mounted when only its parameter changes', async () => 
   expect(input.value).toBe('draft');
 });
 
+it('preserves a draft while showing a missing destination, without loading a replacement page', async () => {
+  render(
+    <MemoryRouter initialEntries={['/files']}>
+      <Link to="/files">Files</Link>
+      <Link to="/retired">Retired</Link>
+      <Routes>
+        <Route element={<ConsoleLayout />}>
+          <Route path="/files" element={null} />
+          <Route path="*" element={null} />
+        </Route>
+      </Routes>
+    </MemoryRouter>
+  );
+  const draft = await screen.findByRole<HTMLInputElement>('textbox', { name: 'Draft' });
+  fireEvent.change(draft, { target: { value: 'unsaved' } });
+  fireEvent.click(screen.getByRole('link', { name: 'Retired' }));
+  await screen.findByRole('heading', { name: 'Page not found' });
+  expect(screen.queryByRole('textbox')).toBeNull();
+  fireEvent.click(screen.getByRole('link', { name: 'Files' }));
+  expect(await screen.findByRole('textbox', { name: 'Draft' })).toBe(draft);
+  expect(draft.value).toBe('unsaved');
+});
+
 it('preserves open files and terminal input when a lazy route fails during an update', async () => {
   const error = new Error('Route asset unavailable');
   const BrokenRoute = lazy(async () => {

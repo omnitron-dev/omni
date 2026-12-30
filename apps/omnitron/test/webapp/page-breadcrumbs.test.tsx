@@ -24,7 +24,11 @@ describe('Console page navigation', () => {
         <Location />
       </MemoryRouter>
     );
-    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Edge node');
+    const heading = screen.getByRole('heading', { level: 1, name: 'Edge node' });
+    expect(heading).toBeVisible();
+    expect(heading).toHaveAttribute('aria-current', 'page');
+    expect(screen.getAllByText('Edge node')).toEqual([heading]);
+    expect(screen.getByRole('navigation', { name: 'Breadcrumb' })).toHaveTextContent('Nodes');
     expect(document.title).toBe('Edge node · Omnitron');
     expect(screen.getByRole('button', { name: 'Inspect' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('link', { name: 'Nodes' }));

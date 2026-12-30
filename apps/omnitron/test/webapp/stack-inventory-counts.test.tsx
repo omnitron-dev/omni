@@ -4,10 +4,11 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { MemoryRouter, useNavigate, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { IStackInfo } from '../../src/shared/dto/project.js';
-const rpc = vi.hoisted(() => ({ stacks: vi.fn(), nodes: vi.fn(async () => []), summary: vi.fn(async () => ({ firing: 0 })) }));
-vi.mock('src/auth/access', () => ({ useAccess: () => ({ can: () => true, snapshot: { userId: 'reader' } }) }));
+const rpc = vi.hoisted(() => ({ stacks: vi.fn(), status: vi.fn(async () => ({ apps: [], uptime: 1 })), nodes: vi.fn(async () => []), summary: vi.fn(async () => ({ firing: 0 })) }));
+const can = vi.hoisted(() => vi.fn((_grant: string) => true));
+vi.mock('src/auth/access', () => ({ useAccess: () => ({ can, snapshot: { userId: 'reader' } }) }));
 vi.mock('src/netron/client', () => ({
-  daemon: { status: async () => ({ apps: [], uptime: 1 }) }, project: { listStacks: (data: unknown) => rpc.stacks(data) },
+  daemon: { status: rpc.status }, project: { listStacks: (data: unknown) => rpc.stacks(data) },
   nodes: { listNodes: rpc.nodes }, alerts: { getSummary: rpc.summary },
 }));
 const initialize = () => () => undefined;
@@ -29,8 +30,11 @@ function mount(withFilter = false) {
   return render(<MemoryRouter initialEntries={['/projects/sample']}><Location />{withFilter && <StackSelector />}<StatusBar /></MemoryRouter>);
 }
 beforeEach(() => {
+  can.mockReturnValue(true);
   rpc.stacks.mockReset();
   rpc.nodes.mockClear();
+  rpc.status.mockClear();
+  rpc.summary.mockClear();
   rpc.summary.mockResolvedValue({ firing: 0 });
   useProjectStore.getState().setInventoryReaders('reader', 'reader');
   useProjectStore.setState({ stacksByProject: {}, projects: [] });
@@ -45,6 +49,9 @@ describe('one observed inventory across the console', () => {
     act(() => void navigate('/projects/sample?stack=dev'));
     await waitFor(() => expect(screen.getByLabelText(/applications 0\/6,/)).toBeTruthy());
     expect(screen.getByText('(0/1 stacks)')).toBeTruthy();
+    expect(rpc.stacks).toHaveBeenCalledTimes(1);
+    expect(rpc.summary).toHaveBeenCalledTimes(1);
+    expect(rpc.status).not.toHaveBeenCalled();
   });
   it('counts only the selected deployments and names fleet alerts in a project', async () => {
     const local = { host: 'localhost', port: 9700, label: 'Local', role: 'app', daemonRole: 'master', connected: true, syncStatus: null, lastSeen: null } as const;
@@ -118,6 +125,23 @@ it('exposes a keyboard-operable bounded filter and returns from one stack to all
   expect(screen.getByLabelText('Current location').textContent).toBe('/projects/sample');
 });
 
+
+it('uses a permitted destination when switching stacks from an app without list access', async () => {
+  can.mockImplementation(grant => ['OmnitronDaemon.getApp', 'OmnitronProject.listStacks'].includes(grant));
+  rpc.stacks.mockResolvedValue([stack('dev', false), stack('test', true)]);
+  render(
+    <MemoryRouter initialEntries={['/projects/sample/apps/dev/api?tab=logs#old-entry']}>
+      <Location /><StackSelector /><StatusBar />
+    </MemoryRouter>
+  );
+  await waitFor(() => expect(screen.getByLabelText(/applications 0\/6/)).toBeTruthy());
+  fireEvent.keyDown(screen.getByRole('combobox', { name: 'Stack filter' }), { key: 'ArrowDown' });
+  fireEvent.click(await screen.findByRole('option', { name: /test.*running/ }));
+  expect(screen.getByLabelText('Current location').textContent).toBe('/projects/sample/stacks?stack=test');
+  expect(rpc.stacks).toHaveBeenCalledOnce();
+  expect(rpc.status).not.toHaveBeenCalled();
+  expect(rpc.summary).not.toHaveBeenCalled();
+});
 
 it('removes the filter tooltip before a pointer can select All stacks', async () => {
   rpc.stacks.mockResolvedValue([stack('dev', false), stack('test', true)]);

@@ -1,14 +1,3 @@
-/**
- * ProjectSwitcher — Header bar project/context selector
- *
- * The list always starts with "Omnitron" — the system-level context.
- * When Omnitron is selected (activeProject = null), the drawer shows
- * system sections: Dashboard, Settings, System Info.
- *
- * When a registered project is selected, the drawer shows
- * project-scoped sections: Apps, Stacks, Logs, Metrics, etc.
- */
-
 import { useEffect, useId } from 'react';
 import { Link as RouterLink } from 'react-router-dom';
 import Box from '@mui/material/Box';
@@ -18,7 +7,6 @@ import MenuItem from '@mui/material/MenuItem';
 import Typography from '@mui/material/Typography';
 import ButtonBase from '@mui/material/ButtonBase';
 import Tooltip from '@mui/material/Tooltip';
-import type { SxProps, Theme } from '@mui/material/styles';
 
 import { usePopover } from '@omnitron-dev/prism/components/popover';
 import { Label } from '@omnitron-dev/prism/components/label';
@@ -39,7 +27,7 @@ export function ProjectSwitcher() {
   const inventory = useProjectStore((s) => s.projects);
   const routes = useProjectStore((s) => s.workspaceRoutes);
   const stacks = useProjectStore((s) => s.stacksByProject);
-  const system = workspaceBookmark(routes, null, can);
+  const system = open ? workspaceBookmark(routes, null, can) : null;
   const projects = canList ? inventory : [];
   const fetchProjects = useProjectStore((s) => s.fetchProjects);
   const stale = useProjectStore(s => s.hasProjectSnapshot === false && s.projects.length > 0);
@@ -51,29 +39,10 @@ export function ProjectSwitcher() {
   const activeInfo = projects.find((p) => p.name === activeProject);
   const isOmnitron = !activeProject;
   const stackReadError = useProjectStore(s => activeProject ? s.stackReadErrors?.[activeProject] : null);
-  const observed = activeProject ? stacks?.[activeProject] : undefined;
+  const observed = activeProject && can('OmnitronProject.listStacks') ? stacks?.[activeProject] : undefined;
   const activeCounts = observed ? stackCounts(observed) : activeInfo;
   const observedStatus = stackReadError ? ' · stale' : observed?.some(stack => stack.status === 'unknown') ? ' · unknown' : '';
 
-  const buttonBg: SxProps<Theme> = {
-    height: 1,
-    zIndex: -1,
-    opacity: 0,
-    content: "''",
-    borderRadius: 1,
-    position: 'absolute',
-    visibility: 'hidden',
-    bgcolor: 'action.hover',
-    width: 'calc(100% + 8px)',
-    transition: (theme) =>
-      theme.transitions.create(['opacity', 'visibility'], {
-        easing: theme.transitions.easing.sharp,
-        duration: theme.transitions.duration.shorter,
-      }),
-    ...(open && { opacity: 1, visibility: 'visible' }),
-  };
-
-  // Icon style for menu items — consistent 24x24 box
   const menuIconSx = { fontSize: 22, color: 'text.secondary' } as const;
   const menuIconActiveSx = { fontSize: 22, color: 'primary.main' } as const;
 
@@ -88,7 +57,12 @@ export function ProjectSwitcher() {
         aria-controls={open ? menuId : undefined}
         disableRipple
         onClick={onOpen}
-        sx={{ minWidth: 0, maxWidth: '100%', py: 0.5, gap: { xs: 0.5, sm: 1 }, '&::before': buttonBg }}
+        sx={{
+          minWidth: 0, maxWidth: '100%', minHeight: { xs: 28, sm: 36 }, gap: { xs: 0.5, sm: 1 },
+          borderRadius: 1, color: 'text.primary', bgcolor: open ? 'action.selected' : 'transparent',
+          '&:hover': { bgcolor: 'action.hover' },
+          '&.Mui-focusVisible': { outline: '2px solid', outlineColor: 'primary.main', outlineOffset: 2 },
+        }}
       >
         <Box sx={{ width: 24, height: 24, flexShrink: 0, display: { xs: isOmnitron ? 'flex' : 'none', sm: 'flex' }, alignItems: 'center', justifyContent: 'center' }}>
           {isOmnitron ? <ChipIcon sx={{ fontSize: 20 }} /> : <FolderIcon sx={{ fontSize: 20 }} />}
@@ -117,7 +91,7 @@ export function ProjectSwitcher() {
           </Box>
         )}
 
-        <Box component="svg" viewBox="0 0 16 16" sx={{ width: 16, height: 16, color: 'text.disabled', flexShrink: 0 }}>
+        <Box component="svg" aria-hidden viewBox="0 0 16 16" sx={{ width: 16, height: 16, color: 'text.disabled', flexShrink: 0 }}>
           <path fill="currentColor" d="M11.2 5.6L8 2.4 4.8 5.6m0 4.8L8 13.6l3.2-3.2" />
         </Box>
       </ButtonBase>
@@ -153,10 +127,10 @@ export function ProjectSwitcher() {
           onClick={onClose} sx={{ minHeight: 44, gap: 1.5 }}>
           <SearchIcon sx={menuIconSx} /> Find a project
         </MenuItem>}
-        {projects.length > 0 && <Divider />}
+        {open && projects.length > 0 && <Divider />}
 
         {/* Registered projects */}
-        {projects.map((p) => {
+        {open && projects.map((p) => {
           const href = stale ? null : workspaceBookmark(routes, p.name, can, stacks?.[p.name]);
           const title = p.displayName?.trim() || p.name;
           if (!href) return <MenuItem key={p.name} disabled sx={{ gap: 1 }}>
@@ -198,7 +172,7 @@ export function ProjectSwitcher() {
         {canCreate && (
           <MenuItem
             component={RouterLink} to="/projects?create=1" onClick={onClose}
-            sx={{ minHeight: { xs: 44, sm: 44 }, gap: 1.5, color: 'primary.main' }}
+            sx={{ minHeight: 44, gap: 1.5, color: 'primary.main' }}
           >
             <PlusIcon sx={{ fontSize: 22 }} />
             Create project

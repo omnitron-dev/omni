@@ -60,7 +60,6 @@ const sections: { title: string; items: Destination[] }[] = [
     items: [
       { path: '/', title: 'Overview', icon: <DashboardIcon />, permission: 'OmnitronDaemon.status', stackFilter: true },
       { path: '/projects', scope: 'system', title: 'Projects', icon: <ProjectIcon />, permission: 'OmnitronProject.listProjects' },
-      { path: '/studio', title: 'Agent Studio', icon: <TerminalIcon />, permission: 'OmnitronStudio.workspace', stackFilter: true },
       {
         path: '/stacks',
         title: 'Stacks',
@@ -77,6 +76,7 @@ const sections: { title: string; items: Destination[] }[] = [
         scope: 'project',
         stackFilter: true,
       },
+      { path: '/studio', title: 'Agent Studio', icon: <TerminalIcon />, permission: 'OmnitronStudio.workspace', stackFilter: true },
     ],
   },
   {
@@ -212,15 +212,14 @@ export function consoleRoute(pathname: string, search = '') {
   return {
     permission,
     scope: item?.scope,
-    stackFilter: Boolean(project && item?.stackFilter),
+    stackFilter: Boolean(!invalid && project && item?.stackFilter),
     ...location, parent, invalid,
   };
 }
 
 export function consoleNavigation(workspace: Workspace, can: (permission: RpcPermission) => boolean, pathname = '/', search = ''): LayoutNavData {
   const { project } = workspace;
-  const current = workspaceLocation({ pathname });
-  const detailGrant = consoleRoute(pathname, search).permission;
+  const current = consoleRoute(pathname, search);
   return sections
     .map(({ title: sectionTitle, items }) => ({
       id: sectionTitle.toLowerCase(),
@@ -230,9 +229,8 @@ export function consoleNavigation(workspace: Workspace, can: (permission: RpcPer
           if (!inWorkspace(scope, project)) return [];
           const grant = project ? projectPermission ?? permission : permission;
           const mayList = mayOpen(grant, can);
-          const selected = current.pagePath === path || path !== '/' && current.pagePath.startsWith(path + '/')
-            || path === '/' && current.pagePath.startsWith('/processes/');
-          const mayReadDetail = selected && !current.invalid && typeof detailGrant === 'string' && can(detailGrant);
+          const mayReadDetail = current.project === project && current.parent === path && !current.invalid
+            && typeof current.permission === 'string' && can(current.permission);
           if (!mayList && !mayReadDetail) return [];
           return [{ id: path.slice(1) || 'dashboard', title, icon, deepMatch: path !== '/',
             path: mayList ? workspaceHref(workspace, path) : pathname + search,

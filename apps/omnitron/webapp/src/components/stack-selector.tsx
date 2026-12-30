@@ -9,18 +9,25 @@ import { useProjectStore, useActiveProjectStacks } from '../stores/project.store
 import { useAccess } from '../auth/access';
 import { getStatusColor } from './topology/shared-styles';
 import { stackHref, useWorkspace, workspaceHref } from '../routes/workspace';
-import { consoleRoute } from '../routes/navigation';
+import { consoleRoute, workspaceLanding } from '../routes/navigation';
 
 /** Every choice is a browser history entry. Detail views always name a specific stack. */
 export function StackSelector() {
   const location = useLocation();
   const navigate = useNavigate();
+  const { can } = useAccess();
   const { project, stack, pagePath, appDetail, stackDetail } = useWorkspace();
   if (!project || !consoleRoute(location.pathname).stackFilter) return null;
   return <StackFilter onChange={chosen => {
     if (chosen === stack) return;
     if (stackDetail && chosen) { void navigate(stackHref(project, chosen)); return; }
-    const path = stackDetail ? '/stacks' : appDetail ? '/apps' : pagePath;
+    // A detail grant need not include its list. Never replay its tab or identifiers on another stack.
+    if (stackDetail || appDetail) {
+      const destination = workspaceLanding({ project, stack: chosen }, can, stackDetail ? '/stacks' : '/apps');
+      if (destination) void navigate(destination.path);
+      return;
+    }
+    const path = pagePath;
     const params = new URLSearchParams(location.search);
     params.delete('stack');
     // A log handle may belong only to the stack being left.
@@ -70,14 +77,14 @@ function StackFilter({ onChange }: { onChange: (name: string | null) => void }) 
         ) : 'All stacks'}
         MenuProps={{ slotProps: { paper: { sx: { maxHeight: 360, maxWidth: 'calc(100vw - 24px)' } } } }}
         sx={{
-          minWidth: activeStack ? 104 : 122, maxWidth: { xs: 128, sm: 210 }, height: 30,
+          minWidth: { xs: 94, sm: activeStack ? 104 : 122 }, maxWidth: { xs: 'min(128px, 100%)', sm: 210 }, height: 30,
           fontSize: '0.75rem', flexShrink: 1,
-          '& .MuiSelect-select': { py: 0.5 },
+          '& .MuiSelect-select': { py: 0.5, paddingInlineStart: { xs: 1, sm: 1.5 } },
           ...(readError || unverified ? { color: 'warning.main' } : {}),
         }}
       >
         <MenuItem value="" sx={{ fontSize: '0.8rem' }}>All stacks</MenuItem>
-        {unverified && <MenuItem value={activeStack!} disabled>{activeStack} · awaiting inventory</MenuItem>}
+        {unverified && <MenuItem value={activeStack!} disabled sx={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>{activeStack} · awaiting inventory</MenuItem>}
         {sortedStacks.map(stack => (
           <MenuItem key={stack.name} value={stack.name} sx={{ gap: 1, minWidth: 0, fontSize: '0.8rem' }}>
             <Box component="span" aria-hidden sx={{ width: 6, height: 6, borderRadius: '50%', bgcolor: getStatusColor(stack.status), flexShrink: 0 }} />

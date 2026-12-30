@@ -1,5 +1,6 @@
-import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Outlet, useLocation } from 'react-router-dom';
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Link, Outlet, useLocation, useParams } from 'react-router-dom';
+import Button from '@mui/material/Button';
 import Box from '@mui/material/Box';
 import ButtonBase from '@mui/material/ButtonBase';
 import Divider from '@mui/material/Divider';
@@ -18,7 +19,8 @@ import { OmnitronBrand, OmnitronMark, OmnitronSplash } from '@omnitron-dev/prism
 import { usePrismContext } from '@omnitron-dev/prism/core';
 import { usePopover } from '@omnitron-dev/prism/components/popover';
 import { CheckIcon, KeyboardIcon, ThemeModeIcon } from '@omnitron-dev/prism/icons';
-import { consoleNavigation } from 'src/routes/navigation';
+import { consoleNavigation, consoleRoute, workspaceLanding } from 'src/routes/navigation';
+import { Breadcrumbs } from 'src/components/page-breadcrumbs';
 import { ApplicationTrailProvider } from 'src/components/application-trail';
 import { StatusBar } from 'src/components/status-bar';
 import { DaemonOfflineBanner } from 'src/components/daemon-offline-banner';
@@ -29,7 +31,7 @@ import { ConsoleKeyboard, useConsoleKeyboard } from 'src/components/console-keyb
 import { LogoutIcon, SearchIcon, UserIcon } from 'src/assets/icons';
 
 import { useAuthStore } from 'src/auth/store';
-import { useAccess, PageAccess, AccessBoundary } from 'src/auth/access';
+import { useAccess, PageAccess, AccessBoundary, type RpcPermission } from 'src/auth/access';
 import { ProjectSwitcher } from 'src/components/project-switcher';
 import { StackSelector } from 'src/components/stack-selector';
 import { useWorkspace } from 'src/routes/workspace';
@@ -169,6 +171,46 @@ function HeaderRight({ alerts }: { alerts: ReturnType<typeof useAlertNotificatio
 // The expanded desktop rail insets its logo by three spacing units.
 const workspaceGutter = { xs: 1, sm: 2, lg: 3 };
 
+/** Keep drafts and terminal sessions alive across routes, isolated from a failed page import. */
+function RetainedPane({ visible, permission, label, children }: {
+  visible: boolean;
+  permission: RpcPermission;
+  label: string;
+  children: ReactNode;
+}) {
+  const [visited, setVisited] = useState(false);
+  useEffect(() => { if (visible) setVisited(true); }, [visible]);
+  if (!visible && !visited) return null;
+  return (
+    <Box hidden={!visible} sx={{ display: visible ? 'flex' : 'none', flexDirection: 'column', flex: 1, minHeight: 0, minWidth: 0 }}>
+      <ErrorBoundary showDetails onError={reportCrash}>
+        <Suspense fallback={<OmnitronSplash message={`Loading ${label}…`} />}>
+          <AccessBoundary permission={permission}>{children}</AccessBoundary>
+        </Suspense>
+      </ErrorBoundary>
+    </Box>
+  );
+}
+
+function MissingPage() {
+  const { can, snapshot } = useAccess();
+  const { pathname } = useLocation();
+  const { project, parent } = consoleRoute(pathname);
+  const destination = workspaceLanding({ project, stack: null }, can, parent)
+    ?? workspaceLanding({ project: null, stack: null }, can);
+  return (
+    <Stack spacing={1.5} sx={{ alignItems: 'flex-start' }}>
+      <Breadcrumbs heading="Page not found" />
+      <Typography variant="body2" color="text.secondary">
+        Check the address or choose another page in this workspace.
+      </Typography>
+      {snapshot && destination && <Button component={Link} to={destination.path} variant="contained">
+        Open {destination.title}
+      </Button>}
+    </Stack>
+  );
+}
+
 export function ConsoleLayout() {
   const { project, stack, pagePath } = useWorkspace();
   const { can, snapshot } = useAccess();
@@ -177,12 +219,10 @@ export function ConsoleLayout() {
     () => consoleNavigation({ project, stack }, can, location.pathname, location.search),
     [project, stack, can, location.pathname, location.search]
   );
-  const terminalVisible = !project && pagePath === '/terminal';
-  const filesVisible = !project && pagePath === '/files';
-  const [filesVisited, setFilesVisited] = useState(filesVisible);
-  useEffect(() => {
-    if (filesVisible) setFilesVisited(true);
-  }, [filesVisible]);
+  const missing = useParams()['*'] !== undefined;
+  const terminalVisible = !missing && !project && pagePath === '/terminal';
+  const filesVisible = !missing && !project && pagePath === '/files';
+  const bounded = terminalVisible || filesVisible || pagePath === '/topology';
   useEffect(() => {
     const main = document.getElementById('main-content');
     if (!location.hash) main?.scrollTo({ top: 0 });
@@ -190,12 +230,6 @@ export function ConsoleLayout() {
     if (main && (!document.activeElement || !isVisible(document.activeElement as HTMLElement)))
       main.focus({ preventScroll: true });
   }, [location.pathname, location.hash]);
-  const [terminalVisited, setTerminalVisited] = useState(terminalVisible);
-  useEffect(() => {
-    if (terminalVisible) setTerminalVisited(true);
-  }, [terminalVisible]);
-  // Every page of the console, so an alert that fires is heard wherever the
-  // operator is — and only while someone is signed in to hear it.
   const alerts = useAlertNotifications(
     can('OmnitronAlerts.getActiveAlerts') ? snapshot?.userId ?? null : null,
     can('OmnitronAlerts.markNotificationsRead'),
@@ -216,7 +250,14 @@ export function ConsoleLayout() {
         }}
         headerSlots={{
           leftArea: (
-            <Box data-keyboard-region="Workspace" tabIndex={-1} sx={{ display: 'flex', alignItems: 'center', gap: { xs: 0.5, sm: 1 }, minWidth: 0, '@media (max-width: 411px)': { flexDirection: 'column', alignItems: 'flex-start', gap: 0 } }}>
+            <Box
+              data-keyboard-region="Workspace"
+              tabIndex={-1}
+              sx={{
+                display: 'flex', alignItems: 'center', minWidth: 0, gap: { xs: 0.5, sm: 1 },
+                '@media (max-width: 411px)': { flexDirection: 'column', alignItems: 'flex-start', gap: 0 },
+              }}
+            >
               <ProjectSwitcher />
               <StackSelector />
             </Box>
@@ -236,17 +277,17 @@ export function ConsoleLayout() {
             slotProps: { toolbar: { px: workspaceGutter } },
           },
           main: {
-            sx:
-              terminalVisible || filesVisible || pagePath === '/topology'
-                ? { px: workspaceGutter, py: { xs: 1, sm: 1.5, md: 2 }, minHeight: 0 }
-                : { minWidth: 0, minHeight: 0, overflowY: 'auto', px: workspaceGutter, py: { xs: 1.5, sm: 2, md: 2.5 } },
+            sx: {
+              px: workspaceGutter, py: { xs: 1, sm: 1.5, md: 2 }, minWidth: 0, minHeight: 0,
+              ...(!bounded && { overflowY: 'auto' }),
+            },
           },
         }}
       >
         {/* A failed route import must leave retained drafts and SSH sessions mounted. */}
         <ErrorBoundary resetKeys={[location.key]} showDetails onError={reportCrash}>
           <Suspense fallback={<OmnitronSplash message="Loading…" />}>
-            {!terminalVisible && !filesVisible && (
+            {missing ? <MissingPage /> : !terminalVisible && !filesVisible && (
               <PageAccess>
                 <ApplicationTrailProvider>
                   <Outlet />
@@ -255,44 +296,12 @@ export function ConsoleLayout() {
             )}
           </Suspense>
         </ErrorBoundary>
-        {filesVisited && (
-          <Box
-            sx={{
-              display: filesVisible ? 'flex' : 'none',
-              flexDirection: 'column',
-              flex: 1,
-              minHeight: 0,
-              minWidth: 0,
-            }}
-          >
-            <ErrorBoundary showDetails onError={reportCrash}>
-              <Suspense fallback={<OmnitronSplash message="Loading files…" />}>
-                <AccessBoundary permission="OmnitronFiles.roots">
-                  <FilesPage visible={filesVisible} />
-                </AccessBoundary>
-              </Suspense>
-            </ErrorBoundary>
-          </Box>
-        )}
-        {terminalVisited && (
-          <Box
-            sx={{
-              display: terminalVisible ? 'flex' : 'none',
-              flexDirection: 'column',
-              flex: 1,
-              minHeight: 0,
-              minWidth: 0,
-            }}
-          >
-            <ErrorBoundary showDetails onError={reportCrash}>
-              <Suspense fallback={<OmnitronSplash message="Loading SSH workspace…" />}>
-                <AccessBoundary permission="OmnitronTerminal.open">
-                  <TerminalPage visible={terminalVisible} />
-                </AccessBoundary>
-              </Suspense>
-            </ErrorBoundary>
-          </Box>
-        )}
+        <RetainedPane visible={filesVisible} permission="OmnitronFiles.roots" label="files">
+          <FilesPage visible={filesVisible} />
+        </RetainedPane>
+        <RetainedPane visible={terminalVisible} permission="OmnitronTerminal.open" label="SSH workspace">
+          <TerminalPage visible={terminalVisible} />
+        </RetainedPane>
       </DashboardLayout>
     </ConsoleKeyboard>
   );

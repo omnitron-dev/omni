@@ -26,17 +26,30 @@ const invocationKeys = ['CODEX_TOOL_CALL_ID', 'CODEX_SESSION_ID', 'CODEX_THREAD_
   'TERM_SESSION_ID', 'ITERM_SESSION_ID', 'SSH_CLIENT', 'SSH_CONNECTION', 'SSH_TTY', 'SHLVL', 'OLDPWD', '_'];
 const externalHook = /^\s*['"]?(?:global[-_]?)?pnpmfile['"]?\s*[:=]/im;
 
-async function bytes(file, stat, signal, inspectConfig) {
+const chunkSize = 256 * 1024;
+async function bytes(file, stat, signal, { inspectConfig, buffer } = {}) {
   const fd = await fs.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
     if (!stat.isFile() || stamp(await fd.stat({ bigint: true })) !== stamp(stat)) throw Error('Dependency changed during inspection');
-    if (stat.size <= 256n * 1024n) {
+    if (inspectConfig) {
       const data = await fd.readFile({ signal });
-      inspectConfig?.(data);
+      inspectConfig(data);
       return fingerprint(data);
     }
+    // The descriptor already proved its size. Read exactly that many bytes,
+    // including short reads, without readFile's second fstat or a stream per file.
+    buffer ??= Buffer.allocUnsafe(chunkSize + 1);
+    let remaining = stat.size;
     const h = hash();
-    for await (const chunk of fd.createReadStream({ autoClose: false, signal })) h.update(chunk);
+    do {
+      signal.throwIfAborted();
+      const length = remaining > BigInt(chunkSize) ? chunkSize : Number(remaining) + 1;
+      const { bytesRead } = await fd.read(buffer, 0, length, null);
+      if (BigInt(bytesRead) > remaining || (bytesRead === 0 && remaining > 0n))
+        throw Error('Dependency changed during inspection');
+      h.update(buffer.subarray(0, bytesRead));
+      remaining -= BigInt(bytesRead);
+    } while (remaining > 0n);
     return h.digest('hex');
   } finally { await fd.close(); }
 }
@@ -130,7 +143,7 @@ async function inputs(source, env, command, signal) {
     if (!path.isAbsolute(file)) return;
     const stat = await remember(file);
     if (stat && (!stat.isFile() || stat.size > 256n * 1024n)) return;
-    files.push([file, stat && await bytes(file, stat, signal, inspectConfig)]);
+    files.push([file, stat && await bytes(file, stat, signal, { inspectConfig })]);
     if (hasHook) return;
   }
   const environment = Object.keys(env).filter(name => !omit.has(name)).sort().map(name => [name, env[name]]);
@@ -171,7 +184,9 @@ async function seal(source, roots, signal, executables) {
   const graph = hash(), metadata = [], links = new Map();
   const pending = roots.map(dir => path.join(dir, 'node_modules'));
   const device = (await inspect(source)).dev;
-  const visit = async name => {
+  // settle drains every read before a position is reused in the next batch.
+  const buffers = [];
+  const visit = async (name, index) => {
     const file = path.join(source, name), stat = await inspect(file);
     if (!stat || !privateOwner(stat) || stat.dev !== device) throw Error('Foreign dependency entry');
     const row = [name, Number(stat.mode)];
@@ -198,7 +213,8 @@ async function seal(source, roots, signal, executables) {
         links.set(stat.ino, count);
         count.names.push(name);
       }
-      row.push(await bytes(file, stat, signal));
+      buffers[index] ??= Buffer.allocUnsafe(chunkSize + 1);
+      row.push(await bytes(file, stat, signal, { buffer: buffers[index] }));
     } else throw Error('Unsupported dependency entry');
     return { row };
   };

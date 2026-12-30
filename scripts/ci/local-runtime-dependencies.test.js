@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -52,6 +52,7 @@ async function fixture(t) {
       await missing(graph);
       await fs.mkdir(graph);
       await fs.writeFile(path.join(graph, 'lib.js'), 'abcd');
+      for (const [index, data] of (options.payloads ?? []).entries()) await fs.writeFile(path.join(graph, 'payload-' + index), data);
       await fs.link(path.join(graph, 'lib.js'), path.join(graph, 'binary'));
       await fs.symlink('../apps/cli', path.join(graph, 'cli'));
       if (options.binTarget) {
@@ -93,6 +94,74 @@ test('new sources get only previously sealed dependencies, including private pac
   });
   assert.equal(f.installs, 1);
   assert.ok(f.events.some(x => x.includes('Reusing verified locked dependencies')));
+});
+
+test('bounded reads reproduce the v1 digest for empty files, chunk boundaries and aliases', supported, async t => {
+  const f = await fixture(t);
+  const size = 256 * 1024;
+  // Cross the 16-way batch boundary and vary the tail of the multi-chunk file.
+  f.payloads = [...Array.from({ length: 17 }, (_, i) => i), size - 1, size, size + 1, 3 * size + 7]
+    .map((n, i) => Buffer.alloc(n, i + 1));
+  f.payloads.at(-1).writeUInt32LE(123456, 3 * size);
+  await f.prepare();
+  // Independent whole-file reference for the fixture's two roots, in v1 breadth-first order.
+  const graph = createHash('sha256');
+  const roots = ['node_modules', 'apps/cli/node_modules'];
+  const entries = roots.map((name, i) => [name, path.join(path.dirname(f.modules), String(i))]);
+  for (const [name, file] of entries) {
+    const stat = await fs.lstat(file);
+    const row = [name, stat.mode];
+    if (stat.isDirectory()) {
+      for (const child of (await fs.readdir(file)).sort()) entries.push([path.join(name, child), path.join(file, child)]);
+    } else if (stat.isSymbolicLink()) row.push(await fs.readlink(file));
+    else row.push(createHash('sha256').update(await fs.readFile(file)).digest('hex'));
+    graph.update(JSON.stringify(row)).update('\0');
+  }
+  graph.update(JSON.stringify([['node_modules/binary', 'node_modules/lib.js']]));
+  const owner = JSON.parse(await fs.readFile(path.dirname(f.modules) + '.json', 'utf8'));
+  assert.equal(owner.receipt.digest, graph.digest('hex'));
+  await f.prepare();
+  assert.equal(f.installs, 1);
+  const changed = Buffer.from(f.payloads.at(-1));
+  changed[changed.length - 1] ^= 1;
+  await fs.writeFile(path.join(f.modules, 'payload-' + (f.payloads.length - 1)), changed);
+  await f.prepare();
+  assert.equal(f.installs, 2);
+});
+
+test('a short dependency read continues, but early EOF, excess data or cancellation cannot authorize reuse', supported, async t => {
+  const f = await fixture(t);
+  await f.prepare();
+  const open = fs.open;
+  const controller = new AbortController();
+  let action = 'short', calls = 0;
+  t.mock.method(fs, 'open', async (file, ...args) => {
+    const fd = await open(file, ...args);
+    if (action && file.endsWith('/apps/cli/node_modules/native')) {
+      const read = fd.read.bind(fd);
+      const fault = action;
+      action = undefined;
+      fd.read = async (buffer, offset, length, position) => {
+        calls++;
+        if (fault === 'eof') return { bytesRead: 0 };
+        if (fault === 'extra') return { bytesRead: length };
+        if (fault === 'cancel') controller.abort(Error('cancel read'));
+        return read(buffer, offset, Math.min(length, 2), position);
+      };
+    }
+    return fd;
+  });
+  await f.prepare();
+  assert.equal(calls, 3);
+  assert.equal(f.installs, 1);
+  for (const fault of ['eof', 'extra']) {
+    action = fault;
+    const installs = f.installs;
+    await f.prepare();
+    assert.equal(f.installs, installs + 1);
+  }
+  action = 'cancel';
+  await assert.rejects(f.prepare(() => assert.fail('cancelled dependency read reached build'), controller.signal), /cancel read/);
 });
 
 async function cliFixture(t) {

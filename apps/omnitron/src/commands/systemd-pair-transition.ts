@@ -6,8 +6,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { observationFailure, pairObservationStages } from '../shared/system-pair-observation.js';
 import { readOwnedServiceBytes } from './service-record.js';
 import { parsePairPlan } from './systemd-pair-plan.js';
-import { systemPairUnit, systemPairHost, lockSystemPair, SystemPairBusy, type SystemPairRequest } from './systemd-pair.js';
-import { directPreparation, directTerminal, recordPairRefusal, requireFreshDirectPreparation, transitionSession } from './systemd-pair-session.js';
+import { systemPairUnit, systemPairHost, lockSystemPair, SystemPairBusy, verifyPriorPreparation, type SystemPairRequest } from './systemd-pair.js';
+import { directPreparation, directTerminal, recordPairRefusal, requireFreshDirectPreparation, requireUnusedDirectPreparation, transitionSession } from './systemd-pair-session.js';
 import { pairFrames, type NativeRequest, type PairTask } from './systemd-pair-worker.js';
 import type { NativePairSite } from './systemd-pair-driver.js';
 
@@ -136,9 +136,10 @@ async function supervise(task: PairTask, properties: string[], session: ReturnTy
 export async function systemTransitionCommand(operation: string, options: TransitionOptions) {
   const { account, instance, state, revision, hostReview, review } = options;
   const observingPreparation = operation === 'observe-prepare';
+  const replacing = operation === 'prepare' && options.recoveryReview !== undefined;
   if ((operation !== 'prepare' && !observingPreparation && operation !== 'apply' && operation !== 'observe' && operation !== 'recover' && operation !== 'reconcile' &&
         operation !== 'review-forward' && operation !== 'resume-forward' && operation !== 'verify-forward') ||
-      (operation === 'resume-forward' || operation === 'verify-forward'
+      (replacing || operation === 'resume-forward' || operation === 'verify-forward'
         ? !/^[0-9a-f]{64}$/.test(options.recoveryReview ?? '') || options.recoveryReview === review : options.recoveryReview !== undefined) ||
       !/^[1-9]\d*$/.test(revision) || !Number.isSafeInteger(Number(revision)) ||
       (operation === 'prepare' || observingPreparation ? review !== undefined : !/^[0-9a-f]{64}$/.test(review ?? '')) ||
@@ -157,6 +158,7 @@ export async function systemTransitionCommand(operation: string, options: Transi
     catch { throw Error('Malformed Xec host plan'); }
     const binding = parsePairPlan(raw, hostReview);
     const direct = (raw as { schema: number }).schema === 5;
+    if (replacing && !direct) throw Error('Only a direct preparation supports operator replacement');
     // Fleet supplies only literal arguments in supervisedApply.
     if (direct && operation === 'prepare') {
       const help = execFileSync('/usr/bin/systemd-run', ['--help'], { timeout: 5000, encoding: 'utf8',
@@ -173,12 +175,15 @@ export async function systemTransitionCommand(operation: string, options: Transi
       ...(binding.previousBackend && { previousBackend: binding.previousBackend }) },
       classicParents: binding.apps.filter(app => app.native).map(app => app.handleKey).sort(),
       hostReview, stackReviews: binding.stackReviews, ...(review && { review }),
-      ...(options.recoveryReview && { recoveryReview: options.recoveryReview }),
+      ...(!replacing && options.recoveryReview && { recoveryReview: options.recoveryReview }),
       ...(binding.projects && { projects: binding.projects }) };
     const properties = workerProperties(site, task.request, group);
     const operator = [process.execPath, fileURLToPath(import.meta.url), options.plan];
     if (observingPreparation) return await directPreparation(binding, site, task, operator);
-    if (direct && operation === 'prepare') requireFreshDirectPreparation(task);
+    if (replacing) {
+      requireUnusedDirectPreparation(task);
+      verifyPriorPreparation(site, uid, options.recoveryReview!, hostReview);
+    } else if (direct && operation === 'prepare') requireFreshDirectPreparation(task);
     if (operation === 'observe') return directTerminal(site, task, operator);
     if (direct && operation === 'apply' && directTerminal(site, task, operator).phase !== 'pending')
       throw Error('A terminal result already exists for this direct transition');

@@ -582,6 +582,26 @@ describe('independent direct preparation acknowledgement', () => {
     return { ...f, observe, confirm, result, task, operator, storage, read, wait, snapshot, fence };
   }
 
+  it('refuses operator recovery over an unacknowledged native preparation or a confirmed one', async () => {
+    const f = prepared();
+    const files = ['refusal-' + f.task.hostReview + '-id.json', 'completed-' + f.digest + '.json', f.digest + '.json'];
+    const load = vi.fn(f.store.load);
+    const check = () => pairSessions.requireUnusedDirectPreparation(f.task, f.storage, () => ({ files, load }));
+    expect(check).toThrow('native preparation already exists');
+    expect(load).toHaveBeenCalledExactlyOnceWith(f.digest);
+    const entry = f.store.load(f.digest)!;
+    load.mockReturnValueOnce({ ...entry, hostReview: '0'.repeat(64) });
+    expect(check).not.toThrow();
+    load.mockReturnValueOnce({ ...entry, resident: { ...entry.resident, revision: entry.resident.revision + 1 } });
+    expect(check).not.toThrow();
+    load.mockReturnValueOnce(undefined);
+    expect(check).toThrow('Unconfirmed native preparation');
+    await f.confirm();
+    load.mockClear();
+    expect(check).toThrow('already acknowledged');
+    expect(load).not.toHaveBeenCalled();
+  });
+
   it('never acknowledges a native entry alone, then recovers the exact result without dispatch or writing', async () => {
     const f = prepared();
     await expect(f.observe()).rejects.toThrow('No confirmed preparation');

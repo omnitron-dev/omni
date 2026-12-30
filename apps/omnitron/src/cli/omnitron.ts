@@ -468,7 +468,7 @@ service.command('system-transition <operation>').allowExcessArguments(false)
   .requiredOption('--plan <path>', 'Root-owned Xec host readiness plan')
   .requiredOption('--host-review <digest>', 'SHA-256 of the independently checked Xec plan')
   .option('--review <digest>', 'Exact prepared transition digest for apply, reconcile or recover')
-  .option('--recovery-review <digest>', 'Separate reviewed forward boot, required by resume-forward and verify-forward')
+  .option('--recovery-review <digest>', 'Forward boot review, or SHA-256 of the preceding prepared.json when replacing a refused direct operator')
   .structuredAction(async (operation: string, options) => {
     const { systemTransitionCommand } = await import('../commands/systemd-pair-transition.js');
     const { emitInfo, emitJson } = await import('../commands/output.js');

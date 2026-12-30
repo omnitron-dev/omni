@@ -240,6 +240,25 @@ export function requireFreshDirectPreparation(task: PairTask, journal = preparat
   if (journal.read(preparationKey(task))) throw Error('This direct preparation is already acknowledged');
 }
 
+/** Recovery only, under lockSystemPair. Older operators saved the native review
+ * before acknowledging preparation, with no index by host review and revision. */
+export function requireUnusedDirectPreparation(task: PairTask, journal = preparations,
+  native = () => fs.lstatSync(root, { throwIfNoEntry: false }) && { load: pairStore(false).load, files: fs.readdirSync(root) }) {
+  requireFreshDirectPreparation(task, journal);
+  const store = native();
+  if (!store) return;
+  for (const file of store.files) {
+    const review = /^([0-9a-f]{64})\.json$/.exec(file)?.[1];
+    if (!review) continue;
+    const entry = store.load(review);
+    if (entry?.protocol !== 1 || entry.review !== review || !hash(entry.hostReview) ||
+        !Number.isSafeInteger(entry.resident?.revision) || entry.resident.revision < 1)
+      throw Error('Unconfirmed native preparation record');
+    if (entry.hostReview === task.hostReview && entry.resident.revision === task.request.revision)
+      throw Error('A native preparation already exists for this host review and revision');
+  }
+}
+
 /** A native entry alone is written before the worker exits. Only a successful
  * supervisor may acknowledge it. Reconstruct that exact acknowledgement
  * under the same operator lock, without invoking the worker or its database. */

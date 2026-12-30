@@ -5,7 +5,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { renderSystemdUnit, OWNER_SYSTEMD_UNIT, SYSTEMD_UNIT } from '../../src/commands/service-units.js';
 import { guardianStopProperties } from '../../src/daemon/system-guardian-unit.js';
-import { readPairPreparation, replaceReviewedUnit, systemPairCommand, type PairSystem, type SystemPairRequest } from '../../src/commands/systemd-pair.js';
+import { readPairPreparation, replaceReviewedUnit, systemPairCommand, verifyPriorPreparation, type PairSystem, type SystemPairRequest } from '../../src/commands/systemd-pair.js';
 
 it.skipIf(process.platform === 'win32').each([0o644, 0o640, 0o600])(
   'preserves the exact unit permissions %i during replacement and return', mode => {
@@ -63,7 +63,14 @@ it.skipIf(!process.getuid)('binds private preparation bytes to their publication
   try {
     fs.mkdirSync(dir, { mode: 0o700 });
     write(path.join(runtime, 'state.db'), {});
+    const replacement = (sha: string) => verifyPriorPreparation(request, process.getuid!(), sha, resident, (_site, _uid, fn) => fn(dir, runtime));
+    const pending = { ...plan, systemPair: { hostReview: resident } };
+    const other = { protocol: 1, digest: id(pending), plan: pending };
+    write(file, other);
+    expect(() => replacement(id(other))).toThrow('already includes');
     write(file, prepared);
+    expect(() => replacement(id(other))).toThrow('changed');
+    expect(() => replacement(id(prepared))).not.toThrow();
     const first = read();
     expect(first.prepared).toEqual(prepared);
     expect(read()).toStrictEqual(first);

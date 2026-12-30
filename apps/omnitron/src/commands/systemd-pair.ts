@@ -148,6 +148,19 @@ function parseUpdate(bytes: Buffer): unknown {
   catch { throw Error('Malformed instance update receipt'); }
 }
 
+/** A replacement operator must not overwrite even a partially recorded preparation. */
+export function verifyPriorPreparation(site: Pick<SystemPairRequest, 'state' | 'home'>, uid: number, prior: string, hostReview: string,
+  updates = readPairUpdates) {
+  updates(site, uid, dir => {
+    const data = readOwnedServiceBytes(dir + '/prepared.json', uid, 4 * 1024 * 1024, true);
+    const saved = parseUpdate(data) as PreparedRuntimeUpdate;
+    if (hash(data) !== prior || saved?.protocol !== 1 || saved.plan?.protocol !== 1 ||
+        saved.plan.instance !== site.home || hash(JSON.stringify(saved.plan)) !== saved.digest ||
+        saved.plan.systemPair?.hostReview === hostReview)
+      throw Error('The preceding preparation changed or already includes this host review');
+  });
+}
+
 export function readPairReceipt(request: SystemPairRequest, uid: number, archive?: string): unknown {
   if (archive !== undefined && !/^[a-f0-9]{64}$/.test(archive)) throw Error('Invalid archived review');
   return readPairUpdates(request, uid, dir =>

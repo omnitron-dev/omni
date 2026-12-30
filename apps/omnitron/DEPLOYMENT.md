@@ -178,6 +178,15 @@ controller records for reconciliation. Never assign a new UUID to bypass
 a pending action. Unverified data recovery and incompatible migrations
 require a separate decision.
 
+If an incompatible operator provably refused a direct preparation before
+starting its worker, retain that request and the preceding instance file.
+For a separately qualified replacement operator on the identical host plan,
+the administrator can bind `service system-transition prepare` to the
+SHA-256 of the preceding `prepared.json` with `--recovery-review`. The
+operator holds the service lock and refuses a matching native record,
+acknowledgement, pending preparation or changed instance file. This check
+does not resolve a lost reply or authorize activation.
+
 ## Application release
 
 Use one private policy per placement. The normal invocation resumes the

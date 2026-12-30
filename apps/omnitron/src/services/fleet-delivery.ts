@@ -1,22 +1,15 @@
 import { isDeepStrictEqual } from 'node:util';
 import fs from 'node:fs';
 import path from 'node:path';
-import { z } from 'zod';
+import { deliveryRecipient } from '../shared/host-deployment-policy.js';
 import { readOwnedServiceBytes } from '../commands/service-record.js';
 import { deliveryRoot, inboxRoot } from '../commands/system-delivery-site.js';
 import { shellEscape } from '../shared/shell-escape.js';
 import type { StageFenceRecipient } from '../shared/dto/nodes.js';
 import { adminStageCommand, stageFenceRecipient } from './legacy-stage-fence.js';
-import { loadDelivery, recordDelivery, sha, type DeliveryRequest, type FleetSite } from './fleet-delivery-inputs.js';
+import { loadDelivery, recordDelivery, type DeliveryRequest, type FleetSite } from './fleet-delivery-inputs.js';
 import type { DeployTarget, RemoteDeployer } from './remote-deployer.service.js';
 
-const digest = z.string().regex(/^[a-f0-9]{64}$/);
-const recipient = z.strictObject({
-  schema: z.literal(1), kind: z.literal('system-delivery-recipient'), activationAuthorized: z.literal(false),
-  nodeId: z.string(), sshFingerprint: z.string(), endpointSha256: digest, operatorReview: digest,
-  machineSha256: digest, account: z.string(), uid: z.int().positive(), gid: z.int().positive(), group: z.string().min(1),
-  instance: z.string(), state: z.string(), anchor: z.string().min(1), ownerUnitSha256: digest, guardianUnitSha256: digest,
-});
 type Input = Awaited<ReturnType<typeof loadDelivery>>;
 type Operation = DeliveryRequest['operation'] | 'inbox' | 'inspect-return';
 
@@ -40,9 +33,8 @@ export function deliveryCommand({ q, b }: Input, operation: Operation) {
 export function checkDeliveryReply(input: Input, operation: Operation, data: unknown) {
   const { b, q, operator, plan } = input;
   if (!data || typeof data !== 'object' || !('recipient' in data)) throw Error('No administrative acknowledgement');
-  const actual = recipient.parse(data.recipient);
+  const { recipient: actual, review } = deliveryRecipient.parse(data.recipient);
   const { account, instance, state, operatorReview } = b;
-  const review = sha(JSON.stringify(actual));
   if (q.review && q.review !== review || !isDeepStrictEqual(actual,
     { ...actual, ...registration(b), account, instance, state, operatorReview }))
     throw Error('Administrative binding differs');

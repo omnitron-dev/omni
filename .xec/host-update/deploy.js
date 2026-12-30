@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
-import { platformDeployment as platform } from '../../apps/omnitron/src/shared/host-deployment-policy.ts';
+import { deliveryRecipient, platformDeployment as platform } from '../../apps/omnitron/src/shared/host-deployment-policy.ts';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { setTimeout as delay } from 'node:timers/promises';
 import { privateFile } from '../release/stack-auto.js';
@@ -26,19 +26,15 @@ const missing = error => {
 };
 const existing = file => read(file).catch(missing);
 
-function reviewedUnits(p, site, review) {
-  if (!site) return false;
-  const { uid, gid, group, anchor, ownerUnitSha256, guardianUnitSha256 } = site;
-  const { nodeId, sshFingerprint, endpointSha256, operatorReview, machineSha256, account, instance, state } = p;
-  // Fleet hashes the strict recipient schema in this order, independent of transport key order.
-  const expected = { schema: 1, kind: 'system-delivery-recipient', activationAuthorized: false,
-    nodeId, sshFingerprint, endpointSha256, operatorReview, machineSha256, account, uid, gid, group,
-    instance, state, anchor, ownerUnitSha256, guardianUnitSha256 };
-  return [uid, gid].every(id => Number.isSafeInteger(id) && id > 0) &&
-    [group, anchor].every(value => typeof value === 'string' && value.length > 0) &&
-    digest(ownerUnitSha256) && digest(guardianUnitSha256) &&
-    ownerUnitSha256 !== p.ownerUnitSha256 && guardianUnitSha256 !== p.guardianUnitSha256 &&
-    same(site, expected) && hash(expected) === review;
+function matchesRecipient(p, reply, review) {
+  const site = reply.recipient;
+  if (!['nodeId', 'machineSha256', 'endpointSha256', 'sshFingerprint', 'operatorReview', 'account', 'instance', 'state']
+    .every(key => site?.[key] === p[key])) return false;
+  if (review === undefined)
+    return site.ownerUnitSha256 === p.ownerUnitSha256 && site.guardianUnitSha256 === p.guardianUnitSha256;
+  const checked = deliveryRecipient.safeParse(site);
+  return checked.success && same(site, checked.data.recipient) && checked.data.review === review && reply.review === review &&
+    site.ownerUnitSha256 !== p.ownerUnitSha256 && site.guardianUnitSha256 !== p.guardianUnitSha256;
 }
 
 async function localManifest(file, expected) {
@@ -369,12 +365,9 @@ export async function deploy(file, { dryRun, review: unitReview }, services) {
       const delivery = operation => fleet('delivery', operation, inboxId, '--manifest', entry.manifest,
         ...(operation === 'review' ? [] : ['--review', entry.review]));
       const recipient = await inspect(delivery('review'), 1_800_000);
-      const matches = unitReview === undefined
-        ? ['nodeId', 'machineSha256', 'ownerUnitSha256', 'guardianUnitSha256', 'endpointSha256', 'sshFingerprint',
-          'operatorReview', 'account', 'instance', 'state'].every(key => recipient?.recipient?.[key] === p[key])
-        : recipient?.review === unitReview && reviewedUnits(p, recipient.recipient, unitReview);
       if (!digest(recipient?.review) || recipient.phase !== 'reviewed' || recipient.activationAuthorized !== false ||
-          !matches || entry.review && entry.review !== recipient.review || isPlan && recipient.review !== log.operator.review)
+          !matchesRecipient(p, recipient, unitReview) || entry.review && entry.review !== recipient.review ||
+          isPlan && recipient.review !== log.operator.review)
         throw Error('Refusing delivery to a different site, service or operator');
       let result;
       let needsInspection = !!entry.review;

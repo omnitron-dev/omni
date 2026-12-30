@@ -184,7 +184,12 @@ it.each([false, true])('binds the checked CLI reply to the exact original inbox 
   const { request, home, final, respond, send } = await setup(isPlan);
   const input = await loadDelivery(request, home);
   expect(checkDeliveryReply(input, request.operation, final)).toEqual(final);
+  const reordered = Object.fromEntries(Object.entries(final.recipient).reverse());
+  expect(checkDeliveryReply(input, request.operation, { ...final, recipient: reordered })).toEqual(final);
   for (const drift of [{ inboxId: randomUUID() }, { phase: 'reviewed' }, { planReview: sha('other') },
+    { review: sha(compact(reordered)) }, { recipient: { ...final.recipient, extra: true } },
+    { recipient: { ...final.recipient, ownerUnitSha256: sha('other') } },
+    { recipient: { ...final.recipient, guardianUnitSha256: sha('other') } },
     { activationAuthorized: true }, { recipient: { ...final.recipient, account: 'other' } }]) {
     expect(() => checkDeliveryReply(input, request.operation, { ...final, ...drift })).toThrow();
   }

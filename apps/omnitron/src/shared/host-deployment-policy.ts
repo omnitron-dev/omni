@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual as same } from 'node:util';
 import { z } from 'zod';
 
@@ -6,6 +7,15 @@ const component = (key: string) => /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$/.test(ke
 const sha = z.string().regex(/^[a-f0-9]{64}$/), id = z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
 const absolute = z.string().refine(s => s !== '/' && path.resolve(s) === s && !s.includes('\0'));
 const key = z.string().refine(s => s.split('/').length === 2 && s.split('/').every(component));
+
+// The review uses the receiver's field order, independent of transport key order.
+export const deliveryRecipient = z.strictObject({
+  schema: z.literal(1), kind: z.literal('system-delivery-recipient'), activationAuthorized: z.literal(false),
+  nodeId: z.string(), sshFingerprint: z.string(), endpointSha256: sha, operatorReview: sha,
+  machineSha256: sha, account: z.string(), uid: z.int().positive(), gid: z.int().positive(), group: z.string().min(1),
+  instance: z.string(), state: z.string(), anchor: z.string().min(1), ownerUnitSha256: sha, guardianUnitSha256: sha,
+}).transform(recipient => ({ recipient, review: createHash('sha256').update(JSON.stringify(recipient)).digest('hex') }));
+
 export const platformDeployment = z.strictObject({
   schema: z.literal(1), kind: z.literal('platform'), requestId: z.uuidv4(), nodeId: id,
   version: z.string().min(1), targetCommit: z.string().regex(/^[a-f0-9]{40}$/),

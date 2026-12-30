@@ -109,17 +109,16 @@ async function preview(p, operator, directory, services, preflightBuilds) {
       stackReview.push(file);
     }
   }
-  const input = { node: p.nodeId, scope: 'system', rollout: p.requestId, direct: true,
+  const checked = await (services.plan ?? hostPlan)(p.version, {
+    node: p.nodeId, scope: 'system', rollout: p.requestId, direct: true, save: true,
     baseline: p.baseline, runtime: p.runtime, stack: p.stacks, managedRegistry: p.managedRegistry, stackReview,
     handoffIntent: p.handoffIntent,
     projectReview: p.projects.map(x => x.report), projectArchive: p.projects.map(x => x.archive),
-    projectAcceptance: p.projects.map(x => x.acceptance), projectPins: p.projects };
-  const plan = services.plan ?? hostPlan;
-  const saved = await plan(p.version, { ...input, save: true }, { ...services, preflightBuilds });
-  const checked = await plan(p.version, { ...input, check: saved.digest, operatorDirectory: p.operatorDirectory,
-    operatorReview: p.operatorReview }, services);
+    projectAcceptance: p.projects.map(x => x.acceptance), projectPins: p.projects,
+    operatorDirectory: p.operatorDirectory, operatorReview: p.operatorReview,
+  }, { ...services, preflightBuilds });
   if (checked.mode !== 'rechecked' || !digest(checked.digest) || !digest(checked.delivery?.sha256) ||
-      checked.digest !== saved.digest || !same(checked.plan, saved.plan) || checked.plan.schema !== 5 ||
+      checked.delivery.descriptor?.hostReview !== checked.digest || checked.plan.schema !== 5 ||
       checked.plan.publication.commit !== p.targetCommit || checked.plan.publication.version !== p.version ||
       checked.plan.qualification?.intent !== p.handoffIntent ||
       p.handoffIntent && (!Number.isSafeInteger(checked.plan.qualification.verifiedJob) || checked.plan.qualification.verifiedJob < 1) ||
@@ -181,7 +180,7 @@ export async function deploy(file, { dryRun, review: unitReview }, services) {
   const inspect = (args, timeout) => observe(ms => call(args, ms), timeout);
   const observations = { ...services, call: inspect };
   // hostPlan and prepareDelivery also read through releaseCommand. Keep
-  // their save/check and import passes single-shot, including local writes.
+  // their plan and import operations single-shot, including local writes.
   if (services.run) observations.run = (cwd, executable, args, options) => {
     if (executable === 'omnitron' && (same(args, ['--json', ...fleet('status', requestId)]) ||
         same(args, ['--json', ...fleet('delivery-recipient', nodeId)]) ||

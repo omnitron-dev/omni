@@ -904,8 +904,28 @@ test('direct stages reject mixed handoffs, partial stack evidence, resource drif
   await assert.rejects(check(), /running generations/);
 });
 
-test('deploy reuses preflight only for one stage and draft, then rechecks publication and native bytes before delivery', async t => {
-  const { root, run, status, stage, baseline, candidate, inputs } = await directFixture(t, true);
+async function directOperator(root, builds) {
+  const sha = value => createHash('sha256').update(value).digest('hex');
+  const encode = value => Buffer.from(JSON.stringify(value, null, 2) + '\n');
+  const directory = path.join(root, 'independent-operator');
+  await fs.mkdir(directory);
+  const operator = 'e'.repeat(40), operatorDigest = sha('operator'), archive = Buffer.from('test archive');
+  const native = encode({ ...builds[1], commit: operator, previous: builds[1].commit, runtime: operatorDigest, runId: 34,
+    archive: sha(archive), bytes: archive.length });
+  const proof = encode({ schema: 3, intent: randomUUID(), workflow: operator, run: '35', attempt: '1',
+    automaticReturn: { hostReview: sha('failed-host'), review: sha('failed-plan'), stacks: 3, applications: 3,
+      revisions: [1, 2, 3], phase: 'rolled-back', unhealthyMs: 30_000, observations: 3, failedGenerationSha256: sha('failed') },
+    direct: { hostReview: sha('host'), review: sha('plan'), stacks: 3, applications: 3, revisions: [3, 4, 5] },
+    finalRevision: 5, operator, operatorDigest, builds, applied: true, restored: true, resultSha256: sha('result') });
+  const descriptor = Buffer.from(JSON.stringify({ schema: 1, kind: 'system-transition-operator', activationAuthorized: false,
+    operator, operatorDigest, nativeSha256: sha(native), archiveSha256: sha(archive), bytes: archive.length, proofSha256: sha(proof) }));
+  for (const [name, data] of [['operator.json', descriptor], ['NATIVE.json', native], ['runtime.tgz', archive],
+    ['system-transition-proof.json', proof]]) await fs.writeFile(path.join(directory, name), data);
+  return { directory, descriptor, native, proof };
+}
+
+test('one live deployment consumes preflight only once, then a separate check revalidates every input', async t => {
+  const { root, run, status, stage, baseline, candidate, inputs, receipts, fleetSamples } = await directFixture(t, true);
   const app = status.apps[0];
   app.release = { state: 'confirmed', launchId: app.generation, releaseId: 'r', artifactSha256: '1'.repeat(64),
     manifestSha256: '2'.repeat(64), treeSha256: '3'.repeat(64) };
@@ -915,11 +935,13 @@ test('deploy reuses preflight only for one stage and draft, then rechecks public
     stack: ['sample/prod'], stackReview: inputs };
   const calls = [];
   const services = { root, run: (cwd, tool, args, options) => {
-    calls.push(tool);
+    calls.push(tool === 'omnitron' ? args[1] : tool);
     return run(cwd, tool, args, options);
   } };
   const preflightBuilds = await directInputs(p, services);
-  const draft = builds => hostPlan(version, { ...plan, save: true }, { ...services, preflightBuilds: builds });
+  const { directory, descriptor } = await directOperator(root, preflightBuilds);
+  const save = { ...plan, save: true, operatorDirectory: directory, operatorReview: createHash('sha256').update(descriptor).digest('hex') };
+  const draft = builds => hostPlan(version, save, { ...services, preflightBuilds: builds });
   const input = { node: [p.nodeId], runtime: [p.runtime], requestId: p.requestId, managedRegistry: p.managedRegistry };
   const prepare = builds => stagePublication(builds, root, version, input);
   assert.equal(calls.filter(tool => tool === 'npm').length, 1);
@@ -930,7 +952,10 @@ test('deploy reuses preflight only for one stage and draft, then rechecks public
   await assert.rejects(prepare(structuredClone(preflightBuilds)), /preflight/);
   const saved = await draft(preflightBuilds);
   assert.deepEqual(saved.plan.publication, release);
-  assert.ok(calls.length > 0 && calls.every(tool => tool === 'omnitron'));
+  assert.deepEqual(calls, ['fleet', 'remote', 'fleet', 'remote']);
+  assert.equal(saved.mode, 'rechecked');
+  assert.equal(saved.delivery.descriptor.hostReview, saved.digest);
+  await assert.rejects(hostPlan(version, save, services), /only.*--check/);
   assert.equal(saved.plan.activationAuthorized, false);
   await assert.rejects(draft(preflightBuilds), /preflight/);
   await assert.rejects(draft(structuredClone(preflightBuilds)), /preflight/);
@@ -938,6 +963,19 @@ test('deploy reuses preflight only for one stage and draft, then rechecks public
   assert.equal((await check()).mode, 'rechecked');
   assert.equal(calls.filter(tool => tool === 'npm').length, 1);
   assert.ok(calls.includes('gh'));
+  const descriptorFile = path.join(receipts, saved.delivery.sha256 + '.plan.json');
+  await fs.unlink(descriptorFile);
+  fleetSamples.push(stage, { ...stage, updatedAt: '2026-01-01T03:04:00Z' });
+  await assert.rejects(draft(await directInputs(p, services)), /changed during qualification/);
+  await assert.rejects(fs.access(descriptorFile), { code: 'ENOENT' });
+  const rename = fs.rename;
+  const tamper = t.mock.method(fs, 'rename', async (src, dest) => {
+    await rename(src, dest);
+    if (dest === path.join(receipts, saved.digest + '.json')) await fs.appendFile(dest, ' ');
+  });
+  try { await assert.rejects(draft(await directInputs(p, services)), /Saved plan differs/); }
+  finally { tamper.mock.restore(); }
+  await assert.rejects(fs.access(descriptorFile), { code: 'ENOENT' });
   for (const change of [{ node: [randomUUID()] }, { node: [p.nodeId, randomUUID()] }, { runtime: [p.baseline] },
     { requestId: randomUUID() }, { managedRegistry: true }])
     await assert.rejects(stagePublication(await directInputs(p, services), root, version, { ...input, ...change }), /preflight/);
@@ -946,7 +984,7 @@ test('deploy reuses preflight only for one stage and draft, then rechecks public
   await assert.rejects(hostPlan(version, { ...plan, check: saved.digest },
     { ...services, preflightBuilds: fresh }), /preflight/);
   const another = await directInputs(p, services);
-  await assert.rejects(hostPlan(version, { ...plan, save: true, managedRegistry: true },
+  await assert.rejects(hostPlan(version, { ...save, managedRegistry: true },
     { ...services, preflightBuilds: another }), /preflight/);
   const stale = await directInputs(p, services);
   const file = path.join(candidate.dir, 'NATIVE.json');
@@ -956,13 +994,15 @@ test('deploy reuses preflight only for one stage and draft, then rechecks public
   await write(file, stale[1]);
   await fs.appendFile(path.join(p.runtime, 'packages/0/dist/BUILD.json'), ' ');
   await assert.rejects(check(), /runtime tree digest differs/);
+  await assert.rejects(directInputs(p, services), /runtime tree digest differs/);
   await fs.appendFile(path.join(baseline.dir, 'runtime.tgz'), '?');
   await assert.rejects(check(), /archive checksum differs/);
+  await assert.rejects(directInputs(p, services), /archive checksum differs/);
 });
 
 test('direct qualification and the delivered plan cover the same two builds and current stack generations', async t => {
   const { root, run, status, stage, baseline, candidate, reports, inputs, receipts } = await directFixture(t, true);
-  const p = { version, baseline: path.join(baseline.dir, 'NATIVE.json'),
+  const p = { version, baseline: path.join(baseline.dir, 'NATIVE.json'), nodeId: status.nodeId, requestId: stage.id,
     targetCommit: candidate.commit, runtime: path.join(candidate.dir, 'runtime') };
   const preflight = overrides => directInputs({ ...p, ...overrides }, { root, run: (cwd, command, args, options) => {
     assert.notEqual(command, 'omnitron', 'qualification precedes the first stage or receiver request');
@@ -978,11 +1018,10 @@ test('direct qualification and the delivered plan cover the same two builds and 
   project.report.apps[0].generation = randomUUID();
   await write(project.file, project.report);
   const sha = value => createHash('sha256').update(value).digest('hex');
-  const encode = value => Buffer.from(JSON.stringify(value, null, 2) + '\n');
   const pin = { reportDigest: sha(JSON.stringify(project.report)), acceptanceDigest: sha(await fs.readFile(project.accepted)) };
-  const review = overrides => hostPlan(version, { ...p, node: status.nodeId, scope: 'system', direct: true,
+  const review = (overrides, preflightBuilds) => hostPlan(version, { ...p, node: status.nodeId, scope: 'system', direct: true,
     rollout: stage.id, stack: ['sample/prod'], stackReview: inputs, projectReview: [project.file],
-    projectAcceptance: [project.accepted], projectArchive: [project.archive], projectPins: [pin], ...overrides }, { root, run });
+    projectAcceptance: [project.accepted], projectArchive: [project.archive], projectPins: [pin], ...overrides }, { root, run, preflightBuilds });
   await assert.rejects(review({ projectPins: undefined }), /Project observation differs/);
   await assert.rejects(review({ projectPins: [{ ...pin, reportDigest: sha('old') }] }), /Project observation differs/);
   await assert.rejects(review({ projectPins: [{ ...pin, acceptanceDigest: sha('old') }] }), /Pinned project acceptance/);
@@ -990,22 +1029,17 @@ test('direct qualification and the delivered plan cover the same two builds and 
   assert.equal(plan.host.apps[0].generation, status.apps[0].generation);
   assert.equal(plan.pair.stackReviews.stacks[0].digest, reports[0].digest);
 
-  const directory = path.join(root, 'independent-operator');
-  await fs.mkdir(directory);
-  const operator = 'e'.repeat(40), operatorDigest = sha('operator'), archive = Buffer.from('test archive');
-  const native = encode({ ...builds[1], commit: operator, previous: candidate.commit, runtime: operatorDigest, runId: 34,
-    archive: sha(archive), bytes: archive.length });
-  const proof = encode({ schema: 3, intent: randomUUID(), workflow: operator, run: '35', attempt: '1',
-    automaticReturn: { hostReview: sha('failed-host'), review: sha('failed-plan'), stacks: 3, applications: 3,
-      revisions: [1, 2, 3], phase: 'rolled-back', unhealthyMs: 30_000, observations: 3, failedGenerationSha256: sha('failed') },
-    direct: { hostReview: sha('host'), review: sha('plan'), stacks: 3, applications: 3, revisions: [3, 4, 5] },
-    finalRevision: 5, operator, operatorDigest, builds, applied: true, restored: true, resultSha256: sha('result') });
-  const descriptor = Buffer.from(JSON.stringify({ schema: 1, kind: 'system-transition-operator', activationAuthorized: false,
-    operator, operatorDigest, nativeSha256: sha(native), archiveSha256: sha(archive), bytes: archive.length, proofSha256: sha(proof) }));
-  for (const [name, data] of [['operator.json', descriptor], ['NATIVE.json', native], ['runtime.tgz', archive],
-    ['system-transition-proof.json', proof]]) await fs.writeFile(path.join(directory, name), data);
-  const check = () => review({ check: digest, operatorDirectory: directory, operatorReview: sha(descriptor) });
+  const { directory, descriptor, native, proof } = await directOperator(root, builds);
+  const operator = { operatorDirectory: directory, operatorReview: sha(descriptor) };
+  const reads = t.mock.method(fs, 'readFile');
+  const combined = await review({ save: true, ...operator }, builds);
+  reads.mock.restore();
+  for (const file of [project.file, project.accepted, ...inputs])
+    assert.equal(reads.mock.calls.filter(call => call.arguments[0] === file).length, 1);
+  const check = () => review({ check: digest, ...operator });
   const { operatorBuilds, delivery } = await check();
+  assert.deepEqual(combined.delivery, delivery);
+  assert.deepEqual(combined.plan, plan);
   assert.equal(operatorBuilds.state, 'matched');
   const { tsImport } = await import('tsx/esm/api');
   const { verifyOperatorInputs, verifyPlanInputs } =

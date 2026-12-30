@@ -38,9 +38,13 @@ async function native(directory) {
   return { schema, commit, previous, platform, arch, node, runtime, runId, attempt, archive, bytes };
 }
 
-async function qualify(directory, receipt, context, run) {
-  await retainNativeRuntime({ directory, context, observeOnly: true, evidence: run });
-  if (!isDeepStrictEqual(await native(directory), receipt)) throw Error('The native receipt changed during verification');
+async function qualify(builds, node, signal) {
+  for (const [directory, receipt] of builds) {
+    signal?.throwIfAborted();
+    const { commit, previous, runId, attempt } = receipt;
+    await retainNativeRuntime({ directory, context: { commit, previous, node }, observeOnly: true, evidence: { id: runId, attempt } });
+    if (!isDeepStrictEqual(await native(directory), receipt)) throw Error('The native receipt changed during verification');
+  }
 }
 
 // Only read a previously requested native qualification. No dispatch, fetch,
@@ -161,8 +165,8 @@ export async function qualificationSample(root, values, release, call) {
   return { context: transition(baseline, release), baseline, nodeId: host.nodeId, host, owner, pair };
 }
 
-// Only the original deployment can stage and draft from its preflight.
-// Neither JSON nor a resumed command can skip the independent check.
+// Only the live deployment can consume this verification, once per stage and
+// once per plan. A restarted command has to verify the complete inputs again.
 const drafts = new WeakMap();
 
 // Verify the full qualification *before* creating a stage. The later live
@@ -184,10 +188,7 @@ export async function directInputs(p, { root, run, signal }) {
   const context = transition(baseline, candidate);
   const qualification = await verifyQualification(root, run, { ...context, publication, observeOnly: true, signal },
     baseline, candidate, to, handoffIntent, true);
-  for (const [directory, build] of [[from, baseline], [to, candidate]]) {
-    await qualify(directory, build, { commit: build.commit, previous: build.previous, node: context.node },
-      { id: build.runId, attempt: build.attempt });
-  }
+  await qualify([[from, baseline], [to, candidate]], context.node, signal);
   const builds = [baseline, candidate];
   if (uuid(p.nodeId) && uuid(p.requestId)) {
     const inputs = { root, version, node: p.nodeId, rollout: p.requestId, managedRegistry, handoffIntent,
@@ -221,7 +222,13 @@ export async function hostPlan(version, values, options = {}) {
   if (direct && (scope !== 'system' || afterBackend || chained))
     throw Error('A direct transition starts on one unmixed registered system pair');
   const operator = values.operatorDirectory !== undefined || values.operatorReview !== undefined;
-  if (operator && (!(completedChain || direct) || !digest(check) || !digest(values.operatorReview) ||
+  const draft = drafts.get(options.preflightBuilds);
+  if (options.preflightBuilds !== undefined) {
+    drafts.delete(options.preflightBuilds);
+    if (!draft || !direct || !values.save || check !== undefined || !operator)
+      throw Error('Expected a fresh deployment preflight for direct delivery');
+  }
+  if (operator && (!(completedChain || direct) || (!draft && !digest(check)) || !digest(values.operatorReview) ||
       typeof values.operatorDirectory !== 'string' || !path.isAbsolute(values.operatorDirectory)))
     throw Error('Supply an operator directory and digest only for a completed chain with --check');
   if (chained && (scope !== 'system' || !uuid(backendRollout) || backendRollout === rollout ||
@@ -247,15 +254,10 @@ export async function hostPlan(version, values, options = {}) {
       (await fs.realpath(target)) !== target) throw Error('Use the retained NATIVE.json and physical runtime returned by xec update qualify');
   const receiverDir = path.dirname(baselineFile), targetDir = path.dirname(target);
   const baseline = await native(receiverDir), candidate = await native(targetDir);
-  let draft;
-  if (options.preflightBuilds !== undefined) {
-    draft = drafts.get(options.preflightBuilds);
-    drafts.delete(options.preflightBuilds);
-    if (!draft || !direct || !values.save || check || !isDeepStrictEqual(draft.inputs, {
-      root, version, node, rollout, managedRegistry: values.managedRegistry, handoffIntent,
-      baselineFile, target, baseline, candidate,
-    })) throw Error('Deployment preflight differs from the current native inputs or request');
-  }
+  if (draft && !isDeepStrictEqual(draft.inputs, {
+    root, version, node, rollout, managedRegistry: values.managedRegistry, handoffIntent,
+    baselineFile, target, baseline, candidate,
+  })) throw Error('Deployment preflight differs from the current native inputs or request');
   const ownerDir = chained && path.dirname(path.resolve(root, ownerFile));
   const ownerBaseline = chained && await native(ownerDir);
   const operatorBuilds = direct ? { state: 'requires-direct-rehearsal', target: candidate.commit }
@@ -317,29 +319,28 @@ export async function hostPlan(version, values, options = {}) {
     }
     return { host, context };
   };
-  const observe = async expected => {
-    const observed = await certifiedHost(read, validate, expected, signal);
-    if (reviews.length) {
-      const reports = [];
-      for (const file of reviews) {
-        signal?.throwIfAborted();
-        reports.push(await evidence(path.resolve(root, file)));
-      }
-      observed.pair.stackReviews = await compareStackReviews(observed.host, observed.pair, reports, baseline.runtime);
-      if (projectReview.length) {
-        const inputs = [];
-        for (const [i, file] of projectReview.entries()) {
-          signal?.throwIfAborted();
-          inputs.push({ report: await evidence(path.resolve(root, file)), pin: projectPins?.[i],
-            acceptance: projectAcceptance[i], archive: projectArchive[i] });
-        }
-        observed.pair.projects = await compareProjectReviews(root, observed.host, observed.pair, inputs, signal);
-      }
+  // Bracket static preparation with live Fleet observations. Keep the original
+  // observation separate so confirming it never rereads local project archives.
+  const observed = await certifiedHost(read, validate, saved?.host, signal);
+  const { host, context } = observed;
+  const pair = observed.pair && { ...observed.pair };
+  if (reviews.length) {
+    const reports = [];
+    for (const file of reviews) {
+      signal?.throwIfAborted();
+      reports.push(await evidence(path.resolve(root, file)));
     }
-    return observed;
-  };
-  const observed = await observe(saved?.host);
-  const { host, context, pair } = observed;
+    pair.stackReviews = await compareStackReviews(host, pair, reports, baseline.runtime);
+    if (projectReview.length) {
+      const inputs = [];
+      for (const [i, file] of projectReview.entries()) {
+        signal?.throwIfAborted();
+        inputs.push({ report: await evidence(path.resolve(root, file)), pin: projectPins?.[i],
+          acceptance: projectAcceptance[i], archive: projectArchive[i] });
+      }
+      pair.projects = await compareProjectReviews(root, host, pair, inputs, signal);
+    }
+  }
   const unlisted = host.stacks.filter(name => !stack.includes(name));
   const absent = stack.filter(name => !host.stacks.includes(name)).sort();
   if ((unlisted.length || absent.length) && (values.save || check))
@@ -375,29 +376,30 @@ export async function hostPlan(version, values, options = {}) {
   }
   const qualification = draft?.qualification ?? await verifyQualification(root, run,
     { ...context, publication, observeOnly: true, signal }, baseline, candidate, targetDir, handoffIntent, direct);
-  // Only the passive draft consumes preflight. The delivery check always
-  // rehashes the archives and trees, bracketed by live observations.
-  const builds = draft ? [] : [[receiverDir, baseline], [targetDir, candidate]];
-  if (chained) builds.unshift([ownerDir, ownerBaseline]);
-  for (const [directory, build] of builds) {
-    signal?.throwIfAborted();
-    await qualify(directory, build, { commit: build.commit, previous: build.previous, node: context.node },
-      { id: build.runId, attempt: build.attempt });
+  // Standalone checks have no live preflight and must rehash both trees.
+  if (!draft) {
+    const builds = [[receiverDir, baseline], [targetDir, candidate]];
+    if (chained) builds.unshift([ownerDir, ownerBaseline]);
+    await qualify(builds, context.node, signal);
   }
-  if (!isDeepStrictEqual(await observe(host), observed))
-    throw Error('Receiver roles, epoch or application inventory changed during qualification');
+  const confirm = async () => {
+    if (!isDeepStrictEqual(await certifiedHost(read, validate, host, signal), observed))
+      throw Error('Receiver roles, epoch or application inventory changed during qualification');
+    signal?.throwIfAborted();
+  };
+  if (!operator) await confirm();
   const plan = { schema: direct ? 5 : completedChain ? 4 : chained ? 3 : pair ? 2 : 1, kind: 'linux-host-readiness', activationAuthorized: false, requestedScope: scope,
     rollout, publication, qualification, baseline, candidate, host, ...prior, ...(pair && { pair }) };
   const hash = planDigest(plan);
   if (check && (hash !== check || !isDeepStrictEqual(plan, saved))) throw Error('Host plan changed. Review a new dry run.');
   signal?.throwIfAborted();
   if (values.save) await saveEvidence(receipt(hash), plan);
-  const mode = check ? 'rechecked' : values.save ? 'saved' : 'dry-run';
+  const mode = check || draft ? 'rechecked' : values.save ? 'saved' : 'dry-run';
   let delivery;
   if (operator) {
+    // describePlan verifies the saved bytes, canonical encoding and digest.
     delivery = await describePlan(receipt(hash), { digest: hash, mode, plan }, values.operatorDirectory, values.operatorReview);
-    if (!isDeepStrictEqual(await observe(host), observed)) throw Error('Receiver changed while verifying operator inputs');
-    signal?.throwIfAborted();
+    await confirm();
     if (direct) operatorBuilds.state = 'matched';
     await savePlanDescriptor(path.join(root, '.release-artifacts', 'host-update', delivery.sha256 + '.plan.json'), delivery);
   }

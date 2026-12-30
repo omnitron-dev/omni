@@ -57,9 +57,13 @@ async function setup(t) {
       assert.equal(opts.direct, true);
       assert.equal(opts.stackReview.length, 4);
       assert.equal(version, p.version);
-      actions.push(opts.check ? 'check' : 'save');
-      return { plan, mode: opts.check ? 'rechecked' : 'saved', digest: h(opts.check && fault.changed ? '2' : 'b'),
-        delivery: { sha256: h('8') } };
+      assert.equal(opts.save, true);
+      assert.equal(opts.check, undefined);
+      assert.equal(opts.operatorDirectory, p.operatorDirectory);
+      assert.equal(opts.operatorReview, p.operatorReview);
+      actions.push('review');
+      return { plan, mode: 'rechecked', digest: h(fault.changed ? '2' : 'b'),
+        delivery: { sha256: h('8'), descriptor: { hostReview: h('b') } } };
     },
     async call([, , kind, op, inboxId]) {
       if (kind === 'delivery-recipient') {
@@ -144,7 +148,7 @@ test('deploy pins only a changed unit pair before first delivery, including on l
   await assert.rejects(ctx.run(), /original native unit/);
   await assert.rejects(resume(h('b')), /original native unit/);
   assert.equal((await resume(original)).phase, 'accepted');
-  assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'save', 'check', 'plan', 'prepare', 'apply']);
+  assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'review', 'plan', 'prepare', 'apply']);
   assert.equal(ctx.imports.size, 2);
   assert.equal(await fs.readFile(ctx.file, 'utf8'), policy);
 });
@@ -163,7 +167,7 @@ test('unit review cannot replace an already requested operator or authorize othe
   }
 });
 
-test('deploy binds a separate handoff intent across preflight, save, recheck and resume', async t => {
+test('deploy binds a separate handoff intent across preflight, combined review and resume', async t => {
   const ctx = await setup(t);
   const handoffIntent = randomUUID();
   const { preflight, plan, stage } = ctx.services;
@@ -178,8 +182,8 @@ test('deploy binds a separate handoff intent across preflight, save, recheck and
     return { ...await preflight(p, services), builds };
   };
   ctx.services.plan = async (version, opts, services) => {
-    assert.equal(services.preflightBuilds, opts.check ? undefined : builds);
-    seen.push([opts.check ? 'check' : 'save', opts.handoffIntent]);
+    assert.equal(services.preflightBuilds, builds);
+    seen.push(['review', opts.handoffIntent]);
     const result = await plan(version, opts, services);
     result.plan.qualification = { intent: handoffIntent, verifiedJob: 71 };
     return result;
@@ -192,7 +196,7 @@ test('deploy binds a separate handoff intent across preflight, save, recheck and
   assert.deepEqual(ctx.actions, []);
   assert.equal((await ctx.run()).phase, 'accepted');
   assert.equal(staged, builds);
-  assert.deepEqual(seen, ['preflight', 'preflight', 'save', 'check'].map(step => [step, handoffIntent]));
+  assert.deepEqual(seen, ['preflight', 'preflight', 'review'].map(step => [step, handoffIntent]));
   await ctx.save({ ...ctx.p, handoffIntent: randomUUID() });
   await assert.rejects(ctx.run(), /original deployment policy/);
 });
@@ -209,7 +213,7 @@ test('deploy refuses a plan missing the reviewed handoff intent or restore job b
       return result;
     };
     await assert.rejects(ctx.run(), /independently rechecked deployment plan differs/);
-    assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'save', 'check']);
+    assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'review']);
   }
 });
 
@@ -239,7 +243,7 @@ test('deploy previews without a write and observes a completed request on the ne
   assert.deepEqual(ctx.actions, []);
   ctx.fault.lost = true;
   for (let i = 0; i < 2; i++) assert.equal((await ctx.run()).phase, 'accepted');
-  assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'save', 'check', 'plan', 'prepare', 'apply']);
+  assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'review', 'plan', 'prepare', 'apply']);
 });
 test('deploy retains the original request until the actual host-auto confirms healthy rollback', async t => {
   const ctx = await setup(t), { p, sample, services } = ctx;
@@ -294,7 +298,7 @@ test('deploy retains the original request until the actual host-auto confirms he
   await ctx.save();
   failed = false;
   await assert.rejects(ctx.run(), { code: 'HOST_ROLLBACK_VERIFIED' });
-  assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'save', 'check', 'plan', 'prepare', 'apply']);
+  assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'review', 'plan', 'prepare', 'apply']);
   const active = path.join(ctx.root, '.release-artifacts', 'deployment', p.nodeId + '.json');
   assert.equal(JSON.parse(await fs.readFile(active)).terminal, 'rolled-back');
 });
@@ -428,7 +432,7 @@ test('dry-run reviews a bound passive receiver without installing, staging or re
   assert.equal((await ctx.run()).phase, 'accepted');
   assert.equal((await ctx.run()).phase, 'accepted');
   assert.deepEqual(ctx.actions, ['receiver:review', 'receiver:review', 'receiver:install',
-    'stage', 'operator', 'preview', 'preview', 'save', 'check', 'plan', 'prepare', 'apply']);
+    'stage', 'operator', 'preview', 'preview', 'review', 'plan', 'prepare', 'apply']);
   assert.equal(JSON.parse(await fs.readFile(ctx.history)).receiverVerified, true);
   ctx.check();
 });
@@ -556,7 +560,7 @@ test('both local import replies can be lost in one command, each catalog is revi
   assert.equal((await ctx.run()).phase, 'accepted');
   assert.equal(imports.size, 2);
   assert.deepEqual(reviewed, [...imports.keys()]);
-  assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'save', 'check', 'plan', 'prepare', 'apply']);
+  assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'review', 'plan', 'prepare', 'apply']);
 });
 
 test('the real local importer can lose a reply, but neither CLI import nor plan pass is repeated', async t => {
@@ -587,9 +591,9 @@ test('the real local importer can lose a reply, but neither CLI import nor plan 
     return plan(version, opts);
   };
   assert.equal((await ctx.run()).phase, 'accepted');
-  assert.deepEqual(calls, ['delivery-recipient', 'delivery-recipient', 'delivery-import', 'status', 'status', 'status',
+  assert.deepEqual(calls, ['delivery-recipient', 'delivery-recipient', 'delivery-import', 'status', 'status',
     'delivery-recipient', 'delivery-import', 'delivery-recipient']);
-  assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'save', 'check', 'plan', 'prepare', 'apply']);
+  assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'review', 'plan', 'prepare', 'apply']);
 });
 
 for (const failure of ['absent', 'binding drift', 'different bytes', 'registration drift', 'missing catalog', 'denied', 'contradiction', 'abort']) {
@@ -650,7 +654,7 @@ test('interruptions retry only the exact read, without restarting preflight, pre
   assert.equal(starts, 1);
   assert.equal(failures.size, 9);
   assert.deepEqual(waits, Array(9).fill(1000));
-  assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'save', 'check', 'plan', 'prepare', 'apply']);
+  assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'review', 'plan', 'prepare', 'apply']);
 });
 
 for (const fault of ['transport', 'semantic', 'cancel', 'pin']) {
@@ -705,7 +709,7 @@ for (const kind of ['stage', 'operator', 'plan']) test('a pre-dispatch refusal l
   assert.equal(kind === 'stage' ? saved.stageRequested : saved[kind].review, undefined);
   await ctx.save();
   assert.equal((await ctx.run()).phase, 'accepted');
-  assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'save', 'check', 'plan', 'prepare', 'apply']);
+  assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'review', 'plan', 'prepare', 'apply']);
 });
 
 test('a refused first stage frees the node for a newly authorized deployment', async t => {
@@ -742,7 +746,7 @@ test('a lost plan dispatch still owns the node until an exact inspection succeed
   await ctx.save();
   unavailable = false;
   assert.equal((await ctx.run()).phase, 'accepted');
-  assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'save', 'check', 'plan', 'prepare', 'apply']);
+  assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'review', 'plan', 'prepare', 'apply']);
 });
 
 test('one sample cannot complete the deployment', async t => {

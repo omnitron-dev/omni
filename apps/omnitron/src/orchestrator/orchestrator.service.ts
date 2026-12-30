@@ -84,7 +84,7 @@ import { verifyRollbackWorkers } from './rollback-workers.js';
 import { validRollbackQuery, type RollbackInspection } from '../runtime/rollback.js';
 import { verifyLaunchRelease } from '../release/runtime-provenance.js';
 import { withClosureLibraryPath } from '../release/closure-library-path.js';
-import { parsePsLine, parsePsBatch } from './ps-metrics.js';
+import { parsePsBatch, type ProcessSample } from './ps-metrics.js';
 import { launchClassic } from './classic-launcher.js';
 import { resolveStartupOrder, resolveShutdownOrder } from './dependency-resolver.js';
 import { buildRestartPolicy } from '../supervisor/restart-policy.js';
@@ -302,6 +302,7 @@ export class OrchestratorService extends EventEmitter {
   private config: IEcosystemConfig | null = null;
   private readonly cwd: string;
   private metricsTimer: NodeJS.Timeout | null = null;
+  private metricsPollRunning = false;
   private readonly appLogHandlers: Array<(appName: string, line: string, context?: ProcessOutputContext) => void> = [];
 
   /** Dev mode — when true, child processes are bundled from source .ts via esbuild */
@@ -2630,21 +2631,11 @@ export class OrchestratorService extends EventEmitter {
   async getMetrics(name?: string): Promise<Record<string, IProcessMetrics | null>> {
     const wanted = name === undefined ? undefined : this.resolveAppName(name);
     if (name !== undefined && wanted === undefined) return {};
+    const selected = [...this.handles.values()].filter(handle => !wanted || handle.name === wanted);
+    await this.refreshMetrics(selected.filter(handle => handle.mode === 'bootstrap' && handle.supervisor));
     const result: Record<string, IProcessMetrics | null> = {};
-
-    for (const [appName, handle] of this.handles) {
-      if (wanted && appName !== wanted) continue;
-
-      if (handle.mode === 'bootstrap' && handle.supervisor) {
-        // Same sampler the poller uses, so `omnitron metrics` and `omnitron
-        // list` cannot report different numbers for the same app.
-        const aggregated = await this.sampleAppMetrics(handle);
-        handle.lastMetrics = aggregated;
-        result[appName] = aggregated;
-      } else {
-        // Classic mode: use cached metrics from polling
-        result[appName] = handle.lastMetrics;
-      }
+    for (const handle of selected) {
+      if (this.handles.get(handle.name) === handle) result[handle.name] = handle.lastMetrics;
     }
 
     return result;
@@ -4083,7 +4074,7 @@ export class OrchestratorService extends EventEmitter {
    * column that was neither quantity. `ps` is asked for both figures here so
    * that every number under one label means one thing.
    */
-  private async sampleAppMetrics(handle: AppHandle): Promise<IProcessMetrics> {
+  private metricSources(handle: AppHandle) {
     const topology = handle.topologyProcesses ?? [];
     const childNames = handle.supervisor?.getChildNames() ?? [];
 
@@ -4109,7 +4100,15 @@ export class OrchestratorService extends EventEmitter {
       }
     }
 
-    const batch = await this.sampleProcessMetricsBatch([...pidsByEntry.values()].flat());
+    return { childNames, pidsByEntry };
+  }
+
+  private async sampleAppMetrics(
+    handle: AppHandle,
+    { childNames, pidsByEntry }: ReturnType<OrchestratorService['metricSources']>,
+    batch: ReadonlyMap<number, ProcessSample>,
+    current: () => boolean,
+  ): Promise<IProcessMetrics> {
 
     let cpu = 0;
     let memory = 0;
@@ -4137,6 +4136,7 @@ export class OrchestratorService extends EventEmitter {
     // app's requests (`combineProcessTraffic`).
     const reports: Array<IProcessMetrics['traffic']> = [];
     for (const childName of childNames) {
+      if (!current()) break;
       const reported = await handle.supervisor?.getChildMetrics(childName);
       reports.push(reported?.traffic);
     }
@@ -4148,12 +4148,13 @@ export class OrchestratorService extends EventEmitter {
     // next. Overwriting the last known reading with zeros would put the exact
     // placeholder this method exists to remove back on the dashboard, so the
     // previous reading is kept instead.
-    const sampledNothing = batch.size === 0 && [...pidsByEntry.values()].some((pids) => pids.length > 0);
+    const pids = [...pidsByEntry.values()].flat();
+    const sampledNothing = pids.length > 0 && !pids.some(pid => batch.has(pid));
     if (sampledNothing && handle.lastMetrics) {
       return handle.lastMetrics;
     }
 
-    handle.childMetrics = sampled;
+    if (current()) handle.childMetrics = sampled;
     return traffic
       ? {
           cpu,
@@ -4207,27 +4208,38 @@ export class OrchestratorService extends EventEmitter {
     return out;
   }
 
-  /**
-   * Sample CPU/memory for a single OS process via `ps`.
-   *
-   * `null` when it could not be read. This used to return
-   * `{ cpu: 0, memory: 0 }` on any failure, and the caller wrote that
-   * straight over `handle.lastMetrics` — so a `ps` that timed out under load
-   * made a running classic-mode app read as idle, indistinguishable from one
-   * that genuinely was. The batch path above already treated absence as
-   * absence; these two now agree.
-   */
-  private async sampleProcessMetrics(pid: number): Promise<{ cpu: number; memory: number } | null> {
-    try {
-      const psOutput = await new Promise<string>((resolve, reject) => {
-        execFile('ps', ['-p', String(pid), '-o', 'pid=,rss=,%cpu='], { timeout: 5000 }, (err, stdout) => {
-          if (err && !stdout) reject(err);
-          else resolve(stdout.trim());
-        });
-      });
-      return parsePsLine(psOutput)?.sample ?? null;
-    } catch {
-      return null;
+  /** Snapshot all participating processes in one OS read. Reject stale results per application. */
+  private async refreshMetrics(handles: AppHandle[], timer?: NodeJS.Timeout): Promise<void> {
+    const plans = handles.map(handle => {
+      const { releaseRevision, status, pid, supervisor, lastMetrics } = handle;
+      const classicPid = handle.childProcess?.pid;
+      const current = () =>
+        (!timer || this.metricsTimer === timer) && this.handles.get(handle.name) === handle &&
+        handle.status === status && handle.releaseRevision === releaseRevision && handle.pid === pid &&
+        handle.supervisor === supervisor && handle.childProcess?.pid === classicPid && handle.lastMetrics === lastMetrics;
+      const sources = handle.mode === 'bootstrap' ? this.metricSources(handle) : undefined;
+      const pids = sources ? [...sources.pidsByEntry.values()].flat() : classicPid ? [classicPid] : [];
+      return { handle, current, sources, pids, classicPid, lastMetrics };
+    });
+    if (!plans.length) return;
+    const batch = await this.sampleProcessMetricsBatch(plans.flatMap(plan => plan.pids));
+    for (const { handle, current, sources, classicPid, lastMetrics } of plans) {
+      if (!current()) continue;
+      try {
+        if (sources) {
+          const sample = await this.sampleAppMetrics(handle, sources, batch, current);
+          if (current()) handle.lastMetrics = sample;
+        } else if (classicPid) {
+          const sample = batch.get(classicPid);
+          if (sample) {
+            handle.lastMetrics = { ...sample, requests: lastMetrics?.requests ?? 0, errors: lastMetrics?.errors ?? 0 };
+          }
+        }
+      } catch (error) {
+        if (!timer) throw error;
+        this.logger.warn({ app: handle.name, kind: error instanceof Error ? error.name : 'unknown' },
+          'Metrics polling failed for one application');
+      }
     }
   }
 
@@ -4243,33 +4255,21 @@ export class OrchestratorService extends EventEmitter {
       this.metricsTimer = null;
     }
 
-    this.metricsTimer = setInterval(async () => {
-      for (const handle of this.handles.values()) {
-        if (handle.status !== 'online') continue;
-
-        if (handle.mode === 'classic' && handle.childProcess?.pid) {
-          const m = await this.sampleProcessMetrics(handle.childProcess.pid);
-          // A failed read keeps the previous numbers rather than replacing
-          // them with zeros — the same rule the bootstrap path below uses.
-          if (m) {
-            handle.lastMetrics = {
-              ...m,
-              requests: handle.lastMetrics?.requests ?? 0,
-              errors: handle.lastMetrics?.errors ?? 0,
-            };
-          }
-        } else if (handle.mode === 'bootstrap') {
-          // Every process the app owns, not just the one on the handle.
-          // As sampled. The counts used to fall back to the previous reading
-          // whenever a sample said 0 — which kept a stale figure alive
-          // across a process restart (traffic counts restart from zero with
-          // the process) and, while `requests` was the wrapper's call count,
-          // mixed the two meanings in one field.
-          handle.lastMetrics = await this.sampleAppMetrics(handle);
-        }
+    // A pass can outlast its period even with bounded individual reads.
+    // Drop ticks while busy. A stopped timer must not publish into a later run.
+    const timer = setInterval(async () => {
+      if (this.metricsTimer !== timer || this.metricsPollRunning) return;
+      this.metricsPollRunning = true;
+      try {
+        await this.refreshMetrics([...this.handles.values()].filter(handle => handle.status === 'online'), timer);
+      } catch (error) {
+        this.logger.warn({ kind: error instanceof Error ? error.name : 'unknown' }, 'Metrics snapshot failed');
+      } finally {
+        this.metricsPollRunning = false;
       }
     }, interval);
-    this.metricsTimer.unref();
+    this.metricsTimer = timer;
+    timer.unref();
   }
 
   // ============================================================================

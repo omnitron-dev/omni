@@ -74,15 +74,13 @@ describe('the orchestrator sums the traffic, not the wrapper\'s call counters', 
         getChildMetrics: async (child: string) => ({ cpu: 1, memory: 1, ...children[child] }),
       },
     };
-    const self: Record<string, unknown> = {
+    const self = Object.assign(Object.create(OrchestratorService.prototype), {
       handles: new Map([['sample/dev/main', handle]]),
       pm: { getWorkerHandle: (id: string) => ({ pid: id.length }) },
       sampleProcessMetricsBatch: async (pids: number[]) => new Map(pids.map((p) => [p, { cpu: 2, memory: 1024 }])),
       resolveTopologyPids: () => [],
-    };
-    self['resolveAppName'] = (name: string) => OrchestratorService.prototype.resolveAppName.call(self as never, name);
-    self['sampleAppMetrics'] = (h: unknown) => (OrchestratorService.prototype as any).sampleAppMetrics.call(self, h);
-    return (name?: string) => OrchestratorService.prototype.getMetrics.call(self as never, name);
+    }) as OrchestratorService;
+    return (name?: string) => self.getMetrics(name);
   };
 
   it('does not count the supervisor\'s own calls to a child as the app\'s requests', async () => {

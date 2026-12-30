@@ -38,7 +38,7 @@ import { createHash } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { Kysely, SqliteDialect } from 'kysely';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
-import { PostgresMetricsStorage, SQLiteMetricsStorage } from '@omnitron-dev/titan-metrics';
+import { MetricsRegistry, PostgresMetricsStorage, SQLiteMetricsStorage } from '@omnitron-dev/titan-metrics';
 
 import type { OmnitronDatabase } from '../../src/database/schema.js';
 import { SyncService, type SyncBatch } from '../../src/services/sync.service.js';
@@ -136,6 +136,38 @@ describe('metric transaction timing', () => {
       expect(record).toHaveBeenCalledTimes(2);
       expect(database.inTransaction).toBe(false);
     } finally { release(); await db.destroy(); }
+  });
+
+  it.each(['commit', 'rollback'])('keeps live metrics consistent with staged writes on %s', async outcome => {
+    const { db, database, service, beforeCommit } = await metricReceiver();
+    try {
+      const registry = new MetricsRegistry();
+      service.setMetricsRegistry(registry);
+      const page = metricPage(1);
+      beforeCommit.mockImplementationOnce(async () => {
+        // Both writes have run. Change the caller's payload while the transaction is still open.
+        page.entries[0]!.payload['value'] = 999;
+        page.entries[0]!.payload['labels'] = { app: 'changed' };
+        if (outcome === 'rollback') throw new Error('abort before commit');
+      });
+      const result = await service.receiveBatch(page);
+      expect(beforeCommit).toHaveBeenCalledTimes(1);
+      const rows = database.prepare('SELECT app, value FROM metrics_samples').all();
+      const receipts = database.prepare('SELECT entryId, outcome FROM sync_ingested').all();
+      if (outcome === 'rollback') {
+        expect(result).toMatchObject({ committedIds: [], failedIds: ['1'] });
+        expect(rows).toEqual([]);
+        expect(receipts).toEqual([]);
+        expect(registry.snapshot()).toEqual([]);
+      } else {
+        expect(result).toMatchObject({ committedIds: ['1'], failedIds: [] });
+        expect(rows).toEqual([{ app: 'api', value: 0 }]);
+        expect(receipts).toEqual([{ entryId: '1', outcome: 'committed' }]);
+        expect(registry.snapshot()).toEqual([
+          expect.objectContaining({ name: 'cpu', value: 0, labels: { app: 'api', node: 'edge-1' } }),
+        ]);
+      }
+    } finally { await db.destroy(); }
   });
 
   it('omits timing on a mixed page, a partial replay and a complete replay', async () => {

@@ -74,6 +74,7 @@ export interface SyncBatch {
 export type SyncExecutor = Kysely<OmnitronDatabase> | Transaction<OmnitronDatabase>;
 type ClaimReceipt = Pick<Selectable<OmnitronDatabase['sync_ingested']>, 'entryId' | 'outcome'>;
 type IngestPage = IngestOutcome & { fresh: ClaimReceipt[] };
+type StagedMetric = { entryId: string; sample: MetricSample };
 
 /**
  * What the master did with a batch.
@@ -944,6 +945,7 @@ export class SyncService {
   private async ingestPart(nodeId: string, entries: SyncBatch['entries'], outcome: IngestPage): Promise<MetricTransaction | undefined> {
     const taken: SyncBatch['entries'] = [], duplicates: string[] = [];
     let staged: ClaimReceipt[] = [];
+    let stagedMetrics: StagedMetric[] = [];
     let refusal: object | undefined;
     let metricTransaction: MetricTransaction | undefined;
     try {
@@ -955,7 +957,7 @@ export class SyncService {
           else duplicates.push(entry.id);
         }
         try {
-          await this.writeRows(trx, nodeId, taken);
+          stagedMetrics = await this.writeRows(trx, nodeId, taken);
         } catch (error) {
           // Only the structured code on the payload write can justify isolation.
           // Do not infer a bad row from error text or from the transaction wrapper.
@@ -993,7 +995,7 @@ export class SyncService {
     outcome.accepted.push(...taken.map(entry => entry.id));
     outcome.duplicates.push(...duplicates);
     if (taken.some(entry => entry.category === 'alerts')) this.onAlertIngested?.();
-    this.recordMetrics(nodeId, taken);
+    this.recordMetrics(nodeId, stagedMetrics);
     return metricTransaction;
   }
 
@@ -1025,8 +1027,8 @@ export class SyncService {
    * Store claimed entries in the tables the console reads, one statement per
    * table (per `MAX_BOUND_PARAMETERS` rows), including isolated sub-batches.
    */
-  private async writeRows(db: Transaction<OmnitronDatabase>, nodeId: string, entries: SyncBatch['entries']): Promise<void> {
-    const metrics: MetricSample[] = [];
+  private async writeRows(db: Transaction<OmnitronDatabase>, nodeId: string, entries: SyncBatch['entries']): Promise<StagedMetric[]> {
+    const metrics: StagedMetric[] = [];
     const logs: Insertable<OmnitronDatabase['logs']>[] = [];
     const alerts: Insertable<OmnitronDatabase['alert_events']>[] = [];
     const traces: Insertable<OmnitronDatabase['traces']>[] = [];
@@ -1035,7 +1037,7 @@ export class SyncService {
     for (const entry of entries) {
       switch (entry.category) {
         case 'metrics':
-          metrics.push(this.metricSample(nodeId, entry));
+          metrics.push({ entryId: entry.id, sample: this.metricSample(nodeId, entry) });
           break;
         case 'logs':
           logs.push(logRow(nodeId, entry));
@@ -1067,7 +1069,7 @@ export class SyncService {
     for (const part of statementsOf(traces)) await db.insertInto('traces').values(part).execute();
     if (metrics.length) {
       if (!this.metricsStorage) throw new Error('Persistent metric storage is unavailable; payloads remain pending on the node');
-      await this.metricsStorage.writeInTransaction(db, metrics, nodeId);
+      await this.metricsStorage.writeInTransaction(db, metrics.map(metric => metric.sample), nodeId);
     }
 
     if (unknown.length > 0) {
@@ -1085,18 +1087,18 @@ export class SyncService {
         'Unknown sync category — entries discarded'
       );
     }
+    return metrics;
   }
 
-  /** Update live exposition after the payload and receipt commit atomically. */
-  private recordMetrics(nodeId: string, entries: SyncBatch['entries']): void {
+  /** Expose the samples staged for storage only after commit. The caller still owns the batch. */
+  private recordMetrics(nodeId: string, metrics: readonly StagedMetric[]): void {
     if (!this.metricsRegistry) return;
-    for (const entry of entries) {
-      if (entry.category !== 'metrics') continue;
+    for (const { entryId, sample } of metrics) {
       try {
-        this.metricsRegistry.record(this.metricSample(nodeId, entry));
+        this.metricsRegistry.record(sample);
       } catch (err) {
         // The sample and receipt have already committed. Projection cannot undo that or skip later samples.
-        this.logger.warn({ nodeId, entryId: entry.id, error: describeError(err) }, 'Failed to expose a committed remote metric');
+        this.logger.warn({ nodeId, entryId, error: describeError(err) }, 'Failed to expose a committed remote metric');
       }
     }
   }

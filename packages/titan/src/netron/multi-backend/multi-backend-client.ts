@@ -10,7 +10,7 @@
 import { EventEmitter } from '@omnitron-dev/eventemitter';
 import { BackendPool } from './backend-pool.js';
 import { BackendClient } from './backend-client.js';
-import { ServiceRouter } from './service-router.js';
+import { isBackendCandidate, ServiceRouter } from './service-router.js';
 import { TitanError, ErrorCode } from '../../errors/index.js';
 import type {
   MultiBackendClientOptions,
@@ -135,6 +135,13 @@ export class MultiBackendClient extends EventEmitter {
    * Set up event handlers for the backend pool
    */
   private setupPoolEventHandlers(): void {
+    // Clear identity-bound state synchronously with removal, before the ID
+    // can be registered again and start accepting traffic.
+    this.pool.on('backendRemoved', (backendId: string) => {
+      this.circuitBreakers.delete(backendId);
+      this.router.forgetBackend(backendId);
+    });
+
     this.pool.on('backendConnect', (backendId: string) => {
       this.emit('backendConnect', backendId);
     });
@@ -238,7 +245,7 @@ export class MultiBackendClient extends EventEmitter {
 
     // Get available backends
     const availableBackends = this.pool.getBackendStatuses();
-    const healthyBackends = availableBackends.filter((b) => b.health !== 'unhealthy' && this.isCircuitClosed(b.id));
+    const healthyBackends = availableBackends.filter((b) => isBackendCandidate(b) && this.isCircuitClosed(b.id));
 
     if (healthyBackends.length === 0) {
       throw new TitanError({
@@ -262,8 +269,12 @@ export class MultiBackendClient extends EventEmitter {
       });
     }
 
-    // Attempt invocation with failover
-    return this.invokeWithFailover<T>(service, method, args, selection, options);
+    // The pool can change while an RPC is pending. A new endpoint that
+    // inherits an ID was never selected to receive this request.
+    const alternatives = this.options.failover && !options?.hints?.noFailover && this.options.maxFailoverAttempts > 0
+      ? selection.alternatives?.map(id => this.pool.getBackend(id))
+      : undefined;
+    return this.invokeWithFailover<T>(service, method, args, { backendId: selection.backendId, alternatives }, options);
   }
 
   /**
@@ -273,7 +284,7 @@ export class MultiBackendClient extends EventEmitter {
     service: string,
     method: string,
     args: unknown[],
-    selection: { backendId: string; alternatives?: string[] },
+    selection: { backendId: string; alternatives?: Array<BackendClient | undefined> },
     options?: {
       context?: MultiBackendRequestContext;
       hints?: MultiBackendRequestHints;
@@ -294,16 +305,16 @@ export class MultiBackendClient extends EventEmitter {
 
       const result = await backend.invoke<T>(service, method, args, options);
 
-      // Success - reset circuit breaker
-      this.recordSuccess(selection.backendId);
-
-      this.router.decrementConnections(selection.backendId);
+      if (this.pool.getBackend(backend.id) === backend) {
+        this.recordSuccess(backend.id);
+        this.router.decrementConnections(backend.id);
+      }
       return result;
     } catch (error) {
-      this.router.decrementConnections(selection.backendId);
-
-      // Record failure for circuit breaker
-      this.recordFailure(selection.backendId);
+      if (this.pool.getBackend(backend.id) === backend) {
+        this.router.decrementConnections(backend.id);
+        this.recordFailure(backend.id);
+      }
 
       // Check if we should failover
       const shouldFailover =
@@ -314,21 +325,24 @@ export class MultiBackendClient extends EventEmitter {
         selection.alternatives.length > 0;
 
       if (shouldFailover) {
-        // Find next available backend
-        const nextBackendId = selection.alternatives!.find((id) => this.isCircuitClosed(id));
-
-        if (nextBackendId) {
+        // The previous call may have been pending while a receiver was
+        // drained or removed. Skipping one does not spend a retry attempt.
+        for (const next of selection.alternatives!) {
+          if (!next || this.pool.getBackend(next.id) !== next || !isBackendCandidate(next) ||
+              !this.isCircuitClosed(next.id)) continue;
+          this.emit('failover', backend.id, next.id, service);
+          // Synchronous observers can change admission too.
+          if (next.draining || this.pool.getBackend(next.id) !== next) continue;
           this.totalFailovers++;
-          this.emit('failover', selection.backendId, nextBackendId, service);
 
           // Remove used backend from alternatives
-          const remainingAlternatives = selection.alternatives!.filter((id) => id !== nextBackendId);
+          const remainingAlternatives = selection.alternatives!.filter(candidate => candidate !== next);
 
           return this.invokeWithFailover<T>(
             service,
             method,
             args,
-            { backendId: nextBackendId, alternatives: remainingAlternatives },
+            { backendId: next.id, alternatives: remainingAlternatives },
             options,
             attempt + 1
           );
@@ -451,14 +465,22 @@ export class MultiBackendClient extends EventEmitter {
   }
 
   /**
+   * Synchronously stop or resume new calls on this client, retaining the
+   * connection and health checks. A false result means the ID is unknown.
+   * Before removing a drained backend, wait for its status.inFlight to reach 0.
+   */
+  setBackendDraining(backendId: string, draining: boolean): boolean {
+    const backend = this.pool.getBackend(backendId);
+    if (!backend) return false;
+    backend.updateConfig({ draining });
+    return true;
+  }
+
+  /**
    * Remove a backend dynamically
    */
   async removeBackend(backendId: string): Promise<boolean> {
-    const removed = await this.pool.removeBackend(backendId);
-    if (removed) {
-      this.circuitBreakers.delete(backendId);
-    }
-    return removed;
+    return this.pool.removeBackend(backendId);
   }
 
   /**

@@ -55,6 +55,7 @@ export class BackendClient extends EventEmitter {
   private transport: TransportType;
   private _state: ConnectionState = ConnectionState.DISCONNECTED;
   private _health: BackendHealth = 'unknown';
+  private inFlight = 0;
   private consecutiveFailures = 0;
   private consecutiveSuccesses = 0;
   private unhealthyThreshold: number;
@@ -92,6 +93,11 @@ export class BackendClient extends EventEmitter {
    */
   get health(): BackendHealth {
     return this._health;
+  }
+
+  /** Remains in force across health changes, reconnects and metric resets. */
+  get draining(): boolean {
+    return this.config.draining === true;
   }
 
   /**
@@ -243,6 +249,15 @@ export class BackendClient extends EventEmitter {
       hints?: MultiBackendRequestHints;
     }
   ): Promise<T> {
+    // Also covers callers holding a direct reference obtained before the drain.
+    if (this.draining) {
+      throw new TitanError({
+        code: ErrorCode.SERVICE_UNAVAILABLE,
+        message: `Backend ${this.id} is draining`,
+        details: { backendId: this.id, draining: true },
+      });
+    }
+
     if (this._state !== ConnectionState.CONNECTED) {
       throw new TitanError({
         code: ErrorCode.SERVICE_UNAVAILABLE,
@@ -253,6 +268,7 @@ export class BackendClient extends EventEmitter {
 
     const startTime = Date.now();
     this.metrics.requestsSent++;
+    this.inFlight++;
 
     try {
       let result: T;
@@ -294,6 +310,8 @@ export class BackendClient extends EventEmitter {
       this.metrics.errors++;
       this.recordFailure();
       throw error;
+    } finally {
+      this.inFlight--;
     }
   }
 
@@ -429,6 +447,8 @@ export class BackendClient extends EventEmitter {
       id: this.id,
       url: this.url,
       health: this._health,
+      draining: this.draining,
+      inFlight: this.inFlight,
       state: this._state,
       activeConnections: this._state === ConnectionState.CONNECTED ? 1 : 0,
       requestsSent: this.metrics.requestsSent,

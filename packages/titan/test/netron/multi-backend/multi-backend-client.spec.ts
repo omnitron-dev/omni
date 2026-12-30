@@ -8,11 +8,11 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { MultiBackendClient } from '../../../src/netron/multi-backend/multi-backend-client.js';
-import type { MultiBackendConfig } from '../../../src/netron/multi-backend/types.js';
+import type { MultiBackendClientOptions } from '../../../src/netron/multi-backend/types.js';
 
 describe('MultiBackendClient', () => {
   let client: MultiBackendClient;
-  let config: MultiBackendConfig;
+  let config: MultiBackendClientOptions;
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -40,12 +40,10 @@ describe('MultiBackendClient', () => {
         defaultBackends: ['backend-1'],
         defaultStrategy: 'round-robin',
       },
-      retries: {
-        enabled: true,
-        maxAttempts: 3,
-        delay: 100,
-        factor: 2,
-      },
+      // Connecting to these fixtures must not schedule live HTTP probes.
+      healthChecks: false,
+      failover: true,
+      maxFailoverAttempts: 3,
       timeout: 5000,
     };
 
@@ -370,11 +368,11 @@ describe('MultiBackendClient', () => {
   });
 
   describe('Options', () => {
-    it('should apply retries configuration', () => {
+    it('should apply the failover attempt limit', () => {
       const options = (client as any).options;
 
-      expect(options.retries).toBeDefined();
-      expect(options.retries.maxAttempts).toBe(3);
+      expect(options.failover).toBe(true);
+      expect(options.maxFailoverAttempts).toBe(3);
     });
 
     it('should apply timeout configuration', () => {
@@ -422,7 +420,7 @@ describe('MultiBackendClient - lifecycle interleaving', () => {
    * CALL but not the second CALLER: anything arriving during the await sees the
    * pre-call value and takes the wrong branch.
    */
-  const config: MultiBackendConfig = {
+  const config: MultiBackendClientOptions = {
     backends: [{ id: 'backend-1', url: 'http://backend-1.example.com', services: ['users'] }],
     router: { defaultBackends: ['backend-1'], defaultStrategy: 'round-robin' },
   };

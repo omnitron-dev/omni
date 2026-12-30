@@ -112,6 +112,7 @@ export type {
   IBackendClient,
   IMultiBackendClient,
   ParsedServiceName,
+  BackendAdmission,
   BackendPoolEntry,
 } from './types/index.js';
 

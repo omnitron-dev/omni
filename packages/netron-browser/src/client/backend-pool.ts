@@ -11,12 +11,16 @@
  */
 
 import { BackendClient, type BackendClientOptions } from './backend-client.js';
-import type { BackendConfig, BackendPoolEntry, MultiBackendMetrics } from '../types/multi-backend.js';
+import type { BackendAdmission, BackendConfig, BackendPoolEntry, MultiBackendMetrics } from '../types/multi-backend.js';
 import { ConnectionState, type ConnectionMetrics } from '../types/index.js';
 import { AuthenticationClient } from '../auth/client.js';
 import { watchAuthScope } from '../auth/access-scope.js';
 import type { AuthOptions } from '../auth/types.js';
 import type { IMiddlewareManager } from '../middleware/types.js';
+
+function createEntry(name: string, config: BackendConfig, draining = config.draining ?? false): BackendPoolEntry {
+  return { name, config, connected: false, healthy: true, draining, inFlight: 0 };
+}
 
 /**
  * Options for creating a BackendPool
@@ -163,12 +167,7 @@ export class BackendPool {
     // Initialize pool entries
     for (const [name, config] of this.backendConfigs) {
       this.trackConfiguredAuth(name, config);
-      this.poolEntries.set(name, {
-        name,
-        config,
-        connected: false,
-        healthy: true,
-      });
+      this.poolEntries.set(name, createEntry(name, config));
     }
 
     // Start health checks if enabled
@@ -220,7 +219,7 @@ export class BackendPool {
       defaultHeaders: this.defaultHeaders,
     };
 
-    client = new BackendClient(options);
+    client = new BackendClient(options, this.poolEntries.get(name)!);
     this.backendClients.set(name, client);
 
     return client;
@@ -234,6 +233,19 @@ export class BackendPool {
    */
   has(name: string): boolean {
     return this.backendConfigs.has(name);
+  }
+
+  /** Changes admission without connecting, closing sockets or rewriting routes. */
+  setBackendDraining(name: string, draining: boolean): boolean {
+    const entry = this.poolEntries.get(name);
+    if (!entry) return false;
+    entry.draining = draining;
+    return true;
+  }
+
+  getBackendStatus(name: string): BackendAdmission | undefined {
+    const entry = this.poolEntries.get(name);
+    return entry && { draining: entry.draining, inFlight: entry.inFlight };
   }
 
   /**
@@ -255,7 +267,7 @@ export class BackendPool {
     await client.connect();
 
     const entry = this.poolEntries.get(name);
-    if (entry) {
+    if (entry && this.backendClients.get(name) === client) {
       entry.connected = true;
       entry.healthy = true;
     }
@@ -280,7 +292,7 @@ export class BackendPool {
       await client.disconnect();
 
       const entry = this.poolEntries.get(name);
-      if (entry) {
+      if (entry && this.backendClients.get(name) === client) {
         entry.connected = false;
       }
     }
@@ -379,13 +391,14 @@ export class BackendPool {
   }
 
   /**
-   * Get pool entry information for a backend
+   * Snapshot pool entry state so observers cannot alter admission or counts.
    *
    * @param name - Backend name
    * @returns Pool entry or undefined
    */
   getPoolEntry(name: string): BackendPoolEntry | undefined {
-    return this.poolEntries.get(name);
+    const entry = this.poolEntries.get(name);
+    return entry && { ...entry };
   }
 
   /**
@@ -394,7 +407,7 @@ export class BackendPool {
    * @returns Array of pool entries
    */
   getAllPoolEntries(): BackendPoolEntry[] {
-    return Array.from(this.poolEntries.values());
+    return Array.from(this.poolEntries.values(), (entry) => ({ ...entry }));
   }
 
   /**
@@ -448,13 +461,13 @@ export class BackendPool {
   }
 
   /**
-   * Get list of healthy backends
+   * Get healthy backends accepting new RPCs
    *
    * @returns Array of healthy backend names
    */
   getHealthyBackends(): string[] {
     return Array.from(this.poolEntries.values())
-      .filter((entry) => entry.healthy)
+      .filter((entry) => entry.healthy && !entry.draining)
       .map((entry) => entry.name);
   }
 
@@ -505,12 +518,17 @@ export class BackendPool {
 
     this.backendConfigs.set(name, config);
     this.trackConfiguredAuth(name, config);
-    this.poolEntries.set(name, {
-      name,
-      config,
-      connected: false,
-      healthy: true,
-    });
+    this.poolEntries.set(name, createEntry(name, config));
+  }
+
+  // Pin old proxies to the retired entry. Never reopen it when a replacement
+  // with the same name is resumed, even if transport teardown is still pending.
+  private retire(name: string): BackendClient | undefined {
+    this.setBackendDraining(name, true);
+    const client = this.backendClients.get(name);
+    this.backendClients.delete(name);
+    this.forgetAuth(name);
+    return client;
   }
 
   /**
@@ -519,17 +537,12 @@ export class BackendPool {
    * @param name - Backend name
    */
   async removeBackend(name: string): Promise<void> {
-    // Disconnect if connected
-    const client = this.backendClients.get(name);
-    if (client) {
-      await client.destroy();
-      this.backendClients.delete(name);
-    }
-
+    const client = this.retire(name);
     this.backendConfigs.delete(name);
     this.poolEntries.delete(name);
-    this.forgetAuth(name);
+    const closing = client?.destroy();
     this.changeScope();
+    await closing;
   }
 
   /**
@@ -539,28 +552,19 @@ export class BackendPool {
    * @param config - New configuration
    */
   async updateBackend(name: string, config: BackendConfig): Promise<void> {
-    if (!this.backendConfigs.has(name)) {
+    const previous = this.poolEntries.get(name);
+    if (!previous) {
       throw new Error(`Backend '${name}' not found in pool`);
     }
 
-    // Remove existing client
-    const existingClient = this.backendClients.get(name);
-    if (existingClient) {
-      await existingClient.destroy();
-      this.backendClients.delete(name);
-    }
-
-    // Update config
+    const entry = createEntry(name, config, config.draining ?? previous.draining);
+    const client = this.retire(name);
     this.backendConfigs.set(name, config);
-    this.forgetAuth(name);
     this.trackConfiguredAuth(name, config);
-    this.poolEntries.set(name, {
-      name,
-      config,
-      connected: false,
-      healthy: true,
-    });
+    this.poolEntries.set(name, entry);
+    const closing = client?.destroy();
     this.changeScope();
+    await closing;
   }
 
   /**
@@ -574,13 +578,11 @@ export class BackendPool {
     // Stop health checks
     this.stopHealthChecks();
 
-    // Destroy all clients
-    const destroyPromises = Array.from(this.backendClients.values()).map((client) => client.destroy());
-    await Promise.all(destroyPromises);
-
-    // Clear maps
+    for (const entry of this.poolEntries.values()) entry.draining = true;
+    const clients = Array.from(this.backendClients.values());
     this.backendClients.clear();
     this.backendConfigs.clear();
     this.poolEntries.clear();
+    await Promise.all(clients.map((client) => client.destroy()));
   }
 }

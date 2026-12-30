@@ -16,6 +16,7 @@ import { BackendPool, type BackendPoolOptions } from './backend-pool.js';
 import { ServiceRouter } from '../routing/service-router.js';
 import { MiddlewarePipeline } from '../middleware/pipeline.js';
 import type {
+  BackendAdmission,
   BackendSchema,
   MultiBackendClientOptions,
   IMultiBackendClient,
@@ -117,7 +118,12 @@ export class MultiBackendClient<T extends BackendSchema = BackendSchema> impleme
     this.pool = new BackendPool(poolOptions);
 
     // Create service router
-    this.router = new ServiceRouter(options.routing || {}, this.defaultBackend, this.backendNames);
+    this.router = new ServiceRouter(
+      options.routing || {},
+      this.defaultBackend,
+      this.backendNames,
+      (name) => this.pool.getBackendStatus(name)?.draining === false
+    );
   }
 
   getQueryScopeRevision(): number {
@@ -176,6 +182,14 @@ export class MultiBackendClient<T extends BackendSchema = BackendSchema> impleme
   ): Promise<R> {
     const backendClient = this.pool.get(backend);
     return await backendClient.invoke<R>(service, method, args, options);
+  }
+
+  setBackendDraining(backend: string, draining: boolean): boolean {
+    return this.pool.setBackendDraining(backend, draining);
+  }
+
+  getBackendStatus(backend: string): BackendAdmission | undefined {
+    return this.pool.getBackendStatus(backend);
   }
 
   /**
@@ -382,7 +396,7 @@ export class MultiBackendClient<T extends BackendSchema = BackendSchema> impleme
   }
 
   /**
-   * Get list of healthy backends
+   * Get healthy backends accepting new RPCs
    */
   getHealthyBackends(): string[] {
     return this.pool.getHealthyBackends();

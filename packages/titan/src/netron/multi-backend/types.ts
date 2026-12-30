@@ -62,6 +62,13 @@ export interface BackendConfig {
   weight?: number;
 
   /**
+   * Administrative pause for new invocations, independent of weight and health.
+   * Probes and previously admitted calls continue while draining.
+   * @default false
+   */
+  draining?: boolean;
+
+  /**
    * Services provided by this backend (for service-based routing)
    */
   services?: string[];
@@ -136,6 +143,12 @@ export interface BackendStatus {
    * Current health status
    */
   health: BackendHealth;
+
+  /** New invocations are disabled by the operator, even on a healthy backend. */
+  draining?: boolean;
+
+  /** Calls still pending on this client, excluding probes. */
+  inFlight?: number;
 
   /**
    * Connection state

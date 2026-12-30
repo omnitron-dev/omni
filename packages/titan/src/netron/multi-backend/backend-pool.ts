@@ -154,8 +154,11 @@ export class BackendPool extends EventEmitter {
     const client = this.backends.get(backendId);
     if (!client) return false;
 
-    // Disconnect the client
+    // No new calls while the transport closes. Another removal can finish
+    // first and the same ID can already belong to a new receiver.
+    client.updateConfig({ draining: true });
     await client.disconnect();
+    if (this.backends.get(backendId) !== client) return false;
 
     // Remove from pool
     this.backends.delete(backendId);
@@ -200,10 +203,10 @@ export class BackendPool extends EventEmitter {
   }
 
   /**
-   * Get healthy backends
+   * Get healthy backends accepting calls. Statuses still report physical health.
    */
   getHealthyBackends(): BackendClient[] {
-    return Array.from(this.backends.values()).filter((b) => b.isHealthy());
+    return Array.from(this.backends.values()).filter((b) => b.isHealthy() && !b.draining);
   }
 
   /**

@@ -433,5 +433,6 @@ export type {
   IBackendClient,
   IMultiBackendClient,
   ParsedServiceName,
+  BackendAdmission,
   BackendPoolEntry,
 } from './multi-backend.js';

@@ -46,8 +46,14 @@ export class ServiceRouter {
    * @param config - Routing configuration with patterns and explicit mappings
    * @param defaultBackend - Default backend for unmatched services
    * @param availableBackends - Set of available backend names for validation
+   * @param accepting - Check admission without altering service identity
    */
-  constructor(config: RoutingConfig, defaultBackend: string, availableBackends?: string[]) {
+  constructor(
+    config: RoutingConfig,
+    defaultBackend: string,
+    availableBackends?: string[],
+    private readonly accepting?: (backend: string) => boolean
+  ) {
     this.config = config;
     this.defaultBackend = defaultBackend;
     this.availableBackends = new Set(availableBackends || []);
@@ -245,9 +251,7 @@ export class ServiceRouter {
    * @returns true if available (or if no validation is configured)
    */
   isBackendAvailable(backend: string): boolean {
-    if (this.availableBackends.size === 0) {
-      return true; // No validation configured
-    }
-    return this.availableBackends.has(backend);
+    const known = this.availableBackends.size === 0 || this.availableBackends.has(backend);
+    return known && (this.accepting?.(backend) ?? true);
   }
 }

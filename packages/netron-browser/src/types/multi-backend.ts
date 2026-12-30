@@ -101,6 +101,9 @@ export interface HttpBackendOptions {
  * Configuration for a single backend
  */
 export interface BackendConfig {
+  /** Initially pause new RPCs to this named backend in a multi-backend pool. */
+  draining?: boolean;
+
   /**
    * Path prefix for this backend (e.g., '/core', '/storage')
    * Will be prepended to all Netron endpoints
@@ -392,6 +395,11 @@ export interface IBackendClient<T = unknown> {
  * Multi-backend client interface
  */
 export interface IMultiBackendClient<T extends BackendSchema = BackendSchema> {
+  /** Pause or resume new RPCs. Returns false if the backend is not registered. */
+  setBackendDraining(backend: string, draining: boolean): boolean;
+  /** A snapshot of this client's admission state, without transport or auth data. */
+  getBackendStatus(backend: string): BackendAdmission | undefined;
+
   /** Local generation only. Never exposes an identity, token or permission list. */
   getQueryScopeRevision?(): number;
   onQueryScopeChange?(listener: () => void): () => void;
@@ -511,10 +519,16 @@ export interface ParsedServiceName {
   service: string;
 }
 
+/** Pending calls on a named backend, independent of its connection health. */
+export interface BackendAdmission {
+  draining: boolean;
+  inFlight: number;
+}
+
 /**
  * Backend pool entry for managing backend instances
  */
-export interface BackendPoolEntry {
+export interface BackendPoolEntry extends BackendAdmission {
   /**
    * Backend name
    */

@@ -13,6 +13,7 @@ import type {
   ConnectionState,
 } from '../types/index.js';
 import type { AuthenticationClient } from '../auth/client.js';
+import type { BackendAdmission } from '../types/multi-backend.js';
 import { createRequestMessage, normalizeUrl } from '../utils/index.js';
 import {
   MiddlewarePipeline,
@@ -200,7 +201,7 @@ export class HttpClient {
     avgLatency: 0,
   };
 
-  constructor(options: HttpClientOptions) {
+  constructor(options: HttpClientOptions, private readonly admission?: Readonly<BackendAdmission>) {
     this.baseUrl = normalizeUrl(options.url);
     this.timeout = options.timeout ?? 30000;
     this.headers = options.headers ?? {};
@@ -275,7 +276,7 @@ export class HttpClient {
             // Preserve the original failure, except when the caller/deadline ended the invocation.
           }
           scope.signal.throwIfAborted();
-          if (mayRetry && attempt < 1 && ctx.metadata.get('auth:retry') && sessionCurrent()) {
+          if (mayRetry && attempt < 1 && ctx.metadata.get('auth:retry') && sessionCurrent() && !this.admission?.draining) {
             ctx.metadata.delete('auth:retry');
             ctx.error = undefined;
             continue;
@@ -344,9 +345,11 @@ export class HttpClient {
         if (error instanceof InvalidResponseError) throw error;
         // A transport failure does not establish whether a POST was executed.
         // Replay requires an explicit caller assertion; method names are never guessed.
-        if (this.retry && idempotent && attempt < this.maxRetries) {
+        if (this.retry && idempotent && attempt < this.maxRetries && !this.admission?.draining) {
           await abortableDelay(Math.min(2 ** attempt * 1000, 30_000), signal);
-          continue;
+          // A pool may pause this destination while a retry is sleeping.
+          // Leave the original network failure visible to the caller.
+          if (!this.admission?.draining) continue;
         }
         return { id: message.id, success: false, error: {
           code: 'NETWORK_ERROR', message: error instanceof Error ? error.message : String(error),

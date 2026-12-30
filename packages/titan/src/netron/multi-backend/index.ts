@@ -43,6 +43,11 @@
  * const userService = client.service<UserServiceInterface>('UserService');
  * const user = await userService.getUser(userId);
  *
+ * // Route new calls to the fallback without interrupting earlier work.
+ * client.setBackendDraining('primary', true);
+ * const pending = client.getBackendStatus('primary')?.inFlight;
+ * client.setBackendDraining('primary', false);
+ *
  * // Get metrics
  * const metrics = client.getMetrics();
  * console.log(`Total requests: ${metrics.totalRequests}`);

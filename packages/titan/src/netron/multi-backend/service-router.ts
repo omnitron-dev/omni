@@ -15,6 +15,11 @@ import type {
   BackendStatus,
 } from './types.js';
 
+/** Admission is independent of traffic weights and locality. */
+export function isBackendCandidate(backend: Pick<BackendStatus, 'health' | 'draining'>): boolean {
+  return !backend.draining && backend.health !== 'unhealthy';
+}
+
 /**
  * Default router configuration
  */
@@ -70,11 +75,15 @@ export class ServiceRouter {
    */
   selectBackend(
     serviceName: string,
-    availableBackends: BackendStatus[],
+    backends: BackendStatus[],
     context?: { forcedBackendId?: string; clientRegion?: string }
   ): BackendSelection | null {
-    // Find matching route (needed for the T#47 allowlist check below).
+    // Apply admission once to every selection path, including retry lists.
     const route = this.findRoute(serviceName);
+    const defaults = this.config.defaultBackends;
+    const availableBackends = backends.filter((backend) =>
+      isBackendCandidate(backend) && (route || !defaults?.length || defaults.includes(backend.id))
+    );
 
     // T#47: a `forcedBackendId` arriving in the request context used
     // to override the configured route policy unconditionally. That
@@ -94,7 +103,7 @@ export class ServiceRouter {
         (route.fallback?.includes(context.forcedBackendId) ?? false);
 
       if (onAllowlist) {
-        const backend = availableBackends.find((b) => b.id === context.forcedBackendId && b.health !== 'unhealthy');
+        const backend = availableBackends.find((b) => b.id === context.forcedBackendId);
         if (backend) {
           return {
             backendId: backend.id,
@@ -109,7 +118,7 @@ export class ServiceRouter {
 
     if (route) {
       // Filter backends based on route configuration
-      const routeBackends = availableBackends.filter((b) => route.backends.includes(b.id) && b.health !== 'unhealthy');
+      const routeBackends = availableBackends.filter((b) => route.backends.includes(b.id));
 
       if (routeBackends.length > 0) {
         const selected = this.selectByStrategy(
@@ -130,9 +139,7 @@ export class ServiceRouter {
 
       // Try fallback backends
       if (route.fallback && route.fallback.length > 0) {
-        const fallbackBackends = availableBackends.filter(
-          (b) => route.fallback!.includes(b.id) && b.health !== 'unhealthy'
-        );
+        const fallbackBackends = availableBackends.filter((b) => route.fallback!.includes(b.id));
 
         if (fallbackBackends.length > 0) {
           const selected = this.selectByStrategy(
@@ -151,17 +158,15 @@ export class ServiceRouter {
           }
         }
       }
+      // Defaults apply only to unmatched services. Exhausting an explicit
+      // route must never widen its allowlist to unrelated backends.
+      return null;
     }
 
     // Use default backends
-    const defaultBackends = this.config.defaultBackends ?? [];
-    const defaultBackendStatuses = availableBackends.filter(
-      (b) => (defaultBackends.length === 0 || defaultBackends.includes(b.id)) && b.health !== 'unhealthy'
-    );
-
-    if (defaultBackendStatuses.length > 0) {
+    if (availableBackends.length > 0) {
       const selected = this.selectByStrategy(
-        defaultBackendStatuses,
+        availableBackends,
         this.config.defaultStrategy || 'round-robin',
         serviceName,
         context?.clientRegion
@@ -171,7 +176,7 @@ export class ServiceRouter {
         return {
           backendId: selected.id,
           reason: 'default',
-          alternatives: defaultBackendStatuses.filter((b) => b.id !== selected.id).map((b) => b.id),
+          alternatives: availableBackends.filter((b) => b.id !== selected.id).map((b) => b.id),
         };
       }
     }
@@ -320,7 +325,7 @@ export class ServiceRouter {
     }
 
     // Return all healthy backends except the selected one
-    return availableBackends.filter((b) => b.id !== excludeId && b.health !== 'unhealthy').map((b) => b.id);
+    return availableBackends.filter((b) => b.id !== excludeId).map((b) => b.id);
   }
 
   /**
@@ -333,7 +338,7 @@ export class ServiceRouter {
     for (const backendId of route.backends) {
       if (backendId !== excludeId) {
         const backend = availableBackends.find((b) => b.id === backendId);
-        if (backend && backend.health !== 'unhealthy') {
+        if (backend) {
           alternatives.push(backendId);
         }
       }
@@ -344,7 +349,7 @@ export class ServiceRouter {
       for (const backendId of route.fallback) {
         if (backendId !== excludeId && !alternatives.includes(backendId)) {
           const backend = availableBackends.find((b) => b.id === backendId);
-          if (backend && backend.health !== 'unhealthy') {
+          if (backend) {
             alternatives.push(backendId);
           }
         }
@@ -359,6 +364,11 @@ export class ServiceRouter {
    */
   updateConnectionCount(backendId: string, count: number): void {
     this.connectionCounts.set(backendId, count);
+  }
+
+  /** A replacement under this ID starts with its own load. */
+  forgetBackend(backendId: string): void {
+    this.connectionCounts.delete(backendId);
   }
 
   /**

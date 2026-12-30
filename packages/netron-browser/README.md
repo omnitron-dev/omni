@@ -47,6 +47,14 @@ from `@omnitron-dev/netron-browser/client/multi-backend`. Each backend loads
 its own transport on first use. Connecting all configured backends up front
 loads each transport they use.
 
+Use `client.setBackendDraining('core', true)` to pause new RPCs to a named
+backend in this client. Existing calls can finish. While paused, even a
+previously obtained proxy rejects new calls with `SERVICE_UNAVAILABLE` (503)
+and HTTP retries stop. A named service keeps its route. Other backends can
+serve different APIs. Check `client.getBackendStatus('core')?.inFlight`
+before disconnecting or replacing the backend. Pass `false` to resume.
+To start paused, set `draining: true` in the backend configuration.
+
 ```ts
 import { BackendClient } from '@omnitron-dev/netron-browser/client/backend';
 

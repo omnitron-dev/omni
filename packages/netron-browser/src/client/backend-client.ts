@@ -1,4 +1,4 @@
-import type { ServiceDescriptor as TypedServiceDescriptor } from '@omnitron-dev/netron-protocol';
+import { ErrorCode, TitanError, type ServiceDescriptor as TypedServiceDescriptor } from '@omnitron-dev/netron-protocol';
 /**
  * Backend Client - Single Backend Wrapper
  *
@@ -16,6 +16,7 @@ import type {
   InvokeOptions,
   TypedServiceProxy,
   BackendConfig,
+  BackendAdmission,
 } from '../types/multi-backend.js';
 import { ConnectionState, type ConnectionMetrics } from '../types/index.js';
 import type { AuthenticationClient } from '../auth/client.js';
@@ -106,7 +107,7 @@ export class BackendClient implements IBackendClient {
   /** Own emitter that re-emits the underlying transport's lifecycle events (NB-8). */
   private readonly events = new EventEmitter();
 
-  constructor(options: BackendClientOptions) {
+  constructor(options: BackendClientOptions, private readonly admission?: BackendAdmission) {
     this.name = options.name;
     this.config = options.config;
     this.baseUrl = options.baseUrl.endsWith('/') ? options.baseUrl.slice(0, -1) : options.baseUrl;
@@ -166,7 +167,7 @@ export class BackendClient implements IBackendClient {
         maxRetries: this.config.http?.maxRetries,
         auth: this.auth,
         middleware: this.middleware,
-      });
+      }, this.admission);
     }
 
     return this.client;
@@ -262,11 +263,26 @@ export class BackendClient implements IBackendClient {
    */
   async invoke<R = any>(service: string, method: string, args: any[] = [], options?: InvokeOptions): Promise<R> {
     options?.signal?.throwIfAborted();
-    const generation = this.generation;
-    const client = await abortable(() => this.initializeClient(generation, options?.signal), options?.signal);
-    options?.signal?.throwIfAborted();
-    this.assertCurrent(generation);
-    return await client.invoke(service, method, args, options);
+    // All named routes, including proxies obtained before a drain, enter here.
+    // Count admission before the first await, even on the lazy transport path.
+    const admission = this.admission;
+    if (admission?.draining) {
+      throw new TitanError({
+        code: ErrorCode.SERVICE_UNAVAILABLE,
+        message: 'Backend is draining',
+        details: { draining: true },
+      });
+    }
+    if (admission) admission.inFlight++;
+    try {
+      const generation = this.generation;
+      const client = await abortable(() => this.initializeClient(generation, options?.signal), options?.signal);
+      options?.signal?.throwIfAborted();
+      this.assertCurrent(generation);
+      return await client.invoke(service, method, args, options);
+    } finally {
+      if (admission) admission.inFlight--;
+    }
   }
 
   /**

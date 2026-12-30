@@ -8,6 +8,7 @@ import { checkedTree, readInput, sha256 } from './tree-verifier.js';
 import release from './linux-fs.json' with { type: 'json' };
 import transitionBuilds from './system-transition-builds.json' with { type: 'json' };
 import receiverBuilds from './receiver-builds.json' with { type: 'json' };
+import directReader22 from './direct-reader-22.json' with { type: 'json' };
 
 // A delivered operator can only apply its own exact reviewed A/B/C chain.
 // Its original C is also the independent inventory reader on that route.
@@ -24,6 +25,14 @@ export function usesReceiverChain(env) {
   return env.CHECK_DELIVERY === 'true';
 }
 
+// The controller imports the catalog reader into its own process. Bind
+// the reader to the same Node build as the operator and both endpoints.
+function inventoryReader(delivery, node) {
+  const reader = !delivery && node === directReader22.node ? directReader22 : rehearsalBuilds(delivery)[2];
+  if (reader.node !== node) throw Error('No reviewed inventory reader for this Node version');
+  return reader;
+}
+
 // A direct A -> C rehearsal can have neither endpoint on the reader's
 // revision. Keep the same independently qualified reader even when a pin
 // names the same commit from a different native attempt. Never import the
@@ -32,7 +41,8 @@ export function rehearsalInputs(temp, pins, delivery = false) {
   const builds = rehearsalBuilds(delivery);
   if ((delivery || pins.length !== 2) && !isDeepStrictEqual(pins, builds))
     throw Error('Unexpected rehearsal chain for the requested receiver route');
-  const reader = builds[2];
+  const reader = inventoryReader(delivery, pins[0].node);
+  if (pins.some(pin => pin.node !== reader.node)) throw Error('Expected a single Node version for the rehearsal');
   const included = pins.some(pin => isDeepStrictEqual(pin, reader));
   const inputs = pins.map(pin => ({ pin, directory: temp }));
   const readerDirectory = included ? temp : path.join(temp, 'inventory-reader');
@@ -50,7 +60,7 @@ const slot = (home, revision, reader) => path.join(home, 'kernel-catalog', [revi
 // The current candidate cannot vouch for its own first installation. Use the
 // previously qualified native release as an independent unprivileged reader.
 export async function stageInventory(temp, source, revision, artifact, readerDirectory = temp, delivery = false) {
-  const reader = rehearsalBuilds(delivery)[2];
+  const reader = inventoryReader(delivery, process.version);
   const { home, output, linuxFs } = paths(temp);
   const trusted = path.join(readerDirectory, 'omnitron-handoff-' + reader.commit);
   await verifyRuntimeArtifact(trusted, reader.runtime);
@@ -71,10 +81,11 @@ export async function stageInventory(temp, source, revision, artifact, readerDir
 }
 
 export async function readInventory(temp, revision, artifact, review, delivery = false) {
-  const builds = rehearsalBuilds(delivery), reader = builds[2];
+  const builds = rehearsalBuilds(delivery), reader = inventoryReader(delivery, process.version);
   const { home, output } = paths(temp);
   const bytes = await readInput(path.join(output, 'receiver.json'), 16384);
-  if (sha256(bytes) !== review || !/^[0-9a-f]{40}$/.test(revision) || builds.some(item => item.runtime === artifact))
+  if (sha256(bytes) !== review || !/^[0-9a-f]{40}$/.test(revision) || reader.runtime === artifact ||
+      builds.some(item => item.runtime === artifact))
     throw Error('Receiver review is unconfirmed');
   const descriptor = JSON.parse(bytes.toString('utf8'));
   const directory = slot(home, revision, reader);

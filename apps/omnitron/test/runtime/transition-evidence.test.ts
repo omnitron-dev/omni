@@ -1,7 +1,23 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { it, expect, vi } from 'vitest';
 import { assertChangedSite, assertHotHandoff, assertNativeReturn, automaticReturnEvidence, nativeEffects,
-  readCertifiedInventory, receiptSummary, refusalSample, applicationSummary } from './transition-evidence.js';
+  readCertifiedInventory, receiptSummary, refusalSample, applicationSummary, rehearsalPublications } from './transition-evidence.js';
+
+it.each([
+  ['receiver-builds', '0.4.33', 51607646619, '0.4.43', 52395484114],
+  ['system-transition-builds', '0.4.29', 50630114063, '0.4.33', 51607646619],
+] as const)('binds each published backend and target to its own source run for %s', (file, before, priorRun, after, nextRun) => {
+  const [, backend, target] = JSON.parse(readFileSync(new URL('../../../../.xec/host-update/' + file + '.json', import.meta.url), 'utf8'));
+  expect(rehearsalPublications(backend, target)).toMatchObject({
+    backendPublication: { commit: backend.commit, version: before },
+    backendQualification: { workflowCommit: backend.commit, sourceRun: priorRun, sourceAttempt: 1 },
+    publication: { commit: target.commit, version: after },
+    qualification: { workflowCommit: target.commit, sourceRun: nextRun, sourceAttempt: 1 },
+  });
+  expect(() => rehearsalPublications(target, backend)).toThrow();
+  expect(() => rehearsalPublications(backend, backend)).toThrow();
+});
 
 const commit = 'c'.repeat(40);
 function pendingSite() {

@@ -9,6 +9,7 @@ const key = z.string().refine(s => s.split('/').length === 2 && s.split('/').eve
 export const platformDeployment = z.strictObject({
   schema: z.literal(1), kind: z.literal('platform'), requestId: z.uuidv4(), nodeId: id,
   version: z.string().min(1), targetCommit: z.string().regex(/^[a-f0-9]{40}$/),
+  handoffIntent: id.optional(),
   baseline: absolute, runtime: absolute, operatorDirectory: absolute, operatorReview: sha,
   receiverInstall: z.strictObject({
     inboxId: z.uuidv4(), manifest: sha, review: sha, previousArtifact: sha,

@@ -45,7 +45,7 @@ async function qualify(directory, receipt, context, run) {
 
 // Only read a previously requested native qualification. No dispatch, fetch,
 // runtime import or remote installation belongs in a host readiness check.
-async function verifyQualification(root, run, context, baseline, candidate, targetDir, intent) {
+async function verifyQualification(root, run, context, baseline, candidate, targetDir, intent, direct = false) {
   const file = path.join(path.dirname(targetDir),
     ['handoff', context.commit, context.previous, baseline.runtime, context.node].join('-') + '.json');
   let observed;
@@ -60,6 +60,12 @@ async function verifyQualification(root, run, context, baseline, candidate, targ
   if (intent && saved?.intent !== intent) throw Error('The retained handoff intent differs from the requested one');
   if (saved?.baseline !== context.previousQualification || saved.runId !== candidate.runId ||
       !uuid(saved.intent) || !revision(saved.workflowCommit)) throw Error('The qualification request names a different transition');
+  // An explicit direct intent always pins the independent restore evidence.
+  // A matching request that appeared after preflight cannot replace it.
+  if (direct && intent && !observed) {
+    observed = await observedDispatch(root, run, context, baseline, candidate, intent);
+    if (observed.workflowCommit !== saved.workflowCommit) throw Error('The recorded handoff workflow revision differs');
+  }
   const provider = githubQualification({ root, policy, run });
   const ci = await provider.ci({ ...context, name: 'Source CI' });
   const qualified = await provider.native(context, saved);
@@ -158,7 +164,8 @@ export async function qualificationSample(root, values, release, call) {
 // Verify the full qualification *before* creating a stage. The later live
 // plan still binds the exact stage, all previews and the receiver inventory.
 export async function directInputs(p, { root, run, signal }) {
-  const { baseline: file, runtime, targetCommit, version, managedRegistry } = p;
+  const { baseline: file, runtime, targetCommit, version, managedRegistry, handoffIntent } = p;
+  if (handoffIntent !== undefined && !uuid(handoffIntent)) throw Error('Expected the exact handoff intent UUID');
   releaseTag(version);
   if (path.basename(file) !== 'NATIVE.json' || path.basename(runtime) !== 'runtime' ||
       await fs.realpath(file) !== file || await fs.realpath(runtime) !== runtime)
@@ -171,7 +178,8 @@ export async function directInputs(p, { root, run, signal }) {
   const publication = await publishedPlatform(root, version, { managedRegistry, run });
   if (candidate.commit !== publication.commit) throw Error('Unexpected direct release');
   const context = transition(baseline, candidate);
-  await verifyQualification(root, run, { ...context, publication, observeOnly: true, signal }, baseline, candidate, to);
+  await verifyQualification(root, run, { ...context, publication, observeOnly: true, signal },
+    baseline, candidate, to, handoffIntent, true);
   for (const [directory, build] of [[from, baseline], [to, candidate]]) {
     await qualify(directory, build, { commit: build.commit, previous: build.previous, node: context.node },
       { id: build.runId, attempt: build.attempt });
@@ -198,7 +206,7 @@ export async function hostPlan(version, values, options = {}) {
       typeof ownerFile !== 'string' || path.basename(ownerFile) !== 'NATIVE.json'))
     throw Error('Use --owner-baseline and a distinct --backend-rollout together for a staged system update or completed handoff');
   if (handoffIntent !== undefined && (!chained && !direct || !uuid(handoffIntent)))
-    throw Error('A handoff intent requires a staged mixed system update and an exact UUID');
+    throw Error('A handoff intent requires a direct or mixed system update and an exact UUID');
   const reviews = values.stackReview ?? [];
   const { projectReview = [], projectAcceptance = [], projectArchive = [], projectPins } = values;
   if (projectPins && (!direct || projectPins.length !== projectReview.length))
@@ -335,7 +343,7 @@ export async function hostPlan(version, values, options = {}) {
     prior = { ownerBaseline, backendPublication, backendQualification };
   }
   const qualification = await verifyQualification(root, run,
-    { ...context, publication, observeOnly: true, signal }, baseline, candidate, targetDir, handoffIntent);
+    { ...context, publication, observeOnly: true, signal }, baseline, candidate, targetDir, handoffIntent, direct);
   // Rehash each archive and extracted tree exactly once, including the build
   // shared by the two CI transitions. Avoid concurrent disk reads.
   const builds = [[receiverDir, baseline], [targetDir, candidate]];

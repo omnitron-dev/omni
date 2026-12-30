@@ -125,7 +125,7 @@ export function receiverEvidence(result, mode) {
 
 export async function qualifySystemTransition(operation, env = process.env) {
   const { RUNNER_TEMP: temp, OPERATOR: operator, TARGET_NODE: node, QUALIFICATION: intent } = env;
-  if (!['restore', 'inventory', 'verify'].includes(operation) || process.platform !== 'linux' || process.arch !== 'x64' ||
+  if (!['preflight', 'restore', 'inventory', 'verify'].includes(operation) || process.platform !== 'linux' || process.arch !== 'x64' ||
       process.getuid() === 0 || !path.isAbsolute(temp) || !uuid(intent) || node !== process.versions.node ||
       env.GITHUB_ACTIONS !== 'true' || env.GITHUB_REPOSITORY !== policy.repository ||
       env.GITHUB_REF !== 'refs/heads/' + policy.branch || !revision(env.GITHUB_SHA))
@@ -140,6 +140,11 @@ export async function qualifySystemTransition(operation, env = process.env) {
   reviewInputs(builds, operator, node, direct);
   const { inputs, readerDirectory } = rehearsalInputs(temp, builds, receiverChain);
   const root = process.cwd();
+  if (operation === 'preflight') {
+    const provider = githubQualification({ root, policy, run: releaseCommand });
+    await Promise.all(inputs.map(({ pin }) => provider.preflightNative(pin)));
+    return;
+  }
   const operatorRoot = runtimeRoot(temp, operator);
   const reader = await verifyRuntimeArtifact(operatorRoot);
   const stamp = await read(path.join(operatorRoot, 'packages/0/dist/BUILD.json'));

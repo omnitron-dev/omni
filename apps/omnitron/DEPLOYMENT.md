@@ -63,6 +63,7 @@ The [policy schema](src/shared/host-deployment-policy.ts) has these exact fields
 | `account`, `instance`, `state`, `machineSha256`, `ownerUnitSha256`, `guardianUnitSha256` | Pinned service account, absolute directories, machine and service units from enrollment |
 | `version`, `targetCommit`, `managedRegistry` | Exact published version, full Git commit, boolean for registry selection |
 | `baseline`, `runtime` | Absolute path to A's NATIVE.json and the physical runtime directory for C |
+| `handoffIntent` | For a separately dispatched A to C handoff, the exact qualification UUID from that native workflow run. Omit for the ordinary local qualification journal |
 | `operatorDirectory`, `operatorReview`, `receiverArtifact` | Absolute retained operator directory, descriptor SHA-256 and enrolled administrative runtime digest |
 | `receiverInstall` | Optional one-time addition of a qualified passive receiver alongside an existing one. Include `inboxId`, `manifest`, `review` and `previousArtifact` |
 | `stacks` | Sorted, complete list of running project/stack names |

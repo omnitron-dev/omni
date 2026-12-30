@@ -119,9 +119,10 @@ function binding(bytes: Buffer) {
   return bindingSchema.parse(raw);
 }
 
-// This receiver was qualified against the immutable .xec/host-update/receiver-builds.json.
-// Bind every native receipt including run and attempt.
-const baseBuilds = 'e0a86505de2f43b469934cb53fb8edbfe3af05cc8cb92dd97890ad51520cb5a1';
+// Pin every native receipt (including run and attempt) to the operator that
+// exercised that chain. Expiry of its CI artifacts cannot authorize a replay.
+const originalBuilds = 'e0a86505de2f43b469934cb53fb8edbfe3af05cc8cb92dd97890ad51520cb5a1';
+const receiverBuilds = 'c69fbaea91a5c5b7d86dfeb199c5a89a1ce75a5e98b1671afd7c4b9959afb959';
 
 // Run this before occupying an immutable catalog slot and again on the
 // private copies. The two CI jobs must agree on the original archive.
@@ -137,8 +138,10 @@ function reviewCatalog(dir: string, review: string, file: string, qualificationS
   const system = read(path.join(dir, 'system-transition-proof.json'), 16_384, true);
   const op = verifyOperatorInputs(read(path.join(dir, 'operator.json')), review, native, system);
   const ci = qualification.parse(parse(proof));
-  if (!previous) verifier.parse(ci.descriptor.verifier);
-  const deliveredOperator = previous && ci.evidence.operatorReview === originalOperator.review ? originalOperator : currentOperator;
+  const original = ci.evidence.operatorReview === originalOperator.review;
+  if (!previous || !original) verifier.parse(ci.descriptor.verifier);
+  if (original && !previous) throw Error('Original receiver proof requires an existing installation');
+  const deliveredOperator = original ? originalOperator : currentOperator;
   z.literal(deliveredOperator.review).parse(ci.evidence.operatorReview);
   const { entry, catalogReview } = ci.descriptor;
   // Installing the administrative receiver has its own qualified bootstrap.
@@ -147,7 +150,7 @@ function reviewCatalog(dir: string, review: string, file: string, qualificationS
   const [owner, backend, target] = op.builds;
   if (!proof.equals(pretty(ci)) || sha(proof) !== qualificationSha256 ||
       sha(system) !== ci.systemProofSha256 || sha(compact(ci.descriptor)) !== ci.review ||
-      sha(compact(op.builds)) !== baseBuilds || ci.descriptor.readerArtifact !== target.runtime ||
+      sha(compact(op.builds)) !== (original ? originalBuilds : receiverBuilds) || ci.descriptor.readerArtifact !== target.runtime ||
       catalogReview !== sha(JSON.stringify(entry) + '\n'))
     throw Error('Receiver inventory differs from the reviewed installation rehearsal');
 

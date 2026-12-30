@@ -8,6 +8,14 @@ import { importReceiver, loadReceiver, receiverRequest } from '../../src/service
 import { importKernelBuild, resolveKernelBuild } from '../../src/services/kernel-catalog.js';
 import qualified from '../../src/shared/qualified-system-operator.json' with { type: 'json' };
 import { runtimeArtifactDigest } from '../../src/shared/runtime-artifact.js';
+import originalBuilds from '../fixtures/original-receiver-builds.json' with { type: 'json' };
+
+// A new receiver can be qualified only after a separate pin rotation. Model
+// that second revision without issuing an installation or changing the pin.
+vi.mock('../../src/shared/qualified-system-operator.json', () => ({ default: {
+  commit: 'a'.repeat(40), artifact: 'b'.repeat(64), nativeRun: 812, proofRun: 813, review: 'c'.repeat(64),
+} }));
+const originalReview = 'b607efd3cfdff75567fdb1a7964286d020d3b93b7b7efa53fa315a1770fe4fdc';
 
 const compact = (value: unknown) => Buffer.from(JSON.stringify(value));
 const pretty = (value: unknown) => Buffer.from(JSON.stringify(value, null, 2) + '\n');
@@ -175,8 +183,10 @@ it('refuses the delivered operator as its own receiver even with reissued receip
 it('requires an independent native archive from the exact chain of qualified builds', async () => {
   const mixed = await fixture(undefined, undefined, pins('system-transition-builds.json'));
   await expect(mixed.submit()).rejects.toThrow('inventory differs');
+  const historical = await fixture(undefined, undefined, originalBuilds);
+  await expect(historical.submit()).rejects.toThrow('inventory differs');
   const f = await fixture();
-  f.issue({ proof: { builds: [{ ...builds[0], attempt: 3 }, ...builds.slice(1)] } });
+  f.issue({ proof: { builds: [{ ...builds[0], attempt: builds[0].attempt + 1 }, ...builds.slice(1)] } });
   await expect(f.submit()).rejects.toThrow('inventory differs');
   const originalRun = f.native.runId;
   for (const run of [qualified.nativeRun, qualified.proofRun]) {
@@ -207,34 +217,24 @@ it('rejects unsafe, aliased, executable or oversized inputs before publication',
   await expect(f.submit()).rejects.toThrow('physical');
 });
 
-it('after operator rotation only a confirmed original attempt may use the old rehearsal for inspection', async () => {
-  const f = await fixture();
-  f.evidence.operatorReview = 'b607efd3cfdff75567fdb1a7964286d020d3b93b7b7efa53fa315a1770fe4fdc';
+it.each([true, false])('a confirmed original attempt requires its own native chain (matching=%s)', async matching => {
+  const f = await fixture(undefined, undefined, matching ? originalBuilds : builds);
+  f.evidence.operatorReview = originalReview;
   f.issue();
   const manifest = sha(fs.readFileSync(f.binding));
   const dir = path.join(f.home, 'system-receiver-inputs', f.inboxId);
   const request = { operation: 'inspect' as const, inboxId: f.inboxId, manifest, review: sha('approved') };
-  vi.resetModules();
-  vi.doMock('../../src/shared/qualified-system-operator.json', () => ({ default: {
-    commit: sha('operator').slice(0, 40), artifact: sha('new operator'), nativeRun: 812, proofRun: 813, review: sha('new pin'),
-  } }));
-  try {
-    const rotated = await import('../../src/services/fleet-receiver-inputs.js');
-    await expect(rotated.importReceiver(f.binding, f, f.home)).rejects.toThrow(/Invalid input/);
-    fs.mkdirSync(dir, { mode: 0o700 });
-    for (const [source, name] of [[f.binding, 'manifest.json'], [f.qualification, 'receiver-proof.json'],
-      ...['NATIVE.json', 'operator.json', 'system-transition-proof.json'].map(name => [path.join(f.operatorDirectory, name), name]),
-      ...['receiver.json', 'verify-tree'].map(name => [path.join(f.inventoryDirectory, name), name])])
-      fs.writeFileSync(path.join(dir, name!), fs.readFileSync(source!), { mode: 0o600 });
-    fs.writeFileSync(path.join(dir, 'attempt.json'), compact({ ...request, operation: 'install' }), { mode: 0o600 });
-    await expect(rotated.loadReceiver({ ...request, operation: 'install' }, f.home)).rejects.toThrow(/Invalid input/);
-    await expect(rotated.loadReceiver({ ...request, review: sha('another') }, f.home)).rejects.toThrow(/Invalid input/);
-    // Without the real helper the next independent check must still refuse.
-    await expect(rotated.loadReceiver(request, f.home)).rejects.toThrow('Unexpected receiver verifier binary');
-  } finally {
-    vi.doUnmock('../../src/shared/qualified-system-operator.json');
-    vi.resetModules();
-  }
+  await expect(f.submit()).rejects.toThrow('requires an existing installation');
+  fs.mkdirSync(dir, { mode: 0o700 });
+  for (const [source, name] of [[f.binding, 'manifest.json'], [f.qualification, 'receiver-proof.json'],
+    ...['NATIVE.json', 'operator.json', 'system-transition-proof.json'].map(name => [path.join(f.operatorDirectory, name), name]),
+    ...['receiver.json', 'verify-tree'].map(name => [path.join(f.inventoryDirectory, name), name])])
+    fs.writeFileSync(path.join(dir, name!), fs.readFileSync(source!), { mode: 0o600 });
+  fs.writeFileSync(path.join(dir, 'attempt.json'), compact({ ...request, operation: 'install' }), { mode: 0o600 });
+  await expect(loadReceiver({ ...request, operation: 'install' }, f.home)).rejects.toThrow('requires an existing installation');
+  await expect(loadReceiver({ ...request, review: sha('another') }, f.home)).rejects.toThrow('requires an existing installation');
+  // Without the real helper even an exact historical match must still refuse.
+  await expect(loadReceiver(request, f.home)).rejects.toThrow(matching ? 'Unexpected receiver verifier binary' : 'inventory differs');
 });
 
 // Provide the qualified x64 helper for end-to-end controller admission. Never execute it in this suite.
@@ -249,7 +249,7 @@ it('refuses a partial or self-referential predecessor before publishing any inpu
 });
 
 it.runIf(supplied)('rechecks a single previous installation and refuses a changed registration or catalog', async () => {
-  const prior = await fixture();
+  const prior = await fixture(undefined, undefined, originalBuilds);
   const current = await fixture(sha('successor').slice(0, 40), prior.home);
   for (const f of [prior, current]) fs.writeFileSync(f.binary, fs.readFileSync(supplied!));
   // Reproduce the original verified controller directory. Its archive pin
@@ -258,7 +258,7 @@ it.runIf(supplied)('rechecks a single previous installation and refuses a change
     integrity: 'sha512-vhzeuVXom/mbKjG9rxZ7XdTLKO64ae8Ar6h1QJRv6Yo5d42j4oQ6f7BMQNzsvHTefnTu/19DZBKCWz7N0PnU0Q==',
     runId: 50798186759 };
   prior.ci.verifier = prior.descriptor.verifier = original;
-  prior.evidence.operatorReview = 'b607efd3cfdff75567fdb1a7964286d020d3b93b7b7efa53fa315a1770fe4fdc';
+  prior.evidence.operatorReview = originalReview;
   prior.issue();
   await expect(prior.submit()).rejects.toThrow(/Invalid input/);
   const dir = path.join(prior.home, 'system-receiver-inputs', prior.inboxId);

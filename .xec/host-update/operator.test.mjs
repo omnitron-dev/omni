@@ -83,6 +83,7 @@ async function setup(t, chain = builds) {
     async native(ctx, saved) {
       assert.equal(ctx.observeOnly, true);
       assert.equal(ctx.previous, chain[2].commit);
+      assert.equal(ctx.node, chain[2].node.slice(1));
       assert.deepEqual(saved, { runId: 11, workflowCommit: operator });
       return { id: 11, attempt: 1, commit: operator, workflowCommit: operator };
     },
@@ -296,10 +297,10 @@ test('operator and later saved plan have distinct byte digests, neither can acti
   await assert.rejects(review(), /differ/);
 });
 
-async function directHost(t) {
-  const f = await setup(t);
+async function directHost(t, chain = builds) {
+  const f = await setup(t, chain);
   const directBuilds = path.join(f.root, 'direct-builds.json');
-  const pins = builds.slice(1);
+  const pins = chain.slice(1);
   await fs.writeFile(directBuilds, encode(pins));
   f.job.steps[0].name = 'Exercise the direct replacement and return to the source pair';
   delete f.proof.mixed;
@@ -311,6 +312,17 @@ async function directHost(t) {
   const options = { nativeRun: '11', proofRun: '13', output: f.output, directBuilds };
   return { ...f, pins, directBuilds, prepare: overrides => prepareOperator(operator, { ...options, ...overrides }, f.options) };
 }
+
+test('a Node 22 direct proof requires a native operator built on exactly the same Node', async t => {
+  const chain = builds.map(pin => ({ ...pin, node: 'v22.23.4' }));
+  const valid = await directHost(t, chain);
+  const accepted = await valid.prepare();
+  assert.equal(accepted.descriptor.activationAuthorized, false);
+  assert.equal(accepted.descriptor.nativeSha256, sha(JSON.stringify(valid.native)));
+  const wrongNode = await directHost(t, chain);
+  wrongNode.native.node = 'v24.10.0';
+  await assert.rejects(wrongNode.prepare(), /sealed native archive and the rehearsed operator differ/);
+});
 
 test('a direct operator binds one passive stage to the exact rehearsed source and target', async t => {
   const f = await directHost(t);

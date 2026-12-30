@@ -208,8 +208,13 @@ bytes with the installed digest. The plan includes the hash of the raw
 acceptance. The installed service independently checks the local deployment
 and its process inventory. Individual origins remain unreported.
 
-For a separately dispatched B to C run obtained with `xec update fetch`,
-add `--handoff-intent UUID` from that dispatch. With no local request, Xec
+For a separately dispatched B to C or direct A to C run obtained with
+`xec update fetch`, add `--handoff-intent UUID` from that dispatch. For
+`xec update deploy`, set `handoffIntent` to that UUID in the platform
+policy. Xec checks it before staging and again when saving and rechecking
+the host plan. A conflicting local request stops deployment. Direct updates
+with an explicit intent require independent job evidence even when a matching
+local request exists. To verify the separate dispatch, Xec
 requires the exact published workflow revision, pinned run and attempt,
 successful systemd restore step and matching receiver input and output
 from its GitHub job. Missing logs, skipped steps, mismatched requests or
@@ -239,6 +244,17 @@ including an inverse transition. Keep the existing services running if any
 stack cannot be recovered under the new owner.
 
 ## Prepare the independent operator on the controller
+
+For a direct system replacement from a single baseline, pass the two
+consecutive native receipts as the JSON array `[A,C]` in `direct_builds`.
+Both receipts must specify the same Node build, either `v22.23.4` or
+`v24.10.0`. The workflow uses that build for the independent operator and
+checks the catalog with its own pinned reader. The [Node 22 reader](./direct-reader-22.json)
+is restored from its original native qualification. Node 24 keeps the
+reader from the [system transition chain](./system-transition-builds.json).
+These readers cannot be selected by the caller. Supply the same two receipts
+to `host-operator` with `--direct-builds FILE`. Mixed-role and passive
+receiver rehearsals retain their existing three-build chains.
 
 Use the same operator commit for the successful native handoff from C and the
 isolated system service transition. Choose a new absolute output directory on
@@ -271,7 +287,7 @@ the archive and sealed tree again on the destination before native preparation.
 
 When an installation rehearsal needs a new [delivery operator](../../apps/omnitron/src/shared/qualified-system-operator.json),
 qualify that operator first on its own reviewed main revision. Run the native
-handoff from the third [receiver build](receiver-builds.json) (`8632fdf3`,
+handoff from the third [receiver build](receiver-builds.json) (`224bc780`,
 Node 24.10.0) and the isolated system transition with `receiver_operator=true`,
 `delivery=false`, `forward=false` and empty `direct_builds`. Both jobs must use
 that same revision. This exercises the mixed and retained returns with the
@@ -287,9 +303,13 @@ Use the two original run IDs, the exact commit, `descriptor.operatorDigest`
 as `artifact` and the returned `sha256` as `review`. The receiver's own commit
 must include the new pin and differ from the delivered operator. The original
 installation still requires its own historical receipt on inspection.
+When a native artifact expires, review a complete new chain and qualify
+a fresh operator before delivering another receiver. The original chain
+can only be used to inspect a matching installation attempt or verify
+the bound predecessor of a replacement.
 
 Qualify every passive receiver against the complete [receiver chain](receiver-builds.json).
-Use its third build (`8632fdf3`, Node 24.10.0) as the previous release for
+Use its third build (`224bc780`, Node 24.10.0) as the previous release for
 the receiver's native handoff. Run the isolated system transition at the
 receiver commit with `delivery=true`, `forward=false` and empty `direct_builds`.
 The job uses that same chain for its inventory reader, mixed and retained

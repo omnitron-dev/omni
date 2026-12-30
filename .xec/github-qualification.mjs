@@ -203,22 +203,28 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
     return wait(record, { ...context, name: 'Prepare npm archives', timeoutMs: policy.preparation.recipeTimeoutMs },
       workflow, 'workflow_dispatch', ['prepare']);
   }
+  async function selectArtifact(context, evidence, name, limit, preparation) {
+    // A workflow can retain artifacts from several attempts.
+    const route = 'actions/runs/' + evidence.id + '/artifacts?per_page=100';
+    const reply = await api(preparation ? route + '&name=' + encodeURIComponent(name) : route);
+    const matches = reply.artifacts.filter(artifact => artifact.name === name);
+    const artifact = matches[0];
+    if (matches.length !== 1 || artifact.expired || !Number.isSafeInteger(artifact.size_in_bytes) ||
+        artifact.size_in_bytes < 1 || artifact.size_in_bytes > limit || artifact.workflow_run?.head_sha !== context.commit ||
+        ((preparation || context.receiver || artifact.workflow_run.id !== undefined) && artifact.workflow_run.id !== evidence.id) ||
+        (preparation && (artifact.expired !== false || !Number.isSafeInteger(artifact.id) || artifact.id < 1 ||
+          (reply.total_count !== undefined && reply.total_count !== reply.artifacts.length))))
+      throw Error(`Qualified artifact is missing, expired or ambiguous (run ${evidence.id}, ${name})`);
+    return artifact;
+  }
+  // Availability is a scheduling check only. Download and restore still
+  // verify the workflow, exact attempt, signed-off receipt and runtime.
+  async function preflightNative(pin) {
+    const name = 'native-' + pin.commit + '-' + pin.node.slice(1) + '-' + pin.attempt;
+    await selectArtifact({ commit: pin.commit, receiver: true }, { id: pin.runId }, name, 2 * 1024 ** 3, false);
+  }
   async function downloadArtifact(context, evidence, directory, name, limit, preparation = false) {
-    // A workflow can retain many earlier attempts. Filter on the server, then
-    // bind the result to the immutable ID as well as the attempt-specific name.
-    const select = async () => {
-      const route = 'actions/runs/' + evidence.id + '/artifacts?per_page=100';
-      const reply = await api(preparation ? route + '&name=' + encodeURIComponent(name) : route);
-      const matches = reply.artifacts.filter(artifact => artifact.name === name);
-      const artifact = matches[0];
-      if (matches.length !== 1 || artifact.expired || !Number.isSafeInteger(artifact.size_in_bytes) ||
-          artifact.size_in_bytes < 1 || artifact.size_in_bytes > limit || artifact.workflow_run?.head_sha !== context.commit ||
-          ((preparation || context.receiver || artifact.workflow_run.id !== undefined) && artifact.workflow_run.id !== evidence.id) ||
-          (preparation && (artifact.expired !== false || !Number.isSafeInteger(artifact.id) || artifact.id < 1 ||
-            (reply.total_count !== undefined && reply.total_count !== reply.artifacts.length))))
-        throw Error('Qualified artifact is missing, expired or ambiguous');
-      return artifact;
-    };
+    const select = () => selectArtifact(context, evidence, name, limit, preparation);
     const artifact = await select();
     progress('Receiving ' + name + ' · ' + artifact.size_in_bytes + ' bytes');
     await run(root, 'gh', ['run', 'download', String(evidence.id), '--repo', repo, '--name', name, '--dir', directory],
@@ -267,5 +273,5 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
         after.status !== 'completed' || after.conclusion !== 'success')
       throw Error('Preparation attempt changed during download');
   }
-  return { ci, native, prepare, downloadNative, downloadPreparation };
+  return { ci, native, prepare, preflightNative, downloadNative, downloadPreparation };
 }

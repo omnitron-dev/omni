@@ -102,6 +102,49 @@ async function setup(t) {
     run: (dryRun = false) => deploy(file, { dryRun }, services) };
 }
 
+test('deploy binds a separate handoff intent across preflight, save, recheck and resume', async t => {
+  const ctx = await setup(t);
+  const handoffIntent = randomUUID();
+  const { preflight, plan } = ctx.services;
+  const seen = [];
+  ctx.services.preflight = async (p, services) => {
+    seen.push(['preflight', p.handoffIntent]);
+    return preflight(p, services);
+  };
+  ctx.services.plan = async (version, opts, services) => {
+    seen.push([opts.check ? 'check' : 'save', opts.handoffIntent]);
+    const result = await plan(version, opts, services);
+    result.plan.qualification = { intent: handoffIntent, verifiedJob: 71 };
+    return result;
+  };
+  await ctx.save({ ...ctx.p, handoffIntent: 'unbound' });
+  await assert.rejects(ctx.run(true), /handoffIntent/);
+  assert.deepEqual(seen, []);
+  await ctx.save({ ...ctx.p, handoffIntent });
+  assert.equal((await ctx.run(true)).phase, 'qualified');
+  assert.deepEqual(ctx.actions, []);
+  assert.equal((await ctx.run()).phase, 'accepted');
+  assert.deepEqual(seen, ['preflight', 'preflight', 'save', 'check'].map(step => [step, handoffIntent]));
+  await ctx.save({ ...ctx.p, handoffIntent: randomUUID() });
+  await assert.rejects(ctx.run(), /original deployment policy/);
+});
+
+test('deploy refuses a plan missing the reviewed handoff intent or restore job before delivery', async t => {
+  for (const missing of ['intent', 'verifiedJob']) {
+    const ctx = await setup(t), handoffIntent = randomUUID();
+    await ctx.save({ ...ctx.p, handoffIntent });
+    const { plan } = ctx.services;
+    ctx.services.plan = async (...args) => {
+      const result = await plan(...args);
+      result.plan.qualification = { intent: handoffIntent, verifiedJob: 71 };
+      delete result.plan.qualification[missing];
+      return result;
+    };
+    await assert.rejects(ctx.run(), /independently rechecked deployment plan differs/);
+    assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'save', 'check']);
+  }
+});
+
 test('deploy previews without a write and observes a completed request on the next call', async t => {
   const ctx = await setup(t);
   assert.equal((await ctx.run(true)).phase, 'qualified');

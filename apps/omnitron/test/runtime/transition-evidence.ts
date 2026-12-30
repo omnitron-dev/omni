@@ -132,12 +132,26 @@ interface Status {
 // service credentials or production rollout IDs belong to this disposable site.
 const publication = (version: string, commit: string, sha256: string) =>
   ({ version, commit, sources: ['registry', 'github'], packages: 35, sha256 });
-const prior = publication('0.4.29', 'bd36e151b30d9d0345a30635c2522e699b2914fe',
-  'a7cc16048051d168567c1eca0581d639e36023414e3bff8844064da11528ef25');
-const receiverTarget = publication('0.4.30', '8632fdf3b8fd014e27e063ab5a2f1a30125ce3f7',
-  '87e95a07579e4ea763a44c2d6168e40c69ced37217662c8347f0be05708e51d9');
-const transitionTarget = publication('0.4.33', '3ac49820122cb240fd0542fda59d49d450c1571f',
-  '94a03b588e50db02359ccd91271aab92429c3a2b585bbbc5d729e9a7416bdbd2');
+const release = (version: string, commit: string, sha256: string, sourceRun: number) => ({
+  publication: publication(version, commit, sha256),
+  qualification: { workflowCommit: commit, sourceRun, sourceAttempt: 1 },
+});
+const transitionBackend = release('0.4.29', 'bd36e151b30d9d0345a30635c2522e699b2914fe',
+  'a7cc16048051d168567c1eca0581d639e36023414e3bff8844064da11528ef25', 50630114063);
+const transitionTarget = release('0.4.33', '3ac49820122cb240fd0542fda59d49d450c1571f',
+  '94a03b588e50db02359ccd91271aab92429c3a2b585bbbc5d729e9a7416bdbd2', 51607646619);
+const receiverTarget = release('0.4.43', '224bc78031d34bff6daf142b48188060b6969e80',
+  'a0f7054fde1d6baf2fa6db4f2a51e99c7c3415d74065b52709eed1fce0c7be46', 52395484114);
+
+export function rehearsalPublications(backend: Native, target: Native) {
+  const receiver = target.commit === receiverTarget.publication.commit;
+  const prior = receiver ? transitionTarget : transitionBackend;
+  const next = receiver ? receiverTarget : transitionTarget;
+  assert.equal(backend.commit, prior.publication.commit);
+  assert.equal(target.commit, next.publication.commit);
+  return { backendPublication: prior.publication, backendQualification: prior.qualification, ...next };
+}
+
 const hash = (plan: unknown) => createHash('sha256').update(JSON.stringify(plan)).digest('hex');
 
 export function assertChangedSite(before: Status, after: Status) {
@@ -270,7 +284,7 @@ export function automaticReturnEvidence(input: { review: string; hostReview: str
 
 /** Installation can invalidate the previous recovery snapshot. Only observe
  * status again if it explicitly reports pending for the same complete site. */
-export async function readCertifiedInventory(site: Cli, nodeId: string, owner: string, backend?: typeof prior) {
+export async function readCertifiedInventory(site: Cli, nodeId: string, owner: string, backend?: ReturnType<typeof publication>) {
   const deadline = performance.now() + 90_000;
   let first: HostRecoveryPending | undefined;
   for (;;) {
@@ -294,14 +308,10 @@ export async function readCertifiedInventory(site: Cli, nodeId: string, owner: s
 
 export function observeTransitionSite(site: Cli, a: Native, b: Native, c: Native, imported = false,
   direct?: { version: string; sourceRun: number; archive: string }) {
-  const delivery = !direct && c.commit === receiverTarget.commit;
-  const next = delivery ? receiverTarget : transitionTarget;
+  const mixed = direct ? undefined : rehearsalPublications(b, c);
   if (direct) {
     assert.deepEqual(b, a);
     assert.equal(imported, false);
-  } else {
-    assert.equal(b.commit, prior.commit);
-    assert.equal(c.commit, next.commit);
   }
   const withRelease = Boolean(imported || direct);
   const nodeId = randomUUID();
@@ -309,7 +319,7 @@ export function observeTransitionSite(site: Cli, a: Native, b: Native, c: Native
     // The fixture has no remote controller. Bind its local status sample to one
     // run-scoped node ID, keeping every real native and application identity.
     const host = await readCertifiedInventory(site, nodeId, onTarget ? c.commit : a.commit,
-      onTarget || direct ? undefined : fixedBackend ? next : prior);
+      onTarget || !mixed ? undefined : fixedBackend ? mixed.publication : mixed.backendPublication);
     assert.equal(host.apps.length, withRelease ? 3 : 2);
     assert.equal(host.stacks.length, withRelease ? 3 : 2);
     const installed = await site.run(['backend', 'installation']) as {
@@ -351,11 +361,7 @@ export function observeTransitionSite(site: Cli, a: Native, b: Native, c: Native
       const plan = {
         schema: direct ? 5 : imported ? 4 : 3, kind: 'linux-host-readiness', requestedScope: 'system', activationAuthorized: false,
         baseline: b, candidate: c, host, rollout: second.id,
-        ...(direct ? { publication: publication(direct.version, c.commit, direct.archive) } :
-          { ownerBaseline: a, backendPublication: prior, publication: next,
-            backendQualification: { workflowCommit: b.commit, sourceRun: 50630114063, sourceAttempt: 1 } }),
-        qualification: { workflowCommit: c.commit, sourceRun: direct?.sourceRun ?? (delivery ? 50670453497 : 51607646619),
-          sourceAttempt: delivery ? 2 : 1 },
+        ...(direct ? release(direct.version, c.commit, direct.archive, direct.sourceRun) : { ownerBaseline: a, ...mixed }),
         pair: { ...pair, stackReviews, projects: bindings },
       };
       return { plan, revision, host, hostReview: hash(plan) };

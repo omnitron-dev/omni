@@ -28,6 +28,23 @@ const policy = { repository: 'example/platform', branch: 'main', qualification: 
 const completed = (extra = {}) => ({ id: 7, head_sha: commit, head_branch: 'main', path: '.github/workflows/ci.yml',
   event: 'push', status: 'completed', conclusion: 'success', run_attempt: 1, html_url: 'https://github.com/example/platform/actions/runs/7', ...extra });
 
+test('native preflight names the unavailable attempt before any download or build', async () => {
+  const pin = { commit, node: 'v22.23.4', runId: 7, attempt: 2 };
+  const name = `native-${commit}-22.23.4-2`;
+  const valid = { name, size_in_bytes: 512, expired: false, workflow_run: { id: 7, head_sha: commit } };
+  let artifacts = [valid];
+  const provider = githubQualification({ root: '.', policy, run: async (_root, command, args) => {
+    assert.equal(command, 'gh');
+    assert.deepEqual(args, ['api', 'repos/example/platform/actions/runs/7/artifacts?per_page=100']);
+    return JSON.stringify({ artifacts });
+  } });
+  await provider.preflightNative(pin);
+  for (artifacts of [[], [valid, valid], [{ ...valid, expired: true }], [{ ...valid, name: name.slice(0, -1) + '1' }],
+    [{ ...valid, workflow_run: { id: 8, head_sha: commit } }], [{ ...valid, workflow_run: { id: 7, head_sha: previous } }]]) {
+    await assert.rejects(provider.preflightNative(pin), new RegExp('run 7, ' + name));
+  }
+});
+
 test('CI checks the exact latest push and every required job', async () => {
   let candidate = completed(), jobs = [{ name: 'Build', conclusion: 'success' }, { name: 'Test', conclusion: 'success' }];
   const driver = githubQualification({ root: '/unused', policy, progress() {}, run: async (_root, cmd, args) => {

@@ -381,6 +381,45 @@ test('independent dispatch needs the successful restore job, exact input, output
   await assert.rejects(run(), /different receiver/);
 });
 
+test('direct preflight verifies a separate Linux handoff before staging and preserves local evidence', async t => {
+  const { root, run, baseline, candidate, intent, job, log, request } = await chainFixture(t, true);
+  const file = request(baseline, candidate);
+  const verify = handoffIntent => directInputs({ version, targetCommit: candidate.commit, handoffIntent,
+    baseline: path.join(baseline.dir, 'NATIVE.json'), runtime: path.join(candidate.dir, 'runtime') },
+  { root, run: (cwd, tool, args, options) => {
+    assert.ok(['gh', 'npm'].includes(tool), 'no receiver commands before successful qualification');
+    return run(cwd, tool, args, options);
+  } });
+  await assert.rejects(verify(undefined), /Missing handoff/);
+  await assert.rejects(verify('unbound'), /intent UUID/);
+  await assert.rejects(verify(randomUUID()), /input identity/);
+  const pins = await verify(intent);
+  assert.deepEqual(pins.map(p => p.runtime), [baseline.runtime, candidate.runtime]);
+  assert.ok(!JSON.stringify(pins).includes('private log line'));
+  await assert.rejects(fs.stat(file), { code: 'ENOENT' });
+  job.conclusion = 'failure';
+  await assert.rejects(verify(intent), /unique successful/);
+  job.conclusion = 'success';
+  job.run_attempt++;
+  await assert.rejects(verify(intent), /unique successful/);
+  job.run_attempt--;
+  const output = log.splice(2, 1);
+  await assert.rejects(verify(intent), /Incomplete or ambiguous/);
+  log.splice(2, 0, ...output);
+  const conflict = { intent: randomUUID(), workflowCommit: candidate.commit, runId: candidate.runId,
+    baseline: [baseline.runId, baseline.previous, baseline.runtime].join(':') };
+  await write(file, conflict);
+  await assert.rejects(verify(intent), /intent differs/);
+  assert.deepEqual(JSON.parse(await fs.readFile(file)), conflict);
+  const matching = { ...conflict, intent };
+  await write(file, matching);
+  assert.deepEqual(await verify(intent), pins);
+  job.steps[0].conclusion = 'skipped';
+  await assert.rejects(verify(intent), /unique successful/);
+  assert.deepEqual(await verify(undefined), pins);
+  assert.deepEqual(JSON.parse(await fs.readFile(file)), matching);
+});
+
 async function mixedFixture(t) {
   const f = await fixture(t);
   const { status, stage, candidate } = f;

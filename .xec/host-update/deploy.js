@@ -95,6 +95,7 @@ async function preview(p, operator, directory, services) {
   }
   const input = { node: p.nodeId, scope: 'system', rollout: p.requestId, direct: true,
     baseline: p.baseline, runtime: p.runtime, stack: p.stacks, managedRegistry: p.managedRegistry, stackReview,
+    handoffIntent: p.handoffIntent,
     projectReview: p.projects.map(x => x.report), projectArchive: p.projects.map(x => x.archive),
     projectAcceptance: p.projects.map(x => x.acceptance), projectPins: p.projects };
   const plan = services.plan ?? hostPlan;
@@ -104,6 +105,8 @@ async function preview(p, operator, directory, services) {
   if (checked.mode !== 'rechecked' || !digest(checked.digest) || !digest(checked.delivery?.sha256) ||
       checked.digest !== saved.digest || !same(checked.plan, saved.plan) || checked.plan.schema !== 5 ||
       checked.plan.publication.commit !== p.targetCommit || checked.plan.publication.version !== p.version ||
+      checked.plan.qualification?.intent !== p.handoffIntent ||
+      p.handoffIntent && (!Number.isSafeInteger(checked.plan.qualification.verifiedJob) || checked.plan.qualification.verifiedJob < 1) ||
       !same(checked.plan.host.stacks, p.stacks) || checked.plan.host.nodeId !== p.nodeId)
     throw Error('The fresh, independently rechecked deployment plan differs');
   return { revision, hostReview: checked.digest, planReview: checked.delivery.sha256,

@@ -19,26 +19,27 @@ test('qualifying an independent receiver operator never exercises or authorizes 
   assert.equal(usesReceiverChain(env), true);
   assert.equal(usesReceiverChain({ ...env, RECEIVER_OPERATOR: 'false' }), false);
   assert.equal(usesReceiverChain({ ...env, RECEIVER_OPERATOR: 'false', CHECK_DELIVERY: 'true' }), true);
-  assert.equal(rehearsalBuilds(usesReceiverChain(env))[2].commit, '8632fdf3b8fd014e27e063ab5a2f1a30125ce3f7');
+  assert.equal(rehearsalBuilds(usesReceiverChain(env))[2].commit, '224bc78031d34bff6daf142b48188060b6969e80');
   for (const changes of [{ GITHUB_SHA: '2'.repeat(40) }, { CHECK_FORWARD: 'true' }, { CHECK_DELIVERY: 'true' },
     { DIRECT_BUILDS: '[]' }, { CHECK_DELIVERY: undefined }, { CHECK_FORWARD: undefined }])
     assert.throws(() => usesReceiverChain({ ...env, ...changes }), /independent receiver operator/);
 });
 
 test('the passive delivery and ordinary rehearsals pin different complete chains and independent readers', async () => {
-  const original = JSON.parse(await fs.readFile(new URL('./receiver-builds.json', import.meta.url), 'utf8'));
-  assert.equal(sha256(JSON.stringify(original)), 'e0a86505de2f43b469934cb53fb8edbfe3af05cc8cb92dd97890ad51520cb5a1');
-  assert.notEqual(original[2].runtime, builds[2].runtime);
+  const receiver = JSON.parse(await fs.readFile(new URL('./receiver-builds.json', import.meta.url), 'utf8'));
+  assert.equal(sha256(JSON.stringify(receiver)), 'c69fbaea91a5c5b7d86dfeb199c5a89a1ce75a5e98b1671afd7c4b9959afb959');
+  assert.notEqual(receiver[2].runtime, builds[2].runtime);
   for (const delivery of [true, false]) {
-    const pins = delivery ? original : builds;
+    const pins = delivery ? receiver : builds;
+    reviewInputs(pins, operator, '24.10.0');
     assert.deepEqual(rehearsalBuilds(delivery), pins);
     assert.deepEqual(rehearsalInputs('/tmp', structuredClone(pins), delivery).inputs.map(e => e.pin), pins);
-    assert.throws(() => rehearsalInputs('/tmp', delivery ? builds : original, delivery), /rehearsal chain/);
+    assert.throws(() => rehearsalInputs('/tmp', delivery ? builds : receiver, delivery), /rehearsal chain/);
     const changed = structuredClone(pins);
     changed[2].attempt++;
     assert.throws(() => rehearsalInputs('/tmp', changed, delivery), /rehearsal chain/);
   }
-  assert.throws(() => rehearsalInputs('/tmp', original.slice(1), true), /rehearsal chain/);
+  assert.throws(() => rehearsalInputs('/tmp', receiver.slice(1), true), /rehearsal chain/);
 });
 
 test('direct qualification restores the independent catalog reader outside the two-pin proof when necessary', () => {
@@ -56,6 +57,30 @@ test('direct qualification restores the independent catalog reader outside the t
       { pin: reader, directory: staged.readerDirectory }]);
     assert.equal(pair.length, 2);
   }
+});
+
+test('a direct rehearsal pins the catalog reader to the Node version of both endpoints', async () => {
+  const tmp = '/runner/temp';
+  const reader22 = JSON.parse(await fs.readFile(new URL('./direct-reader-22.json', import.meta.url), 'utf8'));
+  assert.equal(sha256(JSON.stringify(reader22)), '7a1d27a8542e04e9becf1cd66c2cadef49a1c24f0d5d034d1951d8ab3a121818');
+  for (const reader of [reader22, builds[2]]) {
+    const pair = builds.slice(0, 2).map(pin => ({ ...pin, node: reader.node }));
+    reviewInputs(pair, operator, reader.node.slice(1), true);
+    assert.deepEqual(rehearsalInputs(tmp, pair).inputs.at(-1),
+      { pin: reader, directory: path.join(tmp, 'inventory-reader') });
+    const other = reader === reader22 ? builds[2] : reader22;
+    for (const i of [0, 1]) {
+      const mixed = pair.with(i, { ...pair[i], node: other.node });
+      assert.throws(() => reviewInputs(mixed, operator, reader.node.slice(1), true), /consecutive/);
+      assert.throws(() => rehearsalInputs(tmp, mixed), /single Node version/);
+    }
+    assert.throws(() => rehearsalInputs(tmp, pair, true), /rehearsal chain/);
+  }
+  const sameCommit = { ...reader22, runId: reader22.runId + 1, runtime: sha256('another run') };
+  const target = { ...builds[2], previous: reader22.commit, node: reader22.node };
+  assert.equal(rehearsalInputs(tmp, [reader22, target]).inputs.length, 2);
+  assert.deepEqual(rehearsalInputs(tmp, [sameCommit, target]).inputs.map(entry => entry.pin), [sameCommit, target, reader22]);
+  assert.throws(() => rehearsalInputs(tmp, [reader22, target].map(pin => ({ ...pin, node: 'v22.23.3' }))), /No reviewed/);
 });
 
 test('restore all native bytes without any executable reader in the candidate', async t => {

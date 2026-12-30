@@ -4,6 +4,7 @@ import { Alert } from '@omnitron-dev/prism/components/alert';
 import type { IStackInfo } from '@omnitron-dev/omnitron/dto/services';
 import { useAccess } from 'src/auth/access';
 import { useProjectStore } from 'src/stores/project.store';
+import { stackTargetKey } from 'src/utils/stack-inventory';
 
 export function canRemoveStack(stack: IStackInfo) {
   return stack.status === 'stopped' && !(stack.type === 'local' && stack.selectedRelease);
@@ -23,11 +24,7 @@ export function DeleteStackDialog({ project, target, onClose, onDeleted }: {
   const blocker = (state: ReturnType<typeof useProjectStore.getState>) => {
     const current = state.stacksByProject[project]?.find(stack => stack.name === target.name);
     if (state.stackReadErrors[project]) return 'The inventory is out of date. Refresh before deleting.';
-    if (!current || current.type !== target.type ||
-        current.runtimeScope?.project !== target.runtimeScope?.project ||
-        current.runtimeScope?.stack !== target.runtimeScope?.stack ||
-        current.config?.managedOrigin?.project !== target.config?.managedOrigin?.project ||
-        current.config?.managedOrigin?.stack !== target.config?.managedOrigin?.stack)
+    if (!current || stackTargetKey(current) !== stackTargetKey(target))
       return 'The stack has changed or is no longer available.';
     if (state.pendingOps[`${project}/${target.name}`] || current.status !== 'stopped')
       return 'Only a stopped stack with no pending operation can be deleted.';

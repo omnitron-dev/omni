@@ -2,16 +2,17 @@ import { Button, CircularProgress, Typography } from '@omnitron-dev/prism/ui';
 import type { IStackInfo } from '@omnitron-dev/omnitron/dto/services';
 import { DeployIcon, PlayIcon, StopIcon } from 'src/assets/icons';
 import { Can } from 'src/auth/access';
-import type { PendingOp } from 'src/stores/project.store';
+import { useProjectStore, type PendingOp } from 'src/stores/project.store';
+import { stackCommandCurrent } from 'src/utils/stack-inventory';
 import { hasInstalledRecovery, StackRecoveryAction } from './stack-recovery';
 
 /** The inventory and the stack details offer the same next step for the same observation. */
-export function StackLifecycleActions({ stack, pending, onStart, onDeploy, onResume, onReviewStop, detailed = false }: {
+export function StackLifecycleActions({ project, stack, pending, stale, onDeploy, onReviewStop, detailed = false }: {
+  project: string;
   stack: IStackInfo;
   pending: PendingOp | null;
-  onStart: () => void;
+  stale: boolean;
   onDeploy: () => void;
-  onResume: () => void;
   onReviewStop: () => void;
   detailed?: boolean;
 }) {
@@ -20,7 +21,12 @@ export function StackLifecycleActions({ stack, pending, onStart, onDeploy, onRes
     {transition === 'resuming' ? 'Resuming installed apps…' : transition === 'starting' ? 'Starting…' : 'Stopping…'}
   </Button>;
 
-  if (hasInstalledRecovery(stack)) return <StackRecoveryAction stack={stack} onResume={onResume} onReviewStop={onReviewStop} />;
+  if (stale) return null;
+  const submit = (action: 'startStack' | 'resumeInstalledStack') => {
+    const state = useProjectStore.getState();
+    if (stackCommandCurrent(state, project, stack)) void state[action](project, stack.name);
+  };
+  if (hasInstalledRecovery(stack)) return <StackRecoveryAction stack={stack} onResume={() => submit('resumeInstalledStack')} onReviewStop={onReviewStop} />;
 
   if (stack.status === 'stopped') {
     const needsRelease = stack.config?.release?.mode === 'required' && !stack.selectedRelease;
@@ -32,7 +38,7 @@ export function StackLifecycleActions({ stack, pending, onStart, onDeploy, onRes
     );
     return <Can permission="OmnitronProject.startStack">
       <Button size="small" variant={detailed ? 'contained' : 'text'} color="success"
-        startIcon={needsRelease ? <DeployIcon /> : <PlayIcon />} onClick={needsRelease ? onDeploy : onStart}>
+        startIcon={needsRelease ? <DeployIcon /> : <PlayIcon />} onClick={needsRelease ? onDeploy : () => submit('startStack')}>
         {needsRelease ? 'Deploy release…' : 'Start'}
       </Button>
     </Can>;

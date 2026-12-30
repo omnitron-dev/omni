@@ -41,6 +41,19 @@ const update = (stacks: IStackInfo[]) => act(() => useProjectStore.setState({ st
 beforeEach(() => { api.grants.clear(); });
 afterEach(() => { cleanup(); vi.resetAllMocks(); });
 
+it('checks the store before starting and keeps the stale stack available for inspection', () => {
+  api.grants.add('OmnitronProject.startStack');
+  open([idle]);
+  const start = card('dev').getByRole('button', { name: 'Start' });
+  act(() => {
+    useProjectStore.setState({ stackReadErrors: { sample: 'Offline' } });
+    fireEvent.click(start);
+  });
+  expect(api.start).not.toHaveBeenCalled();
+  expect(card('dev').queryByRole('button', { name: 'Start' })).toBeNull();
+  expect(card('dev').getByRole('link', { name: 'dev' })).toHaveAttribute('href', '/projects/sample/stacks/dev');
+});
+
 it('filters the same observation by application and health without confusing online with healthy', () => {
   const failure = stackFixture('edge', {
     status: 'running', apps: [stackAppFixture('indexer', { status: 'online' })],

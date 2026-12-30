@@ -16,6 +16,32 @@ const system = { project: null, stack: null };
 const project = { project: 'Example', stack: 'East' };
 const links = (nav: LayoutNavData) => nav.flatMap(section => section.items.map(item => item.path));
 
+it('keeps the workspace visible and distinguishes every compact destination', () => {
+  for (const scope of [system, project]) {
+    const nav = consoleNavigation(scope, () => true);
+    expect(nav.filter(section => !section.collapsible).map(section => section.id)).toEqual(['workspace']);
+    const icons = nav.flatMap(section => section.items.map(item => (item.icon as React.ReactElement).type));
+    expect(new Set(icons).size).toBe(icons.length);
+  }
+});
+
+it.each([
+  ['/projects/%45xample/Apps/?stack=East', 'apps', 'page'],
+  ['/projects/Example/apps/East/api', 'apps', 'location'],
+  ['/projects/Example/stacks/East', 'stacks', 'location'],
+  ['/projects/Example/Releases/v1', 'releases', 'location'],
+  ['/processes/Example%2FEast%2Fapi', 'dashboard', 'location'],
+  ['/traces?trace=one', 'traces', 'location'],
+  ['/METRICS?time=hour', 'metrics', 'page'],
+  ['/nodes/not-found', null, null],
+  ['/projects/Example/apps/East', null, null],
+])('selects only a valid current destination at %s', (path, id, current) => {
+  const location = new URL(path!, 'https://console.invalid');
+  const nav = consoleNavigation(workspaceLocation(location), () => true, location.pathname, location.search);
+  const selected = nav.flatMap(section => section.items.filter(item => item.current));
+  expect(selected.map(item => [item.id, item.current])).toEqual(id ? [[id, current]] : []);
+});
+
 it('connects every list and overview to its own protected route in each workspace', () => {
   const routes = createRoutesFromElements(protectedRoutes);
   const children = routes[0]!.children!;
@@ -51,7 +77,9 @@ it('keeps detail-only grants on the exact resource without exposing its catalogu
     expect(matched, path).not.toBeNull();
     const scope = workspaceLocation(location);
     const can = (grant: RpcPermission) => grant === permission;
-    expect(links(consoleNavigation(scope, can, location.pathname, location.search)), path).toContain(path);
+    const nav = consoleNavigation(scope, can, location.pathname, location.search);
+    expect(nav.flatMap(section => section.items.filter(item => item.current)), path)
+      .toMatchObject([{ path, current: 'page' }]);
     expect(links(consoleNavigation(scope, can)), path).toEqual(scope.project ? [] : ['/settings']);
   }
 });

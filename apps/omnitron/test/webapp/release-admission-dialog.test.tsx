@@ -7,16 +7,23 @@ const rpc = vi.hoisted(() => ({ check: vi.fn(), list: vi.fn(), start: vi.fn(), p
 vi.mock('src/auth/access', () => ({ useAccess: () => ({ can: rpc.can }) }));
 vi.mock('src/netron/client', () => ({ invokeStackLifecycle: rpc.check, daemonClient: { invoke: rpc.refresh }, project: { getDeployProgress: rpc.progress } }));
 vi.mock('src/netron/release-wire', () => ({ releaseApi: { list: rpc.list } }));
+const readErrors = vi.hoisted(() => ({} as Record<string, string>));
+const sampleStacks = vi.hoisted(() => [{ name: 'test', type: 'remote', status: 'running', infrastructureMode: 'reconcile' }]);
+const pendingOps = vi.hoisted(() => ({} as Record<string, string>));
 vi.mock('src/stores/project.store', () => {
   const state = {
-    stacksByProject: { sample: [{ name: 'test', type: 'remote', status: 'running', infrastructureMode: 'reconcile' }],
+    stacksByProject: { sample: sampleStacks,
+      second: [{ name: 'test', type: 'remote', status: 'running', infrastructureMode: 'reconcile' }],
       retained: [{ name: 'test', type: 'local', status: 'running', infrastructureMode: 'preserve' }] },
-    stackReadErrors: {}, startStack: rpc.start, fetchStacks: vi.fn(),
+    stackReadErrors: readErrors, pendingOps, startStack: rpc.start, fetchStacks: vi.fn(),
   };
-  return { useProjectStore: (select: (value: typeof state) => unknown) => select(state) };
+  return { useProjectStore: Object.assign((select: (value: typeof state) => unknown) => select(state), { getState: () => state }) };
 });
 const { DeployReleaseDialog } = await import('../../webapp/src/components/deploy-release-dialog');
-afterEach(() => { cleanup(); vi.resetAllMocks(); });
+afterEach(() => {
+  cleanup(); vi.resetAllMocks(); delete readErrors.sample; delete pendingOps['sample/test'];
+  sampleStacks[0] = { ...sampleStacks[0]!, status: 'running' };
+});
 
 it.each(['prepared', 'nodeId', 'release', 'stack', 'project', 'digest'])('blocks review when the issuer %s no longer matches', async field => {
   const prepared = { release: 'external', project: 'sample', stack: 'test', prepared: 'a'.repeat(64), nodeId: 'receiver', issuer: 'builder',
@@ -186,6 +193,79 @@ const requiresDeclarations = {
   declarationReason: 'Verified declarations are missing for app api.',
 };
 const renderRelease = (project = 'sample') => <MemoryRouter><DeployReleaseDialog open onClose={vi.fn()} project={project} stack="test" release={null} /></MemoryRouter>;
+
+it('drops a reviewed release on a failed inventory read and checks again after refresh', async () => {
+  rpc.can.mockReturnValue(false);
+  rpc.list.mockResolvedValue({ releases: [] });
+  rpc.check.mockResolvedValueOnce({ ok: true, because: 'Original decision' })
+    .mockResolvedValueOnce({ ok: false, because: 'Target changed' });
+  const { rerender } = render(renderRelease());
+  fireEvent.change(screen.getByRole('combobox', { name: 'Release ID' }), { target: { value: 'demo' } });
+  await screen.findByText('Original decision');
+  const deploy = screen.getByRole('button', { name: 'Deploy' });
+  expect(deploy.hasAttribute('disabled')).toBe(false);
+  readErrors.sample = 'Offline';
+  fireEvent.click(deploy);
+  expect(rpc.start).not.toHaveBeenCalled();
+  rerender(renderRelease());
+  expect(deploy.hasAttribute('disabled')).toBe(true);
+  expect(screen.queryByText('Original decision')).toBeNull();
+  delete readErrors.sample;
+  rerender(renderRelease());
+  await screen.findByText('Target changed');
+  expect(deploy.hasAttribute('disabled')).toBe(true);
+  expect(rpc.check).toHaveBeenCalledTimes(2);
+});
+
+it.each(['starting', 'stopping', 'resuming', 'running'])('withdraws an unsubmitted review on a fresh %s observation', async transition => {
+  rpc.can.mockReturnValue(false);
+  rpc.list.mockResolvedValue({ releases: [] });
+  rpc.check.mockResolvedValueOnce({ ok: true, because: 'Stopped stack decision' })
+    .mockResolvedValueOnce({ ok: true, because: 'Running stack decision' });
+  sampleStacks[0] = { ...sampleStacks[0]!, status: 'stopped' };
+  const { rerender } = render(renderRelease());
+  fireEvent.change(screen.getByRole('combobox', { name: 'Release ID' }), { target: { value: 'demo' } });
+  await screen.findByText('Stopped stack decision');
+  if (transition === 'resuming') pendingOps['sample/test'] = transition;
+  else sampleStacks[0] = { ...sampleStacks[0]!, status: transition };
+  rerender(renderRelease());
+  expect(screen.queryByText('Stopped stack decision')).toBeNull();
+  const deploy = screen.getByRole('button', { name: 'Deploy' });
+  expect(deploy.hasAttribute('disabled')).toBe(true);
+  fireEvent.click(deploy);
+  expect(rpc.start).not.toHaveBeenCalled();
+  delete pendingOps['sample/test'];
+  sampleStacks[0] = { ...sampleStacks[0]!, status: 'running' };
+  rerender(renderRelease());
+  await screen.findByText('Running stack decision');
+  expect(screen.getByRole('button', { name: 'Deploy' }).hasAttribute('disabled')).toBe(false);
+  expect(rpc.check).toHaveBeenCalledTimes(2);
+});
+
+it('keeps the submitted deployment observable if a later inventory read fails', async () => {
+  rpc.can.mockReturnValue(false);
+  rpc.list.mockResolvedValue({ releases: [] });
+  rpc.check.mockResolvedValue({ ok: true, because: 'Ready to deploy' });
+  rpc.progress.mockResolvedValue([]);
+  let finish!: (result: unknown) => void;
+  rpc.start.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  const { rerender } = render(renderRelease());
+  fireEvent.change(screen.getByRole('combobox', { name: 'Release ID' }), { target: { value: 'demo' } });
+  await screen.findByText('Ready to deploy');
+  fireEvent.click(screen.getByRole('button', { name: 'Deploy' }));
+  await waitFor(() => expect(rpc.start).toHaveBeenCalledOnce());
+  sampleStacks[0] = { ...sampleStacks[0]!, status: 'starting' };
+  pendingOps['sample/test'] = 'starting';
+  rerender(renderRelease());
+  expect(screen.getByRole('button', { name: 'Deploying…' }).hasAttribute('disabled')).toBe(true);
+  readErrors.sample = 'Offline';
+  rerender(renderRelease());
+  expect(screen.getByRole('button', { name: 'Deploying…' }).hasAttribute('disabled')).toBe(true);
+  finish({ state: 'unconfirmed', message: 'No receipt arrived' });
+  await screen.findByRole('link', { name: 'Inspect stack' });
+  expect(screen.getByText('No receipt arrived')).toBeTruthy();
+  expect(rpc.start).toHaveBeenCalledOnce();
+});
 
 it.each([false, true])('shows the exact preservation refusal and keeps reconciliation a separate choice (partial=%s)', async partial => {
   rpc.can.mockImplementation(permission => permission === 'OmnitronProject.reviewStackStart');

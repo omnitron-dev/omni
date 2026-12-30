@@ -15,7 +15,7 @@ import { logHref } from 'src/utils/log-location';
 import { formatBytes, formatCpu } from 'src/utils/metric-series';
 import { cpu, memory, restarts, running, uptime } from 'src/utils/process-readings';
 import { statusColor } from 'src/utils/constants';
-import { ReadinessChecks, orderedChecks, readinessForLaunch, useReportFreshness } from './readiness';
+import { ReadinessChecks, isReportFresh, orderedChecks, readinessForLaunch, useReportExpiry } from './readiness';
 
 function RuntimeRoles({ status, compact }: { status: DaemonStatusDto; compact: boolean }) {
   const roles = runtimeRoleVersions(status);
@@ -87,11 +87,16 @@ function Processes({ nodeId, status, report, checking, compact }: {
   const [attention, setAttention] = useState(false);
   const [page, setPage] = useState(0);
   const [expanded, setExpanded] = useState<string | null>(null);
-  const fresh = useReportFreshness(report?.timestamp);
-  const readings: Reading[] = status.apps.map(app => ({
-    app, key: JSON.stringify([app.name, app.generation, app.pid, app.status]),
-    readiness: health && fresh && running(app) ? readinessForLaunch(report, app.name, app.generation) : null,
-  }));
+  const now = Date.now();
+  const fresh = isReportFresh(report?.timestamp, now);
+  let oldest = fresh ? report?.timestamp : undefined;
+  const readings: Reading[] = status.apps.map(app => {
+    const sample = health && fresh && running(app) ? readinessForLaunch(report, app.name, app.generation) : null;
+    const readiness = sample && isReportFresh(sample.timestamp, now) ? sample : null;
+    if (readiness && oldest !== undefined) oldest = Math.min(oldest, readiness.timestamp);
+    return { app, key: JSON.stringify([app.name, app.generation, app.pid, app.status]), readiness };
+  });
+  useReportExpiry(oldest);
   const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const matching = readings.filter(row => matches(row, words));
   const incidents = matching.filter(row => needsAttention(row, health && !checking));
@@ -164,7 +169,7 @@ function Processes({ nodeId, status, report, checking, compact }: {
     </Typography>
     {health && report && !fresh && <FormAlert severity="warning">No current health report. Refresh to check readiness.</FormAlert>}
     {health && fresh && readings.some(row => running(row.app) && !row.readiness) &&
-      <FormAlert severity="warning">A health report is missing or belongs to a different launch. Those checks are hidden.</FormAlert>}
+      <FormAlert severity="warning">A health report is missing, expired or belongs to a different launch. Those checks are hidden.</FormAlert>}
     <Stack direction="row" useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1 }}>
       <Box data-console-command="search" sx={{ width: { xs: '100%', sm: 280 }, minWidth: 0 }}>
         <SearchInput ref={input} value={query} onChange={search} aria-label="Search node applications"

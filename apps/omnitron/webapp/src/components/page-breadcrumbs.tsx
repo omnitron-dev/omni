@@ -26,9 +26,13 @@ export function Breadcrumbs({
   const here = pathname + search;
   const crumb = (name: string, href?: string) => ({ name, ...(href && href !== here && { href }) });
   const scopedTitle = [...new Set([title, stack, project, 'Omnitron'].filter(Boolean))].join(' · ');
-  const navigation: NonNullable<BreadcrumbsProps['links']> = [crumb('Console', overview ? '/' : undefined)];
+  const navigation: NonNullable<BreadcrumbsProps['links']> = [];
+  if (project || route.invalid || route.pagePath !== '/') {
+    navigation.push(crumb('Console', overview ? '/' : undefined));
+  }
   if (project) {
-    navigation.push(crumb(project, overview ? workspaceHref({ project, stack: null }) : undefined));
+    const atProjectRoot = !route.invalid && route.pagePath === '/' && !stack;
+    navigation.push(crumb(project, overview && !atProjectRoot ? workspaceHref({ project, stack: null }) : undefined));
     if (stack && !stackDetail) {
       const href = can('OmnitronProject.listStacks') ? stackHref(project, stack)
         : overview ? workspaceHref({ project, stack }) : undefined;

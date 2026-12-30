@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { ThemeProvider, createTheme } from '@mui/material/styles';
 import TerminalPage from '../../webapp/src/pages/terminal.js';
 import type { TerminalSession, TerminalRead } from '../../src/shared/dto/terminal.js';
@@ -101,6 +101,38 @@ beforeEach(() => {
   api.read.mockImplementation(() => new Promise(() => {}));
 });
 afterEach(cleanup);
+it.each(['node=removed', 'node=', 'node=remote&node=other'])('does not substitute a different SSH host for %s', async query => {
+  const router = createMemoryRouter([{ path: '/terminal', element: <TerminalPage /> }], {
+    initialEntries: ['/terminal?' + query],
+  });
+  render(<ThemeProvider theme={createTheme()}><RouterProvider router={router} /></ThemeProvider>);
+  await screen.findByText(/Select an available SSH node/);
+  expect(screen.getByRole('button', { name: 'New SSH tab' })).toBeDisabled();
+  fireEvent.click(screen.getByRole('button', { name: 'Workspace actions' }));
+  expect(await screen.findByRole('menuitem', { name: 'Verify host key' })).toHaveAttribute('aria-disabled', 'true');
+  expect(screen.getByRole('menuitem', { name: 'Copy CLI command' })).toHaveAttribute('aria-disabled', 'true');
+  expect(api.open).not.toHaveBeenCalled();
+  expect(api.inspectHost).not.toHaveBeenCalled();
+});
+
+it('keeps the open shell when an unavailable SSH link replaces the selection and allows an explicit choice', async () => {
+  const router = createMemoryRouter([{ path: '/terminal', element: <TerminalPage /> }], {
+    initialEntries: ['/terminal?node=remote'],
+  });
+  render(<ThemeProvider theme={createTheme()}><RouterProvider router={router} /></ThemeProvider>);
+  await open();
+  const tab = await screen.findByRole('tab', { name: 'Remote 1' });
+  await act(() => router.navigate('/terminal?node=removed&mode=compact'));
+  expect(screen.getByRole('button', { name: 'New SSH tab' })).toBeDisabled();
+  fireEvent.mouseDown(screen.getByRole('combobox', { name: 'SSH node' }));
+  fireEvent.click(await screen.findByRole('option', { name: /Remote/ }));
+  await waitFor(() => expect(screen.getByRole('button', { name: 'New SSH tab' })).toBeEnabled());
+  expect(router.state.location.search).toBe('?node=remote&mode=compact');
+  expect(screen.getByRole('tab', { name: 'Remote 1' })).toBe(tab);
+  expect(api.open).toHaveBeenCalledOnce();
+  expect(api.close).not.toHaveBeenCalled();
+});
+
 it('opens a pending tab immediately, blocks duplicate opens, and reports a failed connection with retry', async () => {
   const request = deferred<TerminalSession>();
   api.open.mockReturnValueOnce(request.promise);

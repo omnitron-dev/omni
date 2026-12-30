@@ -91,7 +91,7 @@ function DashboardReader({
   const sample = usePolledResource(() => metrics.getSnapshot(), {
     intervalMs,
     enabled: readMetrics && local.length > 0,
-    resourceKey: JSON.stringify(local.map(app => [app.key, app.pid])),
+    resourceKey: JSON.stringify(local.map(app => [app.key, app.pid, app.generation])),
   });
   const readings = useMemo(() => apps?.map((app) => {
     const value = !app.remote && app.status === 'online' ? sample.data?.apps?.[app.key] : undefined;

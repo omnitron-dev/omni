@@ -187,6 +187,10 @@ test('a project stack selection filters inventory, follows details and survives 
   await expect(card('dev')).toBeVisible();
   await page.getByRole('button', { name: 'Switch workspace: Sample' }).click();
   await page.getByRole('menuitem', { name: /Omnitron/ }).click();
+  const administration = page.getByRole('button', { name: 'Administration', exact: true });
+  await expect(administration).toHaveAttribute('aria-expanded', 'false');
+  await administration.press('Space');
+  await expect(administration).toHaveAttribute('aria-expanded', 'true');
   await expect(page.getByRole('link', { name: 'Audit', exact: true })).toBeVisible();
   await expect(filter).toHaveCount(0);
   await page.goBack();
@@ -409,7 +413,7 @@ for (const direction of ['ltr', 'rtl']) {
 }
 
 test('resizing an open mobile menu releases desktop focus and scroll without reopening on return', async ({ page, url }) => {
-  await stubInventory(page);
+  await stubInventory(page, { 'OmnitronLogs.queryLogs': [], 'OmnitronTraces.queryTraces': [] });
   const mobile = { width: 360, height: 840 };
   await page.setViewportSize(mobile);
   await page.goto(url + '/workspace.html');
@@ -421,6 +425,12 @@ test('resizing an open mobile menu releases desktop focus and scroll without reo
   await menu.click();
   await expect(drawer).toBeVisible();
   await expect(workspace).toHaveCount(0);
+  const group = drawer.getByRole('button', { name: 'Observability', exact: true });
+  await expect(group).toHaveAttribute('aria-expanded', 'false');
+  await group.press('Enter');
+  await expect(group).toHaveAttribute('aria-expanded', 'true');
+  await page.keyboard.press('Tab');
+  await expect(drawer.getByRole('link', { name: 'Logs', exact: true })).toBeFocused();
 
   await page.setViewportSize({ width: 1440, height: 840 });
   await expect(page.getByRole('main')).toBeVisible();
@@ -433,6 +443,7 @@ test('resizing an open mobile menu releases desktop focus and scroll without reo
   await expect(drawer).toHaveCount(0);
   await menu.press('Enter');
   await expect(drawer).toBeVisible();
+  await expect(group).toHaveAttribute('aria-expanded', 'true');
   await page.keyboard.press('Escape');
   await expect(menu).toBeFocused();
 });

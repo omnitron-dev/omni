@@ -23,8 +23,8 @@ const stack = { name: 'stage', stopOperation: stop, apps: [] } as unknown as ISt
 afterEach(() => { cleanup(); vi.clearAllMocks(); rpc.granted = true; });
 
 it.each([false, true])('offers a reviewed stop from a degraded or unobserved stack (detail %s)', detailed => {
-  const actions = { onResume: vi.fn(), onStart: vi.fn(), onReviewStop: vi.fn(), onDeploy: vi.fn() };
-  const renderActions = (status: IStackInfo['status']) => <StackLifecycleActions detailed={detailed}
+  const actions = { onReviewStop: vi.fn(), onDeploy: vi.fn() };
+  const renderActions = (status: IStackInfo['status']) => <StackLifecycleActions detailed={detailed} project="sample" stale={false}
     stack={stackFixture('test', { type: 'remote', status })} pending={null} {...actions} />;
   const page = render(renderActions('degraded'));
   fireEvent.click(screen.getByRole('button', { name: 'Review stop…' }));
@@ -37,7 +37,7 @@ it.each([false, true])('offers a reviewed stop from a degraded or unobserved sta
   page.rerender(renderActions('degraded'));
   expect(screen.queryByRole('button')).toBeNull();
   expect(actions.onReviewStop).toHaveBeenCalledOnce();
-  expect(actions.onStart).not.toHaveBeenCalled();
+  expect(rpc.resumeInstalledStack).not.toHaveBeenCalled();
 });
 
 it('offers only a permitted recovery after a fully confirmed, fenced stop', () => {
@@ -54,6 +54,31 @@ it('offers only a permitted recovery after a fully confirmed, fenced stop', () =
   expect(onResume).toHaveBeenCalledOnce();
   page.rerender(action({ ...stack, stopOperation: { ...stop, supersededAt: 'now' } }));
   expect(screen.queryByRole('button')).toBeNull();
+});
+
+it('does not authorize a later stop or repeat a resume from a previously rendered action', () => {
+  const first = stackFixture('stage', { type: 'remote', status: 'stopped', stopOperation: stop });
+  const second = { ...first, stopOperation: { ...stop, id: 'stop-2' } };
+  const submit = vi.fn();
+  const { stacksByProject, resumeInstalledStack } = useProjectStore.getState();
+  const actions = (target: IStackInfo) => <StackLifecycleActions project="sample" stack={target} stale={false}
+    pending={null} onReviewStop={vi.fn()} onDeploy={vi.fn()} />;
+  try {
+    useProjectStore.setState({ stacksByProject: { sample: [first] }, resumeInstalledStack: submit });
+    const page = render(actions(first));
+    const click = () => fireEvent.click(screen.getByRole('button', { name: 'Resume installed apps' }));
+    useProjectStore.setState({ stacksByProject: { sample: [second] } });
+    click();
+    expect(submit).not.toHaveBeenCalled();
+    page.rerender(actions(second));
+    click();
+    expect(submit).toHaveBeenCalledExactlyOnceWith('sample', 'stage');
+    useProjectStore.setState({ stacksByProject: { sample: [{ ...second, resumeOperation: { ...result, stopOperationId: 'stop-2' } }] } });
+    click();
+    expect(submit).toHaveBeenCalledOnce();
+  } finally {
+    useProjectStore.setState({ stacksByProject, resumeInstalledStack });
+  }
 });
 
 it('shows durable per-node receipts and requests a new stop before another dispatch', () => {

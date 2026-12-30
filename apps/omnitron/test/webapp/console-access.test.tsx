@@ -108,6 +108,20 @@ describe('console RPC-derived access', () => {
   });
 });
 
+it('reads the directory once per manual refresh', async () => {
+  describeAccess.mockResolvedValue({
+    ...snapshot(true),
+    capabilities: [{ service: 'OmnitronAccess', method: 'listUsers', roles: ['admin'], allowed: true, conditional: false }],
+  });
+  listUsers.mockResolvedValue({ users: [], next: null });
+  mount(<AccessPage />);
+  const refresh = await screen.findByRole('button', { name: 'Refresh' });
+  await waitFor(() => expect(refresh.hasAttribute('disabled')).toBe(false));
+  expect(listUsers).toHaveBeenCalledOnce();
+  await act(async () => { fireEvent.click(refresh); });
+  expect(listUsers).toHaveBeenCalledTimes(2);
+});
+
 it('does not show the previous account page when pagination races an outstanding refresh', async () => {
   describeAccess.mockResolvedValue({
     ...snapshot(true),

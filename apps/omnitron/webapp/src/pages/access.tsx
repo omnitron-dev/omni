@@ -122,7 +122,7 @@ export default function AccessPage() {
             <Typography variant="subtitle1" sx={{ flex: '1 1 180px' }}>
               Console accounts
             </Typography>
-            <Button loading={loading || busy} onClick={() => void act('Refreshing accounts', refresh)}>Refresh</Button>
+            <Button data-console-command="refresh" loading={loading || busy} onClick={() => void refresh()}>Refresh</Button>
             <Button
               variant="contained"
               disabled={!secure || !can('OmnitronAccess.createUser')}

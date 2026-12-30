@@ -74,6 +74,91 @@ describe('Overview inventory and readings', () => {
     expect(getSnapshot).not.toHaveBeenCalled();
   });
 
+  it('gives folded projects a single page slot and leaves incidents and unassigned processes open', async () => {
+    grants.add('OmnitronDaemon.status').add('OmnitronDaemon.list').add('OmnitronProject.listStacks');
+    const bulk = Array.from({ length: 61 }, (_, index) => ({
+      ...app, name: 'internal/local/app-' + index, workspace: { project: 'West', stack: index ? 'dev' : 'test' },
+    }));
+    list.mockResolvedValue([
+      ...bulk,
+      { ...app, name: 'East/dev/zebra', workspace: { project: 'East', stack: 'dev' } },
+      { ...app, name: 'Service/dev/worker', workspace: { project: 'Service', stack: 'dev' }, status: 'crashed' },
+      { ...app, name: 'loose', workspace: null },
+    ]);
+    show();
+    const table = within(await screen.findByRole('table', { name: 'Applications' }));
+    const west = within(table.getByRole('rowgroup', { name: 'Project West' }));
+    expect(west.getByRole('button')).toHaveAttribute('aria-expanded', 'false');
+    expect(west.getByRole('button')).toHaveTextContent('dev · test');
+    expect(west.getByRole('link', { name: 'Open project West' })).toHaveAttribute('href', '/projects/West');
+    expect(table.getByRole('link', { name: 'Open project East' })).toBeVisible();
+    expect(table.getAllByRole('rowheader').map(cell => cell.textContent)).toEqual([
+      expect.stringContaining('worker'), expect.stringContaining('loose'),
+    ]);
+    expect(within(table.getByRole('rowgroup', { name: 'Unassigned processes' })).queryByRole('link')).toBeNull();
+    expect(screen.queryByRole('navigation', { name: 'Application pages' })).toBeNull();
+
+    fireEvent.click(west.getByRole('button'));
+    fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+    expect(west.getAllByRole('rowheader')).toHaveLength(30);
+    fireEvent.click(west.getByRole('button'));
+    expect(west.getByRole('button')).toHaveAttribute('aria-expanded', 'false');
+    expect(table.getByRole('rowgroup', { name: 'Project East' })).toBeVisible();
+    expect(screen.queryByRole('navigation', { name: 'Application pages' })).toBeNull();
+    expect(list).toHaveBeenCalledTimes(1);
+  });
+
+  it('reveals search hits temporarily and restores manual folds after filtering or changing views', async () => {
+    grants.add('OmnitronDaemon.list').add('OmnitronDaemon.getApp');
+    list.mockResolvedValue([
+      { ...app, name: 'internal/local/api', workspace: { project: 'Amber', stack: 'dev' } },
+      { ...app, name: 'Blue/dev/jobs', workspace: { project: 'Blue', stack: 'dev' }, status: 'errored' },
+    ]);
+    show();
+    const table = within(await screen.findByRole('table', { name: 'Applications' }));
+    expect(table.queryByRole('link', { name: /Open project/ })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Collapse all' }));
+    const search = screen.getByRole('textbox', { name: 'Filter applications' });
+    fireEvent.change(search, { target: { value: 'amber' } });
+    expect(table.getByRole('link', { name: 'api' })).toHaveAttribute('href', '/projects/Amber/apps/dev/api');
+    fireEvent.click(table.getByRole('button', { name: /Amber/ }));
+    expect(screen.queryByText(/Enter opens application/)).toBeNull();
+    fireEvent.keyDown(search, { key: 'Escape' });
+    expect(search).toHaveFocus();
+    expect(table.queryByRole('rowheader')).toBeNull();
+
+    const attention = screen.getByRole('button', { name: 'Needs attention (1)' });
+    fireEvent.click(attention);
+    expect(table.getByRole('link', { name: 'jobs' })).toBeVisible();
+    fireEvent.click(attention);
+    expect(table.queryByRole('rowheader')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'List' }));
+    expect(table.getAllByRole('rowheader')).toHaveLength(2);
+    fireEvent.click(screen.getByRole('button', { name: 'By project' }));
+    expect(table.queryByRole('rowheader')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Expand all' }));
+    expect(table.getAllByRole('rowheader')).toHaveLength(2);
+    expect(list).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows changes needing attention alongside the serving process, without per-app reads', async () => {
+    grants.add('OmnitronDaemon.list');
+    const watch = { observedAt: Date.now(), definitionRevision: 1, attempt: 5, accepted: 4 };
+    list.mockResolvedValue(Array.from({ length: 14 }, (_, i) => {
+      const project = i < 7 ? 'north' : i < 10 ? 'west' : 'east';
+      return { ...app, name: project + '/dev/app-' + i, workspace: { project, stack: 'dev' }, generation: 'first',
+        watch: { ...watch, state: i === 0 ? 'failed' : i === 9 ? 'pending' : 'disabled' } };
+    }));
+    show();
+    const table = within(await screen.findByRole('table', { name: 'Applications' }));
+    expect(table.getByRole('button', { name: /east/ })).toHaveAttribute('aria-expanded', 'false');
+    expect(table.getByText(/Update pending/)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Needs attention (1)' }));
+    expect(table.getAllByRole('rowheader')).toHaveLength(1);
+    expect(table.getByText(/Update failed/).closest('tr')).toHaveTextContent('online');
+    expect(list).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps every deployment reachable when a large project spans pages', async () => {
     grants.add('OmnitronDaemon.list');
     list.mockResolvedValue(Array.from({ length: 32 }, (_, index) => ({

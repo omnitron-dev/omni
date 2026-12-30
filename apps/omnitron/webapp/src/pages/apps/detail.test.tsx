@@ -43,6 +43,34 @@ const pool = {
 };
 const inspection = { name: app.name, pid: app.pid, status: app.status, pools: [pool], children: [] };
 const theme = createTheme();
+it('retains only the last observed failure after an accepted automatic update', async () => {
+  const time = Date.now();
+  api.getApp.mockResolvedValueOnce({ ...app, watch: {
+    state: 'failed', observedAt: time - 1000, definitionRevision: 3, attempt: 5, accepted: 4,
+  } }).mockResolvedValue({ ...app, generation: 'second', watch: {
+    state: 'stable', observedAt: time, definitionRevision: 0, attempt: 6, accepted: 6,
+  } });
+  render(view());
+  const details = within(await screen.findByRole('region', { name: 'Source updates' }));
+  expect(details.getByText(/Update failed/)).toHaveTextContent('attempt 5 · accepted 4');
+  expect(details.getByText(/still online/)).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh application' }));
+  expect(await details.findByText(/Watch stable/)).toBeVisible();
+  expect(details.queryByText(/still online/)).toBeNull();
+  const prior = details.getByText(/next stable observation 6/).closest('details');
+  expect(prior).not.toHaveAttribute('open');
+  expect(prior).toHaveTextContent('generation first · definition 3');
+});
+
+it('labels old build observations and never infers availability from them', async () => {
+  api.getApp.mockResolvedValue({ ...app, watch: {
+    state: 'failed', observedAt: Date.now() - 45_000, definitionRevision: 3, attempt: 5, accepted: 4,
+  } });
+  render(view());
+  expect(await screen.findByText(/out of date/)).toBeVisible();
+  expect(screen.queryByText(/still online/)).toBeNull();
+});
+
 function view() {
   return <ThemeProvider theme={theme}>
     <MemoryRouter initialEntries={['/projects/sample/apps/preview/api']}>

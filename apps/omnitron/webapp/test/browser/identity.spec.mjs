@@ -1,5 +1,65 @@
 import { test, expect, stubInventory } from './fixtures.mjs';
 
+test('external panels keep focus and long labels wrap when only the container shrinks', async ({ page, url }) => {
+  await page.goto(url + '/identity.html?sections');
+  const resize = width => page.getByTestId('sections').evaluate((el, w) => { el.style.width = w + 'px'; }, width);
+  const tab = page.getByRole('tab', { selected: true });
+  await tab.focus();
+  await resize(479);
+  const select = page.getByRole('combobox', { name: 'Sections' });
+  await expect(select).toBeFocused();
+  await expect(select).toHaveAttribute('aria-controls', 'edit');
+  await resize(230);
+  const text = page.locator('span[aria-hidden="true"]').filter({ hasText: 'Review pending updates' });
+  await expect.poll(() => text.evaluate(el => el.clientHeight > parseFloat(getComputedStyle(el).lineHeight) * 2 &&
+    el.scrollWidth <= el.clientWidth)).toBe(true);
+  await select.selectOption('list');
+  await expect(page.getByRole('region')).toHaveCount(1);
+  await expect(select).toHaveAttribute('aria-controls', 'list');
+  await select.selectOption('edit');
+  const input = page.getByRole('textbox', { name: 'Draft' });
+  await input.fill('unfinished');
+  await input.evaluate(el => el.setSelectionRange(1, 5));
+  await resize(481);
+  await expect(tab).toHaveAttribute('aria-controls', 'edit');
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue('unfinished');
+  expect(await input.evaluate(el => [el.selectionStart, el.selectionEnd])).toEqual([1, 5]);
+  await page.keyboard.press('Shift+Tab');
+  await expect(tab).toBeFocused();
+});
+
+test('a mobile sheet keeps eight fields reachable and both decisions visible at 320 × 450', async ({ page, url }) => {
+  await page.setViewportSize({ width: 320, height: 450 });
+  await page.goto(url + '/identity.html?sheet');
+  const trigger = page.getByRole('button', { name: 'Edit form' });
+  await trigger.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Form fields' });
+  const fields = dialog.getByRole('textbox');
+  await expect(fields).toHaveCount(8);
+  await expect(fields.first()).toBeFocused();
+  const body = dialog.locator('.MuiDialogContent-root');
+  await expect.poll(() => body.evaluate(node => node.scrollHeight > node.clientHeight)).toBe(true);
+  await expect.poll(() => dialog.evaluate(node => {
+    const box = node.getBoundingClientRect();
+    return Math.abs(box.bottom - innerHeight) < 1 && box.height <= innerHeight * 0.9 + 1 && node.scrollWidth <= node.clientWidth;
+  })).toBe(true);
+  for (let i = 0; i < 8; i++) {
+    if (i) await page.keyboard.press('Tab');
+    await expect(fields.nth(i)).toBeFocused();
+    await page.keyboard.type(String(i));
+    await expect(fields.nth(i)).toBeInViewport();
+  }
+  expect(await body.evaluate(node => node.scrollTop)).toBeGreaterThan(0);
+  await expect(dialog.getByRole('heading')).toBeInViewport({ ratio: 1 });
+  await expect(dialog.getByRole('button', { name: 'Apply' })).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press('Tab');
+  await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+});
+
 test('Console keeps each theme choice after full reload and follows system changes', async ({ page, url }) => {
   await stubInventory(page);
   await page.emulateMedia({ colorScheme: 'dark' });

@@ -13,6 +13,19 @@ function Location() {
 }
 
 describe('Console page navigation', () => {
+  it('shows the overview title once without a one-word trail back to itself', () => {
+    render(<MemoryRouter initialEntries={['/?view=dashboard']}><Breadcrumbs heading="Overview" /></MemoryRouter>);
+    expect(screen.queryByRole('navigation', { name: 'Breadcrumb' })).toBeNull();
+    expect(screen.getByRole('heading', { name: 'Overview' })).toHaveAttribute('aria-current', 'page');
+  });
+
+  it('keeps the project name and avoids a self-link for an equivalent route', () => {
+    render(<MemoryRouter initialEntries={['/projects/%45xample/?view=dashboard']}><Breadcrumbs heading="Overview" /></MemoryRouter>);
+    expect(screen.getByRole('link', { name: 'Console' })).toHaveAttribute('href', '/');
+    expect(screen.getByRole('navigation', { name: 'Breadcrumb' })).toHaveTextContent('Example');
+    expect(screen.queryByRole('link', { name: 'Example' })).toBeNull();
+  });
+
   it('keeps titles accessible and navigates within the mounted application', () => {
     render(
       <MemoryRouter initialEntries={['/nodes/edge']}>

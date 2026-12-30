@@ -3,6 +3,8 @@ import type { ReactNode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { StackStopDialog } from '../../webapp/src/components/stack-stop-dialog.js';
+import { useProjectStore } from '../../webapp/src/stores/project.store';
+import { stackFixture } from '../helpers/stack-fixture';
 
 const rpc = vi.hoisted(() => ({ invoke: vi.fn(), granted: true }));
 vi.mock('src/netron/client', () => ({ daemonClient: { invoke: rpc.invoke } }));
@@ -12,7 +14,9 @@ const report = { project: 'sample', stack: 'dev', checkedAt: 'now', digest: 'a'.
 beforeEach(() => { vi.clearAllMocks(); rpc.granted = true; rpc.invoke.mockResolvedValue(report); });
 afterEach(cleanup);
 const open = (confirm = vi.fn()) => {
-  render(<StackStopDialog project="sample" stack="dev" onClose={vi.fn()} onConfirm={confirm} />);
+  const target = stackFixture('dev', { status: 'running' });
+  useProjectStore.setState({ stacksByProject: { sample: [target] }, stackReadErrors: {}, pendingOps: {}, stopStack: confirm });
+  render(<StackStopDialog project="sample" target={target} onClose={vi.fn()} />);
   return confirm;
 };
 
@@ -26,7 +30,7 @@ it('discards an older destructive preview after switching to infrastructure pres
   await act(async () => { previous(report); });
   expect(screen.getByText('Containers kept · postgres')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Stop applications' }));
-  expect(confirm).toHaveBeenCalledWith('b'.repeat(64), true);
+  expect(confirm).toHaveBeenCalledWith('sample', 'dev', 'b'.repeat(64), true);
   expect(rpc.invoke.mock.calls[1]?.[3]).toEqual([{ project: 'sample', stack: 'dev', keepInfrastructure: true }]);
 });
 

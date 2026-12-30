@@ -1,6 +1,6 @@
 import { workspaceHref, workspaceLocation, type Workspace } from './workspace';
 import type { ReactNode } from 'react';
-import type { LayoutNavData } from '@omnitron-dev/prism/layouts';
+import type { LayoutNavData, LayoutNavItem } from '@omnitron-dev/prism/layouts';
 import type { RpcPermission } from 'src/auth/access';
 import {
   AccessIcon,
@@ -8,6 +8,7 @@ import {
   AppsIcon,
   AuditIcon,
   BackupIcon,
+  ChipIcon,
   ContainersIcon,
   DashboardBuilderIcon,
   DashboardIcon,
@@ -22,6 +23,7 @@ import {
   SettingsIcon,
   StacksIcon,
   SystemInfoIcon,
+  SyncIcon,
   TerminalIcon,
   TopologyIcon,
   TraceIcon,
@@ -54,9 +56,10 @@ interface Destination {
 }
 
 /** The rail, command palette, route guard and stack picker share these destinations. */
-const sections: { title: string; items: Destination[] }[] = [
+const sections: { title: string; pinned?: boolean; items: Destination[] }[] = [
   {
     title: 'Workspace',
+    pinned: true,
     items: [
       { path: '/', title: 'Overview', icon: <DashboardIcon />, permission: 'OmnitronDaemon.status', stackFilter: true },
       { path: '/projects', scope: 'system', title: 'Projects', icon: <ProjectIcon />, permission: 'OmnitronProject.listProjects' },
@@ -76,7 +79,7 @@ const sections: { title: string; items: Destination[] }[] = [
         scope: 'project',
         stackFilter: true,
       },
-      { path: '/studio', title: 'Agent Studio', icon: <TerminalIcon />, permission: 'OmnitronStudio.workspace', stackFilter: true },
+      { path: '/studio', title: 'Agent Studio', icon: <ChipIcon />, permission: 'OmnitronStudio.workspace', stackFilter: true },
     ],
   },
   {
@@ -97,7 +100,7 @@ const sections: { title: string; items: Destination[] }[] = [
         projectPermission: ['OmnitronProject.listStacks', 'OmnitronProject.getDeployProgress', 'OmnitronRelease.deployments', 'OmnitronDeploy.getHistory'],
         stackFilter: true,
       },
-      { path: '/flows', title: 'Flows', icon: <TopologyIcon />, permission: ['OmnitronFlows.list', 'OmnitronFlows.catalog'], stackFilter: true },
+      { path: '/flows', title: 'Flows', icon: <SyncIcon />, permission: ['OmnitronFlows.list', 'OmnitronFlows.catalog'], stackFilter: true },
       { path: '/pipelines', title: 'Pipelines', icon: <PipelineIcon />, permission: ['OmnitronPipelines.listPipelines', 'OmnitronPipelines.listRuns'],
         projectPermission: 'OmnitronPipelines.listWorkspace', stackFilter: true },
     ],
@@ -201,16 +204,17 @@ export function consoleRoute(pathname: string, search = '') {
     (parts.length > 1 && !(process || release || appDetail || stackDetail));
   const params = new URLSearchParams(search);
   const proposal = page === 'flows' && !!params.get('team') && !!params.get('proposal') && !params.has('flow') && !params.has('new');
-  let permission = project ? item?.projectPermission ?? item?.permission : item?.permission;
-  if (appDetail || process) permission = 'OmnitronDaemon.getApp';
-  else if (page === 'nodes' && !project && params.has('node')) permission = 'OmnitronNodes.getNodeDaemonStatus';
-  else if (page === 'traces' && !project && params.has('trace')) permission = 'OmnitronTraces.getTrace';
-  else if (page === 'pipelines' && !project && params.get('run')) permission = 'OmnitronPipelines.getRunStatus';
-  else if (release) permission = 'OmnitronRelease.get';
-  else if (proposal) permission = 'OmnitronStudio.flowProposal';
-  else if (page === 'flows' && params.get('flow')) permission = 'OmnitronFlows.get';
+  let detailPermission: RpcPermission | undefined;
+  if (appDetail || process) detailPermission = 'OmnitronDaemon.getApp';
+  else if (page === 'nodes' && !project && params.has('node')) detailPermission = 'OmnitronNodes.getNodeDaemonStatus';
+  else if (page === 'traces' && !project && params.has('trace')) detailPermission = 'OmnitronTraces.getTrace';
+  else if (page === 'pipelines' && !project && params.get('run')) detailPermission = 'OmnitronPipelines.getRunStatus';
+  else if (release) detailPermission = 'OmnitronRelease.get';
+  else if (proposal) detailPermission = 'OmnitronStudio.flowProposal';
+  else if (page === 'flows' && params.get('flow')) detailPermission = 'OmnitronFlows.get';
   return {
-    permission,
+    permission: detailPermission ?? (project ? item?.projectPermission ?? item?.permission : item?.permission),
+    detail: stackDetail || !!detailPermission,
     scope: item?.scope,
     stackFilter: Boolean(!invalid && project && item?.stackFilter),
     ...location, parent, invalid,
@@ -221,20 +225,21 @@ export function consoleNavigation(workspace: Workspace, can: (permission: RpcPer
   const { project } = workspace;
   const current = consoleRoute(pathname, search);
   return sections
-    .map(({ title: sectionTitle, items }) => ({
+    .map(({ title: sectionTitle, pinned, items }) => ({
       id: sectionTitle.toLowerCase(),
       subheader: sectionTitle,
+      collapsible: !pinned,
       items: items
-        .flatMap(({ title, path, icon, scope, permission, projectPermission }) => {
+        .flatMap<LayoutNavItem>(({ title, path, icon, scope, permission, projectPermission }) => {
           if (!inWorkspace(scope, project)) return [];
           const grant = project ? projectPermission ?? permission : permission;
           const mayList = mayOpen(grant, can);
-          const mayReadDetail = current.project === project && current.parent === path && !current.invalid
-            && typeof current.permission === 'string' && can(current.permission);
+          const selected = !current.invalid && current.project === project && current.parent === path;
+          const mayReadDetail = selected && typeof current.permission === 'string' && can(current.permission);
           if (!mayList && !mayReadDetail) return [];
-          return [{ id: path.slice(1) || 'dashboard', title, icon, deepMatch: path !== '/',
+          return [{ id: path.slice(1) || 'dashboard', title, icon,
             path: mayList ? workspaceHref(workspace, path) : pathname + search,
-            ...(path === '/' && !project && { selectionPrefix: '/processes/' }),
+            current: selected && (current.detail && mayList ? 'location' : 'page'),
           }];
         }),
     }))

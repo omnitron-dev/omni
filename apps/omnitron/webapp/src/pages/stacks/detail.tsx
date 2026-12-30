@@ -21,6 +21,7 @@ import { StackStopDialog } from 'src/components/stack-stop-dialog';
 import { StackStopNotice } from 'src/components/stack-stop-notice';
 import { usePollingEffect } from 'src/hooks/use-polled-resource';
 import { useProjectStore, useActiveProjectStacks } from 'src/stores/project.store';
+import { stackCommandCurrent } from 'src/utils/stack-inventory';
 import { canRemoveStack, DeleteStackDialog } from './delete-stack-dialog';
 import { RuntimeSummary, StackRuntime } from './runtime';
 
@@ -40,13 +41,11 @@ function StackDetail({ name, project }: { name: string | undefined; project: str
   const readError = useProjectStore(state => project ? state.stackReadErrors[project] : null);
   const fetchStacks = useProjectStore(state => state.fetchStacks);
   const startStack = useProjectStore(state => state.startStack);
-  const stopStack = useProjectStore(state => state.stopStack);
-  const resumeInstalled = useProjectStore(state => state.resumeInstalledStack);
   const key = `${project}/${name}`;
   const notice = useProjectStore(state => state.stackNotices[key]);
   const clearNotice = useProjectStore(state => state.clearStackNotice);
   const pending = useProjectStore(state => state.pendingOps[key] ?? null);
-  const [dialog, setDialog] = useState<DialogName | null>(null);
+  const [dialog, setDialog] = useState<{ kind: DialogName; target: IStackInfo } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<IStackInfo | null>(null);
   const [deleted, setDeleted] = useState(false);
   const [tab, setTab] = useState('runtime');
@@ -57,11 +56,12 @@ function StackDetail({ name, project }: { name: string | undefined; project: str
   });
 
   const stack = stacks.find(item => item.name === name);
+  const open = (kind: DialogName) => { if (stack) setDialog({ kind, target: stack }); };
   const refresh = () => { if (project) void fetchStacks(project); };
   const tools = <Breadcrumbs links={[{ name: 'Stacks', href: workspaceHref({ project, stack: null }, '/stacks') }, { name: name ?? 'Stack' }]}
     action={<Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
       {stack && <Can permission="OmnitronProject.diagnoseStack"><Button size="small" variant="outlined"
-        onClick={() => setDialog('diagnose')}>Check start prerequisites</Button></Can>}
+        onClick={() => open('diagnose')}>Check start prerequisites</Button></Can>}
       {project && <IconButton data-console-command="refresh" size="small" aria-label="Refresh stack" title="Refresh stack" onClick={refresh}><RefreshIcon /></IconButton>}
     </Stack>} />;
 
@@ -82,7 +82,8 @@ function StackDetail({ name, project }: { name: string | undefined; project: str
   const requiresRelease = stack.config?.release?.mode === 'required';
   const owner = stack.config?.managedOrigin;
   const primaryDeploy = isStopped && requiresRelease && !stack.selectedRelease && !hasInstalledRecovery(stack);
-  const canSelectSource = !owner && !busy && can('OmnitronProject.startStack');
+  const canSelectSource = !readError && !owner && !busy && can('OmnitronProject.startStack');
+  const current = (target: IStackInfo) => stackCommandCurrent(useProjectStore.getState(), project, target);
   const canUseTree = canSelectSource && Boolean(stack.selectedRelease) && isStopped && !requiresRelease;
   const canDelete = can('OmnitronProject.deleteStack') && !busy && !readError && canRemoveStack(stack);
   const activeStop = stack.stopOperation && !stack.stopOperation.supersededAt && stack.stopOperation.phase !== 'stopped';
@@ -106,11 +107,10 @@ function StackDetail({ name, project }: { name: string | undefined; project: str
       </Box>
       <Stack role="group" aria-label="Stack actions" direction="row" useFlexGap sx={{ gap: 1, pt: 1.5,
         flexWrap: 'wrap', borderTop: 1, borderColor: 'divider', '&:empty': { display: 'none' } }}>
-        <StackLifecycleActions detailed stack={stack} pending={pending}
-          onStart={() => void startStack(project, stack.name)} onDeploy={() => setDialog('deploy')}
-          onResume={() => void resumeInstalled(project, stack.name)} onReviewStop={() => setDialog('stop')} />
-        {canSelectSource && !primaryDeploy && <Button size="small" startIcon={<DeployIcon />} onClick={() => setDialog('deploy')}>Deploy release…</Button>}
-        {canUseTree && <Button size="small" onClick={() => setDialog('working-tree')}>Use working tree…</Button>}
+        <StackLifecycleActions detailed project={project} stack={stack} pending={pending} stale={!!readError}
+          onDeploy={() => open('deploy')} onReviewStop={() => open('stop')} />
+        {canSelectSource && !primaryDeploy && <Button size="small" startIcon={<DeployIcon />} onClick={() => open('deploy')}>Deploy release…</Button>}
+        {canUseTree && <Button size="small" onClick={() => open('working-tree')}>Use working tree…</Button>}
         {canDelete && <Button size="small" color="error" sx={{ ml: 'auto' }} startIcon={<DeleteIcon />} onClick={() => setDeleteTarget(stack)}>Delete stack…</Button>}
       </Stack>
     </CardContent>
@@ -143,23 +143,23 @@ function StackDetail({ name, project }: { name: string | undefined; project: str
       { value: 'configuration', label: canChange ? 'Configuration & actions' : 'Configuration', content: tab === 'configuration' && configuration },
     ]} />
 
-    {dialog === 'diagnose' && can('OmnitronProject.diagnoseStack') &&
+    {dialog?.kind === 'diagnose' && can('OmnitronProject.diagnoseStack') &&
       <StackDiagnosisDialog project={project} stack={stack.name} onClose={close} />}
-    {dialog === 'stop' && can('OmnitronProject.reviewStackStop') && <StackStopDialog project={project} stack={stack.name}
-      onClose={close} onConfirm={(digest, keepInfrastructure) => {
-        close();
-        void stopStack(project, stack.name, digest, keepInfrastructure);
-      }} />}
-    {dialog === 'deploy' && can('OmnitronProject.startStack') &&
+    {dialog?.kind === 'stop' && can('OmnitronProject.reviewStackStop') && <StackStopDialog project={project} target={dialog.target} onClose={close} />}
+    {dialog?.kind === 'deploy' && can('OmnitronProject.startStack') &&
       <DeployReleaseDialog open project={project} stack={stack.name} release={null} onClose={close} />}
-    <Dialog open={dialog === 'working-tree' && can('OmnitronProject.startStack')} onClose={close} aria-labelledby="working-tree-title">
+    <Dialog open={dialog?.kind === 'working-tree' && can('OmnitronProject.startStack')} onClose={close} aria-labelledby="working-tree-title">
       <DialogTitle id="working-tree-title">Start from the working tree?</DialogTitle>
       <DialogContent><DialogContentText>
         {project}/{stack.name} will start from its registered project directory. Future restarts will use that directory until you select a release.
-      </DialogContentText></DialogContent>
+      </DialogContentText>
+        {dialog?.kind === 'working-tree' && !current(dialog.target) &&
+          <Alert severity="warning">Stack information changed or is unavailable. Close this review and refresh the inventory.</Alert>}
+      </DialogContent>
       <DialogActions>
         <Button onClick={close}>Cancel</Button>
-        <Button variant="contained" disabled={!canUseTree} onClick={() => {
+        <Button variant="contained" disabled={!canUseTree || !dialog || !current(dialog.target)} onClick={() => {
+          if (!canUseTree || !dialog || !current(dialog.target)) return;
           close();
           void startStack(project, stack.name, { workingTree: true });
         }}>Start from working tree</Button>

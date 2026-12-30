@@ -1,4 +1,21 @@
 import type { IProjectAppStatus, IStackInfo } from '@omnitron-dev/omnitron/dto/services';
+import type { useProjectStore } from 'src/stores/project.store';
+
+/** Pin a decision to its destination and start policy, not volatile counters from a poll. */
+export function stackTargetKey(stack: IStackInfo) {
+  const owner = stack.config?.managedOrigin;
+  return JSON.stringify([stack.name, stack.type, stack.runtimeScope?.project, stack.runtimeScope?.stack,
+    owner?.project, owner?.stack, stack.nodes?.map(node => [node.host, node.port, node.role]),
+    stack.config?.release?.mode, stack.selectedRelease?.id, stack.selectedRelease?.manifestSha256,
+    stack.infrastructureMode, stack.infrastructureReview, stack.stopOperation?.id, stack.resumeOperation?.operationId]);
+}
+
+/** Check again on click. A store notification can precede the render disabling a command. */
+export function stackCommandCurrent(state: ReturnType<typeof useProjectStore.getState>, project: string, target: IStackInfo) {
+  if (state.stackReadErrors[project] || state.pendingOps[`${project}/${target.name}`]) return false;
+  const current = state.stacksByProject[project]?.find(stack => stack.name === target.name);
+  return !!current && current.status === target.status && stackTargetKey(current) === stackTargetKey(target);
+}
 
 /** The selected slice of an observed inventory. Keep the full inventory for the stack picker. */
 export function stacksInScope(stacks: IStackInfo[], selected: string | null) {

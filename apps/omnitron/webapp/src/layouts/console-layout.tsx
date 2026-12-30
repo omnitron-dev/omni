@@ -14,7 +14,7 @@ import IconButton from '@mui/material/IconButton';
 import Tooltip from '@mui/material/Tooltip';
 import Stack from '@mui/material/Stack';
 import { ErrorBoundary } from '@omnitron-dev/prism/components/error-boundary';
-import { DashboardLayout, useLayoutConfig } from '@omnitron-dev/prism/layouts';
+import { DashboardLayout } from '@omnitron-dev/prism/layouts';
 import { OmnitronBrand, OmnitronMark, OmnitronSplash } from '@omnitron-dev/prism/identity';
 import { usePrismContext } from '@omnitron-dev/prism/core';
 import { usePopover } from '@omnitron-dev/prism/components/popover';
@@ -41,17 +41,6 @@ import { useAlertNotifications } from 'src/hooks/use-alert-notifications';
 
 const TerminalPage = lazy(() => import('src/pages/terminal'));
 const FilesPage = lazy(() => import('src/pages/files'));
-
-// =============================================================================
-// Logo
-// =============================================================================
-
-function ConsoleLogo() {
-  const { sidenavCollapsed, sidenavVariant } = useLayoutConfig();
-  const showText = !sidenavCollapsed && sidenavVariant !== 'mini';
-
-  return showText ? <OmnitronBrand size={36} /> : <OmnitronMark size={36} />;
-}
 
 // =============================================================================
 // Header
@@ -240,7 +229,8 @@ export function ConsoleLayout() {
       <DashboardLayout
         contentMode="workspace"
         footer={<StatusBar docked />}
-        logo={<ConsoleLogo />}
+        logo={<OmnitronBrand size={36} />}
+        compactLogo={<OmnitronMark size={36} />}
         navData={navData}
         persistKey="console"
         initialConfig={{

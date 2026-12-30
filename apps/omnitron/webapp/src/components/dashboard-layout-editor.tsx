@@ -147,7 +147,7 @@ function PanelEditor({
           </Stack>
       </Box>
     </ReviewDialog>
-    <ConfirmDialog open={discard} title="Discard panel edits?" content="This panel’s changes will not be applied to the draft."
+    <ConfirmDialog mobileSheet open={discard} title="Discard panel edits?" content="This panel’s changes will not be applied to the draft."
       confirmLabel="Discard" confirmColor="error" onClose={() => setDiscard(false)} onConfirm={onClose} />
   </>);
 }
@@ -287,7 +287,7 @@ export function DashboardLayoutEditor({ board, apps, available, error, onSave, o
       position={editIndex < 0 ? draft.length + 1 : editIndex + 1}
       count={draft.length + (editIndex < 0 ? 1 : 0)}
       onSave={place} onClose={() => setPanel(null)} />}
-    <ConfirmDialog open={discard} title="Discard layout edits?" content="The saved dashboard will stay unchanged."
+    <ConfirmDialog mobileSheet open={discard} title="Discard layout edits?" content="The saved dashboard will stay unchanged."
       confirmLabel="Discard" confirmColor="error" onClose={() => setDiscard(false)} onConfirm={onClose} />
   </>;
 }

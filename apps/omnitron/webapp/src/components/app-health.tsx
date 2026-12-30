@@ -15,8 +15,7 @@ export function AppHealth({ appName, generation, refreshToken, onLogs }: {
 }) {
   const { data, error, loading, refresh } = usePolledResource(async () => {
     const report = await daemon.getHealth({ name: appName });
-    const app = readinessForLaunch(report, appName, generation);
-    return app ? { ...app, timestamp: report.timestamp } : null;
+    return readinessForLaunch(report, appName, generation);
   }, { intervalMs: 5_000, resourceKey: JSON.stringify([appName, generation]) });
   const previous = useRef(refreshToken);
   useEffect(() => {

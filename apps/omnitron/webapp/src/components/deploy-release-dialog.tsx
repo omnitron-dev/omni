@@ -40,6 +40,7 @@ import { invokeStackLifecycle, project as projectRpc } from 'src/netron/client';
 import { releaseApi } from 'src/netron/release-wire';
 import type { CapturedBuild } from 'src/utils/deployment-activity';
 import { useProjectStore } from 'src/stores/project.store';
+import { stackCommandCurrent, stackTargetKey } from 'src/utils/stack-inventory';
 import { DeployIcon } from 'src/assets/icons';
 
 import { CommitPair, GateStrip, gateSentence } from './release-bits';
@@ -129,7 +130,7 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
   const [preparing, setPreparing] = useState(false);
   const [metadataTarget, setMetadataTarget] = useState<string | null>(null);
   const selection = useRef(0);
-  const [deploying, setDeploying] = useState(false);
+  const [submission, setSubmission] = useState<{ scope: string; destination: string } | null>(null);
   const [activity, setActivity] = useState<{ records: DeployProgressRecord[]; available: boolean }>({ records: [], available: true });
   const [inspectTarget, setInspectTarget] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
@@ -172,8 +173,16 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
   const runId = recovery?.runId;
   const probeCommit = recovery?.probeCommit;
   const chosen = stacks.find((s) => s.name === target);
+  const pending = useProjectStore(s => s.pendingOps[`${project}/${target}`]);
   const mode = chosen?.infrastructureMode;
-  const key = JSON.stringify([scope, recoveryId, runId, probeCommit, mode]);
+  // An unhealthy inventory invalidates an unsubmitted review. Once submitted,
+  // keep observing that request even if the next poll cannot see its stack.
+  const deploying = submission?.scope === scope;
+  const transitioning = !!pending || chosen?.status === 'starting' || chosen?.status === 'stopping';
+  const destination = deploying ? submission.destination
+    : chosen && !stackError && !transitioning ? chosen.status + ':' + stackTargetKey(chosen) : null;
+  const currentTarget = () => !!chosen && stackCommandCurrent(useProjectStore.getState(), project, chosen);
+  const key = JSON.stringify([scope, recoveryId, runId, probeCommit, destination]);
   const admission = answer?.key === key ? answer : null;
   const inspectPreservation = !prepared && !recovery && can('OmnitronProject.reviewStackStart');
   const preservation = admission?.preservation;
@@ -186,7 +195,7 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
     : admission;
   const deployment = verdict?.ok ? verdict.deployment : undefined;
   const preservationRequired = verdict?.ok && mode === 'preserve' && preservationBlocked;
-  const canDeploy = preparedCurrent && !preservationRequired && (!deployment || can('OmnitronProject.deployReviewedRelease'));
+  const canDeploy = !!destination && !pending && preparedCurrent && !preservationRequired && (!deployment || can('OmnitronProject.deployReviewedRelease'));
   const policyAction = mode === 'reconcile' ? 'Deploy and reconcile' : mode === 'preserve' ? 'Deploy with saved review' : 'Deploy with stack policy';
 
   useEffect(() => {
@@ -200,6 +209,13 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
 
   useEffect(() => { setSelectedRecovery(null); }, [scope]);
 
+  // Keep the result of a submitted command across inventory outages.
+  useEffect(() => {
+    setActivity({ records: [], available: true });
+    setInspectTarget(false);
+    setFailure(null);
+  }, [open, scope, recoveryId, runId, probeCommit]);
+
   // The verdict belongs to one (release, stack) pair; changing either drops
   // it rather than leaving the previous answer under the new question.
   useEffect(() => {
@@ -207,12 +223,9 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
     setVerdict(null);
     setMetadataTarget(null);
     setPreparing(false);
-    setDeploying(false);
-    setActivity({ records: [], available: true });
-    setInspectTarget(false);
-    setFailure(null);
+    setSubmission(null);
     setChecking(false);
-    if (!open || !releaseId || !target) return undefined;
+    if (!open || !releaseId || !target || !destination) return undefined;
     let current = true;
     setChecking(true);
     const timeout = window.setTimeout(() => {
@@ -233,9 +246,10 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
       });
     }, 250);
     return () => { current = false; selection.current = generation + 1; window.clearTimeout(timeout); };
-  }, [open, project, target, releaseId, recoveryId, runId, probeCommit, key, inspectPreservation]);
+  }, [open, project, target, releaseId, recoveryId, runId, probeCommit, destination, key, inspectPreservation]);
 
   const checkAfterAction = async (prepare: boolean) => {
+    if (prepare && !currentTarget()) return;
     const request = selection.current;
     const setPending = prepare ? setPreparing : setChecking;
     setPending(true);
@@ -259,7 +273,9 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
 
   const handleDeploy = async () => {
     if (!releaseId || !target || !verdict?.ok || verdict.declarations === 'refresh-required' || !canDeploy) return;
-    setDeploying(true);
+    if (!destination || !currentTarget()) return;
+    setSubmission({ scope, destination });
+    setActivity({ records: [], available: true });
     setFailure(null);
     const attempt = selection.current;
     try {
@@ -281,7 +297,7 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
     } catch (err) {
       if (selection.current === attempt) setFailure((err as Error).message);
     } finally {
-      if (selection.current === attempt) setDeploying(false);
+      if (selection.current === attempt) setSubmission(null);
     }
   };
 
@@ -437,6 +453,10 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
             <FirstWriteInspector key={key} project={project} stack={target} release={releaseId} />}
 
           {stackError && <Alert severity="warning">Stack inventory unavailable · {stackError}</Alert>}
+          {!stackError && transitioning && !deploying &&
+            <Typography variant="body2" role="status">Waiting for the current stack operation to finish before reviewing this release.</Typography>}
+          {!stackError && target && !chosen && stacksByProject[project] && !deploying &&
+            <Alert severity="warning">The selected stack is no longer in this inventory. Refresh before deploying.</Alert>}
           {deploying && !activity.records.length && <Typography variant="body2" role="status" color="text.secondary">
             {activity.available ? 'Start submitted. Waiting for target observations…' : 'Transfer observations unavailable. Waiting for the stack reply…'}
           </Typography>}

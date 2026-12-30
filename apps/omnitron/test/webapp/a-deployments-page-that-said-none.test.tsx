@@ -9,7 +9,7 @@ import '@testing-library/jest-dom/vitest';
 const mocks = vi.hoisted(() => ({ history: vi.fn(), starts: vi.fn(), progress: vi.fn(), deploy: vi.fn(), can: vi.fn(),
   listWorkspace: vi.fn(), getRunStatus: vi.fn(), build: vi.fn(), builds: vi.fn(), preflight: vi.fn(), preview: vi.fn(), get: vi.fn(), check: vi.fn(),
   state: { activeProject: 'sample', activeStack: null as string | null, fetchStacks: vi.fn(), startStack: vi.fn(),
-    stackReadErrors: {}, stacksByProject: {} as Record<string, Pick<IStackInfo, 'name' | 'deploymentOperation' | 'runtimeScope'>[]>,
+    pendingOps: {}, stackReadErrors: {}, stacksByProject: {} as Record<string, Pick<IStackInfo, 'name' | 'deploymentOperation' | 'runtimeScope'>[]>,
     projects: [{ name: 'sample', configurations: [{ runtimeProject: 'sample-extra', stacks: { prodA: 'prod' } }] }] },
 }));
 vi.mock('src/netron/client', () => ({ deploy: { getHistory: mocks.history, deployApp: mocks.deploy }, project: { getDeployProgress: mocks.progress },
@@ -20,7 +20,8 @@ vi.mock('src/auth/access', () => ({
   useAccess: () => ({ can: mocks.can }),
   Can: ({ permission, children }: { permission: string; children: React.ReactNode }) => mocks.can(permission) ? children : null,
 }));
-vi.mock('src/stores/project.store', () => ({ useProjectStore: (select: (state: typeof mocks.state) => unknown) => select(mocks.state) }));
+vi.mock('src/stores/project.store', () => ({ useProjectStore: Object.assign(
+  (select: (state: typeof mocks.state) => unknown) => select(mocks.state), { getState: () => mocks.state }) }));
 const { default: DeploymentsPage } = await import('../../webapp/src/pages/deployments');
 const { useReleaseBuilds } = await import('../../webapp/src/hooks/use-release-builds');
 const draw = () => render(<ThemeProvider theme={createTheme()}><MemoryRouter initialEntries={['/projects/sample/deployments' + (mocks.state.activeStack ? '?stack=' + mocks.state.activeStack : '')]}><DeploymentsPage /></MemoryRouter></ThemeProvider>);

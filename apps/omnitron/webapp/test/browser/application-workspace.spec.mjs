@@ -57,6 +57,39 @@ async function setup(context, grants, readings = {}) {
 }
 const resource = '/projects/alpha/apps/research/api';
 
+test('an online application with a failed update is reachable from its project issue', async ({ page, context, url }, testInfo) => {
+  const observedAt = Date.now();
+  const update = { ...processes[2], generation: 'visible-generation',
+    watch: { state: 'failed', observedAt, definitionRevision: 1, attempt: 5, accepted: 4 } };
+  const inventory = [processes[0], processes[1], update, ...Array.from({ length: 11 }, (_, i) =>
+    app('beta/dev/worker-' + i, { project: 'beta', stack: 'dev' }, 500 + i))];
+  const calls = await setup(context, undefined, {
+    'OmnitronDaemon.list': inventory, 'OmnitronDaemon.status': { apps: inventory, uptime: 3000 },
+    'OmnitronDaemon.getApp': update,
+    'OmnitronDaemon.getHealth': { timestamp: observedAt, apps: {
+      [update.name]: { generation: update.generation, status: 'healthy', checks: [{ name: 'database', status: 'pass' }] },
+    } },
+  });
+  await page.goto(url);
+  const table = page.getByRole('table', { name: 'Applications' });
+  await expect(table.getByRole('button', { name: /beta/ })).toHaveAttribute('aria-expanded', 'false');
+  const failed = table.getByRole('row').filter({ hasText: 'Update failed' });
+  await expect(failed).toContainText('online');
+  await expect(failed).toContainText('accepted 4');
+  await page.screenshot({ path: testInfo.outputPath('overview.png'), animations: 'disabled' });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(failed).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await page.screenshot({ path: testInfo.outputPath('phone.png'), animations: 'disabled', fullPage: true });
+  await page.getByRole('button', { name: 'Needs attention (1)' }).click();
+  await failed.getByRole('link', { name: 'api', exact: true }).click();
+  await expect(page.getByRole('region', { name: 'Source updates' })).toContainText('still online');
+  await expect(page.getByRole('region', { name: 'Application readiness' })).toContainText('1/1 checks passed');
+  await page.getByRole('link', { name: 'Back to Overview' }).click();
+  await expect(page.getByRole('button', { name: 'Needs attention (1)' })).toHaveAttribute('aria-pressed', 'true');
+  expect(calls.some(item => item.method.endsWith('.inspectSourceWatch'))).toBe(false);
+});
+
 test('project groups stay local, keyboard accessible and readable on narrow screens', async ({ page, context, url }) => {
   const calls = await setup(context);
   await page.goto(url);
@@ -77,7 +110,42 @@ test('project groups stay local, keyboard accessible and readable on narrow scre
   await page.getByRole('textbox', { name: 'Filter applications' }).fill('alpha research');
   await expect(alpha.getByRole('rowheader')).toHaveCount(1);
   await expect(alpha.getByRole('link', { name: 'api', exact: true })).toHaveAttribute('href', resource);
+  await page.getByRole('textbox', { name: 'Filter applications' }).press('Escape');
+  await expect(table.getByRole('rowheader')).toHaveCount(0);
+  await expect(alpha.getByRole('button')).toContainText('dev · research');
+  const direct = alpha.getByRole('link', { name: 'Open project alpha' });
+  await expect(direct).toHaveAttribute('href', '/projects/alpha');
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  expect(calls.some(call => ['OmnitronProject.listStacks', 'OmnitronDaemon.getApp'].includes(call.method))).toBe(false);
+  await direct.press('Enter');
+  await expect(page).toHaveURL(url + '/projects/alpha');
+});
+
+test('folding a multi-page project keeps focus and reveals its neighbours on a phone', async ({ page, context, url }) => {
+  const bulk = Array.from({ length: 61 }, (_, i) => app('alpha/dev/app-' + i, { project: 'alpha', stack: 'dev' }, i + 1));
+  const calls = await setup(context, ['OmnitronDaemon.status', 'OmnitronDaemon.list'], {
+    'OmnitronDaemon.list': [...bulk, processes[1]],
+  });
+  await page.setViewportSize({ width: 320, height: 740 });
+  await page.goto(url);
+  const table = page.getByRole('table', { name: 'Applications' });
+  const toggle = table.getByRole('rowgroup', { name: 'Project alpha' }).getByRole('button');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(table.getByRole('link')).toHaveCount(0);
+  await expect(table.getByRole('rowheader')).toHaveCount(0);
+  await toggle.press('Enter');
+  // beta/api sorts before alpha/app-0. Its collapsed heading occupies one
+  // of the thirty page slots, independent of its number of processes.
+  await expect(table.getByRole('rowgroup', { name: 'Project beta' }).getByRole('button')).toHaveAttribute('aria-expanded', 'false');
+  await expect(table.getByRole('rowheader')).toHaveCount(29);
+  await page.getByRole('button', { name: 'Next page' }).press('Enter');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await toggle.press('Space');
+  await expect(toggle).toBeFocused();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(table.getByRole('rowgroup', { name: 'Project beta' })).toBeVisible();
+  await expect(page.getByRole('navigation', { name: 'Application pages' })).toHaveCount(0);
+  expect(await page.getByRole('main').evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
   expect(calls.some(call => ['OmnitronProject.listStacks', 'OmnitronDaemon.getApp'].includes(call.method))).toBe(false);
 });
 
@@ -85,6 +153,7 @@ test('Overview, a new tab and history open the same project application', async 
   const calls = await setup(context);
   await page.goto(url);
   await expect(page.getByRole('button', { name: 'Switch workspace: Omnitron' })).toBeVisible();
+  await page.getByRole('button', { name: 'Observability', exact: true }).press('Enter');
   await expect(page.getByRole('link', { name: 'Traces', exact: true })).toBeVisible();
   const table = page.getByRole('table', { name: 'Applications' });
   const target = table.getByRole('row', { name: /alpha\/research/ }).getByRole('link', { name: 'api' });
@@ -102,7 +171,7 @@ test('Overview, a new tab and history open the same project application', async 
     await expect(client.getByRole('heading', { level: 1 })).toHaveText('api');
     await expect(client).toHaveTitle('api · research · alpha · Omnitron');
     await expect(client.locator('a[aria-current]').filter({ hasText: /^Applications$/ })).toHaveAttribute('href', '/projects/alpha/apps?stack=research');
-    await expect(client.getByRole('link', { name: /^(Traces|Nodes)$/ })).toHaveCount(0);
+    await expect(client.locator('nav a[href="/traces"], nav a[href="/nodes"]')).toHaveCount(0);
   }
   await page.getByRole('button', { name: 'Restart', exact: true }).click();
   await expect.poll(() => calls.filter(c => c.method === 'OmnitronDaemon.restartApp').map(c => c.arg)).toEqual([{ name: 'archive/local/api' }]);

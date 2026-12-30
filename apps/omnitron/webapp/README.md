@@ -49,8 +49,9 @@ check the reviewed revision, path settings are read-only and removal is unavaila
 
 In the system **Overview**, **By project** groups applications by their registered
 workspace. Processes without a verified owner appear under **Unassigned processes**.
-Each heading shows how many matching applications are online, including matches
-on other pages. Open or close a group with Enter or Space. Search opens matching
+Each heading counts matching applications across pages. Open or close a group
+with Enter or Space. A collapsed group takes one place in the list, so a large
+project can be folded away to reveal its neighbours. Search opens matching
 groups. Switch to **List** to compare CPU, memory or restarts across projects.
 Returning from an application restores the view and the collapsed groups.
 
@@ -83,6 +84,19 @@ Use **Retry** if a refresh fails. The last readings stay visible with
 commands disabled until a successful read. Loss of read access clears them.
 
 ### Diagnose a local application
+
+Read process status, readiness and source updates separately. A failed build
+can leave the previous generation online. Check the observation time before
+acting on a readiness result. A new inventory response can carry an older
+measurement. **Watch off** means the application has no automatic source
+updates. **Watch unconfirmed** means the controller could not verify the
+registration for this generation.
+
+For a pending or failed update, compare the latest attempt with the accepted
+attempt. The detail view shows the generation and definition revision. If
+the open view observes a failure and later a stable update, expand **Last
+failed update seen here** for that observation. Leaving the view clears
+this local history.
 
 Open an application and check **Overview**. An online application can have
 a failed child or a pool with fewer or more workers than declared. Under

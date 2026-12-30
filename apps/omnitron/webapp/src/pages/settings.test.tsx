@@ -29,6 +29,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 
@@ -95,6 +96,40 @@ it('polls only visible execution control and loads sessions once per visit', asy
   expect(sessions).toHaveBeenCalledTimes(2);
 });
 
+it('clears all password fields and restores masking on tab exit, but keeps the form on resize', () => {
+  const observers = new Set<ResizeObserverCallback>();
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(private callback: ResizeObserverCallback) {}
+    observe() { observers.add(this.callback); }
+    unobserve() { observers.delete(this.callback); }
+    disconnect() { observers.delete(this.callback); }
+  });
+  const resize = (width: number) => act(() => {
+    for (const callback of [...observers]) callback([{ contentRect: { width } } as ResizeObserverEntry], {} as ResizeObserver);
+  });
+  render(view('/settings?tab=security'));
+  const fields = () => ['Current Password', 'New Password', 'Confirm New Password']
+    .map(label => screen.getByLabelText(label) as HTMLInputElement);
+  const initial = fields();
+  initial.forEach((input, index) => fireEvent.change(input, { target: { value: 'draft-' + index } }));
+  fireEvent.click(screen.getByRole('button', { name: 'Show current password' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Show new passwords' }));
+  resize(320);
+  fields().forEach((input, index) => {
+    expect(input).toBe(initial[index]);
+    expect(input.value).toBe('draft-' + index);
+    expect(input.type).toBe('text');
+  });
+  const picker = screen.getByRole('combobox', { name: 'Settings' });
+  fireEvent.change(picker, { target: { value: 'notifications' } });
+  expect(initial.every(input => !input.isConnected)).toBe(true);
+  fireEvent.change(picker, { target: { value: 'security' } });
+  fields().forEach(input => {
+    expect(input.value).toBe('');
+    expect(input.type).toBe('password');
+  });
+});
+
 it('keeps password controls named and the draft private to the account', () => {
   const page = render(view());
   selectTab('Security');
@@ -104,9 +139,6 @@ it('keeps password controls named and the draft private to the account', () => {
   expect(field().type).toBe('text');
   expect(screen.getByRole('button', { name: 'Hide current password' }).getAttribute('aria-pressed')).toBe('true');
   expect(screen.getByRole('button', { name: 'Show new passwords' })).toBeTruthy();
-  selectTab('Notifications');
-  selectTab('Security');
-  expect(field().value).toBe('draft');
   state.user.id = 'two';
   page.rerender(view());
   expect(field().value).toBe('');

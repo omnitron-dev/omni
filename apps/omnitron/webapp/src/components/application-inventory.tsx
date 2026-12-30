@@ -12,6 +12,7 @@ import { qualifiedAppHandle, type ShownApp } from 'src/utils/app-address';
 import { statusColor } from 'src/utils/constants';
 import { cpu, memory, restarts, running, uptime } from 'src/utils/process-readings';
 import { ApplicationHealthStatus } from './stack-health-status';
+import { ApplicationWatch, watchNeedsAttention } from './application-watch';
 import { ApplicationLink, applicationDestination } from './application-link';
 import { useApplicationTrail, type ApplicationOrder } from './application-trail';
 
@@ -21,7 +22,7 @@ const rowId = (app: ShownApp) => JSON.stringify([app.stack, app.name, app.key, a
 
 function attention(app: ShownApp) {
   return statusColor(app.status) === 'error' || app.status === 'degraded' ||
-    app.status === 'unknown' || app.health === 'unhealthy' || app.health === 'degraded';
+    app.status === 'unknown' || app.health === 'unhealthy' || app.health === 'degraded' || watchNeedsAttention(app);
 }
 
 const scope = (app: ShownApp) => app.workspace
@@ -33,7 +34,8 @@ const projectKey = (app: ShownApp) => app.workspace?.project ?? '';
 const groupLabel = (app: ShownApp) => app.workspace ? 'Project ' + app.workspace.project : 'Unassigned processes';
 
 interface ProjectSummary {
-  total: number;
+  members: ShownApp[];
+  stacks: Set<string>;
   online: number;
   issues: number;
 }
@@ -44,33 +46,52 @@ function ProjectHeading({ app, summary, collapsed, onToggle }: {
   collapsed: boolean;
   onToggle: () => void;
 }) {
-  const name = projectKey(app) || 'Unassigned processes';
+  const { can } = useAccess();
+  const project = projectKey(app);
+  const stacks = [...summary.stacks].sort();
+  const stackNames = stacks.slice(0, 2).join(' · ') + (stacks.length > 2 ? ' +' + (stacks.length - 2) : '');
   return (
-    <ButtonBase onClick={onToggle} aria-expanded={!collapsed}
-      sx={{
-        width: 1, minWidth: 0, minHeight: 42, px: { xs: 1, sm: 2 }, py: 0.75, gap: 1,
-        justifyContent: 'flex-start', textAlign: 'start', color: 'text.primary',
-        '&:hover': { bgcolor: 'action.hover' },
-        '&:focus-visible': { outline: '2px solid', outlineColor: 'primary.main', outlineOffset: -2 },
-      }}>
-      <ChevronRightIcon aria-hidden sx={{ fontSize: 16, transform: collapsed ? 'none' : 'rotate(90deg)' }} />
-      <FolderIcon aria-hidden sx={{ color: 'text.secondary', fontSize: 18, display: { xs: 'none', sm: 'block' } }} />
-      <Typography component="span" variant="subtitle2" sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>{name}</Typography>
-      <Stack component="span" direction="row" useFlexGap sx={{ ml: 'auto', gap: 1.5, alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-        {summary.issues > 0 && <Typography component="span" variant="caption" sx={{ fontWeight: 600, whiteSpace: 'nowrap',
-          color: theme => theme.palette.mode === 'dark' ? theme.palette.warning.light : theme.palette.warning.dark }}>
-          {summary.issues} {summary.issues === 1 ? 'issue' : 'issues'}
-        </Typography>}
-        <Typography component="span" variant="caption" color="text.secondary" sx={{ whiteSpace: 'nowrap' }}>
-          {summary.online}/{summary.total} online
-        </Typography>
-      </Stack>
-    </ButtonBase>
+    <Stack direction="row" sx={{ alignItems: 'center' }}>
+      <ButtonBase onClick={onToggle} aria-expanded={!collapsed}
+        sx={{
+          flex: 1, minWidth: 0, minHeight: 44, px: { xs: 1, sm: 2 }, py: 0.75, gap: 1,
+          justifyContent: 'flex-start', textAlign: 'start', color: 'text.primary',
+          '&:hover': { bgcolor: 'action.hover' },
+          '&:focus-visible': { outline: '2px solid', outlineColor: 'primary.main', outlineOffset: -2 },
+        }}>
+        <ChevronRightIcon aria-hidden sx={{ fontSize: 16, transform: collapsed ? 'none' : 'rotate(90deg)' }} />
+        <FolderIcon aria-hidden sx={{ color: 'text.secondary', fontSize: 18, display: { xs: 'none', sm: 'block' } }} />
+        <Stack component="span" direction={{ xs: 'column', sm: 'row' }}
+          sx={{ minWidth: 0, alignItems: { sm: 'baseline' }, columnGap: 1 }}>
+          <Typography component="span" variant="subtitle2" sx={{ overflowWrap: 'anywhere' }}>
+            {project || 'Unassigned processes'}
+          </Typography>
+          {stackNames && <Typography component="span" variant="caption" color="text.secondary" noWrap
+            title={stacks.join(', ')}>{stackNames}</Typography>}
+        </Stack>
+        <Stack component="span" direction={{ xs: 'column', sm: 'row' }} sx={{ ml: 'auto', columnGap: 1.5,
+          alignItems: 'flex-end', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>
+          {summary.issues > 0 && <Typography component="span" variant="caption" sx={{ fontWeight: 600,
+            color: theme => theme.palette.mode === 'dark' ? theme.palette.warning.light : theme.palette.warning.dark }}>
+            {summary.issues} {summary.issues === 1 ? 'issue' : 'issues'}
+          </Typography>}
+          <Typography component="span" variant="caption" color="text.secondary">
+            {summary.online}/{summary.members.length} online
+          </Typography>
+        </Stack>
+      </ButtonBase>
+      {project && can('OmnitronDaemon.status') && can('OmnitronProject.listStacks') &&
+        <Link component={RouterLink} to={workspaceHref({ project, stack: null })}
+          aria-label={'Open project ' + project} variant="body2" underline="hover"
+          sx={{ display: 'inline-flex', minHeight: 44, alignItems: 'center', px: { xs: 1, sm: 2 } }}>
+          Open
+        </Link>}
+    </Stack>
   );
 }
 
-function rank(app: ShownApp, order: ApplicationOrder) {
-  if (order === 'attention') return Number(attention(app));
+function rank(app: ShownApp, order: ApplicationOrder, issue: boolean) {
+  if (order === 'attention') return Number(issue);
   if (order === 'name') return 0;
   if (order === 'restarts') {
     const value = restarts(app);
@@ -114,39 +135,72 @@ export function ApplicationInventory({ apps, project, stack, deployments = false
   const [onlyAttention, setOnlyAttention] = useState(previous?.onlyAttention ?? false);
   const [order, setOrder] = useState<ApplicationOrder>(previous?.order ?? 'attention');
   const [byProject, setByProject] = useState(previous?.grouped ?? true);
-  const [collapsed, setCollapsed] = useState<readonly string[]>(previous?.collapsed ?? []);
+  // Searching temporarily reveals matches without losing the reader's choices.
+  const [folds, setFolds] = useState<ReadonlyMap<string, boolean>>(() => previous?.folds ?? new Map());
+  const [filteredFolds, setFilteredFolds] = useState<ReadonlyMap<string, boolean>>(() => previous?.filteredFolds ?? new Map());
   const canGroup = !project && !deployments && apps.some(app => !!app.workspace);
   const grouped = canGroup && byProject;
   const anchor = useRef<HTMLAnchorElement>(null);
   const search = useRef<HTMLInputElement>(null);
 
   const filter = query.trim().toLowerCase();
-  const { rows, issues, matching, groups } = useMemo(() => {
+  const filtering = !!filter || onlyAttention;
+  const choices = filtering ? filteredFolds : folds;
+  const setChoices = filtering ? setFilteredFolds : setFolds;
+  const { visible, issues, matching, groups, anyIssues, showHealth } = useMemo(() => {
     const terms = filter.split(/\s+/);
-    const matchesFilter = apps.filter(app => (!status || app.status === status) && (!filter || matches(app, terms)));
-    const incidents = matchesFilter.filter(attention);
-    const visible = onlyAttention ? incidents : matchesFilter;
-    // Keep command targets stationary during polling. Overview prioritizes incidents.
-    if (!deployments) visible.sort((a, b) =>
-      rank(b, order) - rank(a, order) || a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
-    // Group before pagination. The highest-ranked member determines the
-    // position of its project; each group's rows keep their original rank.
-    const groups = new Map<string, ProjectSummary & { members: ShownApp[] }>();
-    if (grouped) for (const app of visible) {
+    const visible: { app: ShownApp; score: number; issue: boolean }[] = [];
+    let issues = 0, matching = 0, anyIssues = false, showHealth = !!project || deployments;
+    for (const app of apps) {
+      const issue = attention(app);
+      anyIssues ||= issue;
+      showHealth ||= !!app.health;
+      if ((status && app.status !== status) || (filter && !matches(app, terms))) continue;
+      matching++;
+      if (issue) issues++;
+      if (issue || !onlyAttention) visible.push({ app, issue, score: deployments ? 0 : rank(app, order, issue) });
+    }
+    // Keep command targets stationary. Compute scores once per application,
+    // preserving each project's position by its highest-ranked match.
+    if (!deployments) visible.sort((a, b) => b.score - a.score ||
+      a.app.name.localeCompare(b.app.name) || a.app.key.localeCompare(b.app.key));
+    const groups = new Map<string, ProjectSummary>();
+    if (grouped) for (const { app, issue } of visible) {
       const key = projectKey(app);
       let group = groups.get(key);
       if (!group) {
-        group = { total: 0, online: 0, issues: 0, members: [] };
+        group = { members: [], stacks: new Set(), online: 0, issues: 0 };
         groups.set(key, group);
       }
       group.members.push(app);
-      group.total++;
+      if (app.workspace) group.stacks.add(app.workspace.stack);
       if (app.status === 'online') group.online++;
-      if (attention(app)) group.issues++;
+      if (issue) group.issues++;
     }
-    return { rows: grouped ? Array.from(groups.values()).flatMap(group => group.members) : visible,
-      issues: incidents, matching: matchesFilter, groups };
-  }, [apps, status, filter, onlyAttention, deployments, order, grouped]);
+    return { visible, issues, matching, groups, anyIssues, showHealth };
+  }, [apps, status, filter, onlyAttention, deployments, order, grouped, project]);
+
+  // A collapsed project occupies a single page slot. Prism uses that member
+  // for the row-group header and renders none of the hidden applications.
+  const { rows, collapsed } = useMemo(() => {
+    const collapsed = new Set<string>();
+    if (!grouped) return { rows: visible.map(item => item.app), collapsed };
+    // Show a project overview once the individual rows would fill the viewport.
+    const autoFold = !filtering && visible.length >= 12 && groups.size > 1;
+    const rows: ShownApp[] = [];
+    for (const [key, group] of groups) {
+      const healthy = group.online === group.members.length && group.issues === 0 &&
+        !group.members.some(app => app.watch?.state === 'pending');
+      if (choices.get(key) ?? (autoFold && !!key && healthy)) {
+        collapsed.add(key);
+        rows.push(group.members[0]!);
+      } else {
+        for (const app of group.members) rows.push(app);
+      }
+    }
+    return { rows, collapsed };
+  }, [visible, grouped, groups, filtering, choices]);
+
   // A fresh observation may have reordered or removed the row. Return to
   // the handle, never to a former index occupied by a different deployment.
   const [offset, setOffset] = useState(() => {
@@ -168,7 +222,7 @@ export function ApplicationInventory({ apps, project, stack, deployments = false
   }, [previous]);
   const start = Math.min(offset, Math.max(0, Math.floor((rows.length - 1) / pageSize) * pageSize));
   if (start !== offset) setOffset(start);
-  const changeSearch = (value: string) => { setMissing(false); setQuery(value); setOffset(0); setCollapsed([]); };
+  const changeSearch = (value: string) => { setMissing(false); setQuery(value); setOffset(0); setFilteredFolds(new Map()); };
   const clear = () => { changeSearch(''); setStatus(''); setOnlyAttention(false); search.current?.focus(); };
   const destination = (app: ShownApp) => applicationDestination(app.name, app.key,
     project && app.stack ? { project, stack: app.stack } : app.workspace, app.remote, can);
@@ -187,7 +241,9 @@ export function ApplicationInventory({ apps, project, stack, deployments = false
       if (window.location.href === source) onInterrupted();
     }, { once: true, signal: transition.current.signal });
     remember({ entry: location.key, project, origin, deployments, target, row: rowId(app),
-      handle: app.key, remote: app.remote, query, status, onlyAttention, order, offset: start, grouped: byProject, collapsed });
+      handle: app.key, remote: app.remote, query, status, onlyAttention, order, offset: start, grouped: byProject,
+      // An issue might clear while away. Keep the visited row visible on Back.
+      folds: grouped && !filtering ? new Map(folds).set(projectKey(app), false) : folds, filteredFolds });
   };
   const open = (app: ShownApp) => {
     const target = destination(app);
@@ -195,7 +251,8 @@ export function ApplicationInventory({ apps, project, stack, deployments = false
     bookmark(app, target.href);
     void navigate(target.href, { state: app.remote ? undefined : state });
   };
-  const onlyTarget = filter && rows.length === 1 && destination(rows[0]!) ? rows[0] : null;
+  const single = filter && visible.length === 1 ? visible[0]!.app : null;
+  const onlyTarget = single && !collapsed.has(projectKey(single)) && destination(single) ? single : null;
   const scopeCell = (app: ShownApp) => {
     if (!project || !app.stack || stack) return null;
     if (app.remote) return `${app.stack} · ${app.stackType}`;
@@ -242,13 +299,13 @@ export function ApplicationInventory({ apps, project, stack, deployments = false
     },
   }];
   if (deployments && !compact && !stack) columns.push({ id: 'stack', label: 'Stack', render: scopeCell });
-  const showHealth = !!project || deployments || apps.some(app => !!app.health);
   columns.push({
     id: 'status', label: showHealth ? 'Process / health' : 'Process',
     render: app => <Stack direction={compact || deployments ? 'column' : 'row'} useFlexGap
       spacing={0.5} sx={{ alignItems: 'flex-start', flexWrap: 'wrap' }}>
       <Chip size="small" variant="outlined" label={app.status} color={statusColor(app.status)} />
       {showHealth && <ApplicationHealthStatus status={app.health} />}
+      <ApplicationWatch app={app} />
       {compact && !deployments && <RuntimeNote app={app} />}
       {compact && deployments && <Note>{identity(app)}</Note>}
       {compact && actions?.(app)}
@@ -315,18 +372,21 @@ export function ApplicationInventory({ apps, project, stack, deployments = false
         {[...new Set([...apps.map(app => app.status), status])].filter(Boolean).sort().map(value =>
           <option key={value} value={value}>{value}</option>)}
       </Select>}
-      {(onlyAttention || apps.some(attention)) && <Button size="small"
+      {(onlyAttention || anyIssues) && <Button size="small"
         variant={onlyAttention ? 'contained' : 'outlined'} aria-pressed={onlyAttention}
-        color={issues.length ? 'warning' : 'primary'} sx={{ minHeight: 40 }}
-        onClick={() => { setMissing(false); setOnlyAttention(value => !value); setOffset(0); setCollapsed([]); }}>
-        Needs attention ({issues.length})
+        color={issues ? 'warning' : 'primary'} sx={{ minHeight: 40 }}
+        onClick={() => { setMissing(false); setOnlyAttention(value => !value); setOffset(0); setFilteredFolds(new Map()); }}>
+        Needs attention ({issues})
       </Button>}
       {grouped && groups.size > 1 && <Button size="small" sx={{ ml: 'auto', minHeight: 40 }}
-        onClick={() => setCollapsed(collapsed.length ? [] : Array.from(groups.keys()))}>
-        {collapsed.length ? 'Expand all' : 'Collapse all'}
+        onClick={() => {
+          setChoices(new Map(Array.from(groups.keys(), key => [key, !collapsed.size] as const)));
+          setOffset(0);
+        }}>
+        {collapsed.size ? 'Expand all' : 'Collapse all'}
       </Button>}
       {(deployments || filter || onlyAttention) && <Typography variant="caption" color="text.secondary" role="status">
-        Showing {rows.length} of {apps.length} applications
+        Showing {visible.length} of {apps.length} applications
         {onlyTarget && <span>{onlyTarget.remote ? ' · Enter opens stack' : ' · Enter opens application'}</span>}
       </Typography>}
     </Stack>
@@ -338,19 +398,26 @@ export function ApplicationInventory({ apps, project, stack, deployments = false
       rowGroup={grouped ? {
         key: projectKey,
         label: groupLabel,
-        collapsed: app => collapsed.includes(projectKey(app)),
+        collapsed: app => collapsed.has(projectKey(app)),
         header: app => {
           const key = projectKey(app);
-          const closed = collapsed.includes(key);
+          const closed = collapsed.has(key);
           return <ProjectHeading app={app} summary={groups.get(key)!} collapsed={closed}
-            onToggle={() => setCollapsed(closed ? collapsed.filter(value => value !== key) : [...collapsed, key])} />;
+            onToggle={() => {
+              setChoices(new Map(choices).set(key, !closed));
+              // A group may have begun on a previous page. Keep its header
+              // in view when those pages disappear.
+              if (!closed && start > 0) {
+                setOffset(Math.floor(rows.findIndex(row => projectKey(row) === key) / pageSize) * pageSize);
+              }
+            }} />;
         },
       } : undefined}
       columns={columns} dense data={rows.slice(start, start + pageSize)}
       isRowClickable={app => !!destination(app)}
       onRowClick={open}
       emptyContent={<Stack spacing={1} sx={{ alignItems: 'center' }}>
-        <Typography variant="body2">{matching.length ? 'No matching applications need attention.' : 'No applications match this filter.'}</Typography>
+        <Typography variant="body2">{matching ? 'No matching applications need attention.' : 'No applications match this filter.'}</Typography>
         <Button size="small" onClick={clear}>Clear filters</Button>
       </Stack>}
       sx={{
@@ -366,7 +433,8 @@ export function ApplicationInventory({ apps, project, stack, deployments = false
       first={start ? () => setOffset(0) : null}
       previous={start ? () => setOffset(start - pageSize) : null}
       next={start + pageSize < rows.length ? () => setOffset(start + pageSize) : null}
-      status={rows.length > pageSize ? `${start + 1}–${Math.min(start + pageSize, rows.length)} / ${rows.length}` : undefined}
+      status={rows.length > pageSize && collapsed.size ? `Page ${1 + start / pageSize} / ${Math.ceil(rows.length / pageSize)}`
+        : rows.length > pageSize ? `${start + 1}–${Math.min(start + pageSize, rows.length)} / ${rows.length}` : undefined}
     />
   </Stack>;
 }

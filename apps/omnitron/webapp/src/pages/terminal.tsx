@@ -52,10 +52,14 @@ type PaneLayout = 'hidden' | 'single' | 'primary' | 'secondary';
 export default function TerminalPage({ visible = true }: { visible?: boolean }) {
   const user = useAuthStore((s) => s.user);
   const secure = secureTerminalOrigin(window.location);
-  const [params] = useSearchParams();
+  const [params, setParams] = useSearchParams();
   const [available, setAvailable] = useState<RemoteNode[]>([]);
   const [policy, setPolicy] = useState<TerminalPolicy | null>(null);
-  const [nodeId, setNodeId] = useState(params.get('node') ?? '');
+  // Never substitute another host for a broken bookmark, even for one render
+  // when navigating back to an already mounted SSH workspace.
+  const requested = params.getAll('node');
+  const nodeId = !requested.length ? available[0]?.id ?? ''
+    : requested.length === 1 ? available.find(node => node.id === requested[0])?.id ?? '' : '';
   const [sessions, setSessions] = useState<TerminalSession[]>([]);
   const [active, setActive] = useState('');
   const [splitPeer, setSplitPeer] = useState<string>();
@@ -85,10 +89,8 @@ export default function TerminalPage({ visible = true }: { visible?: boolean }) 
     try {
       const [list, caps] = await Promise.all([nodes.listNodes(), terminal.capabilities()]);
       if (!mounted.current || run !== generation.current) return;
-      const remote = list.filter((n) => !n.isLocal);
-      setAvailable(remote);
+      setAvailable(list.filter((n) => !n.isLocal));
       setPolicy(caps);
-      setNodeId((id) => (remote.some((n) => n.id === id) ? id : (remote[0]?.id ?? '')));
     } catch (reason) {
       if (mounted.current && run === generation.current) setError(message(reason));
     } finally {
@@ -118,10 +120,6 @@ export default function TerminalPage({ visible = true }: { visible?: boolean }) 
     };
   }, [user?.id, user?.role, secure, loadWorkspace]);
 
-  useEffect(() => {
-    const id = params.get('node');
-    if (id && available.some((n) => n.id === id)) setNodeId(id);
-  }, [params, available]);
   useEffect(() => {
     const warn = (e: BeforeUnloadEvent) => {
       if (sessionsRef.current.some((s) => s.state !== 'closed') || acting.current) {
@@ -284,6 +282,9 @@ export default function TerminalPage({ visible = true }: { visible?: boolean }) 
         <Button onClick={() => void loadWorkspace(generation.current)}>Retry loading SSH workspace</Button>
       )}
       {policy && !policy.enabled && <Alert severity="info">SSH terminals are disabled by this daemon’s policy.</Alert>}
+      {policy?.enabled && requested.length > 0 && !nodeId && (
+        <Alert severity="warning">This link does not identify a single available host. Select an available SSH node.</Alert>
+      )}
       <Card variant="outlined" sx={{ p: 0.75, flexShrink: 0, borderRadius: 1, boxShadow: 'none', overflow: 'visible' }}>
         <Stack direction="row" spacing={0.75} sx={{ alignItems: 'center', minWidth: 0 }}>
           <TextField
@@ -291,7 +292,11 @@ export default function TerminalPage({ visible = true }: { visible?: boolean }) 
             label="SSH node"
             value={nodeId}
             disabled={busy || preparing}
-            onChange={(e) => setNodeId(e.target.value)}
+            onChange={(event) => {
+              const next = new URLSearchParams(params);
+              next.set('node', event.target.value);
+              setParams(next, { replace: true });
+            }}
             size="small"
             sx={{
               flex: 1,

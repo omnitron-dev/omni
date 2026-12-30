@@ -38,6 +38,43 @@ it('withdraws a verified report, including expanded details, even if a refresh n
   expect(screen.getByRole('button', { name: 'Needs attention (1)' })).toBeTruthy();
 });
 
+it('expires each owner reading separately with one timer even when the envelope is new', () => {
+  vi.useFakeTimers();
+  const now = Date.now();
+  const report = health(app.generation, now);
+  const sample = report.apps[name]!;
+  const times = [now - 45_000, now - 29_000, now - 15_000, now + 60_000, undefined];
+  const apps = times.map((observedAt, index) => {
+    const key = 'worker-' + index;
+    report.apps[key] = { ...sample, ...(observedAt !== undefined && { observedAt }) };
+    return { ...app, name: key };
+  });
+  const inventory = { ...status, apps };
+  const { unmount, rerender } = render(view(health(app.generation, now - 45_000), 'worker', inventory));
+  const baseline = vi.getTimerCount();
+  rerender(view(report, 'worker', inventory));
+  const checks = (index: number) => screen.queryByRole('button', { name: 'Checks for worker-' + index });
+  expect(checks(0)).toBeNull();
+  expect(checks(1)).toBeTruthy();
+  expect(checks(2)).toBeTruthy();
+  expect(checks(3)).toBeNull();
+  expect(checks(4)).toBeTruthy();
+  expect(vi.getTimerCount()).toBe(baseline + 1);
+  fireEvent.click(checks(1)!);
+  expect(screen.getByText('bound to launch')).toBeTruthy();
+  act(() => vi.advanceTimersByTime(1_000));
+  expect(screen.queryByText('bound to launch')).toBeNull();
+  expect(checks(1)).toBeNull();
+  expect(checks(2)).toBeTruthy();
+  expect(vi.getTimerCount()).toBe(1);
+  act(() => vi.advanceTimersByTime(14_000));
+  expect(checks(2)).toBeNull();
+  expect(checks(4)).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Needs attention (4)' })).toBeTruthy();
+  unmount();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
 it('never accepts a different node, launch, missing generation or a clock far in the future', () => {
   const { rerender } = render(view(health(app.generation), 'other'));
   expect(screen.getByText('Health: unverified')).toBeTruthy();

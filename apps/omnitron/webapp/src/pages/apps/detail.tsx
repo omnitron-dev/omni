@@ -11,6 +11,7 @@ import { RefreshIcon } from 'src/assets/icons';
 import { Can, useAccess } from 'src/auth/access';
 import { useApplicationTrail } from 'src/components/application-trail';
 import { AppHealth } from 'src/components/app-health';
+import { WatchDetails } from 'src/components/application-watch';
 import { Breadcrumbs } from 'src/components/page-breadcrumbs';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { daemon } from 'src/netron/client';
@@ -240,6 +241,7 @@ function AppDetail({ name, project, stack }: { name: string; project: string | n
           sx={{ '& .MuiTab-root': { minWidth: 0, px: { xs: 1.25, sm: 2 } } }}>
           <TabPanel value="overview" label="Overview">
             {tab === 'overview' && <Stack spacing={2}>
+              <WatchDetails key={app.name} app={app} />
               {!isStopped && <Can permission="OmnitronDaemon.getHealth">
                 <AppHealth key={launch} appName={app.name} generation={app.generation} refreshToken={healthRefresh}
                   onLogs={openLogs} />

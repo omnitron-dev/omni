@@ -95,6 +95,34 @@ test('a phone dashboard can move a panel through the whole draft, undo removal a
   await expect(search).toBeFocused();
 });
 
+test('a short discard decision fits the phone and restores the draft when cancelled', async ({ page, context, url }) => {
+  const boards = layout();
+  await setup(context, boards);
+  await page.setViewportSize({ width: 320, height: 580 });
+  await page.goto(url + path);
+  await page.getByRole('button', { name: 'Edit layout' }).click();
+  await page.getByRole('button', { name: 'Edit Worker 1, position 1' }).click();
+  const title = page.getByRole('textbox', { name: 'Panel title' });
+  await title.fill('Keep this draft');
+  await title.press('Escape');
+  const sheet = page.getByRole('dialog', { name: 'Discard panel edits?' });
+  await expect(sheet).toBeVisible();
+  await expect.poll(() => sheet.evaluate(node => {
+    const { top, bottom, width } = node.getBoundingClientRect();
+    return top > innerHeight / 2 && Math.abs(bottom - innerHeight) < 1 && width <= innerWidth;
+  })).toBe(true);
+  await page.setViewportSize({ width: 320, height: 210 });
+  const body = sheet.locator('.MuiDialogContent-root');
+  await expect.poll(() => body.evaluate(node => node.scrollHeight > node.clientHeight)).toBe(true);
+  await expect(sheet.getByRole('button', { name: 'Discard' })).toBeInViewport({ ratio: 1 });
+  await expect(sheet.getByRole('button', { name: 'Cancel' })).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press('Escape');
+  await expect(sheet).toHaveCount(0);
+  await expect(title).toBeFocused();
+  await expect(title).toHaveValue('Keep this draft');
+  expect(await read(page)).toEqual(boards);
+});
+
 test('dashboard changes in another tab preserve the open draft and block a stale save', async ({ page, context, url }) => {
   const boards = layout();
   await setup(context, boards);

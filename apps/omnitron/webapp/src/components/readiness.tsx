@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useReducer } from 'react';
 import { Box, Chip, Typography } from '@omnitron-dev/prism/ui';
 import type { AggregatedHealthDto } from '@omnitron-dev/omnitron/dto/services';
 
@@ -9,23 +9,31 @@ export function readinessForLaunch(report: AggregatedHealthDto | null, name: str
   if (!report || !Object.hasOwn(report.apps, name)) return null;
   const app = report.apps[name];
   if (!app || app.generation !== generation || (generation !== undefined && !generation.trim())) return null;
-  return app;
+  // An owner may be returning a cached measurement in a new envelope.
+  // Only older owners omit the time of the individual measurement.
+  return { ...app, timestamp: app.observedAt === undefined ? report.timestamp : app.observedAt };
 }
 
-/** Expire the displayed report even while a subsequent RPC is pending.
- * One timer per aggregate, independent of the number of applications. */
-export function useReportFreshness(at?: number) {
-  const [expired, setExpired] = useState<number>();
+export function isReportFresh(at: number | undefined, now: number) {
+  return at !== undefined && Number.isFinite(at) && now - at < MAX_AGE_MS && at <= now + 5_000;
+}
+
+/** Re-render once at the earliest expiry, then the next. No polling or per-row timers. */
+export function useReportExpiry(oldest?: number) {
+  const [tick, refresh] = useReducer(n => n + 1, 0);
+  // Re-arm if the wall clock moved back before the timer fired.
   useEffect(() => {
-    if (at === undefined || !Number.isFinite(at)) return undefined;
-    const remaining = at + MAX_AGE_MS - Date.now();
-    if (remaining <= 0 || remaining > MAX_AGE_MS + 5_000) return undefined;
-    const timer = setTimeout(() => setExpired(at), remaining);
+    if (oldest === undefined) return;
+    const remaining = Math.max(0, Math.ceil(oldest + MAX_AGE_MS - Date.now()));
+    const timer = setTimeout(refresh, remaining);
     return () => clearTimeout(timer);
-  }, [at]);
-  const now = Date.now();
-  return at !== undefined && expired !== at && Number.isFinite(at) &&
-    now - at < MAX_AGE_MS && at <= now + 5_000;
+  }, [oldest, tick]);
+}
+
+export function useReportFreshness(at?: number) {
+  const fresh = isReportFresh(at, Date.now());
+  useReportExpiry(fresh ? at : undefined);
+  return fresh;
 }
 
 export function orderedChecks(items: Readiness['checks']) {

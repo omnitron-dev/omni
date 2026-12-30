@@ -1,5 +1,43 @@
 import { test, expect, stubInventory } from './fixtures.mjs';
 
+test('Settings preserves the draft and focus on resize and clears passwords on navigation', async ({ page, url }) => {
+  const reads = [];
+  await stubInventory(page, {
+    'OmnitronAuth.changePassword': () => reads.push('change'),
+    'OmnitronAuth.getActiveSessions': () => reads.push('sessions'),
+    'OmnitronBackend.status': () => reads.push('runtime'),
+  });
+  await page.setViewportSize({ width: 320, height: 720 });
+  await page.goto(url + '/settings?tab=notifications');
+  const picker = page.getByRole('combobox', { name: 'Settings' });
+  await expect(picker).toHaveValue('notifications');
+  await picker.selectOption('security');
+  await expect(page).toHaveURL(url + '/settings?tab=security');
+  const draft = page.getByLabel('Current Password', { exact: true });
+  await draft.fill('unsaved');
+  const panel = await page.getByRole('region', { name: 'Security' }).getAttribute('id');
+  expect(panel).toBeTruthy();
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await expect(page.getByRole('tab', { name: 'Security', selected: true })).toBeVisible();
+  await expect(page.getByRole('tabpanel', { name: 'Security' })).toHaveAttribute('id', panel);
+  await expect(draft).toBeFocused();
+  await expect(draft).toHaveValue('unsaved');
+  await page.setViewportSize({ width: 320, height: 720 });
+  await expect(picker).toHaveValue('security');
+  await expect(page.getByRole('region', { name: 'Security' })).toHaveAttribute('id', panel);
+  await expect(draft).toBeFocused();
+  await expect(draft).toHaveValue('unsaved');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.goBack();
+  await expect(picker).toHaveValue('notifications');
+  await expect(draft).toHaveCount(0);
+  await page.goForward();
+  await expect(picker).toHaveValue('security');
+  await expect(draft).toBeVisible();
+  await expect(draft).toHaveValue('');
+  expect(reads).toEqual([]);
+});
+
 test('Settings keeps tab history and reads only the visible section', async ({ page, url }) => {
   const reads = [];
   await stubInventory(page, {

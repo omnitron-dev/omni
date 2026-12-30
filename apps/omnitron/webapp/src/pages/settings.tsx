@@ -1,6 +1,6 @@
 import { Breadcrumbs } from 'src/components/page-breadcrumbs';
 import { BackendRuntimeCard } from 'src/components/backend-runtime';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import Card from '@mui/material/Card';
 import CardContent from '@mui/material/CardContent';
 import CardHeader from '@mui/material/CardHeader';
@@ -112,7 +112,7 @@ function GeneralSection({ user }: { user: ConsoleUser }) {
 // Security Tab
 // =============================================================================
 
-function SecuritySection() {
+function SecuritySection({ active }: { active: boolean }) {
   const [oldPassword, setOldPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -121,6 +121,17 @@ function SecuritySection() {
   const [submitting, setSubmitting] = useState(false);
   const [success, setSuccess] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Keep a pending request and its result, never the hidden password draft.
+  useEffect(() => {
+    if (active) return;
+    setOldPassword('');
+    setNewPassword('');
+    setConfirmPassword('');
+    setShowOld(false);
+    setShowNew(false);
+  }, [active]);
+  if (!active) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -394,12 +405,12 @@ export default function SettingsPage() {
   return (
     <Stack spacing={2}>
       <Breadcrumbs heading="Settings" />
-      <Tabs key={user.id} value={tab} onChange={setTab} keepMounted aria-label="Settings" variant="scrollable" scrollButtons="auto">
+      <Tabs key={user.id} value={tab} onChange={setTab} keepMounted compactBelow="sm" aria-label="Settings" variant="scrollable" scrollButtons="auto">
         <TabPanel value="general" label="General">
           {tab === 'general' && <GeneralSection user={user} />}
         </TabPanel>
         {canChangePassword && <TabPanel value="security" label="Security">
-          <SecuritySection />
+          <SecuritySection active={tab === 'security'} />
         </TabPanel>}
         {canReadSessions && <TabPanel value="sessions" label="Sessions">
           <SessionsSection active={tab === 'sessions'} />

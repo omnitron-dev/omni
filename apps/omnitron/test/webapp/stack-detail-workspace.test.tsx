@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import type { ReactNode } from 'react';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -41,6 +41,46 @@ beforeEach(() => {
   rpc.history.mockResolvedValue({ known: true, deployments: [] });
 });
 afterEach(() => { cleanup(); vi.resetAllMocks(); });
+
+it('keeps diagnosis and configuration readable but withholds commands on retained inventory', () => {
+  openStack(stackFixture('dev', { status: 'stopped' }), ['OmnitronProject.startStack', 'OmnitronProject.deleteStack',
+    'OmnitronProject.diagnoseStack'], 'Inventory unavailable');
+  select('Configuration & actions');
+  expect(screen.getByText('Start configuration')).toBeVisible();
+  expect(screen.getByRole('button', { name: 'Check start prerequisites' })).toBeEnabled();
+  expect(screen.queryByRole('button', { name: /^(Start|Deploy release…|Delete stack…)$/ })).not.toBeInTheDocument();
+});
+
+it('refuses a previously reviewed stop if a read fails before the confirmation rerenders', async () => {
+  rpc.invoke.mockResolvedValue({ digest: 'b'.repeat(64), targets: [] });
+  openStack(stackFixture('dev', { status: 'running' }), ['OmnitronProject.reviewStackStop', 'OmnitronProject.stopStack']);
+  select('Configuration & actions');
+  fireEvent.click(screen.getByRole('button', { name: 'Review stop…' }));
+  const confirm = screen.getByRole('button', { name: 'Stop stack' });
+  await waitFor(() => expect(confirm).toBeEnabled());
+  act(() => {
+    useProjectStore.setState({ stackReadErrors: { sample: 'Controller disconnected' } });
+    fireEvent.click(confirm);
+  });
+  expect(rpc.stop).not.toHaveBeenCalled();
+  expect(confirm).toBeDisabled();
+});
+
+it('does not redirect an open working-tree confirmation to a replacement with the same name', () => {
+  const stack = stackFixture('dev', { status: 'stopped', selectedRelease: { id: 'build', manifestSha256: 'a'.repeat(64) } });
+  openStack(stack, ['OmnitronProject.startStack']);
+  select('Configuration & actions');
+  fireEvent.click(screen.getByRole('button', { name: 'Use working tree…' }));
+  const confirm = screen.getByRole('button', { name: 'Start from working tree' });
+  act(() => useProjectStore.setState({ stacksByProject: { sample: [{ ...stack, uptime: 50 }] } }));
+  expect(confirm).toBeEnabled();
+  act(() => {
+    useProjectStore.setState({ stacksByProject: { sample: [{ ...stack, runtimeScope: { project: 'other', stack: 'dev' } }] } });
+    fireEvent.click(confirm);
+  });
+  expect(rpc.start).not.toHaveBeenCalled();
+  expect(confirm).toBeDisabled();
+});
 
 it('shows the two health observations, links the local process by handle, and reads retained history on demand', async () => {
   const app = stackAppFixture('payments', { handleKey: 'retained/local/payments', status: 'online', health: 'degraded', pid: 86, restarts: 2 });

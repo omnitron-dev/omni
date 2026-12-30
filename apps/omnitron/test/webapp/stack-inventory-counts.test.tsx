@@ -143,6 +143,18 @@ it('uses a permitted destination when switching stacks from an app without list 
   expect(rpc.summary).not.toHaveBeenCalled();
 });
 
+it('drops deployment activity from the previous stack and restores the bookmark with Back', async () => {
+  rpc.stacks.mockResolvedValue([stack('dev', false), stack('test', true)]);
+  const origin = '/projects/sample/deployments?stack=dev&activity=build%2Fabc&view=history';
+  render(<MemoryRouter initialEntries={[origin]}><Location /><StackSelector /><StatusBar /></MemoryRouter>);
+  await waitFor(() => expect(screen.getByLabelText(/applications 0\/6/)).toBeTruthy());
+  fireEvent.keyDown(screen.getByRole('combobox', { name: 'Stack filter' }), { key: 'ArrowDown' });
+  fireEvent.click(await screen.findByRole('option', { name: /test.*running/ }));
+  expect(screen.getByLabelText('Current location').textContent).toBe('/projects/sample/deployments?view=history&stack=test');
+  await act(async () => { await navigate(-1); });
+  expect(screen.getByLabelText('Current location').textContent).toBe(origin);
+});
+
 it('removes the filter tooltip before a pointer can select All stacks', async () => {
   rpc.stacks.mockResolvedValue([stack('dev', false), stack('test', true)]);
   mount(true);

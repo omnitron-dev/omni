@@ -20,7 +20,8 @@ interface ApplicationVisit {
   order: ApplicationOrder;
   status: string;
   grouped?: boolean;
-  collapsed?: readonly string[];
+  folds?: ReadonlyMap<string, boolean>;
+  filteredFolds?: ReadonlyMap<string, boolean>;
 }
 
 interface ApplicationTrail {

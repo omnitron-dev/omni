@@ -64,6 +64,8 @@ export interface ShownApp {
   remote: boolean;
   stackType?: IProjectAppStatus['stackType'];
   workspace?: ProcessInfoDto['workspace'];
+  generation?: string;
+  watch?: ProcessInfoDto['watch'];
   status: IProjectAppStatus['status'];
   health?: IProjectAppStatus['health'];
   instances?: number;
@@ -94,6 +96,7 @@ export function shownApps(
   processes: ProcessInfoDto[],
 ): ShownApp[] | null {
   const facts = (app: IProjectAppStatus | ProcessInfoDto) => ({
+    ...(app.generation && { generation: app.generation, ...(app.watch && { watch: app.watch }) }),
     status: app.status,
     pid: app.pid,
     uptime: app.uptime,

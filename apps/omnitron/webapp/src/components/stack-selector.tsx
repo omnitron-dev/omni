@@ -30,7 +30,8 @@ export function StackSelector() {
     const path = pagePath;
     const params = new URLSearchParams(location.search);
     params.delete('stack');
-    // A log handle may belong only to the stack being left.
+    // Leave stack-specific identifiers on the previous history entry.
+    if (path === '/deployments') params.delete('activity');
     if (path === '/logs') { params.delete('app'); params.delete('node'); }
     if (path === '/studio') { params.delete('team'); params.delete('before'); params.delete('tab'); }
     if (path === '/flows') { for (const key of ['flow', 'team', 'proposal', 'new', 'before']) params.delete(key); }

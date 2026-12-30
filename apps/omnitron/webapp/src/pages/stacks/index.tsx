@@ -53,9 +53,6 @@ function StackInventory({ project, activeStack }: { project: string; activeStack
   const known = useProjectStore(s => Boolean(s.stacksByProject[project]));
   const pendingOps = useProjectStore(s => s.pendingOps);
   const fetchStacks = useProjectStore(s => s.fetchStacks);
-  const resumeInstalled = useProjectStore(s => s.resumeInstalledStack);
-  const startStack = useProjectStore(s => s.startStack);
-  const stopStack = useProjectStore(s => s.stopStack);
   const [createOpen, setCreateOpen] = useState(false);
   const [dialog, setDialog] = useState<StackDialog | null>(null);
   const [query, setQuery] = useState('');
@@ -79,8 +76,6 @@ function StackInventory({ project, activeStack }: { project: string; activeStack
       {items.map(({ stack, reading }) => (
         <StackCard key={stack.name} stack={stack} reading={reading} project={project}
           stale={!!readError} pending={pendingOps[`${project}/${stack.name}`] ?? null}
-          onStart={() => void startStack(project, stack.name)}
-          onResume={() => void resumeInstalled(project, stack.name)}
           onOpen={kind => setDialog({ kind, target: stack })} />
       ))}
     </Box>
@@ -154,24 +149,19 @@ function StackInventory({ project, activeStack }: { project: string; activeStack
     {dialog?.kind === 'deploy' && can('OmnitronProject.startStack') &&
       <DeployReleaseDialog open project={project} stack={dialog.target.name} release={null} onClose={close} />}
     {dialog?.kind === 'stop' && can('OmnitronProject.reviewStackStop') &&
-      <StackStopDialog project={project} stack={dialog.target.name} onClose={close} onConfirm={(digest, keepInfrastructure) => {
-        close();
-        void stopStack(project, dialog.target.name, digest, keepInfrastructure);
-      }} />}
+      <StackStopDialog project={project} target={dialog.target} onClose={close} />}
     {dialog?.kind === 'diagnose' && can('OmnitronProject.diagnoseStack') &&
       <StackDiagnosisDialog project={project} stack={dialog.target.name} onClose={close} />}
     {dialog?.kind === 'delete' && <DeleteStackDialog project={project} target={dialog.target} onClose={close} />}
   </PageContent>;
 }
 
-function StackCard({ stack, project, reading, pending, stale, onStart, onResume, onOpen }: {
+function StackCard({ stack, project, reading, pending, stale, onOpen }: {
   stack: IStackInfo;
   project: string;
   reading: ReturnType<typeof inventoryReading>;
   pending: PendingOp | null;
   stale: boolean;
-  onStart: () => void;
-  onResume: () => void;
   onOpen: (kind: StackDialog['kind']) => void;
 }) {
   const title = useId();
@@ -225,8 +215,8 @@ function StackCard({ stack, project, reading, pending, stale, onStart, onResume,
       </CardContent>
     </CardActionArea>
     <CardActions disableSpacing sx={{ px: 1.5, pb: 1, pt: 0, gap: 1, justifyContent: 'flex-end', flexWrap: 'wrap', '&:empty': { display: 'none' } }}>
-      {(!stale || pending) && <StackLifecycleActions stack={stack} pending={pending} onStart={onStart} onResume={onResume}
-        onDeploy={() => onOpen('deploy')} onReviewStop={() => onOpen('stop')} />}
+      <StackLifecycleActions project={project} stack={stack} stale={stale} pending={pending}
+        onDeploy={() => onOpen('deploy')} onReviewStop={() => onOpen('stop')} />
       {actions.length > 0 && <RowActions label={`More actions for ${stack.name}`} actions={actions} />}
     </CardActions>
   </Card>;

@@ -11,6 +11,7 @@ import { previewFixture } from './systemd-preview.fixture.js';
 import { importDelivery, loadDelivery, sha, type DeliveryRequest } from '../../src/services/fleet-delivery-inputs.js';
 import { stageFenceRecipient } from '../../src/services/legacy-stage-fence.js';
 import { loadTransition, readTransitionJournal, runFleetTransition } from '../../src/services/fleet-system-transition.js';
+import { supervisedApply } from '../../src/services/fleet-transition-argv.js';
 import type { FleetTransitionRequest } from '../../src/shared/dto/nodes.js';
 import { runWithAuth } from '../../src/services/auth-context.js';
 import { NodeManagerRpcService } from '../../src/services/node-manager.rpc-service.js';
@@ -535,6 +536,21 @@ it('checks the registration after inspection and refuses an unbound return', asy
   expect(issue).toHaveBeenCalledTimes(2);
 });
 
+it('passes a literal command to systemd 249 and rejects substitutions before dispatch', () => {
+  const input = { operation: 'apply' as const, review: sha('review'), hostReview: sha('plan'), revision: 26,
+    node: '/opt/operator/node', cli: '/opt/operator/cli.js', planFile: '/var/lib/plan.json',
+    account: 'worker', instance: '/var/lib/worker', state: '/var/lib/state' };
+  const command = supervisedApply(input, 90_000);
+  expect(command.slice(command.indexOf('--') + 1)).toEqual([input.node, input.cli, '--json', 'service',
+    'system-transition', 'apply', '--account', input.account, '--instance', input.instance, '--state', input.state,
+    '--revision', '26', '--plan', input.planFile, '--host-review', input.hostReview, '--review', input.review]);
+  for (const value of ['$HOME', '${HOME}', '%n', 'a b', 'a\nb', 'a\\b', '']) {
+    for (const key of ['node', 'cli', 'planFile', 'account', 'instance', 'state', 'hostReview', 'review']) {
+      expect(() => supervisedApply({ ...input, [key]: value }, 90_000)).toThrow('Invalid direct operator');
+    }
+  }
+});
+
 async function directCase(losePreparation = false) {
   const { home, request, send, final, channel, authority, steps } = await setup(true, true);
   await send();
@@ -572,7 +588,8 @@ async function directCase(losePreparation = false) {
         reply({ ...prepared, phase: host.phase, ...host.reply }, host.phase === 'aborted' ? 1 : 0);
     }
     expect(command).toContain("'/usr/bin/systemd-run'");
-    expect(command).toContain("'--expand-environment=no'");
+    expect(command).not.toContain('--expand-environment');
+    expect(command).not.toMatch(/[$%]/);
     expect(command).toContain("'--unit=omnitron-direct-" + prepared.review + ".service'");
     expect(command).not.toMatch(/--pipe|\/bin\/sh|base64/);
     if (host.lost) throw Error('SSH disconnected');

@@ -56,8 +56,11 @@ does not authorize a platform change or changes to its neighbours.
 
 For a platform, enroll the Linux x64 systemd receiver and publish a release
 before the maintenance window. The recipient needs `systemd-run` with
-`--wait`, `--collect`, `--service-type` and `--expand-environment=no`.
-The operator checks support during preparation. The controller and the installed administrative
+`--wait`, `--collect`, `--service-type`, `--pipe`, `--uid` and `--gid`.
+The operator checks support during preparation. Fleet accepts only literal
+arguments and rejects environment and unit substitutions before dispatch.
+This also supports systemd 249. Both the controller and operator need this
+change for a direct transition on that version. The controller and the installed administrative
 receiver must support direct delivery and the controller must expose
 `system-preview`. Candidate C must report `directPairRestartProtocol: 1` in
 its own `backend select --check`. This confirms that the cold boot can

@@ -157,13 +157,12 @@ export async function systemTransitionCommand(operation: string, options: Transi
     catch { throw Error('Malformed Xec host plan'); }
     const binding = parsePairPlan(raw, hostReview);
     const direct = (raw as { schema: number }).schema === 5;
-    // Fail during preparation, before Fleet consumes the selection, on
-    // machines that cannot launch the exact argv without expansion.
+    // Fleet supplies only literal arguments in supervisedApply.
     if (direct && operation === 'prepare') {
       const help = execFileSync('/usr/bin/systemd-run', ['--help'], { timeout: 5000, encoding: 'utf8',
         env: { LANG: 'C', LC_ALL: 'C', PATH: '/usr/sbin:/usr/bin:/sbin:/bin' } });
-      if (!['--wait', '--collect', '--service-type=', '--expand-environment='].every(flag => help.includes(flag)))
-        throw Error('Direct transitions require an independent systemd operator with argument expansion disabled');
+      if (!['--wait', '--collect', '--service-type=', '--pipe', '--uid=', '--gid='].every(flag => help.includes(flag)))
+        throw Error('Direct transitions require systemd-run with supervised services and a dedicated worker account');
     }
     if (operation === 'observe' && !direct) throw Error('Only a direct publication has a durable apply result');
     if (observingPreparation && !direct) throw Error('Only a direct publication has a durable preparation result');

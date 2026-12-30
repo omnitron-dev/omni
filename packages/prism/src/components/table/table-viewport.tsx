@@ -24,7 +24,7 @@ function browseRows(event: KeyboardEvent<HTMLDivElement>): void {
   const target = event.target as HTMLElement;
   if (!isRowActionTarget(target)) return;
   const viewport = event.currentTarget;
-  const rows = Array.from(viewport.querySelectorAll<HTMLElement>('tbody > tr')).filter(
+  const rows = Array.from(viewport.querySelectorAll<HTMLElement>('tbody > tr:not([data-group-header])')).filter(
     (row) => !row.querySelector('[role="progressbar"],.MuiSkeleton-root')
   );
   const row = target.closest('tbody > tr') as HTMLElement | null;

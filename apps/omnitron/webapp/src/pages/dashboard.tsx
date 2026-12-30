@@ -81,23 +81,24 @@ function DashboardReader({
   const selected = useMemo(() => inventory && stacksInScope(inventory, stack), [inventory, stack]);
   const findings = useMemo(() => selected ? stackFindings(selected) : [], [selected]);
   const missingStack = !!stack && selected?.length === 0;
-  const apps = project
+  const apps = useMemo(() => project
     ? selected && !missingStack
       ? shownApps(project, stack, stackApps(selected), [])
       : null
-    : processes.data && shownApps(null, null, null, processes.data);
-  const local = apps?.filter(app => !app.remote && app.status === 'online') ?? [];
+    : processes.data && shownApps(null, null, null, processes.data),
+  [project, stack, selected, missingStack, processes.data]);
+  const local = useMemo(() => apps?.filter(app => !app.remote && app.status === 'online') ?? [], [apps]);
   const sample = usePolledResource(() => metrics.getSnapshot(), {
     intervalMs,
     enabled: readMetrics && local.length > 0,
     resourceKey: JSON.stringify(local.map(app => [app.key, app.pid])),
   });
-  const readings = apps?.map((app) => {
+  const readings = useMemo(() => apps?.map((app) => {
     const value = !app.remote && app.status === 'online' ? sample.data?.apps?.[app.key] : undefined;
     const row = value ? { ...app, cpu: value.cpu ?? app.cpu, memory: value.memory ?? app.memory } : app;
     return !project && app.workspace === undefined ? { ...row, workspace: processWorkspace(projects, app.key) } : row;
-  });
-  const online = readings?.filter((app) => app.status === 'online') ?? [];
+  }), [apps, sample.data, projects, project]);
+  const online = useMemo(() => readings?.filter((app) => app.status === 'online') ?? [], [readings]);
   const counts = selected && stackCounts(selected);
   const loading = readStacks ? !inventory && !inventoryError : readProcesses && processes.loading;
   const failure = inventoryError || processes.error;

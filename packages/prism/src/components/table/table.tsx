@@ -61,6 +61,14 @@ export interface TableProps<T> extends Omit<MuiTableProps, 'children'> {
   data: T[];
   /** Row key accessor */
   rowKey?: keyof T | ((row: T) => string | number);
+  /** One labelled tbody per group. Group visibility is controlled by the
+   * caller. Headers are not selectable rows and do not consume page slots. */
+  rowGroup?: {
+    key: (row: T) => string;
+    label: (row: T) => string;
+    header: (row: T) => ReactNode;
+    collapsed?: (row: T) => boolean;
+  };
   /** Enable row selection */
   selectable?: boolean;
   /** Selected row keys */
@@ -179,6 +187,7 @@ export function Table<T>({
   columns,
   data,
   rowKey = 'id' as keyof T,
+  rowGroup,
   selectable = false,
   selected = [],
   onSelectChange,
@@ -286,6 +295,73 @@ export function Table<T>({
     return data;
   }, [data, paginated, page, rowsPerPage, totalRows]);
 
+  const renderRow = (row: T, index: number) => {
+    const key = getRowKey(row, index);
+    const isSelected = selected.includes(key);
+    const clickable = onRowClick && (!isRowClickable || isRowClickable(row, index));
+
+    return (
+      <StyledTableRow
+        key={key}
+        hover
+        selected={isSelected}
+        tabIndex={clickable || selectable ? -1 : undefined}
+        data-row-action={clickable || undefined}
+        onClick={clickable ? event => { if (isRowActionTarget(event.target)) onRowClick(row, index); } : undefined}
+        sx={{
+          cursor: clickable ? 'pointer' : 'default',
+          '&:focus-visible': { outline: '2px solid', outlineColor: 'primary.main', outlineOffset: -2 },
+        }}
+      >
+        {selectable && (
+          <TableCell padding="checkbox">
+            <Checkbox
+              checked={isSelected}
+              onClick={(e) => e.stopPropagation()}
+              onChange={() => handleSelectRow(key)}
+            />
+          </TableCell>
+        )}
+        {columns.map((column) => {
+          const value = row[column.id as keyof T];
+
+          return (
+            <TableCell key={String(column.id)} align={column.align || 'left'}
+              component={column.rowHeader ? 'th' : 'td'} scope={column.rowHeader ? 'row' : undefined}>
+              {column.render
+                ? column.render(row, index)
+                : column.format
+                  ? column.format(value)
+                  : String(value ?? '')}
+            </TableCell>
+          );
+        })}
+      </StyledTableRow>
+    );
+  };
+
+  // Group only the current page. Callbacks always receive the original page
+  // index, including when a preceding group is collapsed or re-ordered.
+  function renderGroups(group: NonNullable<TableProps<T>['rowGroup']>) {
+    const groups = new Map<string, { first: T; indexes: number[] }>();
+    displayData.forEach((row, index) => {
+      const key = group.key(row);
+      const entry = groups.get(key);
+      if (entry) entry.indexes.push(index);
+      else groups.set(key, { first: row, indexes: [index] });
+    });
+    return Array.from(groups, ([key, { first, indexes }]) => (
+      <TableBody key={key} aria-label={group.label(first)}>
+        <TableRow data-group-header="">
+          <TableCell colSpan={columns.length + Number(selectable)} sx={{ p: 0, bgcolor: 'action.hover' }}>
+            {group.header(first)}
+          </TableCell>
+        </TableRow>
+        {!group.collapsed?.(first) && indexes.map(index => renderRow(displayData[index]!, index))}
+      </TableBody>
+    ));
+  }
+
   // Empty state
   if (!loading && data.length === 0) {
     return (
@@ -341,7 +417,7 @@ export function Table<T>({
             </TableRow>
           </StyledTableHead>
 
-          <TableBody>
+          {rowGroup && !loading ? renderGroups(rowGroup) : <TableBody>
             {/*
             `loading` used to do one thing — suppress the empty state — which
             left every consumer to hand-roll its own skeleton rows, or to show
@@ -364,52 +440,8 @@ export function Table<T>({
                   ))}
                 </TableRow>
               ))}
-            {!loading &&
-              displayData.map((row, index) => {
-                const key = getRowKey(row, index);
-                const isSelected = selected.includes(key);
-                const clickable = onRowClick && (!isRowClickable || isRowClickable(row, index));
-
-                return (
-                  <StyledTableRow
-                    key={key}
-                    hover
-                    selected={isSelected}
-                    tabIndex={clickable || selectable ? -1 : undefined}
-                    data-row-action={clickable || undefined}
-                    onClick={clickable ? event => { if (isRowActionTarget(event.target)) onRowClick(row, index); } : undefined}
-                    sx={{
-                      cursor: clickable ? 'pointer' : 'default',
-                      '&:focus-visible': { outline: '2px solid', outlineColor: 'primary.main', outlineOffset: -2 },
-                    }}
-                  >
-                    {selectable && (
-                      <TableCell padding="checkbox">
-                        <Checkbox
-                          checked={isSelected}
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={() => handleSelectRow(key)}
-                        />
-                      </TableCell>
-                    )}
-                    {columns.map((column) => {
-                      const value = row[column.id as keyof T];
-
-                      return (
-                        <TableCell key={String(column.id)} align={column.align || 'left'}
-                          component={column.rowHeader ? 'th' : 'td'} scope={column.rowHeader ? 'row' : undefined}>
-                          {column.render
-                            ? column.render(row, index)
-                            : column.format
-                              ? column.format(value)
-                              : String(value ?? '')}
-                        </TableCell>
-                      );
-                    })}
-                  </StyledTableRow>
-                );
-              })}
-          </TableBody>
+            {!loading && displayData.map(renderRow)}
+          </TableBody>}
         </MuiTable>
       </TableViewport>
 

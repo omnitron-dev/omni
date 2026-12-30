@@ -3,6 +3,26 @@ import { fireEvent, render, screen, within } from '@testing-library/react';
 import { Table } from './table.js';
 import { AdminDataTable } from '../admin-filters/admin-data-table.js';
 
+it('keeps group controls outside row navigation and retains original data indexes', () => {
+  const click = vi.fn();
+  const data = [{ id: 'one', project: 'a' }, { id: 'two', project: 'b' }, { id: 'three', project: 'a' }];
+  render(<Table columns={[{ id: 'id', label: 'Item' }]} data={data} onRowClick={click} scrollLabel="Groups"
+    rowGroup={{
+      key: row => row.project, label: row => row.project,
+      header: row => <button>{row.project}</button>, collapsed: row => row.project === 'b',
+    }} />);
+  const region = screen.getByRole('region', { name: 'Groups' });
+  fireEvent.click(screen.getByRole('button', { name: 'a' }));
+  expect(click).not.toHaveBeenCalled();
+  expect(screen.queryByText('two')).not.toBeInTheDocument();
+  fireEvent.keyDown(region, { key: 'Home' });
+  expect(screen.getByText('one').closest('tr')).toHaveFocus();
+  fireEvent.keyDown(region, { key: 'End' });
+  expect(screen.getByText('three').closest('tr')).toHaveFocus();
+  fireEvent.click(screen.getByText('three'));
+  expect(click).toHaveBeenCalledWith(data[2], 2);
+});
+
 describe.each(['Table', 'AdminDataTable'])('%s workspace navigation', (kind) => {
   function mount() {
     const onRowClick = vi.fn();

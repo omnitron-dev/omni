@@ -40,6 +40,7 @@ async function setup(context, grants, readings = {}) {
   await stubInventory(context, {
     'OmnitronProject.listProjects': projects,
     'OmnitronDaemon.list': processes,
+    'OmnitronDaemon.status': { apps: processes, uptime: 3000 },
     'OmnitronProject.listStacks': ({ project }) => stacks(project),
     'OmnitronProject.getProjectApps': ({ project }) => stacks(project).flatMap(stack =>
       stack.apps.map(entry => ({ ...entry, stack: stack.name, stackType: stack.type }))),
@@ -55,6 +56,30 @@ async function setup(context, grants, readings = {}) {
   return calls;
 }
 const resource = '/projects/alpha/apps/research/api';
+
+test('project groups stay local, keyboard accessible and readable on narrow screens', async ({ page, context, url }) => {
+  const calls = await setup(context);
+  await page.goto(url);
+  const table = page.getByRole('table', { name: 'Applications' });
+  const alpha = table.getByRole('rowgroup', { name: 'Project alpha' });
+  const beta = table.getByRole('rowgroup', { name: 'Project beta' });
+  await expect(alpha.getByRole('rowheader')).toHaveCount(2);
+  await expect(beta.getByRole('rowheader')).toHaveCount(1);
+  await expect(table.getByRole('rowgroup', { name: 'Unassigned processes' })).toContainText('loose');
+  await alpha.getByRole('button').press('Space');
+  await expect(alpha.getByRole('rowheader')).toHaveCount(0);
+  await expect(beta.getByRole('rowheader')).toHaveCount(1);
+  await table.getByRole('button', { name: /alpha/ }).press('Enter');
+  await expect(alpha.getByRole('rowheader')).toHaveCount(2);
+  await page.setViewportSize({ width: 360, height: 780 });
+  await page.getByRole('button', { name: 'Collapse all' }).click();
+  await expect(table.getByRole('rowheader')).toHaveCount(0);
+  await page.getByRole('textbox', { name: 'Filter applications' }).fill('alpha research');
+  await expect(alpha.getByRole('rowheader')).toHaveCount(1);
+  await expect(alpha.getByRole('link', { name: 'api', exact: true })).toHaveAttribute('href', resource);
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  expect(calls.some(call => ['OmnitronProject.listStacks', 'OmnitronDaemon.getApp'].includes(call.method))).toBe(false);
+});
 
 test('Overview, a new tab and history open the same project application', async ({ page, context, url }) => {
   const calls = await setup(context);

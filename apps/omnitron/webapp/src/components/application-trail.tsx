@@ -19,6 +19,8 @@ interface ApplicationVisit {
   onlyAttention: boolean;
   order: ApplicationOrder;
   status: string;
+  grouped?: boolean;
+  collapsed?: readonly string[];
 }
 
 interface ApplicationTrail {

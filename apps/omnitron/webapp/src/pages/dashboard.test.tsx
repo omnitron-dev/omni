@@ -45,6 +45,49 @@ beforeEach(() => {
 });
 
 describe('Overview inventory and readings', () => {
+  it('groups by public owner, includes unassigned processes and reveals filtered rows without requests', async () => {
+    grants.add('OmnitronDaemon.list').add('OmnitronDaemon.getApp');
+    list.mockResolvedValue([
+      { ...app, name: 'internal/local/api', workspace: { project: 'Amber', stack: 'dev' } },
+      { ...app, name: 'Blue/test/api', workspace: { project: 'Blue', stack: 'test' } },
+      { ...app, name: 'Amber/test/worker', workspace: { project: 'Amber', stack: 'test' }, status: 'crashed' },
+      { ...app, name: 'Blue/test/other', workspace: null },
+    ]);
+    show();
+    const table = within(await screen.findByRole('table', { name: 'Applications' }));
+    const amber = within(table.getByRole('rowgroup', { name: 'Project Amber' }));
+    expect(amber.getByRole('button')).toHaveTextContent('1/2 online');
+    expect(amber.getByRole('button')).toHaveTextContent('1 issue');
+    expect(amber.getByRole('link', { name: 'api' })).toHaveAttribute('href', '/projects/Amber/apps/dev/api');
+    expect(within(table.getByRole('rowgroup', { name: 'Project Blue' })).getAllByRole('rowheader')).toHaveLength(1);
+    expect(table.getByRole('rowgroup', { name: 'Unassigned processes' })).toHaveTextContent('other');
+    fireEvent.click(amber.getByRole('button'));
+    expect(amber.queryByRole('link')).not.toBeInTheDocument();
+    expect(amber.getByRole('button')).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.change(screen.getByRole('textbox', { name: 'Filter applications' }), { target: { value: 'amber dev' } });
+    expect(amber.getByRole('link', { name: 'api' })).toBeVisible();
+    expect(table.queryByRole('rowgroup', { name: 'Project Blue' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'List' }));
+    expect(table.queryByRole('rowgroup', { name: 'Project Amber' })).not.toBeInTheDocument();
+    expect(table.getAllByRole('rowheader')).toHaveLength(1);
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(getSnapshot).not.toHaveBeenCalled();
+  });
+
+  it('keeps every deployment reachable when a large project spans pages', async () => {
+    grants.add('OmnitronDaemon.list');
+    list.mockResolvedValue(Array.from({ length: 32 }, (_, index) => ({
+      ...app, name: 'West/dev/app-' + String(index).padStart(2, '0'), workspace: { project: 'West', stack: 'dev' },
+    })));
+    show();
+    const group = within(await screen.findByRole('rowgroup', { name: 'Project West' }));
+    expect(group.getAllByRole('rowheader')).toHaveLength(30);
+    fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+    expect(group.getAllByRole('rowheader')).toHaveLength(2);
+    expect(group.getByText('app-31')).toBeVisible();
+    expect(group.getByRole('button')).toHaveTextContent('32/32 online');
+  });
+
   it('sorts measured zeros ahead of stopped placeholders and breaks ties by name', () => {
     grants.add('OmnitronProject.listStacks');
     useProjectStore.setState({ stacksByProject: { sample: [{ ...stack, apps: [

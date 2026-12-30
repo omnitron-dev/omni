@@ -77,8 +77,7 @@ import { activateManagedTarget, managedApplicationCommand, managedHostCommand, o
 const UNREADABLE = -3;
 const serviceAccount = Symbol('verified deployment account');
 const requestOnlyFor = Symbol('paired application bootstrap');
-// Only deployToStack may share an inspection, and only for read-only probes
-// against the very same pinned service account within this deployment.
+// One pinned service account per batch. A write always reacquires the owner.
 const batchProbe = Symbol('release installation probe');
 
 interface PreparedMember { app: string; directory: string; treeSha256: string; requestDirectory?: string; requestTreeSha256?: string }
@@ -467,7 +466,7 @@ export class RemoteDeployer {
       /** Effective settings from the same app definition used for registration. */
       launchEnv?: Readonly<Record<string, unknown>>;
       [requestOnlyFor]?: ReleaseLaunch;
-      [batchProbe]?: { owner: ApplicationRuntime; member?: PreparedMember };
+      [batchProbe]?: { owner: ApplicationRuntime; member?: PreparedMember; compareRunning: boolean };
     },
   ): Promise<DeployResult> {
     const startTime = Date.now();
@@ -520,24 +519,11 @@ export class RemoteDeployer {
       }
       let remotePath = artifactDirOnNode(project, artifact.app, directory);
 
-      // 2a. What the node already has.
-      //
-      // A master's boot-time autostart deploys every remote stack again, so
-      // the same artifact was rebuilt, transferred, unpacked, `npm
-      // install`ed and its app restarted on every master restart — four
-      // times in one afternoon here, twenty-four application restarts on a
-      // node whose files were identical each time.
-      //
-      // The comparison is the artifact's own sha256 against the one the node
-      // recorded when the app last came up healthy on it. `options.force`
-      // deploys anyway, for an operator who has reason to doubt the record —
-      // `omnitron stack start --reinstall`, which until 2026-09-24 nothing
-      // could pass: the escape hatch this comment named had no door.
+      // Only incremental restarts use the last running checksum. Passive
+      // installation verifies the tree. Preserve requires a live generation.
       if (options?.force !== true) {
-        const recorded = parseRecordedChecksum(
-          await this.sshExec(target, readChecksumCommand(shellEscape(remotePath))),
-        );
-        const sameInputs = artifactChanged(recorded, artifact.checksum) === false;
+        const sameInputs = probe?.compareRunning !== false && artifactChanged(
+          parseRecordedChecksum(await this.sshExec(target, readChecksumCommand(shellEscape(remotePath)))), artifact.checksum) === false;
         // A stopped stack may already have a complete installation even though startup never recorded health.
         // Stack activation verifies the launch separately. Standalone install-and-start still owns that step here.
         if (artifact.release && binding && (sameInputs || options?.startAfterInstall === false)) {
@@ -579,8 +565,8 @@ export class RemoteDeployer {
       }
       // Never clear a version directory: a running process can still load files from it.
       // A failed attempt, or an explicit reinstall, gets another private directory.
-      const occupied = await this.sshExec(target, `test -e ${shellEscape(remotePath)} && echo occupied || echo absent`);
-      if (options?.force === true || occupied.trim() !== 'absent') {
+      if (options?.force === true ||
+          (await this.sshExec(target, `test -e ${shellEscape(remotePath)} && echo occupied || echo absent`)).trim() !== 'absent') {
         directory += `-${crypto.randomUUID()}`;
         remotePath = artifactDirOnNode(project, artifact.app, directory);
       }
@@ -922,7 +908,7 @@ export class RemoteDeployer {
       const install = async (artifact: ArtifactInfo, nodeOptions: string, primary?: ReleaseLaunch) => {
         checkRegistration();
         const result = await this.deployToNode(target, artifact, scope.project, {
-          startAfterInstall: false, launchEnv: { NODE_OPTIONS: nodeOptions },
+          startAfterInstall: false, launchEnv: { NODE_OPTIONS: nodeOptions }, [batchProbe]: { owner, compareRunning: false },
           ...(primary && { [requestOnlyFor]: primary }),
         });
         if (result.status !== 'success' || !result.directory || result.migrationNode !== owner.executable || !result.treeSha256)
@@ -1065,7 +1051,7 @@ export class RemoteDeployer {
         const result = await this.deployToNode(task.target, task.artifact, project, {
           startAfterInstall: !options?.apps?.length,
           ...(owner && options?.apps?.length && !options.force && task.target.expectedHostFingerprint && task.target[serviceAccount] &&
-            { [batchProbe]: { owner, ...(member && { member }) } }),
+            { [batchProbe]: { owner, compareRunning: !options.preservedOwner, ...(member && { member }) } }),
           ...(task.artifact.release ? { launchEnv: {
             ...options?.apps?.find(app => app.name === task.artifact.app)?.env,
             ...options?.appEnv?.[task.artifact.app],

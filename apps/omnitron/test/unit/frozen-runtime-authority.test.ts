@@ -279,7 +279,7 @@ describe('verified application execution authority', () => {
     const results = await service.deployToStack([recipient], artifacts, scope.project, options);
     expect(seals).toHaveBeenCalledTimes(6);
     expect(service.inspectInstalledBundle).toHaveBeenCalledOnce();
-    expect(service.sshExec).toHaveBeenCalledTimes(12);
+    expect(service.sshExec).toHaveBeenCalledTimes(6);
     expect(results).toHaveLength(6);
     for (const result of results) expect(result).toMatchObject({ status: 'failed', installationIncomplete: true });
     expect(service.sshExecData).not.toHaveBeenCalled();
@@ -290,6 +290,25 @@ describe('verified application execution authority', () => {
     await expect(service.deployToStack([recipient], artifacts, scope.project,
       { ...options, prepared: { accountDigest: '0'.repeat(64), members } })).rejects.toThrow(/account/i);
     expect(seals).toHaveBeenCalledTimes(6);
+  });
+  it('reuses one passive owner observation and verifies each installation without reading running markers', async () => {
+    const service = splitAccountFixture(true);
+    const pair = [{ artifact: dualBootstrap('dist/bootstrap.js'), requestOnly: dualBootstrap('dist/request-only.js'), nodeOptions: '' }];
+    service.sshExec.mockImplementation(async (_target: object, command: string) => {
+      expect(command).toContain('.omnitron-release.json');
+      expect(command).not.toMatch(/^if \[ -f .*\.artifact-sha256/);
+      return treeSha256;
+    });
+    const [installed] = await service.preparePublishedApplications(recipient, bundle, scope, pair, vi.fn());
+    expect(installed).toMatchObject({ treeSha256, requestTreeSha256: treeSha256 });
+    expect(service.inspectInstalledBundle).toHaveBeenCalledTimes(2);
+    expect(service.verifySSH).not.toHaveBeenCalled();
+    expect(service.sshExec).toHaveBeenCalledTimes(2);
+    expect(service.sshExecData).not.toHaveBeenCalled();
+    service.inspectInstalledBundle.mockResolvedValueOnce(bundle).mockResolvedValueOnce({ ...bundle, applicationRuntime: {
+      ...bundle.applicationRuntime, execution: { ...runtime.execution, epoch: 4 },
+    } });
+    await expect(service.preparePublishedApplications(recipient, bundle, scope, pair, vi.fn())).rejects.toThrow(/owner/);
   });
   it('isolates identical archives with distinct manifests and launch settings', async () => {
     const service = splitAccountFixture(true);

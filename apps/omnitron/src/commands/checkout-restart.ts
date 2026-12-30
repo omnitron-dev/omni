@@ -31,7 +31,10 @@ export async function revalidateCheckoutRestart(
   const observe = async () => {
     const status = await control.status();
     const pid = new PidManager(join(OMNITRON_HOME, 'daemon.pid')).getPid();
+    const owner = status.runtime.owner;
     if (!pid || status.pid !== pid || status.retired || status.ticketId || status.instanceHome !== OMNITRON_HOME ||
+        status.runtime.mode !== 'resident' || status.runtime.phase !== 'active' || !owner ||
+        !Number.isSafeInteger(owner.pid) || owner.pid < 1 || !Number.isFinite(Date.parse(owner.startedAt)) ||
         status.daemonSocket !== instanceLifecycleSocket() || status.backendHandoffReviewProtocol !== 1)
       throw Error('Checkout restart requires the selected live local controller');
     const stack = await projects.getStack(scope);
@@ -43,16 +46,17 @@ export async function revalidateCheckoutRestart(
       throw Error('Expected a running local checkout with its own preserved infrastructure');
     const snapshot = await control.handoffReview();
     assertBackendHandoffReview(snapshot, { pid, entry: status.entry, instanceHome: OMNITRON_HOME,
-      ownerId: status.runtime.owner?.id, epoch: status.runtime.epoch });
+      ownerId: owner.id, epoch: status.runtime.epoch });
     const { record, admission } = snapshot;
-    const matches = record.state.projects.infrastructure.filter(owner => owner.key === key);
+    const matches = record.state.projects.infrastructure.filter(item => item.key === key);
     const monitor = matches[0]?.infrastructure;
     if (matches.length !== 1 || !matches[0]?.allocation || !monitor?.monitoring || !monitor.preservation ||
-        monitor.preservationPending || monitor.retiredStacks?.length || admission.backups.length)
+        monitor.preservationPending || monitor.retiredStacks?.includes(key) || admission.backups.length)
       throw Error('The preserved inventory requires one active owner and no pending transfer or backup');
     const { containers, preservation } = monitor;
     const prior = reviewPreservedInventory(scope, containers, preservation);
     const authority = { scope, pid, controller: { ...record.controller }, runtimeHash: record.runtimeHash,
+      ownerPid: owner.pid, ownerStartedAt: owner.startedAt,
       configuration: admission.configuration.sha256, previous: prior.digest, savedStart: stack.infrastructureReview };
     return { authority, containers, preservation, inventory: provisionedInventory(prior.containers) };
   };
@@ -67,7 +71,8 @@ export async function revalidateCheckoutRestart(
       throw Error('Checkout restart requires the original container names and IDs');
     const digest = stackDefinitionFingerprint(['omnitron/checkout-restart/v1', authority, gateway]);
     const report = { protocol: 1, digest, scope, backendPid: authority.pid,
-      ownerId: authority.controller.ownerId, epoch: authority.controller.epoch,
+      ownerId: authority.controller.ownerId, ownerPid: authority.ownerPid, ownerStartedAt: authority.ownerStartedAt,
+      epoch: authority.controller.epoch,
       previous: authority.previous, current: gateway.current, containers: gateway.containers };
     if (review === undefined) return { ...report, applied: false };
     if (review !== digest) throw Error('Checkout restart changed after review. Request a fresh preview.');

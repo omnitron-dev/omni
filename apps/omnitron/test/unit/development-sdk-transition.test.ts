@@ -7,7 +7,7 @@ import { getEventListeners } from 'node:events';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { prepareSdkTransition, checkPreparedSdkTransition, readPreparedSdkTransition, beginSdkTransition, finishSdkTransition,
   recoverSdkTransition, sdkTransitionStatus, acknowledgeSdkLaunch, fenceSdkLaunch, saveSdkBuildCheckpoint, sdkAdoptionTransition,
-  supersedeSdkTransition, verifySdkInstallation } from '../../bin/sdk-transition.js';
+  supersedeSdkTransition, verifySdkInstallation, verifyRuntimeRegistryInstallation } from '../../bin/sdk-transition.js';
 import { sdkCommand, inspectSdk } from '../../bin/sdk.js';
 import { prepareSdkState, exclusively } from '../../bin/sdk-operation.js';
 
@@ -56,16 +56,18 @@ function macVolume() {
   const disk = {
     dev: 91n, uuid: '1c77b342-735f-41c1-b1fb-797b20f4c682' as string | undefined,
     sourceDevice: undefined as bigint | undefined,
+    parentDevice: undefined as bigint | undefined,
     name: 'disk91s1', probes: 0, mismatch: false, invalid: false, disconnect: false,
   };
   vi.spyOn(os, 'platform').mockReturnValue('darwin');
+  let probingSource = false;
   const lstat = fs.lstat;
   vi.spyOn(fs, 'lstat').mockImplementation((async (file: string, options?: { bigint?: boolean }) => {
     if (file === '/dev/' + disk.name)
-      return { isBlockDevice: () => true, rdev: disk.dev, ino: 7n, ctimeNs: 1n };
+      return { isBlockDevice: () => true, rdev: probingSource ? disk.sourceDevice ?? disk.dev : disk.dev, ino: 7n, ctimeNs: 1n };
     const value = await lstat(file, options);
     if (options?.bigint && value.isDirectory() && String(file).startsWith(temporary + '/'))
-      return Object.assign(value, { dev: file === source ? disk.sourceDevice ?? disk.dev : disk.dev });
+      return Object.assign(value, { dev: (file === source ? disk.sourceDevice : file === state ? disk.parentDevice : undefined) ?? disk.dev });
     return value;
   }) as typeof lstat);
   vi.spyOn(childProcess, 'execFile').mockImplementation(((file: string, args: string[], _options: unknown,
@@ -73,6 +75,7 @@ function macVolume() {
     let result;
     if (file === '/usr/bin/stat') {
       expect(args.slice(0, 2)).toEqual(['-f', '%Sd']);
+      probingSource = args[2] === source;
       result = disk.name + '\n';
     } else if (file === '/usr/sbin/diskutil') {
       expect(args).toEqual(['info', '-plist', '/dev/' + disk.name]);
@@ -207,14 +210,14 @@ it('uses a detached image once and restores its exact bytes through public recov
   await expect(readPreparedSdkTransition(inputs(), token)).rejects.toThrow('already been used');
 });
 
-async function servingRegistry() {
+async function servingRegistry(paths = [modules]) {
   const lock = path.join(root, 'pnpm-lock.yaml'), payload = path.join(modules, 'native.node');
   const receipt = path.join(state, 'transition.json'), scope = { project: 'sample', stack: 'local' };
   const name = 'sample/local/api', target = { ...scope, infrastructure: 'preserve', workingTree: true };
   const start = { target, scope, stop: 'prior-stop', digest: '1'.repeat(64), applications: [[name, ['api', 'g0']]] };
   const priorReview = '2'.repeat(64), generations = [[name, 'g1']];
   await fs.writeFile(lock, 'current');
-  const prior = await prepareSdkTransition({ root, source, paths: [modules], guards: [lock], detached: true, intent: priorReview });
+  const prior = await prepareSdkTransition({ root, source, paths, guards: [lock, path.join(source, 'package.json')], detached: true, intent: priorReview });
   await beginSdkTransition(prior);
   await fs.writeFile(payload, 'serving');
   await finishSdkTransition(prior, true);
@@ -247,6 +250,47 @@ async function servingRegistry() {
   return { name, snapshot, evidence, stopped, binding, payload, lock, receipt, previous, stage, admit,
     next: { ...start, applications, stop: stopped.stop } };
 }
+
+it('measures the serving SDK independently of a legacy evidence volume without changing ownership', async () => {
+  const disk = macVolume(), uuid = disk.uuid;
+  disk.uuid = undefined;
+  const { snapshot, previous, receipt, lock, payload } = await servingRegistry();
+  const inspect = () => verifyRuntimeRegistryInstallation(root, snapshot.serving.id);
+  disk.sourceDevice = 99n;
+  await expect(inspect()).rejects.toThrow('Cannot pin');
+  disk.uuid = uuid;
+  await inspect();
+  expect(await fs.readFile(receipt)).toEqual(previous);
+  await expect(verifySdkInstallation(root, snapshot.serving.id)).rejects.toThrow('without a recorded volume UUID');
+  await expect(sdkTransitionStatus(root, true)).rejects.toThrow('without a recorded volume UUID');
+  disk.dev++;
+  await expect(inspect()).rejects.toThrow('without a recorded volume UUID');
+  disk.dev--;
+  disk.parentDevice = 98n;
+  await expect(inspect()).rejects.toThrow('destination parent');
+  disk.parentDevice = undefined;
+  await fs.writeFile(payload, 'unowned');
+  await expect(inspect()).rejects.toThrow('installed SDK tree');
+  await fs.writeFile(payload, 'serving');
+  await fs.writeFile(lock, 'foreign');
+  await expect(inspect()).rejects.toThrow('inputs changed');
+  await fs.writeFile(lock, 'current');
+  await fs.writeFile(path.join(source, 'package.json'), '{}');
+  await expect(inspect()).rejects.toThrow('inputs changed');
+  await fs.rename(source, source + '-old');
+  await fs.mkdir(source);
+  await expect(inspect()).rejects.toThrow('workspace directory was replaced');
+  expect(await fs.readFile(receipt)).toEqual(previous);
+});
+
+it('refuses runtime projection if any SDK output belongs to the previous checkout', async () => {
+  const disk = macVolume(), uuid = disk.uuid;
+  disk.uuid = undefined;
+  const { snapshot } = await servingRegistry([modules, output]);
+  disk.sourceDevice = 99n;
+  disk.uuid = uuid;
+  await expect(verifyRuntimeRegistryInstallation(root, snapshot.serving.id)).rejects.toThrow('without a recorded volume UUID');
+});
 
 it('replaces a stopped consumer independently of a remounted legacy proof checkout and recovers its bytes', async () => {
   const disk = macVolume();

@@ -498,14 +498,14 @@ it.each(['epoch', 'child', 'definition'] as const)('requires a distinct review a
 // Git, private receipts, workspace locks, pnpm frozen inspection, the public
 // SDK command, both health observations and the subsequent status are real.
 const ports = vi.hoisted(() => ({
-  service: vi.fn(), client: vi.fn(), status: vi.fn(), files: vi.fn(), archive: vi.fn(),
+  service: vi.fn(), client: vi.fn(), status: vi.fn(), files: vi.fn(), runtimeFiles: vi.fn(), archive: vi.fn(),
 }));
 vi.mock('@omnitron-dev/omnitron/operations', () => ({
   createDaemonClient: ports.client, assertExecutionCapabilities: vi.fn(), LONG_REQUEST_TIMEOUT: 120_000,
 }));
 vi.mock('../../bin/sdk-transition.js', async (actual) => ({
   ...await actual<Record<string, unknown>>(),
-  sdkTransitionStatus: ports.status, verifySdkInstallation: ports.files,
+  sdkTransitionStatus: ports.status, verifySdkInstallation: ports.files, verifyRuntimeRegistryInstallation: ports.runtimeFiles,
 }));
 vi.mock('../../dist/release/vendored-sdk.js', () => ({ inspectRegistrySdk: ports.archive }));
 vi.mock('../../dist/daemon/runtime-update.js', () => import('../../src/daemon/runtime-update.js'));
@@ -574,6 +574,7 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
     const transition = { id: attempt.transition, phase: 'committed', launch: { ...attempt.launch, target,
       generations: attempt.generations, digest: attempt.digest }, review: attempt.review, source };
     ports.status.mockResolvedValue(transition);
+    ports.runtimeFiles.mockClear().mockImplementation(ports.files);
     ports.archive.mockResolvedValue({ release, frameworkCommit: distribution.framework, projectCommit: revision,
       verifyInstallation: vi.fn(), verifyWorkingArchives: vi.fn() });
     Object.assign(status.execution, { ownerRuntime: { node: process.version, platform: process.platform,
@@ -602,6 +603,7 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
       getWatchStatus: async () => structuredClone(view), disconnect: vi.fn() });
     const args = ['reattest', '--project-dir', checkout, '--stack', 'dev', '--revision', revision];
     await expect(sdk.inspectSdk(checkout, 'dev')).rejects.toThrow('does not prove');
+    expect(ports.runtimeFiles).not.toHaveBeenCalled();
     ports.files.mockClear();
     const pending = structuredClone(status);
     pending.execution.recovery.status = 'pending';
@@ -610,6 +612,7 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
     const preview = JSON.parse(String(log.mock.calls.at(-1)![0]));
     expect(preview).toMatchObject({ state: 'reviewed', revision, confirmed: names });
     expect(ports.files).toHaveBeenCalledTimes(1);
+    expect(ports.runtimeFiles).toHaveBeenCalledTimes(1);
     const proofs = async () => (await fs.readdir(state(checkout))).filter(name => name.startsWith('registry-review-'));
     expect(await proofs()).toEqual([]);
     if (!changedLaunch) {
@@ -687,7 +690,9 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
     await expect(sdk.reattestRegistrySdk(checkout, 'dev', revision)).rejects.toThrow('changed during');
     status.execution.epoch--;
     expect(await proofs()).toEqual([]);
+    ports.runtimeFiles.mockClear();
     await sdk.sdkCommand(changedLaunch ? [...args, '--review', preview.digest] : args);
+    expect(ports.runtimeFiles).toHaveBeenCalledTimes(changedLaunch ? 1 : 0);
     expect(JSON.parse(String(log.mock.calls.at(-1)![0]))).toMatchObject({ state: 'accepted', digest: preview.digest });
     expect(await proofs()).toHaveLength(1);
     const proof = path.join(state(checkout), (await proofs())[0]!);
@@ -707,7 +712,12 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
       const otherGeneration = structuredClone(runtime);
       otherGeneration.apps[1]!.generation = randomUUID();
       await expect(inspect(otherGeneration)).rejects.toThrow('owner or serving generations');
+      ports.runtimeFiles.mockClear();
+      await fs.writeFile(path.join(source, 'entry.js'), 'void 2');
+      await expect(inspect()).rejects.toThrow('clean vendored checkouts');
+      await fs.writeFile(path.join(source, 'entry.js'), 'void 0');
       const pin = await inspect();
+      expect(ports.runtimeFiles).toHaveBeenCalledTimes(2);
       expect(pin?.scopedReview).toEqual({ startReview: launchDigest, digest: preview.digest });
       runtime.registrySdk = pin!;
       expect(await inspect()).toEqual(pin);

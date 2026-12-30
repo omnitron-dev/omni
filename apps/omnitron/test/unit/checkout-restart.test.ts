@@ -30,7 +30,8 @@ function fixture() {
   const control = {
     status: vi.fn(async () => ({ pid: 501, entry: record.previousEntry, instanceHome: OMNITRON_HOME,
       backendHandoffReviewProtocol: 1, daemonSocket: DEFAULT_SOCKET_PATH,
-      runtime: { owner: { id: controller.ownerId }, epoch: controller.epoch } })),
+      runtime: { mode: 'resident', phase: 'active', epoch: controller.epoch,
+        owner: { id: controller.ownerId, pid: 416, startedAt: '2026-01-11T11:04:55Z' } } })),
     handoffReview: vi.fn(async () => ({ record, admission: { backend: { pid: 501, controller }, backups: [],
       configuration: { registryDigest, sha256: backendConfigurationDigest(record as never, registryDigest) } } })),
   };

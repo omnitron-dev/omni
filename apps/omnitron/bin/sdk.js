@@ -13,7 +13,7 @@ import { frameworkPackage } from './pnpmfile-sdk.js';
 import { sdkTransitionStatus, sdkTransitionSettled, sdkAdoptionTransition, supersedeSdkTransition,
   prepareSdkTransition, readPreparedSdkTransition, checkPreparedSdkTransition, beginSdkTransition, finishSdkTransition, recoverSdkTransition,
   saveSdkBuildCheckpoint, fenceSdkLaunch, acknowledgeSdkLaunch, fenceSdkStop, releaseSdkLaunch,
-  reviewedSdkStop, trackSdkFailures, verifySdkInstallation } from './sdk-transition.js';
+  reviewedSdkStop, trackSdkFailures, verifySdkInstallation, verifyRuntimeRegistryInstallation } from './sdk-transition.js';
 import { sdkStatePath as statePath, prepareSdkState as prepareState, exclusively,
   assertSdkAvailable as assertSourceAvailable, clearSdkSelection as clearSourceSelection,
   sdkWorkspaceIdentity, sdkReuseWorkspaceIdentity, withMigrationSdkLocks } from './sdk-operation.js';
@@ -2261,7 +2261,7 @@ async function runtimeLaunchEvidence(root, attempt, live, client, previous, inst
     updates: chain.map(r => r.digest).reverse() };
 }
 
-async function verifyDistributionFiles(root, attempt, launch, signal, allowReviewedRevision) {
+async function verifyDistributionFiles(root, attempt, launch, signal, allowReviewedRevision, verifyInstallation = verifySdkInstallation) {
   const expected = attempt.distribution;
   const transition = await sdkTransitionStatus(root);
   assertDistributionReceipt(root, transition, attempt, launch);
@@ -2271,7 +2271,7 @@ async function verifyDistributionFiles(root, attempt, launch, signal, allowRevie
       installed.frameworkCommit !== expected.framework || installed.verifiedImports !== expected.imports ||
       lockIdentity(await distributionLock(root)) !== expected.lock || await consumerInputDigest(root, await inventory(root)) !== expected.inputs)
     throw Error('Vendored distribution differs from the acknowledged start');
-  await verifySdkInstallation(root, transition.id, signal);
+  await verifyInstallation(root, transition.id, signal);
   await verifyDistributionCheckout(root, installed.projectCommit);
   await verifyDistributionCheckout(transition.source, attempt.previousRevision);
   return installed;
@@ -2382,7 +2382,7 @@ async function inspectRegistryCheckout(registeredPath, root, target, stop, signa
       [...launch.applications].some(([key, [name]]) => applications.get(key) !== name) ||
       await fs.realpath(root) !== root) throw Error('Registry SDK launch does not match the reviewed stack');
   await assertSourceAvailable(attempt.profile.source);
-  const installed = await verifyDistributionFiles(root, attempt, launch, signal, true);
+  const installed = await verifyDistributionFiles(root, attempt, launch, signal, true, verifyRuntimeRegistryInstallation);
   const anchor = await registryAnchor(registeredPath, root, attempt, installed, stop);
   if (target.startReview !== attempt.digest)
     anchor.scopedReview = await scopedRuntimeReview(root, owner, attempt, anchor, target);
@@ -3207,7 +3207,10 @@ export async function reattestRegistrySdk(projectDirectory, stack, revision, { c
         if (!stop || stop === base.stop || stop === attempt.stop)
           throw Error('A fresh keep-infrastructure stop and preserve start are required');
         // Exactly one full measurement, bracketed by owner and Git checks.
-        const installed = await verifyDistributionFiles(root, attempt, launch, undefined, true);
+        // Only explicit scoped review may attest an unchanged serving
+        // installation independently of a legacy recovery volume.
+        const installed = await verifyDistributionFiles(root, attempt, launch, undefined, true,
+          check || review !== undefined ? verifyRuntimeRegistryInstallation : verifySdkInstallation);
         if (installed.projectCommit !== revision) throw Error('Unexpected project revision during registry SDK review');
         const binding = await registryAnchor(before.registration.registeredPath, root, attempt, installed, stop);
         const expected = registryStackReview({ ...before, binding });

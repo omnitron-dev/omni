@@ -785,16 +785,54 @@ export async function finishSdkTransition(transition, committed) {
   await atomic(state(transition.proof.root), transition.journal);
 }
 
-/** Re-read the owned output receipt before handing control to a process.
- * Do not refresh ownership from live bytes after installation. */
-export async function verifySdkInstallation(root, id, signal) {
+async function committedInstallation(root, id) {
   const selected = await load(root);
   if (!selected || selected.journal.id !== id || selected.journal.phase !== 'committed')
     throw Error('The committed SDK installation changed');
-  await verifyGuards(selected.proof, signal);
-  if (!same(await measurements(selected.proof, signal), selected.journal.owned) ||
-      await fs.readFile(state(root), 'utf8') !== selected.raw)
+  return selected;
+}
+
+async function verifyInstalledOutputs({ journal, proof, raw }, signal) {
+  await verifyGuards(proof, signal);
+  if (!same(await measurements(proof, signal), journal.owned) ||
+      await fs.readFile(state(proof.root), 'utf8') !== raw)
     throw Error('The installed SDK tree or its ownership receipt changed');
+}
+
+/** Re-read the owned output receipt before handing control to a process.
+ * Do not refresh ownership from live bytes after installation. */
+export async function verifySdkInstallation(root, id, signal) {
+  await verifyInstalledOutputs(await committedInstallation(root, id), signal);
+}
+
+/** Read-only local controller handoff. The independent previous checkout
+ * supplies Git and guard evidence only. A legacy receipt cannot attest its
+ * remounted device for installation, recovery or a new launch. Pin the
+ * current APFS identity for this read only, never in either receipt. */
+export async function verifyRuntimeRegistryInstallation(root, id, signal) {
+  const selected = await committedInstallation(root, id);
+  const { proof, journal: { launch } } = selected;
+  const [consumer, previous] = proof.roots;
+  const recorded = previous.identity;
+  if (os.platform() === 'darwin' && recorded?.device && !Object.hasOwn(recorded, 'volumeUUID') &&
+      launch?.generations?.length && !launch.stopIntent && launch.target?.workingTree === true &&
+      launch.target.infrastructure === 'preserve' && !inside(root, proof.source) && !inside(proof.source, root) &&
+      proof.entries.length && proof.entries.every(item => inside(root, path.resolve(item.path)))) {
+    await physical(proof.source);
+    const identify = directoryIdentities();
+    const local = await identify(proof.source, recorded);
+    if (local.device !== recorded.device && local.inode === recorded.inode) {
+      const identity = await identify(proof.source);
+      if (!identity.volumeUUID || identity.inode !== recorded.inode)
+        throw Error('Cannot pin the previous SDK checkout on a remounted APFS volume');
+      const projection = { ...proof, roots: [consumer, { path: proof.source, identity }] };
+      await verifyInstalledOutputs({ ...selected, proof: projection }, signal);
+      await verifyLocations(projection);
+      await readProof(selected.journal);
+      return;
+    }
+  }
+  await verifyInstalledOutputs(selected, signal);
 }
 
 /** Application receipts may advance after the file selection committed. Keep

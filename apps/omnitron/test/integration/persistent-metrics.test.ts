@@ -1,6 +1,6 @@
 import { TEST_POSTGRES_URL } from '@omnitron-dev/testing/env';
 import { createHash, randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { sql } from 'kysely';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import { PostgresMetricsStorage, MetricsService } from '@omnitron-dev/titan-metrics';
@@ -30,6 +30,31 @@ function master(persistent = true) {
   return service;
 }
 const count = async (table: 'sync_ingested' | 'metrics_samples') => Number((await sql<{ n: string }>`SELECT count(*) AS n FROM ${sql.table(table)}`.execute(own.db)).rows[0]!.n);
+
+// Cleanup can yield at any page boundary to a background index vacuum.
+// Isolate exact page counts on this suite's disposable table only.
+async function pauseMetricsAutovacuum() {
+  await sql`ALTER TABLE metrics_samples SET (autovacuum_enabled = false)`.execute(own.db);
+  onTestFinished(async () => {
+    await sql`ALTER TABLE metrics_samples RESET (autovacuum_enabled)`.execute(own.db);
+  });
+}
+
+// Cancel one local statement without shortening the deadline for subsequent
+// writes. Their pacing and the concurrent replica commits use the real budget.
+async function cancelLocalFlush(write: () => Promise<void>) {
+  await sql`CREATE FUNCTION cancel_local_flush() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'injected local cancellation' USING ERRCODE = '57014'; END $$`.execute(own.db);
+  await sql`CREATE TRIGGER cancel_local_flush BEFORE INSERT ON metrics_samples
+    FOR EACH STATEMENT EXECUTE FUNCTION cancel_local_flush()`.execute(own.db);
+  try {
+    await expect(write()).rejects.toMatchObject({ code: '57014' });
+  } finally {
+    await sql`DROP TRIGGER cancel_local_flush ON metrics_samples`.execute(own.db);
+    await sql`DROP FUNCTION cancel_local_flush()`.execute(own.db);
+  }
+  expect(await count('metrics_samples')).toBe(0);
+}
 
 let inserts = 0;
 let onExpiry: ((statement: string) => void) | undefined;
@@ -99,11 +124,11 @@ describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () 
     }
   });
 
-  it('shrinks a timed-out insert on the next write, keeps one transaction and recovers its limit', async () => {
+  it('shrinks a cancelled insert on the next write, keeps one transaction and recovers its limit', async () => {
     const batches: number[] = [];
     let rejectOutbox = true;
     const storage = new PostgresMetricsStorage(own.db, {
-      statementTimeoutMs: 800, batchSize: 500,
+      batchSize: 500,
       afterWrite: async (trx, points) => {
         expect(trx.isTransaction).toBe(true);
         batches.push(points.length);
@@ -114,10 +139,7 @@ describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () 
     const samples = Array.from({ length: 200 }, (_, i) => ({
       id: 'page-' + i, name: 'latency', value: i, timestamp: at, labels: { app: 'test' },
     }));
-    await own.db.transaction().execute(async lock => {
-      await sql`LOCK TABLE metrics_samples IN SHARE MODE`.execute(lock);
-      await expect(storage.write(samples)).rejects.toMatchObject({ code: '57014' });
-    });
+    await cancelLocalFlush(() => storage.write(samples));
     expect(batches).toEqual([]);
     inserts = 0;
     await expect(storage.write(samples)).rejects.toThrow('outbox unavailable');
@@ -213,14 +235,11 @@ describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () 
   });
 
   it('keeps a cancelled local flush small while full replica pages commit and replay', async () => {
-    const storage = new PostgresMetricsStorage(own.db, { batchSize: 200, statementTimeoutMs: 800 });
+    const storage = new PostgresMetricsStorage(own.db, { batchSize: 200 });
     const service = master(false);
     service.setMetricsStorage(storage);
     const local = Array.from({ length: 200 }, (_, i) => ({ id: 'host-' + i, name: 'cpu', value: i, labels: {}, timestamp: at }));
-    await own.db.transaction().execute(async lock => {
-      await sql`LOCK TABLE metrics_samples IN SHARE MODE`.execute(lock);
-      await expect(storage.write(local)).rejects.toMatchObject({ code: '57014' });
-    });
+    await cancelLocalFlush(() => storage.write(local));
     const requests = Array.from({ length: 4 }, (_, i) => batch(i, 1_000));
     const committed = await Promise.all(requests.map(page => service.receiveBatch(page)));
     for (const result of committed) expect(result.committedIds).toHaveLength(1_000);
@@ -337,6 +356,7 @@ describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () 
   });
 
   it('returns a durable service receipt, detects identity misuse, aggregates in SQL and retains recent history', async () => {
+    await pauseMetricsAutovacuum();
     const storage = new PostgresMetricsStorage(own.db);
     const service = new MetricsService({ appName: 'test', collection: { enabled: false }, storage: { type: 'postgres' } }, storage);
     const start = Math.floor(at / 1000) * 1000;
@@ -353,6 +373,7 @@ describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () 
   });
 
   it('seeks between expiration pages, includes timestamp ties and revisits skipped history', async () => {
+    await pauseMetricsAutovacuum();
     const storage = new PostgresMetricsStorage(own.db);
     const pages: string[] = [];
     const point = (id: string, timestamp: number) => ({ id, timestamp, name: 'n', value: 1, labels: {} });
@@ -414,6 +435,7 @@ describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () 
   });
 
   it('yields to a pending writer and resumes after commit, including boundary ties', async () => {
+    await pauseMetricsAutovacuum();
     const ready = Promise.withResolvers<void>();
     const done = Promise.withResolvers<void>();
     const storage = new PostgresMetricsStorage(own.db, { afterWrite: async () => {
@@ -439,6 +461,7 @@ describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () 
   });
 
   it('keeps the committed bounds across cancellation and honors an extended retention policy', async () => {
+    await pauseMetricsAutovacuum();
     const storage = new PostgresMetricsStorage(own.db);
     const day = 86_400_000;
     const now = Date.now();
@@ -498,6 +521,7 @@ describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () 
   });
 
   it('bounds retention lock waits and preserves history when cleanup fails', async () => {
+    await pauseMetricsAutovacuum();
     const storage = new PostgresMetricsStorage(own.db, { statementTimeoutMs: 100 });
     const service = new MetricsService({ appName: 'test', collection: { enabled: false } }, storage);
     await storage.write([{ id: 'expired-locked', name: 'cpu', timestamp: 1, value: 1, labels: {} }]);

@@ -1,17 +1,6 @@
 import { Breadcrumbs } from 'src/components/page-breadcrumbs';
 import { BackendRuntimeCard } from 'src/components/backend-runtime';
-/**
- * Omnitron Console — Settings Page
- *
- * Tabbed layout following portal pattern (Prism Tabs + TabPanel):
- * - General: Profile, Daemon configuration, About
- * - Security: Change password
- * - Sessions: Active sessions with revoke
- * - Appearance: Theme, sidebar, density
- * - Notifications: Desktop, sound, severity filter
- */
-
-import { useState, useEffect, useCallback } from 'react';
+import { useState } from 'react';
 import Card from '@mui/material/Card';
 import CardContent from '@mui/material/CardContent';
 import CardHeader from '@mui/material/CardHeader';
@@ -36,7 +25,8 @@ import { EyeIcon, DeleteIcon } from 'src/assets/icons';
 import { Alert, FormAlert } from '@omnitron-dev/prism/components/alert';
 import { TabPanel, Tabs } from '@omnitron-dev/prism/components/tabs';
 import { Table, type TableColumn } from '@omnitron-dev/prism/components/table';
-import { useAuthStore } from 'src/auth/store';
+import { useAuthStore, type ConsoleUser } from 'src/auth/store';
+import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { auth } from 'src/netron/client';
 import { formatDateShort, timeAgo } from 'src/utils/formatters';
 
@@ -96,11 +86,7 @@ function InfoRow({ label, value, mono }: { label: string; value: React.ReactNode
 // General Tab
 // =============================================================================
 
-function GeneralSection() {
-  const user = useAuthStore((s) => s.user);
-
-  if (!user) return null;
-
+function GeneralSection({ user }: { user: ConsoleUser }) {
   return (
     <Stack spacing={2}>
     <Card variant="outlined" sx={{ ...cardSx, maxWidth: 480 }}>
@@ -165,9 +151,19 @@ function SecuritySection() {
         <form onSubmit={handleSubmit} noValidate>
           <Stack spacing={2}>
             <TextField size="small" label="Current Password" type={showOld ? 'text' : 'password'} value={oldPassword} onChange={(e) => setOldPassword(e.target.value)} autoComplete="current-password" fullWidth
-              slotProps={{ input: { endAdornment: <InputAdornment position="end"><IconButton size="small" onClick={() => setShowOld(!showOld)} edge="end">{<EyeIcon open={showOld} sx={{ fontSize: 18 }} />}</IconButton></InputAdornment> } }} />
+              slotProps={{ input: { endAdornment: <InputAdornment position="end">
+                <IconButton size="small" aria-label={showOld ? 'Hide current password' : 'Show current password'}
+                  aria-pressed={showOld} onClick={() => setShowOld(!showOld)} edge="end">
+                  <EyeIcon open={showOld} sx={{ fontSize: 18 }} />
+                </IconButton>
+              </InputAdornment> } }} />
             <TextField size="small" label="New Password" type={showNew ? 'text' : 'password'} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} autoComplete="new-password" fullWidth
-              slotProps={{ input: { endAdornment: <InputAdornment position="end"><IconButton size="small" onClick={() => setShowNew(!showNew)} edge="end">{<EyeIcon open={showNew} sx={{ fontSize: 18 }} />}</IconButton></InputAdornment> } }} />
+              slotProps={{ input: { endAdornment: <InputAdornment position="end">
+                <IconButton size="small" aria-label={showNew ? 'Hide new passwords' : 'Show new passwords'}
+                  aria-pressed={showNew} onClick={() => setShowNew(!showNew)} edge="end">
+                  <EyeIcon open={showNew} sx={{ fontSize: 18 }} />
+                </IconButton>
+              </InputAdornment> } }} />
             <TextField size="small" label="Confirm New Password" type={showNew ? 'text' : 'password'} value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} autoComplete="new-password" fullWidth />
             <Button type="submit" variant="contained" size="small" disabled={submitting} startIcon={submitting ? <CircularProgress size={16} color="inherit" /> : undefined} sx={{ alignSelf: 'flex-start' }}>
               {submitting ? 'Changing...' : 'Change Password'}
@@ -183,45 +179,30 @@ function SecuritySection() {
 // Sessions Tab
 // =============================================================================
 
-function SessionsSection() {
-  const user = useAuthStore((s) => s.user);
-  const [sessions, setSessions] = useState<OmnitronActiveSession[]>([]);
-  const [loading, setLoading] = useState(true);
+function SessionsSection({ active }: { active: boolean }) {
   const [error, setError] = useState<string | null>(null);
-  const [revoking, setRevoking] = useState<string | null>(null);
+  const [revoking, setRevoking] = useState(false);
+  // Reconcile with the server after revocation, or on the next visit if the tab is hidden.
+  const list = usePolledResource(async () => {
+    const data = await auth.getActiveSessions();
+    if (!Array.isArray(data)) throw new Error('Invalid session list.');
+    return data;
+  }, { intervalMs: null, enabled: active && !revoking });
+  if (!active) return null;
 
-  const fetchSessions = useCallback(async () => {
-    if (!user) return;
-    try {
-      const list = await auth.getActiveSessions();
-      setSessions(Array.isArray(list) ? list : []);
-      setError(null);
-    } catch (err: any) {
-      setError(err?.message ?? 'Failed to fetch sessions');
-    } finally {
-      setLoading(false);
+  const sessions = list.data ?? [];
+  const others = sessions.filter(session => !session.current);
+  const loading = list.loading || revoking;
+
+  const revoke = async (targets: OmnitronActiveSession[]) => {
+    setError(null);
+    setRevoking(true);
+    let failures = 0;
+    for (const session of targets) {
+      try { await auth.signOut({ sessionId: session.id }); } catch { failures++; }
     }
-  }, [user]);
-
-  useEffect(() => { fetchSessions(); }, [fetchSessions]);
-
-  const handleRevoke = async (sessionId: string) => {
-    setRevoking(sessionId);
-    try {
-      await auth.signOut({ sessionId });
-      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
-    } catch (err: any) {
-      setError(`Failed to revoke: ${err?.message ?? 'Unknown error'}`);
-    } finally {
-      setRevoking(null);
-    }
-  };
-
-  const handleRevokeAll = async () => {
-    for (const session of sessions.filter((s) => !s.current)) {
-      try { await auth.signOut({ sessionId: session.id }); } catch { /* continue */ }
-    }
-    await fetchSessions();
+    if (failures) setError(targets.length === 1 ? 'Could not revoke the session.' : `Could not revoke ${failures} of ${targets.length} sessions.`);
+    setRevoking(false);
   };
 
   const sessionColumns: TableColumn<OmnitronActiveSession>[] = [
@@ -281,15 +262,12 @@ function SessionsSection() {
           <IconButton
             size="small"
             color="error"
-            disabled={revoking === session.id}
-            onClick={() => handleRevoke(session.id)}
+            disabled={revoking}
+            onClick={() => revoke([session])}
+            aria-label={`Revoke session ${session.id.slice(0, 8)}`}
             title="Revoke session"
           >
-            {revoking === session.id ? (
-              <CircularProgress size={16} color="inherit" />
-            ) : (
-              <DeleteIcon sx={{ fontSize: 18 }} />
-            )}
+            <DeleteIcon sx={{ fontSize: 18 }} />
           </IconButton>
         ),
     },
@@ -299,17 +277,11 @@ function SessionsSection() {
     <Card variant="outlined" sx={cardSx}>
       <CardHeader slotProps={{ subheader: { variant: 'caption' }, title: { variant: 'subtitle1', fontWeight: 700 } }}
         title="Active Sessions"
-        subheader={loading ? 'Loading...' : `${sessions.length} active session${sessions.length !== 1 ? 's' : ''}`}
-        action={sessions.filter((s) => !s.current).length > 1 ? <Button size="small" color="error" variant="text" onClick={handleRevokeAll} sx={{ fontSize: '0.7rem' }}>Revoke All Others</Button> : undefined}
+        subheader={revoking ? 'Revoking…' : loading ? 'Loading…' : list.error ? 'Session list unavailable' : `${sessions.length} active session${sessions.length !== 1 ? 's' : ''}`}
+        action={others.length > 1 ? <Button size="small" color="error" variant="text" onClick={() => revoke(others)} sx={{ fontSize: '0.7rem' }}>Revoke All Others</Button> : undefined}
       />
       {error && <FormAlert sx={{ mx: 2, mb: 1 }} onClose={() => setError(null)}>{error}</FormAlert>}
-      {/*
-        One table, not three branches around one. prism's Table draws the
-        placeholder rows while loading and owns the empty state, so the card
-        no longer swaps between a Skeleton stack, a paragraph, and a table —
-        three layouts the reader saw flash past in sequence.
-      */}
-      <Table<OmnitronActiveSession>
+      {list.error ? <FormAlert sx={{ mx: 2, mb: 1 }}>{list.error}</FormAlert> : <Table<OmnitronActiveSession>
         scrollLabel="Active sessions"
         sx={{ minWidth: 560 }}
         columns={sessionColumns}
@@ -324,19 +296,10 @@ function SessionsSection() {
             No active sessions found.
           </Typography>
         }
-      />
+      />}
     </Card>
   );
 }
-// The Appearance section that stood here was never rendered — no tab
-// referenced it — and its three switches wrote `omnitron_theme_mode`,
-// `omnitron_sidebar_collapsed` and `omnitron_compact_density`, which nothing
-// in this app has ever read. Wiring it up would have handed the operator
-// three controls that do nothing, which is worse than an absent tab.
-//
-// The console's real theme and sidebar state lives in prism's
-// `useSettingsStore` / `useLayoutConfig` (see `layouts/console-layout.tsx`),
-// and the header's mode button already drives it.
 
 // =============================================================================
 // Notifications Tab
@@ -364,7 +327,7 @@ function NotificationsSection() {
       <CardContent sx={{ ...cardContentSx, pt: 0 }}>
         <Stack spacing={3}>
           <FormControlLabel
-            control={<Switch size="small" checked={desktopNotifications} onChange={handleDesktopToggle} disabled={permissionState === 'denied'} />}
+            control={<Switch size="small" checked={desktopNotifications && permissionState === 'granted'} onChange={handleDesktopToggle} disabled={permissionState === 'denied' || permissionState === 'unsupported'} />}
             label={<Box><Typography variant="body2" sx={{
               fontWeight: 600
             }}>Desktop notifications</Typography><Typography variant="caption" sx={{
@@ -412,32 +375,28 @@ function NotificationsSection() {
   );
 }
 
-// =============================================================================
-// Settings Page — Tabbed Layout (portal pattern)
-// =============================================================================
-
-// =============================================================================
-// Page
-// =============================================================================
-
 export default function SettingsPage() {
+  const user = useAuthStore(s => s.user);
+  const [tab, setTab] = useState('general');
+  if (!user) return null;
+
   return (
     <Stack spacing={2}>
       <Breadcrumbs heading="Settings" />
-    <Tabs defaultValue="general" keepMounted>
-      <TabPanel value="general" label="General">
-        <GeneralSection />
-      </TabPanel>
-      <TabPanel value="security" label="Security">
-        <SecuritySection />
-      </TabPanel>
-      <TabPanel value="sessions" label="Sessions">
-        <SessionsSection />
-      </TabPanel>
-      <TabPanel value="notifications" label="Notifications">
-        <NotificationsSection />
-      </TabPanel>
-    </Tabs>
+      <Tabs key={user.id} value={tab} onChange={setTab} keepMounted aria-label="Settings" variant="scrollable" scrollButtons="auto">
+        <TabPanel value="general" label="General">
+          {tab === 'general' && <GeneralSection user={user} />}
+        </TabPanel>
+        <TabPanel value="security" label="Security">
+          <SecuritySection />
+        </TabPanel>
+        <TabPanel value="sessions" label="Sessions">
+          <SessionsSection active={tab === 'sessions'} />
+        </TabPanel>
+        <TabPanel value="notifications" label="Notifications">
+          {tab === 'notifications' && <NotificationsSection />}
+        </TabPanel>
+      </Tabs>
     </Stack>
   );
 }

@@ -21,8 +21,9 @@ import { Breadcrumbs } from 'src/components/page-breadcrumbs';
 import { TelemetryResetAction } from 'src/components/telemetry-reset-action';
 import { MetricComparison } from 'src/components/metric-comparison';
 import { RefreshIcon } from 'src/assets/icons';
-import { daemon, metrics, project, logs, nodes } from 'src/netron/client';
+import { daemon, metrics, project, logs } from 'src/netron/client';
 import { useAccess } from 'src/auth/access';
+import { readMetricHistory } from 'src/hooks/use-dashboard-sources';
 import { useStackContext } from 'src/hooks/use-stack-context';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { shownApps } from 'src/utils/app-address';
@@ -30,7 +31,6 @@ import {
   formatBytes,
   formatCpu,
   metricLines,
-  metricScope,
   metricSources,
   METRIC_WINDOWS,
   resourceTotal,
@@ -84,7 +84,8 @@ function MetricsReader({
   const readSnapshot = !activeProject && !canInventory && !canSeries && can('OmnitronMetrics.getSnapshot');
   const hasLive = canSeries || canInventory || canIngestion || canStorage || readSnapshot;
   const period = METRIC_WINDOWS[window];
-  const storage = usePolledResource(() => metrics.getStorageStatus(), { intervalMs: 10_000, paused: !autoRefresh, enabled: canStorage, resourceKey: JSON.stringify([window, revision]) });
+  const polling = { intervalMs: 10_000, paused: !autoRefresh };
+  const storage = usePolledResource(() => metrics.getStorageStatus(), { ...polling, enabled: canStorage, resourceKey: revision });
   const storageReading = metricsStorageReading(storage.error ? null : storage.data);
 
   const inventory = usePolledResource(
@@ -103,7 +104,7 @@ function MetricsReader({
         at: Date.now(),
       };
     },
-    { intervalMs: 10_000, paused: !autoRefresh, enabled: canInventory, resourceKey: window }
+    { ...polling, enabled: canInventory }
   );
 
   // Snapshot-only readers have no process inventory or labels. Its handles can
@@ -111,34 +112,11 @@ function MetricsReader({
   const snapshot = usePolledResource(async () => {
     const result = await metrics.getSnapshot();
     return { count: Object.keys(result.apps).length, at: result.timestamp };
-  }, { intervalMs: 10_000, paused: !autoRefresh, enabled: readSnapshot });
+  }, { ...polling, enabled: readSnapshot });
 
   const history = usePolledResource(
-    async () => {
-      const to = Date.now();
-      const from = to - period.duration;
-      // One bounded query for both metrics; filtering preserves metric/node identity.
-      const [series, stacks, registry] = await Promise.all([
-        metrics.querySeries({
-          names: ['cpu_percent', 'memory_bytes'],
-          from,
-          to,
-          interval: period.interval,
-          limit: 120,
-        }),
-        activeProject && canStacks ? project.listStacks({ project: activeProject }) : Promise.resolve([]),
-        canNodes ? nodes.listNodes() : [],
-      ]);
-      return {
-        series,
-        from,
-        to,
-        received: Date.now(),
-        nodeNames: Object.fromEntries(registry.map((node) => [node.id, node.name])),
-        scope: activeProject ? metricScope(activeProject, activeStack, stacks, registry) : undefined,
-      };
-    },
-    { intervalMs: 10_000, paused: !autoRefresh, enabled: canSeries, resourceKey: JSON.stringify([window, canStacks, canNodes, revision]) }
+    () => readMetricHistory({ activeProject, activeStack, window, canNodes, globalScope: 'all' }),
+    { ...polling, enabled: canSeries, resourceKey: JSON.stringify([window, canStacks, canNodes, revision]) }
   );
 
   const ingestion = usePolledResource<{ total: number; at: number; rate: number | null }>(
@@ -149,7 +127,7 @@ function MetricsReader({
       const rate = previous && at > previous.at && delta >= 0 ? (delta * 1000) / (at - previous.at) : null;
       return { total: stats.ingestedTotal, at, rate };
     },
-    { intervalMs: 10_000, paused: !autoRefresh, enabled: canIngestion, resourceKey: window }
+    { ...polling, enabled: canIngestion }
   );
 
   // A new reader loads its scope once, including while paused. Manual refresh
@@ -170,9 +148,9 @@ function MetricsReader({
     const group = history.data;
     if (!group) return [];
     const lines = (name: string) => metricLines(
-      group.series, name, namespacePrefix, includeProcesses, group.nodeNames, period.bucket, group.scope
+      group.series, name, namespacePrefix, includeProcesses, group.names, period.bucket, group.scope
     );
-    return metricSources(group.series, lines('cpu_percent'), lines('memory_bytes'), group.nodeNames);
+    return metricSources(group.series, lines('cpu_percent'), lines('memory_bytes'), group.names);
   }, [history.data, namespacePrefix, includeProcesses, period.bucket]);
   const data = inventory.data;
   const logRate = ingestion.error || ingestion.data?.rate == null ? '—' : `${ingestion.data.rate.toFixed(1)}/s`;

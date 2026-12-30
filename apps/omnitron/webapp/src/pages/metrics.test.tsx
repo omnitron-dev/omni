@@ -2,13 +2,16 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
+import { readMetricHistory } from 'src/hooks/use-dashboard-sources';
 import MetricsPage from './metrics';
 
-const { grants, processes, applications, stacks, series } = vi.hoisted(() => ({
+const { grants, processes, applications, stacks, series, nodes } = vi.hoisted(() => ({
   grants: new Set<string>(), processes: vi.fn(), applications: vi.fn(), stacks: vi.fn(), series: vi.fn(),
+  nodes: vi.fn(),
 }));
 vi.mock('src/netron/client', () => ({
-  daemon: { list: processes }, project: { getProjectApps: applications, listStacks: stacks }, metrics: { querySeries: series },
+  daemon: { list: processes }, project: { getProjectApps: applications, listStacks: stacks },
+  metrics: { querySeries: series }, nodes: { listNodes: nodes },
 }));
 vi.mock('src/auth/access', () => ({
   useAccess: () => ({ snapshot: { userId: 'reader' }, can: (permission: string) => grants.has(permission) }),
@@ -30,6 +33,24 @@ beforeEach(() => {
   series.mockResolvedValue([{ name: 'cpu_percent', app: app.handleKey, labels: {}, points: [{ timestamp: Date.now(), value: 9 }] }]);
 });
 afterEach(cleanup);
+
+it('distinguishes daemon charts from global node comparisons and respects node grants', async () => {
+  const query = { activeProject: null, activeStack: null, window: '5m', canNodes: true } as const;
+  const local = { name: 'cpu_percent', app: 'api', labels: {}, points: [] };
+  const remote = { ...local, labels: { node: 'east' } };
+  series.mockResolvedValue([local, remote]);
+  nodes.mockResolvedValue([{ id: 'east', name: 'Reporting node' }]);
+  const dashboard = await readMetricHistory({ ...query, globalScope: 'daemon' });
+  expect(dashboard.series).toEqual([local]);
+  const limited = await readMetricHistory({ ...query, globalScope: 'all', canNodes: false });
+  expect(limited.names).toEqual({});
+  expect(nodes).not.toHaveBeenCalled();
+  const all = await readMetricHistory({ ...query, globalScope: 'all' });
+  expect(all.series).toEqual([local, remote]);
+  expect(all.names).toEqual({ east: 'Reporting node' });
+  expect(nodes).toHaveBeenCalledTimes(1);
+  expect(stacks).not.toHaveBeenCalled();
+});
 
 it('does not ask for controller processes or unscoped history when only a project inventory can be verified', async () => {
   render(view());

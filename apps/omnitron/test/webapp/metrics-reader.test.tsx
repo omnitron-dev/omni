@@ -93,7 +93,7 @@ describe('metrics for the selected deployment', () => {
     expect(totals).toHaveTextContent('error0');
     expect(api.stats).toHaveBeenCalledTimes(1);
   });
-  it('reads each selected scope and window once while paused, including storage, and refreshes explicitly', async () => {
+  it('preserves current readings across window changes while paused and reloads them on scope change and refresh', async () => {
     const view = () => <MemoryRouter><MetricsPage /></MemoryRouter>;
     const rendered = render(view());
     await screen.findByText('postgres · database writes confirmed');
@@ -105,17 +105,20 @@ describe('metrics for the selected deployment', () => {
     fireEvent.click(await screen.findByRole('option', { name: '1 hour' }));
     await screen.findByText('postgres · database writes confirmed');
     await waitFor(() => expect(api.series).toHaveBeenCalledTimes(2));
-    expect(api.storage).toHaveBeenCalledTimes(2);
+    expect(api.series).toHaveBeenLastCalledWith(expect.objectContaining({
+      names: ['cpu_percent', 'memory_bytes'], interval: '1m', limit: 120,
+    }));
+    for (const read of [api.storage, api.apps, api.ingestion]) expect(read).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('switch', { name: 'Live' })).not.toBeChecked();
     selection.activeStack = 'test';
     selection.namespacePrefix = 'sample/test/';
     rendered.rerender(view());
     await screen.findByText('postgres · database writes confirmed');
     await waitFor(() => expect(api.series).toHaveBeenCalledTimes(3));
-    expect(api.storage).toHaveBeenCalledTimes(3);
+    for (const read of [api.storage, api.apps, api.ingestion]) expect(read).toHaveBeenCalledTimes(2);
     fireEvent.click(screen.getByRole('button', { name: 'Refresh metrics' }));
     await waitFor(() => expect(api.series).toHaveBeenCalledTimes(4));
-    expect(api.storage).toHaveBeenCalledTimes(4);
+    for (const read of [api.storage, api.apps, api.ingestion]) expect(read).toHaveBeenCalledTimes(3);
     await waitFor(() => expect(screen.getByRole('button', { name: 'Refresh metrics' })).toBeEnabled());
     expect(screen.getByRole('switch', { name: 'Live' })).not.toBeChecked();
   });

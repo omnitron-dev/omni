@@ -4,7 +4,7 @@ import { useStackContext } from './use-stack-context';
 import { usePolledResource, type PolledResource } from './use-polled-resource';
 import type { PollState } from 'src/utils/poll-runner';
 import { shownApps } from 'src/utils/app-address';
-import { METRIC_WINDOWS, metricScope } from 'src/utils/metric-series';
+import { METRIC_WINDOWS, metricScope, type MetricWindow } from 'src/utils/metric-series';
 import { panelSource, type DashboardConfig } from 'src/utils/dashboard-layout';
 import type { ChartData, DashboardSources } from 'src/components/dashboard-panels';
 
@@ -12,6 +12,37 @@ function reading<T>(resource: PollState<T>, granted: boolean): PollState<T> {
   return granted
     ? resource
     : { data: null, loading: false, error: 'This session has no permission to read this source.' };
+}
+
+/** Global dashboard panels describe the connected daemon. Metrics also compares reporting nodes. */
+export async function readMetricHistory({
+  activeProject, activeStack, window, canNodes, globalScope,
+}: {
+  activeProject: string | null;
+  activeStack: string | null;
+  window: MetricWindow;
+  canNodes: boolean;
+  globalScope: 'daemon' | 'all';
+}): Promise<ChartData & { received: number }> {
+  const period = METRIC_WINDOWS[window];
+  const to = Date.now();
+  const from = to - period.duration;
+  const localOnly = !activeProject && globalScope === 'daemon';
+  const [series, stacks, registry] = await Promise.all([
+    metrics.querySeries({
+      names: ['cpu_percent', 'memory_bytes'], from, to, interval: period.interval, limit: 120,
+    }),
+    activeProject ? project.listStacks({ project: activeProject }) : [],
+    !localOnly && canNodes ? nodes.listNodes() : [],
+  ]);
+  return {
+    series: localOnly ? series.filter(row => !row.labels?.['node']) : series,
+    names: Object.fromEntries(registry.map(node => [node.id, node.name])),
+    scope: activeProject ? metricScope(activeProject, activeStack, stacks, registry) : undefined,
+    from,
+    to,
+    received: Date.now(),
+  };
 }
 
 /** Subscribe once per data source, regardless of how many panels display it. */
@@ -57,29 +88,7 @@ export function useDashboardSources(board: DashboardConfig, live: boolean) {
     resourceKey: snapshot?.userId,
   });
   const history = usePolledResource<ChartData>(
-    async () => {
-      const period = METRIC_WINDOWS[board.window];
-      const to = Date.now(),
-        from = to - period.duration;
-      const [series, stacks, registry] = await Promise.all([
-        metrics.querySeries({
-          names: ['cpu_percent', 'memory_bytes'],
-          from,
-          to,
-          interval: period.interval,
-          limit: 120,
-        }),
-        activeProject ? project.listStacks({ project: activeProject }) : [],
-        activeProject && canNodes ? nodes.listNodes() : [],
-      ]);
-      return {
-        series: activeProject ? series : series.filter((row) => !row.labels?.['node']),
-        names: Object.fromEntries(registry.map((node) => [node.id, node.name])),
-        scope: activeProject ? metricScope(activeProject, activeStack, stacks, registry) : undefined,
-        from,
-        to,
-      };
-    },
+    () => readMetricHistory({ activeProject, activeStack, window: board.window, canNodes, globalScope: 'daemon' }),
     {
       intervalMs,
       paused: !live,

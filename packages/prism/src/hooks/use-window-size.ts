@@ -8,7 +8,7 @@
  * @module @omnitron-dev/prism/hooks
  */
 
-import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { useCallback, useMemo, useSyncExternalStore } from 'react';
 
 /**
  * Window size data.
@@ -20,11 +20,11 @@ export interface WindowSize {
   height: number;
   /** Is mobile (< 600px) */
   isMobile: boolean;
-  /** Is tablet (600px - 960px) */
+  /** Is tablet (600px - 899px) */
   isTablet: boolean;
-  /** Is desktop (>= 960px) */
+  /** Is desktop (>= 900px) */
   isDesktop: boolean;
-  /** Is large desktop (>= 1280px) */
+  /** Is large desktop (>= 1200px) */
   isLargeDesktop: boolean;
 }
 
@@ -58,10 +58,43 @@ export interface UseWindowSizeOptions {
   breakpoints?: Partial<Breakpoints>;
   /** Debounce delay in ms (default: 100) */
   debounce?: number;
-  /** Initial width for SSR (default: 1200) */
+  /** Initial width for SSR and hydration (default: 1200) */
   initialWidth?: number;
-  /** Initial height for SSR (default: 800) */
+  /** Initial height for SSR and hydration (default: 800) */
   initialHeight?: number;
+}
+
+function createViewportStore(debounce: number) {
+  // Keep the last settled dimensions even if another render occurs during a resize.
+  let size = typeof window === 'undefined' ? null : { width: window.innerWidth, height: window.innerHeight };
+
+  function subscribe(notify: () => void) {
+    if (typeof window === 'undefined') return () => {};
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const update = () => {
+      const { innerWidth: width, innerHeight: height } = window;
+      if (size?.width === width && size.height === height) return;
+      size = { width, height };
+      notify();
+    };
+    const resize = () => {
+      if (debounce > 0) {
+        clearTimeout(timer);
+        timer = setTimeout(update, debounce);
+      } else {
+        update();
+      }
+    };
+
+    window.addEventListener('resize', resize);
+    update(); // Catch any resize between rendering and subscription.
+    return () => {
+      window.removeEventListener('resize', resize);
+      clearTimeout(timer);
+    };
+  }
+
+  return { subscribe, getSnapshot: () => size };
 }
 
 /**
@@ -90,67 +123,23 @@ export interface UseWindowSizeOptions {
 export function useWindowSize(options: UseWindowSizeOptions = {}): WindowSize {
   const { breakpoints: customBreakpoints, debounce = 100, initialWidth = 1200, initialHeight = 800 } = options;
 
-  const breakpoints = { ...defaultBreakpoints, ...customBreakpoints };
+  const { sm, md, lg } = { ...defaultBreakpoints, ...customBreakpoints };
+  const viewport = useMemo(() => createViewportStore(debounce), [debounce]);
+  const size = useSyncExternalStore(viewport.subscribe, viewport.getSnapshot, () => null);
+  const width = size?.width ?? initialWidth;
+  const height = size?.height ?? initialHeight;
 
-  const getSize = useCallback((): WindowSize => {
-    if (typeof window === 'undefined') {
-      return {
-        width: initialWidth,
-        height: initialHeight,
-        isMobile: initialWidth < breakpoints.sm,
-        isTablet: initialWidth >= breakpoints.sm && initialWidth < breakpoints.md,
-        isDesktop: initialWidth >= breakpoints.md,
-        isLargeDesktop: initialWidth >= breakpoints.lg,
-      };
-    }
-
-    const width = window.innerWidth;
-    const height = window.innerHeight;
-
-    return {
+  return useMemo(
+    () => ({
       width,
       height,
-      isMobile: width < breakpoints.sm,
-      isTablet: width >= breakpoints.sm && width < breakpoints.md,
-      isDesktop: width >= breakpoints.md,
-      isLargeDesktop: width >= breakpoints.lg,
-    };
-  }, [breakpoints.sm, breakpoints.md, breakpoints.lg, initialWidth, initialHeight]);
-
-  const [size, setSize] = useState<WindowSize>(getSize);
-
-  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
-
-    const handleResize = () => {
-      if (debounce > 0) {
-        if (timeoutRef.current) {
-          clearTimeout(timeoutRef.current);
-        }
-        timeoutRef.current = setTimeout(() => {
-          setSize(getSize());
-        }, debounce);
-      } else {
-        setSize(getSize());
-      }
-    };
-
-    // Set initial size
-    setSize(getSize());
-
-    window.addEventListener('resize', handleResize);
-
-    return () => {
-      window.removeEventListener('resize', handleResize);
-      if (timeoutRef.current) {
-        clearTimeout(timeoutRef.current);
-      }
-    };
-  }, [debounce, getSize]);
-
-  return size;
+      isMobile: width < sm,
+      isTablet: width >= sm && width < md,
+      isDesktop: width >= md,
+      isLargeDesktop: width >= lg,
+    }),
+    [width, height, sm, md, lg]
+  );
 }
 
 /**
@@ -175,35 +164,26 @@ export type UseResponsiveQueryReturn = boolean;
  * ```
  */
 export function useResponsiveQuery(query: string): UseResponsiveQueryReturn {
-  const [matches, setMatches] = useState(() => {
-    if (typeof window === 'undefined') return false;
-    return window.matchMedia(query).matches;
-  });
+  const media = useMemo(() => (typeof window === 'undefined' ? null : window.matchMedia?.(query)), [query]);
+  const subscribe = useCallback(
+    (notify: () => void) => {
+      if (!media) return () => {};
+      if (media.addEventListener) {
+        media.addEventListener('change', notify);
+        return () => media.removeEventListener('change', notify);
+      }
+      // Fallback for older browsers
+      media.addListener(notify);
+      return () => media.removeListener(notify);
+    },
+    [media]
+  );
 
-  useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
-
-    const mediaQuery = window.matchMedia(query);
-
-    const handleChange = (event: MediaQueryListEvent) => {
-      setMatches(event.matches);
-    };
-
-    // Set initial value
-    setMatches(mediaQuery.matches);
-
-    // Modern browsers
-    if (mediaQuery.addEventListener) {
-      mediaQuery.addEventListener('change', handleChange);
-      return () => mediaQuery.removeEventListener('change', handleChange);
-    }
-
-    // Fallback for older browsers
-    mediaQuery.addListener(handleChange);
-    return () => mediaQuery.removeListener(handleChange);
-  }, [query]);
-
-  return matches;
+  return useSyncExternalStore(
+    subscribe,
+    () => media?.matches ?? false,
+    () => false
+  );
 }
 
 /**
@@ -255,7 +235,6 @@ const getNextBreakpoint = (bp: keyof Breakpoints): keyof Breakpoints | null => {
   const index = orderedBreakpoints.indexOf(bp);
   return index < orderedBreakpoints.length - 1 ? orderedBreakpoints[index + 1] : null;
 };
-
 
 /**
  * useBreakpointChecks - Hook for advanced breakpoint checking.

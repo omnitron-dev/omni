@@ -136,7 +136,10 @@ for (const b of barrels(join(PKG, 'src'))) {
   const fail = [];
   if (subpaths.length < 10) fail.push(`only ${subpaths.length} subpaths — the exports map moved`);
   if (reachable.size < 900) fail.push(`only ${reachable.size} reachable — the barrel parse broke`);
-  for (const must of ['UserMenu', 'DateRangePickerTranslations', 'TextTransformOptions', 'Carousel']) {
+  for (const must of [
+    'UserMenu', 'DateRangePickerTranslations', 'TextTransformOptions', 'Carousel',
+    'EmptyConfig', 'DashboardBlockLabels',
+  ]) {
     if (!reachable.has(must)) fail.push(`${must} is unreachable again`);
   }
   if (!reachable.has('CarouselSlide')) fail.push('the `as` rename is no longer followed');

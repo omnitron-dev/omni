@@ -26,6 +26,8 @@ export type {
   DashboardBlockContextValue,
   LoadingConfig,
   ErrorConfig,
+  EmptyConfig,
+  DashboardBlockLabels,
   UseDashboardBlockReturn,
   UseDashboardBlockOptions,
   DashboardBlockState,

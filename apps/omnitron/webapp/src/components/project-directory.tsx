@@ -40,7 +40,7 @@ function ProjectCard({ entry, href, terms, onLeave, stale, onEdit, onRemove, onI
     onClick: () => onImport(project),
   });
   if (can('OmnitronProject.removeProject')) actions.push({
-    id: 'remove', label: 'Remove project', color: 'error', icon: <DeleteIcon />, disabled: !!blocker,
+    id: 'remove', label: 'Remove registration…', color: 'error', icon: <DeleteIcon />,
     onClick: () => onRemove(project),
   });
   const heading = (

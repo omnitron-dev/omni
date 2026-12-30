@@ -306,7 +306,7 @@ function Projects() {
     setSubmitting(true);
     try {
       await removeProject(confirmRemove.name, confirmRemove.catalogRevision);
-      snackbar.success(`Project "${confirmRemove.name}" removed`);
+      snackbar.success(`Registration removed for "${confirmRemove.name}"`);
     } catch (err: any) {
       snackbar.error(err?.message ?? 'Failed to remove project');
     } finally {
@@ -411,19 +411,23 @@ function Projects() {
       }} />}
       <AddProjectDialog open={addOpen} onClose={() => setAddOpen(false)} onAdd={handleAdd} loading={submitting} />
 
-      {confirmRemove && canRemove && <ReviewDialog open title="Remove project"
-        onClose={submitting ? undefined : () => setConfirmRemove(null)} contentBusy={submitting} maxWidth="xs"
+      {confirmRemove && canRemove && <ReviewDialog open title="Remove registration"
+        onClose={submitting ? undefined : () => setConfirmRemove(null)} contentBusy={submitting} maxWidth="sm"
         actions={<>
           <Button onClick={() => setConfirmRemove(null)} color="inherit" disabled={submitting}>Cancel</Button>
           <Button onClick={handleRemove} color="error" variant="contained" disabled={submitting || !!removeBlock}>
-            Remove
+            Remove registration
           </Button>
         </>}>
         <Stack spacing={1} sx={{ overflowWrap: 'anywhere' }}>
-          <Typography variant="body2">Remove <strong>{confirmRemove.name}</strong> from the registry?
-            Files on disk will be kept.</Typography>
-          <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>{confirmRemove.path}</Typography>
+          <Typography variant="subtitle1">{confirmRemove.name}</Typography>
+          <Typography variant="caption" color="text.secondary" sx={{ fontFamily: 'monospace' }}>{confirmRemove.path}</Typography>
           {removeBlock && <Alert severity="warning">{removeBlock}</Alert>}
+          <Typography variant="body2">Omnitron will forget this project and its enabled stack selection.</Typography>
+          {!!confirmRemove.enabledStacks?.length &&
+            <Typography variant="body2" color="text.secondary">Enabled stacks · {confirmRemove.enabledStacks.join(', ')}</Typography>}
+          <Typography variant="body2">The source directory, releases, volumes and backups stay in place.
+            Review any remaining routes and infrastructure before removing the registration.</Typography>
         </Stack>
       </ReviewDialog>}
     </Stack>

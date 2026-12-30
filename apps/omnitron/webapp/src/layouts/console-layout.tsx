@@ -71,7 +71,7 @@ function HeaderRight({ alerts }: { alerts: ReturnType<typeof useAlertNotificatio
 
   return (
     <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center' }}>
-      <Tooltip title="Commands · Ctrl / ⌘ K">
+      <Tooltip title="Commands · Ctrl / ⌘ K" placement="bottom-end">
         <ButtonBase
           aria-label="Open Console commands"
           aria-keyshortcuts="Control+k Meta+k"

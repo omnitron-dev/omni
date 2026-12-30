@@ -112,11 +112,13 @@ test('a changed registration retires the previous removal review and submits onl
   await page.goto(url + '/projects');
   const review = async () => {
     await page.getByRole('button', { name: 'Actions for billing-west' }).click();
-    await page.getByRole('menuitem', { name: 'Remove project' }).click();
+    await page.getByRole('menuitem', { name: 'Remove registration' }).click();
   };
   await review();
-  const dialog = page.getByRole('dialog', { name: 'Remove project' });
-  const remove = dialog.getByRole('button', { name: 'Remove', exact: true });
+  const dialog = page.getByRole('dialog', { name: 'Remove registration' });
+  await expect(dialog).toContainText('Enabled stacks · sandbox');
+  await expect(dialog).toContainText('releases, volumes and backups stay in place');
+  const remove = dialog.getByRole('button', { name: 'Remove registration', exact: true });
   await expect(remove).toBeEnabled();
   current = { ...project, path: '/repo/other', catalogRevision: 'b'.repeat(64) };
   await page.clock.runFor(15_100);
@@ -131,4 +133,22 @@ test('a changed registration retires the previous removal review and submits onl
   await remove.press('Enter');
   await expect(dialog).toBeHidden();
   expect(removals).toEqual([{ name: project.name, expectedRevision: current.catalogRevision }]);
+});
+
+test('a blocked registration explains the next action without calling remove or reading every stack', async ({ page, url }) => {
+  const attempts = [];
+  await stubInventory(page, {
+    'OmnitronProject.listProjects': [{ ...project, runningStacks: 1 }],
+    'OmnitronProject.listStacks': request => { attempts.push(request); return []; },
+    'OmnitronProject.removeProject': request => { attempts.push(request); return { success: true }; },
+  });
+  await page.goto(url + '/projects');
+  await page.getByRole('button', { name: 'Actions for billing-west' }).click();
+  await page.getByRole('menuitem', { name: 'Remove registration' }).press('Enter');
+  const review = page.getByRole('dialog', { name: 'Remove registration' });
+  await expect(review.getByRole('alert')).toContainText('Stop the active stacks');
+  await expect(review.getByRole('button', { name: 'Remove registration' })).toBeDisabled();
+  await review.getByRole('button', { name: 'Cancel' }).press('Enter');
+  await expect(review).toBeHidden();
+  expect(attempts).toEqual([]);
 });

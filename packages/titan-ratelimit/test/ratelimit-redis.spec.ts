@@ -86,6 +86,47 @@ describe.skipIf(binary === undefined)('RL-1: shared Redis rate limits', () => {
     }
   );
 
+  it('peeks in one Redis command without allocating a slot or refreshing the expiry', async () => {
+    const container = new Container();
+    const now = 1_700_000_000_000;
+    const key = 'sliding-window:peek';
+    const writer = manager.getClient('second');
+    vi.useFakeTimers({ toFake: ['Date'], now });
+    try {
+      const service = await load(container, 'first', 'sliding-window');
+      const commands = vi.spyOn(manager.getInternalClient('first'), 'sendCommand');
+      const check = async (consume = false) => {
+        commands.mockClear();
+        const result = consume
+          ? await service.consume('peek', { limit: 2 })
+          : await service.getStatus('peek', { limit: 2 });
+        expect(commands.mock.calls.map(([command]) => command.name)).toEqual(['eval']);
+        return result;
+      };
+
+      expect(await check()).toMatchObject({ allowed: true, remaining: 2 });
+      expect(await writer.exists(key)).toBe(0);
+      await writer.zadd(key, now - windowMs, 'expired', now - 5_000, 'recent', now - 44_999, 'oldest');
+      await writer.pexpire(key, 30_000);
+      const retryAt = now + 15_001;
+      const denied = await check();
+      expect(denied).toMatchObject({ allowed: false, remaining: 0, retryAfter: 16, retryAt, resetAt: retryAt });
+      expect(await check(true)).toEqual(denied);
+      expect(await writer.zrange(key, 0, -1)).toEqual(['oldest', 'recent']);
+
+      vi.setSystemTime(retryAt);
+      expect(await check()).toMatchObject({ allowed: true, remaining: 1, resetAt: retryAt + windowMs });
+      expect(await writer.zrange(key, 0, -1)).toEqual(['recent']);
+      const ttl = await writer.pttl(key);
+      expect(ttl).toBeGreaterThan(0);
+      expect(ttl).toBeLessThanOrEqual(30_000);
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+      await container.dispose();
+    }
+  });
+
   it('rejects a disconnected acquisition and reuses the server budget after reconnect', async () => {
     const container = new Container();
     try {

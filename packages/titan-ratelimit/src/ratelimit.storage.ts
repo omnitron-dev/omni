@@ -7,7 +7,7 @@
  */
 
 import type { IRedisClient } from '@omnitron-dev/titan-redis';
-import type { IRateLimitStorage } from './ratelimit.types.js';
+import type { IRateLimitStorage, ISlidingWindowResult } from './ratelimit.types.js';
 import type { ILogger } from '@omnitron-dev/titan/types';
 import { createNullLogger } from '@omnitron-dev/titan/types';
 
@@ -847,19 +847,19 @@ return {1, newval}
     }
   }
 
-  /**
-   * RL-3b Lua: atomic sliding-window prune + count + conditional add. Returns
-   * `{allowed, count}`. ZADD happens ONLY when below the limit; PEXPIRE keeps the
-   * set alive for the window. One round-trip eliminates the
-   * prune+count+add TOCTOU across concurrent callers.
-   */
+  // Both operations prune and decide on the same snapshot. Peeks omit the
+  // write arguments. Only retry metadata may fail without changing a denial.
   private static readonly SLIDING_WINDOW_LUA = `
 local windowStart = ARGV[1]
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', windowStart)
 local count = redis.call('ZCARD', KEYS[1])
 local limit = tonumber(ARGV[2])
 if count >= limit then
-  return {0, count}
+  local oldest = redis.pcall('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
+  return {0, count, oldest[2] or false}
+end
+if #ARGV == 2 then
+  return {1, count}
 end
 redis.call('ZADD', KEYS[1], ARGV[3], ARGV[4])
 local ttl = tonumber(ARGV[5])
@@ -869,32 +869,44 @@ end
 return {1, count + 1}
 `.trim();
 
-  async checkAndConsumeSlidingWindow(
+  peekSlidingWindow(key: string, limit: number, windowStart: number): Promise<ISlidingWindowResult> {
+    return this.slidingWindow(key, limit, windowStart);
+  }
+
+  checkAndConsumeSlidingWindow(
     key: string,
     limit: number,
     windowStart: number,
     score: number,
     member: string,
     ttl?: number
-  ): Promise<{ allowed: boolean; count: number }> {
-    const fullKey = this.buildKey(key);
+  ): Promise<ISlidingWindowResult> {
+    return this.slidingWindow(key, limit, windowStart, score, member, ttl ?? 0);
+  }
 
+  private async slidingWindow(
+    key: string,
+    limit: number,
+    windowStart: number,
+    ...write: [] | [score: number, member: string, ttl: number]
+  ): Promise<ISlidingWindowResult> {
     try {
-      const result = (await this.redis.eval(
+      const [allowed, count, score] = (await this.redis.eval(
         RedisRateLimitStorage.SLIDING_WINDOW_LUA,
         1,
-        fullKey,
+        this.buildKey(key),
         windowStart,
         limit,
-        score,
-        member,
-        ttl ?? 0
-      )) as [number, number];
+        ...write
+      )) as [number, number, (string | null)?];
 
-      return { allowed: result[0] === 1, count: result[1] };
+      if (allowed === 1) return { allowed: true, count };
+      const oldest = score == null ? null : Number(score);
+      return { allowed: false, count, oldest: Number.isFinite(oldest) ? oldest : null };
     } catch (error) {
       this.redisAvailable = false;
-      throw new Error(`Redis checkAndConsumeSlidingWindow failed for key ${key}: ${error}`, { cause: error });
+      const action = write.length ? 'checkAndConsumeSlidingWindow' : 'peekSlidingWindow';
+      throw new Error(`Redis ${action} failed`, { cause: error });
     }
   }
 

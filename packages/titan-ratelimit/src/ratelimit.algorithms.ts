@@ -12,7 +12,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import type { IRateLimitStorage, IRateLimitResult, RateLimitStrategy } from './ratelimit.types.js';
+import type { IRateLimitStorage, IRateLimitResult, ISlidingWindowResult, RateLimitStrategy } from './ratelimit.types.js';
 
 /**
  * Common interface for all rate limiting algorithms
@@ -104,58 +104,33 @@ export class SlidingWindowAlgorithm implements IRateLimitAlgorithm {
   ): Promise<IRateLimitResult> {
     const now = Date.now();
     const windowStart = now - windowMs;
-    // TTL must outlive the window. (NOTE: milliseconds — the previous
-    // `Math.ceil(windowMs/1000)+1` produced SECONDS but was passed to the
-    // milliseconds storage API, expiring the set almost immediately in memory.)
-    const ttlMs = windowMs + 1000;
-
-    let allowed: boolean;
-    let count: number;
+    let result: ISlidingWindowResult;
     if (consume) {
-      // RL-3b: race-free prune + count + conditional-add. The old
-      // removeFromSortedSetByScore + countSortedSet + addToSortedSet sequence let
-      // N concurrent callers all observe `count < limit` then all add,
-      // overshooting to limit+N-1. checkAndConsumeSlidingWindow does it atomically.
-      const uniqueMember = randomUUID();
-      const res = await storage.checkAndConsumeSlidingWindow(key, limit, windowStart, now, uniqueMember, ttlMs);
-      allowed = res.allowed;
-      count = res.count;
+      result = await storage.checkAndConsumeSlidingWindow(key, limit, windowStart, now, randomUUID(), windowMs + 1000);
+    } else if (storage.peekSlidingWindow) {
+      result = await storage.peekSlidingWindow(key, limit, windowStart);
     } else {
-      // Peek only — prune + count, no slot consumed.
+      // Custom stores may only implement the original sorted-set operations.
       await storage.removeFromSortedSetByScore(key, -Infinity, windowStart);
-      count = await storage.countSortedSet(key);
-      allowed = count < limit;
+      const count = await storage.countSortedSet(key);
+      result = { count, allowed: count < limit };
     }
 
-    // Calculate remaining slots
+    const { allowed, count } = result;
     const remaining = Math.max(0, limit - count);
-
-    // A sliding window does NOT reset one full window from now: it frees a
-    // slot the moment its OLDEST entry ages out. Reporting the window length
-    // was not a rounding error — it told every denied caller to wait the
-    // maximum. On the platform's 15-minute sign-in budget that is "try again
-    // in 900 seconds" when twenty remain, and the middleware puts it straight
-    // into `Retry-After`, so a client that honours the header waits it out.
-    //
-    // The two sibling algorithms in this file already answer honestly
-    // (`windowEnd - now` for the fixed window, `timeToRefill` for the token
-    // bucket); this one was the outlier.
-    //
-    // Read only when DENIED: on the allowed path there is nothing to report
-    // and no reason to pay for the lookup.
-    let oldest: number | null = null;
-    if (!allowed) {
+    // A slot opens when the oldest surviving entry expires. Prefer the score
+    // observed with the count so a concurrent reset cannot move the deadline.
+    let oldest = result.oldest;
+    if (!allowed && oldest === undefined) {
       try {
         oldest = await storage.oldestScoreInSortedSet(key);
       } catch {
-        // A storage that cannot answer must not turn a refusal into an error;
-        // fall back to the window length, which is the old behaviour and is
-        // conservative in the safe direction.
+        // Preserve the refusal with a conservative full-window delay.
         oldest = null;
       }
     }
 
-    const freesAt = oldest === null ? now + windowMs : oldest + windowMs;
+    const freesAt = (oldest ?? now) + windowMs;
     const resetAt = allowed ? now + windowMs : freesAt;
 
     return {

@@ -105,6 +105,16 @@ describe('a sliding window reports when it actually frees a slot', () => {
     expect(denied.allowed).toBe(false);
     expect(denied.retryAfter).toBe(60);
   });
+
+  it('keeps an atomic denial with no retry metadata without a second read', async () => {
+    const atomic = Object.assign(storage, {
+      peekSlidingWindow: async () => ({ allowed: false, count: LIMIT, oldest: null }),
+    });
+    const lookup = vi.spyOn(storage, 'oldestScoreInSortedSet');
+    const result = await algo.check(atomic, 'k', LIMIT, WINDOW, false);
+    expect(result).toMatchObject({ allowed: false, remaining: 0, retryAfter: 60 });
+    expect(lookup).not.toHaveBeenCalled();
+  });
 });
 
 describe('MemoryRateLimitStorage.oldestScoreInSortedSet', () => {

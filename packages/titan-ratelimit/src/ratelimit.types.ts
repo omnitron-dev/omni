@@ -9,6 +9,14 @@
  */
 export type RateLimitStrategy = 'sliding-window' | 'fixed-window' | 'token-bucket';
 
+/** @public */
+export interface ISlidingWindowResult {
+  allowed: boolean;
+  count: number;
+  /** Oldest score on denial. Null means unavailable, absent requests a separate lookup. */
+  oldest?: number | null;
+}
+
 /**
  * Pluggable storage interface for rate limit data.
  *
@@ -110,6 +118,9 @@ export interface IRateLimitStorage {
    */
   oldestScoreInSortedSet(key: string): Promise<number | null>;
 
+  /** Atomically prune scores <= windowStart and inspect the budget without adding a member or refreshing TTL. */
+  peekSlidingWindow?(key: string, limit: number, windowStart: number): Promise<ISlidingWindowResult>;
+
   /**
    * RL-3b: atomic sliding-window check + consume. Prunes entries older than
    * `windowStart`, counts the survivors, and — only if under `limit` — adds
@@ -133,7 +144,7 @@ export interface IRateLimitStorage {
     score: number,
     member: string,
     ttl?: number
-  ): Promise<{ allowed: boolean; count: number }>;
+  ): Promise<ISlidingWindowResult>;
 
   /**
    * RL-3c: atomic token-bucket refill + check + consume.

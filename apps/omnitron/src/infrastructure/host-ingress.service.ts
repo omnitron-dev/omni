@@ -5,7 +5,7 @@ import * as fs from 'node:fs/promises';
 import { createHash, createPrivateKey, randomUUID, X509Certificate } from 'node:crypto';
 import { checkIngressConflicts, ingressOwner, ingressOwnerKey, normalizeIngressApplication, normalizeIngressSettings, renderHostIngress } from './host-ingress-config.js';
 import { normalizeIngressTakeover, normalizeIngressTakeoverSnapshot } from './host-ingress-takeover.js';
-import { DockerHostIngressRuntime } from './host-ingress-runtime.js';
+import { DockerHostIngressRuntime, HOST_INGRESS_CONTAINER } from './host-ingress-runtime.js';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import type { HostIngressApply, HostIngressCheck, HostIngressManifest, HostIngressOwner, HostIngressReceipt, HostIngressRemove, HostIngressRuntime, HostIngressSettings, HostIngressStatus, HostIngressValidation, HostIngressOwnerRestore, HostIngressTakeover, HostIngressTakeoverSnapshot, HostIngressTakeoverRecord, HostIngressTakeoverRollback, HostIngressTakeoverRollbackReceipt, StoredIngressApplication } from './host-ingress-types.js';
 
@@ -105,7 +105,8 @@ export class HostIngressService {
   }
 
   /** A listener retained for host ingress recovery still has its original stack labels. */
-  async retainedOrigin(scope: { project: string; stack: string }) {
+  async retainedOrigin(scope: { project: string; stack: string },
+    readTeardownInventory?: () => Promise<readonly { id: string; name: string }[]>) {
     const belongs = (snapshot: HostIngressTakeoverSnapshot | undefined) =>
       snapshot?.descriptor.expectedLabels['omnitron.project'] === scope.project &&
       snapshot.descriptor.expectedLabels['omnitron.stack'] === scope.stack;
@@ -122,7 +123,8 @@ export class HostIngressService {
       const { descriptor } = record.snapshot;
       const settings = await this.requiredSettings();
       const current = await this.currentGeneration();
-      if (!current || !(await this.runtime.inspect(settings)).running || await this.runtime.observed(settings) !== current)
+      const host = current ? await this.runtime.inspect(settings) : null;
+      if (!current || !host?.running || await this.runtime.observed(settings) !== current)
         throw new Error('Serving host ingress generation is unconfirmed');
       const first = await this.manifest(settings, record.generation);
       const original = first.applications[0];
@@ -130,10 +132,28 @@ export class HostIngressService {
       if (first.sequence !== 1 || first.applications.length !== 1 || !original || original.owner.project !== scope.project ||
         original.owner.stack !== scope.stack || !ownsDomain(original)) throw new Error('Initial host ingress owner differs from the retained listener');
       const serving = current === first.generation ? first : await this.manifest(settings, current);
-      if (!serving.applications.some(app => ingressOwnerKey(app.owner) === ingressOwnerKey(original.owner) && ownsDomain(app)))
-        throw new Error('The serving host ingress no longer confirms the retained listener owner');
+      const published = serving.applications.some(app => ingressOwnerKey(app.owner) === ingressOwnerKey(original.owner) && ownsDomain(app));
+      if (!published) {
+        // Unpublishing the original route does not undo the host takeover. Only a full
+        // stop can use its history, never a start, a backup or a preservation review.
+        const domains = new Set(original.routes.flatMap(route => route.domains));
+        if (!readTeardownInventory || serving.sequence <= first.sequence || serving.applications.some(app =>
+          (app.owner.project === scope.project && app.owner.stack === scope.stack) ||
+          app.routes.some(route => route.domains.some(domain => domains.has(domain)))))
+          throw new Error('The serving host ingress no longer confirms the retained listener owner');
+
+        // An absent legacy ID is conclusive only on the engine serving this generation.
+        const teardownInventory = await readTeardownInventory();
+        if (!host.id || !teardownInventory.some(item => item.id === host.id && item.name === HOST_INGRESS_CONTAINER))
+          throw new Error('Teardown inventory does not contain the serving host ingress');
+        const matches = teardownInventory.filter(item => item.id === descriptor.containerId || item.name === descriptor.containerName);
+        if (!matches.length) return null;
+        if (matches.length !== 1 || matches[0]!.id !== descriptor.containerId || matches[0]!.name !== descriptor.containerName)
+          throw new Error('Retained listener identity changed after unpublication');
+      }
       await this.runtime.verifyRetiredTakeover(record.snapshot);
-      return { name: descriptor.containerName, id: descriptor.containerId, generation: record.generation, fingerprint: digest(JSON.stringify(record)) };
+      return { name: descriptor.containerName, id: descriptor.containerId, generation: record.generation,
+        fingerprint: digest(JSON.stringify(record)), ...(!published && { unpublished: true as const }) };
     });
   }
   private async pointer(generation: string | null): Promise<void> {

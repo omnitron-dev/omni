@@ -450,9 +450,9 @@ export class StackInfrastructureManager {
       presetRegistry: registry, serviceOverrides: stackConfig.serviceOverrides, appContainers: extraContainers });
   }
 
-  async inspectStopContainers(project: string, stack: string) {
+  async inspectStopContainers(project: string, stack: string, mode: 'observe' | 'teardown' = 'observe') {
     const owner = this.getInstance(project, stack);
-    return owner ? inspectStackContainers({ project, stack }, owner.getTeardownNames()) : [];
+    return owner ? inspectStackContainers({ project, stack }, owner.getTeardownNames(), mode) : [];
   }
 
   @RecoveryMutation()
@@ -473,7 +473,7 @@ export class StackInfrastructureManager {
 
     try {
       const names = await infraService.relinquishMonitoring();
-      const inspect = () => inspectStackContainers({ project, stack }, names);
+      const inspect = () => inspectStackContainers({ project, stack }, names, 'teardown');
       const current = await inspect();
       const ids = new Set(reviewed.map(container => container.id));
       if (current.some(container => !ids.has(container.id))) throw new Error('Stack containers changed before removal; review the current allocation');

@@ -114,7 +114,7 @@ export interface HostIngressRuntime {
   restoreTakeover(settings: HostIngressSettings, snapshot: HostIngressTakeoverSnapshot): Promise<void>;
   verifyRetiredTakeover(snapshot: HostIngressTakeoverSnapshot): Promise<void>;
   /** Refuse foreign or differently configured containers; return whether ours exists. */
-  inspect(settings: HostIngressSettings): Promise<{ exists: boolean; running: boolean }>;
+  inspect(settings: HostIngressSettings): Promise<{ exists: boolean; running: boolean; id?: string }>;
   validate(settings: HostIngressSettings, generation: string): Promise<void>;
   activate(settings: HostIngressSettings): Promise<void>;
   acknowledge(settings: HostIngressSettings, generation: string): Promise<void>;

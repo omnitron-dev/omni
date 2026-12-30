@@ -51,6 +51,7 @@ import { reviewArtifactVolumeTransition, sameInfrastructureDefinition } from '..
 import type { StopPermit, StopRecipient } from '../cluster/stop-authority.js';
 import type { LeaderElection } from '../cluster/leader-election.js';
 import { inspectStackContainers, removeContainer } from '../infrastructure/container-runtime.js';
+import { HostIngressService } from '../infrastructure/host-ingress.service.js';
 import { stackExecutionKey, type StackExecutionPlan, type StackExecutionScope } from '../shared/dto/stack-execution.js';
 import { publicStack } from '../project/public-stack.js';
 import { TopologyStateStore } from '../project/topology-state.js';
@@ -3127,17 +3128,22 @@ export class ProjectService extends EventEmitter {
     const entries = installation?.entries ?? (local && release ? infrastructure?.retained
       ? (await this.installedRelease(projectName, stackName, stackConfig, config, release, !preservation, undefined, undefined, undefined, infrastructure.retained)).entries
       : await this.installedEntries(projectName, stackName, stackConfig, config, release, !preservation) : undefined);
+    const automatic = source === 'boot' || source === 'auto-resume';
     let localMembershipChanged = false;
     if (local) {
       const target = entries ?? this.resolveStackApps(stackConfig, config);
-      const plan = await this.checkLocalOwner(projectName, stackName, target, changing, source === 'boot' || source === 'auto-resume');
+      const plan = await this.checkLocalOwner(projectName, stackName, target, changing, automatic);
       // A changed immutable mount may not reach Docker before the ordinary owner stop fence.
       if (mounted.length && changing && plan.phase !== 'stopped')
         throw new LocalReleaseStopRequired('Stop this local stack before changing its immutable artifact volumes');
       const names = new Set(target.map(entry => ProjectService.handleKey(projectName, stackName, entry.name)));
       localMembershipChanged = plan.apps.some(app => !names.has(app.name));
-      if ((source === 'boot' || source === 'auto-resume') && plan.phase !== 'running')
+      if (automatic && plan.phase !== 'running')
         throw new Error('The selected local stack is fenced; an explicit start must recover or roll back the selection');
+      // A crash after unpublication can leave resume enabled. Do not create
+      // missing infrastructure if the host no longer confirms the listener's owner.
+      if (automatic && !preservation && ownsStackInfrastructure(stackConfig))
+        await new HostIngressService().retainedOrigin(scope);
     }
     const stateKey = `${projectName}/${stackName}`;
     const existing = this.stackStates.get(stateKey);
@@ -3210,7 +3216,6 @@ export class ProjectService extends EventEmitter {
     try {
       this.assertStackMutable(stackConfig.managedOrigin ?? scope);
       if (stackConfig.type === 'local') {
-        const automatic = source === 'boot' || source === 'auto-resume';
         const startMode = automatic ? 'automatic' : infrastructure?.explicitReconcile ? 'reconcile' : 'start';
         const enable = () => this.orchestrator.enableStackExecution(scope, { automatic });
         if (selector && prior) {
@@ -3388,7 +3393,7 @@ export class ProjectService extends EventEmitter {
         }
       }
     }
-    const containers = await this.infraManager.inspectStopContainers(scope.project, scope.stack);
+    const containers = await this.infraManager.inspectStopContainers(scope.project, scope.stack, keepInfrastructure ? 'observe' : 'teardown');
     return { ...scope, protocol: 1, applications: true, execution, definition: stackDefinitionFingerprint(stack),
       containers, ...(keepInfrastructure && { keepInfrastructure: true }) };
   }

@@ -323,29 +323,33 @@ export async function isDockerAvailable(): Promise<boolean> {
   }
 }
 
+type InventoryMode = 'observe' | 'teardown';
+type ContainerIdentity = { id: string; name: string };
 /** Read ownership without locking each container for a full native inspection. */
 async function managedContainerInventory(expected?: ReadonlySet<string>, scope?: { project: string; stack: string },
-  signal?: AbortSignal): Promise<Array<{ id: string; name: string }>> {
+  signal?: AbortSignal, all?: ContainerIdentity[]): Promise<ContainerIdentity[]> {
   const format = '{"id":{{json .ID}},"name":{{json .Names}},"managed":{{json (.Label "omnitron.managed")}},"project":{{json (.Label "omnitron.project")}},"stack":{{json (.Label "omnitron.stack")}}}';
   const args = ['ps', '-a', '--no-trunc', '--format', format];
   // An expected name can be occupied by an unmanaged container. Include it in the ownership check.
-  if (!expected?.size) {
+  if (!expected?.size && !all) {
     args.push('--filter', 'label=omnitron.managed=true');
     if (scope) args.push('--filter', 'label=omnitron.project=' + scope.project, '--filter', 'label=omnitron.stack=' + scope.stack);
   }
   const { stdout } = await executeDocker(args, { maxBuffer: 32 * 1024 * 1024, ...(signal && { signal }) });
   signal?.throwIfAborted();
-  const entries: Array<{ id: string; name: string }> = [];
+  const entries: ContainerIdentity[] = [];
   for (const line of stdout.trim().split('\n').filter(Boolean)) {
     const entry = JSON.parse(line);
     if (typeof entry?.name !== 'string' || !entry.name || typeof entry.id !== 'string' || !/^[a-f0-9]{64}$/.test(entry.id))
       throw Error('Container inventory has no immutable identity');
+    const identity = { id: entry.id, name: entry.name };
+    all?.push(identity);
     if (entry.managed !== 'true') {
       if (expected?.has(entry.name)) throw Error('A declared container name is occupied by an unmanaged container');
     } else if (scope && (entry.project !== scope.project || entry.stack !== scope.stack)) {
       if (expected?.has(entry.name)) throw Error(`Container '${entry.name}' belongs to another allocation`);
     } else {
-      entries.push({ id: entry.id, name: entry.name });
+      entries.push(identity);
     }
   }
   return entries;
@@ -419,17 +423,27 @@ export async function listManagedContainers(options: { orThrow?: boolean; checkN
 
 /** Native IDs are the authority for destructive operations. Never follow a reused name. */
 export async function inspectStackContainerOwnership(scope: { project: string; stack: string }, names: readonly string[] = [],
-  ingress = new HostIngressService()) {
-  const inventory = (await managedContainerInventory(new Set(names), scope)).sort((a, b) => a.id.localeCompare(b.id));
-  const retained = await ingress.retainedOrigin(scope);
+  ingress = new HostIngressService(), mode: InventoryMode = 'observe') {
+  const expected = new Set(names);
+  // Only the original, unpublished owner needs an unfiltered listing. Read it
+  // under the publication lock and reuse the same snapshot for removal targets.
+  let scoped: ContainerIdentity[] | undefined;
+  const readTeardownInventory = async () => {
+    const all: ContainerIdentity[] = [];
+    scoped = await managedContainerInventory(expected, scope, undefined, all);
+    return all;
+  };
+  const retained = await ingress.retainedOrigin(scope, mode === 'teardown' ? readTeardownInventory : undefined);
+  const inventory = (scoped ?? await managedContainerInventory(expected, scope)).sort((a, b) => a.id.localeCompare(b.id));
   if (!retained) return { containers: inventory };
-  if (!inventory.some(item => item.id === retained.id && item.name === retained.name) || names.includes(retained.name))
+  if (!inventory.some(item => item.id === retained.id && item.name === retained.name) ||
+      (expected.has(retained.name) && !(mode === 'teardown' && retained.unpublished)))
     throw new Error('Retained host ingress listener conflicts with the native stack inventory');
   return { containers: inventory.filter(item => item.id !== retained.id), retained };
 }
 
-export async function inspectStackContainers(scope: { project: string; stack: string }, names: readonly string[] = []) {
-  return (await inspectStackContainerOwnership(scope, names)).containers;
+export async function inspectStackContainers(scope: { project: string; stack: string }, names: readonly string[] = [], mode: InventoryMode = 'observe') {
+  return (await inspectStackContainerOwnership(scope, names, undefined, mode)).containers;
 }
 
 /**

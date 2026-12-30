@@ -1,4 +1,16 @@
-import { beforeEach, afterEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
+const checkoutHome = vi.hoisted(async () => {
+  const fs = await import('node:fs/promises'), os = await import('node:os'), path = await import('node:path');
+  return fs.mkdtemp(path.join(os.tmpdir(), 'checkout-finalization-'));
+});
+vi.mock('../../src/config/defaults.js', async original => ({ ...await original<typeof import('../../src/config/defaults.js')>(),
+  OMNITRON_HOME: await checkoutHome }));
+afterAll(async () => fs.rm(await checkoutHome, { recursive: true, force: true }));
+import { createNullLogger } from '@omnitron-dev/titan/module/logger';
+import { DaemonStateStore } from '../../src/daemon/daemon-state-store.service.js';
+import { ProjectRegistry } from '../../src/project/registry.js';
+import { StackInfrastructureManager } from '../../src/infrastructure/stack-infra-manager.js';
+import { ProjectService } from '../../src/services/project.service.js';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
@@ -7,7 +19,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { HostIngressService } from '../../src/infrastructure/host-ingress.service.js';
 import { checkIngressConflicts, normalizeIngressApplication, normalizeIngressSettings, renderHostIngress } from '../../src/infrastructure/host-ingress-config.js';
-import { DockerHostIngressRuntime } from '../../src/infrastructure/host-ingress-runtime.js';
+import { DockerHostIngressRuntime, HOST_INGRESS_CONTAINER } from '../../src/infrastructure/host-ingress-runtime.js';
 import { inspectStackContainerOwnership } from '../../src/infrastructure/container-runtime.js';
 import { existingContainerProbes, reviewExistingContainers } from '../../src/infrastructure/existing-containers.js';
 import type { HostIngressApply, HostIngressRuntime, HostIngressSettings, HostIngressTakeover, HostIngressTakeoverSnapshot } from '../../src/infrastructure/host-ingress-types.js';
@@ -35,7 +47,7 @@ class FakeRuntime implements HostIngressRuntime {
   async quiesceTakeover() { this.events.push('stop-legacy'); this.legacyRestart = 'no'; if (this.legacyFailure === 'stop') throw new Error('legacy stop failed'); this.legacyRunning = false; }
   async restoreTakeover() { this.events.push('restore-legacy'); if (this.legacyFailure === 'restore') throw new Error('legacy restore failed'); this.legacyRestart = 'unless-stopped'; this.legacyRunning = true; }
   async verifyRetiredTakeover() { if (this.legacyRunning || this.legacyRestart !== 'no') throw new Error('legacy not retired'); }
-  async inspect() { return { exists: this.active !== null, running: this.active !== null }; }
+  async inspect() { return { exists: this.active !== null, running: this.active !== null, id: 'e'.repeat(64) }; }
   fail(at: string) { if (this.failure === at) { if (!this.persistent) this.failure = null; throw new Error(`injected ${at} failure`); } }
   async validate() { this.events.push('validate'); this.fail('validate'); }
   async activate() { this.activations++; this.fail('activate'); this.active = path.basename(await fs.readlink(path.join(this.directory, 'current'))); }
@@ -252,6 +264,104 @@ describe('explicit initial origin takeover and recovery', () => {
     runtime.active = second.generation;
     await service.remove({ owner: scope, expectedGeneration: second.generation });
     await expect(service.retainedOrigin(scope)).rejects.toThrow('owner');
+  });
+  it('keeps the retired listener protected across unpublication, interruptions and retries', async () => {
+    const scope = app().owner, descriptor = takeover();
+    const host = { id: 'e'.repeat(64), name: HOST_INGRESS_CONTAINER };
+    const legacy = { id: descriptor.containerId, name: descriptor.containerName };
+    const first = await service.apply({ ...app(), takeover: descriptor });
+    const retained = await service.retainedOrigin(scope);
+    const unpublished = await service.remove({ owner: scope, expectedGeneration: first.generation });
+    const restart = new HostIngressService(service.root, runtime, lock);
+    await expect(restart.retainedOrigin(scope)).rejects.toThrow('owner');
+    await expect(restart.retainedOrigin(scope, async () => [host, legacy])).resolves.toEqual({ ...retained, unpublished: true });
+    runtime.legacyRunning = true;
+    await expect(restart.retainedOrigin(scope, async () => [host, legacy])).rejects.toThrow('not retired');
+    runtime.legacyRunning = false;
+    for (const missing of [[], [{ ...host, id: 'd'.repeat(64) }], [{ ...host, name: 'foreign' }]])
+      await expect(restart.retainedOrigin(scope, async () => missing)).rejects.toThrow('serving host');
+    for (const conflict of [{ ...legacy, name: 'other' }, { ...legacy, id: 'f'.repeat(64) }])
+      await expect(restart.retainedOrigin(scope, async () => [host, conflict])).rejects.toThrow('identity changed');
+    await expect(restart.retainedOrigin(scope, async () => [host])).resolves.toBeNull();
+    await expect(service.retainedOrigin(scope, async () => [host])).resolves.toBeNull();
+    const replacement = app('b', 4710);
+    replacement.routes[0]!.domains = ['a.example.test'];
+    await service.apply({ ...replacement, expectedGeneration: unpublished.generation });
+    await expect(service.retainedOrigin(scope, async () => [host])).rejects.toThrow('owner');
+  });
+  it.each([['stopped', false], ['online', false], ['online', true]] as const)(
+    'finalizes a full checkout stop with %s apps (listener present: %s) and removes only its registration', async (initial, present) => {
+    const first = await service.apply({ ...app(), takeover: takeover() });
+    const second = await service.apply({ ...app('b', 4710), expectedGeneration: first.generation });
+    const another = app('c', 4810);
+    another.routes[0]!.domains = ['c.wild.example.test'];
+    const third = await service.apply({ ...another, expectedGeneration: second.generation });
+    await service.remove({ owner: app().owner, expectedGeneration: third.generation });
+    const before = await service.status();
+    expect(before.applications).toHaveLength(2);
+    const snapshot = await fs.readFile(path.join(service.root, 'takeover.json'));
+    const check = service.retainedOrigin.bind(service);
+    const retained = vi.spyOn(HostIngressService.prototype, 'retainedOrigin').mockImplementation(check);
+    const host = { id: 'e'.repeat(64), name: HOST_INGRESS_CONTAINER, project: '', stack: '', managed: '' };
+    const native = vi.fn(async ({ command, args }: { command: string; args: string[] }) => {
+      if (command !== 'docker' || args[0] !== 'ps') throw Error('Unexpected mutation');
+      const listener = { id: takeover().containerId, name: takeover().containerName, managed: 'true', project, stack };
+      return { stdout: [host, ...(present ? [listener] : [])].map(row => JSON.stringify(row)).join('\n') };
+    });
+    vi.doMock('@xec-sh/core', () => ({ ExecutionEngine: class { execute = native; async dispose() {} } }));
+    const { project, stack } = app().owner, scope = { project, stack }, key = project + '/' + stack;
+    const logger = createNullLogger(), store = new DaemonStateStore(logger, path.join(root, 'checkout.sqlite'));
+    try {
+      const names = ['api', 'site', 'mail'];
+      const declaration = { type: 'local', apps: names };
+      const config = { apps: names.map(name => ({ name, script: './' + name + '.js' })), stacks: { [stack]: declaration } };
+      await fs.writeFile(path.join(root, 'omnitron.config.mjs'), 'export default ' + JSON.stringify(config));
+      const registry = new ProjectRegistry(store);
+      expect(registry.getWorkspaceDir(project)).toBe(path.join(await checkoutHome, 'projects', project));
+      registry.add(project, root);
+      registry.setStackEnabled(project, stack, true);
+      const apps = names.map(name => ({ name: key + '/' + name, generation: 'generation-' + name }));
+      let live = initial === 'online';
+      let plan = { ...scope, revision: 2, phase: 'running', apps };
+      const orchestrator = {
+        inspectStackExecution: async () => structuredClone(plan),
+        list: () => apps.map((row, i) => ({ ...row, pid: live ? 100 + i : null, status: live ? 'online' : 'stopped' })),
+        stopStackExecution: vi.fn(async ({ operationId, plan: requested }: { operationId: string; plan: unknown }) => {
+          expect(requested).toEqual(plan);
+          live = false;
+          plan = { ...plan, phase: 'stopped', revision: plan.revision + 1 };
+          return { ...scope, operationId, revision: plan.revision, stopped: apps.map(row => row.name), observedAt: new Date().toISOString() };
+        }),
+      };
+      const teardown = [takeover().containerName, 'sample-db', 'sample-cache'];
+      const monitor = { getTeardownNames: () => teardown, relinquishMonitoring: vi.fn(async () => teardown) };
+      const infraManager = Object.assign(new StackInfrastructureManager(logger), { instances: new Map([[key, monitor]]) }) as StackInfrastructureManager;
+      const projects: ProjectService = Object.assign(Object.create(ProjectService.prototype), {
+        startsInFlight: new Map(), stopsInFlight: new Map(), emit: vi.fn(), logger, orchestrator, registry, infraManager,
+        stackStates: new Map([[key, { ...scope, status: 'running', startedAt: Date.now(), config: declaration }]]),
+        configRegistry: new Map([[project, { config }]]), daemonStateStore: store, loadProjectConfig: async () => config,
+      });
+      expect(() => projects.removeProject(project)).toThrow('Stop them first');
+      expect((await projects.reviewStackStop(project, stack, true)).digest).toBeNull();
+      const review = await projects.reviewStackStop(project, stack);
+      expect(review.digest, JSON.stringify(review.targets)).toMatch(/^[a-f0-9]{64}$/);
+      expect(review.targets[0]).toMatchObject({ runtime: { phase: 'running' }, containers: [], applications: apps.map(row => row.name) });
+      const result = await projects.stopStack(project, stack, review.digest!);
+      expect(result).toMatchObject({ status: 'stopped', stopOperation: { phase: 'stopped' } });
+      expect(orchestrator.stopStackExecution).toHaveBeenCalledOnce();
+      expect(result.apps.every(row => row.status === 'stopped' && row.pid === null)).toBe(true);
+      expect(monitor.relinquishMonitoring).toHaveBeenCalledOnce();
+      expect(infraManager.getInstance(project, stack)).toBeNull();
+      projects.removeProject(project);
+      expect(new ProjectRegistry(store).get(project)).toBeNull();
+      expect(await fs.readFile(path.join(service.root, 'takeover.json'))).toEqual(snapshot);
+      expect(await service.status()).toEqual(before);
+      expect(native).toHaveBeenCalled();
+    } finally {
+      retained.mockRestore();
+      vi.doUnmock('@xec-sh/core');
+      await store.dispose();
+    }
   });
   it('returns the listener to the stack after a confirmed takeover rollback', async () => {
     const first = await service.apply({ ...app(), takeover: takeover() });

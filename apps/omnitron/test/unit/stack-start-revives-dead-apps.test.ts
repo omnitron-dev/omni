@@ -24,6 +24,7 @@ import { describe, it, expect, vi } from 'vitest';
 
 import { readStackStart } from '../../src/shared/release-reading.js';
 import { ProjectService } from '../../src/services/project.service.js';
+import { HostIngressService } from '../../src/infrastructure/host-ingress.service.js';
 
 const logger: any = {
   info() {}, warn() {}, error() {}, debug() {}, trace() {}, fatal() {},
@@ -79,6 +80,21 @@ function service(appStatus: 'online' | 'crashed') {
 }
 
 describe('stack start against a stack whose record outlived its apps', () => {
+  it.each(['boot', 'auto-resume'] as const)('prevents %s from recreating an unpublished owner during an interrupted stop', async source => {
+    const { svc, started } = service('crashed');
+    const check = vi.spyOn(HostIngressService.prototype, 'retainedOrigin')
+      .mockRejectedValueOnce(Error('Unpublished listener owner')).mockResolvedValue(null);
+    try {
+      await expect(svc.startStack('demo', 'dev', { source })).rejects.toThrow('Unpublished listener owner');
+      expect(check).toHaveBeenCalledWith({ project: 'demo', stack: 'dev' });
+      expect(started).toEqual([]);
+      await svc.startStack('demo', 'dev', { source });
+      expect(started).toEqual(['local']);
+    } finally {
+      check.mockRestore();
+    }
+  });
+
   it('opens only the requested placement and still refuses its own missing release store', async () => {
     const { svc } = service('crashed');
     delete svc.resolveStacks;

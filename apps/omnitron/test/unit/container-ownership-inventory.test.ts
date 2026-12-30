@@ -8,7 +8,8 @@ vi.mock('@xec-sh/core', () => ({ ExecutionEngine: class {
 vi.mock('node:child_process', async original => ({
   ...await original<typeof import('node:child_process')>(), execFile: native.inspect,
 }));
-import { inspectStackContainers, listManagedContainers } from '../../src/infrastructure/container-runtime.js';
+import { inspectStackContainerOwnership, inspectStackContainers, listManagedContainers } from '../../src/infrastructure/container-runtime.js';
+import { HostIngressService } from '../../src/infrastructure/host-ingress.service.js';
 import { DockerHealthIndicator } from '../../src/monitoring/docker-health.indicator.js';
 
 const scope = { project: 'example', stack: 'dev' };
@@ -58,6 +59,20 @@ it('reviews a stack from the ownership listing even when an unrelated native ins
   await expect(inspectStackContainers(scope)).resolves.toEqual([{ id: database.id, name: database.name }]);
   expect(native.execute).toHaveBeenCalledOnce();
   expect(native.execute.mock.calls[0]![0].args).toEqual(expect.arrayContaining(['-a', '--no-trunc', 'label=omnitron.project=example', 'label=omnitron.stack=dev']));
+  expect(native.inspect).not.toHaveBeenCalled();
+});
+
+it('checks retired identities against the entire engine but only returns scoped removal targets', async () => {
+  const ingress = new HostIngressService();
+  const retained = vi.spyOn(ingress, 'retainedOrigin').mockImplementation(async (_, read) => {
+    expect(await read!()).toEqual([unrelated, otherStack, database].map(({ id, name }) => ({ id, name })));
+    return null;
+  });
+  const result = await inspectStackContainerOwnership(scope, [], ingress, 'teardown');
+  expect(retained).toHaveBeenCalledOnce();
+  expect(result).toEqual({ containers: [{ id: database.id, name: database.name }] });
+  expect(native.execute).toHaveBeenCalledOnce();
+  expect(native.execute.mock.calls[0]![0].args).not.toContain('--filter');
   expect(native.inspect).not.toHaveBeenCalled();
 });
 

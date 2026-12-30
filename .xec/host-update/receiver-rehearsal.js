@@ -1,10 +1,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { verifyRuntimeArtifact } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
-import { buildReceiverInventory, checkCatalogEntry } from './receiver.js';
-import { checkedTree, readInput, sha256 } from './tree-verifier.js';
+import { buildReceiverInventory, checkCatalogEntry, checkReceiverInventory } from './receiver.js';
+import { readInput, sha256 } from './tree-verifier.js';
 import release from './linux-fs.json' with { type: 'json' };
 import transitionBuilds from './system-transition-builds.json' with { type: 'json' };
 import receiverBuilds from './receiver-builds.json' with { type: 'json' };
@@ -62,20 +60,10 @@ const slot = (home, revision, reader) => path.join(home, 'kernel-catalog', [revi
 export async function stageInventory(temp, source, revision, artifact, readerDirectory = temp, delivery = false) {
   const reader = inventoryReader(delivery, process.version);
   const { home, output, linuxFs } = paths(temp);
-  const trusted = path.join(readerDirectory, 'omnitron-handoff-' + reader.commit);
-  await verifyRuntimeArtifact(trusted, reader.runtime);
-  const sdk = path.join(home, 'runtime/releases', reader.runtime);
   await fs.mkdir(home, { mode: 0o700 });
-  await fs.mkdir(path.dirname(sdk), { recursive: true, mode: 0o700 });
-  await fs.cp(trusted, sdk, { recursive: true, verbatimSymlinks: true, errorOnExist: true, force: false });
-  await verifyRuntimeArtifact(sdk, reader.runtime);
-  const url = pathToFileURL(path.join(sdk, 'packages/0/dist/services/kernel-catalog.js'));
-  const { importKernelBuild } = await import(url.href);
-  const entry = await importKernelBuild(source, home);
-  if (entry.artifact !== artifact || entry.commit !== revision) throw Error('Unexpected receiver catalog import');
-  const catalogEntry = path.join(slot(home, revision, reader), 'build.json');
-  const catalogReview = sha256(await readInput(catalogEntry, 4096));
-  const result = await buildReceiverInventory(home, { catalogEntry, catalogReview, readerArtifact: reader.runtime,
+  const result = await buildReceiverInventory(home, { source, revision, readerArtifact: reader.runtime,
+    sdk: path.join(readerDirectory, 'omnitron-handoff-' + reader.commit),
+    catalogEntry: path.join(slot(home, revision, reader), 'build.json'),
     receiverArtifact: artifact, linuxFs, output });
   await readInventory(temp, revision, artifact, result.review, delivery);
 }
@@ -95,12 +83,9 @@ export async function readInventory(temp, revision, artifact, review, delivery =
     integrity: release.integrity, runId: release.runId, attempt: release.attempt, platform: 'linux', arch: 'x64',
     sha256: release.sha256['verify-tree-x64'] };
   const binary = path.join(output, 'verify-tree');
-  if (descriptor.kind !== 'receiver-inventory' || descriptor.schema !== 1 || descriptor.activationAuthorized !== false ||
-      descriptor.readerArtifact !== reader.runtime || entry.commit !== revision || entry.arch !== reader.arch ||
-      entry.nodeVersion !== reader.node || !isDeepStrictEqual(entry, descriptor.entry) ||
-      !isDeepStrictEqual(verifier, descriptor.verifier) || sha256(await readInput(binary, 1024 * 1024)) !== verifier.sha256 ||
-      !/^[0-9a-f]{64}$/.test(descriptor.manifestSha256))
+  checkReceiverInventory(descriptor, entry, descriptor.catalogReview, verifier);
+  if (descriptor.readerArtifact !== reader.runtime || entry.commit !== revision || entry.arch !== reader.arch ||
+      entry.nodeVersion !== reader.node || sha256(await readInput(binary, 1024 * 1024)) !== verifier.sha256)
     throw Error('Receiver inputs differ from the reviewed native build');
-  checkedTree(descriptor.tree);
   return { descriptor, binary, archive: path.join(directory, 'runtime.tgz') };
 }

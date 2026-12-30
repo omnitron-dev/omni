@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { realpath, stat } from 'node:fs/promises';
+import { mkdir, realpath, stat } from 'node:fs/promises';
 import { Pipeline } from '@xec-sh/ops/pipeline';
 import { fs, path, UserError } from '@xec-sh/ops';
 import { releaseCommand, ReleaseCommandError } from '@xec-sh/ops/release';
@@ -15,12 +15,13 @@ import { installedCopies, withLocalReader, withLocalRuntime, verifyLocalRuntime 
 import { localCleanup, physicalCache } from '../local-runtime-cleanup.js';
 import { developmentCacheDirectory } from '../../apps/omnitron/bin/sdk-transition.js';
 import { getExecutionSignal } from '@xec-sh/core';
+import { DEFAULT_SOCKET_PATH } from '../../apps/omnitron/src/config/defaults.ts';
 import { CommandResultError, readCommandResult } from '../../apps/omnitron/src/shared/command-result.ts';
 import { withRuntimeUpdateProgress } from '../../apps/omnitron/src/shared/runtime-update-progress.ts';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { saveEvidence } from '../evidence.js';
 import { isDeepStrictEqual } from 'node:util';
-import { qualificationSample } from '../host-update/plan.js';
+import { qualificationSample, stagePublication } from '../host-update/plan.js';
 import { hostAuto } from '../host-update/auto.js';
 import { localAuto } from '../local-auto.js';
 import { controllerEnvironment } from '../controller-cli.js';
@@ -188,8 +189,11 @@ async function runUpdate(operation, target, values, options) {
       const cancellation = getExecutionSignal();
       return deploy(path.resolve(root, target), values, { root, run, progress, signal: cancellation,
         call: (args, timeout) => invoke(executable, prefix, args, cancellation, timeout),
-        stage: p => runUpdate('plan', p.version, { node: [p.nodeId], requestId: p.requestId, runtime: [p.runtime],
-          managedRegistry: p.managedRegistry }, { ...options, progress: () => {}, onProgress: progress }),
+        stage: (p, builds) => {
+          const input = { node: [p.nodeId], requestId: p.requestId, runtime: [p.runtime], managedRegistry: p.managedRegistry };
+          return runUpdate('plan', p.version, input, { ...options, progress: () => {}, onProgress: progress,
+            published: (cwd, version) => stagePublication(builds, cwd, version, input) });
+        },
       });
     }
     if (operation === 'host-auto') {
@@ -268,8 +272,15 @@ async function runUpdate(operation, target, values, options) {
       let plan;
       const pipeline = Pipeline.create('platform-update-plan')
         .step('catalog', { run: async () => { await call(['fleet', 'rollout', 'import', ...runtimes]); } })
-        .step('prepare', { dependsOn: ['catalog'], run: async () => {
-          plan = await call(['fleet', 'rollout', 'plan', commit, ...values.node, '--stage', '--wait', '--request-id', id]);
+        .step('prepare', { dependsOn: ['catalog'], run: async ({ signal }) => {
+          // Fleet has one planning writer per controller. Hold only through --wait, including nested deploy plans.
+          const socket = path.resolve(root, process.env.OMNITRON_SOCKET ?? DEFAULT_SOCKET_PATH);
+          const locks = path.join(path.dirname(socket), '.xec-locks');
+          await mkdir(locks, { recursive: true, mode: 0o700 });
+          plan = await withKernelFileLock(path.join(locks, path.basename(socket) + '.stage.lock'), () => {
+            signal.throwIfAborted();
+            return call(['fleet', 'rollout', 'plan', commit, ...values.node, '--stage', '--wait', '--request-id', id]);
+          }, 30 * 60);
           if (plan?.id !== id || plan.commit !== commit || plan.state !== 'planned') throw Error('Controller did not confirm the requested plan');
         } });
       const result = await pipeline.run({}, { onEvent(event) {
@@ -370,12 +381,14 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
   update.command('deploy <policy>').allowExcessArguments(false)
     .description('Update one project or a complete qualified Linux host with verification and automatic return')
     .option('--dry-run', 'Check the policy and observe without staging or activation')
+    .option('--review <digest>', 'Pin both changed system units by recipient review before the first platform operator delivery and on resume')
     .action(async (name, values, cmd) => {
       const file = path.resolve(options.root ?? process.cwd(), name);
       const dryRun = !!(values.dryRun || cmd.optsWithGlobals().dryRun);
       await privateFile(file);
       const input = await fs.readJson(file);
-      if (input?.kind === 'platform') return runUpdate('deploy', file, { dryRun }, options);
+      if (input?.kind === 'platform') return runUpdate('deploy', file, { dryRun, review: values.review }, options);
+      if (values.review !== undefined) throw new UserError('--review is only available for platform deployments');
       if (input?.kind === 'owner') {
         const { deployOwner } = await import('../host-update/owner-deploy.js');
         const outcome = await deployOwner(file, { dryRun }, options.ownerAdapter).catch(error => {

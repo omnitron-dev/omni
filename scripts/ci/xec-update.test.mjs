@@ -688,13 +688,47 @@ test('reserved Console recovery requires confirmation of the reviewed plan witho
   }
 });
 
-test('Xec stages a reviewed candidate through Omnitron without activating or using SSH', async t => {
+async function stageFixture(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xec-managed-update-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
+  t.mock.property(process, 'env', { ...process.env, OMNITRON_SOCKET: path.join(root, 'daemon.sock') });
   const commit = 'a'.repeat(40), id = '12345678-1234-1234-1234-123456789abc';
   const runtime = path.join(root, 'runtime with spaces');
   await fs.mkdir(path.join(runtime, 'packages/0/dist'), { recursive: true });
   await fs.writeFile(path.join(runtime, 'packages/0/dist/BUILD.json'), JSON.stringify({ commit, dirty: false }));
+  return { root, commit, id, runtime };
+}
+
+test('two nodes can import together but only one Fleet stage holds the controller', { timeout: 5000 }, async t => {
+  const { root, commit, runtime } = await stageFixture(t);
+  const both = Promise.withResolvers(), stages = [];
+  let imports = 0, active = false;
+  const options = { root, published: async () => ({ commit }), run: async (_, tool, args) => {
+    assert.equal(tool, 'omnitron');
+    if (args[3] === 'import') {
+      if (++imports === 2) both.resolve();
+      await both.promise;
+      return JSON.stringify({ ok: true, data: [] });
+    }
+    assert.equal(args[3], 'plan');
+    stages.push(args.at(-1));
+    if (active) throw Error('Another kernel rollout holds the controller');
+    active = true;
+    await new Promise(resolve => setImmediate(resolve));
+    active = false;
+    if (stages.length === 1) throw Error('Stage reply lost');
+    return JSON.stringify({ ok: true, data: { id: args.at(-1), commit, state: 'planned' } });
+  } };
+  const ids = [randomUUID(), randomUUID()];
+  const results = await Promise.allSettled(ids.map((id, i) => runUpdate(['plan', '1.0.0', '--runtime', runtime, '--node', 'node-' + i,
+    '--request-id', id], options)));
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+  assert.match(results.find(r => r.status === 'rejected').reason.message, /Stage reply lost/);
+  assert.deepEqual(stages.sort(), ids.sort());
+});
+
+test('Xec stages a reviewed candidate through Omnitron without activating or using SSH', async t => {
+  const { root, commit, id, runtime } = await stageFixture(t);
   const calls = [];
   const options = { root, progress() {}, published: async (_root, version) =>
     ({ version, commit: version === '1.0.0' ? commit : 'b'.repeat(40), sha256: 'e'.repeat(64) }),

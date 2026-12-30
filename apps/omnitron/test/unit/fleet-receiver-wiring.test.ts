@@ -17,7 +17,7 @@ const catalog = vi.hoisted(() => vi.fn());
 vi.mock('../../src/services/receiver-catalog.js', () => ({ importReceiverCatalog: catalog }));
 vi.mock('../../src/commands/output.js', () => output);
 vi.mock('../../src/commands/daemon-required.js', () => ({ requireDaemon: async () => true }));
-vi.mock('../../src/daemon/daemon-client.js', () => ({ LONG_REQUEST_TIMEOUT: 60000, createDaemonClient: connect }));
+vi.mock('../../src/daemon/daemon-client.js', () => ({ LONG_REQUEST_TIMEOUT: 600_000, createDaemonClient: connect }));
 vi.mock('../../src/services/fleet-receiver-inputs.js', async original => ({
   ...await original<typeof import('../../src/services/fleet-receiver-inputs.js')>(), ...local,
 }));
@@ -95,6 +95,7 @@ it('sends only the validated selector to the audited RPC and checks its reply ag
   client.deliverSystemReceiver.mockImplementation(invoke);
   receiver.checkReceiverReply.mockReturnValue(receipt);
   await fleetReceiver('install', inboxId, { manifest, review });
+  expect(connect).toHaveBeenCalledExactlyOnceWith(undefined, 1_800_000);
   expect(client.service).toHaveBeenCalledExactlyOnceWith('OmnitronNodes');
   expect(client.deliverSystemReceiver).toHaveBeenCalledExactlyOnceWith(install);
   expect(manager.nodeToDeployTarget).toHaveBeenCalledWith(nodeId, { registrationOnly: true });
@@ -106,6 +107,13 @@ it('sends only the validated selector to the audited RPC and checks its reply ag
   expect(receiver.checkReceiverReply).toHaveBeenCalledExactlyOnceWith(input, receipt);
   expect(output.emitJson).toHaveBeenCalledExactlyOnceWith(receipt);
   expect(client.disconnect).toHaveBeenCalledOnce();
+});
+
+it.each(['review', 'inspect'])('keeps the ordinary timeout for receiver %s', async operation => {
+  client.service.mockResolvedValue(client);
+  await fleetReceiver(operation, inboxId, operation === 'review' ? { manifest } : { manifest, review });
+  expect(connect).toHaveBeenCalledExactlyOnceWith(undefined, 600_000);
+  expect(client.deliverSystemReceiver).toHaveBeenCalledOnce();
 });
 
 it('requires admin authorization, an audit service and a strict RPC selector before delivery', async () => {

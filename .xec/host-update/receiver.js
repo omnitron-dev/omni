@@ -75,22 +75,45 @@ export async function projectCatalogModes(root, signal) {
   await visit(root, 0);
 }
 
-export async function openReceiverCatalog(home, values) {
-  const { readerArtifact, receiverArtifact, catalogReview, catalogEntry, output } = values;
+// Both the rehearsal and the controller use this exact wire format. Fleet
+// permits only the reader identity to change after CI recorded its proof.
+function inventory(readerArtifact, catalogReview, entry, verifier, { manifestSha256, tree }) {
+  if (!digest(readerArtifact) || readerArtifact === entry.artifact || !digest(manifestSha256))
+    throw Error('Invalid receiver inventory reader or manifest');
+  return { schema: 1, kind: 'receiver-inventory', activationAuthorized: false,
+    readerArtifact, catalogReview, entry, verifier, manifestSha256, tree: checkedTree(tree) };
+}
+
+export function checkReceiverInventory(ci, entry, catalogReview, verifier) {
+  const descriptor = inventory(ci.readerArtifact, catalogReview, entry, verifier, ci);
+  if (!isDeepStrictEqual(ci, descriptor))
+    throw Error('Receiver inventory differs from the selected catalog or qualified Linux verifier');
+  return descriptor;
+}
+
+export async function prepareQualifiedReceiver(home, values) {
+  const { operatorDirectory, operatorReview, qualification, qualificationSha256 } = values;
+  if (![operatorDirectory, qualification].every(p => typeof p === 'string' && path.isAbsolute(p)) ||
+      !digest(operatorReview) || !digest(qualificationSha256))
+    throw Error('Supply the receiver operator directory, CI qualification and both review digests');
+  return prepare(home, values, 'delivery');
+}
+
+// Only the CI producer may generate a tree. No CLI option selects this path.
+export const buildReceiverInventory = (home, values) => prepare(home, values, 'build');
+
+async function prepare(home, values, purpose) {
+  const { readerArtifact, receiverArtifact, catalogEntry, output } = values;
   const signal = getExecutionSignal();
   if (!digest(readerArtifact) || !digest(receiverArtifact) || readerArtifact === receiverArtifact ||
       !path.isAbsolute(home) || await fs.realpath(home) !== home ||
       !path.isAbsolute(output) || path.resolve(output) !== output || await fs.realpath(path.dirname(output)) !== path.dirname(output))
     throw Error('Use a separate trusted local reader and physical controller paths');
-  const catalog = await readInput(catalogEntry, 4096, signal);
-  const entry = checkCatalogEntry(catalog, catalogReview, receiverArtifact);
-  const slot = [entry.commit, entry.platform, entry.arch, entry.nodeVersion].join('-');
-  if (catalogEntry !== path.join(home, 'kernel-catalog', slot, 'build.json'))
-    throw Error('Catalog receipt is outside the selected controller slot');
   if (output === home || output.startsWith(home + path.sep))
     throw Error('Use an output directory outside the live controller');
 
-  const reader = path.join(home, 'runtime/releases', readerArtifact);
+  // CI reads the pinned SDK in place. Delivery can only use an installed reader.
+  const reader = purpose === 'build' ? values.sdk : path.join(home, 'runtime/releases', readerArtifact);
   if (await fs.realpath(reader) !== reader) throw Error('Expected a physical controller reader');
   const inspected = await inspectRuntimeArtifact(reader, readerArtifact);
   const build = await stamp(reader, signal);
@@ -98,7 +121,20 @@ export async function openReceiverCatalog(home, values) {
     throw Error('Expected a clean native controller SDK for this Node version');
   // Import only the separately verified local SDK. Never run the Linux candidate.
   const local = name => import(pathToFileURL(path.join(reader, 'packages/0/dist', name)).href);
-  const { resolveKernelBuild } = await local('services/kernel-catalog.js');
+  const { resolveKernelBuild, importKernelBuild } = await local('services/kernel-catalog.js');
+  let catalogReview = values.catalogReview;
+  if (purpose === 'build') {
+    const imported = await importKernelBuild(values.source, home);
+    if (imported.artifact !== receiverArtifact || imported.commit !== values.revision)
+      throw Error('Unexpected receiver catalog import');
+    catalogReview = sha256(JSON.stringify(imported) + '\n');
+  }
+  const catalog = await readInput(catalogEntry, 4096, signal);
+  const entry = checkCatalogEntry(catalog, catalogReview, receiverArtifact);
+  const slot = [entry.commit, entry.platform, entry.arch, entry.nodeVersion].join('-');
+  if (catalogEntry !== path.join(home, 'kernel-catalog', slot, 'build.json'))
+    throw Error('Catalog receipt is outside the selected controller slot');
+
   async function resolve() {
     signal?.throwIfAborted();
     const found = await resolveKernelBuild(entry.commit, entry, home);
@@ -107,10 +143,30 @@ export async function openReceiverCatalog(home, values) {
     return found.archive;
   }
 
-  async function save(verifier, binary, { manifestSha256, tree }) {
+  return withTreeVerifier(values.linuxFs, entry.arch, async ({ work, describe, verifier, binary }) => {
+    let descriptor;
+    if (purpose === 'build') {
+      const { sha256File } = await local('release/portable-archive.js');
+      const { extractFrozenArchive } = await local('release/frozen-installation.js');
+      const archive = path.join(work, 'runtime.tgz');
+      await fs.copyFile(await resolve(), archive, fs.constants.COPYFILE_EXCL);
+      if (await sha256File(archive) !== entry.archive || (await fs.stat(archive)).size !== entry.bytes)
+        throw Error('Private snapshot differs from the reviewed catalog');
+      const root = path.join(work, 'runtime');
+      await fs.mkdir(root, { mode: 0o700 });
+      await extractFrozenArchive(archive, root);
+      await projectCatalogModes(root, signal);
+      descriptor = inventory(readerArtifact, catalogReview, entry, verifier, await describeReceiver(root, entry, describe, signal));
+    } else {
+      const { receiverCatalogReview } = await local('services/fleet-receiver-inputs.js');
+      if (typeof receiverCatalogReview !== 'function') throw Error('The installed SDK cannot verify CI receiver qualifications');
+      const proof = receiverCatalogReview(values.operatorDirectory, values.operatorReview, values.qualification, values.qualificationSha256);
+      descriptor = checkReceiverInventory(proof, entry, catalogReview, verifier);
+      descriptor.readerArtifact = readerArtifact;
+    }
+    // resolveKernelBuild checks the hash of the compressed archive.
+    await resolve();
     await inspected.assertUnchanged();
-    const descriptor = { schema: 1, kind: 'receiver-inventory', activationAuthorized: false,
-      readerArtifact, catalogReview, entry, verifier, manifestSha256, tree };
     const bytes = Buffer.from(JSON.stringify(descriptor));
     signal?.throwIfAborted();
     await fs.mkdir(output, { mode: 0o700 });
@@ -123,26 +179,5 @@ export async function openReceiverCatalog(home, values) {
       await fs.rm(output, { recursive: true, force: true });
       throw error;
     }
-  }
-  return { entry, signal, local, resolve, save };
-}
-
-// The CI delivery job produces the inventory once, before publishing its proof.
-export async function buildReceiverInventory(home, values) {
-  const { entry, signal, local, resolve, save } = await openReceiverCatalog(home, values);
-  const { sha256File } = await local('release/portable-archive.js');
-  const { extractFrozenArchive } = await local('release/frozen-installation.js');
-  return withTreeVerifier(values.linuxFs, entry.arch, async ({ work, describe, verifier, binary }) => {
-    const archive = path.join(work, 'runtime.tgz');
-    await fs.copyFile(await resolve(), archive, fs.constants.COPYFILE_EXCL);
-    if (await sha256File(archive) !== entry.archive || (await fs.stat(archive)).size !== entry.bytes)
-      throw Error('Private snapshot differs from the reviewed catalog');
-    const root = path.join(work, 'runtime');
-    await fs.mkdir(root, { mode: 0o700 });
-    await extractFrozenArchive(archive, root);
-    await projectCatalogModes(root, signal);
-    const inventory = await describeReceiver(root, entry, describe, signal);
-    await resolve();
-    return save(verifier, binary, inventory);
   }, signal);
 }

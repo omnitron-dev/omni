@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { runtimeArtifactDigest } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
+import { runtimeArtifactDigest, sealRuntimeArtifact } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
 import { checkCatalogEntry, describeReceiver, buildReceiverInventory, projectCatalogModes } from './receiver.js';
 import { checkedTree, readInput, sha256, verifyTreeReply, withTreeVerifier } from './tree-verifier.js';
 import pin from './linux-fs.json' with { type: 'json' };
@@ -56,14 +56,34 @@ test('only one reviewed catalog row and an exact receiver are acceptable', () =>
   }
 });
 
-test('candidate cannot be its own reader or supply a catalog in another slot', async t => {
+test('candidate cannot be its own reader or write into the live controller', async t => {
   const home = await temporary(t), catalogEntry = path.join(home, 'build.json');
   await fs.writeFile(catalogEntry, receipt);
   const values = { catalogEntry, catalogReview: sha256(receipt), readerArtifact: entry.artifact,
     receiverArtifact: entry.artifact, output: path.join(home, 'output') };
   await assert.rejects(buildReceiverInventory(home, values), /separate trusted/);
-  await assert.rejects(buildReceiverInventory(home, { ...values, readerArtifact: entry.archive }), /outside/);
+  await assert.rejects(buildReceiverInventory(home, { ...values, readerArtifact: entry.archive }), /output directory outside/);
   assert.deepEqual(await fs.readdir(home), ['build.json']);
+});
+
+test('the CI reader is sealed in place before importing the candidate and rejects a foreign slot', async t => {
+  const home = await temporary(t), sdk = await temporary(t), output = path.join(await temporary(t), 'inventory');
+  const dist = path.join(sdk, 'packages/0/dist');
+  await fs.mkdir(path.join(dist, 'services'), { recursive: true });
+  await fs.writeFile(path.join(sdk, 'package.json'), JSON.stringify({ type: 'module' }));
+  await fs.writeFile(path.join(dist, 'BUILD.json'), encode({ commit: 'e'.repeat(40), dirty: false }));
+  const module = path.join(dist, 'services/kernel-catalog.js');
+  await fs.writeFile(module, `export const importKernelBuild = () => (${JSON.stringify(entry)});`);
+  const { sha256: readerArtifact } = await sealRuntimeArtifact(sdk, 1);
+  const catalogEntry = path.join(home, 'build.json');
+  await fs.writeFile(catalogEntry, receipt);
+  const options = { sdk, readerArtifact, revision: entry.commit, receiverArtifact: entry.artifact, output, catalogEntry };
+  await assert.rejects(buildReceiverInventory(home, options), /outside the selected controller slot/);
+  await assert.rejects(buildReceiverInventory(home, { ...options, revision: 'f'.repeat(40) }), /Unexpected receiver catalog import/);
+  await fs.appendFile(module, 'throw Error("must never load changed SDK");');
+  await assert.rejects(buildReceiverInventory(home, options), /changed after sealing/);
+  assert.deepEqual(await fs.readdir(home), ['build.json']);
+  await assert.rejects(fs.stat(output), { code: 'ENOENT' });
 });
 
 test('both native protocol and the original manifest remain bound around the Xec walk', async t => {

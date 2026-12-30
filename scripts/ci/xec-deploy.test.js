@@ -102,11 +102,77 @@ async function setup(t) {
     run: (dryRun = false) => deploy(file, { dryRun }, services) };
 }
 
+function unitReview(ctx, changes = {}) {
+  const { nodeId, sshFingerprint, endpointSha256, operatorReview, machineSha256, account, instance, state } = ctx.p;
+  const recipient = { schema: 1, kind: 'system-delivery-recipient', activationAuthorized: false,
+    nodeId, sshFingerprint, endpointSha256, operatorReview, machineSha256, account, uid: 1001, gid: 1002, group: 'service',
+    instance, state, anchor: '1:42', ownerUnitSha256: h('6'), guardianUnitSha256: h('7'), ...changes };
+  ctx.site.recipient = Object.fromEntries(Object.entries(recipient).reverse());
+  ctx.site.review = createHash('sha256').update(JSON.stringify(recipient)).digest('hex');
+  return ctx.site.review;
+}
+
+test('deploy pins only a changed unit pair before first delivery, including on lost replies and resume', async t => {
+  const ctx = await setup(t), { p, fault } = ctx;
+  const policy = await fs.readFile(ctx.file, 'utf8');
+  const resume = review => deploy(ctx.file, { review }, ctx.services);
+  const original = unitReview(ctx);
+  await assert.rejects(resume(original), /unsent/);
+  await assert.rejects(ctx.run(), /different site/);
+  await assert.rejects(resume(h('a')), /different site/);
+  await assert.rejects(deploy(ctx.file, { dryRun: true, review: original }, ctx.services), /unsent/);
+  for (const changes of [
+    { nodeId: randomUUID() }, { sshFingerprint: 'SHA256:' + 'Z'.repeat(43) }, { endpointSha256: h('a') },
+    { operatorReview: h('a') }, { machineSha256: h('a') }, { account: 'other' }, { instance: '/other' },
+    { state: '/other' }, { extra: true }, { uid: 0 }, { gid: -1 }, { group: '' }, { anchor: '' },
+    { ownerUnitSha256: p.ownerUnitSha256 }, { guardianUnitSha256: p.guardianUnitSha256 }, { guardianUnitSha256: 'bad' },
+  ]) await assert.rejects(resume(unitReview(ctx, changes)), /different site/);
+  unitReview(ctx);
+  ctx.site.recipient.uid++;
+  await assert.rejects(resume(original), /different site/);
+  assert.deepEqual(ctx.actions, ['stage']);
+
+  fault.lost = fault.missing = true;
+  await assert.rejects(resume(unitReview(ctx)), /no remote delivery/);
+  await assert.rejects(ctx.run(), /original native unit/);
+  await assert.rejects(resume(unitReview(ctx, { anchor: '1:43' })), /original native unit/);
+  await assert.rejects(resume(original), /different site/);
+  assert.deepEqual(ctx.actions, ['stage', 'operator']);
+  fault.lost = fault.missing = false;
+  fault.after = true;
+  await assert.rejects(resume(unitReview(ctx)), /lost after acceptance/);
+  await assert.rejects(ctx.run(), /original native unit/);
+  await assert.rejects(resume(h('b')), /original native unit/);
+  assert.equal((await resume(original)).phase, 'accepted');
+  assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'save', 'check', 'plan', 'prepare', 'apply']);
+  assert.equal(ctx.imports.size, 2);
+  assert.equal(await fs.readFile(ctx.file, 'utf8'), policy);
+});
+
+test('unit review cannot replace an already requested operator or authorize other deployment kinds', async t => {
+  const ctx = await setup(t);
+  ctx.fault.lost = ctx.fault.missing = true;
+  await assert.rejects(ctx.run(), /no remote delivery/);
+  await assert.rejects(deploy(ctx.file, { review: unitReview(ctx) }, ctx.services), /unsent/);
+  assert.deepEqual(ctx.actions, ['stage', 'operator']);
+  for (const policy of [{ kind: 'owner' }, { schema: 1, profile: 'local', builder: 'build' }]) {
+    await ctx.save(policy);
+    const program = new Command().exitOverride();
+    command(program, { root: ctx.root });
+    await assert.rejects(program.parseAsync(['update', 'deploy', ctx.file, '--review', h('a')], { from: 'user' }), /platform/);
+  }
+});
+
 test('deploy binds a separate handoff intent across preflight, save, recheck and resume', async t => {
   const ctx = await setup(t);
   const handoffIntent = randomUUID();
-  const { preflight, plan } = ctx.services;
+  const { preflight, plan, stage } = ctx.services;
   const seen = [], builds = [];
+  let staged;
+  ctx.services.stage = (p, inputs) => {
+    staged = inputs;
+    return stage(p);
+  };
   ctx.services.preflight = async (p, services) => {
     seen.push(['preflight', p.handoffIntent]);
     return { ...await preflight(p, services), builds };
@@ -125,6 +191,7 @@ test('deploy binds a separate handoff intent across preflight, save, recheck and
   assert.equal((await ctx.run(true)).phase, 'qualified');
   assert.deepEqual(ctx.actions, []);
   assert.equal((await ctx.run()).phase, 'accepted');
+  assert.equal(staged, builds);
   assert.deepEqual(seen, ['preflight', 'preflight', 'save', 'check'].map(step => [step, handoffIntent]));
   await ctx.save({ ...ctx.p, handoffIntent: randomUUID() });
   await assert.rejects(ctx.run(), /original deployment policy/);
@@ -143,6 +210,25 @@ test('deploy refuses a plan missing the reviewed handoff intent or restore job b
     };
     await assert.rejects(ctx.run(), /independently rechecked deployment plan differs/);
     assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'save', 'check']);
+  }
+});
+
+test('verified Fleet replies need no extra inspection and a conflicting reply stops deployment', async t => {
+  for (const conflict of [null, 'operator', 'plan']) {
+    const ctx = await setup(t), { call } = ctx.services, writes = [];
+    ctx.services.call = async args => {
+      const reply = await call(args);
+      if (args[2] === 'delivery' && args[3] !== 'review') {
+        writes.push(args[3]);
+        if (args[3] === conflict) return { ...reply, inboxId: randomUUID() };
+      }
+      return reply;
+    };
+    if (conflict) {
+      await assert.rejects(ctx.run(), /Unconfirmed .* delivery/);
+      assert.ok(!ctx.actions.includes('prepare'));
+    } else assert.equal((await ctx.run()).phase, 'accepted');
+    assert.deepEqual(writes, conflict === 'operator' ? ['operator'] : ['operator', 'plan']);
   }
 });
 
@@ -215,7 +301,7 @@ test('deploy retains the original request until the actual host-auto confirms he
 
 test('different requests cannot displace a pending deployment or retry an unconfirmed upload', async t => {
   const ctx = await setup(t);
-  ctx.fault.missing = true;
+  ctx.fault.missing = ctx.fault.lost = true;
   await assert.rejects(ctx.run(), /no remote/);
   await ctx.save({ ...ctx.p, requestId: randomUUID() });
   await assert.rejects(ctx.run(), /unfinished/);
@@ -341,7 +427,7 @@ test('dry-run reviews a bound passive receiver without installing, staging or re
   assert.deepEqual(await fs.readdir(path.join(ctx.root, '.release-artifacts')), ['host-delivery']);
   assert.equal((await ctx.run()).phase, 'accepted');
   assert.equal((await ctx.run()).phase, 'accepted');
-  assert.deepEqual(ctx.actions, ['receiver:review', 'receiver:review', 'receiver:install', 'receiver:inspect',
+  assert.deepEqual(ctx.actions, ['receiver:review', 'receiver:review', 'receiver:install',
     'stage', 'operator', 'preview', 'preview', 'save', 'check', 'plan', 'prepare', 'apply']);
   assert.equal(JSON.parse(await fs.readFile(ctx.history)).receiverVerified, true);
   ctx.check();
@@ -375,6 +461,7 @@ for (const operation of ['review', 'install', 'inspect']) {
     test('refuse receiver ' + operation + ' with contradictory ' + Object.keys(delta)[0], async t => {
       const ctx = await withReceiver(t);
       ctx.fault[operation] = delta;
+      if (operation === 'inspect') ctx.fault.lostInstall = true;
       await assert.rejects(ctx.run(), /passive receiver/);
       if (operation === 'install') {
         delete ctx.fault.install;
@@ -412,13 +499,13 @@ test('a pre-stage refusal after passive installation keeps the original request 
   const ctx = await withReceiver(t), { call } = ctx.services;
   ctx.services.call = async (args, timeout) => {
     const reply = await call(args, timeout);
-    if (args[2] === 'delivery-recipient' && ctx.actions.includes('receiver:inspect') &&
+    if (args[2] === 'delivery-recipient' && ctx.actions.includes('receiver:install') &&
         JSON.parse(await fs.readFile(ctx.history)).stageRequested)
       return { ...reply, nodeId: randomUUID() };
     return reply;
   };
   await assert.rejects(ctx.run(), /registration/);
-  assert.deepEqual(ctx.actions, ['receiver:review', 'receiver:install', 'receiver:inspect']);
+  assert.deepEqual(ctx.actions, ['receiver:review', 'receiver:install']);
   const intent = JSON.parse(await fs.readFile(ctx.history));
   assert.equal(intent.receiverVerified, true);
   assert.equal(intent.phase, 'stage-not-dispatched');
@@ -427,7 +514,7 @@ test('a pre-stage refusal after passive installation keeps the original request 
   await assert.rejects(ctx.run(), /unfinished/);
   await ctx.save();
   assert.equal((await ctx.run()).phase, 'accepted');
-  assert.deepEqual(ctx.actions.slice(3, 5), ['receiver:inspect', 'stage']);
+  assert.deepEqual(ctx.actions.slice(2, 4), ['receiver:inspect', 'stage']);
   ctx.check();
 });
 
@@ -540,6 +627,7 @@ for (const failure of ['absent', 'binding drift', 'different bytes', 'registrati
 
 test('interruptions retry only the exact read, without restarting preflight, preview or Fleet stage', async t => {
   const ctx = await setup(t), { call, preflight } = ctx.services;
+  ctx.fault.lost = true;
   const failures = new Map(), waits = [];
   let starts = 0;
   ctx.services.wait = async ms => waits.push(ms);

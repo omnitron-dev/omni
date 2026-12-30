@@ -23,6 +23,31 @@ and any proven return. The same invocation resumes a previous attempt.
 pnpm exec xec update deploy "$POLICY"
 ```
 
+For a platform update, first identify the service manager that owns the
+running units. The administrative delivery path expects system units in
+`/etc/systemd/system`. A user manager owns a separate set of units. Its
+Fleet backend stage cannot switch its owner and guardian. Keep the existing
+service scope throughout an upgrade.
+
+CI produces the receiver inventory, native runtime and rollback evidence.
+Deployment consumes those artifacts. The automatic stage and saved plan use
+the same release inputs within one invocation. A new invocation reads them
+again. The final plan check independently verifies the publication, runtime
+bytes and current workload before any interruption.
+
+Fleet verifies each successful delivery remotely under the node lease.
+If the response is lost, repeat the same deployment command with its original
+policy. Xec inspects the recorded inbox instead of sending the payload again.
+
+If both native units changed since enrollment, delivery stops before sending
+the operator. For an already staged target, use the recorded operator inbox
+and manifest with `omnitron --json fleet rollout delivery review ID --manifest SHA`.
+Compare the machine, account, paths, live service units and their hashes with
+the running release. Once the new pair is approved, resume the original policy
+with `xec update deploy "$POLICY" --review RECIPIENT_DIGEST`. Keep that same
+digest on subsequent invocations. The command rejects identity changes and
+cannot replace a review after dispatch.
+
 For a project, use the existing [automatic stack policy](HOST-UPGRADES.md#automatic-updates-from-the-local-release-branch).
 The command follows the pinned branch, reuses the issuer and placement
 checkpoints and preserves infrastructure by default. Keep both releases and

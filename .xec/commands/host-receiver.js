@@ -1,4 +1,4 @@
-import { prepareQualifiedReceiver } from '../host-update/qualified-receiver.js';
+import { prepareQualifiedReceiver } from '../host-update/receiver.js';
 
 export function command(program, options = {}) {
   program.command('host-receiver <home>')

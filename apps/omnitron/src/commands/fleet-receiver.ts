@@ -33,7 +33,8 @@ export async function fleetReceiver(operation: string, inboxId: string, options:
   try {
     const request = receiverRequest.parse({ ...options, operation, inboxId });
     const input = await loadReceiver(request);
-    client = createDaemonClient(undefined, LONG_REQUEST_TIMEOUT);
+    // Match Xec's install budget. A client timeout leaves the daemon installing the archive.
+    client = createDaemonClient(undefined, request.operation === 'install' ? 30 * 60_000 : LONG_REQUEST_TIMEOUT);
     if (!(await requireDaemon(client, 'cannot verify the administrative receiver'))) { process.exitCode = 1; return; }
     const nodes = await client.service<IOmnitronNodesService>('OmnitronNodes');
     awaitingInstall = request.operation === 'install';

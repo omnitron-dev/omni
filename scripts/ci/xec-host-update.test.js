@@ -8,7 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { command } from '../../.xec/commands/host-update.js';
 import { certifiedHost, requireHostHealth } from '../../.xec/host-update/inventory.js';
-import { directInputs, hostPlan, qualificationSample } from '../../.xec/host-update/plan.js';
+import { directInputs, hostPlan, qualificationSample, stagePublication } from '../../.xec/host-update/plan.js';
 import { publicationMarker } from '../../.xec/release/published.js';
 import policy from '../../.xec/release-policy.mjs';
 import { runtimeArtifactDigest } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
@@ -904,7 +904,7 @@ test('direct stages reject mixed handoffs, partial stack evidence, resource drif
   await assert.rejects(check(), /running generations/);
 });
 
-test('deploy reuses preflight only for one draft, then rechecks publication and native bytes before delivery', async t => {
+test('deploy reuses preflight only for one stage and draft, then rechecks publication and native bytes before delivery', async t => {
   const { root, run, status, stage, baseline, candidate, inputs } = await directFixture(t, true);
   const app = status.apps[0];
   app.release = { state: 'confirmed', launchId: app.generation, releaseId: 'r', artifactSha256: '1'.repeat(64),
@@ -920,15 +920,28 @@ test('deploy reuses preflight only for one draft, then rechecks publication and 
   } };
   const preflightBuilds = await directInputs(p, services);
   const draft = builds => hostPlan(version, { ...plan, save: true }, { ...services, preflightBuilds: builds });
+  const input = { node: [p.nodeId], runtime: [p.runtime], requestId: p.requestId, managedRegistry: p.managedRegistry };
+  const prepare = builds => stagePublication(builds, root, version, input);
+  assert.equal(calls.filter(tool => tool === 'npm').length, 1);
   calls.length = 0;
+  const release = await prepare(preflightBuilds);
+  assert.deepEqual(calls, []);
+  await assert.rejects(prepare(preflightBuilds), /preflight/);
+  await assert.rejects(prepare(structuredClone(preflightBuilds)), /preflight/);
   const saved = await draft(preflightBuilds);
+  assert.deepEqual(saved.plan.publication, release);
   assert.ok(calls.length > 0 && calls.every(tool => tool === 'omnitron'));
   assert.equal(saved.plan.activationAuthorized, false);
   await assert.rejects(draft(preflightBuilds), /preflight/);
   await assert.rejects(draft(structuredClone(preflightBuilds)), /preflight/);
   const check = () => hostPlan(version, { ...plan, check: saved.digest }, services);
   assert.equal((await check()).mode, 'rechecked');
-  assert.ok(calls.includes('npm') && calls.includes('gh'));
+  assert.equal(calls.filter(tool => tool === 'npm').length, 1);
+  assert.ok(calls.includes('gh'));
+  for (const change of [{ node: [randomUUID()] }, { node: [p.nodeId, randomUUID()] }, { runtime: [p.baseline] },
+    { requestId: randomUUID() }, { managedRegistry: true }])
+    await assert.rejects(stagePublication(await directInputs(p, services), root, version, { ...input, ...change }), /preflight/);
+  await assert.rejects(stagePublication(await directInputs(p, services), root, version + '-rc.1', input), /preflight/);
   const fresh = await directInputs(p, services);
   await assert.rejects(hostPlan(version, { ...plan, check: saved.digest },
     { ...services, preflightBuilds: fresh }), /preflight/);
@@ -938,6 +951,7 @@ test('deploy reuses preflight only for one draft, then rechecks publication and 
   const stale = await directInputs(p, services);
   const file = path.join(candidate.dir, 'NATIVE.json');
   await write(file, { ...stale[1], attempt: 2 });
+  await assert.rejects(prepare(stale), /preflight/);
   await assert.rejects(draft(stale), /preflight/);
   await write(file, stale[1]);
   await fs.appendFile(path.join(p.runtime, 'packages/0/dist/BUILD.json'), ' ');

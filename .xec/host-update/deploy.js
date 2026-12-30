@@ -26,6 +26,21 @@ const missing = error => {
 };
 const existing = file => read(file).catch(missing);
 
+function reviewedUnits(p, site, review) {
+  if (!site) return false;
+  const { uid, gid, group, anchor, ownerUnitSha256, guardianUnitSha256 } = site;
+  const { nodeId, sshFingerprint, endpointSha256, operatorReview, machineSha256, account, instance, state } = p;
+  // Fleet hashes the strict recipient schema in this order, independent of transport key order.
+  const expected = { schema: 1, kind: 'system-delivery-recipient', activationAuthorized: false,
+    nodeId, sshFingerprint, endpointSha256, operatorReview, machineSha256, account, uid, gid, group,
+    instance, state, anchor, ownerUnitSha256, guardianUnitSha256 };
+  return [uid, gid].every(id => Number.isSafeInteger(id) && id > 0) &&
+    [group, anchor].every(value => typeof value === 'string' && value.length > 0) &&
+    digest(ownerUnitSha256) && digest(guardianUnitSha256) &&
+    ownerUnitSha256 !== p.ownerUnitSha256 && guardianUnitSha256 !== p.guardianUnitSha256 &&
+    same(site, expected) && hash(expected) === review;
+}
+
 async function localManifest(file, expected) {
   const bytes = await text(file).catch(missing);
   if (bytes === undefined) return;
@@ -116,7 +131,7 @@ async function preview(p, operator, directory, services, preflightBuilds) {
 
 // Durable intent precedes each remote dispatch. Fleet and the resident
 // operator own the effects. Reconnect to the original IDs on interruption.
-export async function deploy(file, { dryRun }, services) {
+export async function deploy(file, { dryRun, review: unitReview }, services) {
   const initial = await read(file);
   const p = platform.parse(initial);
   const { nodeId, requestId, targetCommit, endpointSha256, sshFingerprint, account, instance, state,
@@ -182,6 +197,18 @@ export async function deploy(file, { dryRun }, services) {
     if (log && (log.policy !== policy || log.nodeId !== nodeId || log.requestId !== requestId ||
         current?.requestId !== requestId) || current?.requestId === requestId && current.policy !== policy)
       throw Error('Use the original deployment policy and request ID');
+    if (log?.operator?.unitsReviewed) {
+      if (!digest(unitReview) || unitReview !== log.operator.review ||
+          (log.plan?.verified || log.plan?.review !== undefined) && log.plan.review !== unitReview)
+        throw Error('Resume with the original native unit --review digest');
+    } else if (unitReview !== undefined) {
+      if (!digest(unitReview) || dryRun || log?.stageRequested !== true || !digest(log.operator?.manifest) ||
+          !['stage-requested', 'operator-not-dispatched'].includes(log.phase) ||
+          !same(log.operator, { inboxId: log.operator.inboxId, manifest: log.operator.manifest }) ||
+          !same(log.plan, { inboxId: log.plan?.inboxId }) || log.review || log.terminal || current?.terminal ||
+          await existing(transition) !== undefined)
+        throw Error('A new native unit --review requires a staged, unsent operator');
+    }
     await pin();
     const describe = phase => ({ nodeId, requestId, targetCommit, phase });
     const record = async changes => {
@@ -277,19 +304,20 @@ export async function deploy(file, { dryRun }, services) {
     }
     if (log.source !== hash(sample)) throw Error('The starting host inventory changed during deployment');
     if (receiver) {
+      let needsInspection = log.receiverRequested;
       if (!log.receiverRequested) {
         await pin();
         await receiverRequest(root, p);
         signal?.throwIfAborted();
         await record({ receiverRequested: true, phase: 'receiver-requested' });
-        let reply, lost = false;
+        let reply;
         try { reply = await call(receiver.command('install'), 1_800_000); }
         catch {
           signal?.throwIfAborted();
-          lost = true;
+          needsInspection = true;
           progress('Inspecting original passive receiver installation ' + p.receiverInstall.inboxId);
         }
-        if (!lost) {
+        if (!needsInspection) {
           try { receiver.check(reply, 'installed'); }
           catch (error) {
             await record({ receiverConflict: true, phase: 'receiver-conflict' });
@@ -297,10 +325,11 @@ export async function deploy(file, { dryRun }, services) {
           }
         }
       }
-      // Inspect even after losing a reply. Never repeat the installer or
-      // stage the system before confirming both passive trees.
+      // A successful install already verifies both trees under the same
+      // lease and records the exact receipt. A lost reply or a resumed
+      // process must inspect the original ID, never install again.
       await pin();
-      receiver.check(await inspect(receiver.command('inspect'), 1_800_000), 'installed');
+      if (needsInspection) receiver.check(await inspect(receiver.command('inspect'), 1_800_000), 'installed');
       if (!log.receiverVerified) await record({ receiverVerified: true, phase: 'receiver-verified' });
     }
     const deliver = async kind => {
@@ -341,18 +370,28 @@ export async function deploy(file, { dryRun }, services) {
       const delivery = operation => fleet('delivery', operation, inboxId, '--manifest', entry.manifest,
         ...(operation === 'review' ? [] : ['--review', entry.review]));
       const recipient = await inspect(delivery('review'), 1_800_000);
+      const matches = unitReview === undefined
+        ? ['nodeId', 'machineSha256', 'ownerUnitSha256', 'guardianUnitSha256', 'endpointSha256', 'sshFingerprint',
+          'operatorReview', 'account', 'instance', 'state'].every(key => recipient?.recipient?.[key] === p[key])
+        : recipient?.review === unitReview && reviewedUnits(p, recipient.recipient, unitReview);
       if (!digest(recipient?.review) || recipient.phase !== 'reviewed' || recipient.activationAuthorized !== false ||
-          ['nodeId', 'machineSha256', 'ownerUnitSha256', 'guardianUnitSha256', 'endpointSha256', 'sshFingerprint',
-            'operatorReview', 'account', 'instance', 'state'].some(key => recipient.recipient?.[key] !== p[key]) ||
-          entry.review && entry.review !== recipient.review || isPlan && recipient.review !== log.operator.review)
+          !matches || entry.review && entry.review !== recipient.review || isPlan && recipient.review !== log.operator.review)
         throw Error('Refusing delivery to a different site, service or operator');
+      let result;
+      let needsInspection = !!entry.review;
       if (!entry.review) {
-        entry = { ...entry, review: recipient.review };
+        entry = { ...entry, review: recipient.review, ...(!isPlan && unitReview && { unitsReviewed: true }) };
         await intent({ [kind]: entry, phase: kind + '-requested' }, { kind, entry, manifest });
-        try { await call(delivery(kind), 1_800_000); }
-        catch { signal?.throwIfAborted(); progress('Checking original delivery ' + inboxId); }
+        try { result = await call(delivery(kind), 1_800_000); }
+        catch {
+          signal?.throwIfAborted();
+          needsInspection = true;
+          progress('Checking original delivery ' + inboxId);
+        }
       }
-      const result = await inspect(delivery('inspect'), 1_800_000);
+      // Fleet has already compared the write receipt with an independent
+      // remote inspection under lease. Only recover a missing acknowledgement.
+      if (needsInspection) result = await inspect(delivery('inspect'), 1_800_000);
       if (result?.phase !== kind + '-verified' || result.review !== entry.review || result.inboxId !== inboxId ||
           result.activationAuthorized !== false || !same(result.recipient, recipient.recipient) ||
           isPlan && (result.planReview !== log.review.planReview || result.hostReview !== log.review.hostReview))
@@ -362,7 +401,7 @@ export async function deploy(file, { dryRun }, services) {
     };
     if (!log.stageRequested) {
       await intent({ stageRequested: true, phase: 'stage-requested' });
-      try { await services.stage(p); }
+      try { await services.stage(p, builds); }
       catch { signal?.throwIfAborted(); progress('Inspecting original Fleet request ' + requestId); }
     }
     verifyStage(await inspect(fleet('status', requestId, '--wait'), 1_800_000), requestId, sample, a, c);

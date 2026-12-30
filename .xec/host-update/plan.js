@@ -161,8 +161,8 @@ export async function qualificationSample(root, values, release, call) {
   return { context: transition(baseline, release), baseline, nodeId: host.nodeId, host, owner, pair };
 }
 
-// A deployment can use its in-memory preflight once to draft a passive
-// plan. JSON, a resumed command and the independent check cannot reuse it.
+// Only the original deployment can stage and draft from its preflight.
+// Neither JSON nor a resumed command can skip the independent check.
 const drafts = new WeakMap();
 
 // Verify the full qualification *before* creating a stage. The later live
@@ -195,6 +195,18 @@ export async function directInputs(p, { root, run, signal }) {
     drafts.set(builds, { inputs: structuredClone(inputs), publication, qualification });
   }
   return builds;
+}
+
+export async function stagePublication(builds, root, version, values) {
+  const draft = drafts.get(builds);
+  if (!draft || draft.staged) throw Error('Missing or consumed deployment preflight');
+  draft.staged = true;
+  const p = draft.inputs;
+  if (root !== p.root || version !== p.version ||
+      !isDeepStrictEqual(values, { node: [p.node], requestId: p.rollout, runtime: [p.target], managedRegistry: p.managedRegistry }) ||
+      await fs.realpath(p.target) !== p.target || !isDeepStrictEqual(await native(path.dirname(p.target)), p.candidate))
+    throw Error('Deployment preflight differs from the pending stage');
+  return structuredClone(draft.publication);
 }
 
 export async function hostPlan(version, values, options = {}) {

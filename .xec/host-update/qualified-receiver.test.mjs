@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { sealRuntimeArtifact } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
 import { command } from '../commands/host-receiver.js';
-import { checkQualifiedInventory, prepareQualifiedReceiver } from './qualified-receiver.js';
+import { checkReceiverInventory, prepareQualifiedReceiver } from './receiver.js';
 import { sha256 } from './tree-verifier.js';
 import pin from './linux-fs.json' with { type: 'json' };
 
@@ -24,14 +24,14 @@ const ci = { schema: 1, kind: 'receiver-inventory', activationAuthorized: false,
   tree: { schema: 1, sha256: 'd'.repeat(64), entries: 7, bytes: 99 } };
 
 test('installation requires the CI proof, the original catalog and the exact helper release', () => {
-  checkQualifiedInventory(structuredClone(ci), entry, catalogReview, verifier);
+  checkReceiverInventory(structuredClone(ci), entry, catalogReview, verifier);
   for (const change of [{ schema: 2 }, { kind: 'other' }, { activationAuthorized: true },
     { readerArtifact: entry.artifact }, { catalogReview: ci.manifestSha256 }, { extra: true },
     { manifestSha256: '' }, { tree: { ...ci.tree, entries: 0 } },
     { verifier: { ...verifier, runId: verifier.runId + 1 } }, { verifier: { ...verifier, arch: 'arm64' } },
     ...[{ archive: entry.artifact }, { bytes: 99 }, { commit: 'd'.repeat(40) }, { nodeVersion: 'v22.0.0' },
       { arch: 'arm64' }, { platform: 'darwin' }].map(delta => ({ entry: { ...entry, ...delta } }))])
-    assert.throws(() => checkQualifiedInventory({ ...ci, ...change }, entry, catalogReview, verifier));
+    assert.throws(() => checkReceiverInventory({ ...ci, ...change }, entry, catalogReview, verifier));
 });
 
 test('omitting any qualification input fails before touching the controller', async () => {
@@ -86,13 +86,14 @@ if (process.env.XEC_LINUX_FS_ARCHIVE) test('CLI rebinds only the CI reader and r
   const { sha256: readerArtifact } = await sealRuntimeArtifact(reader, 1);
   await fs.mkdir(path.join(home, 'runtime/releases'), { recursive: true });
   await fs.rename(reader, path.join(home, 'runtime/releases', readerArtifact));
-  const invoke = async () => {
+  const invoke = async ({ sdk = readerArtifact, catalog = path.join(slot, 'build.json'),
+    review = '4'.repeat(64), digest = sha256(JSON.stringify(ci)) } = {}) => {
     const cli = new Command();
     let result;
     command(cli, { progress: data => { result = JSON.parse(data); } });
-    await cli.parseAsync(['host-receiver', home, '--reader-artifact', readerArtifact, '--receiver-artifact', entry.artifact,
-      '--catalog-entry', path.join(slot, 'build.json'), '--catalog-review', catalogReview, '--operator-directory', op,
-      '--operator-review', '4'.repeat(64), '--qualification', proof, '--qualification-sha256', sha256(JSON.stringify(ci)),
+    await cli.parseAsync(['host-receiver', home, '--reader-artifact', sdk, '--receiver-artifact', entry.artifact,
+      '--catalog-entry', catalog, '--catalog-review', catalogReview, '--operator-directory', op,
+      '--operator-review', review, '--qualification', proof, '--qualification-sha256', digest,
       '--linux-fs', process.env.XEC_LINUX_FS_ARCHIVE, '--output', output], { from: 'user' });
     return result;
   };
@@ -102,6 +103,20 @@ if (process.env.XEC_LINUX_FS_ARCHIVE) test('CLI rebinds only the CI reader and r
   assert.equal(await fs.readFile(path.join(output, 'receiver.json'), 'utf8'), JSON.stringify(expected));
   assert.equal(sha256(await fs.readFile(path.join(output, 'verify-tree'))), verifier.sha256);
   await fs.rename(output, path.join(root, 'confirmed'));
+  await fs.writeFile(path.join(home, 'build.json'), receipt);
+  await assert.rejects(invoke({ catalog: path.join(home, 'build.json') }), /outside the selected controller slot/);
+  await assert.rejects(invoke({ digest: '5'.repeat(64) }), /proof drift/);
+  await assert.rejects(invoke({ review: '5'.repeat(64) }), /proof drift/);
+  const partial = JSON.stringify({ ...ci, tree: undefined });
+  await fs.writeFile(proof, partial);
+  await assert.rejects(invoke({ digest: sha256(partial) }), /Invalid expected Linux tree/);
+  await fs.writeFile(proof, JSON.stringify(ci));
+  await fs.cp(path.join(home, 'runtime/releases', readerArtifact), reader, { recursive: true });
+  await fs.unlink(path.join(reader, 'RUNTIME.json'));
+  await fs.writeFile(path.join(services, 'fleet-receiver-inputs.js'), 'export {};');
+  const old = await sealRuntimeArtifact(reader, 1);
+  await fs.rename(reader, path.join(home, 'runtime/releases', old.sha256));
+  await assert.rejects(invoke({ sdk: old.sha256 }), /SDK cannot verify/);
   await fs.writeFile(path.join(slot, 'runtime.tgz'), Buffer.alloc(entry.bytes));
   await assert.rejects(invoke(), /archive drift/);
   await fs.appendFile(proof, ' ');

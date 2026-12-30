@@ -51,6 +51,30 @@ describe('AppHandle', () => {
       expect(handle.pid).toBe(12345);
     });
 
+    it.each(['http', 'jobs'])('loses readiness until %s itself returns without charging a restart', child => {
+      handle.markStarting();
+      handle.deferStartup();
+      handle.declareChildren(['http', 'jobs'], 'http');
+      handle.childStarted('http', 101);
+      handle.childStarted('jobs', 102);
+      expect(handle.finishStartup()).toBe(true);
+      expect(handle.status).toBe('online');
+
+      handle.childGone(child);
+      expect(handle.status).not.toBe('online');
+      expect(handle.pid).toBe(child === 'http' ? null : 101);
+      expect(handle.restarts).toBe(0);
+
+      expect(handle.childStarted(child, 103)).toBe(true);
+      expect(handle.status).toBe('online');
+      expect(handle.pid).toBe(child === 'http' ? 103 : 101);
+      expect(handle.restarts).toBe(0);
+
+      handle.markStopping();
+      handle.childGone(child);
+      expect(handle.status).toBe('stopping');
+    });
+
     it('markStopping sets status', () => {
       handle.markOnline(1);
       handle.markStopping();

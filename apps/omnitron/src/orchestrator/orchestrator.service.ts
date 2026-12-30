@@ -2459,8 +2459,10 @@ export class OrchestratorService extends EventEmitter {
     if (!handle) throw new Error(`Unknown app: ${name}`);
     this.assertAppStartAllowed(name);
     const supervisor = handle.supervisor;
-    if (handle.mode !== 'bootstrap' || !supervisor || !supervisor.getChildNames().length)
+    const children = handle.supervisedChildren;
+    if (handle.mode !== 'bootstrap' || (!children.length && !supervisor?.getChildNames().length))
       return this.restartApp(name);
+    if (!supervisor || !children.length) throw Error(`Incomplete supervisor for '${name}'`);
 
     const intent = this.appStopIntents.get(name);
     const revision = handle.definitionRevision;
@@ -2470,11 +2472,13 @@ export class OrchestratorService extends EventEmitter {
           handle.definitionRevision !== revision || this.stoppingApps || intent?.stopped ||
           this.appStopIntents.get(name) !== intent)
         throw Error(`Application '${name}' changed during reload`);
+      const live = new Set(supervisor.getChildNames());
+      if (handle.status !== 'online' || children !== handle.supervisedChildren ||
+          live.size !== children.length || children.some(child => !live.has(child)))
+        throw Error(`Incomplete supervised processes for '${name}' during reload`);
     };
     return this.lifecycleQueue.enqueue(name, 'restart', async () => {
       assertCurrent();
-      const children = supervisor.getChildNames();
-      if (!children.length) throw Error(`No supervised processes left for '${name}'`);
       handle.invalidateRelease();
       this.logger.info({ app: name, children: children.length }, 'Rolling reload starting');
       for (const child of children) {

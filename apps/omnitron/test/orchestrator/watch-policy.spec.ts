@@ -34,6 +34,9 @@ describe('rolling reload admission', () => {
   function fixture() {
     const { service, internals, add } = harness();
     const handle = add({ name: 'sample/dev/api', bootstrap: '/fixture/bootstrap.ts' });
+    handle.declareChildren(['http', 'worker'], 'http');
+    handle.childStarted('http', 101);
+    handle.childStarted('worker', 102);
     const restartChild = vi.fn(async (_name: string) => {});
     const getChildHealth = vi.fn(async (_name: string) => ({ status: 'healthy' }));
     const getChildProcessId = vi.fn((name: string) => name + '-1');
@@ -41,6 +44,33 @@ describe('rolling reload admission', () => {
     internals.persistState = vi.fn();
     return { service, handle, restartChild, getChildHealth, getChildProcessId };
   }
+
+  it.each([['worker'], [], ['worker', 'other']].map(live => ({ live })))(
+    'rejects a partial or different process set before restarting a sibling ($live)', async ({ live }) => {
+      const f = fixture();
+      const wholeRestart = vi.spyOn(f.service, 'restartApp').mockResolvedValue(f.handle);
+      vi.spyOn(f.handle.supervisor!, 'getChildNames').mockReturnValue(live);
+      await expect(f.service.reloadApp(f.handle.name)).rejects.toThrow(/incomplete/i);
+      expect(f.restartChild).not.toHaveBeenCalled();
+      expect(wholeRestart).not.toHaveBeenCalled();
+    });
+
+  it('does not roll a surviving worker on a second reload after HTTP failed to start', async () => {
+    const f = fixture();
+    const generation = f.handle.generation;
+    const supervisor = f.handle.supervisor!;
+    f.restartChild.mockImplementationOnce(async child => {
+      f.handle.childGone(child);
+      vi.spyOn(supervisor, 'getChildNames').mockReturnValue(['worker']);
+      throw Error('HTTP failed to start');
+    });
+    await expect(f.service.reloadApp(f.handle.name)).rejects.toThrow(/HTTP failed/);
+    await expect(f.service.reloadApp(f.handle.name)).rejects.toThrow(/incomplete/i);
+    expect(f.restartChild.mock.calls).toEqual([['http']]);
+    expect(f.handle.supervisor).toBe(supervisor);
+    expect(f.handle.generation).toBe(generation);
+    expect(f.handle.pid).toBeNull();
+  });
 
   it.each(['unhealthy', 'hung', 'replaced'])('leaves later children untouched after a %s replacement', async failure => {
     vi.useFakeTimers();

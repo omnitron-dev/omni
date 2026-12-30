@@ -315,10 +315,15 @@ export class AppHandle {
   }
 
   declareChildren(children: readonly string[], serverChild: string | null): void {
-    this.declaredChildren = [...children];
+    this.declaredChildren = Object.freeze([...children]);
     this.serverChild = serverChild;
     this.startedChildren.clear();
     this.pid = null;
+  }
+
+  /** Rolling replacement follows the launch declaration, even after a child exits. */
+  get supervisedChildren(): readonly string[] {
+    return this.declaredChildren;
   }
 
   /**
@@ -350,7 +355,10 @@ export class AppHandle {
    */
   childGone(child: string): void {
     this.invalidateRelease();
-    this.startedChildren.delete(child);
+    // A planned drain also removes readiness, without charging a crash.
+    if (this.startedChildren.delete(child) && this.status === 'online' && this.declaredChildren.includes(child)) {
+      this.status = 'crashed';
+    }
     if (child === this.serverChild) this.pid = null;
   }
 

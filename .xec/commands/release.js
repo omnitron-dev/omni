@@ -1,4 +1,4 @@
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isCancel, text } from '@xec-sh/kit';
@@ -61,14 +61,38 @@ function publicationError(error) {
   return new Error(`${error.message}\nnpm ${detail.code}`, { cause: error });
 }
 
-async function runRelease(version, operation, values, source = defaultRoot, githubRun = releaseCommand) {
+/** Versioning may advance HEAD by exactly one commit from the reviewed plan. */
+export async function versionSource(root, planned, pending) {
+  const [commit, parent] = (await releaseCommand(root, 'git', ['log', '-1', '--format=%H%n%P', 'HEAD'])).split('\n');
+  if ((pending ? parent : commit) !== planned)
+    throw Error('Release version does not match the planned source');
+  return commit;
+}
+
+async function assertPreparedCheckout(root, commit) {
+  const git = (...args) => releaseCommand(root, 'git', args);
+  const remote = await git('remote', 'get-url', '--all', 'origin');
+  if (await realpath(root) !== root || await git('rev-parse', '--show-toplevel') !== root ||
+      await git('rev-parse', 'HEAD') !== commit || await git('branch', '--show-current') !== policy.branch ||
+      ![`https://github.com/${repository}.git`, `git@github.com:${repository}.git`].includes(remote) ||
+      await git('remote', 'get-url', '--push', '--all', 'origin') !== remote)
+    throw Error('Prepared checkout must match the reviewed commit, branch and repository');
+}
+
+async function runRelease(version, operation, values, source = defaultRoot, githubRun = releaseCommand, preparedReleaseOps) {
   const actions = process.env.GITHUB_ACTIONS === 'true';
   // Actions may prepare archives but cannot publish or confirm a release.
   if (actions && (!['plan', 'list', 'status', 'prepare'].includes(operation) || values.managedRegistry ||
       values.registry || values.pushSource || values.previous || values.fromQualified || values.profile !== undefined))
     throw Error('Publishing or confirming a release requires the operator');
-  if (values.workspace !== undefined && (operation !== 'github' || !values.workspace.trim() || !version || values.profile !== undefined))
-    throw Error('--workspace requires --github-only, the exact version and a historical checkout');
+  const ancestor = values.preparedCommit !== undefined;
+  if (ancestor && (operation !== 'finish' || !version || !values.managedRegistry || values.registry !== undefined ||
+      values.profile !== undefined || !/^[a-f0-9]{40}$/.test(values.preparedCommit) ||
+      !values.workspace || !path.isAbsolute(values.workspace)))
+    throw Error('--prepared-commit requires --finish, a full commit, --managed-registry and an absolute --workspace');
+  if (values.workspace !== undefined && !ancestor &&
+      (operation !== 'github' || !values.workspace.trim() || !version || values.profile !== undefined))
+    throw Error('--workspace requires --github-only or a reviewed --finish with --prepared-commit');
   const root = path.resolve(values.workspace ?? source);
   const intake = [values.issuer, values.out, values.destination];
   if (intake.some(value => value !== undefined) && (!values.profile || operation !== 'ship'))
@@ -102,6 +126,12 @@ async function runRelease(version, operation, values, source = defaultRoot, gith
   if (shipping && (typeof shipRelease !== 'function' || typeof verifyPublishedRelease !== 'function' ||
       typeof omnitronRegistryCommand !== 'function' || omnitronRegistry !== projectRegistry))
     throw Error('Complete publication requires the @xec-sh/ops 0.13.10 release API. Install the reviewed lockfile first.');
+  // A qualified operator may supply its own public Ops namespace. It owns
+  // only the tag preflight. The original publisher still verifies every PUT.
+  const tagOps = ancestor ? preparedReleaseOps ?? await import('@xec-sh/ops/release') : undefined;
+  if (ancestor && (typeof tagOps.pushPreparedReleaseTag !== 'function' ||
+      typeof tagOps.omnitronRegistryCommand !== 'function' || tagOps.omnitronRegistry !== projectRegistry))
+    throw Error('Finishing a prepared ancestor requires Xec Ops with pushPreparedReleaseTag');
   if (values.pushSource && !['prepare', 'qualify'].includes(operation)) throw Error('--push-source requires --prepare or --qualify');
   if (values.previous && !['prepare', 'qualify'].includes(operation)) throw Error('--previous requires --prepare or --qualify');
   if (values.fromQualified && (!['prepare', 'qualify'].includes(operation) || values.previous || values.pushSource))
@@ -139,6 +169,7 @@ async function runRelease(version, operation, values, source = defaultRoot, gith
   }
   const recover = operation === 'github';
   if (values.workspace !== undefined) {
+    if (ancestor) await assertPreparedCheckout(root, values.preparedCommit);
     await assertCleanReleaseTree(root);
     if (!await assertReleaseHead(root, version)) throw Error('Historical recovery requires the exact local tag at HEAD');
   }
@@ -173,6 +204,7 @@ async function runRelease(version, operation, values, source = defaultRoot, gith
   const unlock = await acquireReleaseLock(root);
   try {
     await assertCleanReleaseTree(root);
+    let publicationCommit = plan.commit;
     const qualify = async prepared => {
       if (values.fromQualified) return prepareVersionQualification(root, version, {
         baseCommit: values.fromQualified, prepared,
@@ -205,10 +237,11 @@ async function runRelease(version, operation, values, source = defaultRoot, gith
       if (operation === 'ship') await verifyRemoteReleaseTag(root, version);
       if (!sealed) await checkAvailability();
       await commitReleaseVersion(root, version);
-      const commit = await releaseCommand(root, 'git', ['rev-parse', 'HEAD']);
+      const commit = await versionSource(root, plan.commit, pending);
       await releaseSection(root, commit, version);
       if (operation === 'ship') {
         await prepareOnGitHub(root, version, commit, !!sealed, githubRun);
+        publicationCommit = commit;
         operation = 'finish';
       }
       if (operation === 'prepareSource') {
@@ -238,8 +271,10 @@ async function runRelease(version, operation, values, source = defaultRoot, gith
       return;
     }
     const { prepared } = await verifyPublicationPreparation(root, version, releaseCommand, { githubOnly: recover });
-    if (prepared.commit !== plan.commit) throw Error('Prepared source changed after planning');
-    if (!await assertReleaseHead(root, version)) throw new Error('Missing local release tag; finish --prepare first');
+    if (prepared.commit !== publicationCommit) throw Error('Prepared source changed after planning');
+    const tagObject = await assertReleaseHead(root, version);
+    if (!tagObject) throw new Error('Missing local release tag; finish --prepare first');
+    if (ancestor && prepared.commit !== values.preparedCommit) throw Error('Prepared commit changed during verification');
     const notes = await projectReleaseNotes(root, prepared, repository);
     const acceptedNotes = await readFile(path.join(root, '.release-artifacts', version, prepared.commit, 'NOTES.md'), 'utf8');
     if (acceptedNotes !== notes) throw Error('Accepted release notes differ from the tagged changelog');
@@ -275,7 +310,14 @@ async function runRelease(version, operation, values, source = defaultRoot, gith
       await verifyPublishedRelease(root, prepared, { registry, run });
       await verifyRegistryBatch(root, accepted, { registry, run });
     };
-    if (operation === 'finish') {
+    if (ancestor) {
+      await assertPreparedCheckout(root, accepted.commit);
+      const reader = tagOps.omnitronRegistryCommand(root, prepared, { scope: '@omnitron-dev', readOnly: true });
+      await tagOps.pushPreparedReleaseTag(root, prepared, {
+        branch: policy.branch, tagObject, registry, interactive: false, run: bindPublishedSource(prepared, reader),
+      });
+      await verifyRemoteReleaseTag(root, version, true);
+    } else if (operation === 'finish') {
       // Preserve the all-archive preflight before exposing a tag. The shared
       // publisher repeats it against the pushed source before any registry PUT.
       const checked = await preflightPreparedRelease(root, version, upload).catch(error => { throw publicationError(error); });
@@ -329,7 +371,8 @@ export function command(program, options = {}) {
     .option('--from-qualified <commit>', 'Reuse qualified code after an exact metadata-only version change')
     .option('--push-source', 'Push the exact source branch for CI before qualification, without tags')
     .option('--registry <url>', 'Omnitron registry or an isolated loopback test registry')
-    .option('--workspace <directory>', 'Use a clean historical tag checkout for --github-only')
+    .option('--workspace <directory>', 'Use a clean tag checkout for --github-only or --finish with --prepared-commit')
+    .option('--prepared-commit <sha>', 'Finish a verified ancestor of main without updating the branch')
     .option('--managed-registry', 'Check public availability on dry run and authorize the local publisher for uploads')
     .option('--profile <file>', 'Publish a verified application build to its registered project Git remote')
     .option('--issuer <file>', 'Reviewed application intake request for --ship')
@@ -338,6 +381,7 @@ export function command(program, options = {}) {
     .addHelpText('after', `
 Prepare accepted npm bytes: xec release VERSION --prepare
 Publish accepted bytes: xec release VERSION --finish --managed-registry
+Finish an earlier preparation: xec release VERSION --finish --managed-registry --workspace ABSOLUTE_DIR --prepared-commit SHA
 Resume after the tag is pushed: xec release VERSION --resume --managed-registry
 Recover only the GitHub release: xec release VERSION --github-only --workspace DIR
 Complete publisher workflow: xec release VERSION --ship --managed-registry
@@ -352,5 +396,5 @@ Npm acceptance does not qualify a runtime transition or activate applications.
 `)
     .action((version, values) => runRelease(version,
       choices.find(choice => values[choice.option.attributeName()])?.operation ?? 'plan',
-      values, options.root ?? defaultRoot));
+      values, options.root ?? defaultRoot, undefined, options.preparedReleaseOps));
 }

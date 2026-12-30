@@ -24,7 +24,7 @@ import '../../.xec/host-update/cold-owner-update.test.js';
 import './release-intake.test.js';
 import './release-dispatch.test.js';
 import './build-dependencies.test.js';
-import { command as registerRelease } from '../../.xec/commands/release.js';
+import { command as registerRelease, versionSource } from '../../.xec/commands/release.js';
 
 test('release notes preserve authored Markdown and only the references used by this version', () => {
   const document = [
@@ -94,6 +94,7 @@ test('release uses native generated help, conflict checks and strict arguments',
   assert.match(help, /--resume Resume publication to the registry and GitHub from the exact remote tag/);
   assert.match(help, /--github Verify every registry archive and complete the GitHub release without uploading packages/);
   assert.match(help, /--github-only Alias for --github/);
+  assert.match(help, /--prepared-commit <sha>/);
   assert.match(output.join(''), /Check local progress: xec release VERSION --status/);
   assert.match(output.join(''), /--from-qualified <commit>/);
   assert.match(output.join(''), /Prepare accepted npm bytes: xec release VERSION --prepare/);
@@ -118,7 +119,8 @@ test('Actions cannot publish, confirm a live release or request an operator sess
   try {
     for (const args of [['--ship'], ['--publish'], ['--push'], ['--finish'], ['--resume'], ['--github'], ['--published'],
     ['--github-only'], ['--prepare', '--managed-registry'], ['--prepare', '--registry', 'http://localhost:8080/'],
-      ['--prepare', '--push-source', '--previous', 'a'.repeat(40)], ['--finish', '--profile', 'fixture']])
+      ['--prepare', '--push-source', '--previous', 'a'.repeat(40)], ['--finish', '--profile', 'fixture'],
+      ['--finish', '--workspace', repo, '--prepared-commit', 'a'.repeat(40), '--managed-registry']])
       await assert.rejects(releaseProgram().parseAsync(['release', version, ...args], { from: 'user' }), /requires the operator/);
   } finally {
     if (original === undefined) delete process.env.GITHUB_ACTIONS;
@@ -139,6 +141,76 @@ test('production publication requires managed mode and loopback never requests a
     await assert.rejects(invoke([flag, '--workspace', 'other', '--managed-registry']), /--workspace requires --github-only/);
     await assert.rejects(invoke([flag, '--managed-registry', '--registry', 'http://127.0.0.1:5000/']), /loopback test/);
   }
+});
+
+test('prepared ancestor publication requires exact inputs before opening a checkout', async t => {
+  const actions = process.env.GITHUB_ACTIONS;
+  delete process.env.GITHUB_ACTIONS;
+  t.after(() => {
+    if (actions === undefined) delete process.env.GITHUB_ACTIONS;
+    else process.env.GITHUB_ACTIONS = actions;
+  });
+  const pin = ['--prepared-commit', 'a'.repeat(40)];
+  const target = ['--workspace', repo, '--managed-registry'];
+  for (const args of [
+    ['--ship', ...pin, ...target], ['--github', ...pin, ...target],
+    ['--finish', '--prepared-commit', 'main', ...target],
+    ['--finish', ...pin, '--managed-registry'],
+    ['--finish', ...pin, '--workspace', repo],
+    ['--finish', ...pin, '--workspace', 'relative', '--managed-registry'],
+    ['--finish', ...pin, ...target, '--profile', 'stack'],
+    ['--finish', ...pin, ...target, '--registry', 'http://localhost:4444/'],
+  ]) {
+    await assert.rejects(releaseProgram().parseAsync(['release', '1.2.3', ...args], { from: 'user' }),
+      /--prepared-commit requires/);
+  }
+});
+
+async function versionFixture(t) {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'omnitron-version-source-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const git = async (...args) => (await run('git', args, { cwd: root })).stdout.trim();
+  await git('init', '--initial-branch=main');
+  const commit = async name => {
+    await git('-c', 'user.name=fixture', '-c', 'user.email=fixture@example.org',
+      'commit', '--no-gpg-sign', '--allow-empty', '-m', name);
+    return git('rev-parse', 'HEAD');
+  };
+  return { root, git, commit, base: await commit('planned') };
+}
+
+test('version source follows only the planned version commit and rejects extra changes', async t => {
+  const { root, commit, base } = await versionFixture(t);
+  assert.equal(await versionSource(root, base, false), base);
+  await assert.rejects(versionSource(root, base, true), /planned source/);
+  const next = await commit('release');
+  assert.equal(await versionSource(root, base, true), next);
+  await assert.rejects(versionSource(root, base, false), /planned source/);
+  await commit('unrelated');
+  await assert.rejects(versionSource(root, base, true), /planned source/);
+});
+
+test('a missing tag-only capability cannot fall back to an ordinary branch push', async t => {
+  const { root, git, base } = await versionFixture(t);
+  await git('remote', 'add', 'origin', 'https://example.invalid/another/repo.git');
+  const env = { CI: process.env.CI, GITHUB_ACTIONS: process.env.GITHUB_ACTIONS };
+  t.after(() => {
+    for (const [key, value] of Object.entries(env)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  delete process.env.CI;
+  delete process.env.GITHUB_ACTIONS;
+  const invoke = preparedReleaseOps => releaseProgram({ preparedReleaseOps }).parseAsync([
+    'release', '1.2.3', '--finish', '--workspace', root, '--prepared-commit', base, '--managed-registry',
+  ], { from: 'user' });
+  await assert.rejects(invoke({}), /requires Xec Ops with pushPreparedReleaseTag/);
+  let used = false;
+  const unused = () => { used = true; };
+  await assert.rejects(invoke({ omnitronRegistry: policy.publication.registry,
+    omnitronRegistryCommand: unused, pushPreparedReleaseTag: unused }), /Prepared checkout must match/);
+  assert.equal(used, false);
 });
 
 test('release prepare refuses an incompatible runtime dependency before Git, builds or version changes', async t => {

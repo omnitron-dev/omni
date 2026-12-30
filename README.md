@@ -201,6 +201,26 @@ After the exact tag is on the remote, `--publish` and `--resume` are equivalent.
 - For `uploads.waiting`, Xec checks the original submission and waits for downloadable bytes and the distribution channel.
 - For `uploads.uncertain`, a lost reply can mean the registry already has the package. A retry stops if the original upload is still invisible. Reconcile that version with the registry operator. Keep the journal intact and never submit a second upload as a probe.
 
+### Finish a prepared release after main advances
+
+Keep the clean release checkout on its local `main` branch at the exact
+reviewed commit. Retain its annotated tag, original archives, preparation
+receipt and notes. Use a qualified Xec operator with the public
+`pushPreparedReleaseTag` capability. The release checkout and operator
+must use the same publication policy and recipe.
+
+```sh
+pnpm exec xec release "$VERSION" --finish --managed-registry \
+  --workspace "$ABSOLUTE_CHECKOUT" --prepared-commit "$COMMIT"
+```
+
+The command checks the repository, source CI and all sealed archives.
+It verifies that the remote branch contains the prepared commit and pushes
+only its annotated tag. Registry publication and GitHub release verification
+then run under the original release lock. A different tip during the push,
+a mismatched tag or an unavailable capability stops the operation. Inspect
+the remote references and the original release journal before resuming.
+
 ### Recover a missing GitHub release
 
 Use the current driver with a clean checkout of the original version tag. Keep the original `.release-artifacts/<version>/<commit>/` there, including the tarballs, `producer.json`, `release.json`, `PREPARATION.json` and `NOTES.md`. Set `CHECKOUT` to that directory's repository root. Omit `--workspace` when already on the release commit.

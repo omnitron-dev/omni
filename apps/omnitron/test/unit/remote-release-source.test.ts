@@ -932,6 +932,9 @@ describe('prepared source of one registered remote release', () => {
   async function exercisePlacement(registrationMode: string) {
     const f = fixture();
     const service = f.service;
+    const holdCandidate = (held: boolean) => service.setPlacementFleet({
+      listDrainingEndpoints: async () => held ? [{ address: candidateNode.host, port: candidateNode.port }] : [],
+    });
     const handoff = registrationMode === 'seamless';
     const qualified = registrationMode === 'qualified' || registrationMode === 'cold-refusal';
     const gatewayRoundTrip = registrationMode === 'retained-gateway-roundtrip';
@@ -1909,14 +1912,26 @@ describe('prepared source of one registered remote release', () => {
               preservation: { mode: 'overlap', continuity: 'uninterrupted' } } });
             const review = admitted.deployment!.digest;
             await expect(rpc.deployReviewedRelease({ ...live, review: plan.digest })).rejects.toThrow(/changed/);
+            holdCandidate(true);
+            await expect(rpc.deployReviewedRelease({ ...live, review })).rejects.toThrow(/draining/);
+            expect(attempts).toBe(0);
+            expect(stopCount()).toBe(0);
+            expect((await rpc.getStack(scope)).deploymentOperation).toBeUndefined();
+            holdCandidate(false);
             await expect(rpc.deployReviewedRelease({ ...live, review })).rejects.toThrow('Lost the handoff reply');
             await expect(rpc.checkRelease(keep)).resolves.toMatchObject({ ok: false });
             await expect(rpc.checkRelease(live)).resolves.toMatchObject({ deploymentPhase: 'starting', deployment: { digest: review } });
             await expect(rpc.deployReviewedRelease({ ...keep, review })).rejects.toThrow(/handoff/);
             const confirm = () => rpc.deployReviewedRelease({ ...live, review });
+            holdCandidate(true);
+            await expect(confirm()).rejects.toThrow(/draining/);
+            expect(read.mock.calls.filter(([method]) => method === 'executeNodeHandoff')).toHaveLength(1);
+            holdCandidate(false);
             await expect(confirm()).resolves.toMatchObject({ deploymentOperation: { phase: 'confirmed', review },
               selectedRelease: { id: second }, launchConfirmation: { apps: [{ handle: 'sample/deployed-b/main' }] } });
+            holdCandidate(true);
             await expect(confirm()).resolves.toMatchObject({ deploymentOperation: { phase: 'confirmed', review } });
+            holdCandidate(false);
             expect(stopCount()).toBe(0);
             expect(attempts).toBe(1);
             expect(launches).toHaveLength(1);
@@ -2221,6 +2236,12 @@ describe('prepared source of one registered remote release', () => {
         expect(stopCount()).toBe(0);
         const confirmation = { ...request, review: checked.deployment!.digest };
         expect((await rpc.getStack(scope)).deploymentOperation).toBeUndefined();
+        holdCandidate(true);
+        await expect(rpc.deployReviewedRelease(confirmation)).rejects.toThrow(/draining/);
+        expect(stopCount()).toBe(0);
+        expect(launches).toHaveLength(1);
+        expect((await rpc.getStack(scope)).deploymentOperation).toBeUndefined();
+        holdCandidate(false);
         const previousFile = path.join(originalRelease, 'manifest.json');
         const bytes = fs.readFileSync(previousFile);
         try {
@@ -2245,9 +2266,13 @@ describe('prepared source of one registered remote release', () => {
         expect(launches[1]!.provisioning).toEqual({ placementDigest: placement.receipt.digest, stopOperationId: placement.sourceStop.nodes[0]!.operationId });
         await expect(rpc.checkRelease(request)).resolves.toMatchObject({ ok: true, deploymentPhase: 'starting', deployment: { digest: confirmation.review } });
         await expect(service.startStack(scope.project, scope.stack, { release: second })).rejects.toThrow(/unconfirmed release deployment/i);
+        holdCandidate(true);
         await expect(rpc.deployReviewedRelease(confirmation)).resolves.toMatchObject({
           selectedRelease: { id: second }, deploymentOperation: { ...progress, phase: 'confirmed' },
         });
+        holdCandidate(false);
+        expect(stopCount()).toBe(1);
+        expect(launches).toHaveLength(2);
         expect((await rpc.getStack(scope)).deploymentOperation).toEqual({ ...progress, phase: 'confirmed' });
         const registeredAt = f.registration.registeredAt;
         try {

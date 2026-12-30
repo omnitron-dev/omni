@@ -234,6 +234,8 @@ export type StackName = 'dev' | 'test' | 'staging' | 'prod' | string;
  *   When connection to master is available, accumulated data syncs to master's PostgreSQL.
  */
 export interface IStackConfig {
+  /** Opt-in shared traffic budget for a co-located group of interchangeable replicas. */
+  capacity?: import('../shared/dto/topology.js').StackCapacity;
   /** Generated node allocation binding. Never inferred from a project basename. */
   managedOrigin?: { project: string; stack: string };
   /** Recipient-local, verified installations. Never supplied by a handoff RPC. */

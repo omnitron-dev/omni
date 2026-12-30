@@ -71,6 +71,23 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 describe('topology editor', () => {
+  it('shows observed and required capacity and keeps the proposed replica local until review', async () => {
+    const spare = { ...spec.nodes[0]!, host:'b', nodeId:'b',apps:[] };
+    const suggested = {...spec,nodes:[...spec.nodes,{...spare,apps:['api']}]};
+    const placement = {...spec,nodes:[...spec.nodes,spare]};
+    api.getTopologyWorkspace.mockResolvedValueOnce({...workspace(),desired:placement,capacity:{
+      ready:1,configured:1,planned:1,serving:1,required:2,remaining:1,apps:['api'],suggested,
+      byConnections:1, byRequests:1, monthlyCost:{currency:'EUR',minimum:99},
+    }});
+    renderEditor();
+    await screen.findByText('1 ready');
+    expect(screen.getByText(/EUR 99\.00/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button',{name:'Add replicas to draft'}));
+    expect(api.saveTopologyDraft).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button',{name:'Review plan'}));
+    await waitFor(()=>expect(api.saveTopologyDraft).toHaveBeenCalledWith(expect.objectContaining({spec:suggested})));
+    expect(api.applyTopologyPlan).not.toHaveBeenCalled();
+  });
   it('rebases local edits explicitly after a conflict and reviews against the new draft revision', async () => {
     renderEditor();
     fireEvent.click(await screen.findByRole('button', { name: 'Remove a:9700 from desired topology' }));

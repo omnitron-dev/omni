@@ -18,6 +18,7 @@ import { sql, type Kysely } from 'kysely';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 
 import { FleetService } from '../../src/services/fleet.service.js';
+import { FleetRpcService } from '../../src/services/fleet.rpc-service.js';
 import type { OmnitronDatabase } from '../../src/database/schema.js';
 import { requiresTestPostgres } from './requires-test-postgres.js';
 import { databaseOfItsOwn, type OwnDatabase } from './a-database-of-its-own.js';
@@ -85,5 +86,89 @@ describe.skipIf(!testPg.ok)('a master that forgot its own row', () => {
     const svc = new FleetService(db, { logger: createNullLogger() } as never, 'configured-node');
     await svc.registerSelf(self);
     expect(svc.selfNodeId).toBe('configured-node');
+  });
+});
+
+describe.skipIf(!testPg.ok)('Fleet placement holds', () => {
+  it('keeps one registration under contention, including re-registration racing with a drain', async () => {
+    const a = fleet(), b = fleet();
+    const [first, peer] = await Promise.all([a.registerSelf(self), b.registerSelf(self)]);
+    expect(first.id).toBe(peer.id);
+    await Promise.all([a.drainNode(first.id), b.registerSelf({ ...self, hostname: 'renamed.example' })]);
+    expect(await fleet().listNodes()).toEqual([expect.objectContaining({
+      id: first.id, hostname: 'renamed.example', status: 'draining', address: self.address, port: self.port,
+    })]);
+    await expect(b.removeNode(first.id)).rejects.toThrow(/draining/i);
+    expect((await b.registerNode(self)).status).toBe('draining');
+  });
+
+  it('updates liveness during a hold and rejects a delayed resume from the previous cycle', async () => {
+    const svc = fleet();
+    const { id: nodeId } = await svc.registerSelf(self);
+    const rpc = new FleetRpcService(svc);
+    const { drainRevision } = await rpc.drainNode({ nodeId });
+    expect(await svc.heartbeat(nodeId)).toBe(1);
+    expect(await rpc.drainNode({ nodeId })).toEqual({ success: true, drainRevision });
+    expect(await rpc.getNode({ nodeId })).toMatchObject({ status: 'draining', heartbeatFresh: true, drainRevision });
+    expect(await rpc.getSummary()).toMatchObject({ totalNodes: 1, drainingNodes: 1, onlineNodes: 0, offlineNodes: 0 });
+    await expect(rpc.resumeNode({ nodeId, drainRevision })).resolves.toEqual({ success: true });
+    expect(await svc.getNode(nodeId)).toMatchObject({ status: 'online', drainRevision: null });
+    const next = await svc.drainNode(nodeId);
+    expect(next).not.toBe(drainRevision);
+    await expect(rpc.resumeNode({ nodeId, drainRevision })).rejects.toThrow(/revision/);
+    expect(await fleet().getNode(nodeId)).toMatchObject({ status: 'draining', drainRevision: next });
+    await svc.resumeNode(nodeId, next);
+    await expect(svc.resumeNode(nodeId, next)).rejects.toThrow(/revision/);
+    await svc.removeNode(nodeId);
+    await expect(svc.drainNode(nodeId)).rejects.toThrow();
+  });
+
+  it('sweeps stale online members independently and requires a real heartbeat to resume', async () => {
+    const svc = fleet();
+    const held = await svc.registerSelf(self);
+    const other = await svc.registerNode({ ...self, port: self.port + 1 });
+    await svc.drainNode(held.id);
+    await sql`UPDATE nodes SET "lastHeartbeat" = clock_timestamp() - interval '1 hour'`.execute(db);
+    expect(await svc.sweepHeartbeats()).toBe(1);
+    expect((await svc.getNode(other.id))?.status).toBe('offline');
+    const member = await fleet().registerSelf(self);
+    expect(member).toMatchObject({ id: held.id, status: 'draining', heartbeatFresh: false });
+    const revision = member.drainRevision!;
+    await expect(svc.resumeNode(held.id, revision)).rejects.toThrow(/heartbeat/);
+    await sql`UPDATE nodes SET "lastHeartbeat" = null WHERE id = ${held.id}`.execute(db);
+    await expect(svc.resumeNode(held.id, revision)).rejects.toThrow(/heartbeat/);
+    await sql`UPDATE nodes SET "lastHeartbeat" = clock_timestamp() + interval '1 hour' WHERE id = ${held.id}`.execute(db);
+    await expect(svc.resumeNode(held.id, revision)).rejects.toThrow(/heartbeat/);
+    await svc.heartbeat(held.id);
+    await svc.resumeNode(held.id, revision);
+    expect((await svc.getNode(held.id))?.status).toBe('online');
+  });
+
+  it('removes only a reviewed hold for an unreachable member and leaves its heartbeat offline', async () => {
+    const svc = fleet();
+    const { id } = await svc.registerNode(self);
+    const first = await svc.drainNode(id);
+    await expect(svc.releaseOfflineNode(id, first)).rejects.toThrow(/heartbeat/);
+    await sql`UPDATE nodes SET "lastHeartbeat" = clock_timestamp() + interval '1 hour'`.execute(db);
+    await expect(svc.releaseOfflineNode(id, first)).rejects.toThrow(/heartbeat/);
+    await sql`UPDATE nodes SET "lastHeartbeat" = clock_timestamp() - interval '1 hour'`.execute(db);
+    const old = await svc.registerNode(self);
+    expect(old.drainRevision).not.toBe(first);
+    await expect(svc.releaseOfflineNode(id, first)).rejects.toThrow(/revision/);
+    await svc.releaseOfflineNode(id, old.drainRevision!);
+    expect(await svc.getNode(id)).toMatchObject({
+      status: 'offline', heartbeatFresh: false, lastHeartbeat: old.lastHeartbeat, drainRevision: null,
+    });
+    await svc.removeNode(id);
+    expect(await svc.getNode(id)).toBeNull();
+  });
+
+  it('refuses to pick an arbitrary row when an older registry has duplicate endpoints', async () => {
+    const svc = fleet();
+    const held = await svc.registerSelf(self);
+    await svc.drainNode(held.id);
+    await sql`INSERT INTO nodes (hostname, address, port) VALUES (${self.hostname}, ${self.address}, ${self.port})`.execute(db);
+    await expect(svc.registerNode(self)).rejects.toThrow(/Multiple Fleet/);
+    expect((await svc.getNode(held.id))?.status).toBe('draining');
   });
 });

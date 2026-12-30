@@ -26,20 +26,26 @@ export function nodePlacement(
       info.apps.map((app) => app.name)
     )
   );
-  const discovered = (processes ?? []).flatMap((process) => {
-    const parts = process.name.split('/');
-    return parts.length === 3 && parts[0] === project && (allocation ? parts[1] === allocation : parts[1] === info.name || parts[1] === 'deployed')
-      ? [parts[2]!]
-      : [];
-  });
-  const apps = [...new Set([...info.apps.map((app) => app.name), ...discovered])].flatMap((name) => {
-    const app = { name };
-    const qualified = `${project}/${allocation ?? info.name}/${app.name}`;
-    const legacy = `${project}/deployed/${app.name}`;
-    const process = processes?.find((p) => p.name === qualified) ?? (allocation ? null : processes?.find((p) => p.name === legacy) ?? null);
-    return selected.has(app.name) || process ? [{ name: app.name, expected: selected.has(app.name), process }] : [];
-  });
   const errors = (infrastructure?.preservationIssues ?? []).map(issue => issue.resource + ': ' + issue.message);
+  const discovered = new Map<string, ProcessInfoDto | null>();
+  let ambiguous = false;
+  for (const process of processes ?? []) {
+    const parts = process.name.split('/');
+    if (parts.length !== 3 || parts[0] !== project) continue;
+    if (allocation ? parts[1] !== allocation : parts[1] !== info.name && parts[1] !== 'deployed') continue;
+    const name = parts[2]!;
+    // Duplicate identities or both aliases on one host cannot prove which
+    // generation is serving. Never infer an owner from inventory order.
+    if (discovered.has(name)) {
+      if (discovered.get(name)) errors.push('Ambiguous process inventory for ' + name);
+      discovered.set(name, null);
+      ambiguous = true;
+    } else discovered.set(name, process);
+  }
+  const apps = [...new Set([...info.apps.map((app) => app.name), ...discovered.keys()])].flatMap((name) => {
+    const expected = selected.has(name);
+    return expected || discovered.has(name) ? [{ name, expected, process: discovered.get(name) ?? null }] : [];
+  });
   if (!processes) errors.push('Application inventory unavailable; placement state is unknown');
   if (!infrastructure) errors.push('Infrastructure inventory unavailable; service state is unknown');
   if (apps.some((app) => !app.expected && app.process))
@@ -50,7 +56,7 @@ export function nodePlacement(
     port: node.port ?? 9700,
     label: node.label ?? null,
     observedAt: processes || infrastructure ? observedAt : null,
-    appsObserved: processes !== null,
+    appsObserved: processes !== null && !ambiguous,
     infrastructureObserved: infrastructure !== null,
     apps,
     infrastructure,

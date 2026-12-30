@@ -110,9 +110,12 @@ export function validateMigrationOwners(requests: readonly MigrationRequest[], e
 /** Existing deployments activate one node at a time. An explicit shared-database
  * owner must therefore have one placement, visited before its consumers. Multiple
  * owning nodes need a global migration barrier; refuse rather than choosing a replica. */
-export function orderMigrationPlacements<T extends { apps: readonly IEcosystemAppEntry[] }>(requests: readonly MigrationRequest[], placements: readonly T[]): T[] {
+export function orderMigrationPlacements<T extends { apps: readonly IEcosystemAppEntry[] }>(
+  requests: readonly MigrationRequest[], placements: readonly T[], sharedDatabases = false,
+): T[] {
   const owners = new Set<number>();
-  for (const request of requests.filter(candidate => candidate.mode === 'config')) {
+  // For a shared pool even a legacy script must have one unambiguous owner.
+  for (const request of requests.filter(candidate => sharedDatabases || candidate.mode === 'config')) {
     const matches = placements.flatMap((placement, index) => placement.apps.some(app => app.name === request.app) ? [index] : []);
     if (matches.length !== 1) throw Error(`Migration owner ${request.app} requires exactly one node placement; configure an unambiguous owner before deployment`);
     owners.add(matches[0]!);

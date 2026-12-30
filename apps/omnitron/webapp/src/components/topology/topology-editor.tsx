@@ -109,7 +109,9 @@ export function TopologyEditor({ projectName, stackName, onClose, onApplied }: P
       spec,
     });
     if (alive.current) {
-      setWorkspace({ ...workspace, draft });
+      // A recommendation belongs to the snapshot that produced it.
+      const { capacity: _priorCapacity, ...rest } = workspace;
+      setWorkspace({ ...rest, draft });
       setSaved(JSON.stringify(draft.spec));
     }
     return draft;
@@ -232,6 +234,41 @@ export function TopologyEditor({ projectName, stackName, onClose, onApplied }: P
                       Design the target placement. Accepting a plan saves this target; it does not change deployment or
                       restart configuration. Runtime migration is not enabled in this workspace.
                     </Typography>
+                    {workspace.capacity && (
+                      <Stack spacing={1} component="section" aria-label="Replica capacity"
+                        sx={{ border: 1, borderColor: 'divider', borderRadius: 1, p: 1.5 }}>
+                        <Typography variant="subtitle2">Replica capacity · {workspace.capacity.apps.join(', ')}</Typography>
+                        <Stack direction="row" useFlexGap spacing={1} sx={{ flexWrap: 'wrap' }}>
+                          <Chip size="small" color={workspace.capacity.ready < workspace.capacity.required ? 'warning' : 'success'}
+                            label={`${workspace.capacity.ready} ready`} />
+                          <Chip size="small" label={`${workspace.capacity.configured} configured`} />
+                          <Chip size="small" label={`${workspace.capacity.planned} in saved target`} />
+                        </Stack>
+                        <Typography variant="body2" color="text.secondary">
+                          {workspace.capacity.serving} serving + {workspace.capacity.required - workspace.capacity.serving} reserve
+                          {' = '}{workspace.capacity.required} hosts required.
+                          {dirty ? ' Save and reload to recalculate.' :
+                            workspace.capacity.remaining > 0 && !workspace.capacity.suggested
+                              ? ' Review eligible empty application nodes and dependencies.' : ''}
+                        </Typography>
+                        <Typography variant="body2" color="text.secondary">
+                          Hosts with headroom · Connections {workspace.capacity.byConnections} · Request rate {workspace.capacity.byRequests}
+                          {workspace.capacity.monthlyCost && (
+                            <Box component="span" sx={{ display: 'block' }}>
+                              Minimum application pool / month · {workspace.capacity.monthlyCost.currency}{' '}
+                              {workspace.capacity.monthlyCost.minimum.toFixed(2)}
+                            </Box>
+                          )}
+                        </Typography>
+                        {workspace.capacity.suggested && writable && (
+                          <Button variant="outlined" size="small" sx={{ alignSelf: 'flex-start' }}
+                            disabled={busy || dirty || (!!workspace.draft && workspace.draft.baseRevision !== workspace.revision)}
+                            onClick={() => change(workspace.capacity!.suggested!)}>
+                            Add replicas to draft
+                          </Button>
+                        )}
+                      </Stack>
+                    )}
                     <Autocomplete
                       multiple
                       options={workspace.applications.map((app) => app.name)}
@@ -308,7 +345,7 @@ export function TopologyEditor({ projectName, stackName, onClose, onApplied }: P
                       <Autocomplete
                         value={null}
                         options={workspace.availableNodes.filter(
-                          (node) => !spec.nodes.some((current) => nodeKey(current) === nodeKey(node))
+                          (node) => !node.draining && !spec.nodes.some((current) => nodeKey(current) === nodeKey(node))
                         )}
                         disabled={!writable || busy || (spec.type === 'remote' && spec.nodes.length >= 1)}
                         getOptionLabel={(node) => `${node.name} · ${nodeKey(node)}`}

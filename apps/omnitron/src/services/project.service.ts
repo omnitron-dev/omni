@@ -65,6 +65,9 @@ import type { TopologyScope, TopologySpec, TopologyPlan, TopologyWorkspace } fro
 import { currentActor, describeFailure } from './audit.service.js';
 import { publicLaunchFailure } from '../project/launch-failure.js';
 import { nodeApplicationNames, resolveNodePlacements, stackNodeKey } from '../project/stack-placement.js';
+import { assertPlacementOpen, drainingEndpoints, type PlacementFleet } from '../project/placement-admission.js';
+import { assertRestoredReplicas, assertRolloutCapacity, checkCapacity, orderReplicaRepairs } from '../project/cluster-capacity.js';
+import { topologySpec } from '../project/topology-plan.js';
 import { StackTargets, type StackTarget } from '../project/stack-targets.js';
 import { confirmStoppedPlacement, inversePreservedLaunch, placementProvisionIntent, remotePlacementReview, reviewReleasePreservation, reviewUnchangedGatewayReturn, type PlacementEndpoint, type RemotePlacement } from '../project/remote-placement.js';
 import { cleanRegisteredCommit, committedStackDeclaration, confirmRegisteredReleaseNode, confirmReleaseRecipient, previousStackDeclaration, registeredStackAtCommit, remoteReleaseSourceKey, remoteReleaseSourcePrefix, type ReleaseRecipient } from '../release/remote-source.js';
@@ -136,6 +139,7 @@ import type {
   IEcosystemConfig,
   IEcosystemAppEntry,
   IStackConfig,
+  IStackNode,
   ISeedProject,
   DaemonRole,
   IAppDefinition,
@@ -184,6 +188,7 @@ import { withNodeLeases } from './node-deploy-lease.js';
 import { matchesReviewedLaunch, publicDeploymentStack, readDeploymentProgress } from '../shared/release-reading.js';
 import { DEFAULT_MAINTENANCE_TIMING, MaintenanceLock } from './maintenance-lock.js';
 import { gatewayRedisDb } from '../infrastructure/gateway-redis-db.js';
+import { usesGatewayTemplate } from '../infrastructure/service-resolver.js';
 
 /**
  * What a deployment asks through the gateway before it lets the platform go:
@@ -535,6 +540,11 @@ export class ProjectService extends EventEmitter {
 
   private readonly registry: ProjectRegistry;
   private readonly topologyControl: TopologyControl;
+  private placementFleet?: PlacementFleet;
+
+  setPlacementFleet(fleet: PlacementFleet): void {
+    this.placementFleet = fleet;
+  }
   private readonly bootstrapTopology = new Map<string, Pick<IAppDefinition, 'requires' | 'omnitronConfig'>>();
   private readonly bootstrapMetadata: BootstrapMetadataStore;
   private readonly configRegistry = new Map<string, LoadedProject>();
@@ -617,6 +627,7 @@ export class ProjectService extends EventEmitter {
       },
       observation: scope => this.withRemoteAppStatuses(scope.project, this.getStack(scope.project, scope.stack)),
       dependencies: scope => this.getTopology(scope),
+      draining: () => drainingEndpoints(this.placementFleet),
       nodes: () => daemonStateStore.selectNodesSync().map(node => ({
         id: node.id, name: node.name, host: node.host, port: node.port,
       })),
@@ -5658,6 +5669,9 @@ export class ProjectService extends EventEmitter {
     if (!op) {
       const previous = this.daemonStateStore.kvGetSync<HandoffOperation>(key, { strict: true });
       const proof = await this.reviewReleaseDeployment(project, stack, release, undefined, 'seamless');
+      // A handoff activates the recipient directly, outside deployRemoteStack.
+      // Check after review and before reserving the operation.
+      await assertPlacementOpen(this.placementFleet, [selected]);
       if (!proof.handoff || proof.handoff.review !== digest || proof.revision !== revision ||
           proof.priorSelection !== placement.receipt.digest || journal.inspect(scope).revision !== revision)
         throw Error('The reviewed handoff or its return path changed before submission');
@@ -5669,11 +5683,15 @@ export class ProjectService extends EventEmitter {
         if (!isDeepStrictEqual(previous, current)) throw Error('Another release handoff owns the stack');
         return reservation;
       });
+    } else if (!op.receipt) {
+      // A pending submission may still execute. A saved receipt needs observation only.
+      await assertPlacementOpen(this.placementFleet, [selected]);
     }
     const { execution, registration, revision: expectedRevision } = op, { request, ticket } = execution;
     const recheck = () => {
       this.migrations.assertIdle(scope);
-      if (expectedRevision !== revision || registration !== this.registeredRemoteScope(project, stack).fingerprint ||
+      if (expectedRevision !== revision || journal.inspect(scope).revision !== revision ||
+          registration !== this.registeredRemoteScope(project, stack).fingerprint ||
           execution.review !== digest || request.target.release !== release || selected.manifestSha256 !== request.source.manifestSha256 ||
           selected.release !== request.source.release || this.ownershipFrozen)
         throw Error('The registered source or controller changed during handoff');
@@ -5716,12 +5734,20 @@ export class ProjectService extends EventEmitter {
     const key = 'release:deployment:' + scopeKey + ':' + digest;
     const currentStop = () => this.daemonStateStore.kvGetSync<StackStopProgress>('stack:' + scopeKey + ':last-stop', { strict: true });
     const route = () => this.placement(project, stack);
+    const checkBeforeStop = async (selection: string, nodeId: string) => {
+      const current = route();
+      if (current?.receipt.digest !== selection || current.selected?.nodeId !== nodeId)
+        throw Error('The previously selected release changed before the reviewed stop');
+      await assertPlacementOpen(this.placementFleet, [current.selected]);
+      if (route()?.receipt.digest !== selection) throw Error('Placement changed during Fleet admission');
+    };
     let op = this.daemonStateStore.kvGetSync<RemoteDeploymentOperation>(key, { strict: true });
     const needsNewStopReview = Boolean(op);
     if (dispatch && op) throw Error('A deployment already owns the reviewed release');
     if (!op) {
       const proof = await this.reviewReleaseDeployment(project, stack, release, recovery, infrastructure);
       if (proof.review.digest !== digest) throw Error('The deployment review changed. Check the release again before stopping');
+      await checkBeforeStop(proof.priorSelection, proof.review.nodeId);
       this.rememberRemoteSource(proof.previous.receipt, proof.previous.record);
       this.rememberRemoteSource(proof.next.receipt, proof.next.record);
       if (proof.review.postWriteRecovery) this.rememberRemoteSource(proof.fallback.receipt, proof.fallback.record);
@@ -5759,6 +5785,7 @@ export class ProjectService extends EventEmitter {
         // A retry of an interrupted request must still prove both sources before the first stop.
         if (needsNewStopReview && (await this.reviewReleaseDeployment(project, stack, release, originalRecovery, infrastructure)).review.digest !== digest)
           throw Error('Release, return source or recipient changed before stopping');
+        if (needsNewStopReview) await checkBeforeStop(op.priorSelection, plan.nodeId);
         if (plan.reuseStopId) {
           // Transfer the deployment binding only. A second physical stop
           // could advance the recipient revision or invalidate its delegation.
@@ -5841,6 +5868,7 @@ export class ProjectService extends EventEmitter {
         };
         // The receiver persists the outcome before replying. Reconciliation after
         // a lost reply must use exactly this operation and never redispatch HUP.
+        await assertPlacementOpen(this.placementFleet, [selected]);
         const change: GatewayModuleRequest = {
           ...scope, operation: digest, pair: modulePair, target, inventory: plan.preservation.inventory, stop: authority(),
         };
@@ -5876,11 +5904,16 @@ export class ProjectService extends EventEmitter {
           const { live } = currentDeployment('selected');
           await this.checkReceiverStart(scope, live, undefined, true);
           await this.verifyPlacementDonor(scope, live);
+          await assertPlacementOpen(this.placementFleet, [selected]);
         };
         await this.deployer.directGatewayPair(admin, direct.link, direct,
           { previous: direct.previous, sourceGeneration: direct.sourceGeneration, verify, check });
         check();
       }
+      // Keep a held deployment retryable in 'selected'. 'starting' retries
+      // only observe a launch that might already have reached the recipient.
+      await assertPlacementOpen(this.placementFleet, [selected]);
+      currentDeployment('selected');
       advance({ phase: 'starting' });
       try {
         await this.startStack(project, stack, { source: 'operator', release, ...(plan.preservation
@@ -7909,6 +7942,16 @@ export class ProjectService extends EventEmitter {
       throw new Error(`Remote stack '${stackName}' has no nodes configured`);
     }
 
+    // The gateway and maintenance lock read the merged infrastructure. Apps
+    // reserve the stack's DB. A different inherited DB can overlap an active
+    // allocation, so require an explicit choice before contacting any node.
+    const deploymentInfra = mergeInfrastructure(ecosystemConfig, stackConfig);
+    const normalizedInfra = normalizeInfraConfig(deploymentInfra ?? {}, createDefaultRegistry());
+    if (usesGatewayTemplate(normalizedInfra['gateway']) &&
+        gatewayRedisDb(deploymentInfra?.redis?.databases) !== gatewayRedisDb(stackConfig.infrastructure?.redis?.databases)) {
+      throw new Error('Gateway Redis database differs from the stack allocation. Declare infrastructure.redis.databases.gateway on the stack.');
+    }
+
     this.logger.info(
       { project: projectName, stack: stackName, nodes: nodes.length },
       'Starting remote stack — deploying to slave daemons'
@@ -7944,10 +7987,14 @@ export class ProjectService extends EventEmitter {
 
     // Build artifacts for apps in this stack
     const appEntries = this.resolveStackApps(stackConfig, ecosystemConfig);
-    const migrationRequests = requestedMigrations({ ...declaredServices,
-      ...normalizeInfraConfig(mergeInfrastructure(ecosystemConfig, stackConfig) ?? {}, createDefaultRegistry()) });
+    const migrationRequests = requestedMigrations({ ...declaredServices, ...normalizedInfra });
     if (!preservation) validateMigrationOwners(migrationRequests, appEntries);
-    const placements = orderMigrationPlacements(preservation ? [] : migrationRequests, resolveNodePlacements(stackConfig, appEntries));
+    const policy = stackConfig.capacity;
+    const placements = orderMigrationPlacements(preservation ? [] : migrationRequests,
+      resolveNodePlacements(stackConfig, appEntries), policy !== undefined);
+    const capacitySpec = policy !== undefined ? topologySpec(stackConfig, appEntries) : undefined;
+    if (capacitySpec && policy !== undefined) checkCapacity(policy, capacitySpec, this.daemonStateStore.selectNodesSync());
+    await assertPlacementOpen(this.placementFleet, nodes);
     // What the stack gives its apps, vault references resolved — before any
     // node is touched: a key the vault does not hold refuses the deployment
     // here, not after a node was provisioned (project/stack-env.ts). A remote
@@ -8081,7 +8128,7 @@ export class ProjectService extends EventEmitter {
           const current = await this.reviewStackStart(projectName, stackName, { infrastructure: 'preserve', ...preservation.selection });
           if (!current.digest || current.digest !== preservation.digest) throw Error('Preserved stack changed while acquiring deployment authority');
         }
-        if (release && leases.unreachable.size) {
+        if ((release || capacitySpec) && leases.unreachable.size) {
           const missing = [...leases.unreachable].map(([node, reason]) => `${node}: ${reason}`).join(', ');
           throw Error('Release deployment requires every selected node to be reachable before activation: ' + missing);
         }
@@ -8091,14 +8138,34 @@ export class ProjectService extends EventEmitter {
           if (current.manifestSha256 !== release.manifestSha256) throw Error('Release changed while waiting for the target');
         }
         for (const node of waited) this.deployer.emitProgress(node, '*', 'pending', 0, 'Node lease acquired');
+        // A lease can take longer than an operator's drain. Check the whole
+        // wave again before the first write, then each actual recipient.
+        await assertPlacementOpen(this.placementFleet, nodes);
         // Each node's platform is held at its gateway from before the first
         // step that can stop an app until the apps answer through it again
         // (`maintenance-lock.ts`). A node whose deployment throws or is
         // skipped keeps its lock only until this callback ends.
         const locks = new Map<string, MaintenanceLock>();
+        const completed = new Set<string>();
+        const verifyPool = async (target?: IStackNode) => {
+          if (!capacitySpec || policy === undefined) return;
+          if (notReady.length || skipped.length) throw Error('Rollout paused after an incomplete deployment step');
+          const observed = await this.withRemoteAppStatuses(projectName, this.getStack(projectName, stackName));
+          const excluded = await drainingEndpoints(this.placementFleet);
+          const registry = this.daemonStateStore.selectNodesSync();
+          const now = Date.now();
+          assertRestoredReplicas(policy, capacitySpec, observed, registry, excluded, now, completed);
+          if (target) {
+            assertRolloutCapacity(policy, capacitySpec, target, observed, registry, excluded, now);
+          } else if (release && !confirmsRelease(observed, release)) {
+            throw Error('Rollout incomplete: the selected release is unconfirmed on the cluster');
+          }
+        };
         try {
         // Deploy to each node: provision slave → deploy artifacts → connect
-        for (const { node, apps: nodeApps } of placements) {
+        const ordered = policy === undefined ? placements : orderReplicaRepairs(policy, placements,
+          await this.withRemoteAppStatuses(projectName, this.getStack(projectName, stackName)), Date.now());
+        for (const { node, apps: nodeApps } of ordered) {
           const selectedNames = new Set(nodeApps.map(app => app.name));
           const nodeArtifacts = artifacts.filter(artifact => selectedNames.has(artifact.app));
           const nodeKey = `${node.host}:${node.port ?? 9700}`;
@@ -8131,7 +8198,12 @@ export class ProjectService extends EventEmitter {
               'Provisioning this node without a master address — it will be pulled from, not dial in',
             );
           }
-          await leases.confirm(nodeKey, `provisioning ${node.host}`);
+          const confirmStep = async (step: string) => {
+            await assertPlacementOpen(this.placementFleet, [node]);
+            await leases.confirm(nodeKey, step);
+          };
+          await verifyPool(node);
+          await confirmStep(`provisioning ${node.host}`);
           const lock = preservation ? null : await this.holdForDeployment(target, projectName, stackName, stackConfig, ecosystemConfig, release, phases);
           if (lock) locks.set(nodeKey, lock);
           phases.enter(`provisioning ${node.host}`);
@@ -8171,7 +8243,7 @@ export class ProjectService extends EventEmitter {
           // databases and no gateway, and no onion address to reach it by.
           const nodeInfra = mergeInfrastructure(ecosystemConfig, stackConfig);
           if (preservation || nodeInfra || Object.keys(declaredServices).length > 0) {
-            await leases.confirm(nodeKey, `bringing up infrastructure on ${node.host}`);
+            await confirmStep(`bringing up infrastructure on ${node.host}`);
             phases.enter(`bringing up infrastructure on ${node.host}`);
             const infrastructure = await this.provisionNodeInfrastructure(
               connector,
@@ -8192,13 +8264,13 @@ export class ProjectService extends EventEmitter {
               preservation || reconcile ? { ...(preservation ? { mode: 'preserve' as const, review: preservation.targets.find(preservedTarget => preservedTarget.node === nodeKey)?.infrastructure?.digest ?? undefined } : { mode: 'reconcile' as const }),
                 ...(release?.placement && { managementIdentity: release.placement.target.managementIdentity, leasedTarget: target,
                   progress: (message: string) => this.deployer.emitProgress(nodeKey, '*', 'waiting', 0, message),
-                  confirmLease: () => leases.confirm(nodeKey, `confirming infrastructure on ${node.host}`),
+                  confirmLease: () => confirmStep(`confirming infrastructure on ${node.host}`),
                   ...(!preservation && release.placement.provisioning && { placement: release.placement.provisioning }) }) } : undefined,
             );
             if (release?.placement && reconcile) this.deployer.emitProgress(nodeKey, '*', infrastructure.ready ? 'success' : 'failed',
               infrastructure.ready ? 100 : 0, infrastructure.detail);
             if (!infrastructure.ready) {
-              if (release || preservation) {
+              if (release || preservation || capacitySpec) {
                 throw new Error(`Deployment stopped before application installation on ${nodeKey}: ${infrastructure.detail}`);
               }
               // Not fatal: a node whose infrastructure is incomplete can still
@@ -8279,7 +8351,7 @@ export class ProjectService extends EventEmitter {
             // The definitions travel with the artifacts. A node that receives
             // one without the other has files it cannot run, and says so only if
             // someone asks it directly.
-            await leases.confirm(nodeKey, `delivering ${nodeArtifacts.length} artifact(s) to ${node.host}`);
+            await confirmStep(`delivering ${nodeArtifacts.length} artifact(s) to ${node.host}`);
             phases.enter(`delivering ${nodeArtifacts.length} artifact(s) to ${node.host}`);
             const sink = ecosystemConfig.monitoring?.alertSink;
             const results = await this.deployer.deployToStack([target], nodeArtifacts, projectName, {
@@ -8290,7 +8362,9 @@ export class ProjectService extends EventEmitter {
               gatewayNeedsHostTcp: !preservation && needsHostGatewayRule(nodeInfra, declaredServices['gateway']),
               ...(preservation && release?.placement && release.ownerFingerprint && { preservedOwner: release.ownerFingerprint }),
               ...(!reinstall && release?.placement?.prepared && { prepared: release.placement.prepared }),
-              ...(release?.placement && { confirmLease: () => leases.confirm(nodeKey, 'activating verified release applications') }),
+              ...((release?.placement || capacitySpec || this.placementFleet) && {
+                confirmLease: () => confirmStep('activating applications'),
+              }),
               // Past the node's record of what each app runs: ship and restart all.
               ...(reinstall ? { force: true } : {}),
               // The node counts its own alarms and hands them to this project's
@@ -8318,6 +8392,14 @@ export class ProjectService extends EventEmitter {
               }
               throw new Error(message);
             }
+            if (capacitySpec) {
+              // An old but healthy process cannot prove a partial delivery succeeded.
+              const recipient = `${target.host}:${target.daemonPort ?? 9700}`;
+              const delivered = new Set(results.filter(r => r.node === recipient && r.status === 'success').map(r => r.app));
+              if (results.length !== nodeArtifacts.length || delivered.size !== nodeArtifacts.length ||
+                  nodeArtifacts.some(artifact => !delivered.has(artifact.app)))
+                throw Error('Rollout paused: incomplete application delivery on ' + nodeKey);
+            }
           }
 
           // 3b. Let the platform go — once it answers through the gateway, as
@@ -8337,7 +8419,7 @@ export class ProjectService extends EventEmitter {
           }
 
           // 4. Connect master to slave daemon via Netron TCP
-          await leases.confirm(nodeKey, `joining ${node.host} to the mesh`);
+          await confirmStep(`joining ${node.host} to the mesh`);
           phases.enter(`joining ${node.host} to the mesh`);
           if (!release?.placement) await connector.addSlave({
             host: node.host,
@@ -8346,6 +8428,7 @@ export class ProjectService extends EventEmitter {
             stack: stackName,
             project: projectName,
           });
+          completed.add(stackNodeKey(node.host, node.port));
         }
 
         // Not one node took the deployment. Nothing was installed, nothing was
@@ -8360,6 +8443,7 @@ export class ProjectService extends EventEmitter {
           );
         }
 
+        await verifyPool();
         return { nodes: nodes.length, reached: reached.length, skipped, notReady };
         } finally {
           // A node whose deployment threw or was skipped: its platform is not
@@ -8510,14 +8594,16 @@ export class ProjectService extends EventEmitter {
         projectName,
         NODE_STACK,
         {
+          // Bind to this node's loopback, but allocate Redis for the entire
+          // stack, including applications placed only on other nodes.
+          ...stackConfig,
           type: 'local',
-          apps: appEntries.map((a) => a.name),
           ...(serviceOverrides ? { serviceOverrides } : {}),
         },
         definitions,
-        undefined,
       );
 
+      // Send only this placement's bindings.
       const out: Record<string, Record<string, string>> = {};
       for (const entry of appEntries) {
         const appConfig = resolved.appConfigs.get(entry.name);
@@ -9759,9 +9845,13 @@ export class ProjectService extends EventEmitter {
 
     const health = new Map<string, HealthAnswers | null>();
     const placements: import('../shared/dto/project.js').IStackPlacement[] = [];
+    // Health has one timestamp for the whole sweep. A slow peer must not renew
+    // an earlier reading when its infrastructure inventory finally arrives.
+    const startedAt = new Date().toISOString();
     // Bounded fan-out: one failed peer must not hide the other peers' inventory.
     for (let offset = 0; offset < nodes.length; offset += 4) {
       placements.push(...await Promise.all(nodes.slice(offset, offset + 4).map(async node => {
+        const sampledAt = new Date().toISOString();
         const [processAnswer, infrastructureAnswer, healthAnswer] = await Promise.allSettled([
           this.callStackTarget(scope, node, 'OmnitronDaemon', 'status'),
           this.remoteInfraStatus(projectName, info.name, node),
@@ -9774,10 +9864,10 @@ export class ProjectService extends EventEmitter {
         health.set(stackNodeKey(node.host, node.port), reading?.apps ?? null);
         return nodePlacement(projectName, info, node, processes,
           infrastructureAnswer.status === 'fulfilled' ? infrastructureAnswer.value : null,
-          new Date().toISOString(), selectedSlot);
+          sampledAt, selectedSlot);
       })));
     }
-    return { info: observeStackHealth(observeStack(info, placements), health, new Date().toISOString()), answered: placements.filter(node => node.appsObserved).length };
+    return { info: observeStackHealth(observeStack(info, placements), health, startedAt), answered: placements.filter(node => node.appsObserved).length };
   }
 
 

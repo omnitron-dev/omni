@@ -38,6 +38,8 @@ export function observeStackHealth(info: IStackInfo, sources: Map<string, Health
     if (!answer || !['healthy', 'degraded', 'unhealthy'].includes(answer.status)) return { name, node, status: 'unknown',
       checks: [{ name: 'health', status: 'warn', message: 'Application health was not observed; process liveness is not readiness.' }] };
     return { name, node, status: answer.status as 'healthy' | 'degraded' | 'unhealthy', checks: answer.checks,
+      ...(info.type === 'cluster' && answer.generation && answer.generation === process?.generation
+        ? { generation: answer.generation } : {}),
       ...(expected && (info.type === 'local' || info.type === 'remote') &&
         answer.generation === process?.generation && failedProbeEvidence(answer)) };
   });

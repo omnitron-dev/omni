@@ -774,6 +774,8 @@ export interface StackHealthObservation {
   apps: Array<{
     name: string;
     node: string;
+    /** Set only when a health response names the observed process generation. */
+    generation?: string;
     status: StackHealthObservation['status'];
     checks: Array<{ name: string; status: string; message?: string }>;
     failedProbes?: FailedReadinessProbe[];

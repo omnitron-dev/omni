@@ -100,6 +100,31 @@ const nodeInfra = () => ({
 });
 
 describe('a remote stack\'s infrastructure is on its nodes too', () => {
+  it('does not renew process and health evidence when infrastructure takes 31 seconds to answer', async () => {
+    const startedAt = '2026-11-10T00:00:00.000Z';
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date(startedAt));
+      const svc = service(async (_h, _p, service_, method) => {
+        if (service_ === 'OmnitronInfra' && method === 'getState') {
+          await Promise.resolve();
+          vi.setSystemTime(Date.now() + 31_000);
+          return nodeInfra();
+        }
+        if (method === 'getHealth') return { apps: { 'sample/deployed/main': { status: 'healthy', checks: [] } } };
+        return nodeStatus([{ name: 'sample/deployed/main', status: 'online' }]);
+      });
+      const out = await svc.withRemoteAppStatuses('sample', info('remote'));
+      expect(Date.now() - Date.parse(startedAt)).toBe(31_000);
+      expect(out).toMatchObject({
+        health: { observedAt: startedAt },
+        placements: [{ observedAt: startedAt, appsObserved: true, infrastructureObserved: true }],
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('reads the containers from the node', async () => {
     const svc = service(async (_h, _p, service_, method) =>
       service_ === 'OmnitronInfra' && method === 'getState' ? nodeInfra() : nodeStatus([]),

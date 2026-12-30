@@ -589,6 +589,13 @@ project
 // ============================================================================
 
 const topology = program.command('topology').description('Inspect, edit and plan desired application placement');
+topology.command('capacity <project> <stack>')
+  .option('--draft', 'Save the proposed additions to the topology draft for review')
+  .description('Compare declared peak load with configured, observed and target replica capacity')
+  .structuredAction(async (projectName, stackName, opts) => {
+    const { topologyCommand } = await import('../commands/topology.js');
+    await topologyCommand('capacity', projectName, stackName, opts.draft ? 'draft' : undefined);
+  });
 topology.command('refresh <project> [stack]')
   .option('--release <id>', 'Capture declarations from this already prepared local release')
   .description('Read trusted bootstrap declarations in isolated processes; save metadata without restarting workloads (admin)')
@@ -1241,6 +1248,36 @@ remote
 // ============================================================================
 
 const fleet = program.command('fleet').description('Fleet-wide operations across remote servers');
+
+fleet.command('list')
+  .description('List Fleet membership IDs, endpoints, heartbeats and placement holds')
+  .structuredAction(async () => {
+    const { fleetMembershipCommand } = await import('../commands/fleet-membership.js');
+    await fleetMembershipCommand({ kind: 'list' });
+  });
+fleet.command('drain <member-id>')
+  .description('Review a hold on new placements for an exact Fleet endpoint. Running processes stay up.')
+  .option('--apply', 'Set the placement hold')
+  .structuredAction(async (nodeId: string, options: { apply?: boolean }) => {
+    const { fleetMembershipCommand } = await import('../commands/fleet-membership.js');
+    await fleetMembershipCommand({ kind: 'drain', nodeId, apply: options.apply === true });
+  });
+fleet.command('resume <member-id>')
+  .description('Review re-admission of a draining Fleet member with a fresh heartbeat')
+  .option('--revision <revision>', 'Exact drain revision from fleet list or the review')
+  .option('--apply', 'Remove only the reviewed placement hold')
+  .structuredAction(async (nodeId: string, options: { revision?: string; apply?: boolean }) => {
+    const { fleetMembershipCommand } = await import('../commands/fleet-membership.js');
+    await fleetMembershipCommand({ kind: 'resume', nodeId, revision: options.revision, apply: options.apply === true });
+  });
+fleet.command('release-offline <member-id>')
+  .description('Review clearing a hold for an offline member being decommissioned. Requires an administrator.')
+  .option('--revision <revision>', 'Exact drain revision from fleet list or the review')
+  .option('--apply', 'Release the placement hold and keep the member offline')
+  .structuredAction(async (nodeId: string, options: { revision?: string; apply?: boolean }) => {
+    const { fleetMembershipCommand } = await import('../commands/fleet-membership.js');
+    await fleetMembershipCommand({ kind: 'release-offline', nodeId, revision: options.revision, apply: options.apply === true });
+  });
 
 fleet.command('publish-assets [node-id]')
   .description('Retain immutable public assets on one Fleet node or on this managed Linux host')

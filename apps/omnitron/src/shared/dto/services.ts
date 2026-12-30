@@ -685,7 +685,9 @@ export interface IOmnitronFleetService {
   removeNode(data: { nodeId: string }): Promise<{ success: boolean }>;
   getNode(data: { nodeId: string }): Promise<FleetNode | null>;
   setRole(data: { nodeId: string; role: NodeRole }): Promise<FleetNode>;
-  drainNode(data: { nodeId: string }): Promise<{ success: boolean }>;
+  drainNode(data: { nodeId: string }): Promise<{ success: boolean; drainRevision: string }>;
+  resumeNode(data: { nodeId: string; drainRevision: string }): Promise<{ success: boolean }>;
+  releaseOfflineNode(data: { nodeId: string; drainRevision: string }): Promise<{ success: boolean }>;
 }
 
 // ============================================================================

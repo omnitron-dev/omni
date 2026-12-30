@@ -15,6 +15,30 @@ vi.mock('../../src/daemon/daemon-client.js', async importOriginal => ({
 }));
 afterEach(() => { vi.restoreAllMocks(); resetEnvCache(); });
 describe('portable topology CLI documents', () => {
+  it('reads capacity without writes, and explicitly stages only against the same base', async () => {
+    setEnvOverride({OMNITRON_OUTPUT:'json'});
+    const output = vi.spyOn(process.stdout,'write').mockImplementation(() => true);
+    const suggested = {version:1, type:'cluster', apps:['api'], nodes:[]};
+    const workspace = {revision:'base', draft:{revision:3,baseRevision:'base'},capacity:{required:2,suggested}};
+    api.saveTopologyDraft.mockClear();
+    api.getTopologyWorkspace.mockResolvedValueOnce(workspace).mockResolvedValueOnce(workspace)
+      .mockResolvedValueOnce({...workspace,revision:'changed'});
+    api.saveTopologyDraft.mockResolvedValueOnce({revision:4,spec:suggested});
+    try {
+      await topologyCommand('capacity','demo','prod');
+      expect(JSON.parse(String(output.mock.lastCall?.[0]))).toEqual({ok:true,data:workspace.capacity});
+      expect(api.saveTopologyDraft).not.toHaveBeenCalled();
+      await topologyCommand('capacity','demo','prod','draft');
+      expect(api.saveTopologyDraft).toHaveBeenCalledWith({project:'demo',stack:'prod',expectedDraft:3,baseRevision:'base',spec:suggested});
+      await topologyCommand('capacity','demo','prod','draft');
+      expect(process.exitCode).toBe(1);
+      expect(api.saveTopologyDraft).toHaveBeenCalledOnce();
+    } finally {
+      process.exitCode = undefined;
+      api.getTopologyWorkspace.mockReset();
+      api.saveTopologyDraft.mockReset();
+    }
+  });
   it('offers an exact health-checked action only after admission, even when no recovery run is needed', async () => {
     setEnvOverride({ OMNITRON_OUTPUT: 'json' });
     const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);

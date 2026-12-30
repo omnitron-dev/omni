@@ -1307,6 +1307,7 @@ export class OmnitronDaemon {
     );
 
     const projectService = await container.resolveAsync<ProjectService>(PROJECT_SERVICE_TOKEN);
+    if (!isSlave) projectService.setPlacementFleet(await container.resolveAsync<FleetService>(FLEET_SERVICE_TOKEN));
     this.projectService = projectService;
     const rpcService = new DaemonRpcService(orchestrator, titanHealth, logManager, config, this,
       () => projectService.assertInfrastructureMutable(), project => projectService.localApplicationScopes(project));

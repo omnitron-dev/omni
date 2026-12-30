@@ -16,6 +16,10 @@ export interface FleetNode {
   role: NodeRole;
   status: NodeStatus;
   lastHeartbeat: string | null;
+  /** Recent liveness observation, independent of a placement hold. */
+  heartbeatFresh: boolean;
+  /** Opaque decision version required to resume this member. */
+  drainRevision: string | null;
   metadata: Record<string, unknown> | null;
   apps?: string[];
   createdAt: string;
@@ -25,6 +29,7 @@ export interface FleetSummary {
   totalNodes: number;
   onlineNodes: number;
   offlineNodes: number;
+  drainingNodes: number;
   leader: FleetNode | null;
   nodes: FleetNode[];
 }

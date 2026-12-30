@@ -141,6 +141,76 @@ describe('a build that failed stops the deployment', () => {
   });
 });
 
+describe('deployment admission between remote steps', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    buildAll.mockResolvedValue({ built: built(APPS), failed: [] });
+  });
+
+  it.each([0, 1])('refuses a held recipient on admission or after waiting for leases (%i)', async (openReads) => {
+    const svc = remoteStackService();
+    let calls = 0;
+    svc.setPlacementFleet({
+      listDrainingEndpoints: async () => calls++ < openReads ? [] : [{ address: REMOTE.nodes[0]!.host, port: 9700 }],
+    });
+    await expect(svc.startRemoteStack('sample', 'test', REMOTE, {})).rejects.toThrow(/draining/);
+    expect(buildAll).toHaveBeenCalledTimes(openReads);
+    expect(svc.deployer.provisionSlaveNode).not.toHaveBeenCalled();
+    expect(svc.deployer.deployToStack).not.toHaveBeenCalled();
+  });
+
+  function twoNodes(failure?: number) {
+    const deploy = vi.fn<RemoteDeployer['deployToStack']>(async ([target]) => APPS.map(app => ({
+      app, node: target!.host + ':9700', version: '1', duration: 0, status: 'success',
+    })));
+    const svc = remoteStackService(deploy);
+    const nodes = ['a', 'b'].map((nodeId, i) => ({ nodeId, host: '192.0.2.' + (10 + i), port: 9700 }));
+    const stack = {
+      ...REMOTE, type: 'cluster', nodes,
+      capacity: { apps: APPS, peakConnections: 10, peakRequestsPerSecond: 1,
+        connectionsPerNode: 25, requestsPerSecondPerNode: 5, headroomPercent: 20, reserveNodes: 1 },
+    };
+    svc.targetForStackNode = async (node: typeof nodes[number]) => ({ host: node.host, daemonPort: node.port });
+    svc.daemonStateStore.selectNodesSync = () => nodes.map(n => ({ ...n, id: n.nodeId }));
+    svc.getStack = () => ({ type: 'cluster', config: stack });
+    svc.withRemoteAppStatuses = vi.fn(async () => {
+      const observedAt = new Date().toISOString();
+      const placements = nodes.map(n => ({
+        observedAt, nodeKey: n.host + ':9700', appsObserved: true, infrastructureObserved: true,
+        errors: [], infrastructure: { ready: true },
+        apps: APPS.map(name => ({ name, expected: true, process: { status: 'online', generation: n.nodeId + name } })),
+      }));
+      const apps = placements.flatMap((p, i) => p.apps.map(a => ({
+        name: a.name, node: p.nodeKey, generation: a.process.generation,
+        status: failure === i + 1 && deploy.mock.calls.length >= failure ? 'unhealthy' : 'healthy',
+      })));
+      return { config: stack, placements, health: { observedAt, apps } };
+    });
+    return { start: () => svc.startRemoteStack('sample', 'test', stack, {}), deploy, svc };
+  }
+
+  it.each([1, 2])('verifies replica %i before continuing or reporting success', async (failure) => {
+    const { start, deploy, svc } = twoNodes(failure);
+    await expect(start()).rejects.toThrow(/readiness after deployment/);
+    expect(deploy).toHaveBeenCalledTimes(failure);
+    expect(svc.deployer.provisionSlaveNode).toHaveBeenCalledTimes(failure);
+  });
+
+  it('refuses an empty delivery receipt even with two healthy old generations', async () => {
+    const { start, deploy } = twoNodes();
+    deploy.mockResolvedValueOnce([]);
+    await expect(start()).rejects.toThrow(/incomplete application delivery/);
+    expect(deploy).toHaveBeenCalledTimes(1);
+  });
+
+  it('finishes only when both replicas recover', async () => {
+    const { start, deploy, svc } = twoNodes();
+    await expect(start()).resolves.toMatchObject({ nodes: 2, reached: 2, skipped: [] });
+    expect(deploy).toHaveBeenCalledTimes(2);
+    expect(svc.withRemoteAppStatuses).toHaveBeenCalledTimes(4);
+  });
+});
+
 describe('every start is recorded, and says who asked', () => {
   const record = vi.fn<AuditService['record']>(async () => {});
 

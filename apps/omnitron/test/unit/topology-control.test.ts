@@ -214,6 +214,39 @@ describe('one placement contract for planner and deployment', () => {
 });
 
 describe('target intent is separate from executable configuration', () => {
+  it('proposes an enrolled spare and rechecks an intervening drain at acceptance', async () => {
+    const { topology } = database();
+    const base = { ...spec, apps: ['api'], nodes: [
+      { ...spec.nodes[0]!, nodeId: 'n1' },
+      { ...spec.nodes[0]!, nodeId: 'n2', host: 'b', apps: [] },
+    ] };
+    const stack = applyTopologySpec({ type:'cluster', capacity: {
+      apps: ['api'], peakConnections: 10, peakRequestsPerSecond: 0,
+      connectionsPerNode: 10, requestsPerSecondPerNode: 1, reserveNodes: 1, headroomPercent: 0,
+    } }, base);
+    const config = { ...DEFAULT_ECOSYSTEM, apps: entries, stacks: {prod:stack} };
+    const holds = new Set<string>();
+    const control = new TopologyControl(topology, {
+      configuration: async () => ({config, stack, apps: [entries[0]!], userStacks:{}}),
+      observation: async () => ({config:stack,placements:[]}) as never,
+      dependencies: async () => ({version:1,generatedAt:new Date().toISOString(),dependencies:[],warnings:[]}),
+      nodes: () => base.nodes.map(n => ({id:n.nodeId, name:n.host, host:n.host,port:n.port})),
+      draining: async () => holds,
+    });
+    const w = await control.workspace(scope);
+    expect(w.capacity).toMatchObject({required:2, planned:1, configured:1, ready:0});
+    const one = await control.saveDraft({...scope,baseRevision:w.revision,expectedDraft:null,spec:base});
+    const insufficient = await control.plan({...scope,draftRevision:one.revision});
+    expect(insufficient.issues).toContainEqual(expect.objectContaining({code:'capacity',severity:'error'}));
+    const draft = await control.saveDraft({...scope,baseRevision:w.revision,expectedDraft:one.revision,spec:w.capacity!.suggested!});
+    const plan = await control.plan({...scope,draftRevision:draft.revision});
+    expect(plan.issues.filter(i=>i.severity==='error')).toEqual([]);
+    holds.add('b:9700');
+    await expect(control.apply({...scope,plan:plan.id},{actorType:'user',actorId:'admin'})).rejects.toThrow(/draining/);
+    const held = await control.plan({...scope,draftRevision:draft.revision});
+    expect(held.issues).toContainEqual(expect.objectContaining({code:'recipient-draining'}));
+    expect((await control.workspace(scope)).desired).toEqual(base);
+  });
   it('survives reopening without admitting a target for deployment or auto-resume', async () => {
     const { dir, db, topology } = database();
     const stack = applyTopologySpec({ type: 'cluster' }, spec);

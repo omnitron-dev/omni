@@ -6,7 +6,7 @@ import { emitJson, emitError, emitInfo, isJsonMode } from './output.js';
 
 /** The same draft, validation and revision protocol used by Console. */
 export async function topologyCommand(
-  action: 'show' | 'export' | 'draft' | 'plan' | 'apply' | 'refresh',
+  action: 'show' | 'export' | 'draft' | 'plan' | 'apply' | 'refresh' | 'capacity',
   project: string,
   stack: string = '',
   argument?: string
@@ -39,6 +39,29 @@ export async function topologyCommand(
       return;
     }
     const workspace = await service.getTopologyWorkspace(scope);
+    if (action === 'capacity') {
+      const report = workspace.capacity;
+      if (!report) throw Error('No capacity report. Check the cluster capacity policy and topology warnings.');
+      if (argument === 'draft') {
+        if (workspace.draft && workspace.draft.baseRevision !== workspace.revision)
+          throw Error('Rebase the topology draft before adding replicas');
+        if (!report.suggested) throw Error('No eligible additions. Check pinned empty application nodes and local dependencies.');
+        const draft = await service.saveTopologyDraft({ ...scope, baseRevision: workspace.revision,
+          expectedDraft: workspace.draft?.revision ?? null, spec: report.suggested });
+        if (isJsonMode()) emitJson(draft);
+        else emitInfo(`Draft ${draft.revision} saved. Review with topology plan. Workloads are unchanged.`);
+      } else if (isJsonMode()) emitJson(report);
+      else {
+        emitInfo(`${report.apps.join(', ')} · ${report.ready} ready · ${report.configured} configured · ${report.planned} in target`);
+        emitInfo(`${report.serving} serving + ${report.required - report.serving} reserve = ${report.required} hosts required`);
+        emitInfo(`Demand after headroom: ${report.byConnections} hosts for connections, ${report.byRequests} for request rate`);
+        if (report.monthlyCost)
+          emitInfo(`Minimum application pool / month: ${report.monthlyCost.currency} ${report.monthlyCost.minimum.toFixed(2)}`);
+        if (report.suggested) emitInfo('Eligible additions available. Use --draft to stage them for review.');
+        else if (report.remaining) emitInfo(`${report.remaining} additional eligible hosts needed in the target.`);
+      }
+      return;
+    }
     if (action === 'export') {
       const document = workspace.draft?.spec ?? workspace.desired;
       if (!emitJson(document)) process.stdout.write(JSON.stringify(document, null, 2) + '\n');

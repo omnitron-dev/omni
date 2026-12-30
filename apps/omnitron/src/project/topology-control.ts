@@ -14,6 +14,12 @@ import { topologyServices } from './topology-services.js';
 import { TopologyStateStore } from './topology-state.js';
 import { publicStack } from './public-stack.js';
 import { stackNodeKey } from './stack-observation.js';
+import { isDraining } from './placement-admission.js';
+import { capacityReport, checkCapacity } from './cluster-capacity.js';
+import { expandServiceDeclarations } from '../infrastructure/config-normalizer.js';
+import { createDefaultRegistry } from '../infrastructure/presets/index.js';
+import { requestedMigrations, orderMigrationPlacements, validateMigrationOwners } from '../services/migration-target.js';
+import { resolveNodePlacements } from './stack-placement.js';
 
 export interface TopologySources {
   configuration(scope: TopologyScope): Promise<{
@@ -25,6 +31,7 @@ export interface TopologySources {
   observation(scope: TopologyScope): Promise<IStackInfo>;
   dependencies(scope: TopologyScope): Promise<ProjectTopology>;
   nodes(): TopologyWorkspace['availableNodes'];
+  draining?(): Promise<ReadonlySet<string>>;
 }
 
 /** Owns target intent. It has no process, SSH, provisioning or restart capabilities. */
@@ -52,6 +59,20 @@ export class TopologyControl {
     const context = await this.context(scope);
     const state = this.state.read(scope);
     const [observed, graph] = await Promise.all([this.sources.observation(scope), this.sources.dependencies(scope)]);
+    const excluded = await this.sources.draining?.();
+    const availableNodes = this.sources.nodes().map(node =>
+      excluded && isDraining(excluded, node) ? { ...node, draining: true } : node);
+    const warnings = graph.warnings.map((warning) => `${warning.app ?? scope.stack}: ${warning.reason}`);
+    let capacity: TopologyWorkspace['capacity'];
+    if (context.stack.capacity !== undefined) {
+      try {
+        capacity = capacityReport(context.stack.capacity, context.configured, state.draft?.spec ?? context.desired,
+          observed, availableNodes, excluded ?? new Set(), context.applications);
+      } catch (error) {
+        // Keep a malformed draft editable, while the planner refuses it.
+        warnings.push((error as Error).message);
+      }
+    }
     return {
       ...scope,
       revision: context.revision,
@@ -65,11 +86,12 @@ export class TopologyControl {
         dependsOn: app.dependsOn ?? [],
       })),
       services: topologyServices(mergeInfrastructure(context.config, context.stack), context.stack, graph.dependencies),
-      availableNodes: this.sources.nodes(),
+      availableNodes,
+      ...(capacity && { capacity }),
       observed: publicStack(observed),
       dependencies: graph.dependencies,
       coverage: graph.coverage ?? [],
-      warnings: graph.warnings.map((warning) => `${warning.app ?? scope.stack}: ${warning.reason}`),
+      warnings,
     };
   }
 
@@ -88,12 +110,36 @@ export class TopologyControl {
     if (draft.baseRevision !== context.revision)
       throw new Error('Draft is based on an older configuration; rebase before planning');
     const issues = topologyIssues(draft.spec, context.applications);
+    const excluded = await this.sources.draining?.();
     const configured = new Map(context.configured.nodes.map(node => [stackNodeKey(node.host, node.port), node]));
-    const fleet = new Map(this.sources.nodes().map(node => [stackNodeKey(node.host, node.port), node]));
+    const available = this.sources.nodes();
+    const fleet = new Map(available.map(node => [stackNodeKey(node.host, node.port), node]));
+    if (context.stack.capacity !== undefined) {
+      try {
+        checkCapacity(context.stack.capacity, draft.spec, available);
+      } catch (error) {
+        issues.push({ severity: 'error', code: 'capacity', message: (error as Error).message });
+      }
+    }
+    if (draft.spec.type === 'cluster' && !issues.some(issue => issue.severity === 'error')) {
+      try {
+        const requests = requestedMigrations(expandServiceDeclarations(
+          mergeInfrastructure(context.config, context.stack) ?? {}, createDefaultRegistry()));
+        const apps = context.applications.filter(app => draft.spec.apps.includes(app.name));
+        validateMigrationOwners(requests, apps);
+        orderMigrationPlacements(requests, resolveNodePlacements(draft.spec, apps), !!context.stack.capacity);
+      } catch {
+        issues.push({ severity: 'error', code: 'migration-placement',
+          message: 'Review the migration bindings. Place each shared migration owner once, on the same host, before its consumers.' });
+      }
+    }
     for (const node of draft.spec.nodes) {
       const endpoint = stackNodeKey(node.host, node.port);
       const previous = configured.get(endpoint);
       const registered = fleet.get(endpoint);
+      if (excluded && isDraining(excluded, node)) {
+        issues.push({ severity: 'error', code: 'recipient-draining', message: `${endpoint} is draining. Remove the recipient or resume it before planning.` });
+      }
       if (!registered && !previous)
         issues.push({
           severity: 'error',
@@ -155,6 +201,12 @@ export class TopologyControl {
     const context = await this.context(data);
     const prior = this.state.read(data).plans.find((plan) => plan.id === data.plan);
     if (prior?.status === 'applied') return { plan: prior, changed: false };
+    if (prior && prior.spec.nodes.length) {
+      const excluded = await this.sources.draining?.();
+      if (context.stack.capacity !== undefined) checkCapacity(context.stack.capacity, prior.spec, this.sources.nodes());
+      if (excluded && prior.spec.nodes.some(node => isDraining(excluded, node)))
+        throw new Error('A planned recipient is draining. Review the current fleet and build a fresh plan.');
+    }
     return { plan: this.state.apply(data, data.plan, context.revision, actor), changed: true };
   }
 }

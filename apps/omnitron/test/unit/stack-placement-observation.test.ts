@@ -59,6 +59,33 @@ const node = (index: number, processes: ProcessInfoDto[] | null) =>
   nodePlacement('sample', base, base.config.nodes![index]!, processes, infra, at);
 
 describe('node-qualified stack observations', () => {
+  it('leaves conflicting aliases on one node unknown regardless of order', () => {
+    const stopped = { ...process('sample/prod/api'), status: 'stopped' as const };
+    const active = process('sample/deployed/api', 20);
+    for (const inventory of [[stopped, active], [active, stopped]]) {
+      const placement = node(0, inventory);
+      expect(placement).toMatchObject({
+        appsObserved: false, apps: [{ name: 'api', expected: true, process: null }],
+        errors: ['Ambiguous process inventory for api'],
+      });
+      const observed = observeStack(base, [placement]);
+      expect(observed.apps[0]).toMatchObject({ status: 'unknown', pid: null });
+      const health = new Map([[placement.nodeKey, { [active.name]: { status: 'healthy', checks: [] } }]]);
+      expect(observeStackHealth(observed, health, at).health?.status).toBe('unknown');
+    }
+  });
+
+  it('rejects duplicate records even in an explicitly selected slot, but counts a single deployed alias once', () => {
+    const deployed = { ...base, name: 'deployed' };
+    const target = base.config.nodes![0]!;
+    const active = process();
+    expect(nodePlacement('sample', deployed, target, [active], infra, at)).toMatchObject({
+      appsObserved: true, apps: [{ name: 'api', process: active }], errors: [],
+    });
+    expect(nodePlacement('sample', base, target, [active, process(active.name, 20)], infra, at, 'deployed'))
+      .toMatchObject({ appsObserved: false, apps: [{ process: null }], errors: ['Ambiguous process inventory for api'] });
+  });
+
   it.each(['deployed', 'deployed-b'] as const)('reads the serving %s slot without counting the other slot or public alias', slot => {
     const other = slot === 'deployed' ? 'deployed-b' : 'deployed';
     const selected = { ...process('sample/' + slot + '/api', 42), generation: 'active' };

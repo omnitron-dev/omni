@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import type { BuildOptions, Plugin } from 'esbuild';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BuildService } from '../../src/orchestrator/build-service.js';
 import type { IAppDefinition } from '../../src/config/types.js';
@@ -14,7 +15,7 @@ afterEach(async () => {
   }
 });
 
-async function fixture() {
+function workspace() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omni-prepared-'));
   const bootstrap = path.join(root, 'bootstrap.ts');
   const write = (file: string, text: string) => fs.writeFileSync(path.join(root, file), text);
@@ -24,8 +25,12 @@ async function fixture() {
   write('worker.ts', 'export default "original";');
   const service = new BuildService(true);
   builders.push({ service, root });
+  return { service, definition, root, bootstrap, write, changed: vi.fn() };
+}
+
+async function fixture() {
+  const { service, definition, root, bootstrap, write, changed } = workspace();
   const initial = await service.buildApp('sample', bootstrap, definition);
-  const changed = vi.fn();
   await service.watchApp('sample', bootstrap, definition, changed);
   const prepare = (next = definition) => service.prepareWatchBuild('sample', bootstrap, next, true);
   const dir = path.dirname(initial.bootstrapPath);
@@ -35,6 +40,80 @@ async function fixture() {
 }
 
 describe('transactional source watch', () => {
+  it('compiles each watched entry once at cold start and publishes the initial graph once', async () => {
+    const f = workspace();
+    f.definition.processes.push({ name: 'second', module: './second.js' });
+    f.write('second.ts', 'export default "two";');
+    f.write('bootstrap.ts', 'export default ' + JSON.stringify(f.definition));
+    const esbuild = await import('esbuild');
+    const compiled: string[] = [];
+    const counter: Plugin = { name: 'count-entry', setup(build) {
+      build.onEnd(() => { compiled.push(path.basename(build.initialOptions.outfile!)); });
+    } };
+    const engine = { build: vi.fn(), context: (options: BuildOptions) =>
+      esbuild.context({ ...options, plugins: [...options.plugins!, counter] }) };
+    (f.service as any).esbuildHandle = { use: (run: (engine: unknown) => unknown) => run(engine) };
+    const publish = vi.spyOn(fs, 'renameSync');
+    const result = await f.service.buildAndWatchApp('sample', f.bootstrap, f.definition, f.changed);
+    expect(engine.build).not.toHaveBeenCalled();
+    expect(compiled.sort()).toEqual(['bootstrap.js', 'second.js', 'worker.js']);
+    expect(publish.mock.calls.filter(([from]) => String(from).startsWith(f.root))).toHaveLength(6);
+    expect(f.service.canReuseBuild(result, f.bootstrap, f.definition)).toBe(true);
+    expect(f.changed).not.toHaveBeenCalled();
+    f.write('worker.ts', 'export default "updated";');
+    await vi.waitFor(() => expect(f.changed).toHaveBeenCalledOnce(), { timeout: 3000 });
+    expect(fs.readFileSync(result.modulePaths.get('worker')!, 'utf8')).toContain('original');
+    await f.service.rebuildApp('sample');
+    expect(fs.readFileSync(result.modulePaths.get('worker')!, 'utf8')).toContain('updated');
+  }, 7000);
+
+  it('cleans up an invalid first graph and cannot revoke a replacement session', async () => {
+    const f = workspace();
+    const start = () => f.service.buildAndWatchApp('sample', f.bootstrap, f.definition, f.changed);
+    f.write('worker.ts', 'export default ;');
+    await expect(start()).rejects.toThrow('Source rebuild failed');
+    expect(f.service.isWatching('sample')).toBe(false);
+    expect(fs.readdirSync(path.join(f.root, '.omnitron-build'))).toEqual([]);
+    f.write('worker.ts', 'export default "repaired";');
+    const cancelled = start();
+    const replacement = start();
+    await expect(cancelled).rejects.toThrow('changed during preparation');
+    await expect(replacement).resolves.toHaveProperty('bootstrapPath');
+    expect(f.service.isWatching('sample')).toBe(true);
+  });
+
+  it.each(['attach', 'launch'])('releases %s on unwatch even if the first esbuild completion is lost', async mode => {
+    const f = await fixture();
+    await f.service.unwatchApp('sample');
+    const esbuild = await import('esbuild');
+    let delayed: (() => void) | undefined;
+    // Run the real sidecar and context teardown. Hold only the callback to
+    // BuildService, modelling a watch activation without its initial onEnd.
+    const delayCompletion = (plugin: Plugin): Plugin => plugin.name !== 'rebuild-notify' ? plugin : {
+      name: plugin.name,
+      setup: build => plugin.setup({
+        ...build,
+        onEnd(callback) {
+          build.onEnd(result => { delayed = () => { void callback(result); }; });
+        },
+      }),
+    };
+    const engine = { context: (options: BuildOptions) =>
+      esbuild.context({ ...options, plugins: options.plugins!.map(delayCompletion) }) };
+    (f.service as any).esbuildHandle = { use: (run: (engine: unknown) => unknown) => run(engine) };
+    const registration = mode === 'attach'
+      ? f.service.watchApp('sample', f.bootstrap, f.definition, f.changed)
+      : expect(f.service.buildAndWatchApp('sample', f.bootstrap, f.definition, f.changed)).rejects.toThrow('Watch closed');
+    await vi.waitFor(() => expect(delayed).toBeDefined(), { timeout: 3000 });
+    let closed = false;
+    const shutdown = Promise.all([registration, f.service.unwatchApp('sample')]).then(() => { closed = true; });
+    try { await vi.waitFor(() => expect(closed).toBe(true), { timeout: 1500 }); }
+    finally { delayed?.(); await shutdown; }
+    expect(f.service.isWatching('sample')).toBe(false);
+    expect(f.outputs()).toEqual(f.previous);
+    expect(f.changed).not.toHaveBeenCalled();
+  }, 7000);
+
   it('keeps all executables and maps on error, retries when the broken entry returns to identical bytes', async () => {
     const f = await fixture();
     f.write('bootstrap.ts', 'export default "changed";');
@@ -75,6 +154,7 @@ describe('transactional source watch', () => {
 
   it('rolls back every output on a publication error and releases abandoned work', async () => {
     const f = await fixture();
+    f.write('bootstrap.ts', 'export default "another version";');
     f.write('worker.ts', 'export default "next";');
     const candidate = await f.prepare();
     const rename = fs.renameSync;
@@ -92,6 +172,55 @@ describe('transactional source watch', () => {
     await f.service.unwatchApp('sample');
     expect(cancelled.commit).toThrow('no longer current');
     expect(f.outputs()).toEqual(f.previous);
+  });
+
+  it('retains byte-identical executables and maps, repairing same-size drift only on commit', async () => {
+    const f = await fixture();
+    const stable = [f.initial.bootstrapPath, f.initial.bootstrapPath + '.map'];
+    const identity = () => stable.map(file => fs.statSync(file, { bigint: true }).ino);
+    const prior = identity();
+    f.write('worker.ts', 'export default "new value";');
+    (await f.prepare()).commit();
+    expect(identity()).toEqual(prior);
+    expect(f.outputs()['worker.js']).toContain('new value');
+    const damaged = f.previous['bootstrap.js']!.replace('sample', 'broken');
+    expect(damaged).not.toBe(f.previous['bootstrap.js']);
+    fs.writeFileSync(f.initial.bootstrapPath, damaged);
+    const next = await f.prepare();
+    expect(f.outputs()['bootstrap.js']).toBe(damaged);
+    next.commit();
+    expect(f.outputs()['bootstrap.js']).toBe(f.previous['bootstrap.js']);
+    expect(identity()[1]).toBe(prior[1]);
+  });
+
+  it('refuses to publish a partial graph if a skipped file changes before commit', async () => {
+    const f = await fixture();
+    f.write('worker.ts', 'export default "next";');
+    const candidate = await f.prepare();
+    fs.unlinkSync(f.initial.bootstrapPath);
+    fs.writeFileSync(f.initial.bootstrapPath, 'replaced');
+    expect(candidate.commit).toThrow('Build output changed during preparation');
+    expect(f.outputs()['worker.js']).toBe(f.previous['worker.js']);
+    expect(Object.keys(f.outputs())).toEqual(Object.keys(f.previous));
+  });
+
+  it('retries stale metadata once even if the edit produces byte-identical JS', async () => {
+    const f = await fixture();
+    const token = f.service.watchRevision('sample');
+    fs.appendFileSync(f.bootstrap, '\n// changed between metadata and explicit rebuild\n');
+    const candidate = await f.prepare();
+    expect(f.service.watchRevision('sample')).toBe(token);
+    candidate.discard();
+    f.service.retryWatch('sample', token);
+    const next = f.service.watchRevision('sample');
+    expect(next).not.toBe(token);
+    f.service.retryWatch('sample', token);
+    expect(f.service.watchRevision('sample')).toBe(next);
+    await vi.waitFor(() => expect(f.changed).toHaveBeenCalledOnce(), { timeout: 3000 });
+    expect(f.outputs()).toEqual(f.previous);
+    await f.service.unwatchApp('sample');
+    f.service.retryWatch('sample', next);
+    expect(f.service.watchRevision('sample')).toBeUndefined();
   });
 
   it('recovers a missing import in bootstrap when its new directory appears', async () => {
@@ -124,6 +253,9 @@ describe('transactional source watch', () => {
     const revision = f.service.watchRevision('sample');
     f.write('worker.ts', 'export default "edited during metadata";');
     await vi.waitFor(() => expect(f.service.watchRevision('sample')).not.toBe(revision), { timeout: 3000 });
+    const current = f.service.watchRevision('sample');
+    f.service.retryWatch('sample', revision);
+    expect(f.service.watchRevision('sample')).toBe(current);
     await expect(f.service.prepareWatchBuild('sample', f.bootstrap,
       f.definition, true, revision)).rejects.toThrow('changed during preparation');
     await vi.waitFor(() => expect(f.changed).toHaveBeenCalledOnce(), { timeout: 3000 });

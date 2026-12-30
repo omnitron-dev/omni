@@ -1,17 +1,30 @@
 import path from 'node:path';
 import { realpath } from 'node:fs/promises';
+import { isBuiltin } from 'node:module';
+import { pathToFileURL } from 'node:url';
+import { moduleResolve } from 'import-meta-resolve';
 import type { Plugin } from 'esbuild';
+
+const nodeConditions = new Set(['node', 'import', 'module-sync', 'node-addons']);
 
 /** One package policy for definition reads, process builds and watched rebuilds.
  * Source workspace entries must be compiled, including their relative imports
  * and decorators. Built packages remain external so runtime DI and module
  * identities are shared with the application installation.
  */
-export function externalizeNonRelativePlugin(): Plugin {
+export function externalizeNonRelativePlugin({ watch = false } = {}): Plugin {
   const resolving = Symbol('runtime-package-resolution');
   return {
     name: 'externalize-non-relative',
     setup(build) {
+      const runtimeOutput = async () => {
+        const { outfile, absWorkingDir } = build.initialOptions;
+        if (!outfile) throw new Error('Runtime package resolution requires one output file');
+        const output = path.resolve(absWorkingDir ?? process.cwd(), outfile);
+        // The output's directory exists even on a first build. Use its physical
+        // location for both the relative specifier and Node's package lookup.
+        return path.join(await realpath(path.dirname(output)), path.basename(output));
+      };
       build.onResolve({ filter: /^[^./]/ }, async (args) => {
         if (path.isAbsolute(args.path) || args.pluginData?.[resolving]) return undefined;
         // Use the actual import kind and build conditions. require.resolve()
@@ -30,14 +43,7 @@ export function externalizeNonRelativePlugin(): Plugin {
           // Preserve that resolver result instead of resolving the bare name
           // again from the generated bundle. Relative paths keep this local
           // build movable with its installation and retain one module identity.
-          const outfile = build.initialOptions.outfile;
-          if (!outfile) throw new Error('Runtime package resolution requires one output file');
-          const output = path.resolve(build.initialOptions.absWorkingDir ?? process.cwd(), outfile);
-          // Node resolves an imported output file through directory symlinks.
-          // esbuild already resolves package files physically: computing from a
-          // lexical project alias would therefore add the wrong number of '..'.
-          // Both callers create the output directory before building.
-          const outputDirectory = await realpath(path.dirname(output));
+          const outputDirectory = path.dirname(await runtimeOutput());
           const relative = path.relative(outputDirectory, resolved.path);
           if (path.isAbsolute(relative)) throw new Error('Runtime dependencies and output must share a filesystem volume');
           // ESM specifiers are URLs; require() paths are filesystem names.
@@ -45,8 +51,25 @@ export function externalizeNonRelativePlugin(): Plugin {
           const specifier = relative.split(path.sep).map(part => urlImport ? encodeURIComponent(part) : part).join('/');
           return { path: specifier.startsWith('.') ? specifier : `./${specifier}`, external: true, suffix: resolved.suffix };
         }
-        // Compiled packages and builtins keep their normal runtime identity.
-        // An unresolved package remains external and must exist at runtime.
+        if (watch && args.kind === 'import-statement') {
+          // esbuild treats *every* node: name as external, even an invalid one.
+          if (args.path.startsWith('node:') && !isBuiltin(args.path))
+            return { errors: [{ text: `Unknown Node builtin "${args.path}"` }] };
+          if (resolved.errors.length) {
+            // A source workspace may rely on a dependency at the destination.
+            // Check the worker's ESM lookup without evaluating package code.
+            const output = await runtimeOutput();
+            try {
+              moduleResolve(args.path, pathToFileURL(output), nodeConditions);
+            } catch {
+              // Native resolution reports the error at the import and watches
+              // the failed lookup so installing the package alone can recover.
+              return undefined;
+            }
+          }
+        }
+        // One-shot builds may be installed later. Optional require() and
+        // dynamic import() remain decisions for the running application.
         return { path: args.path, external: true };
       });
     },

@@ -37,6 +37,7 @@ import type { ProcessOutputContext } from '@omnitron-dev/titan-pm';
  *     → Two Netron instances: PM management plane + app HTTP data plane
  */
 
+import { withTimeout } from '@omnitron-dev/titan/utils';
 import { ReadinessMonitor, type ReadinessMeasurement } from '../health/readiness.js';
 import { FileWatcher } from './file-watcher.js';
 import type { ResumeSourceWatch, SourceChangeRequest, SourceRefreshReceipt, SourceWatchObservation, SourceWatchReceipt, SuspendSourceWatch, WatchedApplication } from '../shared/dto/services.js';
@@ -116,7 +117,7 @@ const TOPOLOGY_EXPOSE_POLL_MS = 250;
 import { ServiceRouter } from './service-router.js';
 import { ApplicationTopology } from './application-topology.js';
 import { clearCacheFor } from './bootstrap-loader.js';
-import { metadataSourceChanged, readBootstrapMetadata } from '../project/bootstrap-metadata.js';
+import { BootstrapSourceChanged, metadataSourceChanged, readBootstrapMetadata } from '../project/bootstrap-metadata.js';
 
 /** Levels a pino logger accepts. A child is spawned with nothing else. */
 const PINO_LEVELS = new Set(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']);
@@ -414,7 +415,8 @@ export class OrchestratorService extends EventEmitter {
       if (receipt.mechanism === 'esbuild') {
         const saved = this.bootstrapSources.get(request.name);
         if (!saved || !this.buildService) throw Errors.conflict('The retained source build is unavailable');
-        await this.registerBootstrapWatch(request.name, saved, 'baseline');
+        await this.buildService.watchApp(request.name, saved.path, saved.definition,
+          this.bootstrapChangeListener(request.name), this.devMode, 'baseline');
       } else this.fileWatcher?.addApp(handle.entry);
       this.activeWatchHandle(receipt.source);
       const active = this.getWatchedApps().find(app => app.name === request.name);
@@ -502,15 +504,15 @@ export class OrchestratorService extends EventEmitter {
       return;
     }
     if (this.buildService.isWatching(name)) return;
-    await this.registerBootstrapWatch(name, source, 'reconcile');
+    await this.buildService.watchApp(name, source.path, source.definition, this.bootstrapChangeListener(name), this.devMode);
   }
 
-  private async registerBootstrapWatch(name: string, source: { path: string; definition: IAppDefinition }, initialBuild: 'reconcile' | 'baseline'): Promise<void> {
-    await this.buildService!.watchApp(name, source.path, source.definition, () => {
+  private bootstrapChangeListener(name: string): () => void {
+    return () => {
       void this.restartAfterChange(name).catch((error) => {
         this.logger.error({ app: name, error: (error as Error).message }, 'Restart after source change failed');
       });
-    }, this.devMode, initialBuild);
+    };
   }
 
   /** Automatic triggers remain revocable while queued; manual restart is independent. */
@@ -2331,11 +2333,11 @@ export class OrchestratorService extends EventEmitter {
     try {
       if (watching && bootstrap && this.buildService?.isWatching(name)) {
         const revision = this.buildService.watchRevision(name);
-        const captured = await this.readLaunchDefinition(entry, bootstrap);
+        const captured = await this.readLaunchDefinition(entry, bootstrap, revision);
         const candidate = await this.buildService.prepareWatchBuild(name, bootstrap, captured.definition, this.devMode, revision);
         try {
           assertCurrent();
-          if (metadataSourceChanged(captured.metadata)) throw Error('Bootstrap changed while preparing its build');
+          if (metadataSourceChanged(captured.metadata)) throw new BootstrapSourceChanged();
           // No await between publication and stop admission. Pass this exact
           // build to the child even if another save arrives during drain.
           candidate.commit();
@@ -2344,6 +2346,7 @@ export class OrchestratorService extends EventEmitter {
           this.bootstrapSources.set(name, { path: bootstrap, definition: captured.definition });
         } catch (error) {
           candidate.discard();
+          if (error instanceof BootstrapSourceChanged) this.buildService.retryWatch(name, revision);
           throw error;
         }
       } else if (watching && !bootstrap && entry.script && this.fileWatcher?.isWatching(entry)) {
@@ -2411,105 +2414,58 @@ export class OrchestratorService extends EventEmitter {
     return registeredAppName(rawName, this.handles.keys());
   }
 
-  /**
-   * Reload app with zero-downtime strategy:
-   *   1. Fork new process(es) with same config
-   *   2. Wait for new process to report 'ready'
-   *   3. Stop old process (drain in-flight requests)
-   *   4. If new process fails, keep old one and report error
-   *
-   * Falls back to regular restart for classic mode apps or when
-   * zero-downtime is not possible (single-process, no supervisor).
-   */
+  /** Roll supervisor children one at a time. Each replacement must confirm
+   * health before the next child may be stopped. No parallel job owners. */
   async reloadApp(name: string): Promise<AppHandle> {
-    const canonical = this.resolveAppName(name) ?? name;
-    const handle = this.handles.get(canonical);
+    name = this.resolveAppName(name) ?? name;
+    const handle = this.handles.get(name);
     if (!handle) throw new Error(`Unknown app: ${name}`);
-    name = canonical;
-
     this.assertAppStartAllowed(name);
-    // Classic mode or no supervisor — cannot do zero-downtime, fall back to restart
-    if (handle.mode !== 'bootstrap' || !handle.supervisor) {
+    const supervisor = handle.supervisor;
+    if (handle.mode !== 'bootstrap' || !supervisor || !supervisor.getChildNames().length)
       return this.restartApp(name);
-    }
 
-    const childNames = handle.supervisor.getChildNames();
-    if (childNames.length === 0) {
-      return this.restartApp(name);
-    }
-
-    return this.lifecycleQueue.enqueue(name, 'restart', async () => {
+    const intent = this.appStopIntents.get(name);
+    const revision = handle.definitionRevision;
+    const assertCurrent = () => {
       this.assertAppStartAllowed(name);
-      if (this.handles.get(name) !== handle) throw new Error('Application changed while queued; retry the operation');
-    this.logger.info({ app: name, children: childNames.length }, 'Zero-downtime reload starting');
-    handle.invalidateRelease();
-
-    // For each child process, do a rolling restart via the supervisor.
-    // The supervisor's restartChild stops the old child and starts a new one.
-    // For pool children, the pool handles draining automatically.
-    // We restart one child at a time to maintain availability.
-    for (const childName of childNames) {
-      this.logger.info({ app: name, child: childName }, 'Reloading child process');
-
-      try {
-        await handle.supervisor!.restartChild(childName);
-
-        // Wait for the new child to become healthy
-        const health = await this.waitForChildHealth(handle, childName, 30_000);
-        if (!health) {
-          this.logger.warn(
-            { app: name, child: childName },
-            'Child did not become healthy after reload — continuing with remaining children'
-          );
+      if (this.handles.get(name) !== handle || handle.supervisor !== supervisor ||
+          handle.definitionRevision !== revision || this.stoppingApps || intent?.stopped ||
+          this.appStopIntents.get(name) !== intent)
+        throw Error(`Application '${name}' changed during reload`);
+    };
+    return this.lifecycleQueue.enqueue(name, 'restart', async () => {
+      assertCurrent();
+      const children = supervisor.getChildNames();
+      if (!children.length) throw Error(`No supervised processes left for '${name}'`);
+      handle.invalidateRelease();
+      this.logger.info({ app: name, children: children.length }, 'Rolling reload starting');
+      for (const child of children) {
+        try {
+          await supervisor.restartChild(child);
+          const processId = supervisor.getChildProcessId(child);
+          if (!processId) throw Error('No running replacement');
+          const deadline = Date.now() + 30_000;
+          for (;;) {
+            assertCurrent();
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) throw Error('Timed out waiting for a healthy replacement');
+            const health = await withTimeout(supervisor.getChildHealth(child), remaining);
+            assertCurrent();
+            if (supervisor.getChildProcessId(child) !== processId) throw Error('Replacement changed during health check');
+            if (health?.status === 'healthy') break;
+            await sleep(Math.min(1000, Math.max(0, deadline - Date.now())));
+          }
+          this.logger.info({ app: name, child }, 'Child reloaded successfully');
+        } catch (error) {
+          this.logger.error({ app: name, child, error }, 'Rolling reload aborted');
+          throw new Error(`Reload failed for '${name}' at child '${child}': ${(error as Error).message}`, { cause: error });
         }
-
-        this.logger.info({ app: name, child: childName }, 'Child reloaded successfully');
-      } catch (err) {
-        // `error: err`, not `error: err.message`: the logger aliases `error`
-        // onto pino's error serializer, so the object arrives with its stack
-        // and a string arrives as a string with nothing behind it.
-        this.logger.error(
-          { app: name, child: childName, error: err },
-          'Failed to reload child — aborting zero-downtime reload'
-        );
-        throw new Error(
-          `Zero-downtime reload failed for '${name}' at child '${childName}': ${(err as Error).message}`,
-          { cause: err }
-        );
       }
-    }
-
-    this.logger.info({ app: name }, 'Zero-downtime reload complete');
-    this.persistState();
-    return handle;
+      this.persistState();
+      this.logger.info({ app: name }, 'Rolling reload complete');
+      return handle;
     });
-  }
-
-  /**
-   * Wait for a child process to report healthy status within a timeout.
-   * Returns true if healthy, false if timeout exceeded.
-   */
-  private async waitForChildHealth(
-    handle: AppHandle,
-    childName: string,
-    timeoutMs: number,
-  ): Promise<boolean> {
-    if (!handle.supervisor) return false;
-
-    const deadline = Date.now() + timeoutMs;
-    const pollInterval = 1_000;
-
-    while (Date.now() < deadline) {
-      try {
-        const health = await handle.supervisor.getChildHealth(childName);
-        if (health?.status === 'healthy') return true;
-      } catch {
-        // Child may not be ready yet
-      }
-      await new Promise((r) => setTimeout(r, pollInterval));
-    }
-
-    return false;
   }
 
   // ============================================================================
@@ -2891,10 +2847,11 @@ export class OrchestratorService extends EventEmitter {
     return launch;
   }
 
-  private async readLaunchDefinition(entry: IEcosystemAppEntry, bootstrapAbsPath: string) {
+  private async readLaunchDefinition(entry: IEcosystemAppEntry, bootstrapAbsPath: string, revision?: object) {
     try {
       return await readBootstrapMetadata(bootstrapAbsPath, this.devMode && !entry.releaseRoot, 60_000, entry.releaseRoot);
     } catch (err) {
+      if (revision && err instanceof BootstrapSourceChanged) this.buildService?.retryWatch(entry.name, revision);
       throw new Error(
         `Could not load ${entry.name}'s definition from ${bootstrapAbsPath}: ${(err as Error).message}`,
         { cause: err },
@@ -3050,16 +3007,23 @@ export class OrchestratorService extends EventEmitter {
       });
       const existing = this.buildResults.get(entry.name);
       const current = this.handles.get(entry.name)?.entry ?? entry;
-      const reusable = existing && this.allowsWatch(current) && this.buildService.isWatching(entry.name) &&
+      const watch = this.allowsWatch(current) && !this.executionBusy(entry.name);
+      const reusable = existing && watch && this.buildService.isWatching(entry.name) &&
         this.buildService.canReuseBuild(existing, bootstrapAbsPath, definition, this.devMode);
-      if (!reusable) {
-        // A manual restart with watch:false deliberately compiles the current
-        // sources. It must not reuse an artifact that stopped being maintained.
-        await this.buildService.unwatchApp(entry.name);
+      if (reusable) {
+        await this.buildService.rebuildApp(entry.name);
+      } else {
+        // The initial esbuild watch produces the first launch as well. Only
+        // unwatched sources need a separate one-shot compilation.
+        if (!watch) await this.buildService.unwatchApp(entry.name);
         this.buildResults.delete(entry.name);
-        this.buildResults.set(entry.name, await this.buildService.buildApp(entry.name, bootstrapAbsPath, definition, this.devMode));
+        const result = watch
+          ? await this.buildService.buildAndWatchApp(entry.name, bootstrapAbsPath, definition,
+            this.bootstrapChangeListener(entry.name), this.devMode)
+          : await this.buildService.buildApp(entry.name, bootstrapAbsPath, definition, this.devMode);
+        this.buildResults.set(entry.name, result);
         this.logger.info({ app: entry.name }, 'Built entry points via esbuild');
-      } else await this.buildService.rebuildApp(entry.name);
+      }
       this.bootstrapSources.set(entry.name, { path: bootstrapAbsPath, definition });
       await this.syncBootstrapWatch(entry.name);
     } catch (error) {

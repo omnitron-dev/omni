@@ -151,14 +151,21 @@ try {
   assert.notEqual(original[1], replacement[1]);
   await fs.writeFile(next, 'export const invalid = ;');
   const existing = await continuous(repaired, replacement, 'Invalid existing process module');
-  await fs.writeFile(next, worker('updated'));
+  await fs.writeFile(next, "import { installed } from '@sample/late';\n" +
+    "if (!installed) throw Error('Expected the installed package');\n" + worker('updated'));
+  const unresolved = await continuous(repaired, replacement, 'Missing static package import');
+  // Install the package without modifying either watched source.
+  const late = path.join(cwd, 'node_modules/@sample/late');
+  await fs.mkdir(late, { recursive: true });
+  await fs.writeFile(path.join(late, 'index.mjs'), 'export const installed = true;');
+  await fs.writeFile(path.join(late, 'package.json'), JSON.stringify({ exports: { import: './index.mjs' } }));
   const updated = await waitForVersion('updated');
   assert.notEqual(updated.pid, repaired.pid);
   assert.notEqual(updated.generation, repaired.generation);
   await continuous(updated, await published(), 'Unexpected duplicate restart');
   assert.equal(await fs.readFile(bootstrap, 'utf8'), topology('next'));
   console.log(JSON.stringify({ test: 'development-watch-recovery', build: OWN_BUILD, owner: owner.pid,
-    initial, repaired, updated, successfulDuringErrors: { missing, invalid, existing } }));
+    initial, repaired, updated, successfulDuringErrors: { missing, invalid, existing, unresolved } }));
 } catch (error) { failure = { error }; }
 finally {
   await cleanupFixture(directory, failure, async attempt => {

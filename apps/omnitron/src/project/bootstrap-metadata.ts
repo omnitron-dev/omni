@@ -47,6 +47,11 @@ export function metadataSourceChanged(metadata: BootstrapMetadata): boolean {
   catch { return true; }
 }
 
+/** The source advanced during a read. Unlike a compile error, this needs no further edit. */
+export class BootstrapSourceChanged extends Error {
+  constructor() { super('Bootstrap changed during declaration capture; retry against a stable revision'); }
+}
+
 export async function readBootstrapMetadata(bootstrap: string, devMode = false, timeoutMs = 30_000, releaseRoot?: string, isolated?: IsolatedModuleReader): Promise<{
   metadata: BootstrapMetadata; definition: IAppDefinition;
 }> {
@@ -56,7 +61,7 @@ export async function readBootstrapMetadata(bootstrap: string, devMode = false, 
     ...(releaseRoot && { releaseRoot }), ...(isolated && { isolated }) });
   const metadata = captureBootstrapMetadata(bootstrap, source, definition);
   if (metadata.source.sha256 !== before || bootstrapDefinitionSource(bootstrap, devMode) !== source)
-    throw new Error('Bootstrap changed during declaration capture; retry against a stable revision');
+    throw new BootstrapSourceChanged();
   return { metadata, definition };
 }
 

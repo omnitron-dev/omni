@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OrchestratorService } from '../../src/orchestrator/orchestrator.service.js';
 import { AppHandle } from '../../src/orchestrator/app-handle.js';
 import { BuildService } from '../../src/orchestrator/build-service.js';
+import * as metadata from '../../src/project/bootstrap-metadata.js';
 import type { IEcosystemAppEntry, IAppDefinition } from '../../src/config/types.js';
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -28,7 +29,68 @@ function harness() {
   return { service, internals, add };
 }
 
+describe('rolling reload admission', () => {
+  function fixture() {
+    const { service, internals, add } = harness();
+    const handle = add({ name: 'sample/dev/api', bootstrap: '/fixture/bootstrap.ts' });
+    const restartChild = vi.fn(async (_name: string) => {});
+    const getChildHealth = vi.fn(async (_name: string) => ({ status: 'healthy' }));
+    const getChildProcessId = vi.fn((name: string) => name + '-1');
+    handle.supervisor = { getChildNames: () => ['http', 'worker'], restartChild, getChildHealth, getChildProcessId } as never;
+    internals.persistState = vi.fn();
+    return { service, handle, restartChild, getChildHealth, getChildProcessId };
+  }
+
+  it.each(['unhealthy', 'hung', 'replaced'])('leaves later children untouched after a %s replacement', async failure => {
+    vi.useFakeTimers();
+    const f = fixture();
+    if (failure === 'hung') f.getChildHealth.mockImplementation(() => new Promise(() => {}));
+    if (failure === 'unhealthy') f.getChildHealth.mockResolvedValue({ status: 'unhealthy' });
+    if (failure === 'replaced') f.getChildProcessId.mockReturnValueOnce('http-0');
+    const refused = expect(f.service.reloadApp(f.handle.name)).rejects.toThrow(/Reload failed.*http/);
+    await vi.advanceTimersByTimeAsync(30_001);
+    await refused;
+    expect(f.restartChild.mock.calls).toEqual([['http']]);
+  });
+
+  it('continues in order when the replacement becomes ready', async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    f.getChildHealth.mockResolvedValueOnce({ status: 'unhealthy' });
+    const completion = f.service.reloadApp(f.handle.name);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(f.restartChild.mock.calls).toEqual([['http']]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await completion).toBe(f.handle);
+    expect(f.getChildHealth.mock.calls).toEqual([['http'], ['http'], ['worker']]);
+    expect(f.restartChild.mock.calls).toEqual([['http'], ['worker']]);
+  });
+});
+
 describe('watch policy at execution time', () => {
+  it.each(['capture', 'publish', 'syntax'])('only retries a racing edit at %s, keeping the serving generation', async stage => {
+    const { service, internals, add } = harness();
+    const entry = { name: 'sample/dev/web', bootstrap: '/fixture/bootstrap.ts' };
+    const handle = add(entry);
+    const candidate = { commit: vi.fn(), discard: vi.fn() };
+    const revision = {};
+    const retryWatch = vi.fn();
+    internals.buildService = { isWatching: () => true, watchRevision: () => revision, prepareWatchBuild: async () => candidate,
+      retryWatch, dispose: vi.fn() };
+    const stop = vi.spyOn(internals, 'stopAppQueued');
+    const read = vi.spyOn(metadata, 'readBootstrapMetadata');
+    if (stage === 'publish') read.mockResolvedValue({ definition: { processes: [] },
+      metadata: { source: { path: entry.bootstrap, sha256: 'old' } } } as never);
+    else read.mockRejectedValue(stage === 'capture' ? new metadata.BootstrapSourceChanged() : new SyntaxError('syntax'));
+    try {
+      await expect(service.restartAfterChange(entry.name)).rejects.toThrow(/declaration capture|syntax/);
+      expect(retryWatch.mock.calls).toEqual(stage === 'syntax' ? [] : [[entry.name, revision]]);
+      expect(candidate.discard).toHaveBeenCalledTimes(stage === 'publish' ? 1 : 0);
+      expect(candidate.commit).not.toHaveBeenCalled();
+      expect(stop).not.toHaveBeenCalled();
+      expect(handle.status).toBe('online');
+    } finally { read.mockRestore(); }
+  });
   it.each(['redefine', 'disable', 'stop'])('discards an in-flight build on %s before the serving process is drained', async action => {
     const { service, internals, add } = harness();
     const entry = { name: 'sample/dev/web', bootstrap: '/fixture/bootstrap.ts' };

@@ -1744,6 +1744,10 @@ In watch mode the SDK rebuilds changed packages. With `--stack dev`, Omnitron re
 
 For a running development application, the execution owner reads the bootstrap declaration and prepares all process bundles before stopping the serving generation. A missing module or failed build leaves the current PID, executables and watch registration in place. Save the corrected dependency or create the missing file to trigger another build. The replacement uses the prepared files without a second compilation. Classic TypeScript entries follow the same compile-before-stop rule. For classic JavaScript, Node checks the entry file's syntax. These checks do not predict runtime failures such as a refused database connection after launch.
 
+The first watched build uses the output of the watcher itself. Later builds keep unchanged files in place. A static package import that cannot resolve in the worker prevents publication. Installing the missing package can trigger recovery on its own. A save that races with declaration capture schedules another read, while a persistent syntax error waits for a source change.
+
+`omnitron reload <app>` replaces supervised children one at a time. If a replacement fails, changes identity during its health check or fails to report healthy within 30 seconds, the command stops before touching the next child. Inspect the failed child and its external side effects before retrying. A single listener can be unavailable during replacement. Classic applications and `reload all` use restart.
+
 To defer even successful edits, suspend the application's existing owner registration. Use the full name reported by the owner.
 
 ```sh

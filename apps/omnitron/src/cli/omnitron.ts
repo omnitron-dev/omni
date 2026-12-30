@@ -1037,7 +1037,7 @@ program
 
 program
   .command('reload [app]')
-  .description('Zero-downtime reload')
+  .description('Reload supervised children in order, stopping on failed health. Classic apps and all use restart.')
   .action(async (app) => {
     const { reloadCommand } = await import('../commands/reload.js');
     await reloadCommand(app);

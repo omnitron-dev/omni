@@ -76,8 +76,11 @@ describe('source launch freshness', () => {
     internal.buildService = f.builder;
     const entry = { name: 'probe', bootstrap: f.bootstrap };
     internal.handles.set(entry.name, new AppHandle(entry, 'bootstrap'));
+    const cold = vi.spyOn(f.builder, 'buildApp');
+    const watched = vi.spyOn(f.builder, 'buildAndWatchApp');
     await internal.prepareBootstrapBuild(entry, f.bootstrap, f.definition);
-    await f.builder.rebuildApp(entry.name); // Establish the initial watch baseline.
+    expect(watched).toHaveBeenCalledOnce();
+    expect(cold).not.toHaveBeenCalled();
     const initial = internal.buildResults.get(entry.name);
     expect(await f.read(initial.bootstrapPath)).toBe(1);
     expect(await f.read(initial.modulePaths.get('worker'))).toBe(1);

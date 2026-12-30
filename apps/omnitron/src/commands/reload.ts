@@ -1,5 +1,5 @@
 /**
- * omnitron reload [app|all] — Zero-downtime reload
+ * omnitron reload [app|all] — rolling child reload for one supervised application
  */
 import { createProgress } from './output.js';
 

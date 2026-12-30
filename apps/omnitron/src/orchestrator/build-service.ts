@@ -65,6 +65,8 @@ interface WatchSession {
   discard?: () => void;
   closed: boolean;
   handles: WatchHandle[];
+  registering?: Set<() => void>;
+  initial?: Promise<PreparedWatchBuild>;
   ready: Promise<void>;
   timer: NodeJS.Timeout | null;
   firstChangeAt: number;
@@ -192,13 +194,15 @@ function patchCreateRequireInOutput(outPath: string, entrySourcePath: string): v
 
 // Stage on the output filesystem. No live executable is replaced until
 // every file exists. Keep original inodes until the last rename succeeds.
-function stageOutputs(files: OutputFile[]) {
+async function stageOutputs(files: OutputFile[]) {
   const nonce = randomUUID();
-  const staged = files.map(({ path: target }) => {
+  const unchanged = new Map<string, fs.BigIntStats>();
+  const candidates = files.map(({ path: target }) => {
     const prefix = path.join(path.dirname(target), '.' + nonce);
     return { target, candidate: prefix + '.next.' + path.basename(target),
       backup: prefix + '.old.' + path.basename(target), saved: false, published: false };
   });
+  const staged: typeof candidates = [];
   const discard = () => {
     for (const file of staged) {
       try {
@@ -211,13 +215,36 @@ function stageOutputs(files: OutputFile[]) {
     }
   };
   try {
-    for (const [index, file] of staged.entries())
-      fs.writeFileSync(file.candidate, files[index]!.contents, { flag: 'wx' });
+    // Compare the actual serving files, including maps. A successful watch
+    // callback alone says nothing about whether those bytes were published.
+    // Bound extra memory to one existing output and keep bulk I/O off the loop.
+    for (const [index, file] of candidates.entries()) {
+      const contents = files[index]!.contents;
+      const current = await fs.promises.lstat(file.target, { bigint: true }).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+        return undefined;
+      });
+      if (current?.isFile() && current.size === BigInt(contents.byteLength) &&
+          (await fs.promises.readFile(file.target)).equals(contents)) {
+        unchanged.set(file.target, current);
+        continue;
+      }
+      staged.push(file);
+      await fs.promises.writeFile(file.candidate, contents, { flag: 'wx' });
+    }
   } catch (error) { discard(); throw error; }
   return {
     discard,
     publish() {
       try {
+        // No await between the final check and publication. Reject a skipped
+        // target replaced or edited since its byte comparison.
+        for (const [target, prior] of unchanged) {
+          const current = fs.lstatSync(target, { bigint: true });
+          if (!current.isFile() || current.dev !== prior.dev || current.ino !== prior.ino ||
+              current.ctimeNs !== prior.ctimeNs || current.mtimeNs !== prior.mtimeNs || current.size !== prior.size)
+            throw new Error(`Build output changed during preparation: ${target}`);
+        }
         for (const file of staged) {
           if (!fs.existsSync(file.target)) continue;
           fs.linkSync(file.target, file.backup);
@@ -365,25 +392,14 @@ export class BuildService {
     }
   }
 
-  /**
-   * Watch app source files for changes and rebuild on change.
-   * Uses esbuild's built-in incremental watch mode for fast rebuilds.
-   *
-   * @param onChange - Called after successful rebuild (trigger process restart)
-   */
-  async watchApp(
-    appName: string,
-    bootstrapAbsPath: string,
-    definition: IAppDefinition,
-    onChange: () => void,
-    sourceMaps = this.isDev,
-    initialBuild: 'reconcile' | 'baseline' = 'reconcile',
-  ): Promise<void> {
+  private openWatch(
+    appName: string, bootstrapAbsPath: string, definition: IAppDefinition, onChange: () => void, sourceMaps: boolean,
+  ): WatchSession {
     // Publish ownership before the first await: unwatch must also cancel a
     // context that is still being created, not just one already watching.
     const previous = this.unwatchApp(appName);
     const session: WatchSession = {
-      closed: false, handles: [], ready: Promise.resolve(), timer: null, firstChangeAt: 0,
+      closed: false, handles: [], ready: previous, timer: null, firstChangeAt: 0,
       notify: () => debouncedOnChange(),
       bootstrap: bootstrapAbsPath, definition, sourceMaps, pending: [], revision: {}, busy: false,
     };
@@ -400,6 +416,39 @@ export class BuildService {
         if (!session.closed) onChange();
       }, wait);
     };
+    return session;
+  }
+
+  /** Start from an empty graph so preparation uses each context's initial
+   * output, with the same publication and cancellation rules as a refresh. */
+  async buildAndWatchApp(
+    appName: string, bootstrapAbsPath: string, definition: IAppDefinition, onChange: () => void, sourceMaps = this.isDev,
+  ): Promise<BuildResult> {
+    const session = this.openWatch(appName, bootstrapAbsPath, definition, onChange, sourceMaps);
+    session.initial = this.prepareWatchBuild(appName, bootstrapAbsPath, definition, sourceMaps, session.revision);
+    try {
+      const candidate = await session.initial;
+      candidate.commit();
+      return candidate.result;
+    } catch (error) {
+      if (this.watchHandles.get(appName) === session) await this.unwatchApp(appName);
+      throw error;
+    } finally {
+      delete session.initial;
+    }
+  }
+
+  /** Attach to a previous launch, optionally reconciling edits made while watch was off. */
+  async watchApp(
+    appName: string,
+    bootstrapAbsPath: string,
+    definition: IAppDefinition,
+    onChange: () => void,
+    sourceMaps = this.isDev,
+    initialBuild: 'reconcile' | 'baseline' = 'reconcile',
+  ): Promise<void> {
+    const session = this.openWatch(appName, bootstrapAbsPath, definition, onChange, sourceMaps);
+    const previous = session.ready;
     session.ready = (async () => {
       await previous;
       if (session.closed) return;
@@ -429,7 +478,11 @@ export class BuildService {
     session.closed = true;
     if (session.timer) clearTimeout(session.timer);
     session.discard?.();
+    // watch() may have acknowledged registration while its first completion
+    // is still missing. Release those waits before joining session.ready.
+    for (const cancel of session.registering ?? []) cancel();
     await session.ready.catch(() => {});
+    await session.initial?.catch(() => {});
     await Promise.all([...session.handles, ...session.pending].map((handle) => handle.dispose()));
   }
 
@@ -440,6 +493,14 @@ export class BuildService {
   /** Capture before reading bootstrap metadata, including across re-registration. */
   watchRevision(appName: string): object | undefined {
     return this.watchHandles.get(appName)?.revision;
+  }
+
+  /** Explicit recompilation can consume an edit before esbuild's next poll.
+   * Retry a stale declaration once, including edits with identical JS output.
+   * notify() consumes this token. Newer edits already have their own timer. */
+  retryWatch(appName: string, revision: object | undefined): void {
+    const session = this.watchHandles.get(appName);
+    if (session && !session.closed && session.revision === revision) session.notify();
   }
 
   /** Prepare a complete generation while the previous executable stays live.
@@ -454,6 +515,7 @@ export class BuildService {
       throw new Error(`No matching prepared source context for '${appName}'`);
     if (session.busy) throw new Error(`Source refresh already pending for '${appName}'`);
     session.busy = true;
+    const kind = session.handles.length ? 'rebuild' : 'build';
     const started = Date.now();
     const assertCurrent = () => {
       if (session.closed || this.watchHandles.get(appName) !== session || revision !== session.revision)
@@ -503,7 +565,9 @@ export class BuildService {
         sourceSignature: this.sourceSignature(bootstrapAbsPath, definition, sourceMaps),
       };
       const handles = refreshed.map(scan => scan.handle);
-      const staged = stageOutputs(refreshed.flatMap(scan => scan.files));
+      const staged = await stageOutputs(refreshed.flatMap(scan => scan.files));
+      try { assertCurrent(); }
+      catch (error) { staged.discard(); throw error; }
       const discard = () => {
         if (session.discard !== discard) return;
         delete session.discard;
@@ -529,13 +593,13 @@ export class BuildService {
           ok = true;
         } finally {
           discard();
-          this.recordBuildResult(appName, 'rebuild', Date.now() - started, ok);
+          this.recordBuildResult(appName, kind, Date.now() - started, ok);
         }
       };
       return { result, commit, discard };
     } catch (error) {
       session.busy = false;
-      this.recordBuildResult(appName, 'rebuild', Date.now() - started, false);
+      this.recordBuildResult(appName, kind, Date.now() - started, false);
       throw error;
     }
   }
@@ -651,7 +715,7 @@ export class BuildService {
       target: 'node22',
       sourcemap: sourceMaps,
       plugins: [
-        externalizeNonRelativePlugin(),
+        externalizeNonRelativePlugin({ watch: true }),
         {
           name: 'rebuild-notify',
           setup: (build: any) => {
@@ -664,7 +728,7 @@ export class BuildService {
               } : undefined);
             let isInitialBuild = true;
             build.onEnd((result: any) => {
-              if (disposed) return;
+              if (disposed || session.closed) return;
               const recovering = failed;
               failed = result.errors.length > 0;
               let nextHash: string | null = null;
@@ -747,14 +811,17 @@ export class BuildService {
       if (candidate) first = { error, files: files ?? [] };
       finishFirstBuild(error);
     }));
+    const registering = session.registering ??= new Set();
+    registering.add(finishFirstBuild);
     try {
-      await currentCtx.watch();
-      const error = await firstBuild;
+      if (!session.closed) await currentCtx.watch();
+      const error = session.closed ? undefined : await firstBuild;
       // A pending entry remains watched after a failed first compile. Its
       // first successful build must wake the transaction even at the old hash.
       if (error && !candidate && !fs.existsSync(outPath)) throw error;
     }
     catch (error) { disposed = true; await currentCtx.dispose(); throw error; }
+    finally { registering.delete(finishFirstBuild); }
 
     return {
       entry,

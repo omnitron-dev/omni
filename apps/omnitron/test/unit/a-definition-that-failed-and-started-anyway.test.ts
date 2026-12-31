@@ -16,7 +16,7 @@ import { OrchestratorService } from '../../src/orchestrator/orchestrator.service
 
 describe('an app whose definition does not load', () => {
   it('is refused with the reason, not started in a mode it was never written for', async () => {
-    const self = { devMode: false, cwd: '/nonexistent', logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn() } };
+    const self = { __proto__: OrchestratorService.prototype, devMode: false, cwd: '/nonexistent', logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn() } };
     const handle = { markStarting: vi.fn() };
     const launch = (OrchestratorService.prototype as any).launchBootstrapMode;
 

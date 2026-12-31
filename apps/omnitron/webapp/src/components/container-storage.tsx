@@ -104,7 +104,7 @@ function Snapshot({ data }: { data: Readings }) {
   const expired = now >= expires;
   const fresh = !expired && now >= measured;
   useEffect(() => {
-    if (expired) return;
+    if (expired) return undefined;
     const timer = window.setTimeout(() => setNow(expires), expires - Date.now());
     return () => window.clearTimeout(timer);
   }, [expired, expires]);

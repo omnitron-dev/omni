@@ -290,7 +290,8 @@ it('charges unsettled writes against a smaller shared capacity reported after th
     const group = snapshot.volumes[0]!;
     group.totalBytes = 1024 * GiB;
     group.availableBytes = 24 * GiB;
-    group.capacityVaries = shrink;
+    if (shrink) group.capacityVaries = true;
+    else delete group.capacityVaries;
     group.uses.reverse(); // MinIO, WAL, then PostgreSQL on the same device.
     for (const use of group.uses) {
       const drop = shrink && use.role !== 'minio-data' ? 7 * GiB : 0;

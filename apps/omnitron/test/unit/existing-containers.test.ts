@@ -121,6 +121,7 @@ describe('retained container after an Engine outage', () => {
           probes.inspect.mockResolvedValueOnce(structuredClone([native, peer]));
           exit.ExitCode = 0;
           break;
+        default: throw Error(`Unhandled recovery case: ${problem satisfies never}`);
       }
       expect(await recover()).toBeUndefined();
       expect(guard).not.toHaveBeenCalled();

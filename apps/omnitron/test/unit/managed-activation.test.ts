@@ -92,7 +92,7 @@ function fixture(probe = false) {
       proxy: { __processId: opts.processId, __getHealth: worker.checkHealth.bind(worker),
         __preparedWork: worker.__preparedWork.bind(worker) },
       async terminate(options?: { shutdownTimeout?: number }) {
-        if (opts.dependencies?.processName === 'jobs') deadlines.push(opts.shutdownTimeout!, options!.shutdownTimeout!);
+        if (opts.dependencies?.['processName'] === 'jobs') deadlines.push(opts.shutdownTimeout!, options!.shutdownTimeout!);
         await worker.shutdown();
         live = false;
       },
@@ -113,7 +113,7 @@ function fixture(probe = false) {
       acceptWatchBuild: accepted,
     },
   });
-  const launch = () => owner.startApp({ name: 'fixture', bootstrap, watch: true,
+  const launch = () => owner.startApp({ name: 'fixture', bootstrap, watch: import.meta.dirname,
     ...(probe && { readiness: { probes: [{ name: 'api', type: 'http' as const, url: 'http://localhost/ready' }] } }),
   }, defineEcosystem({ apps: [] }));
   return { launch, owner, state, claimed, calls, effects, events, deadlines, accepted, draining, completion,

@@ -224,10 +224,16 @@ export async function remoteStatusCommand(alias: string, options: { health?: boo
     // Health can wait for application probes. Read the owner inventory last,
     // so a launch that changed during the probes is visible to the caller.
     const health = options.health ? await askMachine<AggregatedHealthDto>(machine, 'health', mesh) : undefined;
-    if (health && !isHealthReport(health.value)) return unavailable('health', health);
+    if (health && !isHealthReport(health.value)) {
+      unavailable('health', health);
+      return;
+    }
     const answer = await askMachine<DaemonStatusDto>(machine, 'status', mesh);
     if (health && (!answer.value || !Array.isArray(answer.value.apps) || 'error' in answer.value
-      || ('ok' in answer.value && answer.value.ok === false))) return unavailable('status', answer);
+      || ('ok' in answer.value && answer.value.ok === false))) {
+      unavailable('status', answer);
+      return;
+    }
     const address = `${machine.host}:${machine.port}`;
     if (!answer.value) {
       emitError(`${machine.name} (${address}) — no answer: ${answer.error ?? 'unknown reason'}`, { cli, target: machine.name });

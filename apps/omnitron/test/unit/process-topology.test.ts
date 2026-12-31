@@ -31,8 +31,8 @@ describe('process topology preflight', () => {
     });
 
   it('requires a real pool and a usable maximum for automatic scaling', () => {
-    for (const [instances, maxInstances] of [[1, 4], [3, 2], [2, 2.5], [Number.MAX_SAFE_INTEGER, undefined]]) {
-      const pooled = { ...worker, instances, scaling: { strategy: 'auto' as const, maxInstances } };
+    for (const [instances, maxInstances] of [[1, 4], [3, 2], [2, 2.5], [Number.MAX_SAFE_INTEGER, undefined]] as const) {
+      const pooled = { ...worker, instances, scaling: { strategy: 'auto' as const, ...(maxInstances === undefined ? {} : { maxInstances }) } };
       expect(() => validateProcessTopology(app(pooled))).toThrow('maxInstances');
     }
   });
@@ -44,7 +44,7 @@ describe('process topology preflight', () => {
 
   it('distinguishes bindings, including independent HTTP and WebSocket servers, without resolving DNS', () => {
     const pair = (a: string | undefined, b: string) => app(
-      { ...api, transports: { http: { ...http, host: a } } },
+      { ...api, transports: { http: { ...http, ...(a === undefined ? {} : { host: a }) } } },
       { ...worker, transports: { websocket: { ...http, host: b } } },
     );
     validateProcessTopology(pair('127.0.0.1', '127.0.0.2'));

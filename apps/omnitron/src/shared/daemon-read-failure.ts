@@ -27,6 +27,7 @@ export function daemonReadFailure(error: unknown): ReadFailure {
     case 'ETIMEDOUT': case 'CONNECT_TIMEOUT': return 'CONNECT_TIMEOUT';
     case 'ECONNREFUSED': case 'ECONNRESET': case 'EPIPE': return 'DISCONNECTED';
     case 'PEER_METHOD_NOT_FOUND': case 'METHOD_NOT_FOUND': return 'UNSUPPORTED';
+    default: break;
   }
   // Older relays returned only a message. Recognise known errors without
   // forwarding any part of the message or its cause.

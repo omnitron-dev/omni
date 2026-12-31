@@ -332,51 +332,51 @@ export async function recoverPreservedExit(scope: { project: string; stack: stri
   probes = existingContainerProbes, start = startContainer): Promise<string | undefined> {
   const { containers } = reviewPreservedInventory(scope, desired, approved);
   const ids = containers.map(c => c.id);
-  if (ids.length < 2 || ids.some(id => !previousStarts.has(id))) return;
+  if (ids.length < 2 || ids.some(id => !previousStarts.has(id))) return undefined;
   const read = async () => {
     const members = await probes.inspect(ids);
-    if (members.length !== ids.length || !members.some(c => c['State']?.Status === 'exited')) return;
+    if (members.length !== ids.length || !members.some(c => c['State']?.Status === 'exited')) return undefined;
     const ownership = await probes.inventory(scope, desired.map(c => c.name));
     if (!isDeepStrictEqual(approved.retainedIngress, ownership.retained) || ownership.containers.length !== ids.length ||
-        containers.some(c => !ownership.containers.some(o => c.id === o.id && c.name === o.name))) return;
+        containers.some(c => !ownership.containers.some(o => c.id === o.id && c.name === o.name))) return undefined;
     return members;
   };
   const members = await read();
-  if (!members) return;
+  if (!members) return undefined;
   const boots: string[] = [];
   const exits: Array<{ id: string; finished: string }> = [];
   const now = Date.now();
   for (const { name, id, fingerprint } of containers) {
     const declaration = desired.find(c => c.name === name)!;
     const member = members.find(c => c['Id'] === id);
-    if (!member || ownedContainerId(declaration, containerObservation(member, name, true)) !== id) return;
+    if (!member || ownedContainerId(declaration, containerObservation(member, name, true)) !== id) return undefined;
     const state = member['State'];
     const previous = previousStarts.get(id)!;
     const started = state?.StartedAt;
     if (!(Date.parse(previous) > 0 && Date.parse(started) <= now) ||
-        state.Dead || state.Paused || state.Restarting) return;
+        state.Dead || state.Paused || state.Restarting) return undefined;
     const exited = state.Status === 'exited';
     if (exited) {
       const finished = state.FinishedAt;
       if (state.Running !== false || started !== previous || state.ExitCode !== 255 ||
           state.OOMKilled !== false || state.Error !== '' || !['unless-stopped', 'always'].includes(declaration.restart) ||
-          !laterContainerStart(finished, started) || Date.parse(finished) > now) return;
+          !laterContainerStart(finished, started) || Date.parse(finished) > now) return undefined;
       exits.push({ id, finished });
     } else if (started !== previous) {
-      if (!laterContainerStart(started, previous)) return;
+      if (!laterContainerStart(started, previous)) return undefined;
       boots.push(started);
-    } else if (nativeFingerprint(member) !== fingerprint) return;
+    } else if (nativeFingerprint(member) !== fingerprint) return undefined;
     // Health may still be warming. The full passing review is required
     // later, before publishing any new generation to the monitor.
     const image = await probes.image(declaration.image);
     const attested = declaration.labels['omnitron.service'] === 'gateway' && !!declaration.configDigest &&
       await (await import('./gateway-checkout.js')).verifyStoppedGateway(
         scope, declaration, id, fingerprint, member['Config']?.Labels?.['omnitron.spec-hash'], previous);
-    if (configurationMismatch(declaration, member, image, attested, exited)) return;
+    if (configurationMismatch(declaration, member, image, attested, exited)) return undefined;
   }
   const lost = exits[0];
   if (!lost || !exits.every(exit => boots.some(boot => laterContainerStart(boot, exit.finished) &&
-      Date.parse(boot) - Date.parse(exit.finished) <= DEFAULT_STARTUP_MS))) return;
+      Date.parse(boot) - Date.parse(exit.finished) <= DEFAULT_STARTUP_MS))) return undefined;
   // Re-inspect all IDs after the image and checkout reads. Ignore only
   // changing health samples, never exit intent, endpoints or creation labels.
   const stamp = (c: Native) => {
@@ -385,7 +385,7 @@ export async function recoverPreservedExit(scope: { project: string; stack: stri
   };
   const initial = members.map(stamp);
   const confirmed = await read();
-  if (!confirmed || !isDeepStrictEqual(initial, confirmed.map(stamp))) return;
+  if (!confirmed || !isDeepStrictEqual(initial, confirmed.map(stamp))) return undefined;
   beforeStart();
   await start(lost.id);
   return lost.id;

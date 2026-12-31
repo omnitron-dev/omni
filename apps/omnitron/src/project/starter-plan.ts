@@ -123,7 +123,7 @@ export function planStarter(name: string, input: ProjectStarterNeeds) {
   const finiteTask = needs.automation || needs.persistence !== 'none';
   const connectionVariable = 'PROJECT_' + name.toUpperCase().replaceAll('-', '_') + '_DATABASE_URL';
   if (needs.automation) {
-    manifest.dependencies['@xec-sh/core'] = '0.13.10';
+    manifest.dependencies['@xec-sh/core'] = '0.13.11';
     manifest.commands['automation'] = 'node starter-task.js';
     const programs = ['starter-task.js', 'starter-pipeline.js', ...(needs.persistence === 'none' ? [] : ['starter-database.js', 'starter-data.js']),
       ...(needs.service === 'none' ? [] : ['omnitron-worker.js'])];
@@ -143,7 +143,7 @@ ${needs.persistence === 'none' ? '  console.log(JSON.stringify({ checked, node: 
   }
   if (needs.persistence !== 'none') {
     const driver = databaseDrivers[needs.persistence];
-    Object.assign(manifest.dependencies, { '@kysera/executor': '0.10.7', kysely: '0.29.10', [driver.dependency]: driver.version });
+    Object.assign(manifest.dependencies, { '@kysera/executor': '0.10.8', kysely: '0.29.10', [driver.dependency]: driver.version });
     manifest.commands['data'] = 'node starter-data.js';
     files.push({ path: 'starter-database.js', content: databaseModule(needs.persistence, connectionVariable) },
       { path: 'starter-data.js', content: "import { recordEvent } from './starter-database.js';\nconsole.log(JSON.stringify(await recordEvent('command')));\n" });

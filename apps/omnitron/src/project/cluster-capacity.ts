@@ -43,10 +43,10 @@ export function capacityBudget(policy: StackCapacity) {
     throw Error('Capacity requires distinct application names');
   const margin = 100 + positive(policy.headroomPercent, 0, 1000, 'headroomPercent');
   const reserve = positive(policy.reserveNodes, 1, 63, 'reserveNodes');
-  const hosts = (demand: number, perNode: number, field: string) =>
+  const hostsNeeded = (demand: number, perNode: number, field: string) =>
     Math.ceil((positive(demand, 0, 1e12, field) * margin) / (positive(perNode, 1, 1e12, field + ' per node') * 100));
-  const byConnections = hosts(policy.peakConnections, policy.connectionsPerNode, 'connections');
-  const byRequests = hosts(policy.peakRequestsPerSecond, policy.requestsPerSecondPerNode, 'requests');
+  const byConnections = hostsNeeded(policy.peakConnections, policy.connectionsPerNode, 'connections');
+  const byRequests = hostsNeeded(policy.peakRequestsPerSecond, policy.requestsPerSecondPerNode, 'requests');
   const serving = Math.max(1, byConnections, byRequests);
   const required = serving + reserve;
   const price = policy.monthlyCostPerHost;

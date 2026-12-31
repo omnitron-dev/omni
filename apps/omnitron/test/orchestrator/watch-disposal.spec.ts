@@ -31,7 +31,7 @@ function fakeEngine(delayFirstBuild = false) {
   }) };
   return { engine, contexts, finish,
     attach: (service: BuildService, mode = 'reconcile') =>
-      (service as any).createWatchContext(engine, { source, output }, { notify: vi.fn(), revision: {} }, true, mode),
+      (service as any).createWatchContext(engine, { source, output }, { notify: vi.fn(), report: vi.fn(), revision: {} }, true, mode),
     stale: () => onEnd({ errors: [{ location: { file: source, line: 999 } }] }),
   };
 }

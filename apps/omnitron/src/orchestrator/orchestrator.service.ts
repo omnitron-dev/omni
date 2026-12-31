@@ -3548,7 +3548,7 @@ export class OrchestratorService extends EventEmitter {
             ...(this.readinessMonitor.isConfigured(entry)
               ? [this.readinessMonitor.check({}, entry, handle.healthRunId)] : []),
           ]);
-          if (answers.some(answer => answer?.status !== 'healthy' || answer.checks?.some(check => check.status !== 'pass')))
+          if (answers.some(answer => answer?.status !== 'healthy' || answer.checks?.some(probe => probe.status !== 'pass')))
             throw Error('Required application readiness not confirmed before ' + phase);
           for (const [process, { capability }] of grants) {
             check();

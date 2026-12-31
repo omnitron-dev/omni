@@ -408,7 +408,7 @@ describe('shared source edits, real esbuild and real child processes', () => {
     const bootstrap = path.join(root, 'bootstrap.ts');
     const entry = { name: 'sample', bootstrap };
     add(entry);
-    const definition = (module: string) => ({ name: entry.name, version: '1', processes: [{ name: 'worker', module }] });
+    const definition = (module: string) => ({ name: entry.name, requires: {}, version: '1', processes: [{ name: 'worker', module }] });
     const write = (module: string) => fs.writeFileSync(bootstrap, 'export default ' + JSON.stringify(definition(module)));
     write('./first.ts');
     fs.writeFileSync(path.join(root, 'first.ts'), 'export const value = "first-worker";');

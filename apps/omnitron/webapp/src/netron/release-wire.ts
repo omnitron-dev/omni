@@ -109,14 +109,14 @@ function validPrune(answer: ReleasePruneAnswer, project: string | null, keep: nu
     for (const id of ids) protectedIds.add(id);
   }
   const selected = new Set<string>();
-  let bytes = 0;
+  let totalBytes = 0;
   for (const item of answer.doomed) {
     if (!item || !scoped(item.id) || protectedIds.has(item.id) || selected.has(item.id) ||
         !Number.isSafeInteger(item.bytes) || item.bytes < 0 || typeof item.keptSource !== 'boolean') return false;
     selected.add(item.id);
-    bytes += item.bytes;
+    totalBytes += item.bytes;
   }
-  if (answer.freedBytes !== bytes) return false;
+  if (answer.freedBytes !== totalBytes) return false;
   if (!plan) return answer.removed.length === 0;
   return answer.review === plan.review && answer.unknown === null && answer.kept === plan.kept &&
     answer.removed.length === plan.doomed.length && selected.size === plan.doomed.length &&

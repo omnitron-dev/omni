@@ -118,7 +118,7 @@ const NOTIFY = 'sample/dev/main/notification-worker';
 it('reserves listeners for simultaneous starts before the first pool worker and releases them on stop', async () => {
   const { self, handles, supervisor } = orchestratorWith({});
   const entered = Promise.withResolvers<void>(), proceed = Promise.withResolvers<void>();
-  const pm = self.pm as { pool(): Promise<unknown> };
+  const pm = self['pm'] as { pool(): Promise<unknown> };
   const pool = pm.pool;
   const calls = vi.spyOn(pm, 'pool').mockImplementationOnce(async () => {
     entered.resolve();
@@ -126,7 +126,7 @@ it('reserves listeners for simultaneous starts before the first pool worker and 
     return pool();
   });
   const topology = [...mainTopology, { name: 'jobs', module: './jobs.js', instances: 2 }];
-  const launch = (self.launchTopology as (...args: unknown[]) => Promise<void>).bind(self);
+  const launch = (self['launchTopology'] as (...args: unknown[]) => Promise<void>).bind(self);
   const start = (name: string) => {
     const entry = { ...mainEntry, name };
     const handle = new AppHandle(entry, 'bootstrap');

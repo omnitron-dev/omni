@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
+import { defineEcosystem } from '../../src/config/define-ecosystem.js';
 import type { ReleaseManifest } from '../../src/release/manifest.js';
 import { releaseMigrationSources } from '../../src/release/migrations.js';
 import { planApplicationChange, verifyApplicationPlan, verifyDeploymentMigrations, verifyPostWriteRecoveryMigrations,
@@ -64,7 +65,7 @@ describe('preserved application expansion', () => {
   const source = async (names: string[], additions: string[] = []) => {
     const { manifest, root } = await release('1.0.0', additions, undefined, ['main', ...names.filter(n => n !== 'main')]);
     return { admitted: { manifest, files: [...manifest.artifacts] }, opened: {
-      sourceRoot: root, config: { apps: names.map(name => ({ name })) },
+      sourceRoot: root, config: defineEcosystem({ apps: names.map(name => ({ name })) }),
       stackConfig: { type: 'remote' as const, apps: [...names], nodes: [{ host: 'receiver', role: 'app' as const }] },
     } };
   };

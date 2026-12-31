@@ -45,13 +45,13 @@ export function storageRootReader(env = process.env): () => StorageRootPolicy | 
       const config = readSavedDaemonConfig();
       const saved = config?.storageRoots;
       if (saved !== undefined) persisted = true;
-      if (config && config.initialized !== true) return;
+      if (config && config.initialized !== true) return undefined;
       if (!persisted && !inherited) {
         inherited = bind(initial, process.platform === 'linux' && !initial.vm && !initial.backing, hash('environment'));
         return inherited;
       }
       const policy = persisted ? saved : inherited;
-      if (!policy || !/^[0-9a-f]{64}$/.test(policy.revision)) return;
+      if (!policy || !/^[0-9a-f]{64}$/.test(policy.revision)) return undefined;
       const { vm, backing, scratch } = policy.roots;
       const actual = bind({ vm: vm?.path, backing: backing?.path, scratch: scratch?.path },
         policy.mode === 'native', policy.revision);

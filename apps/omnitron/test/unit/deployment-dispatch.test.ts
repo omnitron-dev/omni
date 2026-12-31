@@ -52,13 +52,14 @@ it('routes the admin RPC through the real controller admission and records only 
   const scope = { project: 'fixture', stack: 'prod' }, key = 'fixture/prod';
   const digest = 'c'.repeat(64), priorSelection = 'f'.repeat(64);
   const request = { ...scope, release: 'next' };
-  const review = { ...request, digest, stop: { digest: 'd'.repeat(64) } };
+  const selected = { nodeId: 'node-a', host: '192.0.2.1', port: 9700, release: 'old' };
+  const review = { ...request, nodeId: selected.nodeId, digest, stop: { digest: 'd'.repeat(64) } };
   const proof = { review, priorSelection, previous: {}, next: {} };
   const check = vi.fn(async () => proof);
   const stopStack = vi.fn(async () => { throw Error('stubbed stop'); });
   const service = Object.assign(Object.create(ProjectService.prototype), {
     daemonStateStore: store, resolveProjectStack: async () => request, requireNoColdBatch: async () => {},
-    placement: () => ({ activated: true, selected: { release: 'old' }, receipt: { digest: priorSelection } }),
+    placement: () => ({ activated: true, selected, receipt: { digest: priorSelection } }),
     rememberRemoteSource: vi.fn(), reviewReleaseDeployment: check, stopStack,
   });
   const rpc = new ProjectRpcService(service);

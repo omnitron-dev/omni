@@ -402,7 +402,7 @@ it('preflights an independent legacy recovery image twice before editing any inp
   const proofPath = path.join(prepared.journal.snapshot, 'proof.json');
   const proof = await fs.readFile(proofPath);
   const input = { ...evidence, retired: source };
-  expect(prepared.proof.roots[1].identity.volumeUUID).toBe(uuid!.toUpperCase());
+  expect(prepared.proof.roots[1]?.identity).toMatchObject({ volumeUUID: uuid!.toUpperCase() });
   for (let i = 0; i < 2; i++) {
     await verifyPreparedRegistrySnapshot(input, token);
     expect(await fs.readFile(receipt)).toEqual(previous);
@@ -492,7 +492,7 @@ it('replaces a stopped consumer independently of a remounted legacy proof checko
   const selection = await prepareSdkTransition(inputs);
   expect(await fs.readFile(receipt)).toEqual(previous);
   expect(selection.proof.roots.map((item: { path: string }) => item.path)).toEqual([root, snapshot.source]);
-  expect(selection.proof.roots[1].identity.volumeUUID).toBe(uuid!.toUpperCase());
+  expect(selection.proof.roots[1]?.identity).toMatchObject({ volumeUUID: uuid!.toUpperCase() });
   await expect(beginSdkTransition(selection, { stopped: { ...stopped, stop: 'prior-stop' }, admit }))
     .rejects.toThrow('confirmed SDK stop');
   expect(await fs.readFile(receipt)).toEqual(previous);

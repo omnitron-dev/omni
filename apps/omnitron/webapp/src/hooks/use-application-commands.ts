@@ -73,7 +73,7 @@ export function useApplicationCommands(project: string | null, refresh: () => Pr
     allowed, run, noticeKey,
     busy: (app: Target) => !app.remote && operations.has(app.key),
     error: (app: Target) => {
-      if (app.remote) return;
+      if (app.remote) return undefined;
       const operation = operations.get(app.key);
       if (operation?.state !== 'unconfirmed') return errors.get(noticeKey(app));
       const notice = `Could not confirm ${operation.action} for ${app.key}. Commands are paused. `;

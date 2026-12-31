@@ -4346,8 +4346,10 @@ export class ProjectService extends EventEmitter {
         release.admitted.files.map(file => file.app), Boolean(before));
       return;
     }
-    if (applicationPlan)
-      return verifyApplicationPlan(before, candidate, applicationPlan, this.registeredRemoteScope(scope.project, scope.stack).registration.path);
+    if (applicationPlan) {
+      await verifyApplicationPlan(before, candidate, applicationPlan, this.registeredRemoteScope(scope.project, scope.stack).registration.path);
+      return;
+    }
     if (!isDeepStrictEqual(deploymentApplications(before), deploymentApplications(candidate)))
       throw Error('Application membership changed. Review a named expansion or its exact return with preserved infrastructure');
     const apps = [...new Set([...before.admitted.files, ...candidate.admitted.files].map(file => file.app))];

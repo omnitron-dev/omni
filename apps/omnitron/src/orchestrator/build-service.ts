@@ -286,7 +286,7 @@ async function stageOutputs(files: OutputFile[]) {
             } else fs.unlinkSync(file.target);
           } catch (rollback) { failures.push(rollback); }
         }
-        if (failures.length > 1) throw new AggregateError(failures, 'Failed to restore previous build after publication error');
+        if (failures.length > 1) throw new AggregateError(failures, 'Failed to restore previous build after publication error', { cause: error });
         throw error;
       }
     },

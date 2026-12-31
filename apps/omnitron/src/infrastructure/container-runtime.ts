@@ -664,7 +664,7 @@ async function readContainerCapacity(
       return { skipped: 'unverified MinIO image' };
     if (['omnitron-pg', 'postgres', 'postgresql', 'postgis'].includes(c.service ?? '') || /(?:^|\/)(?:postgres|postgis)[:@]/.test(c.image))
       return { skipped: 'unverified PostgreSQL image' };
-    return;
+    return undefined;
   }
   const id = c.containerId;
   if (c.status !== 'running' || !id || !/^[a-f0-9]{64}$/.test(id) || !c.startedAt || !c.labels || !c.service)

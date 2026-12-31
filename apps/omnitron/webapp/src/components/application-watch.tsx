@@ -16,7 +16,7 @@ function watchText(watch: NonNullable<Observation['watch']>) {
     case 'stable': return `Watch stable · ${watch.accepted}/${watch.attempt}`;
     case 'disabled': return 'Watch off';
     case 'suspended': return 'Watch paused';
-    case 'unavailable': return 'Watch unconfirmed';
+    default: return 'Watch unconfirmed';
   }
 }
 

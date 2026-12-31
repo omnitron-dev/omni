@@ -207,14 +207,14 @@ function StatusBarReader({
   const online = daemonState === 'online';
   const { currentInventory, runningStacks, totalStacks, unknownStacks, observedApps, unknownApps, nodes } = useMemo(() => {
     const selected = inventory ? stacksInScope(inventory, activeStack) : null;
-    const currentInventory = selected && (!activeStack || selected.length) ? selected : null;
-    const apps = currentInventory && stackApps(currentInventory);
+    const scopedStacks = selected && (!activeStack || selected.length) ? selected : null;
+    const apps = scopedStacks && stackApps(scopedStacks);
     return {
-      currentInventory,
-      ...stackCounts(currentInventory ?? []),
+      currentInventory: scopedStacks,
+      ...stackCounts(scopedStacks ?? []),
       observedApps: apps && tally(apps),
       unknownApps: apps?.filter(app => app.status === 'unknown').length ?? 0,
-      nodes: showNodes && currentInventory ? stackNodes(currentInventory) : null,
+      nodes: showNodes && scopedStacks ? stackNodes(scopedStacks) : null,
     };
   }, [inventory, activeStack, showNodes]);
   const unknownNodes = nodes?.filter(node => node.connected === null).length ?? 0;

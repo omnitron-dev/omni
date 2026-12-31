@@ -96,14 +96,14 @@ const commandTarget = ({ name, stack, generation, remote, status }: AppNodeData)
 // A poll can replace the drawing while a menu is open. Follow fresh readings
 // for the same deployment only, including its current launch generation.
 function menuSelection(selected: Node<TopologyNodeData> | undefined, nodes: Node<TopologyNodeData>[]) {
-  if (!selected) return;
+  if (!selected) return undefined;
   const node = nodes.find(item => item.id === selected.id);
-  if (!node || node.data.nodeType !== selected.data.nodeType) return;
+  if (!node || node.data.nodeType !== selected.data.nodeType) return undefined;
   const previous = selected.data, current = node.data;
   if (previous.nodeType === 'app' && current.nodeType === 'app' &&
     (previous.name !== current.name || previous.remote !== current.remote || previous.nodeKey !== current.nodeKey ||
       previous.stack !== current.stack || previous.project !== current.project ||
-      previous.workspace?.project !== current.workspace?.project || previous.workspace?.stack !== current.workspace?.stack)) return;
+      previous.workspace?.project !== current.workspace?.project || previous.workspace?.stack !== current.workspace?.stack)) return undefined;
   return node;
 }
 
@@ -333,8 +333,8 @@ function TopologyWorkspace() {
       closable={!lifecycle.busy(item)} onClose={() => lifecycle.dismiss(item)}
       sx={{ overflowWrap: 'anywhere' }}>{message}</Alert> : null;
   });
-  const target = menuApp && commandTarget(menuApp);
-  const actions = target ? lifecycle.allowed(target) : [];
+  const menuTarget = menuApp && commandTarget(menuApp);
+  const actions = menuTarget ? lifecycle.allowed(menuTarget) : [];
   const detailApp = detailPanel.open && detailPanel.data?.nodeType === 'app' ? detailPanel.data as AppNodeData : null;
   const remote = menuApp?.remote ? menuApp : detailApp?.remote ? detailApp : null;
   const remoteProject = remote?.project;
@@ -766,8 +766,8 @@ function TopologyWorkspace() {
             Inspect
           </MenuItem>
           {actions.length > 0 && <Divider />}
-          {target && actions.map(action => <MenuItem key={action}
-            disabled={lifecycle.busy(target)} onClick={() => act(action)}
+          {menuTarget && actions.map(action => <MenuItem key={action}
+            disabled={lifecycle.busy(menuTarget)} onClick={() => act(action)}
             sx={{ color: action === 'stop' ? 'error.main' : undefined }}>
             {commands[action].label}
           </MenuItem>)}

@@ -251,16 +251,17 @@ export class MaintenanceLock {
       await this.lift('capped');
       return;
     }
-    if (this.renewal) return this.renewal;
-    const next = token();
-    this.renewal = update(this.site, 'renew', this.value(), '', this.value(next), this.timing.ttlSeconds)
-      .then(() => { this.probeToken = next; })
-      .catch(() => {
-        this.stopRenewing();
-        this.logger.warn({}, 'Could not confirm maintenance renewal; the prior key will expire');
-      })
-      .finally(() => { this.renewal = null; });
-    return this.renewal;
+    if (!this.renewal) {
+      const next = token();
+      this.renewal = update(this.site, 'renew', this.value(), '', this.value(next), this.timing.ttlSeconds)
+        .then(() => { this.probeToken = next; })
+        .catch(() => {
+          this.stopRenewing();
+          this.logger.warn({}, 'Could not confirm maintenance renewal; the prior key will expire');
+        })
+        .finally(() => { this.renewal = null; });
+    }
+    await this.renewal;
   }
 
   /** Does the gateway say what we expect? Polled, since it caches for 2 s. */

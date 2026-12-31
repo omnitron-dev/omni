@@ -217,7 +217,7 @@ export class StorageAdmission {
         !Array.isArray(input.volumes) || input.volumes.length > 32) throw Error('Invalid batch identity');
     const { project, stack, job, batch, snapshot, revision, scratchBytes, expectedOwner } = input;
     const request = { project, stack, job, batch, snapshot, revision, expectedOwner, ...(scratchBytes !== undefined && { scratchBytes }),
-      volumes: input.volumes.map(({ role, service, bytes }) => ({ role, service, bytes })) };
+      volumes: input.volumes.map(volume => ({ role: volume.role, service: volume.service, bytes: volume.bytes })) };
     const prior = this.recent.get(snapshot);
     if (!prior || !fresh(prior, Date.now(), 0))
       return this.record(request, pause('expired', 'snapshot'), prior?.measuredAt ?? new Date().toISOString());

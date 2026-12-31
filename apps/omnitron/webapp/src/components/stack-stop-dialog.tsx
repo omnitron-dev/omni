@@ -59,11 +59,11 @@ export function StackStopDialog({ project, target, onClose }: {
       {report && <Stack spacing={1.5}>
         <Typography variant="body2" role="status">{report.digest ? 'Stopping will disable automatic resume for this stack.' : 'Some targets could not be verified. Review their status before stopping.'}</Typography>
         <Box component="ul" aria-label="Stop targets" sx={{ listStyle: 'none', m: 0, p: 0 }}>
-          {report.targets.map(target => <Box component="li" key={target.node} sx={{ py: 1, overflowWrap: 'anywhere', '& + li': { borderTop: 1, borderColor: 'divider' } }}>
-            <Typography variant="subtitle2">{target.node}{target.runtime && ` · ${target.runtime.project}/${target.runtime.stack}`}</Typography>
-            {target.reason ? <Typography color="warning.main" variant="body2">{target.reason}</Typography> : <>
-              <Typography variant="body2">Applications to stop · {target.applications?.join(', ') || 'None'}</Typography>
-              <Typography variant="body2">Containers {keepInfrastructure ? 'kept' : 'to remove'} · {target.containers?.join(', ') || 'None'}</Typography>
+          {report.targets.map(item => <Box component="li" key={item.node} sx={{ py: 1, overflowWrap: 'anywhere', '& + li': { borderTop: 1, borderColor: 'divider' } }}>
+            <Typography variant="subtitle2">{item.node}{item.runtime && ` · ${item.runtime.project}/${item.runtime.stack}`}</Typography>
+            {item.reason ? <Typography color="warning.main" variant="body2">{item.reason}</Typography> : <>
+              <Typography variant="body2">Applications to stop · {item.applications?.join(', ') || 'None'}</Typography>
+              <Typography variant="body2">Containers {keepInfrastructure ? 'kept' : 'to remove'} · {item.containers?.join(', ') || 'None'}</Typography>
             </>}
           </Box>)}
         </Box>

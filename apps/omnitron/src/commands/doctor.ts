@@ -1621,7 +1621,10 @@ export async function checkInfrastructure(findings: Findings, client: Pick<Retur
   try {
     const infra = await client.service<import('../shared/dto/services.js').IOmnitronInfraService>('OmnitronInfra');
     const containers = await infra.listContainers();
-    if (!Array.isArray(containers)) return findings.skip('infra.*', 'the controller returned no container inventory');
+    if (!Array.isArray(containers)) {
+      findings.skip('infra.*', 'the controller returned no container inventory');
+      return;
+    }
 
     const observe = createVolumeObserver(findings.volumes, reason => findings.skip('infra.volume-capacity', reason));
     for (const c of containers) {
@@ -1826,7 +1829,8 @@ export async function doctorCommand(options: { volumesOnly?: boolean; compareVol
   if (options.volumesOnly || options.compareVolumes) {
     try { await checkInfrastructure(findings, client, true); }
     finally { await client.disconnect().catch(() => undefined); }
-    return report(findings, true, options.compareVolumes);
+    printReport(findings, true, options.compareVolumes);
+    return;
   }
 
   const daemonUp = await client.isReachable();
@@ -1984,10 +1988,10 @@ export async function doctorCommand(options: { volumesOnly?: boolean; compareVol
   }
 
   await client.disconnect().catch(() => undefined);
-  report(findings);
+  printReport(findings);
 }
 
-function report(findings: Findings, volumesOnly = false, baseline?: string): void {
+function printReport(findings: Findings, volumesOnly = false, baseline?: string): void {
   const changes = baseline === undefined ? undefined : compareVolumeReport(baseline, [...findings.volumes.values()]);
   const skipped = findings.skipped();
   const comparisonComplete = changes && changes.length > 0 && skipped.length === 0 && changes.every(c => c.comparable);

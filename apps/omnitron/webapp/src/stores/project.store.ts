@@ -430,7 +430,7 @@ export function changeContainerOperation(id: string, expected: ContainerOperatio
 /** Only a read begun after the lost reply can resolve it. A PID may be reused. */
 export function beginLocalAppRead() {
   const operations = useProjectStore.getState().appOperations;
-  if (!operations.size) return;
+  if (!operations.size) return undefined;
   return (name: string, app: { status: string; generation?: string; pid: number | null }) => {
     const op = operations.get(name);
     if (op?.state !== 'unconfirmed') return;

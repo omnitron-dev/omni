@@ -107,7 +107,7 @@ it.each(['prepare error', 'unknown claim', 'lost reply', 'success'])('gates two 
   const pm = new ProcessManager(logger, { isolation: 'child', testing: { useMockSpawner: false },
     advanced: { tempDir: path.join(cwd, 'ipc') }, livenessSweepIntervalMs: 0 });
   const owner = new OrchestratorService(logger, pm, { save: vi.fn() } as never, cwd, { reapForeignOrphans: false });
-  const entry = { name: 'fixture', cwd, bootstrap: 'bootstrap.mjs', watch: false, restartPolicy: { enabled: false } };
+  const entry = { name: 'fixture', cwd, bootstrap: 'bootstrap.mjs', watch: false as const, restartPolicy: { enabled: false } };
   const start = () => owner.startApp(entry, defineEcosystem({ apps: [entry] }));
   const claimed = ['jobs/prepare', 'peer/prepare', 'jobs/claim', 'peer/claim'];
   const ended = ['abort', 'drain', 'drained', 'stop'];

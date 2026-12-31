@@ -145,7 +145,9 @@ async function maintenanceTarget() {
   fs.writeFileSync(path.join(stage, 'packages/0/dist/cli/omnitron.js'), '// sealed fixture');
   const target = await runtimeArtifactDigest(stage);
   fs.writeFileSync(path.join(stage, 'RUNTIME.json'), JSON.stringify({ protocol: 1, sha256: target, platform: process.platform, arch: process.arch, nodeVersion: process.version, packages: 1 }));
-  fs.mkdirSync(releases, { recursive: true }); fs.renameSync(stage, path.join(releases, target));
+  // The parent of backup-window.lock is private in a managed runtime, regardless of umask.
+  fs.mkdirSync(releases, { recursive: true, mode: 0o700 });
+  fs.renameSync(stage, path.join(releases, target));
   return { id: randomUUID(), review: 'e'.repeat(64), target, project: 'one', stack: 'dev', callerPid: process.ppid, minutes: 1 };
 }
 
@@ -277,9 +279,11 @@ describe('foreground backup window before a reviewed application stop', () => {
     await backups.restoreSchedules();
     expect((await backups.getStatus()).schedules[0]!.armed).toBe(true);
     const command = stackStopCommand(request.project, request.stack, { keepInfrastructure: true, review: request.review, forRuntime: request.target, backupWindowMinutes: '3' });
-    const id = await stopAdmitted.promise;
+    // stackStopCommand reports a refusal and resolves without ever admitting the stop.
+    const id = await Promise.race([stopAdmitted.promise, command]);
     const cancel = vi.spyOn(backups, 'cancelOperation');
     try {
+      if (!id) throw Error('The CLI finished before the reviewed stop was admitted');
       expect((await backups.getStatus()).schedules[0]!.armed).toBe(false);
       await vi.advanceTimersByTimeAsync(60_001);
       vi.useRealTimers();
@@ -303,7 +307,7 @@ describe('foreground backup window before a reviewed application stop', () => {
       await writePrivateRecord(path.join(fixture.home, 'runtime/local-updates/current.json'), { ...base, plan, digest, phase: 'accepted' });
       await native.releaseRuntimeRestart(digest);
       expect(backups.ownsHandoff('runtime-update:' + digest)).toBe(false);
-    } finally { vi.useRealTimers(); await window.release(id); await command; }
+    } finally { vi.useRealTimers(); if (id) await window.release(id); await command; }
   });
 
   it('refuses a newly scheduled database backup before any stop and preserves its original receipt', async () => {

@@ -121,7 +121,7 @@ it('compares full NUL-delimited Git manifests and rejects worktree bytes hidden 
     '../../src/release/workspace-source.js');
   const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=test@example.invalid', ...args],
     { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
-      env: { PATH: process.env.PATH, HOME: root, TMPDIR: root, GIT_CONFIG_NOSYSTEM: '1', GIT_ALLOW_PROTOCOL: '' } });
+      env: { PATH: process.env['PATH'], HOME: root, TMPDIR: root, GIT_CONFIG_NOSYSTEM: '1', GIT_ALLOW_PROTOCOL: '' } });
   const snapshot = (message: string) => {
     git('add', '.');
     git('commit', '-qm', message);

@@ -33,6 +33,7 @@ describe('a restart starts from the definition the app was last given', () => {
   it('restarts on the new environment after a redefinition', async () => {
     const handle = new AppHandle(OLD as never, 'bootstrap');
     const self = {
+      __proto__: OrchestratorService.prototype,
       handles: new Map([[OLD.name, handle]]),
       devMode: false,
       assertAppStartAllowed: vi.fn(),

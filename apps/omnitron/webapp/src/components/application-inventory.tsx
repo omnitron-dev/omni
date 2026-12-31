@@ -147,7 +147,7 @@ export function ApplicationInventory({ apps, project, stack, deployments = false
   const filtering = !!filter || onlyAttention;
   const choices = filtering ? filteredFolds : folds;
   const setChoices = filtering ? setFilteredFolds : setFolds;
-  const { visible, issues, matching, groups, anyIssues, showHealth } = useMemo(() => {
+  const inventory = useMemo(() => {
     const terms = filter.split(/\s+/);
     const visible: { app: ShownApp; score: number; issue: boolean }[] = [];
     let issues = 0, matching = 0, anyIssues = false, showHealth = !!project || deployments;
@@ -183,23 +183,24 @@ export function ApplicationInventory({ apps, project, stack, deployments = false
   // A collapsed project occupies a single page slot. Prism uses that member
   // for the row-group header and renders none of the hidden applications.
   const { rows, collapsed } = useMemo(() => {
-    const collapsed = new Set<string>();
-    if (!grouped) return { rows: visible.map(item => item.app), collapsed };
+    const { visible, groups } = inventory;
+    const folded = new Set<string>();
+    if (!grouped) return { rows: visible.map(item => item.app), collapsed: folded };
     // Show a project overview once the individual rows would fill the viewport.
     const autoFold = !filtering && visible.length >= 12 && groups.size > 1;
-    const rows: ShownApp[] = [];
+    const entries: ShownApp[] = [];
     for (const [key, group] of groups) {
       const healthy = group.online === group.members.length && group.issues === 0 &&
         !group.members.some(app => app.watch?.state === 'pending');
       if (choices.get(key) ?? (autoFold && !!key && healthy)) {
-        collapsed.add(key);
-        rows.push(group.members[0]!);
+        folded.add(key);
+        entries.push(group.members[0]!);
       } else {
-        for (const app of group.members) rows.push(app);
+        for (const app of group.members) entries.push(app);
       }
     }
-    return { rows, collapsed };
-  }, [visible, grouped, groups, filtering, choices]);
+    return { rows: entries, collapsed: folded };
+  }, [inventory, grouped, filtering, choices]);
 
   // A fresh observation may have reordered or removed the row. Return to
   // the handle, never to a former index occupied by a different deployment.
@@ -251,7 +252,7 @@ export function ApplicationInventory({ apps, project, stack, deployments = false
     bookmark(app, target.href);
     void navigate(target.href, { state: app.remote ? undefined : state });
   };
-  const single = filter && visible.length === 1 ? visible[0]!.app : null;
+  const single = filter && inventory.visible.length === 1 ? inventory.visible[0]!.app : null;
   const onlyTarget = single && !collapsed.has(projectKey(single)) && destination(single) ? single : null;
   const scopeCell = (app: ShownApp) => {
     if (!project || !app.stack || stack) return null;
@@ -300,11 +301,11 @@ export function ApplicationInventory({ apps, project, stack, deployments = false
   }];
   if (deployments && !compact && !stack) columns.push({ id: 'stack', label: 'Stack', render: scopeCell });
   columns.push({
-    id: 'status', label: showHealth ? 'Process / health' : 'Process',
+    id: 'status', label: inventory.showHealth ? 'Process / health' : 'Process',
     render: app => <Stack direction={compact || deployments ? 'column' : 'row'} useFlexGap
       spacing={0.5} sx={{ alignItems: 'flex-start', flexWrap: 'wrap' }}>
       <Chip size="small" variant="outlined" label={app.status} color={statusColor(app.status)} />
-      {showHealth && <ApplicationHealthStatus status={app.health} />}
+      {inventory.showHealth && <ApplicationHealthStatus status={app.health} />}
       <ApplicationWatch app={app} />
       {compact && !deployments && <RuntimeNote app={app} />}
       {compact && deployments && <Note>{identity(app)}</Note>}
@@ -372,21 +373,21 @@ export function ApplicationInventory({ apps, project, stack, deployments = false
         {[...new Set([...apps.map(app => app.status), status])].filter(Boolean).sort().map(value =>
           <option key={value} value={value}>{value}</option>)}
       </Select>}
-      {(onlyAttention || anyIssues) && <Button size="small"
+      {(onlyAttention || inventory.anyIssues) && <Button size="small"
         variant={onlyAttention ? 'contained' : 'outlined'} aria-pressed={onlyAttention}
-        color={issues ? 'warning' : 'primary'} sx={{ minHeight: 40 }}
+        color={inventory.issues ? 'warning' : 'primary'} sx={{ minHeight: 40 }}
         onClick={() => { setMissing(false); setOnlyAttention(value => !value); setOffset(0); setFilteredFolds(new Map()); }}>
-        Needs attention ({issues})
+        Needs attention ({inventory.issues})
       </Button>}
-      {grouped && groups.size > 1 && <Button size="small" sx={{ ml: 'auto', minHeight: 40 }}
+      {grouped && inventory.groups.size > 1 && <Button size="small" sx={{ ml: 'auto', minHeight: 40 }}
         onClick={() => {
-          setChoices(new Map(Array.from(groups.keys(), key => [key, !collapsed.size] as const)));
+          setChoices(new Map(Array.from(inventory.groups.keys(), key => [key, !collapsed.size] as const)));
           setOffset(0);
         }}>
         {collapsed.size ? 'Expand all' : 'Collapse all'}
       </Button>}
       {(deployments || filter || onlyAttention) && <Typography variant="caption" color="text.secondary" role="status">
-        Showing {visible.length} of {apps.length} applications
+        Showing {inventory.visible.length} of {apps.length} applications
         {onlyTarget && <span>{onlyTarget.remote ? ' · Enter opens stack' : ' · Enter opens application'}</span>}
       </Typography>}
     </Stack>
@@ -402,7 +403,7 @@ export function ApplicationInventory({ apps, project, stack, deployments = false
         header: app => {
           const key = projectKey(app);
           const closed = collapsed.has(key);
-          return <ProjectHeading app={app} summary={groups.get(key)!} collapsed={closed}
+          return <ProjectHeading app={app} summary={inventory.groups.get(key)!} collapsed={closed}
             onToggle={() => {
               setChoices(new Map(choices).set(key, !closed));
               // A group may have begun on a previous page. Keep its header
@@ -417,7 +418,7 @@ export function ApplicationInventory({ apps, project, stack, deployments = false
       isRowClickable={app => !!destination(app)}
       onRowClick={open}
       emptyContent={<Stack spacing={1} sx={{ alignItems: 'center' }}>
-        <Typography variant="body2">{matching ? 'No matching applications need attention.' : 'No applications match this filter.'}</Typography>
+        <Typography variant="body2">{inventory.matching ? 'No matching applications need attention.' : 'No applications match this filter.'}</Typography>
         <Button size="small" onClick={clear}>Clear filters</Button>
       </Stack>}
       sx={{

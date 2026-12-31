@@ -23,7 +23,7 @@ export function useReportExpiry(oldest?: number) {
   const [tick, refresh] = useReducer(n => n + 1, 0);
   // Re-arm if the wall clock moved back before the timer fired.
   useEffect(() => {
-    if (oldest === undefined) return;
+    if (oldest === undefined) return undefined;
     const remaining = Math.max(0, Math.ceil(oldest + MAX_AGE_MS - Date.now()));
     const timer = setTimeout(refresh, remaining);
     return () => clearTimeout(timer);

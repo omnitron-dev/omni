@@ -143,21 +143,27 @@ describe('a remote stack\'s infrastructure is on its nodes too', () => {
   it('projects only the current native probe fields from a node into stack status', async () => {
     const raw = nodeInfra();
     const startedAt = '2026-11-10T00:00:00Z', completedAt = '2026-11-10T00:00:05.789456123Z';
+    const containerId = 'a'.repeat(64);
     Object.assign(raw.services['sample-test-postgres'], {
-      startedAt, health: 'unhealthy', healthCheck: { completedAt, exitCode: -1, Output: 'private response' },
+      containerId, startedAt, health: 'unhealthy', healthCheck: { completedAt, exitCode: -1, Output: 'private response' },
     });
     Object.assign(raw.services['sample-test-tor'], {
-      startedAt, health: 'starting', healthCheck: { completedAt: '2026-11-09T20:00:00Z', exitCode: 0 },
+      containerId: 'b'.repeat(64), startedAt, health: 'starting', healthCheck: { completedAt: '2026-11-09T20:00:00Z', exitCode: 0 },
     });
     const svc = service(async (_h, _p, service_, method) =>
       service_ === 'OmnitronInfra' && method === 'getState' ? raw : nodeStatus([]),
     );
     const result = await svc.withRemoteAppStatuses('sample', info('remote'));
     expect(result).toMatchObject({ infrastructure: { ready: false, services: {
-      postgres: { health: 'unhealthy', startedAt, healthCheck: { completedAt, exitCode: -1 } },
+      postgres: { containerId, health: 'unhealthy', startedAt, healthCheck: { completedAt, exitCode: -1 } },
     } } });
     expect(result).not.toHaveProperty('infrastructure.services.tor.healthCheck');
     expect(JSON.stringify(result)).not.toContain('private response');
+
+    Object.assign(raw.services['sample-test-postgres'], { containerId: containerId.slice(0, 12) });
+    const unbound = await svc.withRemoteAppStatuses('sample', info('remote'));
+    expect(unbound).not.toHaveProperty('infrastructure.services.postgres.healthCheck');
+    expect(unbound).not.toHaveProperty('infrastructure.services.postgres.startedAt');
   });
 
   it('reads the containers when the node\'s state is gone', async () => {

@@ -245,7 +245,7 @@ async function inspectChange(change: CheckoutChange) {
 /** Docker restarted a previously selected checkout. A new lifetime may only
  * attest the exact accepted bytes. Ordinary reads remain strictly read-only
  * and an in-flight selection or a worker change alone is never recoverable. */
-async function observeCheckoutRestart(scope: Scope, desired: ResolvedContainer[], baseline: ExistingInfrastructureReview,
+async function observeCheckoutRestart(scope: Scope, desired: readonly ResolvedContainer[], baseline: ExistingInfrastructureReview,
   mode: 'observe' | 'admit') {
   const gateways = desired.filter(d => d.labels['omnitron.service'] === 'gateway');
   if (!gateways.length) return null;
@@ -264,10 +264,10 @@ async function observeCheckoutRestart(scope: Scope, desired: ResolvedContainer[]
     throw new GatewayReviewRefused('Gateway confirmation does not belong to the preserved inventory');
   const observed = await verifyGatewayCreation(desired, baseline, prior.created, true, mode);
   const current = preservationDigest(desired, { ...baseline, containers: observed.containers });
-  const containers = observed.containers.map(({ name, id }) => {
-    const startedAt = observed.startedAt.get(id);
+  const containers = observed.containers.map(({ name, id: containerId }) => {
+    const startedAt = observed.startedAt.get(containerId);
     if (!isCheckoutGatewayStartedAt(startedAt)) throw new GatewayReviewRefused('Missing container start generation');
-    return { name, id, startedAt };
+    return { name, id: containerId, startedAt };
   });
   const native = observed.containers.find(c => c.id === id)!.fingerprint;
   await verifyCheckoutTree(prior, gateway);
@@ -288,7 +288,7 @@ async function observeCheckoutRestart(scope: Scope, desired: ResolvedContainer[]
   return { prior, proof, observed: observed.containers, review: { digest: restartOperation(proof), containers, current } };
 }
 
-export async function reviewCheckoutRestart(scope: Scope, desired: ResolvedContainer[], baseline: ExistingInfrastructureReview) {
+export async function reviewCheckoutRestart(scope: Scope, desired: readonly ResolvedContainer[], baseline: ExistingInfrastructureReview) {
   return (await observeCheckoutRestart(scope, desired, baseline, 'admit'))?.review ?? null;
 }
 
@@ -296,7 +296,7 @@ export type CheckoutRestartReview = NonNullable<Awaited<ReturnType<typeof review
 
 /** Held under the caller's stack ownership fence and the same kernel lock
  * as a checkout reload. No file publication, signal or application start. */
-export async function recoverCheckoutGateway(scope: Scope, desired: ResolvedContainer[], baseline: ExistingInfrastructureReview,
+export async function recoverCheckoutGateway(scope: Scope, desired: readonly ResolvedContainer[], baseline: ExistingInfrastructureReview,
   verify: (review: CheckoutRestartReview, observed: Inventory['containers']) => Promise<void>, expected?: string): Promise<boolean> {
   // Only the automatic recovery owner operates without a reviewed checkout digest.
   const mode = expected === undefined ? 'observe' : 'admit';

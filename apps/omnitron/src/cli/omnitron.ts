@@ -113,9 +113,15 @@ sdk.command('recover').description('Restore the retained SDK bytes and dependenc
 sdk.command('status').description('Verify the currently installed SDK and its workspace imports')
   .option('--project-dir <path>', 'Consumer workspace directory', process.cwd())
   .option('--stack <name>', 'Verify existing application refresh receipts against the execution owner')
-  .structuredAction(async ({ projectDir, stack }) => {
-    const { inspectSdk } = await import('../../bin/sdk.js');
+  .option('--explain', 'Compare local registry metadata with the original launch without contacting the owner (requires --stack)')
+  .structuredAction(async ({ projectDir, stack, explain }) => {
+    const { inspectSdk, explainSdkStatus } = await import('../../bin/sdk.js');
     const { emitJson, emitInfo } = await import('../commands/output.js');
+    if (explain) {
+      const report = await explainSdkStatus(projectDir, stack);
+      if (!emitJson(report)) emitInfo(JSON.stringify(report, null, 2));
+      return;
+    }
     const status = await inspectSdk(projectDir, stack);
     if (!emitJson(status)) {
       emitInfo([status.mode, status.source, status.verifiedImports + ' verified imports',

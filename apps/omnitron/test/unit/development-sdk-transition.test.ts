@@ -1,17 +1,20 @@
 import fs from 'node:fs/promises';
-import childProcess from 'node:child_process';
+import childProcess, * as processes from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { getEventListeners } from 'node:events';
+import { EventEmitter, getEventListeners } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { prepareSdkTransition, checkPreparedSdkTransition, readPreparedSdkTransition, beginSdkTransition, finishSdkTransition,
   recoverSdkTransition, sdkTransitionStatus, acknowledgeSdkLaunch, fenceSdkLaunch, saveSdkBuildCheckpoint, sdkAdoptionTransition,
   supersedeSdkTransition, verifySdkInstallation, verifyRuntimeRegistryInstallation } from '../../bin/sdk-transition.js';
-import { sdkCommand, inspectSdk } from '../../bin/sdk.js';
+import { sdkCommand, inspectSdk, explainSdkStatus } from '../../bin/sdk.js';
 import { prepareSdkState, exclusively } from '../../bin/sdk-operation.js';
 
 const rpc = vi.hoisted(() => ({ projects: vi.fn(), stacks: vi.fn(), status: vi.fn(), disconnect: vi.fn(), mutable: vi.fn() }));
+// Keep native methods intact, but expose a configurable binding for a single pnpm spy.
+vi.mock('node:child_process', async native => ({ ...await native<typeof import('node:child_process')>() }));
 vi.mock('@omnitron-dev/omnitron/operations', async () => ({
   assertExecutionCapabilities: (await import('../../src/daemon/execution-capabilities.js')).assertExecutionCapabilities,
   LONG_REQUEST_TIMEOUT: 1000,
@@ -210,12 +213,15 @@ it('uses a detached image once and restores its exact bytes through public recov
   await expect(readPreparedSdkTransition(inputs(), token)).rejects.toThrow('already been used');
 });
 
-async function servingRegistry(paths = [modules]) {
+async function servingRegistry(paths = [modules], recorded?: { revision: string; inputs: string }) {
   const lock = path.join(root, 'pnpm-lock.yaml'), payload = path.join(modules, 'native.node');
   const receipt = path.join(state, 'transition.json'), scope = { project: 'sample', stack: 'local' };
   const name = 'sample/local/api', target = { ...scope, infrastructure: 'preserve', workingTree: true };
   const start = { target, scope, stop: 'prior-stop', digest: '1'.repeat(64), applications: [[name, ['api', 'g0']]] };
-  const priorReview = '2'.repeat(64), generations = [[name, 'g1']];
+  const digest = (text: string) => createHash('sha256').update(text).digest('hex');
+  const plan = { operation: 'registry', start, before: { directory: source, revision: '3'.repeat(40) },
+    after: { ...recorded, directory: root, imports: 1, lock: digest('current'), release: { directory: cache } } };
+  const priorReview = recorded ? digest(JSON.stringify(plan)) : '2'.repeat(64), generations = [[name, 'g1']];
   await fs.writeFile(lock, 'current');
   const prior = await prepareSdkTransition({ root, source, paths, guards: [lock, path.join(source, 'package.json')], detached: true, intent: priorReview });
   await beginSdkTransition(prior);
@@ -224,6 +230,11 @@ async function servingRegistry(paths = [modules]) {
   const id = prior.journal.id;
   await fenceSdkLaunch(root, id, start, priorReview);
   await acknowledgeSdkLaunch(root, id, priorReview, generations);
+  if (recorded) await fs.writeFile(path.join(state, 'start-attempts.json'), JSON.stringify({ 'sample/local': {
+    protocol: 1, mode: 'registry', state: 'confirmed', transition: id, review: priorReview, plan,
+    distribution: plan.after, previousRevision: plan.before.revision, profile: { root, source }, target,
+    launch: { ...start, stack: scope.stack }, digest: start.digest, stop: start.stop, generations,
+  } }), { mode: 0o600 });
   const serving = { id, launch: (await sdkTransitionStatus(root))!.launch };
   const previous = await fs.readFile(receipt);
   const retained = path.join(temporary, 'previous-checkout'), guard = path.join(retained, 'pnpm-lock.yaml');
@@ -250,6 +261,88 @@ async function servingRegistry(paths = [modules]) {
   return { name, snapshot, evidence, stopped, binding, payload, lock, receipt, previous, stage, admit,
     next: { ...start, applications, stop: stopped.stop } };
 }
+
+it('explains checkout, import, profile and remount differences without admitting the stack', async () => {
+  const manifest = { name: 'sample', packageManager: 'pnpm@12.1.0', dependencies: { '@omnitron-dev/example': '0.4.9' } };
+  const installed = path.join(root, 'node_modules/@omnitron-dev/example');
+  await fs.mkdir(installed, { recursive: true });
+  await fs.writeFile(path.join(installed, 'package.json'), JSON.stringify({ name: '@omnitron-dev/example', version: '0.4.9' }));
+  await fs.writeFile(path.join(root, 'package.json'), JSON.stringify(manifest));
+  for (const name of ['active', 'install']) await fs.unlink(path.join(state, name + '.json'));
+  const git = (...args: string[]) => childProcess.execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+  git('init', '-q');
+  await fs.writeFile(path.join(root, '.gitignore'), 'node_modules/\n.omnitron/\n');
+  await fs.writeFile(path.join(root, 'pnpm-lock.yaml'), 'current');
+  const commit = () => git('-c', 'user.email=test@example.org', '-c', 'user.name=Fixture',
+    '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'test');
+  git('add', 'package.json', '.gitignore', 'pnpm-lock.yaml');
+  commit();
+  const revision = git('rev-parse', 'HEAD');
+  const recordedTree = git('rev-parse', 'HEAD^{tree}');
+  await fs.writeFile(path.join(root, 'app.ts'), '// application-only edit');
+  git('add', 'app.ts');
+  commit();
+  const inputs = createHash('sha256').update(JSON.stringify({ manifests: [['', manifest]],
+    settings: [['pnpm-workspace.yaml', null], ['.npmrc', null]],
+    installation: { nodeLinker: 'isolated', virtualStoreDir: path.join(root, 'node_modules/.pnpm') },
+  })).digest('hex');
+  const disk = macVolume();
+  disk.uuid = undefined;
+  const { receipt, previous, lock } = await servingRegistry([modules], { revision, inputs });
+  disk.sourceDevice = 99n;
+  const pnpm = vi.spyOn(processes, 'spawn').mockImplementation(((file: string, args: string[], options: { stdio: string[] }) => {
+    expect(file).toBe('pnpm');
+    expect(options.stdio[2]).toBe('ignore');
+    expect(args).toContain('--config.offline=true');
+    const child = Object.assign(new EventEmitter(), { stdout: new PassThrough() });
+    const reply = args.includes('--version') ? '12.1.0' : args.includes('list') ? JSON.stringify([{ path: root }]) : 'null';
+    queueMicrotask(() => { child.stdout.end(reply); child.emit('close', 0); });
+    return child;
+  }) as unknown as typeof childProcess.spawn);
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  await sdkCommand(['status', '--project-dir', root, '--stack', 'local', '--explain', '--json']);
+  const text = log.mock.calls[0]![0];
+  expect(text).not.toContain(temporary);
+  expect(JSON.parse(text)).toEqual({
+    kind: 'sdk-diagnostic', admission: 'not-checked',
+    checkout: { revision: git('rev-parse', 'HEAD'), recordedRevision: revision, tree: git('rev-parse', 'HEAD^{tree}'), recordedTree, clean: true },
+    workspace: { lock: 'match', inputs: 'match' }, sdk: { version: '0.4.9', imports: 1, resolved: 1, recordedImports: 1 },
+    previous: { identity: 'device-changed-without-uuid' },
+  });
+  expect(pnpm).toHaveBeenCalledTimes(4);
+  const install = path.join(state, 'install.json');
+  await fs.writeFile(install, JSON.stringify({ installing: true }));
+  await expect(explainSdkStatus(root, 'local')).rejects.toThrow('SDK switch was interrupted');
+  await expect(inspectSdk(root, 'local')).rejects.toThrow('SDK switch was interrupted');
+  expect(pnpm).toHaveBeenCalledTimes(4);
+  await fs.unlink(install);
+  // Resolution describes what is on disk, even when the original lock did not change.
+  await fs.writeFile(path.join(installed, 'package.json'), JSON.stringify({ name: '@omnitron-dev/example', version: '0.4.10' }));
+  const substituted = await explainSdkStatus(root, 'local');
+  expect(substituted).toMatchObject({
+    admission: 'not-checked', workspace: { lock: 'match', inputs: 'match' },
+    sdk: { imports: 1, resolved: 1, version: '0.4.10' },
+  });
+  await fs.writeFile(lock, 'changed');
+  await fs.writeFile(path.join(root, '.npmrc'), 'private-marker');
+  await fs.unlink(path.join(installed, 'package.json'));
+  const changed = await explainSdkStatus(root, 'local');
+  expect(changed.checkout.clean).toBe(false);
+  expect(changed.workspace).toEqual({ lock: 'changed', inputs: 'changed' });
+  expect(changed.sdk).toMatchObject({ version: null, resolved: 0 });
+  expect(JSON.stringify(changed)).not.toContain('private-marker');
+  pnpm.mockImplementation(() => { throw Error('private-marker ' + root); });
+  const offline = await explainSdkStatus(root, 'local');
+  expect(offline.workspace).toEqual({ lock: 'changed', inputs: 'unavailable' });
+  expect(offline.sdk.imports).toBeNull();
+  expect(JSON.stringify(offline)).not.toContain('private-marker');
+  expect(await fs.readFile(receipt)).toEqual(previous);
+  await expect(sdkTransitionStatus(root, true)).rejects.toThrow('without a recorded volume UUID');
+  await expect(explainSdkStatus(root, 'other')).rejects.toThrow('confirmed registry launch');
+  await expect(sdkCommand(['recover', '--explain'])).rejects.toThrow();
+  await expect(sdkCommand(['status', '--explain'])).rejects.toThrow('--stack');
+  for (const call of Object.values(rpc)) expect(call).not.toHaveBeenCalled();
+});
 
 it('measures the serving SDK independently of a legacy evidence volume without changing ownership', async () => {
   const disk = macVolume(), uuid = disk.uuid;

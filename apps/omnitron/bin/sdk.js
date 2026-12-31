@@ -10,7 +10,7 @@ import { isDeepStrictEqual, parseArgs, promisify } from 'node:util';
 import { parseAllDocuments } from 'yaml';
 import { getWantedPackageManager } from '@pnpm/config.reader';
 import { frameworkPackage } from './pnpmfile-sdk.js';
-import { sdkTransitionStatus, sdkTransitionSettled, sdkAdoptionTransition, supersedeSdkTransition,
+import { sdkTransitionStatus, describeSdkTransition, sdkTransitionSettled, sdkAdoptionTransition, supersedeSdkTransition,
   prepareSdkTransition, readPreparedSdkTransition, checkPreparedSdkTransition, beginSdkTransition, finishSdkTransition, recoverSdkTransition,
   saveSdkBuildCheckpoint, fenceSdkLaunch, acknowledgeSdkLaunch, fenceSdkStop, releaseSdkLaunch,
   reviewedSdkStop, trackSdkFailures, verifySdkInstallation, verifyRuntimeRegistryInstallation } from './sdk-transition.js';
@@ -28,7 +28,7 @@ omnitron sdk recover [--project-dir PATH] [--stack NAME]
 omnitron sdk adopt --stack NAME [--project-dir PATH] (--check | --review DIGEST)
 omnitron sdk reconcile --stack NAME [--project-dir PATH] [--check]
 omnitron sdk reattest --stack NAME --revision SHA [--project-dir PATH] [--check | --review DIGEST]
-omnitron sdk status [--project-dir PATH] [--stack NAME]
+omnitron sdk status [--project-dir PATH] [--stack NAME [--explain]]
 
 init installs the pnpm bridge without resolving registry dependencies.
 dev selects the local SDK and watches its sources. Start again without a path to
@@ -38,6 +38,7 @@ reuse the selection. --no-watch verifies the selected graph and builds it once i
 working-tree start. Obtain the digest with stack start PROJECT STACK --dry-run --infrastructure preserve.
 Applications declaring watch: false are reported separately. Missing required watchers fail.
 status verifies the installed SDK build; --stack also verifies application receipts.
+status --stack NAME --explain compares local registry metadata only. It cannot confirm a launch.
 prepare --check reports whether a one-shot dev selection would reuse, rebuild or rebind the requested SDK.
 Pass its reuseDigest with --reuse-only and --no-watch to require that exact verified installation.
 Inspection never builds, installs dependencies or restarts applications.
@@ -159,14 +160,14 @@ function nodeEnvironment() {
   return { ...process.env, [pathKey]: path.dirname(process.execPath) + path.delimiter + (process.env[pathKey] ?? '') };
 }
 
-function command(program, args, cwd, capture = false, signal) {
+function command(program, args, cwd, capture = false, signal, quiet = false) {
   return new Promise((resolve, reject) => {
     const child = spawn(program, args, {
       cwd,
       env: nodeEnvironment(),
       shell: false,
       signal,
-      stdio: capture ? ['ignore', 'pipe', 'inherit'] : 'inherit',
+      stdio: capture ? ['ignore', 'pipe', quiet ? 'ignore' : 'inherit'] : 'inherit',
     });
     let result = '';
     child.stdout?.setEncoding('utf8').on('data', (chunk) => {
@@ -184,11 +185,11 @@ function command(program, args, cwd, capture = false, signal) {
 }
 
 const inspectionPnpmOptions = ['--config.pmOnFail=ignore', '--config.ignore-pnpmfile=true', '--config.offline=true'];
-async function inspectionPnpm(root, signal, allowAlternate = true) {
+async function inspectionPnpm(root, signal, { allowAlternate = true, quiet = false } = {}) {
   // Even `pnpm list` can bootstrap package-manager metadata. Use pnpm's
   // externally managed mode only after checking the selected executable against
   // the project's pin. Never download a package manager during SDK inspection.
-  const query = program => command(program, [...inspectionPnpmOptions, '--version'], root, true, signal);
+  const query = program => command(program, [...inspectionPnpmOptions, '--version'], root, true, signal, quiet);
   const version = await query('pnpm');
   const { pm, warnings } = getWantedPackageManager(await readJson(path.join(root, 'package.json')));
   if (!warnings.length && (!pm || pm.name === 'pnpm' && pm.version === version)) return { program: 'pnpm', version };
@@ -208,25 +209,26 @@ async function inspectionPnpm(root, signal, allowAlternate = true) {
 }
 async function inspectionPnpmVersion(root, signal) {
   // Recovery and reuse bind the writer's actual pnpm for both workspaces.
-  return (await inspectionPnpm(root, signal, false)).version;
+  return (await inspectionPnpm(root, signal, { allowAlternate: false })).version;
 }
-async function inspectionCommands(root, signal) {
-  const { program } = await inspectionPnpm(root, signal);
-  return (args, capture = true) => command(program, [...inspectionPnpmOptions, ...args], root, capture, signal);
+async function inspectionCommands(root, signal, { quiet = false } = {}) {
+  const { program } = await inspectionPnpm(root, signal, { quiet });
+  return (args, capture = true) => command(program, [...inspectionPnpmOptions, ...args], root, capture, signal, quiet);
 }
 async function readOnlyPnpm(root, args, signal, capture = true) {
   const run = await inspectionCommands(root, signal);
   return run(args, capture);
 }
-async function readPnpmSettings(root, keys, signal) {
+async function readPnpmSettings(root, keys, signal, reader) {
   // Only simultaneous reads of the same workspace share a pin check.
-  const run = await inspectionCommands(root, signal);
+  const run = reader ?? await inspectionCommands(root, signal);
   return Promise.all(keys.map(async key => JSON.parse(await run(['--config.lockfile=false', 'config', 'get', key, '--json']))));
 }
 
-async function inventory(root) {
+async function inventory(root, reader) {
+  const run = reader ?? await inspectionCommands(root);
   const rows = JSON.parse(
-    await readOnlyPnpm(root, ['--config.lockfile=false', '-r', 'list', '--depth', '-1', '--json'])
+    await run(['--config.lockfile=false', '-r', 'list', '--depth', '-1', '--json'])
   );
   const entries = new Map();
   for (const row of rows) {
@@ -246,8 +248,8 @@ function frameworkDependencies(manifest, development = false) {
     !(manifest.peerDependenciesMeta?.[name]?.optional && !manifest.dependencies?.[name] &&
       !manifest.optionalDependencies?.[name] && !(development && manifest.devDependencies?.[name]))).sort();
 }
-async function moduleConfiguration(root) {
-  const settings = await readPnpmSettings(root, ['nodeLinker', 'virtualStoreDir']);
+async function moduleConfiguration(root, reader) {
+  const settings = await readPnpmSettings(root, ['nodeLinker', 'virtualStoreDir'], undefined, reader);
   return { nodeLinker: settings[0] ?? 'isolated', virtualStoreDir: path.resolve(root, settings[1] ?? 'node_modules/.pnpm') };
 }
 async function consumerInputs(root, consumers) {
@@ -258,9 +260,9 @@ async function consumerInputs(root, consumers) {
     await fs.readFile(path.join(root, file), 'utf8').catch(error => { if (error.code === 'ENOENT') return null; throw error; })]);
   return { manifests, settings };
 }
-async function consumerInputDigest(root, consumers) {
+async function consumerInputDigest(root, consumers, reader) {
   // Effective pnpm configuration can change module placement independently of workspace files.
-  const [inputs, installation] = await Promise.all([consumerInputs(root, consumers), moduleConfiguration(root)]);
+  const [inputs, installation] = await Promise.all([consumerInputs(root, consumers), moduleConfiguration(root, reader)]);
   return sha256(JSON.stringify({ ...inputs, installation }));
 }
 async function desiredProfile(root, source, distribution) {
@@ -785,6 +787,14 @@ async function profileStatus(root) {
   return active;
 }
 
+class InterruptedSdkSelection extends Error {}
+
+async function assertSelectedProfile(root, active) {
+  const selected = await optionalJson(path.join(statePath(root), 'install.json'));
+  if (JSON.stringify(selected) !== JSON.stringify(active))
+    throw new InterruptedSdkSelection('An SDK switch was interrupted. Run sdk dev to complete it, or restore the frozen distribution with sdk registry or sdk vendored.');
+}
+
 /** Read real inputs without importing an application, installing, building or
  * creating SDK state. Holds/SQLite files are operational and never change this
  * evidence, so the owner can re-inspect while holding its own migration. */
@@ -1121,10 +1131,14 @@ export async function prepareDevelopmentSdk(projectDirectory, checkout) {
   } finally { process.off('SIGINT', stop); process.off('SIGTERM', stop); }
 }
 
-async function verifyDistributionCheckout(directory, revision) {
+async function cleanDistributionCheckout(directory) {
   const { stdout } = await exec('git', ['--no-replace-objects', '--no-optional-locks', 'status',
     '--porcelain', '--untracked-files=normal', '--ignore-submodules=none'], { cwd: directory });
-  if (stdout || await checkoutRevision(directory) !== revision)
+  return !stdout;
+}
+
+async function verifyDistributionCheckout(directory, revision) {
+  if (!await cleanDistributionCheckout(directory) || await checkoutRevision(directory) !== revision)
     throw Error('Expected clean vendored checkouts including lifecycle scripts at their reviewed revisions');
 }
 
@@ -2322,11 +2336,15 @@ function matchesRegistryAnchor(attempt, anchor, stop) {
     anchor.stop === stop && typeof stop === 'string' && stop.length > 0;
 }
 
-async function registryAnchor(registeredPath, root, attempt, installed, stop) {
-  const revision = installed.projectCommit;
+async function registryTree(root, revision) {
   if (!/^[a-f0-9]{40}$/.test(revision)) throw Error('Registry SDK review requires a Git commit');
   const { stdout } = await exec('git', ['--no-replace-objects', 'rev-parse', '--verify', revision + '^{tree}'], { cwd: root });
-  const anchor = { protocol: 1, registeredPath, root, revision, tree: stdout.trim(), stop,
+  return stdout.trim();
+}
+
+async function registryAnchor(registeredPath, root, attempt, installed, stop) {
+  const revision = installed.projectCommit;
+  const anchor = { protocol: 1, registeredPath, root, revision, tree: await registryTree(root, revision), stop,
     transition: attempt.transition, review: attempt.review, attemptSha256: sha256(JSON.stringify(attempt)),
     lock: attempt.distribution.lock, inputs: attempt.distribution.inputs, release: installed.release?.sha256,
     framework: installed.frameworkCommit, imports: installed.verifiedImports };
@@ -2959,19 +2977,77 @@ export async function inspectSdk(projectDirectory = process.cwd(), stack) {
   return inspectSdkBindings(projectDirectory, stack);
 }
 
+// A metadata observation, deliberately separate from inspectSdk. Never infer a
+// serving owner's acceptance, a rollback, or a new launch from these readings.
+export async function explainSdkStatus(projectDirectory, stack) {
+  if (typeof stack !== 'string' || !stack || stack.trim() !== stack || stack.includes('/'))
+    throw Error('Use sdk status --stack NAME --explain');
+  let root, previous, expected;
+  try {
+    root = await fs.realpath(projectDirectory);
+    await assertSourceAvailable(root);
+    const { attempt, scope } = await startAttempt(root, stack);
+    const active = await profileStatus(root);
+    if (attempt?.mode !== 'registry' || attempt.state !== 'confirmed' || active)
+      throw Error('No confirmed registry launch');
+    await assertSelectedProfile(root, active);
+    const receipt = await describeSdkTransition(root);
+    assertDistributionReceipt(root, receipt.transition, attempt, acknowledgedLaunch(root, stack, scope, attempt));
+    previous = receipt.previous;
+    expected = attempt.distribution;
+    if (typeof expected.revision !== 'string' || !/^[a-f0-9]{40}$/.test(expected.revision) ||
+        !Number.isSafeInteger(expected.imports) || expected.imports < 1)
+      throw Error('Incomplete registry baseline');
+  } catch (error) {
+    if (error instanceof InterruptedSdkSelection) throw error;
+    throw Error('Cannot read a confirmed registry launch for this stack. Check the workspace, SDK transition and launch receipt.');
+  }
+
+  const head = await checkoutRevision(root).catch(() => null);
+  const revision = typeof head === 'string' && /^[a-f0-9]{40}$/.test(head) ? head : null;
+  const readTree = commit => registryTree(root, commit).then(tree => /^[a-f0-9]{40}$/.test(tree) ? tree : null, () => null);
+  const tree = revision && await readTree(revision);
+  const checkout = { revision, tree, recordedRevision: expected.revision,
+    recordedTree: revision === expected.revision ? tree : await readTree(expected.revision),
+    clean: await cleanDistributionCheckout(root).catch(() => null) };
+  const lock = await distributionLock(root).then(text => lockIdentity(text) === expected.lock ? 'match' : 'changed',
+    () => 'unavailable');
+  const workspace = { lock, inputs: 'unavailable' };
+  const sdk = { version: null, imports: null, resolved: null, recordedImports: expected.imports };
+  // Share one pinned, offline pnpm reader only within this diagnostic.
+  const reader = await inspectionCommands(root, undefined, { quiet: true }).catch(() => null);
+  const consumers = reader && await inventory(root, reader).catch(() => null);
+  if (consumers) {
+    workspace.inputs = await consumerInputDigest(root, consumers, reader).then(
+      digest => digest === expected.inputs ? 'match' : 'changed', () => 'unavailable');
+    const manifests = new Map(), versions = new Set();
+    sdk.imports = sdk.resolved = 0;
+    for (const { directory, manifest } of consumers.values()) for (const name of frameworkDependencies(manifest, true)) {
+      sdk.imports++;
+      if (!/^@omnitron-dev\/[a-z0-9][a-z0-9._-]*$/i.test(name)) continue;
+      const location = await installedWorkspacePackage(root, directory, name).catch(() => null);
+      if (!location) continue;
+      if (!manifests.has(location)) manifests.set(location, await readJson(path.join(location, 'package.json')).catch(() => null));
+      const pkg = manifests.get(location);
+      if (pkg?.name !== name || typeof pkg.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(pkg.version)) continue;
+      versions.add(pkg.version);
+      sdk.resolved++;
+    }
+    if (versions.size === 1 && sdk.resolved === sdk.imports) sdk.version = versions.values().next().value;
+  }
+  return { kind: 'sdk-diagnostic', admission: 'not-checked', checkout, workspace, sdk, previous };
+}
+
 async function inspectSdkBindings(projectDirectory, stack, options) {
   const root = await fs.realpath(projectDirectory);
   await assertSourceAvailable(root);
-  const dir = statePath(root);
   const transition = await sdkTransitionStatus(root);
   if (transition && !sdkTransitionSettled(transition.phase))
     throw Error(`SDK transition ${transition.id} is ${transition.phase}; readiness is unconfirmed. Run sdk recover.`);
   const active = await profileStatus(root);
   if (active) await assertSourceAvailable(active.source);
   const distribution = await distributionLock(root);
-  const selected = await optionalJson(path.join(dir, 'install.json'));
-  if (JSON.stringify(selected) !== JSON.stringify(active))
-    throw Error('An SDK switch was interrupted. Run sdk dev to complete it, or restore the frozen distribution with sdk registry or sdk vendored.');
+  await assertSelectedProfile(root, active);
   if (!active) {
     if (stack) {
       const record = await startAttempt(root, stack);
@@ -3309,6 +3385,7 @@ export async function sdkCommand(argv) {
       'reuse-only': { type: 'string' },
       'no-watch': { type: 'boolean' },
       json: { type: 'boolean' },
+      explain: { type: 'boolean' },
       check: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
@@ -3316,6 +3393,12 @@ export async function sdkCommand(argv) {
   const [action, sourceArg] = positionals;
   if (values.help || !action) {
     console.log(help);
+    return;
+  }
+  if (values.explain) {
+    if (action !== 'status' || positionals.length !== 1 ||
+        Object.keys(values).some(key => !['project-dir', 'stack', 'explain', 'json'].includes(key))) throw Error(help);
+    console.log(JSON.stringify(await explainSdkStatus(values['project-dir'] ?? process.cwd(), values.stack), null, 2));
     return;
   }
   if (action === 'reattest') {

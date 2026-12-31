@@ -1659,6 +1659,29 @@ Changing an SDK selection retains the affected dependency directories, generated
 
 `sdk status` reports whether the installed SDK build is current and whether the consumer's package manifests or effective pnpm settings have changed. In JSON, `consumerProfileChanged` is `true` for a changed profile and `null` for an older selection that never recorded its inputs. A project can need a rebind while its installed build and distribution lock are both current.
 
+To diagnose a confirmed registry launch locally, run
+`omnitron --json sdk status --project-dir /path/to/project --stack dev --explain`.
+Compare `checkout.revision` and `tree` with `recordedRevision` and `recordedTree` from
+the original launch. A later accepted controller update may legitimately differ.
+`workspace.lock` covers the lockfile bytes. `workspace.inputs` compares manifests,
+workspace settings and effective pnpm layout. `sdk.imports` counts declarations
+and `sdk.recordedImports` is the original count. `sdk.resolved` counts imports
+whose installed manifest has the requested name and a numeric `x.y.z` version.
+`sdk.version` reports that observed version when every import resolves to the
+same version. A lockfile match alone cannot establish that those versions
+agree with the lockfile or the reviewed release. Missing observations show as
+`null` or `unavailable`.
+
+Both status modes reject an interrupted SDK switch when the installation
+record differs from the active selection, including a missing active selection.
+
+`previous.identity` compares only the previous checkout directory. A value of
+`device-changed-without-uuid` means the inode matches but the device changed
+and the original record has no volume UUID. Keep the original record intact.
+This read-only report always says `admission: "not-checked"`. It skips owner,
+archive and full installation checks and cannot authorize a start or recovery.
+Use ordinary `sdk status --stack dev` to verify the serving launch.
+
 For a confirmed registry installation, a reviewed local update can attest a new clean consumer
 revision on the same SDK after a separate retained stop and working-tree start. Check the
 stack's `registrySdk` in the prepared plan. Its `registeredPath` may point to a linked checkout.

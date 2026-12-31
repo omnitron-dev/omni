@@ -90,6 +90,14 @@ export function prepareDevelopmentSdk(projectDirectory: string, checkout?: strin
   projectRevision: string | { unborn: string } | null; sourceRevision: string | { unborn: string } | null;
 }>;
 export function inspectSdk(projectDirectory?: string, stack?: string): Promise<DevelopmentSdkStatus>;
+export function explainSdkStatus(projectDirectory: string, stack: string): Promise<{
+  kind: 'sdk-diagnostic';
+  admission: 'not-checked';
+  checkout: { revision: string | null; recordedRevision: string; tree: string | null; recordedTree: string | null; clean: boolean | null };
+  workspace: Record<'lock' | 'inputs', 'match' | 'changed' | 'unavailable'>;
+  sdk: { version: string | null; imports: number | null; resolved: number | null; recordedImports: number };
+  previous: { identity: 'match' | 'changed' | 'device-changed-without-uuid' | 'unavailable' };
+}>;
 export interface DevelopmentSdkLaunchStatus {
   stack: string;
   stop: string | null;

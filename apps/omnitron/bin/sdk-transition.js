@@ -180,12 +180,19 @@ async function space(directory, bytes) {
   if (available.bavail * available.bsize < bytes + 64 * 1024 ** 2)
     throw Error('Insufficient free space for SDK transition in ' + directory);
 }
+async function rootIdentity(root, identify) {
+  await physical(root.path);
+  const current = await identify(root.path, root.identity);
+  if (same(current, root.identity)) return 'match';
+  if (root.identity?.device && current.device !== root.identity.device && current.inode === root.identity.inode)
+    return 'device-changed-without-uuid';
+  return 'changed';
+}
 async function verifyRoots(proof, identify = directoryIdentities()) {
   for (const root of proof.roots) {
-    await physical(root.path);
-    const current = await identify(root.path, root.identity);
-    if (same(current, root.identity)) continue;
-    if (root.identity?.device && current.device !== root.identity.device && current.inode === root.identity.inode)
+    const state = await rootIdentity(root, identify);
+    if (state === 'match') continue;
+    if (state === 'device-changed-without-uuid')
       throw Error('SDK workspace device changed without a recorded volume UUID. The old receipt cannot identify the volume: ' + root.path);
     throw Error('SDK workspace directory was replaced: ' + root.path);
   }
@@ -242,6 +249,19 @@ export async function sdkTransitionStatus(root, verify = false, includeDigest = 
   const selected = await load(root);
   if (selected && verify) await verifyGuards(selected.proof);
   if (selected?.journal.phase === 'superseded') await sdkAdoptionTransition(root);
+  return transitionSummary(selected, includeDigest);
+}
+
+// Inspect the previous root independently. Never project a new APFS identity
+// onto the old receipt, or imply that its retained files have been verified.
+export async function describeSdkTransition(root) {
+  const selected = await load(root);
+  if (selected?.journal.phase !== 'committed') throw Error('No committed SDK transition');
+  const identity = await rootIdentity(selected.proof.roots[1], directoryIdentities()).catch(() => 'unavailable');
+  return { transition: transitionSummary(selected), previous: { identity } };
+}
+
+function transitionSummary(selected, includeDigest = false) {
   return selected && { id: selected.journal.id, phase: selected.journal.phase, source: selected.proof.source,
     ...(includeDigest && { receiptSha256: hash(selected.raw) }),
     ...(selected.journal.launch && { launch: selected.journal.launch, review: selected.proof.preparation?.intent }),

@@ -12,7 +12,9 @@ import { createDaemonClient, LONG_REQUEST_TIMEOUT, isRequestTimeout } from '../d
 import { MAX_STARTUP_MS } from '../infrastructure/container-lifecycle.js';
 import { gatewayLuaModule } from '../infrastructure/gateway-lua-pair.js';
 import { FIRST_WRITE_PHYSICAL_TIMEOUT_MS, isLostRpcAcknowledgement, type IProjectRpcService, type IOmnitronNodesService } from '../shared/dto/services.js';
-import { isCheckoutGatewayRequest, matchesCheckoutGatewayReport, stackStartRefusals, type DeploymentRecoveryInput, type ReleaseAdmission } from '../shared/dto/project.js';
+import { isApplicationChange, isCheckoutGatewayRequest, matchesCheckoutGatewayReport, stackStartRefusals,
+  type ApplicationChange, type DeploymentRecoveryInput, type ReleaseAdmission } from '../shared/dto/project.js';
+import { isDeepStrictEqual } from 'node:util';
 import { Errors } from '@omnitron-dev/titan/errors';
 import { emitJson, emitError, emitStep, emitSuccess, emitInfo, isJsonMode } from './output.js';
 import { shellEscape } from '../shared/shell-escape.js';
@@ -534,9 +536,20 @@ export async function stackPlanRecoveryCommand(project: string, stack: string, r
 }
 
 interface RecoveryFlags {
+  addApplication?: string;
+  returnExpansion?: string;
   recoveryRelease?: string;
   recoveryRun?: string;
   recoveryProbe?: string;
+}
+
+function applicationSelection(options?: RecoveryFlags & { infrastructure?: string }): ApplicationChange | undefined {
+  if (options?.addApplication === undefined && options?.returnExpansion === undefined) return undefined;
+  const value = options.addApplication !== undefined ? { add: options.addApplication } : { returnOf: options.returnExpansion };
+  if (!isApplicationChange(value) || (options.addApplication !== undefined && options.returnExpansion !== undefined) ||
+      options.infrastructure !== 'preserve')
+    throw Error('Use --infrastructure preserve and exactly one of --add-application or --return-expansion');
+  return value;
 }
 
 export function recoverySelection(options?: RecoveryFlags): DeploymentRecoveryInput | undefined {
@@ -567,6 +580,7 @@ export async function stackReleaseAdmissionCommand(project: string, stack: strin
   const client = createDaemonClient(undefined, options.verifyRun ? FIRST_WRITE_PHYSICAL_TIMEOUT_MS : LONG_REQUEST_TIMEOUT);
   try {
     const recovery = recoverySelection(options);
+    const applicationChange = applicationSelection(options);
     const preserve = options.infrastructure === 'preserve';
     if (options.infrastructure !== undefined && (!preserve || recovery || prepare || options.prepared !== undefined ||
         options.firstWrite || options.verifyRun !== undefined || [options.source, options.releaseRoot, options.manifest, options.declarations, options.nodeId].some(value => value !== undefined)))
@@ -621,12 +635,13 @@ export async function stackReleaseAdmissionCommand(project: string, stack: strin
       return;
     }
     const report = await service.checkRelease({ project, stack, release, prepare, ...(recovery && { recovery }),
+      ...(applicationChange && { applicationChange }),
       ...(preserve && { infrastructure: 'preserve' as const }) });
-    if (report.ok && preserve) requireApplicationReview(report, project, stack, release);
+    if (report.ok && preserve) requireApplicationReview(report, project, stack, release, applicationChange);
     const confirmed = reviewedDeploymentRecovery(report, recovery);
     const accepted = report.ok || (prepare && report.state === 'requires-stop');
     if (!accepted) process.exitCode = 1;
-    const action = report.ok && report.deployment ? releaseDeploymentCommand(project, stack, release, report.deployment.digest, confirmed, preserve)
+    const action = report.ok && report.deployment ? releaseDeploymentCommand(project, stack, release, report.deployment.digest, confirmed, preserve, applicationChange)
       : report.declarations === 'refresh-required' ? declarationRefreshCommand(project, stack, release) : undefined;
     if (!emitJson({ project, stack, release, ...(prepare && { prepared: accepted }), ...report, ...(action && { action }) })) {
       if (accepted) emitSuccess(report.because);
@@ -672,8 +687,11 @@ export async function stackPrepareRehearsalCommand(project: string, stack: strin
   } finally { await client.disconnect(); }
 }
 
-function requireApplicationReview(report: ReleaseAdmission, project: string, stack: string, release: string, expected?: string) {
+function requireApplicationReview(report: ReleaseAdmission, project: string, stack: string, release: string,
+  change?: ApplicationChange, expected?: string) {
   const plan = report.deployment, proof = plan?.preservation;
+  if (!isDeepStrictEqual(change, plan?.applicationPlan?.change))
+    throw Error('The controller did not confirm the requested application change');
   if (!report.ok || !plan || plan.project !== project || plan.stack !== stack || plan.release !== release ||
       (expected && plan.digest !== expected) || plan.postWriteRecovery || proof?.mode !== 'applications-only' ||
       proof.continuity !== 'interrupted' || proof.forward === proof.rollback || plan.stop?.containers?.length !== 0 ||
@@ -683,8 +701,10 @@ function requireApplicationReview(report: ReleaseAdmission, project: string, sta
     throw Error('No matching application-only replacement review. Inspect check-release --infrastructure preserve before starting.');
 }
 
-function releaseDeploymentCommand(project: string, stack: string, release: string, digest: string, recovery?: DeploymentRecoveryInput, preserve = false): string {
+function releaseDeploymentCommand(project: string, stack: string, release: string, digest: string, recovery?: DeploymentRecoveryInput,
+  preserve = false, change?: ApplicationChange): string {
   return 'omnitron stack start ' + [project, stack].map(shellEscape).join(' ') + ' --release ' + shellEscape(release) + ' --deployment-review ' + shellEscape(digest) +
+    (change ? 'add' in change ? ' --add-application ' + shellEscape(change.add) : ' --return-expansion ' + shellEscape(change.returnOf) : '') +
     (recovery ? ' --recovery-release ' + shellEscape(recovery.release) + ' --recovery-run ' + shellEscape(recovery.runId) +
       ' --recovery-probe ' + shellEscape(recovery.probeCommit) : '') + (preserve ? ' --infrastructure preserve' : '') + ' --wait-healthy 120';
 }
@@ -713,11 +733,16 @@ export async function stackRehearseMigrationsCommand(project: string, stack: str
 }
 
 export function printReplacementSummary(projectName: string, stackName: string,
-  { nodeId, release, stop, rollback }: import('../shared/dto/project.js').RemoteReleaseDeployment) {
+  { nodeId, release, stop, rollback, applicationPlan }: import('../shared/dto/project.js').RemoteReleaseDeployment) {
   emitInfo(`${projectName}/${stackName} · ${nodeId} · ${release}`);
   const count = (n: number, unit: string) => `${n} ${unit}${n === 1 ? '' : 's'}`;
   emitInfo(`Stop · ${count(stop.applications.length, 'application')} · ${count(stop.containers.length, 'container')}`);
   if (stop.applications.length) emitInfo('Applications · ' + stop.applications.join(', '));
+  if (applicationPlan) {
+    emitInfo('Current · ' + applicationPlan.current.join(', '));
+    emitInfo('Next · ' + applicationPlan.next.join(', '));
+    emitInfo('Rollback · ' + applicationPlan.rollback.join(', '));
+  }
   if (stop.containers.length) emitInfo('Containers · ' + stop.containers.join(', '));
   if (stop.retainedContainers?.length) emitInfo('Applications will be interrupted. Retained containers · ' + stop.retainedContainers.join(', '));
   emitInfo(`Return release · ${rollback.release}`);
@@ -736,6 +761,8 @@ export async function stackStartCommand(
   try {
     const svc = await client.service<IProjectRpcService>('OmnitronProject');
     const recovery = recoverySelection(opts);
+    const applicationChange = applicationSelection(opts);
+    if (applicationChange && !opts?.deploymentReview) throw Error('Use the application change with its exact --deployment-review');
     if (recovery && (!opts?.release || (!opts.dryRun && !opts.deploymentReview) || opts.prepared !== undefined ||
       opts.review !== undefined || opts.workingTree || opts.allowDirty || opts.reinstall || opts.infrastructure !== undefined))
       throw Error('Use recovery options with --release and either --dry-run or --deployment-review');
@@ -744,8 +771,9 @@ export async function stackStartCommand(
       throw Error('Use --deployment-review only with the exact --release from check-release');
     const applicationReview = opts?.infrastructure === 'preserve' && !!opts.deploymentReview;
     if (applicationReview) {
-      const plan = await svc.checkRelease({ project: projectName, stack: stackName, release: opts.release!, infrastructure: 'preserve' });
-      requireApplicationReview(plan, projectName, stackName, opts.release!, opts.deploymentReview);
+      const plan = await svc.checkRelease({ project: projectName, stack: stackName, release: opts.release!, infrastructure: 'preserve',
+        ...(applicationChange && { applicationChange }) });
+      requireApplicationReview(plan, projectName, stackName, opts.release!, applicationChange, opts.deploymentReview);
     }
     let admitted: ReleaseAdmission | undefined;
     if (opts?.dryRun && opts.release && !opts.infrastructure && !opts.prepared && !opts.workingTree && !opts.allowDirty && !opts.reinstall && !opts.review) {
@@ -811,6 +839,7 @@ export async function stackStartCommand(
 
     const start = () => opts?.deploymentReview
       ? svc.deployReviewedRelease({ project: projectName, stack: stackName, release: opts.release!, review: opts.deploymentReview, ...(recovery && { recovery }),
+        ...(applicationChange && { applicationChange }),
         ...(applicationReview && { infrastructure: 'preserve' as const }) })
       : svc.startStack({
       project: projectName,

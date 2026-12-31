@@ -107,6 +107,11 @@ export function validateMigrationOwners(requests: readonly MigrationRequest[], e
   }
 }
 
+/** Legacy scripts can be node-local. Configured owners always gate shared readers. */
+export function migrationOwners(requests: readonly MigrationRequest[], sharedDatabases = false): Set<string> {
+  return new Set(requests.filter(request => sharedDatabases || request.mode === 'config').map(request => request.app));
+}
+
 /** Existing deployments activate one node at a time. An explicit shared-database
  * owner must therefore have one placement, visited before its consumers. Multiple
  * owning nodes need a global migration barrier; refuse rather than choosing a replica. */
@@ -115,9 +120,9 @@ export function orderMigrationPlacements<T extends { apps: readonly IEcosystemAp
 ): T[] {
   const owners = new Set<number>();
   // For a shared pool even a legacy script must have one unambiguous owner.
-  for (const request of requests.filter(candidate => sharedDatabases || candidate.mode === 'config')) {
-    const matches = placements.flatMap((placement, index) => placement.apps.some(app => app.name === request.app) ? [index] : []);
-    if (matches.length !== 1) throw Error(`Migration owner ${request.app} requires exactly one node placement; configure an unambiguous owner before deployment`);
+  for (const owner of migrationOwners(requests, sharedDatabases)) {
+    const matches = placements.flatMap((placement, index) => placement.apps.some(app => app.name === owner) ? [index] : []);
+    if (matches.length !== 1) throw Error(`Migration owner ${owner} requires exactly one node placement; configure an unambiguous owner before deployment`);
     owners.add(matches[0]!);
   }
   if (owners.size > 1) throw Error('Migration owners on different nodes require a global migration barrier; place the explicit owners on one node before deployment');

@@ -9,24 +9,55 @@ import { migrationExecutionTimeout, type LocalMigrationTarget } from './migratio
 import { prepareMigrationConfiguration } from '../migration/configuration.js';
 import { closureLibraryDirectories, withClosureLibraryPath } from '../release/closure-library-path.js';
 import { assertReleaseLoaderEnvironment } from '../release/target-runtime.js';
+import { assertReleaseLedger } from '../project/release-ledger.js';
+
+// A remote config can exit successfully before up(), or return a failed
+// batch. Confirm its own sealed definitions against the resulting history on
+// the same session. Only emit the per-invocation receipt after close succeeds.
+function applyAndConfirm(): string {
+  return `
+const verify=${assertReleaseLedger.toString()};
+const connection=await prepared.connect();
+if(typeof connection?.close!=='function')throw Error('Migration connection must provide close()');
+let applied;
+try {
+  await connection.db.connection().execute(async db=>{
+    const session={...prepared,connect:async()=>({db,close:async()=>{}})};
+    applied=await api.executeMigrationOperation(session,{action:'up'});
+    if(applied.operation!=='up'||applied.result?.dryRun!==false||!Array.isArray(applied.result.failed)||applied.result.failed.length)
+      throw Error('The migration engine did not confirm a complete update');
+    const history=await api.executeMigrationOperation(session,{action:'verify'});
+    verify({executed:definitions,pending:[]},{...history,definitions},'after');
+  });
+} finally {await connection.close()}
+console.log(JSON.stringify(applied));`;
+}
 
 /** The same config adapter on local and remote nodes. The program is resolved from
  * the admitted application's own dependency closure; it uses the public operation
  * API, preserving that config's history, lock and connection ownership. */
-export function migrationProcessArguments(target: { script: string; mode?: 'script' | 'config' }, validate = false): string[] {
+export function migrationProcessArguments(target: { script: string; mode?: 'script' | 'config' }, validate = false, confirmation?: string): string[] {
   if (target.mode !== 'config') return [target.script];
+  const action = validate ? "console.log(JSON.stringify({name:prepared.name??null,validated:true}));"
+    : confirmation ? applyAndConfirm() : "const result=await api.executeMigrationOperation(prepared,{action:'up'});console.log(JSON.stringify(result));";
   return ['--input-type=module', '-e', `import {createRequire} from 'node:module';
 import {pathToFileURL} from 'node:url';
 const file=process.argv[1],url=pathToFileURL(file);
 const api=await import(pathToFileURL(createRequire(url).resolve('@omnitron-dev/omnitron/migration')).href);
 const {default:config}=await import(url.href);
 const prepared=await (${prepareMigrationConfiguration.toString()})(config);
-${validate ? "console.log(JSON.stringify({name:prepared.name??null,validated:true}));" : "const result=await api.executeMigrationOperation(prepared,{action:'up'});console.log(JSON.stringify(result));"}`, target.script];
+${confirmation ? `const definitions=prepared.migrations.map(({name,checksum})=>({name,checksum}));
+if(!definitions.length||definitions.length>2048||new Set(definitions.map(d=>d.name)).size!==definitions.length||
+  definitions.some(d=>typeof d.name!=='string'||!d.name||typeof d.checksum!=='string'||!d.checksum.trim()))
+  throw Error('Remote migration requires a verifiable history with named checksums');` : ''}
+${action}
+${confirmation ? `console.log(${JSON.stringify(confirmation)});` : ''}`, target.script];
 }
 
 /** SSH carries credentials on stdin; the remote process receives them only as its environment.
  * The deployment execution fence owns the timeout and process group. Do not retry this command. */
 export function prepareRemoteMigration(target: { cwd: string; script: string; node?: string; mode?: 'script' | 'config'; validate?: boolean; verifiedRoot?: string }, env: Record<string, string>) {
+  const confirmation = target.mode === 'config' ? (target.validate ? 'validated ' : 'verified ') + randomUUID() : undefined;
   const source = `import {spawn} from 'node:child_process';
     const closureLibraryDirectories=${closureLibraryDirectories.toString()};
     let size=0;const chunks=[];
@@ -36,12 +67,12 @@ export function prepareRemoteMigration(target: { cwd: string; script: string; no
     ${target.verifiedRoot ? `const assertReleaseLoaderEnvironment=${assertReleaseLoaderEnvironment.toString()};assertReleaseLoaderEnvironment(env);assertReleaseLoaderEnvironment(process.env);` : ''}
     const libs=process.platform==='linux'?closureLibraryDirectories(${JSON.stringify(target.verifiedRoot ? { verifiedRoot: target.verifiedRoot } : [target.cwd, target.script])}):[];
     const ld=libs.length?[...new Set([...libs,...(env.LD_LIBRARY_PATH||'').split(':'),...(process.env.LD_LIBRARY_PATH||'').split(':')].filter(Boolean))].join(':'):undefined;
-    const child=spawn(process.execPath,${JSON.stringify(migrationProcessArguments(target, target.validate))},{
+    const child=spawn(process.execPath,${JSON.stringify(migrationProcessArguments(target, target.validate, confirmation))},{
       cwd:${JSON.stringify(target.cwd)},env:{...process.env,...env,...(ld?{LD_LIBRARY_PATH:ld}:{})},stdio:['ignore','inherit','inherit']});
     child.once('error',()=>{console.error('Migration process could not start');process.exitCode=1});
     child.once('close',(code,signal)=>{process.exitCode=code??1;if(signal)console.error('Migration process terminated by '+signal)});`;
   const runtime = target.node ? `env -u NODE_OPTIONS -u NODE_PATH ${shellEscape(target.node)}` : 'node';
-  return { command: `${runtime} --input-type=module -e ${shellEscape(source)}`, stdin: JSON.stringify(env) };
+  return { command: `${runtime} --input-type=module -e ${shellEscape(source)}`, stdin: JSON.stringify(env), confirmation };
 }
 
 /** One execution only: a disconnected DB may have committed already. Readiness can retry before this call.

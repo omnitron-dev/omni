@@ -837,6 +837,8 @@ stack
   .description('Read the deployment admission decision for a local or remote stack')
   .option('--infrastructure <mode>', 'preserve: review an application restart on the same owner and retained containers')
   .option('--prepared <digest>', 'Recheck an exact prepared replacement source')
+  .option('--add-application <name>', 'Review one independent addition with --infrastructure preserve')
+  .option('--return-expansion <digest>', 'Review the exact inverse of a preserved application expansion')
   .option('--recovery-release <id>', 'Review a return release qualified for writes on the migrated schema')
   .option('--recovery-run <uuid>', 'Native qualification run for the recovery release')
   .option('--recovery-probe <commit>', 'Full Git commit of the qualified application recovery probe')
@@ -897,6 +899,8 @@ stack
   .option('--recovery-run <uuid>', 'Native qualification run for the recovery release')
   .option('--recovery-probe <commit>', 'Full Git commit of the qualified application recovery probe')
   .option('--deployment-review <digest>', 'Replace a release on the selected recipient using the complete deployment review')
+  .option('--add-application <name>', 'Confirm the named addition in the preserved deployment review')
+  .option('--return-expansion <digest>', 'Confirm return from this expansion under a separate deployment review')
   .option('--wait-healthy <seconds>', 'Confirm stable health after a reviewed deployment (1–3600 seconds)')
   .option('--review <digest>', 'Start in preserve mode only if launch and infrastructure still match this review')
   // For an operator who doubts a node's record of what an app runs: every
@@ -913,6 +917,8 @@ stack
       ...(typeof options.recoveryProbe === 'string' && { recoveryProbe: options.recoveryProbe }),
       ...(typeof options.recoveryRun === 'string' && { recoveryRun: options.recoveryRun }),
       ...(typeof options.deploymentReview === 'string' ? { deploymentReview: options.deploymentReview } : {}),
+      ...(typeof options.addApplication === 'string' && { addApplication: options.addApplication }),
+      ...(typeof options.returnExpansion === 'string' && { returnExpansion: options.returnExpansion }),
       ...(typeof options.waitHealthy === 'string' ? { waitHealthy: options.waitHealthy } : {}),
       ...(typeof options.infrastructure === 'string' ? { infrastructure: options.infrastructure as 'preserve' | 'reconcile' } : {}),
       ...(options.dryRun === true ? { dryRun: true } : {}),

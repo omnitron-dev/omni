@@ -2,7 +2,11 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { ReleaseManifest } from '../release/manifest.js';
 import { importedMigrationDifferences, changedReleasedMigrations, releaseMigrationSources } from '../release/migrations.js';
-import { checkRecoveryProof, recoveryInventory, RecoveryProofFailure, verifyRecoveryInputs, type HistoryComparison } from './recovery-inventory.js';
+import { checkRecoveryProof, recoveryInventory, RecoveryProofFailure, verifyExpansionInventory, verifyRecoveryInputs, type HistoryComparison } from './recovery-inventory.js';
+import type { IEcosystemConfig, IStackConfig } from '../config/types.js';
+import type { ApplicationChange, ApplicationPlan } from '../shared/dto/project.js';
+import { resolveStackApps } from '../release/stack-installation.js';
+import { resolveNodePlacements } from './stack-placement.js';
 import { RecoveryInputDifference } from './recovery-consumer-source.js';
 import { verifyRecoveryRepository } from '../release/source.js';
 import type { IStackInfo, ReleaseMigrationHistory, RemoteDeploymentPhase, RemoteReleaseDeployment, SelectedRelease, StackLaunchConfirmation } from '../shared/dto/project.js';
@@ -24,6 +28,61 @@ export interface RemoteDeploymentOperation {
 export class InstallationIncomplete extends Error {}
 
 type ReleaseSource = { manifest: ReleaseManifest; root: string };
+
+type PreparedSource = {
+  admitted: { manifest: ReleaseManifest; files: readonly { app: string }[] };
+  opened: { stackConfig: IStackConfig; config: IEcosystemConfig; sourceRoot: string };
+};
+
+export function deploymentApplications(source: PreparedSource) {
+  return resolveStackApps(source.opened.stackConfig, source.opened.config).map(app => app.name).sort();
+}
+
+/** Deleting an arbitrary role is never a deployment option. Only the exact
+ * inverse of the selected expansion on its original recipient is reviewable. */
+export function planApplicationChange(change: ApplicationChange, current: string[], next: string[],
+  original?: RemoteDeploymentOperation): ApplicationPlan {
+  const addition = original?.review.applicationPlan;
+  if ('returnOf' in change && (!addition || !('add' in addition.change) || original?.review.digest !== change.returnOf ||
+      !isDeepStrictEqual(addition.next, current) || !isDeepStrictEqual(addition.current, next) ||
+      !isDeepStrictEqual(addition.rollback, next)))
+    throw Error('A return requires the original expansion and its exact application inventory');
+  const application = 'add' in change ? change.add : addition!.application;
+  const [small, large] = 'add' in change ? [current, next] : [next, current];
+  if (!small.length || new Set(large).size !== large.length || !isDeepStrictEqual([...small, application].sort(), large))
+    throw Error('Only one explicitly named application may be added or returned');
+  return { change, application, current, next, rollback: [...current] };
+}
+
+/** Repeat on the immutable sources at the stopped selection boundary. A
+ * migration comparison over the union alone cannot prove a new role safe. */
+export async function verifyApplicationPlan(before: PreparedSource, after: PreparedSource, plan: ApplicationPlan, registeredRoot: string) {
+  const { application, current, next, rollback } = plan;
+  if (!isDeepStrictEqual(current, rollback)) throw Error('The rollback must restore the incumbent applications');
+  const source = ({ admitted, opened }: PreparedSource, names: string[]) => {
+    const stack = opened.stackConfig;
+    const placements = resolveNodePlacements(stack, resolveStackApps(stack, opened.config));
+    const entries = placements[0]?.apps;
+    if (stack.type !== 'remote' || placements.length !== 1 || !entries ||
+        !isDeepStrictEqual(entries.map(app => app.name).sort(), names) ||
+        !isDeepStrictEqual(admitted.files.map(file => file.app).sort(), names) ||
+        (Array.isArray(stack.apps) && !isDeepStrictEqual([...stack.apps].sort(), names)))
+      throw Error('Expansion requires one recipient and the exact reviewed application set');
+    const remaining = entries.filter(app => app.name !== application)
+      .map(({ releaseFrom, ...entry }) => ({ ...entry, releaseFrom: releaseFrom?.app }));
+    const { appEnv, ...common } = stack.settings ?? {};
+    const env = Object.fromEntries(Object.entries(appEnv ?? {}).filter(([name]) => name !== application));
+    return { manifest: admitted.manifest, root: opened.sourceRoot, remaining, env, common,
+      added: entries.find(app => app.name === application) };
+  };
+  const a = source(before, current), b = source(after, next);
+  const [small, large] = 'add' in plan.change ? [a, b] : [b, a];
+  if (small.added || !large.added || large.added.dependsOn?.length || !isDeepStrictEqual(a.remaining, b.remaining) ||
+      !isDeepStrictEqual(a.common, b.common) || !isDeepStrictEqual(a.env, b.env))
+    throw Error('Expansion requires an independent new role and unchanged incumbent declarations');
+  const [original, expanded] = 'add' in plan.change ? [current, next] : [next, current];
+  await verifyExpansionInventory(small, large, original, expanded, application, registeredRoot);
+}
 
 /** Use the same Git inputs as the builder. A present but incomplete inventory cannot authorize a return. */
 async function migrations(source: ReleaseSource) {
@@ -80,6 +139,10 @@ function compareWorkspaceHistory(before: Record<string, string>, after: Record<s
 }
 
 export async function verifyDeploymentMigrations(previous: ReleaseSource, next: ReleaseSource, apps: string[]): Promise<void> {
+  const selected = (source: ReleaseSource) => source.manifest.artifacts.map(item => item.app).filter(app => apps.includes(app)).sort();
+  if (!isDeepStrictEqual(selected(previous), selected(next)))
+    throw new DeploymentMigrationRefusal('provenance-unavailable', ['application membership'],
+      'Application membership changes require an explicit preserved expansion or its reviewed return');
   const [before, after] = await Promise.all([migrations(previous), migrations(next)]);
   const imports = importedMigrationDifferences(previous.manifest, next.manifest, apps);
   const returns = importedMigrationDifferences(next.manifest, previous.manifest, apps);

@@ -97,7 +97,7 @@ import { withNodeLeases, type LeaseCandidate, type LeaseRunner } from './node-de
 import { hostOperationBarrierCommand, type HostOperationAllowance } from './host-operation-barrier.js';
 import { migrationOutput } from './migration-output.js';
 import { prepareRemoteMigration } from './migration-process.js';
-import { migrationDatabaseEnvironment, migrationExecutionTimeout, validateMigrationDestinations, validateMigrationOwners, orderMigrationPlacements, type MigrationRequest } from './migration-target.js';
+import { migrationDatabaseEnvironment, migrationExecutionTimeout, migrationOwners, validateMigrationDestinations, validateMigrationOwners, orderMigrationPlacements, type MigrationRequest } from './migration-target.js';
 import { nodeStackActivationIssue, nodeStackActivationCommand, NodeRegistrationUnconfirmed, prepareNodeConfigPublication, restoreNodeConfigCommand } from './node-registration.js';
 import { LONG_REQUEST_TIMEOUT } from '../shared/dto/services.js';
 
@@ -363,6 +363,8 @@ export interface DeployResult {
   directory?: string;
   /** Verified executable, used by pre-activation migrations for frozen releases. */
   migrationNode?: string;
+  /** Every explicit migration program for this owner confirmed its sealed history. */
+  migrationsVerified?: true;
   /** Actual installed bytes, independent of the writable receipt on the node. */
   treeSha256?: string;
 }
@@ -999,6 +1001,7 @@ export class RemoteDeployer {
         !options.apps?.length || migrations.length || options.gatewayNeedsHostTcp || !artifacts.length || artifacts.some(a => !a.release)))
       throw Error('A preserved deployment requires immutable applications, one owner and no infrastructure changes');
     validateMigrationOwners(migrations, options?.apps ?? []);
+    const pendingOwners = migrationOwners(migrations);
     targets = orderMigrationPlacements(migrations, targets.map(target => ({ target,
       apps: (options?.apps ?? []).filter(app => !target.apps || target.apps.includes(app.name)),
     }))).map(placement => placement.target);
@@ -1087,10 +1090,15 @@ export class RemoteDeployer {
           .filter(r => r.status === 'success')
           .map((r) => ({ app: r.app, version: r.version, ...(artifacts.find(a => a.app === r.app)?.launch ? { launch: artifacts.find(a => a.app === r.app)!.launch } : {}), ...(r.migrationNode ? { migrationNode: r.migrationNode } : {}), ...(r.directory ? { directory: r.directory } : {}) }));
         const expected = tasks.filter(task => task.target === target).length;
-        if (landed.length !== expected) {
+        // The explicit owners are co-located and ordered first. A failed
+        // transfer or missing migration result must also fence later readers.
+        const missingOwner = [...pendingOwners].some(app => !landed.some(entry => entry.app === app));
+        if (landed.length !== expected || missingOwner) {
           for (const result of batch) {
             if (result.status !== 'success') continue;
-            result.status = 'failed'; result.error = 'Another artifact failed installation; existing node configuration and processes were retained';
+            result.status = 'failed';
+            result.error = missingOwner ? 'Shared migration owner unconfirmed; candidate applications were not activated'
+              : 'Another artifact failed installation; existing node configuration and processes were retained';
             this.emitProgress(nodeKey, result.app, 'failed', 75, result.error);
           }
           if (batch.length === expected && batch.every(result => result.status === 'failed')) {
@@ -1240,6 +1248,11 @@ export class RemoteDeployer {
             { node: result.node, app: entry.app, version: entry.version, detail: result.error },
             'Artifact installed, but the app is not running on the node',
           );
+        }
+        // A lost registration acknowledgement also stops a shared wave.
+        if (pendingOwners.size && batch.every(result => result.status === 'success')) {
+          for (const result of batch) if (pendingOwners.has(result.app)) result.migrationsVerified = true;
+          pendingOwners.clear();
         }
       }
     }
@@ -1391,7 +1404,9 @@ export class RemoteDeployer {
           const preflight = prepareRemoteMigration({ cwd: directory, script, mode: 'config', validate: true,
             ...(artifact?.release ? { verifiedRoot: directory } : {}),
             ...(entry.migrationNode ? { node: entry.migrationNode } : {}) }, env);
-          await this.sshExec(target, preflight.command, 60_000, preflight.stdin);
+          const checked = await this.sshExec(target, preflight.command, 60_000, preflight.stdin);
+          if (!preflight.confirmation || migrationOutput(checked).at(-1) !== preflight.confirmation)
+            throw Error('The migration owner did not confirm the configuration');
         }
         planned.push({ request, directory, script, ...(entry.migrationNode ? { node: entry.migrationNode } : {}),
           ...(artifact?.release ? { verifiedRoot: directory } : {}),
@@ -1417,7 +1432,10 @@ export class RemoteDeployer {
         const timeout = migrationExecutionTimeout(request.migrationTimeoutMs);
         submitted = true;
         const said = await this.sshExec(target, migration.command, timeout, migration.stdin);
-        for (const line of migrationOutput(said).map(redactDiagnosticText))
+        const lines = migrationOutput(said);
+        if (request.mode === 'config' && (!migration.confirmation || lines.pop() !== migration.confirmation))
+          throw Error('The migration owner did not confirm the resulting schema history');
+        for (const line of lines.map(redactDiagnosticText))
           this.logger.info({ node: target.host, app: request.app, database: request.database, line }, 'Migration said');
         this.logger.info({ node: target.host, app: request.app, database: request.database }, 'Database migrations applied on the node');
       } catch (error) {

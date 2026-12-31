@@ -6,7 +6,8 @@ import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import type { ReleaseManifest } from '../../src/release/manifest.js';
 import { releaseMigrationSources } from '../../src/release/migrations.js';
-import { verifyDeploymentMigrations, verifyPostWriteRecoveryMigrations } from '../../src/project/remote-release-deployment.js';
+import { planApplicationChange, verifyApplicationPlan, verifyDeploymentMigrations, verifyPostWriteRecoveryMigrations,
+  type RemoteDeploymentOperation } from '../../src/project/remote-release-deployment.js';
 
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'omni-recovery-source-')));
 afterAll(() => fs.rmSync(temp, { recursive: true, force: true }));
@@ -14,7 +15,7 @@ const name = '@omnitron-dev/omnitron';
 const apply = (root: string, ...args: string[]) => execFileSync('git', ['-C', root, '-c', 'user.name=Test',
   '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgSign=false', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 
-async function release(version: string, additions: string[], edit?: (files: Record<string, string>) => void) {
+async function release(version: string, additions: string[], edit?: (files: Record<string, string>) => void, names = ['main']) {
   const root = fs.mkdtempSync(path.join(temp, 'release-'));
   const file = 'vendor/core-' + version + '.tgz', locator = 'file:' + file, bytes = 'archive ' + version;
   const integrity = 'sha512-' + createHash('sha512').update(bytes).digest('base64');
@@ -35,6 +36,7 @@ async function release(version: string, additions: string[], edit?: (files: Reco
       snapshots: { [name + '@' + locator]: {}, 'other@1': {} } }),
   };
   for (const add of additions) files['apps/main/migrations/' + add + '.sql'] = 'SELECT ' + add;
+  for (const app of names.slice(1)) files['apps/' + app + '/package.json'] = JSON.stringify({ name: app });
   edit?.(files);
   for (const [p, contents] of Object.entries(files)) {
     fs.mkdirSync(path.dirname(path.join(root, p)), { recursive: true });
@@ -42,18 +44,89 @@ async function release(version: string, additions: string[], edit?: (files: Reco
   }
   apply(root, 'init', '-q'); apply(root, 'add', '.'); apply(root, 'commit', '-qm', 'release');
   const head = apply(root, 'rev-parse', 'HEAD');
-  const inventory = await releaseMigrationSources(root, head, ['apps/main'], [{ directory: 'apps/main', mode: 'script',
+  const inventory = await releaseMigrationSources(root, head, names.map(app => 'apps/' + app), [{ directory: 'apps/main', mode: 'script',
     source: 'migration.ts', release: 'dist/migration.js', releaseSha256: 'f'.repeat(64) }]);
   const manifest: ReleaseManifest = {
     id: 'release-' + head, project: { repo: 'project', commit: head }, omni: { repo: 'sdk', commit, reproduced: {
       tree: commit, packages: [{ name, version, file, integrity }] } },
-    artifacts: [{ app: 'main', version: '1.0.0', bytes: 10, sha256: '1'.repeat(64), packageSource: inventory.packages.get('apps/main')! }],
+    artifacts: names.map((app, i) => ({ app, version: '1.0.0', bytes: 10, sha256: String(i + 1).repeat(64), packageSource: inventory.packages.get('apps/' + app)! })),
     migrations: inventory.migrations, builtWith: { omnitron: '1.0.0', packages: [] }, builtBy: 'builder', builtAt: new Date(0).toISOString(), gates: [],
   };
   return { root, manifest };
 }
 
 const additions = ['219', '220'];
+describe('preserved application expansion', () => {
+  const current = ['api', 'jobs', 'main', 'web'], next = [...current, 'worker'];
+  const change = { add: 'worker' }, review = 'a'.repeat(64);
+  const plan = planApplicationChange(change, current, next);
+  const parent = { review: { digest: review, applicationPlan: plan } } as RemoteDeploymentOperation;
+  const source = async (names: string[], additions: string[] = []) => {
+    const { manifest, root } = await release('1.0.0', additions, undefined, ['main', ...names.filter(n => n !== 'main')]);
+    return { admitted: { manifest, files: [...manifest.artifacts] }, opened: {
+      sourceRoot: root, config: { apps: names.map(name => ({ name })) },
+      stackConfig: { type: 'remote' as const, apps: [...names], nodes: [{ host: 'receiver', role: 'app' as const }] },
+    } };
+  };
+  it('proves 4 → 5 and its original 5 → 4 inverse without broadening the migration paths', async () => {
+    const [a, b] = await Promise.all([source(current), source(next)]);
+    expect(plan).toEqual({ change, application: 'worker', current, next, rollback: current });
+    const back = planApplicationChange({ returnOf: review }, next, current, parent);
+    expect(back).toMatchObject({ current: next, next: current, rollback: next });
+    await verifyApplicationPlan(a, b, plan, a.opened.sourceRoot);
+    await verifyApplicationPlan(b, a, back, a.opened.sourceRoot);
+    const first = { root: a.opened.sourceRoot, manifest: a.admitted.manifest };
+    const second = { root: b.opened.sourceRoot, manifest: b.admitted.manifest };
+    await expect(verifyDeploymentMigrations(first, second, next)).rejects.toThrow('membership');
+    await expect(verifyPostWriteRecoveryMigrations(first, second, first, next)).rejects.toThrow('provenance');
+  });
+  it('refuses a wrong parent, unrelated removal, substitution, duplicate or incomplete inverse', () => {
+    expect(() => planApplicationChange({ returnOf: 'b'.repeat(64) }, next, current, parent)).toThrow('original');
+    expect(() => planApplicationChange({ returnOf: review }, next, next.slice(1), parent)).toThrow('original');
+    for (const list of [current, next.slice(1), [...next, 'other'], [...next, 'worker']])
+      expect(() => planApplicationChange(change, current, list)).toThrow('one explicitly named');
+  });
+  it('requires an explicit plan at placement and rechecks both the receiver and the stopped source', async () => {
+    const { ProjectService } = await import('../../src/services/project.service.js');
+    const [a, b] = await Promise.all([source(current), source(next)]);
+    const scope = { project: 'sample', stack: 'prod' }, runtime = { project: 'sample', stack: 'deployed' };
+    const placement = { activated: true, selected: { manifestSha256: '1'.repeat(64) } };
+    const controller = Object.assign(Object.create(ProjectService.prototype), {
+      registeredRemoteScope: () => ({ registration: { path: a.opened.sourceRoot } }),
+      selectedReturnSource: () => a,
+      callStackTarget: () => ({ protocol: 1, origin: scope, runtime, mode: 'reconcile' }),
+    });
+    const intent = { current: { placement }, candidate: b };
+    await expect(controller.verifyPlacementHistory(scope, intent, a)).rejects.toThrow('membership');
+    await expect(controller.checkReceiverStart(scope, placement, runtime, false, true)).rejects.toThrow();
+    controller.callStackTarget = () => ({ protocol: 1, origin: scope, runtime, mode: 'preserve', saved: null,
+      current: null, refreshDeclarations: false, managedMembership: 1 });
+    await controller.checkReceiverStart(scope, placement, runtime, true, true);
+    await controller.verifyPlacementHistory(scope, intent, a, undefined, plan);
+    b.opened.stackConfig.apps.pop();
+    await expect(controller.verifyPlacementHistory(scope, intent, undefined, undefined, plan)).rejects.toThrow('exact reviewed');
+  });
+  it('rejects changes to old binaries, hidden migrations, dependencies, placements and incomplete history', async () => {
+    const a = await source(current), b = await source(next);
+    const verify = (candidate: typeof b) => verifyApplicationPlan(a, candidate, plan, a.opened.sourceRoot);
+    await expect(verify(await source(next, ['219']))).rejects.toThrow('migration');
+    const tampered = structuredClone(b);
+    Object.assign(tampered.admitted.manifest.artifacts[0]!, { sha256: 'd'.repeat(64) });
+    await expect(verify(tampered)).rejects.toThrow('retained application');
+    const dependent = structuredClone(b);
+    Object.assign(dependent.opened.config.apps.at(-1)!, { dependsOn: ['main'] });
+    await expect(verify(dependent)).rejects.toThrow('independent');
+    const changed = structuredClone(b);
+    Object.assign(changed.opened.config.apps[0]!, { env: { MODE: 'new' } });
+    await expect(verify(changed)).rejects.toThrow('unchanged incumbent');
+    const missing = structuredClone(b);
+    missing.admitted.files.pop();
+    await expect(verify(missing)).rejects.toThrow('exact reviewed');
+    const incomplete = structuredClone(b);
+    Object.assign(incomplete.admitted.manifest, { migrations: undefined });
+    await expect(verify(incomplete)).rejects.toThrow('Incomplete release inventory');
+  });
+});
 const [incumbent, candidate, recovery] = await Promise.all([release('1.0.0', []), release('2.0.0', additions), release('1.0.0', additions)]);
 const verify = (back: typeof recovery, apps = ['main']) => verifyPostWriteRecoveryMigrations(incumbent, candidate, back, apps);
 describe('separately qualified post-write recovery migration sources', () => {

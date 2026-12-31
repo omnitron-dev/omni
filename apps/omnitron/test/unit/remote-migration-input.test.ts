@@ -38,6 +38,49 @@ it('reports a failed migration without retrying it', async () => {
   expect(await readFile(join(cwd, 'attempts'), 'utf8')).toBe('once\n');
 });
 
+it.each(['failed', 'pending', 'checksum', 'close'] as const)(
+  'withholds the remote acknowledgement after one write on %s', async failure => {
+    const cwd = await mkdtemp(join(tmpdir(), 'migration-receipt-')); cleanup.push(cwd);
+    const sdk = join(cwd, 'node_modules/@omnitron-dev/omnitron');
+    const script = join(cwd, 'schema.mjs');
+    await mkdir(sdk, { recursive: true });
+    await writeFile(join(sdk, 'package.json'), JSON.stringify({ exports: { './migration': './migration.mjs' } }));
+    await writeFile(script, `import fs from 'node:fs';
+      export default {
+        migrations: [{ name: 'one', checksum: 'v1' }],
+        async connect() {
+          fs.appendFileSync('calls', 'connect ');
+          return {
+            db: { connection() { return { execute: work => work('pinned') } } },
+            async close() {
+              fs.appendFileSync('calls', 'close');
+              if (process.env.FAILURE === 'close') throw Error('close refused');
+            }
+          };
+        }
+      };`);
+    await writeFile(join(sdk, 'migration.mjs'), `import fs from 'node:fs';
+      export async function executeMigrationOperation(config, { action: operation }) {
+        const borrowed = await config.connect();
+        if (borrowed.db !== 'pinned') throw Error('session changed');
+        fs.appendFileSync('calls', operation + ' ');
+        await borrowed.close();
+        const failure = process.env.FAILURE;
+        if (operation === 'up')
+          return { operation, result: { dryRun: false, failed: failure === 'failed' ? ['one'] : [] } };
+        return { operation, integrity: 'verified', report: {
+          executed: [{ name: 'one', checksum: failure === 'checksum' ? 'stale' : 'v1' }],
+          pending: failure === 'pending' ? ['two'] : [], drift: [], unknownChecksums: [], missingFiles: []
+        } };
+      }`);
+    const request = prepareRemoteMigration({ cwd, script, node: process.execPath, mode: 'config' }, { FAILURE: failure });
+    const result = spawnSync('/bin/sh', ['-c', request.command], { input: request.stdin, encoding: 'utf8', timeout: 5000 });
+    expect(result.status).toBe(1);
+    expect(result.stdout).not.toContain(request.confirmation);
+    expect(await readFile(join(cwd, 'calls'), 'utf8')).toBe(
+      failure === 'failed' ? 'connect up close' : 'connect up verify close');
+  });
+
 it.each(['declared', 'inherited'])('refuses %s loader overrides before the verified remote migration starts', async mode => {
   const cwd = await realpath(await mkdtemp(join(tmpdir(), 'omni-migration-loader-'))); cleanup.push(cwd);
   const script = join(cwd, 'migrate.mjs');

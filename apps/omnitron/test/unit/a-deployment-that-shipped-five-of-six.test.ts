@@ -189,6 +189,49 @@ describe('deployment admission between remote steps', () => {
     return { start: () => svc.startRemoteStack('sample', 'test', stack, {}), deploy, svc, stack };
   }
 
+  it.each(['lease', 'provision', 'infrastructure', 'receipt', 'confirmed', 'independent'])(
+    'guards a shared migration before other recipients without a capacity policy (%s)', async step => {
+      const address = await import('../../src/services/master-address.js');
+      const resolve = vi.spyOn(address, 'resolveMasterHost').mockResolvedValue({ host: '192.0.2.1', source: 'advertiseHost' });
+      try {
+        const { svc, deploy, stack } = twoNodes();
+        const [reader, owner] = stack.nodes;
+        const config = { ...stack, capacity: undefined, nodes: [
+          { ...reader, apps: APPS.slice(1) }, { ...owner, apps: ['main'] },
+        ] };
+        if (step !== 'independent') svc.collectDeclaredServices.mockResolvedValue({
+          sql: { _preset: 'postgres', _presetConfig: { databases: { sample: { migrate: {
+            app: 'main', config: 'schema.ts', releaseConfig: 'schema.js',
+          } } } } },
+        });
+        svc.holdForDeployment = vi.fn(async () => null);
+        svc.provisionNodeInfrastructure = vi.fn(async () => ({ ready: step !== 'infrastructure', detail: 'not ready' }));
+        svc.resolveNodeAppEnv = async () => ({});
+        svc.deployer.leaseRunner = (target: { host: string }) => async (command: string) => {
+          if (step === 'lease' && target.host === owner!.host) throw Error('unavailable');
+          return grantingLease(command);
+        };
+        if (step === 'provision' || step === 'independent') svc.deployer.provisionSlaveNode.mockResolvedValueOnce(false);
+        deploy.mockImplementation(async ([target], files) => files.map(file => ({
+          app: file.app, node: target!.host + ':9700', version: '1', duration: 0, status: 'success',
+          ...(step === 'confirmed' && file.app === 'main' && { migrationsVerified: true as const }),
+        })));
+        const run = svc.startRemoteStack('sample', 'test', config, {});
+        if (step === 'confirmed') {
+          await expect(run).resolves.toMatchObject({ reached: 2 });
+          expect(deploy.mock.calls.map(([targets]) => targets[0]!.host)).toEqual([owner!.host, reader!.host]);
+          expect(deploy.mock.calls.map(call => call[3]?.migrations?.length)).toEqual([1, 0]);
+        } else if (step === 'independent') {
+          await expect(run).resolves.toMatchObject({ reached: 1, skipped: [reader!.host + ':9700'] });
+          expect(deploy).toHaveBeenCalledOnce();
+        } else {
+          await expect(run).rejects.toThrow(/migration owner|provisioning unconfirmed|not ready/i);
+          expect(deploy).toHaveBeenCalledTimes(step === 'receipt' ? 1 : 0);
+          expect(svc.deployer.provisionSlaveNode).toHaveBeenCalledTimes(step === 'lease' ? 0 : 1);
+        }
+      } finally { resolve.mockRestore(); }
+    });
+
   describe('maintenance release during rollout', () => {
     const id = 'sample-202609241258-00000000';
     const artifacts = built(APPS).map(file => ({

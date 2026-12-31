@@ -174,10 +174,19 @@ it('executes a compiled config through the same remote adapter without exposing 
   const file = await nativeConfig(f, 'portal');
   const compiled = path.join(f.cwd, 'portal.mjs');
   await fs.writeFile(compiled, (await fs.readFile(file, 'utf8')).replace('process.env.TEST_DATABASE!', 'process.env.TEST_DATABASE'));
-  const request = prepareRemoteMigration({ cwd: f.cwd, script: compiled, node: process.execPath, mode: 'config' }, { TEST_DATABASE: path.join(f.root, 'remote.sqlite'), DATABASE_URL: 'synthetic-secret' });
+  const target = { cwd: f.cwd, script: compiled, node: process.execPath, mode: 'config' as const };
+  const env = { TEST_DATABASE: path.join(f.root, 'remote.sqlite'), DATABASE_URL: 'synthetic-secret' };
+  const check = prepareRemoteMigration({ ...target, validate: true }, env);
+  const validation = execFileSync('/bin/sh', ['-c', check.command], { encoding: 'utf8', input: check.stdin, timeout: 10000 });
+  expect(validation.trimEnd().split('\n').at(-1)).toEqual(check.confirmation);
+  await expect(fs.stat(env.TEST_DATABASE)).rejects.toMatchObject({ code: 'ENOENT' });
+  const request = prepareRemoteMigration(target, env);
+  expect(request.confirmation).not.toBe(check.confirmation);
   expect(request.command).not.toContain('synthetic-secret');
   const output = execFileSync('/bin/sh', ['-c', request.command], { encoding: 'utf8', input: request.stdin, timeout: 10000 });
-  expect(JSON.parse(output.trim())).toMatchObject({ name: 'portal', operation: 'up' });
+  const lines = output.trimEnd().split('\n');
+  expect(lines.pop()).toEqual(request.confirmation);
+  expect(JSON.parse(lines.join('\n'))).toMatchObject({ name: 'portal', operation: 'up' });
   const db = new Database(path.join(f.root, 'remote.sqlite'));
   try { expect(db.prepare('select count(*) as n from portal_history').get()).toEqual({ n: 1 }); }
   finally { db.close(); }

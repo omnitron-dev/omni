@@ -1608,6 +1608,20 @@ omnitron stack check-release acme prod <release-id> --infrastructure preserve
 
 The review names the applications that will stop and the containers that will stay up. **Application traffic is interrupted.** The returned command binds the deployment digest and `--infrastructure preserve` to the same release. It requires identical ownership, container inventory, configuration and host service invocations in both directions. Missing service receipts and migrations block this path. The receiver verifies the installed application configuration before starting it. After a lost reply, use the same review to reconcile the recorded operation. A changed generation requires a new review.
 
+To add one independent application to a confirmed release on one recipient, first prepare both immutable sources. Keep the existing application artifacts, declarations, SDK, gateway and migration history unchanged. The new application must have its own package, no startup dependencies and no migration program. Use a receiver that supports reconciliation of a fully stopped managed stack.
+
+```sh
+omnitron stack check-release acme prod "$next" --infrastructure preserve --add-application worker
+```
+
+Check the **current**, **next** and **rollback** lists, then run the returned `stack start` command with its exact `--deployment-review` digest and `--add-application worker`. Save the digest as `expansion_review`. Returning to the original release requires a fresh review.
+
+```sh
+omnitron stack check-release acme prod "$original" --infrastructure preserve --return-expansion "$expansion_review"
+```
+
+Use the new deployment digest for that return. The receiver checks that the entire old application group has stopped, including worker pools, before retiring the extra registration. Unknown ownership, changes to retained applications, extra processes and changed migration history block the transition. Neither direction runs migrations or provisions infrastructure. Verify the application's own external effects separately before approving a return.
+
 For a changed portal on a direct selector, prepare the incoming build through Files with `xec update stack-auto <policy> --until prepare --stage-direct-gateway`. The controller and recipient must support staged static builds and paired selection. Preparation leaves the serving link alone. Admission verifies the current generation and both immutable public trees. The selected deployment switches the link under the host lease and gateway lock before application start. A second observation with the new tree must reproduce the planned native digest. An old request cannot switch the gateway again after a return. An altered directory, an unverified legacy asset overlay or an unsupported receiver blocks admission before the stop. Provide versioned assets for open tabs separately as described in [Static assets](STATIC-ASSETS.md).
 
 For a change to one existing Lua module, include `--stage-gateway-lua` in the first direct gateway preparation. The [retained gateway workflow](HOST-UPGRADES.md) binds both versions to the live container, verifies the mounted bytes and tracks the OpenResty worker change. A confirmed refusal before reload can return to the unchanged gateway on the same stop.

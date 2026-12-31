@@ -230,6 +230,29 @@ export async function historicalProducerScope(source: Source, apps: string[], re
 
 export type RecoveryInventory = Awaited<ReturnType<typeof recoveryInventory>>;
 
+/** Only the incumbent itself may be the return image. Read both complete workspaces,
+ * including any imported producer, before comparing their common applications. */
+export async function verifyExpansionInventory(smaller: Source, larger: Source, original: string[], expanded: string[],
+  added: string, registeredRoot: string) {
+  const before = await recoveryInventory(smaller, original, registeredRoot);
+  const after = await recoveryInventory(larger, expanded, registeredRoot);
+  const producers = new Map(after.shape.producers);
+  const extra = producers.get(added);
+  if (!extra || before.shape.producers.has(added) || !producers.delete(added) || extra.programs.length ||
+      !isDeepStrictEqual(before.shape, { ...after.shape, producers }) ||
+      !isDeepStrictEqual(before.migrations, after.migrations) ||
+      !isDeepStrictEqual(smaller.manifest.builtWith.target, larger.manifest.builtWith.target) ||
+      !isDeepStrictEqual(smaller.manifest.omni, larger.manifest.omni) ||
+      smaller.manifest.project.repo !== larger.manifest.project.repo)
+    throw new RecoveryProofFailure('application-binding', Error('Expansion requires one independent application and unchanged SDK and migration history'));
+  for (const artifact of smaller.manifest.artifacts) {
+    const next = larger.manifest.artifacts.find(item => item.app === artifact.app);
+    // A fresh producer pin is allowed only for the exact same artifact and package.
+    if (!next || !isDeepStrictEqual({ ...artifact, origin: artifact.origin?.app }, { ...next, origin: next.origin?.app }))
+      throw new RecoveryProofFailure('application-binding', Error('Expansion changes a retained application: ' + artifact.app));
+  }
+}
+
 /** Check one direct issuance. A standalone audit has no other target to
  * compare to, but still requires a complete target and sealed closures. */
 export async function verifyDirectIssue(inventory: RecoveryInventory, registeredRoot: string,

@@ -332,11 +332,12 @@ export interface PlacementProvisionIntent {
 
 /** The registered origin and its actual allocation can have different stack names. */
 export interface NodeStartPolicyRequest {
+  checkManagedMembership?: true;
   origin: RuntimeStackScope;
   runtime: RuntimeStackScope;
 }
 
-export type NodeStartPolicy = NodeStartPolicyRequest & { protocol: 1 } & (
+export type NodeStartPolicy = NodeStartPolicyRequest & { protocol: 1; managedMembership?: 1 } & (
   | { mode: 'reconcile' }
   | { mode: 'preserve'; saved: string | null; current: string | null; refreshDeclarations: boolean }
 );
@@ -645,7 +646,25 @@ export interface RecoveryReleaseStores {
 
 export type ReleaseTransition = 'preserve' | 'seamless';
 
+export type ApplicationChange = { add: string } | { returnOf: string };
+export interface ApplicationPlan {
+  change: ApplicationChange;
+  application: string;
+  current: string[];
+  next: string[];
+  rollback: string[];
+}
+
+export function isApplicationChange(input: unknown): input is ApplicationChange {
+  if (!input || typeof input !== 'object' || Object.keys(input).length !== 1) return false;
+  const value = input as Record<string, unknown>;
+  return Object.hasOwn(value, 'add')
+    ? typeof value['add'] === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(value['add'])
+    : Object.hasOwn(value, 'returnOf') && typeof value['returnOf'] === 'string' && /^[a-f0-9]{64}$/.test(value['returnOf']);
+}
+
 export interface CheckReleaseRequest extends RuntimeStackScope {
+  applicationChange?: ApplicationChange;
   release: string;
   infrastructure?: ReleaseTransition;
   prepare?: boolean;
@@ -659,6 +678,7 @@ export interface DeploymentDispatch {
 }
 
 export interface ReviewedReleaseRequest extends RuntimeStackScope {
+  applicationChange?: ApplicationChange;
   release: string;
   infrastructure?: ReleaseTransition;
   review: string;
@@ -709,6 +729,7 @@ export interface ReleaseOverlap extends Omit<ReleasePreservation, 'mode' | 'cont
 }
 
 export interface RemoteReleaseDeployment extends RuntimeStackScope {
+  applicationPlan?: ApplicationPlan;
   preservation?: ReleasePreservation | ReleaseOverlap;
   digest: string;
   nodeId: string;

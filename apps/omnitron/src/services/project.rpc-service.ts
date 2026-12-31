@@ -18,7 +18,7 @@ import { publicStackName, type ConfigurationImport } from '../project/configurat
 import { Service, Public } from '@omnitron-dev/titan/decorators';
 import { Errors } from '@omnitron-dev/titan/errors';
 import { VIEWER_ROLES, OPERATOR_ROLES, ADMIN_ROLES } from '../shared/roles.js';
-import { isCheckoutGatewayRequest, isDeploymentRecoveryInput, matchesCheckoutGatewayReport } from '../shared/dto/project.js';
+import { isApplicationChange, isCheckoutGatewayRequest, isDeploymentRecoveryInput, matchesCheckoutGatewayReport } from '../shared/dto/project.js';
 import { gatewayLuaModule } from '../infrastructure/gateway-lua-pair.js';
 import { isReleaseId } from '../shared/release-reading.js';
 import { validateReleaseLedgers } from '../project/release-ledger.js';
@@ -54,6 +54,9 @@ function deploymentOptions(data: CheckReleaseRequest | ReviewedReleaseRequest):
 }
 
 function checkPreservation(data: CheckReleaseRequest | ReviewedReleaseRequest) {
+  if (data.applicationChange !== undefined && (!isApplicationChange(data.applicationChange) ||
+      data.infrastructure !== 'preserve' || 'dispatch' in data))
+    throw Errors.badRequest('Review a named application expansion or an exact return with preserved infrastructure');
   if (data.infrastructure === undefined) return;
   if ((data.infrastructure !== 'preserve' && data.infrastructure !== 'seamless') ||
       data.recovery !== undefined || ('prepare' in data && data.prepare !== undefined && data.prepare !== false))
@@ -502,7 +505,8 @@ export class ProjectRpcService {
 
   @Public({ auth: { roles: OPERATOR_ROLES } })
   async startStack(data: { project: string; stack: string } & import('../shared/dto/project.js').StackStartOptions): Promise<IStackInfo> {
-    if (Object.hasOwn(data, 'deploymentReview') || Object.hasOwn(data, 'recovery')) throw Errors.badRequest('Use the administrator-reviewed release deployment');
+    if (Object.hasOwn(data, 'deploymentReview') || Object.hasOwn(data, 'recovery') || Object.hasOwn(data, 'applicationChange'))
+      throw Errors.badRequest('Use the administrator-reviewed release deployment');
     if (Object.hasOwn(data, 'prepared') || Object.hasOwn(data, 'preparedSource'))
       throw Errors.badRequest('A prepared remote source is for inspection; it cannot activate a replacement');
     const logicalName = data.stack;
@@ -669,6 +673,8 @@ export class ProjectRpcService {
     checkPreservation(data);
     checkRecoveryOptions(data, ['prepare']);
     data = await this.projectService.resolveProjectStack(data, { readOnly: data.prepare !== true });
+    if (data.applicationChange) return this.projectService.checkRelease(data.project, data.stack, data.release, false,
+      undefined, data.infrastructure, data.applicationChange);
     return this.projectService.checkRelease(data.project, data.stack, data.release, data.prepare === true,
       ...deploymentOptions(data));
   }
@@ -720,7 +726,10 @@ export class ProjectRpcService {
     const scope = await this.projectService.resolveProjectStack(data);
     const args: [recovery?: ReviewedReleaseRequest['recovery'], infrastructure?: ReviewedReleaseRequest['infrastructure'], observeRefusal?: true] =
       data.observeRefusal ? [data.recovery, undefined, true] : deploymentOptions(data);
-    const info = await this.projectService.deployReviewedRelease(scope.project, scope.stack, data.release, data.review, ...args);
+    const info = data.applicationChange
+      ? await this.projectService.deployReviewedRelease(scope.project, scope.stack, data.release, data.review,
+        undefined, data.infrastructure, undefined, undefined, data.applicationChange)
+      : await this.projectService.deployReviewedRelease(scope.project, scope.stack, data.release, data.review, ...args);
     return { ...publicStack(info), name: data.stack, runtimeScope: { project: scope.project, stack: scope.stack } };
   }
 

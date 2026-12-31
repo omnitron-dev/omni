@@ -10,6 +10,7 @@ import { ExecutionClient } from '../../src/daemon/execution-client.js';
 import { recoveryState } from '../../src/daemon/recovery-state.js';
 import { AppHandle } from '../../src/orchestrator/app-handle.js';
 import { OrchestratorService } from '../../src/orchestrator/orchestrator.service.js';
+import { ProjectService } from '../../src/services/project.service.js';
 import type { StackExecutionPlan } from '../../src/shared/dto/stack-execution.js';
 
 const scope = { project: 'sample', stack: 'local' };
@@ -37,6 +38,33 @@ async function fixture() {
   cleanup.push(async () => { await state.flush(); await db.dispose(); fs.rmSync(directory, { recursive: true, force: true }); });
   return { owner, handles, state, db, plan, request, retired, history };
 }
+
+it('retires only the fifth managed application at the reviewed return and refuses a remaining worker', async () => {
+  const f = await fixture();
+  const project = Object.assign(Object.create(ProjectService.prototype), { orchestrator: f.owner });
+  const target = ['science', 'web', 'api', 'jobs'].map(name => ({ name, releaseRoot: '/installed/' + name, script: 'run.cjs' }));
+  const build = (entry: typeof target[number]) => ({ ...entry, name: 'sample/local/' + entry.name });
+  for (const app of [...target.slice(2), { name: 'worker', releaseRoot: '/worker', script: 'run.cjs' }]) {
+    const handle = new AppHandle(build(app), 'classic');
+    handle.status = 'stopped';
+    f.handles.set(handle.name, handle);
+  }
+  const review = { digest: 'a'.repeat(64), targets: [{ node: 'local', applicationOnly: true }] };
+  const revert = () => project.reconcileManagedReturn('sample', 'local', target, build, review);
+  const worker = f.owner.getHandle('sample/local/worker')!;
+  worker.topologyPools.set('worker', {} as never);
+  await expect(revert()).rejects.toThrow('fully stopped');
+  expect(f.owner.getHandle(worker.name)).toBe(worker);
+  expect(f.retired).not.toHaveBeenCalled();
+  worker.topologyPools.clear();
+  await revert();
+  await revert();
+  expect(f.retired).toHaveBeenCalledExactlyOnceWith(worker.name);
+  expect(f.owner.getHandle(worker.name)).toBeUndefined();
+  expect((await f.owner.inspectStackExecution(scope)).apps.map(a => a.name)).toEqual(target.map(a => build(a).name).sort());
+  expect(f.state.getStackIntent(scope).phase).toBe('stopped');
+  expect(f.handles.get('other/local/science')!.status).toBe('online');
+});
 
 it('reconciles the stopped graph without restarting processes, losing history or changing another stack', async () => {
   const f = await fixture();

@@ -6,6 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { expect, it, vi } from 'vitest';
 import * as sdk from '../../bin/sdk.js';
+import { renewalDigest, renewalMembers, renewalRegistration, type SourceRenewal } from '../../bin/source-renewal.js';
 import { sameRegistryGenerations } from '../../src/daemon/runtime-update.js';
 import type { RuntimeUpdatePlan, RuntimeUpdateReceipt } from '../../src/shared/dto/runtime-update.js';
 
@@ -422,6 +423,58 @@ const { registryStackReview } = sdk as typeof sdk & {
   registryStackReview(input: unknown): { digest: string; plan: { registrySdk: unknown; processes: unknown[] } };
 };
 type Scoped = ReturnType<typeof scopedFixture>;
+
+function twice(f: ReturnType<typeof newReview> | Scoped, historical = false) {
+  const chain: SourceRenewal[] = [];
+  const apps = historical ? f.receipt.plan.stacks[0]!.apps : f.live.apps;
+  const ownerId = historical ? f.receipt.plan.before.ownerId : f.status.execution.owner.id;
+  for (const index of [0, 1]) {
+    const prior = chain.at(-1);
+    const draft: Omit<SourceRenewal, 'digest'> = { ...scope,
+      ownerId, epoch: f.status.execution.epoch, stop: f.live.stopOperation.id,
+      registration: renewalRegistration(root, time(0)), parent: prior?.digest ?? null,
+      previous: prior?.current ?? digest('native'), current: digest(['native', index]),
+      savedStart: prior?.currentStart ?? f.live.infrastructureReview, currentStart: digest(['start', index]),
+      group: digest('group'), members: renewalMembers(apps), attempts: [[handle('api'), 4], [handle('worker'), null]] };
+    chain.push({ ...draft, digest: renewalDigest(draft) });
+  }
+  return { sourceRenewals: chain, infrastructureReview: chain[1]!.currentStart };
+}
+
+it('follows two approved native renewals across the next cold handoff, never a partial or substituted chain', () => {
+  const f = newReview();
+  const live = { ...f.live, ...twice(f) };
+  const registration = { registeredPath: root, directory: root, renewal: renewalRegistration(root, time(0)) };
+  const sample = { ...f, registration, live };
+  expect(acceptsRuntimeLaunch(sample)).toBe(true);
+  for (const reason of ['skipped', 'owner', 'registration', 'stop', 'attempt', 'process']) {
+    const input = structuredClone(sample), first = input.live.sourceRenewals[0]!;
+    if (reason === 'skipped') input.live.sourceRenewals.shift();
+    if (reason === 'owner') first.ownerId = randomUUID();
+    if (reason === 'registration') input.registration.renewal = digest('another');
+    if (reason === 'stop') first.stop = randomUUID();
+    if (reason === 'attempt') first.attempts[0]![1] = 5;
+    if (reason === 'process') input.live.apps[0]!.pid++;
+    expect(acceptsRuntimeLaunch(input)).toBe(false);
+  }
+  const before = f.receipt.plan.stacks[0]!;
+  const historical = twice(f, true);
+  Object.assign(before, historical, { startReview: historical.infrastructureReview });
+  f.receipt.digest = digest(f.receipt.plan);
+  f.status.execution.consoleStartup.review.digest = f.receipt.digest;
+  expect(acceptsRuntimeLaunch({ ...sample, live: { ...f.live, ...historical } })).toBe(true);
+  expect(acceptsRuntimeLaunch(sample)).toBe(false);
+});
+
+it('reopens the same scoped review after Docker restarts before a first handoff', () => {
+  const f = scopedFixture();
+  f.live.infrastructureReview = digest('changed checkout launch');
+  const expected = registryStackReview({ ...f, startReview: f.live.infrastructureReview });
+  const live = { ...f.live, ...twice(f) };
+  expect(registryStackReview({ ...f, live, startReview: live.infrastructureReview })).toEqual(expected);
+  live.sourceRenewals.splice(0, 1);
+  expect(() => registryStackReview({ ...f, live, startReview: live.infrastructureReview })).toThrow();
+});
 
 it('binds a newer working-tree start to the same accepted owner without touching another stack or rewriting evidence', () => {
   const f = scopedFixture(), before = structuredClone(f);

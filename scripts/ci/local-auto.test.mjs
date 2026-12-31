@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { controllerEnvironment } from '../../.xec/controller-cli.js';
+import { renewalDigest, renewalMembers } from '../../apps/omnitron/bin/source-renewal.js';
 import { acceptedDevelopment, automaticReview, inspectDevelopment, synchronizeDevelopment, verifyDevelopment } from '../../.xec/local-auto.js';
 
 const old = 'a'.repeat(40), revision = 'b'.repeat(40);
@@ -71,6 +72,33 @@ const fixture = ({ mixed = false, registry = false } = {}) => {
     } };
   return { previous, input, calls, review, accepted };
 };
+
+test('allows only contiguous Docker renewals by the serving owner and same registrations', () => {
+  const { previous, input } = fixture({ registry: true });
+  const stack = input.plan.stacks[0];
+  stack.registrySdk.stop = sdk.stop;
+  stack.apps[0].pid = 9021;
+  const review = () => automaticReview(acceptedDevelopment(previous), { ...input, digest: digest(input.plan) }, revision);
+  stack.sourceRenewals = [];
+  for (let i = 0; i < 2; i++) {
+    const prior = stack.sourceRenewals.at(-1);
+    const link = { ...stack.runtimeScope, registration: id('a'), stop: sdk.stop, previous: prior?.current ?? id('b'),
+      current: digest(['next', i]), savedStart: stack.startReview, currentStart: digest(['start', i]),
+      ownerId: input.plan.before.ownerId, epoch: 1, group: id('3'), members: renewalMembers(stack.apps),
+      attempts: [['demo/dev/api', 11]], parent: prior?.digest ?? null };
+    stack.sourceRenewals.push({ ...link, digest: renewalDigest(link) });
+    stack.infrastructureReview = stack.startReview = link.currentStart;
+  }
+  assert.equal(review().to, revision);
+  const last = stack.sourceRenewals[1];
+  for (const change of [{ ownerId: 'elsewhere' }, { registration: id('f') }, { previous: id('f') }]) {
+    const broken = { ...last, ...change };
+    stack.sourceRenewals[1] = { ...broken, digest: renewalDigest(broken) };
+    assert.throws(review);
+  }
+  stack.sourceRenewals = [last];
+  assert.throws(review);
+});
 
 test('live inspection works without building or preparing another revision and never infers the source is current', async () => {
   const { review, calls, previous } = fixture();

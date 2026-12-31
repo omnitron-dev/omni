@@ -75,6 +75,7 @@ export interface RuntimeUpdateStack extends StackExecutionScope {
   status: IStackInfo['status'];
   infrastructureMode: 'preserve' | 'reconcile' | null;
   infrastructureReview: string | null;
+  sourceRenewals?: import('../../../bin/source-renewal.js').SourceRenewal[];
   selection: RuntimeUpdateSelection;
   apps: RuntimeUpdateApplication[];
 }

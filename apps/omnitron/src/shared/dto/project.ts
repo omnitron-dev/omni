@@ -808,6 +808,7 @@ export interface IStackInfo {
   infrastructureMode?: 'reconcile' | 'preserve';
   /** Stored preserve authority; a null review cannot authorize an automatic boot. */
   infrastructureReview?: string | null;
+  sourceRenewals?: import('../../../bin/source-renewal.js').SourceRenewal[];
   health?: StackHealthObservation;
   /** Desired release for the next local launch. Runtime evidence is reported separately. */
   selectedRelease?: SelectedRelease;

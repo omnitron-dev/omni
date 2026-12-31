@@ -23,9 +23,10 @@
  */
 
 import fs from 'node:fs';
+import type { SourceRenewal } from '../../bin/source-renewal.js';
 import { assertExited } from '../orchestrator/standby-workers.js';
 import {
-  executionScopeKey, oppositeInstalledStack, validateStackExecutionIntent,
+  executionScopeKey, oppositeInstalledStack, stackExecutionKey, validateStackExecutionIntent,
   type ExecutionScope, type StackExecutionIntent, type StackExecutionPlan, type StackExecutionReceipt, type StackExecutionScope,
 } from '../shared/dto/stack-execution.js';
 import type { AppStatus } from '../config/types.js';
@@ -75,6 +76,14 @@ export class StateStore {
   updateStackIntent(scope: StackExecutionScope, update: (current: StackExecutionIntent) => StackExecutionIntent): StackExecutionIntent {
     if ('application' in scope && scope.application !== undefined) throw Error('Invalid stack intent scope');
     return this.updateExecutionIntent({ project: scope.project, stack: scope.stack }, update);
+  }
+
+  sourceRenewal(scope: StackExecutionScope) {
+    return this.store.kvGetSync<SourceRenewal>('execution:renewal:' + stackExecutionKey(scope), { strict: true });
+  }
+
+  acceptSourceRenewal(scope: StackExecutionScope, update: (current: SourceRenewal | null) => SourceRenewal) {
+    return this.store.kvUpdateSync('execution:renewal:' + stackExecutionKey(scope), update);
   }
 
   getExecutionIntent(scope: ExecutionScope): StackExecutionIntent {

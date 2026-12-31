@@ -28,7 +28,7 @@ export const EXECUTION_MUTATIONS = [
   'startInstalledStandby', 'retireInstalledPredecessor',
   'reconcileStoppedStack', 'stopExecution', 'enableExecution', 'openInstalledStack', 'resumeInstalledApp', 'stopStackExecution', 'enableStackExecution', 'startAll', 'startApp', 'stopApp', 'stopAll', 'redefineApp', 'restartApp', 'startKnownApp',
   'restartAfterChange', 'reloadApp', 'scaleApp', 'setWatchMode', 'suspendSourceWatch', 'resumeSourceWatch', 'setConfig',
-  'configureReadiness', 'drainChildSamples', 'setMetricsEnabled',
+  'inspectSourceGroup', 'commitSourceRenewal', 'configureReadiness', 'drainChildSamples', 'setMetricsEnabled',
 ] as const;
 export type ExecutionMutation = typeof EXECUTION_MUTATIONS[number] | 'setDevMode' | 'restartChild' | 'callService' | 'shutdownOwner';
 export type ExecutionRead = typeof EXECUTION_READS[number] | 'getExposedServices';
@@ -280,6 +280,10 @@ export class ExecutionHostService {
     }
     if (!(EXECUTION_MUTATIONS as readonly string[]).includes(method)) throw new Error('Unsupported execution mutation');
     const fn = this.orchestrator[method as typeof EXECUTION_MUTATIONS[number]] as (...values: unknown[]) => unknown;
+    if (method === 'inspectSourceGroup' || method === 'commitSourceRenewal') {
+      if (args.length !== 1) throw Error('Expected a single source renewal request');
+      args = [args[0], this.fence.status().controller];
+    }
     const result = await fn.apply(this.orchestrator, args);
     if (method === 'startInstalledStandby') {
       // Never serialize the native supervisor, pools or hooks. Bind this

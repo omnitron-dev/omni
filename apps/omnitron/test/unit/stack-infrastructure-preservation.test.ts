@@ -4,6 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProjectService } from '../../src/services/project.service.js';
+import { OrchestratorService } from '../../src/orchestrator/orchestrator.service.js';
+import { AppHandle } from '../../src/orchestrator/app-handle.js';
+import { sourceRenewalBase, type SourceRenewal } from '../../bin/source-renewal.js';
 import { ProjectRpcService } from '../../src/services/project.rpc-service.js';
 import { preservationDigest } from '../../src/infrastructure/existing-containers.js';
 import { localStackInventory } from '../../src/project/local-stack-inventory.js';
@@ -74,8 +77,10 @@ describe('local preservation revalidation', () => {
   const managers: StackInfrastructureManager[] = [];
   afterEach(() => { for (const manager of managers.splice(0)) manager.dispose(); });
 
-  async function restarted(unified = false, retainedStarts = false) {
+  async function restarted(unified = false, retainedStarts = false, watched = false) {
     const f = fixture();
+    if (watched) f.config.apps = Array.from({ length: 7 }, (_, index) => ({
+      name: 'app' + index, script: f.script, watch: index < 6 }));
     const manager = new StackInfrastructureManager(logger);
     managers.push(manager);
     f.service.infraManager = manager;
@@ -107,6 +112,103 @@ describe('local preservation revalidation', () => {
     const starts = vi.spyOn(f.service, 'startStack');
     return { ...f, rpc, owner, state, manager, saved, policy, provisions, preserves, starts };
   }
+
+  async function watchedRestart() {
+    const f = await restarted(false, false, true);
+    let head: SourceRenewal | null = null;
+    const execution = new OrchestratorService(logger, {} as never, {
+      getExecutionIntent: () => ({ phase: 'running', revision: 0 }),
+      sourceRenewal: () => head,
+      acceptSourceRenewal: (_: unknown, commit: (current: SourceRenewal | null) => SourceRenewal) => (head = commit(head)),
+    } as never, process.cwd());
+    execution.devMode = true;
+    const internal = execution as any;
+    const handles = f.config.apps.map((app: any) => {
+      const handle = new AppHandle({ ...app, name: 'sample/dev/' + app.name }, 'classic');
+      handle.status = 'online';
+      handle.pid = process.pid;
+      internal.handles.set(handle.name, handle);
+      return handle;
+    }) as AppHandle[];
+    const registrations = handles.slice(0, 6).map(h => ({ name: h.name, directory: path.dirname(f.script) }));
+    const build = { state: 'stable', attempt: 4, accepted: 4 };
+    internal.fileWatcher = { getWatchedApps: () => registrations, watchStatus: () => build };
+    f.service.orchestrator = execution;
+    const preview = await f.rpc.revalidateStack(scope);
+    const apply = () => f.rpc.revalidateStack({ ...scope, review: preview.digest });
+    return { ...f, build, registrations, handles, apply, preview, execution, head: () => head };
+  }
+
+  it.each(['development', 'registry'])('refuses an owner without source renewal support for %s', async mode => {
+    const f = await restarted();
+    if (mode === 'development') f.service.orchestrator.devMode = true;
+    else {
+      const directory = path.join(path.dirname(f.script), '.omnitron/dev-sdk');
+      fs.mkdirSync(directory, { recursive: true });
+      fs.writeFileSync(path.join(directory, 'transition.json'), '{}');
+    }
+    f.service.orchestrator.getExecutionCapabilities = () => ({ stackControl: 1 });
+    const preview = await f.rpc.revalidateStack(scope);
+    await expect(f.rpc.revalidateStack({ ...scope, review: preview.digest })).rejects.toThrow('sourceWatchRenewal@1');
+    expect(f.policy()).toBe(f.saved.digest);
+    expect(f.owner.captureRecoveryState().preservation?.digest).toBe(preview.previous);
+  });
+
+  it.each(['debounce', 'failed', 'ABA', 'missing', 'owner', 'registration', 'definition'])(
+    'refuses a delayed native renewal after %s without replacing either receipt', async change => {
+      const f = await watchedRestart();
+      const inspect = f.execution.inspectSourceGroup.bind(f.execution);
+      const registration = f.service.registry.get;
+      vi.spyOn(f.execution, 'inspectSourceGroup').mockImplementationOnce(async request => {
+        const snapshot = await inspect(request);
+        if (change === 'registration') {
+          const old = f.service.registry.get();
+          f.service.registry.get = () => ({ ...old, registeredAt: '2026-11-20T00:00:00Z' });
+        } else native.review.mockImplementationOnce(async (...args) => {
+          if (change === 'owner') (f.execution as any).localRenewalOwner = 'new owner';
+          if (change === 'definition') f.handles[0]!.redefine({ ...f.handles[0]!.entry, watch: false });
+          if (change === 'missing') f.registrations.pop();
+          if (change === 'ABA') Object.assign(f.build, { attempt: 5, accepted: 5 });
+          if (change === 'debounce') Object.assign(f.build, { state: 'pending', attempt: 5 });
+          if (change === 'failed') Object.assign(f.build, { state: 'failed', attempt: 5 });
+          return native.review(...args);
+        });
+        return snapshot;
+      });
+      await expect(f.apply()).rejects.toThrow(change === 'definition' ? /watch binding/ : /source|renewal|registration/i);
+      expect(f.head()).toBeNull();
+      if (change === 'registration') {
+        expect(f.service.infrastructurePolicy(scope.project, scope.stack)).toBeNull();
+        f.service.registry.get = registration;
+      }
+      expect(f.policy()).toBe(f.preview.savedStart);
+      expect(f.owner.captureRecoveryState().preservation?.digest).toBe(f.preview.previous);
+    });
+
+  it('replays a lost owner answer then links two native renewals with six watched and one unwatched app', async () => {
+    const f = await watchedRestart();
+    const commit = f.execution.commitSourceRenewal.bind(f.execution);
+    vi.spyOn(f.execution, 'commitSourceRenewal').mockImplementationOnce(async request => {
+      await commit(request);
+      throw Error('lost owner answer');
+    });
+    await expect(f.apply()).rejects.toThrow('lost owner answer');
+    const first = f.head();
+    expect(first?.attempts.map(([, attempt]) => attempt)).toEqual([4, 4, 4, 4, 4, 4, null]);
+    expect(f.policy()).toBe(f.preview.savedStart);
+    await f.apply();
+    expect(f.head()).toEqual(first);
+    f.state.generation = 'c';
+    const next = await f.rpc.revalidateStack(scope);
+    await f.rpc.revalidateStack({ ...scope, review: next.digest });
+    const chain = f.service.infrastructurePolicy(scope.project, scope.stack).sourceRenewals;
+    expect(chain).toEqual([first, f.head()]);
+    expect(sourceRenewalBase(chain, scope, f.policy())).toBe(f.preview.savedStart);
+    expect(() => sourceRenewalBase(chain.slice(1), scope, f.policy())).toThrow();
+    const delayed = vi.mocked(f.execution.commitSourceRenewal).mock.calls[0]![0];
+    await expect(commit(delayed)).rejects.toThrow(/renewal head/);
+    expect(f.head()).toEqual(chain[1]);
+  });
 
   async function recovering() {
     const f = await restarted(false, true);

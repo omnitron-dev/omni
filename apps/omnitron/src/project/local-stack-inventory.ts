@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { renewalRegistration, sourceRenewalBase } from '../../bin/source-renewal.js';
 import { readStackRelease, type ReleaseApplicationObservation } from '../shared/release-reading.js';
 
 import type { ProcessInfoDto } from '../config/types.js';
@@ -133,9 +134,16 @@ export function localStackInventory(projectsReply: RuntimeUpdateProjectObservati
         excluded.push({ project: project.name, stack: stack.name, reason: 'disabled' });
         continue;
       }
+      if (stack.sourceRenewals !== undefined) {
+        requireObservation(stack.infrastructureMode === 'preserve' && stack.infrastructureReview && project.registeredAt,
+          'missing retained registration for ' + label);
+        sourceRenewalBase(stack.sourceRenewals, runtimeScope, stack.infrastructureReview,
+          { stop: stack.stopOperation?.id ?? null, registration: renewalRegistration(directory, project.registeredAt) });
+      }
       targets.push({ project: project.name, stack: stack.name, path: directory, runtimeScope, enabled, status: stack.status,
         infrastructureMode: stack.infrastructureMode ?? null,
         infrastructureReview: stack.infrastructureReview ?? null,
+        ...(stack.sourceRenewals && { sourceRenewals: stack.sourceRenewals }),
         selection: selection(stack, label), apps });
     }
   }

@@ -505,7 +505,7 @@ export class InfrastructureService {
   }
 
   /** A failed last inspection or policy write leaves both monitor receipts intact. */
-  async revalidatePreservation(scope: { project: string; stack: string }, previous: string, current: string, commit: () => void,
+  async revalidatePreservation(scope: { project: string; stack: string }, previous: string, current: string, commit: () => void | Promise<void>,
     checkout?: import('./gateway-checkout.js').CheckoutTransition): Promise<void> {
     if (this.ownershipFrozen || this.reviewRevalidation(scope).digest !== previous)
       throw Error('Preserved infrastructure ownership changed during revalidation');
@@ -531,7 +531,8 @@ export class InfrastructureService {
         const { confirmCheckoutGateway } = await import('./gateway-checkout.js');
         await confirmCheckoutGateway(checkout);
       }
-      commit();
+      const decision = commit();
+      if (decision) await decision;
       if (checkout) this.desiredContainers = desired;
       this.acceptPreserved(review, state);
       delete this.state.preservationIssues;

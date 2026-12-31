@@ -23,6 +23,7 @@ import type { GatewayPreparationReviewRequest, RemoteReleasePreparationResult, R
 import type { PreparedRemoteReleaseSource, RemoteReleaseSourceInput, StackMigrationReview, StackMigrationRequest, ProjectStarterNeeds } from '../shared/dto/project.js';
 import { planLocalMigrations, executeMigrationPlan, inspectMigrationDependencies } from './migration-execution.js';
 import { inspectMigrationSdk } from '../../bin/sdk.js';
+import { sourceRenewalBase, renewalDigest, renewalRegistration, type SourceRenewal } from '../../bin/source-renewal.js';
 import { assertExecutionCapabilities } from '../daemon/execution-capabilities.js';
 import { findWorkspaceRoot } from './bundle-builder.js';
 import type { Command } from '@xec-sh/core';
@@ -2366,9 +2367,9 @@ export class ProjectService extends EventEmitter {
     return `lifecycle:infrastructure:${stackExecutionKey({ project, stack })}:${registration.registeredAt}`;
   }
 
-  private infrastructurePolicy(project: string, stack: string, declaration?: IStackConfig): { mode: 'preserve'; review: string | null } | null {
+  private infrastructurePolicy(project: string, stack: string, declaration?: IStackConfig) {
     const key = this.infrastructurePolicyKey(project, stack);
-    const value = this.daemonStateStore.kvGetSync<{ mode: 'preserve'; review: string | null }>(key, { strict: true });
+    const value = this.daemonStateStore.kvGetSync<{ mode: 'preserve'; review: string | null; sourceRenewals?: SourceRenewal[] }>(key, { strict: true });
     if (value && (value.mode !== 'preserve' || (value.review !== null && !/^[a-f0-9]{64}$/.test(value.review))))
       throw Error('Invalid retained infrastructure authority');
     if (value && !declaration) {
@@ -2471,12 +2472,8 @@ export class ProjectService extends EventEmitter {
       const containers = observed.containers.map(({ name, id, fingerprint }) => ({ name, id, changed: fingerprints.get(id) !== fingerprint }));
       if (review !== undefined || recovering) {
         if (!recovering && review !== digest) throw Error('Stack revalidation changed after review. Request a fresh preview.');
-        await this.infraManager.revalidatePreservation(runtime, owner, previous.digest, observed.digest, () => {
-          assertCurrent();
-          // The old start must be reproducible with only the native receipt substituted.
-          // A new script, environment or selection still needs an independent start review.
-          if (launch === 'renew') this.renewPreservedStart(runtime, savedStart, evidence.currentStart);
-        });
+        const commit = launch === 'renew' ? await this.prepareRenewal(runtime, evidence, assertCurrent) : assertCurrent;
+        await this.infraManager.revalidatePreservation(runtime, owner, previous.digest, observed.digest, commit);
       }
       return { protocol: 1, ...evidence, containers, digest, applied: !!recovering || review !== undefined };
     }, !!recovering);
@@ -2552,10 +2549,9 @@ export class ProjectService extends EventEmitter {
         if (review !== digest) throw Error('Gateway checkout review changed. Request a fresh preview.');
         await this.nodeStackStop.withLocalGateway(runtime, 'running', async () => {
           await this.drainHostedProvisioning(runtime);
-          await this.infraManager.revalidatePreservation(runtime, owner, evidence.previous, evidence.current, () => {
-            assertAuthority();
-            if (launch === 'renew') this.renewPreservedStart(runtime, savedStart, evidence.currentStart);
-          }, { change, plan, review, verify });
+          const commit = launch === 'renew' ? await this.prepareRenewal(runtime, evidence, assertAuthority) : assertAuthority;
+          await this.infraManager.revalidatePreservation(runtime, owner, evidence.previous, evidence.current, commit,
+            { change, plan, review, verify });
         });
       }
       const changed = new Set(binding.renewal?.changed.map(c => c.id) ?? [group.id]);
@@ -2645,11 +2641,65 @@ export class ProjectService extends EventEmitter {
     return { protocol: 1, ...evidence, containers, digest, applied: review !== undefined };
   }
 
-  private renewPreservedStart(scope: RuntimeStackScope, previous: string, current: string) {
-    this.daemonStateStore.kvUpdateSync<{ mode: 'preserve'; review: string }>(
+  /** The execution owner accepts the whole group at one point in its event loop.
+   * Project only that decision into the unchanged local infrastructure policy. */
+  private async prepareRenewal(scope: RuntimeStackScope,
+    evidence: Pick<StackRevalidation, 'previous' | 'current' | 'savedStart' | 'currentStart'>, assertCurrent: () => void) {
+    const { project, stack } = scope;
+    const { previous, current, savedStart, currentStart } = evidence;
+    const prior = this.infrastructurePolicy(project, stack)?.sourceRenewals;
+    const root = this.registry.get(project)!.path;
+    const guarded = () => !!(this.orchestrator?.devMode || prior ||
+      fs.lstatSync(path.join(root, '.omnitron/dev-sdk/transition.json'), { throwIfNoEntry: false }));
+    if (!guarded()) return () => {
+      assertCurrent();
+      if (guarded()) throw Error('Source renewal policy changed');
+      this.renewPreservedStart(scope, savedStart, currentStart);
+    };
+    assertExecutionCapabilities(this.orchestrator.getExecutionCapabilities?.(), { sourceWatchRenewal: 1 }, 'Source renewal');
+    const context = () => {
+      const entry = this.registry.get(project)!;
+      const registration = entry.configuration ? this.registry.get(entry.configuration.project) : entry;
+      if (!registration?.registeredAt) throw Error('Source project registration is no longer available');
+      const config = this.getLoadedConfig(project)!;
+      const stackConfig = this.resolveStack(config, project, stack);
+      if (!stackConfig) throw Error('Stack source registration is no longer available');
+      const sources = this.resolveStackApps(stackConfig, config)
+        .map(app => ({ name: app.name, watch: app.watch !== false }));
+      const stop = this.daemonStateStore.kvGetSync<StackStopProgress>('stack:' + stackExecutionKey(scope) + ':last-stop', { strict: true });
+      return { sources, registration: renewalRegistration(entry.path, registration.registeredAt), stop: stop?.id ?? null };
+    };
+    assertCurrent();
+    const baseline = context();
+    const request = { project, stack, sources: baseline.sources };
+    const { watch, head } = await this.orchestrator.inspectSourceGroup(request);
+    const draft = { ...watch, project, stack, registration: baseline.registration, stop: baseline.stop,
+      previous, current, savedStart, currentStart, parent: prior?.at(-1)?.digest ?? null };
+    const decision = { ...draft, digest: renewalDigest(draft) };
+    const sourceRenewals = [...(prior ?? []), decision];
+    sourceRenewalBase(sourceRenewals, scope, currentStart, baseline);
+    const verify = () => {
+      assertCurrent();
+      if (!isDeepStrictEqual(context(), baseline) || !isDeepStrictEqual(this.infrastructurePolicy(project, stack)?.sourceRenewals, prior))
+        throw Error('Source registration, stop or renewal changed');
+    };
+    verify();
+    return async () => {
+      verify();
+      const accepted = await this.orchestrator.commitSourceRenewal({ ...request, head, decision });
+      if (!isDeepStrictEqual(accepted, decision)) throw Error('Unconfirmed source renewal');
+      verify();
+      this.renewPreservedStart(scope, savedStart, currentStart, sourceRenewals);
+    };
+  }
+
+  private renewPreservedStart(scope: RuntimeStackScope, previous: string, current: string, sourceRenewals?: SourceRenewal[]) {
+    this.daemonStateStore.kvUpdateSync<{ mode: 'preserve'; review: string; sourceRenewals?: SourceRenewal[] }>(
       this.infrastructurePolicyKey(scope.project, scope.stack), held => {
-        if (held?.mode !== 'preserve' || held.review !== previous) throw Error('Preserved start changed during revalidation');
-        return { mode: 'preserve', review: current };
+        if (held?.mode !== 'preserve' || held.review !== previous ||
+            !isDeepStrictEqual(held.sourceRenewals, sourceRenewals && sourceRenewals.length > 1 ? sourceRenewals.slice(0, -1) : undefined))
+          throw Error('Preserved start changed during revalidation');
+        return { mode: 'preserve', review: current, ...(sourceRenewals && { sourceRenewals }) };
       });
   }
 
@@ -10184,6 +10234,7 @@ export class ProjectService extends EventEmitter {
       name: stackName,
       infrastructureMode: policy?.mode ?? 'reconcile',
       infrastructureReview: policy?.review ?? null,
+      ...(policy?.sourceRenewals && { sourceRenewals: policy.sourceRenewals }),
       type: config.type,
       ...(selectedRelease && { selectedRelease }),
       ...(placement?.confirmation && { launchConfirmation: placement.confirmation }),

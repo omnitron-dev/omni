@@ -204,6 +204,8 @@
     "OWNER-ACCESS-RECOVERY.md",
     "bin/sdk.js",
     "bin/sdk-transition.js",
+    "bin/source-renewal.js",
+    "bin/source-renewal.d.ts",
     "bin/sdk-measure.js",
     "bin/sdk-operation.js",
     "bin/sdk-operation.d.ts",

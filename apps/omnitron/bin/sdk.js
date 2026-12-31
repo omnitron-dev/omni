@@ -10,6 +10,7 @@ import { isDeepStrictEqual, parseArgs, promisify } from 'node:util';
 import { parseAllDocuments } from 'yaml';
 import { getWantedPackageManager } from '@pnpm/config.reader';
 import { frameworkPackage } from './pnpmfile-sdk.js';
+import { sourceRenewalBase, renewalRegistration } from './source-renewal.js';
 import { sdkTransitionStatus, describeSdkTransition, sdkTransitionSettled, sdkAdoptionTransition, supersedeSdkTransition,
   prepareSdkTransition, readPreparedSdkTransition, checkPreparedSdkTransition, verifyPreparedRegistrySnapshot, beginSdkTransition, finishSdkTransition, recoverSdkTransition,
   saveSdkBuildCheckpoint, fenceSdkLaunch, acknowledgeSdkLaunch, fenceSdkStop, releaseSdkLaunch,
@@ -1900,7 +1901,8 @@ function runtimeChain(attempt, receipt, history, binding) {
         acceptance.console?.commit !== (rollback ? before.consoleCommit : build.commit)) return null;
     const prior = reviewedStack(plan.stacks, target), after = reviewedStack(acceptance.stacks, target);
     if (!prior || !after || prior.status !== 'running' || prior.enabled !== true ||
-        prior.infrastructureMode !== 'preserve' || prior.infrastructureReview !== digest || prior.startReview !== digest ||
+        prior.infrastructureMode !== 'preserve' || prior.infrastructureReview !== prior.startReview ||
+        sourceRenewalBase(prior.sourceRenewals, prior.runtimeScope, prior.startReview, { stop: binding?.stop ?? attempt.stop }) !== digest ||
         !isDeepStrictEqual(prior.runtimeScope, attempt.launch.scope) ||
         !isDeepStrictEqual(prior.selection, { kind: 'working-tree' }) || prior.savedSelection?.kind !== 'unreported' ||
         !isDeepStrictEqual(after.selection, prior.selection) ||
@@ -1994,11 +1996,19 @@ function matchesRunningGenerations(attempt, live, status, binding, generations) 
   });
 }
 
+function servingSourceReview(attempt, receipt, live, binding, registration) {
+  const prior = reviewedStack(receipt.plan.stacks, attempt.target);
+  return sourceRenewalBase(live.sourceRenewals, attempt.launch.scope, live.infrastructureReview, {
+    stop: binding?.stop ?? attempt.stop, ownerId: receipt.acceptance.ownerId, apps: live.apps,
+    registration: registration?.renewal, accepted: prior?.sourceRenewals });
+}
+
 export function acceptsRuntimeLaunch({ attempt, receipt, history, status, live, binding, registration }) {
   try {
     const { target } = attempt;
     if (!runtimeChain(attempt, receipt, history, binding) ||
-        !matchesServingOwner(attempt, receipt, status, live, registryLaunchDigest(attempt, binding))) return false;
+        servingSourceReview(attempt, receipt, live, binding, registration) !== registryLaunchDigest(attempt, binding) ||
+        !matchesServingOwner(attempt, receipt, status, live, live.infrastructureReview)) return false;
     const accepted = reviewedStack(receipt.acceptance.stacks, target);
     const generations = new Map(accepted.apps.map(a => [a.handleKey, a.generation]));
     if (binding) {
@@ -2050,7 +2060,9 @@ function registryStackIdentity({ attempt, receipt, status, live, view, registrat
     throw Error('The registered watches differ from the accepted stack or current generations');
   const { execution } = status;
   const { roles, processes } = stackProcessInventory(status, live, generations);
-  return { ownerId: execution.owner.id, epoch: execution.epoch, roles, startReview,
+  const sourceReview = sourceRenewalBase(live.sourceRenewals, attempt.launch.scope, startReview,
+    { stop: stopId, ownerId: execution.owner.id, epoch: execution.epoch, apps: live.apps, registration: registration.renewal });
+  return { ownerId: execution.owner.id, epoch: execution.epoch, roles, startReview: sourceReview,
     stopSha256: sha256(JSON.stringify(stop)), startedAt: live.startedAt, processes,
     watches: watches.map(({ name, directory, generation, definitionRevision }) => ({ name, directory, generation, definitionRevision })) };
 }
@@ -2223,20 +2235,39 @@ async function approvedStackReview(root, instance, attempt, binding, configurati
 async function verifyAcceptedStackReview(root, attempt, receipt, prior) {
   if (!prior.registrySdk.scopedReview) return;
   const { scopedReview, ...anchor } = prior.registrySdk;
-  const { startReview } = prior;
+  const startReview = sourceRenewalBase(prior.sourceRenewals, prior.runtimeScope, prior.startReview, { stop: anchor.stop });
   const { digest } = await approvedStackReview(root, receipt.plan.instance, attempt, anchor, prior.path, startReview);
   if (!isDeepStrictEqual(scopedReview, { startReview, digest }))
     throw Error('The accepted owner has different scoped SDK evidence');
 }
 
+// A cold update may retain earlier decisions by a different owner only as
+// an exact prefix already sealed by the previous accepted local plan.
+async function reviewedSourceLaunch(target, owner, stop) {
+  if (target.sourceRenewals === undefined) return target.startReview;
+  if (!owner?.ownerId || !isProjectPath(owner.instance) || !stop)
+    throw Error('A source renewal requires a confirmed local owner and stop');
+  const { readRuntimeUpdateReceipt } = await import('../dist/daemon/runtime-update.js');
+  const current = await readRuntimeUpdateReceipt(path.join(owner.instance, 'runtime/local-updates'));
+  const prior = current && reviewedStack(current.plan.stacks, target);
+  let accepted;
+  if (prior?.sourceRenewals && prior.registrySdk?.stop === stop && current.plan.instance === owner.instance &&
+      prior.path === target.path && isDeepStrictEqual(prior.runtimeScope, target.runtimeScope)) {
+    if (current.phase === 'accepted' && current.acceptance?.ownerId === owner.ownerId ||
+        current.plan.before.ownerId === owner.ownerId && isDeepStrictEqual(prior, target))
+      accepted = prior.sourceRenewals;
+  }
+  return sourceRenewalBase(target.sourceRenewals, target.runtimeScope, target.startReview,
+    { stop, ownerId: owner.ownerId, apps: target.apps, accepted });
+}
+
 // Prior to the first cutover match the exact serving owner and all reviewed
 // processes. Subsequent owners must have taken over this same proof through
 // a complete local update, with new generations acknowledged by that owner.
-async function scopedRuntimeReview(root, owner, attempt, binding, target) {
+async function scopedRuntimeReview(root, owner, attempt, binding, target, startReview) {
   if (typeof owner?.ownerId !== 'string' || !owner.ownerId || !isProjectPath(owner.instance))
     throw Error('A changed registry launch requires the reviewed local owner and instance');
   const { instance, ownerId } = owner;
-  const { startReview } = target;
   const { plan, digest } = await approvedStackReview(root, instance, attempt, binding, target.path, startReview);
   const scopedReview = { startReview, digest };
   const proof = { ...binding, scopedReview };
@@ -2253,7 +2284,8 @@ async function scopedRuntimeReview(root, owner, attempt, binding, target) {
   const current = await readRuntimeUpdateReceipt(path.join(instance, 'runtime/local-updates'));
   const prior = current && reviewedStack(current.plan.stacks, target);
   if (prior && current.plan.instance === instance && prior.path === target.path &&
-      prior.startReview === startReview && isDeepStrictEqual(prior.registrySdk, proof)) {
+      sourceRenewalBase(prior.sourceRenewals, prior.runtimeScope, prior.startReview, { stop: binding.stop }) === startReview &&
+      isDeepStrictEqual(prior.registrySdk, proof)) {
     // During admission, shutdown, restoration and acceptance the durable
     // plan, rather than a live pre-stop process, supplies the prior scope.
     if (current.plan.before.ownerId === ownerId && (target.registrySdk || ['draining', 'aborted'].includes(current.phase)) &&
@@ -2303,11 +2335,12 @@ async function runtimeLaunchEvidence(root, attempt, live, client, previous, inst
         !isDeepStrictEqual(receipt, await readRuntimeUpdateReceipt(directory))) return null;
     return stackReviewEvidence(review);
   }
-  if (binding && startReview !== attempt.digest) {
+  const sourceReview = servingSourceReview(attempt, receipt, live, binding, registration);
+  if (binding && sourceReview !== attempt.digest) {
     // After a cold start the new owner and generations are proved by the
     // accepted plan. Reopen the exact independent approval carried into it.
-    const scoped = await approvedStackReview(root, home, attempt, binding, planned.path, startReview);
-    binding.scopedReview = { startReview, digest: scoped.digest };
+    const scoped = await approvedStackReview(root, home, attempt, binding, planned.path, sourceReview);
+    binding.scopedReview = { startReview: sourceReview, digest: scoped.digest };
   }
   if (!acceptsRuntimeLaunch({ attempt, receipt, history, status, live, binding, registration })) return null;
   const chain = runtimeChain(attempt, receipt, history, binding);
@@ -2453,8 +2486,9 @@ async function inspectRegistryCheckout(registeredPath, root, target, stop, signa
   await assertSourceAvailable(attempt.profile.source);
   const installed = await verifyDistributionFiles(root, attempt, launch, signal, true, verifyRuntimeRegistryInstallation);
   const anchor = await registryAnchor(registeredPath, root, attempt, installed, stop);
-  if (target.startReview !== attempt.digest)
-    anchor.scopedReview = await scopedRuntimeReview(root, owner, attempt, anchor, target);
+  const sourceReview = await reviewedSourceLaunch(target, owner, stop);
+  if (sourceReview !== attempt.digest)
+    anchor.scopedReview = await scopedRuntimeReview(root, owner, attempt, anchor, target, sourceReview);
   if (target.registrySdk && !isDeepStrictEqual(target.registrySdk, anchor))
     throw Error('Registry SDK evidence changed during local review');
   assertDistributionReceipt(root, await sdkTransitionStatus(root), attempt, launch);
@@ -2471,7 +2505,8 @@ async function registryRegistration(root, service, project, current, scope, requ
   const registeredPath = registrations[0].path;
   const directory = configurationPath(registrations[0], current, scope);
   await verifyRegistryConfiguration(registeredPath, root, directory);
-  return { registeredPath, directory };
+  return { registeredPath, directory, ...(current.sourceRenewals && {
+    renewal: renewalRegistration(directory, registrations[0].registeredAt) }) };
 }
 
 async function verifyDistributionAcceptance(root, attempt, launch, service, signal, confirmHealth, statusClient) {

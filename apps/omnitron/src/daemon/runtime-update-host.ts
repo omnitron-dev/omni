@@ -401,7 +401,7 @@ export function assertRegistryScope(prior: ReviewedRuntimeUpdateStack, current: 
   if (!current?.enabled || !stop || prior.registrySdk?.stop !== stop || prior.registrySdk.registeredPath !== registeredPath ||
       current.path !== prior.path || projectKey(current) !== projectKey(prior) ||
       !isDeepStrictEqual(current.runtimeScope, prior.runtimeScope) || current.infrastructureMode !== 'preserve' ||
-      current.infrastructureReview !== prior.startReview)
+      current.infrastructureReview !== prior.startReview || !isDeepStrictEqual(current.sourceRenewals, prior.sourceRenewals))
     throw Error('Registry SDK registration or retained stop changed for ' + projectKey(prior));
   assertSameSavedSelection(prior, current);
 }
@@ -836,7 +836,8 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
             now.apps.length !== prior.apps.length) throw new RuntimeObservationConflict('Stack intent differs from the plan: ' + projectKey(prior));
         if (prior.preservationRenewal && now.infrastructureReview === prior.infrastructureReview && now.status !== 'running')
           throw new RuntimeObservationPending('applications', 'Waiting for native renewal of ' + projectKey(prior));
-        if (now.infrastructureReview !== (prior.preservationRenewal ? prior.startReview : prior.infrastructureReview))
+        if (now.infrastructureReview !== (prior.preservationRenewal ? prior.startReview : prior.infrastructureReview) ||
+            !isDeepStrictEqual(now.sourceRenewals, prior.sourceRenewals))
           throw new RuntimeObservationConflict('Preservation review differs from the plan: ' + projectKey(prior));
         if (now.status !== 'running') throw new RuntimeObservationPending('applications', 'Waiting for ' + projectKey(prior));
         assertSameSavedSelection(prior, now);

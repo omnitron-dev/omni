@@ -5,7 +5,12 @@ import { OWNER_CAPABILITIES } from '../daemon/execution-capabilities.js';
 import { parsePoolScaleRequest, assertPoolScaleTarget } from '../shared/pool-scale.js';
 import { installedEntryRevision, installedExecutable, requireInstalledBinding } from './installed-execution.js';
 import { topologyRevision } from '../project/topology-plan.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import type { ControllerGrant } from '@omnitron-dev/titan-pm';
+import { runningMembers } from '../project/running-members.js';
+import { renewalDigest, renewalMembers, type SourceRenewal, type WatchGroup } from '../../bin/source-renewal.js';
+
+type RenewalSources = StackExecutionScope & { sources: Array<{ name: string; watch: boolean }> };
 import { oppositeInstalledStack, stackExecutionKey, executionScopeKey, executionScopeOwns, type ExecutionScope, type ExecutionPlan, type ExecutionStop, type ExecutionReceipt, type StackExecutionScope, type StackExecutionPlan, type StackExecutionStop, type StackExecutionReceipt, type InstalledAppBinding, type InstalledStackExecutionPlan } from '../shared/dto/stack-execution.js';
 import type { ProcessOutputContext } from '@omnitron-dev/titan-pm';
 /**
@@ -387,6 +392,51 @@ export class OrchestratorService extends EventEmitter {
     if (handle.status !== 'online' || handle.definitionRevision || this.appStopIntents.get(name)?.stopped)
       return { ...build, state: 'failed' };
     return build;
+  }
+
+  private readonly localRenewalOwner = randomUUID();
+
+  /** One synchronous read for the whole stack. No cached controller inventory. */
+  private observeSourceGroup(request: RenewalSources, grant?: ControllerGrant): WatchGroup {
+    const { project, stack, sources } = request;
+    const key = stackExecutionKey(request);
+    const expected = new Map(sources.map(({ name, watch }) =>
+      [executionScopeKey({ project, stack, application: name }), watch] as const));
+    if (!expected.size || expected.size !== sources.length) throw Error('Expected distinct applications for source renewal');
+    const live = runningMembers(this, key, [...expected.keys()].sort(), this.stackExecutionPlan(request));
+    const attempts: WatchGroup['attempts'] = live.apps.map(({ name, generation, watch }) => {
+      const handle = this.activeWatchHandle({ name, generation, definitionRevision: 0 });
+      const required = expected.get(name);
+      if (required !== (handle.entry.watch !== false) || required !== Boolean(watch) ||
+          (watch && (!this.allowsWatch(handle.entry) || !watch[0] || watch[1] !== handle.definitionRevision)))
+        throw Error('Missing or changed source observation for ' + name);
+      if (!required) return [name, null];
+      const build = this.sourceBuild(handle);
+      if (build?.state !== 'stable' || !Number.isSafeInteger(build.attempt) || build.attempt < 1 || build.accepted !== build.attempt)
+        throw Error('Source build is not accepted and idle for ' + name);
+      return [name, build.attempt];
+    });
+    return { ownerId: grant?.ownerId ?? this.localRenewalOwner, epoch: grant?.epoch ?? 1,
+      group: topologyRevision(['omnitron/source-watch/v1', process.pid, grant ?? null, live, attempts]),
+      members: renewalMembers(live.apps.map(app => ({ ...app, handleKey: app.name }))), attempts };
+  }
+
+  async inspectSourceGroup(request: RenewalSources, grant?: ControllerGrant) {
+    return { watch: this.observeSourceGroup(request, grant), head: this.stateStore.sourceRenewal(request)?.digest ?? null };
+  }
+
+  async commitSourceRenewal(request: RenewalSources & { head: string | null; decision: SourceRenewal }, grant?: ControllerGrant) {
+    const { decision, head } = request;
+    if (stackExecutionKey(decision) !== stackExecutionKey(request)) throw Error('Wrong source renewal scope');
+    // The synchronous comparison and decision share the owner's SQLite write
+    // transaction. A delayed client may replay that decision but never replace a newer one.
+    return this.stateStore.acceptSourceRenewal(request, current => {
+      const watch = this.observeSourceGroup(request, grant);
+      if (decision.digest !== renewalDigest(decision) || decision.digest !== renewalDigest({ ...decision, ...watch }) ||
+          ((current?.digest ?? null) !== head && current?.digest !== decision.digest))
+        throw Error('Source group or renewal head changed during revalidation');
+      return decision;
+    });
   }
 
   async inspectSourceWatch(name: string): Promise<SourceWatchObservation> {

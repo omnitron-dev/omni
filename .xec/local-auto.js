@@ -4,6 +4,7 @@ import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { releaseCommand } from '@xec-sh/ops/release';
 import { physicalCache } from './local-runtime-cleanup.js';
 import { developmentCacheDirectory } from '../apps/omnitron/bin/sdk-transition.js';
+import { sourceRenewalBase } from '../apps/omnitron/bin/source-renewal.js';
 import { saveEvidence } from './evidence.js';
 import { controllerEnvironment } from './controller-cli.js';
 import { readCommandResult } from '../apps/omnitron/src/shared/command-result.ts';
@@ -39,7 +40,7 @@ function registryIdentity(stack) {
 
 // The native updater owns every admission check, installation and rollback.
 // This layer can only narrow the scope of a previously accepted dev restart.
-function scope(plan) {
+function scope(plan, accepted) {
   if (plan?.protocol !== 1 || plan.before?.scope !== 'user' || !plan.consolePublication ||
       plan.stackAdmissionProtocol !== 1 || plan.infrastructure?.coldStackAdmissionProtocol !== 1 ||
       plan.infrastructure.runtimeRestartProtocol !== 1 ||
@@ -57,7 +58,7 @@ function scope(plan) {
     // Each owner's retained record includes its own PID inventory. Compare
     // the launch reviews here. Native apply revalidates the full private record.
     infrastructure: plan.infrastructure,
-    stacks: plan.stacks.map(stack => {
+    stacks: plan.stacks.map((stack, index) => {
       // Cold admission always consumes the retained preserve review, even
       // when ordinary boots have no saved preservation policy. No migration
       // between these policies is authorized by an automatic review.
@@ -71,9 +72,16 @@ function scope(plan) {
           !permitted || stack.preservationRenewal || !hash(stack.startReview) || !stack.apps?.length ||
           stack.apps.some(a => a.release || !a.handleKey))
         throw Error('Automatic sync requires local working trees with verified preserve admission');
+      const prior = accepted?.stacks[index];
+      if (stack.sourceRenewals && (infrastructureMode !== 'preserve' ||
+          (prior && prior.registrySdk?.stop !== stack.registrySdk?.stop)))
+        throw Error('Source renewal requires the same retained preserve stop');
+      const startReview = sourceRenewalBase(stack.sourceRenewals, stack.runtimeScope, stack.startReview, {
+        stop: stack.registrySdk?.stop, ...(accepted && { ownerId: plan.before.ownerId,
+          apps: stack.apps, accepted: prior?.sourceRenewals }) });
       return { project: stack.project, stack: stack.stack, location: stack.path, scope: stack.runtimeScope,
-        infrastructureMode, infrastructureReview, savedSelection, registrySdk: registryIdentity(stack),
-        startReview: stack.startReview, handles: stack.apps.map(a => a.handleKey).sort() };
+        infrastructureMode, infrastructureReview: infrastructureReview && startReview, savedSelection, registrySdk: registryIdentity(stack),
+        startReview, handles: stack.apps.map(a => a.handleKey).sort() };
     }) };
 }
 
@@ -112,7 +120,7 @@ export function automaticReview(previous, prepared, revision) {
       ![before.backendCommit, before.ownerCommit, before.consoleCommit].every(commit => commit === target.commit) ||
       before.ownerId !== previous.acceptance.ownerId || plan.consolePublication?.containerId !== previous.acceptance.console.containerId)
     throw Error('The running installation differs from the accepted return point');
-  const old = scope(previous.plan), next = scope(plan);
+  const old = scope(previous.plan), next = scope(plan, previous.plan);
   for (const key of Object.keys(old)) same(next[key], old[key], key);
   for (const [index, stack] of plan.stacks.entries()) {
     const prior = previous.plan.stacks[index].registrySdk;

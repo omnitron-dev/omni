@@ -1,0 +1,310 @@
+import { createHash, randomUUID } from 'node:crypto';
+import type { DaemonStateStore } from '../daemon/daemon-state-store.service.js';
+import type {
+  StorageActivity, StorageBatch, StorageDecision, StoragePressure, StorageReservation, StorageScope, StorageSnapshot, StorageTicket,
+} from '../shared/dto/storage.js';
+import { runtimeReserveBytes } from '../shared/runtime-space.js';
+import { minioHeadroom, observationLifetime } from './storage-observation.js';
+
+interface Budget { resource: string; requiredBytes: number; availableBytes: number }
+interface Hold {
+  request: StorageBatch;
+  lease: StorageReservation;
+  debts: Record<string, number>;
+  topology: string;
+  measuredAt: string;
+  submitted: boolean;
+}
+interface Job {
+  revision: number;
+  hold?: Hold;
+  lastCommitted?: string;
+  settled?: { token: string; batch: string; outcome: 'committed' | 'rolled-back' | 'cancel-unsubmitted' };
+}
+interface Ledger { jobs: Record<string, Job>; sampledAfter: number }
+type Store = Pick<DaemonStateStore, 'kvGetSync' | 'kvUpdateSync'>;
+const key = 'storage.batch.v1';
+const valid = (s: string) => typeof s === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(s);
+const bytes = (n: number) => Number.isSafeInteger(n) && n > 0;
+function jobKey({ project, stack, job }: StorageScope) {
+  if (![project, stack, job].every(valid)) throw Error('Invalid storage scope');
+  return JSON.stringify([project, stack, job]);
+}
+function pause(reason: StoragePressure['reason'], resource: string): StoragePressure {
+  return { state: 'paused_capacity', reason, resource };
+}
+
+function readLedger(current: Ledger | null): Ledger {
+  if (current === null) return { jobs: {}, sampledAfter: 0 };
+  if (!current.jobs || typeof current.jobs !== 'object' || Array.isArray(current.jobs) ||
+      !Number.isSafeInteger(current.sampledAfter) || current.sampledAfter < 0)
+    throw Error('Invalid storage ledger');
+  for (const [id, record] of Object.entries(current.jobs)) {
+    const { hold, revision } = record;
+    if (!Number.isSafeInteger(revision) || revision < 0 || (!hold && !record.settled) ||
+      (hold && (!valid(hold.lease.token) || jobKey(hold.lease) !== id || jobKey(hold.request) !== id ||
+        hold.request.batch !== hold.lease.batch || hold.request.revision !== revision || hold.lease.revision !== revision ||
+        !Number.isFinite(Date.parse(hold.lease.expiresAt)) || typeof hold.submitted !== 'boolean' ||
+        !hold.topology || !Object.keys(hold.debts).length || !Object.values(hold.debts).every(bytes))))
+      throw Error('Invalid storage ledger entry');
+  }
+  return current;
+}
+
+function topology(snapshot: StorageSnapshot) {
+  const identities = [
+    snapshot.owner,
+    ...snapshot.host.map(h => JSON.stringify([h.role, h.device])),
+    ...snapshot.volumes.flatMap(g => g.uses.map(u => JSON.stringify([g.engine, g.device, g.filesystemId,
+      u.project, u.stack, u.service, u.role, u.containerId, u.startedAt, u.mount]))),
+  ];
+  return createHash('sha256').update(JSON.stringify(identities.sort())).digest('hex');
+}
+
+/** Sum the work, never the capacities. Keep the most restrictive reserve
+ * even when the job writes to another service on the shared device. */
+export function storageBudget(snapshot: StorageSnapshot, request: StorageBatch): Map<string, Budget> | StoragePressure {
+  const result = new Map<string, Budget>();
+  const validReading = (v: { totalBytes: number; availableBytes: number; observedAt: string }) =>
+    bytes(v.totalBytes) && Number.isSafeInteger(v.availableBytes) && v.availableBytes >= 0 &&
+    v.availableBytes <= v.totalBytes && Date.parse(v.observedAt) >= Date.parse(snapshot.measuredAt) &&
+    Date.parse(v.observedAt) < Date.parse(snapshot.expiresAt);
+  if (snapshot.gaps.length || snapshot.writeVerified !== false ||
+      snapshot.host.some(v => !v.device || !validReading(v)) ||
+      new Set(snapshot.host.map(h => h.role)).size !== snapshot.host.length ||
+      snapshot.volumes.some(g => !g.device || !g.engine || !g.filesystemId ||
+        !g.uses.length || g.uses.some(u => !validReading(u))))
+    return pause('unknown', 'inventory');
+  if (!Array.isArray(request.volumes) || request.volumes.length > 32 ||
+    (request.scratchBytes !== undefined && !bytes(request.scratchBytes)) ||
+    (!request.volumes.length && !request.scratchBytes)) throw Error('Invalid storage batch');
+  let growth = 0;
+  const seen = new Set<string>();
+  for (const { role, service, bytes: count } of request.volumes) {
+    const label = service + '/' + role;
+    if (!bytes(count) || !valid(service) || !['minio-data', 'postgres-data', 'postgres-wal'].includes(role) ||
+        seen.has(label)) throw Error('Invalid storage demand');
+    if (role !== 'minio-data') {
+      const peer = role === 'postgres-data' ? 'postgres-wal' : 'postgres-data';
+      if (!request.volumes.some(v => v.service === service && v.role === peer))
+        return pause('unknown', service + '/' + peer);
+    }
+    seen.add(label);
+    const matches = snapshot.volumes.flatMap(group => group.uses.filter(u => u.project === request.project &&
+      u.stack === request.stack && u.service === service && u.role === role).map(use => ({ group, use })));
+    const entry = matches[0];
+    if (matches.length !== 1 || !entry?.use.containerId || !entry.use.startedAt) return pause('unknown', label);
+    const { group } = entry;
+    const id = JSON.stringify([group.engine, group.device, group.filesystemId]);
+    const objectVolumes = new Set(group.uses.filter(u => u.role === 'minio-data').map(u => u.totalBytes));
+    const availableBytes = Math.min(...group.uses.map(u => {
+      // A later PG observation of the same capacity can be lower than MinIO's.
+      const minio = objectVolumes.has(u.totalBytes) ? minioHeadroom(u.availableBytes, u.totalBytes).reserve + 2 * 1024 ** 3 + 1 : 0;
+      return Math.max(0, u.availableBytes - Math.max(minio, runtimeReserveBytes(u.totalBytes)));
+    }));
+    const cost = role === 'minio-data' ? 2 * count : count;
+    const budget = result.get(id) ?? { resource: label, requiredBytes: 0, availableBytes };
+    budget.requiredBytes += cost;
+    growth += cost;
+    result.set(id, budget);
+  }
+  if (!Number.isSafeInteger(growth + (request.scratchBytes ?? 0))) throw Error('Storage demand exceeds safe integer range');
+  const scratch = snapshot.host.find(h => h.role === 'scratch');
+  const vm = snapshot.host.find(h => h.role === 'vm');
+  const backing = snapshot.host.find(h => h.role === 'backing');
+  if (request.scratchBytes && !scratch) return pause('unknown', 'scratch');
+  if (!!vm !== !!backing) return pause('unknown', 'backing');
+  // On a native host, a bind mount and scratch may share free blocks.
+  // Container device IDs cannot prove that namespaces are disjoint.
+  if (!vm && scratch && request.scratchBytes) {
+    for (const budget of result.values()) budget.requiredBytes += request.scratchBytes;
+  }
+  for (const h of snapshot.host) {
+    // Scratch can share a device with the VM, including its sparse backing.
+    const virtualGrowth = !vm || h.device === vm.device || h.device === backing?.device;
+    const scratchGrowth = h.device === scratch?.device || (scratch && scratch.device === vm?.device && h.role === 'backing');
+    const requiredBytes = (virtualGrowth ? growth : 0) + (scratchGrowth ? request.scratchBytes ?? 0 : 0);
+    const id = 'host/' + h.device;
+    if (!requiredBytes) continue;
+    const availableBytes = Math.max(0, h.availableBytes - runtimeReserveBytes(h.totalBytes));
+    const prior = result.get(id);
+    result.set(id, {
+      requiredBytes: Math.max(prior?.requiredBytes ?? 0, requiredBytes),
+      availableBytes: Math.min(prior?.availableBytes ?? Infinity, availableBytes),
+      resource: h.role,
+    });
+  }
+  return result;
+}
+
+function fresh(snapshot: StorageSnapshot, now: number, settled: number): boolean {
+  const measured = Date.parse(snapshot.measuredAt);
+  return measured > settled && measured <= now && now - measured < observationLifetime && now < Date.parse(snapshot.expiresAt);
+}
+
+/**
+ * One ledger per daemon database. A timeout prevents issuing more work, but
+ * cannot confirm completion of an outstanding write. Only settle releases
+ * its bytes, and the next observation must start after that acknowledgement.
+ */
+export class StorageAdmission {
+  private current: Promise<StorageSnapshot> | undefined;
+  private readonly denied = new Map<string, StorageActivity>();
+  private readonly recent = new Map<string, StorageSnapshot>();
+
+  constructor(
+    private readonly db: Store,
+    private readonly collect: () => Promise<StorageSnapshot>,
+    private readonly owner: (scope?: StorageScope) => string,
+  ) {}
+
+  async observe(): Promise<StorageSnapshot> {
+    if (!this.current) this.current = this.collect().then(snapshot => {
+      this.recent.set(snapshot.id, snapshot);
+      for (const [id, sample] of this.recent)
+        if (this.recent.size > 16 || Date.parse(sample.expiresAt) <= Date.now()) this.recent.delete(id);
+      return snapshot;
+    }).finally(() => { this.current = undefined; });
+    return this.current;
+  }
+
+  status(scope: StorageScope) {
+    const job = readLedger(this.db.kvGetSync<Ledger>(key, { strict: true })).jobs[jobKey(scope)];
+    return {
+      revision: job?.revision ?? 0, submitted: job?.hold?.submitted ?? false,
+      ...(job?.lastCommitted && { lastCommitted: job.lastCommitted }),
+      ...(job?.hold && { outstanding: job.hold.lease }),
+    };
+  }
+
+  activity(): StorageActivity[] {
+    const view = new Map(this.denied);
+    const ledger = readLedger(this.db.kvGetSync<Ledger>(key, { strict: true }));
+    for (const [id, { hold, lastCommitted }] of Object.entries(ledger.jobs)) {
+      if (hold) {
+        const { project, stack, job, batch, expiresAt } = hold.lease;
+        const phase = Date.parse(expiresAt) <= Date.now() ? 'reconcile' : hold.submitted ? 'submitted' : 'reserved';
+        const pressure = this.denied.get(id)?.pressure;
+        view.set(id, { project, stack, job, batch, measuredAt: hold.measuredAt, phase,
+          ...(lastCommitted && { lastCommitted }), ...(pressure && { pressure }) });
+      } else if (lastCommitted && view.has(id)) view.set(id, { ...view.get(id)!, lastCommitted });
+    }
+    return [...view.values()];
+  }
+
+  private record(request: StorageBatch, result: StorageDecision, measuredAt: string): StorageDecision {
+    const id = jobKey(request);
+    this.denied.delete(id);
+    if (result.state === 'paused_capacity') {
+      if (this.denied.size >= 1024) this.denied.delete(this.denied.keys().next().value!);
+      const { project, stack, job, batch } = request;
+      this.denied.set(id, { project, stack, job, batch, phase: result.state, pressure: result, measuredAt });
+    }
+    return result;
+  }
+
+  async reserve(input: StorageBatch): Promise<StorageDecision> {
+    const id = jobKey(input);
+    if (!valid(input.batch) || !valid(input.snapshot) || !Number.isSafeInteger(input.revision) || input.revision < 0 ||
+        !Array.isArray(input.volumes) || input.volumes.length > 32) throw Error('Invalid batch identity');
+    const { project, stack, job, batch, snapshot, revision, scratchBytes } = input;
+    const request = { project, stack, job, batch, snapshot, revision, ...(scratchBytes !== undefined && { scratchBytes }),
+      volumes: input.volumes.map(({ role, service, bytes }) => ({ role, service, bytes })) };
+    const prior = this.recent.get(snapshot);
+    if (!prior || !fresh(prior, Date.now(), 0))
+      return this.record(request, pause('expired', 'snapshot'), prior?.measuredAt ?? new Date().toISOString());
+    const next = await this.observe();
+    if (next.id === prior.id || topology(prior) !== topology(next))
+      return this.record(request, pause('changed', 'inventory'), next.measuredAt);
+    return this.admit(id, request, [prior, next]);
+  }
+
+  async submit(ticket: StorageTicket): Promise<StorageDecision> {
+    const id = jobKey(ticket);
+    const hold = readLedger(this.db.kvGetSync<Ledger>(key, { strict: true })).jobs[id]?.hold;
+    if (!hold || hold.lease.token !== ticket.token || hold.lease.batch !== ticket.batch) return pause('changed', 'ticket');
+    return this.admit(id, hold.request, [await this.observe()], ticket.token);
+  }
+
+  private admit(id: string, request: StorageBatch, samples: StorageSnapshot[], token?: string): StorageDecision {
+    const next = samples.at(-1)!;
+    const signature = topology(next);
+    const { project, stack, job, batch, revision } = request;
+    const plans = samples.map(s => storageBudget(s, request));
+    let decision: StorageDecision = pause('unknown', 'ledger');
+    // Abort the SQLite transaction on refusal. Rewriting a full ledger on
+    // every poll would create WAL traffic precisely when space is scarce.
+    const declined = new Error('Storage reservation declined');
+    const deny = (why: StoragePressure): never => { decision = why; throw declined; };
+    const update = (current: Ledger | null): Ledger => {
+      if (this.owner(request) !== next.owner) return deny(pause('changed', 'owner'));
+      const ledger = readLedger(current);
+      const prior = ledger.jobs[id];
+      const hold = prior?.hold;
+      const now = Date.now();
+      if (Object.values(ledger.jobs).some(j => j.hold && j.hold.topology !== signature))
+        return deny(pause('changed', 'unsettled inventory'));
+      if (samples.some(s => !fresh(s, now, ledger.sampledAfter))) return deny(pause('expired', 'snapshot'));
+      if (token) {
+        if (!hold || hold.lease.token !== token || hold.submitted || hold.topology !== signature)
+          return deny(pause('changed', 'ticket'));
+        if (Date.parse(hold.lease.expiresAt) <= now) return deny(pause('expired', 'ticket'));
+      } else {
+        if (hold) return deny(pause('busy', job));
+        if ((prior?.revision ?? 0) !== revision || prior?.lastCommitted === batch)
+          return deny(pause('changed', job));
+        if (!prior && Object.keys(ledger.jobs).length >= 1024) return deny(pause('busy', 'job limit'));
+      }
+      const debts: Record<string, number> = {};
+      for (const plan of plans) {
+        if (!(plan instanceof Map)) return deny(plan);
+        for (const [device, budget] of plan) {
+          let availableBytes = budget.availableBytes;
+          for (const other of Object.values(ledger.jobs)) {
+            if (!other.hold || other.hold === hold) continue;
+            availableBytes = Math.max(0, availableBytes - (other.hold.debts[device] ?? 0));
+          }
+          const { requiredBytes, resource } = budget;
+          if (availableBytes < requiredBytes)
+            return deny({ ...pause('insufficient', resource), availableBytes, requiredBytes });
+          debts[device] = requiredBytes;
+        }
+      }
+      const lease = hold?.lease ?? { project, stack, job, batch, revision, token: randomUUID(),
+        owner: next.owner, expiresAt: next.expiresAt };
+      ledger.jobs[id] = { ...prior, revision, hold: { lease, request, debts, topology: signature, measuredAt: next.measuredAt, submitted: !!token } };
+      decision = { state: token ? 'admitted' : 'reserved', reservation: lease };
+      return ledger;
+    };
+    try { this.db.kvUpdateSync<Ledger>(key, update); }
+    catch (error) { if (error !== declined) throw error; }
+    return this.record(request, decision, next.measuredAt);
+  }
+
+  /** Caller first reconciles uncertain commits by batch ID. A repeated
+   * acknowledgement cannot release a newer reservation. */
+  settle(ticket: StorageTicket, outcome: 'committed' | 'rolled-back' | 'cancel-unsubmitted'): void {
+    const id = jobKey(ticket);
+    const { token, batch } = ticket;
+    if (!valid(token) || !valid(batch) || !['committed', 'rolled-back', 'cancel-unsubmitted'].includes(outcome)) throw Error('Invalid result');
+    let settled = false;
+    this.db.kvUpdateSync<Ledger>(key, current => {
+      this.owner();
+      const ledger = readLedger(current);
+      const job = ledger?.jobs[id];
+      if (!ledger || !job) throw Error('Unknown storage ticket');
+      if (job.settled?.token === token && job.settled.batch === batch && job.settled.outcome === outcome) return ledger;
+      if (job.hold?.lease.token !== token || job.hold.lease.batch !== batch ||
+        (outcome === 'committed' && !job.hold.submitted) ||
+        (outcome === 'cancel-unsubmitted' && job.hold.submitted)) throw Error('Storage ticket changed');
+      settled = job.hold.submitted;
+      delete job.hold;
+      job.revision++;
+      job.settled = { token, batch, outcome };
+      if (outcome === 'committed') job.lastCommitted = batch;
+      ledger.sampledAfter = Math.max(Date.now(), ledger.sampledAfter);
+      return ledger;
+    });
+    if (settled && this.denied.get(id)?.batch === batch) this.denied.delete(id);
+  }
+}

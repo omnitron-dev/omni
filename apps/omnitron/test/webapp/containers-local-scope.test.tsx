@@ -9,10 +9,10 @@ import type { ManagedContainer, IStackInfo } from '../../src/shared/dto/services
 import { stackFixture } from '../helpers/stack-fixture.js';
 
 const rpc = vi.hoisted(() => ({
-  list: vi.fn(), stacks: vi.fn(), start: vi.fn(), stop: vi.fn(), remove: vi.fn(), logs: vi.fn(), readStacks: true, readLogs: true,
+  activity: vi.fn(), list: vi.fn(), stacks: vi.fn(), start: vi.fn(), stop: vi.fn(), remove: vi.fn(), logs: vi.fn(), readStacks: true, readLogs: true,
 }));
 vi.mock('src/netron/client', () => ({
-  infra: { listContainers: rpc.list, startContainer: rpc.start, stopContainer: rpc.stop, removeContainer: rpc.remove, getContainerLogs: rpc.logs },
+  infra: { storageActivity: rpc.activity, listContainers: rpc.list, startContainer: rpc.start, stopContainer: rpc.stop, removeContainer: rpc.remove, getContainerLogs: rpc.logs },
   project: { listStacks: rpc.stacks },
 }));
 vi.mock('src/auth/access', () => ({
@@ -36,6 +36,7 @@ function Location() { navigate = useNavigate(); return null; }
 const view = (path = '/projects/sample/containers') => <StrictMode><ThemeProvider theme={createTheme()}><MemoryRouter initialEntries={[path]}><Location /><ContainersPage /></MemoryRouter></ThemeProvider></StrictMode>;
 beforeEach(() => {
   vi.clearAllMocks(); rpc.readStacks = true; rpc.readLogs = true;
+  rpc.activity.mockResolvedValue([]);
   rpc.list.mockResolvedValue(containers); rpc.stacks.mockResolvedValue([remote]); rpc.start.mockResolvedValue({ success: true });
   rpc.logs.mockResolvedValue({ logs: '' }); rpc.remove.mockResolvedValue({ success: true });
   useProjectStore.getState().setInventoryReaders(null, null);
@@ -80,7 +81,7 @@ it('uses the public stack registration and discards an open removal when the sta
     projects: [{ name: 'sample', displayName: 'Sample', path: '/sample', registeredAt: '', enabledStacks: [], runningStacks: 2, totalStacks: 2,
       configurations: [{ name: 'research', path: '/sample/research', runtimeProject: 'sample-research', stacks: { local: 'research' } }] }],
   });
-  rpc.list.mockResolvedValue([...containers, { ...containers[0]!, name: 'inherited-postgres', project: 'sample-research', stack: 'local' }]);
+  rpc.list.mockResolvedValue([...containers, { ...containers[0]!, name: 'inherited-postgres', containerId: 'd'.repeat(64), project: 'sample-research', stack: 'local' }]);
   render(view('/projects/sample/containers?stack=research'));
   fireEvent.click(await screen.findByRole('button', { name: 'Remove container inherited-postgres' }));
   expect(screen.getByRole('dialog')).toBeInTheDocument();
@@ -144,13 +145,19 @@ it.each([
 ])('observes a stop after a lost acknowledgement without replaying it: %s', async (failure) => {
   const running = { ...containers[0]!, containerId: 'a'.repeat(64), status: 'running' as const };
   rpc.list.mockResolvedValue([running]);
+  // Hold the follow-up read so the intermediate acknowledgement state is observable.
+  let confirm!: () => void;
+  const result = new Promise<ManagedContainer[]>(resolve => {
+    confirm = () => resolve([{ ...running, status: 'exited' }]);
+  });
   rpc.stop.mockImplementationOnce(async () => {
-    rpc.list.mockResolvedValue([{ ...running, status: 'exited' }]);
+    rpc.list.mockReturnValue(result);
     throw failure;
   });
   render(view());
   fireEvent.click(await screen.findByRole('button', { name: 'Stop container project-db' }));
   expect(await screen.findByText(/acknowledgement unavailable/)).toBeInTheDocument();
+  await act(async () => { confirm(); });
   const row = within(screen.getByText('project-db').closest('tr')!);
   expect(await row.findByText('exited')).toBeInTheDocument();
   expect(screen.queryByText(/Stopping project-db failed/)).not.toBeInTheDocument();
@@ -244,4 +251,19 @@ it('keeps unverifiable containers readable without issuing name-only operations'
   expect(screen.queryByRole('button', { name: /Start container|Remove container|Logs for/ })).toBeNull();
   expect(rpc.start).not.toHaveBeenCalled();
   expect(rpc.logs).not.toHaveBeenCalled();
+});
+
+it('scopes admission warnings to the selected project without repeating probes', async () => {
+  const paused = {
+    phase: 'paused_capacity', measuredAt: '2026-06-01T12:00:00Z', job: 'index', batch: 'page-2',
+    stack: 'dev', lastCommitted: 'page-1',
+    pressure: { resource: 'db/postgres-wal', reason: 'insufficient', requiredBytes: 4096, availableBytes: 0 },
+  };
+  rpc.activity.mockResolvedValue([{ ...paused, project: 'sample' }, { ...paused, project: 'unrelated', job: 'other-import' }]);
+  render(view());
+  expect(await screen.findByText(/Storage admission paused/)).toBeInTheDocument();
+  expect(screen.getByText(/4 KiB needed, 0 B available/)).toBeInTheDocument();
+  expect(screen.getByText(/Last confirmed page-1/)).toBeInTheDocument();
+  expect(screen.queryByText(/other-import/)).toBeNull();
+  expect(rpc.activity.mock.calls.length).toBe(rpc.list.mock.calls.length);
 });

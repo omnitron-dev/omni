@@ -1456,6 +1456,31 @@ export class OmnitronDaemon {
     projectService.setHostedInfrastructure(() => this.infraService ?? undefined, scope => infraRpcService.drainStackProvisioning(scope));
     infraRpcService.setStackOperationGate(scope => projectService.assertInfrastructureMutable(scope),
       (scope, stop, id, inventory, work) => projectService.withStoppedGateway(scope, stop, id, inventory, work));
+    const { StorageAdmission } = await import('../infrastructure/storage-admission.js');
+    const { observeStorage } = await import('../infrastructure/storage-observation.js');
+    const instance = (await import('node:crypto')).randomUUID();
+    const storageOwner = (scope?: { project: string; stack: string }) => {
+      this.assertBackendReady();
+      if (this.isShuttingDown || this.preparingBackend || this.handingOffBackend) throw Error('Storage owner is draining');
+      if (scope) projectService.assertInfrastructureMutable({ project: scope.project, stack: scope.stack });
+      if (!this.execution) return instance;
+      const current = this.execution.state();
+      if (current?.phase !== 'active' || current.connection.status !== 'connected') throw Error('Storage owner unavailable');
+      return [instance, current.owner.id, current.epoch].join('/');
+    };
+    const roots = {
+      vm: process.env['OMNITRON_STORAGE_VM_ROOT'],
+      backing: process.env['OMNITRON_STORAGE_BACKING_ROOT'],
+      scratch: process.env['OMNITRON_STORAGE_SCRATCH_ROOT'],
+    };
+    infraRpcService.setStorageAdmission(new StorageAdmission(stateStore, async () => {
+      const owner = storageOwner();
+      const snapshot = await observeStorage(() => infraRpcService.listContainers(), owner,
+        roots, process.platform === 'darwin' || !!roots.vm || !!roots.backing);
+      if (this.execution) await this.execution.controlledOwnerSnapshot();
+      if (storageOwner() !== owner) throw Error('Storage authority changed while measuring');
+      return snapshot;
+    }, storageOwner));
     await this.app.netron.peer.exposeService(infraRpcService);
     await this.app.netron.peer.exposeService(projectRpcService);
 

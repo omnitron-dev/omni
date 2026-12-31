@@ -53,6 +53,53 @@ fresh readings for every expected role and generation, even if `data.ok`
 is true. A sample reserves no space. For VMs, also check the host disk
 holding the VM image.
 
+Compare a second observation with a complete saved JSON report using
+`omnitron --json doctor --compare-volumes before.json`. Compare only matching
+engine, device, filesystem, mount, role and container incarnation. A decrease
+in available bytes can reflect both a change in exposed capacity and growth
+in occupied space. Repeated views of shared space must not be added.
+
+### Admit a bounded background write
+
+Configure the daemon's `OMNITRON_STORAGE_VM_ROOT` and
+`OMNITRON_STORAGE_BACKING_ROOT` as physical, absolute directories for the VM
+image and its backing disk on virtualized hosts. Both are required on macOS.
+Set `OMNITRON_STORAGE_SCRATCH_ROOT` for jobs using a temporary workspace.
+A missing mount, unresolved role or expired observation pauses admission.
+A replacement device requires verification of its configured path.
+
+The trusted local scheduler can use `runStorageBatch` from
+`@omnitron-dev/omnitron/storage-batch` with its authorized `OmnitronInfra`
+client. Keep controller permissions with the scheduler. Use one stable job
+name per stream and a unique durable batch ID per transaction. Give the
+owner the full peak growth in bytes, including indexes and journal overhead.
+
+```ts
+const result = await runStorageBatch(infra, {
+  project, stack, job: 'catalog', batch: page.id, revision, scratchBytes,
+  volumes: [
+    { service: 'postgres', role: 'postgres-data', bytes: dataAndIndexes },
+    { service: 'postgres', role: 'postgres-wal', bytes: wal },
+  ],
+}, async (id, expiresAt) => persistPageAndCursor(id, expiresAt))
+```
+
+For objects supply the exact service and `minio-data` bytes. The owner
+reserves twice that growth and keeps a separate safety margin. It sums
+requirements on shared devices, honors the smallest observed quota headroom,
+and checks the owner and a new observation before handing off work. One
+SQLite ledger covers this controller's cooperating writers. Other programs
+can still consume disk space. Handle read-only filesystems, ENOSPC and 507.
+
+Return `committed` or `rolled-back` only after confirming the outcome.
+Stop acquiring pages on `paused_capacity`. On `reconcile`, a lost reply,
+or an expired ticket, read `storageStatus({project, stack, job})` and verify
+the original operation in the application before `settleStorage`. An expired
+reservation still counts toward usage. Use the updated revision and the
+application's last confirmed cursor for the next page. Console → Containers
+shows paused and outstanding work without exposing settlement tokens.
+Outstanding tickets survive controller restart. Refusal details are transient.
+
 The CLI and daemon require Node.js 22.14+ on 22.x or 23.6+, including the Node-API support needed by SQLite. Configure an ecosystem before starting applications. `omnitron up` starts the daemon and may start configured stacks.
 
 In **Console → Projects → Create project**, choose automation, persistence and

@@ -1,0 +1,278 @@
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createNullLogger } from '@omnitron-dev/titan/module/logger';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DaemonStateStore } from '../../src/daemon/daemon-state-store.service.js';
+import type { StorageBatch, StorageSnapshot, VolumeUse } from '../../src/shared/dto/storage.js';
+import { StorageAdmission, storageBudget } from '../../src/infrastructure/storage-admission.js';
+
+import { runStorageBatch } from '../../src/shared/storage-batch.js';
+import { volumeChanges } from '../../src/commands/volume-changes.js';
+
+const GiB = 1024 ** 3;
+const scope = { project: 'sample', stack: 'dev', job: 'import' };
+const page = (snapshot: string): StorageBatch => ({
+  ...scope, snapshot, revision: 0, batch: 'page-1', scratchBytes: GiB,
+  volumes: [
+    { service: 'db', role: 'postgres-data', bytes: GiB },
+    { service: 'db', role: 'postgres-wal', bytes: GiB },
+    { service: 'images', role: 'minio-data', bytes: GiB / 2 },
+  ],
+});
+
+function fixture() {
+  vi.useFakeTimers({ now: new Date('2026-06-01T12:00:00.000Z') });
+  const startedAt = '2026-05-30T17:19:00.000000123Z';
+  const params = { owner: 'one', startedAt, room: 12 * GiB };
+  const collect = vi.fn(async (): Promise<StorageSnapshot> => {
+    const measuredAt = new Date().toISOString();
+    const counters = { totalBytes: 512 * GiB, availableBytes: params.room, observedAt: measuredAt };
+    const row = (role: VolumeUse['role'], service: string): VolumeUse => ({
+      project: scope.project, stack: scope.stack, service, role, ...counters,
+      container: service, containerId: (service === 'db' ? 'a' : 'b').repeat(64), startedAt: params.startedAt, mount: '/data',
+    });
+    return {
+      id: randomUUID(), owner: params.owner, measuredAt, expiresAt: new Date(Date.now() + 30000).toISOString(),
+      writeVerified: false, gaps: [],
+      volumes: [{ engine: 'engine', device: '100', filesystemId: 'feed', ...counters, uses: [
+        row('postgres-data', 'db'), row('postgres-wal', 'db'), row('minio-data', 'images'),
+      ] }],
+      host: [
+        { role: 'vm', device: '1', ...counters }, { role: 'scratch', device: '1', ...counters },
+        { role: 'backing', device: '2', ...counters },
+      ],
+    };
+  });
+  let record: unknown = null;
+  const wrote = vi.fn();
+  const db: Pick<DaemonStateStore, 'kvGetSync' | 'kvUpdateSync'> = {
+    kvGetSync: <T>() => structuredClone(record) as T | null,
+    kvUpdateSync: <T>(_key: string, update: (value: T | null) => T) => {
+      const next = update(structuredClone(record) as T | null);
+      record = structuredClone(next);
+      wrote();
+      return next;
+    },
+  };
+  const open = () => new StorageAdmission(db, collect, () => params.owner);
+  return { open, service: open(), params, collect, wrote, corrupt: (value: unknown) => { record = value; } };
+}
+
+afterEach(() => { vi.useRealTimers(); });
+describe('shared storage admission', () => {
+  it('preserves outstanding work across independent SQLite handles and a lost response', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'storage-ledger-'));
+    const db = () => new DaemonStateStore(createNullLogger(), join(dir, 'node.db'));
+    const first = db(), second = db();
+    try {
+      const { collect } = fixture();
+      const left = new StorageAdmission(first, collect, () => 'one');
+      const right = new StorageAdmission(second, collect, () => 'one');
+      const batch = page((await left.observe()).id);
+      const next = { ...page((await right.observe()).id), job: 'index' };
+      await left.reserve(batch);
+      expect(await right.reserve(next)).toMatchObject({ reason: 'insufficient' });
+      const { outstanding } = right.status(scope);
+      if (!outstanding) throw Error('Lost storage ticket');
+      expect(await right.submit(outstanding)).toMatchObject({ state: 'admitted' });
+      left.settle(outstanding, 'committed');
+      expect(right.status(scope).lastCommitted).toBe('page-1');
+    } finally {
+      vi.useRealTimers();
+      await first.dispose();
+      await second.dispose();
+      rmSync(dir, { recursive: true });
+    }
+  });
+
+  it('charges data, WAL and object growth to every underlying device once, adding scratch only on its path', async () => {
+    const snapshot = await fixture().collect();
+    const plan = storageBudget(snapshot, page(snapshot.id));
+    if (!(plan instanceof Map)) throw Error('Missing inventory');
+    expect([...plan.values()].map(b => b.requiredBytes)).toEqual([3 * GiB, 4 * GiB, 4 * GiB]);
+  });
+
+  it('serializes competing admissions under the store lock, with one inventory observation per wave', async () => {
+    const { service, collect } = fixture();
+    const input = page((await service.observe()).id);
+    const results = await Promise.all([service.reserve(input), service.reserve({ ...input, job: 'other' })]);
+    expect(collect).toHaveBeenCalledTimes(2);
+    expect(results.map(r => r.state)).toEqual(['reserved', 'paused_capacity']);
+    expect(results[1]).toMatchObject({ reason: 'insufficient' });
+  });
+
+  it.each(['owner', 'startedAt'] as const)('refuses a changed %s after measuring or before submission', async field => {
+    const { service, params } = fixture();
+    const old = page((await service.observe()).id);
+    params[field] += '1';
+    expect(await service.reserve(old)).toMatchObject({ reason: 'changed' });
+    const decision = await service.reserve(page((await service.observe()).id));
+    if (decision.state !== 'reserved') throw Error('Expected capacity');
+    params[field] += '2';
+    expect(await service.submit(decision.reservation)).toMatchObject({ reason: 'changed' });
+    expect(service.status(scope).submitted).toBe(false);
+  });
+
+  it('keeps an expired reservation across restart and requires reconciliation and a fresh sample', async () => {
+    const { service, open } = fixture();
+    const first = await service.reserve(page((await service.observe()).id));
+    if (first.state !== 'reserved') throw Error('Expected capacity');
+    vi.advanceTimersByTime(30001);
+    const restarted = open();
+    expect(await restarted.submit(first.reservation)).toMatchObject({ reason: 'expired' });
+    const next = page((await restarted.observe()).id);
+    expect(await restarted.reserve({ ...next, job: 'other' })).toMatchObject({ reason: 'insufficient' });
+    expect(() => restarted.settle(first.reservation, 'committed')).toThrow();
+    restarted.settle(first.reservation, 'rolled-back');
+    expect(await restarted.reserve({ ...next, revision: 1 })).toMatchObject({ reason: 'expired' });
+    expect(restarted.status(scope)).toMatchObject({ revision: 1, submitted: false });
+  });
+
+  it('allows one handoff and never advances the application checkpoint from an unconfirmed effect', async () => {
+    const { service } = fixture();
+    const decision = await service.reserve(page((await service.observe()).id));
+    if (decision.state !== 'reserved') throw Error('Expected capacity');
+    const ticket = decision.reservation;
+    expect((await service.submit(ticket)).state).toBe('admitted');
+    expect((await service.submit(ticket)).state).toBe('paused_capacity');
+    expect(service.status(scope).lastCommitted).toBeUndefined();
+    service.settle(ticket, 'committed');
+    service.settle(ticket, 'committed');
+    expect(service.status(scope)).toMatchObject({ revision: 1, lastCommitted: ticket.batch });
+    vi.advanceTimersByTime(100);
+    expect(await service.reserve(page((await service.observe()).id))).toMatchObject({ reason: 'changed' });
+  });
+
+  it('does not assume missing volumes are free or ignore a smaller mount quota', async () => {
+    const { collect } = fixture();
+    const snap = await collect();
+    const req = page(snap.id);
+    const group = snap.volumes[0]!;
+    group.capacityVaries = true;
+    group.uses[1]!.totalBytes = 3 * GiB;
+    group.uses[1]!.availableBytes = 2 * GiB;
+    const budget = storageBudget(snap, req);
+    if (!(budget instanceof Map)) throw Error('Missing shared resource');
+    expect([...budget.values()][0]?.availableBytes).toBe(GiB);
+    group.uses.pop();
+    expect(storageBudget(snap, req)).toMatchObject({ reason: 'unknown' });
+  });
+});
+
+it('rejects malformed counters, missing WAL demand and malformed persisted reservations', async () => {
+  const { service, collect, corrupt } = fixture();
+  const snap = await collect();
+  const request = page(snap.id);
+  expect(storageBudget(snap, { ...request, volumes: [request.volumes[0]!] }))
+    .toMatchObject({ state: 'paused_capacity', resource: 'db/postgres-wal' });
+  snap.host[0]!.availableBytes = NaN;
+  expect(storageBudget(snap, request)).toMatchObject({ reason: 'unknown' });
+  snap.host = [];
+  snap.volumes[0]!.uses[0]!.totalBytes = -1;
+  expect(storageBudget(snap, request)).toMatchObject({ reason: 'unknown' });
+  corrupt({ jobs: { broken: { revision: 0, hold: null } }, sampledAfter: 1 });
+  await expect(service.reserve(page((await service.observe()).id))).rejects.toThrow(/ledger/);
+});
+
+it('does not write on refusal or expose a ticket in viewer activity', async () => {
+  const { service, params, wrote } = fixture();
+  params.room = 3 * GiB;
+  const denied = await service.reserve(page((await service.observe()).id));
+  expect(denied).toMatchObject({ reason: 'insufficient', availableBytes: 0 });
+  expect(service.activity()).toMatchObject([{ phase: 'paused_capacity', pressure: denied }]);
+  expect(wrote).not.toHaveBeenCalled();
+  params.room = 12 * GiB;
+  const decision = await service.reserve(page((await service.observe()).id));
+  if (decision.state !== 'reserved') throw Error('Expected capacity');
+  expect(service.activity()).toMatchObject([{ phase: 'reserved' }]);
+  expect(JSON.stringify(service.activity())).not.toContain(decision.reservation.token);
+  vi.advanceTimersByTime(30001);
+  expect(service.activity()).toMatchObject([{ phase: 'reconcile' }]);
+  service.settle(decision.reservation, 'rolled-back');
+  expect(service.activity()).toEqual([]);
+});
+
+it('does not strand previous debt under a different device or owner', async () => {
+  const { service, params } = fixture();
+  await service.reserve(page((await service.observe()).id));
+  params.owner = 'another';
+  params.room = 128 * GiB;
+  const other = { ...page((await service.observe()).id), job: 'other' };
+  expect(await service.reserve(other)).toMatchObject({ reason: 'changed', resource: 'unsettled inventory' });
+});
+
+it('distinguishes capacity shrinkage from net writes with a separate WAL quota', async () => {
+  const { collect } = fixture();
+  const prev = await collect();
+  vi.advanceTimersByTime(1000);
+  const next = await collect();
+  const group = next.volumes[0]!;
+  group.uses[0]!.availableBytes -= 6 * GiB;
+  group.uses[0]!.totalBytes -= 5 * GiB;
+  group.uses[1]!.availableBytes -= 16;
+  group.uses[2]!.startedAt = '2026-06-01T12:00:00.000000001Z';
+  expect(volumeChanges(prev.volumes, next.volumes)).toMatchObject([
+    { comparable: true, usedDeltaBytes: GiB, capacityDeltaBytes: -5 * GiB, availableDeltaBytes: -6 * GiB },
+    { comparable: true, usedDeltaBytes: 16, capacityDeltaBytes: 0 },
+    { comparable: false },
+  ]);
+  expect(volumeChanges(prev.volumes, prev.volumes).every(v => !v.comparable)).toBe(true);
+  expect(() => volumeChanges([...prev.volumes, ...prev.volumes], next.volumes)).toThrow(/Ambiguous/);
+});
+
+it('reconciles uncertain effects without replaying the business transaction', async () => {
+  const { service } = fixture();
+  const owner: Parameters<typeof runStorageBatch>[0] = {
+    storageStatus: async scope => service.status(scope),
+    observeStorage: () => service.observe(),
+    reserveStorage: request => service.reserve(request),
+    submitStorage: ticket => service.submit(ticket),
+    settleStorage: async ({ ticket, outcome }) => service.settle(ticket, outcome),
+  };
+  const write = vi.fn(async () => 'unknown' as const);
+  const request = page('not-used');
+  const unknown = { state: 'reconcile', batch: request.batch };
+  expect(await runStorageBatch(owner, request, write)).toEqual(unknown);
+  expect(await runStorageBatch(owner, request, write)).toEqual(unknown);
+  const retained = (await owner.storageStatus(scope)).outstanding;
+  if (!retained) throw Error('Expected an outstanding ticket');
+  await owner.settleStorage({ ticket: retained, outcome: 'committed' });
+  expect(await runStorageBatch(owner, request, write)).toEqual({ state: 'committed', batch: request.batch });
+  expect(write).toHaveBeenCalledTimes(1);
+});
+
+it('never releases an admitted transaction on a stale cancellation', async () => {
+  const { service } = fixture();
+  const result = await service.reserve(page((await service.observe()).id));
+  if (result.state !== 'reserved') throw Error('Missing reservation');
+  await service.submit(result.reservation);
+  vi.advanceTimersByTime(31000);
+  expect(() => service.settle(result.reservation, 'cancel-unsubmitted')).toThrow(/changed/);
+  expect(service.status(scope).submitted).toBe(true);
+});
+
+it('charges scratch to a potentially shared native filesystem', async () => {
+  const { collect } = fixture();
+  const sample = await collect();
+  sample.host = sample.host.filter(h => h.role === 'scratch');
+  const budgets = storageBudget(sample, { ...page(sample.id), scratchBytes: 2 * GiB });
+  if (!(budgets instanceof Map)) throw Error('Missing resources');
+  for (const budget of budgets.values()) {
+    expect(budget.requiredBytes).toBe(5 * GiB);
+    expect(budget.availableBytes).toBe(4 * GiB);
+  }
+});
+
+it('retains the MinIO guard when a later PG reading on the same capacity is lower', async () => {
+  const { collect } = fixture();
+  const snapshot = await collect();
+  for (const use of snapshot.volumes[0]!.uses) {
+    use.totalBytes = 1024 * GiB;
+    use.availableBytes = use.role === 'minio-data' ? 16 * GiB : 10 * GiB;
+  }
+  const plan = storageBudget(snapshot, page(snapshot.id));
+  if (!(plan instanceof Map)) throw Error('Missing inventory');
+  expect([...plan.values()][0]!.availableBytes).toBe(0);
+});

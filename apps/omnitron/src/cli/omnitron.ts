@@ -1124,6 +1124,7 @@ program
   .command('doctor')
   .description('Diagnose why the platform is unhealthy — findings, evidence, and what to do')
   .option('--volumes-only', 'Read only local PostgreSQL and MinIO filesystem capacity')
+  .option('--compare-volumes <file>', 'Compare capacity and occupied bytes against an earlier --json doctor --volumes-only report')
   .structuredAction(async (opts) => {
     const { doctorCommand } = await import('../commands/doctor.js');
     await doctorCommand(opts);

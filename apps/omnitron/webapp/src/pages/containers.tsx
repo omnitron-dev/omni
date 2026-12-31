@@ -29,6 +29,7 @@ import { Link as RouterLink } from 'react-router-dom';
 import Link from '@mui/material/Link';
 import { useStackContext } from 'src/hooks/use-stack-context';
 import { StackInfrastructure } from 'src/components/stack-infrastructure';
+import { formatBytes } from 'src/utils/metric-series';
 import { changeContainerOperation, type ContainerOperation, useScopedStacks, useProjectStore } from 'src/stores/project.store';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { isRpcTimeout } from 'src/utils/rpc-error';
@@ -235,7 +236,7 @@ export default function ContainersPage() {
   const { snapshot, can } = useAccess();
   const scope = [activeProject, activeStack, snapshot?.userId, can('OmnitronProject.listStacks'), can('OmnitronInfra.listContainers'),
     can('OmnitronInfra.getContainerLogs'), can('OmnitronInfra.startContainer'), can('OmnitronInfra.stopContainer'),
-    can('OmnitronInfra.removeContainer')];
+    can('OmnitronInfra.removeContainer'), can('OmnitronInfra.storageActivity')];
   return <ContainerInventory key={JSON.stringify(scope)} />;
 }
 
@@ -254,6 +255,7 @@ function ContainerInventory() {
   const selected = activeStack && canReadStacks ? inventory?.find(stack => stack.name === activeStack) : undefined;
   const readLocal = can('OmnitronInfra.listContainers') && (!activeStack || selected?.type === 'local');
   const remoteStacks = useScopedStacks().filter(s => canReadStacks && s.type !== 'local');
+  const readActivity = readLocal && can('OmnitronInfra.storageActivity');
   // One shared polling loop (see `use-polled-resource`): no overlapping
   // requests when the daemon is slow, no polling from a hidden tab, and a
   // failed poll no longer blanks the table — it used to set `[]`, so the view
@@ -267,14 +269,19 @@ function ContainerInventory() {
     async () => {
       // Only a read begun after the missing acknowledgement can settle it.
       const operations = useProjectStore.getState().containerOperations;
-      const result = await infra.listContainers();
+      // The owner already has the job ledger. This never executes a filesystem probe.
+      const [result, activity] = await Promise.all([
+        infra.listContainers(),
+        readActivity && typeof infra.storageActivity === 'function'
+          ? infra.storageActivity().catch(() => null) : undefined,
+      ]);
       if (!Array.isArray(result) || result.some(item => !item?.name || typeof item.name !== 'string' || typeof item.status !== 'string') ||
           new Set(result.map(item => item.name)).size !== result.length) {
         throw Error('The controller returned an invalid container inventory');
       }
       const ids = result.map(item => item.containerId).filter(Boolean);
       if (new Set(ids).size !== ids.length) throw Error('The controller returned duplicate container IDs');
-      return { items: result, operations };
+      return { items: result, operations, activity };
     },
     {
       intervalMs: 10_000,
@@ -494,6 +501,27 @@ function ContainerInventory() {
           {canReadStacks && inventoryError && <Button size="small" onClick={() => void fetchStacks(activeProject)}>Retry stack locations</Button>}
         </Alert>
       )}
+      {readActivity && snapshot?.activity === null &&
+        <Alert severity="warning">Storage activity unavailable. Batch reservations could not be verified.</Alert>}
+      {readActivity && snapshot?.activity?.filter(item =>
+        !activeProject || visibleStackName(item.project, item.stack) !== null
+      ).map(({ project, stack, job, batch, lastCommitted, measuredAt, phase, pressure }) => (
+        <Alert key={JSON.stringify([project, stack, job])} severity={pressure || phase === 'reconcile' ? 'warning' : 'info'} variant="outlined">
+          <Typography variant="subtitle2">
+            {activeProject ?? project} / {activeProject ? visibleStackName(project, stack) : stack} · {job} · {phase === 'reconcile' ? 'Verify the last write before retrying'
+              : pressure ? 'Storage admission paused' : phase === 'submitted' ? 'Write pending confirmation' : 'Space reserved'}
+          </Typography>
+          {pressure && <Typography variant="body2">
+            {pressure.resource} · {pressure.reason}
+            {pressure.requiredBytes != null && pressure.availableBytes != null &&
+              ` · ${formatBytes(pressure.requiredBytes)} needed, ${formatBytes(pressure.availableBytes)} available after reserves`}
+          </Typography>}
+          <Typography variant="caption">
+            Batch {batch} · Last confirmed {lastCommitted ?? '—'} · {error && 'Last known · '}
+            <time dateTime={measuredAt}>{new Date(measuredAt).toLocaleString()}</time>
+          </Typography>
+        </Alert>
+      ))}
       {actionError && (
         <Alert closable severity="warning" variant="outlined" onClose={() => setActionError(null)}>
           {actionError}

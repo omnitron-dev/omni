@@ -42,7 +42,9 @@ import { DEFAULT_DAEMON_CONFIG, OMNITRON_HOME } from '../config/defaults.js';
 import { diskAtHome } from '../monitoring/host-disk.js';
 import { readHostStorage } from '../monitoring/host-storage.js';
 import type { IDaemonConfig } from '../config/types.js';
-import type { ContainerVolumeReading } from '../infrastructure/container-runtime.js';
+import type { VolumeGroup } from '../shared/dto/storage.js';
+import { compareVolumeReport } from './volume-changes.js';
+import { minioHeadroom, recordVolumes } from '../infrastructure/storage-observation.js';
 import type { ContainerState } from '../infrastructure/types.js';
 import { emitJson, isJsonMode } from './output.js';
 import { resolveOmnitronPgConfig } from '../database/connection.js';
@@ -125,12 +127,6 @@ export interface Skip {
   /** Why it could not look, in the operator's terms. */
   reason: string;
 }
-
-type VolumeGroup = Omit<ContainerVolumeReading, 'role' | 'mount'> & {
-  capacityVaries?: true;
-  uses: Array<Omit<ContainerVolumeReading, 'device' | 'engine' | 'filesystemId'> &
-    Pick<ContainerState, 'service' | 'project' | 'stack' | 'containerId' | 'startedAt'> & { container: string }>;
-};
 
 export class Findings {
   readonly volumes = new Map<string, VolumeGroup>();
@@ -1598,22 +1594,10 @@ export async function checkVolumeCapacity(findings: Findings, container: Contain
     findings.skip('infra.volume-capacity', `${container.name}: ${samples.skipped}`);
     return;
   }
-  const { name, project, stack, service, containerId, startedAt } = container;
-  for (const { engine, device, filesystemId, ...use } of samples) {
-    const key = [engine, device, filesystemId].join(':');
-    const { availableBytes, totalBytes, observedAt } = use;
-    const group: VolumeGroup = findings.volumes.get(key) ??
-      { engine, device, filesystemId, observedAt, availableBytes, totalBytes, uses: [] };
-    group.uses.push({ ...use, container: name, project, stack, service, containerId, startedAt });
-    if (observedAt < group.observedAt) group.observedAt = observedAt;
-    // A VM may expose several host mounts under one device and filesystem ID.
-    // Keep the tightest reading intact. Independent minima fabricate a ratio.
-    if (group.totalBytes !== totalBytes) group.capacityVaries = true;
-    if (availableBytes < group.availableBytes || (availableBytes === group.availableBytes && totalBytes > group.totalBytes)) {
-      group.availableBytes = availableBytes;
-      group.totalBytes = totalBytes;
-    }
-    findings.volumes.set(key, group);
+  recordVolumes(findings.volumes, container, samples);
+  const { name } = container;
+  for (const use of samples) {
+    const { availableBytes, totalBytes } = use;
     if (use.role === 'minio-data') checkMinioCapacity(findings, name, availableBytes, totalBytes);
     else if (availableBytes === 0) findings.add({
       id: 'infra.volume-capacity', severity: 'error', title: `No available space on ${name} ${use.role}`,
@@ -1628,9 +1612,7 @@ function checkMinioCapacity(findings: Findings, name: string, available: number,
   const gib = 1024 ** 3;
   // MinIO requires strictly more than the 1% floor after reserving twice a
   // known upload (or part) size, or 1 GiB when its size is unknown.
-  const reserve = Math.floor(total / 100);
-  const remaining = available - reserve;
-  const largest = Math.floor((remaining - 1) / 2);
+  const { reserve, remaining, largest } = minioHeadroom(available, total);
   if (largest >= gib) return;
   findings.add({
     id: 'infra.minio-capacity',
@@ -1817,14 +1799,14 @@ function render(findings: Findings): void {
 // Command
 // ---------------------------------------------------------------------------
 
-export async function doctorCommand(options: { volumesOnly?: boolean } = {}): Promise<void> {
+export async function doctorCommand(options: { volumesOnly?: boolean; compareVolumes?: string } = {}): Promise<void> {
   const findings = new Findings();
   const client = createDaemonClient();
 
-  if (options.volumesOnly) {
+  if (options.volumesOnly || options.compareVolumes) {
     try { await checkInfrastructure(findings, client, true); }
     finally { await client.disconnect().catch(() => undefined); }
-    return report(findings, true);
+    return report(findings, true, options.compareVolumes);
   }
 
   const daemonUp = await client.isReachable();
@@ -1985,7 +1967,8 @@ export async function doctorCommand(options: { volumesOnly?: boolean } = {}): Pr
   report(findings);
 }
 
-function report(findings: Findings, volumesOnly = false): void {
+function report(findings: Findings, volumesOnly = false, baseline?: string): void {
+  const changes = baseline && compareVolumeReport(baseline, [...findings.volumes.values()]);
   const items = findings.all();
 
   const skipped = findings.skipped();
@@ -1994,6 +1977,8 @@ function report(findings: Findings, volumesOnly = false): void {
     emitJson({
       ok: items.length === 0 && (!volumesOnly || skipped.length === 0),
       volumeCapacity: [...findings.volumes.values()],
+      ...(changes && { volumeChanges: changes }),
+      ...(volumesOnly && { writeVerified: false }),
       // `ok` alone cannot carry this: a run where the database was unreachable
       // reports `ok: false` with one finding, and a CI gate reading only `ok`
       // learns nothing about the four checks that never ran. `complete` says
@@ -2005,6 +1990,16 @@ function report(findings: Findings, volumesOnly = false): void {
     });
   } else {
     render(findings);
+    if (changes) {
+      log.info('Changes describe shared filesystems, not individual service usage. Do not add them.');
+      for (const change of changes) {
+        const label = change.container + ' (' + change.role + ')';
+        log.info(label + (change.comparable
+          ? ' capacity change ' + change.capacityDeltaBytes + ' B, occupied change ' + change.usedDeltaBytes +
+            ' B, available change ' + change.availableDeltaBytes + ' B'
+          : ' has no comparable earlier reading'));
+      }
+    }
     const errors = items.filter((f) => f.severity === 'error').length;
     if (errors > 0) log.error(`${errors} problem(s) need attention.`);
   }

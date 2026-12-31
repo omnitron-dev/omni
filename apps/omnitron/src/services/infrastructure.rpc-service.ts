@@ -7,6 +7,8 @@
 
 import { stackExecutionKey, type StackExecutionScope } from '../shared/dto/stack-execution.js';
 import { HostIngressService } from '../infrastructure/host-ingress.service.js';
+import { StorageAdmission } from '../infrastructure/storage-admission.js';
+import type { StorageScope, StorageBatch, StorageTicket } from '../shared/dto/storage.js';
 import type { HostIngressApply, HostIngressRemove, HostIngressSettings, HostIngressOwnerRestore, HostIngressTakeoverRollback } from '../infrastructure/host-ingress-types.js';
 import { Service, Public } from '@omnitron-dev/titan/decorators';
 import { Errors } from '@omnitron-dev/titan/errors';
@@ -54,6 +56,40 @@ function mutableContainerId(container: ContainerState): string {
 export class InfrastructureRpcService implements IOmnitronInfraService {
   private readonly activeMutations = new Map<string | undefined, Set<Promise<unknown>>>();
   private stackOperationGate?: (scope?: StackExecutionScope) => void;
+
+  private storage?: StorageAdmission;
+
+  setStorageAdmission(admission: StorageAdmission) {
+    if (this.storage) throw Error('Storage admission already configured');
+    this.storage = admission;
+  }
+
+  private storageOwner(scope?: StorageScope) {
+    if (!this.storage) throw Error('No storage admission owner');
+    if (scope) this.stackOperationGate?.(infrastructureScope(scope));
+    return this.storage;
+  }
+
+  @Public({ auth: { roles: CONTROL_PLANE_READ_ROLES } })
+  async observeStorage() { return this.storageOwner().observe(); }
+
+  @Public({ auth: { roles: CONTROL_PLANE_READ_ROLES } })
+  async storageActivity() { return this.storageOwner().activity(); }
+
+  // Outstanding tickets can authorize settlement. Never include them in viewer telemetry.
+  @Public({ auth: { roles: CONTROL_PLANE_ROLES } })
+  async storageStatus(scope: StorageScope) { return this.storageOwner().status(scope); }
+
+  @Public({ auth: { roles: CONTROL_PLANE_ROLES } })
+  async reserveStorage(input: StorageBatch) { return this.storageOwner(input).reserve(input); }
+
+  @Public({ auth: { roles: CONTROL_PLANE_ROLES } })
+  async submitStorage(ticket: StorageTicket) { return this.storageOwner(ticket).submit(ticket); }
+
+  @Public({ auth: { roles: CONTROL_PLANE_ROLES } })
+  async settleStorage(data: { ticket: StorageTicket; outcome: 'committed' | 'rolled-back' | 'cancel-unsubmitted' }) {
+    this.storageOwner().settle(data.ticket, data.outcome);
+  }
 
   private gatewayFence?: import('./project.service.js').ProjectService['withStoppedGateway'];
   setStackOperationGate(gate: (scope?: StackExecutionScope) => void,

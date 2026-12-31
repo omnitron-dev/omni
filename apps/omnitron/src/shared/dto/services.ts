@@ -14,6 +14,8 @@ export { FIRST_WRITE_PHYSICAL_TIMEOUT_MS } from './first-write.js';
 export type { ProjectStarterNeeds, ProjectStarterManifest, ProjectCreationReview } from './project.js';
 export { defaultProjectStarterNeeds, isProjectStarterNeeds, projectStarterOptions } from './project.js';
 export type { DeploymentRecoveryInput, PreparedArtifactVolume, ReleaseAdmission, InstalledStackResumeResult, ConfigurationImport, ProjectConfigurationInfo, RuntimeStackScope, ProjectDependency, ProjectTopology, TopologyMetadataRefresh, StackStopReview } from './project.js';
+export type { StorageActivity, StorageBatch, StorageDecision, StoragePressure, StorageReservation, StorageScope,
+  StorageSnapshot, StorageStatus, StorageTicket } from './storage.js';
 import type { LogIngestionStats } from './logs.js';
 /**
  * Omnitron Daemon RPC Service Interfaces
@@ -698,6 +700,12 @@ export interface IOmnitronInfraService {
   ): Promise<import('./host-inspection.js').HostInspection>;
   observeHostStartup(data: { units: string[] }): Promise<HostStartupObservation[]>;
   listContainers(owner?: import('./stack-execution.js').StackExecutionScope): Promise<ManagedContainer[]>;
+  storageActivity(): Promise<import('./storage.js').StorageActivity[]>;
+  observeStorage(): Promise<import('./storage.js').StorageSnapshot>;
+  storageStatus(scope: import('./storage.js').StorageScope): Promise<import('./storage.js').StorageStatus>;
+  reserveStorage(input: import('./storage.js').StorageBatch): Promise<import('./storage.js').StorageDecision>;
+  submitStorage(ticket: import('./storage.js').StorageTicket): Promise<import('./storage.js').StorageDecision>;
+  settleStorage(data: { ticket: import('./storage.js').StorageTicket; outcome: 'committed' | 'rolled-back' | 'cancel-unsubmitted' }): Promise<void>;
   getConnectionInfo(data: { service: string; project?: string; stack?: string }): Promise<Record<string, unknown> | null>;
   startContainer(data: ManagedContainerTarget): Promise<{ success: boolean }>;
   stopContainer(data: ManagedContainerTarget & { timeout?: number }): Promise<{ success: boolean }>;

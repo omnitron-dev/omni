@@ -92,6 +92,10 @@
       "types": "./dist/health/index.d.ts",
       "default": "./dist/health/index.js"
     },
+    "./storage-batch": {
+      "types": "./dist/shared/storage-batch.d.ts",
+      "default": "./dist/shared/storage-batch.js"
+    },
     "./metrics-storage-reading": {
       "types": "./dist/shared/metrics-storage-reading.d.ts",
       "default": "./dist/shared/metrics-storage-reading.js"

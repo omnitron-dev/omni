@@ -207,6 +207,8 @@ describe('local preservation revalidation', () => {
     expect(() => sourceRenewalBase(chain.slice(1), scope, f.policy())).toThrow();
     const delayed = vi.mocked(f.execution.commitSourceRenewal).mock.calls[0]![0];
     await expect(commit(delayed)).rejects.toThrow(/renewal head/);
+    // Refreshing the observed CAS token cannot rebase an earlier decision.
+    await expect(commit({ ...delayed, head: chain[1].digest })).rejects.toThrow(/renewal head/);
     expect(f.head()).toEqual(chain[1]);
   });
 

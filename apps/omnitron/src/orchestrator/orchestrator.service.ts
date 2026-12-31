@@ -432,9 +432,15 @@ export class OrchestratorService extends EventEmitter {
     // transaction. A delayed client may replay that decision but never replace a newer one.
     return this.stateStore.acceptSourceRenewal(request, current => {
       const watch = this.observeSourceGroup(request, grant);
-      if (decision.digest !== renewalDigest(decision) || decision.digest !== renewalDigest({ ...decision, ...watch }) ||
-          ((current?.digest ?? null) !== head && current?.digest !== decision.digest))
-        throw Error('Source group or renewal head changed during revalidation');
+      if (decision.digest !== renewalDigest(decision) || decision.digest !== renewalDigest({ ...decision, ...watch }))
+        throw Error('Source group changed during revalidation');
+      if (current?.digest === decision.digest) return current;
+      // The transport's latest token cannot turn an old decision into a
+      // successor. Each link must extend the exact persisted native evidence.
+      const sameLaunch = current && current.registration === decision.registration && current.stop === decision.stop;
+      if ((current?.digest ?? null) !== head || decision.parent !== (sameLaunch ? current.digest : null) ||
+          (sameLaunch && (current.currentStart !== decision.savedStart || current.current !== decision.previous)))
+        throw Error('Source renewal head changed during revalidation');
       return decision;
     });
   }

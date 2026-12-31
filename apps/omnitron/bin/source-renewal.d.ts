@@ -1,4 +1,4 @@
-import type { StackExecutionScope } from '../src/shared/dto/stack-execution.js';
+type StackExecutionScope = { project: string; stack: string };
 
 export interface WatchGroup {
   ownerId: string;

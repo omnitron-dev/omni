@@ -6,6 +6,18 @@ import { runExclusive } from '@omnitron-dev/common';
 import type { ResearchLabels } from './document.js';
 import { researchLimits } from './limits.js';
 import { diagramImage, diagramLabelPolicy } from './diagram-image.js';
+
+// A renderer can measure or fetch resources before returning its SVG.
+// For private messages admit only text nodes and plain directed edges.
+// Unknown syntax stays source, without importing or invoking Mermaid.
+function textFlowchart(source: string) {
+  const [header, ...statements] = source.split(/[;\r\n]/).map(part => part.trim()).filter(Boolean);
+  if (!/^(?:graph|flowchart)[ \t]+(?:TB|TD|BT|RL|LR)$/.test(header ?? '') || !statements.length) return false;
+  const node = /^[a-zA-Z][a-zA-Z0-9_]*(?:\[[\p{L}\p{M}\p{N} .,()_+\-]{1,256}\])?$/u;
+  let count = 0;
+  return statements.every(line => line.split('-->').every(part => ++count <= 256 && node.test(part.trim())));
+}
+
 export function diagramSourceAllowed(source: string, engine: string) {
   return (
     engine === 'mermaid' && source.length <= researchLimits.block && !/^\s*---/m.test(source) && !/%%\s*\{/.test(source)
@@ -16,6 +28,8 @@ type DiagramProps = {
   source: string;
   engine: string;
   labels: ResearchLabels;
+  /** Admit only simple text flowcharts before any renderer can measure the message. */
+  embeddedMedia?: 'inline' | 'text';
 };
 
 const sourceBlock = (source: string) => (
@@ -25,6 +39,8 @@ const sourceBlock = (source: string) => (
 /** Pass one complete block without its Markdown fences. Only Mermaid has a renderer. */
 export function ResearchDiagram(props: DiagramProps) {
   if (props.engine !== 'mermaid') return sourceBlock(props.source);
+  if (props.embeddedMedia === 'text' &&
+    (!diagramSourceAllowed(props.source, props.engine) || !textFlowchart(props.source))) return sourceBlock(props.source);
   // Discard the old picture in the same commit as the new source, before effects run.
   return <MermaidDiagram key={props.source} {...props} />;
 }

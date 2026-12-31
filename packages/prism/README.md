@@ -688,8 +688,15 @@ original source.
 import { ResearchDiagram, defaultResearchLabels } from '@omnitron-dev/prism/components/research';
 import '@omnitron-dev/prism/components/research/styles.css';
 
-<ResearchDiagram source={completeBlock} engine="mermaid" labels={defaultResearchLabels} />
+<ResearchDiagram source={completeBlock} engine="mermaid" labels={defaultResearchLabels} embeddedMedia="text" />
 ```
+
+For chat, `embeddedMedia="text"` admits simple `graph` and `flowchart`
+diagrams such as `flowchart LR; A[Input] --> B[Output]`. Use alphanumeric
+node IDs starting with a letter, plain bracketed labels and directed arrows.
+Other syntax, including images, stays as code before the renderer loads.
+The app must supply its own JavaScript chunks. This option does not make
+the rest of an application offline.
 
 Use `sourceProfile="docusaurus"` for explicit heading IDs, namespaced links
 within a document and legacy callouts with a plain title after the directive

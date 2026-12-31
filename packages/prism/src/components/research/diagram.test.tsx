@@ -14,6 +14,28 @@ const image = (label: string, width = 100) => ({
   svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} 100"><title>${label}</title></svg>`,
 });
 
+it('admits only plain flowcharts before measuring a private message', async () => {
+  const renderBlock = (source: string) =>
+    <ResearchDiagram engine="mermaid" labels={defaultResearchLabels} source={source} embeddedMedia="text" />;
+  const view = render(renderBlock(''));
+  for (const source of [
+    'flowchart LR; A@{ img: "https://media.invalid/photo" }',
+    'flowchart TD\nA[<img src="/avatar">] --> B',
+    'flowchart TD\nA --> B\nclick A "https://media.invalid"',
+    'sequenceDiagram\nparticipant A',
+    'graph LR; A[Incomplete',
+  ]) {
+    view.rerender(renderBlock(source));
+    expect(view.container.querySelector('pre')?.textContent).toBe(source);
+    expect(view.container.querySelector('figure, img, svg')).toBeNull();
+  }
+  expect(engine.initialize).not.toHaveBeenCalled();
+  expect(engine.render).not.toHaveBeenCalled();
+  engine.render.mockResolvedValueOnce(image('Ready'));
+  view.rerender(renderBlock('graph LR; A[Вход] --> B[Выход]'));
+  expect(await screen.findByRole('img', { name: 'Ready' })).toBeVisible();
+});
+
 it('keeps image focus and scroll on host font loads, retains source on errors and recovers on theme change', async () => {
   const fonts = new EventTarget();
   const original = Object.getOwnPropertyDescriptor(document, 'fonts');

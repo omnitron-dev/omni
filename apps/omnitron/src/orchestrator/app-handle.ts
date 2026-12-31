@@ -305,6 +305,8 @@ export class AppHandle {
   private serverChild: string | null = null;
   private readonly startedChildren = new Set<string>();
   private startupPending = false;
+  /** Stop intent interrupts the owner before it can grant external work. */
+  cancelActivation?: () => void;
 
   /** Process readiness alone cannot admit an unfinished topology. */
   deferStartup(): void { this.startupPending = true; }

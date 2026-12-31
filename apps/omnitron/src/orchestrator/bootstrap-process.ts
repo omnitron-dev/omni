@@ -17,6 +17,7 @@ import 'reflect-metadata';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { Application, ApplicationState } from '@omnitron-dev/titan';
+import type { PreparedWork } from '@omnitron-dev/titan/lifecycle';
 import { createToken } from '@omnitron-dev/titan/nexus';
 import { Errors } from '@omnitron-dev/titan/errors';
 import { TransportRequestLimiter } from '@omnitron-dev/titan/netron';
@@ -24,7 +25,7 @@ import { HttpTransport, type HttpTrafficSnapshot } from '@omnitron-dev/titan/net
 import { WebSocketTransport } from '@omnitron-dev/titan/netron/transport/websocket';
 import { loadBootstrapConfig } from './bootstrap-loader.js';
 import { listenerPorts, standbyTopology, type StandbyPermit } from './standby-topology.js';
-import { StandbyActivation } from './standby-activation.js';
+import { activationVerifier, StandbyActivation } from './standby-activation.js';
 import { openRequestOnly, type RequestOnlyRuntime } from './request-only.js';
 import { compileCustomRoutes } from './http-routes.js';
 import type { AppHealthAnswer, IAppDefinition, IProcessEntry } from '../config/types.js';
@@ -335,6 +336,7 @@ class BootstrapProcess {
   private port: number | null = null;
   #requestLimiter?: TransportRequestLimiter;
   #standby?: StandbyActivation;
+  #prepared?: { work: PreparedWork; verify: (capability: unknown) => void };
   #rollback?: RollbackFacts;
   #initialized = false;
   #closing?: Promise<void>;
@@ -349,6 +351,8 @@ class BootstrapProcess {
   async init(deps: {
     bootstrapPath: string;
     processName?: string;
+    __preparedProof?: string;
+    __requireHealth?: boolean;
     portOffset?: number;
     __standby?: {
       source?: string;
@@ -381,7 +385,7 @@ class BootstrapProcess {
     reportStage('config:loaded', this.definition.name);
 
     if ('requestOnly' in this.definition) {
-      if (deps.__standby !== undefined || resolvedPortOffset !== undefined || bundledModulePath !== undefined)
+      if (deps.__standby !== undefined || deps.__preparedProof !== undefined || resolvedPortOffset !== undefined || bundledModulePath !== undefined)
         throw Error('Request-only bootstrap must own its entire installed listener declaration');
       const passive = openRequestOnly(this.definition, installedContext, resolvedProcessName);
       this.definition = passive.definition;
@@ -425,6 +429,15 @@ class BootstrapProcess {
       }
     }
 
+    const prepare = this.entry.hooks?.prepare;
+    const deferred = this.entry.activation === 'after-ready';
+    if (deferred !== (deps.__preparedProof !== undefined) || deferred !== (typeof prepare === 'function') ||
+        (deferred && (deps.__standby || this.entry.hooks?.afterStart || (this.entry.instances ?? 1) !== 1)))
+      throw Error('After-ready activation requires a matching owner, prepare hook and no eager afterStart');
+    if (deps.__requireHealth && typeof (this.entry.hooks ?? this.definition.hooks)?.onHealthCheck !== 'function')
+      throw Error('After-ready activation requires listener health or declared readiness probes');
+    const verify = deferred ? activationVerifier(deps.__preparedProof) : undefined;
+
     // Retain only launch options. The owner capability never goes into
     // application DI, startup stage details or a second bootstrap call.
     const options = { bootstrapPath, bundledModulePath, resolvedPortOffset, standby: Boolean(deps.__standby),
@@ -461,11 +474,29 @@ class BootstrapProcess {
     // afterStart failure still leaves a running application owned by us.
     try {
       await this.#startApplication(options, installedContext);
+      if (verify && prepare) {
+        const { PreparedWork } = await import('@omnitron-dev/titan/lifecycle');
+        const work = await PreparedWork.prepare(signal => prepare(this.app, signal));
+        if (this.#closing) {
+          await work.drain();
+          throw Error('Process closed during preparation');
+        }
+        this.#prepared = { work, verify };
+      }
     } catch (error) {
       if (this.app) await this.shutdown().catch(() => undefined);
       throw error;
     }
     reportStage('ready');
+  }
+
+  async __preparedWork(phase: 'claim' | 'activate', capability: unknown) {
+    if (this.#closing || !this.#prepared || !this.entry || (phase !== 'claim' && phase !== 'activate'))
+      throw Error('No prepared work in this process');
+    this.#prepared.verify(capability);
+    await this.#prepared.work[phase]();
+    if (this.#closing) throw Error('Process is closing');
+    return { phase, process: this.entry.name };
   }
 
   async __activateStandby(capability: unknown): Promise<{ state: 'active'; process: string }> {
@@ -713,6 +744,7 @@ class BootstrapProcess {
   }
 
   async #dispose(): Promise<void> {
+    await this.#prepared?.work.drain();
     await this.#standby?.close();
     if (this.#standby && !this.app) return;
     const hooks = this.entry?.hooks ?? this.definition?.hooks;

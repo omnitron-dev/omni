@@ -37,8 +37,13 @@ export function captureMembers(members: readonly Member[]) {
 
 /** Child dependencies may enter the worker environment. They receive only
  * a verifier. Grants stay in the owner until the private RPC invocation. */
+export function workerGrant() {
+  const capability = randomBytes(32).toString('hex');
+  return { capability, capabilitySha256: createHash('sha256').update(capability).digest('hex') };
+}
+
 export class StandbyWorkers {
-  readonly #grants = new Map<string, string>();
+  readonly #grants = new Map<string, ReturnType<typeof workerGrant>>();
   readonly #previous: ReadonlyArray<{ worker: IWorkerHandle; pid: number | undefined }>;
 
   constructor(permit: StandbyPermit, previous: readonly IWorkerHandle[]) {
@@ -48,13 +53,13 @@ export class StandbyWorkers {
       if (proc.sideEffects !== 'deferred') continue;
       if (proc.instances !== 1 || this.#grants.has(proc.name))
         throw Error('Deferred startup requires one identified process');
-      this.#grants.set(proc.name, randomBytes(32).toString('hex'));
+      this.#grants.set(proc.name, workerGrant());
     }
   }
 
   dependency(name: string): { capabilitySha256?: string } {
-    const capability = this.#grants.get(name);
-    return capability ? { capabilitySha256: createHash('sha256').update(capability).digest('hex') } : {};
+    const grant = this.#grants.get(name);
+    return grant ? { capabilitySha256: grant.capabilitySha256 } : {};
   }
 
   assertRetired(): void {
@@ -65,7 +70,7 @@ export class StandbyWorkers {
   }
 
   activation(name: string, group: WorkerActivation['group'], proxy: unknown): WorkerActivation {
-    const capability = this.#grants.get(name);
+    const capability = this.#grants.get(name)?.capability;
     if (!capability || !proxy || typeof (proxy as { __activateStandby?: unknown }).__activateStandby !== 'function')
       throw Error('Missing private standby activation channel');
     const service = proxy as { __activateStandby(grant: string): Promise<unknown> };

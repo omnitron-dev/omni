@@ -13,3 +13,5 @@ export {
   type LifecyclePhase,
   type LifecyclePhaseEvent,
 } from './lifecycle-controller.js';
+
+export { PreparedWork, type PreparedOperation } from './prepared-work.js';

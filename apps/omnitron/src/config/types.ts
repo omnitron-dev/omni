@@ -7,6 +7,7 @@
 import type { IRestartPolicy, IBackoffOptions } from '@omnitron-dev/titan-pm';
 import type { CorsOptions, TransportRateLimitConfig } from '@omnitron-dev/titan/netron';
 import type { DiagnosticEvent } from '@omnitron-dev/titan/diagnostics';
+import type { PreparedOperation } from '@omnitron-dev/titan/lifecycle';
 
 // ============================================================================
 // App Definition (per-app declarative config)
@@ -544,8 +545,13 @@ export interface IProcessEntry {
     handler: (req: Request) => Promise<Response | null>;
   }>;
 
+  /** Defer external work until all declared processes and readiness probes pass.
+   * Use hooks.prepare instead of afterStart. Startup and preparation must be passive. */
+  activation?: 'after-ready';
+
   /** Lifecycle hooks for this process */
   hooks?: {
+    prepare?: (app: any, signal: AbortSignal) => Promise<PreparedOperation>;
     beforeCreate?: () => Promise<void>;
     afterCreate?: (app: any) => Promise<void>;
     beforeStart?: (app: any) => Promise<void>;

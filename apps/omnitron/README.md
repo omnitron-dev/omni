@@ -516,6 +516,16 @@ Installed bootstrap applications repeat release and runtime verification before 
 
 Application entries do not replicate a whole application with `instances`. Author configuration and activation targets containing a value other than `1` are refused before infrastructure changes, owner stop fences or launch. This includes imported releases. Historical process observations remain readable. Configure `process.instances` in `defineSystem()` and resize a declared pool with `omnitron scale <app> <count> --process <pool>`. The application's instance count remains `1`; process observations report the actual worker counts.
 
+### Start background work after readiness
+
+Set `activation: 'after-ready'` on the process that owns a job. Supply `hooks.prepare(app, signal)` in place of `afterStart`. Keep module startup and preparation passive. Return a `PreparedOperation` from `@omnitron-dev/titan/lifecycle` with a durable `operationId` and three asynchronous methods.
+
+- `claim(id, signal)` reconciles the same operation across restarts and atomically reserves it. Return `claimed` for an exclusive reservation, `committed` to skip a confirmed effect, or `unknown` to block activation.
+- `activate(id, signal)` starts the reserved work. The owner checks all workers and configured readiness probes before claim and again before activation. Listeners need an `onHealthCheck` hook when no probes are declared.
+- `drain()` waits for outstanding work after cancellation, before provider disposal. Size `shutdown.timeout` for the full PM shutdown budget, including signal escalation and exit confirmation. The default for this mode is 15 seconds.
+
+This mode supports single-instance processes in one supervised group. It excludes pools and standby handoff. Reload replaces the group after shutdown. A new edit can repair a failed launch after cleanup. A lost reply requires durable reconciliation by the application. Use idempotent receivers for external effects that can survive transaction rollback.
+
 ### Limit requests to a managed process
 
 Set `rateLimit` on an entry in `defineSystem().processes`. HTTP and WebSocket listeners in the same worker share one `TransportRequestLimiter`. Each worker instance maintains its own counters. Use an upstream gateway for a shared limit across replicas.

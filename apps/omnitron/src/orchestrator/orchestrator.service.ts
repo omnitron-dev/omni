@@ -52,6 +52,7 @@ import { fileURLToPath } from 'node:url';
 import type { ILogger } from '@omnitron-dev/titan/module/logger';
 import {
   PoolStrategy,
+  RestartDecision,
   SupervisionStrategy,
   ProcessLifecycleQueue,
   LifecyclePreempted,
@@ -83,9 +84,9 @@ import type {
   IAppDefinition,
 } from '../config/types.js';
 import { AppHandle } from './app-handle.js';
-import { validateProcessTopology } from '../config/define-system.js';
+import { PREPARED_SHUTDOWN_MS, validateProcessTopology } from '../config/define-system.js';
 import { listenerPorts, standbyName, standbyReadiness, standbyScope, standbyTopology, verifyStandbyServices, type StandbyPermit } from './standby-topology.js';
-import { captureMembers, StandbyWorkers, startStandbyWorkers, type WorkerActivation } from './standby-workers.js';
+import { captureMembers, StandbyWorkers, startStandbyWorkers, workerGrant, type WorkerActivation } from './standby-workers.js';
 import { verifyRollbackWorkers } from './rollback-workers.js';
 import { validRollbackQuery, type RollbackInspection } from '../runtime/rollback.js';
 import { verifyLaunchRelease } from '../release/runtime-provenance.js';
@@ -1514,7 +1515,8 @@ export class OrchestratorService extends EventEmitter {
       handle.recordExit({ code: null, signal: null, expected: false, message: String(failure) });
       handle.restarts++;
       this.persistState();
-      if (!installed) this.scheduleRecovery(entry, handle, cfg);
+      // A failed activation can have an unacknowledged external effect.
+      if (!installed && !handle.topologyProcesses?.some(p => p.activation)) this.scheduleRecovery(entry, handle, cfg);
       throw failure;
     } finally {
       this.syncClassicWatches();
@@ -2048,6 +2050,7 @@ export class OrchestratorService extends EventEmitter {
       });
     }
     this.clearCoolDown(canonical);
+    this.handles.get(canonical)?.cancelActivation?.();
     const restart = this.restartCoalescer.get(canonical);
     if (restart && !preserveWatch) {
       restart.manualSerial = 0;
@@ -2082,6 +2085,7 @@ export class OrchestratorService extends EventEmitter {
   stopAll(force = false): Promise<number> {
     if (this.stoppingApps) return this.stoppingApps;
     this.stopGeneration++;
+    for (const handle of this.handles.values()) handle.cancelActivation?.();
     for (const name of this.coolDownTimers.keys()) this.clearCoolDown(name);
     const operation = Promise.resolve().then(() => this.stopAllOnce(force));
     this.stoppingApps = operation;
@@ -2277,7 +2281,7 @@ export class OrchestratorService extends EventEmitter {
         state.watchBinding = { handle, entry: handle.entry, definitionRevision: handle.definitionRevision };
       } else state.manualSerial = state.triggerSerial;
     }
-    if (!this.allowsWatch(handle.entry) || ['errored', 'crashed'].includes(handle.status) ||
+    if (!this.allowsWatch(handle.entry) || (['errored', 'crashed'].includes(handle.status) && !this.canPrepareRepair(handle)) ||
         (!state.inFlight && ['stopped', 'stopping'].includes(handle.status)) ||
         !state.watchBinding || state.watchBinding.entry !== handle.entry ||
         state.watchBinding.handle.definitionRevision !== state.watchBinding.definitionRevision) {
@@ -2365,6 +2369,14 @@ export class OrchestratorService extends EventEmitter {
     return this.startApp(handle.entry);
   }
 
+  /** Only a fully drained failed generation with a live source subscription
+   * can admit a repair. There is no timer or blind retry after a lost reply. */
+  private canPrepareRepair(handle: AppHandle): boolean {
+    return handle.status === 'errored' && !handle.supervisor && !handle.definitionRevision &&
+      Boolean(handle.topologyProcesses?.some(p => p.activation) && this.buildService?.isWatching(handle.name)) &&
+      !this.appStopIntents.get(handle.name)?.stopped;
+  }
+
   private async restartAppNow(name: string): Promise<AppHandle> {
     const handle = this.handles.get(name);
     if (!handle) throw new Error(`Unknown app: ${name}`);
@@ -2374,13 +2386,14 @@ export class OrchestratorService extends EventEmitter {
 
     const priorIntent = this.appStopIntents.get(name);
     const generation = this.stopGeneration;
-    const watching = handle.status === 'online' && this.allowsWatch(entry);
+    const repair = this.canPrepareRepair(handle);
+    const watching = (handle.status === 'online' || repair) && this.allowsWatch(entry);
     const bootstrap = entry.bootstrap && path.resolve(entry.cwd ?? this.cwd, entry.bootstrap);
     if (this.devMode && bootstrap && !entry.releaseRoot) clearCacheFor(bootstrap);
     const assertCurrent = () => {
       this.assertAppStartAllowed(name);
       if (this.stoppingApps || generation !== this.stopGeneration || priorIntent !== this.appStopIntents.get(name) ||
-          priorIntent?.stopped || this.handles.get(name) !== handle || handle.status !== 'online' ||
+          priorIntent?.stopped || this.handles.get(name) !== handle || (repair ? !this.canPrepareRepair(handle) : handle.status !== 'online') ||
           handle.entry !== entry || handle.definitionRevision !== definitionRevision || !this.allowsWatch(entry) ||
           this.executionBusy(name)) {
         throw new Error(`Application '${name}' changed while preparing its build; cancelled restart`);
@@ -2394,6 +2407,9 @@ export class OrchestratorService extends EventEmitter {
       if (watching && bootstrap && this.buildService?.isWatching(name)) {
         const revision = this.buildService.watchRevision(name);
         const captured = await this.readLaunchDefinition(entry, bootstrap, revision);
+        if (repair && handle.topologyProcesses?.some(previous => previous.activation &&
+            !captured.definition.processes.some(p => p.name === previous.name && p.activation === previous.activation)))
+          throw Error('Repair cannot remove a deferred activation contract');
         const candidate = await this.buildService.prepareWatchBuild(name, bootstrap, captured.definition, this.devMode, revision);
         try {
           assertCurrent();
@@ -2491,7 +2507,8 @@ export class OrchestratorService extends EventEmitter {
     this.assertAppStartAllowed(name);
     const supervisor = handle.supervisor;
     const children = handle.supervisedChildren;
-    if (handle.mode !== 'bootstrap' || (!children.length && !supervisor?.getChildNames().length))
+    if (handle.mode !== 'bootstrap' || handle.topologyProcesses?.some(p => p.activation) ||
+        (!children.length && !supervisor?.getChildNames().length))
       return this.restartApp(name);
     if (!supervisor || !children.length) throw Error(`Incomplete supervisor for '${name}'`);
 
@@ -2588,6 +2605,8 @@ export class OrchestratorService extends EventEmitter {
       this.assertAppStartAllowed(canonical);
       const supervisor = this.handles.get(canonical)?.supervisor;
       if (!supervisor) throw new Error(`No supervisor for '${canonical}'`);
+      if (this.handles.get(canonical)?.topologyProcesses?.some(p => p.activation))
+        throw Error('After-ready work requires restarting the application as a group');
       this.handles.get(canonical)?.invalidateRelease();
       await supervisor.restartChild(child);
     });
@@ -3096,7 +3115,8 @@ export class OrchestratorService extends EventEmitter {
     // Its automatic recovery must keep using the original verified executable.
     const admission = launch ? this.installedSpawnAdmission(handle, entry, config, executionPaths, launch) : undefined;
 
-    await this.launchTopology(entry, handle, config, effectiveBootstrapPath, topology, buildResult, admission);
+    await this.launchTopology(entry, handle, config, effectiveBootstrapPath, topology, buildResult, admission,
+      definition.shutdown?.timeout);
     if (buildResult && this.handles.get(entry.name) === handle && handle.status === 'online' && !handle.definitionRevision)
       this.buildService?.acceptWatchBuild(entry.name, buildResult);
     const retained = this.installedLaunches.get(handle);
@@ -3186,11 +3206,18 @@ export class OrchestratorService extends EventEmitter {
     topology: IProcessEntry[],
     buildResult?: BuildResult,
     beforeSpawn?: () => Promise<void>,
+    shutdownTimeout = PREPARED_SHUTDOWN_MS,
   ): Promise<void> {
     // One fresh, aligned adapter for every pool and single process in this
     // application generation. Resolve before allocating topology resources.
+    const deferred = topology.filter(p => p.activation === 'after-ready');
+    const intent = deferred.length ? this.appStopIntents.get(entry.name) : undefined;
     const runtime = await this.bootstrapRuntime(bootstrapAbsPath);
     const standby = this.standby.get(handle);
+    const grants = new Map(deferred.map(p => [p.name, workerGrant()]));
+    if (grants.size && (!Number.isSafeInteger(shutdownTimeout) || shutdownTimeout <= 0 || shutdownTimeout > 2_147_483_647))
+      throw Error('After-ready activation requires a bounded shutdown timeout');
+    if (standby && grants.size) throw Error('After-ready and standby activation cannot be combined');
     const occupied = [...this.handles.values()].flatMap(other => {
       if (other === handle || other.status === 'stopped' || (other.status === 'errored' && !other.supervisor)) return [];
       return (other.topologyProcesses ?? []).flatMap(p =>
@@ -3357,6 +3384,7 @@ export class OrchestratorService extends EventEmitter {
 
       const spawnOpts = {
         ...(beforeSpawn && { beforeSpawn }),
+        ...(grants.has(procEntry.name) && { shutdownTimeout }),
         name: `${entry.name}/${procEntry.name}`,
         version: '1.0.0',
         allMethodsPublic: true,
@@ -3368,6 +3396,9 @@ export class OrchestratorService extends EventEmitter {
         cwd: entry.cwd ?? this.cwd,
         dependencies: {
           ...shifted(procEntry.name),
+          ...(grants.has(procEntry.name) && { __preparedProof: grants.get(procEntry.name)!.capabilitySha256 }),
+          ...(grants.size && (procEntry.transports?.http || procEntry.transports?.websocket) &&
+            !this.readinessMonitor.isConfigured(entry) && { __requireHealth: true }),
           bootstrapPath: bootstrapAbsPath,
           processName: procEntry.name,
           ...(bundledModulePath && { bundledModulePath }),
@@ -3389,7 +3420,8 @@ export class OrchestratorService extends EventEmitter {
         name: `${entry.name}/${procEntry.name}`,
         process: runtime,
         spawnOptions: spawnOpts,
-        critical: procEntry.critical ?? entry.critical ?? false,
+        ...(grants.has(procEntry.name) && { shutdownTimeout }),
+        critical: grants.size > 0 || (procEntry.critical ?? entry.critical ?? false),
       });
     }
 
@@ -3400,12 +3432,9 @@ export class OrchestratorService extends EventEmitter {
       window: policy.window ?? config.supervision.window,
       backoff: policy.backoff ?? config.supervision.backoff,
       children,
-      // No custom onChildCrash — supervisor's built-in budget gate
-      // (process-supervisor.ts:524-531) does what we want:
-      //   * within maxRestarts/window → RESTART
-      //   * over budget → ESCALATE (if child is critical) or IGNORE
-      // Wiring an unconditional RESTART here masked the budget and
-      // turned every crashing child into an infinite respawn storm.
+      // Never respawn a single member with a stale grant. Other applications
+      // retain the supervisor's normal restart budget.
+      ...(grants.size && { onChildCrash: async () => RestartDecision.SHUTDOWN }),
     };
 
     // Create supervisor WITHOUT starting — wire events first to avoid race condition
@@ -3444,6 +3473,48 @@ export class OrchestratorService extends EventEmitter {
     // is registered; consumers re-resolve their proxy on use for exactly that
     // reason (see quotes's `OhlcvSchedulerService`).
     if (serviceRouter) await this.exposeChildTopologyServices(entry, supervisor, serviceRouter, singleEntries, standby?.permit);
+    if (grants.size) {
+      const membership = captureMembers(this.releaseMembership(handle, true).workers);
+      const check = () => {
+        if (this.handles.get(entry.name) !== handle || this.stoppingApps || intent?.stopped ||
+            this.appStopIntents.get(entry.name) !== intent || handle.status !== 'starting' ||
+            handle.definitionRevision || handle.supervisor !== supervisor || !handle.cancelActivation)
+          throw Error('Application changed during activation');
+        membership(this.releaseMembership(handle, true).workers);
+      };
+      const admit = async () => {
+        for (const phase of ['claim', 'activate'] as const) {
+          check();
+          // A durable claim may wait on storage. Recheck readiness immediately
+          // before the grant, without reusing the previous probe cache.
+          const answers = await Promise.all([
+            ...children.map(child => supervisor.getChildHealth(child.name)),
+            ...(this.readinessMonitor.isConfigured(entry)
+              ? [this.readinessMonitor.check({}, entry, handle.healthRunId)] : []),
+          ]);
+          if (answers.some(answer => answer?.status !== 'healthy' || answer.checks?.some(check => check.status !== 'pass')))
+            throw Error('Required application readiness not confirmed before ' + phase);
+          for (const [process, { capability }] of grants) {
+            check();
+            const proxy = supervisor.getChildProxy(entry.name + '/' + process) as {
+              __preparedWork(phase: string, capability: string): Promise<{ phase: string; process: string }>;
+            };
+            const reply = await proxy.__preparedWork(phase, capability);
+            if (reply?.phase !== phase || reply.process !== process)
+              throw Error('Unconfirmed prepared work ' + phase);
+          }
+        }
+      };
+      const stop = new Promise<never>((_, reject) => {
+        handle.cancelActivation = () => reject(Error('Stop interrupted activation'));
+      });
+      try {
+        await withTimeout(Promise.race([admit(), stop]), entry.startupTimeout ?? DEFAULT_CHILD_STARTUP_TIMEOUT);
+        check();
+      } finally {
+        delete handle.cancelActivation;
+      }
+    }
     if (handle.finishStartup()) this.announceOnline(entry.name, handle);
   }
 

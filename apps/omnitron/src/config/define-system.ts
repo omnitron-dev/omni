@@ -123,7 +123,9 @@ export function validateProcessTopology(
     }
   }
   for (const proc of processes) {
-    topologyData(name, proc, ['name', 'instances', 'scaling', 'transports']);
+    topologyData(name, proc, ['name', 'instances', 'scaling', 'transports', 'activation']);
+    if (proc.activation !== undefined && proc.activation !== 'after-ready')
+      throw new DefineSystemError(name, 'Unknown activation policy');
     if (!proc.name || typeof proc.name !== 'string') {
       throw new DefineSystemError(name, 'Every process must have a name');
     }
@@ -166,6 +168,8 @@ export function validateProcessTopology(
       reserved.set(address, proc.name);
     }
   }
+  if (processes.some(p => p.activation === 'after-ready') && processes.some(p => (p.instances ?? 1) > 1))
+    throw new DefineSystemError(name, 'After-ready activation requires single-instance processes');
 }
 
 // ---------------------------------------------------------------------------
@@ -195,17 +199,23 @@ function applyWsDefaults(config: IWebSocketTransportConfig): IWebSocketTransport
 // defineSystem()
 // ---------------------------------------------------------------------------
 
+// The supervisor splits this budget between graceful shutdown, SIGTERM and exit confirmation.
+export const PREPARED_SHUTDOWN_MS = 15_000;
+
 export function defineSystem(definition: IAppDefinition): IAppDefinition {
   validateProcessTopology(definition);
   for (const proc of definition.processes) {
     if (!proc.module) throw new DefineSystemError(definition.name, `Process '${proc.name}' must have a module path`);
+    const deferred = proc.activation === 'after-ready';
+    if (deferred !== (typeof proc.hooks?.prepare === 'function') || (deferred && proc.hooks?.afterStart))
+      throw new DefineSystemError(definition.name, `Process '${proc.name}' after-ready requires prepare instead of afterStart`);
   }
   validateRateLimits(definition);
   // Apply top-level defaults
   const result: IAppDefinition = {
     ...definition,
     shutdown: {
-      timeout: 10_000,
+      timeout: definition.processes.some(p => p.activation) ? PREPARED_SHUTDOWN_MS : 10_000,
       priority: 0,
       drainConnections: true,
       ...definition.shutdown,

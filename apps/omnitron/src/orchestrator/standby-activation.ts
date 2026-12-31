@@ -8,13 +8,23 @@ type Phase = 'registering' | 'ready' | 'activating' | 'active' | 'failed' | 'clo
 
 function checkKey(value: unknown): asserts value is string {
   if (typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value))
-    throw Error('Invalid standby activation capability');
+    throw Error('Invalid activation capability');
+}
+
+export function activationVerifier(capabilitySha256: unknown) {
+  checkKey(capabilitySha256);
+  const proof = Buffer.from(capabilitySha256, 'hex');
+  return (capability: unknown) => {
+    checkKey(capability);
+    if (!timingSafeEqual(createHash('sha256').update(capability).digest(), proof))
+      throw Error('Invalid activation capability');
+  };
 }
 
 /** Each child has its own owner-issued capability. The only reference given
  * to application modules is the frozen registration interface. */
 export class StandbyActivation {
-  readonly #proof: Buffer;
+  readonly #verify: (capability: unknown) => void;
   readonly #expected: ReadonlyMap<string, StandbyTask['order']>;
   readonly #tasks = new Map<string, { start: Start; order: 'service' | 'scheduler' }>();
   #phase: Phase = 'registering';
@@ -25,9 +35,8 @@ export class StandbyActivation {
   constructor(capabilitySha256: unknown, tasks: readonly StandbyTask[]) {
     // A fork can inspect its creation envelope. It contains only the proof,
     // so copying it into an RPC cannot authorize this worker's activation.
-    checkKey(capabilitySha256);
+    this.#verify = activationVerifier(capabilitySha256);
     this.#expected = reviewedTasks(tasks);
-    this.#proof = Buffer.from(capabilitySha256, 'hex');
     const isActive = () => this.#phase === 'active';
     this.context = Object.freeze<RuntimeStandby>({
       get active() { return isActive(); },
@@ -60,9 +69,7 @@ export class StandbyActivation {
   }
 
   async activate(capability: unknown): Promise<void> {
-    checkKey(capability);
-    if (!timingSafeEqual(createHash('sha256').update(capability).digest(), this.#proof))
-      throw Error('Invalid standby activation capability');
+    this.#verify(capability);
     if (this.#phase === 'closed') throw Error('Standby process is closed');
     if (this.#activation) return this.#activation;
     if (this.#phase !== 'ready') throw Error('Standby process is not ready');

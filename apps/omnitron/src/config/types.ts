@@ -716,6 +716,13 @@ export interface IEcosystemAppEntry {
    * (walks up to nearest package.json).
    */
   watch?: string | IWatchConfig | false;
+  /**
+   * Exact cwd-relative browser assets served directly by this application.
+   * With watch:false the operator attests that no managed process loads these
+   * files as launch, build or configuration inputs. No directories or globs.
+   * Only a previously accepted launch can authorize a checkout-only SDK review.
+   */
+  staticCheckoutFiles?: string[];
 }
 
 export interface IWatchConfig {

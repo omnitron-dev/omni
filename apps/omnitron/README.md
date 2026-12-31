@@ -1826,7 +1826,9 @@ Once the current owner has an accepted `registrySdk`, use
 preserve start of that stack. This command checks the exact project commit
 and records an independent, status-only observation under that same owner.
 Other stacks keep running. Neither the SDK installation nor the original
-local update receipt changes.
+local update receipt changes. A retained classic application can declare
+[`staticCheckoutFiles`](SDK-REATTEST.md#review-a-static-asset-change-without-stopping-applications)
+for a separate checkout review of individual static assets while it serves.
 
 Before stopping any consumers, check the exact SDK checkout that the next `sdk dev --no-watch` or reviewed `--start-stopped` will use.
 

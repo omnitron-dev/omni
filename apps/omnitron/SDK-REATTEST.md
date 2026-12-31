@@ -7,6 +7,8 @@ The same independent owner and build must still serve. The registered
 checkout may have advanced to a new clean revision. Keep both original
 workspaces, the frozen installation and the retained release archives.
 
+### Review an application launch
+
 After an application-only stop with `--keep-infrastructure` and its
 approved working-tree start with `--infrastructure preserve`, run this
 from the Omnitron checkout with the matching installed CLI on PATH
@@ -78,6 +80,45 @@ Registry replacement, an initial unanchored installation and a platform
 owner transition retain their own review paths. Remote releases use
 immutable placement and launch evidence through [the deployment
 workflow](DEPLOYMENT.md).
+
+### Review a static asset change without stopping applications
+
+One classic application in the retained launch may explicitly declare
+a list of browser assets that it serves directly. For example, an entry
+with its own directory can set these fields before the owner is accepted.
+
+```ts
+{
+  name: 'site', cwd: 'apps/site', script: 'server.js', watch: false,
+  staticCheckoutFiles: ['public/site.css', 'public/logo.webp'],
+}
+```
+
+The operator must ensure that no managed process uses these files for
+startup, configuration or builds. Declare exact, tracked, non-executable
+paths relative to the application's working directory. The list accepts
+CSS, PNG, JPEG, WebP, GIF, ICO, WOFF and WOFF2. The accepted private launch
+must already contain this declaration. Changing it requires a launch review.
+
+Use the installed CLI to check a new clean revision. Review the stack,
+confirmed members and revision before approving the returned digest.
+
+```sh
+omnitron --json sdk reattest --project-dir "$PROJECT" --stack "$STACK" --revision "$COMMIT" --check
+omnitron --json sdk reattest --project-dir "$PROJECT" --stack "$STACK" --revision "$COMMIT" --review "$DIGEST"
+```
+
+The check compares the retained and current Git trees, physical tracked
+files, SDK, owner, processes and watches. It requires the same accepted
+stop and serving generations. The separate `registry-checkout-*.json`
+receipt confirms the reviewed checkout only. It cannot authorize a new
+launch. Keep the tree stable throughout confirmation and recheck with
+`sdk status --stack` after an uncertain response.
+
+Use the application launch procedure above for code changes, a file
+addition or deletion, a watch overlap, links, a prior scoped launch
+review or a missing declaration. A directory marked `watch: false`
+alone provides no evidence about build inputs.
 
 ### Review a changed launch before the platform update
 

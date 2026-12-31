@@ -2203,7 +2203,10 @@ PostgreSQL profile. This read-only command reports the whole database size
 in `data.postgres.databaseBytes` and a breakdown for `metrics_samples`, `logs`
 and `sync_ingested` in `data.postgres.relations`. Each total includes data
 (including TOAST and table maps) and indexes. Byte counts are decimal strings.
-Unavailable sizes appear as `null` in JSON or `n/r` in the table.
+Unavailable sizes appear as `null` in JSON or `n/r` in the table. The
+controller measures the three relations first. If the database-wide size
+check times out, the individual table and index sizes remain available.
+If the relation query itself fails, the broader check is skipped.
 
 Compare successive readings with the insert, delete and vacuum counters.
 Space available for reuse inside a table still counts toward its size.

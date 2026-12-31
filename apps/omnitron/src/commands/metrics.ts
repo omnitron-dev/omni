@@ -37,7 +37,8 @@ export async function metricsCommand(appName?: string, options: { localPostgresW
           log.info(`PostgreSQL estimates ${postgres.table.live} live and ${postgres.table.dead} dead rows in metrics_samples`);
           if (postgres.databaseBytes === null) log.warn('Database size unavailable');
           else log.info(`PostgreSQL database size: ${postgres.databaseBytes} bytes (includes tables outside this report)`);
-          if (postgres.relations) table({
+          if (!postgres.relations) log.warn('Table and index sizes unavailable');
+          else table({
             width: 'auto',
             data: postgres.relations.map(row => ({
               name: row.name, data: row.dataBytes ?? 'n/r', indexes: row.indexBytes ?? 'n/r', total: row.totalBytes ?? 'n/r',

@@ -46,22 +46,25 @@ export async function readMetricsWaits<DB>(db: Kysely<DB>) {
     LEFT JOIN pg_catalog.pg_stat_activity a ON a.pid = v.pid AND a.datid = v.datid
     WHERE v.datname = current_database() AND v.relid = pg_catalog.to_regclass('metrics_samples')
   `.execute(db);
-  // One on-demand catalog query. Keep it separate so a relation lock or an
-  // unavailable size cannot prevent diagnosing the sessions that are waiting.
+  // Measure the three relations first. A slow database-wide size query
+  // must not discard these readings or the evidence of lock contention.
   const sizes = await sql<{
-    databaseBytes: string | null; name: string; dataBytes: string | null; indexBytes: string | null;
+    name: string; dataBytes: string | null; indexBytes: string | null;
   }>`
-    SELECT (SELECT pg_catalog.pg_database_size(pg_catalog.current_database())::text) AS "databaseBytes",
-           target.name, pg_catalog.pg_table_size(c.oid)::text AS "dataBytes",
+    SELECT target.name, pg_catalog.pg_table_size(c.oid)::text AS "dataBytes",
            pg_catalog.pg_indexes_size(c.oid)::text AS "indexBytes"
     FROM (VALUES (1, 'metrics_samples'), (2, 'logs'), (3, 'sync_ingested')) AS target(position, name)
     LEFT JOIN pg_catalog.pg_class c ON c.relname = target.name AND c.relkind = 'r'
       AND c.relnamespace = (SELECT relnamespace FROM pg_catalog.pg_class WHERE oid = pg_catalog.to_regclass('metrics_samples'))
     ORDER BY target.position
   `.execute(db).catch(() => null);
+  // Don't launch more filesystem work if even the bounded set failed.
+  const database = sizes && await sql<{ bytes: string | null }>`
+    SELECT pg_catalog.pg_database_size(pg_catalog.current_database())::text AS bytes
+  `.execute(db).catch(() => null);
   return {
     observedAt: new Date().toISOString(), table: table.rows[0]!, waits: waits.rows, vacuum: vacuum.rows,
-    databaseBytes: sizes?.rows[0]?.databaseBytes ?? null,
+    databaseBytes: database?.rows[0]?.bytes ?? null,
     relations: sizes?.rows.map(({ name, dataBytes, indexBytes }) => ({
       name, dataBytes, indexBytes,
       totalBytes: dataBytes === null || indexBytes === null ? null : String(BigInt(dataBytes) + BigInt(indexBytes)),

@@ -5,14 +5,14 @@ import { readMetricsWaits } from '../../src/database/metrics-waits.js';
 const table = { live: '1500', dead: '30', inserted: '2000', deleted: '500' };
 const wait = { state: 'active', waitType: 'IO', waitEvent: 'WalSync', sessions: 1, holdsMetricsLock: true, blocked: false };
 
-async function observe(sizes: object[] | Error) {
+async function observe(sizes: object[] | Error, database: string | Error = '10000000000000000') {
   const queries: string[] = [];
   class Driver extends DummyDriver {
     override async acquireConnection() {
       const connection = await super.acquireConnection();
       connection.executeQuery = async <R>(query: CompiledQuery) => {
         queries.push(query.sql);
-        const rows = [[table], [wait], [], sizes][queries.length - 1];
+        const rows = [[table], [wait], [], sizes, database instanceof Error ? database : [{ bytes: database }]][queries.length - 1];
         if (!rows || rows instanceof Error) throw rows ?? Error('Unexpected query');
         return { rows: rows as R[] };
       };
@@ -31,13 +31,14 @@ describe('on-demand PostgreSQL storage measurements', () => {
   it('uses one bounded catalog query for the same three tables and preserves exact JSON bytes', async () => {
     const databaseBytes = '10000000000000000';
     const { result, queries } = await observe([
-      { databaseBytes, name: 'metrics_samples', dataBytes: '9007199254740992', indexBytes: '1' },
-      { databaseBytes, name: 'logs', dataBytes: '0', indexBytes: '8192' },
-      { databaseBytes, name: 'sync_ingested', dataBytes: null, indexBytes: null },
+      { name: 'metrics_samples', dataBytes: '9007199254740992', indexBytes: '1' },
+      { name: 'logs', dataBytes: '0', indexBytes: '8192' },
+      { name: 'sync_ingested', dataBytes: null, indexBytes: null },
     ]);
-    expect(queries).toHaveLength(4);
+    expect(queries).toHaveLength(5);
     const sizeQuery = queries[3]!;
-    expect(sizeQuery).toContain('pg_catalog.pg_database_size');
+    expect(sizeQuery).not.toContain('pg_catalog.pg_database_size');
+    expect(queries[4]).toContain('pg_catalog.pg_database_size');
     expect(sizeQuery).toContain('pg_catalog.pg_table_size');
     expect(sizeQuery).toContain('pg_catalog.pg_indexes_size');
     expect(sizeQuery).toContain('c.relnamespace');
@@ -51,6 +52,18 @@ describe('on-demand PostgreSQL storage measurements', () => {
         { name: 'sync_ingested', dataBytes: null, indexBytes: null, totalBytes: null },
       ],
     });
+  });
+
+  it('retains relation sizes even if calculating the size of the whole database times out', async () => {
+    const { result, queries } = await observe([
+      { name: 'metrics_samples', dataBytes: '16384', indexBytes: '8192' },
+    ], Error('private database error'));
+    expect(queries).toHaveLength(5);
+    expect(result).toMatchObject({
+      table, waits: [wait], vacuum: [], databaseBytes: null,
+      relations: [{ name: 'metrics_samples', totalBytes: '24576' }],
+    });
+    expect(JSON.stringify(result)).not.toContain('private database error');
   });
 
   it('keeps existing wait and activity evidence when a file size read times out', async () => {

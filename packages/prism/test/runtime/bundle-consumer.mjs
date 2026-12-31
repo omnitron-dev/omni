@@ -88,6 +88,10 @@ try {
     sizes.push({ entry, locales: result.locales.length, bytes: result.bytes, gzip: result.gzip });
   }
   const upload = await bundle(`export { FieldUploadBox } from ${target('./components/field/upload')};`);
+  const image = await bundle(`export { ImageAction } from ${target('./components/image')};`);
+  assert.deepEqual(image.imports.filter(id => id.startsWith('@mui/icons-material/')), ['@mui/icons-material/PhotoCameraOutlined']);
+  assert.ok(![...image.imports, ...image.dynamicImports].some(id => /^(react-dropzone|react-hook-form|@mui\/x-date-pickers)/.test(id)),
+    'Image actions must not load form, upload or calendar libraries');
   assert.ok(upload.imports.includes('react-dropzone') && upload.imports.includes('react-hook-form'));
   assert.ok(![...upload.imports, ...upload.dynamicImports].some(id => id.startsWith('@mui/x-date-pickers')),
     'The upload field must not load DatePicker or its adapters');

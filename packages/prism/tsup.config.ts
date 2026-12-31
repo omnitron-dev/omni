@@ -50,6 +50,7 @@ export default defineConfig([
       // Isolate the named field export from the aggregate Field namespace,
       // which also imports the calendar, editor and file upload dependencies.
       'internal/field-autocomplete': 'src/components/field/field-autocomplete.tsx',
+      'components/image/index': 'src/components/image/index.ts',
       'components/label/index': 'src/components/label/index.ts',
       'components/loading-screen/index': 'src/components/loading-screen/index.ts',
       'components/navigation-progress/index': 'src/components/navigation-progress/index.ts',

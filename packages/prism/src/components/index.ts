@@ -126,7 +126,7 @@ export {
 export { PageContent, CardGrid, type PageContentProps, type CardGridProps } from './page-content/index.js';
 
 // Image
-export { Image, ImageWithDefault, type ImageProps, type AspectRatio } from './image/index.js';
+export { Image, ImageAction, ImageWithDefault, type ImageActionProps, type ImageProps, type AspectRatio } from './image/index.js';
 
 // Emoji
 export {

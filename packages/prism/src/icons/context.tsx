@@ -31,6 +31,7 @@ export const prismIconNames = [
   'bold',
   'bulletList',
   'calendar',
+  'camera',
   'check',
   'checkList',
   'checkbox',

@@ -56,6 +56,25 @@ Both provider entries default to `enUS`. Date pickers use their own `dateAdapter
 
 For file fields inside a React Hook Form provider, import `FieldUploadBox`, `FieldUpload` or `FieldUploadAvatar` from `@omnitron-dev/prism/components/field/upload`. This entry omits the date and time pickers in the full `Field` collection.
 
+Use `ImageAction` for a single keyboard and touch target over an avatar or banner.
+It owns the preview and centered camera. Your application chooses the action
+and supplies a localized button name. Keep removal in a separate sibling button.
+
+```tsx
+import { ImageAction } from '@omnitron-dev/prism/components/image';
+
+<ImageAction variant="avatar" src={photo} alt={displayName} fallback={initials} label="Change photo"
+  onClick={() => fileInput.current?.click()} sx={{ width: 80 }} />
+<ImageAction variant="banner" src={cover} label="Edit cover"
+  onClick={openMenu} open={menuOpen} aria-haspopup="menu" aria-controls={menuOpen ? 'cover-menu' : undefined} />
+<button type="button" onClick={removeCover}>Remove cover</button>
+```
+
+For a drop target such as `FieldUploadBox` beneath the action, pass
+`dragging={fileDragActive}` from the surrounding drag handler. Clear it
+on drop, leave and cancellation. The frame passes pointer events through
+only during that drag. The button ref stays available for focus restoration.
+
 Keep native fragment navigation immediate and respect reduced-motion preferences when adding animation. Breadcrumb links use the secondary text color. The current page uses the primary text color. Both follow the provider’s palette in static markup and after a theme change.
 
 For an embedded reader, pass a stable callback such as a React state setter to

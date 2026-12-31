@@ -37,8 +37,8 @@ export interface ImageProps extends Omit<ImgHTMLAttributes<HTMLImageElement>, 'o
   objectFit?: 'cover' | 'contain' | 'fill' | 'none' | 'scale-down';
   /** Show loading placeholder */
   placeholder?: boolean;
-  /** Overlay content */
-  overlay?: ReactNode;
+  /** Overlay content, optionally derived from the current image request. */
+  overlay?: ReactNode | ((loaded: boolean) => ReactNode);
   /** Additional styles */
   sx?: SxProps<Theme>;
   /** Image styles */
@@ -135,6 +135,7 @@ const PlaceholderBox = styled(Box)(({ theme }) => ({
 
 const OverlayBox = styled(Box)(() => ({
   position: 'absolute',
+  borderRadius: 'inherit',
   top: 0,
   left: 0,
   width: '100%',
@@ -245,56 +246,53 @@ export function Image({
     hasError,
   };
 
-  // Render fallback content on error
-  if (hasError && fallback) {
-    return (
-      <ImageRoot ref={ref} ownerState={ownerState} sx={sx}>
-        <FallbackBox>{fallback}</FallbackBox>
-      </ImageRoot>
-    );
-  }
+  const showFallback = Boolean(fallback) && (hasError || (!src && !srcSet));
 
   return (
     <ImageRoot ref={ref} ownerState={ownerState} sx={sx}>
       {/* Loading placeholder */}
-      {placeholder && !isLoaded && !hasError && <PlaceholderBox />}
+      {placeholder && !showFallback && !isLoaded && !hasError && <PlaceholderBox />}
 
       {/* Main image */}
-      <StyledImg
-        key={request.generation}
-        ref={image}
-        src={hasError ? undefined : backup ?? src}
-        srcSet={backup || hasError ? undefined : srcSet}
-        sizes={backup || hasError ? undefined : sizes}
-        alt={alt}
-        loading={disableLazy ? 'eager' : 'lazy'}
-        onLoad={(event) => {
-          if (event.currentTarget !== image.current || hasError) return;
-          setRequest({ ...request, status: 'loaded' });
-          onLoad?.();
-        }}
-        onError={(event) => {
-          if (event.currentTarget !== image.current || hasError) return;
-          setRequest(
-            backup || !fallbackUrl
-              ? { ...request, status: 'failed' }
-              : { ...request, generation: request.generation + 1, backup: fallbackUrl, status: 'loading' },
-          );
-          onError?.();
-        }}
-        sx={[
-          {
-            objectFit,
-            opacity: isLoaded ? 1 : 0,
-            transition: 'opacity 300ms ease-in-out',
-          },
-          ...(Array.isArray(imgSx) ? imgSx : [imgSx]),
-        ]}
-        {...imgProps}
-      />
+      {showFallback ? (
+        <FallbackBox sx={overlay ? { minHeight: 0, height: '100%' } : undefined}>{fallback}</FallbackBox>
+      ) : (src || srcSet) && (
+        <StyledImg
+          key={request.generation}
+          ref={image}
+          src={hasError ? undefined : backup ?? src}
+          srcSet={backup || hasError ? undefined : srcSet}
+          sizes={backup || hasError ? undefined : sizes}
+          alt={alt}
+          loading={disableLazy ? 'eager' : 'lazy'}
+          onLoad={(event) => {
+            if (event.currentTarget !== image.current || hasError) return;
+            setRequest({ ...request, status: 'loaded' });
+            onLoad?.();
+          }}
+          onError={(event) => {
+            if (event.currentTarget !== image.current || hasError) return;
+            setRequest(
+              backup || !fallbackUrl
+                ? { ...request, status: 'failed' }
+                : { ...request, generation: request.generation + 1, backup: fallbackUrl, status: 'loading' },
+            );
+            onError?.();
+          }}
+          sx={[
+            {
+              objectFit,
+              opacity: isLoaded ? 1 : 0,
+              transition: 'opacity 300ms ease-in-out',
+            },
+            ...(Array.isArray(imgSx) ? imgSx : [imgSx]),
+          ]}
+          {...imgProps}
+        />
+      )}
 
       {/* Overlay */}
-      {overlay && <OverlayBox>{overlay}</OverlayBox>}
+      {overlay && <OverlayBox>{typeof overlay === 'function' ? overlay(isLoaded) : overlay}</OverlayBox>}
     </ImageRoot>
   );
 }

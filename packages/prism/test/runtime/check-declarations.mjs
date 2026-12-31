@@ -46,10 +46,13 @@ export async function checkDeclarations(packageRoot, manifest) {
     import type { TabItem, TabsProps } from '@omnitron-dev/prism/components/tabs';
     import { mobileDialogSheetSx, type ConfirmDialogProps, type ReviewDialogProps } from '@omnitron-dev/prism/components/confirm-dialog';
     import type { MarkdownProps } from '@omnitron-dev/prism/components/markdown-view';
+    import type { ImageActionProps } from '@omnitron-dev/prism/components/image';
     import type { FieldAutocompleteProps } from '@omnitron-dev/prism/components';
     import { ResearchDiagram, defaultResearchLabels } from '@omnitron-dev/prism/components/research';
 
     const message: MarkdownProps = { children: 'Hello', math: true, embeddedMedia: 'text', compact: true };
+    const avatar: ImageActionProps = { variant: 'avatar', src: null, alt: 'Ada', fallback: 'A', label: 'Choose photo', onClick() {} };
+    const banner: ImageActionProps = { ...avatar, variant: 'banner', open: true, 'aria-haspopup': 'menu', dragging: false };
     const field: FieldAutocompleteProps = { name: 'country', options: [], disablePortal: true };
     const anchored: FieldAutocompleteProps = { name: 'city', options: [], slotProps: { popper: { container: () => document.body } } };
     const diagram: Parameters<typeof ResearchDiagram>[0] = { engine: 'mermaid', source: 'graph LR; A-->B', labels: defaultResearchLabels };

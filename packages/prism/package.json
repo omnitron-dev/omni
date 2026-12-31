@@ -203,6 +203,10 @@
       "types": "./dist/components/field/field-upload.d.ts",
       "import": "./dist/components/field/field-upload.js"
     },
+    "./components/image": {
+      "types": "./dist/components/image/index.d.ts",
+      "import": "./dist/components/image/index.js"
+    },
     "./components/label": {
       "types": "./dist/components/label/index.d.ts",
       "import": "./dist/components/label/index.js"

@@ -76,9 +76,6 @@ export { useInterval } from './hooks/use-interval.js';
 export { useTimeout } from './hooks/use-timeout.js';
 export type { UseTimeoutReturn } from './hooks/use-timeout.js';
 
-// Note: useTabs is exported from @omnitron-dev/prism/hooks (not core)
-// to avoid duplicate exports in the main index
-
 // Accessibility
 export {
   SkipLink,

@@ -11,11 +11,11 @@ import {
   type ReactNode,
   type ComponentType,
 } from 'react';
-import katex from 'katex';
+import { Formula } from './formula.js';
 import { Accordion, AccordionSummary, AccordionDetails, Box, Typography } from '@mui/material';
 import type { SxProps, Theme } from '@mui/material/styles';
 import { TipTapRenderer, type TipTapNode } from '../tiptap-renderer/index.js';
-import { parseResearchDocument, researchLimits } from './parse.js';
+import { parseResearchDocument } from './parse.js';
 import type { ResearchArticleIndex } from './article.js';
 import {
   createResearchSelection,
@@ -86,33 +86,6 @@ class BlockBoundary extends Component<{ children: ReactNode; fallback: ReactNode
   }
   render() {
     return this.state.failed ? this.props.fallback : this.props.children;
-  }
-}
-function Formula({ node, labels }: { node: TipTapNode; labels: ResearchLabels }) {
-  const tex = String(node.attrs?.tex ?? '');
-  try {
-    if (tex.length > researchLimits.block) throw new Error('formula_limit');
-    const html = katex.renderToString(tex, {
-      displayMode: node.type === 'mathBlock',
-      trust: false,
-      strict: 'error',
-      throwOnError: true,
-      maxExpand: 1000,
-      maxSize: 20,
-      output: 'htmlAndMathml',
-    });
-    return (
-      <span
-        className={node.type === 'mathBlock' ? 'prism-research__formula-block' : undefined}
-        dangerouslySetInnerHTML={{ __html: html }}
-      />
-    );
-  } catch {
-    return (
-      <code className="prism-research__invalid-math" title={labels.invalid}>
-        {tex}
-      </code>
-    );
   }
 }
 function Widget({ node, widgets, labels }: { node: TipTapNode; widgets: ResearchWidgets; labels: ResearchLabels }) {
@@ -200,8 +173,8 @@ export function ResearchView({
     };
     return {
       ...(parsed.binding && { text: parsed.binding.SelectableText }),
-      mathInline: ({ node }: { node: TipTapNode }) => <Formula node={node} labels={labels} />,
-      mathBlock: ({ node }: { node: TipTapNode }) => <Formula node={node} labels={labels} />,
+      mathInline: ({ node }: { node: TipTapNode }) => <Formula node={node} invalid={labels.invalid} />,
+      mathBlock: ({ node }: { node: TipTapNode }) => <Formula node={node} invalid={labels.invalid} />,
       diagram: bounded((n) => (
         <ResearchDiagram source={String(n.attrs?.code ?? '')} engine={String(n.attrs?.engine ?? '')} labels={labels} />
       )),

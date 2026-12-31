@@ -83,6 +83,30 @@ Public component subpaths provide lazy-loading boundaries. Import the documented
 
 ## Shared application controls
 
+Inside a dialog, keep the options of `FieldAutocomplete` within the modal
+accessibility tree. Import the field from `@omnitron-dev/prism/components`.
+Pass `disablePortal` to render the list next to the field. If scrollable
+content clips the list, use `slotProps={{ popper: { container: () => paperRef.current } }}`
+with a ref to the dialog paper instead. These props belong to the field.
+`textFieldProps` configures only the input.
+
+Enable TeX in a private message with the same renderer and limits as
+`ResearchDocument`. Include the research stylesheet once in your application.
+
+```tsx
+import { Markdown } from '@omnitron-dev/prism/components/content-renderer';
+import '@omnitron-dev/prism/components/research/styles.css';
+
+<Markdown compact embeddedMedia="text" math>{'Площадь $πr^2$'}</Markdown>
+```
+
+`MarkdownView` from `@omnitron-dev/prism/components/markdown-view` accepts
+the same option without syntax highlighting. Use `$…$` or `\(…\)` inline,
+`$$…$$` or `\[…\]` for display, or fenced `math`, `latex` and `tex` blocks.
+Keep a literal dollar escaped as `\$`. Ordinary code stays code. Incomplete
+expressions and invalid TeX remain readable. Copying a rendered expression
+puts its TeX on the clipboard once. KaTeX loads on demand.
+
 For long names or identifiers, opt into wrapping on individual chips. The
 label can break inside an unspaced word, and the chip grows to fit its text
 while keeping the icon and delete control at their normal size.
@@ -654,6 +678,18 @@ collections to clear history. The `initial` option seeds only the first visit.
 For private messages, import `Markdown` from `@omnitron-dev/prism/components/content-renderer` and select `embeddedMedia="text"`. Prism renders image descriptions and keeps ordinary links available for the reader to open. Markdown and HTML message bodies follow the same sanitized rendering path. The default `inline` mode displays images for authored content. Import `@omnitron-dev/prism/components/content-renderer/styles.css` once for syntax highlighting.
 
 `@omnitron-dev/prism/components/research` exports `ResearchDocument`, `parseResearchMarkdown` and validated widget definitions. Import `@omnitron-dev/prism/components/research/styles.css` once. The renderer supports GFM, heading anchors, admonitions, tabs, KaTeX and strict Mermaid diagrams.
+
+For a single completed Mermaid block, pass its source without the fences
+to the same isolated diagram renderer. Keep displaying plain text while a
+message is arriving. Pintora and other unsupported engines display the
+original source.
+
+```tsx
+import { ResearchDiagram, defaultResearchLabels } from '@omnitron-dev/prism/components/research';
+import '@omnitron-dev/prism/components/research/styles.css';
+
+<ResearchDiagram source={completeBlock} engine="mermaid" labels={defaultResearchLabels} />
+```
 
 Use `sourceProfile="docusaurus"` for explicit heading IDs, namespaced links
 within a document and legacy callouts with a plain title after the directive

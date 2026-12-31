@@ -14,6 +14,7 @@ import { ContentRoot } from '../content-renderer/styles.js';
 import { contentClasses } from '../content-renderer/classes.js';
 import { htmlToMarkdown, isMarkdownContent } from '../content-renderer/html-to-markdown.js';
 import { remarkSpoiler } from '../content-renderer/remark-spoiler.js';
+import { copyMath, markdownMath, MathExpressions, MathSpan } from './math.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -28,6 +29,8 @@ export type MarkdownProps = {
   sx?: SxProps<Theme>;
   /** Compact mode for chat messages, comments, etc. */
   compact?: boolean;
+  /** Render complete TeX expressions with the ResearchDocument math renderer. */
+  math?: boolean;
   /** Render media descriptions without loading resources embedded in untrusted messages. */
   embeddedMedia?: 'inline' | 'text';
   /** Custom react-markdown component overrides */
@@ -96,6 +99,7 @@ export function MarkdownView({
   className,
   sx,
   compact,
+  math,
   embeddedMedia = 'inline',
   components,
   rehypePlugins,
@@ -108,12 +112,15 @@ export function MarkdownView({
     // The general HTML converter can instantiate browser resource elements during conversion.
     // Turndown escapes inline Markdown when given plain text.
     const hasHtml = /<\/?[a-z][a-z0-9:-]*(?=[\s/>])/i.test(cleaned);
-    return embeddedMedia === 'text' || !hasHtml || isMarkdownContent(cleaned) ? cleaned : htmlToMarkdown(cleaned);
-  }, [children, embeddedMedia]);
+    return math || embeddedMedia === 'text' || !hasHtml || isMarkdownContent(cleaned) ? cleaned : htmlToMarkdown(cleaned);
+  }, [children, embeddedMedia, math]);
 
   const allRehypePlugins = useMemo(() => [...defaultRehypePlugins, ...(rehypePlugins ?? [])], [rehypePlugins]);
 
-  const allRemarkPlugins = useMemo(() => [...defaultRemarkPlugins, ...(remarkPlugins ?? [])], [remarkPlugins]);
+  const mathPlugin = useMemo(() => math ? markdownMath(content) : null, [math, content]);
+  const allRemarkPlugins = useMemo(() => [
+    ...defaultRemarkPlugins, ...(mathPlugin ? [mathPlugin.syntax] : []), ...(remarkPlugins ?? []),
+  ], [remarkPlugins, mathPlugin]);
 
   const defaultComponents = useMemo(
     (): NonNullable<Options['components']> => ({
@@ -169,15 +176,18 @@ export function MarkdownView({
         .filter(Boolean)
         .join(' ')}
       sx={sx}
+      onCopy={math ? copyMath : undefined}
     >
-      <ReactMarkdown
-        {...(embeddedMedia === 'text' && {urlTransform: privateUrl})}
-        components={{ ...defaultComponents, ...components }}
-        rehypePlugins={allRehypePlugins}
-        remarkPlugins={allRemarkPlugins}
-      >
-        {content}
-      </ReactMarkdown>
+      <MathExpressions.Provider value={mathPlugin?.formulas}>
+        <ReactMarkdown
+          {...(embeddedMedia === 'text' && { urlTransform: privateUrl })}
+          components={{ ...defaultComponents, ...(mathPlugin && { span: MathSpan }), ...components }}
+          rehypePlugins={allRehypePlugins}
+          remarkPlugins={allRemarkPlugins}
+        >
+          {content}
+        </ReactMarkdown>
+      </MathExpressions.Provider>
     </ContentRoot>
   );
 }

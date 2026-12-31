@@ -6,6 +6,7 @@ export {
   type ResearchWidgets,
   type ResearchLabels,
 } from './document.js';
+export { ResearchDiagram } from './diagram.js';
 export type {
   ResearchDocumentHandle,
   ResearchSelectionOptions,

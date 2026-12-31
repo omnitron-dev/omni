@@ -1,4 +1,5 @@
 import { readFile, writeFile } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'tsup';
@@ -46,6 +47,9 @@ export default defineConfig([
       'components/empty-content/index': 'src/components/empty-content/index.ts',
       'components/error-boundary/index': 'src/components/error-boundary/index.ts',
       'components/field/field-upload': 'src/components/field/field-upload.tsx',
+      // Isolate the named field export from the aggregate Field namespace,
+      // which also imports the calendar, editor and file upload dependencies.
+      'internal/field-autocomplete': 'src/components/field/field-autocomplete.tsx',
       'components/label/index': 'src/components/label/index.ts',
       'components/loading-screen/index': 'src/components/loading-screen/index.ts',
       'components/navigation-progress/index': 'src/components/navigation-progress/index.ts',
@@ -97,10 +101,12 @@ export default defineConfig([
     esbuildPlugins: [{
       name: 'mui-tabs-shared-imports',
       setup(build) {
-        const tabsDirectory = dirname(fileURLToPath(import.meta.resolve('@mui/material/Tabs')));
+        // Node can preserve a workspace link while esbuild follows the link.
+        // Compare physical directories before sharing this copy's MUI providers.
+        const tabsDirectory = realpathSync(dirname(fileURLToPath(import.meta.resolve('@mui/material/Tabs'))));
         const shared = /^\.\.\/(zero-styled|DefaultPropsProvider|TabScrollButton)\/index\.mjs$/;
         build.onResolve({ filter: shared }, ({ path, importer }) => {
-          if (dirname(importer) === tabsDirectory) {
+          if (realpathSync(dirname(importer)) === tabsDirectory) {
             return { path: `@mui/material/${path.split('/')[1]}`, external: true };
           }
           return undefined;

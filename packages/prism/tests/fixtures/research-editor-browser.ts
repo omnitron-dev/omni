@@ -1,5 +1,6 @@
 import { resolve } from 'node:path';
 import type { Page } from '@playwright/test';
+import { browserAssets } from './browser-assets.js';
 import type { ResearchEditTransport, ResearchNotificationLink } from '../../src/components/research-editor/index.js';
 
 // Intercept HTTP assets inside Playwright. The loopback origin provides a secure
@@ -25,7 +26,6 @@ declare const saveLiveEdit: ResearchEditTransport['saveLiveEdit'];
 async function editorFiles(origin: string) {
   const { build } = await import('vite');
   const entry = resolve(import.meta.dirname, 'visual-entry.ts');
-  const files = new Map<string, { body: string | Buffer; contentType: string }>();
   const result = await build({
     configFile: false,
     publicDir: false,
@@ -71,19 +71,7 @@ async function editorFiles(origin: string) {
       rolldownOptions: { input: entry, external: ['mermaid'] },
     },
   });
-  if (Array.isArray(result) || !('output' in result)) throw Error('Expected one in-memory browser build');
-  let html = '<!doctype html><meta charset="utf-8"><main></main>';
-  for (const file of result.output) {
-    if (file.type === 'chunk') {
-      files.set(origin + file.fileName, { body: file.code, contentType: 'text/javascript' });
-      if (file.isEntry) html += `<script type="module" src="/${file.fileName}"></script>`;
-    } else if (file.fileName.endsWith('.css')) {
-      files.set(origin + file.fileName, { body: Buffer.from(file.source), contentType: 'text/css' });
-      html += `<link rel="stylesheet" href="/${file.fileName}">`;
-    }
-  }
-  files.set(origin, { body: html, contentType: 'text/html' });
-  return files;
+  return browserAssets(origin, result);
 }
 
 export async function launchResearchBrowser(port?: number) {

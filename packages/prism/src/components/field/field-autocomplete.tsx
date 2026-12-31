@@ -10,7 +10,7 @@
 
 import type { ReactNode, SyntheticEvent } from 'react';
 import { Controller, useFormContext } from 'react-hook-form';
-import Autocomplete from '@mui/material/Autocomplete';
+import Autocomplete, { type AutocompleteProps } from '@mui/material/Autocomplete';
 import TextField from '@mui/material/TextField';
 import type { TextFieldProps } from '@mui/material/TextField';
 
@@ -29,9 +29,12 @@ export interface AutocompleteOption {
 }
 
 /**
- * Props for Field.Autocomplete component.
+ * In a modal, use disablePortal or set slotProps.popper.container to an element inside the dialog.
  */
-export interface FieldAutocompleteProps {
+export interface FieldAutocompleteProps extends Pick<
+  AutocompleteProps<AutocompleteOption, false, boolean, false>,
+  'disablePortal' | 'slotProps'
+> {
   /** Field name in the form */
   name: string;
   /** Autocomplete options */
@@ -88,6 +91,8 @@ export function FieldAutocomplete({
   textFieldProps,
   disableClearable,
   disableCloseOnSelect,
+  disablePortal,
+  slotProps,
   loading,
   loadingText,
   noOptionsText,
@@ -112,6 +117,8 @@ export function FieldAutocomplete({
             value={selectedOption}
             disableClearable={disableClearable}
             disableCloseOnSelect={disableCloseOnSelect}
+            disablePortal={disablePortal}
+            slotProps={slotProps}
             loading={loading}
             loadingText={loadingText}
             noOptionsText={noOptionsText}

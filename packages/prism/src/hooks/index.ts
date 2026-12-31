@@ -55,9 +55,7 @@ export type {
   UseTimeoutReturn,
 } from '../core/index.js';
 
-// Note: useTabs is exported from @omnitron-dev/prism/components/tabs
-// The core/hooks/use-tabs.ts version is for MUI Tabs integration
-// and can be imported directly: import { useTabs } from '@omnitron-dev/prism/core/hooks/use-tabs'
+// Import useTabs with its controls from @omnitron-dev/prism/components/tabs.
 
 // =============================================================================
 // ASYNC OPERATIONS (unique to hooks module)

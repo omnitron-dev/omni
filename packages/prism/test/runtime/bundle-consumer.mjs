@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { build } from 'vite';
 import { checkDeclarations } from './check-declarations.mjs';
 
@@ -40,7 +42,16 @@ async function bundle(source, { app = false, withLocales = false } = {}) {
   });
   const output = (Array.isArray(result) ? result : [result]).flatMap((item) => item.output);
   const chunks = output.filter((item) => item.type === 'chunk');
+  const startup = new Set();
+  const byName = new Map(chunks.map(chunk => [chunk.fileName, chunk]));
+  function visit(name) {
+    if (startup.has(name)) return;
+    startup.add(name);
+    byName.get(name)?.imports.forEach(visit);
+  }
+  for (const chunk of chunks) if (chunk.isEntry) visit(chunk.fileName);
   return {
+    startup,
     bytes: chunks.reduce((size, chunk) => size + Buffer.byteLength(chunk.code), 0),
     ...(withLocales && {
       gzip: chunks.reduce((size, chunk) => size + gzipSync(chunk.code).length, 0),
@@ -80,6 +91,10 @@ try {
   assert.ok(upload.imports.includes('react-dropzone') && upload.imports.includes('react-hook-form'));
   assert.ok(![...upload.imports, ...upload.dynamicImports].some(id => id.startsWith('@mui/x-date-pickers')),
     'The upload field must not load DatePicker or its adapters');
+  const field = await bundle(`export { FieldAutocomplete } from ${target('./components')};`);
+  assert.ok(field.imports.includes('react-hook-form'));
+  assert.ok(![...field.imports, ...field.dynamicImports].some(id => id.startsWith('@mui/x-date-pickers')),
+    'The autocomplete field must not load DatePicker or its adapters');
 
   const direct = await bundle(`export { Card } from ${target('./components/card')};`);
   const results = [];
@@ -95,7 +110,7 @@ try {
     assert.ok(!tabs.imports.includes('@mui/material/Tabs'), `${entry} must include the corrected scroll implementation`);
     for (const peer of [
       '@mui/material/zero-styled', '@mui/material/DefaultPropsProvider', '@mui/utils/useRovingTabIndex',
-      '@mui/system/RtlProvider', 'react-is', 'prop-types',
+      '@mui/material/TabScrollButton', '@mui/system/RtlProvider', 'react-is', 'prop-types',
     ]) {
       assert.ok(tabs.imports.includes(peer), `${entry} must use the consumer's shared ${peer}`);
     }
@@ -108,10 +123,27 @@ try {
   assert.ok(!mathParser.imports.includes('katex'), 'Parsing must not load the equation renderer');
   const reader = await bundle(`export { ResearchDocument } from ${target('./components/research')};`);
   assert.ok(reader.imports.includes('katex'), 'The research reader must use the declared equation renderer');
+  for (const [name, entry] of [['MarkdownView', './components/markdown-view'], ['Markdown', './components/content-renderer']]) {
+    const markdown = await bundle(`export { ${name} } from ${target(entry)};`, { app: true });
+    assert.ok(!markdown.startup.has('katex') && !markdown.startup.has('mermaid'), `${name} loads a renderer before use`);
+    assert.ok(markdown.imports.includes('katex') || markdown.dynamicImports.includes('katex'), `${name} lost its lazy equation renderer`);
+  }
   // Check native SSR imports before a bundler can hide an accidental stylesheet import.
   const loadEntry = (name) => import(pathToFileURL(path.resolve(packageRoot, manifest.exports[name].import)).href);
+  const { multilineChipSx } = await loadEntry('./ui');
+  const { ConfirmDialog, ReviewDialog, mobileDialogSheetSx } = await loadEntry('./components/confirm-dialog');
+  for (const [name, value] of Object.entries({ multilineChipSx, ConfirmDialog, ReviewDialog, mobileDialogSheetSx })) {
+    assert.equal(typeof value, 'function', `Missing public Prism export ${name}`);
+  }
+  const { Tabs } = await loadEntry('./components/tabs');
+  const strip = renderToStaticMarkup(createElement(Tabs, {
+    compactBelow: 'sm', 'aria-label': 'Sections',
+    tabs: [{ value: 'review', label: 'Review', panelId: 'review-panel' }],
+  }));
+  assert.match(strip, /aria-controls="review-panel"/, 'The tab must address the external panel before hydration');
   const { KnowledgeGraph } = await loadEntry('./components/knowledge-graph');
-  const { ResearchComparison } = await loadEntry('./components/research');
+  const { ResearchComparison, ResearchDiagram } = await loadEntry('./components/research');
+  assert.equal(typeof ResearchDiagram, 'function');
   assert.equal(typeof KnowledgeGraph, 'function');
   assert.equal(typeof ResearchComparison, 'function');
   const map = await bundle(`export { Map } from ${target('./components/map')};`);

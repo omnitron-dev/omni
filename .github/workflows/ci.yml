@@ -267,15 +267,17 @@ jobs:
           # through APT. Browser launch still validates all required libraries.
           pnpm exec playwright install --only-shell chromium
           pnpm run test:browser
-      - name: Check mobile calendar focus and globe interactions in Chromium
+      - name: Check Prism dialogs, map interactions and Markdown math in Chromium
         working-directory: packages/prism
         env:
           PRISM_CALENDAR_BROWSER: '1'
           PRISM_MAP_BROWSER: '1'
+          PRISM_MATH_BROWSER: '1'
+          PRISM_FIELD_BROWSER: '1'
         run: |
           # The two workspaces can pin different Playwright browser revisions.
           pnpm exec playwright install --only-shell chromium
-          pnpm exec vitest run --maxWorkers=1 src/components/date-input/date-input-browser.test.ts src/components/map/map-labels-browser.test.ts
+          pnpm exec vitest run --maxWorkers=1 src/components/date-input/date-input-browser.test.ts src/components/map/map-labels-browser.test.ts src/components/markdown-view/math-browser.test.ts src/components/field/field-autocomplete-browser.test.ts
       # Full workspace tests requires this job. Keep the database-dependent
       # checks on the Typecheck runner, which owns the PostgreSQL service.
       - name: Rehearse package publication against a loopback registry

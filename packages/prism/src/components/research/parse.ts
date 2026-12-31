@@ -1,6 +1,8 @@
 /** Research Markdown v1: structured documents with source locations,
  * explicit diagnostics and isolated widgets.
  * Source is data: HTML and unknown syntax are retained as text, never executed. */
+import { researchLimits } from './limits.js';
+export { researchLimits };
 import { splitFrontmatter } from './frontmatter.js';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { gfm } from 'micromark-extension-gfm';
@@ -25,7 +27,6 @@ export interface ResearchDocumentData {
   headings: { id: string; title: string; level: number }[];
   diagnostics: ResearchDiagnostic[];
 }
-export const researchLimits = { source: 262144, nodes: 20000, depth: 64, block: 20000 } as const;
 const str = (v: unknown) => (typeof v === 'string' ? v : '');
 const plain = (n: Ast): string => str(n.value) || (n.children ?? []).map(plain).join('');
 

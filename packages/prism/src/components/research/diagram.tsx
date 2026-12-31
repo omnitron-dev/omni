@@ -4,22 +4,32 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { useTheme } from '@mui/material/styles';
 import { runExclusive } from '@omnitron-dev/common';
 import type { ResearchLabels } from './document.js';
-import { researchLimits } from './parse.js';
+import { researchLimits } from './limits.js';
 import { diagramImage, diagramLabelPolicy } from './diagram-image.js';
 export function diagramSourceAllowed(source: string, engine: string) {
   return (
     engine === 'mermaid' && source.length <= researchLimits.block && !/^\s*---/m.test(source) && !/%%\s*\{/.test(source)
   );
 }
-export function ResearchDiagram({
-  source,
-  engine,
-  labels,
-}: {
+
+type DiagramProps = {
   source: string;
   engine: string;
   labels: ResearchLabels;
-}) {
+};
+
+const sourceBlock = (source: string) => (
+  <pre tabIndex={0} style={{ maxWidth: '100%', overflowX: 'auto' }}>{source}</pre>
+);
+
+/** Pass one complete block without its Markdown fences. Only Mermaid has a renderer. */
+export function ResearchDiagram(props: DiagramProps) {
+  if (props.engine !== 'mermaid') return sourceBlock(props.source);
+  // Discard the old picture in the same commit as the new source, before effects run.
+  return <MermaidDiagram key={props.source} {...props} />;
+}
+
+function MermaidDiagram({ source, engine, labels }: DiagramProps) {
   const id = `diagram-${useId().replace(/[^\w-]/g, '')}`;
   const container = useRef<HTMLDivElement>(null);
   const [picture, setPicture] = useState<ReturnType<typeof diagramImage>>();
@@ -127,7 +137,7 @@ export function ResearchDiagram({
         <summary>
           {labels.source} · {engine}
         </summary>
-        <pre tabIndex={0}>{source}</pre>
+        {sourceBlock(source)}
       </details>
     </figure>
   );

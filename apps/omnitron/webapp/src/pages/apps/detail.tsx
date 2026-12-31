@@ -16,7 +16,7 @@ import { Breadcrumbs } from 'src/components/page-breadcrumbs';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { daemon } from 'src/netron/client';
 import { appHref, useWorkspace, workspaceHref } from 'src/routes/workspace';
-import { useProjectStore } from 'src/stores/project.store';
+import { beginLocalAppRead, useProjectStore } from 'src/stores/project.store';
 import { measuredProcess, qualifiedAppHandle } from 'src/utils/app-address';
 import { statusColor } from 'src/utils/constants';
 import { formatBytes } from 'src/utils/metric-series';
@@ -24,7 +24,7 @@ import { cpu, memory, restarts, running, uptime } from 'src/utils/process-readin
 import { ApplicationLogs } from './logs';
 import { ApplicationMetrics } from './metrics';
 import { ProcessTopology, WorkerPools } from './process-topology';
-import { commands, useApplicationCommands } from './use-application-commands';
+import { commands, useApplicationCommands } from 'src/hooks/use-application-commands';
 
 function OverviewTab({ app, diagnostics, onLogs }: {
   app: ProcessInfoDto;
@@ -143,6 +143,7 @@ function AppDetail({ name, project, stack }: { name: string; project: string | n
   const deployment = observed?.apps.find(item => item.name === name);
   const exact = observed?.type === 'local' && qualifiedAppHandle(deployment?.handleKey) ? deployment.handleKey : null;
   const process = usePolledResource(async () => {
+    const observe = beginLocalAppRead();
     if (project && stack) {
       if (inventory && !exact) throw new Error('This application is absent from the local stack inventory.');
       const changed = 'The deployment changed since you opened it. Return to the inventory to select it again.';
@@ -154,15 +155,17 @@ function AppDetail({ name, project, stack }: { name: string; project: string | n
       const handleMatches = qualifiedAppHandle(info.name) && (exact ? info.name === exact : info.name.split('/')[2] === name);
       if (!handleMatches || (!exact || info.workspace !== undefined) && !ownerMatches)
         throw new Error('The controller could not confirm this application in the requested workspace.');
+      observe?.(info.name, info);
       return info;
     }
     const info = await daemon.getApp({ name, exact: true });
     if (info.name !== name) throw new Error('The controller did not return this exact process handle.');
+    observe?.(info.name, info);
     return info;
   }, { intervalMs: 5_000, resourceKey: JSON.stringify([project, stack, name, Boolean(inventory), exact, selectedHandle]) });
   const app = process.error !== null ? null : process.data;
   const lifecycle = useApplicationCommands(project, process.refresh, !app);
-  const target = app && { key: app.name, status: app.status, remote: false, stack };
+  const target = app && { key: app.name, generation: app.generation, status: app.status, remote: false, stack };
   const error = target && lifecycle.error(target);
 
   const canReadLogs = can('OmnitronLogs.streamLogs');
@@ -230,7 +233,7 @@ function AppDetail({ name, project, stack }: { name: string; project: string | n
       {app && !project && <Alert severity="info" variant="outlined">
         {app.workspace === null ? 'This controller process has no registered local stack.' : 'This controller does not report a project for this handle.'}
       </Alert>}
-      {target && error && <Alert closable severity="error" variant="outlined" sx={{ overflowWrap: 'anywhere' }}
+      {target && error && <Alert closable={!lifecycle.busy(target)} severity="error" variant="outlined" sx={{ overflowWrap: 'anywhere' }}
         onClose={() => lifecycle.dismiss(target)}>{error}</Alert>}
       {process.loading ? <Skeleton height={180} variant="rounded" /> : !app ? (
         <Alert severity="warning" variant="outlined" action={

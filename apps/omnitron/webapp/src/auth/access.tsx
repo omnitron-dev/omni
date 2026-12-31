@@ -65,20 +65,20 @@ export function ConsoleAccessProvider({ children }: { children: ReactNode }) {
     if (account && !route.invalid && mayOpen(route.permission, value.can))
       useProjectStore.getState().saveCurrentRoute(pathname + search + hash, account);
   }, [account, pathname, search, hash, value.can]);
-  return <Context.Provider value={value}><InventoryReaders />{children}</Context.Provider>;
+  return <Context.Provider value={value}><InventoryReaders sessionUser={user?.id ?? null} />{children}</Context.Provider>;
 }
 export const useAccess = () => useContext(Context);
 
 // Layout effects run children first. Install the committed grants in a preceding
 // sibling so even the first layout-phase poll sees this account's readers.
-function InventoryReaders() {
+function InventoryReaders({ sessionUser }: { sessionUser: string | null }) {
   const { can, snapshot } = useAccess();
   const account = snapshot?.userId ?? null;
   const stackReader = can('OmnitronProject.listStacks') ? account : null;
   const projectReader = can('OmnitronProject.listProjects') ? account : null;
   useLayoutEffect(() => {
-    useProjectStore.getState().setInventoryReaders(projectReader, stackReader, account);
-  }, [projectReader, stackReader, account]);
+    useProjectStore.getState().setInventoryReaders(projectReader, stackReader, account, sessionUser);
+  }, [projectReader, stackReader, account, sessionUser]);
   useLayoutEffect(() => () => useProjectStore.getState().setInventoryReaders(null, null), []);
   return null;
 }

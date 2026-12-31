@@ -3,11 +3,11 @@ import { readStoredJson, writeStoredJson, removeStored } from 'src/utils/storage
 import { TopologyWorkspaceLauncher } from 'src/components/topology/topology-editor';
 import { TopologyMetadataDialog } from 'src/components/topology/topology-metadata-dialog';
 /** Deployment topology: machines, declared dependencies, applications and ingress. */
-import { useEffect, useCallback, useMemo, useState, useRef } from 'react';
+import { useEffect, useLayoutEffect, useCallback, useMemo, useState, useRef } from 'react';
 import { workspaceHref } from 'src/routes/workspace';
 import { nodes as nodeDirectory } from 'src/netron/client';
 import { useProjectStore } from 'src/stores/project.store';
-import { qualifiedAppHandle } from 'src/utils/app-address';
+import { commands, useApplicationCommands } from 'src/hooks/use-application-commands';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { logHref, topologyLogTarget } from 'src/utils/log-location';
 import { Link as RouterLink } from 'react-router-dom';
@@ -90,6 +90,23 @@ const nodeTypes: NodeTypes = {
 const edgeTypes = { routed: TopologyEdge };
 type Positions = Record<string, { x: number; y: number }>;
 
+const commandTarget = ({ name, stack, generation, remote, status }: AppNodeData) =>
+  ({ key: name, stack, generation, remote, status });
+
+// A poll can replace the drawing while a menu is open. Follow fresh readings
+// for the same deployment only, including its current launch generation.
+function menuSelection(selected: Node<TopologyNodeData> | undefined, nodes: Node<TopologyNodeData>[]) {
+  if (!selected) return;
+  const node = nodes.find(item => item.id === selected.id);
+  if (!node || node.data.nodeType !== selected.data.nodeType) return;
+  const previous = selected.data, current = node.data;
+  if (previous.nodeType === 'app' && current.nodeType === 'app' &&
+    (previous.name !== current.name || previous.remote !== current.remote || previous.nodeKey !== current.nodeKey ||
+      previous.stack !== current.stack || previous.project !== current.project ||
+      previous.workspace?.project !== current.workspace?.project || previous.workspace?.stack !== current.workspace?.stack)) return;
+  return node;
+}
+
 export default function TopologyPage() {
   const { activeProject, activeStack } = useStackContext();
   return (
@@ -111,6 +128,7 @@ function TopologyWorkspace() {
     error,
     detailPanel,
     fetchAll,
+    scope,
     setScope,
     openDetail,
     closeDetail,
@@ -156,9 +174,7 @@ function TopologyWorkspace() {
   const layoutKey = arrangedNodes.map((node) => `${node.id}:${node.position.x}:${node.position.y}`).join('|');
   const duration = reducedMotion ? 0 : 200;
 
-  useEffect(() => {
-    setScope({ project: activeProject, stack: activeStack });
-  }, [activeProject, activeStack, setScope]);
+  useLayoutEffect(() => setScope({ project: activeProject, stack: activeStack }), [activeProject, activeStack, setScope]);
   useEffect(() => {
     setNodes((previous) => {
       const byId = new Map(previous.map(node => [node.id,node]));
@@ -218,7 +234,7 @@ function TopologyWorkspace() {
   const refresh = async () => {
     setRefreshing(true);
     try {
-      await fetchAll();
+      await fetchAll(scope);
     } finally {
       setRefreshing(false);
     }
@@ -303,8 +319,22 @@ function TopologyWorkspace() {
     setViewport,
   ]);
 
-  const menuApp = menu?.node.data.nodeType === 'app' ? (menu.node.data as AppNodeData) : null;
-  const localApp = menuApp && !menuApp.remote ? menuApp : null;
+  const menuNode = menuSelection(menu?.node, storeNodes);
+  useEffect(() => {
+    if (menu && !menuNode) setMenu(null);
+  }, [menu, menuNode]);
+  const menuApp = menuNode?.data.nodeType === 'app' ? menuNode.data : null;
+  const lifecycle = useApplicationCommands(activeProject, () => fetchAll(scope, 'after-command'), false);
+  const notices = apps.map(app => {
+    if (app.remote) return null;
+    const item = commandTarget(app);
+    const message = lifecycle.error(item);
+    return message ? <Alert key={lifecycle.noticeKey(item)} severity="error" variant="outlined"
+      closable={!lifecycle.busy(item)} onClose={() => lifecycle.dismiss(item)}
+      sx={{ overflowWrap: 'anywhere' }}>{message}</Alert> : null;
+  });
+  const target = menuApp && commandTarget(menuApp);
+  const actions = target ? lifecycle.allowed(target) : [];
   const detailApp = detailPanel.open && detailPanel.data?.nodeType === 'app' ? detailPanel.data as AppNodeData : null;
   const remote = menuApp?.remote ? menuApp : detailApp?.remote ? detailApp : null;
   const remoteProject = remote?.project;
@@ -322,11 +352,12 @@ function TopologyWorkspace() {
   const placements = placement.error ? null : placement.data;
   const logTarget = topologyLogTarget(menuApp, placements);
   const logWorkspace = menuApp?.workspace ?? { project: activeProject, stack: activeProject ? menuApp?.stack ?? null : null };
-  const act = (action: 'start' | 'stop' | 'restart') => {
-    if (!localApp || !qualifiedAppHandle(localApp.name)) return;
-    const name = localApp.name;
+  const act = (action: keyof typeof commands) => {
     setMenu(null);
-    void useTopologyStore.getState()[`${action}App`](name);
+    const state = useTopologyStore.getState();
+    if (state.scope !== scope) return;
+    const latest = menuSelection(menu?.node, state.nodes);
+    if (latest?.data.nodeType === 'app') void lifecycle.run(commandTarget(latest.data), action);
   };
   const controls = [
     {
@@ -473,6 +504,7 @@ function TopologyWorkspace() {
         {(routing.error || Boolean(routing.routes?.blocked.length)) && <Alert severity="warning" variant="outlined">
           {routing.error ?? `${routing.routes?.blocked.length} links could not be routed around the cards. Move a card or use Arrange nodes.`} Every declared link is listed in the node’s Connections tab.
         </Alert>}
+        {!detailPanel.open && notices}
         {(error || viewError) && (
           <Alert severity={error && !nodes.length ? 'error' : 'warning'} variant="outlined" sx={{ mt: 1 }}>
             {error || viewError}
@@ -712,12 +744,13 @@ function TopologyWorkspace() {
               </>
             )}
           </Box>
-          {editingTopology && <TopologyWorkspaceLauncher initialProject={activeProject} initialStack={activeStack} onClose={() => setEditingTopology(false)} onApplied={() => void fetchAll()} />}
-          {updatingMetadata && activeProject && <TopologyMetadataDialog project={activeProject} stack={activeStack} onClose={() => setUpdatingMetadata(false)} onUpdated={fetchAll} />}
-      <DetailPanel logTarget={topologyLogTarget(detailApp, placements)} container={fullscreen ? container.current : undefined} />
+          {editingTopology && <TopologyWorkspaceLauncher initialProject={activeProject} initialStack={activeStack} onClose={() => setEditingTopology(false)} onApplied={() => void fetchAll(scope)} />}
+          {updatingMetadata && activeProject && <TopologyMetadataDialog project={activeProject} stack={activeStack} onClose={() => setUpdatingMetadata(false)} onUpdated={() => fetchAll(scope)} />}
+          <DetailPanel logTarget={topologyLogTarget(detailApp, placements)} container={fullscreen ? container.current : undefined}
+            lifecycle={lifecycle} notices={notices} />
         </Box>
         <Menu
-          open={!!menu}
+          open={!!menuNode}
           onClose={() => setMenu(null)}
           anchorReference="anchorPosition"
           anchorPosition={menu ? { left: menu.x, top: menu.y } : undefined}
@@ -726,33 +759,18 @@ function TopologyWorkspace() {
         >
           <MenuItem
             onClick={() => {
-              if (menu) inspect(menu.node);
+              if (menuNode) inspect(menuNode);
               setMenu(null);
             }}
           >
             Inspect
           </MenuItem>
-          {localApp && <Divider />}
-          {localApp &&
-            (localApp.status === 'online' ? (
-              [
-                <MenuItem key="restart" disabled={!qualifiedAppHandle(localApp.name) || !can('OmnitronDaemon.restartApp')} onClick={() => act('restart')}>
-                  Restart
-                </MenuItem>,
-                <MenuItem
-                  key="stop"
-                  disabled={!qualifiedAppHandle(localApp.name) || !can('OmnitronDaemon.stopApp')}
-                  onClick={() => act('stop')}
-                  sx={{ color: 'error.main' }}
-                >
-                  Stop
-                </MenuItem>,
-              ]
-            ) : (
-              <MenuItem disabled={!qualifiedAppHandle(localApp.name) || !can('OmnitronDaemon.startApp')} onClick={() => act('start')}>
-                Start
-              </MenuItem>
-            ))}
+          {actions.length > 0 && <Divider />}
+          {target && actions.map(action => <MenuItem key={action}
+            disabled={lifecycle.busy(target)} onClick={() => act(action)}
+            sx={{ color: action === 'stop' ? 'error.main' : undefined }}>
+            {commands[action].label}
+          </MenuItem>)}
           {logTarget && can('OmnitronLogs.queryLogs') && (
             <MenuItem component={RouterLink}
               to={workspaceHref(logWorkspace, logHref(logTarget.app, logTarget.nodeId))}

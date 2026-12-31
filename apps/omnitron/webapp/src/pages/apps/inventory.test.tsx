@@ -6,17 +6,21 @@ import '@testing-library/jest-dom/vitest';
 import { createTheme, ThemeProvider } from '@mui/material/styles';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import { ApplicationTrailProvider, useApplicationTrail } from 'src/components/application-trail';
+import { useProjectStore } from 'src/stores/project.store';
 import { useRealtimeStore } from 'src/stores/realtime.store';
+import AppDetailPage from './detail';
 import AppsListPage from './index';
 
 const api = vi.hoisted(() => ({
-  list: vi.fn(), restart: vi.fn(), denied: new Set<string>(), userId: 'operator',
+  list: vi.fn(), getApp: vi.fn(), restart: vi.fn(), stop: vi.fn(), start: vi.fn(), denied: new Set<string>(), userId: 'operator',
 }));
 vi.mock('src/auth/access', () => ({
+  Can: () => null,
   useAccess: () => ({ can: (key: string) => !api.denied.has(key), snapshot: { userId: api.userId } }),
 }));
+vi.mock('react-apexcharts', () => ({ default: () => null }));
 vi.mock('src/netron/client', () => ({
-  project: { getProjectApps: api.list }, daemon: { restartApp: api.restart },
+  project: { getProjectApps: api.list }, daemon: { getApp: api.getApp, restartApp: api.restart, stopApp: api.stop, startApp: api.start },
 }));
 
 const local = {
@@ -38,14 +42,19 @@ const refresh = () => fireEvent.click(button('Refresh applications'));
 const event = { name: local.handleKey, pid: local.pid, status: 'online', timestamp: 1 };
 
 beforeEach(() => {
+  useProjectStore.getState().setInventoryReaders(null, null, 'operator');
   useRealtimeStore.setState({ initialize: () => () => undefined, connected: true, appEvents: [event], lastEvent: null });
   api.list.mockReset().mockResolvedValue([local, remote]);
   api.restart.mockReset();
+  api.getApp.mockReset();
+  api.stop.mockReset();
+  api.start.mockReset();
   api.denied.clear();
   api.userId = 'operator';
 });
 afterEach(() => {
   cleanup();
+  useProjectStore.getState().setInventoryReaders(null, null);
   vi.restoreAllMocks();
 });
 
@@ -108,18 +117,113 @@ function Destination() {
   return <button onClick={() => navigate(-1)}>{visit ? 'Return to list' : 'No saved visit'}</button>;
 }
 
-function directory() {
+function directory(destination = <Destination />) {
   return <ThemeProvider theme={theme}>
     <MemoryRouter initialEntries={['/projects/sample/apps']}>
       <ApplicationTrailProvider>
         <Routes>
           <Route path="/projects/sample/apps" element={<AppsListPage />} />
-          <Route path="/projects/sample/apps/:stack/:name" element={<Destination />} />
+          <Route path="/projects/:project/apps/:stack/:name" element={destination} />
         </Routes>
       </ApplicationTrailProvider>
     </MemoryRouter>
   </ThemeProvider>;
 }
+
+it('keeps a request locked across navigation, including a read already pending when its reply was lost', async () => {
+  api.denied.add('OmnitronDaemon.inspect');
+  const info = { ...local, name: local.handleKey, generation: 'second', workspace: { project: 'sample', stack: local.stack } };
+  api.list.mockResolvedValue([{ ...local, generation: 'first' }, { ...local, name: 'jobs', handleKey: 'archive/local/jobs' }]);
+  let lose!: () => void;
+  api.restart.mockReturnValueOnce(new Promise((_, reject) => {
+    lose = () => reject(Object.assign(new Error('timeout'), { code: 'TIMEOUT' }));
+  }));
+  let finishRead!: () => void;
+  api.getApp.mockReturnValueOnce(new Promise(resolve => { finishRead = () => resolve(info); }));
+  render(directory(<AppDetailPage />));
+  fireEvent.click(await screen.findByRole('button', { name: 'Restart archive/local/api' }));
+  expect(button('Stop archive/local/api')).toBeDisabled();
+  expect(button('Restart archive/local/jobs')).toBeEnabled();
+  fireEvent.click(screen.getByRole('link', { name: 'api' }));
+  expect(api.getApp).toHaveBeenCalledTimes(1);
+  await act(async () => lose());
+  await act(async () => finishRead());
+  expect(button('Restart')).toBeDisabled();
+  expect(button('Stop')).toBeDisabled();
+  fireEvent.click(button('Stop'));
+  expect(api.stop).not.toHaveBeenCalled();
+  expect(screen.getByText(/Could not confirm restart/)).toBeVisible();
+  api.getApp.mockResolvedValueOnce({ ...info, generation: 'first' }).mockResolvedValue(info);
+  await act(async () => { fireEvent.click(button('Refresh application')); });
+  expect(button('Restart')).toBeDisabled();
+  await act(async () => { fireEvent.click(button('Refresh application')); });
+  expect(button('Restart')).toBeEnabled();
+  expect(screen.queryByText(/Could not confirm restart/)).toBeNull();
+  expect(api.restart).toHaveBeenCalledExactlyOnceWith({ name: local.handleKey });
+});
+
+it('explains why a replacement PID cannot resolve a restart without a previous generation', async () => {
+  api.restart.mockRejectedValueOnce(Object.assign(new Error('offline'), { code: 'ECONNRESET' }));
+  render(page());
+  const label = 'Restart ' + local.handleKey;
+  fireEvent.click(await screen.findByRole('button', { name: label }));
+  await screen.findByText(/previous generation is unknown/);
+  api.list.mockResolvedValue([{ ...local, pid: 9921, generation: 'next' }]);
+  await act(async () => refresh());
+  expect(button(label)).toBeDisabled();
+  expect(screen.getByText(/Check the controller log/)).toBeVisible();
+  expect(api.restart).toHaveBeenCalledTimes(1);
+});
+
+it('does not offer a second start on a failed generation after losing a restart reply', async () => {
+  api.list.mockResolvedValue([{ ...local, generation: 'first' }]);
+  api.restart.mockRejectedValueOnce(Object.assign(new Error('offline'), { code: 'ECONNRESET' }));
+  render(page());
+  fireEvent.click(await screen.findByRole('button', { name: 'Restart ' + local.handleKey }));
+  await screen.findByText(/Waiting for a different generation/);
+  api.list.mockResolvedValue([{ ...local, pid: null, status: 'crashed', generation: 'next' }]);
+  await act(async () => refresh());
+  expect(button('Start ' + local.handleKey)).toBeDisabled();
+  expect(screen.getByText(/The process failed/)).toBeVisible();
+  expect(api.start).not.toHaveBeenCalled();
+});
+
+it.each(['Start', 'Stop'])('waits for the local outcome after losing a %s reply, ignoring remote namesakes', async action => {
+  const stopped = { ...local, status: 'stopped', pid: null };
+  const [request, prior, next] = action === 'Start' ? [api.start, stopped, local] as const : [api.stop, local, stopped] as const;
+  api.list.mockResolvedValue([prior, { ...remote, handleKey: local.handleKey, status: next.status, pid: next.pid }]);
+  request.mockRejectedValueOnce(Object.assign(new Error('offline'), { code: 'ECONNRESET' }));
+  render(page());
+  const label = action + ' ' + local.handleKey;
+  fireEvent.click(await screen.findByRole('button', { name: label }));
+  await screen.findByText(/Could not confirm/);
+  expect(button(label)).toBeDisabled();
+  fireEvent.click(button(label));
+  expect(request).toHaveBeenCalledTimes(1);
+  api.list.mockResolvedValue([next]);
+  await act(async () => refresh());
+  expect(button((action === 'Start' ? 'Stop ' : 'Start ') + local.handleKey)).toBeEnabled();
+  expect(screen.queryByText(/Could not confirm/)).toBeNull();
+});
+
+it('isolates a new account even when both readers issue a request for the same local handle', async () => {
+  let first!: () => void;
+  let second!: () => void;
+  api.restart.mockReturnValueOnce(new Promise<void>(resolve => { first = resolve; }))
+    .mockReturnValueOnce(new Promise<void>(resolve => { second = resolve; }));
+  const current = render(page());
+  fireEvent.click(await screen.findByRole('button', { name: 'Restart archive/local/api' }));
+  current.unmount();
+  api.userId = 'other';
+  useProjectStore.getState().setInventoryReaders(null, null, api.userId);
+  render(page());
+  fireEvent.click(await screen.findByRole('button', { name: 'Restart archive/local/api' }));
+  expect(api.restart).toHaveBeenCalledTimes(2);
+  await act(async () => first());
+  expect(button('Restart archive/local/api')).toBeDisabled();
+  await act(async () => second());
+  expect(button('Restart archive/local/api')).toBeEnabled();
+});
 
 it.each(['identity', 'OmnitronProject.getProjectApps', 'OmnitronDaemon.getApp'])(
   'discards the previous search when %s changes, even after access returns', async permission => {

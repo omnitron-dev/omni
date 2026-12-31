@@ -252,6 +252,42 @@ test('application rows expose only available actions in a mixed local and remote
   await expect(page).toHaveURL(url + resource);
 });
 
+test('a lost restart reply keeps Applications and its detail locked until a new generation is observed', async ({ page, context, url }) => {
+  const handle = processes[2].name;
+  let generation = 'launch-one';
+  const calls = await setup(context, ['OmnitronProject.getProjectApps', 'OmnitronDaemon.getApp', 'OmnitronDaemon.restartApp'], {
+    'OmnitronProject.getProjectApps': () => [
+      { ...processes[2], name: 'api', stack: 'research', stackType: 'local', handleKey: handle, generation },
+    ],
+    'OmnitronDaemon.getApp': () => ({ ...processes[2], generation }),
+  });
+  await page.route('**/netron/invoke', route => {
+    const { service, method } = route.request().postDataJSON();
+    return service === 'OmnitronDaemon' && method === 'restartApp' ? route.abort('connectionreset') : route.fallback();
+  });
+  await page.goto(url + '/projects/alpha/apps');
+  const command = page.getByRole('button', { name: 'Restart ' + handle });
+  const warning = page.getByText('Could not confirm restart for ' + handle);
+  await command.click();
+  await expect(warning).toBeVisible();
+  await expect(command).toBeDisabled();
+
+  await page.getByRole('link', { name: 'api', exact: true }).click();
+  await expect(page).toHaveURL(url + resource);
+  await expect(page.getByText('launch-one', { exact: true })).toBeVisible();
+  const restart = page.getByRole('button', { name: 'Restart', exact: true });
+  await expect(restart).toBeDisabled();
+  await expect(warning).toBeVisible();
+
+  // The PID may be reused. Only the generation changes in this reading.
+  generation = 'launch-two';
+  await page.getByRole('button', { name: 'Refresh application', exact: true }).click();
+  await expect(page.getByText('launch-two', { exact: true })).toBeVisible();
+  await expect(restart).toBeEnabled();
+  await expect(warning).toHaveCount(0);
+  expect(calls.filter(c => c.method === 'OmnitronDaemon.restartApp').map(c => c.arg)).toEqual([{ name: handle }]);
+});
+
 test('a phone can investigate a failing deployment and return from another tab to its original filters', async ({ page, context, url }) => {
   const research = { ...processes[2], name: 'api', stack: 'research', stackType: 'local', handleKey: processes[2].name,
     health: 'unhealthy' };

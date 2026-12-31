@@ -30,6 +30,7 @@
 import { create } from 'zustand';
 import type { Node, Edge, BuiltInEdge } from '@xyflow/react';
 import { daemon, infra, project } from 'src/netron/client';
+import { beginLocalAppRead } from 'src/stores/project.store';
 import { connectDependencies } from './dependency-graph';
 import { arrangeTopologyNodes } from './topology-layout';
 import type { ContainerState, DaemonStatusDto, IStackInfo, ProcessInfoDto } from '@omnitron-dev/omnitron/dto/services';
@@ -82,6 +83,7 @@ export interface AppNodeData {
    * — the one its logs are stored under.
    */
   name: string;
+  generation?: string;
   stack: string | null;
   /** Run by a node: this daemon cannot inspect, restart or stop it. */
   remote: boolean;
@@ -169,15 +171,10 @@ interface TopologyState {
   detailPanel: DetailPanelState;
 
   // Actions
-  fetchAll: () => Promise<void>;
-  setScope: (scope: TopologyScope) => void;
+  fetchAll: (expectedScope?: TopologyScope, mode?: 'after-command') => Promise<void>;
+  setScope: (scope: TopologyScope) => () => void;
   openDetail: (nodeId: string, nodeType: TopologyNodeType, data: TopologyNodeData) => void;
   closeDetail: () => void;
-
-  // App actions — a local app's; a remote one belongs to its node.
-  restartApp: (name: string) => Promise<void>;
-  stopApp: (name: string) => Promise<void>;
-  startApp: (name: string) => Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
@@ -219,6 +216,7 @@ function appFromProcess(process: ProcessInfoDto, stack: string | null): AppNodeD
     nodeType: 'app',
     label: process.name,
     name: process.name,
+    generation: process.generation,
     workspace: process.workspace,
     stack,
     remote: false,
@@ -370,6 +368,7 @@ export function stackBands(
         nodeType: 'app',
         label: `${s.name}/${a.name}`,
         name: a.handleKey,
+        generation: a.generation,
         stack: s.name,
         remote,
         project: scope.project,
@@ -562,7 +561,7 @@ export function layoutBands(bands: TopologyBand[]): { nodes: Node<TopologyNodeDa
 export const useTopologyStore = create<TopologyState>((set, get) => {
   // Polls and manual refreshes share a read per scope. Slow peers cannot create an accumulating RPC queue.
   const reads = new WeakMap<TopologyScope, Promise<void>>();
-  return {
+  const empty = {
     nodes: [],
     edges: [],
     apps: [],
@@ -571,17 +570,25 @@ export const useTopologyStore = create<TopologyState>((set, get) => {
     declarationCoverage: [],
     loading: true,
     error: null,
-    scope: { project: null, stack: null },
     detailPanel: { open: false, nodeId: null, nodeType: null, data: null },
+  };
+  return {
+    ...empty,
+    scope: { project: null, stack: null },
 
-    fetchAll: async () => {
+    fetchAll: async (expectedScope, mode) => {
       const { scope } = get();
+      if (expectedScope && expectedScope !== scope) return;
       const pending = reads.get(scope);
       if (pending) {
         await pending;
+        // A poll started before the reply can still show the old process.
+        // Concurrent commands waiting on it can share the next read.
+        if (mode === 'after-command') await get().fetchAll(scope);
         return;
       }
       const read = async () => {
+        const observe = beginLocalAppRead();
         // Each question settles on its own, a throw included: one source that
         // cannot answer thins the diagram, it does not blank it.
         const ask = <T>(question: () => Promise<T>) => Promise.resolve().then(question);
@@ -722,6 +729,7 @@ export const useTopologyStore = create<TopologyState>((set, get) => {
                       .filter(Boolean)
                       .join(' '),
         });
+        if (observe) for (const { apps } of bands) for (const app of apps) if (!app.remote) observe(app.name, app);
       };
       const operation = read();
       reads.set(scope, operation);
@@ -733,60 +741,16 @@ export const useTopologyStore = create<TopologyState>((set, get) => {
     },
 
     setScope: (scope) => {
-      const current = get().scope;
-      if (current.project === scope.project && current.stack === scope.stack) return;
-      set({
-        scope,
-        loading: true,
-        nodes: [],
-        edges: [],
-        coverageWarnings: [],
-        declarationCoverage: [],
-        apps: [],
-        error: null,
-        detailPanel: { open: false, nodeId: null, nodeType: null, data: null },
-      });
-      void get().fetchAll();
+      // A return to the same route must wait for its own first poll. Retire
+      // the drawer and in-flight read together, independently of command locks.
+      set({ ...empty, scope });
+      return () => {
+        if (get().scope === scope) set({ ...empty, scope: { project: null, stack: null } });
+      };
     },
 
     openDetail: (nodeId, nodeType, data) => set({ detailPanel: { open: true, nodeId, nodeType, data } }),
 
     closeDetail: () => set({ detailPanel: { open: false, nodeId: null, nodeType: null, data: null } }),
-
-    restartApp: async (name) => {
-      try {
-        await daemon.restartApp({ name });
-        await get().fetchAll();
-      } catch (err: any) {
-        set({ error: `Failed to restart ${name}: ${err?.message}` });
-      }
-    },
-
-    stopApp: async (name) => {
-      try {
-        // `stopApp` does NOT throw on failure — it answers
-        // `{ success: false, error }` on purpose, so a Netron client can render
-        // the reason. The `catch` below is therefore on the wrong path: it
-        // exists, reads as error handling, and never runs, so a stop that
-        // failed looked exactly like one that worked.
-        const result = await daemon.stopApp({ name });
-        if (!result.success) {
-          set({ error: `Failed to stop ${name}: ${result.error ?? 'the daemon reported failure'}` });
-          return;
-        }
-        await get().fetchAll();
-      } catch (err: any) {
-        set({ error: `Failed to stop ${name}: ${err?.message}` });
-      }
-    },
-
-    startApp: async (name) => {
-      try {
-        await daemon.startApp({ name });
-        await get().fetchAll();
-      } catch (err: any) {
-        set({ error: `Failed to start ${name}: ${err?.message}` });
-      }
-    },
   };
 });

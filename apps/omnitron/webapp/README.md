@@ -73,6 +73,15 @@ restarting. An imported application's public address can differ from that
 handle. If the controller reports a different handle while you open the
 application, return to the list and select it again.
 
+**Applications**, its detail view and **Topology** share a single pending
+command for each local handle in this browser tab. If a reply is lost, the
+Console pauses commands for that handle. A new reading must show the process
+online after Start, stopped without a PID after Stop, or online with a
+different generation after Restart. A PID change alone cannot confirm Restart.
+If a generation is missing or the process failed, check the controller and
+application logs before taking further action. Other tabs and page reloads
+do not share this in-memory guard.
+
 Use **Back to Applications** or **Back to Overview** from any application tab
 to pick up where you left off. The list restores the most recent search and
 filters, then focuses the matching deployment even if it moved onto another

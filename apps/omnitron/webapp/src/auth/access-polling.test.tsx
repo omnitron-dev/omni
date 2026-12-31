@@ -4,7 +4,7 @@ import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { expect, it, vi } from 'vitest';
 import { usePolledResource, usePollingEffect } from 'src/hooks/use-polled-resource';
-import { useProjectStore } from 'src/stores/project.store';
+import { changeAppOperation, useProjectStore } from 'src/stores/project.store';
 import { ConsoleAccessProvider, useAccess } from './access';
 
 const { describeAccess, listStacks } = vi.hoisted(() => ({ describeAccess: vi.fn(), listStacks: vi.fn() }));
@@ -46,6 +46,23 @@ it('installs inventory grants before the first child poll and retires them on re
   view.unmount();
   expect(await inventory().fetchStacks('sample')).toBeNull();
   expect(listStacks).toHaveBeenCalledTimes(2);
+});
+
+it('loses grants on an access timeout without releasing unresolved commands for that session', async () => {
+  const reader = { userId: 'reader', role: 'viewer', roles: [], capabilities: [] };
+  describeAccess.mockResolvedValueOnce(reader).mockRejectedValueOnce(Error('timeout')).mockResolvedValueOnce(reader);
+  const view = renderHook(useAccess, { wrapper: ({ children }: { children: ReactNode }) =>
+    <MemoryRouter><ConsoleAccessProvider>{children}</ConsoleAccessProvider></MemoryRouter> });
+  await waitFor(() => expect(view.result.current.snapshot).toEqual(reader));
+  const name = 'sample/dev/api';
+  changeAppOperation(name, undefined, { action: 'stop', state: 'unconfirmed' });
+  await act(async () => { await view.result.current.refresh(); });
+  expect(view.result.current.snapshot).toBeNull();
+  await act(async () => { await view.result.current.refresh(); });
+  expect(view.result.current.snapshot).toEqual(reader);
+  expect(useProjectStore.getState().appOperations.has(name)).toBe(true);
+  view.unmount();
+  expect(useProjectStore.getState().appOperations.has(name)).toBe(false);
 });
 
 it('uses the latest committed error formatter without restarting the reader', async () => {

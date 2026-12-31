@@ -25,6 +25,12 @@ import type {
 /** Tracks in-flight start/stop operations per stack */
 export type PendingOp = 'starting' | 'stopping' | 'resuming';
 
+export interface AppOperation {
+  action: 'start' | 'restart' | 'stop';
+  generation?: string;
+  state: 'pending' | 'unconfirmed';
+}
+
 export type StackActionResult = { state: 'confirmed' } | { state: 'partial' | 'unconfirmed' | 'failed' | 'busy'; message: string };
 
 export type DirectoryFilter = 'all' | 'active' | 'idle' | 'imported';
@@ -42,13 +48,15 @@ interface ProjectState {
   clearStackNotice(key: string): void;
   /** In-flight operations keyed by "project/stack" */
   pendingOps: Record<string, PendingOp>;
+  /** This console's local daemon only. Each entry also identifies one request. */
+  appOperations: ReadonlyMap<string, AppOperation>;
   /** Saved route per workspace (key = project name or '__omnitron__') */
   workspaceRoutes: Record<string, string>;
   loading: boolean;
   error: string | null;
 
   fetchProjects: (afterChange?: boolean) => Promise<void>;
-  setInventoryReaders: (projects: string | null, stacks: string | null, account?: string | null) => void;
+  setInventoryReaders: (projects: string | null, stacks: string | null, account?: string | null, sessionUser?: string | null) => void;
   fetchStacks: (project: string) => Promise<IStackInfo[] | null>;
   saveCurrentRoute: (path: string, owner: string) => void;
   addProject: (name: string, path: string) => Promise<void>;
@@ -120,6 +128,7 @@ export const useProjectStore = create<ProjectState>((set, get) => {
   let stackReader: string | null = null;
   let projectReader: string | null = null;
   let account: string | null = null;
+  let sessionUser: string | null = null;
   let projectAccessGeneration = 0;
   let projectGeneration = 0;
   let inventoryGeneration = 0;
@@ -215,6 +224,7 @@ export const useProjectStore = create<ProjectState>((set, get) => {
   stackNotices: {},
   clearStackNotice: key => notice(key),
   pendingOps: {},
+  appOperations: new Map(),
   workspaceRoutes: {},
   loading: false,
   error: null,
@@ -241,11 +251,14 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     }
   },
 
-  setInventoryReaders: (projects, stacks, nextAccount = projects ?? stacks) => {
+  setInventoryReaders: (projects, stacks, nextAccount = projects ?? stacks, nextUser = nextAccount) => {
+    // A failed access poll revokes grants but cannot settle the user's earlier command.
+    const userChanged = sessionUser !== nextUser;
     const accountChanged = account !== nextAccount;
     const changeProjects = accountChanged || projectReader !== projects;
     const changeStacks = accountChanged || stackReader !== stacks;
-    if (!changeProjects && !changeStacks) return;
+    if (!changeProjects && !changeStacks && !userChanged) return;
+    sessionUser = nextUser;
     account = nextAccount;
     if (changeProjects) {
       projectReader = projects;
@@ -262,6 +275,7 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     set({
       ...(changeProjects && { projects: [], directoryReturn: null, hasProjectSnapshot: false, loading: false, error: null }),
       ...(changeStacks && { stacksByProject: {}, stackReadErrors: {}, stackNotices: {}, pendingOps: {} }),
+      ...(userChanged && { appOperations: new Map() }),
       ...(accountChanged && { workspaceRoutes: account ? routesForAccount(account) : {} }),
     });
   },
@@ -378,6 +392,31 @@ function patchStackStatus(
     [project]: stacks.map((s) =>
       s.name === stack ? { ...s, status } : s,
     ),
+  };
+}
+
+// Compare the request itself. A callback from a former reader cannot release
+// another account's operation, even if both target the same qualified handle.
+export function changeAppOperation(name: string, expected: AppOperation | undefined, next?: AppOperation): boolean {
+  const operations = useProjectStore.getState().appOperations;
+  if (operations.get(name) !== expected) return false;
+  const updated = new Map(operations);
+  if (next) updated.set(name, next);
+  else updated.delete(name);
+  useProjectStore.setState({ appOperations: updated });
+  return true;
+}
+
+/** Only a read begun after the lost reply can resolve it. A PID may be reused. */
+export function beginLocalAppRead() {
+  const operations = useProjectStore.getState().appOperations;
+  if (!operations.size) return;
+  return (name: string, app: { status: string; generation?: string; pid: number | null }) => {
+    const op = operations.get(name);
+    if (op?.state !== 'unconfirmed') return;
+    const confirmed = op.action === 'stop' ? app.status === 'stopped' && app.pid === null
+      : app.status === 'online' && (op.action === 'start' || (op.generation && app.generation && op.generation !== app.generation));
+    if (confirmed) changeAppOperation(name, op);
   };
 }
 

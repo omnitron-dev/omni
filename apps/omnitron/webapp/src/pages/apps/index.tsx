@@ -14,7 +14,8 @@ import { project as projectRpc } from 'src/netron/client';
 import { useWorkspace, workspaceHref } from 'src/routes/workspace';
 import { useRealtimeStore } from 'src/stores/realtime.store';
 import { qualifiedAppHandle, shownApps, type ShownApp } from 'src/utils/app-address';
-import { commands, useApplicationCommands } from './use-application-commands';
+import { commands, useApplicationCommands } from 'src/hooks/use-application-commands';
+import { beginLocalAppRead } from 'src/stores/project.store';
 
 export default function AppsListPage() {
   const { project, stack } = useWorkspace();
@@ -30,7 +31,12 @@ function ProjectApplications({ project, stack }: { project: string; stack: strin
   const [revisit, reload] = useReducer(value => value + 1, 0);
   const wsConnected = useRealtimeStore(state => state.connected);
   const { data, loading, error, refresh } = usePolledResource(
-    () => projectRpc.getProjectApps({ project }),
+    async () => {
+      const observe = beginLocalAppRead();
+      const list = await projectRpc.getProjectApps({ project });
+      if (observe) for (const app of list) if (app.stackType === 'local') observe(app.handleKey, app);
+      return list;
+    },
     { resourceKey: JSON.stringify([project, revisit]), intervalMs: wsConnected ? 15_000 : 5_000 },
   );
   const apps = shownApps(project, stack, data, []);
@@ -81,7 +87,7 @@ function ProjectApplications({ project, stack }: { project: string; stack: strin
     </Stack>}
     {apps?.map(app => {
       const message = lifecycle.error(app);
-      return message ? <Alert key={lifecycle.noticeKey(app)} closable severity="error" variant="outlined" sx={{ overflowWrap: 'anywhere' }}
+      return message ? <Alert key={lifecycle.noticeKey(app)} closable={!lifecycle.busy(app)} severity="error" variant="outlined" sx={{ overflowWrap: 'anywhere' }}
         onClose={() => lifecycle.dismiss(app)}>{message}</Alert> : null;
     })}
     {apps && apps.length > 0 && <ApplicationInventory key={JSON.stringify([project, stack])} deployments

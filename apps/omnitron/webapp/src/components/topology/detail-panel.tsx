@@ -3,7 +3,7 @@
  * Slides in when a node is selected in the topology view.
  */
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, type ReactNode } from 'react';
 import Box from '@mui/material/Box';
 import Drawer from '@mui/material/Drawer';
 import Typography from '@mui/material/Typography';
@@ -16,12 +16,12 @@ import { Tabs } from '@omnitron-dev/prism/components/tabs';
 import useMediaQuery from '@mui/material/useMediaQuery';
 import { useTheme, alpha } from '@mui/material/styles';
 import type { TopologyLogTarget } from 'src/utils/log-location';
-import { qualifiedAppHandle } from 'src/utils/app-address';
+import { commands, type useApplicationCommands } from 'src/hooks/use-application-commands';
 import { useAccess } from 'src/auth/access';
 import { MetricChart } from 'src/components/metric-chart';
 import { metricLines, formatBytes, formatCpu } from 'src/utils/metric-series';
 
-import { CloseIcon, PlayIcon, StopIcon, RestartIcon } from 'src/assets/icons';
+import { CloseIcon } from 'src/assets/icons';
 import { serviceState, useTopologyStore } from './topology-store';
 import { getStatusColor } from './shared-styles';
 import { formatUptime, formatTimestamp } from 'src/utils/formatters';
@@ -49,10 +49,10 @@ const LEVEL_COLORS: Record<string, string> = {
 // Overview for App
 // ---------------------------------------------------------------------------
 
+type AppPanelProps = { data: AppNodeData; lifecycle?: ReturnType<typeof useApplicationCommands> };
+
 /** Start, restart, stop: a local app's. A remote app is its node's, and this daemon has no handle for it. */
-function AppActions({ data }: { data: AppNodeData }) {
-  const { restartApp, stopApp, startApp } = useTopologyStore();
-  const { can } = useAccess();
+function AppActions({ data, lifecycle }: AppPanelProps) {
   if (data.remote) {
     return (
       <Typography variant="caption" sx={{ color: 'text.secondary' }}>
@@ -60,59 +60,29 @@ function AppActions({ data }: { data: AppNodeData }) {
       </Typography>
     );
   }
-  const isStopped = data.status === 'stopped' || data.status === 'crashed' || data.status === 'errored';
+  if (!lifecycle) return null;
+  const target = { ...data, key: data.name };
+  const busy = lifecycle.busy(target);
   return (
-    <Stack direction="row" useFlexGap spacing={1} sx={{ flexWrap: 'wrap' }}>
-      {isStopped ? (
-        <Button
-          variant="contained"
-          size="small"
-          color="success"
-          startIcon={<PlayIcon />}
-          disabled={!qualifiedAppHandle(data.name) || !can('OmnitronDaemon.startApp')}
-          onClick={() => startApp(data.name)}
-          sx={{ textTransform: 'none', fontWeight: 600 }}
-        >
-          Start
-        </Button>
-      ) : (
-        <>
-          <Button
-            variant="outlined"
-            size="small"
-            color="warning"
-            startIcon={<RestartIcon />}
-            disabled={!qualifiedAppHandle(data.name) || !can('OmnitronDaemon.restartApp')}
-            onClick={() => restartApp(data.name)}
-            sx={{ textTransform: 'none', fontWeight: 600 }}
-          >
-            Restart
-          </Button>
-          <Button
-            variant="outlined"
-            size="small"
-            color="error"
-            startIcon={<StopIcon />}
-            disabled={!qualifiedAppHandle(data.name) || !can('OmnitronDaemon.stopApp')}
-            onClick={() => stopApp(data.name)}
-            sx={{ textTransform: 'none', fontWeight: 600 }}
-          >
-            Stop
-          </Button>
-        </>
-      )}
+    <Stack direction="row" useFlexGap spacing={1} sx={{ flexWrap: 'wrap' }} aria-busy={busy}>
+      {lifecycle.allowed(target).map(action => {
+        const { label, Icon, color } = commands[action];
+        return <Button key={action} variant={action === 'start' ? 'contained' : 'outlined'} size="small"
+          color={color} startIcon={<Icon />} disabled={busy} onClick={() => void lifecycle.run(target, action)}
+          sx={{ textTransform: 'none', fontWeight: 600 }}>{label}</Button>;
+      })}
     </Stack>
   );
 }
 
-function AppOverview({ data }: { data: AppNodeData }) {
+function AppOverview({ data, lifecycle }: AppPanelProps) {
   const theme = useTheme();
   const statusColor = getStatusColor(data.status, theme);
   const isOnline = data.status === 'online';
 
   return (
     <Stack spacing={2}>
-      <AppActions data={data} />
+      <AppActions data={data} lifecycle={lifecycle} />
       <Divider sx={{ borderColor: 'divider' }} />
       {/* Info rows */}
       <InfoRow label="Status">
@@ -544,7 +514,12 @@ function MetricsTab({ appName }: { appName: string }) {
 // Detail Panel
 // ---------------------------------------------------------------------------
 
-export function DetailPanel({ container, logTarget }: { container?: HTMLElement | null; logTarget: TopologyLogTarget | null }) {
+export function DetailPanel({ container, logTarget, lifecycle, notices }: {
+  container?: HTMLElement | null;
+  logTarget: TopologyLogTarget | null;
+  lifecycle?: AppPanelProps['lifecycle'];
+  notices?: ReactNode;
+}) {
   const theme = useTheme();
   const wide = useMediaQuery(theme.breakpoints.up('md'));
   const { detailPanel, closeDetail, edges, nodes, openDetail } = useTopologyStore();
@@ -558,7 +533,7 @@ export function DetailPanel({ container, logTarget }: { container?: HTMLElement 
   const app = nodeType === 'app' ? (data as AppNodeData) : null;
   const overview = (
     <>
-      {nodeType === 'app' && <AppOverview data={data as AppNodeData} />}
+      {app && <AppOverview data={app} lifecycle={lifecycle} />}
       {nodeType === 'infra' && <InfraOverview data={data as InfraNodeData} />}
       {nodeType === 'gateway' && <GatewayOverview data={data as GatewayNodeData} />}
       {nodeType === 'server' && <ServerOverview data={data as ServerNodeData} />}
@@ -677,6 +652,7 @@ export function DetailPanel({ container, logTarget }: { container?: HTMLElement 
           if (event.key === 'Escape') closeDetail();
         }}
       >
+        {notices}
         <Tabs
           aria-label="Node details"
           tabs={tabs}

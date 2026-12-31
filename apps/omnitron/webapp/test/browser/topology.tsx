@@ -57,7 +57,7 @@ useTopologyStore.setState({
   apps: apps.map((app) => app.data),
   loading: false,
   fetchAll: async () => {},
-  setScope: () => {},
+  setScope: () => () => {},
 });
 
 createRoot(document.getElementById('root')!).render(

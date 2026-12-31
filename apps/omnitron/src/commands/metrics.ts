@@ -48,6 +48,19 @@ export async function metricsCommand(appName?: string, options: { localPostgresW
               { key: 'indexes', header: 'INDEX BYTES', align: 'right' }, { key: 'total', header: 'TOTAL BYTES', align: 'right' },
             ],
           });
+          if (postgres.metricIndexes?.length) {
+            log.info('Metric indexes are included in the totals above. Zero scans since statistics reset do not establish that an index can be removed.');
+            table({
+              width: 'auto',
+              data: postgres.metricIndexes.map(row => ({
+                name: row.name, bytes: row.mainBytes ?? 'n/r', scans: row.scans ?? 'n/r', usable: row.usable ? 'yes' : 'no',
+              })),
+              columns: [
+                { key: 'name', header: 'INDEX' }, { key: 'bytes', header: 'MAIN BYTES', align: 'right' },
+                { key: 'scans', header: 'SCANS', align: 'right' }, { key: 'usable', header: 'USABLE' },
+              ],
+            });
+          }
           for (const worker of postgres.vacuum) {
             const wait = [worker.waitType, worker.waitEvent].filter(Boolean).join(' / ') || 'no wait reported';
             log.info(`VACUUM metrics_samples • ${worker.phase} • ${worker.scanned}/${worker.total} heap blocks scanned, ${worker.vacuumed} vacuumed • ${worker.indexPasses} index passes • ${wait}`);

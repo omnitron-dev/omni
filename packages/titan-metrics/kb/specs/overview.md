@@ -61,9 +61,23 @@ async getUser(id: string): Promise<User> { /* auto-instrumented */ }
 
 SQL `write()` awaits commit; `writeInTransaction()` participates in a caller's
 transaction. An optional transactional `afterWrite` callback can enqueue an
-outbox without a second commit. Preserve sample IDs across retries. Register
-`METRICS_POSTGRES_SCHEMA_V1` with the application's migration runner; SQLite has
-idempotent initialization. The new table is `metrics_samples`.
+outbox without a second commit. Preserve sample IDs across retries. For a
+new PostgreSQL database register `METRICS_POSTGRES_SCHEMA_V2` with the
+application's migration runner. SQLite initializes its own tables.
+
+The V2 lookup orders points by metric name, application and time. The series
+digest remains on every row for grouping and replay. Time, application,
+label and primary key indexes are unchanged. The sample format is identical.
+
+Keep published V1 migrations pinned to V1. Both arrays create a fresh table.
+An existing database needs a separately reviewed index replacement. Budget
+for both indexes, temporary files, WAL and rollback before starting. Build
+`metrics_samples_name_app_time` concurrently outside the migration transaction.
+Check its definition, readiness and validity, compare plans and results for
+time ranges, app filters, labels and individual series on representative data.
+Retain the original index until these checks pass. A timeout requires a catalog
+check before retry. Retire only the verified obsolete index in an approved
+maintenance window. Deploying the package alone makes no database changes.
 
 A source sample has up to 64 labels including the normalized `app`. The JSON
 encoding of those labels can occupy up to 8192 UTF-8 bytes. Receivers validate

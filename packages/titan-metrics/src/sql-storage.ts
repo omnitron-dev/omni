@@ -10,18 +10,31 @@ import { orderedLabels } from './labels.js';
 
 export const POSTGRES_RETENTION_PAGE_ROWS = 1_000;
 
-/** Owned by Titan; consumers register this DDL with their migration runner. */
-export const METRICS_POSTGRES_SCHEMA_V1 = [
-  `CREATE TABLE metrics_samples (
+// Published migration text is part of the owner's durable history. Keep
+// every byte of V1 stable when selecting the lookup for a new database.
+function postgresSchema<const Lookup extends string>(lookup: Lookup) {
+  return [
+    `CREATE TABLE metrics_samples (
     id text PRIMARY KEY, timestamp bigint NOT NULL, app text NOT NULL,
     name text NOT NULL, value double precision NOT NULL,
     labels jsonb NOT NULL, series text NOT NULL
   )`,
-  'CREATE INDEX metrics_samples_time ON metrics_samples (timestamp)',
+    'CREATE INDEX metrics_samples_time ON metrics_samples (timestamp)',
+    lookup,
+    'CREATE INDEX metrics_samples_app_time ON metrics_samples (app, timestamp DESC)',
+    'CREATE INDEX metrics_samples_labels ON metrics_samples USING GIN (labels jsonb_path_ops)',
+  ] as const;
+}
+
+export const METRICS_POSTGRES_SCHEMA_V1 = postgresSchema(
   'CREATE INDEX metrics_samples_series_time ON metrics_samples (name, app, series, timestamp DESC)',
-  'CREATE INDEX metrics_samples_app_time ON metrics_samples (app, timestamp DESC)',
-  'CREATE INDEX metrics_samples_labels ON metrics_samples USING GIN (labels jsonb_path_ops)',
-] as const;
+);
+
+// Queries constrain name, app and a time range before ranking the matching
+// series. Keeping the digest in the heap avoids copying it to every key.
+export const METRICS_POSTGRES_SCHEMA_V2 = postgresSchema(
+  'CREATE INDEX metrics_samples_name_app_time ON metrics_samples (name, app, timestamp DESC)',
+);
 
 export const METRICS_SQLITE_SCHEMA_V1 = [
   `CREATE TABLE IF NOT EXISTS metrics_samples (

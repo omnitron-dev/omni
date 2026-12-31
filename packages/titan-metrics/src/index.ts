@@ -32,7 +32,7 @@ export type {
   MetricsWriteReceipt,
 } from './types.js';
 
-export { METRICS_POSTGRES_SCHEMA_V1, METRICS_SQLITE_SCHEMA_V1, prepareMetricSample } from './sql-storage.js';
+export { METRICS_POSTGRES_SCHEMA_V1, METRICS_POSTGRES_SCHEMA_V2, METRICS_SQLITE_SCHEMA_V1, prepareMetricSample } from './sql-storage.js';
 export type { MetricsDatabase, SqlMetricsStorageOptions } from './sql-storage.js';
 
 // Tokens

@@ -50,9 +50,23 @@ export async function readMetricsWaits<DB>(db: Kysely<DB>) {
   // must not discard these readings or the evidence of lock contention.
   const sizes = await sql<{
     name: string; dataBytes: string | null; indexBytes: string | null;
+    metricIndexes: Array<{ name: string; mainBytes: string | null; scans: string | null; usable: boolean }> | null;
   }>`
     SELECT target.name, pg_catalog.pg_table_size(c.oid)::text AS "dataBytes",
-           pg_catalog.pg_indexes_size(c.oid)::text AS "indexBytes"
+           pg_catalog.pg_indexes_size(c.oid)::text AS "indexBytes",
+           CASE WHEN target.name = 'metrics_samples' AND c.oid IS NOT NULL THEN (
+             SELECT pg_catalog.json_agg(pg_catalog.json_build_object(
+               'name', s.indexrelname,
+               'mainBytes', pg_catalog.pg_relation_size(i.indexrelid)::text,
+               'scans', s.idx_scan::text,
+               'usable', i.indisready AND i.indisvalid AND i.indislive
+             ) ORDER BY s.indexrelname)
+             FROM pg_catalog.pg_index i JOIN pg_catalog.pg_stat_user_indexes s ON s.indexrelid = i.indexrelid
+             WHERE i.indrelid = c.oid AND s.indexrelname IN (
+               'metrics_samples_pkey', 'metrics_samples_time', 'metrics_samples_app_time',
+               'metrics_samples_series_time', 'metrics_samples_name_app_time', 'metrics_samples_labels'
+             )
+           ) END AS "metricIndexes"
     FROM (VALUES (1, 'metrics_samples'), (2, 'logs'), (3, 'sync_ingested')) AS target(position, name)
     LEFT JOIN pg_catalog.pg_class c ON c.relname = target.name AND c.relkind = 'r'
       AND c.relnamespace = (SELECT relnamespace FROM pg_catalog.pg_class WHERE oid = pg_catalog.to_regclass('metrics_samples'))
@@ -65,6 +79,8 @@ export async function readMetricsWaits<DB>(db: Kysely<DB>) {
   return {
     observedAt: new Date().toISOString(), table: table.rows[0]!, waits: waits.rows, vacuum: vacuum.rows,
     databaseBytes: database?.rows[0]?.bytes ?? null,
+    // Main forks only. They are already counted in the relation's indexBytes.
+    metricIndexes: sizes?.rows.find(row => row.name === 'metrics_samples')?.metricIndexes ?? null,
     relations: sizes?.rows.map(({ name, dataBytes, indexBytes }) => ({
       name, dataBytes, indexBytes,
       totalBytes: dataBytes === null || indexBytes === null ? null : String(BigInt(dataBytes) + BigInt(indexBytes)),

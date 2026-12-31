@@ -79,6 +79,7 @@ export function storageBudget(snapshot: StorageSnapshot, request: StorageBatch):
     (request.scratchBytes !== undefined && !bytes(request.scratchBytes)) ||
     (!request.volumes.length && !request.scratchBytes)) throw Error('Invalid storage batch');
   let growth = 0;
+  const demands = new Map<StorageSnapshot['volumes'][number], { label: string; amount: number }>();
   const seen = new Set<string>();
   for (const { role, service, bytes: count } of request.volumes) {
     const label = service + '/' + role;
@@ -94,19 +95,11 @@ export function storageBudget(snapshot: StorageSnapshot, request: StorageBatch):
       u.stack === request.stack && u.service === service && u.role === role).map(use => ({ group, use })));
     const entry = matches[0];
     if (matches.length !== 1 || !entry?.use.containerId || !entry.use.startedAt) return pause('unknown', label);
-    const { group } = entry;
-    const id = JSON.stringify([group.engine, group.device, group.filesystemId]);
-    const objectVolumes = new Set(group.uses.filter(u => u.role === 'minio-data').map(u => u.totalBytes));
-    const availableBytes = Math.min(...group.uses.map(u => {
-      // A later PG observation of the same capacity can be lower than MinIO's.
-      const minio = objectVolumes.has(u.totalBytes) ? minioHeadroom(u.availableBytes, u.totalBytes).reserve + 2 * 1024 ** 3 + 1 : 0;
-      return Math.max(0, u.availableBytes - Math.max(minio, runtimeReserveBytes(u.totalBytes)));
-    }));
     const cost = role === 'minio-data' ? 2 * count : count;
-    const budget = result.get(id) ?? { resource: label, requiredBytes: 0, availableBytes };
-    budget.requiredBytes += cost;
+    const demand = demands.get(entry.group) ?? { label, amount: 0 };
+    demand.amount += cost;
+    demands.set(entry.group, demand);
     growth += cost;
-    result.set(id, budget);
   }
   if (!Number.isSafeInteger(growth + (request.scratchBytes ?? 0))) throw Error('Storage demand exceeds safe integer range');
   const scratch = snapshot.host.find(h => h.role === 'scratch');
@@ -114,10 +107,23 @@ export function storageBudget(snapshot: StorageSnapshot, request: StorageBatch):
   const backing = snapshot.host.find(h => h.role === 'backing');
   if (request.scratchBytes && !scratch) return pause('unknown', 'scratch');
   if (!!vm !== !!backing) return pause('unknown', 'backing');
-  // On a native host, a bind mount and scratch may share free blocks.
-  // Container device IDs cannot prove that namespaces are disjoint.
-  if (!vm && scratch && request.scratchBytes) {
-    for (const budget of result.values()) budget.requiredBytes += request.scratchBytes;
+  // Native bind mounts cannot prove separation from host scratch. A VM's
+  // reported free space can also shrink with its image or backing device.
+  // Include these debts even for jobs with no container writes of their own.
+  const sharedScratch = scratch && (!vm || scratch.device === vm.device || scratch.device === backing?.device)
+    ? request.scratchBytes ?? 0 : 0;
+  for (const group of snapshot.volumes) {
+    const demand = demands.get(group);
+    if (!demand && !sharedScratch) continue;
+    const id = JSON.stringify([group.engine, group.device, group.filesystemId]);
+    if (result.has(id)) return pause('unknown', 'inventory');
+    const objectVolumes = new Set(group.uses.filter(u => u.role === 'minio-data').map(u => u.totalBytes));
+    const availableBytes = Math.min(...group.uses.map(u => {
+      // A later PG observation of the same capacity can be lower than MinIO's.
+      const minio = objectVolumes.has(u.totalBytes) ? minioHeadroom(u.availableBytes, u.totalBytes).reserve + 2 * 1024 ** 3 + 1 : 0;
+      return Math.max(0, u.availableBytes - Math.max(minio, runtimeReserveBytes(u.totalBytes)));
+    }));
+    result.set(id, { resource: demand?.label ?? 'scratch', requiredBytes: (demand?.amount ?? 0) + sharedScratch, availableBytes });
   }
   for (const h of snapshot.host) {
     // Scratch can share a device with the VM, including its sparse backing.

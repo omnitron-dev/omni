@@ -8,6 +8,7 @@ import { DaemonStateStore } from '../../src/daemon/daemon-state-store.service.js
 import type { StorageBatch, StorageSnapshot, VolumeUse } from '../../src/shared/dto/storage.js';
 import { StorageAdmission, storageBudget } from '../../src/infrastructure/storage-admission.js';
 
+import { InfrastructureRpcService } from '../../src/services/infrastructure.rpc-service.js';
 import { runStorageBatch } from '../../src/shared/storage-batch.js';
 import { volumeChanges } from '../../src/commands/volume-changes.js';
 
@@ -22,7 +23,7 @@ const page = (snapshot: string): StorageBatch => ({
   ],
 });
 
-function fixture() {
+function fixture(configure?: (snapshot: StorageSnapshot) => void) {
   vi.useFakeTimers({ now: new Date('2026-06-01T12:00:00.000Z') });
   const startedAt = '2026-05-30T17:19:00.000000123Z';
   const params = { owner: 'one', startedAt, room: 12 * GiB };
@@ -33,7 +34,7 @@ function fixture() {
       project: scope.project, stack: scope.stack, service, role, ...counters,
       container: service, containerId: (service === 'db' ? 'a' : 'b').repeat(64), startedAt: params.startedAt, mount: '/data',
     });
-    return {
+    const snapshot: StorageSnapshot = {
       id: randomUUID(), owner: params.owner, measuredAt, expiresAt: new Date(Date.now() + 30000).toISOString(),
       writeVerified: false, gaps: [],
       volumes: [{ engine: 'engine', device: '100', filesystemId: 'feed', ...counters, uses: [
@@ -44,6 +45,8 @@ function fixture() {
         { role: 'backing', device: '2', ...counters },
       ],
     };
+    configure?.(snapshot);
+    return snapshot;
   });
   let record: unknown = null;
   const wrote = vi.fn();
@@ -91,7 +94,53 @@ describe('shared storage admission', () => {
     const snapshot = await fixture().collect();
     const plan = storageBudget(snapshot, page(snapshot.id));
     if (!(plan instanceof Map)) throw Error('Missing inventory');
-    expect([...plan.values()].map(b => b.requiredBytes)).toEqual([3 * GiB, 4 * GiB, 4 * GiB]);
+    expect([...plan.values()].map(b => b.requiredBytes)).toEqual([4 * GiB, 4 * GiB, 4 * GiB]);
+  });
+
+  async function competingJobs(layout: 'native' | 'image' | 'backing' | 'separate') {
+    const { service, params } = fixture(snapshot => {
+      if (layout === 'native') snapshot.host = snapshot.host.filter(h => h.role === 'scratch');
+      if (layout === 'backing' || layout === 'separate')
+        snapshot.host.find(h => h.role === 'scratch')!.device = layout === 'backing' ? '2' : '3';
+      const group = snapshot.volumes[0]!;
+      for (const row of [group, ...group.uses, ...snapshot.host]) row.totalBytes = 1024 * GiB;
+    });
+    params.room = 15 * GiB; // host reserve 8 GiB, MinIO margin >12 GiB
+    const base = page((await service.observe()).id);
+    const scratch = { ...base, job: 'scratch', volumes: [], scratchBytes: 2 * GiB };
+    const put = { ...base, job: 'objects', volumes: [base.volumes[2]!] };
+    delete put.scratchBytes;
+    return { service, params, scratch, put };
+  }
+
+  it.each(['native', 'image', 'backing'] as const)('protects MinIO from scratch-only debt on %s', async layout => {
+    for (const order of ['scratch-first', 'put-first']) {
+      const { service, scratch, put } = await competingJobs(layout);
+      const jobs = order === 'scratch-first' ? [scratch, put] : [put, scratch];
+      const decisions = await Promise.all(jobs.map(job => service.reserve(job)));
+      expect(decisions[0]).toMatchObject({ state: 'reserved' });
+      expect(decisions[1]).toMatchObject({ state: 'paused_capacity', reason: 'insufficient' });
+    }
+    const { service, scratch } = await competingJobs(layout);
+    expect(await service.reserve({ ...scratch, scratchBytes: 5 * GiB })).toMatchObject({ reason: 'insufficient' });
+  });
+
+  it('rechecks shared backing debt before handing off either job when capacity shrinks', async () => {
+    const { service, params, scratch, put } = await competingJobs('backing');
+    scratch.scratchBytes = 1.5 * GiB;
+    const decisions = await Promise.all([service.reserve(scratch), service.reserve(put)]);
+    params.room -= GiB;
+    for (const result of decisions) {
+      if (result.state !== 'reserved') throw Error('Expected both reservations before shrinkage');
+      expect(await service.submit(result.reservation)).toMatchObject({ reason: 'insufficient' });
+      expect(service.status(result.reservation).submitted).toBe(false);
+    }
+  });
+
+  it('keeps scratch on a separate host device independent of the VM and backing', async () => {
+    const { service, scratch, put } = await competingJobs('separate');
+    expect((await service.reserve({ ...scratch, scratchBytes: 5 * GiB })).state).toBe('reserved');
+    expect((await service.reserve(put)).state).toBe('reserved');
   });
 
   it('serializes competing admissions under the store lock, with one inventory observation per wave', async () => {
@@ -224,13 +273,8 @@ it('distinguishes capacity shrinkage from net writes with a separate WAL quota',
 
 it('reconciles uncertain effects without replaying the business transaction', async () => {
   const { service } = fixture();
-  const owner: Parameters<typeof runStorageBatch>[0] = {
-    storageStatus: async scope => service.status(scope),
-    observeStorage: () => service.observe(),
-    reserveStorage: request => service.reserve(request),
-    submitStorage: ticket => service.submit(ticket),
-    settleStorage: async ({ ticket, outcome }) => service.settle(ticket, outcome),
-  };
+  const owner = new InfrastructureRpcService(() => null);
+  owner.setStorageAdmission(service);
   const write = vi.fn(async () => 'unknown' as const);
   const request = page('not-used');
   const unknown = { state: 'reconcile', batch: request.batch };
@@ -241,6 +285,29 @@ it('reconciles uncertain effects without replaying the business transaction', as
   await owner.settleStorage({ ticket: retained, outcome: 'committed' });
   expect(await runStorageBatch(owner, request, write)).toEqual({ state: 'committed', batch: request.batch });
   expect(write).toHaveBeenCalledTimes(1);
+});
+
+it('reports a retained ticket immediately when the inventory changes at handoff', async () => {
+  const { service, params } = fixture();
+  const owner = new InfrastructureRpcService(() => null);
+  owner.setStorageAdmission(service);
+  const gate = vi.fn().mockImplementationOnce(() => {}).mockImplementationOnce(() => {
+    params.startedAt = '2026-06-01T11:59:59.000Z';
+  });
+  owner.setStackOperationGate(gate);
+  const write = vi.fn(async () => 'committed' as const);
+  const request = page('not-used');
+  const reconcile = { state: 'reconcile', batch: request.batch };
+  expect(await runStorageBatch(owner, request, write)).toEqual(reconcile);
+  expect(await runStorageBatch(owner, request, write)).toEqual(reconcile);
+  expect(gate).toHaveBeenCalledTimes(2);
+  expect(write).not.toHaveBeenCalled();
+  const status = await owner.storageStatus(scope);
+  expect(status.submitted).toBe(false);
+  if (!status.outstanding) throw Error('Missing reservation');
+  expect(JSON.stringify(await owner.storageActivity())).not.toContain(status.outstanding.token);
+  await owner.settleStorage({ ticket: status.outstanding, outcome: 'cancel-unsubmitted' });
+  expect((await owner.storageStatus(scope)).outstanding).toBeUndefined();
 });
 
 it('never releases an admitted transaction on a stale cancellation', async () => {

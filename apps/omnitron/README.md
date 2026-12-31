@@ -87,14 +87,20 @@ const result = await runStorageBatch(infra, {
 For objects supply the exact service and `minio-data` bytes. The owner
 reserves twice that growth and keeps a separate safety margin. It sums
 requirements on shared devices, honors the smallest observed quota headroom,
-and checks the owner and a new observation before handing off work. One
+and checks the owner and a new observation before handing off work. A job
+writing only temporary files must also respect MinIO's floor if it shares
+the VM image or backing device. On native hosts, container mount identities
+alone do not establish separation from the scratch directory. One
 SQLite ledger covers this controller's cooperating writers. Other programs
 can still consume disk space. Handle read-only filesystems, ENOSPC and 507.
 
 Return `committed` or `rolled-back` only after confirming the outcome.
 Stop acquiring pages on `paused_capacity`. On `reconcile`, a lost reply,
 or an expired ticket, read `storageStatus({project, stack, job})` and verify
-the original operation in the application before `settleStorage`. An expired
+the original operation in the application before `settleStorage`. Use
+`cancel-unsubmitted` only for an outstanding ticket with `submitted: false`.
+The owner atomically rejects that cancellation after handoff. A missing
+record while a transaction may still commit cannot prove rollback. An expired
 reservation still counts toward usage. Use the updated revision and the
 application's last confirmed cursor for the next page. Console → Containers
 shows paused and outstanding work without exposing settlement tokens.

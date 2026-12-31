@@ -27,8 +27,11 @@ export async function runStorageBatch(
     throw Error('Unexpected storage reservation');
   const admission = await owner.submitStorage(ticket);
   if (admission.state === 'paused_capacity') {
-    if (admission.reason === 'insufficient' || admission.reason === 'expired')
-      await owner.settleStorage({ ticket, outcome: 'cancel-unsubmitted' });
+    // A changed owner, inventory or ticket cannot attest the previous
+    // handoff. Keep the original debt until the scheduler reconciles it.
+    if (admission.reason !== 'insufficient' && admission.reason !== 'expired')
+      return { state: 'reconcile', batch: ticket.batch };
+    await owner.settleStorage({ ticket, outcome: 'cancel-unsubmitted' });
     return admission;
   }
   if (admission.state !== 'admitted' || admission.reservation.token !== ticket.token ||

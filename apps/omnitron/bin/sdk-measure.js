@@ -25,6 +25,9 @@ export async function measureEntry(file, initial, signal, io = promises) {
   // order without retaining a row and a digest for every file in the tree.
   const tree = createHash('sha256').update('[');
   let separator = '', bytes = 0;
+  // Traversal is sequential within one measurement, including in a worker.
+  // Independent measurements must never read into each other's buffer.
+  let buffer;
   const append = row => {
     tree.update(separator + JSON.stringify(row));
     separator = ',';
@@ -54,7 +57,12 @@ export async function measureEntry(file, initial, signal, io = promises) {
         if (!unchanged(before, await fd.stat(stats))) throw Error('SDK file changed while opening: ' + current);
         const digest = createHash('sha256');
         const size = Number(before.size);
-        const buffer = Buffer.allocUnsafe(Math.min(size, 1024 * 1024));
+        const capacity = Math.min(size, 1024 * 1024);
+        if (capacity > (buffer?.length ?? 0)) {
+          // A sequence of larger files should require only logarithmic growth.
+          const length = relative ? 2 ** Math.ceil(Math.log2(Math.max(4096, capacity))) : capacity;
+          buffer = Buffer.allocUnsafe(length);
+        }
         let length = 0;
         while (length < size) {
           signal?.throwIfAborted();

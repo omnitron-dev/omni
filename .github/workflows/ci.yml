@@ -279,7 +279,7 @@ jobs:
       # Full workspace tests requires this job. Keep the database-dependent
       # checks on the Typecheck runner, which owns the PostgreSQL service.
       - name: Rehearse package publication against a loopback registry
-        run: node --test scripts/ci/release.test.mjs scripts/ci/xec-qualification.test.mjs scripts/ci/xec-update.test.mjs scripts/ci/local-runtime-space.test.mjs scripts/ci/local-runtime-dependencies.test.js scripts/ci/xec-reattest.test.js scripts/ci/xec-deploy.test.js scripts/ci/xec-host-update.test.js .xec/host-update/*.test.mjs scripts/ci/xec-sdk-watch.test.js apps/omnitron/test/runtime/runtime-update.test.mjs apps/omnitron/test/runtime/local-stack-inventory.test.mjs apps/omnitron/test/runtime/runtime-update-cli.test.mjs scripts/ci/xec-native-delivery.test.mjs scripts/ci/package-imports.test.mjs scripts/ci/dependency-audit.test.js
+        run: node --test scripts/ci/release.test.mjs scripts/ci/xec-qualification.test.mjs scripts/ci/xec-update.test.mjs scripts/ci/local-runtime-space.test.mjs scripts/ci/local-runtime-dependencies.test.js scripts/ci/sdk-measure.test.js scripts/ci/xec-reattest.test.js scripts/ci/xec-deploy.test.js scripts/ci/xec-host-update.test.js .xec/host-update/*.test.mjs scripts/ci/xec-sdk-watch.test.js apps/omnitron/test/runtime/runtime-update.test.mjs apps/omnitron/test/runtime/local-stack-inventory.test.mjs apps/omnitron/test/runtime/runtime-update-cli.test.mjs scripts/ci/xec-native-delivery.test.mjs scripts/ci/package-imports.test.mjs scripts/ci/dependency-audit.test.js
       - name: Console publication, recovery and runtime fixture cleanup
         run: >-
           node --test

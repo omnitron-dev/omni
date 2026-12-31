@@ -161,6 +161,75 @@ test('bounded reads reproduce the v1 digest for empty files, chunk boundaries an
   assert.equal(f.installs, 2);
 });
 
+test('a slow dependency does not block free readers and each in-flight read owns a buffer', supported, async t => {
+  const f = await fixture(t);
+  f.payloads = Array.from({ length: 64 }, (_, i) => Buffer.alloc(32, i));
+  await f.prepare();
+  const open = fs.open;
+  const busy = new Set();
+  const gate = Promise.withResolvers();
+  const deadline = setTimeout(() => gate.resolve(false), 3000);
+  t.after(() => clearTimeout(deadline));
+  let started = 0, peak = 0, overlapping = false;
+  t.mock.method(fs, 'open', async (file, ...args) => {
+    const fd = await open(file, ...args);
+    if (!path.basename(file).startsWith('payload-')) return fd;
+    const read = fd.read.bind(fd);
+    fd.read = async (buffer, ...rest) => {
+      if (busy.has(buffer)) overlapping = true;
+      busy.add(buffer);
+      peak = Math.max(peak, busy.size);
+      const position = ++started;
+      if (position === 32) gate.resolve(true);
+      try {
+        if (position === 1) await gate.promise;
+        return await read(buffer, ...rest);
+      } finally { busy.delete(buffer); }
+    };
+    return fd;
+  });
+  await f.prepare();
+  assert.equal(await gate.promise, true);
+  assert.equal(started, 64);
+  assert.equal(overlapping, false);
+  assert.ok(peak > 1 && peak <= 16);
+  assert.equal(busy.size, 0);
+  assert.equal(f.installs, 1);
+});
+
+test('cancellation retires all admitted readers before returning the workspace', supported, async t => {
+  const f = await fixture(t);
+  f.payloads = Array.from({ length: 48 }, () => 'data');
+  await f.prepare();
+  const open = fs.open;
+  const controller = new AbortController();
+  const held = Promise.withResolvers();
+  const deadline = setTimeout(() => held.resolve(), 5000);
+  t.after(() => clearTimeout(deadline));
+  let started = 0, closed = 0, reading = 0;
+  t.mock.method(fs, 'open', async (file, ...args) => {
+    const fd = await open(file, ...args);
+    if (!path.basename(file).startsWith('payload-')) return fd;
+    started++;
+    const read = fd.read.bind(fd);
+    const close = fd.close.bind(fd);
+    fd.read = async (...input) => {
+      if (++reading === 8) {
+        controller.abort(Error('cancel active readers'));
+        setImmediate(held.resolve);
+      }
+      await held.promise;
+      return read(...input);
+    };
+    fd.close = async () => { await close(); closed++; };
+    return fd;
+  });
+  await assert.rejects(f.prepare(() => assert.fail('aborted preparation built'), controller.signal), /cancel active readers/);
+  assert.ok(started >= 8 && started <= 16);
+  assert.equal(closed, started);
+  assert.equal(f.installs, 1);
+});
+
 test('a short dependency read continues, but early EOF, excess data or cancellation cannot authorize reuse', supported, async t => {
   const f = await fixture(t);
   await f.prepare();

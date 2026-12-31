@@ -643,11 +643,14 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       if (!stack.registrySdk) continue;
       // Between retirement and startup only the approved stop ID is available.
       // The new owner must independently confirm it again before acceptance.
-      progress('Verifying installed registry SDK for ' + projectKey(stack) + ' (' + phase + ')');
+      const label = 'installed registry SDK for ' + projectKey(stack) + ' (' + phase + ')';
+      progress('Verifying ' + label);
+      const started = performance.now();
       const measured = await inspectRuntimeRegistrySdk(stack.registrySdk.registeredPath, stack, stack.registrySdk.stop,
         observation?.signal, { instance: home, ownerId: plan.before.ownerId });
       if (!isDeepStrictEqual(stack.registrySdk, measured))
         throw Error('Registry SDK evidence changed for ' + projectKey(stack));
+      progress('Verified ' + label + ' elapsedMs=' + Math.round(performance.now() - started));
     }
     if (!live) return undefined;
     // The byte scan can outlast an owner or a worker. Never publish the old

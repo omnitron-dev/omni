@@ -1685,6 +1685,14 @@ Use `pnpm exec xec update local-auto --status` to compare the running
 installation with its last acceptance without building a new revision.
 The result reports the live commit even during work on a newer checkout.
 
+Preparation checks every byte of a reused dependency tree. Up to 16 readers
+work concurrently, with results hashed in path traversal order. A slow file
+leaves other readers available. Cancellation drains open reads before moving
+the workspace. Use the separate byte and metadata timings to identify slow
+storage. Each registry SDK verification also reports its phase and elapsed
+milliseconds. The controller rechecks the live inventory after the scan
+whenever an owner is available. Timings never authorize reuse or a restart.
+
 For a local working tree, an earlier Redis preset may have inherited the
 two-minute infrastructure wait. The current preset waits up to 30 minutes for
 startup. When the same containers have restarted, the plan can record this

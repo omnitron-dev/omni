@@ -76,13 +76,10 @@ async function inputs(source, env, command, signal) {
   // A pnpm invocation or the full tree verification can take several
   // minutes. Do not build or publish a graph under a stale input snapshot.
   const assertCurrent = async () => {
-    for (let i = 0; i < identities.length; i += 16) {
-      signal.throwIfAborted();
-      await settle(identities.slice(i, i + 16), async ([file, before]) => {
-        const current = await inspect(file);
-        if ((current && stamp(current)) !== before) throw Error('Locked dependency inputs changed during preparation');
-      });
-    }
+    await settle(identities, signal, async ([file, before]) => {
+      const current = await inspect(file);
+      if ((current && stamp(current)) !== before) throw Error('Locked dependency inputs changed during preparation');
+    });
   };
   let manager;
   for (const name of list) {
@@ -154,11 +151,27 @@ async function inputs(source, env, command, signal) {
   return { key, roots: roots.sort(), executables, installEnv, assertCurrent };
 }
 
-async function settle(batch, fn) {
-  const results = await Promise.allSettled(batch.map(fn));
+// A slot owns its read buffer until the descriptor has closed. Retire
+// outstanding reads before moving a failed workspace or starting an install.
+const readers = 16;
+async function settle(batch, signal, fn, rows) {
+  let next = 0;
+  const results = await Promise.allSettled(Array.from({ length: Math.min(readers, batch.length) }, async (_, slot) => {
+    try {
+      while (next < batch.length) {
+        signal.throwIfAborted();
+        const index = next++;
+        const value = await fn(batch[index], slot);
+        if (rows) rows[index] = value;
+      }
+    } catch (error) {
+      next = batch.length;
+      throw error;
+    }
+  }));
+  signal.throwIfAborted();
   const failed = results.find(result => result.status === 'rejected');
   if (failed) throw failed.reason;
-  return results.map(result => result.value);
 }
 
 // Hoisted pnpm creates workspace .bin links before Turbo produces dist.
@@ -202,7 +215,6 @@ async function seal(source, roots, signal, executables, progress) {
     ' entries=' + metadata.length + ' files=' + files + ' bytes=' + totalBytes);
   const pending = roots.map(dir => path.join(dir, 'node_modules'));
   const device = (await inspect(source)).dev;
-  // settle drains every read before a position is reused in the next batch.
   const buffers = [];
   const visit = async (name, index) => {
     const file = path.join(source, name), stat = await inspect(file);
@@ -240,9 +252,13 @@ async function seal(source, roots, signal, executables, progress) {
   };
   for (let i = 0; i < pending.length;) {
     signal.throwIfAborted();
-    const batch = pending.slice(i, i + 16);
+    // Bound queued results independently of I/O concurrency. Completion order
+    // cannot affect the breadth-first graph or the order of child paths.
+    const batch = pending.slice(i, i + 1024);
     i += batch.length;
-    for (const { row, children } of await settle(batch, visit)) {
+    const rows = new Array(batch.length);
+    await settle(batch, signal, visit, rows);
+    for (const { row, children } of rows) {
       graph.update(JSON.stringify(row)).update('\0');
       if (children) for (const child of children) pending.push(child);
     }
@@ -255,14 +271,10 @@ async function seal(source, roots, signal, executables, progress) {
   let checked = 0;
   const rechecked = preparationTimer(progress, 'seal metadata', () =>
     ' entries=' + checked + ' total=' + metadata.length);
-  for (let i = 0; i < metadata.length; i += 16) {
-    signal.throwIfAborted();
-    await settle(metadata.slice(i, i + 16), async ([file, before]) => {
-      if (stamp(await inspect(file)) !== before) throw Error('Dependency changed during inspection');
-    });
-    checked = Math.min(i + 16, metadata.length);
-    if (checked < metadata.length) rechecked(false);
-  }
+  await settle(metadata, signal, async ([file, before]) => {
+    if (stamp(await inspect(file)) !== before) throw Error('Dependency changed during inspection');
+    if (++checked % 1024 === 0 && checked < metadata.length) rechecked(false);
+  });
   rechecked();
   return graph.digest('hex');
 }

@@ -27,6 +27,7 @@ export function withPrismSourceAliases(other: Record<string, string>) {
     'netron-react': 'netron-react/src/index.ts',
     'netron-react/auth': 'netron-react/src/auth/index.ts',
     'netron-react/cache': 'netron-react/src/cache/index.ts',
+    'netron-protocol': 'netron-protocol/src/index.ts',
     'netron-browser': 'netron-browser/src/index.ts',
     'netron-browser/middleware': 'netron-browser/src/middleware/index.ts',
   })) {

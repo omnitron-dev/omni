@@ -328,7 +328,7 @@ export interface MultiBackendClientOptions {
   healthyThreshold?: number;
 
   /**
-   * Enable automatic failover
+   * Allow failover for calls explicitly marked idempotent
    * @default true
    */
   failover?: boolean;
@@ -382,7 +382,7 @@ export interface MultiBackendClientOptions {
  */
 export interface MultiBackendRequestContext {
   /**
-   * Force specific backend for this request
+   * Preferred backend. Combine with hints.noFailover to require this backend.
    */
   backendId?: string;
 
@@ -416,10 +416,14 @@ export interface MultiBackendRequestContext {
  * Request hints for multi-backend calls
  */
 export interface MultiBackendRequestHints {
-  /**
-   * Request timeout override
-   */
+  /** Shorten the overall call budget, including routing and all attempts. */
   timeout?: number;
+
+  /** Local cancellation signal. Never serialized into an RPC. */
+  signal?: AbortSignal;
+
+  /** Explicitly opt a replay-safe operation into failover. Defaults to false. */
+  idempotent?: boolean;
 
   /**
    * Enable caching for this request
@@ -432,7 +436,7 @@ export interface MultiBackendRequestHints {
   priority?: 'high' | 'normal' | 'low';
 
   /**
-   * Disable failover for this request
+   * Disable failover. With context.backendId, refuse other initial destinations too.
    */
   noFailover?: boolean;
 }

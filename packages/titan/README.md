@@ -65,6 +65,37 @@ In a handler, read `getCurrentInvocationContext()` from `@omnitron-dev/titan/net
 
 An expired invocation reports HTTP 408, or an individual error in a batch. A client disconnect also aborts the signal. A timed-out write can still commit if its driver ignores cancellation. Check its outcome before retrying. Shutdown tracks the handler until it settles or the drain limit expires.
 
+### Multi-backend HTTP calls
+
+**Change for existing callers.** A call through `createMultiBackendClient` now makes one attempt by default, including calls through `client.service<T>()`. The client-wide `failover: true` permits another node only when the **individual invocation** has `hints.idempotent: true`. Set `hints.noFailover: true` to override that permission.
+
+Mark a read replay-safe only when the replicas share the required snapshot and the cursor is portable. For a node-local cursor use both `context.backendId` and `hints.noFailover: true`. The call then fails before dispatch if that backend is unavailable. A backend ID on its own remains a preference for initial selection.
+
+```ts
+import { createMultiBackendClient, getBackendCallFailure } from '@omnitron-dev/titan/netron';
+
+const client = createMultiBackendClient({ backends, failover: true });
+await client.connect();
+// Persist commandId in the application before issuing the command.
+try {
+  await client.invoke('Commands', 'command', [{ action: 'send', commandId }], {
+    hints: { timeout: 2000, noFailover: true, signal },
+  });
+} catch (error) {
+  const failure = getBackendCallFailure(error);
+  if (failure.outcome !== 'unknown' || failure.cancelled) throw error;
+  // Only if all replicas consult the same authoritative receipts.
+  const status = await client.invoke('Commands', 'command', [{ action: 'check', commandId }], {
+    hints: { timeout: 1000, idempotent: true },
+  });
+  await reconcile(commandId, status);
+}
+```
+
+The application owns command IDs, deduplication and receipt retention. A missing or expired receipt cannot rule out an earlier effect. Keep an uncertain command pending for reconciliation, including after cancellation. `getBackendCallFailure(error)` reports local evidence on the original error. `not-sent` means no attempt reached dispatch, `rejected` means a single attempt received HTTP 401 or 403, and `unknown` includes lost replies and errors without local evidence. The separate `cancelled` flag records caller cancellation. Do not infer rollback from an error.
+
+Routing, failover listeners and all attempts consume one timeout bounded by the parent invocation. Only a relative timeout travels over HTTP. The signal stays local. A direct RPC POST rejects redirects. Authentication refusals and required retry delays prevent immediate failover. `client.setBackendDraining(id, true)` keeps admitted work running and excludes the instance from subsequent dispatches.
+
 ### Measuring HTTP admission under load
 
 Run [the loopback test](test/netron/http-load.spec.ts) from `packages/titan`. Its default run uses 256 distinct readers. This command exercises a million reader keys with up to 64 requests in flight and retains their rate-limit windows until the final assertions.

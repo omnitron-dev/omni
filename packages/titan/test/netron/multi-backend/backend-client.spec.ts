@@ -242,14 +242,6 @@ describe('BackendClient', () => {
 
       expect(client.health).toBe('unknown');
     });
-
-    it('should track latencies', () => {
-      (client as any).metrics.latencies = [10, 20, 30];
-
-      const metrics = client.getMetrics();
-
-      expect(metrics.avgLatency).toBe(20);
-    });
   });
 
   describe('Health Tracking', () => {
@@ -488,28 +480,42 @@ describe('Health Check', () => {
   });
 
   describe('Latency Tracking', () => {
-    it('should calculate average latency', () => {
-      (client as any).metrics.latencies = [10, 20, 30, 40, 50];
-
-      const metrics = client.getMetrics();
-
-      expect(metrics.avgLatency).toBe(30);
-    });
-
     it('should return undefined avgLatency when no latencies', () => {
       const metrics = client.getMetrics();
 
       expect(metrics.avgLatency).toBeUndefined();
     });
 
-    it('should add latency samples directly', () => {
-      // Latencies are pushed directly during invoke, not via recordLatency
-      for (let i = 0; i < 5; i++) {
-        (client as any).metrics.latencies.push(i * 10);
+    it('reports the same average for routing and metrics, excluding failures and pre-reset calls', async () => {
+      let now = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+      const durations = [10, 20, 90, 30, 40, 50, 70];
+      vi.stubGlobal('fetch', async () => {
+        const elapsed = durations.shift()!;
+        now += elapsed;
+        if (elapsed === 90) throw new Error('offline');
+        return Response.json({ id: 'reply', success: true, data: 'ok' });
+      });
+      try {
+        await client.connect();
+        const read = () => client.invoke('testService', 'read', [], { hints: { timeout: 1000 } });
+        await read();
+        await read();
+        await expect(read()).rejects.toThrow('offline');
+        expect(client.getMetrics().avgLatency).toBe(15);
+        await read();
+        await read();
+        await read();
+        expect(client.getStatus().avgLatency).toBe(30);
+        expect(client.getMetrics().avgLatency).toBe(30);
+        client.resetMetrics();
+        expect(client.getStatus().avgLatency).toBeUndefined();
+        await read();
+        expect(client.getMetrics().avgLatency).toBe(70);
+      } finally {
+        clock.mockRestore();
+        vi.unstubAllGlobals();
       }
-
-      expect((client as any).metrics.latencies.length).toBe(5);
-      expect((client as any).metrics.latencies).toEqual([0, 10, 20, 30, 40]);
     });
   });
 });

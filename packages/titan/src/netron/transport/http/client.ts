@@ -90,10 +90,14 @@ export class HttpTransportClient {
     options?: {
       context?: HttpRequestContext;
       hints?: HttpRequestHints;
+      /** Local only. Revalidate admission after serialization and before dispatch. */
+      beforeDispatch?: () => void;
+      signal?: AbortSignal;
     }
   ): Promise<any> {
     if (this.lifetime.signal.aborted) throw NetronErrors.connectionClosed('http', 'HTTP client closed');
-    const direct = Boolean(options?.context || (options?.hints && Object.keys(options.hints).length));
+    const direct = Boolean(options?.context || options?.signal || options?.beforeDispatch ||
+      (options?.hints && Object.keys(options.hints).length));
     if (!direct) await this.initialize();
 
     // Use peer if available for full Netron compatibility (unless request options require the direct path)
@@ -114,7 +118,7 @@ export class HttpTransportClient {
       hints: options?.hints,
     });
 
-    const response = await this.sendRequest(message);
+    const response = await this.sendRequest(message, options?.signal, options?.beforeDispatch);
 
     // Only local failures reach here. They have no HTTP response status.
     if (!response.success) {
@@ -131,20 +135,28 @@ export class HttpTransportClient {
   /**
    * Send HTTP request
    */
-  private async sendRequest(message: HttpRequestMessage): Promise<HttpResponseMessage> {
+  private async sendRequest(
+    message: HttpRequestMessage,
+    signal?: AbortSignal,
+    beforeDispatch?: () => void,
+  ): Promise<HttpResponseMessage> {
     const invokePath = this.buildPath('/netron/invoke');
     const url = `${this.baseUrl}${invokePath}`;
-    const request = beginHttpRequest(message, this.options, this.lifetime.signal);
+    const lifetime = signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal;
+    const request = beginHttpRequest(message, this.options, lifetime);
 
     try {
+      const bodyText = request.encode();
+      beforeDispatch?.();
       const response = await fetch(url, {
         method: 'POST',
+        redirect: 'error',
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json',
           ...this.options?.headers,
         },
-        body: request.encode(),
+        body: bodyText,
         signal: request.signal,
       });
 

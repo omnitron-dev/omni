@@ -16,8 +16,8 @@ import type {
 } from './types.js';
 
 /** Admission is independent of traffic weights and locality. */
-export function isBackendCandidate(backend: Pick<BackendStatus, 'health' | 'draining'>): boolean {
-  return !backend.draining && backend.health !== 'unhealthy';
+export function isBackendCandidate(backend: Pick<BackendStatus, 'health' | 'draining' | 'state'>): boolean {
+  return backend.state === 'connected' && !backend.draining && backend.health !== 'unhealthy';
 }
 
 /**

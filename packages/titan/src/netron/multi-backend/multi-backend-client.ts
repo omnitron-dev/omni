@@ -8,8 +8,11 @@
  */
 
 import { EventEmitter } from '@omnitron-dev/eventemitter';
+import { retryDelayFloorMs } from '@omnitron-dev/netron-protocol';
+import { getCurrentInvocationContext } from '../invocation-context.js';
+import { requestDuration } from '../transport/http/request-budget.js';
 import { BackendPool } from './backend-pool.js';
-import { BackendClient } from './backend-client.js';
+import { BackendClient, isAccessRefusal } from './backend-client.js';
 import { isBackendCandidate, ServiceRouter } from './service-router.js';
 import { TitanError, ErrorCode } from '../../errors/index.js';
 import type {
@@ -23,6 +26,20 @@ import type {
   ServiceRoute,
   ServiceRouterConfig,
 } from './types.js';
+
+export interface BackendCallFailure {
+  readonly outcome: 'not-sent' | 'unknown' | 'rejected';
+  readonly cancelled: boolean;
+  readonly backendId?: string;
+}
+
+// Keep dispatch evidence local. Never infer it from remote error.details.
+const failures = new WeakMap<Error, BackendCallFailure>();
+
+export function getBackendCallFailure(error: unknown): BackendCallFailure {
+  const failure = error instanceof Error ? failures.get(error) : undefined;
+  return failure ?? { outcome: 'unknown', cancelled: false };
+}
 
 /**
  * Multi-backend client events
@@ -225,7 +242,7 @@ export class MultiBackendClient extends EventEmitter {
   }
 
   /**
-   * Invoke a service method with automatic routing and failover
+   * Invoke a service method. A second attempt requires explicit call-level consent.
    */
   async invoke<T = unknown>(
     service: string,
@@ -236,122 +253,100 @@ export class MultiBackendClient extends EventEmitter {
       hints?: MultiBackendRequestHints;
     }
   ): Promise<T> {
+    const parent = getCurrentInvocationContext();
+    const signal = options?.hints?.signal;
+    const cancelled = () => Boolean(parent?.signal?.aborted || signal?.aborted);
+    let dispatched: string | undefined;
+    let attempts = 0;
+    const failure = (error: unknown) => {
+      if (error instanceof Error) {
+        const rejected = attempts === 1 && isAccessRefusal(error);
+        failures.set(error, Object.freeze({
+          outcome: dispatched === undefined ? 'not-sent' : rejected ? 'rejected' : 'unknown',
+          cancelled: cancelled(),
+          backendId: dispatched,
+        }));
+      }
+      return error;
+    };
     if (!this.isConnected) {
-      throw new TitanError({
+      throw failure(new TitanError({
         code: ErrorCode.SERVICE_UNAVAILABLE,
         message: 'Multi-backend client is not connected',
-      });
+      }));
     }
 
-    // Get available backends
-    const availableBackends = this.pool.getBackendStatuses();
-    const healthyBackends = availableBackends.filter((b) => isBackendCandidate(b) && this.isCircuitClosed(b.id));
+    const deadline = Math.min(
+      parent?.deadline ?? Infinity,
+      performance.now() + requestDuration(this.options.timeout, options?.hints?.timeout),
+    );
+    const remaining = () => {
+      const timeout = Math.floor(deadline - performance.now());
+      if (!(timeout > 0) || cancelled()) {
+        throw failure(new TitanError({ code: ErrorCode.REQUEST_TIMEOUT, message: 'Request cancelled or deadline exceeded' }));
+      }
+      return timeout;
+    };
 
-    if (healthyBackends.length === 0) {
-      throw new TitanError({
-        code: ErrorCode.SERVICE_UNAVAILABLE,
-        message: 'No healthy backends available',
-        details: { service, method },
-      });
-    }
-
-    // Select backend using router
-    const selection = this.router.selectBackend(service, healthyBackends, {
+    const available = this.pool.getBackendStatuses().filter(b => this.isCircuitClosed(b.id));
+    const selection = this.router.selectBackend(service, available, {
       forcedBackendId: options?.context?.backendId,
       clientRegion: this.options.router?.clientRegion,
     });
+    const unavailable = () => new TitanError({
+      code: ErrorCode.SERVICE_UNAVAILABLE, message: `No backend available for service ${service}`, details: { service, method },
+    });
+    const required = options?.hints?.noFailover ? options.context?.backendId : undefined;
+    if (!selection || (required !== undefined && selection.backendId !== required)) throw failure(unavailable());
 
-    if (!selection) {
-      throw new TitanError({
-        code: ErrorCode.SERVICE_UNAVAILABLE,
-        message: `No backend available for service ${service}`,
-        details: { service, method },
-      });
-    }
+    // Snapshot the selected instances. Reusing a removed backend's ID does
+    // not admit its replacement to an operation already in progress.
+    const canReplay = this.options.failover && options?.hints?.idempotent === true &&
+      !options.hints.noFailover && this.options.maxFailoverAttempts > 0;
+    const candidates = [this.pool.getBackend(selection.backendId)];
+    if (canReplay) for (const id of selection.alternatives ?? []) candidates.push(this.pool.getBackend(id));
+    const admitted = (backend: BackendClient) => this.pool.getBackend(backend.id) === backend &&
+      isBackendCandidate(backend) && this.isCircuitClosed(backend.id);
 
-    // The pool can change while an RPC is pending. A new endpoint that
-    // inherits an ID was never selected to receive this request.
-    const alternatives = this.options.failover && !options?.hints?.noFailover && this.options.maxFailoverAttempts > 0
-      ? selection.alternatives?.map(id => this.pool.getBackend(id))
-      : undefined;
-    return this.invokeWithFailover<T>(service, method, args, { backendId: selection.backendId, alternatives }, options);
-  }
-
-  /**
-   * Invoke with automatic failover
-   */
-  private async invokeWithFailover<T>(
-    service: string,
-    method: string,
-    args: unknown[],
-    selection: { backendId: string; alternatives?: Array<BackendClient | undefined> },
-    options?: {
-      context?: MultiBackendRequestContext;
-      hints?: MultiBackendRequestHints;
-    },
-    attempt = 0
-  ): Promise<T> {
-    const backend = this.pool.getBackend(selection.backendId);
-    if (!backend) {
-      throw new TitanError({
-        code: ErrorCode.INTERNAL_ERROR,
-        message: `Backend ${selection.backendId} not found`,
-      });
-    }
-
-    try {
-      // Update connection count for load balancing
-      this.router.incrementConnections(selection.backendId);
-
-      const result = await backend.invoke<T>(service, method, args, options);
-
-      if (this.pool.getBackend(backend.id) === backend) {
-        this.recordSuccess(backend.id);
-        this.router.decrementConnections(backend.id);
+    let previous: string | undefined;
+    let lastError: TitanError | undefined;
+    for (const backend of candidates) {
+      if (!backend || !admitted(backend)) continue;
+      if (previous !== undefined) {
+        remaining();
+        this.emit('failover', previous, backend.id, service);
+        // Listeners may drain or replace a destination before dispatch.
+        if (!admitted(backend)) continue;
       }
-      return result;
-    } catch (error) {
-      if (this.pool.getBackend(backend.id) === backend) {
-        this.router.decrementConnections(backend.id);
-        this.recordFailure(backend.id);
-      }
-
-      // Check if we should failover
-      const shouldFailover =
-        this.options.failover &&
-        !options?.hints?.noFailover &&
-        attempt < this.options.maxFailoverAttempts &&
-        selection.alternatives &&
-        selection.alternatives.length > 0;
-
-      if (shouldFailover) {
-        // The previous call may have been pending while a receiver was
-        // drained or removed. Skipping one does not spend a retry attempt.
-        for (const next of selection.alternatives!) {
-          if (!next || this.pool.getBackend(next.id) !== next || !isBackendCandidate(next) ||
-              !this.isCircuitClosed(next.id)) continue;
-          this.emit('failover', backend.id, next.id, service);
-          // Synchronous observers can change admission too.
-          if (next.draining || this.pool.getBackend(next.id) !== next) continue;
-          this.totalFailovers++;
-
-          // Remove used backend from alternatives
-          const remainingAlternatives = selection.alternatives!.filter(candidate => candidate !== next);
-
-          return this.invokeWithFailover<T>(
-            service,
-            method,
-            args,
-            { backendId: next.id, alternatives: remainingAlternatives },
-            options,
-            attempt + 1
-          );
+      const timeout = remaining();
+      this.router.incrementConnections(backend.id);
+      try {
+        const result = await backend.invoke<T>(service, method, args, {
+          context: options?.context, hints: { ...options?.hints, timeout },
+          beforeDispatch: () => {
+            // A serializer or asynchronous lookup may have drained the target.
+            remaining();
+            if (!admitted(backend)) throw unavailable();
+            if (attempts > 0) this.totalFailovers++;
+            attempts++;
+            dispatched = backend.id;
+          },
+        });
+        if (this.pool.getBackend(backend.id) === backend) this.recordSuccess(backend.id);
+        return result;
+      } catch (error) {
+        if (dispatched === backend.id && !cancelled() && !isAccessRefusal(error) && this.pool.getBackend(backend.id) === backend) {
+          this.recordFailure(backend.id);
         }
+        if (!canReplay || cancelled() || attempts > this.options.maxFailoverAttempts || !(error instanceof TitanError) ||
+            !error.isRetryable() || retryDelayFloorMs(error) > 0) throw failure(error);
+        previous = backend.id;
+        lastError = error;
+      } finally {
+        if (this.pool.getBackend(backend.id) === backend) this.router.decrementConnections(backend.id);
       }
-
-      // No more failover options, throw the error
-      throw error;
     }
+    throw failure(lastError ?? unavailable());
   }
 
   /**
@@ -574,7 +569,7 @@ export class MultiBackendClient extends EventEmitter {
    * Get healthy backends
    */
   getHealthyBackends(): BackendClient[] {
-    return this.pool.getHealthyBackends();
+    return this.pool.getHealthyBackends().filter(b => b.isConnected() && this.isCircuitClosed(b.id));
   }
 
   /**
@@ -644,7 +639,7 @@ export class MultiBackendClient extends EventEmitter {
    * Check if any backend is available
    */
   hasAvailableBackend(): boolean {
-    return this.pool.hasHealthyBackend();
+    return this.isConnected && this.pool.getAllBackends().some(b => isBackendCandidate(b) && this.isCircuitClosed(b.id));
   }
 
   /**

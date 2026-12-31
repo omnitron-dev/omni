@@ -12,6 +12,7 @@ import { HttpTransportClient } from '../transport/http/client.js';
 import { HttpConnection } from '../transport/http/connection.js';
 import { WebSocketConnection } from '../transport/websocket/connection.js';
 import { ConnectionState } from '../transport/types.js';
+import { getCurrentInvocationContext } from '../invocation-context.js';
 import { TitanError, ErrorCode } from '../../errors/index.js';
 import { fallbackLog } from '../../utils/fallback-log.js';
 import { WebSocket } from 'ws';
@@ -24,6 +25,10 @@ import type {
   MultiBackendRequestContext,
   MultiBackendRequestHints,
 } from './types.js';
+
+export function isAccessRefusal(error: unknown): boolean {
+  return error instanceof TitanError && (error.responseStatus === 401 || error.responseStatus === 403);
+}
 
 /**
  * Backend client events
@@ -65,7 +70,7 @@ export class BackendClient extends EventEmitter {
     requestsSent: 0,
     responsesReceived: 0,
     errors: 0,
-    latencies: [] as number[],
+    totalLatency: 0,
     lastSuccess: undefined as number | undefined,
     lastError: undefined as number | undefined,
     lastHealthCheck: undefined as number | undefined,
@@ -247,6 +252,7 @@ export class BackendClient extends EventEmitter {
     options?: {
       context?: MultiBackendRequestContext;
       hints?: MultiBackendRequestHints;
+      beforeDispatch?: () => void;
     }
   ): Promise<T> {
     // Also covers callers holding a direct reference obtained before the drain.
@@ -277,6 +283,8 @@ export class BackendClient extends EventEmitter {
         result = await this.invokeWebSocket<T>(service, method, args, options);
       } else if (this.httpClient) {
         result = await this.httpClient.invoke(service, method, args, {
+          signal: options?.hints?.signal,
+          beforeDispatch: options?.beforeDispatch,
           context: options?.context
             ? {
                 traceId: options.context.traceId,
@@ -302,13 +310,15 @@ export class BackendClient extends EventEmitter {
 
       const latency = Date.now() - startTime;
       this.metrics.responsesReceived++;
-      this.metrics.latencies.push(latency);
+      this.metrics.totalLatency += latency;
       this.recordSuccess();
 
       return result;
     } catch (error) {
       this.metrics.errors++;
-      this.recordFailure();
+      if (!isAccessRefusal(error) && !options?.hints?.signal?.aborted && !getCurrentInvocationContext()?.signal?.aborted) {
+        this.recordFailure();
+      }
       throw error;
     } finally {
       this.inFlight--;
@@ -322,10 +332,7 @@ export class BackendClient extends EventEmitter {
     service: string,
     method: string,
     args: unknown[],
-    _options?: {
-      context?: MultiBackendRequestContext;
-      hints?: MultiBackendRequestHints;
-    }
+    options?: { beforeDispatch?: () => void }
   ): Promise<T> {
     if (!this.wsConnection) {
       throw new TitanError({
@@ -353,6 +360,7 @@ export class BackendClient extends EventEmitter {
       });
     }
 
+    options?.beforeDispatch?.();
     return serviceProxy[method](...args);
   }
 
@@ -434,15 +442,13 @@ export class BackendClient extends EventEmitter {
     }
   }
 
-  /**
-   * Get backend status
-   */
-  getStatus(): BackendStatus {
-    const avgLatency =
-      this.metrics.latencies.length > 0
-        ? this.metrics.latencies.reduce((a, b) => a + b, 0) / this.metrics.latencies.length
-        : undefined;
+  /** Every routing decision reads status. Keep that cost independent of traffic volume. */
+  private get avgLatency(): number | undefined {
+    const { responsesReceived, totalLatency } = this.metrics;
+    return responsesReceived ? totalLatency / responsesReceived : undefined;
+  }
 
+  getStatus(): BackendStatus {
     return {
       id: this.id,
       url: this.url,
@@ -454,7 +460,7 @@ export class BackendClient extends EventEmitter {
       requestsSent: this.metrics.requestsSent,
       responsesReceived: this.metrics.responsesReceived,
       errors: this.metrics.errors,
-      avgLatency,
+      avgLatency: this.avgLatency,
       weight: this.config.weight,
       lastHealthCheck: this.metrics.lastHealthCheck,
       lastSuccess: this.metrics.lastSuccess,
@@ -468,11 +474,6 @@ export class BackendClient extends EventEmitter {
    * Get connection metrics
    */
   getMetrics(): ConnectionMetrics {
-    const avgLatency =
-      this.metrics.latencies.length > 0
-        ? this.metrics.latencies.reduce((a, b) => a + b, 0) / this.metrics.latencies.length
-        : undefined;
-
     return {
       id: this.id,
       url: this.url,
@@ -482,7 +483,7 @@ export class BackendClient extends EventEmitter {
       requestsSent: this.metrics.requestsSent,
       responsesReceived: this.metrics.responsesReceived,
       errors: this.metrics.errors,
-      avgLatency,
+      avgLatency: this.avgLatency,
     };
   }
 
@@ -508,7 +509,7 @@ export class BackendClient extends EventEmitter {
       requestsSent: 0,
       responsesReceived: 0,
       errors: 0,
-      latencies: [],
+      totalLatency: 0,
       lastSuccess: undefined,
       lastError: undefined,
       lastHealthCheck: undefined,

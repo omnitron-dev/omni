@@ -13,6 +13,11 @@ export function limitHttpTimeout(local: number, hint?: number): number {
   return positive(hint) ? Math.min(local, hint) : local;
 }
 
+/** Same local and caller limits for a logical RPC and its individual requests. */
+export function requestDuration(configured?: number, hint?: number): number {
+  return Math.min(limitHttpTimeout(positive(configured) ? configured : 30_000, hint), 2_147_483_647);
+}
+
 /** Capture the current invocation at dispatch, even when the client is shared. */
 export function beginHttpRequest(
   message: HttpRequestMessage | undefined,
@@ -21,11 +26,10 @@ export function beginHttpRequest(
 ) {
   const parent = getCurrentInvocationContext();
   const configured = positive(options?.requestTimeout) ? options.requestTimeout : options?.timeout;
-  const local = positive(configured) ? configured : 30_000;
   const now = performance.now();
   const remaining = parent?.deadline === undefined ? Infinity : parent.deadline - now;
   // Do not round an expired or sub-millisecond budget back up to a fresh timer.
-  const timeout = Math.floor(Math.min(limitHttpTimeout(local, message?.hints?.timeout), remaining, 2_147_483_647));
+  const timeout = Math.floor(Math.min(requestDuration(configured, message?.hints?.timeout), remaining));
   if (!(timeout > 0) || parent?.signal?.aborted || lifetime?.aborted) {
     throw new TitanError({ code: ErrorCode.REQUEST_TIMEOUT, message: 'Request cancelled or deadline exceeded' });
   }

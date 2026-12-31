@@ -36,8 +36,10 @@
  * // Connect and use
  * await client.connect();
  *
- * // Invoke service method (automatically routed)
- * const user = await client.invoke('UserService', 'getUser', [userId]);
+ * // Only allow another replica for a portable, replay-safe read.
+ * const user = await client.invoke('UserService', 'getUser', [userId], {
+ *   hints: { idempotent: true, timeout: 2000 },
+ * });
  *
  * // Or use type-safe service proxy
  * const userService = client.service<UserServiceInterface>('UserService');
@@ -59,7 +61,8 @@
  */
 
 // Main client
-export { MultiBackendClient, createMultiBackendClient } from './multi-backend-client.js';
+export { MultiBackendClient, createMultiBackendClient, getBackendCallFailure } from './multi-backend-client.js';
+export type { BackendCallFailure } from './multi-backend-client.js';
 
 // Backend management
 export { BackendClient } from './backend-client.js';

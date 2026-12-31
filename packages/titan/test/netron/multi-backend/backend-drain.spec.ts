@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ErrorCode } from '../../../src/errors/index.js';
-import { createMultiBackendClient, ServiceRouter, type BackendStatus } from '@omnitron-dev/titan/netron';
+import {
+  createMultiBackendClient, getBackendCallFailure, ServiceRouter,
+  type BackendStatus, type MultiBackendRequestHints,
+} from '@omnitron-dev/titan/netron';
 
 function status(id: string, draining = false): BackendStatus {
   return {
@@ -85,14 +88,16 @@ const failure = () =>
   );
 
 // Use the public client, pool and actual HTTP transport. Only the wire is in memory.
-async function fixture(ids: string[]) {
+async function fixture(ids: string[], hints: MultiBackendRequestHints = { idempotent: true }) {
   const sent: string[] = [];
+  const requests: RequestInit[] = [];
   const first = Promise.withResolvers<Response>();
   const entered = Promise.withResolvers<void>();
   vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
     const { hostname, pathname } = new URL(url);
     if (init.method === 'GET' && pathname === '/discover') return Promise.resolve(Response.json({}));
     const id = hostname.split('.')[0]!;
+    requests.push(init);
     sent.push(id);
     if (sent.length === 1) {
       entered.resolve();
@@ -108,17 +113,124 @@ async function fixture(ids: string[]) {
     circuitBreaker: { enabled: true, threshold: 1 },
   });
   await client.connect();
-  const pending = client.invoke('Test', 'read', [], { context: { backendId: 'a' } });
+  const pending = client.invoke('Test', 'read', [], { context: { backendId: 'a' }, hints });
   try {
     await Promise.race([entered.promise, pending]);
   } catch (error) {
     await client.dispose();
     throw error;
   }
-  return { client, sent, pending, first };
+  return { client, sent, pending, first, requests };
 }
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe('call-level replay policy', () => {
+  it.each([401, 403])('never retries HTTP %i with a retryable body', async (status) => {
+    const { client, pending, first, sent } = await fixture(['a', 'b']);
+    try {
+      first.resolve(new Response(failure().body, { status }));
+      await expect(pending).rejects.toMatchObject({ responseStatus: status });
+      expect(await pending.catch(getBackendCallFailure)).toEqual({ backendId: 'a', outcome: 'rejected', cancelled: false });
+      expect(client.getBackendStatus('a')?.health).toBe('healthy');
+      expect(client.getMetrics().circuitBreakers?.['a']?.state).toBe('closed');
+      expect(sent).toEqual(['a']);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it.each([{}, { idempotent: true, noFailover: true }])('requires explicit replay permission %j', async (hints) => {
+    const { client, pending, first, sent } = await fixture(['a', 'b'], hints);
+    try {
+      first.resolve(failure());
+      await expect(pending).rejects.toMatchObject(unavailable);
+      expect(sent).toEqual(['a']);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it('respects Retry-After instead of hopping straight to another node', async () => {
+    const { client, pending, first, sent } = await fixture(['a', 'b']);
+    try {
+      const overload = failure();
+      overload.headers.set('Retry-After', '2');
+      first.resolve(overload);
+      await expect(pending).rejects.toMatchObject(unavailable);
+      expect(sent).toEqual(['a']);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it.each([10, 31])('accounts for %i ms spent selecting another node', async (delay) => {
+    let now = 1000;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const { client, pending, first, requests } = await fixture(['a', 'b'], { idempotent: true, timeout: 100 });
+    try {
+      now += 70;
+      client.once('failover', () => { now += delay; });
+      first.resolve(failure());
+      if (delay === 10) await expect(pending).resolves.toBe('b');
+      else await expect(pending).rejects.toMatchObject({ code: ErrorCode.REQUEST_TIMEOUT });
+      const budgets = requests.map(request => JSON.parse(request.body as string).hints.timeout);
+      expect(budgets).toEqual(delay === 10 ? [100, 20] : [100]);
+      expect(client.getMetrics().totalFailovers).toBe(budgets.length - 1);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it('checks the remaining budget after the initial selection and admission after serialization', async () => {
+    let now = 1000;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const send = vi.fn(async () => reply('unexpected'));
+    vi.stubGlobal('fetch', send);
+    const client = createMultiBackendClient({
+      backends: [{ id: 'a', url: 'https://a.invalid' }], healthChecks: false,
+    });
+    try {
+      await client.connect();
+      const backend = client.getBackend('a')!;
+      const status = backend.getStatus();
+      vi.spyOn(backend, 'getStatus').mockImplementationOnce(() => { now += 101; return status; });
+      const call = client.invoke('Test', 'read', [], { hints: { timeout: 100 } });
+      await expect(call).rejects.toMatchObject({ code: ErrorCode.REQUEST_TIMEOUT });
+      expect(await call.catch(getBackendCallFailure)).toMatchObject({ outcome: 'not-sent', cancelled: false });
+      const drain = { toJSON() { client.setBackendDraining('a', true); return {}; } };
+      const refused = client.invoke('Test', 'write', [drain]);
+      await expect(refused).rejects.toMatchObject(unavailable);
+      expect(await refused.catch(getBackendCallFailure)).toMatchObject({ outcome: 'not-sent' });
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it('preserves uncertainty on cancellation after dispatch and keeps the signal local', async () => {
+    const controller = new AbortController();
+    const hints = { signal: controller.signal, idempotent: true };
+    const { client, pending, first, requests, sent } = await fixture(['a', 'b'], hints);
+    try {
+      expect(requests[0]?.redirect).toBe('error');
+      expect(Object.keys(JSON.parse(requests[0]?.body as string).hints)).toEqual(['timeout']);
+      controller.abort();
+      expect(requests[0]?.signal?.aborted).toBe(true);
+      first.resolve(reply('too late'));
+      expect(await pending.catch(getBackendCallFailure)).toEqual({ outcome: 'unknown', backendId: 'a', cancelled: true });
+      const another = client.invoke('Test', 'read', [], { hints });
+      expect(await another.catch(getBackendCallFailure)).toMatchObject({ outcome: 'not-sent', cancelled: true });
+      expect(sent).toEqual(['a']);
+      expect(getBackendCallFailure({ details: { outcome: 'not-sent' } }).outcome).toBe('unknown');
+    } finally {
+      await client.dispose();
+    }
+  });
+});
 
 describe('live administrative changes', () => {
   it('honours an initial drain before health has been established', async () => {

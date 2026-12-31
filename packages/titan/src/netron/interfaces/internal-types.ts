@@ -11,6 +11,7 @@ import type { ServiceStub } from '../service-stub.js';
 import type { AuthCredentials, AuthContext, AuthResult, HttpAuthSecurity } from '../auth/types.js';
 import type { ITokenTransport } from '../auth/token-transport.js';
 import type { PolicyEngine } from '../auth/policy-engine.js';
+import type { NetronInvocationContext } from '../invocation-context.js';
 
 /**
  * Internal interface for AuthenticationManager.
@@ -30,7 +31,7 @@ export interface IAuthenticationManager {
    * @param token - Token to validate
    * @returns Authentication result with context if successful
    */
-  validateToken(token: string): Promise<AuthResult>;
+  validateToken(token: string, target?: Pick<NetronInvocationContext, 'transport' | 'serviceName' | 'methodName'>): Promise<AuthResult>;
   revalidateContext(context: AuthContext): Promise<AuthContext>;
 
   /**

@@ -639,7 +639,11 @@ export class HttpServer extends EventEmitter implements ITransportServer {
         const authManager = netron?.authenticationManager;
         if (authManager) {
           try {
-            const result = await authManager.validateToken(token);
+            // Use the server's resolved service version, never request headers
+            // or metadata, to constrain a method-scoped service credential.
+            const result = await authManager.validateToken(token, {
+              transport: ctx.transport, serviceName: ctx.serviceName, methodName: ctx.methodName,
+            });
             if (result.success && result.context) {
               // Use 'authContext' (no hyphen) to match what auth middleware expects
               ctx.metadata.set('authContext', result.context);

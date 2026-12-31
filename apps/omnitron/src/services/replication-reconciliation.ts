@@ -4,6 +4,7 @@ import { prepareMetricSample, type MetricSample, type PostgresMetricsStorage } f
 import { createMigrationHistory, createMigrationRunner } from '../migration/index.js';
 import { toIsoUtc } from '../database/sqlite-date-binding.js';
 import type { OmnitronDatabase } from '../database/schema.js';
+import { stableJson } from '../shared/canonical-json.js';
 import type { SyncBatch } from './sync.service.js';
 
 const PAGE_LIMIT = 256;
@@ -51,18 +52,24 @@ export function replicatedMetric(nodeId: string, entry: SyncBatch['entries'][num
   const labels = entry.payload['labels'] ?? {};
   if (typeof labels !== 'object' || labels === null || Array.isArray(labels)) throw new TypeError('Invalid metric labels');
   const timestamp = entry.payload['timestamp'] ?? toIsoUtc(entry.createdAt);
-  return prepareMetricSample({
+  // Validate the whole input, including any untrusted node label, before
+  // assigning the connection's identity. Do not mutate the source payload.
+  const sample = prepareMetricSample({
     id: `replicated:${createHash('sha256').update(JSON.stringify([nodeId, entry.id])).digest('hex')}`,
     name: entry.payload['name'] as string, value: entry.payload['value'] as number,
     timestamp: typeof timestamp === 'number' ? timestamp : Date.parse(String(timestamp)),
     labels: { ...labels as Record<string, string>,
-      ...entry.payload['app'] !== undefined ? { app: entry.payload['app'] as string } : {}, node: nodeId },
+      ...entry.payload['app'] !== undefined ? { app: entry.payload['app'] as string } : {} },
   });
+  sample.labels['node'] = nodeId;
+  // Legacy longer identifiers retain the ordinary limit. Classify malformed
+  // entries here, before the database writer, so they cannot block a page.
+  return nodeId.length <= 128 && nodeId.trim() ? sample : prepareMetricSample(sample);
 }
 
 export function metricReceiptHash(epoch: string, sample: MetricSample): string {
-  const s = prepareMetricSample(sample);
-  return createHash('sha256').update(JSON.stringify([epoch, s.id, s.name, s.value, s.timestamp, s.labels])).digest('hex');
+  // The input has already been validated and attributed by replicatedMetric.
+  return createHash('sha256').update(stableJson([epoch, sample.id, sample.name, sample.value, sample.timestamp, sample.labels])).digest('hex');
 }
 
 /**
@@ -209,8 +216,8 @@ export async function readUnverifiedMetrics(db: Kysely<unknown>, nodeId: string,
 
 function sameSample(row: { name: string; value: number; timestamp: number | string; labels: unknown }, sample: MetricSample): boolean {
   const labels = typeof row.labels === 'string' ? JSON.parse(row.labels) : row.labels;
-  const stored = prepareMetricSample({ name: row.name, value: row.value, timestamp: Number(row.timestamp), labels: labels as Record<string, string> });
-  return stored.name === sample.name && stored.value === sample.value && stored.timestamp === sample.timestamp && JSON.stringify(stored.labels) === JSON.stringify(sample.labels);
+  return row.name === sample.name && row.value === sample.value && Number(row.timestamp) === sample.timestamp
+    && stableJson(labels) === stableJson(sample.labels);
 }
 
 /** Counts only newly inserted immutable proofs, in the same transaction. */
@@ -303,7 +310,7 @@ export async function reconcileMetricPage(db: Kysely<OmnitronDatabase>, storage:
       }
     }
     if (options.restore && fresh.length) {
-      await storage.writeInTransaction(transaction, missing);
+      await storage.writeInTransaction(transaction, missing, page.nodeId);
       await journal.insertInto('sync_reconciliations').values(fresh).execute();
       await addTotals(journal, fresh);
     }

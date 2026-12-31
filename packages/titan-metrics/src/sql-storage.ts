@@ -62,20 +62,41 @@ export interface SqlMetricsStorageOptions {
 
 /** Assign once, before retrying a possibly committed write. Never mutate caller labels. */
 export function prepareMetricSample(sample: MetricSample): MetricSample & { id: string } {
+  return prepareSqlSample(sample);
+}
+
+const MAX_LABELS = 64;
+const MAX_LABEL_BYTES = 8192;
+
+function prepareSqlSample(sample: MetricSample, sender?: string): MetricSample & { id: string } {
   if (!sample || typeof sample.name !== 'string' || sample.name.length === 0 || sample.name.length > 512
     || !Number.isFinite(sample.value) || !Number.isSafeInteger(sample.timestamp) || sample.timestamp < 0
     || !sample.labels || Array.isArray(sample.labels) || typeof sample.labels !== 'object'
-    || Object.keys(sample.labels).length > 64
-    || Object.entries(sample.labels).some(([key, value]) => key.length > 256 || typeof value !== 'string' || value.length > 4096)
     || (sample.id !== undefined && (typeof sample.id !== 'string' || sample.id.length === 0 || sample.id.length > 512))) {
-    throw new TypeError('Invalid metric sample: require a name, finite value, epoch milliseconds and bounded string labels');
+    throw new TypeError('Invalid metric sample: require a name, finite value, epoch milliseconds and string labels');
+  }
+  // Bound the work before sorting. Only the transaction's authenticated
+  // attribution can occupy a separate slot, never a user-supplied node.
+  const attributed = typeof sender === 'string' && sender.length <= 128 && sender.trim().length > 0
+    && Object.hasOwn(sample.labels, 'node') && sample.labels['node'] === sender;
+  const limit = attributed ? MAX_LABELS + 1 : MAX_LABELS;
+  const keys = Object.keys(sample.labels);
+  if (keys.length > limit || (keys.length === limit && !keys.includes('app'))) {
+    throw new TypeError(`Invalid metric sample: exceeded ${MAX_LABELS} label keys including app`);
+  }
+  if (keys.some(key => key.length > 256 || typeof sample.labels[key] !== 'string' || sample.labels[key]!.length > 4096)) {
+    throw new TypeError('Invalid metric sample: require bounded string labels');
   }
   const normalized = normaliseAppScope(sample);
   const labels = orderedLabels(normalized.labels);
-  // Adding or filling app must not turn an accepted sample into an invalid retry.
-  if (!labels['app'] || (normalized !== sample && Object.keys(labels).length > 64)
-    || Buffer.byteLength(JSON.stringify(labels)) > 8192) {
-    throw new TypeError('Invalid metric sample: scoped labels must fit 64 keys and 8192 UTF-8 bytes');
+  if (!labels['app']) throw new TypeError('Invalid metric sample: missing app label');
+  // Always store and hash the full series. A node added by the receiver
+  // does not consume the original sender's byte budget.
+  if (Buffer.byteLength(JSON.stringify(labels)) > MAX_LABEL_BYTES) {
+    const { node, ...source } = labels;
+    if (!attributed || node !== sender || Buffer.byteLength(JSON.stringify(source)) > MAX_LABEL_BYTES) {
+      throw new TypeError(`Invalid metric sample: scoped labels exceed ${MAX_LABEL_BYTES} UTF-8 bytes`);
+    }
   }
   // Keep a flush on adjacent primary-key pages even when samples arrive
   // out of timestamp order. Retries and replicas retain their original IDs.
@@ -198,11 +219,11 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
     try { await operation(); } finally { this.writers.delete(writer); }
   }
 
-  /** The outer commit proves persistence. Use a trusted sender identity for pacing, never a sample label. */
+  /** The outer commit proves persistence. Use a trusted sender identity for pacing and attribution, never a sample label. */
   async writeInTransaction(
     trx: Transaction<MetricsDatabase> | Transaction<DB>, samples: MetricSample[], sender?: string,
   ): Promise<void> {
-    const prepared = samples.map(prepareMetricSample);
+    const prepared = samples.map(sample => prepareSqlSample(sample, sender));
     if (sender === undefined || this.dialect !== 'postgres') return this.trackWrite(() => this.writePages(trx, prepared, this.joined));
     const pacing = this.senders.get(sender) ?? { window: { rows: this.batchSize } };
     this.senders.delete(sender);

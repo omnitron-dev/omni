@@ -241,7 +241,7 @@ export async function reconcileHistoryPage(db: Kysely<OmnitronDatabase>, storage
         if (old) present++; else additions.push(sample);
       }
       missing = additions.length;
-      if (options.restore && additions.length) await storage.writeInTransaction(trx, additions);
+      if (options.restore && additions.length) await storage.writeInTransaction(trx, additions, manifest.nodeId);
     } else {
       const wanted = page.entries.map(entry => ({ key: entry.id, count: entry.count ?? 1, ...historicalLog(entry.payload) }));
       const matches = (await sql<{ key: string; n: number }>`WITH wanted AS (

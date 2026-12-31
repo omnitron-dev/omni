@@ -65,6 +65,15 @@ outbox without a second commit. Preserve sample IDs across retries. Register
 `METRICS_POSTGRES_SCHEMA_V1` with the application's migration runner; SQLite has
 idempotent initialization. The new table is `metrics_samples`.
 
+A source sample has up to 64 labels including the normalized `app`. The JSON
+encoding of those labels can occupy up to 8192 UTF-8 bytes. Receivers validate
+the original payload before assigning `node` from the authenticated connection.
+Only `writeInTransaction(transaction, samples, sender)` can store that additional
+label outside the source budget. It must equal the trusted sender ID (up to
+128 characters). Never obtain the sender argument from a sample. The stored
+series and reconciliation receipt include the assigned node. Retry a missing
+reply with the original sample ID and preserve any earlier rejection receipt.
+
 Synchronous `record*` methods use a bounded volatile queue. `recordDurable()`
 returns a persistent receipt or rejects; `getStorageStatus()` exposes pending
 samples/bytes, last completed write, errors and losses. `flush()` and `stop()` wait

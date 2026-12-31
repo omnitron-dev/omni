@@ -42,6 +42,7 @@ import { MetricsRegistry, PostgresMetricsStorage, SQLiteMetricsStorage } from '@
 
 import type { OmnitronDatabase } from '../../src/database/schema.js';
 import { SyncService, type SyncBatch } from '../../src/services/sync.service.js';
+import { metricReceiptHash, replicatedMetric } from '../../src/services/replication-reconciliation.js';
 
 /** A connection attempt may report only the errors inside AggregateError. */
 const unreachableDatabase = () => new AggregateError([
@@ -105,8 +106,8 @@ async function metricReceiver() {
     now += 200; // waiting for the commit reply
     await afterCommit();
   });
-  const write = vi.spyOn(storage, 'writeInTransaction').mockImplementation(async (trx, samples) => {
-    await sqlite.writeInTransaction(trx, samples);
+  const write = vi.spyOn(storage, 'writeInTransaction').mockImplementation(async (trx, samples, sender) => {
+    await sqlite.writeInTransaction(trx, samples, sender);
     now += 450;
   });
   service.setMetricsStorage(storage);
@@ -144,6 +145,57 @@ describe('metric transaction timing', () => {
       expect(scrape).toContain(`calls{${labels}} 5`);
       expect(scrape).toContain(`cpu_percent{${labels}} 42`);
       expect(scrape).not.toContain('spoofed');
+    } finally { await db.destroy(); }
+  });
+
+  it('commits a full source budget with its authenticated node once, without reopening old refusals', async () => {
+    const { db, database, service, record, write } = await metricReceiver();
+    try {
+      const page = metricPage(3);
+      const tags = Object.fromEntries(Array.from({ length: 61 }, (_, i) => ['k' + i, 'v']));
+      const base = { ...tags, app: 'api', a: 'я'.repeat(2048), z: '' };
+      const labels = { ...base, z: 'z'.repeat(8192 - Buffer.byteLength(JSON.stringify(base))) };
+      expect(Object.keys(labels)).toHaveLength(64);
+      expect(Buffer.byteLength(JSON.stringify(labels))).toBe(8192);
+      page.entries[0]!.payload['labels'] = labels;
+      page.entries[2]!.payload['labels'] = labels;
+      page.checksum = createHash('sha256').update(JSON.stringify(page.entries)).digest('hex');
+      database.prepare("INSERT INTO sync_ingested VALUES (?, '3', 'discarded')").run(page.nodeId);
+      expect(await service.receiveBatch(page)).toMatchObject({ committedIds: ['1', '2'], discardedIds: ['3'], failedIds: [] });
+      expect(await service.receiveBatch(page)).toMatchObject({ duplicateIds: ['1', '2'], discardedIds: ['3'], failedIds: [] });
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(record).toHaveBeenCalledTimes(2);
+      expect(labels).not.toHaveProperty('node');
+      const sample = replicatedMetric(page.nodeId, page.entries[0]!);
+      const full: Record<string, string> = { ...labels, node: page.nodeId };
+      const canonical = Object.fromEntries(Object.keys(full).sort().map(key => [key, full[key]]));
+      expect(sample.labels).toEqual(full);
+      expect(database.prepare('SELECT labels,series FROM metrics_samples WHERE id=?').get(sample.id)).toEqual({
+        labels: JSON.stringify(canonical), series: createHash('sha256').update(JSON.stringify(canonical)).digest('hex'),
+      });
+      expect(metricReceiptHash('epoch', sample)).toBe(createHash('sha256')
+        .update(JSON.stringify(['epoch', sample.id, sample.name, sample.value, sample.timestamp, canonical])).digest('hex'));
+    } finally { await db.destroy(); }
+  });
+
+  it('keeps prior metric proof bytes when the source and receiver disagree on the node', () => {
+    const entry = metricPage(1).entries[0]!;
+    entry.payload['labels'] = { z: 'eu', '10': 'ten', '2': 'two', node: 'untrusted', app: 'api' };
+    const sample = replicatedMetric('edge-7', entry);
+    const id = 'replicated:' + createHash('sha256').update(JSON.stringify(['edge-7', '1'])).digest('hex');
+    const canonical = { '2': 'two', '10': 'ten', app: 'api', node: 'edge-7', z: 'eu' };
+    expect(metricReceiptHash('epoch', sample)).toBe(createHash('sha256')
+      .update(JSON.stringify(['epoch', id, 'cpu', 0, Date.parse(entry.createdAt), canonical])).digest('hex'));
+  });
+
+  it('rejects oversized source labels even if overwriting their node would make them fit', async () => {
+    const { db, service } = await metricReceiver();
+    try {
+      const page = metricPage(2);
+      const labels = { app: 'api', node: 'n'.repeat(4096), a: 'a'.repeat(4096) };
+      page.entries[0]!.payload['labels'] = labels;
+      page.checksum = createHash('sha256').update(JSON.stringify(page.entries)).digest('hex');
+      expect(await service.receiveBatch(page)).toMatchObject({ committedIds: ['2'], discardedIds: ['1'], failedIds: [] });
     } finally { await db.destroy(); }
   });
 

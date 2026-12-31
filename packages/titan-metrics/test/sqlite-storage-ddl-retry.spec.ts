@@ -107,8 +107,10 @@ it('rejects oversized scoped labels before they can block later samples or chang
   expect(exact.labels).not.toHaveProperty('app');
   expect(over.labels.app).toBe('');
 
-  await expect(storage.write([extra])).rejects.toThrow('Invalid metric sample');
-  await expect(db.transaction().execute(trx => storage.writeInTransaction(trx, [over]))).rejects.toThrow('Invalid metric sample');
+  await expect(storage.write([extra])).rejects.toThrow('64 label keys');
+  await expect(db.transaction().execute(trx => storage.writeInTransaction(trx, [over]))).rejects.toThrow('8192 UTF-8 bytes');
+  expect(() => prepareMetricSample({ ...sample, labels: { ...tags, app: 'api', extra: 'я' } })).toThrow('64 label keys');
+  expect(() => prepareMetricSample({ ...sample, labels: { app: false as never } })).toThrow('string labels');
   await db.transaction().execute(trx => storage.writeInTransaction(trx, [{ ...exact, labels: { a, z } }]));
   const rows = await db.selectFrom('metrics_samples').selectAll().execute();
   expect(rows).toHaveLength(3);
@@ -116,4 +118,30 @@ it('rejects oversized scoped labels before they can block later samples or chang
   expect(rows.find(row => row.id === exact.id)).toMatchObject({
     app: '__daemon__', labels, series: createHash('sha256').update(labels).digest('hex'),
   });
+});
+
+it('limits the extra label to the authenticated transaction sender and keeps source limits intact', async () => {
+  const db = new Kysely<MetricsDatabase>({ dialect: new SqliteDialect({ database: new Database(':memory:') }) });
+  cleanup.push(() => db.destroy());
+  const storage = new SQLiteMetricsStorage(db);
+  await storage.initialize();
+  const tags = Object.fromEntries(Array.from({ length: 63 }, (_, i) => ['k' + i, 'v']));
+  const labels = { ...tags, app: 'api', node: 'edge' };
+  const point = { ...sample, labels };
+  const write = (input: Record<string, string>, sender?: string) => db.transaction().execute(
+    trx => storage.writeInTransaction(trx, [{ ...sample, labels: input }], sender));
+  expect(() => prepareMetricSample(point)).toThrow('Invalid metric sample');
+  await expect(storage.write([point])).rejects.toThrow('Invalid metric sample');
+  await expect(write(labels)).rejects.toThrow('Invalid metric sample');
+  await expect(write(labels, 'other')).rejects.toThrow('Invalid metric sample');
+  const longNode = 'n'.repeat(129);
+  await expect(write({ ...labels, node: longNode }, longNode)).rejects.toThrow('Invalid metric sample');
+  await expect(write({ ...labels, extra: 'x' }, 'edge')).rejects.toThrow('Invalid metric sample');
+  await expect(write({ app: 'api', node: 'edge', a: 'x'.repeat(4096), b: 'y'.repeat(4096) }, 'edge'))
+    .rejects.toThrow('Invalid metric sample');
+  await write(labels, 'edge');
+  await write(labels, 'edge');
+  const rows = await db.selectFrom('metrics_samples').selectAll().execute();
+  expect(rows).toHaveLength(1);
+  expect(JSON.parse(rows[0]!.labels)).toEqual(labels);
 });

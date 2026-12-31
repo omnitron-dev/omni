@@ -1969,16 +1969,26 @@ export async function doctorCommand(options: { volumesOnly?: boolean; compareVol
 }
 
 function report(findings: Findings, volumesOnly = false, baseline?: string): void {
-  const changes = baseline && compareVolumeReport(baseline, [...findings.volumes.values()]);
-  const items = findings.all();
-
+  const changes = baseline === undefined ? undefined : compareVolumeReport(baseline, [...findings.volumes.values()]);
   const skipped = findings.skipped();
+  const comparisonComplete = changes && changes.length > 0 && skipped.length === 0 && changes.every(c => c.comparable);
+  // An unsuccessful comparison can still yield a complete new baseline.
+  if (comparisonComplete === false) {
+    findings.add({
+      id: 'infra.volume-comparison',
+      severity: 'error',
+      title: 'Volume comparison incomplete',
+      evidence: ['Changes could not be established for every expected volume use.'],
+      remedy: 'Check the inventory and skipped readings. Compare two complete observations of the same running containers.',
+    });
+  }
+  const items = findings.all();
 
   if (isJsonMode()) {
     emitJson({
       ok: items.length === 0 && (!volumesOnly || skipped.length === 0),
       volumeCapacity: [...findings.volumes.values()],
-      ...(changes && { volumeChanges: changes }),
+      ...(changes && { volumeChanges: changes, comparisonComplete }),
       ...(volumesOnly && { writeVerified: false }),
       // `ok` alone cannot carry this: a run where the database was unreachable
       // reports `ok: false` with one finding, and a CI gate reading only `ok`
@@ -1998,7 +2008,7 @@ function report(findings: Findings, volumesOnly = false, baseline?: string): voi
         log.info(label + (change.comparable
           ? ' capacity change ' + change.capacityDeltaBytes + ' B, occupied change ' + change.usedDeltaBytes +
             ' B, available change ' + change.availableDeltaBytes + ' B'
-          : ' has no comparable earlier reading'));
+          : ' cannot be compared (' + change.reason + ')'));
       }
     }
     const errors = items.filter((f) => f.severity === 'error').length;

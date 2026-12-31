@@ -58,6 +58,10 @@ Compare a second observation with a complete saved JSON report using
 engine, device, filesystem, mount, role and container incarnation. A decrease
 in available bytes can reflect both a change in exposed capacity and growth
 in occupied space. Repeated views of shared space must not be added.
+`data.complete` covers the current observation. A comparison with no readings,
+skipped checks or any non-comparable use sets `data.comparisonComplete` and
+`data.ok` to false and exits with code 1. Check `data.volumeChanges[].reason`
+for `missing`, `added`, `replaced` or `not-newer` before interpreting deltas.
 
 ### Admit a bounded background write
 
@@ -107,6 +111,10 @@ For objects supply the exact service and `minio-data` bytes. The owner
 reserves twice that growth and keeps a separate safety margin. It sums
 requirements on shared devices, honors the smallest observed quota headroom,
 and starts a fresh observation for each wave of reservations and handoffs.
+When a filesystem contains MinIO, the controller protects the MinIO margin
+on each reading of that filesystem. Different totals can reflect a changing
+VM capacity. This conservative check can also pause a job when a smaller
+mount quota is independent.
 Different filesystem device numbers can share an APFS capacity pool. Budget
 the combined temporary and container growth on each candidate host device
 until physical independence is established. This can pause work even when
@@ -125,6 +133,8 @@ record while a transaction may still commit cannot prove rollback. An expired
 reservation still counts toward usage. Use the updated revision and the
 application's last confirmed cursor for the next page. Console → Containers
 shows paused and outstanding work without exposing settlement tokens.
+A refusal for another batch of the same job appears separately with its own
+observation time. A duplicate request cannot hide an unconfirmed write.
 Outstanding tickets survive controller restart. Refusal details are transient.
 
 Use **Containers → Check space** on a local scope to request one measurement.

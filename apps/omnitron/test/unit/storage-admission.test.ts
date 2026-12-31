@@ -233,9 +233,14 @@ describe('shared storage admission', () => {
     group.uses[1]!.availableBytes = 2 * GiB;
     const budget = storageBudget(snap, req);
     if (!(budget instanceof Map)) throw Error('Missing shared resource');
-    expect([...budget.values()][0]).toMatchObject({ resource: 'db/postgres-wal', availableBytes: GiB });
+    // A 2 GiB free reading cannot guarantee the reserve for a 1 GiB
+    // part when shared with MinIO. A PG-only device has its own floor.
+    expect([...budget.values()][0]).toMatchObject({ resource: 'db/postgres-wal', availableBytes: 0 });
     group.uses.pop();
     expect(storageBudget(snap, req)).toMatchObject({ reason: 'unknown' });
+    const db = storageBudget(snap, { ...req, volumes: req.volumes.filter(v => v.role !== 'minio-data') });
+    if (!(db instanceof Map)) throw Error('Missing database budget');
+    expect([...db.values()][0]).toMatchObject({ resource: 'db/postgres-wal', availableBytes: GiB });
   });
 });
 
@@ -252,6 +257,65 @@ it('rejects malformed counters, missing WAL demand and malformed persisted reser
   expect(storageBudget(snap, request)).toMatchObject({ reason: 'unknown' });
   corrupt({ jobs: { broken: { revision: 0, hold: null } }, sampledAfter: 1 });
   await expect(service.reserve(page((await service.observe()).id))).rejects.toThrow(/ledger/);
+});
+
+it('keeps the live batch and a later refusal distinct for the same job', async () => {
+  const { service } = fixture();
+  const request = page((await service.observe()).id);
+  const first = await service.reserve(request);
+  if (first.state !== 'reserved') throw Error('Expected a reservation');
+  expect(await service.submit(first.reservation)).toMatchObject({ state: 'admitted' });
+  const sent = service.activity()[0]!;
+  expect(sent).toMatchObject({ batch: request.batch, phase: 'submitted' });
+  vi.advanceTimersByTime(1500);
+  expect(await service.reserve(request)).toMatchObject({ reason: 'busy' });
+  expect(service.activity()).toEqual([sent]);
+  const denied = await service.reserve({ ...request, batch: 'page-2' });
+  expect(denied).toMatchObject({ reason: 'busy' });
+  const activity = service.activity();
+  expect(activity[0]).toEqual(sent);
+  expect(activity[1]).toMatchObject({
+    batch: 'page-2', measuredAt: new Date().toISOString(), phase: 'paused_capacity', pressure: denied,
+  });
+  vi.advanceTimersByTime(30000);
+  expect(service.activity()).toEqual([{ ...sent, phase: 'reconcile' }, activity[1]]);
+  service.settle(first.reservation, 'committed');
+  expect(service.activity()).toEqual([{ ...activity[1], lastCommitted: request.batch }]);
+});
+
+it('charges unsettled writes against a smaller shared capacity reported after the MinIO reading', async () => {
+  let shrink = false;
+  const { service } = fixture(snapshot => {
+    for (const host of snapshot.host) host.availableBytes = 32 * GiB;
+    const group = snapshot.volumes[0]!;
+    group.totalBytes = 1024 * GiB;
+    group.availableBytes = 24 * GiB;
+    group.capacityVaries = shrink;
+    group.uses.reverse(); // MinIO, WAL, then PostgreSQL on the same device.
+    for (const use of group.uses) {
+      const drop = shrink && use.role !== 'minio-data' ? 7 * GiB : 0;
+      use.totalBytes = group.totalBytes - drop;
+      use.availableBytes = group.availableBytes - drop;
+    }
+  });
+  const owner = new InfrastructureRpcService(() => null);
+  owner.setStorageAdmission(service);
+  const first = page((await service.observe()).id);
+  const previous = await service.reserve(first);
+  if (previous.state !== 'reserved') throw Error('Expected a reservation');
+  expect(await service.submit(previous.reservation)).toMatchObject({ state: 'admitted' });
+  vi.advanceTimersByTime(31000);
+  const write = vi.fn(async () => 'committed' as const);
+  expect(await runStorageBatch(owner, first, write)).toEqual({ state: 'reconcile', batch: first.batch });
+  const next = await service.reserve({ ...page((await service.observe()).id), job: 'another' });
+  if (next.state !== 'reserved') throw Error('Expected a second reservation');
+  shrink = true;
+  expect(await service.submit(next.reservation)).toMatchObject({
+    state: 'paused_capacity', reason: 'insufficient', requiredBytes: 4 * GiB,
+    availableBytes: 17 * GiB - (Math.floor(1017 * GiB / 100) + 2 * GiB + 1) - 4 * GiB,
+  });
+  expect(write).not.toHaveBeenCalled();
+  expect(service.status(scope).submitted).toBe(true);
 });
 
 it('does not write on refusal or expose a ticket in viewer activity', async () => {

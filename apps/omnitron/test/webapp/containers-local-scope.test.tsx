@@ -263,11 +263,17 @@ it('scopes admission warnings to the selected project without repeating probes',
     stack: 'dev', lastCommitted: 'page-1',
     pressure: { resource: 'db/postgres-wal', reason: 'insufficient', requiredBytes: 4096, availableBytes: 0 },
   };
-  rpc.activity.mockResolvedValue([{ ...paused, project: 'sample' }, { ...paused, project: 'unrelated', job: 'other-import' }]);
+  rpc.activity.mockResolvedValue([
+    { ...paused, project: 'sample', batch: 'page-3', phase: 'submitted', pressure: undefined },
+    { ...paused, project: 'sample' },
+    { ...paused, project: 'unrelated', job: 'other-import' },
+  ]);
   render(view());
   expect(await screen.findByText(/Storage admission paused/)).toBeInTheDocument();
   expect(screen.getByText(/4 KiB needed, 0 B available/)).toBeInTheDocument();
-  expect(screen.getByText(/Last confirmed page-1/)).toBeInTheDocument();
+  expect(screen.getByText(/Batch page-2 · Last confirmed page-1/)).toBeInTheDocument();
+  expect(screen.getByText(/Write pending confirmation/)).toBeInTheDocument();
+  expect(screen.getByText(/Batch page-3 · Last confirmed page-1/)).toBeInTheDocument();
   expect(screen.queryByText(/other-import/)).toBeNull();
   expect(rpc.activity.mock.calls.length).toBe(rpc.list.mock.calls.length);
 });

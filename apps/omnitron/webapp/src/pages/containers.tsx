@@ -521,7 +521,7 @@ function ContainerInventory() {
       {readActivity && snapshot?.activity?.filter(item =>
         !activeProject || visibleStackName(item.project, item.stack) !== null
       ).map(({ project, stack, job, batch, lastCommitted, measuredAt, phase, pressure }) => (
-        <Alert key={JSON.stringify([project, stack, job])} severity={pressure || phase === 'reconcile' ? 'warning' : 'info'} variant="outlined">
+        <Alert key={JSON.stringify([project, stack, job, batch])} severity={pressure || phase === 'reconcile' ? 'warning' : 'info'} variant="outlined">
           <Typography variant="subtitle2">
             {activeProject ?? project} / {activeProject ? visibleStackName(project, stack) : stack} · {job} · {phase === 'reconcile' ? 'Verify the last write before retrying'
               : pressure ? 'Storage admission paused' : phase === 'submitted' ? 'Write pending confirmation' : 'Space reserved'}

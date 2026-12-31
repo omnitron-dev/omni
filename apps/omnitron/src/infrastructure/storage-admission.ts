@@ -110,15 +110,16 @@ export function storageBudget(snapshot: StorageSnapshot, request: StorageBatch):
   const scratchBytes = request.scratchBytes ?? 0;
   const peak = growth + scratchBytes;
   for (const group of snapshot.volumes) {
-    const objectVolumes = new Set(group.uses.filter(u => u.role === 'minio-data').map(u => u.totalBytes));
+    const protectsMinio = group.uses.some(u => u.role === 'minio-data');
     // A write to another guest device can shrink the capacity exposed to MinIO.
-    const requiredBytes = vm && objectVolumes.size ? peak : (demands.get(group) ?? 0) + scratchBytes;
+    const requiredBytes = vm && protectsMinio ? peak : (demands.get(group) ?? 0) + scratchBytes;
     if (!requiredBytes) continue;
     const id = JSON.stringify([group.engine, group.device, group.filesystemId]);
     if (result.has(id)) return pause('unknown', 'inventory');
     for (const use of group.uses) {
-      // A later PG observation of the same capacity can be lower than MinIO's.
-      const minio = objectVolumes.has(use.totalBytes)
+      // Different totals may be independent quotas or a shrinking shared disk.
+      // Preserve the MinIO floor on every plausible reading of that disk.
+      const minio = protectsMinio
         ? minioHeadroom(use.availableBytes, use.totalBytes).minimumForGiBPart : 0;
       const availableBytes = Math.max(0, use.availableBytes - Math.max(minio, runtimeReserveBytes(use.totalBytes)));
       const prior = result.get(id);
@@ -187,16 +188,23 @@ export class StorageAdmission {
   activity(): StorageActivity[] {
     const view = new Map(this.denied);
     const ledger = readLedger(this.db.kvGetSync<Ledger>(key, { strict: true }));
+    const active: StorageActivity[] = [];
     for (const [id, { hold, lastCommitted }] of Object.entries(ledger.jobs)) {
-      if (hold) {
-        const { project, stack, job, batch, expiresAt } = hold.lease;
-        const phase = Date.parse(expiresAt) <= Date.now() ? 'reconcile' : hold.submitted ? 'submitted' : 'reserved';
-        const pressure = this.denied.get(id)?.pressure;
-        view.set(id, { project, stack, job, batch, measuredAt: hold.measuredAt, phase,
-          ...(lastCommitted && { lastCommitted }), ...(pressure && { pressure }) });
-      } else if (lastCommitted && view.has(id)) view.set(id, { ...view.get(id)!, lastCommitted });
+      const refusal = view.get(id);
+      if (refusal && lastCommitted) view.set(id, { ...refusal, lastCommitted });
+      if (!hold) continue;
+      const { project, stack, job, batch, expiresAt } = hold.lease;
+      const phase = Date.parse(expiresAt) <= Date.now() ? 'reconcile' : hold.submitted ? 'submitted' : 'reserved';
+      // A retry cannot turn an outstanding write into a paused one. A different
+      // batch keeps its own refusal, including the time of that measurement.
+      if (refusal?.batch === batch) {
+        if (phase === 'reserved' && refusal.pressure?.reason !== 'busy') continue;
+        view.delete(id);
+      }
+      active.push({ project, stack, job, batch, measuredAt: hold.measuredAt, phase,
+        ...(lastCommitted && { lastCommitted }) });
     }
-    return [...view.values()];
+    return [...active, ...view.values()];
   }
 
   private record(request: StorageBatch, result: StorageDecision, measuredAt: string): StorageDecision {

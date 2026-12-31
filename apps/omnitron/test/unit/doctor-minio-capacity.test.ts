@@ -1,4 +1,8 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { volumeChanges } from '../../src/commands/volume-changes.js';
 import { Findings, doctorCommand, checkInfrastructure } from '../../src/commands/doctor.js';
 import { observeStorage } from '../../src/infrastructure/storage-observation.js';
 import { MINIO_IMAGE, MINIO_RECIPE_SHA256 } from '../../src/infrastructure/presets/minio.js';
@@ -249,16 +253,73 @@ describe('doctor --volumes-only', () => {
   const same = [firstDir, '252 18 41c0', firstDir].join('\n');
   const counters = 'a402 4096 26214400 1048576 1048576';
 
-  async function volumes(containers: ContainerState[]) {
+  async function volumes(containers: ContainerState[], compareVolumes?: string) {
     const listContainers = vi.fn().mockResolvedValue(containers);
     service.mockResolvedValue({ listContainers });
-    await doctorCommand({ volumesOnly: true });
+    await doctorCommand(compareVolumes ? { compareVolumes } : { volumesOnly: true });
     expect(service).toHaveBeenCalledExactlyOnceWith('OmnitronInfra');
     expect(listContainers).toHaveBeenCalledTimes(1);
     expect(disconnect).toHaveBeenCalledTimes(1);
     expect(emitJson).toHaveBeenCalledTimes(1);
     return emitJson.mock.calls[0]![0];
   }
+
+  it.each(['stable', 'missing', 'added', 'replaced', 'not-newer', 'empty', 'skipped'] as const)(
+    'keeps comparison coverage separate from the snapshot for %s', async mode => {
+      const groups = [...(await check(counters)).volumes.values()];
+      const prior = groups[0]!.uses[0]!;
+      prior.observedAt = mode === 'not-newer' ? '2999-01-01T00:00:00Z' : '2000-01-01T00:00:00Z';
+      if (mode === 'replaced') {
+        prior.container = 'earlier-minio';
+        prior.containerId = 'f'.repeat(64);
+      }
+      const dir = mkdtempSync(join(tmpdir(), 'doctor-volumes-'));
+      const saved = process.exitCode;
+      try {
+        process.exitCode = 0;
+        const file = join(dir, 'before.json');
+        writeFileSync(file, JSON.stringify({ data: {
+          complete: true, comparisonComplete: false, ok: false,
+          volumeCapacity: mode === 'added' || mode === 'empty' ? [] : groups,
+        } }));
+        const inventory = mode === 'missing' || mode === 'empty' ? [] : [container];
+        if (inventory.length) probe(observation, firstDir, counters);
+        if (mode === 'skipped') inventory.push({ ...pg, image: 'postgres:18-alpine' });
+        const result = await volumes(inventory, file);
+        const stable = mode === 'stable';
+        expect(result).toMatchObject({
+          ok: stable, complete: mode !== 'skipped', comparisonComplete: stable, writeVerified: false,
+        });
+        expect(process.exitCode).toBe(stable ? 0 : 1);
+        if (!stable) expect(result.findings).toContainEqual(expect.objectContaining({
+          id: 'infra.volume-comparison', severity: 'error',
+        }));
+        if (mode === 'empty') expect(result.volumeChanges).toEqual([]);
+        else if (stable || mode === 'skipped') expect(result.volumeChanges).toMatchObject([
+          { comparable: true, usedDeltaBytes: 0 },
+        ]);
+        else {
+          expect(result.volumeChanges).toMatchObject([{ comparable: false, reason: mode }]);
+          expect(result.volumeChanges[0]).not.toHaveProperty('usedDeltaBytes');
+        }
+      } finally {
+        process.exitCode = saved;
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+  it('matches the surviving replica before assigning a renamed replacement or a missing reading', async () => {
+    const group = [...(await check(counters)).volumes.values()][0]!;
+    const first = { ...group.uses[0]!, observedAt: '2000-01-01T00:00:00Z' };
+    const other = { ...first, container: 'second', containerId: 'b'.repeat(64), availableBytes: first.availableBytes + 1 };
+    const prior = [{ ...group, uses: [other, first] }];
+    const replacement = { ...group.uses[0]!, container: 'renamed', containerId: 'c'.repeat(64) };
+    const stable = { container: first.container, comparable: true, usedDeltaBytes: 0 };
+    expect(volumeChanges(prior, [group])).toMatchObject([stable, { container: 'second', reason: 'missing' }]);
+    expect(volumeChanges(prior, [{ ...group, uses: [replacement, ...group.uses] }])).toMatchObject([
+      { container: 'renamed', previousContainer: 'second', reason: 'replaced' }, stable,
+    ]);
+  });
 
   it('reports one shared device with all three uses, the minimum free space and earliest observation', async () => {
     const t1 = '2026-05-04T03:12:00.000Z', t2 = '2026-05-04T03:12:01.000Z';

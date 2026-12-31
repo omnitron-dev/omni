@@ -19,7 +19,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 
 import { loadAttestations, type StoredAttestation } from './attest.js';
-import { readReleaseId } from '../shared/release-reading.js';
+import { isReleaseId, readReleaseId, releaseInScope } from '../shared/release-reading.js';
 import { releasesRoot } from './load.js';
 import type { GateOutcome, ReleaseManifest } from './manifest.js';
 import { artifactReleaseContexts, isReadableReleaseManifest, MAX_RELEASE_MANIFEST_BYTES, validateReleaseOrigins } from './origin.js';
@@ -31,6 +31,8 @@ export { releasesRoot };
 /** One release, as a list shows it. */
 export interface ReleaseSummary {
   readonly id: string;
+  /** Exact bytes already read while listing. Older daemons omit this field. */
+  readonly manifestSha256?: string | null;
   /** The project it was built for, read back out of the id. */
   readonly project: string;
   /** True only for readable recorded metadata; manifestError distinguishes refusal from absence. */
@@ -88,8 +90,6 @@ export interface ReleaseSummary {
 /** A release in full, for one screen: the manifest, plus what is beside it. */
 export interface ReleaseDetail extends ReleaseSummary {
   readonly manifest: ReleaseManifest | null;
-  /** Digest of the exact bytes read for this detail; older daemons omit it. */
-  readonly manifestSha256?: string | null;
   /** Optional when read from an older daemon; imported sources must never fall back to the consumer. */
   readonly artifactSources?: readonly ArtifactSourceReading[];
   readonly logs: ReadonlyArray<{ name: string; bytes: number }>;
@@ -282,7 +282,7 @@ export function readArtifactSources(manifest: ReleaseManifest): readonly Artifac
 
 /** Directory identities can be captured before asking the daemon which builds are active. */
 export function listReleaseIds(root: string = releasesRoot(), project?: string): string[] {
-  if (project !== undefined && (typeof project !== 'string' || !isReleaseId(project))) throw Error('A release project must be a single nonempty name');
+  if (project !== undefined && !isReleaseId(project)) throw Error('A release project must be a single nonempty name');
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(root, { withFileTypes: true });
@@ -290,13 +290,8 @@ export function listReleaseIds(root: string = releasesRoot(), project?: string):
     return [];
   }
   return entries
-    .filter(entry => entry.isDirectory() && isReleaseId(entry.name))
-    .map(entry => entry.name)
-    .filter(id => {
-      if (project === undefined) return true;
-      const identity = readReleaseId(id);
-      return identity.projectCommit !== null && identity.project === project;
-    });
+    .filter(entry => entry.isDirectory() && releaseInScope(entry.name, project))
+    .map(entry => entry.name);
 }
 
 /** Every release on this machine, newest build first; unfinished ones last. */
@@ -304,14 +299,9 @@ export function listReleases(root: string = releasesRoot(), project?: string): R
   return listReleaseIds(root, project)
     .map(id => {
       const dir = path.join(root, id), record = readManifestRecord(dir);
-      return summarise(id, dir, record.manifest, record.manifestError);
+      return { ...summarise(id, dir, record.manifest, record.manifestError), manifestSha256: record.sha256 };
     })
     .sort((a, b) => (a.builtAt ?? '') < (b.builtAt ?? '') ? 1 : (a.builtAt ?? '') > (b.builtAt ?? '') ? -1 : a.id < b.id ? 1 : -1);
-}
-
-/** A release id names a directory under the root, and nothing outside it. */
-function isReleaseId(id: string): boolean {
-  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id) && !id.includes('..');
 }
 
 /**
@@ -408,7 +398,15 @@ export function readReleaseLog(
   } finally { fs.closeSync(fd); }
 }
 
+// Refs may have moved since the build. Check the resolved ID, plus any explicit
+// commit pin (including a longer prefix than the eight digits in the ID).
+export function matchesCommit(actual: string | null, resolved: string | null, requested?: string): boolean {
+  return actual !== null && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(actual) && resolved === actual.slice(0, 8) &&
+    (!requested || !/^[a-f0-9]{4,64}$/i.test(requested) || actual.startsWith(requested.toLowerCase()));
+}
+
 export interface PruneResult {
+  readonly review: string;
   /**
    * What would go, oldest first. `bytes` is what the release carries;
    * `keptSource` says it also holds a build root (two clones with their
@@ -439,7 +437,10 @@ export interface PruneResult {
  * and `omnitron release prune` pass the releases their stacks last deployed.
  */
 export function pruneReleases(
-  options: { keep?: number; apply?: boolean; protect?: readonly string[]; root?: string; project?: string; reviewedIds?: ReadonlySet<string> } = {},
+  options: {
+    keep?: number; apply?: boolean; protect?: readonly string[]; root?: string;
+    project?: string; reviewedIds?: ReadonlySet<string>; review?: string; protectionEvidence?: readonly string[];
+  } = {},
 ): PruneResult {
   const keep = options.keep ?? 5;
   if (!Number.isInteger(keep) || keep < 0) throw new Error(`keep takes a whole number of releases, not ${String(options.keep)}`);
@@ -449,9 +450,31 @@ export function pruneReleases(
   const old = all.slice(keep);
   const { reviewedIds } = options;
   const reviewed = reviewedIds ? old.filter(r => reviewedIds.has(r.id)) : old;
+  // A project review may only remove a release whose manifest confirms
+  // both recorded revisions. Unfinished/invalid directories stay visible.
+  if (options.project && options.protectionEvidence) {
+    for (const r of reviewed) {
+      const id = readReleaseId(r.id);
+      if (!matchesCommit(r.projectCommit, id.projectCommit) || !matchesCommit(r.omniCommit, id.omniCommit)) protect.add(r.id);
+    }
+  }
   const spared = reviewed.filter((r) => protect.has(r.id)).map((r) => r.id);
   const doomed = reviewed.filter((r) => !protect.has(r.id)).map((r) => ({ id: r.id, bytes: r.bytes, keptSource: r.keptSource }));
   const removed: string[] = [];
+  // Bind the exact plan in this synchronous pass. A second list after
+  // validation could include a release that was never shown to the operator.
+  const review = createHash('sha256').update(JSON.stringify([
+    'release.prune.v1', root, options.project ?? null, keep,
+    all.map(r => [r.id, r.manifestSha256, r.manifestError]), [...protect].sort(),
+    options.protectionEvidence, spared,
+    doomed.map(item => {
+      const dir = fs.lstatSync(path.join(root, item.id), { bigint: true });
+      if (!dir.isDirectory()) throw Error('Release directory changed during review');
+      return [item, String(dir.dev), String(dir.ino), String(dir.ctimeNs)];
+    }),
+  ])).digest('hex');
+  if (options.review !== undefined && options.review !== review)
+    throw Error('Release inventory or retention changed. Review the current plan before pruning.');
   if (options.apply) {
     for (const d of doomed) {
       fs.rmSync(path.join(root, d.id), { recursive: true, force: true });
@@ -459,6 +482,7 @@ export function pruneReleases(
     }
   }
   return {
+    review,
     doomed,
     removed,
     kept: all.length - doomed.length,

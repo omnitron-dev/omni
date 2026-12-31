@@ -1062,7 +1062,10 @@ export interface ReleaseDeploymentDto {
  * daemon protected on its own and, when it could not tell, why.
  */
 export type ReleasePruneAnswer = import('../../release/store.js').PruneResult & {
-  /** Releases a stack runs, by the daemon's audit trail — never removed. */
+  readonly project: string | null;
+  readonly keep: number;
+  readonly applied: boolean;
+  /** Releases reported by the audit trail, live placements or their rollback targets. */
   readonly protectedByDeployment: readonly string[];
   /** Why the daemon cannot say which releases the stacks run; `null` when it can. */
   readonly unknown: string | null;
@@ -1102,7 +1105,8 @@ export interface IOmnitronReleaseService {
     env?: Record<string, string>;
   }): Promise<import('./releases.js').BuildRecord>;
   stopBuild(data: { buildId: string }): Promise<import('./releases.js').BuildRecord>;
-  prune(data: { keep?: number; apply?: boolean; protect?: string[]; allowUnprotected?: boolean }): Promise<ReleasePruneAnswer>;
+  /** A review digest authorizes exactly the plan just seen. Never send the legacy apply flag. */
+  prune(data: { project?: string; keep?: number; review?: string; protect?: string[]; allowUnprotected?: boolean }): Promise<ReleasePruneAnswer>;
   deployments(data?: { limit?: number }): Promise<ReleaseDeploymentDto[]>;
   /** Take what a stack measured about this release, or refuse it by name. */
   attest(data: { release: string; stack: string; stdout: string }): Promise<AttestStored>;

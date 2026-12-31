@@ -11,7 +11,8 @@ import { DeploymentMigrationRefusal, verifyHandlerRehearsalSources, verifyPostWr
 import { readRecoveryProbeObject, readRecoveryQualificationRelease, recoveryWorkerInput } from './services/recovery-qualification.js';
 import { retainRecoveryInputs } from './services/recovery-inputs.js';
 import { inspectHandlerArtifact, inspectReleaseArtifact } from './release/artifact-inspection.js';
-import { isReleaseId, type LoadedRelease } from './release/load.js';
+import type { LoadedRelease } from './release/load.js';
+import { isReleaseId } from './shared/release-reading.js';
 import { verifyRecoveryRepository } from './release/source.js';
 import type { RecoveryReleaseStore } from './shared/dto/project.js';
 

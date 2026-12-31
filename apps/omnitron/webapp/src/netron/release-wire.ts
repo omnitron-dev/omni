@@ -23,11 +23,12 @@ import type {
   ReleaseDeploymentDto,
   ReleaseDetail,
   ReleasePreflightDto,
+  ReleasePruneAnswer,
   ReleaseSummary,
   StoredAttestation,
 } from '@omnitron-dev/omnitron/dto/services';
 
-import { deploymentsAnswer, readReleaseId, validProducerGates, type DeploymentsAnswer } from '@omnitron-dev/omnitron/release-reading';
+import { deploymentsAnswer, isReleaseId, readReleaseId, releaseInScope, validProducerGates, type DeploymentsAnswer } from '@omnitron-dev/omnitron/release-reading';
 
 import { audit, releases } from './client';
 
@@ -91,8 +92,53 @@ function build(b: BuildRecord): BuildRecord {
   };
 }
 
-/** The release service, with every answer normalised. Mutations pass through. */
+/** A partial answer is fine for a list, never for destructive review. */
+function validPrune(answer: ReleasePruneAnswer, project: string | null, keep: number, plan?: ReleasePruneAnswer) {
+  const scoped = (id: string) => releaseInScope(id, project ?? undefined);
+  if (answer?.project !== project || answer.keep !== keep || answer.applied !== Boolean(plan) ||
+      typeof answer.review !== 'string' || !/^[a-f0-9]{64}$/.test(answer.review) ||
+      !(answer.unknown === null || (typeof answer.unknown === 'string' && answer.unknown.trim())) ||
+      !Number.isSafeInteger(answer.kept) || answer.kept < 0 || !Array.isArray(answer.doomed) ||
+      !Array.isArray(answer.removed) || !Array.isArray(answer.spared) || !Array.isArray(answer.protectedByDeployment)) return false;
+  // In-progress builds can be spared independently of deployment history.
+  const protectedIds = new Set<string>();
+  for (const key of ['protectedByDeployment', 'spared'] as const) {
+    const ids = new Set(answer[key]);
+    if (ids.size !== answer[key].length || !answer[key].every(scoped) ||
+        (plan && (plan[key].length !== ids.size || !plan[key].every(id => ids.has(id))))) return false;
+    for (const id of ids) protectedIds.add(id);
+  }
+  const selected = new Set<string>();
+  let bytes = 0;
+  for (const item of answer.doomed) {
+    if (!item || !scoped(item.id) || protectedIds.has(item.id) || selected.has(item.id) ||
+        !Number.isSafeInteger(item.bytes) || item.bytes < 0 || typeof item.keptSource !== 'boolean') return false;
+    selected.add(item.id);
+    bytes += item.bytes;
+  }
+  if (answer.freedBytes !== bytes) return false;
+  if (!plan) return answer.removed.length === 0;
+  return answer.review === plan.review && answer.unknown === null && answer.kept === plan.kept &&
+    answer.removed.length === plan.doomed.length && selected.size === plan.doomed.length &&
+    plan.doomed.every(({ id, bytes, keptSource }, i) => {
+      const item = answer.doomed[i];
+      return item?.id === id && answer.removed[i] === id && item.bytes === bytes && item.keptSource === keptSource;
+    });
+}
+
+/** The release service, with every answer normalised. */
 export const releaseApi = {
+  async prune(project: string | null, keep: number, plan?: ReleasePruneAnswer) {
+    if (!Number.isSafeInteger(keep) || keep < 0 || (project !== null && !isReleaseId(project)) ||
+        (plan && (!validPrune(plan, project, keep) || plan.unknown !== null || !plan.doomed.length)))
+      throw Error('Preview releases again before removing them.');
+    // A legacy controller ignores review. Sending apply:true would instead delete across projects.
+    const answer = await releases.prune({ ...(project !== null && { project }), keep, ...(plan && { review: plan.review }) });
+    if (!validPrune(answer, project, keep, plan))
+      throw Error('The controller did not confirm the requested scope and release IDs. Check the controller version and preview again.');
+    return answer;
+  },
+
   async list(): Promise<{ releases: ReleaseSummaryView[]; root: string }> {
     const answer = await releases.list();
     return { root: answer?.root ?? '', releases: (answer?.releases ?? []).map(summary) };

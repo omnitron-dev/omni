@@ -26,7 +26,7 @@ import { log, table, prism } from '@xec-sh/kit';
 import { ownedContainerId } from '../infrastructure/owned-container.js';
 import { loadEcosystemConfig } from '../config/loader.js';
 import { createDaemonClient, LONG_REQUEST_TIMEOUT } from '../daemon/daemon-client.js';
-import { isReleaseId } from '../release/load.js';
+import { isReleaseId } from '../shared/release-reading.js';
 import { validateReleaseLedgers } from '../project/release-ledger.js';
 import { parseStrict } from '../../data/operations/recovery-observations.js';
 import type { ReleaseMigrationSelection } from '../shared/dto/services.js';

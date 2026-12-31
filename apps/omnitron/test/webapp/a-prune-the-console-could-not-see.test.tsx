@@ -1,73 +1,163 @@
 // @vitest-environment happy-dom
 
-/**
- * A prune the console could not see.
- *
- * The dialog built the list of releases to keep from `deployments()` and
- * sent it as `protect`. A daemon without its audit trail serves
- * `deployments()` as `[]`, so the list was empty and the second press would
- * have removed the release a stack runs. The daemon now decides what a stack
- * runs from its own trail and says when it cannot (f19b16b0); the dialog
- * shows that answer, names what is kept, and removes nothing while the
- * daemon cannot tell.
- */
-
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render as rtlRender, screen, waitFor } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ThemeProvider, createTheme } from '@mui/material/styles';
 import '@testing-library/jest-dom/vitest';
+import PruneReleasesAction from '../../webapp/src/pages/releases/prune-releases-dialog.js';
+import { releaseApi } from '../../webapp/src/netron/release-wire.js';
 
 const prune = vi.fn();
-
 vi.mock('src/netron/client', () => ({
-  releases: { prune: (...a: unknown[]) => prune(...a) },
+  releases: { prune: (...args: unknown[]) => prune(...args) },
 }));
 
-const answer = (over: Record<string, unknown>) => ({
-  doomed: [{ id: 'sample-202609221438-6c62b7ae-09d95ed2', bytes: 2_000_000 }],
+const review = 'a'.repeat(64);
+const id = 'sample-202609221438-6c62b7ae-09d95ed2';
+const protectedId = 'sample-202609230810-66740d9c-5a3315fc';
+const building = 'sample-202609230811-66740d9c-5a3315fc';
+const other = 'sample-demo-202609221438-6c62b7ae-09d95ed2';
+const answer = (over: Record<string, unknown> = {}) => ({
+  project: 'sample', keep: 5, review, applied: false,
+  doomed: [{ id, bytes: 2_000_000, keptSource: false }],
   removed: [],
-  kept: 3,
+  kept: 5,
   freedBytes: 2_000_000,
   spared: [],
   protectedByDeployment: [],
   unknown: null,
   ...over,
 });
+const theme = createTheme();
+const view = (project: string | null, onPruned = vi.fn()) => (
+  <ThemeProvider theme={theme}>
+    <PruneReleasesAction key={JSON.stringify([project])} project={project} onPruned={onPruned} />
+  </ThemeProvider>
+);
+const button = (name: string) => screen.getByRole('button', { name });
+const open = () => fireEvent.click(button('Prune…'));
+const preview = () => fireEvent.click(button('Preview'));
 
-const render = async () => {
-  const { default: PruneReleasesDialog } = await import('../../webapp/src/pages/releases/prune-releases-dialog.js');
-  rtlRender(
-    <ThemeProvider theme={createTheme()}>
-      <PruneReleasesDialog open onClose={() => undefined} onPruned={() => undefined} />
-    </ThemeProvider>,
-  );
-};
+beforeEach(() => { prune.mockReset(); });
 
-beforeEach(() => {
-  prune.mockReset();
-});
-
-describe('a prune the console could not see', () => {
-  it('says why when the daemon cannot tell what a stack runs, and removes nothing', async () => {
+describe('reviewing a release cleanup', () => {
+  it('does not remove anything when the controller cannot establish deployment protection', async () => {
     prune.mockResolvedValue(answer({ unknown: 'the daemon has no audit trail' }));
-    await render();
-
+    render(view('sample'));
+    open();
+    preview();
     expect(await screen.findByText(/the daemon has no audit trail/)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /remove 1/i })).toBeDisabled();
+    expect(button('Remove 1')).toBeDisabled();
   });
 
-  it('names what is kept because a stack runs it, and asks the daemon without a list of its own', async () => {
-    prune.mockResolvedValue(answer({ protectedByDeployment: ['sample-202609230810-66740d9c-5a3315fc'] }));
-    await render();
+  it('submits only the reviewed selection, respecting deployments and separately protected builds', async () => {
+    const protection = { protectedByDeployment: [protectedId], spared: [building] };
+    prune.mockResolvedValueOnce(answer(protection))
+      .mockResolvedValueOnce(answer({ ...protection, applied: true, removed: [id] }));
+    const onPruned = vi.fn();
+    render(view('sample', onPruned));
+    open();
+    expect(screen.getByRole('dialog')).toHaveAccessibleDescription('Project sample · all stacks on this controller');
+    preview();
+    expect(await screen.findByText(new RegExp(protectedId))).toBeVisible();
+    expect(screen.getByText(new RegExp(building))).toBeVisible();
+    await userEvent.setup().click(button('Remove 1'));
+    expect(await screen.findByText(/Removed 1 release/)).toBeVisible();
+    expect(onPruned).toHaveBeenCalledTimes(1);
+    expect(prune.mock.calls).toEqual([[{ project: 'sample', keep: 5 }], [{ project: 'sample', keep: 5, review }]]);
+  });
 
-    expect(await screen.findByText(/sample-202609230810-66740d9c-5a3315fc/)).toBeInTheDocument();
-    const remove = screen.getByRole('button', { name: /remove 1/i });
-    await waitFor(() => expect(remove).toBeEnabled());
+  it('requires an explicit preview, invalidates on edit, and never issues a second request on blur', async () => {
+    prune.mockResolvedValue(answer({ project: null }));
+    render(view(null));
+    open();
+    const keep = screen.getByRole('spinbutton', { name: 'Keep the newest' });
+    expect(screen.getByRole('dialog')).toHaveAccessibleDescription('All projects on this controller');
+    for (const value of ['', '-1', '1.5', '5']) {
+      fireEvent.change(keep, { target: { value } });
+      fireEvent.blur(keep);
+      expect(button('Preview').hasAttribute('disabled')).toBe(value !== '5');
+    }
+    expect(prune).not.toHaveBeenCalled();
+    preview();
+    await screen.findByText(id);
+    fireEvent.change(keep, { target: { value: '0' } });
+    fireEvent.blur(keep);
+    fireEvent.change(keep, { target: { value: '5' } });
+    expect(button('Remove')).toBeDisabled();
+    expect(prune.mock.calls).toEqual([[{ keep: 5 }]]);
+  });
 
-    await userEvent.setup().click(remove);
-    await waitFor(() => expect(prune).toHaveBeenLastCalledWith({ keep: 5, apply: true }));
-    // Never a `protect` of the console's making: that was the empty list.
-    for (const [call] of prune.mock.calls) expect(call).not.toHaveProperty('protect');
+  it('discards a late preview on close or workspace change', async () => {
+    let finish!: (value: unknown) => void;
+    prune.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const page = render(view('sample'));
+    open();
+    preview();
+    fireEvent.click(button('Cancel'));
+    open();
+    await act(async () => { finish(answer()); });
+    expect(button('Remove')).toBeDisabled();
+    prune.mockResolvedValueOnce(answer());
+    preview();
+    await screen.findByText(id);
+    page.rerender(view('sample-demo'));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    open();
+    expect(button('Remove')).toBeDisabled();
+    expect(screen.queryByText(id)).toBeNull();
+  });
+
+  it.each([
+    { review: undefined }, { keep: 6 }, { project: null }, { applied: true },
+    { doomed: [{ ...answer().doomed[0], id: other }] },
+    { protectedByDeployment: [other] }, { spared: [other] }, { spared: [id] },
+    { protectedByDeployment: [id] }, { removed: [id] },
+  ])('rejects an unreviewable preview %j', async bad => {
+    prune.mockResolvedValue(answer(bad));
+    await expect(releaseApi.prune('sample', 5)).rejects.toMatchObject({ message: expect.stringMatching(/did not confirm/) });
+  });
+
+  it('requires a fresh review after a lost acknowledgement and never retries the removal', async () => {
+    prune.mockResolvedValueOnce(answer()).mockRejectedValueOnce(Error('Connection lost'));
+    const onPruned = vi.fn();
+    render(view('sample', onPruned));
+    open();
+    preview();
+    await screen.findByText(id);
+    fireEvent.click(button('Remove 1'));
+    expect(await screen.findByText(/Removal was not confirmed/)).toBeVisible();
+    expect(button('Remove')).toBeDisabled();
+    expect(button('Preview')).toBeEnabled();
+    expect(onPruned).not.toHaveBeenCalled();
+    expect(prune).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    { kept: 4 }, { protectedByDeployment: [protectedId] }, { spared: [building] },
+    { doomed: [{ id, bytes: 2_000_000, keptSource: true }] },
+    { doomed: [{ id, bytes: 10, keptSource: false }], freedBytes: 10 },
+  ])('checks the complete receipt against the preview %j', async changed => {
+    prune.mockResolvedValueOnce(answer()).mockResolvedValueOnce(answer({ applied: true, removed: [id], ...changed }));
+    const plan = await releaseApi.prune('sample', 5);
+    await expect(releaseApi.prune('sample', 5, plan)).rejects.toMatchObject({ message: expect.stringMatching(/did not confirm/) });
+  });
+
+  it.each([
+    { applied: false, removed: [] }, { applied: true, removed: [protectedId] },
+    { applied: true, removed: [id], review: 'b'.repeat(64) },
+  ])('does not reuse the plan or announce success after an unconfirmed removal %j', async bad => {
+    prune.mockResolvedValueOnce(answer()).mockResolvedValueOnce(answer(bad));
+    const onPruned = vi.fn();
+    render(view('sample', onPruned));
+    open();
+    preview();
+    await screen.findByText(id);
+    fireEvent.click(button('Remove 1'));
+    await waitFor(() => expect(screen.getByText(/Removal was not confirmed/)).toBeVisible());
+    expect(onPruned).not.toHaveBeenCalled();
+    expect(button('Remove')).toBeDisabled();
+    expect(prune).toHaveBeenCalledTimes(2);
   });
 });

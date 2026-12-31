@@ -35,12 +35,13 @@ const startRow = (resourceId: string, release: unknown, createdAt = '2026-09-10T
   createdAt,
 });
 
+const review = 'd'.repeat(64);
 const serviceWith = (audit: { available: boolean; rows: ReturnType<typeof startRow>[] } | null) => {
-  const pruned: Array<{ keep?: number; apply?: boolean; protect?: readonly string[] }> = [];
+  const pruned: Array<{ keep?: number; review?: string; protect?: readonly string[] }> = [];
   const releases = {
-    prune: (options: { keep?: number; apply?: boolean; protect?: readonly string[] }) => {
+    prune: (options: { keep?: number; review?: string; protect?: readonly string[] }) => {
       pruned.push(options);
-      return { doomed: [], removed: options.apply ? ['old-one'] : [], kept: 5, freedBytes: 0, spared: [...(options.protect ?? [])] };
+      return { review, doomed: [], removed: options.review ? ['old-one'] : [], kept: 5, freedBytes: 0, spared: [...(options.protect ?? [])] };
     },
   };
   const trail = audit && {
@@ -52,17 +53,24 @@ const serviceWith = (audit: { available: boolean; rows: ReturnType<typeof startR
     },
     record: async () => undefined,
   };
-  return { svc: new ReleaseRpcService(releases as never, (trail ?? undefined) as never), pruned };
+  return { svc: new ReleaseRpcService(releases as never, (trail ?? undefined) as never, { listProjectRegistrations: () => [] } as never), pruned };
 };
 
 describe('the daemon protects what its stacks run, whatever the caller sends', () => {
+  it('refuses a legacy apply even when sent alongside a review', async () => {
+    const { svc, pruned } = serviceWith({ available: true, rows: [] });
+    await expect(svc.prune({ apply: true } as never)).rejects.toThrow(/reviewed plan/);
+    await expect(svc.prune({ review, apply: true } as never)).rejects.toThrow(/reviewed plan/);
+    expect(pruned).toEqual([]);
+  });
+
   it('protects the deployed release when the caller sent no protect at all', async () => {
     const { svc, pruned } = serviceWith({
       available: true,
       rows: [startRow('sample/test', 'sample-202609230810-66740d9c-5a3315fc'), startRow('sample/dev', undefined)],
     });
 
-    const answer = await svc.prune({ keep: 5, apply: true });
+    const answer = await svc.prune({ keep: 5, review });
 
     expect(pruned[0]!.protect).toEqual(['sample-202609230810-66740d9c-5a3315fc']);
     expect(answer.protectedByDeployment).toEqual(['sample-202609230810-66740d9c-5a3315fc']);
@@ -72,8 +80,8 @@ describe('the daemon protects what its stacks run, whatever the caller sends', (
   it('adds what the caller protects, never replaces it with it', async () => {
     const { svc, pruned } = serviceWith({ available: true, rows: [startRow('sample/test', 'R-deployed')] });
 
-    await svc.prune({ apply: true, protect: [] });
-    await svc.prune({ apply: true, protect: ['R-pinned'] });
+    await svc.prune({ review, protect: [] });
+    await svc.prune({ review, protect: ['R-pinned'] });
 
     expect(pruned[0]!.protect).toEqual(['R-deployed']);
     expect(pruned[1]!.protect).toEqual(['R-deployed', 'R-pinned']);
@@ -82,7 +90,7 @@ describe('the daemon protects what its stacks run, whatever the caller sends', (
   it('refuses to apply with no audit trail, and says why', async () => {
     const { svc, pruned } = serviceWith({ available: false, rows: [] });
 
-    await expect(svc.prune({ apply: true, protect: [] })).rejects.toThrow(/no audit trail/);
+    await expect(svc.prune({ review, protect: [] })).rejects.toThrow(/no audit trail/);
     expect(pruned).toEqual([]);
 
     // A look is still answered, with the reason on it.
@@ -93,13 +101,13 @@ describe('the daemon protects what its stacks run, whatever the caller sends', (
   it('refuses to apply when a stack took a release whose name was not recorded', async () => {
     const { svc } = serviceWith({ available: true, rows: [startRow('sample/test', '[object]')] });
 
-    await expect(svc.prune({ apply: true })).rejects.toThrow(/sample\/test took a release whose name was not recorded/);
+    await expect(svc.prune({ review })).rejects.toThrow(/sample\/test took a release whose name was not recorded/);
   });
 
   it('applies without knowing only when the caller says so', async () => {
     const { svc, pruned } = serviceWith({ available: false, rows: [] });
 
-    const answer = await svc.prune({ apply: true, allowUnprotected: true });
+    const answer = await svc.prune({ review, allowUnprotected: true });
 
     expect(answer.removed).toEqual(['old-one']);
     expect(pruned).toHaveLength(1);

@@ -19,7 +19,7 @@ import { Breadcrumbs } from 'src/components/page-breadcrumbs';
 
 import type { ReleaseDeploymentDto, ReleaseSummary } from '@omnitron-dev/omnitron/dto/services';
 import { stacksByRelease, type DeploymentsAnswer } from '@omnitron-dev/omnitron/release-reading';
-import { DeleteIcon, DeployIcon, PlusIcon, RefreshIcon } from 'src/assets/icons';
+import { DeployIcon, PlusIcon, RefreshIcon } from 'src/assets/icons';
 import { DeployReleaseDialog, ReviewBuiltRelease, type BuiltRelease } from 'src/components/deploy-release-dialog';
 import { ReleaseBuildPanel } from 'src/components/release-build-panel';
 import { ReleaseDeploymentState, useCanReadDeploymentHistory } from 'src/components/release-deployment-state';
@@ -32,7 +32,7 @@ import { useStackContext } from 'src/hooks/use-stack-context';
 
 import BuildReleaseDialog from './build-release-dialog';
 import { ReleaseTestPlan } from 'src/components/release-test-plan';
-import PruneReleasesDialog from './prune-releases-dialog';
+import PruneReleasesAction from './prune-releases-dialog';
 
 interface PageData {
   releases: ReleaseSummary[];
@@ -68,10 +68,9 @@ async function loadPage(mayHistory: boolean): Promise<PageData> {
 }
 
 export default function ReleasesPage() {
-  const { can } = useAccess();
+  const { can, snapshot } = useAccess();
   const { activeProject, activeStack, visibleStackName } = useStackContext();
   const [buildOpen, setBuildOpen] = useState(false);
-  const [pruneOpen, setPruneOpen] = useState(false);
   const [deployTarget, setDeployTarget] = useState<ReleaseSummary | null>(null);
   const [review, setReview] = useState<BuiltRelease | null>(null);
   useEffect(() => { setReview(null); setDeployTarget(null); }, [activeProject, activeStack]);
@@ -283,9 +282,10 @@ export default function ReleasesPage() {
             }} title="Refresh">
               <RefreshIcon />
             </IconButton>
-              <Can permission="OmnitronRelease.prune"><Button size="small" startIcon={<DeleteIcon />} onClick={() => setPruneOpen(true)}>
-                Prune…
-              </Button></Can>
+            <Can permission="OmnitronRelease.prune">
+              <PruneReleasesAction key={JSON.stringify([snapshot?.userId, activeProject, activeStack])}
+                project={activeProject} onPruned={() => void refresh()} />
+            </Can>
             <Tooltip title={canBuild ? '' : 'This master cannot run a build — see the banner'} arrow>
               <span>
                 <Can permission="OmnitronRelease.build"><Button variant="contained" size="small" startIcon={<PlusIcon />} disabled={!canBuild} onClick={() => setBuildOpen(true)}>
@@ -394,12 +394,6 @@ export default function ReleasesPage() {
         preflight={preflight}
         availability={availability}
         onStarted={live.started}
-      /></Can>
-
-      <Can permission="OmnitronRelease.prune"><PruneReleasesDialog
-        open={pruneOpen}
-        onClose={() => setPruneOpen(false)}
-        onPruned={() => void refresh()}
       /></Can>
 
       <Can permission="OmnitronProject.startStack"><DeployReleaseDialog

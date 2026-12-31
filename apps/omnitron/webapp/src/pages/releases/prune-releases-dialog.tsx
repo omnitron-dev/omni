@@ -1,24 +1,4 @@
-/**
- * Removing old releases.
- *
- * Two presses, and the first one deletes nothing: the daemon answers what
- * WOULD go, with each release's size, and only the second press applies it.
- * A release is two gigabytes of artifacts and the only copy of a gate run,
- * so the list is shown in full rather than as a count.
- *
- * Releases a stack has deployed are protected whatever their age, and the
- * daemon decides which (f19b16b0): it reads each stack's last start from its
- * own audit trail. It used to take the list from this dialog, which built it
- * from `deployments()` — and a daemon without its trail serves that as `[]`,
- * so the second press would have removed the release a stack runs.
- *
- * When the daemon cannot tell — no trail, or a stack whose last start
- * recorded a release and not its name — its answer says why (`unknown`), it
- * refuses to remove anything, and so does this dialog. The CLI names the
- * flag that removes without knowing.
- */
-
-import { useCallback, useEffect, useState } from 'react';
+import { useId, useState } from 'react';
 import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
@@ -32,90 +12,101 @@ import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
 
 import type { ReleasePruneAnswer } from '@omnitron-dev/omnitron/dto/services';
-import { releases as releaseRpc } from 'src/netron/client';
-
+import { DeleteIcon } from 'src/assets/icons';
 import { bytes } from 'src/components/release-bits';
+import { releaseApi } from 'src/netron/release-wire';
 
-export default function PruneReleasesDialog({
-  open,
-  onClose,
-  onPruned,
-}: {
-  open: boolean;
-  onClose: () => void;
-  onPruned: () => void;
-}) {
-  const [keep, setKeep] = useState(5);
-  const [plan, setPlan] = useState<ReleasePruneAnswer | null>(null);
+type PruneProps = { project: string | null; onPruned: () => void };
+
+// The page keys this action by account and workspace. Closing discards the
+// entire review, including any preview that has yet to return.
+export default function PruneReleasesAction(props: PruneProps) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <Button size="small" startIcon={<DeleteIcon />} onClick={() => setOpen(true)}>Prune…</Button>
+      {open && <PruneReleasesDialog {...props} onClose={() => setOpen(false)} />}
+    </>
+  );
+}
+
+function PruneReleasesDialog({ project, onClose, onPruned }: PruneProps & { onClose: () => void }) {
+  const titleId = useId();
+  const scopeId = useId();
+  const [input, setInput] = useState('5');
+  const keep = Number(input);
+  const valid = /^\d+$/.test(input) && Number.isSafeInteger(keep);
+  const [answer, setAnswer] = useState<ReleasePruneAnswer | null>(null);
   const [operation, setOperation] = useState<'measuring' | 'removing' | null>(null);
-  const busy = operation !== null;
   const [failure, setFailure] = useState<string | null>(null);
-  const [removed, setRemoved] = useState<ReleasePruneAnswer | null>(null);
+  const busy = operation !== null;
+  const removing = operation === 'removing';
+  const plan = answer?.applied ? null : answer;
+  const removed = answer?.applied ? answer : null;
+  const protectedIds = plan ? [...new Set([...plan.protectedByDeployment, ...plan.spared])] : [];
 
-  const dryRun = useCallback(async () => {
-    setOperation('measuring');
+  async function request(reviewed?: ReleasePruneAnswer) {
+    if (busy || !valid) return;
+    setOperation(reviewed ? 'removing' : 'measuring');
     setFailure(null);
+    setAnswer(null);
     try {
-      setPlan(await releaseRpc.prune({ keep }));
+      const result = await releaseApi.prune(project, keep, reviewed);
+      setAnswer(result);
+      if (result.applied) onPruned();
     } catch (err) {
-      setFailure((err as Error).message);
-      setPlan(null);
+      setFailure(reviewed
+        ? 'Removal was not confirmed. Check the current releases and preview again before continuing.'
+        : err instanceof Error ? err.message : 'Could not preview releases.');
     } finally {
       setOperation(null);
     }
-  }, [keep]);
-
-  useEffect(() => {
-    if (open) {
-      setRemoved(null);
-      void dryRun();
-    }
-  }, [open, dryRun]);
-
-  const apply = async () => {
-    setOperation('removing');
-    setFailure(null);
-    try {
-      const result = await releaseRpc.prune({ keep, apply: true });
-      setRemoved(result);
-      onPruned();
-    } catch (err) {
-      setFailure((err as Error).message);
-    } finally {
-      setOperation(null);
-    }
-  };
+  }
 
   return (
-    <Dialog open={open} onClose={busy ? undefined : onClose} maxWidth="sm" fullWidth>
-      <DialogTitle>Prune releases</DialogTitle>
+    <Dialog open onClose={removing ? undefined : onClose} maxWidth="sm" fullWidth
+      aria-labelledby={titleId} aria-describedby={scopeId}>
+      <DialogTitle id={titleId} sx={{ pb: 0 }}>Prune releases</DialogTitle>
+      <Typography id={scopeId} variant="subtitle2" sx={{ px: 3, pb: 1, overflowWrap: 'anywhere' }}>
+        {project === null ? 'All projects on this controller' : `Project ${project} · all stacks on this controller`}
+      </Typography>
       <DialogContent>
-        <Stack spacing={2.5} sx={{ mt: 1 }}>
-          <TextField
-            label="Keep the newest"
-            type="number"
-            size="small"
-            value={keep}
-            onChange={(e) => setKeep(Math.max(0, Number(e.target.value) || 0))}
-            onBlur={() => void dryRun()}
-            disabled={busy}
-            sx={{ width: 180 }}
-          />
+        <Stack spacing={2.5} sx={{ mt: 1, overflowWrap: 'anywhere' }}>
+          {!removed && (
+            <Stack direction="row" sx={{ alignItems: 'flex-start', flexWrap: 'wrap', gap: 1 }}>
+              <TextField
+                label="Keep the newest"
+                type="number"
+                size="small"
+                value={input}
+                onChange={event => {
+                  setInput(event.target.value);
+                  setAnswer(null);
+                  setFailure(null);
+                }}
+                slotProps={{ htmlInput: { min: 0, step: 1 } }}
+                error={!valid}
+                helperText={valid ? undefined : 'Enter a whole number of 0 or more.'}
+                disabled={busy}
+                sx={{ width: 180, maxWidth: '100%' }}
+              />
+              <Button variant="outlined" disabled={busy || !valid} onClick={() => void request()}>Preview</Button>
+            </Stack>
+          )}
 
           {plan?.unknown && (
             <Alert severity="warning">
-              Which of these a stack is running cannot be told — {plan.unknown}. The daemon will not remove anything
-              until it can; <code>omnitron release prune --yes --allow-unprotected</code> removes them without knowing.
+              Deployment protection is unknown. {plan.unknown}. Removal is unavailable.
             </Alert>
           )}
 
-          {plan && plan.protectedByDeployment.length > 0 && (
+          {protectedIds.length > 0 && (
             <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-              Kept whatever their age, because a stack runs them: {plan.protectedByDeployment.join(', ')}.
+              Protected releases: {protectedIds.join(', ')}.
             </Typography>
           )}
 
-          <OperationStatus active={busy} label={operation === 'removing' ? 'Removing reviewed releases' : 'Measuring release storage'} />
+          <OperationStatus active={busy} label={removing ? 'Removing reviewed releases' : 'Measuring release storage'} />
 
           {removed && (
             <Alert severity="success">
@@ -124,19 +115,19 @@ export default function PruneReleasesDialog({
             </Alert>
           )}
 
-          {!removed && plan && (
+          {plan && (
             plan.doomed.length === 0 ? (
               <Alert severity="info">Nothing to remove — {plan.kept} release(s) and all of them are kept.</Alert>
             ) : (
               <Box>
                 <Typography variant="body2" sx={{ mb: 1 }}>
-                  {plan.doomed.length} release{plan.doomed.length === 1 ? '' : 's'} selected ({bytes(plan.freedBytes)} of release files)
+                  {plan.doomed.length} release{plan.doomed.length === 1 ? '' : 's'} selected ({bytes(plan.freedBytes)} of release files). Removal cannot be undone.
                 </Typography>
-                <Box sx={{ maxHeight: 220, overflowY: 'auto' }}>
+                <Box role="region" aria-label="Selected releases" tabIndex={0} sx={{ maxHeight: 220, overflowY: 'auto' }}>
                   {plan.doomed.map((d) => (
                     <Stack key={d.id} direction="row" spacing={1.5} sx={{ py: 0.25 }}>
                       <Typography variant="caption" sx={{ fontFamily: 'monospace', flex: 1 }}>
-                        {d.id}
+                        {d.id}{d.keptSource && ' (also removes build files excluded from this size)'}
                       </Typography>
                       <Typography variant="caption" sx={{ color: 'text.secondary', fontFamily: 'monospace' }}>
                         {bytes(d.bytes)}
@@ -157,20 +148,20 @@ export default function PruneReleasesDialog({
           )}
         </Stack>
       </DialogContent>
-      <DialogActions>
-        <Button onClick={onClose} size="small" disabled={busy}>
+      <DialogActions sx={{ flexWrap: 'wrap' }}>
+        <Button onClick={onClose} size="small" disabled={removing}>
           {removed ? 'Close' : 'Cancel'}
         </Button>
         {!removed && (
           <Button
             variant="contained"
             color="error"
-            loading={operation === 'removing'}
+            loading={removing}
             size="small"
-            disabled={busy || !plan || plan.doomed.length === 0 || plan.unknown !== null}
-            onClick={apply}
+            disabled={busy || !valid || !plan?.doomed.length || plan.unknown !== null}
+            onClick={() => plan && void request(plan)}
           >
-            Remove {plan?.doomed.length ?? 0}
+            {plan?.doomed.length ? `Remove ${plan.doomed.length}` : 'Remove'}
           </Button>
         )}
       </DialogActions>

@@ -121,10 +121,23 @@ export function reviewedDeploymentRecovery(admission: ReleaseAdmission, requeste
   return plan && recoveryFromDeployment(plan);
 }
 
+/** A release id names one directory within the release root. */
+export function isReleaseId(id: unknown): id is string {
+  return typeof id === 'string' && id.length <= 255 && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id) && !id.includes('..');
+}
+
 /** Retried and concurrent builds can carry a private-directory suffix. */
 export function readReleaseId(id: string) {
   const parts = /^(.*)-\d{12}-([0-9a-f]{8})-([0-9a-f]{8})(?:-[A-Za-z0-9]{6})?$/.exec(id);
   return { project: parts?.[1] ?? id, projectCommit: parts?.[2] ?? null, omniCommit: parts?.[3] ?? null };
+}
+
+/** A bare directory name or a project-name prefix cannot establish project ownership. */
+export function releaseInScope(id: string, project?: string): boolean {
+  if (!isReleaseId(id)) return false;
+  if (project === undefined) return true;
+  const identity = readReleaseId(id);
+  return identity.projectCommit !== null && identity.project === project;
 }
 
 /** Interpret the daemon's start reply consistently for interactive and scripted callers. */

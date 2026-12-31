@@ -1,7 +1,7 @@
 import { posix as path } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { artifactVolumeBindings } from '../release/artifact-volumes.js';
-import { isReleaseId } from '../release/load.js';
+import { isReleaseId } from '../shared/release-reading.js';
 import type { PreparedArtifactVolume } from '../shared/dto/project.js';
 import { containerSpecHash, SPEC_HASH_LABEL, SPEC_HASH_SCHEMA_LABEL } from './container-runtime.js';
 import type { InfrastructureDefinition } from './infrastructure-definition.js';

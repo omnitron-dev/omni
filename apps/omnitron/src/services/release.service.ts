@@ -24,10 +24,10 @@ import type { ILogger } from '@omnitron-dev/titan/module/logger';
 import { describeError } from '@omnitron-dev/titan/diagnostics';
 
 import { runReleaseBuild, type BuildPhase, type ReleaseBuildOptions } from '../release/build-run.js';
-import { isReleaseId } from '../release/load.js';
 import { requestedTests, validateTestSelection } from '../release/test-selection.js';
 import {
   listReleases,
+  matchesCommit,
   pruneReleases,
   readReleaseDetail,
   readReleaseManifestRecord,
@@ -40,7 +40,7 @@ import {
 
 import type { BuildRequest, BuildRecord } from '../shared/dto/releases.js';
 import { parseFrameworkSource } from '../shared/framework-source.js';
-import { readBuildChecks, readReleaseId } from '../shared/release-reading.js';
+import { isReleaseId, readBuildChecks, readReleaseId, releaseInScope } from '../shared/release-reading.js';
 export type { BuildRequest, BuildRecord } from '../shared/dto/releases.js';
 
 /** How many finished builds are kept for looking back at. */
@@ -49,13 +49,6 @@ const RECORD_PREFIX = 'release:build:';
 type BuildStore = Pick<DaemonStateStore, 'kvKeys' | 'kvGetSync' | 'kvSetSync' | 'kvDeleteSync'>;
 type Publisher = (id: string, options: { signal: AbortSignal; progress: (done: number, total: number) => void }) =>
   Promise<NonNullable<BuildRecord['publication']>>;
-
-// Refs may have moved since the build. Check the resolved ID, plus any explicit
-// commit pin (including a longer prefix than the eight digits in the ID).
-function matchesCommit(actual: string, resolved: string | null, requested?: string): boolean {
-  return /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(actual) && resolved === actual.slice(0, 8) &&
-    (!requested || !/^[a-f0-9]{4,64}$/i.test(requested) || actual.startsWith(requested.toLowerCase()));
-}
 
 export class ReleaseService {
   private readonly records = new Map<string, BuildRecord>();
@@ -181,11 +174,16 @@ export class ReleaseService {
    * on a path that stopped existing. The store cannot know this — only the
    * service holds the live records — so the protection is added here.
    */
-  prune(options: { keep?: number; apply?: boolean; protect?: readonly string[] }): PruneResult {
+  prune(options: {
+    project?: string; keep?: number; review?: string; protect?: readonly string[]; protectionEvidence?: readonly string[];
+  }): PruneResult {
     const building = [...this.records.values()]
-      .filter((r) => r.state === 'running' && r.releaseId)
+      .filter((r) => r.state === 'running' && r.releaseId && releaseInScope(r.releaseId, options.project))
       .map((r) => r.releaseId!);
-    return pruneReleases({ ...options, protect: [...(options.protect ?? []), ...building] });
+    return pruneReleases({
+      ...options, root: this.root(), apply: options.review !== undefined,
+      protect: [...(options.protect ?? []), ...building],
+    });
   }
 
   /** Every build this daemon has run since it started, newest first. */

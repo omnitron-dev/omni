@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { BuildIssuerObservation, DeploymentPipelineActivity, PipelineBuildIssuer, PipelineDef, PipelineStep } from '../shared/dto/pipelines.js';
 import { isSshHostFingerprint } from './node-host-key.js';
-import { isReleaseId } from '../release/load.js';
+import { isReleaseId } from '../shared/release-reading.js';
 import { readableTestPlan } from '../release/origin.js';
 import { validateTestSelection } from '../release/test-selection.js';
 import type { SSHTarget } from '../execution/execution.service.js';

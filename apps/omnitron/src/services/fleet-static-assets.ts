@@ -1,7 +1,7 @@
 import { posix as path } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { ownsStackInfrastructure } from '../project/infrastructure-ownership.js';
-import { isReleaseId } from '../release/load.js';
+import { isReleaseId } from '../shared/release-reading.js';
 import type { IStackInfo, PreparedArtifactVolume, ReleaseAdmission } from '../shared/dto/project.js';
 import type {
   FleetStaticAssetReceipt, FleetStaticAssetRequest, FleetStaticAssetSource, StaticAssetOwner, StaticAssetSource,

@@ -27,7 +27,10 @@ describe('release source details', () => {
       { ...result, testPlan: { ...plan, base: undefined } }, { ...result, testPlan: { ...plan, selected: undefined } },
     ]) {
       previewTests.mockResolvedValueOnce(response);
-      await expect(releaseApi.previewTests(request)).rejects.toThrow('incomplete or mismatched');
+      await expect(releaseApi.previewTests(request)).rejects.toMatchObject({
+        name: 'Error',
+        message: 'The controller returned an incomplete or mismatched test preview. Review the selection and try again.',
+      });
     }
   });
 

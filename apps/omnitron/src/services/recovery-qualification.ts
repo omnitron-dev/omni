@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import type { LoadedRelease } from '../release/load.js';
-import { isReleaseId } from '../release/load.js';
+import { isReleaseId } from '../shared/release-reading.js';
 import { ExecutionEngine } from '@xec-sh/core';
 import { encoded as encodeEvidence, parseStrict, recoveryHistory } from '../../data/operations/recovery-observations.js';
 import { stableJson } from '../shared/canonical-json.js';

@@ -422,6 +422,20 @@ referenced by deployment history or an active build. Pass `--protect <id>` to re
 an additional rollback release. Review the listed candidates before adding `--yes`.
 Reported sizes count release files. Filesystem clones can share their physical blocks.
 
+In Console, open **Releases → Prune** and check the scope above the form. A project
+preview covers that project's releases across all its stacks, even with a stack
+filter selected. The system workspace covers all projects on this controller.
+Enter the number of newest releases to keep, choose **Preview**, then review
+the protected and selected release IDs. Editing the number or leaving the
+workspace discards the preview.
+
+The Console sends the returned `review` digest when confirming removal.
+The controller checks the selection and release protections again before deleting
+the first directory. A changed plan requires a new preview. If the response is
+lost, refresh the release list before deciding whether to start another review.
+An older controller that does not confirm the scope and digest cannot be used
+to remove releases from this dialog.
+
 For a stack with `release.mode: required`, a failed or incomplete gate run ends before application archives and the static frontend are packaged. The same rule applies to a build submitted for publication. The diagnostic manifest retains each gate outcome, source revision and machine load, and the logs remain in the release directory. An explicit `--skip-gates` build can still produce artifacts for local inspection.
 
 On local cold updates, `omnitron backend select <sha256> --check` previews changes to the host database and stack containers. If the host PostgreSQL was created on a project bridge, the preview identifies its SQL cluster and the required PostgreSQL process restart. Moving the retained container to the platform bridge rebuilds host port forwarding. Startup checks the cluster through both the container and its published SQL port before applying migrations. The named volume and container ID survive this transition.

@@ -20,7 +20,7 @@ import { Errors } from '@omnitron-dev/titan/errors';
 import { VIEWER_ROLES, OPERATOR_ROLES, ADMIN_ROLES } from '../shared/roles.js';
 import { isCheckoutGatewayRequest, isDeploymentRecoveryInput, matchesCheckoutGatewayReport } from '../shared/dto/project.js';
 import { gatewayLuaModule } from '../infrastructure/gateway-lua-pair.js';
-import { isReleaseId } from '../release/load.js';
+import { isReleaseId } from '../shared/release-reading.js';
 import { validateReleaseLedgers } from '../project/release-ledger.js';
 import type { ProjectService } from './project.service.js';
 import type { IProjectRpcService, ReleaseMigrationSelection } from '../shared/dto/services.js';

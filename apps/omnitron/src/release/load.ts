@@ -17,6 +17,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 
 import { OMNITRON_HOME } from '../config/defaults.js';
+import { isReleaseId } from '../shared/release-reading.js';
 import { parseStrict } from '../../data/operations/recovery-observations.js';
 import type { ReleaseManifest } from './manifest.js';
 import { MAX_RELEASE_MANIFEST_BYTES, isReadableReleaseManifest, validateReleaseOrigins } from './origin.js';
@@ -58,11 +59,8 @@ function sha256Of(file: string): Promise<string> {
   });
 }
 
-/** A release id names a directory; it may not name one anywhere else. */
-const RELEASE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-export function isReleaseId(id: string): boolean {
-  return typeof id === 'string' && id.length <= 255 && RELEASE_ID.test(id) && !id.includes('..');
-}
+// The qualified-pair Xec reader also consumes this export.
+export { isReleaseId };
 
 export function assertReleaseId(id: string): void {
   if (!isReleaseId(id)) throw new Error(`'${id}' is not a release id`);
@@ -96,7 +94,7 @@ export async function loadRelease(id: string, root: string = releasesRoot()): Pr
   const seen = new Set<string>();
   if (!Array.isArray(manifest.artifacts) || manifest.artifacts.length > 256) throw Error('Invalid release artifact inventory');
   for (const a of manifest.artifacts) {
-    if (!a || typeof a.app !== 'string' || !RELEASE_ID.test(a.app) || a.app.includes('..') ||
+    if (!a ||
       typeof a.version !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._+-]*$/.test(a.version) || a.version.includes('..') ||
       seen.has(a.app) || !Number.isSafeInteger(a.bytes) || a.bytes <= 0 || !/^[a-f0-9]{64}$/.test(a.sha256))
       throw Error('Invalid or duplicate release artifact');

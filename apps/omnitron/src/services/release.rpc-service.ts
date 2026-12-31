@@ -18,6 +18,7 @@ import { buildEnv, checkedEnv, missingTools } from '../release/build-run.js';
 import { selectedTestBase, validateTestSelection } from '../release/test-selection.js';
 import { previewReleaseTests } from '../release/test-preview.js';
 import type { ReleaseDetail, ReleaseSummary } from '../release/store.js';
+import { isReleaseId, releaseInScope } from '../shared/release-reading.js';
 import { ADMIN_ROLES, OPERATOR_ROLES, VIEWER_ROLES } from '../shared/roles.js';
 import { parseFrameworkSource } from '../shared/framework-source.js';
 import { daemonPrincipal } from './daemon-principal.js';
@@ -225,69 +226,81 @@ export class ReleaseRpcService implements IOmnitronReleaseService {
   }
 
   /**
-   * Remove all but the newest `keep`, and never a release a stack runs.
-   *
-   * `apply` is what deletes; without it this answers what WOULD go, which is
-   * what the console shows before asking.
-   *
-   * Which releases the stacks run is decided HERE, from this daemon's own
-   * audit trail (`deploymentProtection`). It used to be whatever the caller
-   * sent as `protect`: the console built that list from `deployments()`,
-   * which answers `[]` on a daemon with no audit trail — so the console sent
-   * `protect: []` and its second click removed the release a stack was
-   * running; a direct call with admin rights and no `protect` did the same.
-   * `protect` from the caller now only ADDS to the daemon's list. When the
-   * daemon cannot know — no trail, or a stack that took a release whose name
-   * was not recorded — `apply` is refused unless the caller says, with
-   * `allowUnprotected`, that it accepts removing without knowing.
+   * Old clients can preview but cannot delete. A new client submits only the
+   * reviewed digest, so even a controller downgrade can only return a preview.
    */
   @Public({ auth: { roles: ADMIN_ROLES } })
-  async prune(data: {
-    keep?: number;
-    apply?: boolean;
-    protect?: string[];
-    allowUnprotected?: boolean;
-  }): Promise<ReleasePruneAnswer> {
-    const known = await this.deploymentProtection();
-    if (data?.apply && known.unknown && data.allowUnprotected !== true) {
-      throw new Error(
-        `Refusing to remove releases: ${known.unknown}. Pass allowUnprotected to remove them without knowing which a stack runs.`,
-      );
+  async prune(data: Parameters<IOmnitronReleaseService['prune']>[0]): Promise<ReleasePruneAnswer> {
+    if (data && 'apply' in data && (data.apply !== false || data.review !== undefined))
+      throw Error('Release pruning requires a reviewed plan. Refresh the preview in an updated Console.');
+    const { project, keep = 5, review, protect = [], allowUnprotected = false } = data ?? {};
+    if (project !== undefined && !isReleaseId(project)) throw Error('Invalid release project');
+    if (!Number.isSafeInteger(keep) || keep < 0) throw Error('Invalid release retention count');
+    const applied = review !== undefined;
+    if (applied && (typeof review !== 'string' || !/^[0-9a-f]{64}$/.test(review))) throw Error('Invalid release prune review');
+    if (!Array.isArray(protect) || protect.some(id => !releaseInScope(id, project)) ||
+        typeof allowUnprotected !== 'boolean') throw Error('Invalid release protection');
+    const history = this.audit?.available ? await this.deployments() : null;
+    // No await between reading current placement and the synchronous store decision.
+    const known = this.deploymentProtection(project, history);
+    if (applied && known.unknown && !allowUnprotected) {
+      throw Error(`Refusing to remove releases: ${known.unknown}. Pass allowUnprotected to remove them without knowing which a stack runs.`);
     }
-    const protect = [...new Set([...known.protect, ...(data?.protect ?? [])])];
     const result = this.releases.prune({
-      ...(data?.keep !== undefined ? { keep: data.keep } : {}),
-      ...(data?.apply ? { apply: true } : {}),
-      protect,
+      keep, ...(project !== undefined && { project }), ...(review !== undefined && { review }),
+      protect: [...new Set([...known.protect, ...protect])],
+      protectionEvidence: [JSON.stringify([known.unknown, allowUnprotected]), ...known.evidence],
     });
-    if (data?.apply && result.removed.length > 0) {
+    if (applied && result.removed.length > 0) {
       await this.audit?.record({
         action: 'release.prune',
         resourceType: 'release',
-        resourceId: null,
-        details: { removed: result.removed.join(','), kept: result.kept, megabytes: Math.round(result.freedBytes / 1024 / 1024) },
+        resourceId: project ?? null,
+        details: { review, removed: result.removed.join(','), kept: result.kept, megabytes: Math.round(result.freedBytes / 1024 / 1024) },
       });
     }
-    return { ...result, protectedByDeployment: known.protect, unknown: known.unknown };
+    return { ...result, project: project ?? null, keep, applied, protectedByDeployment: known.protect, unknown: known.unknown };
   }
 
-  /**
-   * The releases the stacks run, by this daemon's own trail — and, when it
-   * cannot say, why not.
-   */
-  private async deploymentProtection(): Promise<{ protect: string[]; unknown: string | null }> {
-    if (!this.audit?.available) {
-      return { protect: [], unknown: 'this daemon has no audit trail, so it cannot say which releases the stacks run' };
-    }
-    const protect: string[] = [];
+  private deploymentProtection(project: string | undefined, history: ReleaseDeploymentDto[] | null) {
+    const protect = new Set<string>();
+    const evidence: string[] = [];
+    const retain = (id: string | undefined, ...binding: (string | undefined)[]) => {
+      if (!id || !releaseInScope(id, project)) return;
+      protect.add(id);
+      // Swapping the selection and its fallback must invalidate the old plan
+      // even though the same two IDs are still protected.
+      evidence.push(JSON.stringify([id, ...binding]));
+    };
     const unnamed: string[] = [];
-    for (const d of await this.deployments()) {
-      if (d.release) protect.push(d.release);
+    for (const d of history ?? []) {
+      if (d.release) retain(d.release, 'history', d.project, d.stack);
       else if (d.releaseUnnamed) unnamed.push(`${d.project}/${d.stack}`);
     }
+    if (!this.projects) throw Error('Cannot verify release selections without the project inventory');
+    // A public registration may refer to releases built by another project.
+    // Filter the native release ID, never the public registration name.
+    for (const { name } of this.projects.listProjectRegistrations()) {
+      if (!this.projects.getLoadedConfig(name)) throw Error('Cannot verify release selections for ' + name);
+      for (const stack of this.projects.listStacks(name)) {
+        const scope = [name, stack.name];
+        retain(stack.selectedRelease?.id, 'selection', ...scope, stack.selectedRelease?.manifestSha256);
+        retain(stack.launchConfirmation?.id, 'launch', ...scope, stack.launchConfirmation?.manifestSha256);
+        const op = stack.deploymentOperation;
+        if (op) {
+          retain(op.release, 'target', ...scope, op.review);
+          retain(op.rollbackRelease, 'rollback', ...scope, op.review);
+        }
+        for (const { name: app, release } of stack.apps) {
+          retain(release?.releaseId, 'worker', ...scope, app);
+          if (release?.state === 'confirmed') retain(release.consumer?.releaseId, 'consumer', ...scope, app);
+        }
+      }
+    }
     return {
-      protect,
-      unknown: unnamed.length > 0 ? `${unnamed.join(', ')} took a release whose name was not recorded` : null,
+      protect: [...protect].sort(), evidence: evidence.sort(),
+      unknown: !history ? 'this daemon has no audit trail, so it cannot say which releases the stacks run' :
+        unnamed.length > 0 ? `${unnamed.sort().join(', ')} took a release whose name was not recorded` : null,
     };
   }
 

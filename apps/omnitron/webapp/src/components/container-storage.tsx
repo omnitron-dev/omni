@@ -72,7 +72,7 @@ function Capacities({ rows, margin, fresh }: { rows: Readings['host']; margin: M
           <strong>{formatBytes(availableBytes)} free</strong> of {formatBytes(totalBytes)}
         </Typography>
         {fresh && margin && margin.reading === rows[index] && <ReserveNotice margin={margin} />}
-        {minio?.limit && <Box component="dd" sx={{ gridColumn: '1 / -1', m: 0, mt: 0.5 }}>
+        {fresh && minio?.limit && <Box component="dd" sx={{ gridColumn: '1 / -1', m: 0, mt: 0.5 }}>
           <Alert severity={minio.limit === 'floor' ? 'error' : 'warning'} variant="soft" sx={{ py: 0 }}>
             {minioWarnings[minio.limit]}
             {minio.largest >= 0 && <> Maximum known PUT or part by space alone is {minio.largest.toLocaleString()} bytes.</>}
@@ -85,7 +85,6 @@ function Capacities({ rows, margin, fresh }: { rows: Readings['host']; margin: M
 
 function ReserveNotice({ margin }: { margin: Margin }) {
   const { reading, marginBytes, reserveBytes } = margin;
-  if (reading.minio?.limit) return null;
   return <Typography component="dd" variant="body2" sx={{ gridColumn: '1 / -1', m: 0, mt: 0.5, px: 1, py: 0.5,
     borderRadius: 1, bgcolor: 'action.hover', fontVariantNumeric: 'tabular-nums' }}>
     {marginBytes > 0 ? <>

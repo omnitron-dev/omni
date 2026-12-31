@@ -552,7 +552,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
     call<T>(args, observation ? { timeoutMs: observation.remaining(), signal: observation.signal } : undefined);
   const shutdownStatus = (plan: RuntimeUpdatePlan) => observeShutdownStatus(plan,
     observation => observeCall<RuntimeUpdateStatusObservation>(['status'], observation), progress);
-  const consoleState = async (observation?: RuntimeObservation, reviewPublication = false, mode: 'observe' | 'admit' = 'observe') => {
+  const consoleState = async (observation?: RuntimeObservation, reviewPublication = false) => {
     const state = await getContainerState(consoleContainerName(home), { orThrow: true, fullId: true });
     const running = state?.status === 'running';
     if (Boolean(readSavedDaemonConfig(path.join(home, 'config.json'))?.webapp) !== running)
@@ -561,7 +561,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
     const containerId = assertConsoleOwnership(state, home);
     if (state.status === 'exited') return { artifact: null, commit: null };
     if (!running || state.health !== 'healthy') throw Error('Console has no healthy native serving identity');
-    if (mode === 'admit' && nativeProbeIssue(state, true)) throw Error('Console requires a fresh successful native probe');
+    if (nativeProbeIssue(state, true)) throw Error('Console requires a fresh successful native probe');
     const mount = state.mounts?.find(volume => volume.target === '/usr/share/nginx/html');
     const id = mount && path.relative(path.join(installation, 'releases'), mount.source).split(path.sep)[0];
     if (!mount?.readOnly || !id || !hash.test(id) || mount.source !== path.join(installed(id), 'packages/0/webapp/dist'))
@@ -569,7 +569,9 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
     const stamp = readBuildStamp(mount.source);
     if (!cleanBuild(stamp)) throw Error('Mounted Console has no clean installed build');
     const timeout = AbortSignal.timeout(observation?.remaining(LOCAL_PROBE_TIMEOUT_MS) ?? LOCAL_PROBE_TIMEOUT_MS);
-    await assertConsoleBuild(state, stamp, observation ? AbortSignal.any([observation.signal, timeout]) : timeout, home);
+    const confirmed = await assertConsoleBuild(state, stamp, observation ? AbortSignal.any([observation.signal, timeout]) : timeout, home);
+    if (confirmed.startedAt !== state.startedAt) throw Error('Console generation changed during verification');
+    if (nativeProbeIssue(confirmed, true)) throw Error('Console requires a fresh successful native probe');
     if (!reviewPublication) return { artifact: id, commit: stamp.commit, containerId };
     const bindings = state.portBindings?.['80/tcp'];
     const config = state.mounts?.find(volume => volume.target === '/etc/nginx/nginx.conf');
@@ -935,7 +937,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       const live = await call<RuntimeUpdateStatusObservation>(['status']);
       assertLocalReview(live);
       const observeIdentity = (status: RuntimeUpdateStatusObservation) => identity(status, { requireIdle: false, preparing: true });
-      const [before, stacks, web] = await Promise.all([observeIdentity(live), inventory(live), consoleState(undefined, !reviewed || Boolean(reviewed.consolePublication), 'admit')]);
+      const [before, stacks, web] = await Promise.all([observeIdentity(live), inventory(live), consoleState(undefined, !reviewed || Boolean(reviewed.consolePublication))]);
       const existing = await fs.lstat(installed(manifest.sha256)).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
       let candidate;
       if (existing) {
@@ -1039,7 +1041,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       if (plan.stacks.some(stack => stack.registrySdk))
         await checkRegistry(plan, 'admit', await inventory(await call<RuntimeUpdateStatusObservation>(['status'])));
       if (!plan.configuration) throw Error('Runtime update admission requires retained next-start intent');
-      const web = await consoleState(undefined, Boolean(plan.consolePublication), 'admit');
+      const web = await consoleState(undefined, Boolean(plan.consolePublication));
       if (web.artifact !== plan.before.console || web.commit !== plan.before.consoleCommit || !isDeepStrictEqual(web.publication, plan.consolePublication))
         throw Error('Console changed before runtime admission');
       const reviewed = await retainedReview(plan.stacks, plan);

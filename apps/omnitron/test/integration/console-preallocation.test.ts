@@ -68,7 +68,8 @@ function native(id: string, name: string, status: string, labels: Record<string,
   const [ip, hostPort, containerPort] = binding.split(':');
   const ports = { [containerPort + '/tcp']: [{ HostIp: ip, HostPort: hostPort }] };
   return { Id: id, Name: '/' + name, Config: { Image: 'nginx:alpine', Labels: labels },
-    State: { Status: status, Health: { Status: 'healthy' } },
+    State: { Status: status, StartedAt: new Date(Date.now() - 5000).toISOString(),
+      Health: { Status: 'healthy', Log: [{ End: new Date().toISOString(), ExitCode: 0 }] } },
     HostConfig: { PortBindings: ports }, NetworkSettings: { Ports: status === 'running' ? ports : {}, Networks: { omnitron: {} } },
     Mounts: mounts.map(value => {
       const [source, Destination, mode] = value.split(':');

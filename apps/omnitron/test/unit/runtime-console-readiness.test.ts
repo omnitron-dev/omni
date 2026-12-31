@@ -2,7 +2,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
-import { assertRuntimeConsoleStartup } from '../../src/daemon/runtime-update-host.js';
+import { assertRuntimeConsoleStartup, runtimeUpdateActions, verifyRuntimeUpdateTarget } from '../../src/daemon/runtime-update-host.js';
+import { sealRuntimeArtifact } from '../../src/shared/runtime-artifact.js';
+import { consoleConfigIdentity } from '../../src/webapp/console-allocation.js';
+import { consoleContainerName } from '../../src/webapp/console-container.js';
+import * as native from '../../src/infrastructure/container-runtime.js';
+import type { ContainerState } from '../../src/infrastructure/types.js';
 import { RuntimeObservationPending, RuntimeObservationUnconfirmed, observeRuntimeUntil } from '../../src/daemon/runtime-observation.js';
 import { readRuntimeUpdateReceipt, runRuntimeUpdate, runtimeUpdatePlanDigest } from '../../src/daemon/runtime-update.js';
 import type { RuntimeUpdateActions } from '../../src/daemon/runtime-update.js';
@@ -10,6 +15,9 @@ import type { ConsoleReservationRequest } from '../../src/daemon/console-reserva
 import type { RuntimeUpdatePlan, RuntimeUpdateStatusObservation } from '../../src/shared/dto/runtime-update.js';
 import type { BackendRuntimeStatus } from '../../src/shared/dto/backend.js';
 
+vi.mock('../../src/infrastructure/container-runtime.js', async original => ({
+  ...await original<typeof import('../../src/infrastructure/container-runtime.js')>(), getContainerState: vi.fn(),
+}));
 const homes: string[] = [];
 afterEach(async () => { for (const home of homes.splice(0)) await fs.rm(home, { recursive: true, force: true }); });
 
@@ -81,6 +89,60 @@ async function reserveFixture() {
   const apply = (digest: string) => runRuntimeUpdate({ actions, directory, operation: 'apply', digest });
   return { plan, actions, directory, reserve, discard, request, prepare, apply, id };
 }
+
+it('requires matching fresh Console probes across HTTP before shutdown without a retry', async ({ onTestFinished }) => {
+  const { plan } = await reserveFixture();
+  const home = plan.instance, publication = plan.consolePublication!;
+  const stage = path.join(home, 'stage'), cli = path.join(stage, 'packages/0/dist/cli');
+  const web = path.join(stage, 'packages/0/webapp/dist');
+  const config = path.join(home, 'webapp/nginx/nginx.conf');
+  for (const dir of [cli, web, path.dirname(config)]) await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+  await fs.writeFile(config, 'fixture');
+  await fs.writeFile(path.join(home, 'config.json'), JSON.stringify({ webapp: true }));
+  publication.configuration = await consoleConfigIdentity(home);
+  const stamp = { commit: plan.before.consoleCommit!, dirty: false, builtAt: new Date().toISOString() };
+  for (const dir of [path.dirname(cli), web]) await fs.writeFile(path.join(dir, 'BUILD.json'), JSON.stringify(stamp));
+  await fs.writeFile(path.join(cli, 'omnitron.js'), '// fixture');
+  await fs.writeFile(path.join(stage, 'node'), 'fixture', { mode: 0o700 });
+  plan.before.console = (await sealRuntimeArtifact(stage, 1)).sha256;
+  const root = path.join(home, 'runtime/releases', plan.before.console);
+  await fs.mkdir(path.dirname(root), { recursive: true });
+  await fs.rename(stage, root);
+  const call = vi.fn(async () => { throw Error('Reached infrastructure review'); });
+  const run = vi.fn(async () => { throw Error('Unexpected command'); });
+  const actions = await runtimeUpdateActions({ runtime: await verifyRuntimeUpdateTarget(root), instance: home, call, run });
+  const check = () => actions.validateStop(plan.before, plan);
+  const now = Date.now();
+  const healthy: ContainerState = {
+    name: consoleContainerName(home), image: 'fixture', status: 'running', containerId: publication.containerId,
+    startedAt: new Date(now - 120000).toISOString(), health: 'healthy',
+    healthCheck: { completedAt: new Date(now).toISOString(), exitCode: 0 },
+    portBindings: { '80/tcp': [{ port: publication.port, address: publication.address }] },
+    mounts: [{ target: '/usr/share/nginx/html', source: path.join(root, 'packages/0/webapp/dist'), readOnly: true },
+      { target: '/etc/nginx/nginx.conf', source: config, readOnly: true }],
+  };
+  const inspect = vi.mocked(native.getContainerState).mockResolvedValue(healthy);
+  const http = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json(stamp));
+  onTestFinished(() => { inspect.mockReset(); http.mockRestore(); });
+  const failed = { ...healthy, healthCheck: { completedAt: new Date(now).toISOString(), exitCode: -1 } };
+  inspect.mockResolvedValueOnce(failed);
+  await expect(check()).rejects.toThrow('fresh successful native probe');
+  expect(inspect).toHaveBeenCalledOnce();
+  expect(http).not.toHaveBeenCalled();
+  for (const changed of [failed, { ...healthy, healthCheck: undefined },
+    { ...healthy, healthCheck: { completedAt: new Date(now - 90000).toISOString(), exitCode: 0 } },
+    { ...healthy, containerId: 'e'.repeat(64) }, { ...healthy, startedAt: new Date(now - 1000).toISOString() }]) {
+    inspect.mockClear().mockResolvedValueOnce(healthy).mockResolvedValueOnce(changed);
+    http.mockClear();
+    await expect(check()).rejects.toThrow(/native probe|identity or health|generation/);
+    expect(inspect).toHaveBeenCalledTimes(2);
+    expect(http).toHaveBeenCalledOnce();
+  }
+  expect(call).not.toHaveBeenCalled();
+  await expect(check()).rejects.toThrow('Reached infrastructure review');
+  expect(call).toHaveBeenCalledOnce();
+  expect(run).not.toHaveBeenCalled();
+});
 
 async function retiredFixture(count: number) {
   const fixture = await reserveFixture();

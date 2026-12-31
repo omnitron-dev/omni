@@ -62,7 +62,7 @@ export function consoleEndpoint(state: ContainerState): { port: number; url: str
 }
 
 /** The nginx health probe only checks index.html. Verify the build through its native published address. */
-export async function assertConsoleBuild(state: ContainerState, expected: BuildStamp, signal = AbortSignal.timeout(5000), home = OMNITRON_HOME): Promise<void> {
+export async function assertConsoleBuild(state: ContainerState, expected: BuildStamp, signal = AbortSignal.timeout(5000), home = OMNITRON_HOME): Promise<ContainerState> {
   const response = await fetch(consoleEndpoint(state).url + '/BUILD.json', { redirect: 'error', cache: 'no-store', signal });
   const served = response.ok && parseBuildStamp(await response.json());
   if (!served || served.commit !== expected.commit || served.dirty !== expected.dirty || served.builtAt !== expected.builtAt ||
@@ -71,4 +71,5 @@ export async function assertConsoleBuild(state: ContainerState, expected: BuildS
   const observed = await getContainerState(state.name, { orThrow: true, fullId: true });
   if (!observed || assertConsoleOwnership(observed, home) !== assertConsoleOwnership(state, home) ||
       observed.status !== 'running' || observed.health !== 'healthy') throw Error('Console identity or health changed during verification');
+  return observed;
 }

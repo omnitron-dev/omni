@@ -437,22 +437,43 @@ it('retires margins on expiry or controller clock skew without issuing another p
   try {
     const snapshot = storage();
     snapshot.gaps = [];
-    snapshot.volumes = [];
+    const group = snapshot.volumes[0]!;
+    group.uses = [{ ...group.uses[2]!, totalBytes: 100 * GiB, availableBytes: 3 * GiB }];
     snapshot.host = [{ ...snapshot.host[0]!, totalBytes: 64 * GiB, availableBytes: 3 * GiB }];
+    const expectFresh = () => {
+      expect(screen.getByText(/Expires/)).toBeInTheDocument();
+      expect(screen.getByText(/2 GiB above the 1 GiB reserve/)).toBeVisible();
+      expect(screen.getByText(/No room for new background writes/)).toHaveTextContent('1 B below the 3 GiB reserve');
+      const alert = screen.getByRole('alert');
+      expect(alert).toHaveTextContent('A 1 GiB upload part');
+      expect(alert.textContent).toContain('Maximum known PUT or part by space alone is ' + (GiB - 1).toLocaleString() + ' bytes.');
+      expect(alert).not.toHaveTextContent(/MinIO write limit reached|PUT failed/);
+    };
+    const expectHistorical = () => {
+      expect(screen.getByText('MinIO data').nextElementSibling).toHaveTextContent('3 GiB free of 100 GiB');
+      expect(screen.queryByText(/above the|below the|Lowest visible margin|Maximum known PUT/)).toBeNull();
+      expect(screen.queryByRole('alert')).toBeNull();
+    };
     rpc.observe.mockResolvedValueOnce(snapshot);
     await act(async () => fireEvent.click(checkSpace()));
-    expect(screen.getByText(/Expires/)).toBeInTheDocument();
-    expect(screen.getByText(/2 GiB above the 1 GiB reserve/)).toBeVisible();
+    expectFresh();
     await act(async () => vi.advanceTimersByTimeAsync(30_001));
     expect(screen.getByText(/Snapshot expired/)).toBeInTheDocument();
-    expect(screen.queryByText(/above the|Lowest visible margin/)).toBeNull();
+    expectHistorical();
     expect(rpc.observe).toHaveBeenCalledTimes(1);
     rpc.observe.mockResolvedValueOnce({ ...snapshot, measuredAt: new Date(Date.now() + 1_000).toISOString(),
       expiresAt: new Date(Date.now() + 31_000).toISOString() });
     await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Check again' })));
     expect(screen.getByText(/Check controller clock/)).toBeVisible();
-    expect(screen.queryByText(/above the|Lowest visible margin/)).toBeNull();
+    expectHistorical();
     expect(rpc.observe).toHaveBeenCalledTimes(2);
+    // A later reading in this same open dialog must use its own observation time.
+    await act(async () => vi.advanceTimersByTimeAsync(2_000));
+    rpc.observe.mockResolvedValueOnce({ ...snapshot, measuredAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 30_000).toISOString() });
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Check again' })));
+    expectFresh();
+    expect(rpc.observe).toHaveBeenCalledTimes(3);
   } finally { vi.useRealTimers(); }
 });
 

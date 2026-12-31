@@ -424,7 +424,7 @@ const { registryStackReview } = sdk as typeof sdk & {
 };
 type Scoped = ReturnType<typeof scopedFixture>;
 
-function twice(f: ReturnType<typeof newReview> | Scoped, historical = false) {
+function twice(f: ReturnType<typeof newReview> | Scoped, historical = false, directory = root) {
   const chain: SourceRenewal[] = [];
   const apps = historical ? f.receipt.plan.stacks[0]!.apps : f.live.apps;
   const ownerId = historical ? f.receipt.plan.before.ownerId : f.status.execution.owner.id;
@@ -432,7 +432,7 @@ function twice(f: ReturnType<typeof newReview> | Scoped, historical = false) {
     const prior = chain.at(-1);
     const draft: Omit<SourceRenewal, 'digest'> = { ...scope,
       ownerId, epoch: f.status.execution.epoch, stop: f.live.stopOperation.id,
-      registration: renewalRegistration(root, time(0)), parent: prior?.digest ?? null,
+      registration: renewalRegistration(directory, time(0)), parent: prior?.digest ?? null,
       previous: prior?.current ?? digest('native'), current: digest(['native', index]),
       savedStart: prior?.currentStart ?? f.live.infrastructureReview, currentStart: digest(['start', index]),
       group: digest('group'), members: renewalMembers(apps), attempts: [[handle('api'), 4], [handle('worker'), null]] };
@@ -608,7 +608,8 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
     await fs.writeFile(path.join(store, 'lock.yaml'), lock);
     await fs.mkdir(records, { recursive: true, mode: 0o700 });
     const revision = await git(checkout, 'rev-parse', 'HEAD'), previousRevision = await git(source, 'rev-parse', 'HEAD');
-    const { attempt, receipt, status, live, view } = scopedFixture();
+    const initial = scopedFixture();
+    const { attempt, receipt, status, live, view } = initial;
     const release = { ...attempt.distribution.release, directory: path.join(temp, 'archives') };
     const distribution = { ...attempt.distribution, directory: checkout, revision: previousRevision, release, imports: 1,
       lock: createHash('sha256').update(lock).digest('hex'), inputs: digest({ manifests: [['', manifest]],
@@ -652,7 +653,7 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
     live.infrastructureReview = launchDigest;
     const reviewStart = vi.fn(async () => ({ protocol: 1, ...scope, digest: launchDigest,
       infrastructure: 'preserve', selection: { workingTree: true } }));
-    ports.service.mockResolvedValue({ listProjects: async () => [{ name: scope.project, path: checkout, enabledStacks: ['dev'] }],
+    ports.service.mockResolvedValue({ listProjects: async () => [{ name: scope.project, path: checkout, registeredAt: time(0), enabledStacks: ['dev'] }],
       getStack, assertSdkMutable: vi.fn(), startStack: start, stopStack: stop,
       reviewStackStart: reviewStart });
     const observe = vi.fn(async () => structuredClone(status));
@@ -785,6 +786,17 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
       const pin = await inspect();
       expect(ports.runtimeFiles).toHaveBeenCalledTimes(2);
       expect(pin?.scopedReview).toEqual({ startReview: launchDigest, digest: preview.digest });
+      // Two Docker renewals before the first handoff keep the original scoped
+      // approval. Both the live SDK reader and the cold admission must agree.
+      const renewed = twice(initial, false, checkout);
+      Object.assign(runtime, renewed, { startReview: renewed.infrastructureReview });
+      Object.assign(live, renewed);
+      const launch = await reviewStart();
+      reviewStart.mockResolvedValue({ ...launch, digest: renewed.infrastructureReview });
+      expect(await inspect()).toEqual(pin);
+      expect(await sdk.inspectSdk(checkout, 'dev')).toMatchObject({ refresh: {
+        evidence: { kind: 'stack-reattest', review: preview.digest } } });
+      await expect(inspect({ ...runtime, sourceRenewals: renewed.sourceRenewals.slice(1) })).rejects.toThrow('renewal');
       runtime.registrySdk = pin!;
       expect(await inspect()).toEqual(pin);
       const stripped = structuredClone(runtime);
@@ -824,6 +836,9 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
       await fs.writeFile(proof, bytes);
 
       // A fresh stop under the successor can be approved independently.
+      Reflect.deleteProperty(live, 'sourceRenewals');
+      live.infrastructureReview = launchDigest;
+      reviewStart.mockResolvedValue(launch);
       live.stopOperation.id = randomUUID();
       for (const [i, app] of live.apps.entries()) {
         app.generation = status.apps[i]!.generation = randomUUID();

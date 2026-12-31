@@ -15,7 +15,7 @@ import { volumeChanges } from '../../src/commands/volume-changes.js';
 const GiB = 1024 ** 3;
 const scope = { project: 'sample', stack: 'dev', job: 'import' };
 const page = (snapshot: string): StorageBatch => ({
-  ...scope, snapshot, revision: 0, batch: 'page-1', scratchBytes: GiB,
+  ...scope, snapshot, expectedOwner: 'one', revision: 0, batch: 'page-1', scratchBytes: GiB,
   volumes: [
     { service: 'db', role: 'postgres-data', bytes: GiB },
     { service: 'db', role: 'postgres-wal', bytes: GiB },
@@ -90,7 +90,7 @@ describe('shared storage admission', () => {
     }
   });
 
-  it('charges data, WAL and object growth to every underlying device once, adding scratch only on its path', async () => {
+  it('charges data, WAL, object growth and scratch to each possible pool once', async () => {
     const snapshot = await fixture().collect();
     const plan = storageBudget(snapshot, page(snapshot.id));
     if (!(plan instanceof Map)) throw Error('Missing inventory');
@@ -113,7 +113,7 @@ describe('shared storage admission', () => {
     return { service, params, scratch, put };
   }
 
-  it.each(['native', 'image', 'backing'] as const)('protects MinIO from scratch-only debt on %s', async layout => {
+  it.each(['native', 'image', 'backing', 'separate'] as const)('protects MinIO from scratch-only debt on %s', async layout => {
     for (const order of ['scratch-first', 'put-first']) {
       const { service, scratch, put } = await competingJobs(layout);
       const jobs = order === 'scratch-first' ? [scratch, put] : [put, scratch];
@@ -137,10 +137,39 @@ describe('shared storage admission', () => {
     }
   });
 
-  it('keeps scratch on a separate host device independent of the VM and backing', async () => {
-    const { service, scratch, put } = await competingJobs('separate');
-    expect((await service.reserve({ ...scratch, scratchBytes: 5 * GiB })).state).toBe('reserved');
-    expect((await service.reserve(put)).state).toBe('reserved');
+  it('never treats distinct device numbers as proof of independent host pools', async () => {
+    const { service, params } = fixture(snapshot => {
+      snapshot.host.find(h => h.role === 'scratch')!.device = '3';
+      for (const use of snapshot.volumes[0]!.uses) use.availableBytes = 64 * GiB;
+    });
+    params.room = 15 * GiB;
+    const base = page((await service.observe()).id);
+    const scratch = { ...base, volumes: [], scratchBytes: 4 * GiB };
+    const db = { ...base, job: 'load', volumes: base.volumes.slice(0, 2).map(v => ({ ...v, bytes: 2 * GiB })) };
+    delete db.scratchBytes;
+    expect(await service.reserve({ ...db, scratchBytes: scratch.scratchBytes })).toMatchObject({
+      reason: 'insufficient', requiredBytes: 8 * GiB, availableBytes: 7 * GiB,
+    });
+    expect((await service.reserve(scratch)).state).toBe('reserved');
+    expect(await service.reserve(db)).toMatchObject({
+      reason: 'insufficient', requiredBytes: 4 * GiB, availableBytes: 3 * GiB,
+    });
+  });
+
+  it('protects object storage on a different guest mount against PG growth on the same VM', async () => {
+    const { service } = fixture(snapshot => {
+      const pg = snapshot.volumes[0]!;
+      const minio = pg.uses.pop()!;
+      minio.totalBytes = 1024 * GiB;
+      minio.availableBytes = 14 * GiB;
+      snapshot.volumes.push({ ...pg, device: '200', filesystemId: 'beef', uses: [minio] });
+    });
+    const db = page((await service.observe()).id);
+    delete db.scratchBytes;
+    db.volumes.pop();
+    expect(await service.reserve(db)).toMatchObject({
+      reason: 'insufficient', resource: 'images/minio-data', requiredBytes: 2 * GiB,
+    });
   });
 
   it('serializes competing admissions under the store lock, with one inventory observation per wave', async () => {
@@ -157,7 +186,7 @@ describe('shared storage admission', () => {
     const old = page((await service.observe()).id);
     params[field] += '1';
     expect(await service.reserve(old)).toMatchObject({ reason: 'changed' });
-    const decision = await service.reserve(page((await service.observe()).id));
+    const decision = await service.reserve({ ...page((await service.observe()).id), expectedOwner: params.owner });
     if (decision.state !== 'reserved') throw Error('Expected capacity');
     params[field] += '2';
     expect(await service.submit(decision.reservation)).toMatchObject({ reason: 'changed' });
@@ -204,7 +233,7 @@ describe('shared storage admission', () => {
     group.uses[1]!.availableBytes = 2 * GiB;
     const budget = storageBudget(snap, req);
     if (!(budget instanceof Map)) throw Error('Missing shared resource');
-    expect([...budget.values()][0]?.availableBytes).toBe(GiB);
+    expect([...budget.values()][0]).toMatchObject({ resource: 'db/postgres-wal', availableBytes: GiB });
     group.uses.pop();
     expect(storageBudget(snap, req)).toMatchObject({ reason: 'unknown' });
   });
@@ -248,7 +277,7 @@ it('does not strand previous debt under a different device or owner', async () =
   await service.reserve(page((await service.observe()).id));
   params.owner = 'another';
   params.room = 128 * GiB;
-  const other = { ...page((await service.observe()).id), job: 'other' };
+  const other = { ...page((await service.observe()).id), job: 'other', expectedOwner: params.owner };
   expect(await service.reserve(other)).toMatchObject({ reason: 'changed', resource: 'unsettled inventory' });
 });
 
@@ -361,6 +390,26 @@ it.each([
   expect(write).not.toHaveBeenCalled();
 });
 
+it('requires a new destination check after changing storage policy between pages', async () => {
+  const { service, params } = fixture();
+  const owner = new InfrastructureRpcService(() => null);
+  owner.setStorageAdmission(service);
+  const write = vi.fn(async () => 'committed' as const);
+  const first = page('not-used');
+  expect(await runStorageBatch(owner, first, write)).toMatchObject({ state: 'committed' });
+  vi.advanceTimersByTime(1);
+  params.owner = 'one/other-roots';
+  const next = { ...first, batch: 'page-2', revision: 1 };
+  expect(await runStorageBatch(owner, next, write)).toEqual({
+    state: 'paused_capacity', reason: 'changed', resource: 'owner',
+  });
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(await owner.storageStatus(scope)).toMatchObject({ revision: 1, lastCommitted: first.batch });
+  const verified = { ...next, expectedOwner: (await owner.observeStorage()).owner };
+  expect(await runStorageBatch(owner, verified, write)).toMatchObject({ state: 'committed' });
+  expect(write).toHaveBeenCalledTimes(2);
+});
+
 it('reconciles uncertain effects without replaying the business transaction', async () => {
   const { service } = fixture();
   const owner = new InfrastructureRpcService(() => null);
@@ -432,4 +481,51 @@ it('retains the MinIO guard when a later PG reading on the same capacity is lowe
   const plan = storageBudget(snapshot, page(snapshot.id));
   if (!(plan instanceof Map)) throw Error('Missing inventory');
   expect([...plan.values()][0]!.availableBytes).toBe(0);
+});
+
+describe('storage admission observation waves', () => {
+  it.each(['changed', 'insufficient'] as const)('remeasures once for concurrent reserve and submit after a viewer sampled the target (%s)', async reason => {
+    const { service, params, collect } = fixture();
+    params.room = 24 * GiB;
+    const request = page((await service.observe()).id);
+    const first = await service.reserve(request);
+    if (first.state !== 'reserved') throw Error('Expected reservation');
+
+    // The viewer sampled the target but is still waiting for another device.
+    // Keep the clock frozen: requests in one millisecond must still be ordered.
+    let resume!: () => void;
+    const barrier = new Promise<void>(resolve => { resume = resolve; });
+    const stale = await collect();
+    collect.mockClear().mockImplementationOnce(async () => {
+      await barrier;
+      return stale;
+    });
+    const viewer = service.observe();
+    expect(collect).toHaveBeenCalledTimes(1);
+    if (reason === 'changed') params.startedAt = '2026-06-01T11:59:59.000Z';
+    else params.room = 9 * GiB;
+    const other = { ...request, job: 'other' };
+    const decisions = Promise.all([service.submit(first.reservation), service.reserve(other)]);
+    resume();
+    expect(await viewer).toBe(stale);
+    for (const result of await decisions) expect(result).toMatchObject({ state: 'paused_capacity', reason });
+    expect(collect).toHaveBeenCalledTimes(2);
+    expect(service.status(scope)).toMatchObject({ submitted: false, outstanding: first.reservation });
+    expect(service.status(other).outstanding).toBeUndefined();
+  });
+
+  it('keeps failures with their own wave and does not submit when the new scan fails', async () => {
+    const { service, collect } = fixture();
+    const request = page((await service.observe()).id);
+    collect.mockRejectedValueOnce(Error('viewer failed'));
+    const viewer = service.observe();
+    const pending = service.reserve(request);
+    await expect(viewer).rejects.toThrow('viewer failed');
+    const result = await pending;
+    if (result.state !== 'reserved') throw Error('Expected a fresh reservation');
+    collect.mockRejectedValueOnce(Error('handoff failed'));
+    await expect(service.submit(result.reservation)).rejects.toThrow('handoff failed');
+    expect(service.status(scope)).toMatchObject({ submitted: false, outstanding: result.reservation });
+    expect(collect).toHaveBeenCalledTimes(4);
+  });
 });

@@ -79,7 +79,7 @@ export function storageBudget(snapshot: StorageSnapshot, request: StorageBatch):
     (request.scratchBytes !== undefined && !bytes(request.scratchBytes)) ||
     (!request.volumes.length && !request.scratchBytes)) throw Error('Invalid storage batch');
   let growth = 0;
-  const demands = new Map<StorageSnapshot['volumes'][number], { label: string; amount: number }>();
+  const demands = new Map<StorageSnapshot['volumes'][number], number>();
   const seen = new Set<string>();
   for (const { role, service, bytes: count } of request.volumes) {
     const label = service + '/' + role;
@@ -96,9 +96,7 @@ export function storageBudget(snapshot: StorageSnapshot, request: StorageBatch):
     const entry = matches[0];
     if (matches.length !== 1 || !entry?.use.containerId || !entry.use.startedAt) return pause('unknown', label);
     const cost = role === 'minio-data' ? 2 * count : count;
-    const demand = demands.get(entry.group) ?? { label, amount: 0 };
-    demand.amount += cost;
-    demands.set(entry.group, demand);
+    demands.set(entry.group, (demands.get(entry.group) ?? 0) + cost);
     growth += cost;
   }
   if (!Number.isSafeInteger(growth + (request.scratchBytes ?? 0))) throw Error('Storage demand exceeds safe integer range');
@@ -107,35 +105,33 @@ export function storageBudget(snapshot: StorageSnapshot, request: StorageBatch):
   const backing = snapshot.host.find(h => h.role === 'backing');
   if (request.scratchBytes && !scratch) return pause('unknown', 'scratch');
   if (!!vm !== !!backing) return pause('unknown', 'backing');
-  // Native bind mounts cannot prove separation from host scratch. A VM's
-  // reported free space can also shrink with its image or backing device.
-  // Include these debts even for jobs with no container writes of their own.
-  const sharedScratch = scratch && (!vm || scratch.device === vm.device || scratch.device === backing?.device)
-    ? request.scratchBytes ?? 0 : 0;
+  // Different st_dev values do not prove separate capacity (APFS siblings,
+  // sparse images). Charge the combined peak once against each possible pool.
+  const scratchBytes = request.scratchBytes ?? 0;
+  const peak = growth + scratchBytes;
   for (const group of snapshot.volumes) {
-    const demand = demands.get(group);
-    if (!demand && !sharedScratch) continue;
+    const objectVolumes = new Set(group.uses.filter(u => u.role === 'minio-data').map(u => u.totalBytes));
+    // A write to another guest device can shrink the capacity exposed to MinIO.
+    const requiredBytes = vm && objectVolumes.size ? peak : (demands.get(group) ?? 0) + scratchBytes;
+    if (!requiredBytes) continue;
     const id = JSON.stringify([group.engine, group.device, group.filesystemId]);
     if (result.has(id)) return pause('unknown', 'inventory');
-    const objectVolumes = new Set(group.uses.filter(u => u.role === 'minio-data').map(u => u.totalBytes));
-    const availableBytes = Math.min(...group.uses.map(u => {
+    for (const use of group.uses) {
       // A later PG observation of the same capacity can be lower than MinIO's.
-      const minio = objectVolumes.has(u.totalBytes) ? minioHeadroom(u.availableBytes, u.totalBytes).reserve + 2 * 1024 ** 3 + 1 : 0;
-      return Math.max(0, u.availableBytes - Math.max(minio, runtimeReserveBytes(u.totalBytes)));
-    }));
-    result.set(id, { resource: demand?.label ?? 'scratch', requiredBytes: (demand?.amount ?? 0) + sharedScratch, availableBytes });
+      const minio = objectVolumes.has(use.totalBytes)
+        ? minioHeadroom(use.availableBytes, use.totalBytes).reserve + 2 * 1024 ** 3 + 1 : 0;
+      const availableBytes = Math.max(0, use.availableBytes - Math.max(minio, runtimeReserveBytes(use.totalBytes)));
+      const prior = result.get(id);
+      if (!prior || availableBytes < prior.availableBytes)
+        result.set(id, { resource: (use.service ?? use.container) + '/' + use.role, requiredBytes, availableBytes });
+    }
   }
   for (const h of snapshot.host) {
-    // Scratch can share a device with the VM, including its sparse backing.
-    const virtualGrowth = !vm || h.device === vm.device || h.device === backing?.device;
-    const scratchGrowth = h.device === scratch?.device || (scratch && scratch.device === vm?.device && h.role === 'backing');
-    const requiredBytes = (virtualGrowth ? growth : 0) + (scratchGrowth ? request.scratchBytes ?? 0 : 0);
     const id = 'host/' + h.device;
-    if (!requiredBytes) continue;
     const availableBytes = Math.max(0, h.availableBytes - runtimeReserveBytes(h.totalBytes));
     const prior = result.get(id);
-    const limiting = prior && prior.availableBytes <= availableBytes ? prior : { resource: h.role, availableBytes };
-    result.set(id, { ...limiting, requiredBytes: Math.max(prior?.requiredBytes ?? 0, requiredBytes) });
+    if (!prior || availableBytes < prior.availableBytes)
+      result.set(id, { resource: h.role, requiredBytes: peak, availableBytes });
   }
   return result;
 }
@@ -169,6 +165,14 @@ export class StorageAdmission {
       return snapshot;
     }).finally(() => { this.current = undefined; });
     return this.current;
+  }
+
+  private async freshObservation(): Promise<StorageSnapshot> {
+    // A running scan may already have sampled our target. Wait for its slot,
+    // never its result. Requests waiting together share the next scan, even
+    // when they arrive in the same millisecond.
+    try { await this.current; } catch { /* The earlier scan reports to its own callers. */ }
+    return this.observe();
   }
 
   status(scope: StorageScope) {
@@ -210,13 +214,15 @@ export class StorageAdmission {
     const id = jobKey(input);
     if (!valid(input.batch) || !valid(input.snapshot) || !Number.isSafeInteger(input.revision) || input.revision < 0 ||
         !Array.isArray(input.volumes) || input.volumes.length > 32) throw Error('Invalid batch identity');
-    const { project, stack, job, batch, snapshot, revision, scratchBytes } = input;
-    const request = { project, stack, job, batch, snapshot, revision, ...(scratchBytes !== undefined && { scratchBytes }),
+    const { project, stack, job, batch, snapshot, revision, scratchBytes, expectedOwner } = input;
+    const request = { project, stack, job, batch, snapshot, revision, expectedOwner, ...(scratchBytes !== undefined && { scratchBytes }),
       volumes: input.volumes.map(({ role, service, bytes }) => ({ role, service, bytes })) };
     const prior = this.recent.get(snapshot);
     if (!prior || !fresh(prior, Date.now(), 0))
       return this.record(request, pause('expired', 'snapshot'), prior?.measuredAt ?? new Date().toISOString());
-    const next = await this.observe();
+    if (!expectedOwner || expectedOwner !== prior.owner)
+      return this.record(request, pause('changed', 'owner'), prior.measuredAt);
+    const next = await this.freshObservation();
     if (next.id === prior.id || topology(prior) !== topology(next))
       return this.record(request, pause('changed', 'inventory'), next.measuredAt);
     return this.admit(id, request, [prior, next]);
@@ -226,7 +232,7 @@ export class StorageAdmission {
     const id = jobKey(ticket);
     const hold = readLedger(this.db.kvGetSync<Ledger>(key, { strict: true })).jobs[id]?.hold;
     if (!hold || hold.lease.token !== ticket.token || hold.lease.batch !== ticket.batch) return pause('changed', 'ticket');
-    return this.admit(id, hold.request, [await this.observe()], ticket.token);
+    return this.admit(id, hold.request, [await this.freshObservation()], ticket.token);
   }
 
   private admit(id: string, request: StorageBatch, samples: StorageSnapshot[], token?: string): StorageDecision {
@@ -240,7 +246,7 @@ export class StorageAdmission {
     const declined = new Error('Storage reservation declined');
     const deny = (why: StoragePressure): never => { decision = why; throw declined; };
     const update = (current: Ledger | null): Ledger => {
-      if (this.owner(request) !== next.owner) return deny(pause('changed', 'owner'));
+      if (request.expectedOwner !== next.owner || this.owner(request) !== next.owner) return deny(pause('changed', 'owner'));
       const ledger = readLedger(current);
       const prior = ledger.jobs[id];
       const hold = prior?.hold;

@@ -88,10 +88,14 @@ The trusted local scheduler can use `runStorageBatch` from
 client. Keep controller permissions with the scheduler. Use one stable job
 name per stream and a unique durable batch ID per transaction. Give the
 owner the full peak growth in bytes, including indexes and journal overhead.
+When verifying job destinations, pin `(await infra.observeStorage()).owner`
+as `expectedOwner` with the job. It binds the running owner and the reviewed
+root policy. Reuse it for every page. After a change, verify that the actual
+writer uses the new destinations before pinning a new value.
 
 ```ts
 const result = await runStorageBatch(infra, {
-  project, stack, job: 'catalog', batch: page.id, revision, scratchBytes,
+  project, stack, job: 'catalog', batch: page.id, revision, expectedOwner, scratchBytes,
   volumes: [
     { service: 'postgres', role: 'postgres-data', bytes: dataAndIndexes },
     { service: 'postgres', role: 'postgres-wal', bytes: wal },
@@ -102,10 +106,12 @@ const result = await runStorageBatch(infra, {
 For objects supply the exact service and `minio-data` bytes. The owner
 reserves twice that growth and keeps a separate safety margin. It sums
 requirements on shared devices, honors the smallest observed quota headroom,
-and checks the owner and a new observation before handing off work. A job
-writing only temporary files must also respect MinIO's floor if it shares
-the VM image or backing device. On native hosts, container mount identities
-alone do not establish separation from the scratch directory. One
+and starts a fresh observation for each wave of reservations and handoffs.
+Different filesystem device numbers can share an APFS capacity pool. Budget
+the combined temporary and container growth on each candidate host device
+until physical independence is established. This can pause work even when
+the disks really are independent. In a VM the MinIO margin also protects
+against writes to other guest volumes backed by the same host. One
 SQLite ledger covers this controller's cooperating writers. Other programs
 can still consume disk space. Handle read-only filesystems, ENOSPC and 507.
 

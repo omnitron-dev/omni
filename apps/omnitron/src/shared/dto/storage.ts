@@ -19,6 +19,8 @@ export interface StorageHostVolume {
 
 /** Byte budgets are PEAK growth including indexes, WAL and temporary copies. */
 export interface StorageBatch {
+  /** Owner incarnation and local storage policy pinned when the scheduler verified the job's destinations. */
+  expectedOwner: string;
   project: string;
   stack: string;
   job: string;

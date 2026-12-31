@@ -1,4 +1,4 @@
-import { Stack, Chip, Typography } from '@omnitron-dev/prism/ui';
+import { Stack, Chip, Typography, multilineChipSx, type ChipProps } from '@omnitron-dev/prism/ui';
 import { stackHealthReading, healthLabel } from '@omnitron-dev/omnitron/stack-reading';
 import type { IStackInfo } from '@omnitron-dev/omnitron/dto/services';
 
@@ -8,7 +8,7 @@ export function StackHealthStatus({ stack, compact = false }: { stack: IStackInf
   if (stack.status === 'stopped' && !stack.health) return null;
   return <Stack spacing={0.5} sx={{ mt: 1.5, minWidth: 0 }}>
     <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
-      <Chip size="small" variant="outlined" label={health.label}
+      <Chip size="small" variant="outlined" label={health.label} sx={multilineChipSx}
         color={health.status === 'healthy' ? 'success' : health.status === 'unhealthy' ? 'error' : health.status === 'degraded' ? 'warning' : 'default'} />
       <Typography variant="caption" color="text.secondary">{health.detail}</Typography>
     </Stack>
@@ -21,7 +21,10 @@ export function StackHealthStatus({ stack, compact = false }: { stack: IStackInf
   </Stack>;
 }
 
-export function ApplicationHealthStatus({ status = 'unknown' }: { status?: NonNullable<IStackInfo['health']>['status'] }) {
-  return <Chip size="small" variant="outlined" label={healthLabel(status)}
+export function ApplicationHealthStatus({ status = 'unknown', sx }: {
+  status?: NonNullable<IStackInfo['health']>['status'];
+  sx?: ChipProps['sx'];
+}) {
+  return <Chip size="small" variant="outlined" label={healthLabel(status)} sx={sx}
     color={status === 'healthy' ? 'success' : status === 'unhealthy' ? 'error' : status === 'degraded' ? 'warning' : 'default'} />;
 }

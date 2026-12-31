@@ -178,4 +178,21 @@ test('a partial remote inventory never certifies the entire stack or suppresses 
   await expect(peers.getByText(/Receipt scan unavailable/)).toBeVisible();
   await expect(page.getByRole('link', { name: 'main', exact: true })).toHaveCount(0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
+
+  // An overflow-hidden card can clip the second term even when the document fits.
+  await page.setViewportSize({ width: 320, height: 450 });
+  await page.evaluate(async () => {
+    document.documentElement.style.fontSize = '200%';
+    await document.fonts.ready;
+  });
+  await expect(summary.getByText('Degraded', { exact: true })).toBeVisible();
+  await expect(summary.getByText('Infrastructure', { exact: true })).toBeVisible();
+  await expect.poll(() => summary.evaluate(card => {
+    const box = card.getBoundingClientRect();
+    const labels = card.querySelectorAll('dt, .MuiChip-label');
+    return Array.from(labels).every(label => {
+      const bounds = label.getBoundingClientRect();
+      return label.scrollWidth <= label.clientWidth + 1 && bounds.left >= box.left - 1 && bounds.right <= box.right + 1;
+    });
+  })).toBe(true);
 });

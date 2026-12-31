@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Link as RouterLink } from 'react-router-dom';
-import { Box, Button, Card, CardContent, Chip, Link, Stack, Typography } from '@omnitron-dev/prism/ui';
+import { Box, Button, Card, CardContent, Chip, Link, Stack, Typography, multilineChipSx } from '@omnitron-dev/prism/ui';
 import { Table, type TableColumn } from '@omnitron-dev/prism/components/table';
 import { syncFinding, syncSeverity, syncWords } from '@omnitron-dev/omnitron/sync-reading';
 import type { IStackAppStatus, IStackInfo, IStackNodeStatus } from '@omnitron-dev/omnitron/dto/services';
@@ -21,15 +21,17 @@ export function RuntimeSummary({ stack }: { stack: IStackInfo }) {
   const incomplete = incompleteAppInventory(stack);
   const infra = infrastructureSummary(stack);
   const unknownApps = stack.apps.filter(app => app.status === 'unknown').length;
-  return <Card component="section" aria-label="Runtime summary" variant="outlined">
-    <CardContent component="dl" sx={{ m: 0, display: 'grid', columnGap: 3, rowGap: 2,
+  return <Card component="section" aria-label="Runtime summary" variant="outlined" sx={{ containerType: 'inline-size' }}>
+    <CardContent component="dl" sx={{ m: 0, display: 'grid', columnGap: 3, rowGap: 2, overflowWrap: 'anywhere',
       gridTemplateColumns: { xs: 'repeat(2, minmax(0, 1fr))', md: 'minmax(0, 0.65fr) repeat(2, minmax(0, 1fr))' },
       gridTemplateAreas: { xs: '"status infra" "apps apps"', md: '"status apps infra"' },
-      '& dt': { typography: 'subtitle2', color: 'text.secondary', mb: 0.5 }, '& dd': { m: 0, overflowWrap: 'anywhere' } }}>
+      '@container (max-width: 16rem)': { gridTemplateColumns: 'minmax(0, 1fr)', gridTemplateAreas: '"status" "infra" "apps"' },
+      '& dt': { typography: 'subtitle2', color: 'text.secondary', mb: 0.5 }, '& dd': { m: 0 } }}>
       <Box sx={{ gridArea: 'status' }}>
         <dt>Stack status</dt>
         <Box component="dd">
-          <Chip size="small" color={statusColor(stack.status)} label={stack.status.charAt(0).toUpperCase() + stack.status.slice(1)} />
+          <Chip size="small" color={statusColor(stack.status)} label={stack.status.charAt(0).toUpperCase() + stack.status.slice(1)}
+            sx={multilineChipSx} />
           <Typography variant="body2" color="text.secondary" sx={{ mt: 0.75 }}>
             {stackTypes[stack.type]}{stack.uptime > 0 && ` · Up ${formatUptime(stack.uptime)}`}
           </Typography>
@@ -79,8 +81,9 @@ function Applications({ stack }: { stack: IStackInfo }) {
           app.restarts > 0 && `${app.restarts} ${app.restarts === 1 ? 'restart' : 'restarts'}`].filter(Boolean).join(' · ')}
       </Typography>
     </Box> },
-    { id: 'status', label: 'Process', render: app => <Chip size="small" variant="outlined" label={app.status} color={statusColor(app.status)} /> },
-    { id: 'health', label: 'Health', render: app => <ApplicationHealthStatus status={app.health} /> },
+    { id: 'status', label: 'Process', render: app =>
+      <Chip size="small" variant="outlined" label={app.status} color={statusColor(app.status)} sx={multilineChipSx} /> },
+    { id: 'health', label: 'Health', render: app => <ApplicationHealthStatus status={app.health} sx={multilineChipSx} /> },
   ];
   return <Card component="section" aria-label="Applications" variant="outlined">
     <CardContent>
@@ -90,8 +93,7 @@ function Applications({ stack }: { stack: IStackInfo }) {
           aria-pressed={details} onClick={() => setDetails(value => !value)}>Process details</Button>}
       </Stack>
       <Table columns={columns} data={stack.apps} rowKey="handleKey" dense scrollLabel="Stack applications"
-        containerSx={{ border: 'none', borderRadius: 0 }} sx={{ '& .MuiTableCell-root': { px: { xs: 0.75, sm: 1.5 } },
-          '& .MuiChip-root': { height: 'auto', minHeight: 24 }, '& .MuiChip-label': { whiteSpace: 'normal', overflowWrap: 'anywhere' } }}
+        containerSx={{ border: 'none', borderRadius: 0 }} sx={{ '& .MuiTableCell-root': { px: { xs: 0.75, sm: 1.5 } } }}
         emptyContent={incompleteAppInventory(stack) ? 'Application inventory incomplete.' : 'No applications reported.'} />
     </CardContent>
   </Card>;

@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { Box, Button, Chip, Select, Stack, Typography, useMediaQuery } from '@omnitron-dev/prism/ui';
+import { Box, Button, Chip, Select, Stack, Typography, multilineChipSx, useMediaQuery } from '@omnitron-dev/prism/ui';
 import { SearchInput } from '@omnitron-dev/prism/components/search-input';
 import { AdminDataTable, type ColumnDef } from '@omnitron-dev/prism/components/admin-filters';
 import type { PipelineRunSummary } from '@omnitron-dev/omnitron/dto/services';
@@ -91,8 +91,7 @@ export function PipelineRunHistory({ runs, loading, error, scoped, onOpen }: {
       key: 'status', header: 'Status', width: compact ? '41%' : '21%',
       render: run => <Stack spacing={0.5} sx={{ alignItems: 'flex-start', pt: 0.5 }}>
         <Chip size="small" variant="outlined" label={statusLabels[run.status] ?? run.status}
-          color={runColors[run.status] ?? 'default'} sx={{ maxWidth: '100%', height: 'auto', minHeight: 24,
-            '& .MuiChip-label': { whiteSpace: 'normal', textAlign: 'center', py: 0.25 } }} />
+          color={runColors[run.status] ?? 'default'} sx={[multilineChipSx, { textAlign: 'center' }]} />
         {compact && <Typography variant="caption" color="text.secondary">
           {formatDate(run.startedAt)}<br />Duration {duration(run)}
         </Typography>}

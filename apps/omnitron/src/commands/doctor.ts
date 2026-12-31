@@ -45,8 +45,7 @@ import type { IDaemonConfig } from '../config/types.js';
 import type { VolumeGroup } from '../shared/dto/storage.js';
 import { compareVolumeReport } from './volume-changes.js';
 import { minioHeadroom } from '../shared/runtime-space.js';
-import { recordVolumes } from '../infrastructure/storage-observation.js';
-import { createContainerCapacityReader } from '../infrastructure/container-runtime.js';
+import { createVolumeObserver } from '../infrastructure/storage-observation.js';
 import type { ContainerState } from '../infrastructure/types.js';
 import { emitJson, isJsonMode } from './output.js';
 import { resolveOmnitronPgConfig } from '../database/connection.js';
@@ -1582,22 +1581,9 @@ export async function checkPublishedPorts(
 }
 
 async function checkVolumeCapacity(
-  findings: Findings, container: ContainerState, readCapacity: ReturnType<typeof createContainerCapacityReader>,
+  findings: Findings, container: ContainerState, observe: ReturnType<typeof createVolumeObserver>,
 ) {
-  let samples;
-  try {
-    samples = await readCapacity(container);
-  } catch {
-    // Docker errors may include raw command output. Never echo it into a diagnostic report.
-    findings.skip('infra.volume-capacity', `${container.name}: could not verify local storage or read filesystem counters`);
-    return;
-  }
-  if (!samples) return;
-  if ('skipped' in samples) {
-    findings.skip('infra.volume-capacity', `${container.name}: ${samples.skipped}`);
-    return;
-  }
-  recordVolumes(findings.volumes, container, samples);
+  const samples = await observe(container);
   const { name } = container;
   for (const use of samples) {
     const { availableBytes, totalBytes } = use;
@@ -1635,9 +1621,9 @@ export async function checkInfrastructure(findings: Findings, client: Pick<Retur
     const containers = await infra.listContainers();
     if (!Array.isArray(containers)) return findings.skip('infra.*', 'the controller returned no container inventory');
 
-    const readCapacity = createContainerCapacityReader();
+    const observe = createVolumeObserver(findings.volumes, reason => findings.skip('infra.volume-capacity', reason));
     for (const c of containers) {
-      await checkVolumeCapacity(findings, c, readCapacity);
+      await checkVolumeCapacity(findings, c, observe);
       if (volumesOnly) continue;
       if (c.status === 'running') {
         if (c.health === 'unhealthy') {

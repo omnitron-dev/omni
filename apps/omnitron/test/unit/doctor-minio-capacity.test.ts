@@ -125,7 +125,10 @@ describe('doctor MinIO write capacity on a local engine', () => {
     const failed = await observeStorage(inventory, 'test', {}, false);
     expect(execute).toHaveBeenCalledTimes(1);
     expect(failed.volumes).toEqual([]);
-    expect(failed.gaps).toHaveLength(2);
+    expect(failed.gaps).toEqual([
+      container.name + ': could not complete Docker endpoint lookup',
+      'second: could not complete Docker endpoint lookup',
+    ]);
     expect(JSON.stringify(failed.gaps)).not.toContain('private diagnostic output');
     execute.mockResolvedValueOnce({ stdout: host });
     probe(observation, firstDir, firstFs);
@@ -227,13 +230,28 @@ describe('doctor MinIO write capacity on a local engine', () => {
       expect(findings.worst).toBeNull();
     });
 
-  it('records an unavailable utility without publishing raw Docker output', async () => {
-    execute.mockResolvedValueOnce({ stdout: JSON.stringify([observation]) }).mockRejectedValueOnce(Error('private diagnostic output'));
+  it.each([
+    ['initial container inspection', 0],
+    ['data directory verification', 1],
+    ['filesystem counters', 2],
+    ['final generation verification', 3],
+  ] as const)('reports failure during %s identically to the scheduler and doctor', async (step, index) => {
+    const fail = () => {
+      for (const stdout of [JSON.stringify([observation]), firstDir, firstFs].slice(0, index))
+        execute.mockResolvedValueOnce({ stdout });
+      execute.mockRejectedValueOnce(Error('private diagnostic output'));
+    };
+    fail();
     const findings = new Findings();
     await checkVolumes(findings, container);
-    expect(findings.skipped()[0]?.reason).toContain('filesystem counters');
-    expect(JSON.stringify(findings.skipped())).not.toContain('private diagnostic output');
-    expect(findings.worst).toBeNull();
+    expect(findings.volumes.size).toBe(0);
+    const message = container.name + ': could not complete ' + step;
+    expect(findings.skipped()).toEqual([{ id: 'infra.volume-capacity', reason: message }]);
+    fail();
+    const snapshot = await observeStorage(async () => [container], 'test', {}, false);
+    expect(snapshot.gaps).toEqual([message]);
+    expect(snapshot.volumes).toEqual([]);
+    expect(execute).toHaveBeenCalledTimes((index + 1) * 2);
   });
 });
 
@@ -374,6 +392,19 @@ describe('doctor --volumes-only', () => {
   const direct = { ...native, Mounts: [...native.Mounts, {
     Type: 'bind', Source: '/private/example', Destination: directTarget, RW: true,
   }] };
+  it('keeps a failed WAL check local and reads the next container once', async () => {
+    execute.mockResolvedValueOnce({ stdout: JSON.stringify([direct]) })
+      .mockRejectedValueOnce(Error('private host mount'));
+    probe(observation, firstDir, 'a402 4096 26214400 2097152 2097152');
+    const result = await volumes([pg, container]);
+    expect(result).toMatchObject({
+      complete: false, ok: false, skipped: [{ reason: pg.name + ': could not complete WAL link verification' }],
+      volumeCapacity: [{ uses: [{ role: 'minio-data', container: container.name }] }],
+    });
+    expect(execute).toHaveBeenCalledTimes(6);
+    expect(JSON.stringify(result)).not.toContain('private host mount');
+  });
+
   it.each([
     [directTarget, '253 19 41c0', true],
     [directTarget, '253 20 41c0', false],

@@ -5,7 +5,23 @@ import type { ContainerState } from './types.js';
 import { createContainerCapacityReader, type ContainerVolumeReading } from './container-runtime.js';
 import type { StorageHostVolume, StorageSnapshot, VolumeGroup } from '../shared/dto/storage.js';
 
-export function recordVolumes(
+/** Both the scheduler and doctor use one pinned engine per inventory and
+ * discard the entire container reading if either generation check fails. */
+export function createVolumeObserver(groups: Map<string, VolumeGroup>, skip: (reason: string) => void) {
+  const read = createContainerCapacityReader();
+  return async (container: ContainerState): Promise<ContainerVolumeReading[]> => {
+    const samples = await read(container);
+    if (!samples) return [];
+    if ('skipped' in samples) {
+      skip(container.name + ': ' + samples.skipped);
+      return [];
+    }
+    recordVolumes(groups, container, samples);
+    return samples;
+  };
+}
+
+function recordVolumes(
   groups: Map<string, VolumeGroup>, container: ContainerState, samples: ContainerVolumeReading[]
 ): void {
   const { name, project, stack, service, containerId, startedAt } = container;
@@ -62,15 +78,8 @@ export async function observeStorage(
   const gaps: string[] = [];
   const host: StorageHostVolume[] = [];
   const containers = await inventory();
-  const readContainerCapacity = createContainerCapacityReader();
-  for (const c of containers) {
-    try {
-      const readings = await readContainerCapacity(c);
-      if (!readings) continue;
-      if ('skipped' in readings) gaps.push(c.name + ': ' + readings.skipped);
-      else recordVolumes(groups, c, readings);
-    } catch { gaps.push(c.name + ': could not verify local storage or read filesystem counters'); }
-  }
+  const observe = createVolumeObserver(groups, reason => gaps.push(reason));
+  for (const c of containers) await observe(c);
   if (!roots) gaps.push('Storage root policy unavailable or changed');
   else {
     for (const role of storageRootRoles) {

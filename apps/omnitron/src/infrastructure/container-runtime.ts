@@ -646,11 +646,17 @@ export function createContainerCapacityReader() {
     (await executeDocker(['context', 'inspect', '--format', '{{(index .Endpoints "docker").Host}}'],
       { timeout: capacityTimeout })).stdout.trim();
   const endpoint = () => selected ??= resolve();
-  return (container: ContainerState) => readContainerCapacity(container, endpoint);
+  return async (container: ContainerState) => {
+    // Keep failures local to this reading. Never expose native arguments,
+    // container output or endpoint paths to either of the report consumers.
+    const progress = { stage: 'container selection' };
+    try { return await readContainerCapacity(container, endpoint, progress); }
+    catch { return { skipped: 'could not complete ' + progress.stage }; }
+  };
 }
 
 async function readContainerCapacity(
-  c: ContainerState, endpoint: () => Promise<string>,
+  c: ContainerState, endpoint: () => Promise<string>, progress: { stage: string },
 ): Promise<ContainerVolumeReading[] | { skipped: string } | undefined> {
   const pg = c.image === 'postgres:17-alpine' || c.image === 'imresamu/postgis:17-3.5-alpine';
   if (!pg && c.image !== MINIO_IMAGE && c.image !== 'quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z') {
@@ -664,9 +670,11 @@ async function readContainerCapacity(
   if (c.status !== 'running' || !id || !/^[a-f0-9]{64}$/.test(id) || !c.startedAt || !c.labels || !c.service)
     return { skipped: 'incomplete running container identity' };
   const timeout = capacityTimeout;
+  progress.stage = 'Docker endpoint lookup';
   const host = await endpoint();
   if (!/^unix:\/\/\/[^\s?#]+$/.test(host)) return { skipped: 'Docker endpoint is not a local Unix socket' };
 
+  progress.stage = 'initial container inspection';
   const raw = await inspectDockerContainer(id, true, id, timeout, false, host);
   const native = raw && containerObservation(raw, id, true);
   if (!native || ownedContainerId({ name: c.name, labels: c.labels }, native) !== id ||
@@ -689,6 +697,7 @@ async function readContainerCapacity(
   const exec = ['--host', host, 'exec', ...(pg ? ['--user', 'postgres'] : []), '--', id];
   const options = { timeout, maxBuffer: 4096, redactOutput: false };
   if (direct) {
+    progress.stage = 'WAL link verification';
     const link = await executeDocker([...exec, '/bin/busybox', 'readlink', '-n', pgWal], options);
     if (link.stdout !== extra.target) return { skipped: 'unverified direct WAL mount' };
   }
@@ -700,12 +709,14 @@ async function readContainerCapacity(
   // than assuming a second mount is used. No process environment is read.
   const walDirectory = direct ? extra.target : extra?.target === journal ? journal + '/current' : undefined;
   const dirs = pg ? [...paths, '/proc/1/cwd', ...(walDirectory ? [walDirectory] : [])] : paths;
+  progress.stage = 'data directory verification';
   const identities = await stat('-L', '-c', '%d %i %f', ...dirs);
   if (identities.length !== dirs.length || identities.some(line => !/^\d+ \d+ 4[0-9a-f]{3}$/i.test(line)) ||
       pg && (identities[0] !== identities[2] || walDirectory && identities[1] !== identities[3]))
     return { skipped: 'unverified effective data or WAL directory' };
 
   const observedAt = new Date().toISOString();
+  progress.stage = 'filesystem counters';
   const rows = await stat('-f', '-c', '%i %S %b %f %a', ...paths);
   const engine = createHash('sha256').update(host).digest('hex');
   if (rows.length !== paths.length) return { skipped: 'missing filesystem reading' };
@@ -726,6 +737,7 @@ async function readContainerCapacity(
   }
   if (pg && !extra && readings[0]!.device !== readings[1]!.device)
     return { skipped: 'unverified separate WAL filesystem' };
+  progress.stage = 'final generation verification';
   const after = await inspectDockerContainer(id, false, id, timeout, false, host);
   if (after?.State?.Status !== 'running' || after.State.StartedAt !== c.startedAt)
     return { skipped: 'container generation changed while reading storage' };

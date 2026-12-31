@@ -108,6 +108,8 @@ export function isClientConnecting(client: InternalRedisClient): boolean {
  */
 export interface InternalRedisClientOptions extends RedisOptions {
   namespace?: string;
+  /** Shared scripts must also satisfy the cluster driver's exact optional fields. */
+  scripts?: ClusterOptions['scripts'];
   /** Connection string; when present it decides host/port/db/credentials. */
   url?: string;
   cluster?: {
@@ -256,58 +258,42 @@ export interface RateLimitOptions {
 // TYPE CONVERSION UTILITIES
 // ═══════════════════════════════════════════════════════════════════════════
 
+// Only forward supported fields that were actually supplied. In particular,
+// omitted client options must not replace shared options or driver defaults.
+function pickDefined<T, K extends keyof T>(source: T, keys: readonly K[]): Partial<Pick<T, K>> {
+  const result: Partial<Pick<T, K>> = {};
+  for (const key of keys) {
+    const value = source[key];
+    if (value !== undefined) result[key] = value;
+  }
+  return result;
+}
+
 /**
  * @internal
  * Convert public IRedisClientOptions to internal ioredis options
  */
 export function toInternalClientOptions(options: IRedisClientOptions): InternalRedisClientOptions {
-  const internal: InternalRedisClientOptions = {
-    namespace: options.namespace,
-    host: options.host,
-    port: options.port,
-    password: options.password,
-    username: options.username,
-    db: options.db,
-    name: options.name,
-    lazyConnect: options.lazyConnect,
-    enableReadyCheck: options.enableReadyCheck,
-    enableOfflineQueue: options.enableOfflineQueue,
-    connectTimeout: options.connectTimeout,
-    commandTimeout: options.commandTimeout,
-    keepAlive: options.keepAlive,
-    maxRetriesPerRequest: options.maxRetriesPerRequest,
-    retryStrategy: options.retryStrategy,
-    autoResendUnfulfilledCommands: options.autoResendUnfulfilledCommands,
-    autoResubscribe: options.autoResubscribe,
-    showFriendlyErrorStack: options.showFriendlyErrorStack,
-    path: options.path,
-    url: options.url,
-  };
+  const internal: InternalRedisClientOptions = pickDefined(options, [
+    'namespace', 'host', 'port', 'password', 'username', 'db', 'name', 'lazyConnect',
+    'enableReadyCheck', 'enableOfflineQueue', 'connectTimeout', 'commandTimeout',
+    'keepAlive', 'maxRetriesPerRequest', 'retryStrategy', 'autoResendUnfulfilledCommands',
+    'autoResubscribe', 'showFriendlyErrorStack', 'path', 'url',
+  ]);
 
   // Handle TLS options
   if (options.tls) {
-    internal.tls = {
-      rejectUnauthorized: options.tls.rejectUnauthorized,
-      ca: options.tls.ca,
-      cert: options.tls.cert,
-      key: options.tls.key,
-    };
+    internal.tls = pickDefined(options.tls, ['rejectUnauthorized', 'ca', 'cert', 'key']);
   }
 
   // Handle cluster options
   if (options.cluster) {
     internal.cluster = {
       nodes: options.cluster.nodes.map((n) => ({ host: n.host, port: n.port })),
-      options: {
-        enableReadyCheck: options.cluster.enableReadyCheck,
-        maxRedirections: options.cluster.maxRedirections,
-        retryDelayOnClusterDown: options.cluster.retryDelayOnClusterDown,
-        retryDelayOnFailover: options.cluster.retryDelayOnFailover,
-        retryDelayOnTryAgain: options.cluster.retryDelayOnTryAgain,
-        scaleReads: options.cluster.scaleReads,
-        lazyConnect: options.cluster.lazyConnect,
-        clusterRetryStrategy: options.cluster.clusterRetryStrategy,
-      },
+      options: pickDefined(options.cluster, [
+        'enableReadyCheck', 'maxRedirections', 'retryDelayOnClusterDown', 'retryDelayOnFailover',
+        'retryDelayOnTryAgain', 'scaleReads', 'lazyConnect', 'clusterRetryStrategy',
+      ]),
     };
   }
 
@@ -336,17 +322,9 @@ export function toInternalClientOptions(options: IRedisClientOptions): InternalR
  * Convert public RedisModuleOptions to internal options
  */
 export function toInternalModuleOptions(options: RedisModuleOptions): InternalRedisModuleOptions {
-  const internal: InternalRedisModuleOptions = {
-    isGlobal: options.isGlobal,
-    closeClient: options.closeClient,
-    shutdownTimeout: options.shutdownTimeout,
-    readyLog: options.readyLog,
-    errorLog: options.errorLog,
-    logger: options.logger,
-    healthCheck: options.healthCheck,
-    scripts: options.scripts,
-    pool: options.pool,
-  };
+  const internal: InternalRedisModuleOptions = pickDefined(options, [
+    'isGlobal', 'closeClient', 'shutdownTimeout', 'readyLog', 'errorLog', 'logger', 'healthCheck', 'scripts', 'pool',
+  ]);
 
   if (options.config) {
     internal.config = toInternalClientOptions(options.config);
@@ -357,7 +335,7 @@ export function toInternalModuleOptions(options: RedisModuleOptions): InternalRe
   }
 
   if (options.commonOptions) {
-    internal.commonOptions = toInternalClientOptions(options.commonOptions as IRedisClientOptions);
+    internal.commonOptions = toInternalClientOptions(options.commonOptions);
   }
 
   // Convert callbacks

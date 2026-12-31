@@ -4,10 +4,10 @@ import type { ILogger } from '@omnitron-dev/titan/module/logger';
 import type { IRedisClient, IRedisClientOptions } from './redis.interfaces.js';
 
 import {
-  InternalRedisClient,
-  InternalRedisClientOptions,
-  InternalRedisModuleOptions,
-  RedisModuleOptions,
+  type InternalRedisClient,
+  type InternalRedisClientOptions,
+  type InternalRedisModuleOptions,
+  type RedisModuleOptions,
   isClientReady,
   isClientConnecting,
   toInternalClientOptions,

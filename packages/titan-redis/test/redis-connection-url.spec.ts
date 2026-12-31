@@ -17,11 +17,27 @@
 import { describe, it, expect } from 'vitest';
 
 import { createRedisClient, isCluster } from '../src/redis.utils.js';
-import { toInternalClientOptions } from '../src/redis.types.js';
+import { toInternalClientOptions, toInternalModuleOptions } from '../src/redis.types.js';
 
 describe('resilience defaults after public option conversion', () => {
+  it('omits absent module, connection, TLS and cluster fields without losing explicit values', () => {
+    const nodes = [{ host: '127.0.0.1', port: 6399 }];
+    expect(toInternalModuleOptions({})).toStrictEqual({});
+    expect(toInternalModuleOptions({
+      isGlobal: false,
+      shutdownTimeout: 0,
+      commonOptions: { maxRetriesPerRequest: null, tls: { rejectUnauthorized: false } },
+      clients: [{ db: 0, cluster: { nodes, enableReadyCheck: false, maxRedirections: 0 } }],
+    })).toStrictEqual({
+      isGlobal: false,
+      shutdownTimeout: 0,
+      commonOptions: { maxRetriesPerRequest: null, tls: { rejectUnauthorized: false } },
+      clients: [{ db: 0, cluster: { nodes, options: { enableReadyCheck: false, maxRedirections: 0 } } }],
+    });
+  });
+
   it.each([undefined, 'redis://127.0.0.1:6399/7'])('preserves omitted settings for %s', (url) => {
-    const client = createRedisClient(toInternalClientOptions({ url, lazyConnect: true }));
+    const client = createRedisClient(toInternalClientOptions({ ...(url && { url }), lazyConnect: true }));
     try {
       expect(client.options).toMatchObject({ maxRetriesPerRequest: 3, showFriendlyErrorStack: true });
     } finally {
@@ -52,11 +68,11 @@ describe('resilience defaults after public option conversion', () => {
       client.disconnect();
     }
     const override = createRedisClient({
-      ...options, cluster: { nodes: options.cluster!.nodes, options: { redisOptions: { maxRetriesPerRequest: null } } },
+      ...options, cluster: { nodes: options.cluster!.nodes, options: { redisOptions: { maxRetriesPerRequest: null, replyMapping: 'legacy' } } },
     });
     try {
       if (!isCluster(override)) throw new Error('Expected a cluster');
-      expect(override.options.redisOptions).toMatchObject({ maxRetriesPerRequest: null, autoResubscribe: false });
+      expect(override.options.redisOptions).toMatchObject({ maxRetriesPerRequest: null, autoResubscribe: false, replyMapping: 'legacy' });
     } finally {
       override.disconnect();
     }

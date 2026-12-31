@@ -6,7 +6,7 @@
  * unhealthy format), not here.
  */
 
-import { DynamicModule, Provider, ProviderDefinition, InjectionToken } from '@omnitron-dev/titan/nexus';
+import type { DynamicModule, Provider, ProviderDefinition, InjectionToken } from '@omnitron-dev/titan/nexus';
 import { Module } from '@omnitron-dev/titan/decorators';
 import { RedisManager } from './redis.manager.js';
 import { RedisService } from './redis.service.js';
@@ -17,7 +17,7 @@ import {
   REDIS_MODULE_OPTIONS,
   REDIS_DEFAULT_NAMESPACE,
 } from './redis.constants.js';
-import { RedisModuleOptions, RedisClientOptions, RedisOptionsFactory, RedisModuleAsyncOptions } from './redis.types.js';
+import type { RedisModuleOptions, RedisClientOptions, RedisOptionsFactory, RedisModuleAsyncOptions } from './redis.types.js';
 import { LOGGER_SERVICE_TOKEN, type ILoggerModule } from '@omnitron-dev/titan/module/logger';
 
 @Module()
@@ -202,35 +202,6 @@ export class TitanRedisModule {
         {
           useFactory: (manager: RedisManager) => manager.getClient(namespace),
           inject: [REDIS_MANAGER],
-        },
-      ];
-    });
-  }
-
-  private static createDynamicClientProviders(
-    options: RedisModuleOptions,
-    manager: RedisManager
-  ): Array<[InjectionToken<any>, ProviderDefinition<any>]> {
-    const configs: RedisClientOptions[] = [];
-
-    if (options.config) {
-      configs.push(options.config);
-    }
-
-    if (options.clients) {
-      configs.push(...options.clients);
-    }
-
-    if (configs.length === 0) {
-      configs.push({ namespace: REDIS_DEFAULT_NAMESPACE });
-    }
-
-    return configs.map((config) => {
-      const namespace = getClientNamespace(config);
-      return [
-        getRedisClientToken(namespace),
-        {
-          useFactory: () => manager.getClient(namespace),
         },
       ];
     });

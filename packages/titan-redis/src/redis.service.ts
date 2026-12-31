@@ -65,12 +65,12 @@ export class RedisService {
 
   /**
    * Load a Lua script into Redis
-   * @param name - The name of the script
+   * @param _name - Reserved for the caller. SCRIPT LOAD identifies scripts by content.
    * @param content - The Lua script content
    * @param namespace - Optional namespace for the Redis client
    * @returns The SHA1 hash of the loaded script
    */
-  async loadScript(name: string, content: string, namespace?: string): Promise<string> {
+  async loadScript(_name: string, content: string, namespace?: string): Promise<string> {
     const client = this.getClient(namespace);
     const sha = (await client.script('LOAD', content)) as string;
 

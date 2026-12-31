@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
 export async function checkDeclarations(packageRoot, manifest) {
@@ -39,7 +40,16 @@ export async function checkDeclarations(packageRoot, manifest) {
 
   // Resolve the artifact's own package exports without writing into it. Keep
   // this consumer separate so its imports cannot augment the state-only test.
-  const options = program.getCompilerOptions();
+  // The archive fixture links runtime peers only. Supply the UI consumer's
+  // type dependencies too, or Pick<AriaAttributes, ...> becomes Pick<any, ...>
+  // and makes optional ARIA attributes required. Keep Prism on its own exports.
+  const paths = {};
+  for (const peer of ['react', 'react-dom']) {
+    const root = path.dirname(fileURLToPath(import.meta.resolve(`@types/${peer}/package.json`)));
+    paths[peer] = [root];
+    paths[`${peer}/*`] = [path.join(root, '*')];
+  }
+  const options = { ...program.getCompilerOptions(), paths };
   const host = ts.createCompilerHost(options);
   const consumer = ts.createSourceFile(path.join(packageRoot, 'prism-consumer.ts'), `
     import { multilineChipSx, type ChipProps, type SxProps, type Theme } from '@omnitron-dev/prism/ui';
@@ -51,11 +61,13 @@ export async function checkDeclarations(packageRoot, manifest) {
     import { ResearchDiagram, defaultResearchLabels } from '@omnitron-dev/prism/components/research';
 
     const message: MarkdownProps = { children: 'Hello', math: true, embeddedMedia: 'text', compact: true };
-    const avatar: ImageActionProps = { variant: 'avatar', src: null, dimEmpty: true, alt: 'Ada', fallback: 'A', label: 'Choose photo', onClick() {} };
+    const avatar: ImageActionProps = { variant: 'avatar', src: null, dimEmpty: true, alt: 'Ada', fallback: 'A', label: 'Choose photo', onClick(event) { event.currentTarget.focus(); } };
     const banner: ImageActionProps = { ...avatar, variant: 'banner', open: true, 'aria-haspopup': 'menu', dragging: false };
+    // @ts-expect-error The popup type must retain React's allowed values.
+    const invalidPopup: ImageActionProps['aria-haspopup'] = 'button';
     const field: FieldAutocompleteProps = { name: 'country', options: [], disablePortal: true };
     const anchored: FieldAutocompleteProps = { name: 'city', options: [], slotProps: { popper: { container: () => document.body } } };
-    const diagram: Parameters<typeof ResearchDiagram>[0] = { engine: 'mermaid', source: 'graph LR; A-->B', labels: defaultResearchLabels };
+    const diagram: Parameters<typeof ResearchDiagram>[0] = { engine: 'mermaid', source: 'graph LR; A-->B', labels: defaultResearchLabels, embeddedMedia: 'text' };
     const chip: ChipProps = { label: 'Review', sx: multilineChipSx };
     const tab: TabItem = { value: 'review', label: 'Review', panelId: 'review-panel' };
     const tabs: TabsProps = { tabs: [tab], compactBelow: 'sm' };

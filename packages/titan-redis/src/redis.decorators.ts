@@ -1,5 +1,5 @@
 import { getRedisClientToken, REDIS_MANAGER } from './redis.constants.js';
-import { LockOptions, CacheOptions, RateLimitOptions } from './redis.types.js';
+import type { LockOptions, CacheOptions, RateLimitOptions } from './redis.types.js';
 import type { IRedisClient } from './redis.interfaces.js';
 import { assertRedisPipelineResults } from './redis.commands.js';
 import { Errors } from '@omnitron-dev/titan/errors';
@@ -73,7 +73,7 @@ export const InjectRedis = (namespace?: string): ParameterDecorator =>
 export const InjectRedisManager = (): ParameterDecorator => createInjectDecorator(REDIS_MANAGER);
 
 export function RedisCache(options?: CacheOptions): MethodDecorator {
-  return (target: any, propertyKey: string | symbol, descriptor: PropertyDescriptor) => {
+  return (_target: object, propertyKey: string | symbol, descriptor: PropertyDescriptor) => {
     const originalMethod = descriptor.value;
 
     descriptor.value = async function cacheMethod(this: IRedisAware, ...args: any[]) {
@@ -272,7 +272,7 @@ export function RedisLock(options?: LockOptions): MethodDecorator {
 }
 
 export function RedisRateLimit(options: RateLimitOptions): MethodDecorator {
-  return (target: any, propertyKey: string | symbol, descriptor: PropertyDescriptor) => {
+  return (_target: object, propertyKey: string | symbol, descriptor: PropertyDescriptor) => {
     const originalMethod = descriptor.value;
 
     descriptor.value = async function rateLimitMethod(this: IRedisAware, ...args: any[]) {

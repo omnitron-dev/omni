@@ -1,9 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { Redis, Cluster } from 'ioredis';
+import { Redis, Cluster, type RedisOptions } from 'ioredis';
 import { Errors } from '@omnitron-dev/titan/errors';
 
-import { InternalRedisClient, InternalRedisClientOptions, isClientReady } from './redis.types.js';
+import { type InternalRedisClient, type InternalRedisClientOptions, isClientReady } from './redis.types.js';
 
 export function isCluster(client: InternalRedisClient): client is Cluster {
   return client instanceof Cluster;
@@ -32,9 +32,8 @@ export function getClientNamespace(options: { namespace?: string } | undefined |
 }
 
 /**
- * Titan's reconnect policy. Public option conversion can produce own
- * properties with value undefined. Default only those fields so an
- * explicit false, zero or null still reaches the driver.
+ * Titan's reconnect policy. Default only missing or undefined fields so
+ * an explicit false, zero or null still reaches the driver.
  *
  *   - autoResubscribe: re-issue SUBSCRIBE/PSUBSCRIBE for every channel
  *     and pattern that was active before the disconnect. Without this,
@@ -50,15 +49,22 @@ export function getClientNamespace(options: { namespace?: string } | undefined |
  *   - showFriendlyErrorStack: keep the originating call site in error
  *     stacks (small per-error allocation cost, large debugging win).
  */
-function resilienceOptions(options: InternalRedisClientOptions, defaults?: InternalRedisClientOptions) {
+function driverOptions<T extends RedisOptions>(options: T, defaults?: InternalRedisClientOptions) {
   const {
+    replyMapping,
     enableReadyCheck = defaults?.enableReadyCheck ?? true,
     maxRetriesPerRequest = defaults?.maxRetriesPerRequest === undefined ? 3 : defaults.maxRetriesPerRequest,
     showFriendlyErrorStack = defaults?.showFriendlyErrorStack ?? true,
     autoResubscribe = defaults?.autoResubscribe ?? true,
     autoResendUnfulfilledCommands = defaults?.autoResendUnfulfilledCommands ?? true,
+    ...rest
   } = options;
-  return { enableReadyCheck, maxRetriesPerRequest, showFriendlyErrorStack, autoResubscribe, autoResendUnfulfilledCommands };
+  // ioredis constructors infer reply types from the mapping when present.
+  return {
+    ...rest,
+    ...(replyMapping !== undefined && { replyMapping }),
+    enableReadyCheck, maxRetriesPerRequest, showFriendlyErrorStack, autoResubscribe, autoResendUnfulfilledCommands,
+  };
 }
 
 export function createRedisClient(options: InternalRedisClientOptions = {}): InternalRedisClient {
@@ -74,7 +80,7 @@ export function createRedisClient(options: InternalRedisClientOptions = {}): Int
       ...options,
       ...cluster,
       enableReadyCheck: cluster?.enableReadyCheck ?? options.enableReadyCheck ?? true,
-      redisOptions: { ...nodeOptions, ...resilienceOptions(nodeOptions, options) },
+      redisOptions: driverOptions(nodeOptions, options),
       lazyConnect: options.lazyConnect ?? true,
     });
   }
@@ -82,8 +88,7 @@ export function createRedisClient(options: InternalRedisClientOptions = {}): Int
   const redisOptions = {
     host: options.host || 'localhost',
     port: options.port || 6379,
-    ...options,
-    ...resilienceOptions(options),
+    ...driverOptions(options),
     lazyConnect: options.lazyConnect ?? true,
   };
 
@@ -231,7 +236,7 @@ export async function waitForConnection(client: InternalRedisClient, timeout = 5
       resolve(true);
     };
 
-    const onError = (err: Error) => {
+    const onError = () => {
       cleanup();
       clearTimeout(timer);
       resolve(false);

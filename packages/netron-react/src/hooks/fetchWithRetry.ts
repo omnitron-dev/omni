@@ -41,6 +41,7 @@ export async function fetchWithRetry<TData, TError>(
   retry: QueryOptions<TData, TError>['retry'],
   retryDelay?: QueryOptions<TData, TError>['retryDelay'],
   onRetry?: () => void,
+  onBackoff?: () => void,
 ): Promise<TData> {
   const config: RetryConfig = typeof retry === 'object' && retry !== null
     ? { ...retry }
@@ -72,6 +73,7 @@ export async function fetchWithRetry<TData, TError>(
         : retryDelay === undefined ? calculateRetryDelay(attempt + 1, config) : retryDelay;
       const minimum = retryDelayFloorMs(err);
       if (!validDelay(delay) || !validDelay(minimum) || (config.maxDelay !== undefined && minimum > config.maxDelay)) throw err;
+      onBackoff?.();
       await new Promise<void>(resolve => {
         if (signal.aborted) {
           resolve();

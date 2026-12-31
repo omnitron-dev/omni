@@ -91,6 +91,26 @@ Both providers keep cached results visible when you call `await client.invalidat
 
 A later `setQueryData` or invalidation supersedes an unfinished read for the affected entry and signals cancellation. Even if the transport ignores cancellation, late responses and errors cannot replace that write or run its observer callbacks. A superseded `useQuery` or `useQueries` refetch resolves to the current snapshot for the original key and cache. If there was no data before invalidation, that snapshot can be idle. Regular and infinite queries have separate entries. A key filter matches both.
 
+### Observing an accepted read
+
+`useQuery`, each `useQueries` result and `useInfiniteQuery` expose the same `QueryRead` fields as the cache snapshot. A passively mounted observer can join a read without supplying a second query function.
+
+```tsx
+const key = ['documents', workspaceId, documentId] as const;
+const view = useQuery<DocumentInfo>({ queryKey: key, enabled: false });
+if (view.isError) return <p>Read failed.</p>;
+if (!view.isReadConfirmed) return <p>Waiting for a confirmed read.</p>;
+return <p>{view.data?.title}</p>;
+```
+
+With no `queryFn`, `refetch()` returns the current snapshot and never dispatches work. Retry from the observer that owns the query function. Disabled observers that supply their own function can still refetch explicitly.
+
+- `lastReadRevision` starts at zero. Each accepted read advances it once for all observers of that cache entry, even with identical data and timestamps. Compare revisions only for the same client, `client.getQueryScopeRevision()`, key and query variant. Revisions can have gaps. Removal or a new scope starts a new history. Never persist a revision as proof of access.
+- `isReadConfirmed` means the current result comes from an accepted read. It stays true during an ordinary background refresh until the first failure. A failed attempt clears it even during retry backoff. An ordinary 503 can leave historical data visible. A final 401 or 403 also withdraws the data. A pending retry cannot restore confirmation. Only a successful read can.
+- Local writes, invalidation and errors preserve the last revision but clear confirmation. Seeds, previous-key data and hydrated snapshots cannot supply confirmation. A selection error clears confirmation for that observer. Appending a page cannot confirm an invalidated page window.
+
+Use `isStale` for time-based freshness and `isFetching` to defer an action while a refresh runs. Authorization remains the server's responsibility.
+
 ### Access changes during a read
 
 After the transport finishes any token refresh, a final 401 or 403 clears all forms of the exact query key, including retained pages and cursors. Observers also drop any copy they were showing through `keepPreviousData`. A transient outage can leave the last successful ordinary response visible. If access was already refused, a later outage keeps the result empty.

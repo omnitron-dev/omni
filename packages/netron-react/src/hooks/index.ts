@@ -25,6 +25,8 @@ export {
 // Types
 export type {
   QueryOptions,
+  QueryObserverOptions,
+  QueryRead,
   QueryResult,
   QueryKey,
   QueryStatus,

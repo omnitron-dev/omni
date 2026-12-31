@@ -117,6 +117,7 @@ function beginRefresh(cache: object, hash: string) {
 function idle<TData, TError>(): QueryResult<TData, TError> {
   const empty: QueryResult<TData, TError> = {
     status: 'idle', data: undefined, error: null, dataUpdatedAt: 0, errorUpdatedAt: 0,
+    lastReadRevision: 0, isReadConfirmed: false,
     isIdle: true, isStale: true, isFetching: false, isLoading: false, isError: false,
     isSuccess: false, isRefetching: false, isPreviousData: false,
     refetch: async () => empty, remove: () => {},

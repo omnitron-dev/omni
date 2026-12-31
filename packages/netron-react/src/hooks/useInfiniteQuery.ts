@@ -6,6 +6,7 @@ import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import type { NetronError } from '@omnitron-dev/netron-browser';
 import { useActiveObserver, useCommittedCallback } from './useCommittedCallback.js';
 import { fetchWithRetry } from './fetchWithRetry.js';
+import { queryRead, subscribeQuery } from './queryResult.js';
 import { useNetronClient, useDefaults, useHydration } from '../core/context.js';
 import type {
   InfiniteData,
@@ -79,6 +80,7 @@ export function useInfiniteQuery<TData = unknown, TError = NetronError, TPagePar
   // (cached pages and status='success') without
   // refetching. See useQuery for the full rationale.
   const cachedQueryOnInit = client.getQueryCache().getQuery<InfiniteData<TData>, TError>(queryKey, true);
+  const [read, setRead] = useState(() => queryRead(cachedQueryOnInit?.state));
 
   const [data, setData] = useState<InfiniteData<TData> | undefined>(
     cachedQueryOnInit?.state.data,
@@ -88,11 +90,11 @@ export function useInfiniteQuery<TData = unknown, TError = NetronError, TPagePar
     cachedQueryOnInit?.state.error ?? null,
   );
   const [status, setStatus] = useState<'idle' | 'loading' | 'success' | 'error'>(() => {
-    if (data !== undefined) return 'success';
     if (cachedQueryOnInit?.state.status === 'error') return 'error';
+    if (data !== undefined) return 'success';
     return 'idle';
   });
-  const [isFetching, setIsFetching] = useState(false);
+  const [isFetching, setIsFetching] = useState(() => client.getQueryCache().isFetching(queryKey, true));
   const [isFetchingNextPage, setIsFetchingNextPage] = useState(false);
   const [isFetchingPreviousPage, setIsFetchingPreviousPage] = useState(false);
 
@@ -114,9 +116,10 @@ export function useInfiniteQuery<TData = unknown, TError = NetronError, TPagePar
     const previous = keepPreviousData && observed.client === client && !cached?.readDenied ? data : undefined;
     setObserved({ client, key: queryKeyHash });
     setData(cached?.data ?? previous);
+    setRead(queryRead(cached));
     setError(cached?.error ?? null);
-    setStatus(cached?.data !== undefined ? 'success' : cached?.status === 'error' ? 'error' : 'idle');
-    setIsFetching(false);
+    setStatus(cached?.status === 'error' ? 'error' : cached?.data !== undefined ? 'success' : 'idle');
+    setIsFetching(client.getQueryCache().isFetching(queryKey, true));
     setIsFetchingNextPage(false);
     setIsFetchingPreviousPage(false);
     if (cached?.data !== undefined || previous === undefined) dataKeyRef.current = queryKeyHash;
@@ -159,13 +162,15 @@ export function useInfiniteQuery<TData = unknown, TError = NetronError, TPagePar
     setIsFetchingPreviousPage(direction === 'previous');
     if (status === 'idle') setStatus('loading');
 
-    const request = cache.observeFetch(queryKey, async signal => {
+    const request = cache.observeFetch(queryKey, async (signal, onBackoff) => {
       // Refresh the whole retained window in order and commit once, so a
       // failed or superseded page never leaves a mix of old and new pages.
       const pages: TData[] = [];
       for (const param of params) {
         const pageParam = param as TPageParam;
-        pages.push(await fetchWithRetry(() => queryFn({ queryKey, pageParam, signal }), signal, retry, undefined, cache.recordRetry));
+        pages.push(await fetchWithRetry(
+          () => queryFn({ queryKey, pageParam, signal }), signal, retry, undefined, cache.recordRetry, onBackoff,
+        ));
       }
       if (!cached || direction === 'refresh') return { pages, pageParams: params };
 
@@ -210,10 +215,6 @@ export function useInfiniteQuery<TData = unknown, TError = NetronError, TPagePar
     const cached = cache.get<InfiniteData<TData>>(queryKey, true);
     if (!cached?.pages.length || cache.isStale(queryKey, staleTime, true)) {
       void refetch();
-    } else if (cached !== data || dataKeyRef.current !== queryKeyHash) {
-      setData(cached);
-      setStatus('success');
-      dataKeyRef.current = queryKeyHash;
     }
   });
 
@@ -222,11 +223,15 @@ export function useInfiniteQuery<TData = unknown, TError = NetronError, TPagePar
   // and forward the per-observer cacheTime hint for GC.
   const subscribeObserver = useCommittedCallback(() => {
     const cache = client.getQueryCache();
-    const unsubscribe = cache.subscribe(
-      queryKey,
+    return subscribeQuery(
+      cache,
+      { queryKey, enabled, cacheTime },
+      cachedQueryOnInit?.state,
+      isFetching,
       () => {
         if (!isActive()) return;
         const query = cache.getQuery<InfiniteData<TData>, TError>(queryKey, true);
+        setRead(queryRead(query?.state));
         if (!query) {
           dataKeyRef.current = queryKeyHash;
           setData(undefined);
@@ -254,12 +259,8 @@ export function useInfiniteQuery<TData = unknown, TError = NetronError, TPagePar
         }
         if (s.data !== undefined) dataKeyRef.current = queryKeyHash; // mirror belongs to current key
       },
-      cacheTime,
       true, // NR-3b: subscribe to the infinite-query variant
-      enabled,
     );
-
-    return unsubscribe;
   });
   useEffect(subscribeObserver, [client, queryKeyHash, cacheTime, enabled, subscribeObserver]);
   // Subscribe first so a synchronous write inside queryFn is also observed.
@@ -281,6 +282,8 @@ export function useInfiniteQuery<TData = unknown, TError = NetronError, TPagePar
   // Return result
   const result = useMemo(
     () => ({
+      lastReadRevision: read.lastReadRevision,
+      isReadConfirmed: read.isReadConfirmed && status === 'success' && !isPreviousData,
       data,
       error,
       status,
@@ -298,6 +301,7 @@ export function useInfiniteQuery<TData = unknown, TError = NetronError, TPagePar
       refetch,
     }),
     [
+      read,
       data,
       error,
       status,

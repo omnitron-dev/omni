@@ -6,9 +6,10 @@ import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import type { NetronError } from '@omnitron-dev/netron-browser';
 import { useCommittedCallback } from './useCommittedCallback.js';
 import { useQueryIntervals } from './useQuery.js';
+import { committedQueryResult, initialQueryValue, queryRead, queryResult, subscribeQuery } from './queryResult.js';
 import { fetchWithRetry } from './fetchWithRetry.js';
 import { useNetronClient, useDefaults, useHydration } from '../core/context.js';
-import type { QueryOptions, QueryResult } from '../core/types.js';
+import type { QueryObserverOptions, QueryRead, QueryResult } from '../core/types.js';
 import { hashQueryKey, projectQueryData } from '../cache/utils.js';
 
 /**
@@ -19,7 +20,7 @@ export type QueryObserverResult<TData = unknown, TError = NetronError> = QueryRe
 /**
  * Options for a single query in useQueries
  */
-export type QueriesOptions<TData = unknown, TError = NetronError> = QueryOptions<TData, TError>;
+export type QueriesOptions<TData = unknown, TError = NetronError> = QueryObserverOptions<TData, TError>;
 
 /**
  * Options for useQueries hook
@@ -36,62 +37,13 @@ export interface UseQueriesOptions<TResults extends readonly QueryObserverResult
 /**
  * Internal state for a single query
  */
-interface QueryState<TData, TError> {
+interface QueryState<TData, TError> extends QueryRead {
   data: TData | undefined;
   error: TError | null;
   status: 'idle' | 'loading' | 'success' | 'error';
   isFetching: boolean;
   dataUpdatedAt: number;
   errorUpdatedAt: number;
-}
-
-/**
- * Create initial state for a query
- */
-function createInitialState<TData, TError>(
-  query: QueriesOptions<TData, TError>,
-  cached: TData | undefined,
-  cachedError: TError | null = null,
-  cachedErrorUpdatedAt = 0,
-  cachedDataUpdatedAt?: number,
-  readDenied = false,
-): QueryState<TData, TError> {
-  if (readDenied) {
-    return { data: undefined, error: cachedError, status: 'error', isFetching: false,
-      dataUpdatedAt: 0, errorUpdatedAt: cachedErrorUpdatedAt };
-  }
-  // NR-3: the shared cache holds RAW data — project it for this query.
-  const selected = projectQueryData<TData, TError>(cached, query.select);
-  if (selected.error !== null) {
-    return {
-      ...selected, status: 'error', isFetching: false,
-      dataUpdatedAt: cachedDataUpdatedAt ?? 0, errorUpdatedAt: Date.now(),
-    };
-  }
-  let initialData = selected.data;
-  if (initialData === undefined && query.initialData !== undefined) {
-    initialData = typeof query.initialData === 'function' ? (query.initialData as () => TData)() : query.initialData;
-  }
-  if (initialData === undefined && query.placeholderData !== undefined) {
-    initialData =
-      typeof query.placeholderData === 'function'
-        ? (query.placeholderData as () => TData | undefined)()
-        : query.placeholderData;
-  }
-
-  // Surface a cached error when there's no data to show. This lets a suspense
-  // retry settle on the error (and escalate to the boundary) instead of seeing
-  // an idle state and re-suspending forever.
-  const hasError = initialData === undefined && cachedError != null;
-
-  return {
-    data: initialData,
-    error: hasError ? cachedError : null,
-    status: initialData !== undefined ? 'success' : hasError ? 'error' : 'idle',
-    isFetching: false,
-    dataUpdatedAt: cachedDataUpdatedAt ?? query.initialDataUpdatedAt ?? 0,
-    errorUpdatedAt: hasError ? cachedErrorUpdatedAt : 0,
-  };
 }
 
 /**
@@ -142,10 +94,19 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
   const suspendPromiseRefs = useRef<(Promise<void> | null)[]>([]);
 
   const queryKeyHashes = useMemo(() => queries.map(query => hashQueryKey(query.queryKey)), [queries]);
-  const readInitialState = (index: number) => {
+  const rendered = queries.map(query =>
+    client.getQueryCache().getQuery<unknown, NonNullable<TResults[number]['error']>>(query.queryKey)?.state);
+  const readInitialState = (index: number): QueryState<unknown, unknown> => {
     const query = queries[index]!;
-    const cached = client.getQueryCache().getQuery<unknown, NonNullable<TResults[number]['error']>>(query.queryKey)?.state;
-    return createInitialState(query, cached?.data, cached?.error ?? null, cached?.errorUpdatedAt, cached?.dataUpdatedAt, cached?.readDenied);
+    const cached = rendered[index];
+    const value = initialQueryValue(query, cached);
+    return {
+      ...value,
+      status: value.error !== null ? 'error' : value.data !== undefined ? 'success' : 'idle',
+      isFetching: client.getQueryCache().isFetching(query.queryKey),
+      dataUpdatedAt: cached?.dataUpdatedAt ?? query.initialDataUpdatedAt ?? 0,
+      errorUpdatedAt: value.error !== null && value.error !== cached?.error ? Date.now() : cached?.errorUpdatedAt ?? 0,
+    };
   };
   // A recycled slot may have the same key and client as a removed observer.
   // Retain an identity only for a continuously mounted key at this index.
@@ -200,7 +161,8 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
   const fetchQuery = useCallback(
     async (index: number, explicit = false): Promise<void> => {
       const query = currentQuery(index, slots[index]!);
-      if (!query || !isMounted.current || scope !== client.getQueryScopeRevision()) return;
+      if (!query?.queryFn || !isMounted.current || scope !== client.getQueryScopeRevision()) return;
+      const { queryFn } = query;
 
       fetchCounts.current[index] = (fetchCounts.current[index] ?? 0) + 1;
       const currentFetch = fetchCounts.current[index];
@@ -215,12 +177,13 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
       // Share the same raw fetch as useQuery, including its write ordering.
       const request = queryCache.observeFetch(
         query.queryKey,
-        signal => fetchWithRetry(
-          () => query.queryFn({ queryKey: query.queryKey, signal }),
+        (signal, onBackoff) => fetchWithRetry(
+          () => queryFn({ queryKey: query.queryKey, signal }),
           signal,
           query.retry ?? defaults.retry,
           query.retryDelay,
           queryCache.recordRetry,
+          onBackoff,
         ),
         query.staleTime ?? defaults.staleTime,
       );
@@ -261,39 +224,9 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
   const createRefetch = useCallback(
     (index: number) => async (): Promise<QueryResult<unknown, unknown>> => {
       await fetchQuery(index, true);
-      // NR-6: read the FRESH result from the cache — the source of truth that
-      // fetchQuery just wrote. The `states` array captured in this closure is a
-      // stale snapshot after the await (the updateState fetchQuery triggered has
-      // not been committed yet), so the returned result used to be pre-fetch.
-      const query = scope === client.getQueryScopeRevision() ? queries[index] : undefined;
-      const cached = query ? client.getQueryCache().getQuery(query.queryKey) : undefined;
-      const s = cached?.state;
-      const selected = projectQueryData(s?.data, query?.select);
-      const stateStatus = selected.error !== null ? 'error' : s?.status ?? 'idle';
-      const stateData = selected.data;
-      const stateError = selected.error ?? s?.error ?? null;
-      const stateDataUpdatedAt = s?.dataUpdatedAt ?? 0;
-      const stateErrorUpdatedAt = selected.error !== null ? Date.now() : s?.errorUpdatedAt ?? 0;
-      const cache = client.getQueryCache();
-      const fetching = query !== undefined && cache.isFetching(query.queryKey);
-
-      return {
-        data: stateData,
-        error: stateError,
-        status: stateStatus,
-        isLoading: stateStatus === 'loading',
-        isError: stateStatus === 'error',
-        isSuccess: stateStatus === 'success',
-        isIdle: stateStatus === 'idle',
-        isFetching: fetching,
-        isRefetching: fetching && stateStatus !== 'loading',
-        isStale: !query || cache.isStale(query.queryKey, query.staleTime ?? defaults.staleTime),
-        isPreviousData: false,
-        dataUpdatedAt: stateDataUpdatedAt,
-        errorUpdatedAt: stateErrorUpdatedAt,
-        refetch: createRefetch(index),
-        remove: createRemove(index),
-      };
+      const query = queries[index]!;
+      return committedQueryResult<unknown, unknown>(client, scope, query,
+        query.staleTime ?? defaults.staleTime, createRefetch(index), createRemove(index));
     },
     [fetchQuery, queries, client, createRemove, defaults.staleTime, scope]
   );
@@ -306,11 +239,12 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
   const primeQuery = useCallback(
     async (index: number): Promise<void> => {
       const query = queries[index];
-      if (!query) return;
+      if (!query?.queryFn) return;
+      const { queryFn } = query;
       const queryCache = client.getQueryCache();
       await queryCache.getOrCreateFetch(
         query.queryKey,
-        async signal => query.queryFn({ queryKey: query.queryKey, signal }),
+        signal => queryFn({ queryKey: query.queryKey, signal }),
         query.staleTime ?? defaults.staleTime,
       ).catch(() => {
         // The next render reads the committed error and escalates it.
@@ -338,14 +272,6 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
 
       if (needsFetch) {
         fetchPromises.push(fetchQuery(index));
-      } else if (cached !== undefined && states[index]?.data === undefined) {
-        // Sync from cache (NR-3: project the raw shared entry for this query).
-        const selected = projectQueryData(cached, query.select);
-        updateState(index, {
-          ...selected,
-          status: selected.error !== null ? 'error' : 'success',
-        });
-        dataKeyRefs.current[index] = queryKeyHashes[index]!;
       }
     });
 
@@ -367,17 +293,18 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
     if (!state) {
       dataKeyRefs.current[index] = hash;
       updateState(index, {
-        data: undefined, error: null, status: 'idle', isFetching: false, dataUpdatedAt: 0, errorUpdatedAt: 0,
+        ...queryRead(), data: undefined, error: null, status: 'idle', isFetching: false, dataUpdatedAt: 0, errorUpdatedAt: 0,
       });
       return;
     }
     if (state.status === 'loading' && state.data === undefined) {
-      updateState(index, { isFetching: true });
+      updateState(index, { ...queryRead(state), isFetching: true });
       return;
     }
     if (state.data !== undefined) dataKeyRefs.current[index] = hash;
     const selected = projectQueryData(state.data, query.select);
     updateState(index, {
+      ...queryRead(state),
       data: selected.data,
       status: selected.error !== null ? 'error' : state.status,
       error: selected.error ?? state.error,
@@ -389,7 +316,8 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
   const subscribeObservers = useCommittedCallback(() => {
     const unsubscribers = queries.map((query, index) => {
       const slot = slots[index]!;
-      return client.getQueryCache().subscribe(query.queryKey, () => syncObserver(index, slot), query.cacheTime, false, query.enabled);
+      return subscribeQuery(client.getQueryCache(), query, rendered[index], states[index]!.isFetching,
+        () => syncObserver(index, slot));
     });
     return () => { unsubscribers.forEach(unsubscribe => unsubscribe()); };
   });
@@ -442,9 +370,6 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
         const staleTime = query?.staleTime ?? defaults.staleTime;
         const isStale = !query || client.getQueryCache().isStale(query.queryKey, staleTime);
 
-        const stateStatus = state?.status ?? 'idle';
-        const stateIsFetching = state?.isFetching ?? false;
-
         // keepPreviousData: this index's `data` is "previous" while a key change
         // is in flight (its key-ownership lags the current hash). Gated per query.
         const isPreviousData =
@@ -452,23 +377,13 @@ export function useQueries<TResults extends readonly QueryObserverResult[], TCom
           dataKeyRefs.current[index] !== queryKeyHashes[index] &&
           state?.data !== undefined;
 
-        return {
-          data: state?.data,
-          error: state?.error ?? null,
-          status: stateStatus,
-          isLoading: stateStatus === 'loading',
-          isError: stateStatus === 'error',
-          isSuccess: stateStatus === 'success',
-          isIdle: stateStatus === 'idle',
-          isFetching: stateIsFetching,
-          isRefetching: stateIsFetching && stateStatus !== 'loading',
+        return queryResult({
+          ...state,
           isStale,
           isPreviousData,
-          dataUpdatedAt: state.dataUpdatedAt,
-          errorUpdatedAt: state?.errorUpdatedAt ?? 0,
           refetch: createRefetch(index),
           remove: createRemove(index),
-        } as QueryObserverResult;
+        });
       }) as unknown as TResults,
     [client, states, queries, queryKeyHashes, defaults.staleTime, createRefetch, createRemove]
   );

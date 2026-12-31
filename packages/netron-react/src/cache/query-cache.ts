@@ -4,7 +4,7 @@
 
 import type { NetronError } from '@omnitron-dev/netron-browser';
 import { isAuthError } from '@omnitron-dev/netron-browser/middleware';
-import type { QueryKey, QueryStatus, QueryFilters, Query } from '../core/types.js';
+import type { DehydratedState, QueryKey, QueryRead, QueryStatus, QueryFilters, Query } from '../core/types.js';
 import { matchQueryFilters, timeUtils } from './utils.js';
 import { cacheKeyHash as hashQueryKey, isSensitiveKey, publicCacheHash } from './sensitive-key.js';
 import { QueryScheduler, type QueryLimits } from './query-scheduler.js';
@@ -26,7 +26,7 @@ export interface QueryCacheConfig extends QueryLimits {
 /**
  * Internal query state
  */
-interface QueryState<TData = unknown, TError = unknown> {
+interface QueryState<TData = unknown, TError = unknown> extends QueryRead {
   queryKey: QueryKey;
   queryHash: string;
   data: TData | undefined;
@@ -82,6 +82,10 @@ const DEFAULT_CONFIG = {
  * by its public key.
  */
 const INFINITE_MARKER = '\u0000infinite';
+
+// An accepted cache request gets one identity, regardless of observer count,
+// clock resolution or reuse of the same key by another client in this runtime.
+let nextReadRevision = 0;
 
 /**
  * QueryCache
@@ -179,12 +183,16 @@ export class QueryCache {
     const hash = this.resolveHash(queryKey, isInfinite);
     const state = this.cache.get(hash);
 
-    if (!state) return undefined;
+    return state && this.snapshot<T, E>(state);
+  }
 
+  private snapshot<T = unknown, E = NetronError>(state: QueryState): Query<T, E> {
     return {
       queryKey: state.queryKey,
       queryHash: state.queryHash,
       state: {
+        lastReadRevision: state.lastReadRevision,
+        isReadConfirmed: state.isReadConfirmed,
         data: state.data as T | undefined,
         error: state.error as E | null,
         status: state.status,
@@ -208,6 +216,8 @@ export class QueryCache {
       queryKey,
       queryHash: hash,
       data,
+      lastReadRevision: existing?.lastReadRevision ?? 0,
+      isReadConfirmed: false,
       error: null,
       status: 'success',
       dataUpdatedAt: timeUtils.now(),
@@ -242,6 +252,8 @@ export class QueryCache {
       queryKey,
       queryHash: hash,
       data: isSensitiveKey(queryKey) ? undefined : existing?.data,
+      lastReadRevision: existing?.lastReadRevision ?? 0,
+      isReadConfirmed: false,
       readDenied: existing?.readDenied,
       error,
       status: 'error',
@@ -275,6 +287,7 @@ export class QueryCache {
       // Publish the refusal for both shapes and preserve the object captured
       // by any pending GC timer for an unmounted observer.
       const denied: QueryState = {
+        lastReadRevision: previous?.lastReadRevision ?? 0, isReadConfirmed: false,
         queryKey: previous?.queryKey ?? resource, queryHash: hash, data: undefined, dataUpdatedAt: 0, error, errorUpdatedAt,
         isInvalidated: true, status: 'error', fetchStatus: 'idle',
         readDenied: true, pending: undefined, abortController: undefined,
@@ -291,7 +304,7 @@ export class QueryCache {
   }
 
   /** Update query state. */
-  update(queryKey: QueryKey, updater: Partial<QueryState>): void {
+  update(queryKey: QueryKey, updater: Partial<Omit<QueryState, keyof QueryRead>>): void {
     if (isAuthError(updater.error)) {
       this.denyRead(queryKey, updater.error);
       return;
@@ -300,7 +313,7 @@ export class QueryCache {
     const existing = this.cache.get(hash);
 
     if (existing && !existing.readDenied) {
-      Object.assign(existing, updater);
+      Object.assign(existing, updater, { lastReadRevision: existing.lastReadRevision, isReadConfirmed: false });
       if (isSensitiveKey(queryKey) && updater.error != null) {
         existing.data = undefined;
         existing.dataUpdatedAt = 0;
@@ -386,7 +399,10 @@ export class QueryCache {
       if (action === 'remove') {
         this.forgetEntry(hash, state);
         if (state.gcTimeout) clearTimeout(state.gcTimeout);
-      } else if (action === 'invalidate') state.isInvalidated = true;
+      } else if (action === 'invalidate') {
+        state.isInvalidated = true;
+        state.isReadConfirmed = false;
+      }
       const controller = this.detachFetch(state);
       if (controller) cancelled.push(controller);
       affected.push(hash);
@@ -431,20 +447,7 @@ export class QueryCache {
 
     for (const state of this.cache.values()) {
       if (filters?.fetching !== undefined && filters.fetching !== (state.fetchStatus === 'fetching')) continue;
-      const query: Query = {
-        queryKey: state.queryKey,
-        queryHash: state.queryHash,
-        state: {
-          data: state.data,
-          error: state.error as NetronError | null,
-          status: state.status,
-          dataUpdatedAt: state.dataUpdatedAt,
-          errorUpdatedAt: state.errorUpdatedAt,
-          ...(state.readDenied && { readDenied: true }),
-          isInvalidated: state.isInvalidated,
-          staleTime: state.staleTime, // NR-13: needed by the { stale } filter
-        },
-      };
+      const query = this.snapshot(state);
 
       if (matchQueryFilters(query, filters)) {
         results.push(query);
@@ -638,7 +641,7 @@ export class QueryCache {
    */
   observeFetch<T>(
     queryKey: QueryKey,
-    fetchFn: (signal: AbortSignal) => Promise<T>,
+    fetchFn: (signal: AbortSignal, onBackoff: () => void) => Promise<T>,
     staleTime?: number,
     kind: 'query' | 'infinite' | 'page' = 'query'
   ): QueryFetch<T> {
@@ -661,6 +664,8 @@ export class QueryCache {
         data: undefined,
         error: null,
         status: 'loading',
+        lastReadRevision: 0,
+        isReadConfirmed: false,
         dataUpdatedAt: 0,
         errorUpdatedAt: 0,
         isInvalidated: false,
@@ -688,11 +693,19 @@ export class QueryCache {
     const scope = this.scopeRevision;
     state.fetchId = fetchId;
     const isCurrent = () => this.cache.get(hash)?.fetchId === fetchId;
+    // An automatic retry can hang. Withdraw confirmation on the first failure
+    // without publishing a terminal error or changing the retry budget.
+    const onBackoff = () => {
+      const current = this.cache.get(hash);
+      if (current?.fetchId !== fetchId || !current.pending || !current.isReadConfirmed) return;
+      current.isReadConfirmed = false;
+      this.notifyObservers(hash);
+    };
     // Publish ownership before synchronous dispatch, including reentrant observers.
     let dispatch!: () => void;
     const promise = new Promise<T>((resolve, reject) => {
       dispatch = () => {
-        this.scheduler.run(controller.signal, () => fetchFn(controller.signal)).then(resolve, reject);
+        this.scheduler.run(controller.signal, () => fetchFn(controller.signal, onBackoff)).then(resolve, reject);
       };
     })
       .then((data) => {
@@ -705,6 +718,9 @@ export class QueryCache {
           currentState.readDenied = false;
           currentState.error = null;
           currentState.status = 'success';
+          currentState.lastReadRevision = ++nextReadRevision;
+          // A page append cannot confirm the retained window on its own.
+          if (kind !== 'page') currentState.isReadConfirmed = true;
           currentState.dataUpdatedAt = timeUtils.now();
           // Extending an invalidated page window does not refresh earlier pages.
           if (kind !== 'page') currentState.isInvalidated = false;
@@ -724,6 +740,7 @@ export class QueryCache {
               currentState.dataUpdatedAt = 0;
             }
             currentState.error = error;
+            currentState.isReadConfirmed = false;
             currentState.status = 'error';
             currentState.errorUpdatedAt = timeUtils.now();
             this.finishFetch(currentState);
@@ -877,7 +894,7 @@ export class QueryCache {
   /**
    * Dehydrate cache for SSR
    */
-  dehydrate(): Array<{ queryKey: QueryKey; queryHash: string; state: Query['state'] }> {
+  dehydrate(): DehydratedState['queries'] {
     return Array.from(this.cache.values())
       .filter((state) => state.status === 'success' && !isSensitiveKey(state.queryKey))
       .map((state) => ({
@@ -897,7 +914,7 @@ export class QueryCache {
   /**
    * Hydrate cache from SSR
    */
-  hydrate(queries: Array<{ queryKey: QueryKey; queryHash: string; state: Query['state'] }>): void {
+  hydrate(queries: DehydratedState['queries']): void {
     for (const { queryKey, queryHash, state } of queries) {
       if (state.status !== 'success' || state.error != null || state.readDenied) continue;
       // Never overwrite a client-side result or a pending request.
@@ -906,6 +923,8 @@ export class QueryCache {
       this.cache.set(queryHash, {
         queryKey,
         queryHash,
+        lastReadRevision: 0,
+        isReadConfirmed: false,
         data: state.data,
         error: state.error,
         status: state.status,

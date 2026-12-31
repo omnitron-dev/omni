@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Netron React exposes `lastReadRevision` and `isReadConfirmed` to observers of a shared query. A disabled observer can subscribe without a query function. Local edits, hydration and late responses from another session cannot confirm a read.
+- Omnitron reserves capacity for an identified batch across shared filesystems, per-mount limits and backing storage. The owner checks each submission against a fresh observation. A lost response requires reconciliation before another submission.
+- The Console shows storage margins, the latest container probe independently of aggregate health and the last failed watch build after recovery.
+- Prism adds image actions, wrapping chips, responsive tabs with focus transfer, modal autocomplete placement and optional math in Markdown.
+- Netron supports per-request control over failover, bounded by the original deadline and cancellation signal. Titan can coordinate activation of a prepared generation and aggregate existing health results without repeating checks.
 - Prism tables support labelled, collapsible row groups. The Console overview groups processes by their registered project, with issue counts, online totals and a separate section for unassigned processes. Switch to List to compare all applications by resource use.
 - The Linux host client runs the selected CLI under the service account from an administrative login.
 - Settings and Backups support direct tab links, browser history and permission changes.
@@ -21,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Console navigation keeps the current workspace and filter when returning from an application. Page headings, mobile focus and missing routes follow the same conventions across sections.
 - Settings loads sessions on demand. Metrics and Dashboard Builder share a history reader, and changing the time range no longer refetches inventory, log counts and storage status.
 - Omnitron uses published Xec 0.13.11 and Kysera 0.10.8. The independently verified Linux file operator retains its own version pin.
+- Project starters use the same Xec and Kysera versions as the workspace.
 - Fleet reuses verified deliveries, records the staging request at dispatch under the controller lock and resumes reviewed service changes from the saved plan. CI prepares the receiver inventory once. Xec and Fleet check the same recipient review.
 - A verified owner can reuse a sealed application installation without repeating SSH checks. After a keep stop and owner replacement, an explicit preserve review can restart the selected release.
 - Omnitron samples application processes once per polling cycle. Overlapping polls no longer launch duplicate samplers. The metrics registry reports the exact values committed by replication.
@@ -29,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Gateway renewal checks both the page and the API under the renewed lease. A successful page cannot hide a failed API or an HTML fallback.
+- Titan Redis preserves explicit reconnect settings and omits absent driver options for consumers using strict optional property types.
 - A stopped registry SDK replacement verifies an independent rollback snapshot and the previous launch record before replacing the consumer. Existing receipts keep their original identity checks.
 - Project status only polls the selected scope. Returning to the application list restores the original row, filters and collapsed project sections.
 - Project registration reviews explain which files and resources remain, and why removal is blocked. Command hints stay within narrow screens.

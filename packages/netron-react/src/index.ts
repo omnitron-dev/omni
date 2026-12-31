@@ -67,6 +67,8 @@ export type {
   QueryKey,
   QueryStatus,
   QueryOptions,
+  QueryObserverOptions,
+  QueryRead,
   QueryResult,
   QueryFunctionContext,
   QueryFilters,

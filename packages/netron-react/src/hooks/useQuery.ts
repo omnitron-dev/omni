@@ -6,8 +6,9 @@ import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import type { NetronError } from '@omnitron-dev/netron-browser';
 import { useActiveObserver, useCommittedCallback } from './useCommittedCallback.js';
 import { fetchWithRetry } from './fetchWithRetry.js';
+import { committedQueryResult, initialQueryValue, queryRead, queryResult, subscribeQuery } from './queryResult.js';
 import { useNetronClient, useDefaults, useHydration } from '../core/context.js';
-import type { QueryOptions, QueryResult } from '../core/types.js';
+import type { QueryObserverOptions, QueryOptions, QueryResult } from '../core/types.js';
 import { projectQueryData, timeUtils, replaceEqualDeep } from '../cache/utils.js';
 import { cacheKeyHash, isSensitiveKey } from '../cache/sensitive-key.js';
 
@@ -59,7 +60,7 @@ export function useQueryIntervals(
  * ```
  */
 export function useQuery<TData = unknown, TError = NetronError>(
-  options: QueryOptions<TData, TError>
+  options: QueryObserverOptions<TData, TError>
 ): QueryResult<TData, TError> {
   const client = useNetronClient();
   const scope = client.getQueryScopeRevision();
@@ -81,8 +82,6 @@ export function useQuery<TData = unknown, TError = NetronError>(
     onError,
     onSettled,
     select,
-    placeholderData,
-    initialData,
     initialDataUpdatedAt,
     suspense = false,
     // Aliased off the use-prefixed option name: a local named `useErrorBoundary`
@@ -110,33 +109,11 @@ export function useQuery<TData = unknown, TError = NetronError>(
   const cachedQueryOnInit = isSensitiveKey(queryKey)
     ? undefined
     : client.getQueryCache().getQuery<TData, TError>(queryKey);
-  const readInitialData = () => {
-    const cached = cachedQueryOnInit?.state;
-    if (cached?.readDenied) return { data: undefined, error: cached.error };
-    const selected = projectQueryData<TData, TError>(cached?.data, select);
-    let seed = selected.data;
-    if (cached?.data === undefined) {
-      if (initialData !== undefined) {
-        seed = typeof initialData === 'function' ? (initialData as () => TData)() : initialData;
-      } else if (placeholderData !== undefined) {
-        seed = typeof placeholderData === 'function'
-          ? (placeholderData as () => TData | undefined)()
-          : placeholderData;
-      }
-    }
-    return { data: seed, error: selected.error ?? cached?.error ?? null };
-  };
-  const [{ data, error }, setValue] = useState<{ data: TData | undefined; error: TError | null }>(readInitialData);
-  const [status, setStatus] = useState<'idle' | 'loading' | 'success' | 'error'>(() => {
-    // Cache hit → success. `placeholderData` / `initialData` also
-    // mean we have data to show before fetching, so status='success'
-    // mirrors TanStack's semantics (consumers branch on isLoading vs
-    // isFetching, not on raw status).
-    if (data !== undefined) return 'success';
-    if (error !== null) return 'error';
-    return 'idle';
-  });
-  const [isFetching, setIsFetching] = useState(false);
+  const readInitialData = () => initialQueryValue(options, cachedQueryOnInit?.state);
+  const [{ data, error, lastReadRevision, isReadConfirmed }, setValue] = useState(readInitialData);
+  const [status, setStatus] = useState<'idle' | 'loading' | 'success' | 'error'>(() =>
+    error !== null ? 'error' : data !== undefined ? 'success' : 'idle');
+  const [isFetching, setIsFetching] = useState(() => client.getQueryCache().isFetching(queryKey));
   const [invalidated, setInvalidated] = useState(cachedQueryOnInit?.state.isInvalidated ?? false);
   const [dataUpdatedAt, setDataUpdatedAt] = useState(
     cachedQueryOnInit?.state.dataUpdatedAt ?? initialDataUpdatedAt ?? 0,
@@ -145,13 +122,8 @@ export function useQuery<TData = unknown, TError = NetronError>(
     cachedQueryOnInit?.state.errorUpdatedAt ?? 0,
   );
 
-  // keepPreviousData: snapshot of the last successful data, carried over while a
-  // new queryKey loads. Seeded from the first render's data (cache/initial/
-  // placeholder); kept current by the effect below on every success.
-  const previousDataRef = useRef<{ data: TData | undefined; dataUpdatedAt: number }>({
-    data,
-    dataUpdatedAt,
-  });
+  // The value and the key that owns its revocation must always move together.
+  const previousDataRef = useRef<{ key: string; data: TData; dataUpdatedAt: number } | undefined>(undefined);
 
   // Refs for stable callbacks
   const queryKeyHash = useMemo(() => cacheKeyHash(queryKey), [queryKey]);
@@ -165,44 +137,39 @@ export function useQuery<TData = unknown, TError = NetronError>(
   const statusRef = useRef(status);
   statusRef.current = status;
 
-  // The queryKeyHash that the current `data` belongs to. It lags behind on a
-  // key change until the new key's data arrives — that gap is exactly when
-  // keepPreviousData carries the previous key's data over (isPreviousData=true).
-  const dataKeyRef = useRef(queryKeyHash);
-
   const [observed, setObserved] = useState({ client, key: queryKeyHash });
   if (observed.client !== client || observed.key !== queryKeyHash) {
     const seed = readInitialData();
     const cached = cachedQueryOnInit?.state;
     setObserved({ client, key: queryKeyHash });
     setValue(seed);
-    setStatus(seed.data !== undefined ? 'success' : seed.error !== null ? 'error' : 'idle');
-    setIsFetching(false);
+    setStatus(seed.error !== null ? 'error' : seed.data !== undefined ? 'success' : 'idle');
+    setIsFetching(client.getQueryCache().isFetching(queryKey));
     setInvalidated(cached?.isInvalidated ?? false);
     setDataUpdatedAt(cached?.dataUpdatedAt ?? initialDataUpdatedAt ?? 0);
     setErrorUpdatedAt(cached?.errorUpdatedAt ?? 0);
-    if (seed.data !== undefined || observed.client !== client) dataKeyRef.current = queryKeyHash;
-    if (observed.client !== client || cached?.readDenied) previousDataRef.current = { data: undefined, dataUpdatedAt: 0 };
+    if (observed.client !== client || seed.error !== null) previousDataRef.current = undefined;
   }
   useEffect(() => () => { fetchCount.current++; }, [client, queryKeyHash]);
 
   const isStale = invalidated || staleTime === 0 || timeUtils.isExpired(dataUpdatedAt, staleTime);
 
-  const executeFetch = useCallback(
-    (signal: AbortSignal) => fetchWithRetry(() => queryFn({ queryKey, signal }), signal, retry, retryDelay, client.getQueryCache().recordRetry),
-    [queryKey, queryFn, retry, retryDelay, client]
-  );
+  const executeFetch = useMemo(() => queryFn && ((signal: AbortSignal, onBackoff?: () => void) =>
+    fetchWithRetry(() => queryFn({ queryKey, signal }), signal, retry, retryDelay, client.getQueryCache().recordRetry, onBackoff)
+  ), [queryKey, queryFn, retry, retryDelay, client]);
+  const currentReader = useCommittedCallback(() => executeFetch);
 
   // The transport may resolve or reject after a write, invalidation, or key
   // change. Only the observer of the current cache request owns its callbacks.
   const fetchData = useCallback(async (explicit = false): Promise<void> => {
-    if (!isActive()) return;
+    const reader = currentReader();
+    if (!isActive() || !reader) return;
     const currentFetch = ++fetchCount.current;
     const cache = client.getQueryCache();
     setIsFetching(true);
     if (statusRef.current === 'idle') setStatus('loading');
 
-    const request = cache.observeFetch(queryKey, executeFetch, staleTime);
+    const request = cache.observeFetch(queryKey, reader, staleTime);
     if (explicit) request.retained = true;
     const isCurrent = () => isActive() && currentFetch === fetchCount.current && request.isCurrent();
     try {
@@ -222,41 +189,16 @@ export function useQuery<TData = unknown, TError = NetronError>(
         setIsFetching(cache.isFetching(queryKey));
       }
     }
-  }, [isActive, queryKey, executeFetch, onSuccess, onError, onSettled, client, projectData, staleTime]);
+  }, [isActive, queryKey, currentReader, onSuccess, onError, onSettled, client, projectData, staleTime]);
 
   // Remove function
   const remove = useCallback(() => {
     if (isActive()) client.getQueryCache().remove(queryKey);
   }, [isActive, client, queryKey]);
 
-  // A newer write can win even between promise resolution and this continuation.
-  // Return the committed snapshot, including this observer's projection.
   const refetch = useCallback(async (): Promise<QueryResult<TData, TError>> => {
     await fetchData(true);
-    const cache = client.getQueryCache();
-    const sameScope = scope === client.getQueryScopeRevision();
-    const state = sameScope ? cache.getQuery<TData, TError>(queryKey)?.state : undefined;
-    // A late refetch belongs to the original key and its original selector.
-    const selected = projectQueryData<TData, TError>(state?.data, select);
-    const currentStatus = selected.error !== null ? 'error' : state?.status ?? 'idle';
-    const fetching = sameScope && cache.isFetching(queryKey);
-    return {
-      data: selected.data,
-      error: selected.error ?? state?.error ?? null,
-      status: currentStatus,
-      isLoading: currentStatus === 'loading',
-      isError: currentStatus === 'error',
-      isSuccess: currentStatus === 'success',
-      isIdle: currentStatus === 'idle',
-      isFetching: fetching,
-      isRefetching: fetching && currentStatus !== 'loading',
-      isStale: !sameScope || cache.isStale(queryKey, staleTime),
-      isPreviousData: false,
-      dataUpdatedAt: state?.dataUpdatedAt ?? 0,
-      errorUpdatedAt: selected.error !== null ? Date.now() : state?.errorUpdatedAt ?? 0,
-      refetch,
-      remove,
-    };
+    return committedQueryResult<TData, TError>(client, scope, { queryKey, select }, staleTime, refetch, remove);
   }, [client, fetchData, queryKey, remove, select, staleTime, scope]);
 
   // Initial fetch effect
@@ -272,28 +214,23 @@ export function useQuery<TData = unknown, TError = NetronError>(
       fetchData().catch(() => {
         // Error already handled in fetchData
       });
-    } else if (cached !== undefined && data === undefined) {
-      // Sync from cache (NR-3: project the raw shared entry through this observer's select).
-      const selected = projectData(cached);
-      setValue(selected);
-      setDataUpdatedAt(cache.getQuery(queryKey)?.state.dataUpdatedAt ?? 0);
-      setStatus(selected.error !== null ? 'error' : 'success');
-      dataKeyRef.current = queryKeyHash;
     }
   });
 
   // Cache notifications are the sole source of committed network results.
   const subscribeObserver = useCommittedCallback(() => {
     const cache = client.getQueryCache();
-    const unsubscribe = cache.subscribe(
-      queryKey,
+    return subscribeQuery(
+      cache,
+      { queryKey, enabled, cacheTime },
+      cachedQueryOnInit?.state,
+      isFetching,
       () => {
         if (!isActive()) return;
         const query = cache.getQuery<TData, TError>(queryKey);
         if (!query) {
-          dataKeyRef.current = queryKeyHash;
-          previousDataRef.current = { data: undefined, dataUpdatedAt: 0 };
-          setValue({ data: undefined, error: null });
+          previousDataRef.current = undefined;
+          setValue({ data: undefined, error: null, ...queryRead() });
           setIsFetching(false);
           setInvalidated(false);
           setStatus('idle');
@@ -302,11 +239,9 @@ export function useQuery<TData = unknown, TError = NetronError>(
           return;
         }
         const s = query.state;
-        if (s.readDenied) {
-          dataKeyRef.current = queryKeyHash;
-          previousDataRef.current = { data: undefined, dataUpdatedAt: 0 };
-        }
+        if (s.readDenied) previousDataRef.current = undefined;
         if (s.status === 'loading' && s.data === undefined) {
+          setValue(prev => prev.lastReadRevision ? { data: undefined, error: null, ...queryRead(s) } : prev);
           // A private refresh cleared every observer, including those that
           // did not start the replacement request.
           if (isSensitiveKey(queryKey)) setStatus('loading');
@@ -319,22 +254,17 @@ export function useQuery<TData = unknown, TError = NetronError>(
         // Retain the existing projection when the visible data is unchanged.
         setValue(prev => {
           const nextData = replaceEqualDeep(prev.data, selected.data);
-          return Object.is(nextData, prev.data) && nextError === prev.error ? prev : { data: nextData, error: nextError };
+          return Object.is(nextData, prev.data) && nextError === prev.error &&
+            prev.lastReadRevision === s.lastReadRevision && prev.isReadConfirmed === s.isReadConfirmed
+            ? prev : { data: nextData, error: nextError, ...queryRead(s) };
         });
-        // Fresh data for THIS key clears the keepPreviousData carry-over flag.
-        if (s.data !== undefined) dataKeyRef.current = queryKeyHash;
         setInvalidated(s.isInvalidated);
         setIsFetching(cache.isFetching(queryKey));
         setStatus(selected.error !== null ? 'error' : s.status);
         setDataUpdatedAt(s.dataUpdatedAt);
         setErrorUpdatedAt(selected.error !== null ? Date.now() : s.errorUpdatedAt);
       },
-      cacheTime,
-      false,
-      enabled,
     );
-
-    return unsubscribe;
   });
   useEffect(subscribeObserver, [client, queryKeyHash, cacheTime, enabled, subscribeObserver]);
   // Subscribe first so a synchronous write inside queryFn is also observed.
@@ -380,45 +310,42 @@ export function useQuery<TData = unknown, TError = NetronError>(
   // keepPreviousData: keep the snapshot current with the latest success so a
   // future queryKey change can carry it over.
   useEffect(() => {
-    if (data !== undefined && status === 'success') {
-      previousDataRef.current = { data, dataUpdatedAt };
+    if (status === 'error') previousDataRef.current = undefined;
+    if (status === 'success') {
+      previousDataRef.current = data === undefined ? undefined : { key: queryKeyHash, data, dataUpdatedAt };
     }
-  }, [data, status, dataUpdatedAt]);
+  }, [queryKeyHash, data, status, dataUpdatedAt]);
 
   // ── Result + suspense/error-boundary escalation ──────────────────
   // keepPreviousData: while the new key has no data yet, display the carried-
   // over snapshot (status 'success', isPreviousData true) instead of blanking.
-  const showingPrevious =
-    keepPreviousData && error === null &&
-    dataKeyRef.current !== queryKeyHash &&
-    previousDataRef.current.data !== undefined;
-  const carriedFrom = showingPrevious ? dataKeyRef.current : undefined;
+  const previous = keepPreviousData && error === null && data === undefined &&
+    previousDataRef.current?.key !== queryKeyHash ? previousDataRef.current : undefined;
+  const showingPrevious = previous !== undefined;
+  const carriedFrom = previous?.key;
   useEffect(() => {
     if (!carriedFrom) return undefined;
     return client.getQueryCache().watchPrevious(carriedFrom, () => {
-      if (dataKeyRef.current !== carriedFrom) return;
-      previousDataRef.current = { data: undefined, dataUpdatedAt: 0 };
+      if (previousDataRef.current?.key !== carriedFrom) return;
+      previousDataRef.current = undefined;
       setValue(current => ({ ...current }));
     });
   }, [client, carriedFrom]);
-  const displayData = showingPrevious ? previousDataRef.current.data : data;
+  const displayData = showingPrevious ? previous.data : data;
   const displayStatus: typeof status = showingPrevious ? 'success' : status;
-  const displayDataUpdatedAt = showingPrevious ? previousDataRef.current.dataUpdatedAt : dataUpdatedAt;
+  const displayDataUpdatedAt = showingPrevious ? previous.dataUpdatedAt : dataUpdatedAt;
   const displayIsStale = showingPrevious
-    ? staleTime !== Infinity && timeUtils.isExpired(previousDataRef.current.dataUpdatedAt, staleTime)
+    ? staleTime !== Infinity && timeUtils.isExpired(previous.dataUpdatedAt, staleTime)
     : isStale;
 
   const result = useMemo<QueryResult<TData, TError>>(
-    () => ({
+    () => queryResult<TData, TError>({
+      lastReadRevision,
+      isReadConfirmed,
       data: displayData,
       error,
       status: displayStatus,
-      isLoading: displayStatus === 'loading',
-      isError: displayStatus === 'error',
-      isSuccess: displayStatus === 'success',
-      isIdle: displayStatus === 'idle',
       isFetching,
-      isRefetching: isFetching && displayStatus !== 'loading',
       isStale: displayIsStale,
       isPreviousData: showingPrevious,
       dataUpdatedAt: displayDataUpdatedAt,
@@ -427,6 +354,8 @@ export function useQuery<TData = unknown, TError = NetronError>(
       remove,
     }),
     [
+      lastReadRevision,
+      isReadConfirmed,
       displayData,
       error,
       displayStatus,
@@ -446,7 +375,7 @@ export function useQuery<TData = unknown, TError = NetronError>(
   //
   // suspense: throw the in-flight fetch (starting one if the effect hasn't run
   // yet) so a <Suspense> boundary shows its fallback until data resolves.
-  if (suspense && error === null && displayData === undefined && enabled && !isHydrating) {
+  if (suspense && error === null && displayData === undefined && enabled && executeFetch && !isHydrating) {
     const cache = client.getQueryCache();
     throw (
       cache.getInFlightPromise<TData>(queryKey) ??

@@ -90,6 +90,11 @@ export interface QueryOptions<TData = unknown, TError = NetronError> {
   keepPreviousData?: boolean;
 }
 
+/** Only disabled observers can subscribe without providing a reader. */
+export type QueryObserverOptions<TData = unknown, TError = NetronError> =
+  | QueryOptions<TData, TError>
+  | (Omit<QueryOptions<TData, TError>, 'queryFn'> & { enabled: false; queryFn?: never });
+
 /**
  * Query function context
  */
@@ -99,10 +104,15 @@ export interface QueryFunctionContext {
   pageParam?: unknown;
 }
 
-/**
- * Query result
- */
-export interface QueryResult<TData = unknown, TError = NetronError> {
+/** Evidence of a shared read, local to this client, query scope and cache key. */
+export interface QueryRead {
+  /** Last accepted read, or zero before the first. A local write never advances it. */
+  lastReadRevision: number;
+  /** The current value still comes from a successful read. Never an authorization grant. */
+  isReadConfirmed: boolean;
+}
+
+export interface QueryResult<TData = unknown, TError = NetronError> extends QueryRead {
   /** The query data */
   data: TData | undefined;
   /** Error if query failed */
@@ -404,7 +414,7 @@ export interface InfiniteQueryOptions<TData = unknown, TError = NetronError, TPa
 /**
  * Infinite query result
  */
-export interface InfiniteQueryResult<TData = unknown, TError = NetronError> {
+export interface InfiniteQueryResult<TData = unknown, TError = NetronError> extends QueryRead {
   /** Paginated data */
   data: InfiniteData<TData> | undefined;
   /** Error if any */
@@ -665,7 +675,7 @@ export interface QueryFilters {
 export interface Query<TData = unknown, TError = NetronError> {
   queryKey: QueryKey;
   queryHash: string;
-  state: {
+  state: QueryRead & {
     data: TData | undefined;
     error: TError | null;
     status: QueryStatus;
@@ -705,7 +715,7 @@ export interface DehydratedState {
   queries: Array<{
     queryKey: QueryKey;
     queryHash: string;
-    state: Query['state'];
+    state: Omit<Query['state'], keyof QueryRead>;
   }>;
   mutations: Array<{
     mutationKey?: QueryKey;

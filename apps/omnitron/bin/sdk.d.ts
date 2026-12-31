@@ -79,6 +79,10 @@ export function inspectRuntimeRegistrySdk(registeredPath: string, target: {
 export function withMigrationSdk<T>(projectDirectory: string, reference: import('./sdk-operation.js').MigrationSdkReference,
   body: (hold: import('./sdk-operation.js').MigrationSdkHold) => Promise<T>): Promise<T>;
 export function sdkCommand(args: string[]): Promise<void>;
+/** Read-only. The input writer must hold its SDK workspace lock through the write. */
+export function verifyPreparedRegistryInputs(projectDirectory: string, options: {
+  stack: string; previous: string; candidate: string; previousArtifacts: string; registryArtifacts: string; token: string;
+}): Promise<{ root: string; stack: string; stop: string; transition: string; currentLock: string; nextLock: string }>;
 export type DevelopmentSdkSelectionCheck = { root: string; source: string; reason: string } & (
   | { action: 'reuse'; snapshotRequired: false; reuseDigest: string }
   | { action: 'rebuild' | 'rebind'; snapshotRequired: true }

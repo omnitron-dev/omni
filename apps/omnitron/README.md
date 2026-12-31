@@ -1914,21 +1914,51 @@ restoration through the old receipt.
 
 When only the former proof checkout has this problem, a confirmed registry
 consumer can move to a **different** verified distribution. Keep the retired
-checkout and its coordination directory available, without an outstanding
-selection. Use a separate clean `PREVIOUS` checkout of the currently installed
-distribution. Verify the current installation and both release directories,
-then obtain a new application-only stop with infrastructure preserved. Commit
-the tested next inputs in the registered project. Run both registry commands
-above from that project, omitting `--prepared "$TOKEN"` from each. Use the
-digest from this new check.
+checkout, its coordination directory and all original evidence available.
+Resolve any outstanding selection first. Budget space for the full installed
+trees in the development cache.
 
-This path retains the previous launch fence while it verifies the consumer
-and saves its rollback image after the stop. It never transfers the retired
-checkout's identity to the new proof. A different consumer directory, changed
-output, stale stop or conflicting selection prevents admission. Allow space
-for the full installed trees in the development cache. After a confirmed
-rollback, restore the matching Git inputs separately and check `sdk status`
-before reviewing a new start. Restoration alone does not confirm a launch.
+1. From the registered project, use `sdk status --stack dev --explain` to
+   identify `previous.identity: device-changed-without-uuid`. This is a
+   diagnostic. The original recovery command still rejects that receipt.
+2. Use a separate physical `PREVIOUS` checkout of the **current** clean
+   project commit on an identifiable APFS volume. Keep both verified Xec
+   release directories and the separate tested `CANDIDATE` checkout. Run
+   the registry `--prepare` command above before editing any inputs. It
+   checks the old launch, workspace, parent identities, guards and installed
+   bytes, then retains a separate rollback image bound to the new checkout.
+   The retired checkout remains read-only. Keep the returned token private.
+3. Obtain a new confirmed application-only stop with infrastructure
+   preserved. A project input writer can now call the function below while
+   holding the existing consumer SDK workspace lock. Use physical absolute
+   paths. Check the returned stop, transition and two lock digests against
+   the intended change. Reject a mismatch or any error before editing.
+4. Commit the exact tested inputs, then run the two registry commands above
+   with `--prepared "$TOKEN"`. Review the new digest before applying.
+   The claim remains single use. A changed launch, candidate, output,
+   previous directory, parent or archive invalidates the review.
+
+```js
+// From the matching Omnitron distribution's bin/sdk.js
+const evidence = await verifyPreparedRegistryInputs(projectDirectory, {
+  stack: 'dev', previous, candidate, previousArtifacts, registryArtifacts, token,
+})
+// evidence carries root, stack, stop, transition, currentLock and nextLock
+```
+
+The check can be repeated under the lock. It verifies the saved copy and
+current outputs without claiming the token or changing launch authority.
+It does not authorize restoring the older image, reusing a consumer's
+previous approval or accepting an application-only revision. The writer
+must still guard its own edits and commit. See [SDK reattestation](SDK-REATTEST.md)
+for an unchanged installation after a fresh preserve start.
+
+If the new inputs are already committed after a confirmed stop, the direct
+registry check and review without `--prepared` can still retain the consumer
+under the original launch fence. They require an independent checkout and
+verified releases. After a confirmed rollback, restore the matching Git inputs
+separately and check `sdk status` before reviewing a new start. Restoration
+alone does not confirm a launch.
 
 ## Pipelines pinned to releases
 

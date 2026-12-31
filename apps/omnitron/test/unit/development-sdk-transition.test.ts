@@ -8,8 +8,8 @@ import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { prepareSdkTransition, checkPreparedSdkTransition, readPreparedSdkTransition, beginSdkTransition, finishSdkTransition,
   recoverSdkTransition, sdkTransitionStatus, acknowledgeSdkLaunch, fenceSdkLaunch, saveSdkBuildCheckpoint, sdkAdoptionTransition,
-  supersedeSdkTransition, verifySdkInstallation, verifyRuntimeRegistryInstallation } from '../../bin/sdk-transition.js';
-import { sdkCommand, inspectSdk, explainSdkStatus } from '../../bin/sdk.js';
+  supersedeSdkTransition, verifySdkInstallation, verifyRuntimeRegistryInstallation, verifyPreparedRegistrySnapshot } from '../../bin/sdk-transition.js';
+import { sdkCommand, inspectSdk, explainSdkStatus, verifyPreparedRegistryInputs } from '../../bin/sdk.js';
 import { prepareSdkState, exclusively } from '../../bin/sdk-operation.js';
 
 const rpc = vi.hoisted(() => ({ projects: vi.fn(), stacks: vi.fn(), status: vi.fn(), disconnect: vi.fn(), mutable: vi.fn() }));
@@ -31,6 +31,9 @@ const present = (file: string) => fs.lstat(file).then(() => true, error => {
 });
 beforeEach(async () => {
   vi.clearAllMocks();
+  // Generic fixtures use device/inode identities. macVolume() supplies the
+  // complete APFS boundary for volume cases without probing the host disk.
+  vi.spyOn(os, 'platform').mockReturnValue('linux');
   temporary = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'sdk-transition-')));
   root = path.join(temporary, 'consumer'); source = path.join(temporary, 'source'); cache = path.join(temporary, 'retained');
   state = path.join(root, '.omnitron/dev-sdk'); output = path.join(source, 'dist'); modules = path.join(state, 'node_modules');
@@ -63,11 +66,12 @@ function macVolume() {
     name: 'disk91s1', probes: 0, mismatch: false, invalid: false, disconnect: false,
   };
   vi.spyOn(os, 'platform').mockReturnValue('darwin');
-  let probingSource = false;
+  const sourceDisk = 'disk99s2';
+  let device = disk.name;
   const lstat = fs.lstat;
   vi.spyOn(fs, 'lstat').mockImplementation((async (file: string, options?: { bigint?: boolean }) => {
-    if (file === '/dev/' + disk.name)
-      return { isBlockDevice: () => true, rdev: probingSource ? disk.sourceDevice ?? disk.dev : disk.dev, ino: 7n, ctimeNs: 1n };
+    if (file === '/dev/' + disk.name || file === '/dev/' + sourceDisk)
+      return { isBlockDevice: () => true, rdev: file === '/dev/' + sourceDisk ? disk.sourceDevice : disk.dev, ino: 7n, ctimeNs: 1n };
     const value = await lstat(file, options);
     if (options?.bigint && value.isDirectory() && String(file).startsWith(temporary + '/'))
       return Object.assign(value, { dev: (file === source ? disk.sourceDevice : file === state ? disk.parentDevice : undefined) ?? disk.dev });
@@ -78,17 +82,18 @@ function macVolume() {
     let result;
     if (file === '/usr/bin/stat') {
       expect(args.slice(0, 2)).toEqual(['-f', '%Sd']);
-      probingSource = args[2] === source;
-      result = disk.name + '\n';
+      device = disk.sourceDevice && (args[2] === source || (args[2] === state && disk.parentDevice === disk.sourceDevice))
+        ? sourceDisk : disk.name;
+      result = device + '\n';
     } else if (file === '/usr/sbin/diskutil') {
-      expect(args).toEqual(['info', '-plist', '/dev/' + disk.name]);
+      expect(args).toEqual(['info', '-plist', '/dev/' + device]);
       disk.probes++;
       result = 'fixture-plist';
     } else {
       expect(file).toBe('/usr/bin/plutil');
       expect(args).toEqual(['-convert', 'json', '-o', '-', '-']);
-      result = JSON.stringify({ DeviceIdentifier: disk.name, DeviceNode: disk.mismatch ? '/dev/other' : '/dev/' + disk.name,
-        FilesystemType: 'apfs', VolumeUUID: disk.uuid, MountPoint: temporary });
+      result = JSON.stringify({ DeviceIdentifier: device, DeviceNode: disk.mismatch ? '/dev/other' : '/dev/' + device,
+        FilesystemType: 'apfs', VolumeUUID: device === sourceDisk && disk.uuid ? '2' + disk.uuid.slice(1) : disk.uuid, MountPoint: temporary });
       if (disk.disconnect) disk.dev++;
     }
     return { stdin: { on() {}, end(input: string) {
@@ -383,6 +388,88 @@ it('refuses runtime projection if any SDK output belongs to the previous checkou
   disk.sourceDevice = 99n;
   disk.uuid = uuid;
   await expect(verifyRuntimeRegistryInstallation(root, snapshot.serving.id)).rejects.toThrow('without a recorded volume UUID');
+});
+
+it('preflights an independent legacy recovery image twice before editing any inputs, then claims it once', async () => {
+  const disk = macVolume(), uuid = disk.uuid;
+  disk.uuid = undefined;
+  const { snapshot, evidence, stopped, payload, lock, receipt, previous, admit } = await servingRegistry();
+  disk.sourceDevice = 99n;
+  disk.uuid = uuid;
+  const retained = { ...snapshot, retired: source };
+  const prepared = await prepareSdkTransition(retained);
+  const token = prepared.journal.id + '.' + prepared.journal.proof;
+  const proofPath = path.join(prepared.journal.snapshot, 'proof.json');
+  const proof = await fs.readFile(proofPath);
+  const input = { ...evidence, retired: source };
+  expect(prepared.proof.roots[1].identity.volumeUUID).toBe(uuid!.toUpperCase());
+  for (let i = 0; i < 2; i++) {
+    await verifyPreparedRegistrySnapshot(input, token);
+    expect(await fs.readFile(receipt)).toEqual(previous);
+    expect(await fs.readFile(lock, 'utf8')).toBe('current');
+    expect(await fs.readFile(proofPath)).toEqual(proof);
+    expect(await present(path.join(prepared.journal.snapshot, 'claimed'))).toBe(false);
+    await expect(verifySdkInstallation(root, snapshot.serving.id)).rejects.toThrow('without a recorded volume UUID');
+  }
+  await fs.writeFile(lock, 'next');
+  await expect(verifyPreparedRegistrySnapshot(input, token)).rejects.toThrow('inputs changed');
+  const selected = await readPreparedSdkTransition(input, token);
+  await beginSdkTransition(selected, { stopped, admit });
+  await fs.writeFile(payload, 'incomplete');
+  await finishSdkTransition(selected, false);
+  await expect(verifyPreparedRegistrySnapshot(input, token)).rejects.toThrow('already been used');
+  await recoverSdkTransition(root);
+  expect(await fs.readFile(payload, 'utf8')).toBe('serving');
+  expect(await fs.readFile(lock, 'utf8')).toBe('next');
+  expect((await sdkTransitionStatus(root, true))?.phase).toBe('restored');
+});
+
+it('denies legacy preflight on changed launch, evidence, outputs or either rollback checkout', async () => {
+  const disk = macVolume(), uuid = disk.uuid;
+  disk.uuid = undefined;
+  const { snapshot, evidence, stopped, payload, lock, receipt, previous } = await servingRegistry();
+  disk.sourceDevice = 99n;
+  const retained = { ...snapshot, retired: source };
+  await expect(prepareSdkTransition(retained)).rejects.toThrow('APFS recovery checkout');
+  disk.uuid = uuid;
+  await expect(prepareSdkTransition({ ...retained, source })).rejects.toThrow('independent checkout');
+  const { journal } = await prepareSdkTransition(retained);
+  const token = journal.id + '.' + journal.proof;
+  const input = { ...evidence, retired: source };
+  const verify = () => verifyPreparedRegistrySnapshot(input, token);
+  await expect(verifyPreparedRegistrySnapshot({ ...input, stopped: { ...stopped, stop: 'prior-stop' } }, token))
+    .rejects.toThrow('confirmed SDK stop');
+  await expect(verifyPreparedRegistrySnapshot({ ...input, serving: { ...input.serving, id: 'another' } }, token))
+    .rejects.toThrow('predecessor changed');
+  await expect(verifyPreparedRegistrySnapshot({ ...input, intent: 'e'.repeat(64) }, token)).rejects.toThrow('no longer matches');
+  await expect(verifyPreparedRegistrySnapshot({ ...input, retired: snapshot.source }, token)).rejects.toThrow('legacy proof');
+  disk.parentDevice = disk.sourceDevice;
+  await expect(verify()).rejects.toThrow('destination parent');
+  disk.parentDevice = undefined;
+  disk.dev++;
+  await expect(verify()).rejects.toThrow('without a recorded volume UUID');
+  disk.dev--;
+  disk.uuid = 'e' + uuid!.slice(1);
+  await expect(verify()).rejects.toThrow('workspace directory was replaced');
+  disk.uuid = uuid;
+  for (const [file, message] of [
+    [payload, 'installed SDK tree'],
+    [path.join(source, 'package.json'), 'inputs changed'],
+    [path.join(snapshot.source, 'pnpm-lock.yaml'), 'inputs changed'],
+    [path.join(journal.snapshot, '0/native.node'), 'before-image changed'],
+  ] as const) {
+    const original = await fs.readFile(file);
+    await fs.writeFile(file, 'foreign');
+    await expect(verify()).rejects.toThrow(message);
+    await fs.writeFile(file, original);
+  }
+  await verify();
+  expect(await fs.readFile(receipt)).toEqual(previous);
+  expect(await fs.readFile(lock, 'utf8')).toBe('current');
+  expect(await present(path.join(journal.snapshot, 'claimed'))).toBe(false);
+  await expect(verifyPreparedRegistryInputs(root, { stack: 'local', previous: snapshot.source, candidate: root,
+    previousArtifacts: cache, registryArtifacts: cache, token })).rejects.toThrow('development selection');
+  for (const call of Object.values(rpc)) expect(call).not.toHaveBeenCalled();
 });
 
 it('replaces a stopped consumer independently of a remounted legacy proof checkout and recovers its bytes', async () => {

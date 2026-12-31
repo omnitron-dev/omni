@@ -584,26 +584,38 @@ async function retainEntry(entry, destination, previous, pool) {
   if (!entry.before.absent) await retainCopy(entry.path, destination, pool);
   if (!same(await measure(destination, signal), entry.before)) throw Error('SDK before-image copy verification failed: ' + entry.path);
 }
+function requireConsumerOutputs(previous, entries) {
+  const recorded = new Map(previous.proof.entries.map((entry, i) => [entry.path, previous.journal.owned?.[i]]));
+  if (recorded.size !== entries.length || entries.some(entry => !same(recorded.get(entry.path), entry.before)))
+    throw Error('The serving SDK installation differs from the confirmed outputs');
+}
+
+// A former device number is not evidence for the new rollback image. The
+// consumer still has to match every original parent, guard and owned byte.
+// Only a separate, identified checkout can supply the new recovery roots.
+async function verifyRegistrySnapshot(previous, root, source, retired, roots, signal) {
+  const prior = previous.proof;
+  if (inside(prior.source, source) || inside(source, prior.source) ||
+      prior.entries.some(entry => !inside(root, path.resolve(entry.path))))
+    throw Error('Registry replacement requires an independent checkout and consumer-only outputs');
+  if (!retired) return verifyLocations({ roots: [prior.roots[0]], entries: prior.entries });
+  if (retired !== prior.source || !roots[1].identity.volumeUUID ||
+      await rootIdentity(prior.roots[1], directoryIdentities()) !== 'device-changed-without-uuid')
+    throw Error('Expected an independent APFS recovery checkout and a legacy proof volume');
+  await verifyRuntimeRegistryInstallation(root, previous.journal.id, signal);
+}
+
 /**
  * @typedef {{ phase: 'inventory' | 'retain' | 'verify' | 'prepared', paths: number, bytes?: number,
  * copiedFiles?: number, copiedLinks?: number, copiedBytes?: number }} SdkSnapshotProgress
  */
 /**
- * @param {{ root: string, source: string, paths: string[], guards: string[], detached?: boolean, intent?: string, signal?: AbortSignal, stopped?: object, serving?: object,
+ * @param {{ root: string, source: string, paths: string[], guards: string[], detached?: boolean, intent?: string, signal?: AbortSignal, stopped?: object, serving?: object, retired?: string,
  * validate?: () => Promise<void>, progress?: (event: SdkSnapshotProgress) => void }} options
  */
-export async function prepareSdkTransition({ root, source, paths, guards, progress, detached = false, intent, signal, stopped, serving, validate }) {
+export async function prepareSdkTransition({ root, source, paths, guards, progress, detached = false, intent, signal, stopped, serving, retired, validate }) {
   signal?.throwIfAborted();
   const previous = await predecessor(root, detached && intent && stopped, detached && intent && serving);
-  if (serving && stopped) {
-    // A stopped registry replacement retains only the confirmed consumer.
-    // The retired proof checkout is neither a source of bytes nor a write target.
-    const prior = previous.proof;
-    if (inside(prior.source, source) || inside(source, prior.source) ||
-        prior.entries.some(entry => !inside(root, entry.path)))
-      throw Error('Registry replacement requires an independent checkout and consumer-only outputs');
-    await verifyLocations({ roots: [prior.roots[0]], entries: prior.entries });
-  }
   const cache = await transitionCache(root, source);
   await sdkDirectory(cache); await owned(cache, true, false);
   await owned(path.dirname(state(root)), true, false);
@@ -612,6 +624,7 @@ export async function prepareSdkTransition({ root, source, paths, guards, progre
   for (const directory of [root, source]) {
     await physical(directory); roots.push({ path: directory, identity: await identify(directory) });
   }
+  if (serving && (stopped || retired)) await verifyRegistrySnapshot(previous, root, source, retired, roots, signal);
   // Parents are never created by recovery. Reject unknown installation layouts
   // before any build or package-manager repair rather than guessing ownership.
   const unique = outerPaths(paths);
@@ -624,11 +637,7 @@ export async function prepareSdkTransition({ root, source, paths, guards, progre
     await physical(parent);
     return { path: file, parent: await identify(parent), before: await measure(file, signal) };
   });
-  if (serving) {
-    const recorded = new Map(previous.proof.entries.map((entry, i) => [entry.path, previous.journal.owned?.[i]]));
-    if (recorded.size !== entries.length || entries.some(entry => !same(recorded.get(entry.path), entry.before)))
-      throw Error('The serving SDK installation differs from the confirmed outputs');
-  }
+  if (serving) requireConsumerOutputs(previous, entries);
   const measuredGuards = await settledMap([...new Set(guards)], FILE_CONCURRENCY, async file =>
     ({ path: file, before: await measure(file, signal) }));
   const proof = { schema: 1, id, root, source, roots, entries, guards: measuredGuards,
@@ -710,6 +719,24 @@ async function verifyRetained({ snapshot }, proof, signal) {
     if (!same(await measure(path.join(snapshot, String(index)), signal), entry.before))
       throw Error('Retained SDK before-image changed: ' + entry.path);
   });
+}
+
+/** Read-only preflight while the old consumer lock and new candidate coexist.
+ * The prepared token remains unclaimed, even after repeated verification. */
+export async function verifyPreparedRegistrySnapshot(evidence, token, signal) {
+  const { root, source, retired, serving, stopped } = evidence;
+  if (!retired || !stopped || !serving) throw Error('Expected a stopped legacy registry consumer');
+  const { journal, proof } = await preparedEvidence(evidence, token);
+  const previous = await predecessor(root, stopped);
+  if (receiptDigest(previous) !== proof.preparation.previous || previous.journal.id !== serving.id ||
+      !same(previous.journal.launch, serving.launch))
+    throw Error('The prepared registry predecessor changed');
+  requireConsumerOutputs(previous, proof.entries);
+  await verifyRetained(journal, proof, signal);
+  await verifyRegistrySnapshot(previous, root, source, retired, proof.roots, signal);
+  await verifyGuards(proof, signal);
+  if (receiptDigest(await predecessor(root, stopped)) !== proof.preparation.previous ||
+      await stat(path.join(journal.snapshot, 'claimed'))) throw Error('SDK preparation changed during verification');
 }
 
 export async function readPreparedSdkTransition(evidence, token, signal = undefined) {
@@ -825,7 +852,7 @@ export async function verifySdkInstallation(root, id, signal) {
   await verifyInstalledOutputs(await committedInstallation(root, id), signal);
 }
 
-/** Read-only local controller handoff. The independent previous checkout
+/** Read-only verification of the serving files. The independent previous checkout
  * supplies Git and guard evidence only. A legacy receipt cannot attest its
  * remounted device for installation, recovery or a new launch. Pin the
  * current APFS identity for this read only, never in either receipt. */

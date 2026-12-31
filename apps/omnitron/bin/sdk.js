@@ -11,7 +11,7 @@ import { parseAllDocuments } from 'yaml';
 import { getWantedPackageManager } from '@pnpm/config.reader';
 import { frameworkPackage } from './pnpmfile-sdk.js';
 import { sdkTransitionStatus, describeSdkTransition, sdkTransitionSettled, sdkAdoptionTransition, supersedeSdkTransition,
-  prepareSdkTransition, readPreparedSdkTransition, checkPreparedSdkTransition, beginSdkTransition, finishSdkTransition, recoverSdkTransition,
+  prepareSdkTransition, readPreparedSdkTransition, checkPreparedSdkTransition, verifyPreparedRegistrySnapshot, beginSdkTransition, finishSdkTransition, recoverSdkTransition,
   saveSdkBuildCheckpoint, fenceSdkLaunch, acknowledgeSdkLaunch, fenceSdkStop, releaseSdkLaunch,
   reviewedSdkStop, trackSdkFailures, verifySdkInstallation, verifyRuntimeRegistryInstallation } from './sdk-transition.js';
 import { sdkStatePath as statePath, prepareSdkState as prepareState, exclusively,
@@ -1153,18 +1153,27 @@ async function registryPreparation(root, candidate, plan, after) {
   const record = stack ? await startAttempt(root, stack) : undefined;
   const serving = transition?.launch ? { id: transition.id, launch: transition.launch } : undefined;
   if (direct && !serving) return;
-  let stopped, owner;
+  let stopped, owner, retired;
   if (serving) {
     if (record?.attempt?.state !== 'confirmed' || !isDistributionAttempt(record.attempt))
       throw Error('A confirmed previous SDK launch is required for registry preparation');
     const launch = acknowledgedLaunch(root, stack, record.scope, record.attempt);
     assertDistributionReceipt(root, transition, record.attempt, launch);
-    if (direct) {
-      if (inside(transition.source, plan.before.directory) || inside(plan.before.directory, transition.source))
-        throw Error('Use an independent checkout of the currently installed registry distribution');
+    const legacy = !direct && (await describeSdkTransition(root)).previous.identity === 'device-changed-without-uuid';
+    if (legacy) {
+      if (record.attempt.mode !== 'registry' || !plan.before.release || !plan.after.release ||
+          candidate !== root && (inside(candidate, transition.source) || inside(transition.source, candidate)))
+        throw Error('A legacy registry snapshot requires independent verified distributions');
+      await verifyDistributionCheckout(transition.source, record.attempt.previousRevision);
+      if (candidate !== root && await consumerInputDigest(root, await inventory(root)) !== record.attempt.distribution.inputs)
+        throw Error('The consumer SDK configuration differs from its confirmed launch');
+    }
+    if (direct || legacy) {
+      requireIndependentPrevious(transition.source, plan.before.directory);
       // Never open a writer in a retired checkout. Its device identity may no
       // longer be provable. Leave unresolved source holds for their owner.
-      await sdkReuseWorkspaceIdentity(transition.source);
+      const identity = await sdkReuseWorkspaceIdentity(transition.source);
+      if (legacy) retired = identity;
       const hold = await fs.lstat(path.join(statePath(transition.source), 'pending-selection')).catch(error => {
         if (error.code !== 'ENOENT') throw error;
       });
@@ -1210,10 +1219,15 @@ async function registryPreparation(root, candidate, plan, after) {
   const installation = await moduleConfiguration(candidate);
   const relative = path.relative(candidate, installation.virtualStoreDir);
   if (!inside(candidate, installation.virtualStoreDir)) throw Error('Expected a project-owned registry virtual store');
-  const intent = sha256(JSON.stringify({ operation: 'registry-snapshot', root, stack, owner, before: plan.before,
+  const intent = sha256(JSON.stringify({ operation: 'registry-snapshot', root, stack, owner, ...(retired && { retired }), before: plan.before,
     installed: plan.installed, abi: plan.abi, framework, imports, pnpm, lock, release, tree: stdout.trim(), next: await consumerInputs(candidate, after.consumers),
     installation: { ...installation, virtualStoreDir: relative } }));
-  return { intent, stopped, serving };
+  return { intent, stopped, serving, ...(retired && { retired: retired.root }) };
+}
+
+function requireIndependentPrevious(retired, source) {
+  if (inside(retired, source) || inside(source, retired))
+    throw Error('Use an independent checkout of the currently installed registry distribution');
 }
 
 async function registryInventory(root, change, signal) {
@@ -1232,6 +1246,9 @@ async function registryInventory(root, change, signal) {
 
 async function prepareRegistry(root, values, signal) {
   const source = await sdkSource(root, values.previous);
+  const current = await sdkTransitionStatus(root);
+  if (current?.launch && (await describeSdkTransition(root)).previous.identity === 'device-changed-without-uuid')
+    requireIndependentPrevious(current.source, source);
   return exclusively(await prepareState(source), async () => {
     await assertSourceAvailable(source);
     const change = await distributionChange(root, values, 'registry');
@@ -1328,7 +1345,7 @@ async function distributionChange(root, values, channel) {
   const preparation = values.prepare || values.prepared || direct ? await snapshot() : undefined;
   if (preparation?.predecessor) plan.predecessor = preparation.predecessor;
   const digest = sha256(JSON.stringify(plan));
-  if (values.prepare && preparation.serving)
+  if (values.prepare && preparation.serving && !preparation.retired)
     await verifySdkInstallation(root, preparation.serving.id);
   const admit = async () => {
     await verifyBefore();
@@ -1338,13 +1355,41 @@ async function distributionChange(root, values, channel) {
   };
   const confirm = async () => {
     if (values.prepared) {
-      await requireSourceStopped(root, source, stack);
+      await requireSourceStopped(root, source, stack, preparation?.retired);
       await verifyInputs();
     }
     if (start && !isDeepStrictEqual(await distributionLaunchPlan(root, stack), plan.start))
       throw Error('Vendored stop, start review or launch evidence changed during snapshot');
   };
   return { source, plan, digest, guards, verifyBefore, verifyInputs, admit, confirm, after, preparation };
+}
+
+/** For the project input writer, under its existing SDK lock. Recompute the
+ * prepared intent against the still-committed old lock, the reviewed candidate
+ * and the new stop. Neither consume the token nor authorize a launch. */
+export async function verifyPreparedRegistryInputs(projectDirectory, { stack, previous, candidate, previousArtifacts, registryArtifacts, token }) {
+  if (!stack || ![previous, candidate, previousArtifacts, registryArtifacts].every(isProjectPath) || !token)
+    throw Error('Expected a stack, independent registry checkouts, both archive directories and a preparation token');
+  const root = await fs.realpath(projectDirectory);
+  const verify = async () => {
+    await assertSourceAvailable(root);
+    await assertSourceAvailable(previous);
+    if (await profileStatus(root) || await optionalJson(path.join(statePath(root), 'install.json')))
+      throw Error('Cannot review registry inputs over a development selection');
+  };
+  await verify();
+  const change = await distributionChange(root, { stack, previous, prepare: candidate, prepared: token,
+    'start-stopped': true, 'previous-registry-artifacts': previousArtifacts, 'registry-artifacts': registryArtifacts }, 'registry');
+  if (!change.preparation?.retired || change.source !== previous || change.plan.after.directory !== candidate)
+    throw Error('Expected the physical checkouts for an independent legacy registry replacement');
+  const evidence = await registryInventory(root, change);
+  await verifyPreparedRegistrySnapshot(evidence, token);
+  await change.admit();
+  await change.confirm();
+  await verify();
+  await checkPreparedSdkTransition(evidence, token);
+  return { root, stack, stop: change.plan.start.stop, transition: change.preparation.serving.id,
+    currentLock: change.plan.before.lock, nextLock: change.plan.after.lock };
 }
 
 async function changeSelection(root, source, stack, profile, signal, operation, prepared, archiveChange) {

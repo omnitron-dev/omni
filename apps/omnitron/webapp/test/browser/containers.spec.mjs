@@ -51,7 +51,15 @@ test('mobile container diagnosis keeps search, details, logs and removal usable 
   const removals = [];
   const logLine = 'Gateway unavailable ' + 'x'.repeat(230);
   await stubInventory(context, {
-    'OmnitronInfra.listContainers': () => removals.length ? [other] : [target, other],
+    'OmnitronInfra.listContainers': () => {
+      const startedAt = new Date(Date.now() - 60_000).toISOString();
+      const completedAt = new Date().toISOString();
+      const passed = { ...other, startedAt, healthCheck: { completedAt, exitCode: 0 } };
+      return removals.length ? [passed] : [
+        { ...target, startedAt, healthCheck: { completedAt, exitCode: 1, failingStreak: 2, retries: 3 } },
+        passed,
+      ];
+    },
     'OmnitronInfra.getContainerLogs': input => {
       logRead = input;
       return { logs: 'Listening on 8080\n' + logLine + '\n' };
@@ -65,6 +73,8 @@ test('mobile container diagnosis keeps search, details, logs and removal usable 
   await filter.press('Space');
   await expect(filter).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByText('Network detached')).toBeVisible();
+  await expect(page.getByText('Last probe failed · exit 1')).toBeVisible();
+  await expect(page.getByText('Consecutive failures 2 · Threshold 3')).toBeVisible();
   await expect(page.getByText(other.name, { exact: true })).toHaveCount(0);
   await page.keyboard.press('/');
   const search = page.getByRole('textbox', { name: 'Search local containers' });

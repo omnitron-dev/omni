@@ -1,5 +1,15 @@
-import type { ContainerVolumeReading } from '../../infrastructure/container-runtime.js';
 import type { ContainerState } from '../../infrastructure/types.js';
+
+export interface ContainerVolumeReading {
+  engine: string;
+  device: string;
+  filesystemId: string;
+  availableBytes: number;
+  totalBytes: number;
+  observedAt: string;
+  role: 'minio-data' | 'postgres-data' | 'postgres-wal';
+  mount: string;
+}
 
 export type VolumeUse = Omit<ContainerVolumeReading, 'device' | 'engine' | 'filesystemId'> &
   Pick<ContainerState, 'service' | 'project' | 'stack' | 'containerId' | 'startedAt'> & { container: string };

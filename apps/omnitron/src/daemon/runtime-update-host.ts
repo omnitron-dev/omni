@@ -32,6 +32,7 @@ import type { OperationReceipt } from '../shared/dto/execution-operations.js';
 
 import type { ReleaseCommand } from '@xec-sh/ops/release';
 import type { ContainerState } from '../infrastructure/types.js';
+import { nativeProbeIssue } from '../shared/native-probe.js';
 import type { BuildStamp } from '../shared/build-stamp.js';
 import type { ManagedRuntime } from './managed-runtime.js';
 import type { RuntimeSelection } from './runtime-installation.js';
@@ -67,7 +68,7 @@ const runtimeInspections = new WeakMap<VerifiedRuntimeReference, Awaited<ReturnT
 
 // Candidate output can include native error details. Only known observations
 // belong in the durable refusal, and none of them authorizes retention.
-const previewIssues = new Set(['inspection-unavailable', 'ownership-unverified', 'unhealthy', 'peer-unverified', 'peer-unhealthy']);
+const previewIssues = new Set(['inspection-unavailable', 'ownership-unverified', 'unhealthy', 'peer-unverified', 'peer-unhealthy', 'probe-unverified']);
 
 /** Both the foreground stack stop and native restart use the candidate's own cold-start prediction. */
 export async function reviewRuntimeInfrastructure(artifact: string, call: RuntimeUpdateCall,
@@ -551,7 +552,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
     call<T>(args, observation ? { timeoutMs: observation.remaining(), signal: observation.signal } : undefined);
   const shutdownStatus = (plan: RuntimeUpdatePlan) => observeShutdownStatus(plan,
     observation => observeCall<RuntimeUpdateStatusObservation>(['status'], observation), progress);
-  const consoleState = async (observation?: RuntimeObservation, reviewPublication = false) => {
+  const consoleState = async (observation?: RuntimeObservation, reviewPublication = false, mode: 'observe' | 'admit' = 'observe') => {
     const state = await getContainerState(consoleContainerName(home), { orThrow: true, fullId: true });
     const running = state?.status === 'running';
     if (Boolean(readSavedDaemonConfig(path.join(home, 'config.json'))?.webapp) !== running)
@@ -560,6 +561,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
     const containerId = assertConsoleOwnership(state, home);
     if (state.status === 'exited') return { artifact: null, commit: null };
     if (!running || state.health !== 'healthy') throw Error('Console has no healthy native serving identity');
+    if (mode === 'admit' && nativeProbeIssue(state, true)) throw Error('Console requires a fresh successful native probe');
     const mount = state.mounts?.find(volume => volume.target === '/usr/share/nginx/html');
     const id = mount && path.relative(path.join(installation, 'releases'), mount.source).split(path.sep)[0];
     if (!mount?.readOnly || !id || !hash.test(id) || mount.source !== path.join(installed(id), 'packages/0/webapp/dist'))
@@ -933,7 +935,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       const live = await call<RuntimeUpdateStatusObservation>(['status']);
       assertLocalReview(live);
       const observeIdentity = (status: RuntimeUpdateStatusObservation) => identity(status, { requireIdle: false, preparing: true });
-      const [before, stacks, web] = await Promise.all([observeIdentity(live), inventory(live), consoleState(undefined, !reviewed || Boolean(reviewed.consolePublication))]);
+      const [before, stacks, web] = await Promise.all([observeIdentity(live), inventory(live), consoleState(undefined, !reviewed || Boolean(reviewed.consolePublication), 'admit')]);
       const existing = await fs.lstat(installed(manifest.sha256)).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
       let candidate;
       if (existing) {
@@ -1037,7 +1039,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       if (plan.stacks.some(stack => stack.registrySdk))
         await checkRegistry(plan, 'admit', await inventory(await call<RuntimeUpdateStatusObservation>(['status'])));
       if (!plan.configuration) throw Error('Runtime update admission requires retained next-start intent');
-      const web = await consoleState(undefined, Boolean(plan.consolePublication));
+      const web = await consoleState(undefined, Boolean(plan.consolePublication), 'admit');
       if (web.artifact !== plan.before.console || web.commit !== plan.before.consoleCommit || !isDeepStrictEqual(web.publication, plan.consolePublication))
         throw Error('Console changed before runtime admission');
       const reviewed = await retainedReview(plan.stacks, plan);

@@ -245,7 +245,8 @@ async function inspectChange(change: CheckoutChange) {
 /** Docker restarted a previously selected checkout. A new lifetime may only
  * attest the exact accepted bytes. Ordinary reads remain strictly read-only
  * and an in-flight selection or a worker change alone is never recoverable. */
-async function observeCheckoutRestart(scope: Scope, desired: ResolvedContainer[], baseline: ExistingInfrastructureReview) {
+async function observeCheckoutRestart(scope: Scope, desired: ResolvedContainer[], baseline: ExistingInfrastructureReview,
+  mode: 'observe' | 'admit') {
   const gateways = desired.filter(d => d.labels['omnitron.service'] === 'gateway');
   if (!gateways.length) return null;
   const gateway = gateways[0]!;
@@ -261,7 +262,7 @@ async function observeCheckoutRestart(scope: Scope, desired: ResolvedContainer[]
   if (!prior || (prior.native !== member.fingerprint &&
       (prior.restart?.baseline !== baseline.digest || prior.restart.previousNative !== member.fingerprint)))
     throw new GatewayReviewRefused('Gateway confirmation does not belong to the preserved inventory');
-  const observed = await verifyGatewayCreation(desired, baseline, prior.created, true);
+  const observed = await verifyGatewayCreation(desired, baseline, prior.created, true, mode);
   const current = preservationDigest(desired, { ...baseline, containers: observed.containers });
   const containers = observed.containers.map(({ name, id }) => {
     const startedAt = observed.startedAt.get(id);
@@ -288,7 +289,7 @@ async function observeCheckoutRestart(scope: Scope, desired: ResolvedContainer[]
 }
 
 export async function reviewCheckoutRestart(scope: Scope, desired: ResolvedContainer[], baseline: ExistingInfrastructureReview) {
-  return (await observeCheckoutRestart(scope, desired, baseline))?.review ?? null;
+  return (await observeCheckoutRestart(scope, desired, baseline, 'admit'))?.review ?? null;
 }
 
 export type CheckoutRestartReview = NonNullable<Awaited<ReturnType<typeof reviewCheckoutRestart>>>;
@@ -297,7 +298,9 @@ export type CheckoutRestartReview = NonNullable<Awaited<ReturnType<typeof review
  * as a checkout reload. No file publication, signal or application start. */
 export async function recoverCheckoutGateway(scope: Scope, desired: ResolvedContainer[], baseline: ExistingInfrastructureReview,
   verify: (review: CheckoutRestartReview, observed: Inventory['containers']) => Promise<void>, expected?: string): Promise<boolean> {
-  const plan = await observeCheckoutRestart(scope, desired, baseline);
+  // Only the automatic recovery owner operates without a reviewed checkout digest.
+  const mode = expected === undefined ? 'observe' : 'admit';
+  const plan = await observeCheckoutRestart(scope, desired, baseline, mode);
   if (expected !== undefined && plan?.review.digest !== expected)
     throw new GatewayReviewRefused('Gateway restart review changed');
   if (!plan) return false;
@@ -306,7 +309,7 @@ export async function recoverCheckoutGateway(scope: Scope, desired: ResolvedCont
     await verify(plan.review, plan.observed);
     await archiveReceipt(state, plan.prior);
     await verify(plan.review, plan.observed);
-    if (!isDeepStrictEqual(plan, await observeCheckoutRestart(scope, desired, baseline)))
+    if (!isDeepStrictEqual(plan, await observeCheckoutRestart(scope, desired, baseline, mode)))
       throw new GatewayReviewRefused('Gateway restart changed during confirmation');
     if (!isDeepStrictEqual(plan.prior, await readGatewayReceipt(checkout)))
       throw new GatewayReviewRefused('Gateway receipt changed during confirmation');
@@ -386,7 +389,7 @@ export async function applyStoppedCheckout(transition: CheckoutTransition) {
   const { change, plan, review, verify } = transition;
   if (!change.retainedStop || change.revalidate) throw Error('Missing stopped gateway review');
   await applyCheckoutGateway(change, plan, review, verify);
-  const current = await inspectExistingInfrastructure(change.planned, undefined, plan.binding.scope);
+  const current = await inspectExistingInfrastructure(change.planned, undefined, plan.binding.scope, undefined, 'admit');
   if (!current.state.ready || !current.review.digest || current.review.digest !== plan.observed.digest)
     throw Error('Native infrastructure changed during stopped checkout confirmation');
   await confirmCheckoutGateway(transition);

@@ -1,3 +1,4 @@
+import { DEFAULT_PROBE_AGE_MS } from '../shared/native-probe.js';
 import type { ContainerState } from './types.js';
 
 /** Evidence belongs to one native incarnation, never just a container name. */
@@ -10,36 +11,34 @@ export interface UnhealthyEvidence {
 }
 
 export const UNHEALTHY_GRACE_MS = 60_000;
-const MAX_PROBE_AGE_MS = 60_000;
 
 /** Docker's completed probe, not the time at which we polled its cached status. */
-export function nativeHealthCheck(value: unknown): ContainerState['healthCheck'] {
+export interface NativeProbeSchedule {
+  Test?: unknown;
+  Interval?: number;
+  Timeout?: number;
+  Retries?: number;
+}
+
+export function nativeHealthCheck(value: unknown, schedule?: NativeProbeSchedule): ContainerState['healthCheck'] {
   if (!value || typeof value !== 'object') return undefined;
   const log = (value as { Log?: unknown }).Log;
   if (!Array.isArray(log) || !log.length) return undefined;
-  const last = log.at(-1) as { End?: unknown; ExitCode?: unknown } | null;
+  const last = log.at(-1) as { Start?: unknown; End?: unknown; ExitCode?: unknown } | null;
   if (!last || typeof last.End !== 'string' || !Number.isFinite(Date.parse(last.End)) ||
       !Number.isSafeInteger(last.ExitCode)) return undefined;
-  return { completedAt: last.End, exitCode: last.ExitCode as number };
-}
-
-// Date.parse loses the sub-millisecond boundary between two Docker incarnations.
-function dockerInstant(value: string | undefined): bigint | undefined {
-  if (typeof value !== 'string') return undefined;
-  const parts = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)$/.exec(value);
-  if (!parts) return undefined;
-  const second = Date.parse(parts[1]! + parts[3]!);
-  if (!Number.isFinite(second)) return undefined;
-  return BigInt(second) * 1_000_000n + BigInt((parts[2] ?? '').padEnd(9, '0'));
-}
-
-/** Diagnostics only. A completed probe is neither a fresh observation nor a readiness verdict. */
-export function currentInstanceProbe(state: ContainerState): ContainerState['healthCheck'] {
-  if (state.status !== 'running' || !state.healthCheck) return undefined;
-  const { completedAt, exitCode } = state.healthCheck;
-  const start = dockerInstant(state.startedAt), end = dockerInstant(completedAt);
-  if (start === undefined || end === undefined || end < start || !Number.isSafeInteger(exitCode)) return undefined;
-  return { completedAt, exitCode };
+  const streak = (value as { FailingStreak?: unknown }).FailingStreak;
+  const retries = schedule?.Retries;
+  // Docker uses nanoseconds. A zero or missing value inherits the 30 s default.
+  const millis = (ns: number | undefined) => ns && Number.isSafeInteger(ns) && ns > 0 ? Math.ceil(ns / 1e6) : 30_000;
+  const maxAgeMs = millis(schedule?.Interval) + millis(schedule?.Timeout);
+  if (last.Start !== undefined && (typeof last.Start !== 'string' || !Number.isFinite(Date.parse(last.Start)))) return undefined;
+  return { completedAt: last.End, exitCode: last.ExitCode as number,
+    ...(typeof last.Start === 'string' && { startedAt: last.Start }),
+    ...(maxAgeMs > DEFAULT_PROBE_AGE_MS && { maxAgeMs }),
+    ...(typeof streak === 'number' && Number.isSafeInteger(streak) && streak >= 0 && { failingStreak: streak }),
+    ...(typeof retries === 'number' && Number.isSafeInteger(retries) && retries > 0 && { retries }),
+  };
 }
 
 /** Unknown, stale or repeated probes cannot authorize a destructive recovery. */
@@ -52,7 +51,7 @@ export function observeUnhealthy(previous: UnhealthyEvidence | undefined, actual
   const startedAt = Date.parse(actual.startedAt ?? '');
   if (actual.status !== 'running' || actual.health !== 'unhealthy' || !/^[a-f0-9]{64}$/.test(actual.containerId ?? '') ||
       !Number.isFinite(startedAt) || !Number.isFinite(probeAt) || probeAt < startedAt ||
-      now < probeAt || now - probeAt > MAX_PROBE_AGE_MS ||
+      now < probeAt || now - probeAt > DEFAULT_PROBE_AGE_MS ||
       !Number.isSafeInteger(actual.healthCheck?.exitCode) || actual.healthCheck?.exitCode === 0) {
     return { restart: false, reason: 'A fresh failed native health check for this container incarnation is required' };
   }

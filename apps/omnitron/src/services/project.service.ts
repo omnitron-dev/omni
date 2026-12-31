@@ -2467,7 +2467,8 @@ export class ProjectService extends EventEmitter {
       if (review !== undefined || recovering) {
         if (!recovering && review !== digest) throw Error('Stack revalidation changed after review. Request a fresh preview.');
         const commit = launch === 'renew' ? await this.prepareRenewal(runtime, evidence, assertCurrent) : assertCurrent;
-        await this.infraManager.revalidatePreservation(runtime, owner, previous.digest, observed.digest, commit);
+        await this.infraManager.revalidatePreservation(runtime, owner, previous.digest, observed.digest, commit,
+          undefined, recovering ? 'observe' : 'admit');
       }
       return { protocol: 1, ...evidence, containers, digest, applied: !!recovering || review !== undefined };
     }, !!recovering);

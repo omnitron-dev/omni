@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { volumeChanges } from '../../src/commands/volume-changes.js';
 import { Findings, doctorCommand, checkInfrastructure } from '../../src/commands/doctor.js';
 import { observeStorage } from '../../src/infrastructure/storage-observation.js';
+import { nativeHealthCheck } from '../../src/infrastructure/health-recovery.js';
 import { MINIO_IMAGE, MINIO_RECIPE_SHA256 } from '../../src/infrastructure/presets/minio.js';
 import type { ContainerState } from '../../src/infrastructure/types.js';
 
@@ -61,6 +62,27 @@ async function check(row: string, native: unknown = observation, target = contai
   return findings;
 }
 
+it('separates pending failures from Docker health without replaying probes or leaking output', async () => {
+  const end = new Date().toISOString();
+  const current: ContainerState = { name: 'sample', image: 'sample', containerId: id,
+    status: 'running', health: 'healthy', startedAt: new Date(Date.now() - 30000).toISOString(),
+    healthCheck: nativeHealthCheck({ FailingStreak: 3, Log: [{ End: end, ExitCode: -1, Output: 'private' }] }, { Retries: 5 }) };
+  const listContainers = vi.fn(async () => [current]);
+  const findings = new Findings();
+  await checkInfrastructure(findings, { service: vi.fn().mockResolvedValue({ listContainers }) });
+  expect(listContainers).toHaveBeenCalledOnce();
+  expect(execute).not.toHaveBeenCalled();
+  expect(findings.all()).toMatchObject([{ id: 'infra.health-probe', evidence: expect.arrayContaining([
+    'Docker health: healthy', 'Last probe: ' + end + ', exit: -1', 'Consecutive failures: 3, threshold: 5',
+  ]) }]);
+  expect(JSON.stringify([current, findings.all()])).not.toContain('private');
+  current.startedAt = new Date(Date.now() + 1000).toISOString();
+  const changed = new Findings();
+  await checkInfrastructure(changed, { service: vi.fn().mockResolvedValue({ listContainers }) });
+  expect(changed.all()[0]?.evidence).toContain('Last probe: unknown');
+  expect(changed.all()[0]?.evidence).toContain('Consecutive failures: unknown, threshold: unknown');
+});
+
 describe('doctor MinIO write capacity on a local engine', () => {
   it('distinguishes an empty inventory from an unavailable observation', async () => {
     const listContainers = vi.fn().mockResolvedValueOnce([]).mockRejectedValueOnce(Error('private details')).mockResolvedValueOnce(null);
@@ -78,7 +100,8 @@ describe('doctor MinIO write capacity on a local engine', () => {
   it('checks a running container once through the ordinary inventory', async () => {
     probe(observation, firstDir, firstFs);
     const findings = new Findings();
-    await checkInfrastructure(findings, { service: vi.fn().mockResolvedValue({ listContainers: async () => [container] }) });
+    const current = { ...container, healthCheck: { completedAt: new Date().toISOString(), exitCode: 0 } };
+    await checkInfrastructure(findings, { service: vi.fn().mockResolvedValue({ listContainers: async () => [current] }) });
     expect(findings.all().map(item => item.id)).toEqual(['infra.minio-capacity']);
     expect(execute).toHaveBeenCalledTimes(4);
   });

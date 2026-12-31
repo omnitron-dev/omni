@@ -34,7 +34,9 @@ import { formatBytes } from 'src/utils/metric-series';
 import { changeContainerOperation, type ContainerOperation, useScopedStacks, useProjectStore } from 'src/stores/project.store';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { isRpcTimeout } from 'src/utils/rpc-error';
+import { formatDuration } from 'src/utils/formatters';
 import { isLostRpcAcknowledgement } from '@omnitron-dev/omnitron/dto/services';
+import { currentInstanceProbe, nativeProbeIssue } from '../../../src/shared/native-probe';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -44,7 +46,10 @@ import { isLostRpcAcknowledgement } from '@omnitron-dev/omnitron/dto/services';
 // `createdAt` and `ports: string[]`; the service actually returns
 // `containerId`, `startedAt` and `ports` as a name→port map, so half these
 // fields were always undefined at runtime.
-type Container = import('@omnitron-dev/omnitron/dto/services').ManagedContainer;
+type Container = import('@omnitron-dev/omnitron/dto/services').ManagedContainer & {
+  probeIssue: string | null;
+  observedAt: number;
+};
 
 /**
  * "80/tcp→9800, 443/tcp→9443" — or '--' when the container publishes nothing.
@@ -91,7 +96,7 @@ function inFilter(container: Container, filter: Filter): boolean {
     case 'Stopped': return container.status === 'exited' || container.status === 'dead';
     case 'Not ready':
       return container.status !== 'running' || container.networkAttached === false ||
-        container.health === 'unhealthy' || container.health === 'starting' || Boolean(container.error) ||
+        Boolean(container.probeIssue) || Boolean(container.error) ||
         (container.provisioning !== undefined && container.provisioning !== 'ready');
     default: return true;
   }
@@ -178,15 +183,41 @@ function ContainerLogs({ container, blocked, onClose }: {
   );
 }
 
-function ContainerCondition({ container }: { container: Container }) {
-  const { status, health, provisioning } = container;
+function ContainerCondition({ container, stale }: { container: Container; stale: boolean }) {
+  const { status, health, provisioning, probeIssue } = container;
+  const probe = stale ? undefined : container.healthCheck;
+  const uncertain = health === 'healthy' && (stale || !!probeIssue);
+  const passed = probe?.exitCode === 0;
+  const ended = probe ? Date.parse(probe.completedAt) : NaN;
+  const age = container.observedAt - ended;
   return (
     <Stack spacing={0.5} sx={{ minWidth: 0, overflowWrap: 'anywhere', whiteSpace: 'normal' }}>
       <Stack direction="row" sx={{ gap: 0.75, flexWrap: 'wrap', alignItems: 'center' }}>
         <Chip label={status} size="small" color={STATUS_COLORS[status] ?? 'default'} sx={{ textTransform: 'capitalize' }} />
+        <Typography variant="caption" color="text.secondary">Engine</Typography>
         <Chip label={!health || health === 'none' ? 'Not reported' : health} size="small" variant="outlined"
-          color={HEALTH_COLORS[health ?? 'none']} sx={{ textTransform: 'capitalize' }} />
+          color={uncertain ? 'warning' : HEALTH_COLORS[health ?? 'none']} sx={{ textTransform: 'capitalize' }} />
       </Stack>
+      {probe ? (
+        <>
+          <Typography variant="caption" color={!passed ? 'error.main' : uncertain ? 'warning.main' : 'text.secondary'}>
+            Last probe {passed ? 'passed' : 'failed'} · exit {probe.exitCode}{probeIssue === 'latest native probe is not fresh' && ' · not fresh'}
+          </Typography>
+          <Typography variant="caption" color="text.secondary">
+            Ended <time dateTime={probe.completedAt}>{probe.completedAt}</time>
+          </Typography>
+          {(!passed || health !== 'healthy' || uncertain) && (
+            <>
+              <Typography variant="caption" color="text.secondary">
+                Age at read {age >= 0 ? formatDuration(age) : 'unknown'} · Duration {probe.startedAt ? `${ended - Date.parse(probe.startedAt)} ms` : 'unknown'}
+              </Typography>
+              <Typography variant="caption">Consecutive failures {probe.failingStreak ?? 'unknown'} · Threshold {probe.retries ?? 'unknown'}</Typography>
+            </>
+          )}
+        </>
+      ) : status === 'running' && (
+        <Typography variant="caption" color={uncertain ? 'warning.main' : 'text.secondary'}>Last probe unknown</Typography>
+      )}
       <Stack direction="row" sx={{ gap: 0.75, flexWrap: 'wrap', alignItems: 'center' }}>
         <Typography variant="caption" color="text.secondary">Setup</Typography>
         <Typography variant="caption" color={provisioning === 'failed' ? 'error.main' : 'text.primary'}>
@@ -218,9 +249,6 @@ function ContainerIdentity({ container, scope, pending }: {
           <Typography variant="caption">ID · <code>{container.containerId || 'Not reported'}</code></Typography>
           <Typography variant="caption">Ports · <code>{formatPorts(container.ports)}</code></Typography>
           {container.startedAt && <Typography variant="caption">Started · <time dateTime={container.startedAt}>{container.startedAt}</time></Typography>}
-          {container.healthCheck && (
-            <Typography variant="caption">Last check · {container.healthCheck.completedAt} · exit {container.healthCheck.exitCode}</Typography>
-          )}
           {container.exit && (
             <Typography variant="caption">Exit · {container.exit.code} at {container.exit.finishedAt}
               {container.exit.oomKilled && ' · Out of memory'}{container.exit.engineError && ' · Engine error'}
@@ -284,7 +312,13 @@ function ContainerInventory() {
       }
       const ids = result.map(item => item.containerId).filter(Boolean);
       if (new Set(ids).size !== ids.length) throw Error('The controller returned duplicate container IDs');
-      return { items: result, operations, activity };
+      // Bind diagnostics to this inventory only. A previous run can still
+      // appear in the engine's health log after a restart of the same ID.
+      const now = Date.now();
+      const items = result.map(item => ({
+        ...item, observedAt: now, healthCheck: currentInstanceProbe(item), probeIssue: nativeProbeIssue(item, false, now),
+      }));
+      return { items, operations, activity };
     },
     {
       intervalMs: 10_000,
@@ -455,13 +489,13 @@ function ContainerInventory() {
     ? [{ key: 'summary', header: 'Container', render: item => (
       <Stack spacing={1} sx={{ py: 0.75, minWidth: 0, whiteSpace: 'normal' }}>
         {identity(item)}
-        <ContainerCondition container={item} />
+        <ContainerCondition container={item} stale={stale} />
         {actions(item)}
       </Stack>
     ) }]
     : [
       { key: 'name', header: 'Container', render: identity },
-      { key: 'status', header: 'Condition', render: item => <ContainerCondition container={item} /> },
+      { key: 'status', header: 'Condition', render: item => <ContainerCondition container={item} stale={stale} /> },
       { key: 'actions', header: 'Actions', align: 'right', render: actions },
     ];
 

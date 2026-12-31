@@ -5,6 +5,7 @@ import type { InfrastructureHandoffState } from '../infrastructure/infrastructur
 import type { ContainerState, ResolvedContainer } from '../infrastructure/types.js';
 import { isDeepStrictEqual } from 'node:util';
 import { gatewayRedisDb } from '../infrastructure/gateway-redis-db.js';
+import { nativeProbeIssue } from '../shared/native-probe.js';
 
 const MAX_INPUT_BYTES = 16 * 1024 * 1024;
 
@@ -62,7 +63,7 @@ export interface ColdInfrastructurePreview {
   controlPlaneDatabase?: Awaited<ReturnType<typeof import('./control-plane-database.js').inspectControlPlaneDatabase>>;
   containers: Array<{ name: string; action: 'retain' | 'create' | 'start' | 'replace' | 'update-limits' | 'unknown';
     id?: string; changed?: string[]; reason?: string;
-    issue?: 'inspection-unavailable' | 'ownership-unverified' | 'unhealthy' | 'peer-unverified' | 'peer-unhealthy' }>;
+    issue?: 'inspection-unavailable' | 'ownership-unverified' | 'unhealthy' | 'peer-unverified' | 'peer-unhealthy' | 'probe-unverified' }>;
 }
 
 /** Only canonical receiver directories can restore a binding. The container
@@ -147,7 +148,7 @@ async function checkoutProof(snapshot: InfrastructureHandoffState, gateway: Reso
       throw Error('Incomplete native observations');
     for (const member of approved.containers) {
       const actual = observations.get(member.name), live = state.services[member.name], saved = snapshot.state.services[member.name];
-      if (!actual || !live || !saved || !isCheckoutGatewayStartedAt(live.startedAt) ||
+      if (!actual || !live || !saved || !isCheckoutGatewayStartedAt(live.startedAt) || nativeProbeIssue(live) ||
           [actual, live, saved].some(c => c.containerId !== member.id || c.status !== 'running' ||
             c.startedAt !== live.startedAt || c.health !== live.health || c.specHash !== live.specHash) ||
           !isDeepStrictEqual(actual.resources, live.resources) || actual.networkAttached !== live.networkAttached ||
@@ -183,6 +184,7 @@ export async function previewColdInfrastructure(input: Buffer): Promise<ColdInfr
       const next = resolve(Object.fromEntries(Object.keys(snapshot.normalizedServices)
         .filter(key => fresh[key]).map(key => [key, fresh[key]!])));
       const observed = new Map<string, ContainerState>();
+      const firstMember = containers.length;
       let checkout: { entry: ColdInfrastructurePreview['containers'][number];
         verify: (observations: ReadonlyMap<string, ContainerState>) => Promise<void> } | undefined;
       for (const prior of retained) {
@@ -218,7 +220,7 @@ export async function previewColdInfrastructure(input: Buffer): Promise<ColdInfr
             }
           }
           if (actual.status === 'running' && hasLegacyContainerSpec(desired, actual) && !containerSpecHashMatches(desired, actual)) {
-            const plan = await planLegacyContainer(desired, id);
+            const plan = await planLegacyContainer(desired, id, undefined, actual);
             containers.push({ ...metadata, id, action: plan.args.length ? 'update-limits' : 'retain' });
             continue;
           }
@@ -253,9 +255,22 @@ export async function previewColdInfrastructure(input: Buffer): Promise<ColdInfr
             entry.issue = 'peer-unhealthy';
         }
       }
+      // All paths to retain, including checkout and legacy adoption, use this one full-ID inspection.
+      for (const entry of containers.slice(firstMember)) {
+        if (entry.action !== 'retain') continue;
+        const actual = observed.get(entry.name);
+        const issue = actual && entry.id === actual.containerId
+          ? nativeProbeIssue(actual, retained.some(c => c.name === entry.name && !!c.healthCheck))
+          : 'native identity is unknown';
+        if (issue) {
+          entry.action = 'unknown';
+          entry.issue = actual?.health === 'unhealthy' ? 'unhealthy' : 'probe-unverified';
+          entry.reason = issue;
+        }
+      }
     });
   }
-  const controlPlaneDatabase = managedDatabase ? await (await import('./control-plane-database.js')).inspectControlPlaneDatabase() : undefined;
+  const controlPlaneDatabase = managedDatabase ? await (await import('./control-plane-database.js')).inspectControlPlaneDatabase(undefined, 'admit') : undefined;
   return { protocol: 1, digest: backendInfrastructureDigest(input), containers, ...(controlPlaneDatabase && { controlPlaneDatabase }) };
 }
 

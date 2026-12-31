@@ -2,9 +2,10 @@ import { isDeepStrictEqual } from 'node:util';
 import { createOmnitronPool } from '../database/connection.js';
 import { DEFAULT_PORT_BIND_HOST, type ResolvedContainer } from '../infrastructure/types.js';
 import { resolveOmnitronPg } from '../infrastructure/service-resolver.js';
-import { getContainerState, planContainerAction, changeNetworkAttachment, execInContainer, restartContainer, waitForHealthy } from '../infrastructure/container-runtime.js';
+import { containerObservation, getContainerState, planContainerAction, changeNetworkAttachment, execInContainer, restartContainer, waitForHealthy } from '../infrastructure/container-runtime.js';
 import { existingContainerMismatch, existingContainerProbes, localBridgeId } from '../infrastructure/existing-containers.js';
 import { ownedContainerId } from '../infrastructure/owned-container.js';
+import { nativeProbeIssue } from '../shared/native-probe.js';
 
 interface NetworkMove {
   id: string;
@@ -52,7 +53,7 @@ function isPortUnreachable(error: unknown): boolean {
 }
 
 /** Inspect the host endpoint as well as Docker. A healthy container can have an unreachable published port. */
-export async function inspectControlPlaneDatabase(desired: ResolvedContainer = resolveOmnitronPg()): Promise<DatabasePlan> {
+export async function inspectControlPlaneDatabase(desired: ResolvedContainer = resolveOmnitronPg(), mode: 'startup' | 'admit' = 'startup'): Promise<DatabasePlan> {
   const actual = await getContainerState(desired.name, { orThrow: true, fullId: true });
   if (!actual) return { action: 'create' };
   const id = ownedContainerId(desired, actual);
@@ -65,6 +66,12 @@ export async function inspectControlPlaneDatabase(desired: ResolvedContainer = r
   const image = await existingContainerProbes.image(desired.image);
   const mismatch = existingContainerMismatch(desired, native, image);
   const hold = (reason: string) => ({ action: 'hold' as const, id, reason });
+  if (mode === 'admit') {
+    const current = containerObservation(native, desired.name, true);
+    if (current.startedAt !== actual.startedAt) return hold('Database start generation changed during inspection');
+    const issue = nativeProbeIssue(current, true);
+    if (issue) return hold(issue);
+  }
   let network: Omit<NetworkMove, 'systemId'> | undefined;
   if (mismatch) {
     if (mismatch !== 'network attachment differs') return hold(mismatch);

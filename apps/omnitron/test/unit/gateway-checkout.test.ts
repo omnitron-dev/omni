@@ -40,6 +40,8 @@ afterEach(() => {
 // Exercise the registered project, real Git commits, private journal, monitor,
 // native comparisons and start policy. Docker and the execution owner are simulated.
 async function fixture() {
+  const completed = '2026-11-14T00:00:00Z';
+  vi.spyOn(Date, 'now').mockReturnValue(Date.parse(completed));
   const home = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'checkout-reload-')));
   cleanup.push(() => fs.rmSync(home, { recursive: true, force: true }));
   setEnvOverride({ HOME: home });
@@ -81,7 +83,8 @@ async function fixture() {
   const image = { Id: 'sha256:' + 'e'.repeat(64), Config: {} };
   const native = {
     Id: id, Name: '/' + name, Image: image.Id,
-    State: { Status: 'running', Running: true, StartedAt: '2026-11-01T00:00:00Z', Health: { Status: 'healthy' } },
+    State: { Status: 'running', Running: true, StartedAt: '2026-11-01T00:00:00Z',
+      Health: { Status: 'healthy', Log: [{ End: completed, ExitCode: 0 }] } },
     Config: { Image: original.image, Env: [], Labels: { ...original.labels, 'omnitron.spec-hash': containerSpecHash(original) } },
     HostConfig: { NetworkMode: original.network, RestartPolicy: { Name: 'unless-stopped', MaximumRetryCount: 0 },
       ShmSize: 65536, CpuQuota: 0, CpuPeriod: 0, Memory: 0, MemoryReservation: 0, NanoCpus: 0 },
@@ -509,6 +512,38 @@ it('requires explicit review in each direction, preserves the label and does not
   expect(reloadMountedGateway).toHaveBeenCalledTimes(2);
 });
 
+it('blocks a healthy aggregate with a failed last probe at preview and immediately before dispatch', async () => {
+  const f = await fixture();
+  const probe = f.db.State.Health.Log[0]!;
+  probe.ExitCode = -1;
+  await expect(f.rpc.reloadCheckoutGateway(f.forward)).rejects.toThrow(/inventory or health/);
+  expect(reloadMountedGateway).not.toHaveBeenCalled();
+  probe.ExitCode = 0;
+  const preview = await f.rpc.reloadCheckoutGateway(f.forward);
+  f.state.beforeVerify = () => { probe.ExitCode = -1; };
+  await expect(f.rpc.reloadCheckoutGateway({ ...f.forward, review: preview.digest })).rejects.toThrow(/inventory or health/);
+  expect(f.state.worker).toBe(10);
+  expect(fs.existsSync(f.journal)).toBe(false);
+  expect(f.policy()).toBe(f.saved.digest);
+});
+
+it('requires a successful peer probe before adopting an already confirmed reload without repeating it', async () => {
+  const f = await fixture();
+  const probe = f.db.State.Health.Log[0]!;
+  const preview = await f.rpc.reloadCheckoutGateway(f.forward);
+  f.state.afterSignal = () => { probe.ExitCode = -1; };
+  await expect(f.rpc.reloadCheckoutGateway({ ...f.forward, review: preview.digest })).rejects.toThrow(/changed during revalidation/);
+  expect(f.policy()).toBe(f.saved.digest);
+  expect(f.owner.gatewayBaseline(scope).digest).toBe(f.saved.targets[0].infrastructure.digest);
+  await expect(f.rpc.reloadCheckoutGateway(f.forward)).rejects.toThrow(/inventory or health/);
+  probe.ExitCode = 0;
+  const adoption = await f.rpc.reloadCheckoutGateway(f.forward);
+  expect(adoption.operation).toBe('adopt');
+  await f.rpc.reloadCheckoutGateway({ ...f.forward, review: adoption.digest });
+  expect(f.policy()).toBe((await f.start()).digest);
+  expect(reloadMountedGateway).toHaveBeenCalledOnce();
+});
+
 it('never repeats an uncertain dispatch or accepts the mounted bytes as confirmation', async () => {
   const f = await fixture();
   const { digest } = await f.rpc.reloadCheckoutGateway(f.forward);
@@ -597,6 +632,17 @@ async function restartedCheckout() {
   const recover = (verify = async () => {}, digest?: string) => recoverCheckoutGateway(scope, desired, baseline, verify, digest);
   return { ...f, prior, baseline, desired, preview, recover };
 }
+
+it('requires fresh checkout restart evidence on explicit review without changing automatic recovery', async () => {
+  const f = await restartedCheckout();
+  const preview = await f.preview();
+  const probe = f.db.State.Health.Log[0]!;
+  await expect(f.recover(async () => { probe.ExitCode = -1; }, preview!.digest)).rejects.toThrow(/inventory or health/);
+  await expect(f.preview()).rejects.toThrow(/inventory or health/);
+  expect(JSON.parse(fs.readFileSync(f.journal, 'utf8'))).toEqual(f.prior);
+  expect(await f.recover()).toBe(true);
+  expect(reloadMountedGateway).toHaveBeenCalledOnce();
+});
 
 it('renews only the same checkout after Docker restart and resumes a lost monitor update without another HUP', async () => {
   const f = await restartedCheckout();
@@ -880,6 +926,21 @@ it('requires a complete accessible mounted tree before a handoff', async () => {
   fs.renameSync(join(lua, 'rule.lua'), join(lua, '..', 'previous'));
   fs.symlinkSync('../previous', join(lua, 'rule.lua'));
   await expect(InfrastructureService.validateHandoff(record)).rejects.toThrow(/Preserved infrastructure/);
+  expect(reloadMountedGateway).not.toHaveBeenCalled();
+});
+
+it('declines an ordinary renewal if the last probe regresses after review and before commit', async () => {
+  const f = await fixture();
+  f.commit('A');
+  f.native.State.StartedAt = newStart;
+  const preview = await f.rpc.revalidateStack(scope);
+  vi.mocked(existingContainerProbes.inspect).mockResolvedValueOnce([f.native, f.db]).mockImplementationOnce(async () => {
+    f.db.State.Health.Log[0]!.ExitCode = -1;
+    return [f.native, f.db];
+  });
+  await expect(f.rpc.revalidateStack({ ...scope, review: preview.digest })).rejects.toThrow(/changed during revalidation/);
+  expect(f.policy()).toBe(f.saved.digest);
+  expect(f.owner.reviewRevalidation(scope).digest).toBe(preview.previous);
   expect(reloadMountedGateway).not.toHaveBeenCalled();
 });
 

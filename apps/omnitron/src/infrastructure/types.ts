@@ -272,7 +272,17 @@ export interface ContainerState {
   portBindings?: Record<string, Array<{ address: string; port: number }>>;
   health?: 'healthy' | 'unhealthy' | 'starting' | 'none' | undefined;
   /** Last completed native check. Re-reading cached health is not a new failure. */
-  healthCheck?: { completedAt: string; exitCode: number } | undefined;
+  healthCheck?: {
+    completedAt: string;
+    exitCode: number;
+    startedAt?: string;
+    failingStreak?: number;
+    retries?: number;
+    /** Longer native schedules may legitimately exceed the default freshness window. */
+    maxAgeMs?: number;
+  } | undefined;
+  /** Also set when an image declares a probe that has not produced any state yet. */
+  healthCheckDeclared?: boolean;
   startedAt?: string | undefined;
   /** Native exit evidence for matching a stopped Console to a completed rollback. */
   exit?: { finishedAt: string; code: number; oomKilled: boolean; engineError: boolean };

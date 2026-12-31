@@ -37,6 +37,73 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
+it('exposes failed probes under a healthy engine without another inventory or raw diagnostics', async () => {
+  const now = Date.now();
+  const completedAt = new Date(now - 1_000).toISOString();
+  const current = { ...running, startedAt: new Date(now - 30_000).toISOString(), health: 'healthy' };
+  api.listContainers.mockResolvedValue([
+    { ...current, healthCheck: {
+      startedAt: new Date(now - 11_000).toISOString(), completedAt, exitCode: -1,
+      failingStreak: 2, retries: 5, output: 'private-output', command: 'private-command',
+    } },
+    { ...current, containerId: 'b'.repeat(64), name: 'other', healthCheck: { completedAt, exitCode: 0 } },
+  ]);
+  page();
+  const row = within((await screen.findByText('server')).closest('tr')!);
+  expect(row.getByText('Engine')).toBeTruthy();
+  expect(row.getByText('healthy')).toBeTruthy();
+  expect(row.getByText('Last probe failed · exit -1')).toBeTruthy();
+  expect(row.getByText(completedAt).getAttribute('datetime')).toBe(completedAt);
+  expect(row.getByText(/Age at read .* · Duration 10000 ms/)).toBeTruthy();
+  expect(row.getByText('Consecutive failures 2 · Threshold 5')).toBeTruthy();
+  expect(screen.queryByText(/private-|timeout/i)).toBeNull();
+  expect(screen.getByText('Last probe passed · exit 0')).toBeTruthy();
+  fireEvent.click(button('Not ready 1'));
+  expect(screen.queryByText('other')).toBeNull();
+  expect(screen.getByText('server')).toBeTruthy();
+  expect(api.listContainers).toHaveBeenCalledTimes(1);
+});
+
+it('discards previous probes on lost inventory, restart, unknown identity and replacement', async () => {
+  const second = new Date(Date.now() - 2_000).toISOString().slice(0, 19);
+  const completedAt = second + '.000000002Z';
+  const current = { ...running, health: 'healthy', startedAt: second + '.000000001Z', healthCheck: { completedAt, exitCode: 1 } };
+  api.listContainers.mockResolvedValue([current]);
+  page();
+  await screen.findByText('Consecutive failures unknown · Threshold unknown');
+  const expectUnknown = async () => {
+    await act(async () => refresh());
+    expect(screen.getByText('Last probe unknown')).toBeTruthy();
+    expect(screen.queryByText(completedAt)).toBeNull();
+    expect(screen.queryByText(/Last probe failed/)).toBeNull();
+  };
+  api.listContainers.mockRejectedValueOnce(Error('Cannot refresh'));
+  await expectUnknown();
+  for (const next of [
+    { ...current, startedAt: second + '.000000003Z' },
+    { ...current, containerId: undefined },
+    { ...current, containerId: 'b'.repeat(64), healthCheck: undefined },
+  ]) {
+    api.listContainers.mockResolvedValueOnce([next]);
+    await expectUnknown();
+  }
+});
+
+it('uses the reported freshness window for a previous successful probe', async () => {
+  const old = new Date(Date.now() - 180_000).toISOString();
+  const current = { ...running, health: 'healthy', startedAt: new Date(Date.now() - 300_000).toISOString() };
+  const healthCheck = { completedAt: old, exitCode: 0 };
+  api.listContainers.mockResolvedValue([{ ...current, healthCheck }]);
+  page();
+  await screen.findByText('Last probe passed · exit 0 · not fresh');
+  expect(button('Not ready 1')).toBeTruthy();
+  api.listContainers.mockResolvedValueOnce([{ ...current, healthCheck: { ...healthCheck, maxAgeMs: 240_000 } }]);
+  await act(async () => refresh());
+  expect(screen.getByText('Last probe passed · exit 0')).toBeTruthy();
+  expect(screen.getByText(old).getAttribute('datetime')).toBe(old);
+  expect(button('Not ready 0')).toBeTruthy();
+});
+
 it('keeps a lost stop bound to the native ID across navigation and access polling', async () => {
   api.stopContainer.mockRejectedValueOnce(lost);
   const view = page();

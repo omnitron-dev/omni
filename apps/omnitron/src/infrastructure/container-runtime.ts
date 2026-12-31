@@ -11,9 +11,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { MINIO_IMAGE, MINIO_RECIPE_SHA256 } from './presets/minio.js';
+import type { ContainerVolumeReading } from '../shared/dto/storage.js';
 import { LONG_REQUEST_TIMEOUT } from '../shared/dto/services.js';
 import { CONFIG_ROOT_PREFIX } from './shipped-config.js';
-import { nativeHealthCheck } from './health-recovery.js';
+import { nativeHealthCheck, type NativeProbeSchedule } from './health-recovery.js';
 import { stopGrace } from './container-lifecycle.js';
 import { mountSourceMatches, ownedContainerId } from './owned-container.js';
 import { HostIngressService } from './host-ingress.service.js';
@@ -396,7 +397,7 @@ export async function listManagedContainers(options: { orThrow?: boolean; checkN
         specHash: info.Config?.Labels?.[SPEC_HASH_LABEL],
         labels: info.Config?.Labels,
         health: mapInspectHealth(info.State?.Health?.Status, info.State?.Status),
-        healthCheck: nativeHealthCheck(info.State?.Health),
+        ...observedProbe(info),
         startedAt: info.State?.StartedAt,
         ...(consoleEvidence && info.Mounts && { mounts: nativeMounts(info.Mounts) }),
         ...(consoleEvidence && info.State?.Status === 'exited' && {
@@ -535,12 +536,22 @@ const creationInspectFormat = (mounts: boolean) => `[{
 interface NativeContainerObservation {
   Id?: string;
   Name?: string;
-  Config?: { Image?: string; Labels?: Record<string, string>; StopTimeout?: number | null };
+  Config?: { Image?: string; Labels?: Record<string, string>; StopTimeout?: number | null; Healthcheck?: NativeProbeSchedule };
   State?: { Status?: string; StartedAt?: string; ExitCode?: number; Error?: string; OOMKilled?: boolean;
     Health?: { Status?: string; Log?: unknown[] } };
   HostConfig?: Record<string, unknown> & { PortBindings?: NativePortBindings };
   NetworkSettings?: { Networks?: Record<string, unknown>; Ports?: NativePortBindings };
   Mounts?: Array<{ Source: string; Destination: string; Type?: string; Name?: string; RW?: boolean }>;
+}
+
+// An image can supply its own check even when the local service definition omits it.
+function observedProbe(info: NativeContainerObservation) {
+  const schedule = info.Config?.Healthcheck;
+  const test = schedule?.Test;
+  return {
+    healthCheck: nativeHealthCheck(info.State?.Health, schedule),
+    ...(Array.isArray(test) && test.length > 0 && test[0] !== 'NONE' && { healthCheckDeclared: true }),
+  };
 }
 
 function nativeMounts(mounts: NonNullable<NativeContainerObservation['Mounts']>) {
@@ -567,7 +578,7 @@ export function containerObservation(info: NativeContainerObservation, name: str
     status: mapInspectStatus(info.State?.Status),
     containerId: fullId ? info.Id : info.Id?.slice(0, 12),
     health: mapInspectHealth(info.State?.Health?.Status, info.State?.Status),
-    healthCheck: nativeHealthCheck(info.State?.Health),
+    ...observedProbe(info),
     startedAt: info.State?.StartedAt,
     ports: publishedPorts(info),
     ...(fullId && bindings && { portBindings: Object.fromEntries(Object.entries(bindings).map(([key, values]) =>
@@ -620,17 +631,6 @@ export async function reviewedContainerState(ref: string, timeout?: number) {
   const raw = await inspectDockerContainer(ref, true, byId ? ref : undefined, timeout);
   if (raw && !byId && raw.Name !== '/' + ref) throw Error('Docker did not confirm the reviewed container name');
   return raw ? containerObservation(raw, ref, true) : null;
-}
-
-export interface ContainerVolumeReading {
-  engine: string;
-  device: string;
-  filesystemId: string;
-  availableBytes: number;
-  totalBytes: number;
-  observedAt: string;
-  role: 'minio-data' | 'postgres-data' | 'postgres-wal';
-  mount: string;
 }
 
 const pgData = '/var/lib/postgresql/data';

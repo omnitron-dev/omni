@@ -71,6 +71,8 @@ it('replays the receiver bindings for shipped services and the gateway before co
     const inspect = (name: string) => {
       const spec = snapshot.containers.find(c => c.name === name)!;
       return { name, status: 'running', image: spec.image, labels: { ...spec.labels, 'omnitron.spec-hash-schema': '2' },
+        health: 'healthy', startedAt: new Date(Date.now() - 6000).toISOString(),
+        healthCheck: { completedAt: new Date().toISOString(), exitCode: 0 },
         containerId: (snapshot.containers.indexOf(spec) + 1).toString().repeat(64), specHash: containerSpecHash(spec),
         mounts: spec.volumes.map(v => ({ type: 'bind', source: v.source, target: v.target, readOnly: v.readonly })),
         resources: { ...containerResources(spec), cpuQuota: 0, cpuPeriod: 0 } };
@@ -174,6 +176,25 @@ it('reports native health only after ownership has been verified and never forwa
   } finally {
     plan.mockRestore();
   }
+});
+
+it('requires a current native success even for a cold noop without checkout or legacy adoption', async () => {
+  const { snapshot, observed } = fixture('postgres');
+  observed.specHash = containerSpecHash(snapshot.containers[0]!);
+  observed.startedAt = new Date(Date.now() - 6000).toISOString();
+  observed.health = 'healthy';
+  runtime.inspect.mockResolvedValue(observed);
+  const input = Buffer.from(JSON.stringify({ protocol: 1, infrastructure: [snapshot] }));
+  const preview = async () => (await previewColdInfrastructure(input)).containers;
+  expect(await preview()).toMatchObject([{ action: 'unknown', issue: 'probe-unverified' }]);
+  observed.healthCheck = { completedAt: new Date().toISOString(), exitCode: -1 };
+  expect(await preview()).toMatchObject([{ action: 'unknown', issue: 'probe-unverified' }]);
+  observed.healthCheck = { completedAt: new Date().toISOString(), exitCode: 0 };
+  expect(await preview()).toMatchObject([{ action: 'retain', id: observed.containerId }]);
+  expect(runtime.inspect).toHaveBeenCalledTimes(3);
+  expect(runtime.start).not.toHaveBeenCalled();
+  expect(runtime.create).not.toHaveBeenCalled();
+  expect(runtime.remove).not.toHaveBeenCalled();
 });
 
 it('separates exact snapshot evidence from stable intent while health observations advance', async () => {

@@ -50,16 +50,18 @@ function readings(snapshot: StorageSnapshot, scopeLabel: ScopeLabel) {
     });
     // Hidden quotas cannot supply a number or an identity to this view.
     const margin = storageMargin(uses, group.uses.some(item => item.role === 'minio-data'));
-    return margin ? [{ uses, margin, varies: group.capacityVaries === true }] : [];
+    return margin ? [{ uses, margin, varies: uses.some(use => use.totalBytes !== margin.reading.totalBytes) }] : [];
   });
   return { measured, expires, partial, host, volumes };
 }
 
 type Readings = ReturnType<typeof readings>;
 
-function Capacities({ rows }: { rows: Readings['host'] }) {
+type Margin = Readings['volumes'][number]['margin'];
+
+function Capacities({ rows, margin, fresh }: { rows: Readings['host']; margin: Margin | undefined; fresh: boolean }) {
   return <Box component="dl" sx={{ m: 0, display: 'grid', alignItems: 'baseline', columnGap: 2,
-    gridTemplateColumns: { xs: 'minmax(0, 1fr)', sm: 'minmax(0, 1fr) auto' } }}>
+    overflowWrap: 'anywhere', gridTemplateColumns: { xs: 'minmax(0, 1fr)', sm: 'minmax(0, 1fr) auto' } }}>
     {rows.map(({ label, detail, availableBytes, totalBytes, minio }, index) => (
       <Box key={index} sx={{ display: 'contents' }}>
         <Typography component="dt" variant="body2" sx={{ pt: 0.75 }}>
@@ -69,6 +71,7 @@ function Capacities({ rows }: { rows: Readings['host'] }) {
         <Typography component="dd" variant="body2" sx={{ m: 0, fontVariantNumeric: 'tabular-nums' }}>
           <strong>{formatBytes(availableBytes)} free</strong> of {formatBytes(totalBytes)}
         </Typography>
+        {fresh && margin && margin.reading === rows[index] && <ReserveNotice margin={margin} />}
         {minio?.limit && <Box component="dd" sx={{ gridColumn: '1 / -1', m: 0, mt: 0.5 }}>
           <Alert severity={minio.limit === 'floor' ? 'error' : 'warning'} variant="soft" sx={{ py: 0 }}>
             {minioWarnings[minio.limit]}
@@ -80,19 +83,27 @@ function Capacities({ rows }: { rows: Readings['host'] }) {
   </Box>;
 }
 
-function ReserveNotice({ margin }: { margin: Readings['volumes'][number]['margin'] }) {
+function ReserveNotice({ margin }: { margin: Margin }) {
   const { reading, marginBytes, reserveBytes } = margin;
-  if (marginBytes > 0 || reading.minio?.limit) return null;
-  return <Typography variant="body2" sx={{ mt: 0.5, fontWeight: 600 }}>
-    No room for new background writes. {reading.label} is {marginBytes === 0 ? 'at' : formatBytes(-marginBytes) + ' below'} the {formatBytes(reserveBytes)} reserve.
+  if (reading.minio?.limit) return null;
+  return <Typography component="dd" variant="body2" sx={{ gridColumn: '1 / -1', m: 0, mt: 0.5, px: 1, py: 0.5,
+    borderRadius: 1, bgcolor: 'action.hover', fontVariantNumeric: 'tabular-nums' }}>
+    {marginBytes > 0 ? <>
+      <strong>{formatBytes(marginBytes)} above the {formatBytes(reserveBytes)} reserve</strong>
+      <Typography component="span" variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+        Lowest visible margin{marginBytes >= 1024 && <> · {marginBytes.toLocaleString()} bytes</>}
+      </Typography>
+    </> : <strong>
+      No room for new background writes. {reading.label} is {marginBytes === 0 ? 'at' : formatBytes(-marginBytes) + ' below'} the {formatBytes(reserveBytes)} reserve.
+    </strong>}
   </Typography>;
 }
 
 function Snapshot({ data }: { data: Readings }) {
   const { measured, expires, partial, host, volumes } = data;
-  const hostMargin = storageMargin(host);
   const [now, setNow] = useState(Date.now);
   const expired = now >= expires;
+  const fresh = !expired && now >= measured;
   useEffect(() => {
     if (expired) return;
     const timer = window.setTimeout(() => setNow(expires), expires - Date.now());
@@ -101,24 +112,23 @@ function Snapshot({ data }: { data: Readings }) {
   return <Stack spacing={1.5}>
     <Typography role="status" variant="body2">
       Measured <time dateTime={new Date(measured).toISOString()}>{new Date(measured).toLocaleString()}</time>
-      {' · '}{expired ? 'Snapshot expired' : measured > now ? 'Check controller clock'
+      {' · '}{expired ? 'Snapshot expired. Check again for current margins.' : measured > now ? 'Check controller clock'
         : <>Expires <time dateTime={new Date(expires).toISOString()}>{new Date(expires).toLocaleTimeString()}</time></>}
     </Typography>
     {partial && <Alert severity="warning">Incomplete coverage. Some local storage could not be measured.</Alert>}
     <Typography variant="caption" color="text.secondary">
-      Writes were not tested. Storage can overlap across mounts. Do not add the values.
+      Margins are shown before subtracting pending reservations. This check reserves no space. Writes were not tested.
+      {' '}Mounts can overlap. Do not add the values.
     </Typography>
     {host.length > 0 && <Box>
       <Typography variant="subtitle2">Host · shared across projects</Typography>
-      <Capacities rows={host} />
-      {hostMargin && <ReserveNotice margin={hostMargin} />}
+      <Capacities rows={host} margin={storageMargin(host)} fresh={fresh} />
     </Box>}
     {volumes.map(({ uses, margin, varies }, index) => (
       <Box key={index} sx={{ borderTop: 1, borderColor: 'divider', pt: 1 }}>
         <Typography variant="subtitle2">Filesystem {index + 1}</Typography>
         {varies && <Typography variant="caption" color="text.secondary">Capacity limits differ by mount.</Typography>}
-        <Capacities rows={uses} />
-        <ReserveNotice margin={margin} />
+        <Capacities rows={uses} margin={margin} fresh={fresh} />
       </Box>
     ))}
     {!volumes.length && <Typography variant="body2">No MinIO or PostgreSQL readings in this scope.</Typography>}

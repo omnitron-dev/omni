@@ -46,6 +46,7 @@ import type { VolumeGroup } from '../shared/dto/storage.js';
 import { compareVolumeReport } from './volume-changes.js';
 import { minioHeadroom, storageMargin } from '../shared/runtime-space.js';
 import { createVolumeObserver } from '../infrastructure/storage-observation.js';
+import { currentInstanceProbe, nativeProbeIssue } from '../shared/native-probe.js';
 import type { ContainerState } from '../infrastructure/types.js';
 import { emitJson, isJsonMode } from './output.js';
 import { resolveOmnitronPgConfig } from '../database/connection.js';
@@ -1560,7 +1561,8 @@ export async function checkPublishedPorts(
 
   if (unreachable.length === 0) return;
 
-  const healthy = c.health === 'healthy';
+  const uncertain = c.health === 'healthy' && nativeProbeIssue(c);
+  const healthy = c.health === 'healthy' && !uncertain;
   findings.add({
     id: 'infra.port-unreachable',
     severity: healthy ? 'error' : 'warning',
@@ -1570,7 +1572,7 @@ export async function checkPublishedPorts(
       `published: ${ports.map(([spec, hp]) => `${spec} -> ${hp}`).join(', ')}`,
       `TCP connect to 127.0.0.1:${unreachable.join(', 127.0.0.1:')} refused or timed out`,
     ],
-    remedy: healthy
+    remedy: uncertain ? 'Wait for a successful native probe before attributing the failure to port forwarding.' : healthy
       ? `Its own healthcheck passes inside the container, so the service is running and the publishing is what broke. ` +
         `Recreate it — \`docker rm -f ${c.name}\` then \`omnitron up\`. Restarting is not enough: the forwarding is ` +
         `established when the container is created.`
@@ -1626,13 +1628,25 @@ export async function checkInfrastructure(findings: Findings, client: Pick<Retur
       await checkVolumeCapacity(findings, c, observe);
       if (volumesOnly) continue;
       if (c.status === 'running') {
-        if (c.health === 'unhealthy') {
+        const issue = nativeProbeIssue(c);
+        if (issue && (c.health === 'healthy' || c.health === 'unhealthy' || (c.healthCheckDeclared && c.health === 'none'))) {
+          const id = /^[a-f0-9]{64}$/.test(c.containerId ?? '') ? c.containerId : undefined;
+          const probe = currentInstanceProbe(c);
+          const { failingStreak, retries } = probe ?? {};
+          const unhealthy = c.health === 'unhealthy';
           findings.add({
-            id: 'infra.unhealthy',
+            id: unhealthy ? 'infra.unhealthy' : 'infra.health-probe',
             severity: 'warning',
-            title: `Container "${c.name}" is running but unhealthy`,
-            evidence: [`image: ${c.image}`, `health: ${c.health}`],
-            remedy: `Check its logs — the daemon will recreate it after repeated failures.`,
+            title: unhealthy ? `Container "${c.name}" is running but unhealthy` : `Container "${c.name}" reports ${c.health} but ${issue}`,
+            evidence: [
+              `Docker health: ${c.health}`,
+              `ID: ${id ?? 'unknown'}, started: ${probe ? c.startedAt : 'unknown'}`,
+              probe ? `Last probe: ${probe.completedAt}, exit: ${probe.exitCode}` : 'Last probe: unknown',
+              ...(probe?.startedAt ? [`Probe started: ${probe.startedAt}, duration: ${Date.parse(probe.completedAt) - Date.parse(probe.startedAt)} ms`] : []),
+              ...(probe ? [`Age: ${Date.now() - Date.parse(probe.completedAt)} ms`] : []),
+              `Consecutive failures: ${failingStreak ?? 'unknown'}, threshold: ${retries ?? 'unknown'}`,
+            ],
+            remedy: 'Check service readiness and wait for a fresh successful native probe before admission.',
           });
         }
         // A running container detached from every network still reports

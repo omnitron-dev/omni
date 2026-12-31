@@ -152,7 +152,26 @@ Use **Containers → Check space** on a local scope to request one measurement.
 Compare MinIO, PostgreSQL data and WAL at their own mounts. Check the time and
 coverage before acting. The dialog flags the MinIO reserve, unknown-size PUT
 and 1 GiB part limits using the same calculation as doctor. **Check again**
-requests a new sample. Neither check writes objects or reserves capacity.
+requests a new sample. The lowest visible margin shows how much room remains
+above the reserve before pending writes. A filtered view may omit a stricter
+quota. Expired and future observations hide positive margins. Neither check
+writes objects or reserves capacity.
+
+### Reading a container's latest check
+
+Docker can still report **healthy** after a failing check. In **Containers**,
+use **Not ready** to find discrepancies between the engine verdict and the
+latest completed probe. The full doctor report flags these as
+`infra.health-probe`. The volume-only report reads capacity separately.
+A negative exit code alone cannot identify a timeout. Check the reported
+duration, age, consecutive failures and configured threshold. Commands and
+probe output stay private.
+
+Before preserving a running container with a native check, confirm a successful
+probe for its current ID and start time. The default observation window is
+60 seconds. Longer configured intervals allow one interval plus its timeout.
+A missing, stale or failed result blocks admission. It does not authorize a
+restart. Application readiness is checked separately.
 
 The CLI and daemon require Node.js 22.14+ on 22.x or 23.6+, including the Node-API support needed by SQLite. Configure an ecosystem before starting applications. `omnitron up` starts the daemon and may start configured stacks.
 

@@ -3,7 +3,7 @@ import { promisify } from 'node:util';
 import { isDeepStrictEqual } from 'node:util';
 import { mountSourceMatches, ownedContainerId } from './owned-container.js';
 import { DEFAULT_STARTUP_MS, healthDurationNs as duration, laterContainerStart } from './container-lifecycle.js';
-import { currentInstanceProbe } from './health-recovery.js';
+import { currentInstanceProbe, nativeProbeIssue } from '../shared/native-probe.js';
 import { containerObservation, containerResources, containerSpecHash, inspectStackContainerOwnership, startContainer } from './container-runtime.js';
 import { DEFAULT_PORT_BIND_HOST, type ContainerState, type InfrastructureState, type ResolvedContainer } from './types.js';
 import { stackDefinitionFingerprint } from '../project/node-stack-stop.js';
@@ -197,9 +197,16 @@ function matchesHandoffOrder(desired: readonly ResolvedContainer[], approved: Ex
 }
 
 /** Read the same native evidence for preview and apply, including the complete predicted configuration. */
-export async function planLegacyContainer(desired: ResolvedContainer, id: string, probes = existingContainerProbes) {
+export async function planLegacyContainer(desired: ResolvedContainer, id: string, probes = existingContainerProbes,
+  admission?: ContainerState) {
   const [before] = await probes.inspect([id]);
   if (!before || before['Id'] !== id) throw Error('Historical container identity changed during reconciliation');
+  if (admission) {
+    const fresh = containerObservation(before, desired.name, true);
+    if (admission.containerId !== id || !admission.startedAt || fresh.startedAt !== admission.startedAt ||
+        nativeProbeIssue(fresh, !!desired.healthCheck))
+      throw Error('Historical container generation or native readiness changed during review');
+  }
   const image = await probes.image(desired.image);
   const mismatch = existingContainerMismatch(desired, before, image);
   const beforeFingerprint = nativeFingerprint(before);
@@ -242,7 +249,7 @@ export async function reconcileLegacyContainer(desired: ResolvedContainer, id: s
 /** Public admission report. Native state and mount paths stay on the host. */
 export async function reviewExistingContainers(desired: readonly ResolvedContainer[], probes = existingContainerProbes,
   scope?: { project: string; stack: string }): Promise<ExistingInfrastructureReview> {
-  return (await inspectExistingInfrastructure(desired, probes, scope)).review;
+  return (await inspectExistingInfrastructure(desired, probes, scope, undefined, 'admit')).review;
 }
 
 /** Compare a monitoring observation with the approved receipt, using only its public evidence. */
@@ -390,11 +397,11 @@ export class GatewayReviewRefused extends Error {}
 /** Verify the creation spec. This is independent of the currently loaded
  * module and may only be used as input to a separate checkout review. */
 export async function inspectGatewayCreation(desired: readonly ResolvedContainer[],
-  scope: { project: string; stack: string }, created: string) {
+  scope: { project: string; stack: string }, created: string, mode: 'observe' | 'admit' = 'admit') {
   if (!/^[0-9a-f]{16}$/.test(created) || desired.filter(c => c.labels['omnitron.service'] === 'gateway').length !== 1)
     throw Error('Missing retained gateway declaration');
   const original = desired.map(c => c.labels['omnitron.service'] === 'gateway' ? { ...c, configDigest: created } : c);
-  const { review, state } = await inspectInventory(original, existingContainerProbes, scope, undefined, true);
+  const { review, state } = await inspectInventory(original, existingContainerProbes, scope, undefined, mode, true);
   if (!state.ready || !review.digest)
     throw new GatewayReviewRefused('Gateway creation label, native inventory or health changed');
   const startedAt = new Map(review.containers.map(({ name, id }) => [id, state.services[name]?.startedAt]));
@@ -405,10 +412,10 @@ export async function inspectGatewayCreation(desired: readonly ResolvedContainer
  * the immutable creation labels against the incumbent inventory here. This
  * observation cannot issue a preservation receipt for the new declaration. */
 export async function verifyGatewayCreation(desired: readonly ResolvedContainer[], baseline: ExistingInfrastructureReview,
-  created: string, revalidate = false) {
+  created: string, revalidate = false, mode: 'observe' | 'admit' = 'admit') {
   if (!baseline.scope || !baseline.digest || baseline.digest !== preservationDigest(desired, baseline))
     throw Error('Missing retained gateway declaration');
-  const { review, startedAt } = await inspectGatewayCreation(desired, baseline.scope, created);
+  const { review, startedAt } = await inspectGatewayCreation(desired, baseline.scope, created, mode);
   if (!revalidate && preservationDigest(desired, review) !== baseline.digest)
     throw new GatewayReviewRefused('Gateway creation label, native inventory or health changed');
   // Revalidation uses exactly the same complete inventory and identity tests
@@ -422,13 +429,15 @@ export async function verifyGatewayCreation(desired: readonly ResolvedContainer[
 }
 
 /** Project the receipt and service states from a single complete Docker observation. */
+/** Both preview and commit require a fresh success. Observation and restart recovery keep Docker semantics. */
 export function inspectExistingInfrastructure(desired: readonly ResolvedContainer[], probes = existingContainerProbes,
-  scope?: { project: string; stack: string }, handoff?: ExistingInfrastructureReview) {
-  return inspectInventory(desired, probes, scope, handoff, false);
+  scope?: { project: string; stack: string }, handoff?: ExistingInfrastructureReview, mode: 'observe' | 'admit' = 'observe') {
+  return inspectInventory(desired, probes, scope, handoff, mode);
 }
 
 async function inspectInventory(desired: readonly ResolvedContainer[], probes: ExistingContainerProbes,
-  scope: { project: string; stack: string } | undefined, handoff: ExistingInfrastructureReview | undefined, creationOnly: boolean):
+  scope: { project: string; stack: string } | undefined, handoff: ExistingInfrastructureReview | undefined,
+  mode: 'observe' | 'admit', creationOnly = false):
   Promise<{ review: ExistingInfrastructureReview; state: InfrastructureState; verifiedHandoffOrder?: true;
     verifiedContainers?: Array<{ name: string; id: string }> }> {
   const review: ExistingInfrastructureReview = { protocol: 1, mode: 'preserve', digest: null, checks: [], containers: [] };
@@ -470,7 +479,8 @@ async function inspectInventory(desired: readonly ResolvedContainer[], probes: E
       const native = candidate && inventory.some(item => item.name === declaration.name && item.id === candidate['Id'])
         ? candidate : undefined;
       let mismatch: string | null = 'native container is missing, replaced or ambiguous';
-      if (native) {
+      const observation = native && containerObservation(native, declaration.name, true);
+      if (native && observation) {
         stage = 'image inspection';
         const image = await probes.image(declaration.image);
         // A module-only reload never changes the creation label. Prove the
@@ -484,6 +494,7 @@ async function inspectInventory(desired: readonly ResolvedContainer[], probes: E
         if (!mismatch) {
           stage = 'health verification';
           mismatch = healthMismatch(declaration, native, image);
+          if (!mismatch && mode === 'admit') mismatch = nativeProbeIssue(observation, !!declaration.healthCheck);
           verifiedContainers.push({ name: declaration.name, id: native['Id'] });
         }
       }
@@ -492,18 +503,16 @@ async function inspectInventory(desired: readonly ResolvedContainer[], probes: E
         const service = state.services[declaration.name]!;
         service.error = mismatch;
         const labels = native?.['Config']?.Labels;
-        if (native && labels?.['omnitron.project'] === project && labels?.['omnitron.stack'] === stack) {
-          const observation = containerObservation(native, declaration.name, true);
+        if (observation && labels?.['omnitron.project'] === project && labels?.['omnitron.stack'] === stack) {
           const { status, health, containerId, startedAt } = observation;
           Object.assign(service, { status, health, containerId, startedAt });
           const probe = currentInstanceProbe(observation);
           if (probe) service.healthCheck = probe;
         }
-      } else if (native) {
-        const service = containerObservation(native, declaration.name, true);
-        service.healthCheck = currentInstanceProbe(service);
+      } else if (native && observation) {
+        observation.healthCheck = currentInstanceProbe(observation);
         review.containers.push({ name: declaration.name, id: native['Id'], fingerprint: nativeFingerprint(native) });
-        state.services[declaration.name] = service;
+        state.services[declaration.name] = observation;
       }
       review.checks.push({ code: mismatch ? 'infrastructure.preservation-blocked' : 'infrastructure.preserved', resource: declaration.name,
         state: mismatch?.includes('cannot be proved') ? 'unknown' : mismatch ? 'blocked' : 'pass', message: mismatch ? `Cannot preserve: ${mismatch}.` : 'Existing native identity and specification verified; no infrastructure changes permitted.' });

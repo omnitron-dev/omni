@@ -6,6 +6,7 @@ vi.mock('../../src/infrastructure/container-runtime.js', async original => ({
 import { InfrastructureService } from '../../src/infrastructure/infrastructure.service.js';
 import { resolveInfrastructureDefinition } from '../../src/infrastructure/infrastructure-definition.js';
 import { containerSpecHash } from '../../src/infrastructure/container-runtime.js';
+import { currentInstanceProbe, nativeProbeIssue } from '../../src/shared/native-probe.js';
 import { nativeHealthCheck, observeUnhealthy } from '../../src/infrastructure/health-recovery.js';
 import * as existing from '../../src/infrastructure/existing-containers.js';
 import type { ContainerState, ResolvedContainer } from '../../src/infrastructure/types.js';
@@ -265,4 +266,49 @@ it('extracts only the final completed Docker probe without leaking its command o
   expect(nativeHealthCheck({ Log: [{ End: end, ExitCode: -1, Output: 'private response' }] })).toEqual({ completedAt: end, exitCode: -1 });
   for (const value of [undefined, {}, { Log: [] }, { Log: [null] }, { Log: [{ End: end, ExitCode: 0 }, { End: 'invalid', ExitCode: 1 }] }])
     expect(nativeHealthCheck(value)).toBeUndefined();
+});
+
+describe('native admission evidence', () => {
+  it('ties both boundaries to this incarnation and strips the check output', () => {
+    const { actual } = fixture();
+    actual.health = 'healthy';
+    actual.startedAt = '2026-01-01T23:59:58.000000001Z';
+    const completedAt = new Date().toISOString();
+    const startedAt = '2026-01-01T23:59:58.000000002Z';
+    const entry = { Start: startedAt, End: completedAt, ExitCode: -1, Output: 'private' };
+    actual.healthCheck = nativeHealthCheck({ Log: [entry], FailingStreak: 3 }, { Retries: 5 });
+    expect(currentInstanceProbe(actual)).toEqual({ startedAt, completedAt, exitCode: -1, failingStreak: 3, retries: 5 });
+    expect(nativeProbeIssue(actual)).toBe('latest native probe failed');
+    actual.healthCheck = nativeHealthCheck({ Log: [{ ...entry, Start: '2026-01-01T23:59:58.000000000Z', ExitCode: 0 }] });
+    expect(currentInstanceProbe(actual)).toBeUndefined();
+    expect(nativeProbeIssue(actual)).toBe('latest native probe is unknown');
+    actual.healthCheck = nativeHealthCheck({ Log: [{ ...entry, ExitCode: 0 }] });
+    expect(nativeProbeIssue(actual)).toBeNull();
+    expect(currentInstanceProbe({ ...actual, containerId: 'a'.repeat(12) })).toBeUndefined();
+    expect(nativeProbeIssue({ ...actual, healthCheck: { completedAt, exitCode: 0, failingStreak: 2 } })).toBeTruthy();
+  });
+
+  it('accounts for slow probes only at admission, never as authorization to restart', () => {
+    const { actual } = fixture();
+    const end = new Date(Date.now() - 70_000).toISOString();
+    const schedule = { Interval: 60e9, Timeout: 30e9 };
+    actual.healthCheck = nativeHealthCheck({ Log: [{ End: end, ExitCode: 1 }] }, schedule);
+    expect(observeUnhealthy(undefined, actual, Date.now()).evidence).toBeUndefined();
+    actual.health = 'healthy';
+    actual.healthCheck = nativeHealthCheck({ Log: [{ End: end, ExitCode: 0 }] }, schedule);
+    expect(nativeProbeIssue(actual)).toBeNull();
+    expect(nativeProbeIssue(actual, false, Date.now() + 20_001)).toBe('latest native probe is not fresh');
+    expect(nativeProbeIssue(actual, false, Date.now() - 70_001)).toBe('latest native probe is not fresh');
+    actual.healthCheck = nativeHealthCheck({ Log: [{ End: end, ExitCode: 0 }] });
+    expect(nativeProbeIssue(actual)).toBe('latest native probe is not fresh');
+  });
+
+  it('distinguishes an image probe without a reading from a service without checks', () => {
+    const { actual } = fixture();
+    actual.health = 'none';
+    actual.healthCheck = undefined;
+    expect(nativeProbeIssue(actual)).toBeNull();
+    expect(nativeProbeIssue({ ...actual, healthCheckDeclared: true })).toBeTruthy();
+    expect(nativeProbeIssue(actual, true)).toBeTruthy();
+  });
 });

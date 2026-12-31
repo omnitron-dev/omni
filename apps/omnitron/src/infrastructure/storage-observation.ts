@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { lstat, realpath, statfs } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import type { ContainerState } from './types.js';
-import { createContainerCapacityReader, type ContainerVolumeReading } from './container-runtime.js';
-import type { StorageHostVolume, StorageSnapshot, VolumeGroup } from '../shared/dto/storage.js';
+import { createContainerCapacityReader } from './container-runtime.js';
+import type { ContainerVolumeReading, StorageHostVolume, StorageSnapshot, VolumeGroup } from '../shared/dto/storage.js';
 
 /** Both the scheduler and doctor use one pinned engine per inventory and
  * discard the entire container reading if either generation check fails. */

@@ -20,7 +20,13 @@ import type { ContainerState } from '../../src/infrastructure/types.js';
 /** A real listener, so "reachable" is observed rather than mocked. */
 async function listener(): Promise<{ port: number; close: () => void }> {
   const server = net.createServer();
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
   const port = (server.address() as net.AddressInfo).port;
   return { port, close: () => server.close() };
 }
@@ -63,7 +69,8 @@ describe('checkPublishedPorts', () => {
     const port = await deadPort();
     const findings = new Findings();
 
-    await checkPublishedPorts(findings, container({ ports: { '5432/tcp': port }, health: 'healthy' }));
+    await checkPublishedPorts(findings, container({ ports: { '5432/tcp': port }, health: 'healthy',
+      containerId: 'a'.repeat(64), healthCheck: { completedAt: new Date().toISOString(), exitCode: 0 } }));
 
     const [finding] = findings.all();
     expect(finding?.id).toBe('infra.port-unreachable');
@@ -73,6 +80,14 @@ describe('checkPublishedPorts', () => {
     expect(finding?.remedy).toMatch(/docker rm -f/);
     expect(finding?.remedy).toMatch(/[Rr]estarting is not enough/);
     expect(finding?.evidence.join(' ')).toContain(String(port));
+  });
+
+  it('does not recommend replacement on a negative probe hidden by aggregate healthy', async () => {
+    const port = await deadPort();
+    const findings = new Findings();
+    await checkPublishedPorts(findings, container({ ports: { '5432/tcp': port }, health: 'healthy',
+      containerId: 'a'.repeat(64), healthCheck: { completedAt: new Date().toISOString(), exitCode: -1 } }));
+    expect(findings.all()[0]).toMatchObject({ severity: 'warning', remedy: expect.stringContaining('native probe') });
   });
 
   it('drops to a warning, naming both causes, when there is no healthcheck', async () => {

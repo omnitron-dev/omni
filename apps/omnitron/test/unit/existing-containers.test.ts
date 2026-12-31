@@ -1,11 +1,17 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { existingContainerMismatch, existingContainerProbes, inspectExistingInfrastructure, nativeFingerprint, preservationDigest,
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { existingContainerMismatch, existingContainerProbes, inspectExistingInfrastructure, nativeFingerprint, planLegacyContainer, preservationDigest,
   preservationIssues, reconcileLegacyContainer, recoverPreservedExit, reviewExistingContainers, verifyGatewayCreation } from '../../src/infrastructure/existing-containers.js';
 import { InfrastructureService } from '../../src/infrastructure/infrastructure.service.js';
 import { stackServiceObservation } from '../../src/infrastructure/provisioning-outcome.js';
 import { stackDefinitionFingerprint } from '../../src/project/node-stack-stop.js';
 import type { ResolvedContainer } from '../../src/infrastructure/types.js';
 import { containerSpecHash } from '../../src/infrastructure/container-runtime.js';
+
+const completed = '2026-11-14T00:00:00Z';
+beforeEach(() => {
+  const time = vi.spyOn(Date, 'now').mockReturnValue(Date.parse(completed));
+  return () => { time.mockRestore(); };
+});
 
 function fixture() {
   const desired: ResolvedContainer = {
@@ -20,7 +26,8 @@ function fixture() {
   const image = { Id: 'sha256:' + 'b'.repeat(64), Config: { Env: ['PATH=/bin'], Cmd: ['postgres'], Entrypoint: ['docker-entrypoint.sh'] } };
   const native = {
     Id: 'a'.repeat(64), Name: '/' + desired.name, Image: image.Id,
-    State: { Running: true, Status: 'running', StartedAt: '2026-11-10T00:00:00Z', Health: { Status: 'healthy' } },
+    State: { Running: true, Status: 'running', StartedAt: '2026-11-10T00:00:00Z',
+      Health: { Status: 'healthy', Log: [{ End: new Date(Date.now()).toISOString(), ExitCode: 0 }] } },
     Config: { Image: desired.image, Env: ['PATH=/bin', 'POSTGRES_PASSWORD=private-password'], Cmd: desired.command,
       Entrypoint: image.Config.Entrypoint, Labels: { ...desired.labels, 'omnitron.spec-hash': 'old-version-hash' },
       Healthcheck: { Test: desired.healthCheck!.test, Interval: 3e9, Timeout: 5e9, Retries: 30, StartPeriod: 30e9 } },
@@ -191,6 +198,42 @@ describe('preservation from actual Docker resources', () => {
     expect(invalid.state.services[desired.name]!.healthCheck).toBeUndefined();
   });
 
+  it('blocks preservation despite healthy aggregate until a fresh success for this generation', async () => {
+    const { desired, native, probes } = fixture();
+    const baseline = await reviewExistingContainers([desired], probes);
+    expect(baseline.digest).toBeTruthy();
+    const health = native.State.Health;
+    for (const log of [
+      [], [{ End: '2026-11-09T00:00:00Z', ExitCode: 0 }],
+      [{ End: '2026-11-13T23:58:59Z', ExitCode: 0 }],
+      [{ End: '2026-11-14T00:01:00Z', ExitCode: 0 }],
+      [health.Log[0]!, { End: completed, ExitCode: -1, Output: 'private response' }],
+    ]) {
+      health.Log = log;
+      probes.inspect.mockClear();
+      const refused = await reviewExistingContainers([desired], probes);
+      expect(probes.inspect).toHaveBeenCalledOnce();
+      expect(refused.digest).toBeNull();
+      expect(refused.checks[0]).toMatchObject({ state: 'blocked', message: expect.stringContaining('native probe') });
+      expect(JSON.stringify(refused)).not.toContain('private');
+    }
+    expect((await inspectExistingInfrastructure([desired], probes)).review).toEqual(baseline);
+    health.Log.push({ End: completed, ExitCode: 0 });
+    expect(await reviewExistingContainers([desired], probes)).toEqual(baseline);
+  });
+
+  it('checks the later native observation only for legacy update admission', async () => {
+    const { desired, native, probes } = fixture();
+    const { state } = await inspectExistingInfrastructure([desired], probes);
+    const prior = state.services[desired.name]!;
+    native.State.Health.Log.push({ End: completed, ExitCode: -1 });
+    await expect(planLegacyContainer(desired, native.Id, probes, prior)).rejects.toThrow('native readiness');
+    expect((await planLegacyContainer(desired, native.Id, probes)).args).toEqual([]);
+    native.State.Health.Log.push({ End: completed, ExitCode: 0 });
+    native.State.StartedAt = '2026-11-13T00:00:00Z';
+    await expect(planLegacyContainer(desired, native.Id, probes, prior)).rejects.toThrow('generation');
+  });
+
   it('uses one inspected generation for both the preservation receipt and monitoring state', async () => {
     const { desired, native, probes } = fixture();
     const first = await inspectExistingInfrastructure([desired], probes);
@@ -327,7 +370,7 @@ describe('preservation from actual Docker resources', () => {
         const status = service.getState();
         expect(status.ready).toBe(false);
         const failed = status.services[primary.desired.name]!;
-        expect(failed.healthCheck).toEqual({ completedAt, exitCode: -1 });
+        expect(failed.healthCheck).toEqual({ completedAt, exitCode: -1, retries: 30 });
         expect(stackServiceObservation(failed)).toMatchObject({
           status: 'error', nativeStatus: 'running', health: 'unhealthy', startedAt: primary.native.State.StartedAt,
           healthCheck: { completedAt, exitCode: -1 },

@@ -403,7 +403,7 @@ export class InfrastructureService {
       await this.phantomJanitor?.drain();
       this.phantomJanitor = null;
       this.janitorNetworks = [];
-      const { review: observed, state } = await inspectExistingInfrastructure(candidate.containers, undefined, scope ?? this.preservation?.scope);
+      const { review: observed, state } = await inspectExistingInfrastructure(candidate.containers, undefined, scope ?? this.preservation?.scope, undefined, 'admit');
       if (!observed.digest || observed.digest !== review) throw new Error('Native infrastructure changed after review; nothing was provisioned');
       this.replaceDefinitionFrom(candidate);
       this.acceptPreserved(observed, state);
@@ -506,7 +506,7 @@ export class InfrastructureService {
 
   /** A failed last inspection or policy write leaves both monitor receipts intact. */
   async revalidatePreservation(scope: { project: string; stack: string }, previous: string, current: string, commit: () => void | Promise<void>,
-    checkout?: import('./gateway-checkout.js').CheckoutTransition): Promise<void> {
+    checkout?: import('./gateway-checkout.js').CheckoutTransition, mode: 'observe' | 'admit' = 'admit'): Promise<void> {
     if (this.ownershipFrozen || this.reviewRevalidation(scope).digest !== previous)
       throw Error('Preserved infrastructure ownership changed during revalidation');
     this.ownershipFrozen = true;
@@ -522,7 +522,7 @@ export class InfrastructureService {
         await applyCheckoutGateway(change, plan, checkout.review, checkout.verify);
       }
       const desired = checkout?.change.planned ?? this.desiredContainers;
-      const { review, state } = await inspectExistingInfrastructure(desired, undefined, scope);
+      const { review, state } = await inspectExistingInfrastructure(desired, undefined, scope, undefined, checkout ? 'admit' : mode);
       if (!state.ready || !review.digest || review.digest !== current ||
           this.reviewRevalidation(scope, checkout ? undefined : review).digest !== previous)
         throw Error('Native infrastructure changed during revalidation');

@@ -212,12 +212,13 @@ export class StackInfrastructureManager {
 
   @RecoveryMutation()
   async revalidatePreservation(scope: { project: string; stack: string }, owner: InfrastructureService,
-    previous: string, current: string, commit: () => void | Promise<void>, checkout?: import('./gateway-checkout.js').CheckoutTransition): Promise<void> {
+    previous: string, current: string, commit: () => void | Promise<void>, checkout?: import('./gateway-checkout.js').CheckoutTransition,
+    mode: 'observe' | 'admit' = 'admit'): Promise<void> {
     const { project, stack } = scope;
     return this.mutateStack(project + '/' + stack, () => {
       if (this.getInstance(project, stack) !== owner || !this.getPortAllocation(project, stack))
         throw Error('Preserved infrastructure allocation changed during revalidation');
-      return owner.revalidatePreservation(scope, previous, current, commit, checkout);
+      return owner.revalidatePreservation(scope, previous, current, commit, checkout, mode);
     });
   }
 

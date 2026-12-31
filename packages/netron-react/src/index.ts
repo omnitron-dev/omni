@@ -56,6 +56,7 @@ export {
 } from './hooks/index.js';
 
 export type { QueryObserverResult, QueriesOptions, UseQueriesOptions } from './hooks/index.js';
+export type { SubscriptionObserver, SubscriptionReading } from './cache/subscription-manager.js';
 
 // ============================================================================
 // Types
@@ -79,6 +80,8 @@ export type {
   // Subscription types
   SubscriptionOptions,
   SubscriptionResult,
+  SubscriptionStatus,
+  SubscriptionGap,
 
   // Stream types
   StreamOptions,

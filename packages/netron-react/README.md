@@ -124,6 +124,36 @@ Supply an application-owned revision for cookie sessions, the active organizatio
 </MultiBackendProvider>
 ```
 
+### Confirmed WebSocket subscriptions
+
+Under `MultiBackendProvider`, name the WebSocket backend explicitly. Omit
+`backend` under `NetronProvider`. Listeners for one event on the same backend
+share one server registration.
+
+```tsx
+const feed = useSubscription<[Change]>({
+  backend: 'feed',
+  event: 'changes',
+  onData: ([change]) => applyChange(change),
+  onGap: reason => markForReconciliation(reason),
+});
+```
+
+`isConnected` describes the transport. `isSubscribed` becomes true and
+`onConnect` fires only on an `accepted` server reply. A subscription can
+also be `idle`, `disconnected`, `pending`, `refused` or `unconfirmed`.
+The last two report an error. Use `resubscribe()` to retry explicitly.
+After reconnect the client requests a fresh acknowledgement with a new
+`generation`. A late reply from a previous connection cannot confirm it.
+
+`gap` counts possible discontinuities during this observation. `onGap`
+reports `disconnect`, `unconfirmed` (including events before acknowledgement)
+or `buffer` when `first` or `latest` discards events. A new acknowledgement
+does not replay missed data. Complete an authoritative read for the current
+backend, event, access scope, generation and gap count before suspending
+HTTP reconciliation. The application owns permissions and cursor checks.
+Changing backend, event or access scope starts a fresh observation.
+
 ### Bounded reads
 
 Use a common provider and a stable query key that identifies the resource and all result-affecting arguments. Observers of an identical in-flight query share one request and retry budget. Mutations and direct RPC calls operate independently. With one backend, configure `cache: { maxConcurrent, maxQueued }` on `NetronReactClient`. Set multi-backend limits when mounting the provider.

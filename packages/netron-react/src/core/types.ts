@@ -203,10 +203,15 @@ export interface MutationResult<TData = unknown, TError = NetronError, TVariable
 // Subscription Types
 // ============================================================================
 
+export type SubscriptionStatus = 'idle' | 'disconnected' | 'pending' | 'accepted' | 'refused' | 'unconfirmed';
+export type SubscriptionGap = 'disconnect' | 'buffer' | 'unconfirmed';
+
 /**
  * Subscription options
  */
 export interface SubscriptionOptions<TData = unknown> {
+  /** Required under MultiBackendProvider. Selects exactly one WebSocket backend. */
+  backend?: string;
   /** Event name to subscribe to */
   event: string;
   /** Filter incoming data */
@@ -225,8 +230,10 @@ export interface SubscriptionOptions<TData = unknown> {
   onData?: (data: TData) => void;
   /** Error callback */
   onError?: (error: Error) => void;
-  /** Connect callback */
+  /** Called once the server acknowledges this event on the current connection. */
   onConnect?: () => void;
+  /** Invalidate the application's cursor or reconcile against its own source of truth. */
+  onGap?: (reason: SubscriptionGap) => void;
   /** Disconnect callback */
   onDisconnect?: () => void;
 }
@@ -241,8 +248,13 @@ export interface SubscriptionResult<TData = unknown> {
   history: TData[];
   /** Is connected */
   isConnected: boolean;
-  /** Is actively subscribed */
+  /** True only for an acknowledged subscription on the current connection. */
   isSubscribed: boolean;
+  status: SubscriptionStatus;
+  /** Connection generation, scoped to this backend and subscription lifetime. */
+  generation: number;
+  /** Monotonic discontinuity count. Reconnecting cannot restore lost events. */
+  gap: number;
   /** Error if any */
   error: Error | null;
   /** Unsubscribe function */

@@ -2,10 +2,10 @@
  * useSubscription - Hook for real-time event subscriptions
  */
 
-import { useState, useCallback, useRef, useMemo } from 'react';
+import { useState, useCallback, useRef, useContext, useMemo } from 'react';
 import { useActiveObserver, useCommitEffect, useCommittedCallback } from './useCommittedCallback.js';
-import { useNetronClient, useNetronConnection } from '../core/context.js';
-import type { SubscriptionOptions, SubscriptionResult } from '../core/types.js';
+import { useNetronClient, ConnectionContext } from '../core/context.js';
+import type { SubscriptionGap, SubscriptionOptions, SubscriptionResult, SubscriptionStatus } from '../core/types.js';
 
 /**
  * useSubscription hook
@@ -22,28 +22,33 @@ import type { SubscriptionOptions, SubscriptionResult } from '../core/types.js';
  */
 export function useSubscription<TData = unknown>(options: SubscriptionOptions<TData>): SubscriptionResult<TData> {
   const client = useNetronClient();
-  const connection = useNetronConnection();
+  const connection = useContext(ConnectionContext);
+  // A multi-backend provider can be nested inside an unrelated single provider.
+  const singleConnected = 'multiClient' in client ? undefined : connection?.isConnected;
+  const { backend, event, filter, transform, buffer, enabled = true, onData, onError, onConnect, onDisconnect, onGap } = options;
 
-  const { event, filter, transform, buffer, enabled = true, onData, onError, onConnect, onDisconnect } = options;
-
-  // State
-  const [data, setData] = useState<TData | undefined>(undefined);
-  const [history, setHistory] = useState<TData[]>([]);
-  const [isSubscribed, setIsSubscribed] = useState(false);
-  const [error, setError] = useState<Error | null>(null);
+  const isCurrent = useActiveObserver(client, JSON.stringify([backend, event]));
+  const initial = () => ({
+    owner: isCurrent, data: undefined as TData | undefined, history: [] as TData[], error: null as Error | null,
+    status: 'idle' as SubscriptionStatus, generation: 0, gap: 0,
+  });
+  const [view, update] = useState(initial);
+  if (view.owner !== isCurrent) update(initial());
 
   // User callbacks and inline option objects can change on every render. Keep
   // one registration per event, with each registration owning its own timer.
   const subscription = useRef<{ stop(): void; clear(): void } | null>(null);
-  const isCurrent = useActiveObserver(client, event);
   const report = useCommittedCallback((err: unknown) => {
     const failure = err instanceof Error ? err : new Error(String(err));
-    setError(failure);
+    update(prev => ({ ...prev, error: failure }));
     onError?.(failure);
   });
+  const gap = useCommittedCallback((reason: SubscriptionGap) => {
+    update(prev => ({ ...prev, gap: prev.gap + 1 }));
+    onGap?.(reason);
+  });
   const publish = useCommittedCallback((value: TData) => {
-    setData(value);
-    setHistory((prev) => [...prev.slice(-99), value]);
+    update(prev => ({ ...prev, data: value, history: [...prev.history.slice(-99), value] }));
     onData?.(value);
   });
   const prepare = useCommittedCallback((raw: unknown, accept: (data: TData) => void) => {
@@ -54,9 +59,11 @@ export function useSubscription<TData = unknown>(options: SubscriptionOptions<TD
   const disconnected = useCommittedCallback(() => onDisconnect?.());
   const { size, timeout, strategy } = buffer ?? {};
 
-  const start = useCallback(() => {
-    if (!enabled || !connection.isConnected || !isCurrent()) return;
+  const start = useCallback((retry = false) => {
+    if (!enabled || singleConnected === false || !isCurrent()) return;
     let active = true;
+    let online = false;
+    let accepted = false;
     const items: TData[] = [];
     let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -69,9 +76,11 @@ export function useSubscription<TData = unknown>(options: SubscriptionOptions<TD
       if (!active || !isCurrent() || !items.length) return;
       const value = strategy === 'latest' ? items[items.length - 1]!
         : strategy === 'first' ? items[0]! : ([...items] as unknown as TData);
+      const skipped = strategy !== 'all' && items.length > 1;
       clear();
       try {
-        publish(value);
+        if (skipped) gap('buffer');
+        if (active && isCurrent()) publish(value);
       } catch (err) {
         report(err);
       }
@@ -91,59 +100,77 @@ export function useSubscription<TData = unknown>(options: SubscriptionOptions<TD
       }
     };
 
+    update(prev => ({ ...prev, status: 'disconnected', error: null }));
+    // A second listener can see a shared ACK synchronously and unsubscribe
+    // from its callback before subscribe() returns the teardown function.
+    let off: (() => void) | undefined;
+    subscription.current = {
+      clear,
+      stop() {
+        active = false;
+        clear();
+        off?.();
+      },
+    };
     try {
-      const off = client.subscribe(event, (raw) => {
+      off = client.subscribe(event, (raw) => {
         if (!active || !isCurrent()) return;
         try {
+          if (!accepted) return gap('unconfirmed');
           prepare(raw, accept);
         } catch (err) {
           report(err);
         }
-      });
-      subscription.current = {
-        clear,
-        stop() {
-          active = false;
-          clear();
-          off();
+      }, {
+        backend, retry,
+        onStatus({ status, generation, error }) {
+          if (!active || !isCurrent()) return;
+          const dropped = online && status === 'disconnected';
+          online = status !== 'disconnected';
+          accepted = status === 'accepted';
+          if (dropped || error) clear();
+          update(prev => ({ ...prev, status, generation, error: error ?? null }));
+          try {
+            if (dropped) {
+              gap('disconnect');
+              disconnected();
+            } else if (status === 'accepted') connected();
+            else if (status === 'unconfirmed') gap('unconfirmed');
+          } catch (err) {
+            report(err);
+          }
+          if (error) report(error);
         },
-      };
-      setIsSubscribed(true);
-      setError(null);
+      });
+      if (!active) off();
     } catch (err) {
+      if (!active) return;
+      subscription.current = null;
       active = false;
       clear();
-      setIsSubscribed(false);
+      update(prev => ({ ...prev, status: 'refused' }));
       report(err);
     }
-  }, [client, event, enabled, connection.isConnected, isCurrent, size, timeout, strategy, prepare, publish, report]);
+  }, [client, backend, event, enabled, singleConnected, isCurrent, size, timeout, strategy, prepare, publish, report, gap, connected, disconnected]);
 
   useCommitEffect(() => {
-    if (!enabled || !connection.isConnected) {
-      setIsSubscribed(false);
+    if (!enabled || singleConnected === false) {
+      update(prev => ({ ...prev, status: enabled ? 'disconnected' : 'idle' }));
       return undefined;
     }
     start();
-    if (subscription.current) {
-      try {
-        connected();
-      } catch (err) {
-        report(err);
-      }
-    }
     return () => {
       if (!subscription.current) return;
       subscription.current.stop();
       subscription.current = null;
-      disconnected();
     };
-  }, [enabled, connection.isConnected, start, connected, disconnected, report]);
+  }, [enabled, singleConnected, start]);
 
   const unsubscribe = useCallback(() => {
     if (!isCurrent() || !subscription.current) return;
     subscription.current.stop();
     subscription.current = null;
-    setIsSubscribed(false);
+    update(prev => ({ ...prev, status: 'idle' }));
   }, [isCurrent]);
 
   // An earlier render's action must respect the current enabled and connection state.
@@ -151,29 +178,24 @@ export function useSubscription<TData = unknown>(options: SubscriptionOptions<TD
   const resubscribe = useCallback(() => {
     if (!isCurrent()) return;
     unsubscribe();
-    restart();
+    restart(true);
   }, [unsubscribe, restart, isCurrent]);
 
   const clearHistory = useCallback(() => {
     if (!isCurrent()) return;
     subscription.current?.clear();
-    setHistory([]);
+    update(prev => ({ ...prev, history: [] }));
   }, [isCurrent]);
 
-  // Return result
-  return useMemo(
-    () => ({
-      data,
-      history,
-      isConnected: connection.isConnected,
-      isSubscribed,
-      error,
-      unsubscribe,
-      resubscribe,
-      clearHistory,
-    }),
-    [data, history, connection.isConnected, isSubscribed, error, unsubscribe, resubscribe, clearHistory]
-  );
+  return useMemo(() => {
+    const { data, history, status, generation, error, gap } = view;
+    return {
+      data, history, status, generation, gap, error,
+      isConnected: singleConnected ?? (generation > 0 && status !== 'disconnected' && status !== 'idle'),
+      isSubscribed: status === 'accepted',
+      unsubscribe, resubscribe, clearHistory,
+    };
+  }, [view, singleConnected, unsubscribe, resubscribe, clearHistory]);
 }
 
 export default useSubscription;

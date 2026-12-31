@@ -6,17 +6,30 @@ import {
   CORE_TASK_EMIT,
   CORE_TASK_SUBSCRIBE,
   CORE_TASK_UNSUBSCRIBE,
+  isSubscribeResponse,
   type WebSocketClient,
 } from '@omnitron-dev/netron-browser';
-import type { Unsubscribe, EventHandler } from '../core/types.js';
+import type { Unsubscribe, EventHandler, SubscriptionStatus } from '../core/types.js';
+
+export interface SubscriptionReading {
+  status: Exclude<SubscriptionStatus, 'idle'>;
+  generation: number;
+  error?: Error;
+}
+
+export interface SubscriptionObserver {
+  backend?: string;
+  onStatus?: (reading: SubscriptionReading) => void;
+  retry?: boolean;
+}
 
 /**
  * Subscription entry
  */
 interface Subscription {
   event: string;
-  handlers: Set<EventHandler>;
-  status: 'pending' | 'subscribing' | 'subscribed';
+  handlers: Map<EventHandler, SubscriptionObserver['onStatus']>;
+  reading: SubscriptionReading;
 }
 
 /**
@@ -28,21 +41,36 @@ interface Subscription {
 export class SubscriptionManager {
   private readonly subscriptions = new Map<string, Subscription>();
   private readonly discardBuffers = new Set<() => void>();
-  private generation = 0;
+  // Explicit reconnect may replace the entire manager, not just its socket.
+  private static nextGeneration = 0;
+  private generation = ++SubscriptionManager.nextGeneration;
 
   constructor(private readonly wsClient: WebSocketClient) {}
 
   private readonly onConnect = () => {
     for (const sub of this.subscriptions.values()) {
-      if (sub.status === 'pending') void this.subscribeOnServer(sub);
+      if (sub.reading.status !== 'pending' && sub.reading.status !== 'accepted') void this.subscribeOnServer(sub);
     }
   };
 
   private readonly onDisconnect = () => {
-    this.generation++;
-    for (const sub of this.subscriptions.values()) sub.status = 'pending';
+    this.generation = ++SubscriptionManager.nextGeneration;
     for (const discard of this.discardBuffers) discard();
+    for (const sub of [...this.subscriptions.values()]) this.update(sub, 'disconnected');
   };
+
+  private update(sub: Subscription, status: SubscriptionReading['status'], error?: Error): void {
+    const reading = Object.freeze({ status, generation: this.generation, error });
+    sub.reading = reading;
+    for (const [handler, notify] of [...sub.handlers]) {
+      if (notify && sub.handlers.get(handler) === notify && sub.reading === reading) this.notify(notify, reading);
+    }
+  }
+
+  private notify(listener: NonNullable<SubscriptionObserver['onStatus']>, reading: SubscriptionReading): void {
+    try { listener(reading); }
+    catch (error) { console.error('Error in subscription status listener:', error); }
+  }
 
   // Netron forwards subscribed events as runTask('emit', name, ...args).
   // WebSocketClient routes incoming tasks and acknowledges them on the wire.
@@ -61,9 +89,9 @@ export class SubscriptionManager {
    */
   private dispatchEvent(event: string, data: unknown): void {
     const subscription = this.subscriptions.get(event);
-    if (!subscription) return;
+    if (!subscription || (subscription.reading.status !== 'pending' && subscription.reading.status !== 'accepted')) return;
 
-    for (const handler of [...subscription.handlers]) {
+    for (const handler of [...subscription.handlers.keys()]) {
       if (!subscription.handlers.has(handler)) continue;
       try {
         handler(data);
@@ -80,7 +108,7 @@ export class SubscriptionManager {
   /**
    * Subscribe to an event
    */
-  subscribe<T = unknown>(event: string, handler: EventHandler<T>): Unsubscribe {
+  subscribe<T = unknown>(event: string, handler: EventHandler<T>, observer: SubscriptionObserver = {}): Unsubscribe {
     let subscription = this.subscriptions.get(event);
 
     if (!subscription) {
@@ -91,17 +119,19 @@ export class SubscriptionManager {
       }
       subscription = {
         event,
-        handlers: new Set(),
-        status: 'pending',
+        handlers: new Map(),
+        reading: { status: 'disconnected', generation: this.generation },
       };
       this.subscriptions.set(event, subscription);
     }
 
-    subscription.handlers.add(handler as EventHandler);
-
-    // Subscribe on server if this is the first handler
-    if (subscription.handlers.size === 1 && subscription.status === 'pending') {
+    subscription.handlers.set(handler as EventHandler, observer.onStatus);
+    const { status } = subscription.reading;
+    if (this.wsClient.isConnected() && (status === 'disconnected' ||
+        (observer.retry && (status === 'refused' || status === 'unconfirmed')))) {
       void this.subscribeOnServer(subscription);
+    } else if (observer.onStatus) {
+      this.notify(observer.onStatus, subscription.reading);
     }
 
     return () => {
@@ -135,15 +165,24 @@ export class SubscriptionManager {
     const generation = this.generation;
     const { event } = sub;
     const current = () => generation === this.generation && this.subscriptions.get(event) === sub;
-    sub.status = 'subscribing';
+    this.update(sub, 'pending');
+    if (!current()) return;
 
     try {
-      await this.wsClient.runTask(CORE_TASK_SUBSCRIBE, event);
-      if (current()) sub.status = 'subscribed';
+      const response = await this.wsClient.runTask(CORE_TASK_SUBSCRIBE, event);
+      if (!current()) return;
+      // Titan returns void (null on the wire). Also accept the explicit
+      // SubscribeResponse, but never infer acceptance from an arbitrary payload.
+      if (response == null || (isSubscribeResponse(response) && response.success)) this.update(sub, 'accepted');
+      else if (response === false || isSubscribeResponse(response)) {
+        this.update(sub, 'refused', Error('The server refused this subscription'));
+      } else this.update(sub, 'unconfirmed', Error('Invalid subscription acknowledgement'));
     } catch (error) {
       if (!current()) return;
-      sub.status = 'pending';
-      console.error(`Failed to subscribe to "${event}" — queued for the next reconnect:`, error);
+      // runTask rejects a negative reply with the decoded wire payload.
+      // Local errors (send, transport, timeout) provide no remote decision.
+      if (error instanceof Error) this.update(sub, 'unconfirmed', error);
+      else this.update(sub, 'refused', Error('The server refused this subscription'));
     }
   }
 
@@ -249,7 +288,7 @@ export class SubscriptionManager {
   }
 
   /**
-   * Check if subscribed to event
+   * Check local listener ownership. Remote acknowledgement is reported through onStatus.
    */
   isSubscribed(event: string): boolean {
     const subscription = this.subscriptions.get(event);
@@ -261,7 +300,7 @@ export class SubscriptionManager {
    */
   cleanup(): void {
     this.detach();
-    for (const discard of this.discardBuffers) discard();
+    this.onDisconnect();
     this.discardBuffers.clear();
     for (const sub of this.subscriptions.values()) {
       sub.handlers.clear();
@@ -285,8 +324,8 @@ export class SubscriptionManager {
 
     for (const sub of this.subscriptions.values()) {
       totalHandlers += sub.handlers.size;
-      if (sub.status === 'subscribed') serverSubscribed++;
-      if (sub.status === 'pending') pendingSubscriptions++;
+      if (sub.reading.status === 'accepted') serverSubscribed++;
+      else if (sub.reading.status !== 'pending') pendingSubscriptions++;
     }
 
     return {

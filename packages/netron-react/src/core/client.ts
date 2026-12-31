@@ -26,7 +26,7 @@ import type {
 } from './types.js';
 import { QueryCache } from '../cache/query-cache.js';
 import { MutationCache } from '../cache/mutation-cache.js';
-import { SubscriptionManager } from '../cache/subscription-manager.js';
+import { SubscriptionManager, type SubscriptionObserver } from '../cache/subscription-manager.js';
 import { ServiceRegistry } from '../service/registry.js';
 import { resolveAuthClient } from './auth-client.js';
 
@@ -334,11 +334,12 @@ export class NetronReactClient {
   /**
    * Subscribe to an event
    */
-  subscribe<T>(event: string, handler: EventHandler<T>): Unsubscribe {
+  subscribe<T>(event: string, handler: EventHandler<T>, observer: SubscriptionObserver = {}): Unsubscribe {
+    if (observer.backend !== undefined) throw Error('Selecting a backend requires MultiBackendProvider');
     if (!this.subscriptionManager) {
       throw new Error('WebSocket connection required for subscriptions');
     }
-    return this.subscriptionManager.subscribe(event, handler as EventHandler);
+    return this.subscriptionManager.subscribe(event, handler, observer);
   }
 
   // ============================================================================

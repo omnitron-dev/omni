@@ -36,8 +36,9 @@
 import { QueryCache } from '../cache/query-cache.js';
 import type { QueryLimits } from '../cache/query-scheduler.js';
 import { MutationCache } from '../cache/mutation-cache.js';
-import type { QueryFilters, QueryKey } from '../core/types.js';
-import type { IMultiBackendClient, BackendSchema } from '@omnitron-dev/netron-browser';
+import type { EventHandler as SubscriptionHandler, QueryFilters, QueryKey } from '../core/types.js';
+import type { IMultiBackendClient, BackendSchema, BackendClient, WebSocketClient } from '@omnitron-dev/netron-browser';
+import { SubscriptionManager, type SubscriptionObserver } from '../cache/subscription-manager.js';
 import type { NetronReactClient } from '../core/client.js';
 
 export interface MultiBackendQueryEngineConfig extends QueryLimits {
@@ -65,6 +66,8 @@ export class MultiBackendQueryEngine<T extends BackendSchema = BackendSchema> {
   private readonly mutationCache: MutationCache;
   private readonly listeners = new Map<EngineEvent, Set<EventHandler>>();
   private readonly transportUnsubs: Array<() => void> = [];
+  private readonly subscriptions = new Map<WebSocketClient, SubscriptionManager>();
+  private readonly waiting = new Set<() => void>();
 
   constructor(multiClient: IMultiBackendClient<T>, config: MultiBackendQueryEngineConfig = {},
     private readonly onScopeReset?: () => void) {
@@ -84,6 +87,39 @@ export class MultiBackendQueryEngine<T extends BackendSchema = BackendSchema> {
 
   getQueryCache(): QueryCache {
     return this.queryCache;
+  }
+
+  /** Use the selected pool transport. A lazy backend owns its first connection. */
+  subscribe<TData>(event: string, handler: SubscriptionHandler<TData>, observer: SubscriptionObserver = {}): () => void {
+    const { backend } = observer;
+    if (!backend) throw Error('Select a WebSocket backend for this subscription');
+    const selected = this.multiClient.backend(backend) as Partial<Pick<BackendClient, 'getTransportType' | 'getClient' | 'on'>>;
+    if (selected.getTransportType?.() !== 'websocket' || !selected.getClient || !selected.on)
+      throw Error('A WebSocket backend is required for subscriptions');
+    const attach = (socket: WebSocketClient) => {
+      let manager = this.subscriptions.get(socket);
+      if (!manager) {
+        manager = new SubscriptionManager(socket);
+        this.subscriptions.set(socket, manager);
+      }
+      return manager.subscribe(event, handler, observer);
+    };
+    const socket = selected.getClient();
+    if (socket && 'runTask' in socket) return attach(socket);
+    // No socket has been created yet. After its first handshake the manager
+    // alone handles disconnects, retries and the shared event registration.
+    let stop: (() => void) | undefined;
+    const cancel = selected.on('connect', () => {
+      const socket = selected.getClient?.();
+      if (!socket || !('runTask' in socket) || !this.waiting.delete(cancel)) return;
+      cancel();
+      stop = attach(socket);
+    });
+    this.waiting.add(cancel);
+    return () => {
+      if (this.waiting.delete(cancel)) cancel();
+      stop?.();
+    };
   }
 
   prefetchQuery<TData>(queryKey: QueryKey, fetcher: (signal: AbortSignal) => Promise<TData>,
@@ -235,6 +271,10 @@ export class MultiBackendQueryEngine<T extends BackendSchema = BackendSchema> {
    * listeners. Called by `MultiBackendProvider` on unmount.
    */
   destroy(): void {
+    for (const cancel of this.waiting) cancel();
+    this.waiting.clear();
+    for (const manager of this.subscriptions.values()) manager.cleanup();
+    this.subscriptions.clear();
     this.queryCache.destroy();
     this.mutationCache.clear();
     this.listeners.clear();

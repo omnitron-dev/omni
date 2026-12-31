@@ -49,6 +49,8 @@ export type {
   // Subscription types
   SubscriptionOptions,
   SubscriptionResult,
+  SubscriptionStatus,
+  SubscriptionGap,
 
   // Stream types
   StreamOptions,

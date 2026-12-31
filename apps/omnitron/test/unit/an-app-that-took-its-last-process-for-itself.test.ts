@@ -66,11 +66,13 @@ const config = {
 function orchestratorWith(workers: Record<string, number>) {
   let supervisor: ScriptedSupervisor | null = null;
   const self = Object.create(OrchestratorService.prototype) as Record<string, unknown>;
+  const handles = new Map<string, AppHandle>();
   const emitted: string[] = [];
   Object.assign(self, {
     ownerOptions: {},
     installedLaunches: new WeakMap(),
     standby: new WeakMap(),
+    handles,
     pm: {
       pool: async () => Object.assign(new EventEmitter(), { getWorkerIds: () => [], getWorkerHandle: () => undefined }),
       createSupervisor: (cfg: { children: Array<{ name: string }> }) => (supervisor = new ScriptedSupervisor(cfg)),
@@ -88,7 +90,7 @@ function orchestratorWith(workers: Record<string, number>) {
       return true;
     },
   });
-  return { self, emitted, supervisor: () => supervisor! };
+  return { self, handles, emitted, supervisor: () => supervisor! };
 }
 
 const mainEntry: IEcosystemAppEntry = { name: 'sample/dev/main', bootstrap: './bootstrap.ts', critical: true };
@@ -112,6 +114,40 @@ async function launchMain(workers: Record<string, number>) {
 const HTTP = 'sample/dev/main/http';
 const CAPTCHA = 'sample/dev/main/captcha-generator';
 const NOTIFY = 'sample/dev/main/notification-worker';
+
+it('reserves listeners for simultaneous starts before the first pool worker and releases them on stop', async () => {
+  const { self, handles, supervisor } = orchestratorWith({});
+  const entered = Promise.withResolvers<void>(), proceed = Promise.withResolvers<void>();
+  const pm = self.pm as { pool(): Promise<unknown> };
+  const pool = pm.pool;
+  const calls = vi.spyOn(pm, 'pool').mockImplementationOnce(async () => {
+    entered.resolve();
+    await proceed.promise;
+    return pool();
+  });
+  const topology = [...mainTopology, { name: 'jobs', module: './jobs.js', instances: 2 }];
+  const launch = (self.launchTopology as (...args: unknown[]) => Promise<void>).bind(self);
+  const start = (name: string) => {
+    const entry = { ...mainEntry, name };
+    const handle = new AppHandle(entry, 'bootstrap');
+    handle.markStarting();
+    handles.set(name, handle);
+    return launch(entry, handle, config, '/app/bootstrap.ts', topology);
+  };
+  const first = start(mainEntry.name);
+  try {
+    await entered.promise;
+    await expect(start('sample/dev/second')).rejects.toThrow('sample/dev/main/http');
+    expect(calls).toHaveBeenCalledTimes(1);
+    expect(supervisor()).toBeNull();
+  } finally {
+    proceed.resolve();
+    await first;
+  }
+  handles.get(mainEntry.name)!.markStopped();
+  await start('sample/dev/second');
+  expect(calls).toHaveBeenCalledTimes(2);
+});
 
 describe('an app is online when all its processes are, and not before', () => {
   it('stays starting while two of three processes are up', async () => {

@@ -1,4 +1,4 @@
-export { defineSystem } from './define-system.js';
+export { defineSystem, validateProcessTopology } from './define-system.js';
 export { defineEcosystem } from './define-ecosystem.js';
 export { loadEcosystemConfig, loadEcosystemConfigFile, loadEcosystemConfigSafe, ECOSYSTEM_CONFIG_NOT_FOUND } from './loader.js';
 export type { EcosystemPhase, EcosystemLoadOptions } from './loader.js';

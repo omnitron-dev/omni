@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OrchestratorService } from '../../src/orchestrator/orchestrator.service.js';
 import { AppHandle } from '../../src/orchestrator/app-handle.js';
 import { BuildService } from '../../src/orchestrator/build-service.js';
+import { classicIssue, compilerIssue } from '../../src/orchestrator/watch-incident.js';
 import * as metadata from '../../src/project/bootstrap-metadata.js';
 import type { IEcosystemAppEntry, IAppDefinition } from '../../src/config/types.js';
 
@@ -31,6 +32,70 @@ function harness() {
 }
 
 describe('development inventory', () => {
+  it('admits only an in-project source label and a numeric line, never the raw build error', () => {
+    const root = path.resolve('example'), source = path.join(root, 'src', 'worker.ts');
+    const issue = (file: string, namespace = 'file') => compilerIssue(root, source, {
+      text: 'Unexpected token: "private"', pluginName: 'internal', id: '', notes: [], detail: { value: 'private' },
+      location: { file, namespace, line: 7, column: 13, length: 2, lineText: 'key = "private"', suggestion: 'private' },
+    });
+    expect(issue('lib/handler.ts')).toEqual({ reason: 'syntax', file: 'src/lib/handler.ts', line: 7 });
+    for (const file of ['../../external.ts', '/private/outside.ts', 'C:\\private\\host.ts', '../.env', '.local/secret.ts',
+      '../node_modules/private/main.ts', 'key=secret.ts', 'input.ts\nprivate.ts'])
+      expect(issue(file)).toEqual({ reason: 'syntax' });
+    expect(issue('private.ts', 'virtual')).toEqual({ reason: 'syntax' });
+    expect(classicIssue(root, source, { cause: { stderr: '/private/outside.ts:7\nprivate' } }))
+      .toEqual({ reason: 'compile', file: 'src/worker.ts' });
+  });
+
+  it('retains the latest source failure and first accepted repair without an open Console', async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'watch-history-')));
+    cleanups.push(async () => fs.rmSync(root, { recursive: true, force: true }));
+    const { service, internals, add } = harness();
+    const entry = { name: 'demo/dev/api', bootstrap: path.join(root, 'bootstrap.ts') };
+    const definition = { name: 'api', version: '1', processes: [{ name: 'worker', module: './worker.ts' }] };
+    const write = (text: string) => fs.writeFileSync(path.join(root, 'worker.ts'), text);
+    fs.writeFileSync(path.join(root, 'package.json'), '{}');
+    fs.writeFileSync(entry.bootstrap, 'export default ' + JSON.stringify(definition));
+    write('export default 1;');
+    const original = add(entry);
+    // Drive the launch boundary explicitly so no child process or RPC is needed.
+    const changed = vi.fn();
+    internals.bootstrapChangeListener = () => changed;
+    await internals.prepareBootstrapBuild(entry, entry.bootstrap, definition);
+    internals.confirmBootstrapWatch(entry.name);
+    const builder = internals.buildService as BuildService;
+    const reading = () => service.list({ watchedApps: service.getWatchedApps() })[0]!.watch!;
+    const refresh = () => builder.prepareWatchBuild(entry.name, entry.bootstrap, definition);
+    write('// secret-label\nimport "./missing-api-key.js";');
+    await vi.waitFor(() => expect(builder.watchBuildStatus(entry.name, 'observe')?.state).toBe('failed'), { timeout: 3000 });
+    const failed = reading();
+    expect(failed.incident).toEqual({ failed: { reason: 'import', file: 'worker.ts', line: 2,
+      generation: original.generation, definitionRevision: 0, attempt: expect.any(Number), at: expect.any(Number) } });
+    expect(JSON.stringify(failed)).not.toMatch(/secret-label|missing-api-key|watch-history-/);
+    write('export default 2;');
+    await vi.waitFor(() => expect(changed).toHaveBeenCalledOnce(), { timeout: 3000 });
+    const next = await refresh();
+    next.commit();
+    expect(reading().incident).toEqual(failed.incident);
+    const resumed = add(entry);
+    expect(builder.acceptWatchBuild(entry.name, next.result)).toBe(true);
+    const accepted = builder.watchBuildStatus(entry.name, 'observe')!.accepted;
+    const later = await refresh();
+    later.commit();
+    add(entry);
+    expect(builder.acceptWatchBuild(entry.name, later.result)).toBe(true);
+    const history = reading().incident;
+    expect(history).toEqual({ failed: failed.incident!.failed, recovered: { generation: resumed.generation,
+      definitionRevision: 0, attempt: accepted, at: expect.any(Number) } });
+    history!.failed.file = 'changed by caller';
+    expect(reading().incident?.failed.file).toBe('worker.ts');
+    write('export default ; // private');
+    await vi.waitFor(() => expect(reading().incident?.failed.reason).toBe('syntax'), { timeout: 3000 });
+    expect(reading().incident?.recovered).toBeUndefined();
+    add({ ...entry });
+    expect(reading().incident).toBeUndefined();
+  }, 10_000);
+
   it('reports edits and serving state together for the same binding without carrying control data', () => {
     const { service, internals, add } = harness();
     const app = add({ name: 'sample/dev/api', script: 'server.js' });

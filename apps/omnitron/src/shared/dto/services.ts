@@ -75,8 +75,28 @@ export interface SourceWatchBuild {
   accepted: number;
 }
 
-/** Read-only owner observation. Does not carry paths, control receipts or authorization to act. */
-export type SourceWatchReading = { observedAt: number; definitionRevision: number } &
+export interface SourceWatchIssue {
+  reason: 'syntax' | 'import' | 'compile' | 'definition' | 'publication' | 'changed';
+  /** Relative source label only. No diagnostics, source text or host paths. */
+  file?: string;
+  line?: number;
+}
+
+interface SourceWatchEvent {
+  at: number;
+  generation: string;
+  definitionRevision: number;
+  attempt: number;
+}
+
+/** The latest source failure and the first subsequent owner acceptance. */
+export interface SourceWatchIncident {
+  failed: SourceWatchEvent & SourceWatchIssue;
+  recovered?: SourceWatchEvent;
+}
+
+/** Read-only owner observation. Does not carry control receipts or authorization to act. */
+export type SourceWatchReading = { observedAt: number; definitionRevision: number; incident?: SourceWatchIncident } &
   (SourceWatchBuild | { state: 'disabled' | 'suspended' | 'unavailable' });
 
 export interface SourceWatchObservation {

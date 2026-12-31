@@ -39,7 +39,7 @@ import type { BootstrapOutput } from './ts-compiler.js';
 import { readInFreshProcess, moduleReaderEntry, type IsolatedModuleReader } from '../shared/fresh-module-reader.js';
 import { withClosureLibraryPath } from '../release/closure-library-path.js';
 import type { IAppDefinition } from '../config/types.js';
-import { validateRateLimits } from '../config/define-system.js';
+import { validateProcessTopology, validateRateLimits } from '../config/define-system.js';
 
 // Module cache — cleared on dev-mode restarts via clearCache()
 const cache = new Map<string, IAppDefinition>();
@@ -242,6 +242,7 @@ function assertDefinition(definition: unknown, bootstrapPath: string): asserts d
       `Invalid bootstrap config at ${bootstrapPath}: must export defineSystem() result with name and processes`
     );
   }
+  validateProcessTopology(definition as IAppDefinition, { allowEphemeral: true });
   validateRateLimits(definition as IAppDefinition);
 }
 

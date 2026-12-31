@@ -40,7 +40,11 @@ import type { ProcessOutputContext } from '@omnitron-dev/titan-pm';
 import { withTimeout } from '@omnitron-dev/titan/utils';
 import { ReadinessMonitor, type ReadinessMeasurement } from '../health/readiness.js';
 import { FileWatcher } from './file-watcher.js';
-import type { ResumeSourceWatch, SourceChangeRequest, SourceRefreshReceipt, SourceWatchBuild, SourceWatchObservation, SourceWatchReceipt, SuspendSourceWatch, WatchedApplication } from '../shared/dto/services.js';
+import { classicIssue } from './watch-incident.js';
+import type {
+  ResumeSourceWatch, SourceChangeRequest, SourceRefreshReceipt, SourceWatchBuild, SourceWatchIncident,
+  SourceWatchIssue, SourceWatchObservation, SourceWatchReceipt, SuspendSourceWatch, WatchedApplication,
+} from '../shared/dto/services.js';
 import fs from 'node:fs';
 import { readDeclaredConfig, withDeclaredConfig } from '../project/declared-config.js';
 import path from 'node:path';
@@ -79,6 +83,7 @@ import type {
   IAppDefinition,
 } from '../config/types.js';
 import { AppHandle } from './app-handle.js';
+import { validateProcessTopology } from '../config/define-system.js';
 import { listenerPorts, standbyName, standbyReadiness, standbyScope, standbyTopology, verifyStandbyServices, type StandbyPermit } from './standby-topology.js';
 import { captureMembers, StandbyWorkers, startStandbyWorkers, type WorkerActivation } from './standby-workers.js';
 import { verifyRollbackWorkers } from './rollback-workers.js';
@@ -322,6 +327,24 @@ export class OrchestratorService extends EventEmitter {
   private watchSelection: Set<string> | null = null;
   private readonly watchReceipts = new Map<string, SourceWatchReceipt>();
   private readonly bootstrapSources = new Map<string, { path: string; definition: IAppDefinition }>();
+  // An automatic restart carries the same entry to a new handle. Reusing
+  // the name for another deployment must not expose the previous incident.
+  private readonly watchIncidents = new WeakMap<IEcosystemAppEntry, SourceWatchIncident>();
+
+  private recordWatchOutcome(entry: IEcosystemAppEntry, attempt: number, outcome: SourceWatchIssue | 'accepted'): void {
+    const handle = this.handles.get(entry.name);
+    if (!handle || handle.entry !== entry || handle.definitionRevision || !this.allowsWatch(entry)) return;
+    const previous = this.watchIncidents.get(entry);
+    const event = { at: Date.now(), generation: handle.generation, definitionRevision: handle.definitionRevision, attempt };
+    if (outcome === 'accepted') {
+      if (previous && !previous.recovered && attempt > previous.failed.attempt && handle.status === 'online' &&
+          !this.stoppingApps && !this.appStopIntents.get(entry.name)?.stopped)
+        this.watchIncidents.set(entry, { ...previous, recovered: event });
+    } else if (previous?.failed.attempt !== attempt || outcome.file) {
+      // An aggregate failure follows the individual compiler diagnostics.
+      this.watchIncidents.set(entry, { failed: { ...event, ...outcome } });
+    }
+  }
 
   private allowsWatch(entry: IEcosystemAppEntry): boolean {
     const receipt = this.watchReceipts.get(entry.name);
@@ -507,7 +530,8 @@ export class OrchestratorService extends EventEmitter {
     const config = { ...this.config, apps };
     if (this.fileWatcher) this.fileWatcher.applyConfig(config);
     else {
-      this.fileWatcher = new FileWatcher(this.logger, this, config, this.cwd);
+      this.fileWatcher = new FileWatcher(this.logger, this, config, this.cwd, undefined,
+        (entry, attempt) => this.recordWatchOutcome(entry, attempt, 'accepted'));
       this.fileWatcher.start();
     }
   }
@@ -2387,7 +2411,14 @@ export class OrchestratorService extends EventEmitter {
           throw error;
         }
       } else if (watching && !bootstrap && entry.script && this.fileWatcher?.isWatching(entry)) {
-        const script = await prepareClassicWatch(entry, this.cwd);
+        const attempt = this.fileWatcher.watchStatus(name)?.attempt;
+        const script = await prepareClassicWatch(entry, this.cwd).catch(error => {
+          if (attempt !== undefined && this.fileWatcher?.watchStatus(name)?.attempt === attempt && this.handles.get(name) === handle) {
+            const root = path.resolve(this.cwd, entry.cwd ?? '.');
+            this.recordWatchOutcome(entry, attempt, classicIssue(root, path.resolve(root, entry.script!), error));
+          }
+          throw error;
+        });
         if (script) prepared = { script };
         assertCurrent();
       }
@@ -2580,7 +2611,8 @@ export class OrchestratorService extends EventEmitter {
       const info = this.toProcessInfo(handle);
       if (!registrations) return info;
       const registration = registrations.get(handle.name);
-      const reading = { observedAt, definitionRevision: handle.definitionRevision };
+      const incident = this.watchIncidents.get(handle.entry);
+      const reading = { observedAt, definitionRevision: handle.definitionRevision, ...(incident && { incident: structuredClone(incident) }) };
       if (!this.watchPolicyAllows(handle.entry)) info.watch = { ...reading, state: 'disabled' };
       else if (!this.allowsWatch(handle.entry)) {
         info.watch = { ...reading, state: this.watchReceipts.get(handle.name)?.phase === 'suspended' ? 'suspended' : 'unavailable' };
@@ -3096,6 +3128,11 @@ export class OrchestratorService extends EventEmitter {
     }
     try {
       this.buildService ??= new BuildService(this.devMode, {
+        onWatchOutcome: (name, bootstrap, attempt, outcome) => {
+          const active = this.handles.get(name)?.entry;
+          if (active?.bootstrap && path.resolve(active.cwd ?? this.cwd, active.bootstrap) === bootstrap)
+            this.recordWatchOutcome(active, attempt, outcome);
+        },
         onEsbuildReset: (info) => this.metricsBridge?.recordResilientHandleReset(info),
         onBuildResult: ({ app, kind, durationMs, ok }) =>
           this.metricsBridge?.recordEsbuildBuild(app, kind, durationMs, ok),
@@ -3154,16 +3191,22 @@ export class OrchestratorService extends EventEmitter {
     // application generation. Resolve before allocating topology resources.
     const runtime = await this.bootstrapRuntime(bootstrapAbsPath);
     const standby = this.standby.get(handle);
+    const occupied = [...this.handles.values()].flatMap(other => {
+      if (other === handle || other.status === 'stopped' || (other.status === 'errored' && !other.supervisor)) return [];
+      return (other.topologyProcesses ?? []).flatMap(p =>
+        p.transports ? [{ name: `${other.name}/${p.name}`, transports: p.transports }] : []);
+    });
     if (standby) {
       standby.check();
       // Older application adapters would silently ignore the loopback guard.
       if (!fs.readFileSync(runtime).equals(fs.readFileSync(BOOTSTRAP_PROCESS_PATH)))
         throw Error('Standby requires a matching bootstrap adapter');
-      const occupied = [...this.handles.values()].flatMap(other => other === handle ? [] : listenerPorts(other.topologyProcesses ?? []));
-      topology = standbyTopology(topology, standby.permit, occupied);
+      topology = standbyTopology(topology, standby.permit, listenerPorts(occupied));
       if (entry.readiness) standby.readiness = standbyReadiness(entry.readiness, topology, standby.permit.portOffset);
-      handle.topologyProcesses = topology;
-    }
+    } else validateProcessTopology({ name: entry.name, processes: topology }, { allowEphemeral: true, occupied });
+    // Reserve the effective listeners before yielding to topology or pool
+    // allocation. Concurrent starts for other names see them immediately.
+    handle.topologyProcesses = topology;
     const shifted = (name: string) => standby ? { portOffset: standby.permit.portOffset,
       __standby: { processes: standby.permit.processes, ports: listenerPorts(topology), source: standby.permit.source,
         ...(standby.permit.replaces !== undefined && { replaces: standby.permit.replaces }),
@@ -3380,7 +3423,6 @@ export class OrchestratorService extends EventEmitter {
 
     // Set supervisor on handle BEFORE start so attachLogCapture can access it
     handle.supervisor = supervisor;
-    handle.topologyProcesses = topology;
 
     this.wireSupervisorEvents(entry, handle, supervisor);
 

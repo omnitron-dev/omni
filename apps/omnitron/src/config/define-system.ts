@@ -6,7 +6,7 @@
  */
 
 import { z } from 'zod';
-import type { IAppDefinition, IHttpTransportConfig, IWebSocketTransportConfig, ProcessRateLimit } from './types.js';
+import type { IAppDefinition, IHttpTransportConfig, IProcessEntry, IWebSocketTransportConfig, ProcessRateLimit } from './types.js';
 
 // ---------------------------------------------------------------------------
 // Validation
@@ -67,47 +67,103 @@ export function validateRateLimits(definition: Pick<IAppDefinition, 'name' | 'pr
   }
 }
 
-function validate(definition: IAppDefinition): void {
-  const { name, processes } = definition;
+// Bootstrap metadata is copied as enumerable data. Hidden or computed fields
+// must not turn a listener or a pool into a different topology in the owner.
+function topologyData(name: string, value: object, fields: string[]): void {
+  const proto = value && typeof value === 'object' ? Object.getPrototypeOf(value) : undefined;
+  if (proto !== null && proto !== Object.prototype)
+    throw new DefineSystemError(name, 'Process topology requires plain data');
+  for (const key of fields) {
+    if (!(key in value)) continue;
+    const field = Object.getOwnPropertyDescriptor(value, key);
+    if (!field?.enumerable || !('value' in field))
+      throw new DefineSystemError(name, `Process topology requires enumerable data for ${key}`);
+  }
+}
 
+const ipv4 = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+
+function bindAddress(host = '0.0.0.0'): string {
+  // Canonicalize IPv6 literals only. A host name may resolve to either family.
+  return host.includes(':') && !host.includes('%') ? new URL(`http://[${host}]/`).hostname : host.toLowerCase();
+}
+
+function overlaps(a: string, b: string): boolean {
+  return a === b || (a === '0.0.0.0' && ipv4.test(b)) || (b === '0.0.0.0' && ipv4.test(a)) ||
+    (a === '[::]' && (b.includes(':') || ipv4.test(b))) || (b === '[::]' && (a.includes(':') || ipv4.test(a)));
+}
+
+/** Preflight managed listeners without opening sockets, resolving DNS or loading application modules.
+ * The low-level bootstrap reader can also accept port zero (one ephemeral socket per worker). */
+export function validateProcessTopology(
+  { name, processes }: Pick<IAppDefinition, 'name' | 'processes'>,
+  { allowEphemeral = false, occupied = [] }: {
+    allowEphemeral?: boolean;
+    /** Other applications' effective live or starting listeners, after any standby shift. */
+    occupied?: readonly Pick<IProcessEntry, 'name' | 'transports'>[];
+  } = {},
+): void {
   if (!name || typeof name !== 'string') {
     throw new DefineSystemError(name ?? '?', 'name is required');
   }
 
-  if (!processes || processes.length === 0) {
+  if (!Array.isArray(processes) || processes.length === 0) {
     throw new DefineSystemError(name, 'At least one process must be defined');
   }
 
   const names = new Set<string>();
-  for (const proc of processes) {
-    if (!proc.name) {
-      throw new DefineSystemError(name, 'Every process must have a name');
+  const listeners = new Map<number, Map<string, string>>();
+  function bindings(port: number) {
+    if (!listeners.has(port)) listeners.set(port, new Map());
+    return listeners.get(port)!;
+  }
+  for (const other of occupied) {
+    for (const socket of [other.transports?.http, other.transports?.websocket]) {
+      if (socket?.port) bindings(socket.port).set(bindAddress(socket.host), other.name);
     }
-    if (!proc.module) {
-      throw new DefineSystemError(name, `Process '${proc.name}' must have a module path`);
+  }
+  for (const proc of processes) {
+    topologyData(name, proc, ['name', 'instances', 'scaling', 'transports']);
+    if (!proc.name || typeof proc.name !== 'string') {
+      throw new DefineSystemError(name, 'Every process must have a name');
     }
     if (names.has(proc.name)) {
       throw new DefineSystemError(name, `Duplicate process name '${proc.name}'`);
     }
     names.add(proc.name);
-  }
 
-  // Startup ordering is determined by topology graph (providers before consumers).
-  // topology.access validation is deferred to runtime — service names are resolved
-  // from @Service metadata via auto-discovery, not from process topology config.
-  for (const proc of processes) {
-
-    if (proc.transports?.http?.port != null) {
-      const port = proc.transports.http.port;
-      if (!Number.isInteger(port) || port < 1 || port > 65535) {
-        throw new DefineSystemError(name, `Process '${proc.name}' has invalid HTTP port ${port}`);
-      }
+    const { instances = 1, transports, scaling } = proc;
+    if (!Number.isSafeInteger(instances) || instances < 1)
+      throw new DefineSystemError(name, `Process '${proc.name}' instances must be a positive safe integer`);
+    if (scaling !== undefined) topologyData(name, scaling, ['strategy', 'maxInstances']);
+    if (scaling?.strategy === 'auto') {
+      const { maxInstances = instances * 4 } = scaling;
+      if (instances < 2 || !Number.isSafeInteger(maxInstances) || maxInstances < instances)
+        throw new DefineSystemError(name, `Process '${proc.name}' auto scaling requires 2 <= instances <= maxInstances`);
     }
-    if (proc.transports?.websocket?.port != null) {
-      const port = proc.transports.websocket.port;
-      if (!Number.isInteger(port) || port < 1 || port > 65535) {
-        throw new DefineSystemError(name, `Process '${proc.name}' has invalid WebSocket port ${port}`);
+
+    if (transports === undefined) continue;
+    topologyData(name, transports, ['http', 'websocket']);
+    for (const [protocol, listener] of [['HTTP', transports.http], ['WebSocket', transports.websocket]] as const) {
+      if (listener === undefined) continue;
+      topologyData(name, listener, ['host', 'port']);
+      const { port, host = '0.0.0.0' } = listener;
+      if (typeof host !== 'string' || !host || host.trim() !== host)
+        throw new DefineSystemError(name, `Process '${proc.name}' has invalid ${protocol} host`);
+      if (allowEphemeral && port === 0) continue;
+      if (!Number.isInteger(port) || port < 1 || port > 65535)
+        throw new DefineSystemError(name, `Process '${proc.name}' has invalid ${protocol} port ${port}`);
+      // Every worker opens its own listener. Gateway handoff shifts one
+      // generation's port, it does not share a socket among pool members.
+      if (instances > 1)
+        throw new DefineSystemError(name, `Process '${proc.name}' fixed ${protocol} port ${port} requires instances: 1`);
+      const address = bindAddress(host);
+      const reserved = bindings(port);
+      for (const [other, owner] of reserved) {
+        if (overlaps(address, other))
+          throw new DefineSystemError(name, `Process '${proc.name}' has duplicate ${protocol} port ${port} with '${owner}'`);
       }
+      reserved.set(address, proc.name);
     }
   }
 }
@@ -140,7 +196,10 @@ function applyWsDefaults(config: IWebSocketTransportConfig): IWebSocketTransport
 // ---------------------------------------------------------------------------
 
 export function defineSystem(definition: IAppDefinition): IAppDefinition {
-  validate(definition);
+  validateProcessTopology(definition);
+  for (const proc of definition.processes) {
+    if (!proc.module) throw new DefineSystemError(definition.name, `Process '${proc.name}' must have a module path`);
+  }
   validateRateLimits(definition);
   // Apply top-level defaults
   const result: IAppDefinition = {

@@ -43,7 +43,7 @@ const pool = {
 };
 const inspection = { name: app.name, pid: app.pid, status: app.status, pools: [pool], children: [] };
 const theme = createTheme();
-it('retains only the last observed failure after an accepted automatic update', async () => {
+it('does not infer recovery from a later stable response without owner history', async () => {
   const time = Date.now();
   api.getApp.mockResolvedValueOnce({ ...app, watch: {
     state: 'failed', observedAt: time - 1000, definitionRevision: 3, attempt: 5, accepted: 4,
@@ -57,9 +57,34 @@ it('retains only the last observed failure after an accepted automatic update', 
   fireEvent.click(screen.getByRole('button', { name: 'Refresh application' }));
   expect(await details.findByText(/Watch stable/)).toBeVisible();
   expect(details.queryByText(/still online/)).toBeNull();
-  const prior = details.getByText(/next stable observation 6/).closest('details');
+  expect(details.queryByText(/recovered/)).toBeNull();
+});
+
+it('shows a missed failure and its first accepted recovery on return without an extra request', async () => {
+  const now = Date.now();
+  const failed = { reason: 'syntax', file: 'src/worker.ts', line: 42, generation: 'first', definitionRevision: 3,
+    attempt: 5, at: now - 2000 } as const;
+  const recovered = { generation: 'second', definitionRevision: 0, attempt: 6, at: now - 1000 };
+  api.getApp.mockResolvedValueOnce({ ...app, watch: {
+    state: 'failed', observedAt: now - 1000, definitionRevision: 3, attempt: 5, accepted: 4, incident: { failed },
+  } }).mockResolvedValue({ ...app, generation: 'third', watch: {
+    state: 'stable', observedAt: now, definitionRevision: 0, attempt: 9, accepted: 9, incident: { failed, recovered },
+  } });
+  const first = render(view());
+  expect(await screen.findByText('src/worker.ts:42')).toBeVisible();
+  expect(screen.getByText(/Last failure/)).toHaveTextContent('Syntax error');
+  first.unmount();
+  render(view());
+  const details = within(await screen.findByRole('region', { name: 'Source updates' }));
+  expect(details.getByText(/Watch stable/)).toHaveTextContent('9/9');
+  const prior = details.getByText(/recovered on attempt 6/).closest('details');
   expect(prior).not.toHaveAttribute('open');
+  fireEvent.click(details.getByText(/recovered on attempt 6/));
+  expect(prior).toHaveTextContent('Syntax error · src/worker.ts:42');
   expect(prior).toHaveTextContent('generation first · definition 3');
+  expect(prior).toHaveTextContent('First accepted recovery · Attempt 6 · generation second');
+  expect(api.getApp).toHaveBeenCalledTimes(2);
+  expect(api.inspect).not.toHaveBeenCalled();
 });
 
 it('labels old build observations and never infers availability from them', async () => {

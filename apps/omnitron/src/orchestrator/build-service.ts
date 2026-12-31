@@ -22,7 +22,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { OutputFile } from 'esbuild';
 import { ResilientHandle, type ResetInfo } from '@omnitron-dev/titan/utils';
 import type { IAppDefinition } from '../config/types.js';
-import type { SourceWatchBuild } from '../shared/dto/services.js';
+import type { SourceWatchBuild, SourceWatchIssue } from '../shared/dto/services.js';
+import { compilerIssue } from './watch-incident.js';
 import { bootstrapInputs, externalizeNonRelativePlugin } from './runtime-package-resolution.js';
 
 // =============================================================================
@@ -69,6 +70,7 @@ interface WatchSession {
   attempt: number;
   accepted: number;
   failed: boolean;
+  report: (outcome: SourceWatchIssue | 'accepted') => void;
   published?: BuildResult;
   acknowledged?: string[];
   busy: boolean;
@@ -296,6 +298,7 @@ async function stageOutputs(files: OutputFile[]) {
 // =============================================================================
 
 export interface BuildServiceTelemetry {
+  onWatchOutcome?: (name: string, bootstrap: string, attempt: number, outcome: SourceWatchIssue | 'accepted') => void;
   /** Forwarded from the internal ResilientHandle whenever esbuild resets. */
   onEsbuildReset?: (info: ResetInfo) => void;
   /**
@@ -424,6 +427,12 @@ export class BuildService {
       closed: false, handles: [], ready: previous, timer: null, firstChangeAt: 0,
       notify: () => debouncedOnChange(),
       attempt: ++this.watchAttempt, accepted: 0, failed: false,
+      report: outcome => {
+        if (session.closed) return;
+        if (outcome !== 'accepted') session.failed = true;
+        try { this.telemetry.onWatchOutcome?.(appName, bootstrapAbsPath, session.attempt, outcome); }
+        catch { /* An observer cannot change build admission. */ }
+      },
       bootstrap: bootstrapAbsPath, definition, sourceMaps, pending: [], revision: {}, busy: false,
     };
     this.watchHandles.set(appName, session);
@@ -556,7 +565,7 @@ export class BuildService {
     if (!session || session.closed || session.revision !== revision) return;
     session.attempt = ++this.watchAttempt;
     session.revision = {};
-    session.failed = true;
+    session.report({ reason: 'definition' });
   }
 
   watchBuildStatus(appName: string, mode: 'verify' | 'observe' = 'verify'): SourceWatchBuild | undefined {
@@ -585,13 +594,16 @@ export class BuildService {
       if (!stamp || outputStamp(file) !== stamp) {
         // An inventory cannot keep reporting a publication already rejected
         // by a strict read. A fresh commit supplies new stamps and clears this.
-        session.failed = true;
+        session.report({ reason: 'changed' });
         delete session.acknowledged;
         return snapshot('failed');
       }
     }
     // A no-op rebuild is accepted only for the same complete serving graph.
-    session.accepted = session.attempt;
+    if (session.accepted !== session.attempt) {
+      session.accepted = session.attempt;
+      session.report('accepted');
+    }
     return snapshot('stable');
   }
 
@@ -704,14 +716,14 @@ export class BuildService {
           }
           ok = true;
         } finally {
-          if (!ok && revision === session.revision) session.failed = true;
+          if (!ok && revision === session.revision) session.report({ reason: 'publication' });
           discard();
           this.recordBuildResult(appName, kind, Date.now() - started, ok);
         }
       };
       return { result, commit, discard };
     } catch (error) {
-      if (revision === session.revision) session.failed = true;
+      if (revision === session.revision) session.report({ reason: 'compile' });
       session.busy = false;
       this.recordBuildResult(appName, kind, Date.now() - started, false);
       throw error;
@@ -854,7 +866,7 @@ export class BuildService {
               const recovering = failed;
               failed = result.errors.length > 0;
               let nextHash: string | null = null;
-              if (failed) session.failed = true;
+              if (failed) session.report(compilerIssue(path.dirname(path.dirname(outPath)), entryPath, result.errors[0]));
               if (failed && !isInitialBuild && !explicitRebuilds) session.revision = {};
               if (result.errors.length === 0) {
                 try {
@@ -866,7 +878,7 @@ export class BuildService {
                   nextHash = createHash('sha1').update(js.contents).digest('hex');
                 } catch (error) {
                   failed = true;
-                  session.failed = true;
+                  session.report({ reason: 'compile' });
                   if (!isInitialBuild && !explicitRebuilds) session.revision = {};
                   if (isInitialBuild) onFirstBuild?.(error instanceof Error ? error : new Error(String(error)));
                   throw error;

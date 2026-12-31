@@ -124,6 +124,9 @@ describe('classic watches follow the authoritative application lifecycle', () =>
     expect(await f.currentHttp(entry)).toEqual(before);
     expect(f.owner.getHandle(entry.name)).toBe(original);
     expect(subscription.close).not.toHaveBeenCalled();
+    const reading = () => f.owner.list({ watchedApps: f.owner.getWatchedApps() })[0]!.watch!;
+    expect(reading().incident).toMatchObject({ failed: { generation: original.generation, attempt: pending.build!.attempt,
+      file: 'main.cjs', line: 1, reason: 'syntax' } });
     f.revise(entry, 'repaired');
     fs.writeFileSync(script, source);
     subscription.emit('change', 'main.cjs');
@@ -136,6 +139,9 @@ describe('classic watches follow the authoritative application lifecycle', () =>
       expect(fixed.build!.accepted).toBe(fixed.build!.attempt);
       expect(fixed.build!.accepted).toBeGreaterThan(pending.build!.attempt);
       expect(fixed.registration?.generation).not.toBe(initial.registration!.generation);
+      expect(reading().incident?.recovered).toMatchObject({
+        generation: fixed.registration!.generation, attempt: fixed.build!.accepted,
+      });
     }, { timeout: 8000 });
     expect(f.boots(entry)).toHaveLength(2);
   }, 15000);

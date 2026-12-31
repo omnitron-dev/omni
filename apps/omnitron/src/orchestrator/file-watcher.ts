@@ -112,7 +112,8 @@ export class FileWatcher {
     private readonly orchestrator: OrchestratorService,
     private config: IEcosystemConfig,
     private readonly cwd: string,
-    private readonly debounceMs: number = 300
+    private readonly debounceMs: number = 300,
+    private readonly onAccepted?: (entry: IEcosystemAppEntry, attempt: number) => void,
   ) {}
 
   /** Subscribe to the authoritative inventory selected by the owner. */
@@ -209,7 +210,10 @@ export class FileWatcher {
   acceptWatchBuild(name: string, attempt: number | undefined): boolean {
     const app = this.apps.get(name);
     if (!this.running || !app || app.attempt !== attempt || app.debounceTimer || app.pendingFiles.size) return false;
-    app.accepted = attempt;
+    if (app.accepted !== attempt) {
+      app.accepted = attempt;
+      this.onAccepted?.(app.entry, attempt);
+    }
     return true;
   }
 

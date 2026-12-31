@@ -1,3 +1,4 @@
+import { validateProcessTopology } from '../config/define-system.js';
 import type { IProcessEntry } from '../config/types.js';
 import type { AppReadinessConfig } from '../health/contracts.js';
 import type { InstalledAppBinding } from '../shared/dto/stack-execution.js';
@@ -62,7 +63,7 @@ export function standbyName(permit: StandbyPermit): string {
   return target;
 }
 
-export function listenerPorts(topology: readonly IProcessEntry[]): number[] {
+export function listenerPorts(topology: readonly Pick<IProcessEntry, 'transports'>[]): number[] {
   return topology.flatMap(p => [p.transports?.http, p.transports?.websocket].flatMap(t => t ? [t.port] : []));
 }
 
@@ -112,6 +113,7 @@ function reviewedTopology(topology: IProcessEntry[], permit: StandbyRoute & Pick
   const allowed = new Map(processes.map(p => [p.name, p]));
   if (!topology.length || allowed.size !== topology.length || processes.length !== topology.length)
     throw Error('Invalid standby process inventory');
+  validateProcessTopology({ name: 'standby', processes: topology });
   const result: IProcessEntry[] = topology.map(p => ({ ...p, ...(p.transports && { transports: {
     ...(p.transports.http && { http: { ...p.transports.http } }),
     ...(p.transports.websocket && { websocket: { ...p.transports.websocket } }),
@@ -142,8 +144,7 @@ function reviewedTopology(topology: IProcessEntry[], permit: StandbyRoute & Pick
     for (const listener of [process.transports?.http, process.transports?.websocket]) {
       if (!listener) continue;
       const shifted = listener.port + portOffset;
-      if (review.instances !== 1 || !Number.isSafeInteger(listener.port) || listener.port < 1 ||
-          shifted > 65535 || ports.has(shifted)) throw Error('Unsafe or duplicate standby listener');
+      if (shifted > 65535 || ports.has(shifted)) throw Error('Unsafe or duplicate standby listener');
       ports.add(shifted);
       listener.host = '127.0.0.1';
       listener.port = shifted;

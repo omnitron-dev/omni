@@ -5,18 +5,21 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { MemoryRouter, useNavigate } from 'react-router-dom';
 import { ThemeProvider, createTheme } from '@mui/material/styles';
 import '@testing-library/jest-dom/vitest';
-import type { ManagedContainer, IStackInfo } from '../../src/shared/dto/services.js';
+import type { ManagedContainer, IStackInfo, StorageSnapshot } from '../../src/shared/dto/services.js';
 import { stackFixture } from '../helpers/stack-fixture.js';
 
 const rpc = vi.hoisted(() => ({
+  observe: vi.fn(), readSpace: true,
   activity: vi.fn(), list: vi.fn(), stacks: vi.fn(), start: vi.fn(), stop: vi.fn(), remove: vi.fn(), logs: vi.fn(), readStacks: true, readLogs: true,
 }));
 vi.mock('src/netron/client', () => ({
-  infra: { storageActivity: rpc.activity, listContainers: rpc.list, startContainer: rpc.start, stopContainer: rpc.stop, removeContainer: rpc.remove, getContainerLogs: rpc.logs },
+  infra: { observeStorage: rpc.observe, storageActivity: rpc.activity, listContainers: rpc.list, startContainer: rpc.start,
+    stopContainer: rpc.stop, removeContainer: rpc.remove, getContainerLogs: rpc.logs },
   project: { listStacks: rpc.stacks },
 }));
 vi.mock('src/auth/access', () => ({
   useAccess: () => ({ can: (permission: string) =>
+    (permission !== 'OmnitronInfra.observeStorage' || rpc.readSpace) &&
     (permission !== 'OmnitronProject.listStacks' || rpc.readStacks) && (permission !== 'OmnitronInfra.getContainerLogs' || rpc.readLogs) }),
 }));
 import ContainersPage from '../../webapp/src/pages/containers.js';
@@ -35,7 +38,8 @@ let navigate: ReturnType<typeof useNavigate>;
 function Location() { navigate = useNavigate(); return null; }
 const view = (path = '/projects/sample/containers') => <StrictMode><ThemeProvider theme={createTheme()}><MemoryRouter initialEntries={[path]}><Location /><ContainersPage /></MemoryRouter></ThemeProvider></StrictMode>;
 beforeEach(() => {
-  vi.clearAllMocks(); rpc.readStacks = true; rpc.readLogs = true;
+  vi.clearAllMocks(); rpc.readStacks = true; rpc.readLogs = true; rpc.readSpace = true;
+  rpc.observe.mockReset();
   rpc.activity.mockResolvedValue([]);
   rpc.list.mockResolvedValue(containers); rpc.stacks.mockResolvedValue([remote]); rpc.start.mockResolvedValue({ success: true });
   rpc.logs.mockResolvedValue({ logs: '' }); rpc.remove.mockResolvedValue({ success: true });
@@ -266,4 +270,132 @@ it('scopes admission warnings to the selected project without repeating probes',
   expect(screen.getByText(/Last confirmed page-1/)).toBeInTheDocument();
   expect(screen.queryByText(/other-import/)).toBeNull();
   expect(rpc.activity.mock.calls.length).toBe(rpc.list.mock.calls.length);
+});
+
+const checkSpace = () => screen.getByRole('button', { name: 'Check space' });
+function storage(): StorageSnapshot {
+  const measuredAt = new Date().toISOString(), expiresAt = new Date(Date.now() + 30_000).toISOString();
+  const counters = { observedAt: measuredAt, totalBytes: 8192, availableBytes: 2048 };
+  const use = { ...counters, project: 'sample-internal', stack: 'local', service: 'db', container: 'private-name',
+    mount: '/private/mount', containerId: 'private-container', startedAt: measuredAt };
+  return {
+    measuredAt, expiresAt, owner: 'private-owner', id: 'private-snapshot', writeVerified: false,
+    gaps: ['private-name: /private/failure'],
+    host: (['vm', 'backing', 'scratch'] as const).map(role => ({ ...counters, device: 'private-device', role })),
+    volumes: [{ ...counters, device: 'private-device', engine: 'private-engine', filesystemId: 'private-filesystem',
+      capacityVaries: true, uses: [
+        { ...use, role: 'postgres-data' },
+        { ...use, role: 'postgres-wal', totalBytes: 4096, availableBytes: 0 },
+        { ...use, role: 'minio-data', service: 'objects', totalBytes: 16384, availableBytes: 1024 },
+        { ...use, role: 'minio-data', project: 'other', service: 'private-objects', availableBytes: 5000 },
+      ] }],
+  };
+}
+
+it('measures once by request, separates quotas and hides paths, owners and unrelated uses', async () => {
+  rpc.stacks.mockResolvedValue([stackFixture('research', { runtimeScope: { project: 'sample-internal', stack: 'local' } })]);
+  rpc.observe.mockResolvedValueOnce(storage()).mockRejectedValueOnce(Error('private-name: /private/failure'));
+  render(view('/projects/sample/containers?stack=research'));
+  await screen.findByRole('button', { name: 'Check space' });
+  fireEvent.click(screen.getByTitle('Refresh'));
+  expect(rpc.observe).not.toHaveBeenCalled();
+  fireEvent.click(checkSpace());
+  const dialog = within(await screen.findByRole('dialog', { name: 'Local storage' }));
+  expect(await dialog.findByText('VM storage')).toBeVisible();
+  for (const text of ['Backing disk', 'Scratch space', 'MinIO data', 'PostgreSQL data', 'PostgreSQL WAL',
+    /Incomplete coverage/, /Writes were not tested/, /limits differ/, /Expires/]) expect(dialog.getByText(text)).toBeVisible();
+  expect(dialog.getByText('PostgreSQL WAL').nextElementSibling).toHaveTextContent('0 B free of 4 KiB');
+  expect(dialog.getByText('MinIO data').nextElementSibling).toHaveTextContent('1 KiB free of 16 KiB');
+  expect(dialog.getByText('sample / research · objects')).toBeVisible();
+  expect(dialog.queryByText(/private|sample-internal/)).toBeNull();
+  expect(rpc.observe.mock.calls).toEqual([[]]);
+  fireEvent.click(dialog.getByRole('button', { name: 'Check again' }));
+  expect(await dialog.findByText('Local storage readings are unavailable.')).toBeVisible();
+  expect(dialog.queryByText(/private|MinIO data/)).toBeNull();
+  expect(rpc.observe).toHaveBeenCalledTimes(2);
+});
+
+const GiB = 1024 ** 3;
+it.each([
+  [GiB, 'MinIO write limit reached', null],
+  [GiB + 1, 'A PUT of unknown size', 0],
+  [2 * GiB, 'A PUT of unknown size', GiB / 2 - 1],
+  [2 * GiB + 1, 'A 1 GiB upload part', GiB / 2],
+  [3 * GiB, 'A 1 GiB upload part', GiB - 1],
+  [3 * GiB + 1, null, null],
+] as const)('uses the individual MinIO quota at %s free bytes without asserting PUT success', async (availableBytes, warning, max) => {
+  const snapshot = storage(), group = snapshot.volumes[0]!;
+  const service = 'objects' + 'w'.repeat(120);
+  snapshot.gaps = [];
+  // A second MinIO mount on this device has a different, ample quota.
+  Object.assign(group.uses[2]!, { service, availableBytes, totalBytes: 100 * GiB });
+  Object.assign(group.uses[3]!, { service: 'other', availableBytes: 5 * GiB, totalBytes: 64 * GiB });
+  rpc.observe.mockResolvedValueOnce(snapshot);
+  render(view('/containers'));
+  fireEvent.click(checkSpace());
+  const row = (await screen.findByText('sample-internal / local · ' + service)).closest('dt')!.parentElement!;
+  expect(screen.getByText(/Writes were not tested/)).toBeVisible();
+  expect(screen.queryAllByRole('alert')).toHaveLength(warning ? 1 : 0);
+  if (warning) {
+    const alert = within(row).getByRole('alert');
+    expect(alert).toHaveTextContent(warning);
+    // Preserve locale-specific separators, including non-breaking spaces.
+    if (max !== null) expect(alert.textContent).toContain('is ' + max.toLocaleString() + ' bytes.');
+  }
+  expect(row).not.toHaveTextContent(/verified|succeeded|safe to write/i);
+});
+
+it('retires a pending observation on a scope or permission change and never probes remote stacks', async () => {
+  let reply!: (data: StorageSnapshot) => void;
+  rpc.observe.mockImplementationOnce(() => new Promise(resolve => { reply = resolve; }));
+  const page = render(view('/containers'));
+  fireEvent.click(checkSpace());
+  expect(screen.getByRole('button', { name: 'Check again' })).toBeDisabled();
+  await act(async () => { await navigate('/projects/sample/containers?stack=test'); });
+  expect(screen.queryByRole('button', { name: 'Check space' })).toBeNull();
+  expect(screen.queryByRole('dialog')).toBeNull();
+  await act(async () => { await navigate('/containers'); });
+  rpc.observe.mockResolvedValueOnce({ ...storage(), host: [], volumes: [] });
+  fireEvent.click(checkSpace());
+  expect(await screen.findByText(/No MinIO or PostgreSQL/)).toBeVisible();
+  await act(async () => reply(storage()));
+  expect(screen.queryByText('VM storage')).toBeNull();
+  rpc.readSpace = false;
+  page.rerender(view('/containers'));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Check space' })).toBeNull();
+  expect(rpc.observe).toHaveBeenCalledTimes(2);
+});
+
+it('expires an open reading without another RPC', async () => {
+  render(view('/containers'));
+  await screen.findByText('project-db');
+  vi.useFakeTimers();
+  try {
+    rpc.observe.mockResolvedValueOnce(storage());
+    await act(async () => fireEvent.click(checkSpace()));
+    expect(screen.getByText(/Expires/)).toBeInTheDocument();
+    await act(async () => vi.advanceTimersByTimeAsync(30_001));
+    expect(screen.getByText(/Snapshot expired/)).toBeInTheDocument();
+    expect(rpc.observe).toHaveBeenCalledTimes(1);
+  } finally { vi.useRealTimers(); }
+});
+
+it('retires the physical scope behind a public stack name and formats the new reading in the local language', async () => {
+  const local = (project: string) => stackFixture('dev', { runtimeScope: { project, stack: 'local' } });
+  useProjectStore.setState({ stacksByProject: { sample: [local('previous')] } });
+  let reply!: (data: StorageSnapshot) => void;
+  rpc.observe.mockImplementationOnce(() => new Promise(resolve => { reply = resolve; }));
+  render(view('/projects/sample/containers?stack=dev'));
+  fireEvent.click(checkSpace());
+  act(() => { useProjectStore.setState({ stacksByProject: { sample: [local('sample-internal')] } }); });
+  expect(screen.queryByRole('dialog')).toBeNull();
+  const fresh = storage();
+  fresh.host[0]!.availableBytes = 1536;
+  rpc.observe.mockResolvedValueOnce(fresh);
+  fireEvent.click(checkSpace());
+  const capacity = (await screen.findByText('VM storage')).nextElementSibling;
+  await act(async () => reply(storage()));
+  expect(capacity).toHaveTextContent((1.5).toLocaleString() + ' KiB free');
+  expect(screen.getByText(new Date(fresh.measuredAt).toLocaleString())).toHaveAttribute('datetime', fresh.measuredAt);
 });

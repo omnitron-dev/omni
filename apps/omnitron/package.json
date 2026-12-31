@@ -116,6 +116,10 @@
       "types": "./dist/shared/relay-reading.d.ts",
       "default": "./dist/shared/relay-reading.js"
     },
+    "./runtime-space": {
+      "types": "./dist/shared/runtime-space.d.ts",
+      "default": "./dist/shared/runtime-space.js"
+    },
     "./stack-reading": {
       "types": "./dist/shared/stack-reading.d.ts",
       "default": "./dist/shared/stack-reading.js"

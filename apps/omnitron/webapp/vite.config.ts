@@ -96,6 +96,7 @@ export default defineConfig({
       // Whether a node's replication keeps up — the stack pages and `stack status` alike.
       '@omnitron-dev/omnitron/metrics-storage-reading': path.resolve(here, '../src/shared/metrics-storage-reading.ts'),
       '@omnitron-dev/omnitron/relay-reading': path.resolve(here, '../src/shared/relay-reading.ts'),
+      '@omnitron-dev/omnitron/runtime-space': path.resolve(here, '../src/shared/runtime-space.ts'),
       '@omnitron-dev/omnitron/stack-reading': path.resolve(here, '../src/shared/stack-reading.ts'),
       '@omnitron-dev/omnitron/sync-reading': path.resolve(here, '../src/shared/sync-reading.ts'),
       // Config types (imported by DTO)

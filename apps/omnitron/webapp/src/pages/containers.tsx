@@ -29,6 +29,7 @@ import { Link as RouterLink } from 'react-router-dom';
 import Link from '@mui/material/Link';
 import { useStackContext } from 'src/hooks/use-stack-context';
 import { StackInfrastructure } from 'src/components/stack-infrastructure';
+import { ContainerStorage } from 'src/components/container-storage';
 import { formatBytes } from 'src/utils/metric-series';
 import { changeContainerOperation, type ContainerOperation, useScopedStacks, useProjectStore } from 'src/stores/project.store';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
@@ -241,7 +242,7 @@ export default function ContainersPage() {
 }
 
 function ContainerInventory() {
-  const { activeProject, activeStack, visibleStackName } = useStackContext();
+  const { activeProject, activeStack, visibleStackName, namespacePrefixes } = useStackContext();
   const { can } = useAccess();
   const canReadStacks = can('OmnitronProject.listStacks');
   const fetchStacks = useProjectStore((state) => state.fetchStacks);
@@ -254,7 +255,9 @@ function ContainerInventory() {
   }, [activeProject, canReadStacks, inventory, fetchStacks]);
   const selected = activeStack && canReadStacks ? inventory?.find(stack => stack.name === activeStack) : undefined;
   const readLocal = can('OmnitronInfra.listContainers') && (!activeStack || selected?.type === 'local');
-  const remoteStacks = useScopedStacks().filter(s => canReadStacks && s.type !== 'local');
+  const stacks = useScopedStacks();
+  const remoteStacks = stacks.filter(s => canReadStacks && s.type !== 'local');
+  const localStacks = stacks.filter(s => canReadStacks && s.type === 'local');
   const readActivity = readLocal && can('OmnitronInfra.storageActivity');
   // One shared polling loop (see `use-polled-resource`): no overlapping
   // requests when the daemon is slow, no polling from a hidden tab, and a
@@ -490,9 +493,21 @@ function ContainerInventory() {
       />
       {readLocal && <Stack direction="row" spacing={1} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
         <Chip size="small" variant="outlined" label="Local node" />
-        <Typography variant="caption" sx={{ color: 'text.secondary' }}>
+        <Typography variant="caption" sx={{ color: 'text.secondary', flex: '1 1 15rem' }}>
           {activeProject ? `Containers owned by ${[activeProject, activeStack].filter(Boolean).join(' / ')} on this controller.` : "This controller's Docker engine, including control-plane and unassigned containers."}
         </Typography>
+        {can('OmnitronInfra.observeStorage') && (!activeProject || (!inventoryError && localStacks.length > 0)) &&
+          <ContainerStorage
+            key={JSON.stringify([namespacePrefixes, localStacks.map(s => [s.name, s.runtimeScope])])}
+            scopeLabel={(project, stack) => {
+              if (!activeProject) return [project, stack].filter(Boolean).join(' / ');
+              if (!project || !stack) return null;
+              const name = visibleStackName(project, stack);
+              const local = localStacks.find(s => s.name === name);
+              if (!local || (local.runtimeScope && (local.runtimeScope.project !== project || local.runtimeScope.stack !== stack))) return null;
+              return activeProject + ' / ' + name;
+            }}
+          />}
       </Stack>}
       {activeProject && (!canReadStacks || inventory === undefined || inventoryError) && (
         <Alert severity={inventoryError ? 'warning' : 'info'} variant="outlined">

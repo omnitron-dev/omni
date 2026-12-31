@@ -5,12 +5,6 @@ import type { ContainerState } from './types.js';
 import { createContainerCapacityReader, type ContainerVolumeReading } from './container-runtime.js';
 import type { StorageHostVolume, StorageSnapshot, VolumeGroup } from '../shared/dto/storage.js';
 
-export function minioHeadroom(available: number, total: number) {
-  const reserve = Math.floor(total / 100);
-  const remaining = available - reserve;
-  return { reserve, remaining, largest: Math.floor((remaining - 1) / 2) };
-}
-
 export function recordVolumes(
   groups: Map<string, VolumeGroup>, container: ContainerState, samples: ContainerVolumeReading[]
 ): void {

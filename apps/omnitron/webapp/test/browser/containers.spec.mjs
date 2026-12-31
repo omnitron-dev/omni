@@ -7,6 +7,45 @@ const target = {
 };
 const other = { ...target, name: 'backup', containerId: 'b'.repeat(64), networkAttached: true };
 
+test('an on-demand local storage check keeps readings and actions reachable at 320px', async ({ context, page, url }) => {
+  let reads = 0;
+  const service = 'objects' + 'w'.repeat(120);
+  await stubInventory(context, {
+    'OmnitronInfra.listContainers': [target],
+    'OmnitronInfra.observeStorage': () => {
+      reads++;
+      const measuredAt = new Date().toISOString();
+      const row = { observedAt: measuredAt, totalBytes: 2 ** 40, availableBytes: 2 ** 34 };
+      return {
+        id: 'internal-snapshot', owner: 'internal-owner', measuredAt, expiresAt: new Date(Date.now() + 30_000).toISOString(),
+        writeVerified: false, gaps: ['internal-reading'], host: ['vm', 'backing', 'scratch'].map(role => ({ ...row, role })),
+        volumes: [{ ...row, capacityVaries: true, uses: [
+          { ...row, role: 'postgres-wal', service: 'database' },
+          { ...row, role: 'minio-data', service, availableBytes: 1024 ** 3, totalBytes: 100 * 1024 ** 3 },
+        ] }],
+      };
+    },
+  });
+  await page.setViewportSize({ width: 320, height: 450 });
+  await page.goto(url + '/containers');
+  const check = page.getByRole('button', { name: 'Check space' });
+  await expect(check).toBeVisible();
+  expect(reads).toBe(0);
+  await check.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Local storage' });
+  await expect(dialog).toContainText('PostgreSQL WAL');
+  await expect(dialog).toContainText(service);
+  await expect(dialog).toContainText('MinIO write limit reached');
+  await expect(dialog).not.toContainText('internal-');
+  const body = dialog.getByRole('region', { name: 'Local storage' });
+  await body.press('End');
+  expect(await body.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await expect(dialog.getByRole('button', { name: 'Check again' })).toBeInViewport();
+  await dialog.getByRole('button', { name: 'Close' }).press('Enter');
+  await expect(check).toBeFocused();
+  expect(reads).toBe(1);
+});
+
 test('mobile container diagnosis keeps search, details, logs and removal usable by keyboard at 320px', async ({ context, page, url }) => {
   let logRead;
   const removals = [];

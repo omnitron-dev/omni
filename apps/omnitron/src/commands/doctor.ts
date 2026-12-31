@@ -44,7 +44,8 @@ import { readHostStorage } from '../monitoring/host-storage.js';
 import type { IDaemonConfig } from '../config/types.js';
 import type { VolumeGroup } from '../shared/dto/storage.js';
 import { compareVolumeReport } from './volume-changes.js';
-import { minioHeadroom, recordVolumes } from '../infrastructure/storage-observation.js';
+import { minioHeadroom } from '../shared/runtime-space.js';
+import { recordVolumes } from '../infrastructure/storage-observation.js';
 import { createContainerCapacityReader } from '../infrastructure/container-runtime.js';
 import type { ContainerState } from '../infrastructure/types.js';
 import { emitJson, isJsonMode } from './output.js';
@@ -1611,20 +1612,17 @@ async function checkVolumeCapacity(
 
 /** MinIO's single-disk hasSpaceFor check is independent of its readiness check. */
 function checkMinioCapacity(findings: Findings, name: string, available: number, total: number) {
-  const gib = 1024 ** 3;
-  // MinIO requires strictly more than the 1% floor after reserving twice a
-  // known upload (or part) size, or 1 GiB when its size is unknown.
-  const { reserve, remaining, largest } = minioHeadroom(available, total);
-  if (largest >= gib) return;
+  const { reserve, limit, largest, unknownSizeFits } = minioHeadroom(available, total);
+  if (!limit) return;
   findings.add({
     id: 'infra.minio-capacity',
-    severity: remaining <= 0 ? 'error' : 'warning',
-    title: `MinIO "${name}" ` + (remaining <= 0 ? 'has reached its write limit' :
-      remaining <= gib ? 'lacks space for unknown-size writes' : 'lacks space for a 1 GiB upload part'),
+    severity: limit === 'floor' ? 'error' : 'warning',
+    title: `MinIO "${name}" ` + (limit === 'floor' ? 'has reached its write limit' :
+      limit === 'unknown-size' ? 'lacks space for unknown-size writes' : 'lacks space for a 1 GiB upload part'),
     evidence: [
       `/data: ${available} of ${total} bytes available, 1% floor ${reserve} bytes`,
       `Largest known-size PUT or part by capacity: ${largest < 0 ? 'none' : largest + ' bytes'}`,
-      `Unknown-size reservation (1 GiB): ${remaining > gib ? 'fits' : 'insufficient'}`,
+      `Unknown-size reservation (1 GiB): ${unknownSizeFits ? 'fits' : 'insufficient'}`,
     ],
     remedy: 'Free space on the filesystem backing /data or expand it. Check shared container storage and rerun omnitron doctor.',
   });

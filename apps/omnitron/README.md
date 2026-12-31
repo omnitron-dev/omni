@@ -127,6 +127,12 @@ application's last confirmed cursor for the next page. Console → Containers
 shows paused and outstanding work without exposing settlement tokens.
 Outstanding tickets survive controller restart. Refusal details are transient.
 
+Use **Containers → Check space** on a local scope to request one measurement.
+Compare MinIO, PostgreSQL data and WAL at their own mounts. Check the time and
+coverage before acting. The dialog flags the MinIO reserve, unknown-size PUT
+and 1 GiB part limits using the same calculation as doctor. **Check again**
+requests a new sample. Neither check writes objects or reserves capacity.
+
 The CLI and daemon require Node.js 22.14+ on 22.x or 23.6+, including the Node-API support needed by SQLite. Configure an ecosystem before starting applications. `omnitron up` starts the daemon and may start configured stacks.
 
 In **Console → Projects → Create project**, choose automation, persistence and

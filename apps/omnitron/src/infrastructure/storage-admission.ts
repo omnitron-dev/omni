@@ -3,8 +3,8 @@ import type { DaemonStateStore } from '../daemon/daemon-state-store.service.js';
 import type {
   StorageActivity, StorageBatch, StorageDecision, StoragePressure, StorageReservation, StorageScope, StorageSnapshot, StorageTicket,
 } from '../shared/dto/storage.js';
-import { runtimeReserveBytes } from '../shared/runtime-space.js';
-import { minioHeadroom, observationLifetime } from './storage-observation.js';
+import { minioHeadroom, runtimeReserveBytes } from '../shared/runtime-space.js';
+import { observationLifetime } from './storage-observation.js';
 
 interface Budget { resource: string; requiredBytes: number; availableBytes: number }
 interface Hold {
@@ -119,7 +119,7 @@ export function storageBudget(snapshot: StorageSnapshot, request: StorageBatch):
     for (const use of group.uses) {
       // A later PG observation of the same capacity can be lower than MinIO's.
       const minio = objectVolumes.has(use.totalBytes)
-        ? minioHeadroom(use.availableBytes, use.totalBytes).reserve + 2 * 1024 ** 3 + 1 : 0;
+        ? minioHeadroom(use.availableBytes, use.totalBytes).minimumForGiBPart : 0;
       const availableBytes = Math.max(0, use.availableBytes - Math.max(minio, runtimeReserveBytes(use.totalBytes)));
       const prior = result.get(id);
       if (!prior || availableBytes < prior.availableBytes)

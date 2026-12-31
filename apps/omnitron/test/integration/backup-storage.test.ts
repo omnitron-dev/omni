@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { backupStorageObjects, restoreStorageObjects } from '../../src/services/backup-storage.js';
 import { ensureImage } from '../../src/infrastructure/container-runtime.js';
 import { minioPreset } from '../../src/infrastructure/presets/minio.js';
-import { minioHeadroom } from '../../src/infrastructure/storage-observation.js';
+import { minioHeadroom } from '../../src/shared/runtime-space.js';
 import { testExecution } from '../fixtures/execution.js';
 
 // CI exercises fresh preset provisioning. An explicitly supplied image must already be cached.

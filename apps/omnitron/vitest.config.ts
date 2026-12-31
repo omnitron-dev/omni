@@ -48,6 +48,7 @@ export default defineConfig({
       '@omnitron-dev/titan-metrics': path.resolve(import.meta.dirname, '../../packages/titan-metrics/src/index.ts'),
       kysely: require.resolve('kysely'),
       '@omnitron-dev/omnitron/relay-reading': path.resolve(import.meta.dirname, 'src/shared/relay-reading.ts'),
+      '@omnitron-dev/omnitron/runtime-space': path.resolve(import.meta.dirname, 'src/shared/runtime-space.ts'),
       '@omnitron-dev/omnitron/stack-reading': path.resolve(import.meta.dirname, 'src/shared/stack-reading.ts'),
       '@omnitron-dev/omnitron/sync-reading': path.resolve(import.meta.dirname, 'src/shared/sync-reading.ts'),
 

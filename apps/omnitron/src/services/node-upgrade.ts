@@ -229,20 +229,28 @@ export async function runUpgrade(plan: UpgradePlan, runner: UpgradeRunner): Prom
 
     if (failed) break;
 
-    const installed = await runner.install(step.node);
-    if (!installed) {
+    let phase: 'install' | 'activate' = 'install';
+    try {
+      if (await runner.install(step.node) !== true) {
+        failed = {
+          nodeId: step.node.nodeId, name: step.node.name, ok: false,
+          detail: 'the install failed; this node is unchanged',
+        };
+        break;
+      }
+      phase = 'activate';
+      if (await runner.activate(step.node) !== true) {
+        failed = {
+          nodeId: step.node.nodeId, name: step.node.name, ok: false,
+          detail: 'activation not confirmed; inspect the host before continuing',
+        };
+        break;
+      }
+    } catch (err) {
+      // An unanswered command cannot establish which version is active.
       failed = {
         nodeId: step.node.nodeId, name: step.node.name, ok: false,
-        detail: 'the install failed; this node is unchanged',
-      };
-      break;
-    }
-
-    const activated = await runner.activate(step.node);
-    if (!activated) {
-      failed = {
-        nodeId: step.node.nodeId, name: step.node.name, ok: false,
-        detail: `the new version did not come up; the previous one is still installed on this node`,
+        detail: `${phase} unconfirmed — ${err instanceof Error ? err.message : 'no reply'}`,
       };
       break;
     }

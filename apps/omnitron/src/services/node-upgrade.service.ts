@@ -91,7 +91,8 @@ export interface BuiltBundle {
 
 export class NodeUpgradeService {
   private readonly progressByNode = new Map<string, NodeUpgradeProgress>();
-  private readonly inFlight = new Set<string>();
+  // The queue object identifies its rollout even if a cancelled node is immediately requeued.
+  private readonly inFlight = new Map<string, readonly string[]>();
   /** Nodes accepted by a rollout and still waiting for a slot, in order. */
   private readonly queue: string[] = [];
   /** Nodes whose install or activate is running now — not interruptible. */
@@ -258,7 +259,7 @@ export class NodeUpgradeService {
     }
     const decided = new Map(plan.steps.map((st) => [st.node.nodeId, st]));
 
-    for (const id of nodeIds) {
+    for (const id of new Set(nodeIds)) {
       const node = this.nodes.getNode(id);
       if (!node) {
         refused.push({ nodeId: id, because: 'No such node' });
@@ -285,23 +286,26 @@ export class NodeUpgradeService {
 
     if (accepted.length === 0) return { accepted, refused };
 
-    for (const id of accepted) {
-      this.inFlight.add(id);
+    const pending = [...accepted];
+    for (const id of pending) {
+      this.inFlight.set(id, pending);
       this.queue.push(id);
     }
     this.renumberQueue();
 
     const width = Math.max(1, Math.min(8, Math.floor(concurrency) || 1));
-    void this.runRollout(accepted, width, workspace).catch((err: Error) => {
+    void this.runRollout(pending, width, workspace).catch((err: unknown) => {
+      const message = (err instanceof Error ? err.message : String(err)).slice(0, 240);
       // Every node still waiting is told why it will not run — a rollout
       // that failed to build leaves no node silently «queued» for ever.
-      for (const id of accepted) {
-        if (!this.inFlight.has(id)) continue;
+      for (const id of pending) {
+        if (this.inFlight.get(id) !== pending) continue;
         this.dequeue(id);
-        this.emit(id, 'failed', 0, `The rollout could not build its bundle: ${err.message.slice(0, 240)}`, null);
+        this.emit(id, 'failed', 0, `The rollout could not build its bundle: ${message}`, null);
         this.inFlight.delete(id);
       }
-      this.logger.error({ error: err.message }, 'Fleet rollout failed before any node was touched');
+      this.renumberQueue();
+      this.logger.error({ error: message }, 'Fleet rollout failed');
     });
     return { accepted, refused };
   }
@@ -329,25 +333,38 @@ export class NodeUpgradeService {
     return { stopped: true, because: 'Dropped from the rollout before it started' };
   }
 
-  private async runRollout(nodeIds: readonly string[], width: number, workspace: string): Promise<void> {
+  private async runRollout(mine: string[], width: number, workspace: string): Promise<void> {
     const label = `${process.pid}-rollout-${Date.now()}`;
-    for (const id of nodeIds) {
-      if (this.queue.includes(id)) this.emitQueued(id, 'Building one bundle for the whole rollout…');
+    for (const id of mine) {
+      if (this.inFlight.get(id) === mine) this.emitQueued(id, 'Building one bundle for the whole rollout…');
     }
     const bundle = await (this.buildBundle ?? ((w, l) => this.buildInChild(w, l)))(workspace, label);
-    this.logger.info({ version: bundle.version, nodes: nodeIds.length, concurrency: width }, 'Fleet rollout: bundle built');
+    this.logger.info({ version: bundle.version, nodes: mine.length, concurrency: width }, 'Fleet rollout: bundle built');
 
-    // This rollout's own list. The queue is shared — it is what positions
-    // are counted in — and a worker that took the queue's head would take a
-    // node another rollout accepted, installing THIS bundle on it while the
-    // other rollout's bundle, built for it, went unused.
-    const mine = [...nodeIds];
+    // Empty just this rollout's pending list before awaiting any lease cleanup.
+    // Other workers finish their current node and share the same stop decision.
+    const stopAfter = (failed: string) => {
+      if (mine.length === 0) return;
+      const notAttempted: string[] = [];
+      for (const id of mine.splice(0)) {
+        if (this.inFlight.get(id) !== mine) continue;
+        this.dequeue(id);
+        this.inFlight.delete(id);
+        notAttempted.push(id);
+        this.emit(id, 'refused', 0, `Rollout stopped after the upgrade of ${failed} failed. This node was not changed.`, null);
+      }
+      this.renumberQueue();
+      if (notAttempted.length) void this.audit?.record({
+        action: 'node.rollout.stopped', resourceType: 'node', resourceId: failed,
+        details: { version: bundle.version, notAttempted },
+      });
+    };
     try {
       const workers = Array.from({ length: width }, async () => {
         for (;;) {
           const next = this.takeNext(mine);
           if (!next) return;
-          await this.upgradeOne(next, bundle.version, bundle.archive);
+          await this.upgradeOne(next, bundle.version, bundle.archive, stopAfter);
         }
       });
       await Promise.all(workers);
@@ -359,7 +376,7 @@ export class NodeUpgradeService {
   /** The next node of one rollout still waiting; one dropped by `cancel` has left the queue and is skipped. */
   private takeNext(mine: string[]): string | undefined {
     for (let id = mine.shift(); id !== undefined; id = mine.shift()) {
-      if (!this.queue.includes(id)) continue;
+      if (this.inFlight.get(id) !== mine) continue;
       this.dequeue(id);
       this.renumberQueue();
       return id;
@@ -367,42 +384,43 @@ export class NodeUpgradeService {
     return undefined;
   }
 
-  private async upgradeOne(nodeId: string, version: string, archive: string): Promise<void> {
-    const node = this.nodes.getNode(nodeId);
-    const nodeName = node?.name ?? nodeId;
+  private async upgradeOne(nodeId: string, version: string, archive: string, stopAfter: (id: string) => void): Promise<void> {
+    let nodeName = nodeId;
     this.running.add(nodeId);
     try {
+      nodeName = this.nodes.getNode(nodeId)?.name ?? nodeId;
       const target = await this.toTarget(nodeId);
       const deployer = this.deployer();
-      const work = async (): Promise<void> => {
-        this.emit(nodeId, 'transferring', 40, `Installing ${version}`, version);
-        const installed = await deployer.installBundle(target, archive, version);
-        if (!installed) {
-          this.emit(nodeId, 'failed', 40, 'The install failed; this node is unchanged', version);
-          return;
+      let installed = false;
+      const work = async (): Promise<boolean> => {
+        let activated = false;
+        try {
+          this.emit(nodeId, 'transferring', 40, `Installing ${version}`, version);
+          installed = await deployer.installBundle(target, archive, version) === true;
+          if (!installed) return false;
+          this.emit(nodeId, 'activating', 80, 'Switching the node into the new version', version);
+          // Held where the deployer can: activation stops every app on the node.
+          activated = (deployer.activateBundleHeld
+            ? await deployer.activateBundleHeld(target, version, '/opt/omnitron', 3)
+            : await deployer.activateBundle(target, version, '/opt/omnitron', 3)) === true;
+          return activated;
+        } finally {
+          if (!activated) stopAfter(nodeId);
         }
-        this.emit(nodeId, 'activating', 80, 'Switching the node into the new version', version);
-        // Held where the deployer can: activation stops every app on the node.
-        const activated = deployer.activateBundleHeld
-          ? await deployer.activateBundleHeld(target, version, '/opt/omnitron', 3)
-          : await deployer.activateBundle(target, version, '/opt/omnitron', 3);
-        if (!activated) {
-          this.emit(
-            nodeId,
-            'failed',
-            80,
-            'The new version did not come up; the previous one is still installed on this node',
-            version,
-          );
-          return;
-        }
-        this.emit(nodeId, 'done', 100, `Running ${version}`, version);
-        this.logger.info({ node: nodeName, nodeId, version }, 'Node upgraded');
       };
-      if (deployer.underLease) await deployer.underLease(target, `upgrade to ${version}`, work);
-      else await work();
+      const confirmed = deployer.underLease ? await deployer.underLease(target, `upgrade to ${version}`, work) : await work();
+      if (confirmed !== true) {
+        stopAfter(nodeId);
+        this.emit(nodeId, 'failed', installed ? 80 : 40,
+          installed ? 'Activation not confirmed; inspect the host before continuing' : 'The install failed; activation was not attempted',
+          version);
+        return;
+      }
+      this.emit(nodeId, 'done', 100, `Running ${version}`, version);
+      this.logger.info({ node: nodeName, nodeId, version }, 'Node upgraded');
     } catch (err) {
-      const message = (err as Error).message.slice(0, 300);
+      stopAfter(nodeId);
+      const message = (err instanceof Error ? err.message : String(err)).slice(0, 300);
       this.emit(nodeId, 'failed', 0, message, version);
       this.logger.error({ node: nodeName, nodeId, error: message }, 'Node upgrade failed');
     } finally {

@@ -322,20 +322,28 @@ export async function fleetUpgradeCommand(
       async install(node) {
         const s2 = createProgress();
         s2.start(`${node.name}: installing beside the running version...`);
-        const ok = await nodes.installBundleOnNode({
-          nodeId: node.nodeId, archivePath: archive, version: plan.targetVersion,
-        });
-        s2.stop(ok ? `${node.name}: installed` : `${node.name}: install failed`);
-        return ok;
+        let ok = false;
+        try {
+          ok = await nodes.installBundleOnNode({
+            nodeId: node.nodeId, archivePath: archive, version: plan.targetVersion,
+          });
+          return ok;
+        } finally {
+          s2.stop(ok === true ? `${node.name}: installed` : `${node.name}: installation not confirmed`);
+        }
       },
       async activate(node) {
         const s2 = createProgress();
         s2.start(`${node.name}: switching and restarting...`);
-        const ok = await nodes.activateBundleOnNode({
-          nodeId: node.nodeId, version: plan.targetVersion, keepVersions: options.keep ?? 3,
-        });
-        s2.stop(ok ? `${node.name}: running ${plan.targetVersion}` : `${node.name}: did not come up`);
-        return ok;
+        let ok = false;
+        try {
+          ok = await nodes.activateBundleOnNode({
+            nodeId: node.nodeId, version: plan.targetVersion, keepVersions: options.keep ?? 3,
+          });
+          return ok;
+        } finally {
+          s2.stop(ok === true ? `${node.name}: running ${plan.targetVersion}` : `${node.name}: activation not confirmed`);
+        }
       },
     });
 

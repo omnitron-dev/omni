@@ -34,8 +34,15 @@ const NODES: Node[] = [
 
 const silent = { info() {}, warn() {}, error() {}, debug() {}, child() { return silent; } } as never;
 
-function harness(options: { buildFails?: boolean; installMs?: number } = {}) {
+function harness(options: {
+  buildFails?: boolean;
+  installMs?: number;
+  installFails?: boolean;
+  leaseExitFails?: boolean;
+  activateHeld?: (id: string) => Promise<boolean>;
+} = {}) {
   const events: Array<{ at: number; kind: string; node?: string; version?: string }> = [];
+  const audit: Array<{ action: string; resourceId?: string; details?: Record<string, unknown> }> = [];
   let builds = 0;
   let concurrent = 0;
   let peak = 0;
@@ -56,15 +63,18 @@ function harness(options: { buildFails?: boolean; installMs?: number } = {}) {
       // Held until the court lets it go, so concurrency can be observed.
       await new Promise<void>((r) => release.push(r));
       concurrent -= 1;
-      return true;
+      return !options.installFails;
     },
+    ...(options.activateHeld ? { activateBundleHeld: options.activateHeld } : {}),
     async activateBundle(target: never, version: string) {
       events.push({ at: Date.now(), kind: 'activate', node: String(target), version });
       return true;
     },
     async underLease<T>(target: never, _purpose: string, work: () => Promise<T>): Promise<T> {
       events.push({ at: Date.now(), kind: 'lease', node: String(target) });
-      return work();
+      const result = await work();
+      if (options.leaseExitFails) throw Error('lease cleanup unconfirmed');
+      return result;
     },
   };
 
@@ -77,10 +87,10 @@ function harness(options: { buildFails?: boolean; installMs?: number } = {}) {
     } as never,
     async (id: string) => id as never,
     () => deployer as never,
-    undefined,
+    { record: async entry => { audit.push(entry); } },
     build,
   );
-  return { service, events, releaseOne: () => release.shift()?.(), pending: () => release.length, builds: () => builds, peak: () => peak };
+  return { service, events, audit, releaseOne: () => release.shift()?.(), pending: () => release.length, builds: () => builds, peak: () => peak };
 }
 
 const tick = () => new Promise((r) => setTimeout(r, 5));
@@ -117,6 +127,79 @@ describe('a fleet rollout', () => {
     // Every install under the node's lease, and the bundle removed at the end.
     expect(h.events.filter((e) => e.kind === 'lease').map((e) => e.node)).toEqual(['a', 'b', 'c']);
     expect(h.events.at(-1)?.kind).toBe('cleanup');
+  });
+
+  it.each([
+    'the platform did not answer through the gateway (/api/main/health)',
+    'maintenance release is unconfirmed — check the gateway before continuing',
+  ])('stops a serial rollout when held activation throws: %s', async (message) => {
+    const h = harness({ activateHeld: async () => { throw new Error(message); } });
+    h.service.rollout(['a', 'b', 'c'], 1);
+    await until(() => h.pending() === 1);
+    h.releaseOne();
+    await until(() => phase(h.service, 'a')?.phase === 'failed');
+    expect(phase(h.service, 'a')?.message).toBe(message);
+    for (const id of ['b', 'c']) {
+      expect(phase(h.service, id)).toMatchObject({ phase: 'refused', message: expect.stringContaining('Rollout stopped') });
+    }
+    expect(h.events.map((e) => e.kind)).toEqual(['lease', 'install', 'cleanup']);
+  });
+
+  it('does not announce success before the lease exits, including in the audit trail', async () => {
+    const h = harness({ leaseExitFails: true });
+    h.service.rollout(['a', 'b']);
+    await until(() => h.pending() === 1);
+    h.releaseOne();
+    await until(() => phase(h.service, 'a')?.phase === 'failed');
+    expect(phase(h.service, 'b')?.phase).toBe('refused');
+    expect(h.audit).toEqual([
+      expect.objectContaining({ action: 'node.rollout.stopped', resourceId: 'a', details: { version: '0.3.0+build1', notAttempted: ['b'] } }),
+      expect.objectContaining({ action: 'node.upgrade.failed', resourceId: 'a' }),
+    ]);
+    expect(h.events.filter(e => e.kind === 'install').map(e => e.node)).toEqual(['a']);
+  });
+
+  it('leaves later nodes untouched when installation returns false', async () => {
+    const h = harness({ installFails: true });
+    h.service.rollout(['a', 'b']);
+    await until(() => h.pending() === 1);
+    h.releaseOne();
+    await until(() => phase(h.service, 'a')?.phase === 'failed');
+    expect(phase(h.service, 'a')?.message).toMatch(/install failed/);
+    expect(phase(h.service, 'b')?.phase).toBe('refused');
+    expect(h.events.map((e) => e.kind)).toEqual(['lease', 'install', 'cleanup']);
+  });
+
+  it('finishes nodes already running once but issues no more after activation returns false', async () => {
+    const h = harness({ activateHeld: async (id) => id !== 'a' });
+    expect(h.service.rollout(['a', 'a', 'b', 'c'], 2).accepted).toEqual(['a', 'b', 'c']);
+    await until(() => h.pending() === 2);
+    h.releaseOne();
+    await until(() => phase(h.service, 'a')?.phase === 'failed');
+    expect(phase(h.service, 'b')?.phase).toBe('transferring');
+    expect(phase(h.service, 'c')?.phase).toBe('refused');
+    expect(h.events.some((e) => e.kind === 'cleanup')).toBe(false);
+    h.releaseOne();
+    await until(() => phase(h.service, 'b')?.phase === 'done');
+    expect(h.events.filter((e) => e.kind === 'install').map((e) => e.node)).toEqual(['a', 'b']);
+    expect(h.events.filter((e) => e.kind === 'cleanup')).toHaveLength(1);
+  });
+
+  it('leaves a cancelled node that was readmitted by another rollout in its own queue', async () => {
+    const h = harness({ activateHeld: async (id) => id !== 'a' });
+    h.service.rollout(['a', 'b']);
+    await until(() => h.pending() === 1);
+    expect(h.service.cancel('b').stopped).toBe(true);
+    expect(h.service.rollout(['c', 'b']).accepted).toEqual(['c', 'b']);
+    await until(() => h.pending() === 2);
+    h.releaseOne();
+    await until(() => phase(h.service, 'a')?.phase === 'failed');
+    expect(phase(h.service, 'b')).toMatchObject({ phase: 'queued', position: 1 });
+    h.releaseOne();
+    await until(() => phase(h.service, 'b')?.phase === 'transferring');
+    h.releaseOne();
+    await until(() => phase(h.service, 'b')?.phase === 'done');
+    expect(h.events.filter((e) => e.kind === 'install' && e.node === 'b').map((e) => e.version)).toEqual(['0.3.0+build2']);
   });
 
   it('never runs more than `concurrency` nodes at once', async () => {

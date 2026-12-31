@@ -186,8 +186,86 @@ describe('deployment admission between remote steps', () => {
       })));
       return { config: stack, placements, health: { observedAt, apps } };
     });
-    return { start: () => svc.startRemoteStack('sample', 'test', stack, {}), deploy, svc };
+    return { start: () => svc.startRemoteStack('sample', 'test', stack, {}), deploy, svc, stack };
   }
+
+  describe('maintenance release during rollout', () => {
+    const id = 'sample-202609241258-00000000';
+    const artifacts = built(APPS).map(file => ({
+      ...file, bytes: 1, sha256: 'c'.repeat(64),
+      launch: { mode: 'script', file: 'dist/main.js', closureSha256: 'e'.repeat(64) },
+    }));
+    const release = {
+      id, manifestSha256: 'a'.repeat(64), remoteDefinitions: new Map(),
+      files: artifacts.map(file => ({ ...file, path: `/nowhere/${file.app}.tgz`, inputs: 'i' })),
+      manifest: {
+        id, builtAt: '2026-09-24T12:58:00Z', artifacts,
+        project: { repo: 'https://example.test/project.git', commit: 'd'.repeat(40) },
+        omni: { repo: 'https://example.test/framework.git', commit: 'b'.repeat(40) },
+      },
+    };
+
+    it.each(['provision', 'delivery', 'lease'])('stops a release without a capacity policy on missing %s confirmation', async step => {
+      const address = await import('../../src/services/master-address.js');
+      const resolve = vi.spyOn(address, 'resolveMasterHost').mockResolvedValue({ host: '192.0.2.1', source: 'advertiseHost' });
+      try {
+        const { svc, deploy, stack } = twoNodes();
+        const config = { ...stack, capacity: undefined, settings: { maintenance: { noticeSeconds: 0 } } };
+        if (step === 'provision') svc.deployer.provisionSlaveNode.mockResolvedValueOnce(false);
+        if (step === 'delivery') deploy.mockResolvedValueOnce([]);
+        if (step === 'lease') svc.deployer.leaseRunner = () => async (script: string) => {
+          if (script.startsWith('docker ps')) return 'sample-test-gateway\nsample-test-redis\n';
+          if (script.includes('EVAL')) {
+            expect(script).toContain('Deployment lease was lost before remote execution');
+            throw Error('node lease lost');
+          }
+          return grantingLease(script);
+        };
+        const error = step === 'lease' ? /node lease lost/ : step === 'delivery' ? /incomplete application delivery/ : /provisioning unconfirmed/;
+        await expect(svc.startRemoteStack('sample', 'test', config, {}, release)).rejects.toThrow(error);
+        expect(svc.deployer.provisionSlaveNode).toHaveBeenCalledTimes(step === 'lease' ? 0 : 1);
+        expect(deploy).toHaveBeenCalledTimes(step === 'delivery' ? 1 : 0);
+      } finally {
+        resolve.mockRestore();
+      }
+    });
+
+    for (const profile of ['release', 'release and capacity', 'capacity']) {
+      it.each([
+        { failed: [], reason: 'maintenance release is unconfirmed — check the gateway before continuing' },
+        { failed: ['/ready'], reason: 'the platform did not answer through the gateway (/ready) — ' +
+          'it stays in maintenance until the lock expires, or `omnitron stack maintenance … off`' },
+      ])(`stops ${profile} before mesh join and the next recipient on $reason`, async ({ failed, reason }) => {
+        const address = await import('../../src/services/master-address.js');
+        const resolve = vi.spyOn(address, 'resolveMasterHost').mockResolvedValue({ host: '192.0.2.1', source: 'advertiseHost' });
+        try {
+          const { svc, deploy, stack } = twoNodes();
+          const { capacity, ...plain } = stack;
+          const config = profile === 'release' ? plain : { ...plain, capacity };
+          const connector = svc.getSlaveConnector();
+          svc.getSlaveConnector = () => connector;
+          const liftWhenAnswering = vi.fn(async () => ({ lifted: false, reason: failed.length ? 'probe-failed' : 'release-unconfirmed', heldMs: 7, failed }));
+          const lift = vi.fn(async () => {});
+          svc.holdForDeployment = vi.fn(async () => ({ liftWhenAnswering, lift }));
+
+          const run = svc.startRemoteStack('sample', 'test', config, {}, profile === 'capacity' ? undefined : release);
+          const first = stack.nodes[0]!;
+          await expect(run).rejects.toThrow(new Error(`Rollout paused: ${first.host}:${first.port}: ${reason}`));
+          expect(buildAll).toHaveBeenCalledTimes(profile === 'capacity' ? 1 : 0);
+          expect(svc.deployer.provisionSlaveNode).toHaveBeenCalledOnce();
+          expect(svc.holdForDeployment).toHaveBeenCalledOnce();
+          expect(deploy).toHaveBeenCalledOnce();
+          expect(deploy.mock.calls[0]![0].map(target => target.host)).toEqual([first.host]);
+          expect(liftWhenAnswering).toHaveBeenCalledOnce();
+          expect(lift).not.toHaveBeenCalled();
+          expect(connector.addSlave).not.toHaveBeenCalled();
+          expect(svc.withRemoteAppStatuses).toHaveBeenCalledTimes(profile === 'release' ? 0 : 2);
+        } finally {
+          resolve.mockRestore();
+        }
+      });
+    }
+  });
 
   it.each([1, 2])('verifies replica %i before continuing or reporting success', async (failure) => {
     const { start, deploy, svc } = twoNodes(failure);
@@ -365,6 +443,48 @@ describe('the row says what the deployment reached', () => {
   }
 
   beforeEach(() => vi.clearAllMocks());
+
+  it('reports an unconfirmed maintenance release even when all apps and gateway probes answered', async () => {
+    const { publicStack } = await import('../../src/project/public-stack.js');
+    const { readStackStart } = await import('../../src/shared/release-reading.js');
+    const address = await import('../../src/services/master-address.js');
+    const resolve = vi.spyOn(address, 'resolveMasterHost').mockResolvedValue({ host: '192.0.2.1', source: 'advertiseHost' });
+    try {
+      buildAll.mockResolvedValue({ built: built(APPS), failed: [] });
+      const node = REMOTE.nodes[0]!;
+      const key = `${node.host}:${node.port}`;
+      const deployment = remoteStackService(async () => APPS.map(app => ({
+        app, node: key, version: '0.0.1', duration: 0, status: 'success' as const,
+      })));
+      const liftWhenAnswering = vi.fn(async () => ({ lifted: false, reason: 'release-unconfirmed', heldMs: 7, failed: [] }));
+      const lift = vi.fn(async () => {});
+      deployment.holdForDeployment = async () => ({ liftWhenAnswering, lift });
+
+      const reach = await deployment.startRemoteStack('sample', 'test', REMOTE, {});
+      const detail = `${key}: maintenance release is unconfirmed — check the gateway before continuing`;
+      expect(liftWhenAnswering).toHaveBeenCalledOnce();
+      expect(lift).not.toHaveBeenCalled();
+      expect(reach).toEqual({ nodes: 1, reached: 1, skipped: [], notReady: [detail] });
+
+      const svc = remoteStartable(reach);
+      svc.toStackInfo = () => ({
+        name: 'test', type: 'remote', config: REMOTE, status: 'running',
+        apps: APPS.map(name => ({ name, status: 'online' })),
+      });
+      const reply = await svc.startStack('sample', 'test', { source: 'operator' });
+      const issue = `infrastructure on ${detail}`;
+      expect(svc.emit).toHaveBeenCalledWith('stack:error', 'sample', 'test', issue);
+      expect(record).toHaveBeenCalledWith(expect.objectContaining({
+        action: 'stack.start', outcome: 'partial',
+        details: expect.objectContaining({ notReady: [detail], notUp: issue }),
+      }));
+      expect(readStackStart(publicStack(reply))).toEqual({
+        confirmed: false, outcome: 'partial', online: APPS.length, total: APPS.length, issues: [issue],
+      });
+    } finally {
+      resolve.mockRestore();
+    }
+  });
 
   it('carries how many nodes there were and how many took it', async () => {
     const svc = remoteStartable({ nodes: 2, reached: 1, skipped: ['10.0.0.9:9700'] });

@@ -1934,33 +1934,42 @@ export class RemoteDeployer {
     assertControlledDaemonPort(target.daemonPort);
     return this.underLease(target, `held host upgrade to ${version}`, async () => {
       await this.assertNoPendingHostOperations(target, prefix);
-      const { runningGatewaySites, MaintenanceLock, DEFAULT_MAINTENANCE_TIMING } = await import('./maintenance-lock.js');
+      const { runningGatewaySites, MaintenanceLock, DEFAULT_MAINTENANCE_TIMING,
+        maintenanceFailure, MaintenanceReleaseError } = await import('./maintenance-lock.js');
       const run = (script: string) => this.sshExecData(target, script, 30_000);
-      const locks: HeldLock[] = [];
-      for (const site of await runningGatewaySites(run, `omnitron ${version}`)) {
-        const lock = await MaintenanceLock.open(site, this.logger, { ...DEFAULT_MAINTENANCE_TIMING, probeWithinMs: 180_000 });
-        if (lock) locks.push(lock);
-      }
+      const locks: Array<{ prefix: string; lock: HeldLock }> = [];
+      const nodeKey = `${target.host}:${target.daemonPort ?? 9700}`;
       try {
-        let activated = await this.activateBundle(target, version, prefix, keepVersions, async () => {
-          for (const lock of locks) {
+        for (const site of await runningGatewaySites(run, `omnitron ${version}`)) {
+          const lock = await MaintenanceLock.open(site, this.logger, { ...DEFAULT_MAINTENANCE_TIMING, probeWithinMs: 180_000 });
+          if (!lock) throw Error('Gateway changed while opening maintenance');
+          locks.push({ prefix: site.prefix, lock });
+        }
+        const activated = await this.activateBundle(target, version, prefix, keepVersions, async () => {
+          for (const { lock } of locks) {
             const failed = await lock.probe(['/', '/api/main/health']);
             if (failed.length) throw new Error(`Gateway verification failed: ${failed.join(', ')}`);
           }
         });
+        // Every gateway must get its own verification, even after another failed.
+        const failures: string[] = [];
         while (locks.length > 0) {
-          const lifted = await locks.shift()!.liftWhenAnswering(['/', '/api/main/health']);
+          const { prefix: gateway, lock } = locks.shift()!;
+          const lifted = await lock.liftWhenAnswering(['/', '/api/main/health']);
           if (!lifted.lifted) {
-            activated = false;
-            this.logger.error(
-              { host: target.host, version, failed: lifted.failed },
-              'After the upgrade the platform does not answer through its gateway — maintenance expires by itself',
-            );
+            const detail = gateway + ': ' + maintenanceFailure(lifted);
+            failures.push(detail);
+            this.logger.error({ host: target.host, version, reason: lifted.reason, failed: lifted.failed }, detail);
           }
         }
+        if (failures.length) throw new MaintenanceReleaseError(failures);
+        if (activated) this.emitProgress(nodeKey, '*', 'success', 100, 'Host upgrade confirmed');
         return activated;
+      } catch (error) {
+        this.emitProgress(nodeKey, '*', 'failed', 0, error instanceof MaintenanceReleaseError ? error.message : 'Host upgrade not confirmed');
+        throw error;
       } finally {
-        for (const lock of locks) await lock.lift('failed').catch(() => undefined);
+        for (const { lock } of locks) await lock.lift('failed').catch(() => undefined);
       }
     });
   }
@@ -2138,7 +2147,8 @@ export class RemoteDeployer {
         const receiptPath = `${prefix}/upgrade-receipts/${id}.json`;
         const receipt = await executeHostUpgrade(plan, id, this.hostUpgradeActions(target, prefix, keepVersions, plan, verifyPlatform));
         const ok = receipt.outcome === 'upgraded';
-        this.emitProgress(nodeKey, '*', ok ? 'success' : 'failed', 100, `${receipt.outcome}; recovery receipt: ${receiptPath}`);
+        if (ok && verifyPlatform) this.emitProgress(nodeKey, '*', 'verifying', 99, `Checking maintenance release; recovery receipt: ${receiptPath}`);
+        else this.emitProgress(nodeKey, '*', ok ? 'success' : 'failed', 100, `${receipt.outcome}; recovery receipt: ${receiptPath}`);
         this.logger[ok ? 'info' : 'error']({ host: target.host, version, receipt: receiptPath, outcome: receipt.outcome }, 'Controlled host upgrade finished');
         return ok;
       } catch (error) {

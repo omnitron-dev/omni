@@ -38,6 +38,7 @@ import crypto from 'node:crypto';
 import type { ILogger } from '@omnitron-dev/titan/module/logger';
 
 import { shellEscape } from '../shared/shell-escape.js';
+import { withTimeout } from '@omnitron-dev/titan/utils';
 
 export const DEPLOY_KEY = 'omnitron:maintenance:deploy';
 export const NOTICE_KEY = 'omnitron:maintenance:notice';
@@ -74,6 +75,8 @@ export type NodeRunner = (script: string) => Promise<string>;
 
 export interface MaintenanceSite {
   run: NodeRunner;
+  /** Stack deployment holds its node lease outside the deployer's own context. */
+  guardedWrite?: NodeRunner;
   /** The stack's container prefix on the node, e.g. `sample-test`. */
   prefix: string;
   /** The gateway's Redis database (`gateway-redis-db.ts`). */
@@ -105,15 +108,69 @@ export function redisCommand(site: Pick<MaintenanceSite, 'prefix' | 'db'>, args:
  * loopback, which is not the onion's socket, so a probe token is honoured;
  * busybox wget exits non-zero on anything but 2xx.
  */
-export function gatewayCommand(site: Pick<MaintenanceSite, 'prefix'>, path: string, probe?: string): string {
+export function gatewayCommand(site: Pick<MaintenanceSite, 'prefix'>, path: string, probe?: string, id?: string): string {
   const header = probe ? ` --header ${shellEscape(`X-Maintenance-Probe: ${probe}`)}` : '';
-  return `docker exec ${shellEscape(`${site.prefix}-gateway`)} wget -q -T 10 -O -${header} ${shellEscape(`http://127.0.0.1${path}`)}`;
+  return `docker exec ${shellEscape(id ?? `${site.prefix}-gateway`)} wget -q -T 10 -O -${header} ${shellEscape(`http://127.0.0.1${path}`)}`;
+}
+
+// The serialized value includes a unique notice nonce or the current random
+// probe. Compare the entire pair in Redis so delayed commands cannot renew an
+// expired lock, delete a successor, or promote somebody else's notice.
+const UPDATE = `
+local deploy = redis.call('GET', KEYS[1])
+local notice = redis.call('GET', KEYS[2])
+if ARGV[1] == 'release' and not deploy and not notice then return 0 end
+local function matches(i, value)
+  if not value then return ARGV[1+i] == '' end
+  return value ~= '' and value == ARGV[1+i] and redis.call('PTTL', KEYS[i]) > 0
+end
+if not matches(1, deploy) or not matches(2, notice) then return -1 end
+if ARGV[1] == 'release' then return redis.call('DEL', KEYS[1], KEYS[2]) end
+if ARGV[1] == 'check' then return 1 end
+local target = ARGV[1] == 'announce' and KEYS[2] or KEYS[1]
+redis.call('SET', target, ARGV[4], 'EX', ARGV[5])
+if notice then redis.call('DEL', KEYS[2]) end
+return 1`;
+
+async function update(site: MaintenanceSite, action: 'announce' | 'claim' | 'renew' | 'release' | 'check',
+  deploy = '', notice = '', value = '', ttl = 0): Promise<void> {
+  const command = redisCommand(site, ['EVAL', UPDATE, '2', DEPLOY_KEY, NOTICE_KEY, action, deploy, notice, value, String(ttl)]);
+  const reply = (await (site.guardedWrite ?? site.run)(command)).trim();
+  if (reply !== '1' && !(action === 'release' && reply === '0'))
+    throw Error('Maintenance ownership or Redis acknowledgement was not confirmed');
+}
+
+async function generation(site: MaintenanceSite): Promise<string> {
+  const state = (await site.run(`docker inspect -f '{{.Id}} {{.State.StartedAt}} {{.State.Running}}' ${shellEscape(site.prefix + '-gateway')}`)).trim();
+  const match = /^[a-f0-9]{64} (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z) true$/.exec(state);
+  if (!match || !(Date.parse(match[1]!) > 0)) throw Error('Cannot confirm the running gateway generation');
+  return state;
+}
+
+export type MaintenanceRelease = { heldMs: number; failed: string[] } & (
+  | { lifted: true }
+  | { lifted: false; reason: 'probe-failed' | 'release-unconfirmed' }
+);
+
+export function maintenanceFailure(result: Extract<MaintenanceRelease, { lifted: false }>): string {
+  return result.reason === 'probe-failed'
+    ? `the platform did not answer through the gateway (${result.failed.join(', ')}) — ` +
+      'it stays in maintenance until the lock expires, or `omnitron stack maintenance … off`'
+    : 'maintenance release is unconfirmed — check the gateway before continuing';
+}
+
+export class MaintenanceReleaseError extends Error {
+  constructor(failures: readonly string[]) {
+    super(failures.join('; '));
+    this.name = 'MaintenanceReleaseError';
+  }
 }
 
 export class MaintenanceLock {
   private probeToken = token();
   private timer: NodeJS.Timeout | null = null;
-  private lifted = false;
+  private renewal: Promise<void> | null = null;
+  private lifting: Promise<{ confirmed: string | undefined; heldMs: number }> | null = null;
   private readonly heldSince: number;
 
   private constructor(
@@ -126,92 +183,51 @@ export class MaintenanceLock {
     this.heldSince = now;
   }
 
-  /**
-   * Warn, then hold. `null` when the node has no running gateway and Redis —
-   * nothing to hold, and nobody to warn — or when the lock could not be
-   * written; either way the deployment goes on, and the reason is logged.
-   */
+  /** A first deployment can lack a gateway. An unconfirmed claim is never
+   * permission to continue under a running gateway. */
   static async open(
     site: MaintenanceSite,
     logger: ILogger,
     timing: MaintenanceTiming = DEFAULT_MAINTENANCE_TIMING,
     sleep: (ms: number) => Promise<void> = sleepFor,
   ): Promise<MaintenanceLock | null> {
-    // Asked inside `try`, not with a `.catch` on what `run` returns: a runner
-    // that throws before it returns a promise went past the `.catch` and
-    // failed the whole deployment — ten cases in three courts whose fake
-    // deployer hands back no runner said «site.run is not a function» from
-    // 2026-09-29 (14d60961) on. A node that could not be asked has not said
-    // it has no gateway, so it is said differently; either way the deployment
-    // goes on unheld, which is this function's word.
-    let running: string;
-    try {
-      running = await site.run(
-        `docker inspect -f '{{.Name}} {{.State.Running}}' ${shellEscape(`${site.prefix}-gateway`)} ${shellEscape(`${site.prefix}-redis`)} 2>/dev/null || true`,
-      );
-    } catch (err) {
-      logger.warn(
-        { prefix: site.prefix, err: err instanceof Error ? err.message : String(err) },
-        'Could not ask the node for its gateway — deploying without a maintenance lock',
-      );
-      return null;
-    }
-    if (!/-gateway true\b/.test(running) || !/-redis true\b/.test(running)) {
-      logger.info({ prefix: site.prefix }, 'No running gateway and Redis on this node — deploying without a maintenance lock');
-      return null;
-    }
+    const running = await site.run(
+      `docker ps --format '{{.Names}}' --filter ${shellEscape('name=' + site.prefix + '-')}`,
+    );
+    const names = new Set(running.trim().split(/\r?\n/));
+    if (!names.has(site.prefix + '-gateway')) return null;
+    if (!names.has(site.prefix + '-redis')) throw Error('Running gateway has no available maintenance store');
 
-    try {
-      if (timing.noticeSeconds > 0) {
-        const startsAt = epoch(Date.now()) + timing.noticeSeconds;
-        await site.run(
-          redisCommand(site, [
-            'SET',
-            NOTICE_KEY,
-            JSON.stringify({ startsAt, release: site.release }),
-            'EX',
-            String(timing.noticeSeconds + 120),
-          ]),
-        );
-        logger.info({ release: site.release, inSeconds: timing.noticeSeconds }, 'Maintenance announced to the platform');
-        await sleep(timing.noticeSeconds * 1000);
-      }
-      const lock = new MaintenanceLock(site, timing, logger, sleep, Date.now());
-      await lock.write();
-      await site.run(redisCommand(site, ['DEL', NOTICE_KEY]));
-      if (!(await lock.seen(true))) {
-        // The deployment goes on: refusing it over the lock would be worse
-        // than deploying without one. But it is said, because this is exactly
-        // how the lock failed before — written where the gateway did not look.
-        logger.error(
-          { prefix: site.prefix, db: site.db },
-          'The gateway does not see the maintenance lock — is its REDIS_DB the one written? Deploying unheld',
-        );
-      } else {
-        logger.info({ release: site.release, db: site.db }, 'Maintenance: the platform is held');
-      }
-      lock.timer = setInterval(() => void lock.renew(), timing.renewSeconds * 1000);
-      lock.timer.unref?.();
-      return lock;
-    } catch (err) {
-      logger.error({ err: (err as Error).message }, 'Could not set the maintenance lock — deploying without it');
-      await site.run(redisCommand(site, ['DEL', NOTICE_KEY, DEPLOY_KEY])).catch(() => undefined);
-      return null;
+    let notice = '';
+    if (timing.noticeSeconds > 0) {
+      notice = JSON.stringify({ startsAt: epoch(Date.now()) + timing.noticeSeconds, release: site.release, owner: token() });
+      await update(site, 'announce', '', '', notice, timing.noticeSeconds + 120);
+      logger.info({ release: site.release, inSeconds: timing.noticeSeconds }, 'Maintenance announced to the platform');
+      await sleep(timing.noticeSeconds * 1000);
     }
+    const lock = new MaintenanceLock(site, timing, logger, sleep, Date.now());
+    await update(site, 'claim', '', notice, lock.value(), timing.ttlSeconds);
+    if (!(await lock.seen(true))) {
+      await lock.lift('failed');
+      throw Error('The gateway does not see the maintenance lock');
+    }
+    // The gateway reports "deploy" for manual holds as well. Check the exact
+    // owner again after waiting for the gateway cache, before entering rollout.
+    await update(site, 'check', lock.value());
+    logger.info({ release: site.release, db: site.db }, 'Maintenance: the platform is held');
+    lock.timer = setInterval(() => void lock.renew(), timing.renewSeconds * 1000);
+    lock.timer.unref?.();
+    return lock;
   }
 
-  private value(): string {
+  private value(probe = this.probeToken): string {
     return JSON.stringify({
       reason: 'deploy',
       release: this.site.release,
       since: epoch(this.heldSince),
       eta: epoch(this.heldSince) + this.timing.etaSeconds,
-      probe: this.probeToken,
+      probe,
     });
-  }
-
-  private async write(): Promise<void> {
-    await this.site.run(redisCommand(this.site, ['SET', DEPLOY_KEY, this.value(), 'EX', String(this.timing.ttlSeconds)]));
   }
 
   /**
@@ -221,7 +237,7 @@ export class MaintenanceLock {
    * is refused; `liftWhenAnswering` asks again, which is why it asks in a loop.
    */
   async renew(): Promise<void> {
-    if (this.lifted) return;
+    if (!this.timer) return;
     if (Date.now() - this.heldSince >= this.timing.capSeconds * 1000) {
       this.logger.error(
         { heldSeconds: Math.round((Date.now() - this.heldSince) / 1000) },
@@ -230,24 +246,29 @@ export class MaintenanceLock {
       await this.lift('capped');
       return;
     }
-    this.probeToken = token();
-    try {
-      await this.write();
-    } catch (err) {
-      this.logger.warn({ err: (err as Error).message }, 'Could not renew the maintenance lock — it expires by itself');
-    }
+    if (this.renewal) return this.renewal;
+    const next = token();
+    this.renewal = update(this.site, 'renew', this.value(), '', this.value(next), this.timing.ttlSeconds)
+      .then(() => { this.probeToken = next; })
+      .catch(() => {
+        this.stopRenewing();
+        this.logger.warn({}, 'Could not confirm maintenance renewal; the prior key will expire');
+      })
+      .finally(() => { this.renewal = null; });
+    return this.renewal;
   }
 
   /** Does the gateway say what we expect? Polled, since it caches for 2 s. */
-  private async seen(active: boolean): Promise<boolean> {
+  private async seen(active: boolean, id?: string): Promise<boolean> {
     const deadline = Date.now() + this.timing.seenWithinMs;
     for (;;) {
       try {
-        const state = JSON.parse(await this.site.run(gatewayCommand(this.site, '/_/maintenance'))) as {
+        const state = JSON.parse(await this.site.run(gatewayCommand(this.site, '/_/maintenance', undefined, id))) as {
           active?: boolean;
           reason?: string;
+          notice?: unknown;
         };
-        if (state.active === active && (!active || state.reason === 'deploy')) return true;
+        if (state.active === active && (active ? state.reason === 'deploy' : state.reason == null && state.notice == null)) return true;
       } catch {
         // A gateway mid-recreation answers nothing for a moment.
       }
@@ -257,11 +278,11 @@ export class MaintenanceLock {
   }
 
   /** Paths that did not answer 2xx through the gateway, asked with this lock's probe token. */
-  async probe(paths: readonly string[]): Promise<string[]> {
+  async probe(paths: readonly string[], id?: string): Promise<string[]> {
     const failed: string[] = [];
     for (const path of paths) {
       try {
-        await this.site.run(gatewayCommand(this.site, path, this.probeToken));
+        await this.site.run(gatewayCommand(this.site, path, this.probeToken, id));
       } catch {
         failed.push(path);
       }
@@ -273,24 +294,32 @@ export class MaintenanceLock {
    * Lift when the platform answers through the gateway. A platform that does
    * not, within `probeWithinMs`, KEEPS the lock — it stops being renewed and
    * expires by itself within `ttlSeconds`, and the caller is told why.
+   * A false result with no failed paths means release itself is unconfirmed.
    */
-  async liftWhenAnswering(paths: readonly string[]): Promise<{ lifted: boolean; heldMs: number; failed: string[] }> {
+  async liftWhenAnswering(paths: readonly string[]): Promise<MaintenanceRelease> {
+    const gateway = await generation(this.site).catch(() => null);
+    if (!gateway) {
+      this.stopRenewing();
+      return { lifted: false, reason: 'release-unconfirmed', heldMs: Date.now() - this.heldSince, failed: [] };
+    }
+    const id = gateway.slice(0, 64);
     const deadline = Date.now() + this.timing.probeWithinMs;
-    let failed = await this.probe(paths);
+    let failed = await this.probe(paths, id);
     while (failed.length > 0 && Date.now() < deadline) {
       await this.sleep(3_000);
-      failed = await this.probe(paths);
+      failed = await this.probe(paths, id);
     }
     if (failed.length === 0) {
-      const heldMs = await this.lift('deployed');
-      return { lifted: true, heldMs, failed };
+      const { confirmed, heldMs } = await this.finish('deployed', gateway);
+      return confirmed === gateway ? { lifted: true, heldMs, failed }
+        : { lifted: false, reason: 'release-unconfirmed', heldMs, failed };
     }
     this.stopRenewing();
     this.logger.error(
       { failed, expiresWithinSeconds: this.timing.ttlSeconds },
       'The platform does not answer through the gateway — the maintenance lock stays and expires by itself',
     );
-    return { lifted: false, heldMs: Date.now() - this.heldSince, failed };
+    return { lifted: false, reason: 'probe-failed', heldMs: Date.now() - this.heldSince, failed };
   }
 
   private stopRenewing(): void {
@@ -300,25 +329,36 @@ export class MaintenanceLock {
 
   /** Let the platform go. Idempotent; a failed DEL is left to the expiry. */
   async lift(outcome: LiftOutcome): Promise<number> {
-    const heldMs = Date.now() - this.heldSince;
-    if (this.lifted) return heldMs;
-    this.lifted = true;
+    return (await this.finish(outcome)).heldMs;
+  }
+
+  private finish(outcome: LiftOutcome, gateway?: string) {
     this.stopRenewing();
+    return (this.lifting ??= this.release(outcome, gateway));
+  }
+
+  private async release(outcome: LiftOutcome, gateway?: string) {
+    const heldMs = Date.now() - this.heldSince;
     try {
-      await this.site.run(redisCommand(this.site, ['DEL', DEPLOY_KEY, NOTICE_KEY]));
-    } catch (err) {
-      this.logger.error(
-        { err: (err as Error).message, expiresWithinSeconds: this.timing.ttlSeconds },
-        'Could not lift the maintenance lock — it expires by itself',
-      );
-      return heldMs;
+      // A stuck transport cannot hold the rollout forever. Its SET may
+      // still reach Redis, so leave expiry in charge and never report success.
+      if (this.renewal) await withTimeout(this.renewal, this.timing.seenWithinMs);
+      if (gateway && gateway !== await generation(this.site)) throw Error('Gateway changed during probing');
+      await update(this.site, 'release', this.value());
+      if (!(await this.seen(false, gateway?.slice(0, 64)))) throw Error('Gateway did not confirm release');
+      if (gateway) {
+        await update(this.site, 'check');
+        if (gateway !== await generation(this.site)) throw Error('Gateway changed during release');
+      }
+    } catch {
+      this.logger.error({ outcome }, 'Could not confirm removal of the maintenance lock — renewal stopped');
+      return { confirmed: undefined, heldMs };
     }
-    const seen = await this.seen(false);
     this.logger.info(
-      { outcome, heldSeconds: Math.round(heldMs / 1000), seenByGateway: seen },
+      { outcome, heldSeconds: Math.round(heldMs / 1000), seenByGateway: true },
       'Maintenance lifted',
     );
-    return heldMs;
+    return { confirmed: gateway, heldMs };
   }
 }
 
@@ -335,8 +375,9 @@ export interface MaintenanceState {
 /** Ask the gateway itself: the lock as it is enforced, not as it was written. */
 export async function readMaintenanceState(site: Pick<MaintenanceSite, 'run' | 'prefix'>): Promise<MaintenanceState> {
   const raw = JSON.parse(await site.run(gatewayCommand(site, '/_/maintenance'))) as Partial<MaintenanceState>;
+  if (typeof raw?.active !== 'boolean') throw Error('Invalid gateway maintenance response');
   return {
-    active: raw.active === true,
+    active: raw.active,
     reason: typeof raw.reason === 'string' ? raw.reason : null,
     message: typeof raw.message === 'string' ? raw.message : null,
     endsAt: typeof raw.endsAt === 'number' ? raw.endsAt : null,
@@ -384,20 +425,22 @@ export async function runningGatewaySite(run: NodeRunner, prefix: string, releas
   const line = await run(
     `docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' ${gateway} 2>/dev/null | grep '^REDIS_DB=' || true`,
   ).catch(() => '');
-  const db = Number(/^REDIS_DB=(\d+)\s*$/m.exec(line)?.[1] ?? NaN);
-  return Number.isInteger(db) && db >= 0 ? { run, prefix, db, release } : null;
+  const db = Number(/^REDIS_DB=(\d+)\s*$/.exec(line)?.[1] ?? NaN);
+  return Number.isSafeInteger(db) && db >= 0 ? { run, prefix, db, release } : null;
 }
 
 /** Every stack gateway on a node (omnitron labels them), each where it reads. */
 export async function runningGatewaySites(run: NodeRunner, release: string): Promise<MaintenanceSite[]> {
   const names = await run(
-    `docker ps --filter label=omnitron.service=gateway --format '{{.Names}}' 2>/dev/null || true`,
-  ).catch(() => '');
+    `docker ps --filter label=omnitron.service=gateway --format '{{.Names}}'`,
+  );
   const sites: MaintenanceSite[] = [];
   for (const name of names.split('\n').map((n) => n.trim())) {
-    if (!name.endsWith('-gateway')) continue;
+    if (!name) continue;
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*-gateway$/.test(name)) throw Error('Unrecognized running gateway name');
     const site = await runningGatewaySite(run, name.slice(0, -'-gateway'.length), release);
-    if (site) sites.push(site);
+    if (!site) throw Error('Could not confirm the running gateway maintenance database');
+    sites.push(site);
   }
   return sites;
 }

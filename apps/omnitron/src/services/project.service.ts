@@ -186,7 +186,7 @@ import {
 } from './remote-deployer.service.js';
 import { withNodeLeases } from './node-deploy-lease.js';
 import { matchesReviewedLaunch, publicDeploymentStack, readDeploymentProgress } from '../shared/release-reading.js';
-import { DEFAULT_MAINTENANCE_TIMING, MaintenanceLock } from './maintenance-lock.js';
+import { DEFAULT_MAINTENANCE_TIMING, MaintenanceLock, maintenanceFailure } from './maintenance-lock.js';
 import { gatewayRedisDb } from '../infrastructure/gateway-redis-db.js';
 import { usesGatewayTemplate } from '../infrastructure/service-resolver.js';
 
@@ -8205,7 +8205,8 @@ export class ProjectService extends EventEmitter {
           };
           await verifyPool(node);
           await confirmStep(`provisioning ${node.host}`);
-          const lock = preservation ? null : await this.holdForDeployment(target, projectName, stackName, stackConfig, ecosystemConfig, release, phases);
+          const lock = preservation ? null : await this.holdForDeployment(target, projectName, stackName, stackConfig, ecosystemConfig, release, phases,
+            command => leases.guard(nodeKey, command, 20_000));
           if (lock) locks.set(nodeKey, lock);
           phases.enter(`provisioning ${node.host}`);
           // Native release admission already verified the installed runtime through this pinned SSH route.
@@ -8217,6 +8218,7 @@ export class ProjectService extends EventEmitter {
           );
 
           if (!provisioned) {
+            if (release || capacitySpec) throw Error('Rollout paused: provisioning unconfirmed on ' + nodeKey);
             skipped.push(nodeKey);
             this.logger.error({ node: nodeKey }, 'Failed to provision slave — skipping');
             continue;
@@ -8393,7 +8395,7 @@ export class ProjectService extends EventEmitter {
               }
               throw new Error(message);
             }
-            if (capacitySpec) {
+            if (release || capacitySpec) {
               // An old but healthy process cannot prove a partial delivery succeeded.
               const recipient = `${target.host}:${target.daemonPort ?? 9700}`;
               const delivered = new Set(results.filter(r => r.node === recipient && r.status === 'success').map(r => r.app));
@@ -8412,10 +8414,11 @@ export class ProjectService extends EventEmitter {
             phases.enter(`lifting maintenance on ${node.host}`);
             const lifted = await held.liftWhenAnswering(MAINTENANCE_PROBE_PATHS);
             if (!lifted.lifted) {
-              notReady.push(
-                `${nodeKey}: the platform did not answer through the gateway (${lifted.failed.join(', ')}) — ` +
-                  'it stays in maintenance until the lock expires, or `omnitron stack maintenance … off`',
-              );
+              const detail = `${nodeKey}: ${maintenanceFailure(lifted)}`;
+              // Do not join this recipient or use it as spare capacity for the next one.
+              // A diagnostic start still returns the partial inventory to its caller.
+              if (release || capacitySpec) throw new Error(`Rollout paused: ${detail}`);
+              notReady.push(detail);
             }
           }
 
@@ -8483,6 +8486,7 @@ export class ProjectService extends EventEmitter {
     ecosystemConfig: IEcosystemConfig,
     release: LoadedRelease | null,
     phases: DeployPhases,
+    guard: (command: string) => string,
   ): Promise<MaintenanceLock | null> {
     const settings = stackConfig.settings?.maintenance;
     if (settings?.disabled) {
@@ -8500,9 +8504,13 @@ export class ProjectService extends EventEmitter {
       | { redis?: { databases?: Record<string, number> } }
       | undefined;
     if (timing.noticeSeconds > 0) phases.enter(`warning the platform: maintenance in ${timing.noticeSeconds} s`);
+    const run = this.deployer.leaseRunner(target);
     return MaintenanceLock.open(
       {
-        run: this.deployer.leaseRunner(target),
+        run,
+        // Confirm the exact deployment on the node while applying the Redis
+        // mutation, even for the first claim after the warning interval.
+        guardedWrite: command => run(guard(command)),
         prefix: stackConfig.settings?.containerPrefix ?? `${projectName}-${stackName}`,
         db: gatewayRedisDb(infra?.redis?.databases),
         release: release?.id ?? 'unreleased',

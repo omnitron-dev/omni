@@ -171,7 +171,25 @@ describe('running the plan', () => {
     );
 
     expect(r.calls).toEqual(['install:a', 'activate:a', 'install:b', 'activate:b']);
-    expect(report.failed!.detail).toMatch(/previous one is still installed/);
+    expect(report.failed!.detail).toMatch(/activation not confirmed/);
+  });
+
+  it.each(['install', 'activate'] as const)('retains all node outcomes after a rejected %s', async phase => {
+    const r = runner();
+    const step = r[phase];
+    r[phase] = async n => {
+      const result = await step(n);
+      if (n.name === 'b') throw Error('confirmation pending');
+      return result;
+    };
+    const plan = planUpgrade(['a', 'b', 'c'].map(name => node({ name })), TARGET);
+    const report = await runUpgrade(plan, r);
+    expect(report.upgraded.map(o => o.name)).toEqual(['a']);
+    expect(report.failed).toEqual({
+      nodeId: 'id-b', name: 'b', ok: false, detail: phase + ' unconfirmed — confirmation pending',
+    });
+    expect(report.notAttempted).toEqual(['c']);
+    expect(r.calls.at(-1)).toBe(phase + ':b');
   });
 
   it('names the nodes it never reached', async () => {

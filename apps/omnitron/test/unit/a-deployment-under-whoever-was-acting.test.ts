@@ -26,6 +26,7 @@ import {
   MaintenanceLock,
   gatewayCommand,
   redisCommand,
+  runningGatewaySites,
   type MaintenanceTiming,
 } from '../../src/services/maintenance-lock.js';
 
@@ -57,6 +58,14 @@ function words(s: string): string[] {
   return out;
 }
 
+function updateAction(script: string) {
+  if (!script.includes('EVAL')) return;
+  const cli = words(words(script)[5]!);
+  return cli[cli.indexOf('EVAL') + 5];
+}
+
+const gateway = 'a'.repeat(64);
+const generation = gateway + ' 2026-03-01T12:00:00.000Z true';
 interface Node {
   run: (script: string) => Promise<string>;
   keys: Map<string, { value: string; ttl: number | null }>;
@@ -78,28 +87,44 @@ function node(opts: Partial<Pick<Node, 'gatewayDb' | 'running' | 'appsAnswer'>> 
     appsAnswer: opts.appsAnswer ?? true,
     run: async (script) => {
       const w = words(script);
-      if (w[0] === 'docker' && w[1] === 'inspect') {
-        return n.running ? '/sample-test-gateway true\n/sample-test-redis true\n' : '';
-      }
+      if (w[0] === 'docker' && w[1] === 'ps') return n.running ? 'sample-test-gateway\nsample-test-redis\n' : '';
+      if (w[0] === 'docker' && w[1] === 'inspect') return n.running ? generation : '';
       if (w[0] === 'docker' && w[1] === 'exec' && w[2] === 'sample-test-redis' && w[3] === 'sh' && w[4] === '-c') {
         const inner = w[5]!;
         const cli = words(inner.slice(inner.indexOf('exec redis-cli ') + 'exec redis-cli '.length));
         const db = Number(cli[cli.indexOf('-n') + 1]);
         const [cmd, ...args] = cli.slice(cli.indexOf('-n') + 2);
-        log.push(`${cmd} ${args[0]}`);
         const store = db === 15 ? keys : new Map(); // only DB 15 is modelled
+        if (cmd === 'EVAL') {
+          const [lua, count, deploy, notice, action, prior, warning, value, ttl] = args;
+          expect([count, deploy, notice]).toEqual(['2', DEPLOY_KEY, NOTICE_KEY]);
+          expect(lua).toContain("redis.call('PTTL'");
+          log.push(action!);
+          const d = store.get(DEPLOY_KEY), a = store.get(NOTICE_KEY);
+          if (action === 'release' && !d && !a) return '0';
+          if ((d ? d.value !== prior || !(d.ttl > 0) : !!prior) || (a ? a.value !== warning || !(a.ttl > 0) : !!warning)) return '-1';
+          if (action === 'release') {
+            for (const k of [DEPLOY_KEY, NOTICE_KEY]) store.delete(k);
+          } else if (action !== 'check') {
+            store.set(action === 'announce' ? NOTICE_KEY : DEPLOY_KEY, { value: value!, ttl: Number(ttl) });
+            if (a) store.delete(NOTICE_KEY);
+          }
+          return '1';
+        }
+        log.push(`${cmd} ${args[0]}`);
         if (cmd === 'SET') {
           const ex = args.indexOf('EX');
           store.set(args[0]!, { value: args[1]!, ttl: ex >= 0 ? Number(args[ex + 1]) : null });
           return 'OK';
         }
         if (cmd === 'DEL') {
-          for (const k of args) store.delete(k);
-          return '1';
+          let removed = 0;
+          for (const k of args) if (store.delete(k)) removed++;
+          return String(removed);
         }
         throw new Error(`unexpected redis command ${cmd}`);
       }
-      if (w[0] === 'docker' && w[1] === 'exec' && w[2] === 'sample-test-gateway' && w[3] === 'wget') {
+      if (w[0] === 'docker' && w[1] === 'exec' && (w[2] === 'sample-test-gateway' || w[2] === gateway) && w[3] === 'wget') {
         const url = w[w.length - 1]!;
         const path = url.replace('http://127.0.0.1', '');
         const header = w.find((x) => x.startsWith('X-Maintenance-Probe: '));
@@ -156,12 +181,21 @@ describe('the commands it sends', () => {
 });
 
 describe('warned, then held', () => {
+  it('distinguishes empty discovery from a failed lookup or an unknown gateway', async () => {
+    await expect(runningGatewaySites(async () => '', 'v')).resolves.toEqual([]);
+    await expect(runningGatewaySites(async () => { throw Error('transport unavailable'); }, 'v')).rejects.toThrow(/transport/);
+    await expect(runningGatewaySites(async () => 'unexpected', 'v')).rejects.toThrow(/gateway name/);
+    await expect(runningGatewaySites(async script => script.startsWith('docker ps') ? 'sample-test-gateway' : '', 'v'))
+      .rejects.toThrow(/maintenance database/);
+  });
+
   it('announces first, then holds with an expiry, and clears the warning', async () => {
     const n = node();
     const waits: number[] = [];
     const lock = await MaintenanceLock.open(site(n), logger, FAST, async (ms) => void waits.push(ms));
     expect(lock).not.toBeNull();
-    expect(n.log.slice(0, 3)).toEqual([`SET ${NOTICE_KEY}`, `SET ${DEPLOY_KEY}`, `DEL ${NOTICE_KEY}`]);
+    expect(n.log).toEqual(['announce', 'claim', 'check']);
+    expect(n.keys.has(NOTICE_KEY)).toBe(false);
     expect(waits[0]).toBe(60_000);
     const held = n.keys.get(DEPLOY_KEY)!;
     expect(held.ttl).toBe(600);
@@ -176,29 +210,62 @@ describe('warned, then held', () => {
     expect(n.log).toEqual([]);
   });
 
-  it('a node it cannot even ask leaves the deployment unheld — never failed', async () => {
-    // What three courts' fake deployer handed over: no runner at all. And a
-    // runner that throws before it returns a promise, which `.catch` on its
-    // result never saw.
-    for (const run of [undefined, () => { throw new Error('ssh: connect to host 10.0.0.9 port 22: Connection refused'); }]) {
-      const warn = vi.fn();
-      const opened = MaintenanceLock.open(
-        { run: run as never, prefix: 'sample-test', db: 15, release: 'sample-r1' },
-        { ...(logger as object), warn } as never,
-        FAST,
-        noWait,
-      );
-      await expect(opened).resolves.toBeNull();
-      expect(warn).toHaveBeenCalledWith(expect.objectContaining({ prefix: 'sample-test' }), expect.stringMatching(/Could not ask the node for its gateway/));
+  it('does not mistake an unreachable node for an empty first deployment', async () => {
+    await expect(MaintenanceLock.open({ ...site(node()), run: async () => { throw Error('transport unavailable'); } },
+      logger, FAST, noWait)).rejects.toThrow('transport unavailable');
+  });
+
+  it('refuses to deploy when the gateway did not observe the hold', async () => {
+    const n = node({ gatewayDb: 1 });
+    await expect(MaintenanceLock.open(site(n), logger, { ...FAST, seenWithinMs: 0 }, noWait)).rejects.toThrow(/does not see/);
+    expect(n.keys.has(DEPLOY_KEY)).toBe(false);
+  });
+
+  it('does not supersede or clean up an existing manual hold', async () => {
+    const n = node();
+    const manual = { value: '{"reason":"deploy","release":"manual"}', ttl: 123 };
+    n.keys.set(DEPLOY_KEY, manual);
+    for (const noticeSeconds of [0, 1]) {
+      await expect(MaintenanceLock.open(site(n), logger, { ...FAST, noticeSeconds }, noWait)).rejects.toThrow(/ownership/);
+      expect([...n.keys]).toEqual([[DEPLOY_KEY, manual]]);
     }
   });
 
-  it('says so when the gateway does not see the lock — the way it failed before', async () => {
-    const n = node({ gatewayDb: 1 });
-    const error = vi.fn();
-    const lock = await MaintenanceLock.open(site(n), { ...(logger as object), error } as never, FAST, noWait);
-    expect(error).toHaveBeenCalledWith(expect.anything(), expect.stringMatching(/does not see the maintenance lock/));
-    await lock?.lift('failed');
+  it('promotes only the notice it wrote, not a later warning for the same release', async () => {
+    const n = node();
+    const successor = { value: '{"release":"sample-r1","owner":"other"}', ttl: 123 };
+    await expect(MaintenanceLock.open(site(n), logger, FAST, async () => {
+      n.keys.set(NOTICE_KEY, successor);
+    })).rejects.toThrow(/ownership/);
+    expect([...n.keys]).toEqual([[NOTICE_KEY, successor]]);
+  });
+
+  it('refuses a cached deploy answer after a manual override', async () => {
+    const n = node();
+    const run = n.run;
+    const manual = { value: '{"reason":"deploy","release":"manual"}', ttl: 200 };
+    n.run = async script => {
+      if (script.includes('/_/maintenance')) n.keys.set(DEPLOY_KEY, manual);
+      return run(script);
+    };
+    await expect(MaintenanceLock.open(site(n), logger, { ...FAST, noticeSeconds: 0 }, noWait)).rejects.toThrow(/ownership/);
+    expect([...n.keys]).toEqual([[DEPLOY_KEY, manual]]);
+  });
+
+  it('does not clean up a successor after losing the reply to its first claim', async () => {
+    const n = node();
+    const run = n.run;
+    const successor = { value: 'next', ttl: 120 };
+    n.run = async script => {
+      const reply = await run(script);
+      if (n.log.length === 1) {
+        n.keys.set(DEPLOY_KEY, successor);
+        throw Error('transport lost');
+      }
+      return reply;
+    };
+    await expect(MaintenanceLock.open(site(n), logger, { ...FAST, noticeSeconds: 0 }, noWait)).rejects.toThrow(/transport/);
+    expect([...n.keys]).toEqual([[DEPLOY_KEY, successor]]);
   });
 });
 
@@ -212,6 +279,49 @@ describe('never longer than the deployment — or the cap', () => {
     expect(after.probe).not.toBe(before);
     expect(n.keys.get(DEPLOY_KEY)!.ttl).toBe(600);
     await lock.lift('deployed');
+  });
+
+  it.each(['expired', 'replaced', 'persistent', 'lease lost'])('does not renew or delete an %s lock', async mode => {
+    const n = node();
+    let current = true;
+    const fenced = { ...site(n), guardedWrite: async (script: string) => {
+      if (!current) throw Error('lease lost');
+      return n.run(script);
+    } };
+    const lock = (await MaintenanceLock.open(fenced, logger, { ...FAST, noticeSeconds: 0 }, noWait))!;
+    if (mode === 'expired') n.keys.clear();
+    if (mode === 'replaced') n.keys.set(DEPLOY_KEY, { value: 'other', ttl: 10 });
+    if (mode === 'persistent') n.keys.get(DEPLOY_KEY)!.ttl = null;
+    if (mode === 'lease lost') current = false;
+    const before = [...n.keys];
+    await lock.renew();
+    await lock.lift('failed');
+    expect([...n.keys]).toEqual(before);
+  });
+
+  it('rechecks the node lease before a delayed first claim even with vacant keys', async () => {
+    const n = node();
+    const fenced = { ...site(n), guardedWrite: async () => { throw Error('lease lost'); } };
+    await expect(MaintenanceLock.open(fenced, logger, { ...FAST, noticeSeconds: 0 }, noWait)).rejects.toThrow('lease lost');
+    expect([...n.keys]).toEqual([]);
+  });
+
+  it('a renewal delivered after timeout and release cannot re-close the gateway', async () => {
+    const n = node();
+    const run = n.run;
+    let delayed = '';
+    n.run = async script => {
+      if (!delayed && updateAction(script) === 'renew') {
+        delayed = script;
+        throw Error('timeout');
+      }
+      return run(script);
+    };
+    const lock = (await MaintenanceLock.open(site(n), logger, { ...FAST, noticeSeconds: 0 }, noWait))!;
+    await lock.renew();
+    expect((await lock.liftWhenAnswering(['/'])).lifted).toBe(true);
+    expect(await run(delayed)).toBe('-1');
+    expect([...n.keys]).toEqual([]);
   });
 
   it('past the cap it lets go even while the deployment runs', async () => {
@@ -231,6 +341,114 @@ describe('lifted when the platform answers through the gateway', () => {
     expect(n.keys.has(DEPLOY_KEY)).toBe(false);
   });
 
+  it.each(['transport', 'error reply'])('does not report a release after a DEL %s failure', async failure => {
+    const n = node();
+    const run = n.run;
+    let attempts = 0;
+    n.run = async script => {
+      if (updateAction(script) !== 'release') return run(script);
+      attempts++;
+      if (failure === 'transport') throw new Error('No acknowledgement');
+      return 'ERR command rejected';
+    };
+    const lock = (await MaintenanceLock.open(site(n), logger, { ...FAST, noticeSeconds: 0 }, noWait))!;
+    const first = lock.liftWhenAnswering(['/']);
+    const second = lock.liftWhenAnswering(['/']);
+    for (const result of await Promise.all([first, second])) {
+      expect(result).toMatchObject({ lifted: false, reason: 'release-unconfirmed', failed: [] });
+    }
+    await lock.renew();
+    await expect(lock.lift('failed')).resolves.toEqual(expect.any(Number));
+    expect(attempts).toBe(1);
+    expect(n.keys.get(DEPLOY_KEY)?.ttl).toBe(600);
+    expect(n.log.filter(line => line === 'claim')).toHaveLength(1);
+  });
+
+  it.each(['{"active":true}', '{}', '{"active":false,"reason":"deploy"}', '{"active":false,"notice":{}}', 'unavailable'])('requires explicit gateway confirmation after DEL, got %s', async state => {
+    const n = node();
+    const run = n.run;
+    const query = gatewayCommand(site(n), '/_/maintenance', undefined, gateway);
+    n.run = async script => {
+      if (script !== query || n.keys.has(DEPLOY_KEY)) return run(script);
+      if (state === 'unavailable') throw new Error('No gateway reply');
+      return state;
+    };
+    const lock = (await MaintenanceLock.open(site(n), logger, { ...FAST, noticeSeconds: 0, seenWithinMs: 0 }, noWait))!;
+    expect(await lock.liftWhenAnswering(['/'])).toMatchObject({ lifted: false, reason: 'release-unconfirmed', failed: [] });
+    expect(n.keys.has(DEPLOY_KEY)).toBe(false);
+  });
+
+  it.each([2, 3])('refuses success across a gateway restart at inspection %i', async changeAt => {
+    const n = node();
+    const run = n.run;
+    let inspected = 0;
+    n.run = async script => {
+      if (script.startsWith('docker inspect') && ++inspected >= changeAt) return generation.replace('12:00', '12:01');
+      return run(script);
+    };
+    const lock = (await MaintenanceLock.open(site(n), logger, { ...FAST, noticeSeconds: 0 }, noWait))!;
+    expect(await lock.liftWhenAnswering(['/'])).toMatchObject({ lifted: false, reason: 'release-unconfirmed' });
+    expect(n.keys.has(DEPLOY_KEY)).toBe(changeAt === 2);
+  });
+
+  it('does not reuse an earlier release confirmation for a new gateway generation', async () => {
+    const n = node();
+    const run = n.run;
+    let current = generation;
+    n.run = async script => script.startsWith('docker inspect') ? current : run(script);
+    const lock = (await MaintenanceLock.open(site(n), logger, { ...FAST, noticeSeconds: 0 }, noWait))!;
+    expect((await lock.liftWhenAnswering(['/'])).lifted).toBe(true);
+    current = generation.replace('12:00', '12:01');
+    expect(await lock.liftWhenAnswering(['/'])).toMatchObject({ lifted: false, reason: 'release-unconfirmed' });
+    expect(n.log.filter(action => action === 'release')).toHaveLength(1);
+  });
+
+  it('accepts a zero DEL count after expiry when the gateway confirms it is open', async () => {
+    const n = node();
+    const lock = (await MaintenanceLock.open(site(n), logger, { ...FAST, noticeSeconds: 0 }, noWait))!;
+    n.keys.delete(DEPLOY_KEY);
+    expect(await lock.liftWhenAnswering(['/'])).toMatchObject({ lifted: true, failed: [] });
+  });
+
+  it('rejects release when renewal remains in flight and never issues a late DEL', async () => {
+    const n = node();
+    const run = n.run;
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    n.run = async script => {
+      if (updateAction(script) === 'renew') await hold;
+      return run(script);
+    };
+    const lock = (await MaintenanceLock.open(site(n), logger, { ...FAST, noticeSeconds: 0 }, noWait))!;
+    const renewing = lock.renew();
+    const lifting = lock.liftWhenAnswering(['/']);
+    try {
+      expect(await lifting).toMatchObject({ lifted: false, reason: 'release-unconfirmed' });
+    } finally {
+      release();
+      await renewing;
+    }
+    expect(n.log).not.toContain('release');
+  });
+
+  it('settles an outstanding renewal before removing the lock', async () => {
+    const n = node();
+    const run = n.run;
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    n.run = async script => {
+      if (updateAction(script) === 'renew') await hold;
+      return run(script);
+    };
+    const lock = (await MaintenanceLock.open(site(n), logger, { ...FAST, noticeSeconds: 0 }, noWait))!;
+    const renewing = lock.renew();
+    const lifting = lock.lift('capped');
+    release();
+    await Promise.all([renewing, lifting]);
+    expect(n.log.slice(-2)).toEqual(['renew', 'release']);
+    expect(n.keys.has(DEPLOY_KEY)).toBe(false);
+  });
+
   it('keeps the lock when it does not — to expire by itself, not to be renewed', async () => {
     const n = node({ appsAnswer: false });
     const lock = (await MaintenanceLock.open(site(n), logger, { ...FAST, noticeSeconds: 0 }, noWait))!;
@@ -247,8 +465,8 @@ describe('lifted when the platform answers through the gateway', () => {
     const n = node();
     const lock = (await MaintenanceLock.open(site(n), logger, { ...FAST, noticeSeconds: 0 }, noWait))!;
     await lock.lift('deployed');
-    const dels = n.log.filter((l) => l.startsWith('DEL')).length;
+    expect(n.log.filter(l => l === 'release')).toHaveLength(1);
     await lock.lift('deployed');
-    expect(n.log.filter((l) => l.startsWith('DEL')).length).toBe(dels);
+    expect(n.log.filter(l => l === 'release')).toHaveLength(1);
   });
 });

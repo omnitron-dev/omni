@@ -8,6 +8,96 @@ import { planHostUpgrade, receiptCommand } from '../../src/services/host-upgrade
 import type { HostInventory, HostUpgradeReceipt, InstalledBundle } from '../../src/services/host-upgrade.js';
 
 const logger: any = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), trace: vi.fn(), fatal: vi.fn(), child: () => logger };
+
+describe('held gateway', () => {
+  it('audits an install rejection before the CLI proceeds to activation', async () => {
+    await import('reflect-metadata');
+    const { NodeManagerRpcService } = await import('../../src/services/node-manager.rpc-service.js');
+    const manager = { nodeToDeployTarget: async () => ({ host: '192.0.2.3', daemonPort: 9700 }) };
+    const record = vi.fn(async () => {});
+    const rpc = new NodeManagerRpcService(manager as never, { record } as never);
+    const error = Error('No confirmation');
+    rpc.setRemoteDeployer({ underLease: async () => { throw error; } } as never);
+    await expect(rpc.installBundleOnNode({ nodeId: 'fixture', version: '0.2.0', archivePath: 'unused' })).rejects.toBe(error);
+    expect(record).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      action: 'node.bundle.install', resourceId: 'fixture', outcome: 'failed', error,
+      details: { version: '0.2.0', installed: false },
+    }));
+  });
+
+  const probes = ['/', '/api/main/health'];
+  const answers = {
+    ok: { lifted: true, heldMs: 7, failed: [] },
+    unknown: { lifted: false, reason: 'release-unconfirmed', heldMs: 7, failed: [] },
+    down: { lifted: false, reason: 'probe-failed', heldMs: 7, failed: [probes[1]!] },
+  } as const;
+  const unconfirmed = 'maintenance release is unconfirmed — check the gateway before continuing';
+  const unavailable = 'the platform did not answer through the gateway (/api/main/health)';
+
+  it.each([
+    { first: 'unknown', second: 'ok', reasons: [unconfirmed] },
+    { first: 'ok', second: 'down', reasons: [unavailable] },
+    { first: 'unknown', second: 'down', reasons: [unconfirmed, unavailable] },
+    { first: 'ok', second: 'ok', reasons: [] },
+  ] as const)('reports both gateway outcomes to the activation caller ($first, $second)', async ({ first, second, reasons }) => {
+    await import('reflect-metadata');
+    const maintenance = await import('../../src/services/maintenance-lock.js');
+    const { NodeManagerRpcService } = await import('../../src/services/node-manager.rpc-service.js');
+    const deployer = new RemoteDeployer(logger, {} as never);
+    // Exercise both nested leases, but never execute a command or start a host.
+    vi.spyOn(deployer, 'leaseRunner').mockReturnValue(async script =>
+      script.includes("echo 'ACQUIRED'") ? 'ACQUIRED' : script.includes("echo 'RENEWED'") ? 'RENEWED' : 'RELEASED');
+    vi.spyOn(deployer, 'assertNoPendingHostOperations').mockResolvedValue(undefined);
+    const progress = vi.spyOn(deployer, 'emitProgress');
+    const activate = vi.spyOn(deployer, 'activateBundle').mockImplementation(async (_target, _version, _prefix, _keep, verify) => {
+      await verify!();
+      return true;
+    });
+    const record = vi.fn(async (_entry: unknown) => {});
+    const manager = { nodeToDeployTarget: async () => ({ host: '192.0.2.3', daemonPort: 9700 }) };
+    const rpc = new NodeManagerRpcService(manager as never, { record } as never);
+    rpc.setRemoteDeployer(deployer);
+    const request = { nodeId: 'fixture', version: '0.2.0', keepVersions: 4 };
+    const sites: import('../../src/services/maintenance-lock.js').MaintenanceSite[] = ['first', 'second'].map(prefix => ({
+      prefix, db: 0, release: request.version, run: async () => { throw Error('Unexpected gateway command'); },
+    }));
+    const locks = [first, second].map(answer => ({
+      probe: vi.fn(async () => []),
+      liftWhenAnswering: vi.fn(async () => answers[answer]),
+      lift: vi.fn(async () => 0),
+    }));
+    const discover = vi.spyOn(maintenance, 'runningGatewaySites').mockResolvedValue(sites);
+    const open = vi.spyOn(maintenance.MaintenanceLock, 'open').mockImplementation(async site =>
+      locks[sites.indexOf(site)] as never);
+    try {
+      const result = rpc.activateBundleOnNode(request);
+      if (reasons.length) {
+        await expect(result).rejects.toBeInstanceOf(maintenance.MaintenanceReleaseError);
+        for (const reason of reasons) await expect(result).rejects.toThrow(reason);
+        await expect(result).rejects.not.toThrow('gateway ()');
+      } else {
+        await expect(result).resolves.toBe(true);
+      }
+      expect(progress.mock.calls.map(([, , state]) => state)).toEqual([reasons.length ? 'failed' : 'success']);
+      expect(activate).toHaveBeenCalledOnce();
+      expect(open).toHaveBeenCalledTimes(2);
+      for (const lock of locks) {
+        expect(lock.probe).toHaveBeenCalledWith(probes);
+        expect(lock.liftWhenAnswering).toHaveBeenCalledExactlyOnceWith(probes);
+        expect(lock.lift).not.toHaveBeenCalled();
+      }
+      expect(record).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        action: 'node.bundle.activate', resourceType: 'node', resourceId: request.nodeId,
+        ...(reasons.length && { outcome: 'failed', error: expect.any(maintenance.MaintenanceReleaseError) }),
+        details: expect.objectContaining({ version: request.version, keepVersions: request.keepVersions, activated: !reasons.length }),
+      }));
+    } finally {
+      open.mockRestore();
+      discover.mockRestore();
+    }
+  });
+});
+
 function node(missingContract = false, failCandidate = false, failHealth = false, failPreflight = false) {
   const prefix = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'host-adapter-')));
   const previous: InstalledBundle = { root: `${prefix}/versions/0.2.0+old.1`, version: '0.2.0+old.1', commit: 'a'.repeat(40) };

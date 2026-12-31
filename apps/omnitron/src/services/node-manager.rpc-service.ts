@@ -333,18 +333,27 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
    */
   @Public({ auth: { roles: OPERATOR_ROLES } })
   async installBundleOnNode(data: { nodeId: string; archivePath: string; version: string }): Promise<boolean> {
-    const target = await this.nodeManager.nodeToDeployTarget(data.nodeId);
-    // Under the machine's deploy lease: one writer per node, whoever writes.
-    const installed = await this.deployer().underLease(target, `fleet upgrade: install ${data.version}`, () =>
-      this.deployer().installBundle(target, data.archivePath, data.version),
-    );
-    await this.audit?.record({
-      action: 'node.bundle.install',
-      resourceType: 'node',
-      resourceId: data.nodeId,
-      details: { version: data.version, installed },
-    });
-    return installed;
+    let installed = false;
+    let failure: unknown;
+    try {
+      const target = await this.nodeManager.nodeToDeployTarget(data.nodeId);
+      installed = await this.deployer().underLease(target, `fleet upgrade: install ${data.version}`, () =>
+        this.deployer().installBundle(target, data.archivePath, data.version),
+      );
+      return installed;
+    } catch (error) {
+      failure = error;
+      throw error;
+    } finally {
+      await this.audit?.record({
+        action: 'node.bundle.install',
+        resourceType: 'node',
+        resourceId: data.nodeId,
+        outcome: installed ? 'ok' : 'failed',
+        error: failure,
+        details: { version: data.version, installed },
+      });
+    }
   }
 
   /**
@@ -355,24 +364,28 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
    */
   @Public({ auth: { roles: OPERATOR_ROLES } })
   async activateBundleOnNode(data: { nodeId: string; version: string; keepVersions?: number }): Promise<boolean> {
-    const target = await this.nodeManager.nodeToDeployTarget(data.nodeId);
-    // The step that restarts the node's daemon — the last thing to do under
-    // somebody else's deployment.
-    const activated = await this.deployer().underLease(target, `fleet upgrade: activate ${data.version}`, () =>
-      // Held: activation stops every app on the node (`activateBundleHeld`).
-      this.deployer().activateBundleHeld(target, data.version, '/opt/omnitron', data.keepVersions ?? 3),
-    );
-    // The one step that changes what a node SERVES, and the one an operator
-    // will want to find afterwards: `fleet upgrade` reaches it through this
-    // method, so every node upgrade lands in the trail whether it was asked
-    // for from the CLI or the console.
-    await this.audit?.record({
-      action: 'node.bundle.activate',
-      resourceType: 'node',
-      resourceId: data.nodeId,
-      details: { version: data.version, activated, keepVersions: data.keepVersions ?? 3 },
-    });
-    return activated;
+    let activated = false;
+    let failure: unknown;
+    try {
+      const target = await this.nodeManager.nodeToDeployTarget(data.nodeId);
+      activated = await this.deployer().underLease(target, `fleet upgrade: activate ${data.version}`, () =>
+        this.deployer().activateBundleHeld(target, data.version, '/opt/omnitron', data.keepVersions ?? 3),
+      );
+      return activated;
+    } catch (error) {
+      failure = error;
+      throw error;
+    } finally {
+      // Record the unconfirmed outcome even if a gateway rejected the final check.
+      await this.audit?.record({
+        action: 'node.bundle.activate',
+        resourceType: 'node',
+        resourceId: data.nodeId,
+        outcome: activated ? 'ok' : 'failed',
+        error: failure,
+        details: { version: data.version, activated, keepVersions: data.keepVersions ?? 3 },
+      });
+    }
   }
 
   /** Recovery reaches the node by SSH even when its daemon cannot answer. */

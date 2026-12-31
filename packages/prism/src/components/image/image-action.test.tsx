@@ -39,6 +39,25 @@ it.each(['avatar', 'banner'] as const)('centers the %s action and dims only a lo
   expect(getByRole('button')).toBe(button);
 });
 
+it.each(['avatar', 'banner'] as const)('can dim an empty %s without hiding a failed request', variant => {
+  const view = (src: string | null, open = false) => (
+    <ImageAction variant={variant} src={src} fallback="A" label="Choose image" onClick={() => {}} dimEmpty open={open} />
+  );
+  const { container, getByRole, rerender } = render(view(null));
+  const button = getByRole('button', { name: 'Choose image' });
+  const opacity = () => getComputedStyle(button.querySelector('svg')!).opacity;
+  expect(opacity()).toBe('0.55');
+  rerender(view('', true));
+  expect(opacity()).toBe('1');
+  rerender(view('/broken'));
+  fireEvent.error(container.querySelector('img')!);
+  expect(opacity()).toBe('1');
+  rerender(view('  '));
+  expect(container.querySelector('img')).toBeNull();
+  expect(opacity()).toBe('0.55');
+  expect(getByRole('button')).toBe(button);
+});
+
 it('keeps initials, image description and synchronous action independent across a failed preview', () => {
   const choose = vi.fn();
   const view = (src?: string) => (

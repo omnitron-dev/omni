@@ -51,7 +51,7 @@ export async function checkDeclarations(packageRoot, manifest) {
     import { ResearchDiagram, defaultResearchLabels } from '@omnitron-dev/prism/components/research';
 
     const message: MarkdownProps = { children: 'Hello', math: true, embeddedMedia: 'text', compact: true };
-    const avatar: ImageActionProps = { variant: 'avatar', src: null, alt: 'Ada', fallback: 'A', label: 'Choose photo', onClick() {} };
+    const avatar: ImageActionProps = { variant: 'avatar', src: null, dimEmpty: true, alt: 'Ada', fallback: 'A', label: 'Choose photo', onClick() {} };
     const banner: ImageActionProps = { ...avatar, variant: 'banner', open: true, 'aria-haspopup': 'menu', dragging: false };
     const field: FieldAutocompleteProps = { name: 'country', options: [], disablePortal: true };
     const anchored: FieldAutocompleteProps = { name: 'city', options: [], slotProps: { popper: { container: () => document.body } } };

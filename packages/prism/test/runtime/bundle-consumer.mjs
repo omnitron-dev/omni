@@ -134,6 +134,13 @@ try {
   }
   // Check native SSR imports before a bundler can hide an accidental stylesheet import.
   const loadEntry = (name) => import(pathToFileURL(path.resolve(packageRoot, manifest.exports[name].import)).href);
+  const { ImageAction } = await loadEntry('./components/image');
+  const emptyAvatar = renderToStaticMarkup(createElement(ImageAction, {
+    variant: 'avatar', dimEmpty: true, fallback: 'A', label: 'Choose photo', onClick() {},
+  }));
+  assert.match(emptyAvatar, /<button[^>]*aria-label="Choose photo"/);
+  assert.match(emptyAvatar, /data-prism-icon="camera"/);
+  assert.doesNotMatch(emptyAvatar, /<img\b|dimempty/i);
   const { multilineChipSx } = await loadEntry('./ui');
   const { ConfirmDialog, ReviewDialog, mobileDialogSheetSx } = await loadEntry('./components/confirm-dialog');
   for (const [name, value] of Object.entries({ multilineChipSx, ConfirmDialog, ReviewDialog, mobileDialogSheetSx })) {

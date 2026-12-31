@@ -14,6 +14,8 @@ export interface ImageActionProps extends Pick<AriaAttributes, 'aria-controls' |
   alt?: string;
   /** Non-interactive content, such as initials, when the source is absent or fails. */
   fallback?: ReactNode;
+  /** Give an empty field the same resting camera opacity as a loaded preview. */
+  dimEmpty?: boolean;
   /** Accessible name of the action, e.g. “Change profile photo”. */
   label: string;
   onClick: MouseEventHandler<HTMLButtonElement>;
@@ -30,12 +32,13 @@ export interface ImageActionProps extends Pick<AriaAttributes, 'aria-controls' |
 
 /** Swapping the preview leaves the focused control in place. */
 export function ImageAction({
-  variant, src, alt = '', fallback, label, onClick, disabled, open, dragging, sx, ref, ...button
+  variant, src, alt = '', fallback, dimEmpty = false, label, onClick, disabled, open, dragging, sx, ref, ...button
 }: ImageActionProps) {
   const avatar = variant === 'avatar';
+  const source = src?.trim() ?? '';
   return (
     <Image
-      src={src?.trim() ?? ''}
+      src={source}
       alt={alt}
       fallback={fallback != null && (
         <Box component="span" role={alt ? 'img' : undefined} aria-label={alt || undefined} aria-hidden={!alt}
@@ -83,7 +86,7 @@ export function ImageAction({
             display: 'grid', placeItems: 'center', width: 36, height: 36, borderRadius: '50%',
             color: 'common.white', bgcolor: 'rgba(0,0,0,0.8)',
           }}>
-            <CameraIcon sx={{ opacity: loaded && !open ? 0.55 : 1 }} />
+            <CameraIcon sx={{ opacity: !open && (loaded || (dimEmpty && !source)) ? 0.55 : 1 }} />
           </Box>
         </ButtonBase>
       )}

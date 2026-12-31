@@ -63,12 +63,18 @@ and supplies a localized button name. Keep removal in a separate sibling button.
 ```tsx
 import { ImageAction } from '@omnitron-dev/prism/components/image';
 
-<ImageAction variant="avatar" src={photo} alt={displayName} fallback={initials} label="Change photo"
+<ImageAction variant="avatar" src={photo} dimEmpty alt={displayName} fallback={initials} label="Change photo"
   onClick={() => fileInput.current?.click()} sx={{ width: 80 }} />
 <ImageAction variant="banner" src={cover} label="Edit cover"
   onClick={openMenu} open={menuOpen} aria-haspopup="menu" aria-controls={menuOpen ? 'cover-menu' : undefined} />
 <button type="button" onClick={removeCover}>Remove cover</button>
 ```
+
+The camera rests at 0.55 opacity over a loaded image, including on touch screens.
+An empty field defaults to full opacity. Add `dimEmpty` for the same 0.55 resting
+opacity with no source. A failed image, an open menu, hover, keyboard focus,
+press and high-contrast modes always use full opacity. Pass `alt` for the image
+and `label` for the action. Keep `fallback` non-interactive.
 
 For a drop target such as `FieldUploadBox` beneath the action, pass
 `dragging={fileDragActive}` from the surrounding drag handler. Clear it
@@ -298,6 +304,7 @@ An ESM loader can visit re-exports before a production bundler removes unused co
 | Format wire amounts without a UI dependency | `utils/format-crypto` | `formatCoinAmount`, `getCoinWireDecimals` |
 | Render a structured document | `components/tiptap-renderer` | `TipTapRenderer` |
 | Display Markdown and HTML without syntax highlighting | `components/markdown-view` | `MarkdownView` |
+| Change an avatar or cover | `components/image` | `ImageAction`, `ImageActionProps` |
 | Display a badge without table controls | `components/admin-filters/status-chip` | `StatusChip` |
 | Display a table without the filter toolbar | `components/admin-filters/admin-data-table` | `AdminDataTable` |
 
@@ -311,6 +318,30 @@ After building Prism, run `pnpm run test:dist` in this package. It verifies
 the published entry files and checks static JavaScript imports and byte
 budgets before any application tree shaking. It excludes dependencies that
 ship separately, compression and lazy imports.
+
+## Adopting shared controls
+
+Pin a published package that includes the required exports and update the
+application lockfile. Verify the installed JavaScript, declarations and CSS
+without aliases to Prism source. Use the same entry on the server and client.
+For example, the [image action](#quick-start) renders its button and fallback
+on the server. Its click handler belongs in a client component.
+
+| Replace in the application | Prism API | Keep in the application |
+|---|---|---|
+| Camera overlay, image error state and keyboard target | `ImageAction` from `components/image` | Localized names, upload, validation, cropping and a separate remove action |
+| Separate desktop tabs and mobile picker | `Tabs compactBelow` from `components/tabs` | Route selection and visibility of external panels linked by `panelId` |
+| Mobile paper dimensions and positioning | `ConfirmDialog mobileSheet` or `mobileDialogSheetSx` from `components/confirm-dialog` | Form, submission policy and focus return. Use `ReviewDialog` for long reports |
+| Measuring long chip labels | `multilineChipSx` from `ui` | Shrinkable parent and single-line labels in fixed-height rows |
+| Custom focus handling for a list inside a modal | `FieldAutocomplete` from `components` with `disablePortal` or a dialog popper container | React Hook Form values, validation and loading options |
+| Inline TeX parsing and copy interception | `MarkdownView math` from `components/markdown-view` | Accumulated source text, private media policy, custom link handling and `components/research/styles.css` |
+| A separate diagram viewer for supported blocks | `ResearchDiagram` from `components/research` | Completed block boundaries, labels and an accessible source fallback. Use `embeddedMedia="text"` for private content |
+| Bundler filters for a fixed language set | `PrismProvider muiLocale` from `core` or `core/ltr` | Named locale imports, application translations and date-picker settings |
+
+Before deleting each local implementation, check the same production route
+on a narrow screen and desktop. Compare initial and first-use JavaScript and
+CSS sizes, including lazy resources. Check server markup, keyboard navigation,
+touch, focus during resizing and the failure case for each replaced control.
 
 ## Application updates
 

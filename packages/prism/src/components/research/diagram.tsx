@@ -13,7 +13,7 @@ import { diagramImage, diagramLabelPolicy } from './diagram-image.js';
 function textFlowchart(source: string) {
   const [header, ...statements] = source.split(/[;\r\n]/).map(part => part.trim()).filter(Boolean);
   if (!/^(?:graph|flowchart)[ \t]+(?:TB|TD|BT|RL|LR)$/.test(header ?? '') || !statements.length) return false;
-  const node = /^[a-zA-Z][a-zA-Z0-9_]*(?:\[[\p{L}\p{M}\p{N} .,()_+\-]{1,256}\])?$/u;
+  const node = /^[a-zA-Z][a-zA-Z0-9_]*(?:\[[\p{L}\p{M}\p{N} .,()_+-]{1,256}\])?$/u;
   let count = 0;
   return statements.every(line => line.split('-->').every(part => ++count <= 256 && node.test(part.trim())));
 }

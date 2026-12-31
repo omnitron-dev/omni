@@ -278,7 +278,10 @@ export class MetricsService implements IMetricsService {
       this.retentionWakeup = null;
       if (checkWriter && (this.storage.writing !== false || this.storageBacklogged)) {
         const remaining = Math.ceil(deadline - performance.now());
-        if (remaining > 0) return arm(remaining);
+        if (remaining > 0) {
+          arm(remaining);
+          return;
+        }
       }
       // PostgreSQL deletes also contend with the writer for WAL. Defer a
       // scheduled sweep while there's a backlog, but let ordinary short

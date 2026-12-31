@@ -95,14 +95,14 @@ function useCompactNavigation(below: TabsProps['compactBelow']) {
 
   useLayoutEffect(() => {
     const node = slot.current;
-    if (!node || !threshold) return;
+    if (!node || !threshold) return undefined;
     const measure = (width: number) => {
       if (width <= 0) return; // hidden panel or non-layout environment
       transferFocus.current = node.contains(node.ownerDocument.activeElement);
       setNarrow(width < threshold);
     };
     measure(node.getBoundingClientRect().width);
-    if (typeof ResizeObserver === 'undefined') return;
+    if (typeof ResizeObserver === 'undefined') return undefined;
     const observer = new ResizeObserver(([entry]) => {
       if (entry) measure(entry.contentRect.width);
     });

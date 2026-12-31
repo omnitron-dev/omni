@@ -104,8 +104,8 @@ export class MultiBackendQueryEngine<T extends BackendSchema = BackendSchema> {
       }
       return manager.subscribe(event, handler, observer);
     };
-    const socket = selected.getClient();
-    if (socket && 'runTask' in socket) return attach(socket);
+    const initialSocket = selected.getClient();
+    if (initialSocket && 'runTask' in initialSocket) return attach(initialSocket);
     // No socket has been created yet. After its first handshake the manager
     // alone handles disconnects, retries and the shared event registration.
     let stop: (() => void) | undefined;

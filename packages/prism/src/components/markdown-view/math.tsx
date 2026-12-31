@@ -7,7 +7,7 @@ import { researchLimits } from '../research/limits.js';
 
 const Formula = lazy<typeof import('../research/formula.js').Formula>(() =>
   import('../research/formula.js').then(
-    ({ Formula }) => ({ default: Formula }),
+    (module) => ({ default: module.Formula }),
     () => ({ default: ({ source }: { source?: string }) => <code className="prism-research__invalid-math">{source}</code> })
   )
 );
@@ -68,7 +68,7 @@ function chatMath(source: string): Syntax {
   const syntax = math();
   // A currency sign must fall back to plain text before either tokenizer
   // consumes the next formula's opener or treats the paragraph as unfinished.
-  const money = /\$\d+(?:[.,]\d+)?(?=$|[.,:;!?](?!\d)|\s(?![+/=\-]|\*(?!\*)))/y;
+  const money = /\$\d+(?:[.,]\d+)?(?=$|[.,:;!?](?!\d)|\s(?![+/=-]|\*(?!\*)))/y;
   const price: typeof literal = {
     tokenize(effects, ok, nok) {
       return code => {
@@ -128,7 +128,7 @@ export function markdownMath(source: string) {
     (data.fromMarkdownExtensions ??= []).push(mathFromMarkdown(), {
       afterExit(token) {
         if (token.type !== 'codeFencedFence' && token.type !== 'mathFlowFence') return;
-        const node = this.stack.find(node => node.type === 'math' || node.type === 'code');
+        const node = this.stack.find(item => item.type === 'math' || item.type === 'code');
         if (!node) return;
         if (fences.has(node)) closed.add(node);
         fences.add(node);
@@ -167,7 +167,7 @@ export function markdownMath(source: string) {
 }
 
 // Keep the component type and the rendered KaTeX subtree stable as text streams in.
-const Equation = memo(function Equation({ raw, display, tex }: Expression) {
+const MemoizedEquation = memo(function Equation({ raw, display, tex }: Expression) {
   return (
     <Suspense fallback={raw}>
       <Formula source={raw} node={{ type: display ? 'mathBlock' : 'mathInline', attrs: { tex } }} />
@@ -178,7 +178,7 @@ const Equation = memo(function Equation({ raw, display, tex }: Expression) {
 export const MathSpan: NonNullable<Options['components']>['span'] = ({ node, children, ...props }) => {
   const match = useContext(MathExpressions)?.get(node?.position?.start.offset ?? -1);
   if (!match || match.raw !== children) return <span {...props}>{children}</span>;
-  return <Equation {...match} />;
+  return <MemoizedEquation {...match} />;
 };
 
 export function copyMath(event: ClipboardEvent<HTMLDivElement>) {

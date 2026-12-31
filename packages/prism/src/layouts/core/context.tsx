@@ -322,19 +322,19 @@ export function useTopnavVisible(): boolean {
  * ```
  */
 export function useNavActive(pathname: string) {
-  const { isNavItemActive, isNestedItemActive } = useLayoutContext();
+  const { isNavItemActive: matchesItem, isNestedItemActive } = useLayoutContext();
 
   return useMemo(
     () => ({
       /**
        * Check if a nav item is active.
        */
-      isItemActive: (item: LayoutNavItem) => isNavItemActive(item, pathname),
+      isItemActive: (item: LayoutNavItem) => matchesItem(item, pathname),
       /**
        * Check if any nested item is active.
        */
       isNestedActive: (items: LayoutNavItem[] | undefined) => isNestedItemActive(items, pathname),
     }),
-    [isNavItemActive, isNestedItemActive, pathname]
+    [matchesItem, isNestedItemActive, pathname]
   );
 }

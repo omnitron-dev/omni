@@ -43,7 +43,7 @@ export function useSubscription<TData = unknown>(options: SubscriptionOptions<TD
     update(prev => ({ ...prev, error: failure }));
     onError?.(failure);
   });
-  const gap = useCommittedCallback((reason: SubscriptionGap) => {
+  const reportGap = useCommittedCallback((reason: SubscriptionGap) => {
     update(prev => ({ ...prev, gap: prev.gap + 1 }));
     onGap?.(reason);
   });
@@ -79,7 +79,7 @@ export function useSubscription<TData = unknown>(options: SubscriptionOptions<TD
       const skipped = strategy !== 'all' && items.length > 1;
       clear();
       try {
-        if (skipped) gap('buffer');
+        if (skipped) reportGap('buffer');
         if (active && isCurrent()) publish(value);
       } catch (err) {
         report(err);
@@ -116,7 +116,10 @@ export function useSubscription<TData = unknown>(options: SubscriptionOptions<TD
       off = client.subscribe(event, (raw) => {
         if (!active || !isCurrent()) return;
         try {
-          if (!accepted) return gap('unconfirmed');
+          if (!accepted) {
+            reportGap('unconfirmed');
+            return;
+          }
           prepare(raw, accept);
         } catch (err) {
           report(err);
@@ -132,10 +135,10 @@ export function useSubscription<TData = unknown>(options: SubscriptionOptions<TD
           update(prev => ({ ...prev, status, generation, error: error ?? null }));
           try {
             if (dropped) {
-              gap('disconnect');
+              reportGap('disconnect');
               disconnected();
             } else if (status === 'accepted') connected();
-            else if (status === 'unconfirmed') gap('unconfirmed');
+            else if (status === 'unconfirmed') reportGap('unconfirmed');
           } catch (err) {
             report(err);
           }
@@ -151,7 +154,7 @@ export function useSubscription<TData = unknown>(options: SubscriptionOptions<TD
       update(prev => ({ ...prev, status: 'refused' }));
       report(err);
     }
-  }, [client, backend, event, enabled, singleConnected, isCurrent, size, timeout, strategy, prepare, publish, report, gap, connected, disconnected]);
+  }, [client, backend, event, enabled, singleConnected, isCurrent, size, timeout, strategy, prepare, publish, report, reportGap, connected, disconnected]);
 
   useCommitEffect(() => {
     if (!enabled || singleConnected === false) {

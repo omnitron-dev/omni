@@ -382,7 +382,10 @@ export class ProcessSupervisor extends EventEmitter {
   }
 
   private async stopChild(name: string): Promise<void> {
-    if (this.unconfirmed.has(name)) return this.confirmTermination(name);
+    if (this.unconfirmed.has(name)) {
+      await this.confirmTermination(name);
+      return;
+    }
     const child = this.children.get(name);
     if (!child) return;
 

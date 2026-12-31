@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.45] - 2026-12-31
+
 ### Added
 
 - Netron React exposes `lastReadRevision` and `isReadConfirmed` to observers of a shared query. A disabled observer can subscribe without a query function. Local edits, hydration and late responses from another session cannot confirm a read.

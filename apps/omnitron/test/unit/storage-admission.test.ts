@@ -271,6 +271,96 @@ it('distinguishes capacity shrinkage from net writes with a separate WAL quota',
   expect(() => volumeChanges([...prev.volumes, ...prev.volumes], next.volumes)).toThrow(/Ambiguous/);
 });
 
+it.each(['shrink before reserve', 'shrink at handoff', 'missing VM at handoff'] as const)(
+  'continues from the last committed page after %s through the storage RPC',
+  async change => {
+    let blocked = false;
+    const { service } = fixture(snapshot => {
+      if (!blocked) return;
+      if (change === 'missing VM at handoff') {
+        snapshot.host = snapshot.host.filter(h => h.role !== 'vm');
+        snapshot.gaps.push('Unverified storage mount: vm');
+        return;
+      }
+      // Only capacity changes. Used bytes, device, container IDs and start times stay put.
+      const vm = snapshot.host.find(h => h.role === 'vm')!;
+      vm.totalBytes -= 3 * GiB;
+      vm.availableBytes -= 3 * GiB;
+    });
+    const owner = new InfrastructureRpcService(() => null);
+    owner.setStorageAdmission(service);
+    const write = vi.fn(async (_batch: string) => 'committed' as const);
+    const first = page('not-used');
+    expect(await runStorageBatch(owner, first, write)).toEqual({ state: 'committed', batch: first.batch });
+    const checkpoint = await owner.storageStatus(scope);
+    expect(checkpoint).toEqual({ revision: 1, submitted: false, lastCommitted: first.batch });
+    vi.advanceTimersByTime(1);
+
+    const second = { ...first, batch: 'page-2', revision: checkpoint.revision };
+    if (change === 'shrink before reserve') blocked = true;
+    else owner.setStackOperationGate(vi.fn().mockImplementationOnce(() => {}).mockImplementationOnce(() => {
+      blocked = true;
+    }));
+    const result = await runStorageBatch(owner, second, write);
+    const paused = await owner.storageStatus(scope);
+    expect(paused).toMatchObject({ lastCommitted: first.batch, submitted: false });
+    if (change === 'missing VM at handoff') {
+      const reconcile = { state: 'reconcile', batch: second.batch };
+      expect(result).toEqual(reconcile);
+      expect(await runStorageBatch(owner, second, write)).toEqual(reconcile);
+      if (!paused.outstanding) throw Error('Missing unsubmitted ticket');
+      await owner.settleStorage({ ticket: paused.outstanding, outcome: 'cancel-unsubmitted' });
+    } else {
+      expect(result).toMatchObject({
+        state: 'paused_capacity', reason: 'insufficient', resource: 'vm', requiredBytes: 4 * GiB,
+      });
+      expect(paused.outstanding).toBeUndefined();
+      expect(await owner.storageActivity()).toMatchObject([{
+        phase: 'paused_capacity', batch: second.batch, lastCommitted: first.batch, pressure: result,
+      }]);
+    }
+    expect(await runStorageBatch(owner, first, write)).toEqual({ state: 'committed', batch: first.batch });
+    expect(write.mock.calls.map(([batch]) => batch)).toEqual([first.batch]);
+
+    blocked = false;
+    vi.advanceTimersByTime(1);
+    const cursor = await owner.storageStatus(scope);
+    expect(cursor).toEqual({
+      lastCommitted: first.batch, submitted: false, revision: change === 'shrink before reserve' ? 1 : 2,
+    });
+    const resume = { ...second, revision: cursor.revision };
+    const committed = { state: 'committed', batch: second.batch };
+    expect(await runStorageBatch(owner, resume, write)).toEqual(committed);
+    expect(await runStorageBatch(owner, resume, write)).toEqual(committed);
+    expect(await owner.storageStatus(scope)).toEqual({
+      lastCommitted: second.batch, submitted: false, revision: cursor.revision + 1,
+    });
+    expect(await owner.storageActivity()).toEqual([]);
+    expect(write.mock.calls.map(([batch]) => batch)).toEqual([first.batch, second.batch]);
+  },
+);
+
+it.each([
+  { first: 'vm', scratch: 9, limiting: 'scratch' },
+  { first: 'scratch', scratch: 9, limiting: 'scratch' },
+  { first: 'vm', scratch: 10, limiting: 'vm' },
+  { first: 'scratch', scratch: 10, limiting: 'scratch' },
+])('reports $limiting with $first first and $scratch GiB of scratch on the VM device', async ({ first, scratch, limiting }) => {
+  const { service } = fixture(snapshot => {
+    snapshot.host.find(h => h.role === 'vm')!.availableBytes = 10 * GiB;
+    snapshot.host.find(h => h.role === 'scratch')!.availableBytes = scratch * GiB;
+    if (first === 'scratch') snapshot.host.reverse();
+  });
+  const owner = new InfrastructureRpcService(() => null);
+  owner.setStorageAdmission(service);
+  const write = vi.fn(async () => 'committed' as const);
+  expect(await runStorageBatch(owner, page('not-used'), write)).toEqual({
+    state: 'paused_capacity', reason: 'insufficient', resource: limiting,
+    availableBytes: (scratch - 8) * GiB, requiredBytes: 4 * GiB,
+  });
+  expect(write).not.toHaveBeenCalled();
+});
+
 it('reconciles uncertain effects without replaying the business transaction', async () => {
   const { service } = fixture();
   const owner = new InfrastructureRpcService(() => null);

@@ -134,11 +134,8 @@ export function storageBudget(snapshot: StorageSnapshot, request: StorageBatch):
     if (!requiredBytes) continue;
     const availableBytes = Math.max(0, h.availableBytes - runtimeReserveBytes(h.totalBytes));
     const prior = result.get(id);
-    result.set(id, {
-      requiredBytes: Math.max(prior?.requiredBytes ?? 0, requiredBytes),
-      availableBytes: Math.min(prior?.availableBytes ?? Infinity, availableBytes),
-      resource: h.role,
-    });
+    const limiting = prior && prior.availableBytes <= availableBytes ? prior : { resource: h.role, availableBytes };
+    result.set(id, { ...limiting, requiredBytes: Math.max(prior?.requiredBytes ?? 0, requiredBytes) });
   }
   return result;
 }

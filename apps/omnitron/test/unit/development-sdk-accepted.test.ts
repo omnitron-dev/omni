@@ -567,6 +567,8 @@ vi.mock('../../bin/sdk-transition.js', async (actual) => ({
 vi.mock('../../dist/release/vendored-sdk.js', () => ({ inspectRegistrySdk: ports.archive }));
 vi.mock('../../dist/daemon/runtime-update.js', () => import('../../src/daemon/runtime-update.js'));
 vi.mock('../../dist/project/local-stack-inventory.js', () => import('../../src/project/local-stack-inventory.js'));
+vi.mock('../../dist/project/sdk-checkout.js', () => import('../../src/project/sdk-checkout.js'));
+vi.mock('/dist/project/sdk-checkout.js', () => import('../../src/project/sdk-checkout.js'));
 vi.mock('../../dist/commands/stack-readiness.js', () => import('../../src/commands/stack-readiness.js'));
 
 it.each([false, true])('reattests once per stop without reissuing launches (new preserve digest=%s)', async changedLaunch => {
@@ -576,6 +578,15 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
   const state = (dir: string) => path.join(dir, '.omnitron/dev-sdk');
   const json = (file: string, input: unknown) => fs.writeFile(file, JSON.stringify(input), { mode: 0o600 });
   const git = async (cwd: string, ...args: string[]) => (await promisify(execFile)('git', args, { cwd })).stdout.trim();
+  const commit = async (dir: string, message: string) => {
+    await git(dir, 'add', '.');
+    await git(dir, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+      'commit', '-qm', message);
+  };
+  const api = { name: 'api', cwd: path.join(checkout, 'apps/api'), script: 'start.js' };
+  const worker = { name: 'worker', cwd: path.join(checkout, 'apps/worker'), script: 'start.js',
+    watch: false, staticCheckoutFiles: ['site.css'] };
+  const style = path.join(worker.cwd, 'site.css');
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   vi.stubEnv('OMNITRON_HOME', home);
   try {
@@ -595,9 +606,16 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
       await fs.writeFile(path.join(dir, 'pnpm-workspace.yaml'), settings);
       await fs.writeFile(path.join(dir, 'pnpm-lock.yaml'), lock);
       await fs.writeFile(path.join(dir, 'entry.js'), dir === source ? 'void 0' : 'void 1');
-      await git(dir, 'add', '.');
-      await git(dir, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
-        'commit', '-qm', 'Initial fixture');
+      if (dir === checkout && changedLaunch) {
+        for (const app of [api, worker]) {
+          await fs.mkdir(app.cwd, { recursive: true });
+          await fs.writeFile(path.join(app.cwd, app.script), 'void 0');
+        }
+        await fs.writeFile(path.join(dir, 'omnitron.config.js'), 'export default {}');
+        await json(path.join(worker.cwd, 'package.json'), { private: true });
+        await fs.writeFile(style, 'body {}');
+      }
+      await commit(dir, 'Initial fixture');
     }
     const store = path.join(checkout, 'node_modules/.pnpm'), entry = path.join(store, 'probe');
     await fs.mkdir(entry, { recursive: true });
@@ -610,6 +628,7 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
     const revision = await git(checkout, 'rev-parse', 'HEAD'), previousRevision = await git(source, 'rev-parse', 'HEAD');
     const initial = scopedFixture();
     const { attempt, receipt, status, live, view } = initial;
+    receipt.plan.watches[0]!.directory = receipt.acceptance.watches[0]!.directory = view.apps[0]!.directory = api.cwd;
     const release = { ...attempt.distribution.release, directory: path.join(temp, 'archives') };
     const distribution = { ...attempt.distribution, directory: checkout, revision: previousRevision, release, imports: 1,
       lock: createHash('sha256').update(lock).digest('hex'), inputs: digest({ manifests: [['', manifest]],
@@ -633,8 +652,8 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
       generations: attempt.generations, digest: attempt.digest }, review: attempt.review, source };
     ports.status.mockResolvedValue(transition);
     ports.runtimeFiles.mockClear().mockImplementation(ports.files);
-    ports.archive.mockResolvedValue({ release, frameworkCommit: distribution.framework, projectCommit: revision,
-      verifyInstallation: vi.fn(), verifyWorkingArchives: vi.fn() });
+    ports.archive.mockImplementation(async (_root, _lock, projectCommit) => ({ release, frameworkCommit: distribution.framework,
+      projectCommit, verifyInstallation: vi.fn(), verifyWorkingArchives: vi.fn() }));
     Object.assign(status.execution, { ownerRuntime: { node: process.version, platform: process.platform,
       abi: process.versions.modules, arch: process.arch } });
     let timeTick = 10;
@@ -810,6 +829,12 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
       const successor = structuredClone(receipt);
       successor.plan.before.ownerId = authority.ownerId;
       successor.plan.stacks = [runtime];
+      const configuration = { protocol: 1, registryDigest: digest('registry'), inventoryDigest: digest('inventory'),
+        ownerId: authority.ownerId, projects: [], stacks: [{ ...scope, path: checkout, definition: { type: 'local' },
+          entries: [api, worker], launches: [api, worker].map(app => ({ ...app, name: handle(app.name) })),
+          review: await reviewStart() }] };
+      successor.plan.configuration!.sha256 = digest(configuration);
+      await json(path.join(records, 'configuration-' + digest(configuration) + '.json'), configuration);
       successor.acceptance.ownerId = status.execution.owner.id = randomUUID();
       successor.acceptance.stacks[0]!.registrySdk = pin!;
       for (const [i, app] of live.apps.entries()) {
@@ -835,6 +860,53 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
       await expect(sdk.reattestRegistrySdk(checkout, 'dev', revision, { check: true })).rejects.toThrow('different scoped SDK evidence');
       await fs.writeFile(proof, bytes);
 
+      // Static reviews after this handoff use the same stop approval and
+      // original accepted tree. Neither a preview nor a stale digest writes.
+      const assetProof = (key: string) => path.join(state(checkout), 'registry-checkout-' + key + '.json');
+      const changeStyle = async (color: string) => {
+        await fs.writeFile(style, 'body { color: ' + color + ' }');
+        await commit(checkout, color);
+        const head = await git(checkout, 'rev-parse', 'HEAD');
+        const value = await sdk.reattestRegistrySdk(checkout, 'dev', head, { check: true });
+        await expect(fs.stat(assetProof(value.digest))).rejects.toMatchObject({ code: 'ENOENT' });
+        return value;
+      };
+      const approve = async (value: Awaited<ReturnType<typeof changeStyle>>) => {
+        const result = await sdk.reattestRegistrySdk(checkout, 'dev', value.revision, { review: value.digest });
+        expect(result).toEqual({ ...value, state: 'accepted' });
+        expect(await sdk.inspectSdk(checkout, 'dev')).toMatchObject({ refresh: { evidence: value.evidence } });
+        const stored = await fs.readFile(assetProof(value.digest), 'utf8');
+        expect(JSON.parse(stored).plan).toMatchObject({ startReview: launchDigest, accepted: successor.digest,
+          servingReview: renewed.infrastructureReview, checkout: { revision, tree: pin!.tree, changes: 1 } });
+        return stored;
+      };
+      const firstAsset = await changeStyle('navy'), firstBytes = await approve(firstAsset);
+      const nextAsset = await changeStyle('green');
+      const replay = () => sdk.reattestRegistrySdk(checkout, 'dev', nextAsset.revision, { review: nextAsset.digest });
+      const physical = live.runtimeScope;
+      live.runtimeScope = { ...physical, project: 'other' };
+      await expect(replay()).rejects.toThrow('working-tree start');
+      live.runtimeScope = physical;
+      const replaced = structuredClone(renewed.sourceRenewals);
+      replaced[1]!.parent = digest('unrelated predecessor');
+      replaced[1]!.digest = renewalDigest(replaced[1]!);
+      for (const sourceRenewals of [replaced, [...renewed.sourceRenewals].reverse(), renewed.sourceRenewals.slice(1)]) {
+        Object.assign(live, { sourceRenewals });
+        await expect(replay()).rejects.toThrow('Incomplete source renewal history');
+      }
+      Object.assign(live, renewed);
+      await expect(sdk.reattestRegistrySdk(checkout, 'dev', nextAsset.revision,
+        { review: firstAsset.digest })).rejects.toThrow('has changed');
+      await expect(fs.stat(assetProof(nextAsset.digest))).rejects.toMatchObject({ code: 'ENOENT' });
+      await approve(nextAsset);
+      await json(proof, tampered);
+      await expect(sdk.inspectSdk(checkout, 'dev')).rejects.toThrow('different scoped SDK evidence');
+      await fs.writeFile(proof, bytes);
+      expect(await sdk.inspectSdk(checkout, 'dev')).toMatchObject({ refresh: { evidence: nextAsset.evidence } });
+      expect(await fs.readFile(assetProof(firstAsset.digest), 'utf8')).toBe(firstBytes);
+      expect(await proofs()).toHaveLength(1);
+      expect(JSON.parse(await fs.readFile(path.join(records, 'current.json'), 'utf8'))).toEqual(successor);
+
       // A fresh stop under the successor can be approved independently.
       Reflect.deleteProperty(live, 'sourceRenewals');
       live.infrastructureReview = launchDigest;
@@ -844,9 +916,9 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
         app.generation = status.apps[i]!.generation = randomUUID();
         view.apps.filter(w => w.name === app.handleKey).forEach(w => { w.generation = app.generation; });
       }
-      const second = await sdk.reattestRegistrySdk(checkout, 'dev', revision, { check: true });
+      const second = await sdk.reattestRegistrySdk(checkout, 'dev', nextAsset.revision, { check: true });
       expect(second.digest).not.toBe(preview.digest);
-      await sdk.reattestRegistrySdk(checkout, 'dev', revision, { review: second.digest });
+      await sdk.reattestRegistrySdk(checkout, 'dev', nextAsset.revision, { review: second.digest });
       expect(await proofs()).toHaveLength(2);
       expect(await fs.readFile(originalFile, 'utf8')).toBe(original);
     }

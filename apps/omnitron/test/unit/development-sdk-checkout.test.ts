@@ -101,6 +101,21 @@ it('binds changes to the accepted launch and both manifests without making a new
   expect((await registryCheckoutReview(sample)).digest).not.toBe(value.digest);
 });
 
+it('requires the exact scoped launch even when no renewal history is present', async () => {
+  const { sample, retained } = fixture();
+  const { receipt, live, binding, status } = sample;
+  const prior = receipt.plan.stacks[0]!, startReview = sum('accepted preserve launch');
+  prior.registrySdk.stop = binding.stop = live.stopOperation.id = 'later stop';
+  Object.assign(prior.registrySdk, { scopedReview: { startReview, digest: sum('approval') } });
+  prior.startReview = prior.infrastructureReview = retained.stacks[0]!.review.digest = startReview;
+  status.execution.consoleStartup.review.digest = receipt.digest = sum(receipt.plan);
+  // The original distribution attempt still matches the live launch, but
+  // cannot replace the newer launch accepted for this stop.
+  await expect(registryCheckoutReview(sample)).rejects.toThrow('accepted preserve launch');
+  live.infrastructureReview = startReview;
+  await expect(registryCheckoutReview({ ...sample, startReview })).resolves.toMatchObject({ plan: { startReview } });
+});
+
 it('compares full NUL-delimited Git manifests and rejects worktree bytes hidden from status', async () => {
   const { readLocalGit } = await vi.importActual<typeof import('../../src/release/workspace-source.js')>(
     '../../src/release/workspace-source.js');

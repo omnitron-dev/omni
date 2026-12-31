@@ -2044,7 +2044,7 @@ function registryStackIdentity({ attempt, receipt, status, live, view, registrat
       registration.registeredPath !== base.registeredPath || registration.directory !== prior.path ||
       !registryConfigurationPath(base.registeredPath, base.root, prior.path))
     throw Error('A matching registry SDK and its accepted local owner are required for stack reattestation');
-  if (checkout && (stop.id !== base.stop || base.scopedReview))
+  if (checkout && stop.id !== base.stop)
     throw Error('Checkout-only review requires the accepted SDK launch. Use a fresh keep-infrastructure stop and preserve start.');
   if ((!checkout && (stop.id === base.stop || stop.id === attempt.stop || !(Date.parse(stop.startedAt) > Date.parse(receipt.updatedAt)))) ||
       stop.deploymentReview || stop.returnedFrom ||
@@ -2067,8 +2067,10 @@ function registryStackIdentity({ attempt, receipt, status, live, view, registrat
   const sourceReview = sourceRenewalBase(live.sourceRenewals, attempt.launch.scope, startReview,
     { stop: stopId, ownerId: execution.owner.id, epoch: execution.epoch, apps: live.apps, registration: registration.renewal,
       ...(checkout && { accepted: prior.sourceRenewals }) });
-  if (checkout && sourceReview !== attempt.digest)
-    throw Error('Checkout-only review requires the original preserve launch. Use a fresh keep-infrastructure stop and preserve start.');
+  // The accepted handoff can pin a separately approved preserve launch.
+  // Both readers reopen that approval against the original, unchanged base.
+  if (checkout && sourceReview !== registryLaunchDigest(attempt, base))
+    throw Error('Checkout-only review requires the accepted preserve launch. Use a fresh keep-infrastructure stop and preserve start.');
   return { ownerId: execution.owner.id, epoch: execution.epoch, roles, startReview: sourceReview,
     ...(checkout && { servingReview: startReview, renewals: sha256(JSON.stringify(live.sourceRenewals ?? [])) }),
     stopSha256: sha256(JSON.stringify(stop)), startedAt: live.startedAt, processes,

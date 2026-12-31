@@ -112,12 +112,17 @@ The check compares the retained and current Git trees, physical tracked
 files, SDK, owner, processes and watches. It requires the same accepted
 stop and serving generations. The separate `registry-checkout-*.json`
 receipt confirms the reviewed checkout only. It cannot authorize a new
-launch. Keep the tree stable throughout confirmation and recheck with
+launch. A previous scoped launch review is eligible once an accepted
+local update has recorded it. The CLI reopens that approval and its
+original owner receipt, then verifies the complete renewal history.
+Each revision is compared with the checkout in that accepted update.
+Approving a later revision leaves the earlier receipts intact.
+Keep the tree stable throughout confirmation and recheck with
 `sdk status --stack` after an uncertain response.
 
 Use the application launch procedure above for code changes, a file
-addition or deletion, a watch overlap, links, a prior scoped launch
-review or a missing declaration. A directory marked `watch: false`
+addition or deletion, a watch overlap, links, a scoped launch that no
+accepted local update covers, or a missing declaration. A directory marked `watch: false`
 alone provides no evidence about build inputs.
 
 ### Review a changed launch before the platform update

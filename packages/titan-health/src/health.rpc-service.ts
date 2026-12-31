@@ -208,7 +208,7 @@ export class HealthRpcService {
     // caller with a role. A probe reads `status`.
     return {
       status: result.status,
-      timestamp: new Date().toISOString(),
+      timestamp: result.timestamp.toISOString(),
     };
   }
 

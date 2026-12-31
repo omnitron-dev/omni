@@ -8,6 +8,18 @@ const unhealthy = { status: 'unhealthy' } as const;
 describe('concurrent health reports', () => {
   afterEach(() => { vi.useRealTimers(); });
 
+  it('preserves measurement time on a cached readiness response', async () => {
+    vi.useFakeTimers();
+    const service = new HealthService(caching);
+    const rpc = HealthRpcService.create(service, caching);
+    const check = vi.fn(async () => healthy);
+    service.registerIndicator({ name: 'db', check });
+    const measured = await service.check();
+    vi.advanceTimersByTime(10_000);
+    expect(await rpc.ready()).toEqual({ status: 'healthy', timestamp: measured.timestamp.toISOString() });
+    expect(check).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps a replacement unhealthy when a previous healthy probe answers last', async () => {
     const service = new HealthService(caching);
     const rpc = HealthRpcService.create(service, caching);

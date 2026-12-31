@@ -7,11 +7,10 @@ import type { IHealthCheck, IHealthStatus } from '@omnitron-dev/titan-pm';
 import type { IEcosystemAppEntry } from '../config/types.js';
 import type { FailedReadinessProbe } from '../shared/dto/project.js';
 import { worstVerdict } from '../orchestrator/app-health.js';
+import { appHealthStatus } from './aggregate.js';
 import { validateReadiness, validateHeartbeat, type AppReadinessConfig, type ReadinessProbe } from './contracts.js';
 
 const MAX_BODY = 64 * 1024;
-const verdict = (checks: IHealthCheck[]): IHealthStatus['status'] =>
-  checks.some((c) => c.status === 'fail') ? 'unhealthy' : checks.some((c) => c.status === 'warn') ? 'degraded' : 'healthy';
 
 export type ReadinessMeasurement = IHealthStatus & { failedProbes?: FailedReadinessProbe[] };
 
@@ -124,9 +123,10 @@ async function heartbeatProbe(probe: Extract<ReadinessProbe, { type: 'heartbeat'
     if (value.timestamp > now) return fail('heartbeat_future: the report timestamp is in the future. Correct the worker clock; future reports cannot establish freshness.');
     if (now - value.timestamp >= probe.maxAgeMs) return fail(`heartbeat_stale: no completed report within ${probe.maxAgeMs} ms; last report ${new Date(value.timestamp).toISOString()}. Inspect the worker's last cycle and dependency failures.`);
     const checks: IHealthCheck[] = (value.checks ?? []).map((check) => ({ ...check, name: `${probe.name}: ${check.name}` }));
-    const status = worstVerdict([value.status, verdict(checks)]);
+    const measured = appHealthStatus(checks, { running: true });
+    const status = worstVerdict([value.status, measured]);
     if (status === 'unhealthy') failures.push({ probe: probe.name, measuredAt: value.timestamp });
-    if (status !== verdict(checks)) checks.push({ name: probe.name, status: status === 'unhealthy' ? 'fail' : 'warn', message: `The worker reports ${value.status}; inspect its cycle logs.` });
+    if (status !== measured) checks.push({ name: probe.name, status: status === 'unhealthy' ? 'fail' : 'warn', message: `The worker reports ${value.status}; inspect its cycle logs.` });
     checks.unshift({ name: `${probe.name}: freshness`, status: 'pass', message: `This launch reported at ${new Date(value.timestamp).toISOString()}; maximum age ${probe.maxAgeMs} ms.` });
     return checks;
   } catch (error) {
@@ -151,7 +151,7 @@ export async function checkReadiness(config: AppReadinessConfig | undefined, cwd
       : heartbeatProbe(probe, cwd, runId, failedProbes)));
     checks.push(...answers.flat());
   }
-  return { timestamp: Date.now(), status: verdict(checks), checks, ...(failedProbes.length && { failedProbes }) };
+  return { timestamp: Date.now(), status: appHealthStatus(checks, { running: true }), checks, ...(failedProbes.length && { failedProbes }) };
 }
 
 /** Per-launch/config cache with shared in-flight work; a re-read never reuses an old declaration's verdict. */

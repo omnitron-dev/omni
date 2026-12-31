@@ -1,4 +1,4 @@
-import { workspaceHref, workspaceLocation, type Workspace } from './workspace';
+import { hasRepeatedParam, workspaceHref, workspaceLocation, type Workspace } from './workspace';
 import type { ReactNode } from 'react';
 import type { LayoutNavData, LayoutNavItem } from '@omnitron-dev/prism/layouts';
 import type { RpcPermission } from 'src/auth/access';
@@ -201,10 +201,15 @@ export function consoleRoute(pathname: string, search = '') {
   const parent = process ? '/' : '/' + page;
   const item = byPath.get(parent);
   const release = page === 'releases' && parts.length === 2;
-  const invalid = location.invalid || !item || !inWorkspace(item.scope, project) ||
-    (parts.length > 1 && !(process || release || appDetail || stackDetail));
   const params = new URLSearchParams(search);
-  const proposal = page === 'flows' && !!params.get('team') && !!params.get('proposal') && !params.has('flow') && !params.has('new');
+  // The permission check, workspace bookmark and page must agree on one target.
+  const invalidParams = !location.invalid && parts.length === 1 && (
+    (page === 'studio' && hasRepeatedParam(params, 'team', 'tab', 'before')) ||
+    (page === 'flows' && hasRepeatedParam(params, 'flow', 'new', 'team', 'proposal', 'before'))
+  );
+  const invalid = invalidParams || location.invalid || !item || !inWorkspace(item.scope, project) ||
+    (parts.length > 1 && !(process || release || appDetail || stackDetail));
+  const proposal = !invalid && page === 'flows' && !!params.get('team') && !!params.get('proposal') && !params.has('flow') && !params.has('new');
   let detailPermission: RpcPermission | undefined;
   if (appDetail || process) detailPermission = 'OmnitronDaemon.getApp';
   else if (page === 'nodes' && !project && params.has('node')) detailPermission = 'OmnitronNodes.getNodeDaemonStatus';
@@ -212,13 +217,13 @@ export function consoleRoute(pathname: string, search = '') {
   else if (page === 'pipelines' && !project && params.get('run')) detailPermission = 'OmnitronPipelines.getRunStatus';
   else if (release) detailPermission = 'OmnitronRelease.get';
   else if (proposal) detailPermission = 'OmnitronStudio.flowProposal';
-  else if (page === 'flows' && params.get('flow')) detailPermission = 'OmnitronFlows.get';
+  else if (!invalid && page === 'flows' && params.get('flow')) detailPermission = 'OmnitronFlows.get';
   return {
     permission: detailPermission ?? (project ? item?.projectPermission ?? item?.permission : item?.permission),
     detail: stackDetail || !!detailPermission,
     scope: item?.scope,
     stackFilter: Boolean(!invalid && project && item?.stackFilter),
-    ...location, parent, invalid,
+    ...location, parent, invalid, invalidParams,
   };
 }
 

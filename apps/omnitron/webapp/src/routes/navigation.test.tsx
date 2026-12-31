@@ -8,6 +8,7 @@ import type { ConsoleAccess } from '@omnitron-dev/omnitron/dto/services';
 import type { LayoutNavData } from '@omnitron-dev/prism/layouts';
 import { useAccess, type RpcPermission } from 'src/auth/access';
 import { useAuthStore } from 'src/auth/store';
+import { workspaceBookmark } from 'src/stores/project.store';
 import { Router, protectedRoutes } from './index';
 import { consoleNavigation, consoleRoute, mayOpen, workspaceLanding } from './navigation';
 import { workspaceLocation } from './workspace';
@@ -116,6 +117,8 @@ const rpc = vi.hoisted(() => ({
   project: { getProjectApps: vi.fn() },
   daemon: { startApp: vi.fn(), getApp: vi.fn() },
   audit: { available: vi.fn(), list: vi.fn() },
+  flows: { get: vi.fn(), list: vi.fn(), catalog: vi.fn() },
+  studio: { workspace: vi.fn(), thread: vi.fn(), flowProposal: vi.fn() },
 }));
 vi.mock('src/netron/client', () => rpc);
 vi.mock('src/stores/realtime.store', () => ({
@@ -212,6 +215,48 @@ it('offers the permitted parent without the bad filter when stack inventory is r
   const exit = await screen.findByRole('link', { name: 'Open Applications' });
   expect(exit.getAttribute('href')).toBe('/projects/Example/apps');
   expect(rpc.project.getProjectApps).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['/studio', 'team'], ['/studio', 'before'], ['/studio', 'tab'],
+  ['/flows', 'flow'], ['/flows', 'new'], ['/flows', 'team'], ['/flows', 'proposal'], ['/flows', 'before'],
+] as const)('rejects repeated %s parameters including identical or empty %s values', (path, key) => {
+  for (const owner of ['', '/projects/Example']) {
+    for (const values of ['one&' + key + '=two', 'one&' + key + '=one', '&' + key + '=two']) {
+      const query = '?' + key + '=' + values;
+      expect(consoleRoute(owner + path, query)).toMatchObject({ invalid: true, invalidParams: true, detail: false });
+      const projectName = owner ? 'Example' : null;
+      const saved = { [projectName ?? '__omnitron__']: owner + path + query };
+      expect(workspaceBookmark(saved, projectName, () => true)).not.toBe(owner + path + query);
+    }
+  }
+});
+
+it.each([
+  ['/projects/Example/%73tudio?team=a&t%65am=b&tab=chat&stack=East', 'Open Agent Studio', '/projects/Example/studio?stack=East'],
+  ['/projects/Example/flows?team=a&proposal=b&proposal=c&stack=East#old', 'Open Flows', '/projects/Example/flows?stack=East'],
+  ['/FLOWS?flow=a&flow=b', 'Open Flows', '/flows'],
+] as const)('blocks ambiguous links before reading or replacing a saved route at %s', async (path, title, destination) => {
+  const key = 'omnitron_workspace_routes:reader';
+  const saved = JSON.stringify({ Example: '/projects/Example/studio?team=known', __omnitron__: '/flows?flow=known' });
+  localStorage.setItem(key, saved);
+  rpc.access.describe.mockResolvedValue(grants('OmnitronStudio.workspace', 'OmnitronStudio.thread',
+    'OmnitronStudio.flowProposal', 'OmnitronFlows.list', 'OmnitronFlows.catalog', 'OmnitronFlows.get'));
+  visit(path);
+  const link = await screen.findByRole('link', { name: title });
+  expect(link.getAttribute('href')).toBe(destination);
+  expect(screen.getByText(/This link repeats a parameter/)).toBeTruthy();
+  expect(localStorage.getItem(key)).toBe(saved);
+  for (const read of [...Object.values(rpc.flows), ...Object.values(rpc.studio)]) expect(read).not.toHaveBeenCalled();
+});
+
+it('does not expose a detail-only link or confuse repeated levels and stack filters with repeated identifiers', () => {
+  const can = (grant: RpcPermission) => grant === 'OmnitronFlows.get';
+  expect(links(consoleNavigation(system, can, '/flows', '?flow=one&flow=two'))).toEqual(['/settings']);
+  expect(consoleRoute('/flows', '?flow=one')).toMatchObject({ permission: 'OmnitronFlows.get', invalid: false });
+  expect(consoleRoute('/projects/Example/logs', '?level=warn&level=error&stack=East')).toMatchObject({ invalid: false, stack: 'East' });
+  expect(consoleRoute('/projects/Example/studio', '?team=a&team=b&stack=East&stack=West'))
+    .toMatchObject({ invalid: true, invalidParams: false, invalidStackFilter: true, stack: null });
 });
 
 it('blocks a malformed project rather than reading a global inventory', async () => {

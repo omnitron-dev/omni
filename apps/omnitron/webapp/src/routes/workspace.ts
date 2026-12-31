@@ -5,6 +5,11 @@ export interface Workspace {
   stack: string | null;
 }
 
+/** Check the decoded keys before reading a single value, including repeated blanks. */
+export function hasRepeatedParam(params: URLSearchParams, ...keys: string[]): boolean {
+  return keys.some(key => params.getAll(key).length > 1);
+}
+
 function segment(value?: string): string | null {
   if (!value) return null;
   try {

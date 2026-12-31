@@ -43,6 +43,7 @@ export default function SignInPage() {
       navigate(returnTo, { replace: true });
     } catch (err: unknown) {
       setPassword('');
+      setShowPassword(false);
       setError(classifyRpcError(err));
     } finally {
       setSubmitting(false);

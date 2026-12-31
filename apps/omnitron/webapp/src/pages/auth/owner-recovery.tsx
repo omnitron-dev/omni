@@ -4,11 +4,24 @@ import { Button, Stack, TextField, Typography } from '@omnitron-dev/prism/ui';
 import { FormAlert } from '@omnitron-dev/prism/components/alert';
 import type { OwnerRecoveryReview } from '@omnitron-dev/omnitron/dto/services';
 import { ownerApproval, popupProtocol, receiveReview, usePrivateOwnerPage, verifyOwner } from 'src/auth/owner-approval';
+import { hasRepeatedParam } from 'src/routes/workspace';
 
 export default function OwnerRecoveryPage() {
   usePrivateOwnerPage();
   const [params] = useSearchParams();
-  const operationId = params.get('operation') ?? '';
+  const operationId = hasRepeatedParam(params, 'operation') ? null : params.get('operation');
+  return (
+    <Stack spacing={2.5}>
+      <Typography component="h1" variant="h4">Approve owner recovery</Typography>
+      {operationId && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(operationId)
+        ? <RecoveryRequest key={operationId} operationId={operationId} />
+        : <FormAlert>Open a single recovery request from your application.</FormAlert>}
+    </Stack>
+  );
+}
+
+// A different operation must never inherit a challenge, code or pending approval.
+function RecoveryRequest({ operationId }: { operationId: string }) {
   const [review, setReview] = useState<OwnerRecoveryReview>();
   const token = useRef('');
   const abort = useRef<AbortController | null>(null);
@@ -19,11 +32,7 @@ export default function OwnerRecoveryPage() {
 
   useEffect(() => {
     const opener: Window | null = window.opener;
-    setReview(undefined);
-    setCode('');
-    setError('');
-    setDone(false);
-    if (!opener || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(operationId)) {
+    if (!opener) {
       setError('Open recovery from your application to review a request.');
       return undefined;
     }
@@ -66,6 +75,7 @@ export default function OwnerRecoveryPage() {
     setError('');
     try {
       const assertion = await verifyOwner(review.publicKey, request.signal);
+      if (request.signal.aborted) return;
       const result = await ownerApproval.approve({ operationId, reviewToken: token.current, assertion, recoveryCode: code });
       if (request.signal.aborted) return;
       if (result.applicationOrigin !== review.applicationOrigin || !window.opener || window.opener.closed) {
@@ -87,8 +97,7 @@ export default function OwnerRecoveryPage() {
   }
 
   return (
-    <Stack spacing={2.5}>
-      <Typography component="h1" variant="h4">Approve owner recovery</Typography>
+    <>
       {error && <FormAlert>{error}</FormAlert>}
       {done ? <Typography role="status">Return to your application to choose a new password.</Typography> : review ? (
         <Stack component="form" spacing={2} onSubmit={submit}>
@@ -101,6 +110,6 @@ export default function OwnerRecoveryPage() {
           </Button>
         </Stack>
       ) : !error && <Typography role="status">Waiting for the application…</Typography>}
-    </Stack>
+    </>
   );
 }

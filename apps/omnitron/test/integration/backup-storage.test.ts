@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { backupStorageObjects, restoreStorageObjects } from '../../src/services/backup-storage.js';
 import { ensureImage } from '../../src/infrastructure/container-runtime.js';
 import { minioPreset } from '../../src/infrastructure/presets/minio.js';
+import { minioHeadroom } from '../../src/infrastructure/storage-observation.js';
 import { testExecution } from '../fixtures/execution.js';
 
 // CI exercises fresh preset provisioning. An explicitly supplied image must already be cached.
@@ -96,6 +97,26 @@ describe.skipIf(!image)('storage backup through a real MinIO with tmpfs', () => 
       if (directory) await fs.rm(directory, { recursive: true, force: true });
     }
   }, provisionTimeout + 60_000);
+  it('distinguishes readable buckets from a size-dependent MinIO write limit', async () => {
+    const client = 'set -eu; export MC_CONFIG_DIR=/tmp/proof-client; ';
+    const bucket = 'proof/capacity-proof';
+    await shell(client + 'mc mb ' + bucket);
+    const [block, total, available] = (await shell("stat -f -c '%S %b %a' /data")).trim().split(/\s+/).map(Number);
+    const bytes = 64 * 1024 ** 2;
+    expect(total! * block!).toBe(2 * bytes);
+    const bounds = minioHeadroom(available! * block!, total! * block!);
+    expect(bounds.largest).toBeGreaterThan(1024);
+    expect(bounds.largest).toBeLessThan(bytes);
+
+    // The sparse source lives on a separate tmpfs. A regular file and a
+    // single PUT provide Content-Length without filling the server disk.
+    const rejected = await shell(client + 'truncate -s ' + bytes + ' /tmp/oversized; ' +
+      'mc cp --disable-multipart --json /tmp/oversized ' + bucket + '/large 2>&1 || true');
+    expect(rejected).toMatch(/XMinioStorageFull|minimum free drive threshold/);
+    expect((await shell(client + 'mc ls --json ' + bucket + '/')).trim()).toBe('');
+    await shell(client + 'printf "bounded upload" >/tmp/tiny; mc cp --disable-multipart /tmp/tiny ' + bucket + '/small');
+    expect(await shell(client + 'mc cat ' + bucket + '/small')).toBe('bounded upload');
+  }, 60_000);
   it('restores exact nested and empty object bytes', async () => {
     await backupStorageObjects(target(), file('objects'), testExecution);
     await shell('export MC_CONFIG_DIR=/tmp/proof-client; mc rm proof/proof-bucket/sub/object.txt proof/proof-bucket/empty >/dev/null');

@@ -180,6 +180,88 @@ describe('the commands it sends', () => {
   });
 });
 
+// Exercise the deployer's actual EVAL arguments. Docker and the gateway stay
+// modelled above, only the test-owned Redis on a private Unix socket executes.
+const binary = process.env['TITAN_TEST_REDIS_BIN'];
+describe.skipIf(binary === undefined)('maintenance ownership on Redis', () => {
+  it('fences late claim, renewal and release even for another deployment of the same release', async () => {
+    const { privateRedis } = await import('../../../../packages/titan-redis/test/fixtures/private-redis.js');
+    const { RedisManager } = await import('../../../../packages/titan-redis/src/redis.manager.js');
+    const { createNullLogger } = await import('@omnitron-dev/titan/module/logger');
+    const server = await privateRedis(binary);
+    const manager = new RedisManager({ shutdownTimeout: 0, config: {
+      path: server.socket, db: 15, lazyConnect: false, enableOfflineQueue: false,
+      commandTimeout: 2_000, retryStrategy: () => null,
+    } }, createNullLogger());
+    try {
+      await manager.init();
+      const db = manager.getClient();
+      const info = await db.info('server');
+      expect(info).toContain('process_id:' + server.pid + '\r\n');
+      expect(info).toContain('tcp_port:0\r\n');
+      const n = node();
+      const replies: Array<[string, number]> = [];
+      let before = async (_action: string) => {};
+      const target = {
+        ...site(n),
+        guardedWrite: async (script: string) => {
+          const args = words(words(script)[5]!);
+          const command = args.slice(args.indexOf('EVAL'));
+          expect(script).toBe(redisCommand(site(n), command));
+          const [, lua, count, deploy, notice, action] = command;
+          expect([count, deploy, notice]).toEqual(['2', DEPLOY_KEY, NOTICE_KEY]);
+          await before(action!);
+          const result = await db.eval(lua!, 2, ...command.slice(3));
+          replies.push([action!, Number(result)]);
+          // The simulated gateway must see only what Redis actually accepted.
+          const held = await db.get(DEPLOY_KEY);
+          if (held) n.keys.set(DEPLOY_KEY, { value: held, ttl: await db.ttl(DEPLOY_KEY) });
+          else n.keys.delete(DEPLOY_KEY);
+          return String(result);
+        },
+      };
+      const open = async () => (await MaintenanceLock.open(target, logger, FAST, noWait))!;
+      const successor = JSON.stringify({ release: target.release, owner: 'successor' });
+      await expect(MaintenanceLock.open(target, logger, FAST, async () => {
+        await db.set(NOTICE_KEY, successor, 'EX', 60);
+      })).rejects.toThrow('ownership');
+      expect(await db.get(NOTICE_KEY)).toBe(successor);
+      expect(await db.get(DEPLOY_KEY)).toBeNull();
+      await db.del(NOTICE_KEY);
+
+      for (const mode of ['renew', 'release', 'expired', 'persistent', 'normal']) {
+        const lock = await open();
+        const previous = (await db.get(DEPLOY_KEY))!;
+        const next = JSON.stringify({ ...JSON.parse(previous), probe: 'e'.repeat(48) });
+        before = async action => {
+          if (mode === action) await db.set(DEPLOY_KEY, next, 'EX', 60);
+          if (action === 'renew' && mode === 'expired') {
+            expect(await db.pexpire(DEPLOY_KEY, 1)).toBe(1);
+            await vi.waitFor(async () => expect(await db.pttl(DEPLOY_KEY)).toBe(-2));
+          }
+          if (action === 'renew' && mode === 'persistent') expect(await db.persist(DEPLOY_KEY)).toBe(1);
+        };
+        try {
+          if (mode !== 'release') {
+            await lock.renew();
+            expect(replies.at(-1)).toEqual(['renew', mode === 'normal' ? 1 : -1]);
+          }
+          if (mode === 'renew' || mode === 'persistent') await lock.lift('failed');
+          else expect((await lock.liftWhenAnswering(['/'])).lifted).toBe(mode !== 'release');
+          const remaining = mode === 'expired' || mode === 'normal' ? null : mode === 'persistent' ? previous : next;
+          expect(await db.get(DEPLOY_KEY)).toBe(remaining);
+          if (remaining) expect(replies.at(-1)).toEqual(['release', -1]);
+        } finally {
+          await lock.lift('failed');
+          await db.del(DEPLOY_KEY, NOTICE_KEY);
+        }
+      }
+    } finally {
+      try { await manager.destroy(); } finally { await server.stop(); }
+    }
+  });
+});
+
 describe('warned, then held', () => {
   it('distinguishes empty discovery from a failed lookup or an unknown gateway', async () => {
     await expect(runningGatewaySites(async () => '', 'v')).resolves.toEqual([]);

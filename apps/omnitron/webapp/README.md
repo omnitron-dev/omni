@@ -395,6 +395,10 @@ Browser tests use a private loopback fixture. Install Playwright's Chromium firs
 
 Open **Agent Studio** in the desired project and stack, or use the controller workspace for planning. A team address such as `/projects/sample/studio?stack=dev&team=<id>` opens that team's journal for the owning Console account. A room with a stack opens in its recorded stack. **Earlier messages** and browser Back restore the selected history page.
 
+In an individual conversation, the draft and any unconfirmed message belong to that conversation. If you use Back or Forward while waiting for a reply, return to the original conversation to check its status before choosing **Retry same request** or **Withdraw request**. Opening a different conversation never transfers the pending request to its recipient.
+
+Studio and Flows links need a single value for each target identifier. If a link repeats an identifier, reopen the conversation, flow or proposal from the list in the intended workspace.
+
 To start a team, enter its name and choose the lead's name, responsibility, connected adapter and model. A lead needs a connector with Studio team tools. **Team limits** sets the allowed adapters, member and delegation limits, and cost tier. Creating the team leaves the journal empty. **Members** shows each person's role, adapter and selected model. Operators with the corresponding access can invite or retire participants and change limits.
 
 Choose the recipient in **Chat**. **Tasks** addresses work to a specific member and keeps its queued, running or final receipt. The journal shows who initiated each turn and who received it. Other members can receive messages while a task is active. Messages, attached text and shared memory may enter the assigned providers' context. A lost acknowledgement can be retried with the original request ID or withdrawn.

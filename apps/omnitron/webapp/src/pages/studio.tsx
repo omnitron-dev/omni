@@ -1,5 +1,5 @@
 import { useWorkspace, workspaceHref } from 'src/routes/workspace';
-import { useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ChangeEvent } from 'react';
 import { Link as RouterLink, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Box,
@@ -43,6 +43,15 @@ import { PlusIcon } from 'src/assets/icons';
 const budgetLabels = { economy: 'Economy', standard: 'Standard', premium: 'Premium' };
 const describe = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const plain = { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } as const;
+type Draft = {
+  prompt: string;
+  error: string;
+  busy: boolean;
+  pending: StudioSend | null;
+  attachment: symbol | null;
+};
+const emptyDraft: Draft = { prompt: '', error: '', busy: false, pending: null, attachment: null };
+
 export default function StudioPage() {
   const { project, stack } = useWorkspace();
   const { snapshot } = useAccess();
@@ -103,9 +112,21 @@ function StudioWorkspace({ project, stack }: { project: string | null; stack: st
   const [role, setRole] = useState<StudioRole>('analyst');
   const [interview, setInterview] = useState(false);
   const messageInput = useRef<HTMLTextAreaElement>(null);
-  const [prompt, setPrompt] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
+  // The workspace already owns account/project/stack isolation. Keep only
+  // nonempty drafts here, including the new conversation (null). An async
+  // completion always writes to the conversation that began the operation.
+  const [drafts, setDrafts] = useState(() => new Map<string | null, Draft>());
+  const { prompt, busy, error, pending } = drafts.get(selected) ?? emptyDraft;
+  const updateDraft = (patch: Partial<Draft>, attachment?: symbol) =>
+    setDrafts(previous => {
+      const prior = previous.get(selected) ?? emptyDraft;
+      if (attachment && prior.attachment !== attachment) return previous;
+      const next = { ...prior, ...patch };
+      const result = new Map(previous);
+      if (next.prompt || next.error || next.busy || next.pending || next.attachment) result.set(selected, next);
+      else result.delete(selected);
+      return result;
+    });
   const [connecting, setConnecting] = useState(false);
   const [listBefore, setListBefore] = useState<StudioThreadCursor>();
   const turnBefore = selected ? (params.get('before') ?? undefined) : undefined;
@@ -117,9 +138,7 @@ function StudioWorkspace({ project, stack }: { project: string | null; stack: st
       return next;
     });
   const [following, setFollowing] = useState<string | null>(null);
-  const currentThread = useRef(selected);
-  currentThread.current = selected;
-  const uncertain = useRef<StudioSend | null>(null);
+  const currentThread = useRef<{ id: string | null; refresh: () => Promise<void> } | null>(null);
   const workspace = usePolledResource(
     () => studio.workspace({ project, ...(stack && { stack }), ...(listBefore && { before: listBefore }) }),
     {
@@ -141,7 +160,7 @@ function StudioWorkspace({ project, stack }: { project: string | null; stack: st
       const running =
         result.team?.hasActiveTurns ??
         result.turns.some((item) => item.status === 'queued' || item.status === 'running');
-      if (!turnBefore && currentThread.current === selected) {
+      if (!turnBefore && currentThread.current?.id === selected) {
         if (running) setFollowing(selected);
         else setFollowing((current) => (current === selected ? null : current));
       }
@@ -156,6 +175,10 @@ function StudioWorkspace({ project, stack }: { project: string | null; stack: st
   );
   const observed = useRef({ selected, latestChange, includeTasks });
   const refreshHistory = history.refresh;
+  useLayoutEffect(() => {
+    currentThread.current = { id: selected, refresh: refreshHistory };
+    return () => { currentThread.current = null; };
+  }, [selected, refreshHistory]);
   useEffect(() => {
     const previous = observed.current;
     observed.current = { selected, latestChange, includeTasks };
@@ -201,28 +224,35 @@ function StudioWorkspace({ project, stack }: { project: string | null; stack: st
   const ready =
     !busy && !active && !!prompt.trim() && choice?.ok && (!selected || (thread && last?.status === 'completed'));
   const resetDraft = () => {
+    if (selected && drafts.has(null)) return;
     setDraftTeamId(crypto.randomUUID());
     setEditingPolicy(false);
     setIndividual(false);
     setInterview(false);
-    setPrompt('');
-    setError('');
-    uncertain.current = null;
+    if (!selected) updateDraft(emptyDraft);
   };
   const action = async (op: () => Promise<void>) => {
-    setBusy(true);
-    setError('');
+    if (busy) return;
+    updateDraft({ busy: true, error: '', attachment: null });
     try {
       await op();
     } catch (e) {
-      setError(describe(e));
+      updateDraft({ error: describe(e) });
     } finally {
-      setBusy(false);
+      updateDraft({ busy: false });
     }
+  };
+  const sent = async (request: StudioSend) => {
+    updateDraft({ pending: null, prompt: '' });
+    if (currentThread.current?.id !== selected) return;
+    if (!selected) select(request.threadId);
+    setListBefore(undefined);
+    await workspace.refresh();
+    if (selected && currentThread.current?.id === selected) await currentThread.current.refresh();
   };
   const send = () =>
     action(async () => {
-      const request: StudioSend = uncertain.current ?? {
+      const request: StudioSend = pending ?? {
         project,
         ...(stack && { stack }),
         threadId: selected ?? crypto.randomUUID(),
@@ -232,24 +262,22 @@ function StudioWorkspace({ project, stack }: { project: string | null; stack: st
         provider: currentProvider,
         preferences,
       };
-      uncertain.current = request;
+      updateDraft({ pending: request });
       const receipt = await studio.send(request);
-      uncertain.current = null;
-      if (selected !== receipt.threadId) select(receipt.threadId);
-      setListBefore(undefined);
-      setPrompt('');
-      await workspace.refresh();
-      if (selected === receipt.threadId) await history.refresh();
+      if (receipt.threadId !== request.threadId || receipt.turnId !== request.turnId)
+        throw Error('The controller did not confirm this message.');
+      await sent(request);
     });
   const attach = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = '';
-    if (!file) return;
+    if (!file || busy || pending) return;
+    const attachment = Symbol();
+    updateDraft({ attachment });
     try {
-      setPrompt(await attachStudioText(file, prompt));
-      setError('');
+      updateDraft({ prompt: await attachStudioText(file, prompt), error: '', attachment: null }, attachment);
     } catch (e) {
-      setError(describe(e));
+      updateDraft({ error: describe(e), attachment: null }, attachment);
     }
   };
   if (thread && (thread.stack ?? null) !== stack) return <Navigate replace to={teamHref(thread)} />;
@@ -272,7 +300,7 @@ function StudioWorkspace({ project, stack }: { project: string | null; stack: st
                 resetDraft();
                 if (selected) select(null);
               }}
-              disabled={busy || !!uncertain.current}
+              disabled={busy || !!pending}
             >
               {canCreateTeam ? 'New team' : 'New conversation'}
             </Button>
@@ -303,9 +331,9 @@ function StudioWorkspace({ project, stack }: { project: string | null; stack: st
                 component={RouterLink}
                 to={teamHref(t)}
                 onClick={(event) => {
-                  if (!event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) resetDraft();
+                  if (!event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) setEditingPolicy(false);
                 }}
-                disabled={!canReadThread || busy || !!uncertain.current}
+                disabled={!canReadThread || busy || !!pending}
               >
                 <ListItemText
                   primary={t.title}
@@ -534,7 +562,7 @@ function StudioWorkspace({ project, stack }: { project: string | null; stack: st
                       navigator.clipboard
                         .writeText(command)
                         .then(() => notify.success('Command copied'))
-                        .catch((e) => setError(describe(e)))
+                        .catch((e) => updateDraft({ error: describe(e) }))
                     }
                   />
                 )}
@@ -616,7 +644,7 @@ function StudioWorkspace({ project, stack }: { project: string | null; stack: st
                         <Button
                           size="small"
                           sx={{ alignSelf: 'start' }}
-                          disabled={busy || !!uncertain.current}
+                          disabled={busy || !!pending}
                           onClick={() => {
                             setInterview(!interview);
                             if (!interview) setRole('analyst');
@@ -634,8 +662,8 @@ function StudioWorkspace({ project, stack }: { project: string | null; stack: st
                         inputRef={messageInput}
                         placeholder={interview && !thread ? 'What would you like the project to do?' : undefined}
                         value={prompt}
-                        disabled={busy || !!uncertain.current}
-                        onChange={(e) => setPrompt(e.target.value)}
+                        disabled={busy || !!pending}
+                        onChange={(e) => updateDraft({ prompt: e.target.value, attachment: null })}
                         helperText="Review the text before sending it to the selected provider. File paths and account IDs are kept local."
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && ready) {
@@ -645,30 +673,25 @@ function StudioWorkspace({ project, stack }: { project: string | null; stack: st
                         }}
                       />
                       <Stack direction="row" spacing={1} sx={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
-                        <Button component="label" size="small" disabled={busy || !!uncertain.current}>
+                        <Button component="label" size="small" disabled={busy || !!pending}>
                           Attach text
                           <input hidden type="file" onChange={attach} />
                         </Button>
-                        {!!uncertain.current && (
+                        {pending && (
                           <Button
                             disabled={busy}
                             onClick={() =>
                               action(async () => {
-                                const pending = uncertain.current!;
                                 const { status } = await studio.cancel({
                                   project,
                                   threadId: pending.threadId,
                                   turnId: pending.turnId,
                                 });
-                                uncertain.current = null;
                                 if (status === 'withdrawn') {
-                                  notify.info('Request withdrawn. The draft is ready to edit.');
-                                } else {
-                                  if (selected !== pending.threadId) select(pending.threadId);
-                                  setPrompt('');
-                                  await workspace.refresh();
-                                  if (selected === pending.threadId) await history.refresh();
-                                }
+                                  updateDraft({ pending: null });
+                                  if (currentThread.current?.id === selected)
+                                    notify.info('Request withdrawn. The draft is ready to edit.');
+                                } else await sent(pending);
                               })
                             }
                           >
@@ -678,10 +701,10 @@ function StudioWorkspace({ project, stack }: { project: string | null; stack: st
                         <Button
                           variant="contained"
                           size="small"
-                          disabled={!(ready || (uncertain.current && !busy))}
+                          disabled={!(ready || (pending && !busy))}
                           onClick={send}
                         >
-                          {uncertain.current && !busy ? 'Retry same request' : 'Send message'}
+                          {pending && !busy ? 'Retry same request' : 'Send message'}
                         </Button>
                       </Stack>
                     </>

@@ -490,6 +490,63 @@ test('a shared team URL opens the journal read-only with its original senders an
   ).toEqual([]);
 });
 
+test('individual Studio conversations preserve the right draft and request across Back and Forward', async ({ page, url }) => {
+  const model = {
+    id: 'fixture-base', label: 'Fixture Base', classes: ['general'], qualityTier: 'standard', costTier: 'economy',
+    price: null, capabilities: [],
+  };
+  const catalog = { provider: 'codex', connector: 'test', revision: 'r1', models: [model] };
+  const threads = ['First conversation', 'Second conversation'].map((title, i) => ({
+    id: '1aa3ca1c-3581-4c33-a1ec-60e2f381435' + i, title, provider: 'codex', stack: 'dev', updatedAt: 1,
+    assignment: {
+      preferences: { requirements: {}, role: 'analyst' },
+      selection: {
+        provider: 'codex', connector: 'test', catalogRevision: 'r1', model: model.id, mode: 'automatic',
+        basis: 'declared-tier', qualityTier: model.qualityTier, costTier: model.costTier, price: null,
+      },
+    },
+  }));
+  const sent = [];
+  await stubInventory(page, {
+    'OmnitronStudio.workspace': { account: 'reader', catalogs: [catalog], threads, older: null },
+    'OmnitronStudio.thread': ({ threadId }) => ({
+      thread: threads.find(t => t.id === threadId), beforeTurn: null,
+      turns: [{ id: 'last-' + threadId, status: 'completed', prompt: 'Earlier message', answer: '' }],
+    }),
+    'OmnitronStudio.send': request => {
+      sent.push(request);
+      if (sent.length === 1) return new Error('Delivery acknowledgement unavailable');
+      return { threadId: request.threadId, turnId: request.turnId };
+    },
+  });
+  const path = url + '/projects/sample/studio?stack=dev&team=';
+  await page.goto(path + threads[0].id);
+  const message = page.getByRole('textbox', { name: 'Message', exact: true });
+  await message.fill('Draft for the first conversation');
+  await page.getByRole('list', { name: 'Conversations' }).getByText(threads[1].title).click();
+  await expect(page).toHaveURL(path + threads[1].id);
+  await expect(message).toHaveValue('');
+  await message.fill('Second only');
+  await page.getByRole('button', { name: 'Send message' }).click();
+  const retry = page.getByRole('button', { name: 'Retry same request' });
+  await expect(retry).toBeVisible();
+  await page.goBack();
+  await expect(message).toHaveValue('Draft for the first conversation');
+  await expect(message).toBeEnabled();
+  await expect(retry).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Withdraw request' })).toHaveCount(0);
+  await page.goForward();
+  await expect(message).toHaveValue('Second only');
+  await expect(message).toBeDisabled();
+  await retry.press('Enter');
+  await expect(message).toHaveValue('');
+  expect(sent).toHaveLength(2);
+  expect(sent[0]).toMatchObject({ project: 'sample', stack: 'dev', threadId: threads[1].id, prompt: 'Second only' });
+  expect(sent[1]).toEqual(sent[0]);
+  await page.goBack();
+  await expect(message).toHaveValue('Draft for the first conversation');
+});
+
 test('the journal follows off-page work while task bodies load only on the Tasks tab', async ({
   page,
   context,

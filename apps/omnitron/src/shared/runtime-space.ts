@@ -21,3 +21,19 @@ export function minioHeadroom(available: number, total: number) {
     limit: remaining <= 0 ? 'floor' : !unknownSizeFits ? 'unknown-size' : available < minimumForGiBPart ? 'part' : null,
   } as const;
 }
+
+/** Most restrictive reading before pending reservations. Keep its signed
+ * margin: the least free bytes may belong to a much smaller quota. */
+export function storageMargin<T extends { role: string; availableBytes: number; totalBytes: number }>(
+  readings: readonly T[], protectsMinio = readings.some(r => r.role === 'minio-data'),
+) {
+  let result: { reading: T; reserveBytes: number; marginBytes: number } | undefined;
+  for (const reading of readings) {
+    const { availableBytes, totalBytes } = reading;
+    const minimum = protectsMinio ? minioHeadroom(availableBytes, totalBytes).minimumForGiBPart : 0;
+    const reserveBytes = Math.max(runtimeReserveBytes(totalBytes), minimum);
+    const marginBytes = availableBytes - reserveBytes;
+    if (!result || marginBytes < result.marginBytes) result = { reading, reserveBytes, marginBytes };
+  }
+  return result;
+}

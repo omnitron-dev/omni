@@ -53,6 +53,17 @@ fresh readings for every expected role and generation, even if `data.ok`
 is true. A sample reserves no space. For VMs, also check the host disk
 holding the VM image.
 
+A complete observation can still report `infra.storage-reserve`. This
+warning means the smallest measured margin on a filesystem leaves no
+room for new background writes. The scheduler keeps 1/64 of capacity
+rounded up to MiB, with a minimum of 1 GiB and a maximum of 8 GiB.
+On filesystems shared with MinIO it also preserves room for one 1 GiB
+part above the 1% floor, using whichever reserve is larger. A specific
+MinIO limit or a completely full volume takes precedence for the same
+reading. Console shows the constraint for visible mounts in **Check space**.
+These readings precede any deduction for outstanding work. Neither a
+scheduler warning nor a successful health check establishes a PUT result.
+
 Compare a second observation with a complete saved JSON report using
 `omnitron --json doctor --compare-volumes before.json`. Compare only matching
 engine, device, filesystem, mount, role and container incarnation. A decrease

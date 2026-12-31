@@ -351,6 +351,23 @@ it.each([
   expect(row).not.toHaveTextContent(/verified|succeeded|safe to write/i);
 });
 
+it('explains the background limit once per visible filesystem without a false MinIO failure', async () => {
+  const snapshot = storage();
+  snapshot.gaps = [];
+  snapshot.host = [];
+  const group = snapshot.volumes[0]!;
+  for (const use of group.uses) Object.assign(use, { totalBytes: 550 * GiB, availableBytes: 8 * GiB - 1024 });
+  Object.assign(group.uses[3]!, { availableBytes: 0 });
+  rpc.stacks.mockResolvedValue([stackFixture('research', { runtimeScope: { project: 'sample-internal', stack: 'local' } })]);
+  rpc.observe.mockResolvedValueOnce(snapshot);
+  render(view('/projects/sample/containers?stack=research'));
+  fireEvent.click(await screen.findByRole('button', { name: 'Check space' }));
+  const note = await screen.findByText(/No room for new background writes/);
+  expect(note).toHaveTextContent('1 KiB below the 8 GiB reserve');
+  expect(screen.queryByText(/private|MinIO write limit reached/)).toBeNull();
+  expect(rpc.observe).toHaveBeenCalledOnce();
+});
+
 it('retires a pending observation on a scope or permission change and never probes remote stacks', async () => {
   let reply!: (data: StorageSnapshot) => void;
   rpc.observe.mockImplementationOnce(() => new Promise(resolve => { reply = resolve; }));

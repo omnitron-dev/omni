@@ -3,7 +3,7 @@ import type { DaemonStateStore } from '../daemon/daemon-state-store.service.js';
 import type {
   StorageActivity, StorageBatch, StorageDecision, StoragePressure, StorageReservation, StorageScope, StorageSnapshot, StorageTicket,
 } from '../shared/dto/storage.js';
-import { minioHeadroom, runtimeReserveBytes } from '../shared/runtime-space.js';
+import { storageMargin } from '../shared/runtime-space.js';
 import { observationLifetime } from './storage-observation.js';
 
 interface Budget { resource: string; requiredBytes: number; availableBytes: number }
@@ -116,20 +116,13 @@ export function storageBudget(snapshot: StorageSnapshot, request: StorageBatch):
     if (!requiredBytes) continue;
     const id = JSON.stringify([group.engine, group.device, group.filesystemId]);
     if (result.has(id)) return pause('unknown', 'inventory');
-    for (const use of group.uses) {
-      // Different totals may be independent quotas or a shrinking shared disk.
-      // Preserve the MinIO floor on every plausible reading of that disk.
-      const minio = protectsMinio
-        ? minioHeadroom(use.availableBytes, use.totalBytes).minimumForGiBPart : 0;
-      const availableBytes = Math.max(0, use.availableBytes - Math.max(minio, runtimeReserveBytes(use.totalBytes)));
-      const prior = result.get(id);
-      if (!prior || availableBytes < prior.availableBytes)
-        result.set(id, { resource: (use.service ?? use.container) + '/' + use.role, requiredBytes, availableBytes });
-    }
+    const { reading, marginBytes } = storageMargin(group.uses, protectsMinio)!;
+    result.set(id, { resource: (reading.service ?? reading.container) + '/' + reading.role,
+      requiredBytes, availableBytes: Math.max(0, marginBytes) });
   }
   for (const h of snapshot.host) {
     const id = 'host/' + h.device;
-    const availableBytes = Math.max(0, h.availableBytes - runtimeReserveBytes(h.totalBytes));
+    const availableBytes = Math.max(0, storageMargin([h])!.marginBytes);
     const prior = result.get(id);
     if (!prior || availableBytes < prior.availableBytes)
       result.set(id, { resource: h.role, requiredBytes: peak, availableBytes });

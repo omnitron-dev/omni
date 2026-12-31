@@ -44,7 +44,7 @@ import { readHostStorage } from '../monitoring/host-storage.js';
 import type { IDaemonConfig } from '../config/types.js';
 import type { VolumeGroup } from '../shared/dto/storage.js';
 import { compareVolumeReport } from './volume-changes.js';
-import { minioHeadroom } from '../shared/runtime-space.js';
+import { minioHeadroom, storageMargin } from '../shared/runtime-space.js';
 import { createVolumeObserver } from '../infrastructure/storage-observation.js';
 import type { ContainerState } from '../infrastructure/types.js';
 import { emitJson, isJsonMode } from './output.js';
@@ -1670,6 +1670,25 @@ export async function checkInfrastructure(findings: Findings, client: Pick<Retur
           : `Container "${c.name}" is ${c.status}`,
         evidence: [`image: ${c.image}`, ...(c.error ? [`reason: ${c.error}`] : [])],
         remedy: containerRemedy(c.name, c.error, neverStarted),
+      });
+    }
+    // Report one binding reserve per filesystem. Do not turn a scheduling
+    // limit into a failing health check or repeat an existing write alert.
+    for (const { uses } of findings.volumes.values()) {
+      const tightest = storageMargin(uses);
+      if (!tightest || tightest.marginBytes > 0) continue;
+      const { reading, reserveBytes, marginBytes } = tightest;
+      if (!reading.availableBytes || (reading.role === 'minio-data' &&
+        minioHeadroom(reading.availableBytes, reading.totalBytes).limit)) continue;
+      findings.add({
+        id: 'infra.storage-reserve', severity: 'warning',
+        title: `No room for new background writes on the filesystem of "${reading.container}"`,
+        evidence: [
+          `${reading.role} at ${reading.observedAt} has ${reading.availableBytes} bytes free`,
+          marginBytes === 0 ? `At the reserve of ${reserveBytes} bytes before outstanding reservations` :
+            `${-marginBytes} bytes below reserve of ${reserveBytes} bytes before outstanding reservations`,
+        ],
+        remedy: 'Pause new batches on this filesystem. Recheck the job peak, outstanding writes and host storage before resuming.',
       });
     }
   } catch {

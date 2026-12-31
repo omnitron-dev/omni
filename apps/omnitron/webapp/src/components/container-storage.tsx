@@ -4,7 +4,7 @@ import Button from '@mui/material/Button';
 import Stack from '@mui/material/Stack';
 import Typography from '@mui/material/Typography';
 import type { StorageSnapshot } from '@omnitron-dev/omnitron/dto/services';
-import { minioHeadroom } from '@omnitron-dev/omnitron/runtime-space';
+import { minioHeadroom, storageMargin } from '@omnitron-dev/omnitron/runtime-space';
 import { Alert } from '@omnitron-dev/prism/components/alert';
 import { ReviewDialog } from '@omnitron-dev/prism/components/confirm-dialog';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
@@ -35,7 +35,7 @@ function readings(snapshot: StorageSnapshot, scopeLabel: ScopeLabel) {
       return [];
     }
     const minio = sample.role === 'minio-data' ? minioHeadroom(availableBytes, totalBytes) : null;
-    return [{ label, detail, availableBytes, totalBytes, minio }];
+    return [{ role: sample.role, label, detail, availableBytes, totalBytes, minio }];
   }
   const host = snapshot.host.flatMap(item => row(hostLabels[item.role], item));
   const volumes = snapshot.volumes.flatMap(group => {
@@ -48,7 +48,9 @@ function readings(snapshot: StorageSnapshot, scopeLabel: ScopeLabel) {
       if (scope === null) return [];
       return row(useLabels[use.role], use, [scope, use.service].filter(Boolean).join(' · '));
     });
-    return uses.length ? [{ uses, varies: group.capacityVaries === true }] : [];
+    // Hidden quotas cannot supply a number or an identity to this view.
+    const margin = storageMargin(uses, group.uses.some(item => item.role === 'minio-data'));
+    return margin ? [{ uses, margin, varies: group.capacityVaries === true }] : [];
   });
   return { measured, expires, partial, host, volumes };
 }
@@ -78,8 +80,17 @@ function Capacities({ rows }: { rows: Readings['host'] }) {
   </Box>;
 }
 
+function ReserveNotice({ margin }: { margin: Readings['volumes'][number]['margin'] }) {
+  const { reading, marginBytes, reserveBytes } = margin;
+  if (marginBytes > 0 || reading.minio?.limit) return null;
+  return <Typography variant="body2" sx={{ mt: 0.5, fontWeight: 600 }}>
+    No room for new background writes. {reading.label} is {marginBytes === 0 ? 'at' : formatBytes(-marginBytes) + ' below'} the {formatBytes(reserveBytes)} reserve.
+  </Typography>;
+}
+
 function Snapshot({ data }: { data: Readings }) {
   const { measured, expires, partial, host, volumes } = data;
+  const hostMargin = storageMargin(host);
   const [now, setNow] = useState(Date.now);
   const expired = now >= expires;
   useEffect(() => {
@@ -100,12 +111,14 @@ function Snapshot({ data }: { data: Readings }) {
     {host.length > 0 && <Box>
       <Typography variant="subtitle2">Host · shared across projects</Typography>
       <Capacities rows={host} />
+      {hostMargin && <ReserveNotice margin={hostMargin} />}
     </Box>}
-    {volumes.map(({ uses, varies }, index) => (
+    {volumes.map(({ uses, margin, varies }, index) => (
       <Box key={index} sx={{ borderTop: 1, borderColor: 'divider', pt: 1 }}>
         <Typography variant="subtitle2">Filesystem {index + 1}</Typography>
         {varies && <Typography variant="caption" color="text.secondary">Capacity limits differ by mount.</Typography>}
         <Capacities rows={uses} />
+        <ReserveNotice margin={margin} />
       </Box>
     ))}
     {!volumes.length && <Typography variant="body2">No MinIO or PostgreSQL readings in this scope.</Typography>}

@@ -339,6 +339,30 @@ describe('doctor --volumes-only', () => {
     ]);
   });
 
+  it.each([-1, 0, 1])('reports a single shared batch limit at 8 GiB plus %i KiB even if MinIO has room', async change => {
+    const free = 8 * gibKiB + change;
+    const reading = `a402 1024 ${550 * gibKiB} ${free} ${free}`;
+    probe(native, same, reading + '\n' + reading);
+    probe(observation, '252 22 41ed', reading);
+    const result = await volumes([pg, container]);
+    expect(result).toMatchObject({ complete: true, ok: change > 0, writeVerified: false });
+    expect(result.findings.map((f: { id: string }) => f.id)).toEqual(change > 0 ? [] : ['infra.storage-reserve']);
+    if (change <= 0) {
+      expect(result.worst).toBe('warning');
+      expect(result.findings[0].evidence.join(' ')).toContain(change ? '1024 bytes below reserve' : 'At the reserve');
+    }
+    expect(execute).toHaveBeenCalledTimes(8);
+  });
+
+  it('chooses the smallest margin instead of the smallest free counter', async () => {
+    const reading = `a402 1024 ${550 * gibKiB} ${7 * gibKiB} ${7 * gibKiB}`;
+    probe(native, same, reading + '\n' + reading);
+    probe(observation, '252 22 41ed', counters); // 4 GiB free on a 100 GiB quota
+    const result = await volumes([pg, container]);
+    expect(result.findings).toMatchObject([{ id: 'infra.storage-reserve' }]);
+    expect(result.findings[0].evidence.join(' ')).toContain('1073741824 bytes below reserve');
+  });
+
   it('reports one shared device with all three uses, the minimum free space and earliest observation', async () => {
     const t1 = '2026-05-04T03:12:00.000Z', t2 = '2026-05-04T03:12:01.000Z';
     const clock = vi.spyOn(Date.prototype, 'toISOString').mockReturnValueOnce(t1).mockReturnValueOnce(t2);

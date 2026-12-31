@@ -180,14 +180,17 @@ describe('the commands it sends', () => {
   });
 });
 
-// Exercise the deployer's actual EVAL arguments. Docker and the gateway stay
-// modelled above, only the test-owned Redis on a private Unix socket executes.
+// Only container discovery and generation are synthetic. Send the actual
+// EVAL arguments to private Redis and the HTTP probes to a loopback fixture.
 const binary = process.env['TITAN_TEST_REDIS_BIN'];
 describe.skipIf(binary === undefined)('maintenance ownership on Redis', () => {
   it('fences late claim, renewal and release even for another deployment of the same release', async () => {
     const { privateRedis } = await import('../../../../packages/titan-redis/test/fixtures/private-redis.js');
     const { RedisManager } = await import('../../../../packages/titan-redis/src/redis.manager.js');
     const { createNullLogger } = await import('@omnitron-dev/titan/module/logger');
+    const { once } = await import('node:events');
+    const { createServer, get } = await import('node:http');
+    const http = createServer();
     const server = await privateRedis(binary);
     const manager = new RedisManager({ shutdownTimeout: 0, config: {
       path: server.socket, db: 15, lazyConnect: false, enableOfflineQueue: false,
@@ -200,23 +203,57 @@ describe.skipIf(binary === undefined)('maintenance ownership on Redis', () => {
       expect(info).toContain('process_id:' + server.pid + '\r\n');
       expect(info).toContain('tcp_port:0\r\n');
       const n = node();
+      http.on('request', (req, res) => {
+        void db.mget(DEPLOY_KEY, NOTICE_KEY).then(([held, notice]) => {
+          if (req.url === '/_/maintenance') {
+            res.end(JSON.stringify({ active: !!held, reason: held ? 'deploy' : null, notice: notice ?? null }));
+            return;
+          }
+          const token = req.headers['x-maintenance-probe'];
+          if (held && (!token || token !== JSON.parse(held).probe)) res.statusCode = 503;
+          res.end();
+        }).catch(() => res.destroy());
+      });
+      http.listen(0, '127.0.0.1');
+      await once(http, 'listening');
+      const addr = http.address();
+      if (!addr || typeof addr === 'string') throw Error('Missing loopback address');
+      const request = (path: string, probe?: string) => new Promise<{ status: number; body: string }>((resolve, reject) => {
+        get({ hostname: '127.0.0.1', port: addr.port, path, agent: false, signal: AbortSignal.timeout(2_000),
+          headers: probe ? { 'X-Maintenance-Probe': probe } : {} }, res => {
+          let body = '';
+          res.setEncoding('utf8').on('data', chunk => { body += chunk; }).once('error', reject)
+            .once('end', () => resolve({ status: res.statusCode!, body }));
+        }).once('error', reject);
+      });
       const replies: Array<[string, number]> = [];
-      let before = async (_action: string) => {};
+      let interleave = async (_step: string) => {};
+      const probes: string[] = [];
       const target = {
         ...site(n),
+        run: async (script: string) => {
+          if (script.startsWith('docker ps ') || script.startsWith('docker inspect ')) return n.run(script);
+          const args = words(script);
+          const path = args.at(-1)!.replace('http://127.0.0.1', '');
+          const probe = args.find(arg => arg.startsWith('X-Maintenance-Probe: '))?.slice('X-Maintenance-Probe: '.length);
+          if (!['/', '/api/main/health', '/_/maintenance'].includes(path) ||
+              script !== gatewayCommand(site(n), path, probe, args[2] === gateway ? gateway : undefined))
+            throw Error('Unexpected gateway command');
+          const response = await request(path, probe);
+          if (response.status !== 200) throw Error('HTTP ' + response.status);
+          if (path !== '/_/maintenance') probes.push(path);
+          else if (JSON.parse(response.body).active === false) await interleave('after-inactive');
+          return response.body;
+        },
         guardedWrite: async (script: string) => {
           const args = words(words(script)[5]!);
           const command = args.slice(args.indexOf('EVAL'));
           expect(script).toBe(redisCommand(site(n), command));
           const [, lua, count, deploy, notice, action] = command;
           expect([count, deploy, notice]).toEqual(['2', DEPLOY_KEY, NOTICE_KEY]);
-          await before(action!);
+          await interleave(action!);
           const result = await db.eval(lua!, 2, ...command.slice(3));
           replies.push([action!, Number(result)]);
-          // The simulated gateway must see only what Redis actually accepted.
-          const held = await db.get(DEPLOY_KEY);
-          if (held) n.keys.set(DEPLOY_KEY, { value: held, ttl: await db.ttl(DEPLOY_KEY) });
-          else n.keys.delete(DEPLOY_KEY);
           return String(result);
         },
       };
@@ -229,11 +266,13 @@ describe.skipIf(binary === undefined)('maintenance ownership on Redis', () => {
       expect(await db.get(DEPLOY_KEY)).toBeNull();
       await db.del(NOTICE_KEY);
 
-      for (const mode of ['renew', 'release', 'expired', 'persistent', 'normal']) {
+      for (const mode of ['renew', 'release', 'expired', 'persistent', 'normal', 'after-inactive']) {
         const lock = await open();
         const previous = (await db.get(DEPLOY_KEY))!;
         const next = JSON.stringify({ ...JSON.parse(previous), probe: 'e'.repeat(48) });
-        before = async action => {
+        interleave = async action => {
+          // A's HTTP response was already received. B acquires the key
+          // before A's final Redis confirmation, with the same release name.
           if (mode === action) await db.set(DEPLOY_KEY, next, 'EX', 60);
           if (action === 'renew' && mode === 'expired') {
             expect(await db.pexpire(DEPLOY_KEY, 1)).toBe(1);
@@ -242,21 +281,37 @@ describe.skipIf(binary === undefined)('maintenance ownership on Redis', () => {
           if (action === 'renew' && mode === 'persistent') expect(await db.persist(DEPLOY_KEY)).toBe(1);
         };
         try {
-          if (mode !== 'release') {
+          if (mode !== 'release' && mode !== 'after-inactive') {
             await lock.renew();
             expect(replies.at(-1)).toEqual(['renew', mode === 'normal' ? 1 : -1]);
           }
           if (mode === 'renew' || mode === 'persistent') await lock.lift('failed');
-          else expect((await lock.liftWhenAnswering(['/'])).lifted).toBe(mode !== 'release');
+          else if (mode === 'normal' || mode === 'after-inactive') {
+            const raced = mode === 'after-inactive';
+            expect((await request('/')).status).toBe(503);
+            probes.length = 0;
+            const result = await lock.liftWhenAnswering(['/', '/api/main/health']);
+            expect(probes).toEqual(['/', '/api/main/health']);
+            expect(result).toMatchObject(raced
+              ? { lifted: false, reason: 'release-unconfirmed', failed: [] }
+              : { lifted: true, failed: [] });
+            expect(replies.slice(-2)).toEqual([['release', 1], ['check', raced ? -1 : 1]]);
+            expect((await request('/')).status).toBe(raced ? 503 : 200);
+            if (raced) expect(await db.pttl(DEPLOY_KEY)).toBeGreaterThan(0);
+          } else expect((await lock.liftWhenAnswering(['/'])).lifted).toBe(mode !== 'release');
           const remaining = mode === 'expired' || mode === 'normal' ? null : mode === 'persistent' ? previous : next;
           expect(await db.get(DEPLOY_KEY)).toBe(remaining);
-          if (remaining) expect(replies.at(-1)).toEqual(['release', -1]);
+          if (remaining && mode !== 'after-inactive') expect(replies.at(-1)).toEqual(['release', -1]);
         } finally {
           await lock.lift('failed');
           await db.del(DEPLOY_KEY, NOTICE_KEY);
         }
       }
     } finally {
+      if (http.listening) {
+        http.closeAllConnections();
+        await new Promise<void>(resolve => http.close(() => resolve()));
+      }
       try { await manager.destroy(); } finally { await server.stop(); }
     }
   });

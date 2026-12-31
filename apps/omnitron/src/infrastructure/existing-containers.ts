@@ -436,6 +436,9 @@ async function inspectInventory(desired: readonly ResolvedContainer[], probes: E
     services: Object.fromEntries(desired.map(({ name, image }) => [name, {
       name, image, status: 'unknown', error: 'Native infrastructure has not been verified',
     } satisfies ContainerState])) };
+  // Only these fixed stages and a declared name may reach status. Probe errors can contain native arguments.
+  let stage = 'ownership verification';
+  let resource: string | undefined;
   const verifiedContainers: Array<{ name: string; id: string }> = [];
   try {
     if (new Set(desired.map(c => c.name)).size !== desired.length) throw Error('Duplicate infrastructure declaration');
@@ -457,28 +460,34 @@ async function inspectInventory(desired: readonly ResolvedContainer[], probes: E
         message: ['Native container inventory differs.', missing.length && 'Missing: ' + missing.join(', '), extra.length && 'Unexpected: ' + extra.join(', ')].filter(Boolean).join(' ') });
       return { review, state };
     }
+    stage = 'container inspection';
     const observed = desired.length ? await probes.inspect(desired.map(c => c.name)) : [];
     for (const declaration of [...desired].sort((a, b) => a.name.localeCompare(b.name))) {
+      resource = declaration.name;
+      stage = 'identity verification';
       const candidates = observed.filter(item => item['Name'] === '/' + declaration.name);
       const candidate = candidates.length === 1 ? candidates[0] : undefined;
       const native = candidate && inventory.some(item => item.name === declaration.name && item.id === candidate['Id'])
         ? candidate : undefined;
       let mismatch: string | null = 'native container is missing, replaced or ambiguous';
       if (native) {
+        stage = 'image inspection';
         const image = await probes.image(declaration.image);
         // A module-only reload never changes the creation label. Prove the
         // linked native lifetime and active workers, even on return to origin.
+        stage = 'gateway module verification';
         const moduleAttested = !creationOnly && declaration.labels['omnitron.service'] === 'gateway' && !!declaration.configDigest &&
           !!project && !!stack && await (await import('./gateway-lua-selection.js')).attestGatewayModule(
             { project, stack }, declaration, native['Id'], nativeFingerprint(native), native['Config']?.Labels?.['omnitron.spec-hash']);
+        stage = 'configuration verification';
         mismatch = configurationMismatch(declaration, native, image, moduleAttested);
         if (!mismatch) {
+          stage = 'health verification';
           mismatch = healthMismatch(declaration, native, image);
           verifiedContainers.push({ name: declaration.name, id: native['Id'] });
         }
       }
-      review.checks.push({ code: mismatch ? 'infrastructure.preservation-blocked' : 'infrastructure.preserved', resource: declaration.name,
-        state: mismatch?.includes('cannot be proved') ? 'unknown' : mismatch ? 'blocked' : 'pass', message: mismatch ? `Cannot preserve: ${mismatch}.` : 'Existing native identity and specification verified; no infrastructure changes permitted.' });
+      stage = 'status observation';
       if (mismatch) {
         const service = state.services[declaration.name]!;
         service.error = mismatch;
@@ -491,12 +500,16 @@ async function inspectInventory(desired: readonly ResolvedContainer[], probes: E
           if (probe) service.healthCheck = probe;
         }
       } else if (native) {
-        review.containers.push({ name: declaration.name, id: native['Id'], fingerprint: nativeFingerprint(native) });
         const service = containerObservation(native, declaration.name, true);
         service.healthCheck = currentInstanceProbe(service);
+        review.containers.push({ name: declaration.name, id: native['Id'], fingerprint: nativeFingerprint(native) });
         state.services[declaration.name] = service;
       }
+      review.checks.push({ code: mismatch ? 'infrastructure.preservation-blocked' : 'infrastructure.preserved', resource: declaration.name,
+        state: mismatch?.includes('cannot be proved') ? 'unknown' : mismatch ? 'blocked' : 'pass', message: mismatch ? `Cannot preserve: ${mismatch}.` : 'Existing native identity and specification verified; no infrastructure changes permitted.' });
     }
+    resource = undefined;
+    stage = 'receipt verification';
     if (review.checks.every(check => check.state === 'pass')) {
       review.digest = preservationDigest(desired, review);
       if (handoff && review.digest !== handoff.digest && matchesHandoffOrder(desired, handoff, review, observed)) {
@@ -507,7 +520,9 @@ async function inspectInventory(desired: readonly ResolvedContainer[], probes: E
   } catch {
     review.digest = null;
     verifiedContainers.length = 0;
-    review.checks.push({ code: 'infrastructure.preservation-unknown', resource: 'Infrastructure', state: 'unknown', message: 'Complete native infrastructure identity and specification could not be verified.' });
+    const message = `Could not complete ${stage}.`;
+    if (resource !== undefined) state.services[resource]!.error = message;
+    review.checks.push({ code: 'infrastructure.preservation-unknown', resource: resource ?? 'Infrastructure', state: 'unknown', message });
   }
   state.ready = review.digest !== null;
   return { review, state, ...(verifiedContainers.length && verifiedContainers.length === desired.length ? { verifiedContainers } : {}) };

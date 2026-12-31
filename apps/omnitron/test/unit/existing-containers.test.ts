@@ -591,8 +591,52 @@ describe('preservation from actual Docker resources', () => {
   it('fails closed on incomplete inspection without exposing native errors', async () => {
     const f = fixture(); f.probes.inspect.mockRejectedValue(Error('password=private-value'));
     const report = await reviewExistingContainers([f.desired], f.probes);
-    expect(report.digest).toBeNull(); expect(report.checks[0]?.state).toBe('unknown');
+    expect(report.digest).toBeNull();
+    expect(report.checks).toMatchObject([{ state: 'unknown', resource: 'Infrastructure', message: expect.stringContaining('container inspection') }]);
     expect(JSON.stringify(report)).not.toContain('private-value');
+  });
+
+  it.each(['image inspection', 'configuration verification'])('reports only the interrupted member and stage during %s', async stage => {
+    const members = ['a', 'b', 'c'].map(letter => {
+      const { desired, native } = fixture();
+      desired.name += '-' + letter;
+      native.Name = '/' + desired.name;
+      native.Id = letter.repeat(64);
+      return { desired, native };
+    });
+    const { probes, image } = fixture();
+    const declarations = members.map(m => m.desired).reverse();
+    probes.inventory.mockResolvedValue({ containers: members.map(m => ({ name: m.desired.name, id: m.native.Id })) });
+    probes.inspect.mockResolvedValue(members.map(m => m.native));
+    const approved = await reviewExistingContainers(declarations, probes);
+    expect(approved.digest).toBeTruthy();
+    probes.inventory.mockClear();
+    probes.inspect.mockClear();
+    probes.image.mockClear();
+    if (stage === 'image inspection') {
+      probes.image.mockResolvedValueOnce(image).mockRejectedValueOnce(Error('docker image inspect --config /private-path private-token'));
+    } else {
+      members[1]!.native.Config.Env.push('PATH=private-value');
+    }
+
+    const { review, state, verifiedContainers } = await inspectExistingInfrastructure(declarations, probes);
+    expect(probes.inventory).toHaveBeenCalledOnce();
+    expect(probes.inspect).toHaveBeenCalledOnce();
+    expect(probes.image).toHaveBeenCalledTimes(2);
+    expect(review.digest).toBeNull();
+    expect(state.ready).toBe(false);
+    expect(verifiedContainers).toBeUndefined();
+    const issues = preservationIssues(approved, review);
+    const message = `Could not complete ${stage}.`;
+    expect(issues).toEqual([{ code: 'infrastructure.preservation-unknown', state: 'unknown', resource: members[1]!.desired.name,
+      message, scope: { project: 'sample', stack: 'dev' } }]);
+    const services = members.map(m => stackServiceObservation(state.services[m.desired.name]!));
+    expect(services).toMatchObject([
+      { status: 'running' },
+      { status: 'error', nativeStatus: 'unknown', error: message },
+      { status: 'error', nativeStatus: 'unknown', error: 'Native infrastructure has not been verified' },
+    ]);
+    expect(JSON.stringify({ review, services, issues })).not.toMatch(/private-|docker image inspect|max_connections|Duplicate native environment|\/volumes\//);
   });
 
   it('refuses removed declarations and additional native resources before recovery', async () => {

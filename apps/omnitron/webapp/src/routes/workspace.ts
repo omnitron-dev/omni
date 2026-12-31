@@ -24,10 +24,13 @@ export function workspaceLocation({ pathname, search = '' }: { pathname: string;
   if (page[0]) page[0] = segment(page[0])?.toLowerCase() ?? page[0];
   const stackDetail = page[0] === 'stacks' && page.length === 2;
   const appDetail = page[0] === 'apps' && page.length === 3;
-  const stack = project && (stackDetail || appDetail ? segment(page[1]) : new URLSearchParams(search).get('stack') || null);
+  const filters = project && !stackDetail && !appDetail ? new URLSearchParams(search).getAll('stack') : [];
+  const [filter] = filters;
+  const invalidStackFilter = filters.length > 1 || (filter !== undefined && (!filter.trim() || filter.includes('/')));
+  const stack = project && (stackDetail || appDetail ? segment(page[1]) : invalidStackFilter ? null : filter ?? null);
   // Repeated inner separators are not interchangeable with a single slash in React Router.
-  const invalid = /\/\/+[^/]/.test(pathname) || (inProject && (!project || ((stackDetail || appDetail) && !stack)));
-  return { project, stack, pagePath: '/' + page.join('/'), stackDetail, appDetail, invalid };
+  const invalid = invalidStackFilter || /\/\/+[^/]/.test(pathname) || (inProject && (!project || ((stackDetail || appDetail) && !stack)));
+  return { project, stack, pagePath: '/' + page.join('/'), stackDetail, appDetail, invalidStackFilter, invalid };
 }
 
 export function useWorkspace() {

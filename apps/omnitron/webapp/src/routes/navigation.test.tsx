@@ -9,7 +9,7 @@ import type { LayoutNavData } from '@omnitron-dev/prism/layouts';
 import { useAccess, type RpcPermission } from 'src/auth/access';
 import { useAuthStore } from 'src/auth/store';
 import { Router, protectedRoutes } from './index';
-import { consoleNavigation, consoleRoute } from './navigation';
+import { consoleNavigation, consoleRoute, mayOpen, workspaceLanding } from './navigation';
 import { workspaceLocation } from './workspace';
 
 const system = { project: null, stack: null };
@@ -82,6 +82,20 @@ it('keeps detail-only grants on the exact resource without exposing its catalogu
       .toMatchObject([{ path, current: 'page' }]);
     expect(links(consoleNavigation(scope, can)), path).toEqual(scope.project ? [] : ['/settings']);
   }
+});
+
+it('keeps remote containers reachable through a project without granting the system inventory', () => {
+  const stacks = (grant: RpcPermission) => grant === 'OmnitronProject.listStacks';
+  const containers = (grant: RpcPermission) => grant === 'OmnitronInfra.listContainers';
+  const path = '/projects/Example/containers';
+  expect(mayOpen(consoleRoute('/containers').permission, stacks)).toBe(false);
+  expect(links(consoleNavigation(system, stacks, '/containers'))).not.toContain('/containers');
+  expect(workspaceLanding(system, stacks, '/containers')?.path).not.toBe('/containers');
+  expect(mayOpen(consoleRoute(path, '?stack=East').permission, stacks)).toBe(true);
+  expect(links(consoleNavigation(project, stacks))).toContain(path + '?stack=East');
+  expect(workspaceLanding(project, stacks, '/containers')?.path).toBe(path + '?stack=East');
+  expect(links(consoleNavigation(system, containers))).toContain('/containers');
+  expect(links(consoleNavigation({ ...project, stack: null }, containers))).toContain(path);
 });
 
 it('does not offer global history as project history or a partially authorized audit trail', () => {
@@ -164,6 +178,40 @@ it('waits for live grants, scopes the read and withdraws the exact handle action
   await waitFor(() => expect(start.isConnected).toBe(false));
   expect(screen.getByText('api')).toBeTruthy();
   expect(rpc.daemon.startApp).toHaveBeenCalledTimes(1);
+});
+
+it.each(['?stack=East&stack=West', '?stack=East&stack=East', '?stack=&stack=West', '?stack=', '?stack=%20', '?stack=East%2Fapi'])(
+  'rejects an ambiguous or invalid stack filter on project pages at %s', search => {
+    for (const page of ['', '/apps', '/stacks', '/logs', '/containers', '/releases/v1', '/topology']) {
+      expect(consoleRoute('/projects/Example' + page, search)).toMatchObject({ stack: null, invalid: true, stackFilter: false });
+    }
+    for (const detail of ['/stacks/East', '/apps/East/api']) {
+      expect(consoleRoute('/projects/Example' + detail, search)).toMatchObject({ stack: 'East', invalid: false });
+    }
+    expect(consoleRoute('/logs', search)).toMatchObject({ stack: null, invalid: false });
+  }
+);
+
+it('keeps commands and reads off an ambiguous address until a deliberate, permitted exit', async () => {
+  const key = 'omnitron_workspace_routes:reader';
+  const saved = JSON.stringify({ Example: '/projects/Example/apps?stack=West' });
+  localStorage.setItem(key, saved);
+  rpc.access.describe.mockResolvedValue(grants('OmnitronProject.listStacks', 'OmnitronProject.getProjectApps', 'OmnitronDaemon.startApp'));
+  visit('/projects/Example/apps?stack=East&stack=West&app=one');
+  const exit = await screen.findByRole('link', { name: 'Choose a stack' });
+  expect(exit.getAttribute('href')).toBe('/projects/Example/stacks');
+  expect(screen.queryByRole('button', { name: /^Start / })).toBeNull();
+  expect(rpc.project.getProjectApps).not.toHaveBeenCalled();
+  expect(rpc.daemon.startApp).not.toHaveBeenCalled();
+  expect(localStorage.getItem(key)).toBe(saved);
+});
+
+it('offers the permitted parent without the bad filter when stack inventory is restricted', async () => {
+  rpc.access.describe.mockResolvedValue(grants('OmnitronProject.getProjectApps'));
+  visit('/projects/Example/apps?stack=&stack=West');
+  const exit = await screen.findByRole('link', { name: 'Open Applications' });
+  expect(exit.getAttribute('href')).toBe('/projects/Example/apps');
+  expect(rpc.project.getProjectApps).not.toHaveBeenCalled();
 });
 
 it('blocks a malformed project rather than reading a global inventory', async () => {

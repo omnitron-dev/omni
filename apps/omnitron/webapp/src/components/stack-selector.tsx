@@ -17,7 +17,7 @@ export function StackSelector() {
   const navigate = useNavigate();
   const { can } = useAccess();
   const { project, stack, pagePath, appDetail, stackDetail } = useWorkspace();
-  if (!project || !consoleRoute(location.pathname).stackFilter) return null;
+  if (!project || !consoleRoute(location.pathname, location.search).stackFilter) return null;
   return <StackFilter onChange={chosen => {
     if (chosen === stack) return;
     if (stackDetail && chosen) { void navigate(stackHref(project, chosen)); return; }

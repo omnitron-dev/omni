@@ -31,6 +31,11 @@ export interface AppOperation {
   state: 'pending' | 'unconfirmed';
 }
 
+export interface ContainerOperation {
+  action: 'Starting' | 'Stopping' | 'Removing';
+  state: AppOperation['state'];
+}
+
 export type StackActionResult = { state: 'confirmed' } | { state: 'partial' | 'unconfirmed' | 'failed' | 'busy'; message: string };
 
 export type DirectoryFilter = 'all' | 'active' | 'idle' | 'imported';
@@ -50,6 +55,8 @@ interface ProjectState {
   pendingOps: Record<string, PendingOp>;
   /** This console's local daemon only. Each entry also identifies one request. */
   appOperations: ReadonlyMap<string, AppOperation>;
+  /** Native container IDs, independent of routes, display names and filters. */
+  containerOperations: ReadonlyMap<string, ContainerOperation>;
   /** Saved route per workspace (key = project name or '__omnitron__') */
   workspaceRoutes: Record<string, string>;
   loading: boolean;
@@ -225,6 +232,7 @@ export const useProjectStore = create<ProjectState>((set, get) => {
   clearStackNotice: key => notice(key),
   pendingOps: {},
   appOperations: new Map(),
+  containerOperations: new Map(),
   workspaceRoutes: {},
   loading: false,
   error: null,
@@ -275,7 +283,7 @@ export const useProjectStore = create<ProjectState>((set, get) => {
     set({
       ...(changeProjects && { projects: [], directoryReturn: null, hasProjectSnapshot: false, loading: false, error: null }),
       ...(changeStacks && { stacksByProject: {}, stackReadErrors: {}, stackNotices: {}, pendingOps: {} }),
-      ...(userChanged && { appOperations: new Map() }),
+      ...(userChanged && { appOperations: new Map(), containerOperations: new Map() }),
       ...(accountChanged && { workspaceRoutes: account ? routesForAccount(account) : {} }),
     });
   },
@@ -397,14 +405,26 @@ function patchStackStatus(
 
 // Compare the request itself. A callback from a former reader cannot release
 // another account's operation, even if both target the same qualified handle.
-export function changeAppOperation(name: string, expected: AppOperation | undefined, next?: AppOperation): boolean {
-  const operations = useProjectStore.getState().appOperations;
-  if (operations.get(name) !== expected) return false;
+function changeOperation<T>(
+  operations: ReadonlyMap<string, T>, key: string, expected: T | undefined, next: T | undefined,
+  publish: (updated: ReadonlyMap<string, T>) => void,
+): boolean {
+  if (operations.get(key) !== expected) return false;
   const updated = new Map(operations);
-  if (next) updated.set(name, next);
-  else updated.delete(name);
-  useProjectStore.setState({ appOperations: updated });
+  if (next !== undefined) updated.set(key, next);
+  else updated.delete(key);
+  publish(updated);
   return true;
+}
+
+export function changeAppOperation(name: string, expected: AppOperation | undefined, next?: AppOperation): boolean {
+  return changeOperation(useProjectStore.getState().appOperations, name, expected, next,
+    appOperations => useProjectStore.setState({ appOperations }));
+}
+
+export function changeContainerOperation(id: string, expected: ContainerOperation | undefined, next?: ContainerOperation): boolean {
+  return changeOperation(useProjectStore.getState().containerOperations, id, expected, next,
+    containerOperations => useProjectStore.setState({ containerOperations }));
 }
 
 /** Only a read begun after the lost reply can resolve it. A PID may be reused. */

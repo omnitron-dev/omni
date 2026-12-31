@@ -146,7 +146,12 @@ test('a project stack selection filters inventory, follows details and survives 
     if (route.request().resourceType() !== 'document') return route.continue();
     await route.fulfill({ response: await route.fetch({ url: url + '/workspace.html' }) });
   });
-  await page.goto(url + '/projects/sample/stacks');
+  await page.goto(url + '/projects/sample/stacks?stack=dev&stack=test');
+  await expect(page.getByText(/This link needs one valid stack filter/)).toBeVisible();
+  await expect(page.getByRole('combobox', { name: 'Stack filter' })).toHaveCount(0);
+  await expect(page.getByRole('article')).toHaveCount(0);
+  await page.getByRole('link', { name: 'Choose a stack' }).click();
+  await expect(page).toHaveURL(url + '/projects/sample/stacks');
   const filter = page.getByRole('combobox', { name: 'Stack filter' });
   const card = name => page.getByRole('heading', { name, exact: true });
   const choose = async name => {

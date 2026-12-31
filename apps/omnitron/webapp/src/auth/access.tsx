@@ -99,11 +99,15 @@ function UnavailablePage({ invalid = false }: { invalid?: boolean }) {
   const { pathname, search } = useLocation();
   const route = consoleRoute(pathname, search);
   const system = { project: null, stack: null };
-  const destination = (!invalid && workspaceLanding(route, can, route.parent)) || workspaceLanding(system, can);
+  const badFilter = invalid && route.invalidStackFilter && !consoleRoute(pathname).invalid;
+  const chooseStack = badFilter && can('OmnitronProject.listStacks');
+  const destination = ((!invalid || badFilter) && workspaceLanding(route, can, chooseStack ? '/stacks' : route.parent))
+    || workspaceLanding(system, can);
   return (
     <Alert severity={invalid ? 'warning' : 'info'} action={destination &&
-      <Button component={Link} to={destination.path}>Open {destination.title}</Button>}>
-      {invalid ? 'Invalid project or stack address.' : 'Your account does not have access to this area.'}
+      <Button component={Link} to={destination.path}>{chooseStack ? 'Choose a stack' : 'Open ' + destination.title}</Button>}>
+      {badFilter ? 'This link needs one valid stack filter. Remove empty or repeated values.'
+        : invalid ? 'Invalid project or stack address.' : 'Your account does not have access to this area.'}
     </Alert>
   );
 }

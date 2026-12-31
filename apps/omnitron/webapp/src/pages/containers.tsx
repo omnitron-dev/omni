@@ -1,6 +1,6 @@
 import { stackHref, useWorkspace } from 'src/routes/workspace';
 import { useAccess } from 'src/auth/access';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import Box from '@mui/material/Box';
 import Typography from '@mui/material/Typography';
 import Stack from '@mui/material/Stack';
@@ -29,7 +29,7 @@ import { Link as RouterLink } from 'react-router-dom';
 import Link from '@mui/material/Link';
 import { useStackContext } from 'src/hooks/use-stack-context';
 import { StackInfrastructure } from 'src/components/stack-infrastructure';
-import { useScopedStacks, useProjectStore } from 'src/stores/project.store';
+import { changeContainerOperation, type ContainerOperation, useScopedStacks, useProjectStore } from 'src/stores/project.store';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { isRpcTimeout } from 'src/utils/rpc-error';
 import { isLostRpcAcknowledgement } from '@omnitron-dev/omnitron/dto/services';
@@ -81,7 +81,6 @@ const HEALTH_COLORS: Record<string, 'success' | 'error' | 'default' | 'warning'>
 
 const FILTERS = ['Local total', 'Running', 'Stopped', 'Not ready'] as const;
 type Filter = typeof FILTERS[number];
-type Operation = 'Starting' | 'Stopping' | 'Removing';
 const LOG_TAIL = 200;
 
 function inFilter(container: Container, filter: Filter): boolean {
@@ -201,13 +200,15 @@ function ContainerCondition({ container }: { container: Container }) {
 function ContainerIdentity({ container, scope, pending }: {
   container: Container;
   scope: string;
-  pending: Operation | undefined;
+  pending: ContainerOperation | undefined;
 }) {
   return (
     <Stack spacing={0.5} sx={{ minWidth: 0, overflowWrap: 'anywhere', whiteSpace: 'normal' }}>
       <Typography variant="body2" sx={{ fontWeight: 600 }}>{container.name}</Typography>
       <Typography variant="caption" color="text.secondary">{scope}</Typography>
-      {pending && <Typography variant="caption" role="status">{pending}…</Typography>}
+      {pending && <Typography variant="caption" role="status">
+        {pending.state === 'pending' ? pending.action + '…' : pending.action + ': acknowledgement unavailable. Commands are paused.'}
+      </Typography>}
       <Box component="details" sx={{ fontSize: 13, '& summary': { cursor: 'pointer', color: 'primary.main' } }}>
         <summary aria-label={`Runtime details for ${container.name}`}>Runtime details</summary>
         <Stack spacing={0.5} sx={{ mt: 1 }}>
@@ -258,30 +259,53 @@ function ContainerInventory() {
   // failed poll no longer blanks the table — it used to set `[]`, so the view
   // an operator was reading disappeared exactly when something went wrong.
   const {
-    data: allContainers,
+    data: snapshot,
     loading,
     error,
     refresh: fetchContainers,
-  } = usePolledResource<Container[]>(
+  } = usePolledResource(
     async () => {
+      // Only a read begun after the missing acknowledgement can settle it.
+      const operations = useProjectStore.getState().containerOperations;
       const result = await infra.listContainers();
       if (!Array.isArray(result) || result.some(item => !item?.name || typeof item.name !== 'string' || typeof item.status !== 'string') ||
           new Set(result.map(item => item.name)).size !== result.length) {
         throw Error('The controller returned an invalid container inventory');
       }
-      return result;
+      const ids = result.map(item => item.containerId).filter(Boolean);
+      if (new Set(ids).size !== ids.length) throw Error('The controller returned duplicate container IDs');
+      return { items: result, operations };
     },
     {
       intervalMs: 10_000,
       enabled: readLocal,
+      discardSuperseded: true,
       describeError: (err) =>
         `Could not ask the container runtime: ${err instanceof Error ? err.message : String(err)}`,
     }
   );
 
+  const allContainers = snapshot?.items ?? null;
+  const pending = useProjectStore(state => state.containerOperations);
+  // Reconcile only an accepted, complete local read, never a filtered list or
+  // a late response belonging to an unmounted reader.
+  useLayoutEffect(() => {
+    if (error || !snapshot?.operations.size) return;
+    const byId = new Map(snapshot.items.flatMap(item => {
+      const target = targetOf(item);
+      return target ? [[target.expectedContainerId, item.status] as const] : [];
+    }));
+    for (const [id, request] of snapshot.operations) {
+      if (request.state !== 'unconfirmed') continue;
+      const status = byId.get(id);
+      const confirmed = status === undefined ? byId.size === snapshot.items.length
+        : request.action === 'Starting' ? status === 'running'
+        : request.action === 'Stopping' && (status === 'exited' || status === 'dead');
+      if (confirmed) changeContainerOperation(id, request);
+    }
+  }, [snapshot, error]);
+
   const [actionError, setActionError] = useState<string | null>(null);
-  const pendingRef = useRef(new Set<string>());
-  const [pending, setPending] = useState<ReadonlyMap<string, Operation>>(new Map());
   const [confirmRemove, setConfirmRemove] = useState<Container | null>(null);
   const [logsFor, setLogsFor] = useState<Container | null>(null);
   const [page, setPage] = useState(0);
@@ -328,31 +352,33 @@ function ContainerInventory() {
     return null;
   }
 
-  async function operate(container: Container, operation: Operation) {
+  async function operate(container: Container, operation: ContainerOperation['action']) {
     const target = targetOf(container);
     const { name } = container;
-    if (!target || blocked(container, true) || pendingRef.current.has(name)) return;
-    pendingRef.current.add(name);
-    setPending(current => new Map(current).set(name, operation));
+    if (!target || blocked(container, true)) return;
+    const id = target.expectedContainerId;
+    const request: ContainerOperation = { action: operation, state: 'pending' };
+    if (!changeContainerOperation(id, undefined, request)) return;
+    const current = () => useProjectStore.getState().containerOperations.get(id) === request;
+    let lost = false;
     setActionError(null);
     try {
       const receipt = operation === 'Starting' ? await infra.startContainer(target)
         : operation === 'Stopping' ? await infra.stopContainer(target) : await infra.removeContainer(target);
-      if (!receipt?.success) setActionError(`${operation} ${name} was not confirmed. Review the current container state.`);
+      lost = typeof receipt?.success !== 'boolean';
+      if (!lost && !receipt.success && current()) setActionError(`${operation} ${name} was not confirmed. Review the current container state.`);
     } catch (err) {
-      setActionError(isRpcTimeout(err) || isLostRpcAcknowledgement(err)
-        ? `${operation} ${name}: acknowledgement unavailable. The operation may have completed. Check the current container state before retrying.`
-        : `${operation} ${name} failed: ${err instanceof Error ? err.message : String(err)}`);
+      lost = isRpcTimeout(err) || isLostRpcAcknowledgement(err);
+      if (!lost && current()) setActionError(`${operation} ${name} failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       // Observe after both success and a lost receipt. Never replay the mutation.
-      await fetchContainers();
-      if (operation === 'Removing') setConfirmRemove(null);
-      pendingRef.current.delete(name);
-      setPending(current => {
-        const next = new Map(current);
-        next.delete(name);
-        return next;
-      });
+      if (lost ? changeContainerOperation(id, request, { ...request, state: 'unconfirmed' }) : current()) {
+        try { await fetchContainers(); }
+        finally {
+          if (operation === 'Removing') setConfirmRemove(review => review === container ? null : review);
+          changeContainerOperation(id, request);
+        }
+      }
     }
   }
 
@@ -374,11 +400,12 @@ function ContainerInventory() {
   }
 
   const identity = (container: Container) => (
-    <ContainerIdentity container={container} scope={owner(container)} pending={pending.get(container.name)} />
+    <ContainerIdentity container={container} scope={owner(container)} pending={pending.get(container.containerId ?? '')} />
   );
   const actions = (container: Container) => {
     const { name, lifecycleRestriction, status } = container;
-    const busy = stale || pending.has(name);
+    const operation = pending.get(container.containerId ?? '');
+    const busy = stale || !!operation;
     const target = targetOf(container);
     const start = canStart && (status === 'exited' || status === 'created');
     const stop = canStop && status === 'running';
@@ -388,7 +415,7 @@ function ContainerInventory() {
       <Stack sx={{ gap: 0.5, minWidth: 0, whiteSpace: 'normal', alignItems: compact ? 'flex-start' : 'flex-end' }}>
         <Stack direction="row" sx={{ alignItems: 'center', justifyContent: compact ? 'flex-start' : 'flex-end', gap: 0.5, flexWrap: 'wrap' }}>
           {canLog && target && (
-            <Button size="small" disabled={busy} aria-label={`Logs for ${name}`} startIcon={<LogsIcon />}
+            <Button size="small" disabled={stale || operation?.state === 'pending'} aria-label={`Logs for ${name}`} startIcon={<LogsIcon />}
               onClick={() => setLogsFor(container)}>Logs</Button>
           )}
           {!reason && start && (
@@ -434,7 +461,7 @@ function ContainerInventory() {
       {canRemove && readLocal && (
         <ConfirmDialog open={confirmRemove !== null} onClose={() => setConfirmRemove(null)}
           onConfirm={() => confirmRemove ? operate(confirmRemove, 'Removing') : undefined}
-          disabled={!confirmRemove || !!removeBlocked || pending.has(confirmRemove.name)}
+          disabled={!confirmRemove || !!removeBlocked || pending.has(confirmRemove.containerId ?? '')}
           title="Remove container?" confirmLabel="Remove" confirmColor="error"
           content={confirmRemove && (
             <Stack spacing={1} sx={{ overflowWrap: 'anywhere' }}>

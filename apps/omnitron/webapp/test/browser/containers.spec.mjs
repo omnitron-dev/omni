@@ -65,6 +65,52 @@ test('mobile container diagnosis keeps search, details, logs and removal usable 
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
+test('a lost Stop reply stays locked across navigation until a fresh container replaces the instance', async ({ context, page, url }) => {
+  let current = other;
+  const stops = [];
+  await stubInventory(context, {
+    'OmnitronInfra.listContainers': () => [current],
+    'OmnitronInfra.stopContainer': input => { stops.push(input); return { success: false }; },
+    'OmnitronInfra.removeContainer': { success: true },
+    'OmnitronInfra.getContainerLogs': { logs: 'Ready' },
+  }, 'online', { role: 'operator' });
+  await page.route('**/netron/invoke', route => {
+    const { service, method, input } = route.request().postDataJSON();
+    if (service !== 'OmnitronInfra' || method !== 'stopContainer' || stops.length) return route.fallback();
+    stops.push(input[0]);
+    return route.abort('connectionreset');
+  });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(url + '/containers');
+  const stop = page.getByRole('button', { name: 'Stop container backup' });
+  const warning = page.getByRole('status').filter({ hasText: /Stopping: acknowledgement unavailable/ });
+  await stop.click();
+  await expect(warning).toBeVisible();
+  await expect(stop).toBeDisabled();
+
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('link', { name: 'Overview', exact: true }).click();
+  await expect(stop).toHaveCount(0);
+  await page.goBack();
+  await expect(page).toHaveURL(url + '/containers');
+  await expect(warning).toBeVisible();
+  await expect(stop).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Remove container backup' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Logs for backup' })).toBeEnabled();
+  // Deliver a real click to the disabled control without waiting for it to enable.
+  await stop.click({ force: true });
+  expect(stops).toEqual([{ name: other.name, expectedContainerId: other.containerId }]);
+
+  current = { ...other, containerId: 'c'.repeat(64) };
+  await page.getByRole('button', { name: 'Refresh container inventory' }).click();
+  await expect(stop).toBeEnabled();
+  await expect(warning).toHaveCount(0);
+  await stop.click();
+  await expect(page.getByText(/Stopping backup was not confirmed/)).toBeVisible();
+  await expect(stop).toBeEnabled();
+  await expect(warning).toHaveCount(0);
+  expect(stops).toEqual([other, current].map(({ name, containerId }) => ({ name, expectedContainerId: containerId })));
+});
+
 test('a stale inventory freezes lifecycle actions and a reader without the logs grant never issues a log request', async ({ context, page, url }) => {
   let reading = [other];
   const operations = [];

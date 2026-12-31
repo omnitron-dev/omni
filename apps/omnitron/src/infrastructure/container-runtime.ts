@@ -637,8 +637,21 @@ const pgData = '/var/lib/postgresql/data';
 const pgWal = pgData + '/pg_wal';
 const journal = '/omnitron-journal';
 
-/** Doctor only. Resolve the local socket, target and paths here, never from CLI arguments. */
-export async function readContainerCapacity(c: ContainerState): Promise<ContainerVolumeReading[] | { skipped: string } | undefined> {
+const capacityTimeout = 2500;
+
+/** Pin one endpoint per inventory, including a failed lookup. Unrelated containers need no Docker context. */
+export function createContainerCapacityReader() {
+  let selected: Promise<string> | undefined;
+  const resolve = async () => (!process.env['DOCKER_CONTEXT'] && process.env['DOCKER_HOST']) ||
+    (await executeDocker(['context', 'inspect', '--format', '{{(index .Endpoints "docker").Host}}'],
+      { timeout: capacityTimeout })).stdout.trim();
+  const endpoint = () => selected ??= resolve();
+  return (container: ContainerState) => readContainerCapacity(container, endpoint);
+}
+
+async function readContainerCapacity(
+  c: ContainerState, endpoint: () => Promise<string>,
+): Promise<ContainerVolumeReading[] | { skipped: string } | undefined> {
   const pg = c.image === 'postgres:17-alpine' || c.image === 'imresamu/postgis:17-3.5-alpine';
   if (!pg && c.image !== MINIO_IMAGE && c.image !== 'quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z') {
     if (c.service === 'minio' || /^(?:omnitron-local\/minio|(?:quay\.io\/)?minio\/minio)[:@]/.test(c.image))
@@ -650,9 +663,8 @@ export async function readContainerCapacity(c: ContainerState): Promise<Containe
   const id = c.containerId;
   if (c.status !== 'running' || !id || !/^[a-f0-9]{64}$/.test(id) || !c.startedAt || !c.labels || !c.service)
     return { skipped: 'incomplete running container identity' };
-  const timeout = 2500;
-  const host = (!process.env['DOCKER_CONTEXT'] && process.env['DOCKER_HOST']) ||
-    (await executeDocker(['context', 'inspect', '--format', '{{(index .Endpoints "docker").Host}}'], { timeout })).stdout.trim();
+  const timeout = capacityTimeout;
+  const host = await endpoint();
   if (!/^unix:\/\/\/[^\s?#]+$/.test(host)) return { skipped: 'Docker endpoint is not a local Unix socket' };
 
   const raw = await inspectDockerContainer(id, true, id, timeout, false, host);

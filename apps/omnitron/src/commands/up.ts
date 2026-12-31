@@ -34,7 +34,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Saved daemon config (~/.omnitron/config.json)
 // =============================================================================
 
-import { readSavedDaemonConfig, writeSavedDaemonConfig, savedDaemonOverrides, initializeInstanceConfig } from '../config/saved.js';
+import { readSavedDaemonConfig, writeSavedDaemonConfig, savedDaemonOverrides, initializeInstanceConfig, withInstanceOperator } from '../config/saved.js';
 import type { SavedDaemonConfig } from '../config/saved.js';
 export { readSavedDaemonConfig, writeSavedDaemonConfig, savedDaemonOverrides, ensurePersistedJwtSecret } from '../config/saved.js';
 export type { SavedDaemonConfig } from '../config/saved.js';
@@ -215,9 +215,9 @@ export async function upCommand(options?: UpCommandOptions): Promise<'foreground
   }
 
   if (options?.webapp !== undefined) {
-    const { withConsoleOperator, saveConsoleBootPolicy } = await import('../webapp/console-container.js');
+    const { saveConsoleBootPolicy } = await import('../webapp/console-container.js');
     const enabled = options.webapp;
-    await withConsoleOperator(async () => saveConsoleBootPolicy(enabled));
+    await withInstanceOperator(async () => saveConsoleBootPolicy(enabled));
   }
 
   // 3. Foreground mode — blocks terminal

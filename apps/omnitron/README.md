@@ -61,12 +61,27 @@ in occupied space. Repeated views of shared space must not be added.
 
 ### Admit a bounded background write
 
-Configure the daemon's `OMNITRON_STORAGE_VM_ROOT` and
-`OMNITRON_STORAGE_BACKING_ROOT` as physical, absolute directories for the VM
-image and its backing disk on virtualized hosts. Both are required on macOS.
-Set `OMNITRON_STORAGE_SCRATCH_ROOT` for jobs using a temporary workspace.
-A missing mount, unresolved role or expired observation pauses admission.
-A replacement device requires verification of its configured path.
+Identify the directories that actually contain the VM image and its backing
+store. Use canonical absolute paths. For jobs with temporary files include
+the scratch directory. Preview the local policy on the host that owns the
+storage, then confirm the same arguments with the returned digest.
+
+```sh
+omnitron --json storage roots --vm "$imageDir" --backing "$backingDir" --scratch "$scratchDir" --check
+omnitron --json storage roots --vm "$imageDir" --backing "$backingDir" --scratch "$scratchDir" --review "$digest"
+```
+
+Virtualized hosts, including macOS, require both `--vm` and `--backing`.
+On native Linux replace those two options with `--native`. The operator
+verifies the storage layout. The command checks the directories and records
+their device and inode locally under the instance policy lock. The owner
+reads the policy on storage requests without a restart. A changed policy,
+missing mount, unresolved role or expired observation prevents a new grant.
+Review the paths again after moving storage or replacing a device.
+
+Before a local policy has been saved, the running daemon can take its initial
+directories from `OMNITRON_STORAGE_VM_ROOT`, `OMNITRON_STORAGE_BACKING_ROOT`
+and `OMNITRON_STORAGE_SCRATCH_ROOT` in its own environment.
 
 The trusted local scheduler can use `runStorageBatch` from
 `@omnitron-dev/omnitron/storage-batch` with its authorized `OmnitronInfra`

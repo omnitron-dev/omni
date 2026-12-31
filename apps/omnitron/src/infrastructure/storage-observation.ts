@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { lstat, realpath, statfs } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import type { ContainerState } from './types.js';
-import { readContainerCapacity, type ContainerVolumeReading } from './container-runtime.js';
+import { createContainerCapacityReader, type ContainerVolumeReading } from './container-runtime.js';
 import type { StorageHostVolume, StorageSnapshot, VolumeGroup } from '../shared/dto/storage.js';
 
 export function minioHeadroom(available: number, total: number) {
@@ -33,18 +33,22 @@ export function recordVolumes(
   }
 }
 
+export const storageRootRoles = ['vm', 'backing', 'scratch'] as const;
+export interface StorageRoot { path: string; dev: string; ino: string }
+export type StorageRoots = Partial<Record<StorageHostVolume['role'], StorageRoot>>;
+
 /** Operator-managed directories only. Never accept host paths from an RPC caller. */
-export async function hostVolume(role: StorageHostVolume['role'], path: string): Promise<StorageHostVolume> {
+export async function hostVolume(role: StorageHostVolume['role'], { path, dev, ino }: StorageRoot): Promise<StorageHostVolume> {
   if (!isAbsolute(path) || await realpath(path) !== path) throw Error('Invalid storage root');
-  const before = await lstat(path);
-  if (!before.isDirectory()) throw Error('Expected a storage directory');
+  const before = await lstat(path, { bigint: true });
+  if (!before.isDirectory() || String(before.dev) !== dev || String(before.ino) !== ino) throw Error('Storage root changed');
   if (process.platform === 'darwin' && path.startsWith('/Volumes/')) {
-    const root = await lstat(join('/Volumes', path.split('/')[2]!));
-    if (root.dev === (await lstat('/Volumes')).dev || root.dev !== before.dev) throw Error('Storage mount unavailable');
+    const root = await lstat(join('/Volumes', path.split('/')[2]!), { bigint: true });
+    if (root.dev === (await lstat('/Volumes', { bigint: true })).dev || root.dev !== before.dev) throw Error('Storage mount unavailable');
   }
   const observedAt = new Date().toISOString();
   const stats = await statfs(path, { bigint: true });
-  const after = await lstat(path);
+  const after = await lstat(path, { bigint: true });
   if (before.dev !== after.dev || before.ino !== after.ino || await realpath(path) !== path)
     throw Error('Storage root changed');
   const availableBytes = Number(stats.bavail * stats.bsize);
@@ -55,16 +59,16 @@ export async function hostVolume(role: StorageHostVolume['role'], path: string):
 }
 
 export const observationLifetime = 30_000;
-export type StorageRoots = Partial<Record<StorageHostVolume['role'], string | undefined>>;
 
 export async function observeStorage(
-  inventory: () => Promise<ContainerState[]>, owner: string, paths: StorageRoots, virtual: boolean,
+  inventory: () => Promise<ContainerState[]>, owner: string, roots: StorageRoots | undefined, virtual: boolean,
 ): Promise<StorageSnapshot> {
   const started = Date.now();
   const groups = new Map<string, VolumeGroup>();
   const gaps: string[] = [];
   const host: StorageHostVolume[] = [];
   const containers = await inventory();
+  const readContainerCapacity = createContainerCapacityReader();
   for (const c of containers) {
     try {
       const readings = await readContainerCapacity(c);
@@ -73,13 +77,16 @@ export async function observeStorage(
       else recordVolumes(groups, c, readings);
     } catch { gaps.push(c.name + ': could not verify local storage or read filesystem counters'); }
   }
-  for (const role of ['vm', 'backing', 'scratch'] as const) {
-    const path = paths[role];
-    if (!path && (role === 'scratch' || !virtual)) continue;
-    try {
-      if (!path) throw Error('Missing root');
-      host.push(await hostVolume(role, path));
-    } catch { gaps.push('Unverified storage mount: ' + role); }
+  if (!roots) gaps.push('Storage root policy unavailable or changed');
+  else {
+    for (const role of storageRootRoles) {
+      const root = roots[role];
+      if (!root && (role === 'scratch' || !virtual)) continue;
+      try {
+        if (!root) throw Error('Missing root');
+        host.push(await hostVolume(role, root));
+      } catch { gaps.push('Unverified storage mount: ' + role); }
+    }
   }
   if (Date.now() - started >= observationLifetime) gaps.push('Storage observation expired during collection');
   return {

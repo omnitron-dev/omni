@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
 import fs from 'node:fs/promises';
 import { OMNITRON_HOME } from '../config/defaults.js';
-import { readSavedDaemonConfig, writeSavedDaemonConfig, withInstancePolicy } from '../config/saved.js';
+import { readSavedDaemonConfig, writeSavedDaemonConfig } from '../config/saved.js';
 import { parseBuildStamp, readBuildStamp, type BuildStamp } from '../shared/build-stamp.js';
 import type { RuntimeUpdateReference } from '../shared/dto/runtime-update.js';
 import type { ContainerState } from '../infrastructure/types.js';
@@ -31,20 +31,7 @@ export function assertConsoleOwnership(state: ContainerState, home = OMNITRON_HO
   return state.containerId;
 }
 
-/** Covers the receipt, boot policy and native effect across daemon and independent local CLI processes. */
-export async function assertConsoleOperatorAllowed(home: string): Promise<void> {
-  const { readRuntimeUpdateReceipt } = await import('../daemon/runtime-update.js');
-  const { RUNTIME_UPDATE_TERMINAL_PHASES } = await import('../shared/dto/runtime-update.js');
-  const receipt = await readRuntimeUpdateReceipt(path.join(home, 'runtime/local-updates'));
-  if (receipt && (receipt.plan.instance !== home || !RUNTIME_UPDATE_TERMINAL_PHASES.some(phase => receipt.phase === phase)))
-    throw Error('Console lifecycle is held by local update ' + receipt.digest + ' (' + receipt.phase + ')');
-}
-
-export function withConsoleOperator<T>(action: () => Promise<T>): Promise<T> {
-  return withInstancePolicy(OMNITRON_HOME, async () => { await assertConsoleOperatorAllowed(OMNITRON_HOME); return action(); });
-}
-
-/** Call under the instance Console lock. Read the current policy immediately before writing it. */
+/** Call under the instance policy lock. Read the current policy immediately before writing it. */
 export function saveConsoleBootPolicy(enabled: boolean): boolean | null {
   const saved = readSavedDaemonConfig();
   if (!saved) return null;

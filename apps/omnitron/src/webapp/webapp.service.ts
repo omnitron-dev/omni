@@ -32,9 +32,9 @@ import {
   containerSpecHash,
 } from '../infrastructure/container-runtime.js';
 import { resolveOmnitronNginx } from '../infrastructure/service-resolver.js';
-import { consoleContainerName, assertConsoleOwnership, consoleEndpoint, assertConsoleBuild, inspectInstalledConsole, assertConsoleOperatorAllowed, withConsoleOperator, saveConsoleBootPolicy } from './console-container.js';
+import { consoleContainerName, assertConsoleOwnership, consoleEndpoint, assertConsoleBuild, inspectInstalledConsole, saveConsoleBootPolicy } from './console-container.js';
 import { consoleSpecification, ReviewedConsoleAllocation } from './console-allocation.js';
-import { readSavedDaemonConfig, withInstancePolicy } from '../config/saved.js';
+import { readSavedDaemonConfig, withInstancePolicy, assertInstanceOperatorAllowed, withInstanceOperator } from '../config/saved.js';
 import { readBuildStamp } from '../shared/build-stamp.js';
 import { readColdBatch, type ColdBatch } from '../project/cold-stack-start.js';
 import type { RuntimeUpdateReference } from '../shared/dto/runtime-update.js';
@@ -269,9 +269,9 @@ export class WebappService {
   }
 
   async start(options: { force?: boolean; temporary?: boolean } = {}) {
-    await assertConsoleOperatorAllowed(OMNITRON_HOME);
+    await assertInstanceOperatorAllowed(OMNITRON_HOME);
     const prepared = await this.prepare(null);
-    return withConsoleOperator(() => this.startLocked(Boolean(options.force), prepared, !options.temporary));
+    return withInstanceOperator(() => this.startLocked(Boolean(options.force), prepared, !options.temporary));
   }
 
   /** Cold startup owns the reviewed Console, including a distinct retained Console during restoration. */
@@ -389,7 +389,7 @@ export class WebappService {
       }
       return autoStart;
     };
-    return shutdown ? withInstancePolicy(OMNITRON_HOME, stop) : withConsoleOperator(stop);
+    return shutdown ? withInstancePolicy(OMNITRON_HOME, stop) : withInstanceOperator(stop);
   }
 
   async status(): Promise<{ running: boolean; port: number; healthy: boolean; url: string }> {

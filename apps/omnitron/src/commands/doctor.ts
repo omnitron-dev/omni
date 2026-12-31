@@ -45,6 +45,7 @@ import type { IDaemonConfig } from '../config/types.js';
 import type { VolumeGroup } from '../shared/dto/storage.js';
 import { compareVolumeReport } from './volume-changes.js';
 import { minioHeadroom, recordVolumes } from '../infrastructure/storage-observation.js';
+import { createContainerCapacityReader } from '../infrastructure/container-runtime.js';
 import type { ContainerState } from '../infrastructure/types.js';
 import { emitJson, isJsonMode } from './output.js';
 import { resolveOmnitronPgConfig } from '../database/connection.js';
@@ -1579,11 +1580,12 @@ export async function checkPublishedPorts(
   });
 }
 
-export async function checkVolumeCapacity(findings: Findings, container: ContainerState) {
+async function checkVolumeCapacity(
+  findings: Findings, container: ContainerState, readCapacity: ReturnType<typeof createContainerCapacityReader>,
+) {
   let samples;
   try {
-    const { readContainerCapacity } = await import('../infrastructure/container-runtime.js');
-    samples = await readContainerCapacity(container);
+    samples = await readCapacity(container);
   } catch {
     // Docker errors may include raw command output. Never echo it into a diagnostic report.
     findings.skip('infra.volume-capacity', `${container.name}: could not verify local storage or read filesystem counters`);
@@ -1635,8 +1637,9 @@ export async function checkInfrastructure(findings: Findings, client: Pick<Retur
     const containers = await infra.listContainers();
     if (!Array.isArray(containers)) return findings.skip('infra.*', 'the controller returned no container inventory');
 
+    const readCapacity = createContainerCapacityReader();
     for (const c of containers) {
-      await checkVolumeCapacity(findings, c);
+      await checkVolumeCapacity(findings, c, readCapacity);
       if (volumesOnly) continue;
       if (c.status === 'running') {
         if (c.health === 'unhealthy') {

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Findings, doctorCommand, checkInfrastructure, checkVolumeCapacity } from '../../src/commands/doctor.js';
+import { Findings, doctorCommand, checkInfrastructure } from '../../src/commands/doctor.js';
+import { observeStorage } from '../../src/infrastructure/storage-observation.js';
 import { MINIO_IMAGE, MINIO_RECIPE_SHA256 } from '../../src/infrastructure/presets/minio.js';
 import type { ContainerState } from '../../src/infrastructure/types.js';
 
@@ -45,10 +46,14 @@ function probe(native: unknown, identities: string, counters: string, after = na
     execute.mockResolvedValueOnce({ stdout });
 }
 
+function checkVolumes(findings: Findings, ...containers: ContainerState[]) {
+  return checkInfrastructure(findings, { service: vi.fn().mockResolvedValue({ listContainers: async () => containers }) }, true);
+}
+
 async function check(row: string, native: unknown = observation, target = container) {
   probe(native, firstDir, row);
   const findings = new Findings();
-  await checkVolumeCapacity(findings, target);
+  await checkVolumes(findings, target);
   return findings;
 }
 
@@ -72,6 +77,58 @@ describe('doctor MinIO write capacity on a local engine', () => {
     await checkInfrastructure(findings, { service: vi.fn().mockResolvedValue({ listContainers: async () => [container] }) });
     expect(findings.all().map(item => item.id)).toEqual(['infra.minio-capacity']);
     expect(execute).toHaveBeenCalledTimes(4);
+  });
+
+  it('pins one local endpoint per inventory and checks every generation before and after reading', async () => {
+    vi.stubEnv('DOCKER_CONTEXT', 'selected');
+    const targets = Array.from({ length: 8 }, (_, i) => ({
+      ...container, name: 'store-' + i, containerId: String(i + 1).repeat(64),
+    }));
+    const prepare = (endpoint: string) => {
+      execute.mockClear().mockResolvedValueOnce({ stdout: endpoint });
+      for (const c of targets) probe({ ...observation, Id: c.containerId, Name: '/' + c.name }, firstDir, firstFs);
+    };
+    const verify = (endpoint: string) => {
+      const commands = execute.mock.calls.map(([cmd]) => cmd.args);
+      expect(commands).toHaveLength(1 + 4 * targets.length);
+      expect(commands[0].slice(0, 2)).toEqual(['context', 'inspect']);
+      for (const [i, c] of targets.entries()) {
+        const group = commands.slice(1 + 4 * i, 5 + 4 * i);
+        expect(group.map(args => args.slice(0, 3))).toEqual(
+          ['container', 'exec', 'exec', 'container'].map(action => ['--host', endpoint, action])
+        );
+        for (const args of group) expect(args[args.indexOf('--') + 1]).toBe(c.containerId);
+      }
+    };
+    prepare(host);
+    const findings = new Findings();
+    await checkVolumes(findings, ...targets);
+    expect(findings.skipped()).toEqual([]);
+    verify(host);
+    for (const endpoint of ['unix:///run/second.sock', 'unix:///run/third.sock']) {
+      prepare(endpoint);
+      const snapshot = await observeStorage(async () => targets, 'test', {}, false);
+      expect(snapshot.gaps).toEqual([]);
+      expect(snapshot.volumes[0]?.uses).toHaveLength(targets.length);
+      verify(endpoint);
+    }
+  });
+
+  it('retains a failed context for the whole snapshot and resolves again on the next observation', async () => {
+    vi.stubEnv('DOCKER_CONTEXT', 'selected');
+    const inventory = async () => [container, { ...container, name: 'second', containerId: 'b'.repeat(64) }];
+    execute.mockRejectedValueOnce(Error('private diagnostic output'));
+    const failed = await observeStorage(inventory, 'test', {}, false);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(failed.volumes).toEqual([]);
+    expect(failed.gaps).toHaveLength(2);
+    expect(JSON.stringify(failed.gaps)).not.toContain('private diagnostic output');
+    execute.mockResolvedValueOnce({ stdout: host });
+    probe(observation, firstDir, firstFs);
+    const next = await observeStorage(async () => [container], 'test', {}, false);
+    expect(next.gaps).toEqual([]);
+    expect(next.volumes).toHaveLength(1);
+    expect(execute).toHaveBeenCalledTimes(6);
   });
 
   it('reports an exhausted shared filesystem even with healthy liveness, without a PUT or a mutable target', async () => {
@@ -140,20 +197,20 @@ describe('doctor MinIO write capacity on a local engine', () => {
   it('rejects both explicit and context-selected remote engines before any container operation', async () => {
     vi.stubEnv('DOCKER_HOST', 'tcp://remote.invalid:2376');
     const findings = new Findings();
-    await checkVolumeCapacity(findings, container);
+    await checkVolumes(findings, container);
     expect(execute).not.toHaveBeenCalled();
     vi.stubEnv('DOCKER_CONTEXT', 'remote');
     execute.mockResolvedValueOnce({ stdout: 'ssh://remote.invalid' });
-    await checkVolumeCapacity(findings, container);
+    await checkVolumes(findings, container);
     expect(execute).toHaveBeenCalledTimes(1);
     expect(findings.skipped()).toHaveLength(2);
   });
 
   it('skips unknown images and incomplete identities, including stopped containers and ignoring unrelated ones', async () => {
     const findings = new Findings();
-    for (const target of [{ ...container, image: 'custom:1' }, { ...container, containerId: id.slice(0, 12) },
-      { ...container, image: 'other:1', service: 'other' }, { ...container, status: 'exited' as const }])
-      await checkVolumeCapacity(findings, target);
+    vi.stubEnv('DOCKER_CONTEXT', 'never-needed');
+    await checkVolumes(findings, { ...container, image: 'custom:1' }, { ...container, containerId: id.slice(0, 12) },
+      { ...container, image: 'other:1', service: 'other' }, { ...container, status: 'exited' });
     expect(execute).not.toHaveBeenCalled();
     expect(findings.skipped()).toHaveLength(3);
   });
@@ -169,7 +226,7 @@ describe('doctor MinIO write capacity on a local engine', () => {
   it('records an unavailable utility without publishing raw Docker output', async () => {
     execute.mockResolvedValueOnce({ stdout: JSON.stringify([observation]) }).mockRejectedValueOnce(Error('private diagnostic output'));
     const findings = new Findings();
-    await checkVolumeCapacity(findings, container);
+    await checkVolumes(findings, container);
     expect(findings.skipped()[0]?.reason).toContain('filesystem counters');
     expect(JSON.stringify(findings.skipped())).not.toContain('private diagnostic output');
     expect(findings.worst).toBeNull();

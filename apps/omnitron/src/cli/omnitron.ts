@@ -1120,6 +1120,22 @@ program
     await monitCommand();
   });
 
+program.command('storage').description('Manage instance-local storage policy')
+  .command('roots')
+  .description('Review or save the local directories used for optional storage reservations')
+  .option('--vm <path>', 'Canonical directory on the VM image volume')
+  .option('--backing <path>', 'Canonical directory on the physical backing volume')
+  .option('--scratch <path>', 'Canonical directory on the temporary work volume')
+  .option('--native', 'Use native Linux storage without a VM')
+  .option('--check', 'Preview local filesystem identities without writing')
+  .option('--review <digest>', 'Save the exact preview with the same paths and instance policy')
+  .structuredAction(async options => {
+    const { storageRootsCommand } = await import('../config/storage-roots.js');
+    const { emitInfo, emitJson } = await import('../commands/output.js');
+    const result = await storageRootsCommand(options);
+    if (!emitJson(result)) emitInfo(JSON.stringify(result, null, 2));
+  });
+
 program
   .command('doctor')
   .description('Diagnose why the platform is unhealthy — findings, evidence, and what to do')

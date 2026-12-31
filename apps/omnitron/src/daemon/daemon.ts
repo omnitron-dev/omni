@@ -1468,19 +1468,19 @@ export class OmnitronDaemon {
       if (current?.phase !== 'active' || current.connection.status !== 'connected') throw Error('Storage owner unavailable');
       return [instance, current.owner.id, current.epoch].join('/');
     };
-    const roots = {
-      vm: process.env['OMNITRON_STORAGE_VM_ROOT'],
-      backing: process.env['OMNITRON_STORAGE_BACKING_ROOT'],
-      scratch: process.env['OMNITRON_STORAGE_SCRATCH_ROOT'],
-    };
+    const { storageRootReader } = await import('../config/storage-roots.js');
+    const readRoots = storageRootReader();
+    const authority = (policy: ReturnType<typeof readRoots>, scope?: { project: string; stack: string }) =>
+      storageOwner(scope) + '/' + (policy?.digest ?? 'unavailable');
     infraRpcService.setStorageAdmission(new StorageAdmission(stateStore, async () => {
-      const owner = storageOwner();
+      const policy = readRoots();
+      const owner = authority(policy);
       const snapshot = await observeStorage(() => infraRpcService.listContainers(), owner,
-        roots, process.platform === 'darwin' || !!roots.vm || !!roots.backing);
+        policy?.roots, policy?.mode === 'virtual');
       if (this.execution) await this.execution.controlledOwnerSnapshot();
-      if (storageOwner() !== owner) throw Error('Storage authority changed while measuring');
+      if (authority(readRoots()) !== owner) throw Error('Storage authority changed while measuring');
       return snapshot;
-    }, storageOwner));
+    }, scope => scope ? authority(readRoots(), scope) : storageOwner()));
     await this.app.netron.peer.exposeService(infraRpcService);
     await this.app.netron.peer.exposeService(projectRpcService);
 

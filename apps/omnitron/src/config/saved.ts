@@ -42,6 +42,8 @@ export interface SavedDaemonConfig {
   /** Exact-name HTTP readiness for immutable application releases. */
   applicationReadiness?: IDaemonConfig['applicationReadiness'];
   backups?: IDaemonConfig['backups'];
+  /** Instance-local filesystem identities. Never merge these paths into RPC-visible daemon settings. */
+  storageRoots?: import('./storage-roots.js').StorageRootPolicy;
 
   /**
    * Transport bind address and the address slaves dial to reach a master.
@@ -65,11 +67,27 @@ const nativePolicySupported = process.platform === 'darwin' || process.platform 
 
 /** Serialize instance policy writers, Console effects, and publication of a local-update hold. */
 export async function withInstancePolicy<T>(home: string, action: () => Promise<T>): Promise<T> {
-  if (!nativePolicySupported) throw Error('Local Console lifecycle requires the native macOS or Linux instance lock');
+  if (!nativePolicySupported) throw Error('Instance policy changes require the native macOS or Linux instance lock');
   const directory = path.join(home, 'runtime/policy');
   await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
   const { withKernelFileLock } = await import('@xec-sh/ops/utils/file-lock');
   return withKernelFileLock(path.join(directory, 'instance.lock'), action, 120);
+}
+
+/** Independent operators must respect the update hold in the same instance as the running daemon. */
+export async function assertInstanceOperatorAllowed(home: string): Promise<void> {
+  const { readRuntimeUpdateReceipt } = await import('../daemon/runtime-update.js');
+  const { RUNTIME_UPDATE_TERMINAL_PHASES } = await import('../shared/dto/runtime-update.js');
+  const receipt = await readRuntimeUpdateReceipt(path.join(home, 'runtime/local-updates'));
+  if (receipt && (receipt.plan.instance !== home || !RUNTIME_UPDATE_TERMINAL_PHASES.some(phase => receipt.phase === phase)))
+    throw Error('Instance policy is held by local update ' + receipt.digest + ' (' + receipt.phase + ')');
+}
+
+export function withInstanceOperator<T>(action: () => Promise<T>): Promise<T> {
+  return withInstancePolicy(OMNITRON_HOME, async () => {
+    await assertInstanceOperatorAllowed(OMNITRON_HOME);
+    return action();
+  });
 }
 
 /** Initial configuration is also used outside the supported native Console and local-update hosts. */

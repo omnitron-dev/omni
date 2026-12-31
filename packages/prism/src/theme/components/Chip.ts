@@ -11,7 +11,7 @@
 import type { Components, Theme, ChipProps, ComponentsVariants } from '@mui/material';
 import type { ComponentsConfig } from '../../types/theme.js';
 
-import { chipClasses } from '@mui/material/Chip';
+import { chipClasses, getChipUtilityClass } from '@mui/material/Chip';
 
 import { getDensityMultiplier } from './theme-utils.js';
 import { semanticSurfaceStyles } from '../semantic-surface.js';
@@ -47,6 +47,30 @@ type PaletteColorKey = 'primary' | 'secondary' | 'info' | 'success' | 'warning' 
 const chipColors: PaletteColorKey[] = ['primary', 'secondary', 'info', 'success', 'warning', 'error'];
 
 type ChipVariants = ComponentsVariants<Theme>['MuiChip'];
+
+const chipHeight = { xSmall: 20, small: 24, medium: 32 };
+
+/** Let only the label wrap. Keep the native Chip controls and focus target. */
+export function multilineChipSx(theme: Theme) {
+  const density = theme.prism?.densityMultiplier ?? 1;
+  return {
+    minWidth: 0,
+    maxWidth: '100%',
+    height: 'auto',
+    minHeight: chipHeight.medium * density,
+    [`&.${chipClasses.sizeSmall}`]: { minHeight: chipHeight.small * density },
+    [`&.${getChipUtilityClass('sizeXSmall')}`]: { minHeight: chipHeight.xSmall },
+    [`& > .${chipClasses.label}`]: {
+      minWidth: 0,
+      whiteSpace: 'normal',
+      overflowWrap: 'anywhere',
+      overflow: 'visible',
+      textOverflow: 'clip',
+      py: 0.25,
+    },
+    [`& > .${chipClasses.icon}, & > .${chipClasses.avatar}, & > .${chipClasses.deleteIcon}`]: { flexShrink: 0 },
+  } as const;
+}
 
 // =============================================================================
 // SOFT VARIANT
@@ -157,7 +181,7 @@ const xSmallVariant = [
   {
     props: { size: 'xSmall' as const },
     style: {
-      height: 20,
+      height: chipHeight.xSmall,
       fontSize: '0.6875rem',
       padding: '0 6px',
     },
@@ -187,10 +211,10 @@ export function createChipOverrides(config: ComponentsConfig): Components<Theme>
         ],
       },
       sizeSmall: {
-        height: 24 * densityMultiplier,
+        height: chipHeight.small * densityMultiplier,
       },
       sizeMedium: {
-        height: 32 * densityMultiplier,
+        height: chipHeight.medium * densityMultiplier,
       },
       label: {
         fontWeight: 500,

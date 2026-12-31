@@ -92,6 +92,7 @@ export {
   Typography,
 } from '@mui/material';
 export { default as Tabs } from '@mui/material/Tabs';
+export { multilineChipSx } from '../theme/components/Chip.js';
 export type {
   AutocompleteProps,
   ButtonProps,

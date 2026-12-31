@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { Autocomplete, Box, Button, Chip, LinearProgress, Stack, TextField, Typography } from '@mui/material';
+import { multilineChipSx } from '../../theme/components/Chip.js';
 import type { ResearchReviewStage, ResearchWorkflow } from './workflow.js';
 
 import { approvals, threshold, slotsOf } from './review-route.js';
@@ -195,7 +196,7 @@ export function ReviewStages({
                 color={
                   done ? 'success' : current ? 'primary' : stage.status === 'changesRequested' ? 'warning' : 'default'
                 }
-                sx={{ maxWidth: '100%', height: 'auto', '& .MuiChip-label': { whiteSpace: 'normal', py: 0.25 } }}
+                sx={multilineChipSx}
               />
             </Stack>
             {stage.reviewers && (

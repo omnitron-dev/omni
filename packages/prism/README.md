@@ -83,6 +83,19 @@ Public component subpaths provide lazy-loading boundaries. Import the documented
 
 ## Shared application controls
 
+For long names or identifiers, opt into wrapping on individual chips. The
+label can break inside an unspaced word, and the chip grows to fit its text
+while keeping the icon and delete control at their normal size.
+
+```tsx
+import { Chip, multilineChipSx } from '@omnitron-dev/prism/ui';
+
+<Chip size="small" label={name} onDelete={remove} sx={multilineChipSx} />
+```
+
+Keep the surrounding flex or grid item shrinkable with `minWidth: 0`.
+Leave off the helper for single-line chips with an ellipsis.
+
 In `DashboardLayout`, set `collapsible: true` on a navigation section with
 a `subheader` to fold inactive groups. The sidebar and mobile drawer share
 the expanded groups. A current section, a single link, and all icons in

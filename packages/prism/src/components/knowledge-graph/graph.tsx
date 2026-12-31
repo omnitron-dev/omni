@@ -19,6 +19,7 @@ import {
 } from '@xyflow/react';
 import Box from '@mui/material/Box';
 import Chip from '@mui/material/Chip';
+import { multilineChipSx } from '../../theme/components/Chip.js';
 import { useOverlayFocusReturn } from '../../core/hooks/use-overlay-focus-return.js';
 import { PanelLayout } from '../../layouts/panel-layout.js';
 import Dialog from '@mui/material/Dialog';
@@ -134,7 +135,7 @@ function Badges({ badges }: { badges?: readonly KnowledgeBadge[] }) {
           size="small"
           variant="outlined"
           color={badge.tone ?? 'default'}
-          sx={{ height: 'auto', minHeight: 24, '& .MuiChip-label': { whiteSpace: 'normal', py: 0.25 } }}
+          sx={multilineChipSx}
         />
       ))}
     </Box>

@@ -15,6 +15,7 @@ import Typography from '@mui/material/Typography';
 import { PrismProvider } from '@omnitron-dev/prism/core';
 import { mobileDialogSheetSx } from '@omnitron-dev/prism/components/confirm-dialog';
 import { Tabs } from '@omnitron-dev/prism/components/tabs';
+import { Chip, multilineChipSx, SvgIcon } from '@omnitron-dev/prism/ui';
 import { OmnitronBrand, OmnitronMark, OmnitronSplash, omnitronTheme } from '@omnitron-dev/prism/identity';
 import SignInPage from '../../src/pages/auth/sign-in';
 import '@fontsource/inter/400.css';
@@ -35,6 +36,19 @@ function Sections() {
     <section id="list" aria-label="List" hidden={selection !== 'list'}>Items</section>
     <section id="edit" aria-label="Editor" hidden={selection !== 'edit'}><input aria-label="Draft" /></section>
   </Box>;
+}
+
+function Chips() {
+  const [removed, setRemoved] = useState(false);
+  const name = 'ProductionEuropeNorthCustomerNotificationDeliveryService';
+  return <Stack spacing={2} sx={{ p: 2, alignItems: 'flex-start' }}>
+    {removed ? <Button onClick={() => setRemoved(false)}>Restore</Button> : (
+      <Chip size="small" variant="outlined" label={name} sx={multilineChipSx}
+        icon={<SvgIcon><circle cx="12" cy="12" r="8" /></SvgIcon>}
+        aria-keyshortcuts="Delete Backspace" onDelete={() => setRemoved(true)} />
+    )}
+    <Chip data-testid="single-line" size="small" label={name} />
+  </Stack>;
 }
 
 function FormDialog() {
@@ -60,7 +74,7 @@ function FormDialog() {
 createRoot(document.getElementById('root')!).render(
   <PrismProvider mode={mode} themeOverrides={omnitronTheme} defaultSettings={{ preset: 'minimal' }}>
     <MemoryRouter>
-      {params.has('sections') ? <Sections /> : params.has('sheet') ? <FormDialog /> : <Box sx={{ p: { xs: 2, sm: 4 }, maxWidth: 1200, mx: 'auto' }}>
+      {params.has('sections') ? <Sections /> : params.has('chips') ? <Chips /> : params.has('sheet') ? <FormDialog /> : <Box sx={{ p: { xs: 2, sm: 4 }, maxWidth: 1200, mx: 'auto' }}>
         <OmnitronBrand size={36} />
         <Typography variant="h3" sx={{ mt: 4, mb: 1 }}>Operational clarity.</Typography>
         <Typography color="text.secondary" sx={{ mb: 4 }}>One visual language for infrastructure and its documentation.</Typography>

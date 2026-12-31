@@ -29,6 +29,51 @@ test('external panels keep focus and long labels wrap when only the container sh
   await expect(tab).toBeFocused();
 });
 
+for (const mode of ['light', 'dark']) {
+  test('multiline chip fits 320px at 200% text and remains deletable in ' + mode, async ({ page, url }) => {
+    await page.setViewportSize({ width: 320, height: 740 });
+    await page.goto(url + '/identity.html?chips&mode=' + mode);
+    const chip = page.getByRole('button', { name: /^ProductionEuropeNorth/ });
+    const label = chip.locator('.MuiChip-label');
+    const normal = await label.evaluate(el => parseFloat(getComputedStyle(el).fontSize));
+    await page.keyboard.press('Tab');
+    await expect(chip).toBeFocused();
+    await page.evaluate(async () => {
+      document.documentElement.style.fontSize = '200%';
+      await document.fonts.ready;
+    });
+    await expect(chip).toBeFocused();
+    await expect(chip).toHaveCSS('outline-style', 'solid');
+    await expect(chip).toBeInViewport({ ratio: 1 });
+    expect(await label.evaluate(el => parseFloat(getComputedStyle(el).fontSize))).toBeCloseTo(2 * normal);
+    const fits = await chip.evaluate(el => {
+      const box = el.getBoundingClientRect();
+      const icon = el.querySelector('.MuiChip-icon').getBoundingClientRect();
+      const remove = el.querySelector('.MuiChip-deleteIcon').getBoundingClientRect();
+      const text = document.createRange();
+      text.selectNodeContents(el.querySelector('.MuiChip-label'));
+      const lines = Array.from(text.getClientRects());
+      const inside = rect => rect.left >= box.left - 1 && rect.right <= box.right + 1 &&
+        rect.top >= box.top - 1 && rect.bottom <= box.bottom + 1;
+      return {
+        viewport: document.documentElement.scrollWidth === 320 && el.scrollWidth <= el.clientWidth + 1,
+        controls: [icon, remove].every(rect => inside(rect) && rect.width >= 16 && rect.height >= 16),
+        label: lines.length > 1 && lines.every(line => inside(line) && line.left >= icon.right - 1 && line.right <= remove.left + 1),
+      };
+    });
+    expect(fits).toEqual({ viewport: true, controls: true, label: true });
+    const single = page.getByTestId('single-line').locator('.MuiChip-label');
+    await expect(single).toHaveCSS('white-space', 'nowrap');
+    await expect(single).toHaveCSS('text-overflow', 'ellipsis');
+    expect(await single.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
+    await page.keyboard.press('Delete');
+    await expect(chip).toHaveCount(0);
+    await page.getByRole('button', { name: 'Restore' }).click();
+    await chip.locator('.MuiChip-deleteIcon').click();
+    await expect(chip).toHaveCount(0);
+  });
+}
+
 test('a mobile sheet keeps eight fields reachable and both decisions visible at 320 × 450', async ({ page, url }) => {
   await page.setViewportSize({ width: 320, height: 450 });
   await page.goto(url + '/identity.html?sheet');

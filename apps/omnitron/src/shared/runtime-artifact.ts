@@ -13,10 +13,10 @@ export interface RuntimeArtifact {
   packages: number;
 }
 
-type Metadata = readonly bigint[];
+type Metadata = readonly [size: bigint, ...identity: bigint[]];
 type RuntimeSnapshot = Map<string, Metadata>;
-const metadata = (stat: BigIntStats): Metadata => [stat.dev, stat.ino, stat.mode, stat.uid, stat.gid,
-  stat.nlink, stat.size, stat.mtimeNs, stat.ctimeNs];
+const metadata = (stat: BigIntStats): Metadata => [stat.size, stat.dev, stat.ino, stat.mode, stat.uid, stat.gid,
+  stat.nlink, stat.mtimeNs, stat.ctimeNs];
 const same = (before: Metadata, after: Metadata): boolean => before.every((value, index) => value === after[index]);
 const AUDIT_CONCURRENCY = 16;
 const SMALL_FILE_BYTES = 256n * 1024n;
@@ -206,7 +206,7 @@ export async function sealRuntimeArtifact(root: string, packages: number): Promi
 
 /** A process-local proof can be reused only while the complete filesystem snapshot stays unchanged. */
 export async function inspectRuntimeArtifact(root: string, expectedHash?: string, unchangedSince?: number): Promise<{
-  manifest: RuntimeArtifact; assertUnchanged: () => Promise<void>;
+  manifest: RuntimeArtifact; copyBytes: (blockSize: bigint) => bigint; assertUnchanged: () => Promise<void>;
 }> {
   root = await fs.realpath(root);
   const manifestBefore = metadata(await fs.lstat(path.join(root, 'RUNTIME.json'), { bigint: true }));
@@ -220,7 +220,16 @@ export async function inspectRuntimeArtifact(root: string, expectedHash?: string
   // Detect changes to an earlier entry while later files were being hashed.
   await inspectTree(root, unchangedSince, inspected.entries);
   let valid = true;
-  return { manifest: Object.freeze(manifest), async assertUnchanged() {
+  // Count the actual entries already inspected, including directories, links
+  // and the manifest. A clone may fall back to a full copy on another volume.
+  const copyBytes = (blockSize: bigint) => {
+    if (blockSize <= 0n) throw Error('Invalid runtime destination block size');
+    let blocks = 0n;
+    for (const [size] of inspected.entries.values())
+      blocks += size > 0n ? (size + blockSize - 1n) / blockSize : 1n;
+    return blocks * blockSize;
+  };
+  return { manifest: Object.freeze(manifest), copyBytes, async assertUnchanged() {
     if (!valid) throw new Error('Runtime verification was invalidated by a filesystem change');
     try {
       if (await fs.realpath(root) !== root) throw new Error('Runtime directory changed after verification');

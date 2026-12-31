@@ -279,7 +279,14 @@ describe.skipIf(!available.ok)('PostgreSQL payload and replication receipt', () 
     const before = await count('metrics_samples');
     await own.db.transaction().execute(async transaction => {
       await sql`LOCK TABLE metrics_samples IN ROW SHARE MODE`.execute(transaction);
-      const { table, waits, vacuum } = await readMetricsWaits(own.db);
+      const { table, waits, vacuum, databaseBytes, relations } = await readMetricsWaits(own.db);
+      expect(Number(databaseBytes)).toBeGreaterThan(0);
+      expect(relations?.map(row => row.name)).toEqual(['metrics_samples', 'logs', 'sync_ingested']);
+      for (const row of relations!) {
+        expect(row.dataBytes).toMatch(/^\d+$/);
+        expect(row.indexBytes).toMatch(/^\d+$/);
+        expect(row.totalBytes).toBe(String(BigInt(row.dataBytes!) + BigInt(row.indexBytes!)));
+      }
       expect(Array.isArray(vacuum)).toBe(true);
       for (const worker of vacuum) expect(Object.keys(worker).sort()).toEqual(
         ['indexPasses', 'phase', 'scanned', 'total', 'vacuumed', 'waitEvent', 'waitType']);

@@ -1117,9 +1117,10 @@ program
 program
   .command('doctor')
   .description('Diagnose why the platform is unhealthy — findings, evidence, and what to do')
-  .structuredAction(async () => {
+  .option('--volumes-only', 'Read only local PostgreSQL and MinIO filesystem capacity')
+  .structuredAction(async (opts) => {
     const { doctorCommand } = await import('../commands/doctor.js');
-    await doctorCommand();
+    await doctorCommand(opts);
   });
 
 program
@@ -1133,7 +1134,7 @@ program
 program
   .command('metrics [app]')
   .description('Show CPU/memory/latency metrics')
-  .option('--local-postgres-waits', 'Inspect aggregate waits and table counters using the local control-plane PostgreSQL profile')
+  .option('--local-postgres-waits', 'Inspect aggregate waits, counters and storage sizes using the local control-plane PostgreSQL profile')
   .structuredAction(async (app, opts) => {
     const { metricsCommand } = await import('../commands/metrics.js');
     await metricsCommand(app, opts);

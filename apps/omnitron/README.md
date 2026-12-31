@@ -25,6 +25,32 @@ omnitron status
 
 The applications table lists each reported child directly under its application with its own status and PID. An application with several workers can have a dash in its PID column while its children are online. A pool row shows one representative PID and the observed pool size. When the size differs from the declaration, `×2/3` means two of three declared workers are running.
 
+`omnitron doctor` checks write capacity on the local MinIO container's
+single writable `/data` mount. A healthy MinIO can still reject uploads with
+`507 XMinioStorageFull`. The `infra.minio-capacity` finding reports an error
+at or below the 1% free-space floor and warns when a known 1 GiB part or an
+unknown-size write would cross or reach that floor. MinIO budgets twice the
+known PUT or part size and 1 GiB for an unknown size. The reported limit
+reflects shared filesystem capacity. Other writers can consume it immediately.
+
+`omnitron --json doctor --volumes-only` reads managed local MinIO and
+PostgreSQL filesystems on demand through Xec, without a test upload, SQL,
+log reads or changes to health checks and restart policy. For PostgreSQL
+17 Alpine and PostGIS 17-3.5 Alpine it checks the postmaster's working
+directory against the data mount and follows `pg_wal` to its filesystem.
+Unknown images, layouts, generations, remote endpoints and unavailable
+`stat` readings appear in `data.skipped` and set `data.complete` to false.
+
+`data.volumeCapacity[]` groups observations by local socket fingerprint,
+device and filesystem ID. Each group reports the earliest `observedAt` and
+the lowest observed `availableBytes` and `totalBytes` excluding reserved
+blocks. Its `uses[]` retain individual readings, project, stack, service,
+container ID, start time and role (`minio-data`, `postgres-data` or
+`postgres-wal`). Count shared space once. Before a large write, check for
+fresh readings for every expected role and generation, even if `data.ok`
+is true. A sample reserves no space. For VMs, also check the host disk
+holding the VM image.
+
 The CLI and daemon require Node.js 22.14+ on 22.x or 23.6+, including the Node-API support needed by SQLite. Configure an ecosystem before starting applications. `omnitron up` starts the daemon and may start configured stacks.
 
 In **Console → Projects → Create project**, choose automation, persistence and
@@ -2010,6 +2036,20 @@ An archive stream or preparation error reports `BACKUP_ARCHIVE_IO_FAILED`. A pub
 A full pass reports a failed storage entry for a bucket with enabled or suspended versioning. Restoration checks the destination before issuing a write. To preserve historical object URLs and downloads tied to an ETag, capture the stopped MinIO volume and the corresponding application database at a common write boundary. Exercise the application's existing download links and a subsequent upload on the restored copy.
 
 ## Logs and operations
+
+### Inspect PostgreSQL storage
+
+Run `omnitron --json metrics --local-postgres-waits` with the controller's
+PostgreSQL profile. This read-only command reports the whole database size
+in `data.postgres.databaseBytes` and a breakdown for `metrics_samples`, `logs`
+and `sync_ingested` in `data.postgres.relations`. Each total includes data
+(including TOAST and table maps) and indexes. Byte counts are decimal strings.
+Unavailable sizes appear as `null` in JSON or `n/r` in the table.
+
+Compare successive readings with the insert, delete and vacuum counters.
+Space available for reuse inside a table still counts toward its size.
+The PostgreSQL volume can also hold WAL and other databases. The command
+reads catalog and file sizes without scanning application records.
 
 ### Reset stored metrics or logs
 

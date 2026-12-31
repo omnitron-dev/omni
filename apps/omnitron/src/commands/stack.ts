@@ -19,6 +19,9 @@ import { shellEscape } from '../shared/shell-escape.js';
 import { syncFinding, syncWords, syncSeverity } from '../shared/sync-reading.js';
 import { readDeploymentProgress, readStackStart } from '../shared/release-reading.js';
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
+import { OMNITRON_HOME } from '../config/defaults.js';
 import { readFile } from 'node:fs/promises';
 import type { BackendControlService } from '../daemon/backend-control.js';
 import type { BackendRpcService } from '../daemon/backend.rpc-service.js';
@@ -962,7 +965,12 @@ export async function stackStopCommand(projectName: string, stackName: string, o
         if (!transferred) await service.backupWindowRelease({ id });
       }
     };
-    const result = control ? await stopForRuntime(control.service) : await svc.stopStack({ ...scope, ...(review !== undefined && review !== null && { review }) });
+    // The foreground handoff can pin an installed target before a durable
+    // update plan exists. Normal updates must still be able to take it over.
+    const handoff = control?.service;
+    const result = handoff
+      ? await withKernelFileLock(join(OMNITRON_HOME, 'runtime', 'backup-window.lock'), () => stopForRuntime(handoff), 0)
+      : await svc.stopStack({ ...scope, ...(review !== undefined && review !== null && { review }) });
     if (result.status !== 'stopped' || result.stopOperation?.phase !== 'stopped') throw new Error('Daemon did not confirm the complete stack stop');
     if (options.keepInfrastructure && result.stopOperation.keepInfrastructure !== true)
       throw new Error('Daemon did not confirm infrastructure preservation. Inspect the stop operation before retrying.');

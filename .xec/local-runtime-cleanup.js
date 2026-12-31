@@ -1,12 +1,13 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { releaseCommand } from '@xec-sh/ops/release';
 import { readPrivateRecord, writePrivateRecord } from '../apps/omnitron/src/daemon/execution-journal.ts';
-import { checkCacheVolume, localBuildSpace, requireBuildSpace } from './local-runtime-space.js';
+import { checkCacheVolume, localBuildSpace, requireBuildSpace, withBuildVolumes } from './local-runtime-space.js';
 import { reclaimTurboSpace } from './local-runtime-turbo.js';
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -50,6 +51,12 @@ async function readJob(queue, id) {
   const receipt = await stat(file);
   if (receipt && receipt.nlink !== 1n) throw Error('Invalid linked workspace receipt: ' + id);
   const job = await readPrivateRecord(file);
+  const retired = job?.retirement;
+  if (retired !== undefined && (!retired || typeof retired.artifact !== 'string' || !/^[a-f0-9]{64}$/.test(retired.artifact) ||
+      ![retired.device, retired.inode].every(n => typeof n === 'string' && /^\d+$/.test(n))))
+    throw Error('Invalid installation retirement receipt: ' + id);
+  if (job?.removalVerified !== undefined && (!retired || job.removalVerified !== true || !job.attempts ||
+      !['removing', 'failed', 'cleaned'].includes(job.state))) throw Error('Invalid removal confirmation: ' + id);
   if (job && (job.protocol !== 1 || job.id !== id || !/^[a-f0-9]{40}$/.test(job.revision) ||
       !/^\d+$/.test(job.device) || !/^\d+$/.test(job.inode) || !states.includes(job.state) ||
       !Number.isSafeInteger(job.attempts) || job.attempts < 0)) throw Error('Invalid runtime workspace receipt: ' + id);
@@ -83,14 +90,15 @@ async function ensureCheckoutSpace(base, run, signal, progress) {
 export async function buildInWorkspace(base, revision, onJob, build, progress, { run, signal = new AbortController().signal } = {}) {
   let entered = false;
   try {
-    return await withKernelFileLock(path.join(base, '.runtime-build.lock'), async () => {
+    return await withBuildVolumes(base, verify => withKernelFileLock(path.join(base, '.runtime-build.lock'), async () => {
       entered = true;
       signal.throwIfAborted();
       await reclaimTurboSpace(base, revision, signal, progress);
       await ensureCheckoutSpace(base, run, signal, progress);
       signal.throwIfAborted();
-      return produce(base, revision, onJob, build, progress);
-    }, 0);
+      await verify();
+      return produce(base, revision, onJob, build, progress, verify);
+    }, 0));
   } catch (error) {
     if (!entered && busyLock(error)) throw Error('Another local runtime is building in ' + base +
       '. Inspect xec update local-cleanup --status and retry after the build finishes.');
@@ -99,27 +107,32 @@ export async function buildInWorkspace(base, revision, onJob, build, progress, {
 }
 
 /** Only the producer holds this job's kernel lock while the checkout can still be written. */
-async function produce(base, revision, onJob, build, progress) {
+async function produce(base, revision, onJob, build, progress, verify, retirement) {
   const queue = registry(base);
   await fs.mkdir(queue, { recursive: true, mode: 0o700 });
   await privateDirectory(queue);
   const id = randomUUID(), directory = path.join(queue, id);
   await fs.mkdir(directory, { mode: 0o700 });
   return withKernelFileLock(path.join(directory, 'job.lock'), async () => {
+    await verify?.();
     const tree = path.join(directory, 'tree');
     await fs.mkdir(tree, { mode: 0o700 });
     const info = await privateDirectory(tree);
     const file = path.join(directory, 'job.json');
     const job = { protocol: 1, id, revision, device: String(info.dev), inode: String(info.ino), state: 'building', attempts: 0 };
+    if (retirement) job.retirement = retirement;
     await writePrivateRecord(file, job);
     await syncDirectory(queue);
     await syncDirectory(base);
-    onJob(id);
-    try { return await build(tree); }
+    if (retirement) onJob(id, job);
+    else onJob(id);
+    try { return await build(tree, verify); }
     finally {
       // With the producer gone, a still-building receipt can also be reclaimed by acquiring this same lock.
-      try { await writePrivateRecord(file, { ...job, state: 'queued' }); }
-      catch (error) { progress('Workspace ' + id + ' retained its building receipt: ' + error.message); }
+      try {
+        await verify?.();
+        await writePrivateRecord(file, { ...job, state: 'queued' });
+      } catch (error) { progress('Workspace ' + id + ' retained its building receipt: ' + error.message); }
     }
   });
 }
@@ -140,7 +153,7 @@ export async function queueRuntimeCopy(base, revision, directory, checked, onJob
 }
 
 /** Recursive removal is confined to the recorded inode beneath the private job directory. Its receipt survives partial removal. */
-export async function cleanWorkspace(base, id, run = releaseCommand, wait = 0, signal) {
+export async function cleanWorkspace(base, id, run = releaseCommand, wait = 0, signal, reviewed) {
   const queue = registry(base);
   await privateDirectory(queue);
   await readJob(queue, id);
@@ -150,6 +163,11 @@ export async function cleanWorkspace(base, id, run = releaseCommand, wait = 0, s
     return await withKernelFileLock(path.join(directory, 'job.lock'), async () => {
       entered = true;
       const job = await readJob(queue, id);
+      if (job?.retirement || reviewed) {
+        if (!job?.retirement || !reviewed || !!job.removalVerified !== !!reviewed.job.removalVerified ||
+            ['id', 'revision', 'device', 'inode', 'retirement'].some(key => !isDeepStrictEqual(job[key], reviewed.job[key])))
+          throw Error('Installed runtime cleanup requires its exact reviewed job');
+      }
       if (!job || job.state === 'cleaned') return job;
       const next = { ...job, state: 'removing', attempts: job.attempts + 1 };
       delete next.error;
@@ -161,9 +179,17 @@ export async function cleanWorkspace(base, id, run = releaseCommand, wait = 0, s
               info.dev !== (await privateDirectory(directory)).dev || (info.mode & 0o077n) !== 0n ||
               (process.getuid && info.uid !== BigInt(process.getuid())) || await fs.realpath(tree) !== tree)
             throw Error('The build workspace was replaced: ' + id);
+          let target = tree;
+          if (job.retirement) {
+            const present = await reviewed.verify(tree, job);
+            signal?.throwIfAborted();
+            next.removalVerified = true;
+            target = present ? path.join(tree, job.retirement.artifact) : null;
+          }
           await writePrivateRecord(file, next);
           const boundary = process.platform === 'darwin' ? '-x' : '--one-file-system';
-          await run(directory, '/bin/rm', ['-rf', boundary, '--', tree], { timeoutMs: workspaceOperationMs, ...(signal && { signal }) });
+          if (target) await run(directory, '/bin/rm', ['-rf', boundary, '--', target], { timeoutMs: workspaceOperationMs, ...(signal && { signal }) });
+          if (job.retirement) await fs.rmdir(tree); // Never recursively remove an unexpected sibling.
           if (await stat(tree)) throw Error('Build workspace removal is unconfirmed: ' + id);
         }
         next.state = 'cleaned';
@@ -197,6 +223,8 @@ export async function localCleanup(base, { status = false, run = releaseCommand,
   const queue = registry(base);
   let jobs = await inspectJobs(queue);
   if (status) return { cache: base, jobs, space: await stat(base) ? await localBuildSpace(base) : null };
+  if (jobs.some(job => job.retirement && job.state !== 'cleaned'))
+    throw Error('Installed runtime cleanup requires a retirement review');
   if (!jobs.some(job => job.state !== 'cleaned' && job.state !== 'invalid')) return { cache: base, jobs };
   let entered = false;
   try {
@@ -243,3 +271,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   const result = await localCleanup(base, { waitForWorker: newJob ? workspaceLockSeconds : 0 });
   if (result.jobs.some(job => ['failed', 'invalid'].includes(job.state))) process.exitCode = 1;
 }
+
+export { produce as registerRuntimeWorkspace };
+export const registeredRuntimeWorkspaces = base => inspectJobs(registry(base));

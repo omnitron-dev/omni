@@ -66,6 +66,22 @@ it('preserves protocol 1 bytes and reuses a proof without reading file contents 
   expect(open).not.toHaveBeenCalled(); expect(read).not.toHaveBeenCalled();
 });
 
+it('estimates full allocation on a different volume without another directory or byte walk', async () => {
+  const { root, entry } = await sealed();
+  await fs.unlink(path.join(root, 'RUNTIME.json'));
+  await fs.writeFile(entry, Buffer.alloc(4097));
+  await sealRuntimeArtifact(root, 1);
+  const proof = await inspectRuntimeArtifact(root);
+  const stat = vi.spyOn(fs, 'lstat'), read = vi.spyOn(fs, 'readFile'), walk = vi.spyOn(fs, 'readdir');
+  // Two directories, the manifest, a link and two files, one spanning two 4 KiB blocks.
+  expect(proof.copyBytes(4096n)).toBe(7n * 4096n);
+  expect(proof.copyBytes(8192n)).toBe(6n * 8192n);
+  expect(() => proof.copyBytes(0n)).toThrow('block size');
+  expect(stat).not.toHaveBeenCalled();
+  expect(read).not.toHaveBeenCalled();
+  expect(walk).not.toHaveBeenCalled();
+});
+
 it('preserves the protocol byte order across directories, executable files, links and streamed files', async () => {
   const { root } = await sealed();
   await fs.mkdir(path.join(root, 'files/nested'));

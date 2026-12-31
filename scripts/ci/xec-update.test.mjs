@@ -10,6 +10,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { releaseCommand, ReleaseCommandError } from '@xec-sh/ops/release';
+import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { command as registerUpdate, receiverQualification } from '../../.xec/commands/update.js';
 import { locateQualifiedLocalRuntime } from '../../.xec/qualification.mjs';
 import { runtimeArtifactDigest, verifyRuntimeArtifact } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
@@ -1068,6 +1069,14 @@ async function finalizationFixture(t, hooks = {}) {
   return { cache, run, directory: path.join(cache, [commit, process.platform, process.arch, process.version].join('-')) };
 }
 
+async function installFixture(source, instance, artifact) {
+  const releases = path.join(instance, 'runtime/releases');
+  await fs.mkdir(releases, { recursive: true, mode: 0o700 }); // readers.lock needs a private runtime directory.
+  const target = path.join(releases, artifact);
+  await fs.cp(source, target, { recursive: true });
+  return target;
+}
+
 const finalizationOptions = { skip: !['linux', 'darwin'].includes(process.platform), timeout: 10_000 };
 test('local sync skips stale Turbo and freeze work without losing the verified graph on retry', finalizationOptions, async t => {
   const first = 'a'.repeat(40), second = 'b'.repeat(40), latest = 'c'.repeat(40);
@@ -1119,7 +1128,7 @@ test('local sync skips stale Turbo and freeze work without losing the verified g
     events.push('prepare');
     const source = path.resolve(dist, '../../..');
     const { sha256: artifact } = await verifyRuntimeArtifact(source);
-    await fs.cp(source, path.join(instance, 'runtime/releases', artifact), { recursive: true });
+    await installFixture(source, instance, artifact);
     return { plan: { instance, target: { commit: latest, artifact } } };
   }, { ...defer, prepareInWorkspace: true, instance });
   for (const commit of [first, second]) {
@@ -1130,6 +1139,51 @@ test('local sync skips stale Turbo and freeze work without losing the verified g
   assert.equal((await prepare()).plan.target.commit, latest);
   assert.deepEqual(events, ['install', 'turbo', 'turbo', 'freeze', 'prepare']);
   assert.equal(progress.filter(line => line.startsWith('Reusing verified locked dependencies')).length, 2);
+});
+
+test('local sync leaves superseded output in the cleanup job when HEAD advances during seal or verification', finalizationOptions, async t => {
+  for (const phase of ['seal', 'verification']) {
+    const commit = 'd'.repeat(40), next = 'e'.repeat(40);
+    let head = commit, verified = 0, output;
+    const { cache, directory, run } = await finalizationFixture(t, { commit, verified() {
+      verified++;
+      head = next;
+    } });
+    const execute = async (cwd, exe, args, options) => {
+      if (args[0] === 'rev-parse') return head;
+      const result = await run(cwd, exe, args, options);
+      if (args[0]?.endsWith('/freeze-backend.mjs')) {
+        output = args[2];
+        if (phase === 'seal') head = next;
+      }
+      return result;
+    };
+    const prepare = () => withLocalRuntime(cache, cache, execute, () => {}, () => assert.fail('handed off stale output'),
+      { ...defer, prepareInWorkspace: true });
+    await assert.rejects(prepare(), /checkout changed during runtime preparation/);
+    assert.equal(verified, phase === 'seal' ? 0 : 1);
+    assert.ok((await fs.stat(output)).isDirectory());
+    await assert.rejects(fs.stat(directory), { code: 'ENOENT' });
+    await assert.rejects(fs.stat(directory + '.installed.json'), { code: 'ENOENT' });
+    await localCleanup(cache, { run });
+    await assert.rejects(fs.stat(output), { code: 'ENOENT' });
+  }
+});
+
+test('local sync keeps a sealed candidate if HEAD moves after handoff and the response is lost', finalizationOptions, async t => {
+  const commit = 'd'.repeat(40);
+  let head = commit;
+  const { cache, directory, run } = await finalizationFixture(t, { commit });
+  const execute = (cwd, exe, args, options) => args[0] === 'rev-parse' ? head : run(cwd, exe, args, options);
+  const lost = Object.assign(Error('response lost'), { code: 'ECONNRESET' });
+  const prepare = () => withLocalRuntime(cache, cache, execute, () => {}, () => {
+    head = 'e'.repeat(40);
+    throw lost;
+  }, { ...defer, prepareInWorkspace: true });
+  await assert.rejects(prepare(), error => error === lost);
+  await localCleanup(cache, { run });
+  await verifyRuntimeArtifact(directory);
+  await assert.rejects(fs.stat(directory + '.installed.json'), { code: 'ENOENT' });
 });
 
 test('local sync detects a stale waiting producer and preserves cancellation during a HEAD probe', finalizationOptions, async t => {
@@ -1241,6 +1295,14 @@ test('a slow seal retains the workspace lock through termination and only a comp
   await verifyRuntimeArtifact(directory);
 });
 
+test('installed cleanup is opt-in and cannot fall through to workspace removal', async () => {
+  const review = '7'.repeat(64);
+  for (const argv of [['--installed'], ['--installed', '--status', '--review', review],
+    ['--installed', '--status', '--cache-dir', '/nowhere'], ['--review', review]]) {
+    await assert.rejects(runUpdate(['local-cleanup', ...argv], {}), /--installed/);
+  }
+});
+
 test('a prepared installation replaces the private build copy and remains a verified native reader', finalizationOptions, async t => {
   const commit = 'c'.repeat(40);
   let builds = 0, prepares = 0;
@@ -1253,9 +1315,12 @@ test('a prepared installation replaces the private build copy and remains a veri
     const target = { commit, artifact };
     if (++prepares === 1) {
       original = source;
-      installed = path.join(instance, 'runtime/releases', artifact);
-      await fs.cp(source, installed, { recursive: true });
-    } else assert.equal(source, installed);
+      installed = await installFixture(source, instance, artifact);
+    } else {
+      assert.equal(source, installed);
+      await assert.rejects(withKernelFileLock(path.join(instance, 'runtime/readers.lock'),
+        () => assert.fail('runtime retirement raced a reader'), 0), /Kernel lock was not acquired/);
+    }
     return { plan: { instance, target } };
   }, { prepareInWorkspace: true, instance });
   const { plan } = await sync();
@@ -1297,8 +1362,7 @@ test('successful retry releases the refused build only after the matching instal
     if (action === 'refuse') throw Error('busy');
     if (action === 'retry') {
       assert.equal(source, directory);
-      installed = path.join(instance, 'runtime/releases', artifact);
-      await fs.cp(source, installed, { recursive: true });
+      installed = await installFixture(source, instance, artifact);
     } else assert.equal(source, installed);
     return { plan: { instance, target: { commit, artifact } } };
   }, { prepareInWorkspace: true, instance });
@@ -1320,8 +1384,7 @@ test('cleanup previews only independently verified copies and never races a nati
   const collect = status => installedCopies(cache, jobs, { status, instance, progress() {} });
   assert.deepEqual(await collect(false), []);
   const { sha256: artifact } = await verifyRuntimeArtifact(directory);
-  const target = path.join(instance, 'runtime/releases', artifact);
-  await fs.cp(directory, target, { recursive: true });
+  const target = await installFixture(directory, instance, artifact);
   assert.deepEqual(await installedCopies(cache, [], { instance }), []);
   assert.deepEqual(await collect(true), [{ revision: commit, artifact, state: 'verified' }]);
   await assert.rejects(fs.stat(directory + '.installed.json'), { code: 'ENOENT' });
@@ -1562,7 +1625,11 @@ test('low space retries only registered scratch and admits the next commit after
     build: () => actions.push('build'),
   });
   const status = await runUpdate(['local-cleanup', '--cache-dir', prior.cache, '--status'], fixtureOptions(next));
-  assert.deepEqual(status.space, { cacheFreeBytes: free, freeBytes: free, reserveBytes: GiB, requiredBytes: 3 * GiB, sufficient: false });
+  const observedAt = new Date(status.space.observedAt).toISOString();
+  const dev = String((await fs.lstat(prior.cache)).dev);
+  assert.deepEqual(status.space, { observedAt,
+    filesystems: [{ dev, roles: ['cache'], capacityBytes: 16 * GiB, freeBytes: free, reserveBytes: GiB }],
+    cacheFreeBytes: free, freeBytes: free, reserveBytes: GiB, requiredBytes: 3 * GiB, sufficient: false });
   assert.equal(status.jobs[0].state, 'queued');
   assert.deepEqual(actions, []);
   await runUpdate(stage, fixtureOptions(next));

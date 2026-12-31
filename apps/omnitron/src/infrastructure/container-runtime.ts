@@ -15,7 +15,7 @@ import { LONG_REQUEST_TIMEOUT } from '../shared/dto/services.js';
 import { CONFIG_ROOT_PREFIX } from './shipped-config.js';
 import { nativeHealthCheck } from './health-recovery.js';
 import { stopGrace } from './container-lifecycle.js';
-import { mountSourceMatches } from './owned-container.js';
+import { mountSourceMatches, ownedContainerId } from './owned-container.js';
 import { HostIngressService } from './host-ingress.service.js';
 import type { CredentialVolumeState } from './service-credentials.js';
 import { DEFAULT_PORT_BIND_HOST } from './types.js';
@@ -590,9 +590,11 @@ export function containerObservation(info: NativeContainerObservation, name: str
 }
 
 /** Native inspection by name or immutable ID. Only a precise Docker absence reply establishes absence. */
-async function inspectDockerContainer(ref: string, mounts: boolean, id?: string, timeout?: number, strictAbsence = false) {
+async function inspectDockerContainer(ref: string, mounts: boolean, id?: string, timeout?: number, strictAbsence = false, host?: string) {
   try {
-    const result = await executeDocker(['container', 'inspect', '--format', creationInspectFormat(mounts), '--', ref], {
+    const args = ['container', 'inspect', '--format', creationInspectFormat(mounts), '--', ref];
+    if (host) args.unshift('--host', host);
+    const result = await executeDocker(args, {
       ...(timeout !== undefined && { timeout }), redactOutput: false,
     });
     let raw: NativeContainerObservation | undefined;
@@ -618,6 +620,104 @@ export async function reviewedContainerState(ref: string, timeout?: number) {
   const raw = await inspectDockerContainer(ref, true, byId ? ref : undefined, timeout);
   if (raw && !byId && raw.Name !== '/' + ref) throw Error('Docker did not confirm the reviewed container name');
   return raw ? containerObservation(raw, ref, true) : null;
+}
+
+export interface ContainerVolumeReading {
+  engine: string;
+  device: string;
+  filesystemId: string;
+  availableBytes: number;
+  totalBytes: number;
+  observedAt: string;
+  role: 'minio-data' | 'postgres-data' | 'postgres-wal';
+  mount: string;
+}
+
+const pgData = '/var/lib/postgresql/data';
+const pgWal = pgData + '/pg_wal';
+const journal = '/omnitron-journal';
+
+/** Doctor only. Resolve the local socket, target and paths here, never from CLI arguments. */
+export async function readContainerCapacity(c: ContainerState): Promise<ContainerVolumeReading[] | { skipped: string } | undefined> {
+  const pg = c.image === 'postgres:17-alpine' || c.image === 'imresamu/postgis:17-3.5-alpine';
+  if (!pg && c.image !== MINIO_IMAGE && c.image !== 'quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z') {
+    if (c.service === 'minio' || /^(?:omnitron-local\/minio|(?:quay\.io\/)?minio\/minio)[:@]/.test(c.image))
+      return { skipped: 'unverified MinIO image' };
+    if (['omnitron-pg', 'postgres', 'postgresql', 'postgis'].includes(c.service ?? '') || /(?:^|\/)(?:postgres|postgis)[:@]/.test(c.image))
+      return { skipped: 'unverified PostgreSQL image' };
+    return;
+  }
+  const id = c.containerId;
+  if (c.status !== 'running' || !id || !/^[a-f0-9]{64}$/.test(id) || !c.startedAt || !c.labels || !c.service)
+    return { skipped: 'incomplete running container identity' };
+  const timeout = 2500;
+  const host = (!process.env['DOCKER_CONTEXT'] && process.env['DOCKER_HOST']) ||
+    (await executeDocker(['context', 'inspect', '--format', '{{(index .Endpoints "docker").Host}}'], { timeout })).stdout.trim();
+  if (!/^unix:\/\/\/[^\s?#]+$/.test(host)) return { skipped: 'Docker endpoint is not a local Unix socket' };
+
+  const raw = await inspectDockerContainer(id, true, id, timeout, false, host);
+  const native = raw && containerObservation(raw, id, true);
+  if (!native || ownedContainerId({ name: c.name, labels: c.labels }, native) !== id ||
+      native.status !== 'running' || native.startedAt !== c.startedAt || native.image !== c.image ||
+      native.service !== c.service || native.project !== c.project || native.stack !== c.stack ||
+      (c.image === MINIO_IMAGE && native.labels?.['org.omnitron.minio-recipe'] !== MINIO_RECIPE_SHA256))
+    return { skipped: 'could not confirm the same local container generation' };
+
+  const mounts = native.mounts ?? [];
+  const data = pg ? pgData : '/data';
+  const extra = pg ? mounts.find(m => m.target !== data) : undefined;
+  const direct = extra?.type === 'bind' && /^\/var\/lib(?:\/[a-zA-Z0-9_-][a-zA-Z0-9._-]*)+$/.test(extra.target) &&
+    !/^\/var\/lib\/postgresql(?:\/|$)/.test(extra.target);
+  if (mounts.length !== (extra ? 2 : 1) || !mounts.some(m => m.target === data) ||
+      extra && !direct && extra.target !== journal && extra.target !== pgWal ||
+      !mounts.every(m => m.readOnly === false && (m.type === 'volume' && m.name || m.type === 'bind' && m.source.startsWith('/'))))
+    return { skipped: 'expected verified writable data mounts' };
+
+  const paths = pg ? [data, pgWal] : [data];
+  const exec = ['--host', host, 'exec', ...(pg ? ['--user', 'postgres'] : []), '--', id];
+  const options = { timeout, maxBuffer: 4096, redactOutput: false };
+  if (direct) {
+    const link = await executeDocker([...exec, '/bin/busybox', 'readlink', '-n', pgWal], options);
+    if (link.stdout !== extra.target) return { skipped: 'unverified direct WAL mount' };
+  }
+  const stat = async (...args: string[]) => {
+    const { stdout } = await executeDocker([...exec, '/bin/stat', ...args], options);
+    return stdout.trim().split('\n');
+  };
+  // The postmaster runs in the effective data directory. Follow pg_wal rather
+  // than assuming a second mount is used. No process environment is read.
+  const walDirectory = direct ? extra.target : extra?.target === journal ? journal + '/current' : undefined;
+  const dirs = pg ? [...paths, '/proc/1/cwd', ...(walDirectory ? [walDirectory] : [])] : paths;
+  const identities = await stat('-L', '-c', '%d %i %f', ...dirs);
+  if (identities.length !== dirs.length || identities.some(line => !/^\d+ \d+ 4[0-9a-f]{3}$/i.test(line)) ||
+      pg && (identities[0] !== identities[2] || walDirectory && identities[1] !== identities[3]))
+    return { skipped: 'unverified effective data or WAL directory' };
+
+  const observedAt = new Date().toISOString();
+  const rows = await stat('-f', '-c', '%i %S %b %f %a', ...paths);
+  const engine = createHash('sha256').update(host).digest('hex');
+  if (rows.length !== paths.length) return { skipped: 'missing filesystem reading' };
+  const readings: ContainerVolumeReading[] = [];
+  for (const [index, row] of rows.entries()) {
+    const match = /^([a-f0-9]+) (\d+) (\d+) (\d+) (\d+)$/i.exec(row);
+    if (!match || /^0+$/.test(match[1]!)) return { skipped: 'invalid filesystem reading' };
+    const block = Number(match[2]), blocks = Number(match[3]), free = Number(match[4]), available = Number(match[5]);
+    // Exclude reserved blocks from both the available and total capacities.
+    const totalBytes = (blocks - free + available) * block;
+    if (available > free || free > blocks || totalBytes <= 0 || !Number.isSafeInteger(blocks * block))
+      return { skipped: 'inconsistent filesystem counters' };
+    readings.push({
+      engine, device: identities[index]!.split(' ')[0]!, filesystemId: match[1]!, observedAt,
+      availableBytes: available * block, totalBytes, mount: index === 1 && extra ? direct ? pgWal : extra.target : data,
+      role: !pg ? 'minio-data' : index === 0 ? 'postgres-data' : 'postgres-wal',
+    });
+  }
+  if (pg && !extra && readings[0]!.device !== readings[1]!.device)
+    return { skipped: 'unverified separate WAL filesystem' };
+  const after = await inspectDockerContainer(id, false, id, timeout, false, host);
+  if (after?.State?.Status !== 'running' || after.State.StartedAt !== c.startedAt)
+    return { skipped: 'container generation changed while reading storage' };
+  return readings;
 }
 
 /** Read only. Neither the managed inventory nor running containers alone can

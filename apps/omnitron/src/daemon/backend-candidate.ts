@@ -16,13 +16,21 @@ import { backendInfrastructureDigest, backendInfrastructureInput, backendInfrast
 
 const execute = promisify(execFile);
 const PREFLIGHT_TIMEOUT_MS = 30_000;
-const candidateInspections = new WeakMap<BackendArtifact, () => Promise<void>>();
+const candidateInspections = new WeakMap<BackendArtifact, Awaited<ReturnType<typeof inspectRuntimeArtifact>>>();
+
+function inspectionFor(artifact: BackendArtifact) {
+  const inspection = candidateInspections.get(artifact);
+  if (!inspection) throw new Error('Backend artifact has no in-process verification');
+  return inspection;
+}
+
+export function backendCopyBytes(artifact: BackendArtifact, blockSize: bigint): bigint {
+  return inspectionFor(artifact).copyBytes(blockSize);
+}
 
 /** Reuse is private to a live inspection or installation lease and still checks every entry's metadata. */
 export async function assertBackendArtifactUnchanged(artifact: BackendArtifact): Promise<void> {
-  const assertUnchanged = candidateInspections.get(artifact);
-  if (!assertUnchanged) throw new Error('Backend artifact has no in-process verification');
-  await assertUnchanged();
+  await inspectionFor(artifact).assertUnchanged();
 }
 
 /** Diagnostic only: admission still requires the child's successful protocol response. */
@@ -231,7 +239,7 @@ export async function checkBackendCandidate(directory: string, currentEntry?: st
     ...(answer.coldInfrastructureProtocol === 1 ? { coldInfrastructureProtocol: 1 } : {}),
     ...(answer.schemaExpansionProtocol === 1 ? { schemaExpansionProtocol: 1 } : {}),
     ...(answer.infrastructureAdoptionProtocol === 1 ? { infrastructureAdoptionProtocol: 1 } : {}) };
-  candidateInspections.set(checked, inspection.assertUnchanged);
+  candidateInspections.set(checked, inspection);
   return Object.freeze(checked);
 }
 

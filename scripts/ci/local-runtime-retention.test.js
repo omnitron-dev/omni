@@ -1,0 +1,303 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
+import { sealRuntimeArtifact } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
+import { localCleanup } from '../../.xec/local-runtime-cleanup.js';
+import { runtimeRetention } from '../../.xec/local-runtime-retention.js';
+import { retireRuntimes } from '../../.xec/local-runtime-retirement.js';
+
+const id = index => index.toString(16).padStart(64, '0');
+const stamp = { dirty: false, commit: 'd'.repeat(40), builtAt: new Date(0).toISOString() };
+const options = () => ({ now: Date.now() + 8 * 86400_000, inspectUsage: async () => [] });
+const supported = { skip: !['darwin', 'linux'].includes(process.platform) };
+
+async function fixture(t) {
+  const home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'runtime-retention-')));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  const file = name => path.join(home, name);
+  const put = async (name, value) => {
+    await fs.mkdir(path.dirname(file(name)), { recursive: true, mode: 0o700 });
+    await fs.writeFile(file(name), typeof value === 'string' ? value : JSON.stringify(value), { mode: 0o600 });
+  };
+  for (const directory of ['runtime/policy', 'runtime/supervision-plan', 'execution/owner-reconciliations', 'data'])
+    await fs.mkdir(file(directory), { recursive: true, mode: 0o700 });
+  const state = (database, key, value) => {
+    const db = new DatabaseSync(file(database));
+    try {
+      db.exec('CREATE TABLE IF NOT EXISTS state_kv(key TEXT PRIMARY KEY,value TEXT, updated_at TEXT);' +
+        'CREATE TABLE IF NOT EXISTS projects(path TEXT); CREATE TABLE IF NOT EXISTS backups(path TEXT, app TEXT, created_at TEXT)');
+      if (key) db.prepare('INSERT OR REPLACE INTO state_kv(key,value) VALUES (?,?)').run(key, JSON.stringify(value));
+    } finally { db.close(); }
+  };
+  for (const name of ['runtime/state.db', 'execution/state.db', 'execution/recovery.db', 'data/daemon-state.db']) {
+    state(name);
+    await fs.chmod(file(name), 0o600);
+  }
+  const selection = { protocol: 1, revision: 8, selectedAt: stamp.builtAt, current: id(1), previous: id(2), bootstrap: id(3) };
+  state('runtime/state.db', 'runtime.selection', selection);
+  state('execution/recovery.db', 'backend.recovery', { status: 'ready', record: { runtimeHash: id(12) } });
+  const release = n => 'runtime/releases/' + id(n);
+  const start = Date.now();
+  for (let n = 1; n <= 20; n++) {
+    await put(release(n) + '/RUNTIME.json', { protocol: 1, sha256: id(n), platform: process.platform,
+      arch: process.arch, nodeVersion: process.version, packages: 1 });
+    await put(release(n) + '/node', 'mock');
+    await fs.chmod(file(release(n) + '/node'), 0o700);
+    for (const output of ['dist', 'webapp/dist']) await put(release(n) + '/packages/0/' + output + '/BUILD.json', stamp);
+    const time = new Date(start + n * 1000);
+    await fs.utimes(file(release(n)), time, time);
+  }
+  await put('runtime/supervision.json', { protocol: 1, instanceHome: home, directory: file('execution'),
+    scope: 'user', owner: { artifact: id(4) }, backend: { artifact: id(1) } });
+  await put('runtime/bin/omnitron', 'exec ' + file(release(3) + '/node'));
+  await put('execution/active-backend.json', { protocol: 1, artifact: { runtimeHash: id(1) } });
+  await put('execution/supervisor-state.json', { state: 'ready' });
+  await put('execution/managed-owner.json', { pid: 1234, clean: false });
+  const update = async (name, target, phase) => {
+    const plan = { protocol: 1, instance: home, target: { artifact: id(target) },
+      before: { scope: 'user', owner: id(4), backend: id(1), guardian: id(5), console: id(6) } };
+    await put('runtime/local-updates/' + name + '.json', { protocol: 1, plan, phase,
+      digest: createHash('sha256').update(JSON.stringify(plan)).digest('hex') });
+  };
+  await update('current', 1, 'accepted');
+  await update('prepared', 7);
+  return { home, put, file, state, selection, release, update };
+}
+
+test('keeps all selected, reviewed, staged, supervised, executing and historical references', supported, async t => {
+  const { home, put, file, state, release } = await fixture(t);
+  await put('execution/rollback-example.json', { entry: file(release(8)) });
+  await put('runtime/local-updates/console-reservation.json', { candidate: id(9) });
+  state('runtime/state.db', 'runtime.stage-fence:' + id(201), { selection: { current: id(10) } });
+  state('execution/state.db', 'launch', { file: file(release(11)).toUpperCase() });
+  state('data/daemon-state.db', 'backup', { runtime: id(13) });
+  const opts = { ...options(), inspectUsage: async root => {
+    assert.equal(root, file('runtime/releases'));
+    return [id(14)];
+  } };
+  const result = await runtimeRetention(home, opts);
+  const reasons = new Map(result.protected.map(row => [row.artifact, row.reasons]));
+  for (let n = 1; n <= 14; n++) assert.ok(reasons.has(id(n)), 'missed reference ' + n);
+  assert.equal(result.protected.filter(row => row.reasons.includes('newest')).length, 5);
+  assert.equal(result.candidates.length, 1);
+  const [candidate] = result.candidates;
+  const info = await fs.lstat(file('runtime/releases/' + candidate.artifact), { bigint: true });
+  assert.deepEqual(candidate, { artifact: candidate.artifact, device: String(info.dev), inode: String(info.ino), revision: stamp.commit });
+  assert.deepEqual(await runtimeRetention(home, opts), result);
+  assert.deepEqual((await runtimeRetention(home, { ...opts, now: Date.now() })).candidates, []);
+});
+
+test('rejects a missing proof of use, in-progress update, absent role or a changed selection', supported, async t => {
+  const { home, file, state, selection, update } = await fixture(t);
+  await assert.rejects(runtimeRetention(home), /usage inspection/);
+  await assert.rejects(runtimeRetention(home, { ...options(), inspectUsage: () => null }), /usage inspection/);
+  await assert.rejects(runtimeRetention(home, { ...options(), inspectUsage: () => [id(500)] }), /missing release/);
+  await update('current', 1, 'restoring');
+  await assert.rejects(runtimeRetention(home, options()), /pending local update/);
+  await update('current', 1, 'accepted');
+  await assert.rejects(runtimeRetention(home, { ...options(), inspectUsage: () => {
+    state('runtime/state.db', 'runtime.selection', { ...selection, revision: selection.revision + 1 });
+    return [];
+  } }), /changed during review/);
+  await fs.rename(file('execution/recovery.db'), file('execution/recovery.db.offline'));
+  await assert.rejects(runtimeRetention(home, options()), /unexpected journal|ENOENT/);
+});
+
+test('only the exclusive installer may plan while its own lease is held', supported, async t => {
+  const { home, state, selection } = await fixture(t);
+  const opts = { ...options(), installation: { home, selection: () => selection, activation: () => null } };
+  state('runtime/state.db', 'runtime.lease', { pid: process.pid, token: 'our-lease' });
+  await assert.rejects(runtimeRetention(home, options()), /installation lease/);
+  assert.ok((await runtimeRetention(home, opts)).candidates.length);
+  state('runtime/state.db', 'runtime.lease', { pid: process.pid + 1, token: 'their-lease' });
+  await assert.rejects(runtimeRetention(home, opts), /installation lease/);
+  state('runtime/state.db', 'runtime.lease', { pid: process.pid, token: 'our-lease' });
+  state('runtime/state.db', 'runtime.activation', { candidate: id(14) });
+  await assert.rejects(runtimeRetention(home, opts), /pending activation/);
+});
+
+test('refuses a lost recovery certificate or concurrent publication of a journal', supported, async t => {
+  const { home, state, put } = await fixture(t);
+  const read = fs.readFile;
+  let changed = false;
+  t.mock.method(fs, 'readFile', async (file, ...args) => {
+    if (!changed && file.endsWith('/BUILD.json')) {
+      changed = true;
+      await put('execution/handoff-example.json', { candidate: id(15) });
+    }
+    return read(file, ...args);
+  });
+  await assert.rejects(runtimeRetention(home, options()), /journal directory changed/);
+  state('execution/recovery.db', 'backend.recovery', { status: 'invalid', previous: { runtimeHash: id(12) } });
+  await assert.rejects(runtimeRetention(home, options()), /backend recovery unavailable/);
+});
+
+test('never selects an unverified installation or follows a substituted journal', supported, async t => {
+  const { home, put, file, release } = await fixture(t);
+  const [first] = (await runtimeRetention(home, options())).candidates;
+  const build = 'runtime/releases/' + first.artifact + '/packages/0/webapp/dist/BUILD.json';
+  await put(build, { ...stamp, dirty: true });
+  await assert.rejects(runtimeRetention(home, options()), /source revision/);
+  await put(build, stamp);
+  await put('execution/handoff-1.json', '{');
+  await assert.rejects(runtimeRetention(home, options()), /Invalid runtime retention record/);
+  await put('execution/handoff-1.json', { file: release(5) });
+  await fs.symlink(file('execution/handoff-1.json'), file('execution/handoff-2.json'));
+  await assert.rejects(runtimeRetention(home, options()), /unsafe entry/);
+});
+
+async function reviewFixture(t) {
+  const context = await fixture(t);
+  const { home, file, release } = context;
+  const source = file(release(15));
+  await fs.unlink(path.join(source, 'RUNTIME.json'));
+  const { sha256 } = await sealRuntimeArtifact(source, 1);
+  const installed = file('runtime/releases/' + sha256);
+  await fs.rename(source, installed);
+  const inspectUsage = () => [8, 9, 10, 11, 13, 14].map(id);
+  const now = options().now;
+  t.mock.method(Date, 'now', () => now);
+  const preview = await retireRuntimes(home, { inspectUsage });
+  assert.deepEqual(preview.candidates.map(c => c.artifact), [sha256]);
+  return { ...context, installed, sha256, inspectUsage, review: preview.digest };
+}
+
+test('review is bound to the fresh consumer set and to both busy kernel locks', supported, async t => {
+  const { home, file, installed, inspectUsage, review, sha256 } = await reviewFixture(t);
+  await assert.rejects(retireRuntimes(home, { inspectUsage: () => [...inspectUsage(), sha256], review }), /review changed/);
+  for (const lock of ['runtime/readers.lock', 'runtime/backup-window.lock', 'runtime/local-updates/update.lock']) {
+    await withKernelFileLock(file(lock), async () => {
+      await assert.rejects(retireRuntimes(home, { inspectUsage, review }), /Kernel lock was not acquired/);
+    });
+  }
+  let calls = 0;
+  await assert.rejects(retireRuntimes(home, { review, inspectUsage: () =>
+    ++calls === 1 ? inspectUsage() : [...inspectUsage(), sha256] }), /review changed under lock/);
+  assert.ok((await fs.lstat(installed)).isDirectory());
+  await fs.writeFile(path.join(installed, 'node'), 'changed');
+  await assert.rejects(retireRuntimes(home, { inspectUsage, review }), /changed after sealing/);
+});
+
+test('an accepted review detaches and cleans just the sealed unreferenced release once', supported, async t => {
+  const { home, installed, sha256, file, release, inspectUsage, review } = await reviewFixture(t);
+  const result = await retireRuntimes(home, { inspectUsage, review });
+  assert.deepEqual(result.retired, [sha256]);
+  assert.equal(result.digest, review);
+  await assert.rejects(fs.lstat(installed), { code: 'ENOENT' });
+  assert.equal((await fs.readdir(file('runtime/releases'))).length, 19);
+  assert.ok((await fs.lstat(file(release(7)))).isDirectory());
+  await assert.rejects(retireRuntimes(home, { inspectUsage, review }), /review changed/);
+});
+
+test('interruption after detach is recovered from the exact private cleanup job', supported, async t => {
+  const { home, installed, file, release, inspectUsage, review } = await reviewFixture(t);
+  const abort = new AbortController();
+  const rename = fs.rename;
+  t.mock.method(fs, 'rename', async (source, next) => {
+    await rename(source, next);
+    if (source === installed) abort.abort();
+  });
+  await assert.rejects(retireRuntimes(home, { inspectUsage, review, signal: abort.signal }), { name: 'AbortError' });
+  await assert.rejects(fs.lstat(installed), { code: 'ENOENT' });
+  const pending = await retireRuntimes(home, { inspectUsage });
+  assert.equal(pending.pending.length, 1);
+  await assert.rejects(localCleanup(file('runtime')), /retirement review/);
+  assert.deepEqual(pending.candidates, []);
+  await assert.rejects(retireRuntimes(home, { inspectUsage, review }), /review changed/);
+  await retireRuntimes(home, { inspectUsage, review: pending.digest });
+  assert.equal((await retireRuntimes(home, { inspectUsage })).pending, undefined);
+  assert.ok((await fs.lstat(file(release(1)))).isDirectory());
+});
+
+test('a fresh review completes the first job while retaining a newly used second release', supported, async t => {
+  const { home, file, release, inspectUsage } = await reviewFixture(t);
+  const second = file(release(14));
+  await fs.unlink(path.join(second, 'RUNTIME.json'));
+  await fs.writeFile(path.join(second, 'node'), 'other');
+  const { sha256 } = await sealRuntimeArtifact(second, 1);
+  await fs.rename(second, file('runtime/releases/' + sha256));
+  const used = inspectUsage().filter(hash => hash !== id(14));
+  const live = () => used;
+  const preview = await retireRuntimes(home, { inspectUsage: live });
+  assert.equal(preview.candidates.length, 2);
+  const [first, retained] = preview.candidates;
+  const abort = new AbortController();
+  const rename = fs.rename;
+  t.mock.method(fs, 'rename', async (source, next) => {
+    await rename(source, next);
+    if (source === file('runtime/releases/' + first.artifact)) abort.abort();
+  });
+  await assert.rejects(retireRuntimes(home, { inspectUsage: live, review: preview.digest, signal: abort.signal }),
+    { name: 'AbortError' });
+  used.push(retained.artifact);
+  const fresh = await retireRuntimes(home, { inspectUsage: live });
+  assert.deepEqual(fresh.pending.map(job => job.retirement.artifact), [first.artifact]);
+  assert.deepEqual(fresh.candidates, []);
+  await retireRuntimes(home, { inspectUsage: live, review: fresh.digest });
+  assert.equal((await retireRuntimes(home, { inspectUsage: live })).pending, undefined);
+  assert.ok((await fs.lstat(file('runtime/releases/' + retained.artifact))).isDirectory());
+});
+
+test('a post-verification edit or foreign sibling prevents physical retirement until a clean retry', supported, async t => {
+  const { home, installed, file, inspectUsage, review } = await reviewFixture(t);
+  const rename = fs.rename;
+  let detached;
+  t.mock.method(fs, 'rename', async (source, next) => {
+    await rename(source, next);
+    if (source === installed) {
+      detached = next;
+      await fs.writeFile(path.join(next, 'node'), 'later edit');
+    }
+  });
+  await assert.rejects(retireRuntimes(home, { inspectUsage, review }), /cleanup pending/);
+  const prior = await retireRuntimes(home, { inspectUsage });
+  assert.equal(prior.pending[0].removalVerified, false);
+  assert.equal(await fs.readFile(path.join(detached, 'node'), 'utf8'), 'later edit');
+  await fs.writeFile(path.join(detached, 'node'), 'mock');
+  const foreign = path.join(path.dirname(detached), 'foreign');
+  await fs.symlink(file('runtime/releases'), foreign);
+  await assert.rejects(retireRuntimes(home, { inspectUsage, review: prior.digest }), /cleanup pending/);
+  assert.ok((await fs.lstat(foreign)).isSymbolicLink());
+  await fs.unlink(foreign);
+  await retireRuntimes(home, { inspectUsage, review: prior.digest });
+  await assert.rejects(fs.lstat(detached), { code: 'ENOENT' });
+});
+
+test('cleanup is outside every shared lock and resumes partial deletion only on the recorded inode', supported, async t => {
+  const { home, file, inspectUsage, review } = await reviewFixture(t);
+  const rename = fs.rename;
+  let detached;
+  t.mock.method(fs, 'rename', async (source, next) => {
+    await rename(source, next);
+    if (detached || !next.endsWith('/job.json')) return;
+    const record = JSON.parse(await fs.readFile(next, 'utf8'));
+    if (record.state !== 'removing') return;
+    assert.equal(record.removalVerified, true);
+    for (const lock of ['runtime/readers.lock', 'runtime/backup-window.lock', 'runtime/local-updates/update.lock'])
+      await withKernelFileLock(file(lock), async () => {}, 0);
+    const db = new DatabaseSync(file('runtime/state.db'), { readOnly: true });
+    try { assert.equal(db.prepare("SELECT key FROM state_kv WHERE key='runtime.lease'").get(), undefined); }
+    finally { db.close(); }
+    detached = path.join(path.dirname(next), 'tree', record.retirement.artifact);
+    await fs.unlink(path.join(detached, 'node'));
+    throw Error('Interrupted during removal');
+  });
+  await assert.rejects(retireRuntimes(home, { inspectUsage, review }), /cleanup pending/);
+  assert.ok(detached);
+  const prior = await retireRuntimes(home, { inspectUsage });
+  assert.equal(prior.pending[0].removalVerified, true);
+  const preserved = file('original');
+  await fs.rename(detached, preserved);
+  await fs.mkdir(detached, { mode: 0o700 });
+  await assert.rejects(retireRuntimes(home, { inspectUsage, review: prior.digest }), /cleanup pending/);
+  assert.ok((await fs.lstat(detached)).isDirectory());
+  await fs.rmdir(detached);
+  await fs.rename(preserved, detached);
+  await retireRuntimes(home, { inspectUsage, review: prior.digest });
+  assert.equal((await retireRuntimes(home, { inspectUsage })).pending, undefined);
+});

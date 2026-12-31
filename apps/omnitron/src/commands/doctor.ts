@@ -42,6 +42,8 @@ import { DEFAULT_DAEMON_CONFIG, OMNITRON_HOME } from '../config/defaults.js';
 import { diskAtHome } from '../monitoring/host-disk.js';
 import { readHostStorage } from '../monitoring/host-storage.js';
 import type { IDaemonConfig } from '../config/types.js';
+import type { ContainerVolumeReading } from '../infrastructure/container-runtime.js';
+import type { ContainerState } from '../infrastructure/types.js';
 import { emitJson, isJsonMode } from './output.js';
 import { resolveOmnitronPgConfig } from '../database/connection.js';
 import { OMNITRON_MIGRATIONS } from '../database/migrations/index.js';
@@ -124,7 +126,13 @@ export interface Skip {
   reason: string;
 }
 
+type VolumeGroup = Omit<ContainerVolumeReading, 'role' | 'mount'> & {
+  uses: Array<Omit<ContainerVolumeReading, 'device' | 'engine' | 'filesystemId'> &
+    Pick<ContainerState, 'service' | 'project' | 'stack' | 'containerId' | 'startedAt'> & { container: string }>;
+};
+
 export class Findings {
+  readonly volumes = new Map<string, VolumeGroup>();
   private readonly items: Finding[] = [];
   private readonly skips: Skip[] = [];
 
@@ -1574,14 +1582,74 @@ export async function checkPublishedPorts(
   });
 }
 
+export async function checkVolumeCapacity(findings: Findings, container: ContainerState) {
+  let samples;
+  try {
+    const { readContainerCapacity } = await import('../infrastructure/container-runtime.js');
+    samples = await readContainerCapacity(container);
+  } catch {
+    // Docker errors may include raw command output. Never echo it into a diagnostic report.
+    findings.skip('infra.volume-capacity', `${container.name}: could not verify local storage or read filesystem counters`);
+    return;
+  }
+  if (!samples) return;
+  if ('skipped' in samples) {
+    findings.skip('infra.volume-capacity', `${container.name}: ${samples.skipped}`);
+    return;
+  }
+  const { name, project, stack, service, containerId, startedAt } = container;
+  for (const { engine, device, filesystemId, ...use } of samples) {
+    const key = [engine, device, filesystemId].join(':');
+    const { availableBytes, totalBytes, observedAt } = use;
+    const group: VolumeGroup = findings.volumes.get(key) ??
+      { engine, device, filesystemId, observedAt, availableBytes, totalBytes, uses: [] };
+    group.uses.push({ ...use, container: name, project, stack, service, containerId, startedAt });
+    if (observedAt < group.observedAt) group.observedAt = observedAt;
+    group.availableBytes = Math.min(group.availableBytes, availableBytes);
+    group.totalBytes = Math.min(group.totalBytes, totalBytes);
+    findings.volumes.set(key, group);
+    if (use.role === 'minio-data') checkMinioCapacity(findings, name, availableBytes, totalBytes);
+    else if (availableBytes === 0) findings.add({
+      id: 'infra.volume-capacity', severity: 'error', title: `No available space on ${name} ${use.role}`,
+      evidence: [`${use.mount}: 0 of ${totalBytes} bytes available`],
+      remedy: 'Free space or expand the volume before writing more data.',
+    });
+  }
+}
+
+/** MinIO's single-disk hasSpaceFor check is independent of its readiness check. */
+function checkMinioCapacity(findings: Findings, name: string, available: number, total: number) {
+  const gib = 1024 ** 3;
+  // MinIO requires strictly more than the 1% floor after reserving twice a
+  // known upload (or part) size, or 1 GiB when its size is unknown.
+  const reserve = Math.floor(total / 100);
+  const remaining = available - reserve;
+  const largest = Math.floor((remaining - 1) / 2);
+  if (largest >= gib) return;
+  findings.add({
+    id: 'infra.minio-capacity',
+    severity: remaining <= 0 ? 'error' : 'warning',
+    title: `MinIO "${name}" ` + (remaining <= 0 ? 'has reached its write limit' :
+      remaining <= gib ? 'lacks space for unknown-size writes' : 'lacks space for a 1 GiB upload part'),
+    evidence: [
+      `/data: ${available} of ${total} bytes available, 1% floor ${reserve} bytes`,
+      `Largest known-size PUT or part by capacity: ${largest < 0 ? 'none' : largest + ' bytes'}`,
+      `Unknown-size reservation (1 GiB): ${remaining > gib ? 'fits' : 'insufficient'}`,
+    ],
+    remedy: 'Free space on the filesystem backing /data or expand it. Check shared container storage and rerun omnitron doctor.',
+  });
+}
+
 /** Infrastructure containers the daemon manages. */
-async function checkInfrastructure(findings: Findings, client: ReturnType<typeof createDaemonClient>): Promise<void> {
+export async function checkInfrastructure(findings: Findings, client: Pick<ReturnType<typeof createDaemonClient>, 'service'>, volumesOnly = false): Promise<void> {
   try {
     const infra = await client.service<import('../shared/dto/services.js').IOmnitronInfraService>('OmnitronInfra');
     const containers = await infra.listContainers();
-    if (!Array.isArray(containers)) return;
+    if (!Array.isArray(containers)) return findings.skip('infra.*', 'the controller returned no container inventory');
 
     for (const c of containers) {
+      await checkVolumeCapacity(findings, c);
+      if (volumesOnly) continue;
       if (c.status === 'running') {
         if (c.health === 'unhealthy') {
           findings.add({
@@ -1630,7 +1698,8 @@ async function checkInfrastructure(findings: Findings, client: ReturnType<typeof
       });
     }
   } catch {
-    // Infrastructure is optional; its absence is not a fault.
+    // A verified empty inventory is normal. An unreadable one leaves coverage unknown.
+    findings.skip('infra.*', 'could not complete the managed container checks, including volume capacity');
   }
 }
 
@@ -1697,6 +1766,10 @@ function render(findings: Findings): void {
   const skips = findings.skipped();
 
   const lines: string[] = [];
+  for (const { availableBytes, totalBytes, observedAt, uses } of findings.volumes.values()) {
+    lines.push(`${availableBytes} of ${totalBytes} bytes available at ${observedAt}`);
+    lines.push(prism.dim(uses.map(use => `${use.container} (${use.role})`).join(', ')));
+  }
 
   if (items.length === 0) {
     // Never a bare "No problems found" while something went unread: the two
@@ -1731,9 +1804,15 @@ function render(findings: Findings): void {
 // Command
 // ---------------------------------------------------------------------------
 
-export async function doctorCommand(): Promise<void> {
+export async function doctorCommand(options: { volumesOnly?: boolean } = {}): Promise<void> {
   const findings = new Findings();
   const client = createDaemonClient();
+
+  if (options.volumesOnly) {
+    try { await checkInfrastructure(findings, client, true); }
+    finally { await client.disconnect().catch(() => undefined); }
+    return report(findings, true);
+  }
 
   const daemonUp = await client.isReachable();
 
@@ -1761,7 +1840,7 @@ export async function doctorCommand(): Promise<void> {
       ['app.*', 'every app\'s status, restarts and memory'],
       ['app.subprocess-crashed', 'each app\'s child processes'],
       ['app.port-unreachable', 'the ports apps claim against the ports they answer on'],
-      ['infra.*', 'infrastructure containers and their published ports'],
+      ['infra.*', 'infrastructure containers, their published ports and volume capacity'],
       ['auth.anonymous-surface', 'which RPC methods are reachable without a token'],
       ['webapp.not-serving', 'whether the console is being served'],
     ] as const) {
@@ -1890,14 +1969,18 @@ export async function doctorCommand(): Promise<void> {
   }
 
   await client.disconnect().catch(() => undefined);
+  report(findings);
+}
 
+function report(findings: Findings, volumesOnly = false): void {
   const items = findings.all();
 
   const skipped = findings.skipped();
 
   if (isJsonMode()) {
     emitJson({
-      ok: items.length === 0,
+      ok: items.length === 0 && (!volumesOnly || skipped.length === 0),
+      volumeCapacity: [...findings.volumes.values()],
       // `ok` alone cannot carry this: a run where the database was unreachable
       // reports `ok: false` with one finding, and a CI gate reading only `ok`
       // learns nothing about the four checks that never ran. `complete` says

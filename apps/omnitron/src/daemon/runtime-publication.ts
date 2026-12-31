@@ -20,7 +20,7 @@ export async function syncRuntimeEntries(entries: string[], directory: boolean):
 }
 
 /** Publish a verified, private staging tree on the registry filesystem. */
-export async function publishRuntimeTree(staging: string, destination: string): Promise<void> {
+export async function publishRuntimeTree(staging: string, destination: string, beforeRename?: () => Promise<void>): Promise<void> {
   const { default: fs } = await import('node:fs/promises');
   const { default: path } = await import('node:path');
   const level: string[][] = [[staging]];
@@ -40,6 +40,7 @@ export async function publishRuntimeTree(staging: string, destination: string): 
 
   await syncRuntimeEntries(files, false);
   for (const directories of level.reverse()) await syncRuntimeEntries(directories, true);
+  await beforeRename?.();
   try {
     await fs.lstat(destination);
     throw Error('A release already occupies the publication destination');

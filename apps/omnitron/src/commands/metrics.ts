@@ -35,6 +35,18 @@ export async function metricsCommand(appName?: string, options: { localPostgresW
         if (!emitJson({ storage, postgres })) {
           log.info(`Metrics storage has ${storage.pendingSamples} samples queued and ${storage.writtenSamples} writes confirmed`);
           log.info(`PostgreSQL estimates ${postgres.table.live} live and ${postgres.table.dead} dead rows in metrics_samples`);
+          if (postgres.databaseBytes === null) log.warn('Database size unavailable');
+          else log.info(`PostgreSQL database size: ${postgres.databaseBytes} bytes (includes tables outside this report)`);
+          if (postgres.relations) table({
+            width: 'auto',
+            data: postgres.relations.map(row => ({
+              name: row.name, data: row.dataBytes ?? 'n/r', indexes: row.indexBytes ?? 'n/r', total: row.totalBytes ?? 'n/r',
+            })),
+            columns: [
+              { key: 'name', header: 'TABLE' }, { key: 'data', header: 'DATA BYTES', align: 'right' },
+              { key: 'indexes', header: 'INDEX BYTES', align: 'right' }, { key: 'total', header: 'TOTAL BYTES', align: 'right' },
+            ],
+          });
           for (const worker of postgres.vacuum) {
             const wait = [worker.waitType, worker.waitEvent].filter(Boolean).join(' / ') || 'no wait reported';
             log.info(`VACUUM metrics_samples • ${worker.phase} • ${worker.scanned}/${worker.total} heap blocks scanned, ${worker.vacuumed} vacuumed • ${worker.indexPasses} index passes • ${wait}`);

@@ -66,6 +66,111 @@ it('installs an independent verified copy without changing the running selection
   expect(await fs.readdir(store.releases)).toEqual([first.hash]);
 });
 
+const reserveBlocks = 1024n ** 3n / 4096n;
+const volume = (bavail: bigint) => ({ bsize: 4096n, blocks: reserveBlocks * 2n, bavail } as Awaited<ReturnType<typeof fs.statfs>>);
+
+it('requires room on the destination for a full new copy plus its reserve, even with cloning', async () => {
+  const { store, make } = await fixture();
+  const first = await make('first');
+  const entries = BigInt(1 + (await fs.readdir(first.source, { recursive: true })).length);
+  const space = vi.spyOn(fs, 'statfs').mockResolvedValue(volume(reserveBlocks + entries - 1n));
+  const copy = vi.spyOn(fs, 'cp');
+  await expect(store.exclusive(() => store.install(first.source))).rejects.toThrow('before copy');
+  expect(space.mock.calls).toEqual([[store.releases, { bigint: true }]]);
+  expect(copy).not.toHaveBeenCalled();
+  expect(await fs.readdir(store.releases)).toEqual([]);
+  space.mockResolvedValueOnce(volume(reserveBlocks + entries)).mockResolvedValueOnce(volume(reserveBlocks));
+  await store.exclusive(() => store.install(first.source));
+  expect(await fs.readdir(store.releases)).toEqual([first.hash]);
+});
+
+it('removes only staging and preserves the active runtime when space drops before publication', async () => {
+  const { store, make } = await fixture();
+  const first = await make('first'), next = await make('next');
+  await store.exclusive(async () => { await store.install(first.source); await store.select(first.hash, 0); });
+  const selection = store.selection();
+  const space = vi.spyOn(fs, 'statfs').mockResolvedValueOnce(volume(reserveBlocks * 2n))
+    .mockResolvedValueOnce(volume(reserveBlocks - 1n));
+  const copy = vi.spyOn(fs, 'cp');
+  await expect(store.exclusive(() => store.install(next.source))).rejects.toThrow('before publication');
+  expect(copy).toHaveBeenCalledOnce();
+  expect(space).toHaveBeenCalledTimes(2);
+  expect(store.selection()).toEqual(selection);
+  expect(await fs.readdir(store.releases)).toEqual([first.hash]);
+  expect(await runtimeArtifactDigest(next.source)).toBe(next.hash);
+});
+
+it('keeps reuse and rollback available without probing space on an existing release', async () => {
+  const { store, make } = await fixture();
+  const first = await make('first'), next = await make('next');
+  await store.exclusive(async () => {
+    await store.install(first.source); await store.select(first.hash, 0);
+    await store.install(next.source); await store.select(next.hash, 1);
+  });
+  const space = vi.spyOn(fs, 'statfs').mockRejectedValue(Error('unavailable'));
+  await store.exclusive(async () => {
+    await store.install(first.source);
+    await store.install(store.releasePath(first.hash));
+    await store.select(first.hash, 2);
+  });
+  expect(space).not.toHaveBeenCalled();
+  expect(store.selection()).toMatchObject({ current: first.hash, previous: next.hash });
+});
+
+it.skipIf(process.platform !== 'darwin').each(['match', 'same volume', 'different bytes', 'different mode', 'writable', 'corrupt clone'])(
+  'stages only a matching selected Node executable across volumes (%s)', async scenario => {
+    const { store, make } = await fixture(), first = await make('first');
+    const source = await fs.realpath(path.join(first.source, 'node'));
+    // The protocol seals execution bits. The producer also removes owner write permission.
+    if (scenario !== 'writable') await fs.chmod(source, 0o500);
+    await store.exclusive(async () => { await store.install(first.source); await store.select(first.hash, 0); });
+    const local = path.join(store.releasePath(first.hash), 'node');
+    await fs.writeFile(path.join(first.dist, 'dependency.js'), 'export const value = 2;');
+    if (scenario === 'different bytes') {
+      await fs.chmod(source, 0o700);
+      await fs.writeFile(source, (await fs.readFile(source, 'utf8')).replace('printf ', 'printf\t'));
+      await fs.chmod(source, 0o500);
+    }
+    if (scenario === 'different mode') await fs.chmod(source, 0o540);
+    const manifest = path.join(first.source, 'RUNTIME.json'), sha256 = await runtimeArtifactDigest(first.source);
+    await fs.writeFile(manifest, JSON.stringify({ ...JSON.parse(await fs.readFile(manifest, 'utf8')), sha256 }));
+
+    // Simulate only the cross-device decision. The sealed walks, native copy and inode checks are real.
+    const lstat = fs.lstat.bind(fs), copy = fs.cp.bind(fs);
+    if (scenario !== 'same volume') vi.spyOn(fs, 'lstat').mockImplementation(async (...args) => {
+      const stat = await lstat(...args);
+      if (args[0] === source && typeof stat.dev === 'number') stat.dev++;
+      return stat;
+    });
+    let prefilled = false;
+    vi.spyOn(fs, 'cp').mockImplementation(async (...args) => {
+      const target = path.join(String(args[1]), 'node');
+      prefilled = await fs.lstat(target).then(() => true, () => false);
+      if (prefilled) {
+        expect((await fs.lstat(target)).ino).not.toBe((await fs.lstat(local)).ino);
+        expect((await fs.lstat(target)).nlink).toBe(1);
+        if (scenario === 'corrupt clone') {
+          await fs.chmod(target, 0o700);
+          await fs.appendFile(target, '#changed');
+          await fs.chmod(target, 0o500);
+        }
+      }
+      return copy(...args);
+    });
+    const installing = store.exclusive(() => store.install(first.source));
+    if (scenario === 'corrupt clone') {
+      await expect(installing).rejects.toThrow('changed after sealing');
+      expect(await fs.readdir(store.releases)).toEqual([first.hash]);
+    } else {
+      const installed = await installing;
+      expect(installed.runtimeHash).toBe(sha256);
+      expect((await fs.lstat(installed.execPath)).mode).toBe((await fs.lstat(source)).mode);
+    }
+    expect(prefilled).toBe(scenario === 'match' || scenario === 'corrupt clone');
+    expect(store.selection()?.current).toBe(first.hash);
+    expect(await runtimeArtifactDigest(store.releasePath(first.hash))).toBe(first.hash);
+  });
+
 it('flushes independent files concurrently and directories only after their descendants', async () => {
   const { store, make } = await fixture(), first = await make('first', true, 40);
   const open = fs.open.bind(fs), completed: Array<{ file: string; directory: boolean }> = [];

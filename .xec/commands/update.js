@@ -15,7 +15,8 @@ import { installedCopies, withLocalReader, withLocalRuntime, verifyLocalRuntime 
 import { localCleanup, physicalCache } from '../local-runtime-cleanup.js';
 import { developmentCacheDirectory } from '../../apps/omnitron/bin/sdk-transition.js';
 import { getExecutionSignal } from '@xec-sh/core';
-import { DEFAULT_SOCKET_PATH } from '../../apps/omnitron/src/config/defaults.ts';
+import { DEFAULT_SOCKET_PATH, OMNITRON_HOME } from '../../apps/omnitron/src/config/defaults.ts';
+import { inspectRuntimeUsage } from '../local-runtime-usage.js';
 import { CommandResultError, readCommandResult } from '../../apps/omnitron/src/shared/command-result.ts';
 import { withRuntimeUpdateProgress } from '../../apps/omnitron/src/shared/runtime-update-progress.ts';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
@@ -81,7 +82,7 @@ async function runUpdate(operation, target, values, options) {
   const requirePrimary = async () => {
     if ((await run(root, 'git', ['branch', '--show-current'])).trim() !== 'main' ||
         (await run(root, 'git', ['rev-parse', '--absolute-git-dir'])).trim() !== path.join(root, '.git'))
-      throw new UserError('Console reservations require the primary main checkout');
+      throw new UserError('This operation requires the primary main checkout');
   };
   const output = options.progress ?? console.log;
   const progress = options.onProgress ?? options.progress ?? console.error;
@@ -112,6 +113,19 @@ async function runUpdate(operation, target, values, options) {
     return result;
   }
   if (operation === 'local-cleanup') {
+    if (values.installed) {
+      if (values.cacheDir || Boolean(values.status) === Boolean(values.review))
+        throw new UserError('Use local-cleanup --installed with exactly one of --status or --review SHA and no --cache-dir');
+      await requirePrimary();
+      const { retireRuntimes } = await import('../local-runtime-retirement.js');
+      const signal = getExecutionSignal();
+      const report = await retireRuntimes(OMNITRON_HOME, {
+        inspectUsage: releases => inspectRuntimeUsage(releases, run, signal), review: values.review, signal,
+      });
+      output(JSON.stringify(report, null, 2));
+      return report;
+    }
+    if (values.review !== undefined) throw new UserError('--review requires --installed');
     const requested = developmentCacheDirectory(cache && path.resolve(root, cache));
     const directory = await physicalCache(requested);
     const signal = getExecutionSignal();
@@ -498,7 +512,9 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .action((dist, values) => runUpdate(name, dist, values, options));
   update.command('local-cleanup').description('Clean registered build workspaces and verified duplicate runtime copies').allowExcessArguments(false)
     .option('--cache-dir <directory>', 'Private retained build directory')
-    .option('--status', 'Show workspace receipts without running cleanup')
+    .option('--status', 'Show workspace receipts or installed runtime retention without running cleanup')
+    .option('--installed', 'Review or retire unreferenced local runtime installations separately from the build cache')
+    .option('--review <sha256>', 'Retire exactly the installations reviewed by --installed --status')
     .action(values => runUpdate('local-cleanup', undefined, values, options));
   update.command('revalidate <project> <stack>').description('Review a restarted checkout gateway on the previous local controller')
     .allowExcessArguments(false)

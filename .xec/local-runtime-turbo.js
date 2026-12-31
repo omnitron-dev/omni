@@ -3,6 +3,9 @@ import path from 'node:path';
 import { localBuildSpace } from './local-runtime-space.js';
 
 const day = 24 * 60 * 60 * 1000;
+// Eviction can free blocks on the cache filesystem only. Never count a
+// larger operator reserve twice, or chase pressure on a separate device.
+const needsEviction = space => !space.limitedBy && space.cacheFreeBytes < space.requiredBytes + 1024 ** 3;
 const identity = info => [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join('/');
 const owned = info => (!process.getuid || info.uid === BigInt(process.getuid())) && !(info.mode & 0o022n);
 const inspect = file => fs.lstat(file, { bigint: true }).catch(error => {
@@ -42,9 +45,7 @@ async function matches(entry, key, revision) {
 // sweep to this builder's default cache. A cache miss only requires rebuilding.
 export async function reclaimTurboSpace(base, revision, signal, progress) {
   if (process.env.TURBO_CACHE_DIR) return;
-  const space = await localBuildSpace(base);
-  const target = space.requiredBytes + space.reserveBytes;
-  if (space.cacheFreeBytes >= target) return;
+  if (!needsEviction(await localBuildSpace(base))) return;
   const root = path.join(base, 'turbo');
   const directory = await inspect(root);
   if (!directory?.isDirectory() || !owned(directory) || await fs.realpath(root) !== root ||
@@ -70,7 +71,7 @@ export async function reclaimTurboSpace(base, revision, signal, progress) {
     // Remove the payload first. An interrupted eviction cannot produce a hit.
     for (const file of entry.files) await fs.unlink(file);
     removed++;
-    if ((await localBuildSpace(base)).cacheFreeBytes >= target) break;
+    if (!needsEviction(await localBuildSpace(base))) break;
   }
   if (removed) progress('Reclaimed ' + removed + ' old Turbo cache entries in ' + root);
 }

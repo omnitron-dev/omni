@@ -7,6 +7,7 @@ import { openSqliteDatabase } from '@omnitron-dev/titan-database/sqlite';
 import { compareProcessLifetimes, readHostBootIdentity, readProcessLifetime } from '@omnitron-dev/common/process-identity';
 import { OMNITRON_HOME } from '../config/defaults.js';
 import { readRuntimeManifest, verifyRuntimeArtifact } from '../shared/runtime-artifact.js';
+import { runtimeReserveBytes } from '../shared/runtime-space.js';
 import type { DaemonStateStore } from './daemon-state-store.service.js';
 import type { BackendArtifact } from './backend-candidate.js';
 import { RuntimeObservationPending } from './runtime-observation.js';
@@ -69,6 +70,56 @@ export interface CertifiedSourceDecision {
   checkpoint: string;
 }
 const HASH = /^[a-f0-9]{64}$/;
+
+async function requireInstallationSpace(directory: string, estimate?: (blockSize: bigint) => bigint) {
+  const { bsize, blocks, bavail } = await fs.statfs(directory, { bigint: true });
+  if (bsize <= 0n || blocks <= 0n || bavail < 0n || bavail > blocks)
+    throw Error('Cannot determine available runtime installation space on ' + directory);
+  const reserve = BigInt(runtimeReserveBytes(Number(blocks * bsize)));
+  const required = reserve + (estimate?.(bsize) ?? 0n);
+  if (bavail * bsize < required)
+    throw Error(`Insufficient runtime installation space on ${directory} before ${estimate ? 'copy' : 'publication'}: ` +
+      `${bavail * bsize} bytes available, ${required} required including ${reserve} reserved`);
+}
+
+async function executableDigest(file: string): Promise<string> {
+  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const hash = createHash('sha256');
+    for await (const chunk of handle.createReadStream({ autoClose: false, highWaterMark: 1024 * 1024 })) hash.update(chunk);
+    return hash.digest('hex');
+  } finally { await handle.close(); }
+}
+
+/** Only the selected executable can supply a local clone when the sealed build lives on another volume. */
+async function stageSelectedNode(source: string, currentRoot: string, staging: string): Promise<boolean> {
+  const incoming = await fs.lstat(source);
+  const volume = (await fs.stat(path.dirname(staging))).dev;
+  if (!incoming.isFile() || incoming.dev === volume || incoming.nlink !== 1 || (incoming.mode & 0o222) !== 0) return false;
+  const local = path.join(currentRoot, 'node');
+  let current;
+  try {
+    if (!(await fs.lstat(currentRoot)).isDirectory()) return false;
+    current = await fs.lstat(local);
+    if (!current.isFile() || current.dev !== volume || current.nlink !== 1 || current.uid !== incoming.uid ||
+        current.mode !== incoming.mode || current.size !== incoming.size ||
+        await executableDigest(local) !== await executableDigest(source)) return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+  // Darwin libuv rejects COPYFILE_FICLONE_FORCE with ENOSYS. Native cp -c requests
+  // clonefile and falls back to a full copy, already budgeted before staging.
+  const { releaseCommand } = await import('@xec-sh/ops/release');
+  await fs.mkdir(staging, { mode: 0o700 });
+  const target = path.join(staging, 'node');
+  await releaseCommand(staging, '/bin/cp', ['-cn', local, target], { envMode: 'replace', env: { PATH: '/usr/bin:/bin' } });
+  const copy = await fs.lstat(target);
+  if (!copy.isFile() || copy.dev !== volume || copy.ino === current.ino || copy.nlink !== 1 || copy.mode !== incoming.mode)
+    throw Error('Expected an independent staged Node executable');
+  return true;
+}
+
 const loadWriter = () => Promise.all([import('./daemon-state-store.service.js'), import('@omnitron-dev/titan/module/logger')]);
 const loadPidManager = () => import('./pid-manager.js');
 
@@ -534,21 +585,25 @@ export class RuntimeInstallation {
       // same verification as cold start before running their preflight.
       return this.artifact(path.basename(sourceRoot));
     }
-    const { checkBackendCandidate } = await import('./backend-candidate.js');
+    const { checkBackendCandidate, backendCopyBytes } = await import('./backend-candidate.js');
     const candidate = await checkBackendCandidate(path.join(source, 'packages/0/dist'));
     const destination = this.releasePath(candidate.runtimeHash);
     try {
       await fs.lstat(destination);
       return await this.artifact(candidate.runtimeHash);
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    await requireInstallationSpace(this.releases, blockSize => backendCopyBytes(candidate, blockSize));
     const staging = path.join(this.releases, `.install-${this.lease.token}`);
     try {
+      const current = process.platform === 'darwin' && this.selection()?.current;
+      const stagedNode = current && await stageSelectedNode(candidate.execPath, this.releasePath(current), staging);
       await fs.cp(candidate.runtimeRoot, staging, {
         recursive: true, verbatimSymlinks: true, force: false, errorOnExist: true,
         mode: constants.COPYFILE_FICLONE,
+        ...(stagedNode && { filter: (file: string) => file !== candidate.execPath }),
       });
       await verifyRuntimeArtifact(staging, candidate.runtimeHash);
-      await publishRuntimeTree(staging, destination);
+      await publishRuntimeTree(staging, destination, () => requireInstallationSpace(this.releases));
       return await this.artifact(candidate.runtimeHash);
     } finally {
       // Only this operation's unpublished staging tree is disposable.

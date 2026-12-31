@@ -1830,31 +1830,82 @@ On a slow external volume each cleanup attempt has the same 30-minute limit
 as dependency installation. An interrupted attempt retains its receipt.
 Retrying checks the recorded device, directory identity and lock again.
 
+### Retiring installed development runtimes
+
+In the primary checkout, run `pnpm exec xec update local-cleanup --installed --status`.
+Inspect `protected` for the retention reasons, `candidates` for the exact
+artifact IDs and source revisions, and `pending` for interrupted cleanup.
+The inventory covers the active user installation, local process handles and
+the selected local Docker engine including stopped containers. Keep any other
+offline consumers or external recovery commitments in mind before approval.
+The five newest versions and all versions touched in the last seven days
+are protected, along with the bootstrap, rollback and referenced versions.
+
+Run `pnpm exec xec update local-cleanup --installed --review SHA256` with
+the returned digest to retire that set. The collector verifies release
+contents, checks the inventory again under the installation and reader locks
+and moves each selected tree into a private cleanup job on the same disk.
+It releases those locks before physical removal. A changed plan or interrupted
+job requires another status check and review. Keep the private queue intact
+during recovery. The ordinary build cleanup command cannot retire installations.
+Measure the filesystem after completion because clones may still share blocks.
+
+### Free space for local builds
+
 Offline runtime sealing has a separate 90-minute deadline for materialization
 and verification. Independent verification allows up to 60 minutes. Both
 run before the application stop and retain cancellation and free-space checks.
 
-Before building a missing local revision, Xec checks available space for
-the current user on the cache volume. For a sparse disk image, also set
-`OMNITRON_DEV_CACHE_BACKING` to a physical directory on the volume holding
-the image. The smaller available value governs admission. On macOS an
-unmounted volume under `/Volumes` stops cache creation.
+Before `local-auto` or `local-sync` builds a missing revision, Xec checks the
+space available to the current user on the cache volume. On macOS, if
+`/Volumes/<name>` is a mounted disk image, Xec also checks the volume holding
+the image. It resolves the attachment once per build with `hdiutil` and
+`plutil`. A nested cache also checks its enclosing volume. An unreadable or
+ambiguous attachment stops preparation. Ordinary physical disks need no
+additional setting.
+
+For other image layouts set `OMNITRON_DEV_CACHE_BACKING` to a physical
+directory on the volume containing the image. When Xec can identify the host
+volume automatically, a configured directory must be on that same device.
+
+Each filesystem keeps 1/64 of its capacity free, rounded up to a whole MiB,
+with a minimum of 1 GiB and a maximum default of 8 GiB. Set
+`OMNITRON_DEV_CACHE_RESERVE_MIB=12288` to keep at least 12 GiB free for
+other services on each filesystem. Use a positive whole number of MiB.
+A lower value cannot reduce the default. The volume with the least free
+space after subtracting its reserve determines whether the build can start.
 
 `xec update local-cleanup --status` reports `space.freeBytes`,
-`space.reserveBytes`, `space.requiredBytes` and `space.sufficient` for a
-new build in an existing cache. A fresh checkout needs 2 GiB of estimated
-working space plus 1 GiB of headroom. The remaining estimates are 1,792 MiB
-at dependency installation, 1 GiB at compilation and 512 MiB at sealing.
-The 1 GiB reserve applies throughout, including publication. Xec samples
-free space every two seconds during installation, compilation and sealing.
-If the reserve runs out, Xec cancels the command and waits for it to settle.
-These checks cannot reserve blocks against other processes.
+`space.reserveBytes`, `space.requiredBytes` and `space.sufficient` for that
+volume. `space.limitedBy` identifies it when it differs from the cache.
+`space.observedAt` marks the end of the sample in UTC. Each entry in
+`space.filesystems` reports the current device number (`dev` as a string),
+its measured `roles` (`cache`, `intermediate`, `backing`), `capacityBytes`,
+`freeBytes` available to this user and `reserveBytes`. When several paths
+share a device, the report keeps the most restrictive reading once.
+Device numbers can change after remounting. Capacity above the safe JSON
+integer range is a decimal string. Never add free space across an image
+and its backing device.
 
-Only one new build can use a cache at a time. Before a fresh build, if
-the cache volume has less than 4 GiB free, Xec can evict old outputs
-from its own `OMNITRON_DEV_CACHE/turbo` directory under that build lock.
-It starts with the oldest archives and stops when measured free space
-reaches 4 GiB. Each archive needs matching Turbo metadata, a file manifest
+A fresh checkout needs 2 GiB above the reserve. On filesystems of 512 GiB
+or larger this means 10 GiB free by default. With the 12 GiB setting it
+means 14 GiB. Remaining estimates drop to 1,792 MiB at installation, 1 GiB
+at compilation and 512 MiB at sealing. Publication needs only the reserve.
+
+Xec checks the reserve every two seconds during checkout, installation,
+compilation and sealing. It verifies the devices at phase boundaries and
+during sampling. If a mount disappears, a device changes or the reserve is
+exhausted, Xec cancels the command and waits for it to settle. Restore the
+original mounts and inspect `local-cleanup --status` before retrying.
+Sampling cannot prevent writes already in flight or reserve blocks against
+other processes.
+
+Only one new build can use a cache at a time. If the cache itself limits
+the build, Xec can evict old outputs from its own
+`OMNITRON_DEV_CACHE/turbo` directory under that build lock. It starts with
+the oldest archives and stops when free space reaches the checkout
+requirement plus 1 GiB, or when another volume becomes limiting.
+Each archive needs matching Turbo metadata, a file manifest
 and a clean source revision different from the one being built. All three
 files must be regular files owned by the user, each with one hard link
 and at least 24 hours old. An explicit `TURBO_CACHE_DIR` disables this eviction.

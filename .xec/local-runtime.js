@@ -13,6 +13,8 @@ import { inspectRuntimeArtifact, readRuntimeManifest } from '../apps/omnitron/sr
 
 const cacheEntry = (base, revision) => path.join(base, [revision, process.platform, process.arch, process.version].join('-'));
 const installed = (instance, digest) => path.join(instance, 'runtime/releases', digest);
+const withInstalledReader = (instance, read) =>
+  withKernelFileLock(path.join(instance, 'runtime/readers.lock'), read);
 const absent = error => { if (error.code !== 'ENOENT') throw error; return null; };
 
 // Only these offline operations traverse the entire runtime several times.
@@ -24,8 +26,17 @@ const sealMs = workspaceOperationMs + verificationMs; // materialize the graph f
 // Native archive extraction must finish reading the cached runtime before a
 // concurrent sync can replace the cache entry with its installed reference.
 export function withLocalReader(base, revision, read, instance = OMNITRON_HOME) {
-  return withKernelFileLock(cacheEntry(base, revision) + '.reader.lock',
-    async () => read(await resolveLocalRuntime(base, revision, instance)));
+  return withKernelFileLock(cacheEntry(base, revision) + '.reader.lock', async () => {
+    const saved = await resolveLocalRuntime(base, revision, instance);
+    if (!saved?.artifact) return read(saved);
+    // Other caches can resolve the same installation under unrelated locks.
+    // Resolve again after joining the shared boundary with local retirement.
+    return withInstalledReader(instance, async () => {
+      const current = await resolveLocalRuntime(base, revision, instance);
+      if (current?.artifact !== saved.artifact) throw Error('Installed runtime changed while acquiring reader lock');
+      return read(current);
+    });
+  });
 }
 
 /** A reference may select a digest in this instance, never an arbitrary executable path.
@@ -90,6 +101,11 @@ async function duplicate(base, revision, instance, { status, onJob, progress, ex
   if (!target) return;
   if (target !== location || target.startsWith(directory + path.sep) || directory.startsWith(target + path.sep) ||
       target === directory) throw Error('Expected an independent installed runtime');
+  const inspect = () => compareCopies({ base, revision, directory, location, artifact, checked, status, onJob, progress });
+  return status ? inspect() : withInstalledReader(instance, inspect);
+}
+
+async function compareCopies({ base, revision, directory, location, artifact, checked, status, onJob, progress }) {
   const marker = directory + '.installed.json';
   const record = await readPrivateRecord(marker);
   if (record && (record.protocol !== 1 || record.commit !== revision || record.artifact !== artifact))
@@ -176,10 +192,10 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
     if (saved) {
       // Verify a pinned reader under its use lock, including an installation
       // selected by a concurrent cleanup between the two locks.
-      if (pinned) return dist;
-      const artifact = await verify(saved.directory, saved.artifact);
-      progress((saved.artifact ? 'Using installed runtime ' : 'Using local runtime ') + revision);
-      if (prepareInWorkspace && !saved.artifact) {
+      if (pinned || saved.artifact) return dist;
+      const artifact = await verify(saved.directory);
+      progress('Using local runtime ' + revision);
+      if (prepareInWorkspace) {
         prepared = await use(dist, signal);
         const plan = prepared?.plan;
         if (plan?.instance === instance && plan.target?.commit === revision && plan.target.artifact === artifact) {
@@ -205,19 +221,24 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
     if (pinned) await currentSource(); // HEAD may have changed while waiting for the producer lock.
     await run(root, process.execPath, ['--input-type=module', '--eval',
       "import { assertStandaloneNodeConfiguration } from './apps/omnitron/scripts/standalone-node.js'; assertStandaloneNodeConfiguration(process.config.variables);"]);
-    return buildInWorkspace(base, revision, id => { job = id; }, async stage => {
+    return buildInWorkspace(base, revision, id => { job = id; }, async (stage, verifyVolumes) => {
       const source = path.join(stage, 'source'), output = path.join(stage, 'runtime');
-      await fs.mkdir(source);
       const env = { ...process.env, OMNITRON_HOME: path.join(stage, 'home'), TZ: 'UTC',
         PATH: path.dirname(process.execPath) + path.delimiter + process.env.PATH,
         TURBO_CACHE_DIR: process.env.TURBO_CACHE_DIR || path.join(base, 'turbo') };
-      const command = (cwd, exe, args, execution = signal, childEnv = env, timeoutMs = workspaceOperationMs) =>
-        run(cwd, exe, args, { env: childEnv, envMode: 'replace', timeoutMs, signal: execution });
+      const command = async (cwd, exe, args, execution = signal, childEnv = env, timeoutMs = workspaceOperationMs) => {
+        await verifyVolumes();
+        execution.throwIfAborted();
+        return run(cwd, exe, args, { env: childEnv, envMode: 'replace', timeoutMs, signal: execution });
+      };
       progress('Preparing local runtime ' + revision);
       const checkedOut = preparationTimer(progress, 'checkout');
-      await command(source, 'git', ['init', '--quiet']);
-      await command(source, 'git', ['fetch', '--quiet', '--no-tags', '--depth=1', '--', root, revision]);
-      await command(source, 'git', ['checkout', '--quiet', '--detach', revision]);
+      await runBuildPhase(base, 'checkout', signal, async execution => {
+        await fs.mkdir(source);
+        await command(source, 'git', ['init', '--quiet'], execution);
+        await command(source, 'git', ['fetch', '--quiet', '--no-tags', '--depth=1', '--', root, revision], execution);
+        await command(source, 'git', ['checkout', '--quiet', '--detach', revision], execution);
+      });
       checkedOut();
       if (await superseded()) throw stale(); // Do not move the previous dependency slot for an obsolete checkout.
       // Return normally on drift so verified dependencies are detached and
@@ -241,12 +262,16 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
         await phase('seal', process.execPath, ['apps/omnitron/scripts/freeze-backend.mjs', 'apps/omnitron', output]);
       });
       signal.throwIfAborted();
-      if (result === 'superseded') throw stale();
+      if (result === 'superseded' || await superseded()) throw stale();
+      await verifyVolumes();
       progress('Verifying sealed local runtime');
       const artifact = await verify(output);
       requireBuildSpace(base, 'publish', await localBuildSpace(base, 'publish'));
       signal.throwIfAborted();
       if (prepareInWorkspace) {
+        // Verification can outlast the checkout. Until handoff the output
+        // still belongs to this job. After handoff any refusal can need a retry.
+        if (await superseded()) throw stale();
         // The native prepare command installs an independent, sealed copy. Keep
         // the job lock until it exits. Only the private build tree is disposable.
         try {
@@ -259,12 +284,14 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
           if (await fs.realpath(location) !== location || location.startsWith(stage + path.sep))
             throw Error('Expected an independent installed runtime');
           await verify(location, artifact);
+          await verifyVolumes();
           await writePrivateRecord(destination + '.installed.json', { protocol: 1, commit: revision, artifact });
           progress('Verified installed runtime ' + artifact + '. Releasing the redundant build copy with its workspace.');
           return null;
         } catch (error) {
           // A refused preflight must not force a rebuild. Keep this candidate
           // at its normal cache key and propagate the original refusal.
+          await verifyVolumes();
           await fs.rename(output, destination);
           await syncDirectory(base);
           throw error;
@@ -302,6 +329,7 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
     result = await withLocalReader(base, revision, async saved => {
       if (!saved) throw Error('Verified local runtime is no longer available');
       if (pinned || saved.artifact) await verify(saved.directory, saved.artifact);
+      if (saved.artifact) progress('Using installed runtime ' + revision);
       return consume(path.join(saved.directory, 'packages/0/dist'));
     }, instance);
   } else if (candidate !== null) result = await consume(candidate);

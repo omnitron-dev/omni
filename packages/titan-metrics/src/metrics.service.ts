@@ -259,14 +259,27 @@ export class MetricsService implements IMetricsService {
     return this.storageBuffer.length >= Math.min(this.batchSize, this.capacity);
   }
 
-  private scheduleRetention(reason: 'initial' | 'retry' | 'backlog' | 'complete', retryMs = this.retentionRetryMs): void {
+  private scheduleRetention(reason: 'initial' | 'retry' | 'backlog' | 'writer' | 'complete', retryMs = this.retentionRetryMs): void {
     const type = this.storage.capabilities?.type;
     if (!this.started || (type !== 'postgres' && type !== 'sqlite')) return;
     if (this.retentionWakeup) clearTimeout(this.retentionWakeup);
     const retry = type === 'sqlite' && reason === 'backlog' ? 250 : retryMs;
     const delay = reason === 'complete' ? this.cleanupIntervalMs : Math.min(this.cleanupIntervalMs, retry);
-    this.retentionWakeup = setTimeout(() => {
+    // A replication commit bypasses the local flush queue. Retrying only at
+    // multiples of 30 seconds can keep landing inside the same writer phase.
+    // Use the existing timer to check local activity until the original retry.
+    const checkWriter = reason === 'writer';
+    const deadline = performance.now() + delay;
+    const arm = (ms: number) => {
+      this.retentionWakeup = setTimeout(wake, checkWriter ? Math.min(POSTGRES_RETENTION_PAUSE_MS, ms) : ms);
+      this.retentionWakeup.unref?.();
+    };
+    const wake = () => {
       this.retentionWakeup = null;
+      if (checkWriter && (this.storage.writing !== false || this.storageBacklogged)) {
+        const remaining = Math.ceil(deadline - performance.now());
+        if (remaining > 0) return arm(remaining);
+      }
       // PostgreSQL deletes also contend with the writer for WAL. Defer a
       // scheduled sweep while there's a backlog, but let ordinary short
       // writes overlap. SQLite additionally has just one writer.
@@ -278,8 +291,8 @@ export class MetricsService implements IMetricsService {
         return;
       }
       void this.cleanup().catch(() => { /* reported in cleanup */ });
-    }, delay);
-    this.retentionWakeup.unref?.();
+    };
+    arm(delay);
   }
 
   async stop(): Promise<void> {
@@ -349,7 +362,9 @@ export class MetricsService implements IMetricsService {
       if (result) this.lastCleanup = { ...result, completedAt: new Date().toISOString(), maxAgeMs: this.maxAgeMs };
       if (result?.deferred) {
         // A pause is not evidence that the last failed DELETE recovered.
-        this.scheduleRetention('backlog');
+        const waitForWriter = postgres && result.deferred === 'slow-write' && result.batches === 0 &&
+          this.storage.writing === true;
+        this.scheduleRetention(waitForWriter ? 'writer' : 'backlog');
         this.retentionRetryMs = Math.min(300_000, this.retentionRetryMs * 2);
         return;
       }

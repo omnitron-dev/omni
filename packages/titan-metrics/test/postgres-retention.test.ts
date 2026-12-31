@@ -189,6 +189,36 @@ describe('PostgreSQL retention under replication load', () => {
     await db.destroy();
   });
 
+  it('uses the quiet interval after a slow replica commit without querying while waiting', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    const { db, storage, service, entered, commit, timing, statements, pages } = fixture();
+    const receipt = storage.withReceiptTransaction(db, async () => {});
+    try {
+      await entered.promise;
+      const before = statements.length;
+      timing(600, 0);
+      service.start();
+      await vi.advanceTimersByTimeAsync(32_000);
+      expect(service.getStorageStatus().lastCleanup).toMatchObject({ deferred: 'slow-write', batches: 0 });
+      expect(statements).toHaveLength(before);
+      commit.resolve();
+      await receipt;
+      await vi.advanceTimersByTimeAsync(999);
+      expect(pages).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(pages).toHaveLength(1);
+      expect(service.getStorageStatus().lastCleanup?.more).toBe(false);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(pages).toHaveLength(1);
+    } finally {
+      commit.resolve();
+      await receipt;
+      await service.stop();
+      await db.destroy();
+      vi.useRealTimers();
+    }
+  });
+
   it('continues from the committed edge between replication receipts without a 30 second pause', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     const { db, storage, service, entered, commit, plan, pages } = fixture();

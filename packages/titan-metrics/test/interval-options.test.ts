@@ -119,6 +119,42 @@ describe('MetricsService interval options', () => {
     await service.stop();
   });
 
+  it('keeps the original retry deadline for a continuously busy writer and cancels on stop', async () => {
+    vi.useFakeTimers();
+    const cleanup = vi.fn<IMetricsStorage['cleanup']>().mockResolvedValue({
+      removed: 0, batches: 0, more: true, deferred: 'slow-write',
+    });
+    const service = new MetricsService({ appName: 'test', collection: { enabled: false } },
+      { ...storage, capabilities: { type: 'postgres', durability: 'persistent' }, writing: true, cleanup });
+    service.start();
+    for (const delay of [30_000, 30_000, 60_000, 120_000]) {
+      const count = cleanup.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(cleanup).toHaveBeenCalledTimes(count);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(cleanup).toHaveBeenCalledTimes(count + 1);
+    }
+    await service.stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['slow-write', 'index-vacuum'] as const)('keeps normal pacing after a page yields to %s', async deferred => {
+    vi.useFakeTimers();
+    let writing = true;
+    const cleanup = vi.fn<IMetricsStorage['cleanup']>().mockResolvedValue({ ...full, deferred });
+    const service = new MetricsService({ appName: 'test', collection: { enabled: false } }, {
+      ...storage, capabilities: { type: 'postgres', durability: 'persistent' }, get writing() { return writing; }, cleanup,
+    });
+    service.start();
+    await vi.advanceTimersByTimeAsync(30_000);
+    writing = false;
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cleanup).toHaveBeenCalledTimes(2);
+    await service.stop();
+  });
+
   const deferrals = ['index-vacuum', 'vacuum-wal', 'slow-write', 'time-budget'] as const;
   it.each([
     { result: full, commitMs: 10, delay: 1_000 },

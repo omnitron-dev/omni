@@ -1,4 +1,3 @@
-import 'reflect-metadata';
 import { METADATA_KEYS } from '@omnitron-dev/titan/decorators';
 import { describe, expect, it } from 'vitest';
 import { MetricsRpcService } from '../src/rpc-service.js';

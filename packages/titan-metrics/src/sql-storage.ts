@@ -67,14 +67,19 @@ export function prepareMetricSample(sample: MetricSample): MetricSample & { id: 
     || !sample.labels || Array.isArray(sample.labels) || typeof sample.labels !== 'object'
     || Object.keys(sample.labels).length > 64
     || Object.entries(sample.labels).some(([key, value]) => key.length > 256 || typeof value !== 'string' || value.length > 4096)
-    || Buffer.byteLength(JSON.stringify(sample.labels)) > 8192
     || (sample.id !== undefined && (typeof sample.id !== 'string' || sample.id.length === 0 || sample.id.length > 512))) {
     throw new TypeError('Invalid metric sample: require a name, finite value, epoch milliseconds and bounded string labels');
   }
   const normalized = normaliseAppScope(sample);
+  const labels = orderedLabels(normalized.labels);
+  // Adding or filling app must not turn an accepted sample into an invalid retry.
+  if (!labels['app'] || (normalized !== sample && Object.keys(labels).length > 64)
+    || Buffer.byteLength(JSON.stringify(labels)) > 8192) {
+    throw new TypeError('Invalid metric sample: scoped labels must fit 64 keys and 8192 UTF-8 bytes');
+  }
   // Keep a flush on adjacent primary-key pages even when samples arrive
   // out of timestamp order. Retries and replicas retain their original IDs.
-  return { ...normalized, id: sample.id ?? generateUuidV7(), labels: orderedLabels(normalized.labels) };
+  return { ...normalized, id: sample.id ?? generateUuidV7(), labels };
 }
 
 function epoch(value: string | number | undefined, fallback: number): number {
@@ -197,17 +202,18 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
   async writeInTransaction(
     trx: Transaction<MetricsDatabase> | Transaction<DB>, samples: MetricSample[], sender?: string,
   ): Promise<void> {
-    if (sender === undefined || this.dialect !== 'postgres') return this.trackWrite(() => this.writePages(trx, samples, this.joined));
+    const prepared = samples.map(prepareMetricSample);
+    if (sender === undefined || this.dialect !== 'postgres') return this.trackWrite(() => this.writePages(trx, prepared, this.joined));
     const pacing = this.senders.get(sender) ?? { window: { rows: this.batchSize } };
     this.senders.delete(sender);
     this.senders.set(sender, pacing);
     if (this.senders.size > 256) this.senders.delete(this.senders.keys().next().value!);
-    return this.trackWrite(() => this.writePages(trx, samples, pacing));
+    return this.trackWrite(() => this.writePages(trx, prepared, pacing));
   }
 
   private async writePages(
     trx: Transaction<MetricsDatabase> | Transaction<DB>,
-    samples: MetricSample[],
+    prepared: ReturnType<typeof prepareMetricSample>[],
     pacing: InsertPacing,
   ): Promise<void> {
     if (!trx.isTransaction) throw new TypeError('Metric writeInTransaction requires an active database transaction');
@@ -225,7 +231,6 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
     } else if (this.capabilities.durability === 'persistent') {
       await this.assertSqliteDurability(executor);
     }
-    const prepared = samples.map(prepareMetricSample);
     const rows = prepared.map(s => {
       const labels = JSON.stringify(s.labels);
       return { id: s.id, timestamp: s.timestamp, app: s.labels['app']!, name: s.name, value: s.value,
@@ -254,7 +259,7 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
     }
     const fresh = inserted.size === rows.length;
     if (this.options.afterWrite && inserted.size) {
-      const once = prepared.filter(sample => inserted.delete(sample.id!));
+      const once = prepared.filter(sample => inserted.delete(sample.id));
       await this.options.afterWrite(executor, once);
     }
     if (this.dialect !== 'postgres' || window !== pacing.window || rows.length < limit || !fresh) return;

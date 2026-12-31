@@ -30,6 +30,12 @@ For persistent history, provide `METRICS_STORAGE_TOKEN` with a SQL adapter and y
 
 `record` and `recordBatch` enqueue measurements; `flush` awaits accepted writes. `recordDurable` requires persistent storage and returns commit evidence. Preserve measurement IDs across uncertain replies; reusing an ID with different content rejects.
 
+The persisted label set must fit 64 keys and 8,192 UTF-8 bytes of JSON,
+including the implicit `app` label for daemon metrics. Allow room for the
+receiver's `node` label when replicating. A sample exceeding these bounds
+increments `droppedSamples` before buffering and leaves subsequent writes
+unblocked. Direct SQL and durable writes reject invalid input.
+
 `getStorageStatus()` reports queued and in-flight work, losses and errors. Await `stop()` before disposing an independently constructed service. SQL adapters enforce their durability settings; a database commit is not proof of backups or replica availability.
 
 ## Live series and snapshots

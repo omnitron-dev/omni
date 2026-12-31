@@ -56,6 +56,9 @@ export { Contract, Contracts, contract, contractBuilder, ContractBuilder } from 
 
 export type { MethodContract, ContractMetadata, ContractDefinition, ContractTypes } from './contract.js';
 
+export { checkResponseCompatibility } from './response-compatibility.js';
+export type { ResponseSamples, ResponseOrder, ResponseCompatibility } from './response-compatibility.js';
+
 export { ValidationMiddleware } from './validation-middleware.js';
 
 export type { MethodWrapper, WrappedService } from './validation-middleware.js';

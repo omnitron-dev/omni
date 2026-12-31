@@ -1952,7 +1952,7 @@ export class RemoteDeployer {
     assertControlledDaemonPort(target.daemonPort);
     return this.underLease(target, `held host upgrade to ${version}`, async () => {
       await this.assertNoPendingHostOperations(target, prefix);
-      const { runningGatewaySites, MaintenanceLock, DEFAULT_MAINTENANCE_TIMING,
+      const { runningGatewaySites, MaintenanceLock, DEFAULT_MAINTENANCE_TIMING, MAINTENANCE_PROBE_PATHS,
         maintenanceFailure, MaintenanceReleaseError } = await import('./maintenance-lock.js');
       const run = (script: string) => this.sshExecData(target, script, 30_000);
       const locks: Array<{ prefix: string; lock: HeldLock }> = [];
@@ -1965,7 +1965,7 @@ export class RemoteDeployer {
         }
         const activated = await this.activateBundle(target, version, prefix, keepVersions, async () => {
           for (const { lock } of locks) {
-            const failed = await lock.probe(['/', '/api/main/health']);
+            const failed = await lock.probe(MAINTENANCE_PROBE_PATHS);
             if (failed.length) throw new Error(`Gateway verification failed: ${failed.join(', ')}`);
           }
         });
@@ -1973,7 +1973,7 @@ export class RemoteDeployer {
         const failures: string[] = [];
         while (locks.length > 0) {
           const { prefix: gateway, lock } = locks.shift()!;
-          const lifted = await lock.liftWhenAnswering(['/', '/api/main/health']);
+          const lifted = await lock.liftWhenAnswering(MAINTENANCE_PROBE_PATHS);
           if (!lifted.lifted) {
             const detail = gateway + ': ' + maintenanceFailure(lifted);
             failures.push(detail);

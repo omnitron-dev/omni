@@ -190,16 +190,10 @@ import {
 } from './remote-deployer.service.js';
 import { withNodeLeases } from './node-deploy-lease.js';
 import { matchesReviewedLaunch, publicDeploymentStack, readDeploymentProgress } from '../shared/release-reading.js';
-import { DEFAULT_MAINTENANCE_TIMING, MaintenanceLock, maintenanceFailure } from './maintenance-lock.js';
+import { DEFAULT_MAINTENANCE_TIMING, MAINTENANCE_PROBE_PATHS, MaintenanceLock, maintenanceFailure } from './maintenance-lock.js';
 import { gatewayRedisDb } from '../infrastructure/gateway-redis-db.js';
 import { usesGatewayTemplate } from '../infrastructure/service-resolver.js';
 
-/**
- * What a deployment asks through the gateway before it lets the platform go:
- * the portal's page and main's health. Each app already passed its own health
- * check inside the deployment; these prove the path a person's request takes.
- */
-const MAINTENANCE_PROBE_PATHS = ['/', '/api/main/health'] as const;
 import { migrationOutput } from './migration-output.js';
 import { redactDiagnosticText } from '@omnitron-dev/titan/diagnostics';
 import { COMPILED_MIGRATION_ENTRY, localMigrationTargets, requestedMigrations, migrationDatabaseEnvironment, migrationOwners, validateMigrationDestinations, validateMigrationOwners, orderMigrationPlacements, type MigrationRequiredFiles, type VerifyMigrationEntries } from './migration-target.js';

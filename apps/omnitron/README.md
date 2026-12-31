@@ -286,6 +286,14 @@ The admission pins the workflow and registered node, including its host key.
 A changed registration requires a fresh review. A lost reply never authorizes
 a second start. Check the original run before initiating another deployment.
 
+With the standard maintenance gateway, both host activation and application
+rollout check `/` and `/api/main/health`. The latter must return the Titan
+listener's JSON with `status: "online"`. A page returned by a frontend
+fallback fails this check. Both routes must answer on one gateway generation
+with one probe token. A token change during the final check requires another
+complete pass. A failed final probe leaves the hold to expire. The listener
+response does not attest application dependency health.
+
 In Console, administrators can use **Review deployment** in **Pipelines →
 Automations**. **Projects → Deployments** also offers the action for a single
 registered workflow that matches the exact runtime project, stack and node.

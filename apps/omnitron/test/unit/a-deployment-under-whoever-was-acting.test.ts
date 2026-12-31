@@ -139,7 +139,7 @@ function node(opts: Partial<Pick<Node, 'gatewayDb' | 'running' | 'appsAnswer'>> 
           if (header !== `X-Maintenance-Probe: ${probe}`) throw new Error('wget: server returned error: HTTP/1.1 503');
         }
         if (!n.appsAnswer) throw new Error('wget: server returned error: HTTP/1.1 503');
-        return 'ok';
+        return path === '/api/main/health' ? '{"status":"online"}' : 'ok';
       }
       throw new Error(`unexpected script: ${script}`);
     },
@@ -203,6 +203,7 @@ describe.skipIf(binary === undefined)('maintenance ownership on Redis', () => {
       expect(info).toContain('process_id:' + server.pid + '\r\n');
       expect(info).toContain('tcp_port:0\r\n');
       const n = node();
+      let upstreamReady = true;
       http.on('request', (req, res) => {
         void db.mget(DEPLOY_KEY, NOTICE_KEY).then(([held, notice]) => {
           if (req.url === '/_/maintenance') {
@@ -211,7 +212,11 @@ describe.skipIf(binary === undefined)('maintenance ownership on Redis', () => {
           }
           const token = req.headers['x-maintenance-probe'];
           if (held && (!token || token !== JSON.parse(held).probe)) res.statusCode = 503;
-          res.end();
+          if (req.url === '/api/main/health') {
+            // A stale success body does not override an upstream 503.
+            if (!upstreamReady) res.statusCode = 503;
+            res.end('{"status":"online"}');
+          } else res.end('<html>home</html>');
         }).catch(() => res.destroy());
       });
       http.listen(0, '127.0.0.1');
@@ -265,6 +270,24 @@ describe.skipIf(binary === undefined)('maintenance ownership on Redis', () => {
       expect(await db.get(NOTICE_KEY)).toBe(successor);
       expect(await db.get(DEPLOY_KEY)).toBeNull();
       await db.del(NOTICE_KEY);
+
+      const partial = (await MaintenanceLock.open(target, logger, { ...FAST, probeWithinMs: 0 }, noWait))!;
+      await partial.renew();
+      const held = await db.get(DEPLOY_KEY);
+      const before = replies.length;
+      upstreamReady = false;
+      try {
+        expect(await partial.liftWhenAnswering(['/', '/api/main/health'])).toMatchObject({
+          lifted: false, reason: 'probe-failed', failed: ['/api/main/health'],
+        });
+        expect(probes).toEqual(['/']);
+        expect(replies.slice(before).map(([action]) => action)).not.toContain('release');
+        expect(await db.get(DEPLOY_KEY)).toBe(held);
+        expect(await db.pttl(DEPLOY_KEY)).toBeGreaterThan(0);
+      } finally {
+        upstreamReady = true;
+        await db.del(DEPLOY_KEY);
+      }
 
       for (const mode of ['renew', 'release', 'expired', 'persistent', 'normal', 'after-inactive']) {
         const lock = await open();
@@ -470,6 +493,59 @@ describe('never longer than the deployment — or the cap', () => {
 });
 
 describe('lifted when the platform answers through the gateway', () => {
+  it.each(['<html>home</html>', '', '{}', '{"status":"draining"}', 'null', '[]'])(
+    'keeps the hold for a successful HTTP request with an invalid listener answer %j', async body => {
+      const n = node();
+      const run = n.run;
+      n.run = async script => script.includes('/api/main/health') ? body : run(script);
+      const lock = (await MaintenanceLock.open(site(n), logger, { ...FAST, noticeSeconds: 0, probeWithinMs: 0 }, noWait))!;
+      const result = await lock.liftWhenAnswering(['/', '/api/main/health']);
+      expect(result).toMatchObject({ lifted: false, reason: 'probe-failed', failed: ['/api/main/health'] });
+      expect(n.log).not.toContain('release');
+      expect(n.keys.get(DEPLOY_KEY)?.ttl).toBe(600);
+    },
+  );
+
+  it('rechecks the entire route set under one token if a renewal intervenes', async () => {
+    const n = node();
+    const run = n.run;
+    const requests: string[] = [];
+    let lock: MaintenanceLock;
+    n.run = async script => {
+      const body = await run(script);
+      if (script.includes('X-Maintenance-Probe:')) {
+        requests.push(script);
+        if (requests.length === 1) await lock.renew();
+      }
+      return body;
+    };
+    lock = (await MaintenanceLock.open(site(n), logger, { ...FAST, noticeSeconds: 0, probeWithinMs: 1_000 }, noWait))!;
+    const paths = ['/', '/api/main/health'];
+    const result = await lock.liftWhenAnswering(paths);
+    expect(result.lifted).toBe(true);
+    const current = requests.slice(-2);
+    expect(requests.length).toBeGreaterThan(2);
+    expect(current.map(command => words(command).at(-1))).toEqual(paths.map(path => 'http://127.0.0.1' + path));
+    const tokens = requests.map(command => words(command).find(arg => arg.startsWith('X-Maintenance-Probe:')));
+    expect(tokens[0]).not.toBe(tokens.at(-1));
+    expect(tokens.at(-1)).toBe(tokens.at(-2));
+    expect(n.log.filter(action => action === 'release')).toHaveLength(1);
+  });
+
+  it('rejects pre-activation answers that span gateway generations', async () => {
+    const n = node();
+    const run = n.run;
+    let inspected = 0;
+    n.run = async script => script.startsWith('docker inspect') && ++inspected > 1
+      ? generation.replace('12:00', '12:01') : run(script);
+    const lock = (await MaintenanceLock.open(site(n), logger, { ...FAST, noticeSeconds: 0 }, noWait))!;
+    try {
+      const paths = ['/', '/api/main/health'];
+      expect(await lock.probe(paths)).toEqual(paths);
+      expect(n.log).not.toContain('release');
+    } finally { await lock.lift('failed'); }
+  });
+
   it('asks with its own token, and lets go', async () => {
     const n = node();
     const lock = (await MaintenanceLock.open(site(n), logger, { ...FAST, noticeSeconds: 0 }, noWait))!;

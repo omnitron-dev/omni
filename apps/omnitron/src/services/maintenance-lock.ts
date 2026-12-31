@@ -43,6 +43,11 @@ import { withTimeout } from '@omnitron-dev/titan/utils';
 export const DEPLOY_KEY = 'omnitron:maintenance:deploy';
 export const NOTICE_KEY = 'omnitron:maintenance:notice';
 
+// Both host upgrades and application deployments verify the public page and
+// Titan listener. Application readiness is checked separately by the rollout.
+const LISTENER_PATH = '/api/main/health';
+export const MAINTENANCE_PROBE_PATHS = ['/', LISTENER_PATH] as const;
+
 export interface MaintenanceTiming {
   /** The warning before the lock. 0 holds at once. */
   noticeSeconds: number;
@@ -277,12 +282,24 @@ export class MaintenanceLock {
     }
   }
 
-  /** Paths that did not answer 2xx through the gateway, asked with this lock's probe token. */
-  async probe(paths: readonly string[], id?: string): Promise<string[]> {
+  /** The pre-activation check also spans exactly one gateway generation. */
+  async probe(paths: readonly string[]): Promise<string[]> {
+    const gateway = await generation(this.site);
+    const probe = this.probeToken;
+    const failed = await this.probePass(paths, gateway.slice(0, 64), probe);
+    if (gateway !== await generation(this.site) || this.renewal || probe !== this.probeToken) return [...paths];
+    return failed;
+  }
+
+  private async probePass(paths: readonly string[], id: string, probe: string): Promise<string[]> {
+    if (!paths.length) throw Error('At least one maintenance route is required');
     const failed: string[] = [];
     for (const path of paths) {
+      if (probe !== this.probeToken) return [...paths];
       try {
-        await this.site.run(gatewayCommand(this.site, path, this.probeToken, id));
+        const body = await this.site.run(gatewayCommand(this.site, path, probe, id));
+        // A successful SPA fallback is not the response from Titan /health.
+        if (path === LISTENER_PATH && JSON.parse(body)?.status !== 'online') failed.push(path);
       } catch {
         failed.push(path);
       }
@@ -304,10 +321,22 @@ export class MaintenanceLock {
     }
     const id = gateway.slice(0, 64);
     const deadline = Date.now() + this.timing.probeWithinMs;
-    let failed = await this.probe(paths, id);
-    while (failed.length > 0 && Date.now() < deadline) {
+    let failed: string[];
+    for (;;) {
+      const probe = this.probeToken;
+      failed = await this.probePass(paths, id, probe);
+      // A renewal can arrive even after the last HTTP response. Confirm the
+      // same token across the whole pass before stopping further renewals.
+      if (!failed.length && this.renewal) {
+        try { await withTimeout(this.renewal, this.timing.seenWithinMs); }
+        catch {
+          this.stopRenewing();
+          return { lifted: false, reason: 'release-unconfirmed', heldMs: Date.now() - this.heldSince, failed };
+        }
+      }
+      if (probe !== this.probeToken) failed = [...paths];
+      if (!failed.length || Date.now() >= deadline) break;
       await this.sleep(3_000);
-      failed = await this.probe(paths, id);
     }
     if (failed.length === 0) {
       const { confirmed, heldMs } = await this.finish('deployed', gateway);

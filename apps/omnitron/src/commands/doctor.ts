@@ -127,6 +127,7 @@ export interface Skip {
 }
 
 type VolumeGroup = Omit<ContainerVolumeReading, 'role' | 'mount'> & {
+  capacityVaries?: true;
   uses: Array<Omit<ContainerVolumeReading, 'device' | 'engine' | 'filesystemId'> &
     Pick<ContainerState, 'service' | 'project' | 'stack' | 'containerId' | 'startedAt'> & { container: string }>;
 };
@@ -1605,8 +1606,13 @@ export async function checkVolumeCapacity(findings: Findings, container: Contain
       { engine, device, filesystemId, observedAt, availableBytes, totalBytes, uses: [] };
     group.uses.push({ ...use, container: name, project, stack, service, containerId, startedAt });
     if (observedAt < group.observedAt) group.observedAt = observedAt;
-    group.availableBytes = Math.min(group.availableBytes, availableBytes);
-    group.totalBytes = Math.min(group.totalBytes, totalBytes);
+    // A VM may expose several host mounts under one device and filesystem ID.
+    // Keep the tightest reading intact. Independent minima fabricate a ratio.
+    if (group.totalBytes !== totalBytes) group.capacityVaries = true;
+    if (availableBytes < group.availableBytes || (availableBytes === group.availableBytes && totalBytes > group.totalBytes)) {
+      group.availableBytes = availableBytes;
+      group.totalBytes = totalBytes;
+    }
     findings.volumes.set(key, group);
     if (use.role === 'minio-data') checkMinioCapacity(findings, name, availableBytes, totalBytes);
     else if (availableBytes === 0) findings.add({
@@ -1766,7 +1772,14 @@ function render(findings: Findings): void {
   const skips = findings.skipped();
 
   const lines: string[] = [];
-  for (const { availableBytes, totalBytes, observedAt, uses } of findings.volumes.values()) {
+  for (const { availableBytes, totalBytes, observedAt, uses, capacityVaries } of findings.volumes.values()) {
+    if (capacityVaries) {
+      lines.push('Reported capacity varies within one filesystem identity. Do not add these readings.');
+      for (const use of uses) {
+        lines.push(prism.dim(`${use.container} (${use.role}) ${use.availableBytes} of ${use.totalBytes} bytes available at ${use.observedAt}`));
+      }
+      continue;
+    }
     lines.push(`${availableBytes} of ${totalBytes} bytes available at ${observedAt}`);
     lines.push(prism.dim(uses.map(use => `${use.container} (${use.role})`).join(', ')));
   }

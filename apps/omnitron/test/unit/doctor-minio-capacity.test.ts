@@ -242,6 +242,16 @@ describe('doctor --volumes-only', () => {
     for (const [command] of execute.mock.calls) expect(command.args.join(' ')).not.toMatch(/\.Env|\.Cmd|\.Log/);
   });
 
+  it('keeps a real pair of counters when a virtual device reports different quotas', async () => {
+    probe(native, same, counters + '\n' + counters);
+    probe(observation, '252 22 41ed', 'a402 4096 52428800 900000 900000');
+    const result = await volumes([pg, container]);
+    expect(result.volumeCapacity).toMatchObject([{
+      capacityVaries: true, totalBytes: 200 * 1024 ** 3, availableBytes: 900000 * 4096,
+      uses: [{ totalBytes: 100 * 1024 ** 3 }, { totalBytes: 100 * 1024 ** 3 }, { totalBytes: 200 * 1024 ** 3 }],
+    }]);
+  });
+
   const directTarget = '/var/lib/separate-wal';
   const direct = { ...native, Mounts: [...native.Mounts, {
     Type: 'bind', Source: '/private/example', Destination: directTarget, RW: true,

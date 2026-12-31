@@ -43,8 +43,10 @@ Unknown images, layouts, generations, remote endpoints and unavailable
 
 `data.volumeCapacity[]` groups observations by local socket fingerprint,
 device and filesystem ID. Each group reports the earliest `observedAt` and
-the lowest observed `availableBytes` and `totalBytes` excluding reserved
-blocks. Its `uses[]` retain individual readings, project, stack, service,
+the lowest observed `availableBytes` paired with the same reading's
+`totalBytes`. When `capacityVaries` is true, a virtual device or a change
+in quota exposed different totals. Inspect each reading before sizing
+a write. Its `uses[]` retain individual readings, project, stack, service,
 container ID, start time and role (`minio-data`, `postgres-data` or
 `postgres-wal`). Count shared space once. Before a large write, check for
 fresh readings for every expected role and generation, even if `data.ok`

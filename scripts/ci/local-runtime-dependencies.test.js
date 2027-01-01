@@ -55,6 +55,11 @@ async function fixture(t) {
       for (const [index, data] of (options.payloads ?? []).entries()) await fs.writeFile(path.join(graph, 'payload-' + index), data);
       await fs.link(path.join(graph, 'lib.js'), path.join(graph, 'binary'));
       await fs.symlink('../apps/cli', path.join(graph, 'cli'));
+      if (options.nested) {
+        const web = path.join(cwd, 'apps/cli/web/node_modules');
+        await fs.mkdir(web);
+        await fs.symlink(options.nested, path.join(web, 'cli'));
+      }
       if (options.binTarget) {
         await fs.mkdir(path.join(graph, '.bin'));
         await fs.symlink(options.binTarget, path.join(graph, '.bin/cli'));
@@ -461,6 +466,60 @@ test('the files shortcut requires actual workspace links and refuses injection a
   }
 });
 
+const extra = { types: './dist/api/extra.d.ts', default: './dist/api/extra.js' };
+const publicEntry = { types: './dist/index.d.ts', default: './dist/index.js' };
+
+test('one new named export is distinct from a replacement or removal, even on a later attachment', supported, async t => {
+  const f = await fixture(t);
+  f.nested = '../..';
+  f.files['pnpm-workspace.yaml'] += '  - apps/cli/web\nverifyDepsBeforeRun: error\n';
+  f.files['apps/cli/web/package.json'] = json({ name: 'web', devDependencies: { cli: 'workspace:*' } });
+  const prepare = async entries => {
+    f.files['apps/cli/package.json'] = json({ name: 'cli', files: ['dist'],
+      exports: { '.': publicEntry, './one': publicEntry, ...entries, './last': publicEntry } });
+    await f.prepare();
+  };
+  await prepare({});
+  await prepare({ './extra': extra });
+  await prepare({ './extra': extra });
+  assert.equal(f.installs, 1);
+  await prepare({});
+  assert.equal(f.installs, 2);
+  await prepare({ './extra': extra });
+  await prepare({ './extra': publicEntry });
+  assert.equal(f.installs, 3);
+});
+
+test('an export cannot excuse changed links, scripts, policy, fields or injected workspace copies', supported, async t => {
+  for (const mode of ['missing', 'wrong', 'tamper', 'postinstall', 'field', 'metadata', 'injection', 'verify',
+    'target', 'wildcard', 'two', 'optional']) {
+    const f = await fixture(t);
+    f.nested = mode === 'missing' ? null : mode === 'wrong' ? '..' : '../..';
+    f.files['pnpm-workspace.yaml'] += '  - apps/cli/web\nverifyDepsBeforeRun: error\n';
+    f.files['apps/cli/web/package.json'] = json({ name: 'web', devDependencies: { cli: 'workspace:*' },
+      ...(mode === 'metadata' && { dependenciesMeta: { cli: { injected: true } } }) });
+    if (mode === 'injection') f.env.pnpm_config_inject_workspace_packages = 'true';
+    if (mode === 'verify') f.env.pnpm_config_verify_deps_before_run = 'false';
+    if (mode === 'optional') f.files['pnpm-workspace.yaml'] = f.files['pnpm-workspace.yaml'].replace('error', 'warn');
+    const manifest = { name: 'cli', files: ['dist'], exports: { '.': publicEntry } };
+    if (mode === 'postinstall') manifest.scripts = { postinstall: 'node prepare.js' };
+    if (mode === 'wildcard') manifest.exports['./*'] = './dist/*.js';
+    f.files['apps/cli/package.json'] = json(manifest);
+    await f.prepare();
+    if (mode === 'tamper') {
+      const link = path.join(path.dirname(f.modules), '2/cli');
+      await fs.unlink(link);
+      await fs.symlink('../../.', link);
+    }
+    if (mode === 'field') manifest.files.push('bin/helper.js');
+    if (mode === 'two') manifest.exports['./other'] = publicEntry;
+    manifest.exports['./extra'] = mode === 'target' ? { ...extra, default: './src/extra.js' } : extra;
+    f.files['apps/cli/package.json'] = json(manifest);
+    await f.prepare();
+    assert.equal(f.installs, 2, mode);
+  }
+});
+
 test('any lockfile, manifest, policy, patch, tool, environment or config change invalidates the slot', supported, async t => {
   const f = await fixture(t);
   await f.prepare();
@@ -699,9 +758,69 @@ test('a replaced slot cannot move someone else’s directory to the cleanup queu
   assert.equal(await fs.readFile(keep, 'utf8'), 'retained');
 });
 
+test('real pnpm verifies one new subpath through a nested workspace importer without installing twice', supported, async t => {
+  const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'local-runtime-export-')));
+  t.after(() => fs.rm(base, { recursive: true, force: true }));
+  const env = { ...process.env, HOME: base, XDG_CONFIG_HOME: path.join(base, 'config'),
+    pnpm_config_offline: 'true', pnpm_config_store_dir: path.join(base, 'store') };
+  // This fixture calls the producer directly. Inheriting the outer test
+  // launcher's pnpm exec flags models a different invocation, tested below.
+  for (const key of Object.keys(env)) if (/^p?npm_config_verify_deps_before_run$/i.test(key)) delete env[key];
+  const { packageManager } = JSON.parse(await fs.readFile(new URL('../../package.json', import.meta.url)));
+  const [manager] = (await fs.readFile(new URL('../../pnpm-lock.yaml', import.meta.url), 'utf8')).split('\n---\n');
+  const run = (cwd, exe, args, childEnv = env) => releaseCommand(cwd, exe, args, { env: childEnv, envMode: 'replace' });
+  let lock, installs = 0;
+  const progress = [];
+  const command = (cwd, exe, args, _signal, childEnv) => {
+    if (exe === 'pnpm' && args[0] === 'install') installs++;
+    return run(cwd, exe, args, childEnv);
+  };
+  for (const [added, hook, expected] of [[false, false, 1], [true, false, 1], [true, false, 1],
+    [false, false, 2], [false, true, 3], [true, true, 4]]) {
+    const stage = path.join(base, randomUUID());
+    const source = path.join(stage, 'source');
+    const write = (file, value) => fs.writeFile(path.join(source, file), value);
+    await fs.mkdir(path.join(source, 'apps/api/web'), { recursive: true });
+    await write('package.json', json({ name: 'local', private: true, packageManager }));
+    await write('pnpm-workspace.yaml', 'nodeLinker: hoisted\nverifyDepsBeforeRun: error\npackages:\n  - apps/*\n  - apps/api/web\n');
+    if (hook) await write('apps/api/record.cjs',
+      "require('node:fs').writeFileSync('../../node_modules/marker', String('./extra' in require('./package.json').exports))");
+    await write('apps/api/package.json', json({ name: '@example/api', version: '1.0.0', files: ['dist'],
+      ...(hook && { scripts: { postinstall: 'node record.cjs' } }),
+      exports: { '.': publicEntry, ...(added && { './extra': extra }) } }));
+    await write('apps/api/web/package.json', json({ name: 'web', devDependencies: { '@example/api': 'workspace:*' } }));
+    await write('apps/api/web/read.cjs', "try { console.log(require('@example/api/extra')) } catch (error) { console.log(error.code) }");
+    if (!lock) {
+      await write('pnpm-lock.yaml', manager + "\n---\nlockfileVersion: '9.0'\n");
+      await run(source, 'pnpm', ['install', '--lockfile-only', '--offline', '--no-frozen-lockfile']);
+      lock = await fs.readFile(path.join(source, 'pnpm-lock.yaml'), 'utf8');
+      assert.match(lock, /'@example\/api':\s+specifier: workspace:\*\s+version: link:\.\./);
+    } else await write('pnpm-lock.yaml', lock);
+    await run(source, 'git', ['init', '--quiet']);
+    await run(source, 'git', ['add', '.']);
+    await withLocalDependencies({ base, stage, command, env: { ...env }, signal: new AbortController().signal,
+      progress: line => progress.push(line) }, async (cwd, buildEnv) => {
+      if (hook) assert.equal(await fs.readFile(path.join(cwd, 'node_modules/marker'), 'utf8'), String(added));
+      for (const dir of ['.', 'apps/api/web'])
+        assert.equal(await fs.realpath(path.join(cwd, dir, 'node_modules/@example/api')), path.join(cwd, 'apps/api'));
+      await fs.mkdir(path.join(cwd, 'apps/api/dist/api'), { recursive: true });
+      await fs.writeFile(path.join(cwd, 'apps/api/dist/api/extra.js'), "module.exports = 'new'");
+      assert.equal(await run(cwd, 'pnpm', ['exec', 'node', 'apps/api/web/read.cjs'], buildEnv), added ? 'new' : 'ERR_PACKAGE_PATH_NOT_EXPORTED');
+    });
+    assert.equal(installs, expected);
+  }
+  assert.equal(progress.filter(line => line.startsWith('Reusing verified')).length, 2);
+  assert.equal(progress.filter(line => line.includes('seal bytes done')).length, 4);
+});
+
 // Exercise the regular local producer, two clean commits and real pnpm workspace
 // resolution. Only the costly compiler, application artifact and service are doubles.
-test('local-runtime performs one real offline frozen install across two pnpm exec checkouts and seals both', supported, async t => {
+test('local-runtime performs one real offline frozen install across two pnpm exec checkouts and seals both', supported,
+  t => checkProducer(t, 'files'));
+test('local-runtime restores mandatory pnpm validation for an added export under a pnpm exec launcher', supported,
+  t => checkProducer(t, 'exports'));
+
+async function checkProducer(t, change) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'local-runtime-producer-')));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const inherited = process.env;
@@ -717,7 +836,7 @@ test('local-runtime performs one real offline frozen install across two pnpm exe
   await fs.writeFile(path.join(repo, 'pnpm-workspace.yaml'),
     'nodeLinker: hoisted\nverifyDepsBeforeRun: error\npackages:\n  - packages/*\n');
   await fs.writeFile(path.join(repo, '.gitignore'), 'node_modules/\n');
-  const pkg = { name: 'example', version: '1.0.0', main: 'index.js', files: ['index.js'] };
+  const pkg = { name: 'example', version: '1.0.0', main: 'index.js', files: ['index.js', 'dist'], exports: { '.': './index.js' } };
   await fs.writeFile(path.join(repo, 'packages/lib/package.json'), json(pkg));
   // Pin the manager even on a fresh machine with no registry metadata.
   const lock = await fs.readFile(new URL('../../pnpm-lock.yaml', import.meta.url), 'utf8');
@@ -741,6 +860,15 @@ test('local-runtime performs one real offline frozen install across two pnpm exe
       assert.equal(opts.env.pnpm_config_store_dir, path.join(root, 'store'));
       assert.equal(Object.hasOwn(opts.env, 'CODEX_THREAD_ID'), false);
       if (args[0] === 'exec') {
+        if (contents === 'second' && change === 'exports') {
+          assert.equal(opts.env.pnpm_config_verify_deps_before_run, 'error');
+          // A stale importer must stop pnpm before it runs the requested program.
+          const rootManifest = path.join(cwd, 'package.json');
+          const original = await fs.readFile(rootManifest, 'utf8');
+          await fs.writeFile(rootManifest, original.replace('workspace:*', 'workspace:^'));
+          await assert.rejects(releaseCommand(cwd, exe, ['exec', 'node', '--version'], opts), /ERR_PNPM_VERIFY_DEPS_BEFORE_RUN/);
+          await fs.writeFile(rootManifest, original);
+        }
         const actual = await releaseCommand(cwd, exe, ['exec', 'node', '-p', "require('example')"], opts);
         assert.equal(actual, contents);
         return;
@@ -767,7 +895,8 @@ test('local-runtime performs one real offline frozen install across two pnpm exe
       const next = path.join(root, 'other');
       await git('clone', '--quiet', '--local', repo, next);
       repo = next;
-      pkg.files.push('bin/helper.js');
+      if (change === 'files') pkg.files.push('bin/helper.js');
+      else pkg.exports['./extra'] = extra;
       await fs.writeFile(path.join(repo, 'packages/lib/package.json'), json(pkg));
     }
     process.env.CODEX_THREAD_ID = 'launcher-' + contents;
@@ -781,12 +910,13 @@ test('local-runtime performs one real offline frozen install across two pnpm exe
     const userPath = contents === 'explicit-bin' ? bin + path.delimiter + launchPath : launchPath;
     expectedPath = path.dirname(process.execPath) + path.delimiter + userPath;
     const launcher = JSON.parse(await releaseCommand(repo, 'pnpm', ['exec', 'node', '-p',
-      "JSON.stringify(Object.fromEntries(['PATH','INIT_CWD','PNPM_PACKAGE_NAME','npm_command','npm_config_user_agent'].map(k=>[k,process.env[k]])))"],
-    { env: { ...process.env, PATH: userPath, pnpm_config_verify_deps_before_run: 'false' }, envMode: 'replace' }));
+      "JSON.stringify(Object.fromEntries(['PATH','INIT_CWD','PNPM_PACKAGE_NAME','npm_command','npm_config_user_agent','pnpm_config_verify_deps_before_run','npm_config_verify_deps_before_run'].map(k=>[k,process.env[k]])))"],
+    { env: { ...process.env, PATH: userPath, npm_config_verify_deps_before_run: 'false', pnpm_config_verify_deps_before_run: 'false' }, envMode: 'replace' }));
     assert.deepEqual(launcher.PATH.split(path.delimiter).slice(0, 2), [bin, bin]);
     Object.assign(process.env, launcher);
     await withLocalRuntime(repo, cache, run, line => progress.push(line), async () => 'staged', { instance: path.join(root, 'instance') });
     assert.equal(process.env.PATH, launcher.PATH);
+    assert.equal(process.env.pnpm_config_verify_deps_before_run, 'false');
     if (contents === 'second') assert.deepEqual(events, ['install', 'check', 'seal', 'check', 'seal']);
   }
   assert.deepEqual(events.slice(5), ['install', 'check', 'seal']);
@@ -794,4 +924,4 @@ test('local-runtime performs one real offline frozen install across two pnpm exe
   assert.equal(progress.filter(line => line.startsWith('Reusing verified locked dependencies')).length, 1);
   assert.equal(progress.filter(line => line.includes('seal bytes done')).length, 2);
   assert.equal(progress.filter(line => /^Local preparation checkout done elapsedMs=\d+$/.test(line)).length, 3);
-});
+}

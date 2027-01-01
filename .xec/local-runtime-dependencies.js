@@ -91,13 +91,50 @@ async function bytes(file, before, signal, { inspectConfig, buffer } = {}) {
   } finally { await fd.close(); }
 }
 
+// Prove one addition against the actual pre-install key, not a digest with
+// all exports stripped. The old entries (including conditions and order),
+// manifest formatting, importers, lockfile and producer stay byte-bound.
+function addedExportLinks(source, projects, lists, files, keyOf, installed) {
+  const subpath = /^\.\/[\w-]+(?:\/[\w-]+)*$/;
+  for (const [name, { root, pkg, suffix }] of lists) {
+    const entries = Object.entries(pkg.exports ?? {});
+    if (!pkg.files.includes('dist') || !entries.some(([key]) => key === '.') ||
+        entries.some(([key]) => key !== '.' && !subpath.test(key))) continue;
+    const importers = projects.filter(([, manifest]) =>
+      [manifest.dependencies, manifest.devDependencies, manifest.optionalDependencies, manifest.peerDependencies]
+        .some(deps => Object.hasOwn(deps ?? {}, pkg.name)));
+    if (!importers.length || importers.some(([, manifest]) =>
+      ![manifest.dependencies, manifest.devDependencies].some(deps => deps?.[pkg.name] === 'workspace:*'))) continue;
+    for (const [key, value] of entries) {
+      if (key === '.' || key.split('/').includes('node_modules') || Object.keys(value ?? {}).join(',') !== 'types,default' ||
+          typeof value.default !== 'string' || !/^\.\/dist\/(?:[\w-]+\/)*[\w-]+\.js$/.test(value.default) ||
+          value.default.includes('/node_modules/') || value.types !== value.default.slice(0, -3) + '.d.ts') continue;
+      const prior = { ...pkg, exports: { ...pkg.exports } };
+      delete prior.exports[key];
+      const digest = fingerprint(JSON.stringify(prior, null, 2) + suffix);
+      if (keyOf(files.map(entry => entry[0] === name ? [name, digest] : entry)) === installed) {
+        const parents = ['.', ...importers.map(([dir]) => dir)];
+        return new Map(parents.map(dir => [path.join(dir, 'node_modules', pkg.name), path.join(source, root)]));
+      }
+    }
+  }
+}
+
 // Hooks and source-dependent installs cannot be represented by the frozen
 // manifest contract. They continue through the ordinary installer.
-async function inputs(source, env, command, signal) {
+async function inputs(source, env, command, signal, receipt, pnpmExec) {
   if (Object.keys(env).some(key => /^(?:pnpm|npm)_config_(?:global[-_]?)?pnpmfile$/i.test(key))) return;
   const producer = producerEnvironment(source, env);
   let hasHook = false, copies = Object.keys(env).some(key => injected.test(key));
-  const inspectConfig = data => {
+  const verification = /verify[-_]?deps[-_]?before[-_]?run/i;
+  // pnpm exec disables its child's later checks. Only the recognized launcher
+  // may supply this value; re-enable validation before that child runs Turbo.
+  let strict = false, override = Object.keys(env).some(key => verification.test(key) &&
+    !(pnpmExec && /^p?npm_config_verify_deps_before_run$/.test(key) && env[key] === 'false'));
+  const inspectConfig = (data, workspace = false) => {
+    if (workspace) strict = /^verifyDepsBeforeRun: error$/m.test(data) &&
+      !verification.test(data.toString().replace(/^verifyDepsBeforeRun: error$/m, ''));
+    else if (verification.test(data)) override = true;
     if (externalHook.test(data)) hasHook = true;
     if (injected.test(data)) copies = true;
     producer.declare(data);
@@ -121,6 +158,7 @@ async function inputs(source, env, command, signal) {
   };
   let manager, workspace;
   const lists = new Map();
+  const projects = [];
   for (const name of list) {
     signal.throwIfAborted();
     const file = path.join(source, name);
@@ -129,7 +167,7 @@ async function inputs(source, env, command, signal) {
     if (!(await remember(file))?.isFile()) return;
     const data = await fs.readFile(file);
     if (['.npmrc', '.pnpmrc', 'pnpm-workspace.yaml', 'package.json'].includes(path.basename(name)) ||
-        path.basename(name).startsWith('.pnpm-config.')) inspectConfig(data);
+        path.basename(name).startsWith('.pnpm-config.')) inspectConfig(data, name === 'pnpm-workspace.yaml');
     if (path.basename(name) === 'binding.gyp') return;
     if (path.basename(name) === 'package.json') {
       const pkg = JSON.parse(data);
@@ -138,6 +176,7 @@ async function inputs(source, env, command, signal) {
       if (['preinstall', 'install', 'postinstall', 'prepublish', 'preprepare', 'prepare', 'postprepare', 'pnpm:devPreinstall']
         .some(item => pkg.scripts?.[item])) return;
       const root = path.dirname(name);
+      projects.push([root, pkg]);
       roots.push(root);
       // Only the top-level pack list in an unambiguous JSON representation.
       // Keep even formatting, duplicate keys and nested "files" significant.
@@ -145,7 +184,7 @@ async function inputs(source, env, command, signal) {
           Array.isArray(pkg.files) && pkg.files.every(file => typeof file === 'string' && /^[\w./-]+$/.test(file))) {
         const suffix = data.at(-1) === 10 ? '\n' : '';
         if (data.equals(Buffer.from(JSON.stringify(pkg, null, 2) + suffix)))
-          lists.set(name, { root, name: pkg.name, digest: fingerprint(JSON.stringify({ ...pkg, files: [] }, null, 2) + suffix) });
+          lists.set(name, { root, name: pkg.name, pkg, suffix, digest: fingerprint(JSON.stringify({ ...pkg, files: [] }, null, 2) + suffix) });
       }
       const bins = typeof pkg.bin === 'string' && pkg.name ? { [path.basename(pkg.name)]: pkg.bin } : pkg.bin;
       for (const [bin, rel] of Object.entries(bins ?? {})) {
@@ -196,9 +235,12 @@ async function inputs(source, env, command, signal) {
   const installEnv = Object.fromEntries(environment);
   if ('pnpm@' + (await command('pnpm', ['--version'], installEnv)).trim() !== manager) return;
   // Never persist the environment or registry configuration.
-  const key = fingerprint(JSON.stringify([source, versions, tools, environment, files]));
+  const keyOf = manifests => fingerprint(JSON.stringify([source, versions, tools, environment, manifests]));
+  const key = keyOf(files);
   const input = { key, roots: roots.sort(), executables, installEnv, assertCurrent };
   if (!copies && lists.size) {
+    if (strict && !override && receipt?.key && receipt.key !== key && (!receipt.extension || receipt.extension === key))
+      input.added = addedExportLinks(source, projects, lists, files, keyOf, receipt.key);
     const links = new Map();
     const projected = files.map(entry => {
       const item = lists.get(entry[0]);
@@ -386,8 +428,10 @@ async function acquire(base, stage) {
   return { slot, previous, receipt, publish: receipt => writePrivateRecord(owner, { ...identity, receipt }) };
 }
 
-const matching = (receipt, input) => receipt?.key === input.key ||
-  Boolean(input.linkedKey && receipt?.linkedKey === input.linkedKey);
+// Keep the true installation key. After an addition only that same
+// extension can reuse it again; removing or replacing it must reinstall.
+const matching = (receipt, input) => Boolean(input.added) || (!receipt?.extension &&
+  (receipt?.key === input.key || Boolean(input.linkedKey && receipt?.linkedKey === input.linkedKey)));
 
 async function attach(source, previous, receipt, input, signal, progress) {
   if (!matching(receipt, input) || !Array.isArray(receipt.indices) || !receipt.indices.includes(0)) return false;
@@ -404,8 +448,8 @@ async function attach(source, previous, receipt, input, signal, progress) {
     }
     attached();
     // A workspace declaration alone cannot prove that pnpm linked it.
-    // Require the actual link in the sealed graph before accepting a different pack list.
-    const links = receipt.key !== input.key ? new Map(input.links) : undefined;
+    // Require the actual links before accepting a pack list or export change.
+    const links = receipt.key !== input.key ? new Map(input.added ?? input.links) : undefined;
     if (receipt.digest !== await seal(source, receipt.indices.map(i => input.roots[i]), signal, input.executables, progress, links))
       throw Error('Dependency snapshot changed');
     return true;
@@ -449,7 +493,7 @@ async function detach(source, input, receipt, cache, stage, pristine) {
   await cache.publish(receipt);
 }
 
-export async function withLocalDependencies({ base, stage, env, command, signal, progress, allowReuse = true }, build) {
+export async function withLocalDependencies({ base, stage, env, command, signal, progress, allowReuse = true, pnpmExec }, build) {
   const checkout = path.join(stage, 'source');
   const install = async (source, installEnv = env) => {
     progress('Installing locked dependencies');
@@ -465,12 +509,13 @@ export async function withLocalDependencies({ base, stage, env, command, signal,
   env.OMNITRON_HOME = path.join(cache.slot, 'home');
   await fs.rename(checkout, source);
   try {
-    const inspectedInputs = await inputs(source, env, (exe, args, childEnv) => command(source, exe, args, signal, childEnv), signal);
+    const inspectedInputs = await inputs(source, env, (exe, args, childEnv) => command(source, exe, args, signal, childEnv), signal,
+      cache.receipt, pnpmExec);
     const input = allowReuse ? inspectedInputs : undefined;
     inspected();
     let receipt;
     if (input && await runBuildPhase(base, 'install', signal, execution => attach(source, cache.previous, cache.receipt, input, execution, progress))) {
-      receipt = cache.receipt;
+      receipt = input.added ? { ...cache.receipt, extension: input.key } : cache.receipt;
       progress('Reusing verified locked dependencies from an earlier local build');
     } else {
       if (input && cache.receipt) progress(matching(cache.receipt, input)
@@ -494,7 +539,9 @@ export async function withLocalDependencies({ base, stage, env, command, signal,
     const pristine = receipt && (await inspect(original))?.isFile() ? path.join(stage, 'workspace-state') : null;
     if (pristine) await fs.copyFile(original, pristine, fs.constants.COPYFILE_EXCL);
     signal.throwIfAborted();
-    const result = await build(source, inspectedInputs?.installEnv ?? env);
+    const buildEnv = receipt?.extension
+      ? { ...input.installEnv, pnpm_config_verify_deps_before_run: 'error' } : inspectedInputs?.installEnv ?? env;
+    const result = await build(source, buildEnv);
     signal.throwIfAborted();
     if (receipt) await detach(source, input, { ...receipt, linkedKey: input.linkedKey }, cache, stage, pristine);
     return result;

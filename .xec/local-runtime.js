@@ -24,11 +24,11 @@ const absent = error => { if (error.code !== 'ENOENT') throw error; return null;
 function producerPath(root, env) {
   const dirs = env.PATH.split(path.delimiter);
   const bin = path.join(root, 'node_modules/.bin');
-  if (env.npm_command === 'exec' && /^pnpm\/12\.\d+\.\d+ /.test(env.npm_config_user_agent) &&
-      env.PNPM_PACKAGE_NAME && env.INIT_CWD === root && dirs[0] === bin && dirs[1] === bin)
-    dirs.splice(0, 2);
+  const pnpmExec = Boolean(env.npm_command === 'exec' && /^pnpm\/12\.\d+\.\d+ /.test(env.npm_config_user_agent) &&
+    env.PNPM_PACKAGE_NAME && env.INIT_CWD === root && dirs[0] === bin && dirs[1] === bin);
+  if (pnpmExec) dirs.splice(0, 2);
   // An ambiguous prefix or a user-supplied occurrence stays intact.
-  return { PATH: [path.dirname(process.execPath), ...dirs].join(path.delimiter), allowReuse: !dirs.includes(bin) };
+  return { PATH: [path.dirname(process.execPath), ...dirs].join(path.delimiter), allowReuse: !dirs.includes(bin), pnpmExec };
 }
 
 // Only these offline operations traverse the entire runtime several times.
@@ -299,7 +299,7 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
       "import { assertStandaloneNodeConfiguration } from './apps/omnitron/scripts/standalone-node.js'; assertStandaloneNodeConfiguration(process.config.variables);"]);
     return buildInWorkspace(base, revision, id => { job = id; }, async (stage, verifyVolumes) => {
       const source = path.join(stage, 'source'), output = path.join(stage, 'runtime');
-      const { PATH, allowReuse } = producerPath(root, process.env);
+      const { PATH, ...launcher } = producerPath(root, process.env);
       const env = { ...process.env, OMNITRON_HOME: path.join(stage, 'home'), TZ: 'UTC', PATH,
         TURBO_CACHE_DIR: process.env.TURBO_CACHE_DIR || path.join(base, 'turbo') };
       const command = async (cwd, exe, args, execution = signal, childEnv = env, timeoutMs = workspaceOperationMs) => {
@@ -319,7 +319,7 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
       if (await superseded()) throw stale(); // Do not move the previous dependency slot for an obsolete checkout.
       // Return normally on drift so verified dependencies are detached and
       // their receipt is published. Cancellation and build failures still throw.
-      const result = await withLocalDependencies({ base, stage, env, command, signal, progress, allowReuse }, async (checkout, buildEnv) => {
+      const result = await withLocalDependencies({ base, stage, env, command, signal, progress, ...launcher }, async (checkout, buildEnv) => {
         const execute = (exe, args, execution, timeout) => command(checkout, exe, args, execution, buildEnv, timeout);
         const phase = (name, exe, args) => runBuildPhase(base, name, signal, execution =>
           execute(exe, args, execution, name === 'seal' ? sealMs : workspaceOperationMs));

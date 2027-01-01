@@ -1399,11 +1399,11 @@ rollout.command('system-preview <inboxId>').allowExcessArguments(false)
   });
 
 rollout.command('system-transition <operation> <inboxId>').allowExcessArguments(false)
-  .description('Prepare, observe-prepare, apply, observe a detached direct apply, recover or read local journal status for a delivered Linux transition')
+  .description('Prepare, observe-prepare, apply, observe, recover, read status or observe-external for a delivered Linux transition')
   .requiredOption('--manifest <sha256>', 'Digest returned by the local plan delivery import')
   .requiredOption('--recipient-review <sha256>', 'Original administrative recipient digest from delivery review')
   .requiredOption('--revision <number>', 'Reviewed native selection revision')
-  .option('--review <sha256>', 'Exact prepared transition digest for apply, observe and recover')
+  .option('--review <sha256>', 'Exact transition digest for apply, observe, observe-external and recover')
   .structuredAction(async (operation: string, inboxId: string, options) => {
     const { fleetSystemTransition } = await import('../commands/fleet-system-transition.js');
     await fleetSystemTransition(operation, inboxId, options);

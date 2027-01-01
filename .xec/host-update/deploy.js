@@ -3,12 +3,14 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import { deliveryRecipient, platformDeployment as platform } from '../../apps/omnitron/src/shared/host-deployment-policy.ts';
+import { parseStrict } from '../../apps/omnitron/data/operations/recovery-observations.js';
+import { OMNITRON_HOME } from '../../apps/omnitron/src/config/defaults.ts';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { setTimeout as delay } from 'node:timers/promises';
 import { privateFile } from '../release/stack-auto.js';
 import { saveEvidence } from '../evidence.js';
 import { prepareDelivery } from '../commands/host-delivery.js';
-import { certifiedHost, digest, requireHostHealth, verifyStage } from './inventory.js';
+import { certifiedHost, digest, inventory, requireHostHealth, uuid, verifyStage } from './inventory.js';
 import { directInputs, hostPlan, receiverQualification } from './plan.js';
 import { verifyOperator } from './operator.js';
 import { hostAuto, interrupted } from './auto.js';
@@ -25,6 +27,157 @@ const missing = error => {
   if (error.code !== 'ENOENT') throw error;
 };
 const existing = file => read(file).catch(missing);
+
+async function deploymentDirectory(base) {
+  const stat = await fs.lstat(base);
+  if (!stat.isDirectory() || stat.mode & 0o077 || stat.uid !== process.getuid() || await fs.realpath(base) !== base)
+    throw Error('Use a physical owner-only deployment directory');
+}
+
+const evidence = async file => {
+  const bytes = await text(file);
+  if ((await fs.stat(file)).nlink !== 1) throw Error('Expected a unique deployment record');
+  return parseStrict(bytes);
+};
+
+function supersededOwner(log) {
+  const { terminal, supersession, ...intent } = log;
+  const { requestId, policy } = intent;
+  if (terminal !== 'superseded' || !supersession || !digest(policy) || !uuid(requestId) ||
+      supersession.intent !== hash(intent) || !digest(supersession.acceptance) || !digest(supersession.current) ||
+      !digest(supersession.original) || !uuid(supersession.rollout) || !uuid(supersession.inboxId) ||
+      !digest(supersession.hostReview) || supersession.rollout === requestId)
+    throw Error('Incomplete supersession evidence');
+  return { requestId, policy, terminal, review: hash(['supersede-deploy@1', requestId, policy, supersession]) };
+}
+
+// Status validates the delivered inputs, the consume-once record and both
+// audited receipts. The original operator may differ, but its machine, units,
+// instance and registration must match the independently accepted handoff.
+async function deploymentSite(home, journal) {
+  const dir = path.join(home, 'system-delivery-inputs', journal.inboxId);
+  const { observed } = await evidence(path.join(dir, 'verified.json'));
+  const plan = await evidence(path.join(dir, 'host.json'));
+  const checked = deliveryRecipient.safeParse(observed?.recipient);
+  if (!checked.success || checked.data.review !== journal.recipientReview ||
+      observed.review !== journal.recipientReview || observed.inboxId !== journal.inboxId ||
+      observed.phase !== 'plan-verified' || observed.hostReview !== journal.hostReview ||
+      plan.schema !== 5 || hash(plan) !== journal.hostReview || !same(plan.host, journal.source) ||
+      plan.rollout !== plan.pair.stage.id || !uuid(plan.rollout) || plan.publication.commit !== journal.targetCommit ||
+      journal.ownerCommit !== journal.backendCommit || journal.ownerCommit !== plan.baseline.commit)
+    throw Error('Different delivered direct plan or recipient');
+  const site = { ...checked.data.recipient };
+  delete site.operatorReview;
+  if (!['nodeId', 'endpointSha256', 'sshFingerprint'].every(k => site[k] === journal[k]))
+    throw Error('Different delivery registration');
+  return { site, plan, planReview: observed.planReview };
+}
+
+/** Close only a stale prepare, never an uncertain apply. There is deliberately
+ * no dispatch capability here, including host-auto's usual recovery observers. */
+export async function supersedeDeployment(nodeId, requestId, accepted, { review, dryRun },
+    { root, home = OMNITRON_HOME, call, signal, wait, progress }) {
+  if (!uuid(nodeId) || !uuid(requestId) || review !== undefined && (!digest(review) || dryRun))
+    throw Error('Use the exact node, request and either a preview or its review digest');
+  const base = path.join(root, '.release-artifacts', 'deployment');
+  const active = path.join(base, nodeId + '.json');
+  const directory = path.join(base, nodeId, requestId);
+  const history = path.join(directory, 'operation.json');
+  const transition = path.join(directory, 'transition.json');
+  await deploymentDirectory(base);
+  const run = async () => {
+    const current = await evidence(active), saved = await evidence(history);
+    const { terminal, supersession, ...log } = saved;
+    const owner = { requestId, policy: log.policy };
+    if (log.requestId !== requestId || log.nodeId !== nodeId || !digest(log.policy) ||
+        log.phase !== 'plan-verified' || log.stageRequested !== true || log.plan?.verified !== true ||
+        log.operator?.verified !== true || log.plan.review !== log.operator.review ||
+        (terminal === undefined ? supersession !== undefined || !same(current, owner) :
+          terminal !== 'superseded' || (!same(current, owner) && !same(current, supersededOwner(saved)))))
+      throw Error('Expected the original pending deployment or its exact supersession');
+    const old = await evidence(transition), next = await evidence(accepted);
+    if (old.nodeId !== nodeId || old.revision !== log.review?.revision || old.hostReview !== log.review.hostReview ||
+        old.inboxId !== log.plan.inboxId || old.manifest !== log.plan.manifest || old.recipientReview !== log.plan.review ||
+        next.nodeId !== nodeId || next.targetCommit !== old.targetCommit || next.revision < old.revision ||
+        old.inboxId === next.inboxId || old.hostReview === next.hostReview)
+      throw Error('Expected distinct transitions of the same registered node and publication');
+    const check = async (file, binding, expected) => {
+      const original = file === transition;
+      let journal, sample;
+      const readOnly = async (argv, timeout) => {
+        const status = same(argv, fleet('system-transition', 'status', binding.inboxId, '--manifest', binding.manifest,
+          '--recipient-review', binding.recipientReview, '--revision', String(binding.revision)));
+        if (expected && journal && same(argv, ['remote', 'status', journal.source.target, '--health'])) {
+          const reply = await call(['remote', 'status', nodeId, '--health'], timeout);
+          if (reply?.execution?.recovery?.status === 'ready') sample = inventory(reply, nodeId, binding.targetCommit);
+          return reply;
+        }
+        if (!status && !same(argv, fleet('delivery-recipient', nodeId)))
+          throw Error('Only transition status, registration and health checks are permitted');
+        const reply = await call(argv, timeout);
+        if (status) {
+          if (original ? reply?.phase !== 'unconfirmed' || reply.pending !== 'prepare' :
+              reply?.phase !== 'accepted' || reply.ownerCommit !== reply.backendCommit)
+            throw Error('Expected an unresolved preparation and an independently accepted direct installation');
+          if (expected && !same(reply, expected.journal)) throw Error('The accepted transition changed before verification');
+          journal ??= reply;
+        }
+        return reply;
+      };
+      const report = await hostAuto(file, { dryRun: !expected }, readOnly, progress, signal, wait);
+      if (expected) {
+        if (report.phase !== 'accepted' || report.stableObservations !== 2 || !sample)
+          throw Error('Independent installation lacks stable acceptance');
+        return sample;
+      }
+      return { journal, ...await deploymentSite(home, journal) };
+    };
+    const from = await check(transition, old);
+    const to = await check(accepted, next);
+    if (from.plan.rollout !== requestId || log.source !== hash(from.plan.host) ||
+        log.review.applications !== from.plan.host.apps.length ||
+        log.review.containers !== from.plan.pair.stackReviews.resources.containers.length ||
+        log.review.planReview !== from.planReview || to.plan.rollout === requestId ||
+        !(Date.parse(to.plan.pair.stage.createdAt) > Date.parse(from.plan.pair.stage.updatedAt)) ||
+        !same(from.site, to.site) || !same(from.plan.baseline, to.plan.baseline) ||
+        !same(from.plan.candidate, to.plan.candidate) || !same(from.plan.publication, to.plan.publication) ||
+        from.plan.host.target !== to.plan.host.target || to.plan.host.epoch < from.plan.host.epoch ||
+        (to.plan.host.epoch === from.plan.host.epoch) !== (to.plan.host.ownerId === from.plan.host.ownerId))
+      throw Error('The accepted installation does not prove a later replacement on this machine');
+    const live = await check(accepted, next, to);
+    const prior = new Set(from.plan.host.apps.map(app => app.generation));
+    if (live.epoch <= from.plan.host.epoch || live.ownerId === from.plan.host.ownerId ||
+        live.apps.some(app => prior.has(app.generation)))
+      throw Error('The old execution owner or generation is still present');
+    const proof = { intent: hash(log),
+      original: hash(from.journal), rollout: to.plan.rollout, inboxId: next.inboxId, hostReview: next.hostReview,
+      acceptance: hash(to.journal), current: hash(live) };
+    const closed = { ...log, terminal: 'superseded', supersession: proof };
+    const final = supersededOwner(closed);
+    if (terminal && !same(saved, closed) || review !== undefined && final.review !== review)
+      throw Error('Supersession evidence differs from the reviewed replacement');
+    const guard = async expected => {
+      signal?.throwIfAborted();
+      if (!same(to, await check(accepted, next)) ||
+          !same(from, await check(transition, old)) || !same(old, await evidence(transition)) ||
+          !same(next, await evidence(accepted)) || !same(current, await evidence(active)) ||
+          !same(expected, await evidence(history))) throw Error('Deployment changed during supersession');
+      signal?.throwIfAborted();
+    };
+    await guard(saved);
+    if (review && !same(current, final)) {
+      if (!terminal) {
+        await saveEvidence(history, closed);
+        await guard(closed);
+      }
+      await saveEvidence(active, final);
+    }
+    return { nodeId, requestId, phase: review || current.terminal ? 'superseded' : 'reviewed',
+      original: 'unconfirmed', pending: 'prepare', replacement: proof.rollout, targetCommit: next.targetCommit,
+      review: final.review };
+  };
+  return review ? withKernelFileLock(active + '.lock', run) : run();
+}
 
 function matchesRecipient(p, reply, review) {
   const site = reply.recipient;
@@ -187,6 +340,17 @@ export async function deploy(file, { dryRun, review: unitReview }, services) {
   const execute = async () => {
     const current = await existing(active);
     let log = await existing(history);
+    if (current?.terminal !== undefined &&
+        !['accepted', 'aborted', 'rolled-back', 'not-dispatched', 'superseded'].includes(current.terminal))
+      throw Error('Unrecognized deployment terminal evidence');
+    if (log?.terminal === 'superseded' || current?.terminal === 'superseded' && current.requestId === requestId)
+      throw Error('A superseded deployment cannot be resumed');
+    if (current?.terminal === 'superseded') {
+      if (!uuid(current.requestId)) throw Error('Invalid supersession request');
+      const previous = await evidence(path.join(base, nodeId, current.requestId, 'operation.json'));
+      if (previous.nodeId !== nodeId || !same(current, supersededOwner(previous)))
+        throw Error('Supersession differs from the original deployment');
+    }
     if (current && current.requestId !== requestId && !current.terminal)
       throw Error('An unfinished deployment already owns this node: ' + current.requestId);
     if (log && (log.policy !== policy || log.nodeId !== nodeId || log.requestId !== requestId ||
@@ -418,8 +582,6 @@ export async function deploy(file, { dryRun, review: unitReview }, services) {
   };
   if (dryRun) return execute();
   await fs.mkdir(base, { recursive: true, mode: 0o700 });
-  const stat = await fs.lstat(base);
-  if (!stat.isDirectory() || stat.mode & 0o077 || stat.uid !== process.getuid() || await fs.realpath(base) !== base)
-    throw Error('Use a physical owner-only deployment directory');
+  await deploymentDirectory(base);
   return withKernelFileLock(active + '.lock', execute);
 }

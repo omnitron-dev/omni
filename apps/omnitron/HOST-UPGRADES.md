@@ -1238,6 +1238,33 @@ registration and audit checks. An unconfirmed intent cannot grant a retry.
 An older journal without the final acknowledgement needs independent
 inspection. Never synthesize that acknowledgement.
 
+For a schema 5 plan that Fleet delivered but **never attempted**, an
+independent administrator may already have completed a direct installation.
+In that case use the original plan inbox and recipient. From the service
+instance's `omnitron --json runtime update status --journal` verify
+`receipt.phase` is `accepted`, `receipt.plan.systemPair.direct` is true and
+`receipt.plan.systemPair.hostReview` matches the delivered review. Set
+`REVISION` from `receipt.plan.before.revision` and `TRANSITION_REVIEW` from
+`receipt.digest`. Keep the private journal on the host.
+
+```sh
+pair=("$PLAN_INBOX_ID" --manifest "$PLAN_MANIFEST" --recipient-review "$REVIEW" --revision "$REVISION")
+omnitron --json fleet rollout system-transition status "${pair[@]}"
+# Proceed only for the original delivered plan or the same interrupted external observation.
+omnitron --json fleet rollout system-transition observe-external "${pair[@]}" --review "$TRANSITION_REVIEW"
+omnitron --json fleet rollout system-transition status "${pair[@]}"
+```
+
+Fleet verifies the original operator and plan under the registered lease. Its
+only transition command on the host is `observe`. The original operator must
+confirm its completed record against the current instance receipt. Fleet
+records the observation separately, reserves that resident selection and
+audits acceptance. Check for `phase: accepted` and the same
+`externalReview` and `receipt.review`. This cannot authorize another apply
+or recovery. On interruption only the same external observation can complete
+its partial record. An absent completion record, a changed installation or
+a pending Fleet apply requires a separate investigation.
+
 Each operation uses a registered administrative lease. Fleet checks the
 original delivery before preparation and application. It records intent on
 the controller before each dispatch. After a lost reply, reconcile the

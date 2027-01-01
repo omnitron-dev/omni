@@ -9,8 +9,8 @@ import policy from '../release-policy.mjs';
 import { publishedPlatform } from '../release/published.js';
 import { planStackRecovery, runStackProfile, stackTransitions } from '../release/stack.js';
 import { privateFile, stackAuto } from '../release/stack-auto.js';
-import { deploy } from '../host-update/deploy.js';
-import { retainNativeRuntime } from '../native-delivery.mjs';
+import { deploy, supersedeDeployment } from '../host-update/deploy.js';
+import { retainNativeHandoff } from '../native-delivery.mjs';
 import { installedCopies, resolveLocalRuntime, withLocalReader, withLocalRuntime, verifyLocalRuntime } from '../local-runtime.js';
 import { localCleanup, physicalCache } from '../local-runtime-cleanup.js';
 import { developmentCacheDirectory } from '../../apps/omnitron/bin/sdk-transition.js';
@@ -30,13 +30,13 @@ import { controllerEnvironment } from '../controller-cli.js';
 
 export { receiverQualification } from '../host-update/plan.js';
 
-async function retain(base, reader, provider, context, evidence) {
+async function retain(base, reader, provider, context, evidence, catalog) {
   const directory = path.join(base, 'native-' + context.commit + '-' + evidence.id + '-' + evidence.attempt);
-  const runtime = await withLocalReader(base, reader, local =>
-    withKernelFileLock(directory + '.lock', () => retainNativeRuntime({
-      directory, localRuntime: local?.directory, readerCommit: reader, readerArtifact: local?.artifact, evidence, context,
-      download: destination => provider.downloadNative(context, evidence, destination),
-    })));
+  const runtime = await withKernelFileLock(directory + '.lock', () => retainNativeHandoff({
+    directory, readerCommit: reader, evidence, context, catalog, repository: policy.repository,
+    withReader: read => withLocalReader(base, reader, read),
+    download: destination => provider.downloadNative(context, evidence, destination),
+  }));
   return { commit: context.commit, previous: context.previous, node: context.node, workflowCommit: evidence.workflowCommit,
     run: evidence.url, runtime };
 }
@@ -109,7 +109,9 @@ async function runUpdate(operation, target, values, options) {
     await provider.ci({ ...context, name: 'Source CI' });
     const evidence = await provider.native(context, { runId });
     const base = await physicalCache(developmentCacheDirectory(cache), true);
-    const result = await retain(base, reader, provider, context, evidence);
+    const catalog = values.baselineCatalog === undefined ? undefined :
+      { receipt: path.resolve(root, values.baselineCatalog), home: OMNITRON_HOME };
+    const result = await retain(base, reader, provider, context, evidence, catalog);
     output(JSON.stringify(result, null, 2));
     return result;
   }
@@ -155,6 +157,7 @@ async function runUpdate(operation, target, values, options) {
     try { return readCommandResult(response, argv.join(' '), failure ? failure.status || 1 : 0, failure); }
     catch (error) {
       if (!(error instanceof CommandResultError)) throw error;
+      if (operation === 'supersede-deploy') throw new UserError('Unable to verify the registered deployment evidence');
       if (['deploy', 'host-auto', 'reattest', 'revalidate'].includes(operation)) throw error;
       const reply = error.reply;
       if (reply?.ok === true) output(JSON.stringify(reply.data, null, 2));
@@ -212,6 +215,13 @@ async function runUpdate(operation, target, values, options) {
     const executable = runtime ? path.join(runtime, 'node') : values.cli ?? 'omnitron';
     const prefix = candidate ? [path.join(candidate, 'cli/omnitron.js')] : [];
     const call = argv => invoke(executable, prefix, argv, signal);
+    if (operation === 'supersede-deploy') {
+      const cancellation = getExecutionSignal();
+      return supersedeDeployment(target, values.requestId, path.resolve(root, values.accepted), values, {
+        root, progress, signal: cancellation, wait: options.wait,
+        call: (args, timeout) => invoke(executable, prefix, args, cancellation, timeout),
+      });
+    }
     if (operation === 'deploy') {
       const cancellation = getExecutionSignal();
       return deploy(path.resolve(root, target), values, { root, run, progress, signal: cancellation,
@@ -407,6 +417,15 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .action((profile, options) => planStackRecovery(profile, options));
   const transitionOption = () => program.createOption('--transition <mode>',
     'Keep infrastructure by default (preserve), require verified overlap (seamless), or allow a full stop (reconcile)').choices(stackTransitions);
+  update.command('supersede-deploy <node-id> <request-id>').allowExcessArguments(false)
+    .description('Retire an unresolved preparation after a separate accepted direct installation of the same release')
+    .requiredOption('--accepted <file>', 'The exact host-auto binding of the later accepted transition')
+    .option('--dry-run', 'Review the evidence without closing the deployment (default)')
+    .option('--review <digest>', 'Record supersession locally without dispatch or activation')
+    .action((node, requestId, values, cmd) => runUpdate('supersede-deploy', node, {
+      requestId, accepted: values.accepted, review: values.review,
+      dryRun: !!(values.dryRun || cmd.optsWithGlobals().dryRun || values.review === undefined),
+    }, options));
   update.command('deploy <policy>').allowExcessArguments(false)
     .description('Update one project or a complete qualified Linux host with verification and automatic return')
     .option('--dry-run', 'Check the policy and observe without staging or activation')
@@ -480,6 +499,7 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .requiredOption('--previous <commit>', 'Revision the Linux handoff updated and restored')
     .requiredOption('--node-version <version>', 'Native Node version used by the receiver')
     .requiredOption('--run <id>', 'Completed native qualification workflow run')
+    .option('--baseline-catalog <file>', 'Use the controller archive matching a reviewed NATIVE.json and this exact CI run')
     .option('--reader-commit <commit>', 'Use an existing sealed local build of this exact revision to extract the archive')
     .action((commit, values) => runUpdate('fetch', commit, values, options));
   operation('qualify <version>', 'Verify a published release, rehearse a Linux transition and return, and retain the runtime')

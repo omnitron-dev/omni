@@ -556,7 +556,7 @@ it('passes a literal command to systemd 249 and rejects substitutions before dis
   }
 });
 
-async function directCase(losePreparation = false) {
+async function directCase(losePreparation: boolean | 'external' = false) {
   const { home, request, send, final, channel, authority, steps } = await setup(true, true);
   await send();
   steps.length = 0;
@@ -601,11 +601,82 @@ async function directCase(losePreparation = false) {
     return { code: host.phase === 'accepted' ? 0 : 1, stdout: '', stderr: '' };
   };
   const run = (q: FleetTransitionRequest) => runFleetTransition(q, authority, { ...channel, readFromNode: read }, home);
-  if (losePreparation) await expect(run(prepare)).rejects.toThrow('unconfirmed');
-  else await run(prepare);
+  if (losePreparation === true) await expect(run(prepare)).rejects.toThrow('unconfirmed');
+  else if (!losePreparation) await run(prepare);
   return { steps, run, host, prepare, prepared, apply, observe, channel, authority, dir: delivery.dir,
     journal: () => readTransitionJournal(prepare, home) };
 }
+
+it('observes an accepted external direct installation without inventing a Fleet dispatch or allowing replay', async () => {
+  const { steps, run, host, journal, apply, prepare, observe, prepared, authority, dir } = await directCase('external');
+  const request = { ...apply, operation: 'observe-external' } as const;
+  const result = { ...prepared, phase: 'accepted' };
+  await expect(journal()).resolves.toMatchObject({ phase: 'delivered' });
+  await expect(run(request)).resolves.toEqual(result);
+  expect(steps).toEqual(['lease', 'inspect-return', 'observe']);
+  expect(authority.audit).toHaveBeenCalledWith(request, 'accepted');
+  expect(authority.audit).not.toHaveBeenCalledWith(apply, expect.anything());
+  await expect(journal()).resolves.toMatchObject({ phase: 'accepted', externalReview: request.review, receipt: result });
+  const records = fs.readdirSync(dir).filter(name => name.startsWith('transition-')).sort();
+  expect(records).toEqual(['transition-observe-external-confirmed.json', 'transition-observe-external-result.json']);
+  for (const q of [apply, prepare, observe, { ...apply, operation: 'recover' as const },
+    { ...request, review: sha('wrong') }, { ...request, revision: 25 }]) await expect(run(q)).rejects.toThrow();
+  expect(steps).toHaveLength(3);
+  // A fresh observation still requires the current instance and its native supervisor.
+  await expect(run(request)).resolves.toEqual(result);
+  host.reply = { nativeReview: sha('changed') };
+  await expect(run(request)).rejects.toThrow('external acceptance');
+  expect(steps.filter(x => x === 'observe')).toHaveLength(3);
+  const parent = path.dirname(dir);
+  fs.unlinkSync(path.join(parent, fs.readdirSync(parent).find(file => file.startsWith('resident-'))!));
+  await expect(journal()).rejects.toThrow();
+});
+
+it('retains exact external evidence across failed audit and refuses a conflicting receipt or controller attempt', async () => {
+  const { run, host, journal, apply, prepare, authority, dir } = await directCase('external');
+  const request = { ...apply, operation: 'observe-external' } as const;
+  authority.audit.mockResolvedValueOnce(undefined).mockRejectedValueOnce(Error('audit unavailable'));
+  await expect(run(request)).rejects.toThrow('external acceptance');
+  await expect(journal()).resolves.toMatchObject({ phase: 'unconfirmed', pending: 'observe-external' });
+  await expect(run(prepare)).rejects.toThrow();
+  host.reply = { residentReview: sha('another resident') };
+  await expect(run(request)).rejects.toThrow();
+  host.reply = {};
+  await expect(run(request)).resolves.toMatchObject({ phase: 'accepted' });
+  fs.writeFileSync(path.join(dir, 'transition-prepare-attempt.json'), compact(prepare), { mode: 0o600 });
+  await expect(journal()).rejects.toThrow('Conflicting');
+  await expect(run(request)).rejects.toThrow('Conflicting');
+});
+
+it('accepts no pending, foreign, refused or unaudited native result as an external replacement', async () => {
+  const { run, host, journal, apply, steps, channel, dir } = await directCase('external');
+  const request = { ...apply, operation: 'observe-external' } as const;
+  await expect(run({ ...request, review: undefined })).rejects.toThrow();
+  host.pending = true;
+  await expect(run(request)).resolves.toEqual({ phase: 'pending' });
+  host.pending = false;
+  for (const phase of ['aborted', 'rolled-back', 'prepared']) {
+    host.phase = phase;
+    await expect(run(request)).rejects.toThrow();
+  }
+  host.phase = 'accepted';
+  for (const reply of [{ hostReview: sha('other') }, { review: sha('other') }, { applications: 42 }, { unrelated: true }]) {
+    host.reply = reply;
+    await expect(run(request)).rejects.toThrow();
+  }
+  host.reply = {};
+  channel.confirmLease.mockRejectedValueOnce(Error('lease lost'));
+  await expect(run(request)).rejects.toThrow();
+  await expect(journal()).resolves.toMatchObject({ phase: 'delivered' });
+  expect(fs.readdirSync(dir).some(file => file.startsWith('transition-'))).toBe(false);
+  expect(steps.every(step => ['lease', 'inspect-return', 'observe'].includes(step))).toBe(true);
+  const controller = await directCase(true);
+  await expect(controller.run({ ...controller.apply, operation: 'observe-external' })).rejects.toThrow('controller attempts');
+  const mixed = await setup(true);
+  await mixed.send();
+  await expect(loadTransition({ ...request, manifest: mixed.request.manifest, inboxId: mixed.request.inboxId,
+    recipientReview: mixed.request.review! }, mixed.home)).rejects.toThrow('direct plan');
+});
 
 it('confirms a lost native preparation under a new lease without preparing twice or consuming the selection', async () => {
   const { host, run, prepare, prepared, apply, journal, steps, authority } = await directCase(true);

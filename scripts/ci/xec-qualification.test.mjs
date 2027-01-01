@@ -308,6 +308,34 @@ test('read-only inspection cannot dispatch a new native job', async () => {
     undefined, async () => assert.fail('must not persist')), /has not been dispatched/);
 });
 
+test('a stalled run observation resumes only the pinned GET within its existing deadline', async () => {
+  const context = { name: 'native', node: '22.23.4', commit, previous, observeOnly: true, waitForRun: true, timeoutMs: 30000 };
+  const display_title = 'Handoff ' + previous + ' → ' + commit + ' · Node 22.23.4 · 416482af-f984-4924-9469-b7b2da16b80e';
+  const simulate = async (reason, failures, extra = {}, completedId = 7) => {
+    let calls = 0;
+    const pauses = [];
+    const driver = githubQualification({ root: '/unused', policy, poll: async ms => { pauses.push(ms); },
+      run: async (_root, _cmd, args) => {
+        assert.equal(args.length, 2);
+        if (args[1].endsWith('/attempts/1/jobs?per_page=100'))
+          return JSON.stringify({ jobs: [{ name: 'systemd', conclusion: 'success' }] });
+        assert.ok(args[1].endsWith('/actions/runs/7'));
+        if (calls++ > 0 && calls <= failures + 1) throw Error(reason);
+        return JSON.stringify(completed({ id: calls === 1 ? 7 : completedId,
+          path: '.github/workflows/native.yml', event: 'workflow_dispatch', display_title }));
+      } });
+    const result = await driver.native({ ...context, ...extra }, { runId: 7 }).catch(error => error.message);
+    return { result: result.id ?? result, pauses, calls };
+  };
+  const timeout = 'gh failed (1): Get: net/http: TLS handshake timeout';
+  assert.deepEqual(await simulate(timeout, 1), { result: 7, pauses: [1000], calls: 3 });
+  assert.deepEqual(await simulate(timeout, 8), { result: timeout, pauses: [1000, 2000, 4000], calls: 5 });
+  assert.deepEqual(await simulate('401', 1), { result: '401', pauses: [], calls: 2 });
+  for (const extra of [{ waitForRun: false }, { timeoutMs: 50 }])
+    assert.deepEqual(await simulate(timeout, 1, extra), { result: timeout, pauses: [], calls: 2 });
+  assert.match((await simulate(timeout, 1, {}, 8)).result, /identity changed/);
+});
+
 test('fetch can wait for the same qualification without writing or dispatching', async () => {
   const context = { name: 'native', node: '22.23.4', commit, previous, observeOnly: true, waitForRun: true };
   const displayTitle = 'Handoff ' + previous + ' → ' + commit + ' · Node 22.23.4 · 416482af-f984-4924-9469-b7b2da16b80e';

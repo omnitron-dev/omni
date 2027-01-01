@@ -16,8 +16,9 @@ import { stageFenceRecipient } from './legacy-stage-fence.js';
 import type { RemoteDeployer } from './remote-deployer.service.js';
 
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
+const external = 'observe-external';
 export const transitionRequest = z.strictObject({
-  operation: z.enum(['prepare', 'apply', 'recover', 'observe', 'observe-prepare']), inboxId: z.string().regex(inboxIdPattern),
+  operation: z.enum(['prepare', 'apply', 'recover', 'observe', 'observe-prepare', external]), inboxId: z.string().regex(inboxIdPattern),
   manifest: digest, recipientReview: digest, revision: z.int().positive().max(Number.MAX_SAFE_INTEGER - 2), review: digest.optional(),
 }).refine(q => (q.operation === 'prepare' || q.operation === 'observe-prepare') === (q.review === undefined));
 const receipt = z.strictObject({
@@ -44,6 +45,8 @@ export function checkTransitionReply({ q, binding, prepared }: Input, reply: unk
       result.containers !== binding.resources.containers.length ||
       !isDeepStrictEqual([...result.stacks].sort(), binding.stacks) ||
       (q.operation === 'prepare' || q.operation === 'observe-prepare' ? result.phase !== 'prepared' :
+        q.operation === external ? binding.ownerCommit !== binding.backendCommit ||
+          result.phase !== 'accepted' || result.review !== q.review :
         result.phase === 'prepared' || q.operation === 'recover' && result.phase === 'accepted' ||
         !prepared || result.review !== q.review ||
         !isDeepStrictEqual({ ...result, phase: 'prepared' }, prepared)))
@@ -84,11 +87,33 @@ export async function readTransitionJournal(request: Request, home?: string) {
   checkDeliveryReply(delivery, 'inbox', verified.inbox);
   checkDeliveryReply(delivery, 'inspect', verified.observed);
   const files = ['prepare', 'apply', 'recover'] as const;
-  const snapshot = () => files.map(op => [present(dir, attempt(op)), present(dir, outcome(op)), present(dir, confirmed(op))]);
+  const operations = [...files, external] as const;
+  const snapshot = () => operations.map(op =>
+    [present(dir, attempt(op)), present(dir, outcome(op)), present(dir, confirmed(op))]);
   const before = snapshot();
   const receipts: FleetTransitionReceipt[] = [];
   let pending: Request['operation'] | undefined;
   let appliedPhase: FleetTransitionReceipt['phase'] | undefined;
+  let externalReview: string | undefined;
+  const [issued, observed, auditedExternal] = before[files.length]!;
+  // Never invent a Fleet prepare or apply. The native supervisor attested
+  // the complete direct result from its own journal and the live instance.
+  if (issued || (auditedExternal && !observed) || (observed && before.slice(0, files.length).some(row => row.some(Boolean))))
+    throw Error('Conflicting external and controller transition records');
+  if (observed) {
+    const saved = JSON.parse(read(dir, outcome(external)).toString('utf8'));
+    const request: Request = { ...q, operation: external, review: saved?.result?.review };
+    const result = checkTransitionReply({ ...input, q: request }, saved?.result);
+    const record = { request, result };
+    requireRecord(dir, outcome(external), record);
+    const file = selectionFile(delivery, result);
+    if (auditedExternal || present(path.dirname(dir), file)) requireRecord(path.dirname(dir), file, request);
+    if (auditedExternal) {
+      requireRecord(dir, confirmed(external), sha(compact(record)));
+      receipts.push(result);
+    } else pending = external;
+    externalReview = result.review;
+  }
   for (const [index, op] of files.entries()) {
     const [started, finished, audited] = before[index]!;
     if (audited && !finished) throw Error('Orphan system transition confirmation');
@@ -125,7 +150,7 @@ export async function readTransitionJournal(request: Request, home?: string) {
     source: planData.host, ownerCommit: binding.ownerCommit, backendCommit: binding.backendCommit,
     targetCommit: binding.targetCommit, version: planData.publication.version,
     phase: pending ? 'unconfirmed' : last?.phase ?? 'delivered', ...(pending && { pending }),
-    ...(last && { receipt: last }),
+    ...(last && { receipt: last }), ...(externalReview && { externalReview }),
   };
 }
 
@@ -135,6 +160,15 @@ export async function loadTransition(request: Request, home?: string): Promise<I
   const { dir } = delivery;
   const initial: Request = { operation: 'prepare', inboxId, manifest, recipientReview, revision };
   const input: Input = { q, binding, delivery };
+  if (q.operation === external) {
+    const journal = await readTransitionJournal(initial, home);
+    if (binding.ownerCommit !== binding.backendCommit ||
+        (journal.phase !== 'delivered' && journal.externalReview !== q.review))
+      throw Error('External acceptance requires an independently delivered direct plan without controller attempts');
+    return input;
+  }
+  if ([attempt(external), outcome(external), confirmed(external)].some(file => present(dir, file)))
+    throw Error('An external observation cannot authorize a controller transition');
   if (q.operation === 'observe-prepare') {
     if (binding.ownerCommit !== binding.backendCommit) throw Error('Only direct preparation supports observation');
     requireRecord(dir, attempt('prepare'), initial);
@@ -172,7 +206,7 @@ export async function loadTransition(request: Request, home?: string): Promise<I
 }
 
 type Authority = Pick<DeliveryAuthority, 'confirm' | 'resolve'> & { audit(q: Request, phase: string): Promise<void> };
-type Channel = Pick<RemoteDeployer, 'admitMaintenanceRuntime' | 'underLease' | 'readFromNode'>;
+type Channel = Pick<RemoteDeployer, 'admitMaintenanceRuntime' | 'underLease' | 'readFromNode' | 'confirmLease'>;
 
 const pending = { phase: 'pending' } as const;
 
@@ -193,7 +227,8 @@ export async function runFleetTransition(request: Request, authority: Authority,
   await deployer.admitMaintenanceRuntime(target, b.receiverArtifact);
   await confirm();
   await authority.audit(q, 'requested');
-  const observing = q.operation === 'observe' || q.operation === 'observe-prepare';
+  const verifyingExternal = q.operation === external;
+  const observing = q.operation === 'observe' || q.operation === 'observe-prepare' || verifyingExternal;
   const originalOperation = q.operation === 'observe-prepare' ? 'prepare' : 'apply';
   const direct = q.operation === 'apply' && input.binding.ownerCommit === input.binding.backendCommit;
   const confirmUnderLease = direct || (q.operation === 'prepare' && input.binding.ownerCommit === input.binding.backendCommit);
@@ -205,7 +240,7 @@ export async function runFleetTransition(request: Request, authority: Authority,
       await confirm();
       // The original controller may have finished while the observer was
       // acquiring its lease. Reuse only that fully audited outcome.
-      if (observing && present(dir, confirmed(originalOperation))) {
+      if (observing && !verifyingExternal && present(dir, confirmed(originalOperation))) {
         if (!isDeepStrictEqual(await loadTransition(q, home), input)) throw Error('The observed selection changed');
         const prior = checkTransitionReply(input, JSON.parse(read(dir, outcome(originalOperation)).toString('utf8')));
         requireRecord(dir, confirmed(originalOperation), { request: { ...q, operation: originalOperation }, result: prior });
@@ -213,7 +248,7 @@ export async function runFleetTransition(request: Request, authority: Authority,
         await authority.audit(q, prior.phase);
         return prior;
       }
-      const inspection = q.operation === 'recover' || q.operation === 'observe' ? 'inspect-return' : 'inspect';
+      const inspection = q.operation === 'recover' || q.operation === 'observe' || verifyingExternal ? 'inspect-return' : 'inspect';
       const check = await deployer.readFromNode(target, deliveryCommand(delivery, inspection), fleetTransitionTiming.inspection);
       await confirm();
       if (check.code !== 0 || Buffer.byteLength(check.stdout) > 65536) throw Error('Missing passive inspection');
@@ -248,7 +283,7 @@ export async function runFleetTransition(request: Request, authority: Authority,
         exit = supervisor.code;
         await confirm();
       }
-      const reply = await deployer.readFromNode(target, command(direct ? 'observe' : q.operation),
+      const reply = await deployer.readFromNode(target, command(direct || verifyingExternal ? 'observe' : q.operation),
         direct || observing ? 30_000 : fleetTransitionTiming.operator);
       await confirm();
       if (Buffer.byteLength(reply.stdout) > 65536) throw Error('Unexpected transition reply');
@@ -259,6 +294,31 @@ export async function runFleetTransition(request: Request, authority: Authority,
       const failed = checked.phase === 'aborted' || ((q.operation === 'apply' || observing) && checked.phase === 'rolled-back');
       if (reply.code !== (checked.phase === 'aborted' || (!observing && !direct && failed) ? 1 : 0) ||
           (direct && exit !== (failed ? 1 : 0))) throw Error('Inconsistent transition status');
+      if (verifyingExternal) {
+        // No dispatch intent. Retain the exact observation before reserving
+        // the resident review. A crash can resume only the same observation.
+        const parent = path.dirname(dir), file = selectionFile(delivery, checked);
+        const record = { request: q, result: checked };
+        const recheck = async () => {
+          if (!isDeepStrictEqual(await loadTransition(q, home), input))
+            throw Error('External observation inputs changed');
+          await deployer.confirmLease(target, 'confirm observed external installation');
+          await confirm();
+        };
+        await recheck();
+        if (present(parent, file)) requireRecord(parent, file, q);
+        if (present(dir, outcome(external))) requireRecord(dir, outcome(external), record);
+        else recordDelivery(dir, outcome(external), compact(record));
+        if (!present(parent, file)) recordDelivery(parent, file, compact(q));
+        await authority.audit(q, checked.phase);
+        await recheck();
+        requireRecord(dir, outcome(external), record);
+        requireRecord(parent, file, q);
+        const proof = sha(compact(record));
+        if (present(dir, confirmed(external))) requireRecord(dir, confirmed(external), proof);
+        else recordDelivery(dir, confirmed(external), compact(proof));
+        return checked;
+      }
       if (checked.phase === 'rolled-back' || (observing && checked.phase === 'aborted')) {
         const restored = await deployer.readFromNode(target, deliveryCommand(delivery, 'inspect'), fleetTransitionTiming.inspection);
         await confirm();
@@ -313,6 +373,7 @@ export async function runFleetTransition(request: Request, authority: Authority,
     return result;
   } catch {
     await authority.audit(q, 'unconfirmed');
+    if (verifyingExternal) throw Error('No independently verified external acceptance. No transition was dispatched.');
     if (observing) throw Error('The original direct ' + originalOperation + ' could not be confirmed by its independent operator');
     throw Error(issued ? 'Transition unconfirmed. Inspect the original host and operator receipts. Do not repeat the request.'
       : 'System transition refused before dispatch. Verify the original delivery, registration and selection.');

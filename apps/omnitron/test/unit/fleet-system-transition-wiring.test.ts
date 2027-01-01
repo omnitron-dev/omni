@@ -133,11 +133,39 @@ it.each([
   expect(client.disconnect).toHaveBeenCalledOnce();
 });
 
+it.each(['accepted', 'pending', 'unconfirmed', 'other approval', 'missing origin'])(
+  'admits external acceptance only after the same audited observation in the local journal (%s)', async fault => {
+    const { result, record } = fixture();
+    const q = { ...apply, operation: 'observe-external' } as const;
+    if (fault === 'pending') client.transitionSystemPair.mockResolvedValueOnce({ phase: 'pending' });
+    service.readTransitionJournal.mockResolvedValue({
+      phase: fault === 'unconfirmed' ? 'unconfirmed' : 'accepted', receipt: result,
+      externalReview: fault === 'other approval' ? '0'.repeat(64) : fault === 'missing origin' ? undefined : review,
+    });
+    await fleetSystemTransition(q.operation, inboxId, { ...options, review });
+    expect(client.transitionSystemPair).toHaveBeenCalledExactlyOnceWith(q);
+    if (fault === 'pending') {
+      expect(output.emitJson).not.toHaveBeenCalled();
+      expect(service.readTransitionJournal).not.toHaveBeenCalled();
+      expect(process.exitCode).toBe(1);
+      return;
+    }
+    expect(record).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'node.system-transition.observe-external', outcome: 'ok', details: expect.objectContaining({ review, phase: 'accepted' }),
+    }), true);
+    if (fault === 'accepted') expect(output.emitJson).toHaveBeenCalledExactlyOnceWith(result);
+    else {
+      expect(output.emitJson).not.toHaveBeenCalled();
+      expect(process.exitCode).toBe(1);
+    }
+  });
+
 it('rejects invalid operations, reviews, revisions and changed local imports before connecting', async () => {
   for (const revision of ['0', '-1', '01', '1e2', '0x10', '2.5', ' 1', '9007199254740992'])
     await fleetSystemTransition('prepare', inboxId, { ...options, revision });
   await fleetSystemTransition('prepare', inboxId, { ...options, review });
   await fleetSystemTransition('apply', inboxId, options);
+  await fleetSystemTransition('observe-external', inboxId, options);
   await fleetSystemTransition('recover', inboxId, options);
   await fleetSystemTransition('activate', inboxId, { ...options, review });
   await fleetSystemTransition('prepare', '../bad', options);

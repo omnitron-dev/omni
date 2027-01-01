@@ -87,7 +87,7 @@ async function checkProducer(directory, manifest, revision, expectedDigest) {
 // A name or an installation record alone never authorizes collection. Reopen
 // both seals and both pairs of stamps under the reader lock. RUNTIME.json is
 // excluded from its own digest, so compare its bytes separately.
-async function duplicate(base, revision, instance, { status, onJob, progress, expected }) {
+async function duplicate(base, revision, instance, { status, onJob, progress, expected, signal }) {
   const directory = cacheEntry(base, revision);
   const checked = await fs.lstat(directory, { bigint: true }).catch(absent);
   if (!checked) return;
@@ -101,23 +101,33 @@ async function duplicate(base, revision, instance, { status, onJob, progress, ex
   if (!target) return;
   if (target !== location || target.startsWith(directory + path.sep) || directory.startsWith(target + path.sep) ||
       target === directory) throw Error('Expected an independent installed runtime');
-  const inspect = () => compareCopies({ base, revision, directory, location, artifact, checked, status, onJob, progress });
+  const inspect = () => compareCopies({ base, revision, directory, location, artifact, checked, status, onJob, progress, signal });
   return status ? inspect() : withInstalledReader(instance, inspect);
 }
 
-async function compareCopies({ base, revision, directory, location, artifact, checked, status, onJob, progress }) {
+async function compareCopies({ base, revision, directory, location, artifact, checked, status, onJob, progress, signal }) {
   const marker = directory + '.installed.json';
   const record = await readPrivateRecord(marker);
   if (record && (record.protocol !== 1 || record.commit !== revision || record.artifact !== artifact))
     throw Error('Different installation already owns this reference');
-  const saved = await inspectRuntimeArtifact(location, artifact);
-  await checkProducer(location, saved.manifest, revision, artifact);
-  const copy = await inspectRuntimeArtifact(directory, artifact);
-  await checkProducer(directory, copy.manifest, revision, artifact);
-  const manifest = file => fs.readFile(path.join(file, 'RUNTIME.json'));
-  if (!(await manifest(directory)).equals(await manifest(location))) throw Error('Runtime seals differ');
+  // The installed and build trees are independent. Drain both audits before
+  // releasing either reader lock, including when one fails or is cancelled.
+  const both = async checks => {
+    const results = await Promise.allSettled(checks);
+    signal?.throwIfAborted();
+    for (const result of results) if (result.status === 'rejected') throw result.reason;
+    return results.map(result => result.value);
+  };
+  signal?.throwIfAborted();
+  const proofs = await both([location, directory].map(async root => {
+    const proof = await inspectRuntimeArtifact(root, artifact);
+    await checkProducer(root, proof.manifest, revision, artifact);
+    return proof;
+  }));
+  const [saved, copy] = await both([location, directory].map(root => fs.readFile(path.join(root, 'RUNTIME.json'))));
+  if (!saved.equals(copy)) throw Error('Runtime seals differ');
   if (!status) {
-    await Promise.all([saved.assertUnchanged(), copy.assertUnchanged()]);
+    await both(proofs.map(proof => proof.assertUnchanged()));
     await writePrivateRecord(marker, { protocol: 1, commit: revision, artifact });
     await queueRuntimeCopy(base, revision, directory, checked, onJob, progress);
   }
@@ -132,7 +142,7 @@ export async function installedCopies(base, jobs, { status, progress, instance =
     if (!/^[a-f0-9]{40}$/.test(revision)) continue;
     const directory = cacheEntry(base, revision);
     if (!await fs.lstat(directory).catch(absent)) continue;
-    const inspect = () => duplicate(base, revision, instance, { status, progress, onJob() {} });
+    const inspect = () => duplicate(base, revision, instance, { status, progress, signal, onJob() {} });
     try {
       const copy = status ? await inspect() : await withKernelFileLock(directory + '.lock',
         () => withKernelFileLock(directory + '.reader.lock', inspect, 0), 0);
@@ -203,7 +213,7 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
           // successful preflight for cleanup; local-cleanup can retry it.
           try {
             await withKernelFileLock(destination + '.reader.lock', () =>
-              duplicate(base, revision, instance, { expected: artifact, progress, onJob: id => { job = id; } }), 0);
+              duplicate(base, revision, instance, { expected: artifact, progress, signal, onJob: id => { job = id; } }), 0);
           } catch (error) { progress('Runtime copy retained for later cleanup: ' + error.message); }
         }
         return null;

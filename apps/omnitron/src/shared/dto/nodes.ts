@@ -447,9 +447,9 @@ export interface FleetDeliveryRequest {
   review?: string | undefined;
 }
 
-/** Select a previously delivered host plan. Observers can only read an existing direct attempt. */
+/** Observers read existing native attempts. External acceptance never grants an activation or recovery. */
 export interface FleetTransitionRequest {
-  operation: 'prepare' | 'apply' | 'recover' | 'observe' | 'observe-prepare';
+  operation: 'prepare' | 'apply' | 'recover' | 'observe' | 'observe-prepare' | 'observe-external';
   inboxId: string;
   manifest: string;
   recipientReview: string;
@@ -470,7 +470,8 @@ export interface FleetTransitionReceipt {
 
 /** A verified rollback fulfills recover and leaves apply unsuccessful. */
 export function fleetTransitionSucceeded(operation: FleetTransitionRequest['operation'], phase: string): boolean {
-  return operation === 'observe' && ['accepted', 'aborted', 'rolled-back', 'pending'].includes(phase) ||
+  return operation === 'observe-external' && phase === 'accepted' ||
+    operation === 'observe' && ['accepted', 'aborted', 'rolled-back', 'pending'].includes(phase) ||
     operation === 'observe-prepare' && ['prepared', 'pending'].includes(phase) ||
     operation === 'prepare' && phase === 'prepared' ||
     operation === 'apply' && phase === 'accepted' ||

@@ -14,6 +14,30 @@ Keep the adjacent `runtime.tgz` and `runtime/`. Set `SCOPE` to `user` or `system
 according to the existing service installation. Omit `--managed-registry` if
 the operator already uses a configured registry reader.
 
+If the controller already holds the exact rollback archive, use the reviewed
+receipt with the original workflow coordinates to repopulate the local cache.
+
+```sh
+pnpm exec xec update fetch "$PREVIOUS" --previous "$BASE_REVISION" \
+  --node-version "$NODE_VERSION" --run "$BASE_RUN" --reader-commit "$READER" \
+  --baseline-catalog "$BASELINE"
+```
+
+The original receipt must be named `NATIVE.json`. Xec verifies CI, catalog
+ownership, the manifest and archive, then the extracted runtime. A mismatch
+stops the operation. Without this option, independent downloads run under
+per-build locks. If the reader is busy, retry **fetch** with the same inputs.
+Xec checks the saved download before unpacking it. This retry applies only to
+fetching artifacts, never to activation.
+
+If an earlier preparation is unconfirmed, retain its request ID and inspect
+the current installation. After a separate accepted installation of the same
+release, use `pnpm exec xec update supersede-deploy "$NODE_ID" "$REQUEST_ID" --accepted "$TRANSITION"`
+to review closure of the stale preparation. Supply the later accepted transition
+record from host-auto. Confirm the returned digest with `--review` only while
+the machine, registration and healthy generations still agree. This operation
+updates the local journal only. It cannot retire an unresolved activation.
+
 If a qualification and a single-node stage already exist, reuse their exact
 outputs. Otherwise run the two preparation commands separately. Qualification
 may start CI. Staging installs the candidate passively and records a Fleet plan.

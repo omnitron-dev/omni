@@ -34,9 +34,27 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
     const title = record.display_title;
     const attempt = record.run_attempt;
     const deadline = Date.now() + (context.timeoutMs ?? policy.qualification.timeoutMs);
+    let consecutiveTimeouts = 0;
     for (;;) {
       context.signal?.throwIfAborted();
-      record = check(await api('actions/runs/' + id), context.commit, workflow, event);
+      // Only reobserve the pinned GET. Never repeat a dispatch, download,
+      // invalid identity, failed workflow or authentication failure.
+      let observed;
+      try {
+        observed = await api('actions/runs/' + id);
+        consecutiveTimeouts = 0;
+      } catch (error) {
+        context.signal?.throwIfAborted();
+        if ((context.observeOnly && !context.waitForRun) || !(error instanceof Error) ||
+            !/net\/http: TLS handshake timeout\s*$/.test(error.message) || consecutiveTimeouts >= 3) throw error;
+        const pause = 1000 * 2 ** consecutiveTimeouts++;
+        if (Date.now() + pause >= deadline) throw error;
+        progress(context.name + ' · transport timeout while observing ' + id + ', resuming the same run');
+        await poll(pause, undefined, { signal: context.signal });
+        if (Date.now() >= deadline) throw error;
+        continue;
+      }
+      record = check(observed, context.commit, workflow, event);
       if (record.id !== id || (event === 'workflow_dispatch' && record.display_title !== title))
         throw Error('CI run identity changed while waiting');
       if (context.receiver && record.run_attempt !== attempt)

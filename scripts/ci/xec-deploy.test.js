@@ -9,7 +9,7 @@ import { ReleaseCommandError } from '@xec-sh/ops/release';
 import { command as receiverCommand } from '../../.xec/commands/host-receiver-bind.js';
 import { command } from '../../.xec/commands/update.js';
 import { platformDeployment as platform } from '../../apps/omnitron/src/shared/host-deployment-policy.ts';
-import { deploy } from '../../.xec/host-update/deploy.js';
+import { deploy, supersedeDeployment } from '../../.xec/host-update/deploy.js';
 import { inventory } from '../../.xec/host-update/inventory.js';
 
 const { Command } = createRequire(import.meta.resolve('@xec-sh/cli'))('commander');
@@ -249,26 +249,36 @@ test('deploy previews without a write and observes a completed request on the ne
   for (let i = 0; i < 2; i++) assert.equal((await ctx.run()).phase, 'accepted');
   assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'review', 'plan', 'prepare', 'apply']);
 });
+function directSite({ p, sample }, epoch, commit = 'a'.repeat(40), version = '1.0.0') {
+  const role = n => ({ version, commit, pid: 10 * epoch + n, dirty: false });
+  const roles = { backend: role(6), owner: role(7), guardian: role(8) };
+  return { nodeId: p.nodeId, target: sample.target, version, roles, pid: roles.backend.pid, build: roles.backend,
+    errors: [], appsTotal: 2, appsOnline: 2,
+    apps: p.stacks.map((key, i) => ({ name: key + '/api', mode: 'classic', pid: epoch * 10 + i, generation: randomUUID(),
+      status: 'online', critical: true, restarts: 0, instances: 1, release: { state: 'unreported' } })),
+    execution: { mode: 'resident', handoffSupported: true, phase: 'active', recovery: { status: 'ready' },
+      owner: { id: epoch === 1 ? sample.ownerId : randomUUID(), pid: roles.owner.pid }, epoch,
+      observedAgeMs: 0, connection: { status: 'connected' },
+      supervision: { type: 'independent', guardianPid: roles.guardian.pid, ownerUnit: 'omnitron-owner.service',
+        backendUnit: 'omnitron-daemon.service' },
+      blockers: { backupOperations: 0, pipelineRuns: 0, fileTransfers: 0, releaseBuilds: 0, terminalSessions: 0 } } };
+}
+
+function healthy(site, timestamp) {
+  const live = structuredClone(site);
+  live.execution.connection.observedAt = new Date(timestamp).toISOString();
+  live.health = { timestamp, overall: 'healthy', daemon: { status: 'healthy', indicators: [{ name: 'memory', status: 'pass' }] },
+    apps: Object.fromEntries(live.apps.map(app => [app.name, { status: 'healthy', generation: app.generation,
+      checks: [{ name: 'db', status: 'pass' }] }])) };
+  return live;
+}
+
 test('deploy retains the original request until the actual host-auto confirms healthy rollback', async t => {
   const ctx = await setup(t), { p, sample, services } = ctx;
   const { call } = services;
   delete services.hostAuto;
-  const commit = 'a'.repeat(40), version = '1.0.0';
-  const site = epoch => {
-    const role = n => ({ version, commit, pid: 10 * epoch + n, dirty: false });
-    const roles = { backend: role(6), owner: role(7), guardian: role(8) };
-    return { nodeId: p.nodeId, target: sample.target, version, roles, pid: roles.backend.pid, build: roles.backend,
-      errors: [], appsTotal: 2, appsOnline: 2,
-      apps: p.stacks.map((key, i) => ({ name: key + '/api', mode: 'classic', pid: epoch * 10 + i, generation: randomUUID(),
-        status: 'online', critical: true, restarts: 0, instances: 1, release: { state: 'unreported' } })),
-      execution: { mode: 'resident', handoffSupported: true, phase: 'active', recovery: { status: 'ready' },
-        owner: { id: epoch === 1 ? sample.ownerId : randomUUID(), pid: roles.owner.pid }, epoch,
-        observedAgeMs: 0, connection: { status: 'connected' },
-        supervision: { type: 'independent', guardianPid: roles.guardian.pid, ownerUnit: 'omnitron-owner.service',
-          backendUnit: 'omnitron-daemon.service' },
-        blockers: { backupOperations: 0, pipelineRuns: 0, fileTransfers: 0, releaseBuilds: 0, terminalSessions: 0 } } };
-  };
-  const before = site(1), restored = site(3);
+  const commit = 'a'.repeat(40);
+  const before = directSite(ctx, 1), restored = directSite(ctx, 3);
   Object.assign(sample, inventory(before, p.nodeId, commit));
   const journal = { schema: 1, source: sample, phase: 'delivered', nodeId: p.nodeId, targetCommit: p.targetCommit,
     endpointSha256: p.endpointSha256, sshFingerprint: p.sshFingerprint, version: p.version,
@@ -277,12 +287,7 @@ test('deploy retains the original request until the actual host-auto confirms he
   services.call = async args => {
     if (args[0] === 'remote') {
       assert.deepEqual(args, ['remote', 'status', sample.target, '--health']);
-      const live = structuredClone(journal.phase === 'rolled-back' ? restored : before);
-      timestamp += 2000;
-      live.execution.connection.observedAt = new Date(timestamp).toISOString();
-      live.health = { timestamp, overall: 'healthy', daemon: { status: 'healthy', indicators: [{ name: 'memory', status: 'pass' }] },
-        apps: Object.fromEntries(live.apps.map(app => [app.name, { status: 'healthy', generation: app.generation,
-          checks: [{ name: 'db', status: 'pass' }] }])) };
+      const live = healthy(journal.phase === 'rolled-back' ? restored : before, timestamp += 2000);
       if (failed && journal.phase === 'rolled-back') live.health.apps[live.apps[1].name].status = 'degraded';
       return live;
     }
@@ -305,6 +310,153 @@ test('deploy retains the original request until the actual host-auto confirms he
   assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'review', 'plan', 'prepare', 'apply']);
   const active = path.join(ctx.root, '.release-artifacts', 'deployment', p.nodeId + '.json');
   assert.equal(JSON.parse(await fs.readFile(active)).terminal, 'rolled-back');
+});
+
+const sha = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+async function supersession(t, { changed = {}, delay = 1 } = {}) {
+  const ctx = await setup(t);
+  const { p, sample, services, root } = ctx;
+  const commit = 'a'.repeat(40);
+  Object.assign(sample, inventory(directSite(ctx, 1), p.nodeId, commit));
+  unitReview(ctx, { ownerUnitSha256: p.ownerUnitSha256, guardianUnitSha256: p.guardianUnitSha256 });
+  const plan = (id, time) => ({ schema: 5, rollout: id, host: sample, baseline: { commit }, candidate: { commit: p.targetCommit },
+    publication: { commit: p.targetCommit, version: p.version },
+    pair: { stage: { id, updatedAt: new Date(time).toISOString(), createdAt: new Date(time).toISOString() },
+      stackReviews: { resources: { containers: [{}] } } } });
+  const initial = plan(p.requestId, 1000), replacement = plan(randomUUID(), 1000 + delay);
+  const originalPlan = services.plan;
+  services.plan = async (...args) => {
+    const result = await originalPlan(...args);
+    result.plan = initial;
+    result.digest = result.delivery.descriptor.hostReview = sha(initial);
+    return result;
+  };
+  services.hostAuto = async () => { throw Error('prepare unconfirmed'); };
+  await assert.rejects(ctx.run(), /prepare unconfirmed/);
+  const base = path.join(root, '.release-artifacts', 'deployment');
+  const active = path.join(base, p.nodeId + '.json');
+  const history = path.join(base, p.nodeId, p.requestId, 'operation.json');
+  const read = async file => JSON.parse(await fs.readFile(file));
+  const save = (file, value) => fs.writeFile(file, JSON.stringify(value), { mode: 0o600 });
+  const old = await read(path.join(path.dirname(history), 'transition.json'));
+  const journal = async (binding, host, site) => {
+    const dir = path.join(root, 'system-delivery-inputs', binding.inboxId);
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+    await save(path.join(dir, 'host.json'), host);
+    await save(path.join(dir, 'verified.json'), { observed: { ...site, phase: 'plan-verified',
+      inboxId: binding.inboxId, hostReview: binding.hostReview, planReview: h('8') } });
+    return { ...binding, source: sample, version: p.version, ownerCommit: commit, backendCommit: commit,
+      endpointSha256: p.endpointSha256, sshFingerprint: p.sshFingerprint };
+  };
+  const before = { ...await journal(old, initial, ctx.site), phase: 'unconfirmed', pending: 'prepare' };
+  const next = { ...old, inboxId: randomUUID(), manifest: h('7'), hostReview: sha(replacement),
+    recipientReview: unitReview(ctx, { ownerUnitSha256: p.ownerUnitSha256, guardianUnitSha256: p.guardianUnitSha256,
+      operatorReview: h('8'), ...changed }) };
+  const accepted = path.join(root, 'accepted.json');
+  await save(accepted, next);
+  const after = { ...await journal(next, replacement, ctx.site), phase: 'accepted', receipt: {
+    ...ctx.receipt, hostReview: next.hostReview, phase: 'accepted', nativeReview: h('1'), residentReview: h('2') } };
+  const live = directSite(ctx, 2, p.targetCommit, p.version);
+  const seen = [];
+  const call = async args => {
+    seen.push(args);
+    if (args[0] === 'remote') {
+      assert.deepEqual(args, ['remote', 'status', p.nodeId, '--health']);
+      return healthy(live, 1_800_000_000_000 + seen.length * 2000);
+    }
+    if (args[2] === 'delivery-recipient') return services.call(args);
+    assert.deepEqual(args.slice(0, 4), ['fleet', 'rollout', 'system-transition', 'status']);
+    assert.ok([old.inboxId, next.inboxId].includes(args[4]));
+    return structuredClone(args[4] === old.inboxId ? before : after);
+  };
+  const options = { ...services, call, home: root };
+  const reconcile = review => supersedeDeployment(p.nodeId, p.requestId, accepted, { review }, options);
+  return { ...ctx, active, history, read, before, after, options, live, seen, next, saveFile: save, reconcile };
+}
+
+test('only the reviewed, independently accepted replacement retires an unconfirmed prepare without any dispatch', async t => {
+  const ctx = await supersession(t);
+  const { active, history, read, reconcile } = ctx;
+  const prior = await read(history), pending = await read(active);
+  const preview = await reconcile();
+  assert.equal(preview.phase, 'reviewed');
+  assert.equal(ctx.seen.filter(args => args[0] === 'remote').length, 2);
+  assert.deepEqual(await read(active), pending);
+  assert.deepEqual(await read(history), prior);
+  await assert.rejects(reconcile(h('0')), /reviewed replacement/);
+  const result = await reconcile(preview.review);
+  assert.equal(result.phase, 'superseded');
+  assert.equal(result.original, 'unconfirmed');
+  assert.deepEqual(await read(active), { ...pending, terminal: 'superseded', review: preview.review });
+  const { terminal, supersession: proof, ...preserved } = await read(history);
+  assert.deepEqual(preserved, prior);
+  assert.equal(terminal, 'superseded');
+  assert.equal(proof.acceptance, sha(ctx.after));
+  assert.deepEqual(await reconcile(preview.review), result);
+  await assert.rejects(ctx.run(), /cannot be resumed/);
+  await ctx.save({ ...ctx.p, requestId: randomUUID() });
+  assert.equal((await ctx.run(true)).phase, 'qualified');
+  await ctx.saveFile(history, { ...prior, terminal, supersession: { ...proof, current: h('0') } });
+  await assert.rejects(ctx.run(true), /Supersession differs/);
+});
+
+test('a crash between retirement records retains the fence until the same reviewed evidence is verified', async t => {
+  const ctx = await supersession(t);
+  const { reconcile, options, active, history, read } = ctx;
+  const { review } = await reconcile(), pending = await read(active);
+  const { call } = options;
+  options.call = async argv => {
+    if ((await read(history)).terminal) throw Error('lost after first write');
+    return call(argv);
+  };
+  await assert.rejects(reconcile(review), /lost after first write/);
+  assert.deepEqual(await read(active), pending);
+  assert.equal((await read(history)).terminal, 'superseded');
+  await assert.rejects(ctx.run(), /cannot be resumed/);
+  await ctx.save({ ...ctx.p, requestId: randomUUID() });
+  await assert.rejects(ctx.run(true), /unfinished/);
+  options.call = call;
+  await assert.rejects(reconcile(h('2')), /reviewed replacement/);
+  assert.equal((await reconcile(review)).phase, 'superseded');
+});
+
+for (const [description, fault] of [
+  ['apply in doubt', ctx => { ctx.before.pending = 'apply'; }],
+  ['recovery in doubt', ctx => { ctx.before.pending = 'recover'; }],
+  ['only a delivery', ctx => { ctx.after.phase = 'delivered'; delete ctx.after.receipt; }],
+  ['different native review', ctx => { ctx.after.receipt.nativeReview = h('6'); }],
+  ['new generation', ctx => { ctx.live.apps[0].generation = randomUUID(); }],
+  ['new process with same generation', ctx => { ctx.live.apps[0].pid += 500; }],
+  ['registration drift', ctx => { ctx.p.endpointSha256 = h('b'); }],
+  ['activity', ctx => { ctx.live.execution.blockers.backupOperations = 1; }],
+  ['journal advances during health window', ctx => { ctx.options.wait = async () => { ctx.before.pending = 'apply'; }; }],
+]) test('no supersession on ' + description, async t => {
+  const ctx = await supersession(t);
+  const { active, history, read, reconcile } = ctx;
+  const prior = await read(history), pending = await read(active);
+  const { review } = await reconcile();
+  fault(ctx);
+  await assert.rejects(reconcile(review));
+  assert.deepEqual(await read(active), pending);
+  assert.deepEqual(await read(history), prior);
+});
+
+test('a newer process cannot vouch for a different instance or an earlier handoff', async t => {
+  for (const change of [{ delay: -1 }, { changed: { machineSha256: h('7') } }, { changed: { anchor: '2:10' } }]) {
+    const ctx = await supersession(t, change);
+    await assert.rejects(ctx.reconcile(), /later replacement/);
+    assert.equal(ctx.seen.some(argv => argv[0] === 'remote'), false);
+    assert.equal((await ctx.read(ctx.active)).terminal, undefined);
+  }
+});
+
+test('a global dry run cannot commit a supersession even with explicit review', async t => {
+  const ctx = await setup(t);
+  const program = new Command().option('--dry-run').exitOverride();
+  command(program, { root: ctx.root, run: () => assert.fail('No command allowed') });
+  await assert.rejects(program.parseAsync(['--dry-run', 'update', 'supersede-deploy', ctx.p.nodeId, ctx.p.requestId,
+    '--accepted', ctx.file, '--review', h('a')], { from: 'user' }), /either a preview or its review/);
 });
 
 test('different requests cannot displace a pending deployment or retry an unconfirmed upload', async t => {

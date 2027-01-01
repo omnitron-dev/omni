@@ -1375,6 +1375,51 @@ test('successful retry releases the refused build only after the matching instal
   assert.deepEqual((await localCleanup(cache, { status: true })).jobs.map(job => job.state), ['cleaned', 'cleaned']);
 });
 
+test('local sync overlaps both runtime byte audits and holds both locks until a failed pair drains', finalizationOptions, async t => {
+  const commit = 'c'.repeat(40);
+  const { directory, cache, run } = await finalizationFixture(t, { commit });
+  const instance = path.join(cache, 'independent');
+  await withLocalRuntime(process.cwd(), cache, run, () => {}, async () => 'staged');
+  const { jobs } = await localCleanup(cache, { status: true });
+  const { sha256: artifact } = await verifyRuntimeArtifact(directory);
+  const target = await installFixture(directory, instance, artifact);
+  const stamp = root => path.join(root, 'packages/0/dist/BUILD.json');
+  const open = fs.open.bind(fs);
+  const cached = Promise.withResolvers(), failed = Promise.withResolvers(), release = Promise.withResolvers();
+  const abort = new AbortController();
+  let overlap = true, active = 0;
+  t.after(() => { cached.resolve(); release.resolve(); });
+  t.mock.method(fs, 'open', async (file, ...args) => {
+    if (file === stamp(directory)) {
+      if (overlap) {
+        active++;
+        cached.resolve();
+        await release.promise;
+        active--;
+      } else abort.abort(Error('cancelled during duplicate audit'));
+    } else if (overlap && file === stamp(target)) {
+      await cached.promise;
+      failed.resolve();
+      throw Error('injected installed read failure');
+    }
+    return open(file, ...args);
+  });
+  const collect = () => installedCopies(cache, jobs, { instance, progress() {}, signal: abort.signal });
+  const pending = collect();
+  await failed.promise;
+  try {
+    for (const lock of [directory + '.reader.lock', path.join(instance, 'runtime/readers.lock')])
+      await assert.rejects(withKernelFileLock(lock, () => assert.fail('released before drain'), 0), /Kernel lock was not acquired/);
+  } finally { release.resolve(); }
+  assert.match((await pending)[0].reason, /injected installed read failure/);
+  assert.equal(active, 0);
+  overlap = false;
+  await assert.rejects(collect(), /cancelled during duplicate audit/);
+  await assert.rejects(fs.stat(directory + '.installed.json'), { code: 'ENOENT' });
+  assert.equal((await localCleanup(cache, { status: true })).jobs.length, jobs.length);
+  assert.deepEqual(await resolveLocalRuntime(cache, commit, instance), { directory });
+});
+
 test('cleanup previews only independently verified copies and never races a native reader', finalizationOptions, async t => {
   const commit = 'f'.repeat(40);
   const { directory, cache, run } = await finalizationFixture(t, { commit });
@@ -1399,6 +1444,17 @@ test('cleanup previews only independently verified copies and never races a nati
   await fs.appendFile(path.join(target, 'packages/0/dist/BUILD.json'), ' ');
   assert.match((await collect(false))[0].reason, /changed after sealing/);
   await fs.copyFile(path.join(directory, 'packages/0/dist/BUILD.json'), path.join(target, 'packages/0/dist/BUILD.json'));
+  // Change a checked file after both byte walks, while comparing the seals.
+  const stamp = 'packages/0/webapp/dist/BUILD.json', read = fs.readFile.bind(fs);
+  let observed = 0;
+  const check = t.mock.method(fs, 'readFile', async (file, ...args) => {
+    if (file === path.join(target, 'RUNTIME.json') && ++observed === 2) await fs.appendFile(path.join(directory, stamp), ' ');
+    return read(file, ...args);
+  });
+  assert.match((await collect(false))[0].reason, /changed after verification/);
+  check.mock.restore();
+  await assert.rejects(fs.stat(directory + '.installed.json'), { code: 'ENOENT' });
+  await fs.copyFile(path.join(target, stamp), path.join(directory, stamp));
   assert.deepEqual(await collect(false), [{ revision: commit, artifact, state: 'queued' }]);
   assert.deepEqual(await collect(false), []);
   assert.deepEqual(await resolveLocalRuntime(cache, commit, instance), { directory: target, artifact });

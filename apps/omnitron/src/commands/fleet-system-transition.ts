@@ -28,6 +28,17 @@ export async function fleetSystemTransition(operation: string, inboxId: string, 
     const nodes = await client.service<IOmnitronNodesService>('OmnitronNodes');
     awaitingReceipt = true;
     const response = await nodes.transitionSystemPair(request);
+    if (operation === 'observe-external') {
+      if (response.phase === 'pending') throw Error('The native acceptance is still unconfirmed.');
+      const result = checkTransitionReply(input, response);
+      const journal = await readTransitionJournal({ operation: 'prepare', inboxId, manifest: request.manifest,
+        recipientReview: request.recipientReview, revision: request.revision });
+      if (journal.phase !== 'accepted' || journal.externalReview !== request.review ||
+          !isDeepStrictEqual(result, journal.receipt))
+        throw Error('Missing audited external acceptance for the selected inbox');
+      if (!emitJson(result)) emitInfo('Verified external acceptance · ' + result.review);
+      return;
+    }
     if (operation === 'observe' || operation === 'observe-prepare') {
       const journal = await readTransitionJournal({ operation: 'prepare', inboxId, manifest: request.manifest,
         recipientReview: request.recipientReview, revision: request.revision });

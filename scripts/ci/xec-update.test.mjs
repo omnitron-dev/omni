@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { localCleanup, scheduleLocalCleanup, workspaceOperationMs } from '../../.xec/local-runtime-cleanup.js';
 import { existsSync } from 'node:fs';
 import { installedCopies, resolveLocalRuntime, withLocalReader, withLocalRuntime } from '../../.xec/local-runtime.js';
-import { within } from '@xec-sh/core';
+import { ExecutionEngine, within } from '@xec-sh/core';
 import test from 'node:test';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -1764,7 +1764,20 @@ test('Turbo cleanup cannot follow a cache directory link', cleanupOptions, async
   for (const file of files) await fs.access(file);
 });
 
+// These fixtures specify their entire disk topology. An image hosting TMPDIR
+// must not inject an additional physical device into their simulated budgets.
+// Automatic backing discovery is exercised in local-runtime-space.test.mjs.
+function withoutHostImages(t) {
+  const execute = ExecutionEngine.prototype.execute;
+  t.mock.method(ExecutionEngine.prototype, 'execute', function (command, ...rest) {
+    if (command.command !== '/usr/bin/hdiutil') return execute.call(this, command, ...rest);
+    assert.deepEqual(command.args, ['info', '-plist']);
+    return { stdout: '<plist version="1.0"><dict><key>images</key><array/></dict></plist>', stderr: '', exitCode: 0 };
+  });
+}
+
 test('low space retries only registered scratch and admits the next commit after remeasuring actual free space', cleanupOptions, async t => {
+  withoutHostImages(t);
   const inherited = process.env.OMNITRON_DEV_CACHE_BACKING;
   delete process.env.OMNITRON_DEV_CACHE_BACKING;
   t.after(() => {
@@ -1874,6 +1887,7 @@ test('a long installation stops on reserve exhaustion and never publishes or ins
 });
 
 test('a smaller backing filesystem can refuse the build without touching a checkout', cleanupOptions, async t => {
+  withoutHostImages(t);
   const fixture = await finalizationFixture(t, { build: () => assert.fail('build on a full backing disk') });
   const backing = await fs.realpath(os.tmpdir());
   const saved = process.env.OMNITRON_DEV_CACHE_BACKING;

@@ -68,13 +68,13 @@ function assertCompilerPids(current: RuntimeUpdateIdentity) {
 }
 
 export async function observeSystemPair(home: string, status: RuntimeUpdateStatusObservation, call: RuntimeUpdateCall,
-  mode: 'prepare' | 'verify') {
+  mode: 'prepare' | 'verify', scope: 'system' | 'user' = 'system') {
   assertLocalIdle(status);
   const config = await readManagedRuntime(home);
   const execution = status.execution!;
   const owner = execution.owner!;
   const guardianPid = execution.supervision!.guardianPid;
-  if (!config || config.scope !== 'system' || config.owner.unit !== OWNER_SYSTEMD_UNIT || config.backend.unit !== SYSTEMD_UNIT ||
+  if (!config || config.scope !== scope || config.owner.unit !== OWNER_SYSTEMD_UNIT || config.backend.unit !== SYSTEMD_UNIT ||
       !Number.isSafeInteger(guardianPid) || !Number.isSafeInteger(status.pid) || !Array.isArray(status.apps))
     throw Error('Missing systemd pair or live native roles');
   const state = await call<{ directory: string; selection: RuntimeSelection | null; activation: unknown }>(['backend', 'installation']);

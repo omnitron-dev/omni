@@ -236,6 +236,9 @@ export interface RuntimeUpdatePlan {
     hostReview: string;
     nativeReview: string;
     residentReview: string;
+    /** The service-account worker retains approved release stops inside the
+     * cold digest. System-manager operators keep their own independent copy. */
+    userStops?: Array<{ stack: string; revision: number; digest: string; definitionSha256: string }>;
     restartSha256: string;
     intentSha256: string;
     /** Cold A/A/A to C/C/C. The candidate consumes the private launch snapshot.

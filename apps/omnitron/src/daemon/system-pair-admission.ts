@@ -27,9 +27,11 @@ const hash = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/.t
 const revision = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 const positive = (value: number) => Number.isSafeInteger(value) && value > 0;
 
-function assertIdentity(identity: RuntimeUpdateIdentity) {
+type Manager = 'system' | 'user';
+
+function assertIdentity(identity: RuntimeUpdateIdentity, scope: Manager) {
   const pids = [identity.ownerPid, identity.guardianPid, identity.backendPid];
-  if (identity.scope !== 'system' || !identity.ownerId || !identity.ownerLifetime || !positive(identity.revision) ||
+  if (identity.scope !== scope || !identity.ownerId || !identity.ownerLifetime || !positive(identity.revision) ||
       !pids.every(positive) || new Set(pids).size !== 3 || !identity.processInventory ||
       !positive(identity.processInventory.epoch) || !hash(identity.processInventory.digest) ||
       identity.owner !== identity.guardian || !hash(identity.owner) || !hash(identity.backend) ||
@@ -53,9 +55,12 @@ export function validatePairRevision(plan: RuntimeUpdatePlan, observed: number, 
     throw new RuntimeObservationConflict('Unexpected direct system pair selector revision');
 }
 
-function assertPlan(plan: RuntimeUpdatePlan, initial = false) {
+function assertPlan(plan: RuntimeUpdatePlan, scope: Manager, initial = false) {
   const pair = plan.systemPair;
-  assertIdentity(plan.before);
+  assertIdentity(plan.before, scope);
+  if (scope === 'user' ? !retained(plan) || !pair?.userStops?.length || pair.projects || pair.direct || pair.forwardBoot ||
+      plan.stacks.some(stack => stack.selection.kind !== 'release') : pair?.userStops !== undefined)
+    throw new RuntimeObservationConflict('The restart review belongs to another service manager');
   if (!pair || !hash(pair.hostReview) || !hash(pair.residentReview) || !hash(pair.nativeReview) ||
       !path.isAbsolute(plan.instance) || path.resolve(plan.instance) !== plan.instance ||
       plan.protocol !== 1 || plan.stackAdmissionProtocol !== 1 || plan.infrastructure.coldStackAdmissionProtocol !== 1 ||
@@ -77,8 +82,8 @@ function assertPlan(plan: RuntimeUpdatePlan, initial = false) {
 
 /** Both services understand the same nonterminal receipt. Always use current.json,
  * never a matching historical copy that may belong to a completed operation. */
-async function currentReceipt(plan: RuntimeUpdatePlan, digest: string, phases: RuntimeUpdatePhase[]) {
-  assertPlan(plan);
+async function receiptFor(scope: Manager, plan: RuntimeUpdatePlan, digest: string, phases: RuntimeUpdatePhase[]) {
+  assertPlan(plan, scope);
   if (runtimeUpdatePlanDigest(plan) !== digest)
     throw new RuntimeObservationConflict('The system pair differs from its reviewed digest');
   const record = await readRuntimeUpdateReceipt(path.join(plan.instance, 'runtime/local-updates'));
@@ -186,8 +191,8 @@ function bindConfiguration(plan: RuntimeUpdatePlan, configuration: RuntimeRestar
 
 /** Validate the private source against the incumbent, including during recovery
  * when the incumbent is no longer available to repeat the original review. */
-export async function assertSystemPairRestart(plan: RuntimeUpdatePlan): Promise<void> {
-  assertPlan(plan);
+export async function assertSystemPairRestart(plan: RuntimeUpdatePlan, scope: Manager = 'system'): Promise<void> {
+  assertPlan(plan, scope);
   const digest = directPairConfiguration(plan) ?? plan.configuration?.sha256;
   if (!digest) return;
   const original = await readRestartConfiguration(plan.instance, digest);
@@ -199,7 +204,7 @@ export async function assertSystemPairRestart(plan: RuntimeUpdatePlan): Promise<
  * registered later. Detect that difference before retiring either service. */
 async function assertRegisteredStartup(plan: RuntimeUpdatePlan, watchConfig: IEcosystemConfig, digest: string) {
   const managed = await readManagedRuntime(plan.instance);
-  if (managed?.scope !== 'system' || !path.isAbsolute(managed.cwd))
+  if (managed?.scope !== plan.before.scope || !path.isAbsolute(managed.cwd))
     throw new RuntimeObservationConflict('The managed system startup directory is unavailable');
   // The boot loader can auto-register a new TypeScript project at cwd. A
   // read-only review must not create that registration.
@@ -222,7 +227,9 @@ async function assertRegisteredStartup(plan: RuntimeUpdatePlan, watchConfig: IEc
 
 /** Use the resident private control service in the service account's mount view.
  * runRuntimeUpdate owns the kernel lock and writes the only admission journal. */
-export function createSystemPairAdmission(control: SystemPairAdmissionControl) {
+export function createSystemPairAdmission(control: SystemPairAdmissionControl, scope: Manager = 'system') {
+  const currentReceipt = (plan: RuntimeUpdatePlan, digest: string, phases: RuntimeUpdatePhase[]) => receiptFor(scope, plan, digest, phases);
+  const validate = (plan: RuntimeUpdatePlan) => assertSystemPairRestart(plan, scope);
   let issued = false;
   let admitted: string | undefined;
   const status = async (plan: RuntimeUpdatePlan, live: RuntimeUpdateIdentity) => {
@@ -261,22 +268,22 @@ export function createSystemPairAdmission(control: SystemPairAdmissionControl) {
 
   return {
     async review(plan: RuntimeUpdatePlan, reviewed?: RuntimeUpdatePlan): Promise<RuntimeUpdatePlan> {
-      assertPlan(plan, true);
-      if (reviewed) await assertSystemPairRestart(reviewed);
+      assertPlan(plan, scope, true);
+      if (reviewed) await validate(reviewed);
       const { bound, configuration } = await capture(plan);
       if (reviewed && (bound.instance !== reviewed.instance || !isDeepStrictEqual(bound.systemPair, reviewed.systemPair) ||
           !isDeepStrictEqual(bound.configuration, reviewed.configuration)))
         throw new RuntimeObservationConflict('The prepared system pair restart changed on review');
       if ((directPairConfiguration(bound) ?? bound.configuration?.sha256) && !reviewed && !plan.configuration && !plan.systemPair!.restartSha256)
         await saveRestartConfiguration(plan.instance, configuration);
-      await assertSystemPairRestart(bound);
+      await validate(bound);
       return bound;
     },
 
     async admit(plan: RuntimeUpdatePlan, digest: string): Promise<void> {
       if (issued) throw new RuntimeObservationConflict('System restart admission was already issued');
       await currentReceipt(plan, digest, ['draining']);
-      await assertSystemPairRestart(plan);
+      await validate(plan);
       const { bound, configuration } = await capture(plan);
       if (runtimeUpdatePlanDigest(bound) !== digest)
         throw new RuntimeObservationConflict('System restart review does not match the current launch inventory');
@@ -284,7 +291,7 @@ export function createSystemPairAdmission(control: SystemPairAdmissionControl) {
         status: () => status(plan, plan.before),
         runtimeRestartPrepare: async request => {
           await currentReceipt(plan, digest, ['draining']);
-          await assertSystemPairRestart(plan);
+          await validate(plan);
           if (issued) throw new RuntimeObservationConflict('System restart admission was already issued');
           issued = true;
           try { return await control.runtimeRestartPrepare(request); }
@@ -293,7 +300,7 @@ export function createSystemPairAdmission(control: SystemPairAdmissionControl) {
       }, () => {});
       if (restartConfigurationDigest(confirmed) !== plan.systemPair!.restartSha256)
         throw new RuntimeObservationConflict('Restart admission did not confirm the reviewed system configuration');
-      await assertSystemPairRestart(plan);
+      await validate(plan);
       await currentReceipt(plan, digest, ['draining']);
       admitted = digest;
     },
@@ -302,7 +309,7 @@ export function createSystemPairAdmission(control: SystemPairAdmissionControl) {
       if (admitted !== digest) throw new RuntimeObservationConflict('No confirmed system admission for this stop');
       await currentReceipt(plan, digest, ['draining']);
       await capture(plan);
-      await assertSystemPairRestart(plan);
+      await validate(plan);
       await currentReceipt(plan, digest, ['draining']);
     },
 
@@ -322,7 +329,7 @@ export function createSystemPairAdmission(control: SystemPairAdmissionControl) {
 
     async verifyRestart(plan: RuntimeUpdatePlan, digest: string, direction: 'target' | 'previous',
       current: RuntimeUpdateIdentity, observed?: readonly RuntimeUpdateStack[], stage?: (value: PairObservationStage) => void): Promise<void> {
-      assertIdentity(current);
+      assertIdentity(current, scope);
       const phases: RuntimeUpdatePhase[] = direction === 'target'
         ? ['starting', 'verifying', 'failed', 'recovery-required', 'accepted'] : ['restoring', 'rolled-back'];
       const receipt = await currentReceipt(plan, digest, phases);
@@ -341,7 +348,7 @@ export function createSystemPairAdmission(control: SystemPairAdmissionControl) {
         throw new RuntimeObservationConflict('The system pair did not start the reviewed owner and backend');
       await capture(plan, current, observed, stage);
       stage?.('restart-source');
-      await assertSystemPairRestart(plan);
+      await validate(plan);
       await currentReceipt(plan, digest, [receipt.phase]);
     },
   };

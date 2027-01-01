@@ -75,7 +75,7 @@ export function sshPublicPin(publicKey: string) {
   return 'SHA256:' + createHash('sha256').update(bytes).digest('base64').replace(/=+$/, '');
 }
 
-function checkHostPin(fingerprint: string) {
+export function checkHostPin(fingerprint: string) {
   adminDirectory('/etc/ssh');
   for (const key of ['ed25519', 'ecdsa', 'rsa']) {
     const file = '/etc/ssh/ssh_host_' + key + '_key.pub';

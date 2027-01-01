@@ -561,11 +561,9 @@ export interface IProjectRpcService {
    * The stack's maintenance lock at its gateway: its state as the gateway
    * enforces it, or held/released by hand (`services/maintenance-lock.ts`).
    */
-  stackMaintenance(data: {
+  stackMaintenance(data: import('./project.js').StackMaintenanceRequest & {
     project: string;
     stack: string;
-    action: 'status' | 'on' | 'off';
-    minutes?: number;
   }): Promise<IStackMaintenance>;
   /** What a remote stack's stand holds under a name — never a secret. */
   showStackAccount(data: { project: string; stack: string; username: string }): Promise<IStackAccountLookup>;
@@ -878,6 +876,11 @@ export interface IOmnitronNodesService {
   }>;
   previewSystemPair(data: import('./nodes.js').FleetPreviewRequest): Promise<{ revision: number; reports: unknown[] }>;
   transitionSystemPair(data: import('./nodes.js').FleetTransitionRequest): Promise<import('./nodes.js').FleetTransitionReceipt | { phase: 'pending' }>;
+  prepareUserPair(data: import('./nodes.js').FleetUserPairPreparation): Promise<{ binding: unknown; review: string }>;
+  placeUserOperator(data: import('./nodes.js').FleetUserOperatorRequest):
+    Promise<{ commandId: string; installed: boolean; activationAuthorized: false }>;
+  importUserPair(data: import('./nodes.js').FleetUserPairImport): Promise<{ commandId: string; review: string; imported: true }>;
+  transitionUserPair(data: import('./nodes.js').FleetUserPairRequest): Promise<import('./nodes.js').FleetUserPairReceipt>;
   inspectLegacyStageFence(data: { nodeId: string; inspectorArtifact: string; recordId?: string }): Promise<import('./nodes.js').LegacyStageFenceObservation>;
   listKernelBuilds(): Promise<import('./kernel-catalog.js').KernelCatalogEntry[]>;
   planKernelRollout(data: { commit: string; nodeIds?: string[]; requestId?: string; stage?: boolean }): Promise<import('./nodes.js').KernelRollout>;

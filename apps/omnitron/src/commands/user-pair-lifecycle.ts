@@ -40,7 +40,9 @@ async function admission(j: Journal, lifetime: string, start: boolean) {
   const { before, configuration } = plan;
   const retiring = r.rollbackOwner ?? before;
   const owner = inverse ? request.target : request.owner;
-  if (!configuration || plan.systemPair || plan.consolePublication || plan.consoleReservation || batch.console ||
+  if (!configuration || !plan.systemPair?.userStops?.length || plan.systemPair.direct || plan.systemPair.forwardBoot ||
+      plan.systemPair.hostReview !== intent.hostReview || plan.systemPair.residentReview !== intent.review ||
+      plan.systemPair.restartSha256 !== configuration.sha256 || plan.consolePublication || plan.consoleReservation || batch.console ||
       plan.backupOperations.length || plan.watches.length || plan.infrastructure.runtimeRestartProtocol !== 1 ||
       plan.infrastructure.coldStackAdmissionProtocol !== 1 || before.scope !== 'user' ||
       before.owner !== request.owner || before.guardian !== request.owner || before.backend !== request.target ||
@@ -57,7 +59,8 @@ async function admission(j: Journal, lifetime: string, start: boolean) {
       retained.stacks.length !== plan.stacks.length || plan.stacks.some(stack => {
         const saved = retained.stacks.find(s => s.project === stack.runtimeScope.project && s.stack === stack.runtimeScope.stack);
         return !saved || saved.path !== stack.path || saved.review.digest !== stack.startReview || saved.review.infrastructure !== 'preserve' ||
-          stack.infrastructureMode !== 'preserve' || stack.preservationRenewal || !same(stack.selection, stack.savedSelection);
+          stack.selection.kind !== 'release' || stack.infrastructureMode !== 'preserve' || stack.preservationRenewal ||
+          !same(stack.selection, stack.savedSelection);
       })) throw Error('Different retained user restart configuration');
   const check = () => {
     if (!same(JSON.parse(bytes(path.join(updates, 'current.json')).toString('utf8')), r) ||
@@ -106,7 +109,7 @@ export async function prepareUserPairLifecycle(lease: UserLifecycleLease, input:
     throw Error('Missing exact user pair operation');
   const step = receiver;
   const control = async (verb: 'stop' | 'start' | 'daemon-reload', unit?: string) => {
-    j.guard();
+    j.guard(true);
     await releaseCommand(OMNITRON_HOME, '/usr/bin/systemctl',
       ['--user', '--no-ask-password', ...(unit ? ['--job-mode=fail', verb, unit] : [verb])],
       { timeoutMs: 120_000, signal: lease.signal, outputLimit: 16 * 1024 });
@@ -142,6 +145,7 @@ export async function prepareUserPairLifecycle(lease: UserLifecycleLease, input:
       await stopped();
       await j.enter('publish');
       check();
+      j.guard(true);
       const publication = await step.publish();
       check();
       const installation = await RuntimeInstallation.open(undefined, { existing: true });

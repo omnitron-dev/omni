@@ -547,6 +547,13 @@ describe.skipIf(!process.getuid?.())('reviewed Linux user pair after a backend h
     const scope = { project: 'fixture', stack: 'local' };
     const stack = { ...scope, path: root };
     const digest = sha('inventory'), startReview = sha('start');
+    const applications = (pid: number) => Array.from({ length: 6 }, (_, i) => pid + i + 3);
+    function serving(pid: number) {
+      Object.assign(state.snapshots.at(-1)!, { inventoryDigest: digest, apps: applications(pid).map(worker => ({
+        info: { name: 'app-' + worker, status: 'online', pid: worker }, pools: [], children: null,
+      })) });
+    }
+    serving(f.scope.ownerPid);
     const retained = { protocol: 1, projects: [], registryDigest: sha('registry'), ownerId: f.scope.ownerId, inventoryDigest: digest,
       stacks: [{ ...stack, review: { digest: startReview, infrastructure: 'preserve' } }] };
     const configuration = { sha256: sha(JSON.stringify(retained)), basis: 'retained-next-start' };
@@ -554,18 +561,30 @@ describe.skipIf(!process.getuid?.())('reviewed Linux user pair after a backend h
     write(configurationName, retained);
     function identity(gen: UserLifecycleResult['generation'], owner: string) {
       return { ...gen, scope: 'user', owner, guardian: owner, backend: b, ownerCommit: owner.slice(0, 40), backendCommit: b.slice(0, 40),
-        ownerLifetime: f.boot + ':' + gen.ownerPid, revision: f.input.revision, processInventory: { epoch: gen.epoch, digest } };
+        ownerLifetime: f.boot + ':' + gen.ownerPid, revision: f.input.revision, processInventory: { epoch: gen.epoch, digest },
+        retiredPids: [gen.guardianPid, gen.backendPid, ...applications(gen.ownerPid)] };
     }
     const plan = { protocol: 1, instance: state.home, stackAdmissionProtocol: 1, configuration,
+      systemPair: { userStops: [{ stack: 'fixture/local', digest: sha('stop'), revision: 1, definitionSha256: sha('definition') }],
+        restartSha256: configuration.sha256, hostReview: f.scope.hostReview, residentReview: f.review },
       target: { artifact: b, commit: b.slice(0, 40) }, before: { ...identity(f.scope, a), console: null, consoleCommit: null },
       infrastructure: { runtimeRestartProtocol: 1, coldStackAdmissionProtocol: 1, database: null },
       stacks: [{ ...stack, runtimeScope: scope, enabled: true, startReview, infrastructureMode: 'preserve',
-        selection: { kind: 'working-tree' }, savedSelection: { kind: 'working-tree' } }], backupOperations: [], watches: [], excluded: [] };
+        selection: { kind: 'release', id: 'fixture' }, savedSelection: { kind: 'release', id: 'fixture' } }],
+      backupOperations: [], watches: [], excluded: [] };
     const coldReview = sha(JSON.stringify(plan));
     const approved = { ...f.scope, review: f.review, coldReview };
     const first = { ...approved, action: 'apply' as const, commandId: sha('apply') };
     let intent: UserLifecycleIntent = first;
-    const lease = { signal: f.abort.signal, current: () => intent };
+    const checked: string[] = [];
+    const lease = { signal: f.abort.signal, current: (fresh = false) => {
+      if (fresh) {
+        const stage = last().stage;
+        checked.push(stage);
+        if (stage === script.revoked) throw Error('Maintenance no longer held');
+      }
+      return intent;
+    } };
     function phase(start: boolean) {
       const restore = intent.action === 'restore';
       write('current', { protocol: 1, plan, digest: coldReview, updatedAt: new Date(0).toISOString(),
@@ -573,7 +592,7 @@ describe.skipIf(!process.getuid?.())('reviewed Linux user pair after a backend h
         ...(restore && { rollbackOwner: identity(intent, b), ...(start && { restoreAttempted: true }) }) });
     }
     const issued: string[] = [];
-    const script = { lose: '', changed: '', after: (_stage: string) => {} };
+    const script = { lose: '', changed: '', revoked: '', after: (_stage: string) => {} };
     state.dispatch = args => {
       const stage = last().stage;
       const expected: Record<string, string[]> = {
@@ -593,6 +612,7 @@ describe.skipIf(!process.getuid?.())('reviewed Linux user pair after a backend h
       }
       if (stage === 'start-guardian') {
         const gen = f.start(pid, intent.epoch + 2);
+        serving(pid);
         const commit = (intent.action === 'apply' ? b : a).slice(0, 40);
         f.write('supervisor-state.json', { ...gen, pid: gen.guardianPid, state: 'ready', operationPending: false, build: { commit, dirty: false } });
       }
@@ -609,7 +629,7 @@ describe.skipIf(!process.getuid?.())('reviewed Linux user pair after a backend h
       phase(true);
       return step.start();
     };
-    return { ...f, file, issued, script, run, prepare, last, phase, read: () => readUserPairLifecycle(lease, f.input),
+    return { ...f, file, issued, checked, script, run, prepare, last, phase, read: () => readUserPairLifecycle(lease, f.input),
       replaceConfiguration: () => write(configurationName, { ...retained, ownerId: 'foreign' }),
       inverse(previous: UserLifecycleResult, applyCommandId = first.commandId) {
         intent = { ...approved, ...previous.generation, action: 'restore', commandId: sha('restore'), applyCommandId };
@@ -618,6 +638,14 @@ describe.skipIf(!process.getuid?.())('reviewed Linux user pair after a backend h
   }
 
   const sequence = ['stop-guardian', 'stop-owner', 'reload', 'start-owner', 'start-guardian'];
+
+  it('requires the complete same owner inventory and six registered worker PIDs before signalling either unit', async () => {
+    const f = await lifecycle();
+    const snapshot = state.snapshots[0] as { apps: Array<{ info: { pid: number } }> };
+    snapshot.apps[2]!.info.pid++;
+    await expect(f.run()).rejects.toThrow(/processes changed/);
+    expect(f.issued).toEqual([]);
+  });
 
   it('runs the two native directions under their cold phases and reads the live result without issuing a command', async () => {
     const f = await lifecycle();
@@ -637,6 +665,7 @@ describe.skipIf(!process.getuid?.())('reviewed Linux user pair after a backend h
     expect(applied.generation).toMatchObject({ ownerPid: 841, guardianPid: 842, backendPid: 843, epoch: 3 });
     expect(await f.read()).toEqual(applied);
     expect(f.issued).toEqual(sequence);
+    expect(f.checked).toEqual(['stop-guardian', 'stop-owner', 'publish', 'reload', 'start-owner', 'start-guardian']);
     f.inverse(applied);
     const restored = await f.run();
     f.expectPair(a);
@@ -646,6 +675,14 @@ describe.skipIf(!process.getuid?.())('reviewed Linux user pair after a backend h
     await expect(f.read()).rejects.toThrow();
     expect(f.issued).toEqual([...sequence, ...sequence]);
     expect(readFileSync(f.file, 'utf8')).not.toContain('fixture-private-variable');
+  });
+
+  it('stops before the next effect when an independent maintenance observation fails', async () => {
+    const f = await lifecycle();
+    f.script.revoked = 'publish';
+    await expect(f.run()).rejects.toMatchObject({ cause: { message: 'Maintenance no longer held' } });
+    expect(f.issued).toEqual(sequence.slice(0, 2));
+    f.expectPair(a);
   });
 
   it.each(sequence)('does not repeat the native command after a lost %s response', async stage => {
@@ -687,7 +724,8 @@ describe.skipIf(!process.getuid?.())('reviewed Linux user pair after a backend h
         if (stage === 'start-owner' && fault === 'bad grant') f.write('controller.json', {});
         if (stage === 'start-guardian' && fault === 'guardian') f.write('supervisor-state.json', { pid: 842, state: 'blocked' });
       };
-      await expect(f.run()).rejects.toMatchObject({ code: 'RUNTIME_OBSERVATION_UNCONFIRMED' });
+      if (fault === 'wrong phase') await expect(f.run()).rejects.toThrow(/active release retirement phase/);
+      else await expect(f.run()).rejects.toMatchObject({ code: 'RUNTIME_OBSERVATION_UNCONFIRMED' });
       await expect(f.read()).rejects.toThrow();
       const index = fault === 'wrong phase' ? 0 : fault === 'selection' ? 3 : fault === 'bad grant' ? 4 : fault === 'guardian' ? 5 : 1;
       expect(f.issued).toEqual(sequence.slice(0, index));

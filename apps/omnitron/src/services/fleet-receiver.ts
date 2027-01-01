@@ -59,6 +59,15 @@ function verifyPrevious({ previous, b }: Input) {
   verifyInstallation(previous.dir, q, receipt({ q, b: previous.b, descriptor: previous.descriptor }));
 }
 
+/** Select a previously inspected passive receiver. This cannot create its receipt. */
+export async function verifiedReceiver(request: { inboxId: string; manifest: string; review: string }, home: string) {
+  const input = await loadReceiver({ ...request, operation: 'inspect' }, home);
+  verifyPrevious(input);
+  verifyInstallation(input.dir, { ...input.q, operation: 'install' }, receipt(input));
+  const { nodeId, sshFingerprint, endpointSha256 } = input.b;
+  return { recipient: { nodeId, sshFingerprint, endpointSha256 }, entry: input.descriptor.entry };
+}
+
 export function checkReceiverReply(input: Input, reply: unknown) {
   const expected = receipt(input);
   if (!isDeepStrictEqual(reply, expected)) throw Error('Wrong receiver acknowledgement');

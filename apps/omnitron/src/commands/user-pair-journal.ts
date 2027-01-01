@@ -10,10 +10,8 @@ import type { UserPairLease } from './user-pair-receiver.js';
 
 export type UserLifecycleIntent = Exclude<ReturnType<UserPairLease['current']>, { action: 'review' }> &
   { coldReview: string } & ({ action: 'apply' } | { action: 'restore'; applyCommandId: string });
-export interface UserLifecycleLease extends UserPairLease { current(): Readonly<UserLifecycleIntent> }
-export interface UserLifecycleResult {
-  action: 'apply' | 'restore'; review: string; commandId: string; coldReview: string; generation: UserPairGeneration;
-}
+export interface UserLifecycleLease extends UserPairLease { current(fresh?: boolean): Readonly<UserLifecycleIntent> }
+export type UserLifecycleResult = import('../shared/dto/nodes.js').FleetUserPairReceipt;
 
 const stages = ['stop-guardian', 'stop-owner', 'stopped', 'publish', 'reload', 'start-owner', 'start-guardian', 'verify', 'verified'] as const;
 type Stage = typeof stages[number];
@@ -62,9 +60,9 @@ export function userLifecycleJournal(lease: UserLifecycleLease, input: ResidentP
       request.hostReview !== hostReview || !same(request, { hostReview, owner: input.owner, guardian: input.owner,
         backend: input.target, target: input.target, revision: input.revision }))
     throw Error('Invalid lifecycle command or review');
-  function check() {
+  function check(fresh = false) {
     signal.throwIfAborted();
-    if (lease.signal !== signal || !same(lease.current(), intent)) throw Error('User lifecycle lease changed');
+    if (lease.signal !== signal || !same(lease.current(fresh), intent)) throw Error('User lifecycle lease changed');
   }
   const file = journal + '.json';
   const archive = (id: string) => journal + '-' + id + '.json';
@@ -76,9 +74,9 @@ export function userLifecycleJournal(lease: UserLifecycleLease, input: ResidentP
     return next;
   };
   let expected: Entry | null = null;
-  function guard() {
+  function guard(fresh = false) {
     if (!same(read(file), expected)) throw Error('User lifecycle journal changed');
-    check();
+    check(fresh);
   }
   return {
     request, intent, check, guard,

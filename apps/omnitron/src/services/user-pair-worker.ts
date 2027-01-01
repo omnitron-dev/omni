@@ -17,7 +17,17 @@ export async function runUserPairWorker(input: UserPairInvocation, approved: Use
   receiver: { execute: Receiver; observe: Receiver }) {
   const invocation = userPairInvocation.parse(input);
   const binding = userPairBinding.parse(approved);
-  const { uid, gid, homeSha256 } = binding.account;
+  const intent = Object.freeze(binding.intent);
+  return withUserWorkerLease(binding.account, userPairPurpose(invocation, binding), async ({ signal, check }) => {
+    const current = (fresh?: boolean) => { check(fresh); return intent; };
+    const result = await receiver[invocation.operation](Object.freeze({ signal, current }), binding.request);
+    return userPairResult(binding, result);
+  });
+}
+
+export async function withUserWorkerLease<T>(account: UserPairBinding['account'], purpose: string,
+  work: (lease: { signal: AbortSignal; check(fresh?: boolean): void }) => Promise<T>) {
+  const { uid, gid, homeSha256 } = account;
   const fd = 3;
   if (process.platform !== 'linux' || process.getuid?.() !== uid || process.geteuid?.() !== uid ||
       process.getgid?.() !== gid || process.getegid?.() !== gid || process.getgroups!().includes(0) ||
@@ -26,18 +36,17 @@ export async function runUserPairWorker(input: UserPairInvocation, approved: Use
       process.env['XDG_RUNTIME_DIR'] !== '/run/user/' + uid ||
       process.env['DBUS_SESSION_BUS_ADDRESS'] !== 'unix:path=/run/user/' + uid + '/bus' ||
       !fs.fstatSync(fd).isSocket()) throw Error('Unconfirmed user pair worker enrollment');
-  const frame = Buffer.from(userPairPurpose(invocation, binding));
-  const intent = Object.freeze(binding.intent);
+  const frame = Buffer.concat([Buffer.from(purpose), Buffer.alloc(1)]);
   const stop = new AbortController();
   const { signal } = stop;
-  function current() {
+  function current(fresh = false) {
     signal.throwIfAborted();
     const reply = Buffer.alloc(1);
-    const deadline = performance.now() + 5000;
+    frame[frame.length - 1] = Number(fresh);
+    const deadline = performance.now() + (fresh ? 30_000 : 5000);
     try {
       if (fs.writeSync(fd, frame) !== frame.length || fs.readSync(fd, reply) !== 1 ||
           reply[0] !== 1 || performance.now() >= deadline) throw Error('Unconfirmed lease exchange');
-      return intent;
     } catch (error) {
       stop.abort();
       throw Error('Lost the independent user pair lease', { cause: error });
@@ -49,10 +58,10 @@ export async function runUserPairWorker(input: UserPairInvocation, approved: Use
   const heartbeat = setInterval(() => { try { current(); } catch { stop.abort(); } }, 1000);
   heartbeat.unref();
   try {
-    current();
-    const result = await receiver[invocation.operation](Object.freeze({ signal, current }), binding.request);
-    current();
-    return userPairResult(binding, result);
+    current(true);
+    const result = await work(Object.freeze({ signal, check: current }));
+    current(true);
+    return result;
   } finally {
     clearInterval(heartbeat);
     process.off('disconnect', disconnect);

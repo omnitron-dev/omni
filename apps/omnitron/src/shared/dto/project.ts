@@ -1132,8 +1132,17 @@ export interface IProjectRequirements {
 }
 
 /** A stack's maintenance lock, as its gateway answers `/_/maintenance`. */
+export interface StackMaintenanceRequest {
+  action: 'status' | 'on' | 'off' | 'review' | 'hold' | 'verify' | 'release';
+  minutes?: number | undefined;
+  userHold?: string | undefined;
+}
+
 export interface IStackMaintenance {
+  userHold?: import('../../services/user-pair-hold-schema.js').UserHoldReply;
   where: string;
+  /** SHA-256 of this manual hold on creation only. Recheck actual ownership at dispatch. */
+  holdReview?: string;
   active: boolean;
   reason: string | null;
   message: string | null;

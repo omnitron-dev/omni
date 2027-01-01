@@ -423,6 +423,62 @@ service.command('inspect-stage-fence')
     if (!emitJson(report)) emitInfo(`Unresolved passive stage, boot ${report.bootId}, command ${report.commandId}`);
   });
 
+service.command('user-pair-prepare').allowExcessArguments(false)
+  .description('Prepare a user manager proposal under the current Fleet lease without issuing any action')
+  .requiredOption('--review <digest>', 'Exact proposal digest')
+  .requiredOption('--nonce <uuid>', 'Machine lease invocation')
+  .option('--inbox', 'Reserve a private proposal inbox')
+  .structuredAction(async options => {
+    const { prepareUserPairOperator } = await import('../commands/user-pair-operator.js');
+    const { emitJson, emitInfo } = await import('../commands/output.js');
+    const result = await prepareUserPairOperator({ operation: 'prepare', commandId: options.review, nonce: options.nonce },
+      options.inbox === true);
+    if (!emitJson(result)) emitInfo(JSON.stringify(result));
+  });
+
+service.command('user-operator <operation>').allowExcessArguments(false)
+  .description('Receive or inspect a qualified, inactive user manager operator under the Fleet lease')
+  .requiredOption('--review <digest>', 'Exact recipient and operator placement review')
+  .structuredAction(async (operation: string, options) => {
+    const { receiveUserOperator } = await import('../commands/user-operator-delivery.js');
+    const { emitJson, emitInfo } = await import('../commands/output.js');
+    const result = await receiveUserOperator(operation, options.review);
+    if (!emitJson(result)) emitInfo(JSON.stringify(result));
+  });
+
+service.command('user-pair-import').allowExcessArguments(false)
+  .description('Bind a verified operator and Fleet user plan on the enrolled host')
+  .requiredOption('--command-id <digest>', 'Original reviewed command')
+  .requiredOption('--review <digest>', 'Reviewed import digest')
+  .option('--inbox', 'Reserve one private inbox')
+  .option('--inspect', 'Only inspect the retained approval')
+  .structuredAction(async options => {
+    const { receiveUserPair } = await import('../commands/user-pair-operator.js');
+    const { emitJson, emitInfo } = await import('../commands/output.js');
+    const result = await receiveUserPair({ commandId: options.commandId, review: options.review,
+      inbox: options.inbox === true, inspect: options.inspect === true });
+    if (!emitJson(result)) emitInfo(JSON.stringify(result));
+  });
+
+service.command('user-pair-maintenance', { hidden: true }).allowExcessArguments(false)
+  .requiredOption('--selector <hex>', 'Reviewed user gateway command')
+  .structuredAction(async options => {
+    const { operateUserHold } = await import('../commands/user-pair-hold.js');
+    const { emitJson } = await import('../commands/output.js');
+    emitJson(await operateUserHold(options.selector));
+  });
+
+service.command('user-pair <operation>').allowExcessArguments(false)
+  .description('Execute or observe just the authorized user manager command under the active Fleet lease')
+  .requiredOption('--command-id <digest>', 'Original reviewed command')
+  .requiredOption('--nonce <uuid>', 'Machine lease invocation')
+  .structuredAction(async (operation: string, options) => {
+    const { operateUserPair } = await import('../commands/user-pair-operator.js');
+    const { emitJson, emitInfo } = await import('../commands/output.js');
+    const result = await operateUserPair({ operation, commandId: options.commandId, nonce: options.nonce });
+    if (!emitJson(result)) emitInfo(JSON.stringify(result));
+  });
+
 service.command('system-transition-worker', { hidden: true }).allowExcessArguments(false)
   .action(async () => {
     const { servePairWorker } = await import('../commands/systemd-pair-worker.js');
@@ -994,7 +1050,8 @@ stack
     "The stack's maintenance lock at its gateway: `status` (the default), `on` — hold the platform for --minutes and let go by itself — or `off`",
   )
   .option('--minutes <n>', 'With `on`: how long to hold, 1–60 (default 15)')
-  .structuredAction(async (projectName: string, stackName: string, action: string | undefined, options: { minutes?: string }) => {
+  .option('--user-hold <hex>', 'Reviewed user pair selector for review, hold, verify or release')
+  .structuredAction(async (projectName: string, stackName: string, action: string | undefined, options: { minutes?: string; userHold?: string }) => {
     const { stackMaintenanceCommand } = await import('../commands/stack.js');
     await stackMaintenanceCommand(projectName, stackName, action, options);
   });
@@ -1385,6 +1442,40 @@ rollout.command('delivery <operation> <inboxId>').allowExcessArguments(false)
   .structuredAction(async (operation: string, inboxId: string, options) => {
     const { fleetDelivery } = await import('../commands/fleet-delivery.js');
     await fleetDelivery(operation, inboxId, options);
+  });
+
+rollout.command('user-pair-prepare <file>').allowExcessArguments(false)
+  .description('Observe a registered user manager and return a plan for separate approval')
+  .requiredOption('--review <digest>', 'Reviewed proposal digest')
+  .structuredAction(async (file: string, options) => {
+    const { fleetUserPairPrepare } = await import('../commands/fleet-user-pair.js');
+    await fleetUserPairPrepare(file, options.review);
+  });
+
+rollout.command('user-operator <file>').allowExcessArguments(false)
+  .description('Review, place or inspect the passive operator for an enrolled user manager')
+  .option('--review <digest>', 'Place the exact reviewed operator without activation')
+  .option('--inspect', 'Inspect a previous placement without another transfer')
+  .structuredAction(async (file: string, options) => {
+    const { fleetUserOperator } = await import('../commands/fleet-user-pair.js');
+    await fleetUserOperator(file, { review: options.review, inspect: options.inspect === true });
+  });
+
+rollout.command('user-pair-import <file>').allowExcessArguments(false)
+  .description('Deliver a reviewed user manager plan to its registered recipient without applying it')
+  .requiredOption('--review <digest>', 'Digest of the qualified user manager input')
+  .option('--inspect', 'Confirm the original import without transferring it again')
+  .structuredAction(async (file: string, options) => {
+    const { fleetUserPairImport } = await import('../commands/fleet-user-pair.js');
+    await fleetUserPairImport(file, { review: options.review, inspect: options.inspect === true });
+  });
+
+rollout.command('user-pair <operation>').allowExcessArguments(false)
+  .description('Execute once or observe the exact approved user manager command')
+  .requiredOption('--command-id <digest>', 'Command confirmed by user-pair-import')
+  .structuredAction(async (operation: string, options) => {
+    const { fleetUserPair } = await import('../commands/fleet-user-pair.js');
+    await fleetUserPair(operation, options.commandId);
   });
 
 rollout.command('system-preview <inboxId>').allowExcessArguments(false)

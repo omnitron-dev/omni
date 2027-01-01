@@ -1,70 +1,23 @@
 import 'reflect-metadata';
 import { afterEach, expect, it, vi } from 'vitest';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import * as processTools from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import type { Duplex } from 'node:stream';
+import { Duplex } from 'node:stream';
 import * as fences from '../../src/commands/legacy-stage-fence.js';
-import { runFleetUserTransition } from '../../src/services/fleet-user-transition.js';
-import { stageFenceRecipient } from '../../src/services/legacy-stage-fence.js';
 import { NodeLease } from '../../src/services/node-deploy-lease.js';
 import { holdUserPair } from '../../src/services/user-pair-holder.js';
+import { userPairMaintenanceReview } from '../../src/services/user-pair-maintenance-schema.js';
 import { userPairBinding, userPairInvocation, userPairPurpose, userPairResult, userPairTimeout,
   type UserPairBinding, type UserPairInvocation } from '../../src/services/user-pair-binding.js';
+
+import { setup, sha } from './fleet-user-transition.fixture.js';
 
 vi.mock('node:child_process', async original => ({
   ...await original<typeof import('node:child_process')>(), execFileSync: vi.fn(),
 }));
-const dirs: string[] = [];
-const sha = (s: string) => createHash('sha256').update(s).digest('hex');
-afterEach(() => {
-  vi.restoreAllMocks();
-  for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true });
-});
-
-function setup() {
-  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'user-pair-'));
-  dirs.push(home);
-  fs.mkdirSync(path.join(home, 'user-pair-transitions'), { mode: 0o700 });
-  const target = { registrationId: randomUUID(), host: 'example.invalid', username: 'root', expectedHostFingerprint: 'SHA256:' + 'a'.repeat(43) };
-  const recipient = stageFenceRecipient(target);
-  const commandId = sha('apply');
-  const input = { operation: 'execute', commandId } as const;
-  const grant = userPairBinding.parse({
-    scope: 'user', activationAuthorized: true, receiverArtifact: sha('receiver'), qualification: sha('qualification'),
-    machineIdSha256: sha('machine'), account: { uid: 1001, gid: 1001, homeSha256: sha(home) }, recipient,
-    maintenanceReview: sha('platform'),
-    request: { owner: sha('a'), guardian: sha('a'), backend: sha('b'), target: sha('b'), hostReview: sha('site'), revision: 6 },
-    intent: { ownerId: randomUUID(), epoch: 5, ownerPid: 71, guardianPid: 72, backendPid: 73,
-      action: 'apply', commandId, hostReview: sha('site'), review: sha('resident'), coldReview: sha('cold') },
-  });
-  const result = { action: 'apply', commandId, review: grant.intent.review, coldReview: grant.intent.coldReview,
-    generation: { ownerId: randomUUID(), epoch: 7, ownerPid: 81, guardianPid: 82, backendPid: 83 } };
-  const authority = { approved: vi.fn(async () => grant), confirm: vi.fn(async () => recipient),
-    resolve: vi.fn(async () => target), audit: vi.fn(async () => {}) };
-  let active = false, purpose = '';
-  const channel = {
-    admitMaintenanceRuntime: vi.fn(async () => {}), confirmLease: vi.fn(async () => { expect(active).toBe(true); }),
-    async underLease<T>(_target: unknown, description: string, work: () => Promise<T>, _kernel?: unknown, renew?: () => Promise<void>) {
-      active = true;
-      purpose = description;
-      try { await renew!(); return await work(); } finally { active = false; }
-    },
-    readReceiverOutput: vi.fn(async (_target: unknown, command: string, timeout: number) => {
-      expect(active).toBe(true);
-      const match = command.match(/ service user-pair (execute|observe) --command-id (\w+) --nonce ([a-f0-9-]+)$/)!;
-      const invocation = userPairInvocation.parse({ operation: match[1], commandId: match[2], nonce: match[3] });
-      expect(purpose).toBe(userPairPurpose(invocation, grant));
-      expect(timeout).toBe(userPairTimeout(invocation));
-      return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, data: result, nonce: invocation.nonce }) };
-    }),
-  };
-  const run = (operation: 'execute' | 'observe' = 'execute') =>
-    runFleetUserTransition({ ...input, operation }, authority, channel, home);
-  return { grant, result, run, authority, target, channel, home, input };
-}
+afterEach(() => { vi.restoreAllMocks(); });
 
 it('consumes one command before dispatch, retains uncertainty and allows only observation with that binding', async () => {
   const f = setup();
@@ -74,6 +27,7 @@ it('consumes one command before dispatch, retains uncertainty and allows only ob
   await expect(f.run()).rejects.toThrow(/Observe/);
   await expect(f.run('observe')).resolves.toEqual(f.result);
   f.grant.intent.coldReview = sha('foreign');
+  f.grant.maintenanceReview = userPairMaintenanceReview(f.grant);
   await expect(f.run('observe')).rejects.toThrow(/Observe/);
   expect(f.channel.readReceiverOutput).toHaveBeenCalledTimes(2);
   expect(f.channel.readReceiverOutput.mock.calls[0]![1]).not.toContain(f.grant.intent.hostReview);
@@ -133,7 +87,7 @@ function host() {
   const busy = vi.mocked(processTools.execFileSync).mockImplementation(() => {
     throw Object.assign(Error('busy'), { status: 79, signal: null });
   });
-  const authority = { signal: new AbortController().signal, current: vi.fn(() => f.grant) };
+  const authority = { signal: new AbortController().signal, current: vi.fn(() => f.grant), confirm: vi.fn(async () => {}) };
   function start(binding: UserPairBinding, input: UserPairInvocation = invocation) {
     const child = processTools.fork(path.join(import.meta.dirname, 'user-pair-worker.fixture.ts'), [], {
       execArgv: ['--import', 'tsx/esm'], stdio: ['ignore', 'ignore', 'inherit', 'pipe', 'ipc'],
@@ -158,7 +112,35 @@ it('serves the pinned service worker over an inherited socket without passing a 
   expect(result).toEqual({ nonce: f.invocation.nonce, data: f.result });
   expect(JSON.stringify(result)).not.toContain(f.lease.token);
   expect(f.local.current.mock.calls.length).toBeGreaterThanOrEqual(5);
+  expect(f.local.confirm).toHaveBeenCalledTimes(2);
   expect(f.guard.close).toHaveBeenCalledOnce();
+});
+
+it.each(['before', 'after'])('refuses a worker response when fresh maintenance fails %s the phase', async when => {
+  const f = host();
+  if (when === 'after') f.local.confirm.mockResolvedValueOnce();
+  f.local.confirm.mockRejectedValueOnce(Error('Lost maintenance'));
+  await expect(holdUserPair(f.invocation, f.local, binding => f.start(binding))).rejects.toThrow();
+  expect(f.local.confirm).toHaveBeenCalledTimes(when === 'before' ? 1 : 2);
+  expect(f.guard.close).toHaveBeenCalledOnce();
+});
+
+it.each([[0], [1], [1, 0], [1, 2]])('rejects an incomplete or invalid maintenance exchange starting with %i', async (...frames) => {
+  const f = host();
+  const purpose = Buffer.from(userPairPurpose(f.invocation, f.grant));
+  await expect(holdUserPair(f.invocation, f.local, () => {
+    const channel = new Duplex({ read() {}, write(_chunk, _encoding, done) { done(); } });
+    const exited = (async () => {
+      for (const frame of frames) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        channel.push(purpose);
+        channel.push(Buffer.of(frame));
+      }
+      await new Promise<void>(resolve => setImmediate(resolve));
+      return f.result;
+    })();
+    return { channel, exited };
+  })).rejects.toThrow();
 });
 
 it('refuses a missing flock, a mismatched lease and an expired heartbeat before opening a worker', async () => {
@@ -178,7 +160,10 @@ it.each(['registration', 'challenge'])('revokes a real worker when the %s change
   const f = host();
   await expect(holdUserPair(f.invocation, f.local, binding => {
     if (failure === 'registration') f.grant.maintenanceReview = sha('released');
-    else binding.intent.coldReview = sha('other');
+    else {
+      binding.intent.coldReview = sha('other');
+      binding.maintenanceReview = userPairMaintenanceReview(binding);
+    }
     return f.start(binding);
   })).rejects.toThrow();
   expect(f.guard.close).toHaveBeenCalledOnce();

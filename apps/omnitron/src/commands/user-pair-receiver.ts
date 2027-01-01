@@ -1,6 +1,8 @@
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { readProcessLifetime } from '@omnitron-dev/common/process-identity';
+import { readRuntimeUpdateReceipt } from '../daemon/runtime-update.js';
+import { retiringRuntimePids } from '../daemon/runtime-update-processes.js';
 import type { ExecutionHostService } from '../daemon/execution-host.js';
 import { assertCleanManagedShutdown, withOwnerBootFence } from '../daemon/owner-reconciliation.js';
 import { privateControlClient } from '../daemon/private-control-client.js';
@@ -28,12 +30,20 @@ export interface UserPairLease {
 const digest = (s: unknown): s is string => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s);
 type NativePair = Awaited<ReturnType<typeof captureUserPair>>;
 
-/** A private inventory alone cannot exclude an escaped or unmanaged process.
- * Require the native stop set to consist of the three roles and only loader
- * processes independently observed in their respective sealed releases. */
+/** The only nonempty retirement set is the one already admitted by the
+ * independent cold transaction. Never accept PID lists from the caller. */
 async function drained(native: NativePair, intent: Intent, backend: string) {
   const { config, record } = native;
   const { ownerPid, guardianPid, backendPid } = intent;
+  const receipt = 'coldReview' in intent
+    ? await readRuntimeUpdateReceipt(path.join(config.instanceHome, 'runtime/local-updates')) : null;
+  const inverse = intent.action === 'restore';
+  const reviewed = receipt?.plan.systemPair?.userStops && 'coldReview' in intent && receipt.digest === intent.coldReview &&
+    receipt.phase === (inverse ? 'stopping-candidate' : 'stopping') &&
+    receipt.plan.systemPair.hostReview === intent.hostReview && 'review' in intent &&
+    receipt.plan.systemPair.residentReview === intent.review ? inverse ? receipt.rollbackOwner : receipt.plan.before : undefined;
+  if ('coldReview' in intent && !reviewed) throw Error('Missing active release retirement phase');
+  const workers: Array<{ pid: number; lifetime: string }> = [];
   const client = await privateControlClient<ExecutionHostService>(path.join(config.directory, 'owner.sock'), 'OmnitronExecution', 10_000, 5_000);
   try {
     const snapshot = await client.service.snapshot(EXECUTION_INVENTORY);
@@ -41,23 +51,40 @@ async function drained(native: NativePair, intent: Intent, backend: string) {
         snapshot.status?.phase !== 'active' || snapshot.status.pending !== null || snapshot.status.inFlight !== 0 ||
         !isDeepStrictEqual(snapshot.status.owner, record.owner) || !isDeepStrictEqual(snapshot.status.controller, record.grant) ||
         snapshot.devMode !== false || snapshot.watchEnabled !== false || !Array.isArray(snapshot.watchedApps) || snapshot.watchedApps.length ||
-        !Array.isArray(snapshot.workers) || snapshot.workers.length || !Array.isArray(snapshot.apps) ||
-        snapshot.apps.some(app => app.info.status !== 'stopped' || app.info.pid !== null))
+        !Array.isArray(snapshot.workers) || !Array.isArray(snapshot.apps))
+      throw Error('Invalid owner inventory for user service retirement');
+    if (reviewed) {
+      const retiring = retiringRuntimePids(snapshot, backendPid, guardianPid);
+      if (reviewed.scope !== 'user' || reviewed.ownerPid !== ownerPid || reviewed.guardianPid !== guardianPid ||
+          reviewed.backendPid !== backendPid || reviewed.ownerId !== intent.ownerId || reviewed.processInventory?.epoch !== intent.epoch ||
+          reviewed.processInventory.digest !== snapshot.inventoryDigest || reviewed.applicationChildren?.length ||
+          !isDeepStrictEqual(retiring, reviewed.retiredPids)) throw Error('The admitted release processes changed');
+      for (const pid of retiring) {
+        if (pid === guardianPid || pid === backendPid) continue;
+        const life = readProcessLifetime(pid);
+        if (life.state !== 'alive') throw Error('Missing approved release worker');
+        workers.push({ pid, lifetime: life.identity });
+      }
+    } else if (snapshot.workers.length || snapshot.apps.some(app => app.info.status !== 'stopped' || app.info.pid !== null)) {
       throw Error('The execution owner has not drained the reviewed applications');
+    }
   } finally { await client.close(); }
-  const ownerTools = await observePairCompilers(config.instanceHome, config.owner.artifact, ownerPid, []) ?? [];
+  const ownerTools = await observePairCompilers(config.instanceHome, config.owner.artifact, ownerPid, workers.map(w => w.pid)) ?? [];
   const backendTools = await observePairCompilers(config.instanceHome, backend, backendPid, []) ?? [];
-  const tools = [...ownerTools, ...backendTools];
+  if (reviewed && (!isDeepStrictEqual(reviewed.ownerCompilers ?? [], ownerTools) ||
+      !isDeepStrictEqual(reviewed.backendCompilers ?? [], backendTools))) throw Error('Reviewed compiler groups changed');
+  const ownerMembers = [...workers, ...ownerTools];
+  const tools = [...ownerMembers, ...backendTools];
   const retiring = [guardianPid, backendPid, ...tools.map(tool => tool.pid)];
   const pids = [ownerPid, ...retiring];
   const sample = (remaining = false) => {
     const { services } = native.inspect(remaining ? 'guardian-stopped' : false);
-    const owner = guardianGroupIdentity(path.join('/sys/fs/cgroup', services[0]!.group), [ownerPid, ...ownerTools.map(tool => tool.pid)]);
+    const owner = guardianGroupIdentity(path.join('/sys/fs/cgroup', services[0]!.group), [ownerPid, ...ownerMembers.map(tool => tool.pid)]);
     const guardian = remaining ? null : guardianGroupIdentity(path.join('/sys/fs/cgroup', services[1]!.group),
       [guardianPid, backendPid, ...backendTools.map(tool => tool.pid)]);
     for (const tool of tools) {
       const now = readProcessLifetime(tool.pid);
-      if (remaining && backendTools.includes(tool)) {
+      if (remaining && backendTools.some(t => t.pid === tool.pid)) {
         if (now.state !== 'dead') throw Error('Guardian compiler did not exit');
         continue;
       }

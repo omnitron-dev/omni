@@ -468,6 +468,35 @@ export interface FleetTransitionReceipt {
   containers: number;
 }
 
+export interface FleetUserPairPreparation {
+  commandId: string;
+  operation: 'prepare';
+}
+
+export interface FleetUserOperatorRequest {
+  operation: 'place' | 'inspect-placement';
+  commandId: string;
+}
+
+export interface FleetUserPairImport {
+  commandId: string;
+  review: string;
+  operation: 'import' | 'inspect';
+}
+
+export interface FleetUserPairRequest {
+  commandId: string;
+  operation: 'execute' | 'observe';
+}
+
+export interface FleetUserPairReceipt {
+  action: 'apply' | 'restore';
+  commandId: string;
+  review: string;
+  coldReview: string;
+  generation: { ownerId: string; epoch: number; ownerPid: number; guardianPid: number; backendPid: number };
+}
+
 /** A verified rollback fulfills recover and leaves apply unsuccessful. */
 export function fleetTransitionSucceeded(operation: FleetTransitionRequest['operation'], phase: string): boolean {
   return operation === 'observe-external' && phase === 'accepted' ||

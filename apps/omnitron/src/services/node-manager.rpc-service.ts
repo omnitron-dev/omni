@@ -566,7 +566,7 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
     return listKernelBuilds();
   }
 
-  private async systemDeliveryAuthority(resourceType: 'system-delivery' | 'system-receiver' | 'system-transition') {
+  private async systemDeliveryAuthority(resourceType: 'system-delivery' | 'system-receiver' | 'system-transition' | 'user-pair') {
     const principal = await this.revalidateKernelPrincipal();
     const audit = this.audit, actor = principal.context.userId;
     if (!audit || !actor) throw Error('System delivery requires an audited administrator');
@@ -585,13 +585,16 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
     return {
       confirm,
       resolve: (id: string) => this.nodeManager.nodeToDeployTarget(id),
-      audit: (q: FleetDeliveryRequest | FleetReceiverRequest | FleetTransitionRequest | import('../shared/dto/nodes.js').FleetPreviewRequest, phase: string) => {
+      audit: (q: FleetDeliveryRequest | FleetReceiverRequest | FleetTransitionRequest | import('../shared/dto/nodes.js').FleetPreviewRequest
+        | import('../shared/dto/nodes.js').FleetUserOperatorRequest
+        | import('../shared/dto/nodes.js').FleetUserPairPreparation
+        | import('../shared/dto/nodes.js').FleetUserPairRequest | import('../shared/dto/nodes.js').FleetUserPairImport, phase: string) => {
         const failed = phase === 'unconfirmed' ||
           ('recipientReview' in q && phase !== 'requested' && !fleetTransitionSucceeded(q.operation, phase));
         return audit.record({
-          action: 'node.' + resourceType + '.' + q.operation, resourceType, resourceId: q.inboxId,
+          action: 'node.' + resourceType + '.' + q.operation, resourceType, resourceId: 'commandId' in q ? q.commandId : q.inboxId,
           outcome: failed ? 'failed' : 'ok',
-          details: { manifest: q.manifest, review: q.review, phase,
+          details: 'commandId' in q ? { phase, ...('review' in q && { review: q.review }) } : { manifest: q.manifest, review: q.review, phase,
             ...('recipientReview' in q && { recipientReview: q.recipientReview, revision: q.revision }) },
         }, true);
       },
@@ -628,6 +631,35 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
     const authority = await this.systemDeliveryAuthority('system-transition');
     const { transitionRequest, runFleetTransition } = await import('./fleet-system-transition.js');
     return runFleetTransition(transitionRequest.parse(data), authority, this.deployer());
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async prepareUserPair(data: import('../shared/dto/nodes.js').FleetUserPairPreparation) {
+    const authority = await this.systemDeliveryAuthority('user-pair');
+    const { prepareUserPair } = await import('./user-pair-import.js');
+    return prepareUserPair(data, authority, this.deployer());
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async placeUserOperator(data: import('../shared/dto/nodes.js').FleetUserOperatorRequest) {
+    const authority = await this.systemDeliveryAuthority('user-pair');
+    const { placeUserOperator } = await import('./fleet-user-operator.js');
+    return placeUserOperator(data, authority, this.deployer());
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async importUserPair(data: import('../shared/dto/nodes.js').FleetUserPairImport) {
+    const authority = await this.systemDeliveryAuthority('user-pair');
+    const { importUserPair } = await import('./user-pair-import.js');
+    return importUserPair(data, authority, this.deployer());
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async transitionUserPair(data: import('../shared/dto/nodes.js').FleetUserPairRequest) {
+    const authority = await this.systemDeliveryAuthority('user-pair');
+    const { approvedUserPair } = await import('./user-pair-import.js');
+    const { runFleetUserTransition } = await import('./fleet-user-transition.js');
+    return runFleetUserTransition(data, { ...authority, approved: async request => approvedUserPair(request.commandId) }, this.deployer());
   }
 
   /** Read only the controller's approved administrative registration. No remote inspection or staging. */

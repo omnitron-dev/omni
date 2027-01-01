@@ -1069,10 +1069,13 @@ export async function stackMaintenanceCommand(
   projectName: string,
   stackName: string,
   action: string | undefined,
-  options: { minutes?: string },
+  options: { minutes?: string; userHold?: string },
 ): Promise<void> {
-  const verb = (action ?? 'status') as 'status' | 'on' | 'off';
-  if (verb !== 'status' && verb !== 'on' && verb !== 'off') {
+  const verb = (action ?? 'status') as import('../shared/dto/project.js').StackMaintenanceRequest['action'];
+  const reviewed = ['review', 'hold', 'verify', 'release'].includes(verb);
+  if (reviewed && (!options.userHold || !isJsonMode() || options.minutes !== undefined))
+    throw Error('Use --json with the reviewed --user-hold selector only');
+  if (!reviewed && (options.userHold !== undefined || !['status', 'on', 'off'].includes(verb))) {
     emitError(`'${action}' is not a maintenance action — status, on or off`, { project: projectName, stack: stackName });
     process.exitCode = 1;
     return;
@@ -1081,13 +1084,14 @@ export async function stackMaintenanceCommand(
   const client = createDaemonClient(undefined, LONG_REQUEST_TIMEOUT);
   try {
     const svc = await client.service<IProjectRpcService>('OmnitronProject');
-    if (verb !== 'status') {
+    if (!reviewed && verb !== 'status') {
       emitStep(verb === 'on' ? `Holding ${projectName}/${stackName} for ${minutes ?? 15} min…` : `Letting ${projectName}/${stackName} go…`);
     }
     const state = await svc.stackMaintenance({
       project: projectName,
       stack: stackName,
       action: verb,
+      ...(options.userHold && { userHold: options.userHold }),
       ...(minutes !== undefined ? { minutes } : {}),
     });
     if (emitJson(state)) return;

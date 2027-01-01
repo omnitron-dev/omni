@@ -97,7 +97,9 @@ function inbox(site: Site, id: string, planReview: string | undefined, issue = f
 
 // The same native lock protects all writers. Never adopt, merge, replace or
 // delete an existing receipt. An interrupted publisher can only be inspected.
-async function publish(destination: string, mode: number, prepare: (stage: string) => Promise<void>) {
+export async function publishOperatorDirectory(destination: string, mode: number, prepare: (stage: string) => Promise<void>) {
+  if (path.dirname(destination) !== deliveryRoot || ![0o700, 0o755].includes(mode))
+    throw Error('Invalid passive delivery destination');
   adminDirectory(path.dirname(deliveryRoot));
   if (!fs.lstatSync(deliveryRoot, { throwIfNoEntry: false })) {
     fs.mkdirSync(deliveryRoot, { mode: 0o755 });
@@ -189,7 +191,7 @@ export async function systemDeliveryCommand(operation: string, options: Delivery
     const checkInbox = () => inbox(site, path.basename(options.input!), planReview);
     if (operation === 'operator') {
       checkInbox();
-      await publish(directory, 0o755, async stage => {
+      await publishOperatorDirectory(directory, 0o755, async stage => {
         await receiveRuntime(options.input!, stage, site);
         checkInbox();
         checkUnchanged(site, options);
@@ -204,7 +206,7 @@ export async function systemDeliveryCommand(operation: string, options: Delivery
     const delivery = path.join(deliveryRoot, 'plan-' + review + '-' + planReview);
     if (operation === 'plan') {
       checkInbox();
-      await publish(delivery, 0o700, async stage => {
+      await publishOperatorDirectory(delivery, 0o700, async stage => {
         inventory(options.input!, planFiles);
         for (const name of planFiles) store(stage, name, read(options.input!, name));
         planInputs(stage, site, planReview, operator);

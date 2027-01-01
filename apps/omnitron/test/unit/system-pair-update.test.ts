@@ -13,10 +13,12 @@ import { stackStopReview } from '../../src/project/stack-stop-review.js';
 import { stackDefinitionFingerprint } from '../../src/project/node-stack-stop.js';
 import { readRetiringRuntimeProcesses } from '../../src/daemon/runtime-update-processes.js';
 import type { ExecutionSnapshot } from '../../src/daemon/execution-host.js';
+import type { UserLifecycleLease, UserLifecycleResult } from '../../src/commands/user-pair-journal.js';
 import type { RuntimeUpdateStatusObservation } from '../../src/shared/dto/runtime-update.js';
 import { fixture, sha } from './system-pair-fixture.js';
 
 const live = vi.hoisted(() => ({
+  scope: 'system',
   control: vi.fn(), pair: vi.fn(), registry: vi.fn(), verify: vi.fn(), clean: vi.fn(), console: vi.fn(),
   lifetime: vi.fn<(pid: number) => { state: string; identity?: string }>(() => ({ state: 'dead' })),
 }));
@@ -28,7 +30,7 @@ vi.mock('../../src/daemon/system-pair-update-observation.js', async importOrigin
 }));
 vi.mock('../../src/daemon/backend-candidate.js', () => ({ assertBackendMigrationsCompatible: async () => {} }));
 vi.mock('../../src/daemon/owner-reconciliation.js', () => ({ assertCleanManagedShutdown: live.clean }));
-vi.mock('../../src/daemon/managed-runtime.js', () => ({ readManagedRuntime: async () => ({ scope: 'system', cwd: home }) }));
+vi.mock('../../src/daemon/managed-runtime.js', () => ({ readManagedRuntime: async () => ({ scope: live.scope, cwd: home }) }));
 vi.mock('../../src/daemon/startup-config.js', async () => {
   const { DEFAULT_ECOSYSTEM } = await import('../../src/config/defaults.js');
   return { loadRegisteredStartupEcosystem: async () => ({ ...DEFAULT_ECOSYSTEM, apps: [] }) };
@@ -41,6 +43,7 @@ vi.mock('@omnitron-dev/common/process-identity', async importOriginal => ({
 
 let home: string;
 beforeEach(async () => {
+  live.scope = 'system';
   vi.resetAllMocks();
   home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'system-pair-update-')));
 });
@@ -781,3 +784,102 @@ it('does not retire the accepted candidate when the retained immutable project h
   expect(host.trace).toEqual(['stop incumbent', 'start target c/c']);
   expect(host.hold).not.toHaveBeenCalled();
 });
+
+it('applies, re-observes and explicitly returns a user release through the cold transaction', async () => {
+  const host = installedSystem();
+  const { plan, options } = host;
+  const { hostReview, target, residentReview: review } = options;
+  const request = { hostReview, owner: plan.before.owner, guardian: plan.before.guardian,
+    backend: target, target, revision: plan.before.revision };
+  const generation = () => {
+    const { ownerId, ownerPid, guardianPid, backendPid, processInventory } = host.live;
+    return { ownerId, ownerPid, guardianPid, backendPid, epoch: processInventory!.epoch };
+  };
+  const defaults = await import('../../src/config/defaults.js');
+  const runtime = await import('../../src/daemon/runtime-update-host.js');
+  const targetCheck = vi.spyOn(runtime, 'verifyRuntimeUpdateTarget').mockResolvedValue({
+    artifact: target, commit: plan.target.commit, directory: home, cli: 'fixture', node: 'fixture',
+    nodeVersion: process.version, platform: 'linux', arch: process.arch,
+  });
+  vi.doMock('../../src/config/defaults.js', () => ({ ...defaults, OMNITRON_HOME: home }));
+  vi.doMock('../../src/commands/runtime-update.js', () => ({
+    callRuntime: (_runtime: unknown, args: string[]) => options.call(args),
+  }));
+  vi.doMock('../../src/commands/user-pair-receiver.js', () => ({
+    prepareUserPairReceiver: async () => ({ result: { review } }),
+  }));
+  // Dispatch and its journal are checked in the native fixture. The boundary
+  // here requires real on-disk cold phases and both retained launch sets.
+  let saved: UserLifecycleResult;
+  vi.doMock('../../src/commands/user-pair-journal.js', () => ({
+    userLifecycleJournal: (lease: UserLifecycleLease) =>
+      ({ intent: lease.current(), request, check: () => lease.signal.throwIfAborted(), terminal: () => saved }),
+  }));
+  vi.doMock('../../src/commands/user-pair-lifecycle.js', () => ({
+    readUserPairLifecycle: async () => saved,
+    prepareUserPairLifecycle: async (lease: UserLifecycleLease) => {
+      const { action, commandId, coldReview, epoch } = lease.current();
+      const apply = action === 'apply';
+      return {
+        async stop() {
+          expect((await host.receipt())?.phase).toBe(apply ? 'stopping' : 'stopping-candidate');
+          await options.native.stop(host.live);
+        },
+        async assertStopped() { expect(await options.native.stopped(host.live)).toBe(true); },
+        async start() {
+          const receipt = await host.receipt();
+          expect(receipt?.phase).toBe(apply ? 'starting' : 'restoring');
+          await options.native.start(receipt!.plan, apply ? 'target' : 'previous');
+          host.live.processInventory!.epoch = epoch + 2;
+          for (const stack of host.configuration.stacks) for (const app of stack.launches) {
+            app.releaseRoot = path.join(home, 'releases/fixture/.installed', apply ? 'c' : 'a');
+            app.script = path.join(app.releaseRoot, 'index.js');
+          }
+          saved = { action, commandId, coldReview, review, generation: generation() };
+          return saved;
+        },
+      };
+    },
+  }));
+  try {
+    const { prepareUserPairUpdate, runUserPairUpdate, readUserPairUpdate } = await import('../../src/commands/user-pair-update.js');
+    const { signal } = new AbortController();
+    const initial = generation();
+    const prepare = () => prepareUserPairUpdate({ signal, current: () => ({ ...initial, hostReview, action: 'review' }) },
+      request, options.stackReviews);
+    await expect(prepare()).rejects.toThrow(/user release/);
+    live.scope = plan.before.scope = host.live.scope = 'user';
+    const preview = await prepare();
+    expect(preview.plan.systemPair?.userStops).toEqual(options.stackReviews);
+    expect(JSON.stringify(preview)).not.toContain('private-fixture-value');
+    const coldReview = preview.digest, applyCommandId = sha('9');
+    const issue = { action: 'apply' as const, ...initial, hostReview, review, coldReview, commandId: applyCommandId };
+    const forward = { signal, current: () => issue };
+    const foreign = { signal, current: () => ({ ...issue, coldReview: sha('2') }) };
+    await expect(runUserPairUpdate(foreign, request)).rejects.toThrow(/prepared/);
+    expect(host.trace).toEqual([]);
+    const applied = await runUserPairUpdate(forward, request);
+    expect(applied.generation.ownerId).toBe('target');
+    expect(await readUserPairUpdate(forward, request)).toEqual(applied);
+    expect(await runUserPairUpdate(forward, request)).toEqual(applied);
+    const app = host.registry.targets[0]!.apps[0]!;
+    const prior = app.generation;
+    app.generation = 'independent-restart';
+    await expect(readUserPairUpdate(forward, request)).rejects.toThrow();
+    app.generation = prior;
+    expect(host.trace).toEqual(['stop incumbent', 'start target c/c']);
+    const restore = { signal, current: () => ({ ...issue, ...applied.generation, action: 'restore' as const, commandId: sha('8'), applyCommandId }) };
+    const restored = await runUserPairUpdate(restore, request);
+    expect(restored.generation.ownerId).toBe('previous');
+    expect(await readUserPairUpdate(restore, request)).toEqual(restored);
+    await expect(readUserPairUpdate(forward, request)).rejects.toThrow();
+    expect(host.trace).toEqual(['stop incumbent', 'start target c/c', 'stop target', 'start previous a/c']);
+  } finally {
+    targetCheck.mockRestore();
+    vi.doUnmock('../../src/config/defaults.js');
+    vi.doUnmock('../../src/commands/runtime-update.js');
+    vi.doUnmock('../../src/commands/user-pair-receiver.js');
+    vi.doUnmock('../../src/commands/user-pair-journal.js');
+    vi.doUnmock('../../src/commands/user-pair-lifecycle.js');
+  }
+}, 18_000);

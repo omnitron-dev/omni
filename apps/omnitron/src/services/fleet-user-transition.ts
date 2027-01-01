@@ -7,7 +7,8 @@ import type { UserLifecycleResult } from '../commands/user-pair-journal.js';
 import { OMNITRON_HOME } from '../config/defaults.js';
 import type { DeliveryAuthority } from './fleet-delivery.js';
 import { recordDelivery } from './fleet-delivery-inputs.js';
-import { adminStageCommand, stageFenceRecipient } from './legacy-stage-fence.js';
+import { stageFenceRecipient } from './legacy-stage-fence.js';
+import { userOperatorCommand } from './user-pair-files.js';
 import type { RemoteDeployer } from './remote-deployer.service.js';
 import {
   userPairBinding, userPairInvocation, userPairPurpose, userPairResult, userPairSelector, userPairTimeout,
@@ -33,12 +34,11 @@ function attempt(home: string, binding: UserPairBinding, claim: boolean) {
     throw Error('Expected the private user pair approval directory');
   const bytes = Buffer.from(JSON.stringify(binding));
   if (claim) recordDelivery(dir, file, bytes);
-  if (!readOwnedServiceBytes(path.join(dir, file), uid, 8192, true).equals(bytes))
+  if (!readOwnedServiceBytes(path.join(dir, file), uid, 32768, true).equals(bytes))
     throw Error('The original user pair dispatch differs');
 }
 
-/** Internal only. No public route until the installed user operator, its
- * role-specific approval store and the maintenance holder qualify together. */
+/** A verified passive installation alone never constitutes user approval. */
 export async function runFleetUserTransition(input: Request, authority: UserAuthority, deployer: Channel,
   home = OMNITRON_HOME): Promise<UserLifecycleResult> {
   const request = Object.freeze(userPairSelector.parse(input));
@@ -64,8 +64,8 @@ export async function runFleetUserTransition(input: Request, authority: UserAuth
       await confirm();
       // Only closed selectors, never a token, PID, command, path or claimed
       // process state. The installed operator loads its own approval.
-      const command = adminStageCommand(receiverArtifact, ['user-pair', invocation.operation,
-        '--command-id', invocation.commandId, '--nonce', invocation.nonce].join(' '));
+      const command = userOperatorCommand(approval.qualification, ['user-pair', invocation.operation,
+        '--command-id', invocation.commandId, '--nonce', invocation.nonce]);
       await deployer.confirmLease(target, 'dispatch the reviewed user pair command');
       attempt(home, approval, invocation.operation === 'execute');
       const reply = await deployer.readReceiverOutput(target, command, userPairTimeout(invocation));
@@ -74,8 +74,8 @@ export async function runFleetUserTransition(input: Request, authority: UserAuth
       attempt(home, approval, false);
       if (reply.code !== 0 || Buffer.byteLength(reply.stdout) > 8192) throw Error('No confirmed operator response');
       const envelope = JSON.parse(reply.stdout);
-      if (envelope?.ok !== true || envelope.nonce !== invocation.nonce) throw Error('Unbound operator reply');
-      return userPairResult(approval, envelope.data);
+      if (envelope?.ok !== true || envelope.data?.nonce !== invocation.nonce) throw Error('Unbound operator reply');
+      return userPairResult(approval, envelope.data.data);
     }, undefined, confirm);
     await confirm();
     await authority.audit(request, 'confirmed');

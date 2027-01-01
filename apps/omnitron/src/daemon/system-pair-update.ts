@@ -52,7 +52,7 @@ export interface SystemPairUpdateOptions {
   nativeReview: string;
   projects?: SystemPairProject[];
   classicParents?: string[];
-  stackReviews: Array<{ stack: string; revision: number; digest: string; definitionSha256: string }>;
+  stackReviews: NonNullable<NonNullable<RuntimeUpdatePlan['systemPair']>['userStops']>;
   call: RuntimeUpdateCall;
   native: SystemPairOperator;
 }
@@ -79,7 +79,7 @@ function requireReplacement(plan: RuntimeUpdatePlan, current: RuntimeUpdateIdent
   const target = direction === 'target';
   const { before } = plan;
   validatePairRevision(plan, current.revision, direction);
-  if (current.scope !== 'system' || current.ownerId === before.ownerId || current.ownerLifetime === before.ownerLifetime ||
+  if (current.scope !== before.scope || current.ownerId === before.ownerId || current.ownerLifetime === before.ownerLifetime ||
       current.owner !== (target ? plan.target.artifact : before.owner) || current.guardian !== (target ? plan.target.artifact : before.guardian) ||
       current.backend !== (target ? plan.target.artifact : before.backend) ||
       current.ownerCommit !== (target ? plan.target.commit : before.ownerCommit) ||
@@ -91,10 +91,12 @@ function requireReplacement(plan: RuntimeUpdatePlan, current: RuntimeUpdateIdent
 
 /** A retained handoff keeps C selected on both boots. A direct replacement
  * uses a private launch on C and returns through the original selector on A. */
-function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
+function actionsFor(options: SystemPairUpdateOptions, scope: 'system' | 'user' = 'system'): RuntimeUpdateActions {
   const { instance: home, target, hostReview, nativeReview, residentReview, native, call } = options;
   const releases = path.join(home, 'runtime/releases');
-  const retained = options.previousBackend !== undefined;
+  const user = scope === 'user';
+  const retained = user || options.previousBackend !== undefined;
+  const userStops = user ? structuredClone(options.stackReviews) : undefined;
   let refused: CandidateFailure | undefined;
   let admitted: RuntimeUpdatePlan | undefined;
   const projects = options.projects && structuredClone(options.projects);
@@ -110,7 +112,8 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
   };
   const bind = (plan: RuntimeUpdatePlan) => {
     const binding = plan.systemPair;
-    if (plan.instance !== home || plan.before.scope !== 'system' || plan.target.artifact !== target ||
+    if (plan.instance !== home || plan.before.scope !== scope || plan.target.artifact !== target ||
+        !isDeepStrictEqual(binding?.userStops, userStops) || (user && (binding?.direct || binding?.forwardBoot)) ||
         binding?.hostReview !== hostReview || binding.nativeReview !== nativeReview || binding.residentReview !== residentReview ||
         !sha.test(binding.restartSha256) || !sha.test(binding.intentSha256) || !sha.test(plan.before.backend) ||
         (plan.before.backend === target) !== retained || (plan.configuration !== undefined) !== retained ||
@@ -142,7 +145,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
       }, () => {}, 5_000, 250);
     }
     stage?.('processes');
-    const current: RuntimeUpdateIdentity = await observeSystemPair(home, status, invoke, mode);
+    const current: RuntimeUpdateIdentity = await observeSystemPair(home, status, invoke, mode, scope);
     stage?.('children');
     const children = observeApplicationChildren(status.apps, options.classicParents ?? []);
     if (children.length) current.applicationChildren = children;
@@ -182,7 +185,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
   };
   const verifyReturn = async (plan: RuntimeUpdatePlan) => {
     bind(plan);
-    await assertSystemPairRestart(plan);
+    await assertSystemPairRestart(plan, scope);
     await checkPairProjects(plan);
     await sourceControllerJournalCheck(home, plan.before.backend)();
     await sourceControllerJournalCheck(home, target)();
@@ -195,7 +198,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
       return false;
     }
     const config = await readManagedRuntime(home);
-    if (!config || config.scope !== 'system') throw Error('Lost system pair supervision');
+    if (!config || config.scope !== scope) throw Error('Lost system pair supervision');
     assertRetiringOwnerExited(retiring, readProcessLifetime(retiring.ownerPid));
     for (const service of [...pairCompilers(retiring), ...(retiring.applicationChildren ?? [])]) {
       const { pid, lifetime } = service;
@@ -206,7 +209,11 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
     if (unclaimed) {
       assertRetiringOwnerExited({ ownerPid: unclaimed.pid, ownerLifetime: unclaimed.lifetime }, readProcessLifetime(unclaimed.pid));
       await assertCleanManagedShutdown(config, unclaimed, [retiring.ownerPid, ...retiring.retiredPids]);
-    } else await assertCleanManagedShutdown(config, { pid: retiring.ownerPid, lifetime: retiring.ownerLifetime }, retiring.retiredPids);
+    } else if (!user) {
+      // UserPairReceiver already checks the clean receipt with its original
+      // user-manager group names, which disappear after native retirement.
+      await assertCleanManagedShutdown(config, { pid: retiring.ownerPid, lifetime: retiring.ownerLifetime }, retiring.retiredPids);
+    }
     return true;
   };
   const accept = async (plan: RuntimeUpdatePlan, direction: Direction, observation: RuntimeObservation,
@@ -262,7 +269,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
     }
     stage('control');
     await withSystemPairControl(home, current.backendPid, control =>
-      createSystemPairAdmission(control).verifyRestart(plan, runtimeUpdatePlanDigest(plan), direction, current, inventory.targets, stage));
+      createSystemPairAdmission(control, scope).verifyRestart(plan, runtimeUpdatePlanDigest(plan), direction, current, inventory.targets, stage));
     stage('projects');
     await checkPairProjects(plan);
     stage('final-identity');
@@ -287,10 +294,10 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
       assertSystemPairMembers(before, inventory.targets);
       if (!inventory.targets.length || before.owner !== before.guardian || before.owner === target)
         throw Error('A distinct replacement of an active registered system pair is required');
-      if ((before.backend === target) !== retained || (retained && (!sha.test(options.previousBackend!) ||
+      if ((before.backend === target) !== retained || (retained && !user && (!sha.test(options.previousBackend!) ||
           [before.owner, target].includes(options.previousBackend!))))
         throw Error('A retained transition requires the completed backend handoff and its distinct predecessor');
-      for (const artifact of new Set([target, before.owner, before.backend, ...(retained ? [options.previousBackend!] : [])])) {
+      for (const artifact of new Set([target, before.owner, before.backend, ...(options.previousBackend ? [options.previousBackend] : [])])) {
         const manifest = await verifyRuntimeArtifact(path.join(releases, artifact), artifact);
         if (manifest.platform !== 'linux' || manifest.arch !== process.arch) throw Error('The runtime does not match this Linux host');
       }
@@ -312,9 +319,10 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
         sameIdentity(baseline.backendCompilers ? { ...before, backendCompilers: baseline.backendCompilers } : before, baseline);
         assertSystemPairMembers(baseline, inventory.targets);
       }
-      const plan = await withSystemPairControl(home, before.backendPid, control => createSystemPairAdmission(control).review({
+      const plan = await withSystemPairControl(home, before.backendPid, control => createSystemPairAdmission(control, scope).review({
         protocol: 1, stackAdmissionProtocol: 1, backupOperations: [], instance: home,
         systemPair: { hostReview, nativeReview, residentReview, restartSha256: '', intentSha256: '',
+          ...(userStops && { userStops }),
           ...(before.owner === before.backend && { direct: true as const }), ...(projects && { projects }) },
         before: { ...baseline, console: null, consoleCommit: null }, target: { artifact: target, commit: systemPairCommit(home, target) },
         stacks, infrastructure, excluded: inventory.excluded, watches: [],
@@ -330,7 +338,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
     async admit(plan, digest) {
       bind(plan);
       await withSystemPairControl(home, plan.before.backendPid, async control => {
-        const batch = createSystemPairAdmission(control);
+        const batch = createSystemPairAdmission(control, scope);
         await batch.admit(plan, digest);
         await batch.validateStop(plan, digest);
       });
@@ -339,7 +347,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
     async releaseAdmission(plan, digest, requested) {
       bind(plan);
       await withSystemPairControl(home, plan.before.backendPid, control =>
-        createSystemPairAdmission(control).releaseAdmission(plan, digest, requested));
+        createSystemPairAdmission(control, scope).releaseAdmission(plan, digest, requested));
     },
     async validateStop(previous, forward, rollback) {
       const plan = forward ?? rollback;
@@ -376,7 +384,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
     async isPreviousServing(this: RuntimeUpdateActions, plan) {
       try {
         await this.validateStop(plan.before, plan);
-        const reviewed = await withSystemPairControl(home, plan.before.backendPid, control => createSystemPairAdmission(control).review(plan));
+        const reviewed = await withSystemPairControl(home, plan.before.backendPid, control => createSystemPairAdmission(control, scope).review(plan));
         return runtimeUpdatePlanDigest(reviewed) === runtimeUpdatePlanDigest(plan);
       } catch { return false; }
     },
@@ -425,7 +433,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
     },
     async start(destination, plan) {
       bind(plan);
-      await assertSystemPairRestart(plan);
+      await assertSystemPairRestart(plan, scope);
       await checkPairProjects(plan);
       if (destination !== plan.target && destination !== plan.before) throw Error('Unreviewed system pair destination');
       await native.start(plan, destination === plan.target ? 'target' : 'previous');
@@ -453,7 +461,7 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
           });
           // Keep the native rollback authority until two consecutive full observations
           // agree. The outer observer supplies the interval and the single deadline.
-          if (!inspectOnly && plan.systemPair?.direct) {
+          if (!inspectOnly && (user || plan.systemPair?.direct)) {
             if (!prior) {
               healthy = structuredClone(sample);
               throw new RuntimeObservationPending('stability', 'Confirming healthy system pair and application generations');
@@ -476,6 +484,15 @@ function actionsFor(options: SystemPairUpdateOptions): RuntimeUpdateActions {
       return observe(verify, fleetTransitionTiming.observation, 'System pair acceptance remains unconfirmed');
     },
   };
+}
+
+/** Kept separate from the privileged entry. A user worker can only hand
+ * off the owner of an already selected backend, under the retained plan. */
+export function userPairUpdateActions(options: SystemPairUpdateOptions): RuntimeUpdateActions {
+  if (options.previousBackend || options.projects || options.classicParents || options.native.retireUnclaimed ||
+      ![options.hostReview, options.nativeReview, options.residentReview, options.target].every(id => typeof id === 'string' && sha.test(id)))
+    throw Error('Expected a retained user release transition');
+  return actionsFor(options, 'user');
 }
 
 export async function runSystemPairUpdate(options: SystemPairUpdateOptions): Promise<PreparedRuntimeUpdate | RuntimeUpdateReceipt> {

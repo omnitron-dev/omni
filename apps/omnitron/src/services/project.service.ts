@@ -6586,7 +6586,7 @@ export class ProjectService extends EventEmitter {
   async stackMaintenance(
     projectName: string,
     stackName: string,
-    request: { action: 'status' | 'on' | 'off'; minutes?: number | undefined },
+    request: import('../shared/dto/project.js').StackMaintenanceRequest,
   ): Promise<import('../shared/dto/project.js').IStackMaintenance> {
     const config = await this.loadProjectConfig(projectName);
     const stackConfig = this.resolveStack(config, projectName, stackName);
@@ -6600,15 +6600,21 @@ export class ProjectService extends EventEmitter {
         `${projectName}/${stackName} has ${nodes.length} node(s); which one runs the gateway is not decided here — one is supported`,
       );
     }
+    const prefix = stackConfig.settings?.containerPrefix ?? `${projectName}-${stackName}`;
+    if (request.userHold !== undefined || !['status', 'on', 'off'].includes(request.action)) {
+      const { requestUserHold } = await import('./user-pair-hold.js');
+      return requestUserHold(projectName, stackName, prefix, request,
+        () => this.targetForStackNode(nodes[0]!), this.deployer);
+    }
     const lockModule = await import('./maintenance-lock.js');
     const target = await this.targetForStackNode(nodes[0]!);
-    const prefix = stackConfig.settings?.containerPrefix ?? `${projectName}-${stackName}`;
     // Where the gateway that is RUNNING reads — asked of it, not computed: by
     // hand one acts on the platform as it is.
     const site = await lockModule.runningGatewaySite(this.deployer.leaseRunner(target), prefix, 'by-hand');
     if (!site) throw new Error(`${projectName}/${stackName} has no running gateway (${prefix}-gateway) on ${target.host}`);
+    let holdReview: string | undefined;
     if (request.action === 'on') {
-      await lockModule.holdByHand(site, request.minutes ?? 15);
+      holdReview = await lockModule.holdByHand(site, request.minutes ?? 15);
     } else if (request.action === 'off') {
       await lockModule.releaseByHand(site);
     } else if (request.action !== 'status') {
@@ -6621,7 +6627,8 @@ export class ProjectService extends EventEmitter {
       { project: projectName, stack: stackName, action: request.action, active: state.active, reason: state.reason },
       'Maintenance lock by hand',
     );
-    return { where: `${projectName}/${stackName} on ${target.host}`, ...state };
+    return { where: `${projectName}/${stackName} on ${target.host}`, ...state,
+      ...(holdReview && state.active && state.reason === 'deploy' && !state.notice && { holdReview }) };
   }
 
   /**

@@ -18,6 +18,8 @@ interface LocalAuthority {
   /** The installed supervisor verifies the enrollment, registration, operator
    * qualification and every maintenance hold on each call. No cached grant. */
   current(invocation: Readonly<UserPairInvocation>): UserPairBinding;
+  /** Phase boundaries require a new gateway and Redis observation. */
+  confirm(): Promise<void>;
 }
 interface LocalWorker {
   /** Private inherited socket pair. An unrelated process must never receive this endpoint. */
@@ -47,7 +49,7 @@ function assertExclusive(directory: string, device: bigint) {
   } finally { fs.closeSync(fd); }
 }
 
-function checkExecution(directory: string, purpose: string, timeout: number) {
+export function checkExecution(directory: string, purpose: string, timeout: number) {
   assertNoStageCompletion(directory);
   const leaseFile = path.join(directory, 'deploy.lease');
   const executionFile = path.join(directory, 'deploy.execution.json');
@@ -77,11 +79,22 @@ function checkExecution(directory: string, purpose: string, timeout: number) {
 export async function holdUserPair(input: UserPairInvocation, authority: LocalAuthority,
   start: (binding: UserPairBinding, signal: AbortSignal) => LocalWorker) {
   const invocation = Object.freeze(userPairInvocation.parse(input));
-  const signal = authority.signal;
-  signal.throwIfAborted();
+  authority.signal.throwIfAborted();
   const binding = userPairBinding.parse(authority.current(invocation));
   const purpose = userPairPurpose(invocation, binding);
   const timeout = userPairTimeout(invocation);
+  const data = await superviseUserWorker(binding, { get signal() { return authority.signal; }, confirm: () => authority.confirm(),
+    current: () => authority.current(invocation) }, purpose, timeout, start);
+  return { nonce: invocation.nonce, data: userPairResult(binding, data) };
+}
+
+/** Preparation and execution use the same exchange but have distinct
+ * purposes, inputs and outputs. Preparation never receives a grant. */
+export async function superviseUserWorker<T extends { machineIdSha256: string }>(
+  binding: T, authority: { readonly signal: AbortSignal; confirm(): Promise<void>; current(): T },
+  purpose: string, timeout: number, start: (binding: T, signal: AbortSignal) => LocalWorker) {
+  const signal = authority.signal;
+  signal.throwIfAborted();
   const root = openMachineLeaseDirectory();
   const stop = new AbortController();
   const revoked = AbortSignal.any([stop.signal, signal]);
@@ -93,7 +106,7 @@ export async function holdUserPair(input: UserPairInvocation, authority: LocalAu
   function check() {
     revoked.throwIfAborted();
     root.check();
-    if (signal !== authority.signal || !same(binding, authority.current(invocation)) ||
+    if (signal !== authority.signal || !same(binding, authority.current()) ||
         readStageMachineIdentity().machineIdSha256 !== binding.machineIdSha256)
       throw Error('Local user pair authorization changed');
     const observation = checkExecution(root.directory, purpose, timeout);
@@ -112,28 +125,39 @@ export async function holdUserPair(input: UserPairInvocation, authority: LocalAu
     channel = worker.channel;
     revoked.addEventListener('abort', close, { once: true });
     const frame = Buffer.from(purpose);
-    let offset = 0, checks = 0;
-    const consume = (data: Buffer) => {
+    let offset = 0, confirmations = 0, pending = false, confirmed = false;
+    const consume = async (data: Buffer) => {
       try {
-        if (!data.length || !frame.subarray(offset, offset + data.length).equals(data)) throw Error('Foreign lease challenge');
-        offset += data.length;
-        if (offset === frame.length) {
+        const length = Math.min(data.length, frame.length - offset);
+        if (pending || !data.length || data.length > length + 1 ||
+            !frame.subarray(offset, offset + length).equals(data.subarray(0, length)))
+          throw Error('Foreign lease challenge');
+        offset += length;
+        if (length === data.length) return;
+        const fresh = data[length];
+        if (fresh !== 1 && (fresh !== 0 || !confirmations)) throw Error('Unknown or premature lease challenge');
+        check();
+        if (fresh === 1) {
+          pending = true;
+          await authority.confirm();
           check();
-          checks++;
-          offset = 0;
-          worker.channel.write(Buffer.of(1));
+          pending = false;
+          confirmations++;
         }
+        confirmed = fresh === 1;
+        offset = 0;
+        worker.channel.write(Buffer.of(1));
       } catch { stop.abort(); }
     };
     channel.on('error', () => stop.abort());
-    channel.on('data', consume);
+    channel.on('data', (data: Buffer) => { void consume(data); });
     timer = setInterval(() => { try { check(); } catch { stop.abort(); } }, 1000);
     timer.unref();
     if (revoked.aborted) close();
     const result = await worker.exited;
     check();
-    if (!checks || offset) throw Error('Missing completed lease exchange');
-    return { nonce: invocation.nonce, data: userPairResult(binding, result) };
+    if (confirmations < 2 || offset || pending || !confirmed) throw Error('Missing completed lease exchange');
+    return result;
   } finally {
     if (timer) clearInterval(timer);
     stop.abort();

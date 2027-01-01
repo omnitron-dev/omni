@@ -137,9 +137,14 @@ redis.call('SET', target, ARGV[4], 'EX', ARGV[5])
 if notice then redis.call('DEL', KEYS[2]) end
 return 1`;
 
+export function maintenanceUpdateArgs(action: 'announce' | 'claim' | 'renew' | 'release' | 'check',
+  deploy = '', notice = '', value = '', ttl = 0) {
+  return ['EVAL', UPDATE, '2', DEPLOY_KEY, NOTICE_KEY, action, deploy, notice, value, String(ttl)];
+}
+
 async function update(site: MaintenanceSite, action: 'announce' | 'claim' | 'renew' | 'release' | 'check',
   deploy = '', notice = '', value = '', ttl = 0): Promise<void> {
-  const command = redisCommand(site, ['EVAL', UPDATE, '2', DEPLOY_KEY, NOTICE_KEY, action, deploy, notice, value, String(ttl)]);
+  const command = redisCommand(site, maintenanceUpdateArgs(action, deploy, notice, value, ttl));
   const reply = (await (site.guardedWrite ?? site.run)(command)).trim();
   if (reply !== '1' && !(action === 'release' && reply === '0'))
     throw Error('Maintenance ownership or Redis acknowledgement was not confirmed');
@@ -424,7 +429,7 @@ export const MANUAL_HOLD_MAX_MINUTES = 60;
  * expiry — no renewal and no process to die, so it ends by itself. Bounded,
  * because «on» typed and forgotten must not keep everyone out for a day.
  */
-export async function holdByHand(site: MaintenanceSite, minutes: number): Promise<void> {
+export async function holdByHand(site: MaintenanceSite, minutes: number): Promise<string> {
   if (!Number.isInteger(minutes) || minutes < 1 || minutes > MANUAL_HOLD_MAX_MINUTES) {
     throw new Error(`Hold for 1–${MANUAL_HOLD_MAX_MINUTES} minutes, not ${String(minutes)}`);
   }
@@ -432,6 +437,8 @@ export async function holdByHand(site: MaintenanceSite, minutes: number): Promis
   const value = JSON.stringify({ reason: 'deploy', release: site.release, since: now, eta: now + minutes * 60, probe: token() });
   await site.run(redisCommand(site, ['SET', DEPLOY_KEY, value, 'EX', String(minutes * 60)]));
   await site.run(redisCommand(site, ['DEL', NOTICE_KEY]));
+  // The operator can pin this exact random hold without disclosing its probe.
+  return crypto.createHash('sha256').update(value).digest('hex');
 }
 
 /**

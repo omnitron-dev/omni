@@ -956,14 +956,13 @@ export class ProjectRpcService {
    * hand. Admin: it holds the whole platform.
    */
   @Public({ auth: { roles: ADMIN_ROLES } })
-  async stackMaintenance(data: {
+  async stackMaintenance(data: import('../shared/dto/project.js').StackMaintenanceRequest & {
     project: string;
     stack: string;
-    action: 'status' | 'on' | 'off';
-    minutes?: number;
   }): Promise<IStackMaintenance> {
     data = await this.projectService.resolveProjectStack(data);
-    return this.projectService.stackMaintenance(data.project, data.stack, { action: data.action, minutes: data.minutes });
+    return this.projectService.stackMaintenance(data.project, data.stack, {
+      action: data.action, minutes: data.minutes, userHold: data.userHold });
   }
 
   /**

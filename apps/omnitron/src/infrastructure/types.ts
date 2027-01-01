@@ -703,6 +703,8 @@ export interface IServiceHealthCheck {
     boundedProbe?: boolean;
     /** Also verify HTTP 200 and the JSON-RPC 2.0 response envelope. Requires boundedProbe and jq. */
     requireResult?: boolean;
+    /** Opt in to a group deadline and unique response fields. Requires boundedProbe, requireResult and GNU timeout. */
+    resultProfile?: 'strict-v1';
     /** Absolute path inside the container to a read-only netrc for localhost. Required for bounded Basic/Digest probes. */
     probeNetrcFile?: string;
     /** Use only the mounted probe account, with no credentials in the service declaration. */

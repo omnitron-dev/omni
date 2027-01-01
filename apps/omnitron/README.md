@@ -975,6 +975,24 @@ The check uses 80% of the Docker timeout for the whole transfer, rounded down to
 
 For an image with curl 8.4+ and jq, add `"requireResult": true` to `jsonrpc` to check the reply as well. This mode pipes a bounded transfer to jq and requires curl success, HTTP 200 and one JSON-RPC 2.0 object with ID `health`, no error field and a non-null result. Both `false` and `0` are valid results. A missing parser fails the check. Keep replies within 64 KiB and budget for parser startup. Service-specific readiness conditions still require a custom check.
 
+For new Linux images that need a deadline for the entire response check, opt into the following profile.
+
+```json
+{
+  "type": "jsonrpc", "target": "ready", "timeout": "30s",
+  "jsonrpc": {
+    "port": "rpc", "method": "ready", "boundedProbe": true,
+    "requireResult": true, "resultProfile": "strict-v1"
+  }
+}
+```
+
+`strict-v1` requires a timeout of at least one second, a POSIX `/bin/sh`, curl 8.4+, jq 1.7+ with streaming support, GNU coreutils `timeout` with process-group signalling and a container init that reaps exited descendants. Keep these tools on the image's trusted PATH. Check the actual image before changing the declaration. The profile changes the immutable health command and requires a reviewed container replacement. Omitting `resultProfile` preserves existing commands byte for byte. A custom `docker.healthCheck` still overrides generation.
+
+The transfer gets 70% of the outer deadline. An independent watchdog sends SIGKILL to the whole pipeline group at 80%, including a blocked parser. At 30 seconds those budgets are 21 and 24 seconds. The remaining margin covers launch and teardown. Killing only the outer shell leaves the watchdog in charge until the group exits or its deadline expires. This assumes normal scheduling and interruptible operations. No in-container deadline can cover a frozen VM, an unscheduled watchdog or uninterruptible kernel I/O.
+
+The streaming validator rejects duplicate top-level fields, including escaped equivalents, before jq can collapse them. It accepts reply paths up to 64 components deep and keeps the same 64 KiB transfer limit. It checks a non-null result and the transport envelope. If a successful result can indicate a busy or unready service, supply a service-specific check. The existing `requireResult` mode alone bounds curl and leaves parsing outside that budget.
+
 For a dedicated Basic or Digest account, store one JSON object with `user` and `password` in the controller vault using hidden input or stdin. Use printable ASCII tokens without whitespace, double quotes, backslashes or hashes. The username cannot contain a colon. Install the file on the Docker host with the active local controller.
 
 ```sh

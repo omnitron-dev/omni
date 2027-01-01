@@ -527,13 +527,39 @@ export function resolveAppInfrastructure(
   return containers;
 }
 
+// jq's object parser silently keeps the last repeated field. In its streaming
+// representation a scalar or empty container has one [path, value] event.
+// A non-empty container ends with [path-to-last-child]. Count a field exactly
+// once in either form, including escaped spellings and disjoint object values.
+const strictReply = `
+  reduce inputs as $event ({seen:{}, phase:0};
+    $event[0] as $path | ($path | length) as $depth | $path[0] as $key |
+    if .phase > 0 then
+      if .phase == 1 and $event == [[],200] then .phase = 2
+      elif .phase == 2 and $event == [[],0] then .phase = 3
+      else error("transport") end
+    elif $depth == 0 or $depth > 64 or ($key | type) != "string" then error("object")
+    elif ($event[1] | type) == "number" and ($event[1] | (isfinite | not) or isnan) then error("number")
+    elif $depth == 1 and ($event | length) == 1 then .phase = 1
+    elif ($depth == 1 and ($event | length) == 2) or ($depth == 2 and ($event | length) == 1) then
+      if .seen[$key] or $key == "error" or
+         ($key == "id" and $event[1] != "health") or
+         ($key == "jsonrpc" and $event[1] != "2.0") or
+         ($key == "result" and $depth == 1 and $event[1] == null)
+      then error("field") else .seen[$key] = true end
+    else . end)
+  | .phase == 3 and .seen.id and .seen.jsonrpc and .seen.result
+`;
+
 /** Docker times out the shell. Replace it with the probe and budget for
  * startup and teardown. curl treats a timeout of zero as unlimited. */
 function boundedRpcProbe(rpc: NonNullable<IServiceHealthCheck['jsonrpc']>,
   port: string | number, timeout: string): string {
   const ns = healthDurationNs(timeout);
   if (!ns || ns < 2_000_000) throw Error('Bounded JSON-RPC health checks require a timeout of at least 2ms');
-  const totalMs = Math.floor(ns / 1e6 * 0.8);
+  const strict = rpc.resultProfile === 'strict-v1';
+  if (strict && ns < 1_000_000_000) throw Error('Strict JSON-RPC health checks require a timeout of at least 1s');
+  const totalMs = Math.floor(ns / 1e6 * (strict ? 0.7 : 0.8));
   const connectMs = Math.min(2000, Math.max(1, Math.floor(totalMs / 2)));
   if (!/^\d{1,5}$/.test(String(port)) || Number(port) < 1 || Number(port) > 65535)
     throw Error('Bounded JSON-RPC health checks require a resolved container port');
@@ -555,6 +581,15 @@ function boundedRpcProbe(rpc: NonNullable<IServiceHealthCheck['jsonrpc']>,
     '-X POST', shellEscape('http://localhost:' + port + route), "-H 'Content-Type: application/json'", '-d', shellEscape(body),
   ].join(' ');
   if (!rpc.requireResult) return 'exec ' + command;
+
+  if (strict) {
+    // Keep a separate watchdog alive even if the runtime kills just the
+    // outer shell. GNU timeout signals its whole group, including a blocked
+    // parser. No --foreground, retry, or second term/kill grace interval.
+    const limit = Math.floor(ns / 1e6 * 0.8) / 1000;
+    const pipe = '{ ' + command + '; printf \'\\n%s\\n\' "$?"; } | jq -ne --stream ' + shellEscape(strictReply);
+    return 'exec >/dev/null 2>&1; LC_ALL=C timeout --signal=KILL ' + limit + ' /bin/sh -c ' + shellEscape(pipe) + '; exit "$?"';
+  }
 
   // A POSIX pipeline returns only the last exit code. Send the transport
   // status after the response and HTTP code, even for truncated transfers.
@@ -617,6 +652,8 @@ function convertHealthCheck(
         throw Error('JSON-RPC probeNetrcFile requires boundedProbe');
       if (rpc?.requireResult !== undefined && (typeof rpc.requireResult !== 'boolean' || !rpc.boundedProbe))
         throw Error('JSON-RPC requireResult must be a boolean on a boundedProbe');
+      if (rpc?.resultProfile !== undefined && (rpc.resultProfile !== 'strict-v1' || !rpc.boundedProbe || !rpc.requireResult))
+        throw Error('JSON-RPC resultProfile must be strict-v1 with boundedProbe and requireResult');
       const timeout = deadlineDefault(check.timeout);
       const timing = {
         interval: everyDefault(check.interval), timeout,

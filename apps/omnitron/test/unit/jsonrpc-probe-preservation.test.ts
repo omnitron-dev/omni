@@ -49,6 +49,32 @@ function installed(spec: ResolvedContainer): ExistingContainerProbes {
 }
 
 describe('JSON-RPC probe creation receipts', () => {
+  // Captured from 28d24d985. A platform update alone must not replace a probe.
+  it.each([
+    [false, false, '76c4cdf506f547ea'], [false, true, '9a92ace2da2bca90'],
+    [true, false, '551275e88606aa8d'], [true, true, '6ac1ceae07223038'],
+  ] as const)('preserves bounded response=%s digest=%s until explicit opt-in', (requireResult, authenticated, hash) => {
+    const spec = resolveProbe({ boundedProbe: true, requireResult, ...(authenticated && { auth: digest, probeNetrcFile }) });
+    expect(containerSpecHash(spec)).toEqual(hash);
+  });
+
+  it('requires explicit strict-v1 selection and a reviewed replacement in both directions', async () => {
+    const options = { boundedProbe: true, requireResult: true };
+    const prior = resolveProbe(options);
+    const next = resolveProbe({ ...options, resultProfile: 'strict-v1' });
+    expect(next.healthCheck!.test[1]).toContain('timeout --signal=KILL 8 /bin/sh');
+    expect(next.healthCheck!.test[1]).toContain('--connect-timeout 2 --max-time 7 ');
+    for (const [from, to] of [[prior, next], [next, prior]] as const) {
+      const probes = installed(from);
+      const actual = (await inspectExistingInfrastructure([from], probes)).state.services[from.name]!;
+      expect(planContainerAction(to, actual).type).toBe('recreate');
+      expect((await inspectExistingInfrastructure([to], probes)).review.digest).toBeNull();
+    }
+    for (const invalid of [{}, { boundedProbe: true }, { ...options, resultProfile: 'other' }]) {
+      expect(() => resolveProbe({ resultProfile: 'strict-v1', ...invalid } as RpcOptions)).toThrow(/resultProfile/);
+    }
+  });
+
   // Frozen from a59eed33. Even the spaces around omitted arguments belong to the creation receipt.
   it.each([
     ['anonymous', {}, 'curl -sf  ', '976461cd40d806a1'],

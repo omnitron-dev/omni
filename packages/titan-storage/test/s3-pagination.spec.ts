@@ -58,7 +58,7 @@ describe('S3 fresh prefix usage', () => {
     const source = { ...pin, accessKeyId: 'test', secretAccessKey: 'test' };
     const adapter = await S3Adapter.createVerified({ get: () => source } as never, { logger: { info: vi.fn() } } as never, pin);
     const controller = new AbortController();
-    const send = vi.fn(async () => pages.shift());
+    const send = vi.fn(async () => Object.assign({ $metadata: { httpStatusCode: 200 } }, await pages.shift()));
     vi.spyOn((adapter as unknown as { client: { send: typeof send } }).client, 'send').mockImplementation(send);
     const scan = (maxPages = 4) => adapter.scanPrefix(pin, 'data/', { signal: controller.signal, maxPages });
     return { scan, send, source, controller, adapter };
@@ -79,6 +79,21 @@ describe('S3 fresh prefix usage', () => {
     const scan = () => adapter.scanPrefix(route, 'data/тест +/', { signal: new AbortController().signal, maxPages: 2 });
     return { transport, scan, client: (adapter as unknown as { client: S3Client }).client };
   }
+
+  it.each([
+    [206, ''],
+    [200, '<StartAfter>data/тест +/skipped</StartAfter>'],
+    [200, '<Delimiter>/</Delimiter>'],
+  ] as const)('does not accept a partial prefix as empty quota usage (%i %s)', async (statusCode, extra) => {
+    const { transport, scan } = await serialized();
+    transport.mockImplementationOnce(async () => ({
+      response: new HttpResponse({ statusCode, headers: { 'content-type': 'application/xml' },
+        body: Readable.from([Buffer.from('<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated>' +
+          extra + '</ListBucketResult>')]) }),
+    }));
+    await expect(scan()).rejects.toThrow(/prefix/);
+    expect(transport).toHaveBeenCalledOnce();
+  });
 
   it.each([true, false])('pins the serialized prefix and endpoint across pages, path style %s', async style => {
     const { transport, scan } = await serialized(style);

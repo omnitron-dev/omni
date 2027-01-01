@@ -763,7 +763,12 @@ export class S3Adapter implements StorageAdapter {
       signal.throwIfAborted();
       this.assertCurrent(active);
       const entries = result.Contents === undefined && result.KeyCount === 0 ? [] : result.Contents;
-      if (typeof result.IsTruncated !== 'boolean' || !Array.isArray(entries) || entries.length > 1000 ||
+      // A partial HTTP reply or a server-side lower bound can hide earlier
+      // keys even on a well-formed, untruncated page with a zero KeyCount.
+      if (result.$metadata?.httpStatusCode !== 200 ||
+          (result.StartAfter !== undefined && result.StartAfter !== '') ||
+          (result.Delimiter !== undefined && result.Delimiter !== '') ||
+          typeof result.IsTruncated !== 'boolean' || !Array.isArray(entries) || entries.length > 1000 ||
           (result.KeyCount !== undefined && result.KeyCount !== entries.length) ||
           (result.Name !== undefined && result.Name !== this.bucket) ||
           (result.Prefix !== undefined && result.Prefix !== prefix) ||

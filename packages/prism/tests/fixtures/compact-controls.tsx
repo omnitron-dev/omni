@@ -3,7 +3,7 @@ import type {} from '@mui/material/themeCssVarsAugmentation';
 import { createRoot } from 'react-dom/client';
 import CssBaseline from '@mui/material/CssBaseline';
 import { ComparisonScale } from '../../src/components/table/index.js';
-import { ButtonBase, PrismThemeProvider } from '../../src/ui/index.js';
+import { ButtonBase, PrismThemeProvider, Tab, Tabs } from '../../src/ui/index.js';
 import { createPrismTheme, iconFocusRingProps } from '../../src/theme/index.js';
 import { CompactControls } from '../../examples/compact-controls.js';
 import { PositionStrip } from '../../examples/position-strip.js';
@@ -58,5 +58,10 @@ createRoot(document.querySelector('main')!).render(
       />
     ))}
     <Scale />
+    <Tabs aria-label="Status" variant="scrollable" value="Current">
+      {['All', 'Current', 'Drafts', 'Suspended', 'Archive'].map((name) => (
+        <Tab key={name} label={name} value={name} />
+      ))}
+    </Tabs>
   </PrismThemeProvider>
 );

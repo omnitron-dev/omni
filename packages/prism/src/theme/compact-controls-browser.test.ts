@@ -109,6 +109,30 @@ describe.runIf(process.env.PRISM_CHROMIUM_PATH)('compact controls', () => {
     await test?.browser.close();
   });
 
+  it('keeps the complete keyboard outline inside the first and last scrollable tabs', async () => {
+    const { open, page } = test;
+    for (const width of [320, 1280]) {
+      await open(width, 'en', 'dark');
+      await page.getByRole('button', { name: 'Reverse' }).focus();
+      await page.keyboard.press('Tab');
+      await expect.poll(() => page.evaluate(() => document.activeElement?.textContent)).toBe('Current');
+      for (const [key, name] of [['ArrowLeft', 'All'], ['End', 'Archive']] as const) {
+        await page.keyboard.press(key);
+        const tab = page.getByRole('tab', { name, exact: true });
+        await expect.poll(() => tab.evaluate((node) => {
+          const edge = node.closest('.MuiTabs-scroller')!.getBoundingClientRect();
+          const box = node.getBoundingClientRect();
+          const style = getComputedStyle(node);
+          const reach = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
+          return document.activeElement === node && style.outlineStyle === 'solid' &&
+            parseFloat(style.outlineWidth) >= 2 && box.left - reach >= edge.left - 0.5 &&
+            box.top - reach >= edge.top - 0.5 && box.right + reach <= edge.right + 0.5 &&
+            box.bottom + reach <= edge.bottom + 0.5;
+        })).toBe(true);
+      }
+    }
+  }, 20_000);
+
   it('keeps the focus ring on the icon and captions readable at narrow widths', async () => {
     const { open, page } = test;
     for (const width of [320, 360, 390]) {

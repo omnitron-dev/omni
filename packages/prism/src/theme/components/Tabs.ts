@@ -119,6 +119,11 @@ export function createTabOverrides(config: ComponentsConfig): Components<Theme>[
         fontWeight: theme.typography.fontWeightMedium,
         color: theme.vars?.palette.text.secondary || theme.palette.text.secondary,
         lineHeight: theme.typography.body2.lineHeight,
+        // The scroll viewport clips the outer ButtonBase ring at both ends.
+        // Inset it past the indicator without changing the tab's hit target.
+        '&&:focus-visible, &&.Mui-focusVisible': {
+          outlineOffset: -4,
+        },
         [`& .${svgIconClasses.root}`]: {
           fontSize: 20,
         },

@@ -408,12 +408,21 @@ export interface MaintenanceState {
 }
 
 /** Ask the gateway itself: the lock as it is enforced, not as it was written. */
-export async function readMaintenanceState(site: Pick<MaintenanceSite, 'run' | 'prefix'>): Promise<MaintenanceState> {
-  let body: string;
-  try { body = await site.run(gatewayCommand(site, '/_/maintenance')); }
-  catch { throw Error('Gateway maintenance request failed'); }
+export async function readMaintenanceState(site: {
+  prefix: string;
+  read: (command: string) => Promise<{ code: number; stdout: string }>;
+}): Promise<MaintenanceState> {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(site.prefix)) throw Error('Invalid gateway container prefix');
+  // readFromNode preserves command exits and rejects transport failures.
+  // Never include the SSH diagnostics or gateway response in an error.
+  const result = await site.read(gatewayCommand(site, '/_/maintenance')).catch(() => {
+    throw Error('Gateway maintenance transport failed');
+  });
+  if (result.code === -2) throw Error('Invalid gateway maintenance data channel');
+  if (!Number.isInteger(result.code) || result.code < 0) throw Error('Gateway maintenance transport failed');
+  if (result.code !== 0) throw Error(`Gateway maintenance command failed (exit ${result.code})`);
   let raw: Partial<MaintenanceState>;
-  try { raw = JSON.parse(body); }
+  try { raw = JSON.parse(result.stdout); }
   catch { throw Error('Invalid gateway maintenance response'); }
   if (typeof raw?.active !== 'boolean' || (!raw.active && raw.reason != null) ||
       (raw.notice != null && (typeof raw.notice !== 'object' || Array.isArray(raw.notice))))

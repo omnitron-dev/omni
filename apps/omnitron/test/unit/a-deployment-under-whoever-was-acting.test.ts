@@ -379,16 +379,46 @@ describe('warned, then held', () => {
       expect(run).toHaveBeenCalledTimes(1);
     });
 
-  it('keeps transport and malformed response details out of maintenance status errors', async () => {
-    const run = vi.fn<() => Promise<string>>().mockRejectedValueOnce(Error('private node detail'))
-      .mockResolvedValueOnce('private gateway body').mockResolvedValueOnce('{"active":false}');
-    const target = { run, prefix: 'sample-test' };
-    await expect(readMaintenanceState(target)).rejects.toThrow(/^Gateway maintenance request failed$/);
-    await expect(readMaintenanceState(target)).rejects.toThrow(/^Invalid gateway maintenance response$/);
-    await expect(readMaintenanceState(target)).resolves.toMatchObject({ active: false });
+  it('reads the gateway once without an enrollment, database inspection or write, and separates failures', async () => {
+    await import('reflect-metadata');
+    const { ProjectService } = await import('../../src/services/project.service.js');
+    const { RemoteDeployer } = await import('../../src/services/remote-deployer.service.js');
+    const { dataChannelRequest } = await import('../../src/execution/data-channel.js');
+    const reply = (body: string, exitCode = 0) => ({
+      stdout: Buffer.from(body).toString('hex'), stderr: 'private diagnostic', exitCode, duration: 1,
+    });
+    const ssh = vi.fn().mockResolvedValueOnce(reply('{"active":false}'))
+      .mockResolvedValueOnce(reply('{"active":true,"reason":"deploy"}'))
+      .mockRejectedValueOnce(Error('private node detail'))
+      .mockResolvedValueOnce(reply('private body', -1))
+      .mockResolvedValueOnce({ ...reply(''), stdout: 'invalid data channel' })
+      .mockResolvedValueOnce(reply('{"active":false}', 125))
+      .mockResolvedValueOnce(reply('private gateway body'));
+    const logger = { info: vi.fn() };
+    const deployer = new RemoteDeployer(logger as never, { ssh } as never);
+    const lease = vi.spyOn(deployer, 'leaseRunner');
+    const project = Object.assign(Object.create(ProjectService.prototype), {
+      logger, deployer, loadProjectConfig: async () => ({}),
+      resolveStack: () => ({ type: 'remote', nodes: [{ host: 'example.invalid' }] }),
+    }) as InstanceType<typeof ProjectService>;
+    const read = () => project.stackMaintenance('sample', 'test', { action: 'status' });
+    await expect(read()).resolves.toMatchObject({ active: false });
+    await expect(read()).resolves.toMatchObject({ active: true, reason: 'deploy' });
+    await expect(read()).rejects.toThrow(/^Gateway maintenance transport failed$/);
+    await expect(read()).rejects.toThrow(/^Gateway maintenance transport failed$/);
+    await expect(read()).rejects.toThrow(/^Invalid gateway maintenance data channel$/);
+    await expect(read()).rejects.toThrow(/^Gateway maintenance command failed \(exit 125\)$/);
+    await expect(read()).rejects.toThrow(/^Invalid gateway maintenance response$/);
+    expect(lease).not.toHaveBeenCalled();
+    expect(ssh).toHaveBeenCalledTimes(7);
+    const expected = dataChannelRequest(gatewayCommand({ prefix: 'sample-test' }, '/_/maintenance')).command;
+    for (const [, command, options] of ssh.mock.calls) {
+      expect(command).toBe(expected);
+      expect(options).toEqual({ timeout: 30_000 });
+    }
   });
 
-  it('blocks every manual operation before Redis or HTTP when the observed database is unknown', async () => {
+  it('blocks manual writes before Redis or HTTP when the observed database is unknown', async () => {
     await import('reflect-metadata');
     const { ProjectService } = await import('../../src/services/project.service.js');
     const run = vi.fn(async (_command: string) => 'running');
@@ -398,7 +428,7 @@ describe('warned, then held', () => {
       targetForStackNode: async () => ({ host: 'private.invalid' }),
       deployer: { leaseRunner: () => run },
     };
-    for (const action of ['status', 'on', 'off'] as const) {
+    for (const action of ['on', 'off'] as const) {
       run.mockClear();
       await expect(ProjectService.prototype.stackMaintenance.call(service as never, 'sample', 'test', { action }))
         .rejects.toThrow(/^Could not confirm the running gateway maintenance database$/);
@@ -408,7 +438,7 @@ describe('warned, then held', () => {
 
   it.each(['{"active":false,"reason":"deploy"}', '{"active":false,"notice":"unknown"}'])(
     'does not present an ambiguous gateway response as open (%s)', async body => {
-      await expect(readMaintenanceState({ run: async () => body, prefix: 'sample-test' }))
+      await expect(readMaintenanceState({ read: async () => ({ code: 0, stdout: body }), prefix: 'sample-test' }))
         .rejects.toThrow(/^Invalid gateway maintenance response$/);
     });
 

@@ -64,7 +64,8 @@ async function main() {
   );
   for (let i = 0; i < 40 && (await page('/nginx-health').catch(() => '000')) !== '200'; i++) await new Promise((r) => setTimeout(r, 500));
 
-  const site = { run, prefix: PREFIX, db: 15, release: 'live-r1' };
+  const site = { run, prefix: PREFIX, db: 15, release: 'live-r1',
+    read: async (command: string) => ({ code: 0, stdout: await run(command) }) };
   check('open: the platform is open before', (await page()) === '200');
 
   const timing = { ...DEFAULT_MAINTENANCE_TIMING, noticeSeconds: 6, etaSeconds: 120 };

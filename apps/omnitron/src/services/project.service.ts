@@ -6645,20 +6645,20 @@ export class ProjectService extends EventEmitter {
     }
     const lockModule = await import('./maintenance-lock.js');
     const target = await this.targetForStackNode(nodes[0]!);
-    // Where the gateway that is RUNNING reads — asked of it, not computed: by
-    // hand one acts on the platform as it is.
-    const site = await lockModule.runningGatewaySite(this.deployer.leaseRunner(target), prefix, 'by-hand');
     let holdReview: string | undefined;
-    if (request.action === 'on') {
-      holdReview = await lockModule.holdByHand(site, request.minutes ?? 15);
-    } else if (request.action === 'off') {
-      await lockModule.releaseByHand(site);
-    } else if (request.action !== 'status') {
-      throw new Error(`'${String(request.action)}' is not a maintenance action — status, on or off`);
+    // Only a write needs the gateway's Redis database. Status asks the
+    // gateway itself once, including when its environment cannot be read.
+    if (request.action !== 'status') {
+      const site = await lockModule.runningGatewaySite(this.deployer.leaseRunner(target), prefix, 'by-hand');
+      if (request.action === 'on') holdReview = await lockModule.holdByHand(site, request.minutes ?? 15);
+      else if (request.action === 'off') await lockModule.releaseByHand(site);
+      else throw Error('Invalid maintenance action');
+      // Wait out the gateway's two-second cache after a manual change.
+      await new Promise((resolve) => setTimeout(resolve, 2_500));
     }
-    // What the gateway enforces — asked after its 2-second cache has turned.
-    if (request.action !== 'status') await new Promise((resolve) => setTimeout(resolve, 2_500));
-    const state = await lockModule.readMaintenanceState(site);
+    const state = await lockModule.readMaintenanceState({
+      prefix, read: command => this.deployer.readFromNode(target, command, 30_000),
+    });
     this.logger.info(
       { project: projectName, stack: stackName, action: request.action, active: state.active, reason: state.reason },
       'Maintenance lock by hand',

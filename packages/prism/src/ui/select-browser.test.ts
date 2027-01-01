@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { expect, it } from 'vitest';
 import { browserAssets } from '../../tests/fixtures/browser-assets.js';
 
-it.runIf(process.env.PRISM_CHROMIUM_PATH)(
+it.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_FIELD_BROWSER === '1')(
   'a rapid Escape and Enter resumes from the committed option in fields and page sizes',
   async () => {
     const { build } = await import('vite');

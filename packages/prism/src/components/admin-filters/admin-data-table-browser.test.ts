@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { expect, it } from 'vitest';
 import { browserAssets } from '../../../tests/fixtures/browser-assets.js';
 
-it.runIf(process.env.PRISM_CHROMIUM_PATH)('keeps keyboard focus across inert refresh only for the same row', async () => {
+it.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_FIELD_BROWSER === '1')('keeps keyboard focus across inert refresh only for the same row', async () => {
   const { build } = await import('vite');
   const { chromium } = await import('@playwright/test');
   const origin = 'https://table.invalid/';

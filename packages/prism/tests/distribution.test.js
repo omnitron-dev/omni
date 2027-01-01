@@ -79,7 +79,9 @@ test('RPC, read-only documents and table controls stay independent', () => {
   assert.ok(chip.bytes < 6000);
   assert.deepEqual(chip.imports, ['@mui/material/Chip', '@mui/material/styles', 'react/jsx-runtime']);
   const table = graph('components/admin-filters/admin-data-table');
-  assert.ok(table.bytes < 26000);
+  assert.ok(table.bytes < 26000, 'AdminDataTable loaded ' + table.bytes + ' bytes');
+  assert.ok(!table.imports.includes('@mui/material/TextField'), 'pagination bundled the text-field wrapper');
+  assert.ok(!table.imports.includes('@mui/material/Select'), 'pagination bundled the select wrapper');
   assert.doesNotMatch(table.imports.join(' '), /@mui\/x-date-pickers|dayjs/);
   assert.deepEqual(table.imports.filter(name => name.startsWith('@mui/icons-material/')), ['@mui/icons-material/InboxOutlined']);
 });

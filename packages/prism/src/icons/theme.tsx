@@ -1,7 +1,7 @@
 import type { Components, Theme } from '@mui/material/styles';
 import { forwardRef } from 'react';
 import type { SvgIconProps } from '@mui/material/SvgIcon';
-import type { PrismIconComponent } from './context.js';
+import type { PrismIconComponent } from './catalog.js';
 import { TableIcon } from '../components/editor/icons/index.js';
 import * as I from './controls.js';
 

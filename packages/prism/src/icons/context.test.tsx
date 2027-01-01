@@ -10,7 +10,8 @@ import Checkbox from '@mui/material/Checkbox';
 import Select from '@mui/material/Select';
 import MenuItem from '@mui/material/MenuItem';
 import Alert from '@mui/material/Alert';
-import { PrismIconProvider, createPrismIcon } from './context.js';
+import { createPrismIcon } from './context.js';
+import { PrismIconProvider } from './provider.js';
 import { SearchIcon, CloseIcon } from './controls.js';
 import { createPrismTheme } from '../theme/create-theme.js';
 

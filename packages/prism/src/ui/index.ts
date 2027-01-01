@@ -112,14 +112,8 @@ export { default as Breadcrumbs } from '@mui/material/Breadcrumbs';
 
 export { default as SvgIcon } from '@mui/material/SvgIcon';
 export type { SvgIconProps } from '@mui/material/SvgIcon';
-export {
-  PrismIconProvider,
-  prismIconNames,
-  selectPrismIcons,
-  type PrismIconSet,
-  type PrismIconName,
-  type PrismIconComponent,
-} from '../icons/context.js';
+export { PrismIconProvider, selectPrismIcons } from '../icons/provider.js';
+export { prismIconNames, type PrismIconSet, type PrismIconName, type PrismIconComponent } from '../icons/catalog.js';
 
 // Lightweight layout primitive; importing it must not load editor/map barrels.
 export { Scrollbar, type ScrollbarProps } from '../components/scrollbar/index.js';

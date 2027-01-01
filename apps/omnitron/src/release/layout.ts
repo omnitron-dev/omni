@@ -58,11 +58,16 @@ function externalFile(importer: string, dependency: string) {
 }
 
 export function readReleaseGraph(lockfile: string) {
+  return parseReleaseGraph(lockfile);
+}
+
+function parseReleaseGraph(lockfile: string, previous?: { selector: string; digest: string }) {
   const links: Link[] = [], packages: RegistryPackage[] = [], importers: string[] = [];
   const localFiles: Link[] = [];
   let workspaceWide = false;
   const vendored: VendoredPackage[] = [], frameworkInputs: FrameworkInput[] = [];
   const snapshots = new Set<string>();
+  let reviewed = false;
   for (const document of parseAllDocuments(lockfile)) {
     if (document.errors.length) throw Error('Invalid pnpm-lock.yaml: ' + document.errors[0]!.message);
     const graph = document.toJS() as LockDocument | null;
@@ -121,9 +126,14 @@ export function readReleaseGraph(lockfile: string) {
         packages.push({ name, version: locator, integrity, ...(resolution.tarball === undefined ? {} : { tarball: resolution.tarball }) });
       }
     }
-    if (Object.keys(graph.patchedDependencies ?? {}).some(key => key.startsWith('@omnitron-dev/')))
-      throw Error('Local patches of framework packages cannot be attested');
+    for (const [key, value] of Object.entries(graph.patchedDependencies ?? {})) {
+      if (!key.startsWith('@omnitron-dev/')) continue;
+      if (!previous || reviewed || previous.selector !== key || previous.digest !== value)
+        throw Error('Local patches of framework packages cannot be attested');
+      reviewed = true;
+    }
   }
+  if (previous && !reviewed) throw Error('Missing patch digest in previous registry lock');
   // Injected file: packages are root-relative. A parenthesis can start a
   // peer suffix or be part of a directory name, even in a later lock document.
   const ambiguous = new Set(importers.filter(name => name.includes('(')).map(name => path.posix.normalize(name.slice(0, name.indexOf('(')))));
@@ -135,6 +145,25 @@ export function readReleaseGraph(lockfile: string) {
     else if (!file.endsWith('.tgz')) localDirectories.push({ importer, name, rel: path.posix.relative(importer, file) });
   }
   return { links, localDirectories, workspaceWide, packages, vendored, frameworkInputs, snapshots, importers: [...new Set(importers)] };
+}
+
+/** Only the previous installation verifier consumes this lock. The ordinary
+ * release graph and all target registry layouts still reject local patches. */
+export function previousPrismLayout(lockfile: string, selector: string, digest: string) {
+  const name = '@omnitron-dev/prism';
+  const version = selector.slice(name.length + 1);
+  if (selector !== name + '@' + version || !VERSION.test(version) || !/^[a-f0-9]{64}$/.test(digest))
+    throw Error('Expected an exact previous Prism patch selector and digest');
+  const graph = parseReleaseGraph(lockfile, { selector, digest });
+  const layout = readFrameworkLayout(graph, { requireCore: false });
+  const snapshots = [...graph.snapshots].filter(key => key.startsWith(name + '@'));
+  const imports = graph.frameworkInputs.filter(input => input.name === name);
+  const prefix = selector + '(patch_hash=' + digest + ')';
+  if (layout.kind !== 'registry' || !layout.packages.some(p => p.name === name && p.version === version) ||
+      !snapshots.length || snapshots.some(key => !key.startsWith(prefix) || key.slice(prefix.length).includes('(patch_hash=')) ||
+      !imports.length || imports.some(input => !graph.snapshots.has(name + '@' + input.dependency.version)))
+    throw Error('Previous registry snapshots do not identify the committed Prism patch');
+  return layout;
 }
 
 /**

@@ -2083,6 +2083,29 @@ restore the previous dependencies with applications stopped. Git changes and
 database migrations remain separate. For uncertain launch results, inspect
 `sdk status` and `sdk reconcile --stack dev --check` before any further action.
 
+### Retaining a previously patched registry installation for rollback
+
+The first scoped registry transition can retain one exact, committed
+`@omnitron-dev/prism@x.y.z` patch when there is no prior SDK launch receipt.
+Use the two-step `--prepare` and `--prepared --start-stopped` workflow above.
+The serving and previous checkouts must start clean at the same revision.
+Keep the patch in `patches/`, referenced by `pnpm-workspace.yaml` and pinned
+by SHA-256 in the lock and every affected snapshot.
+
+Preparation verifies every installed framework file against the previous
+release archives. It replays only exact text replacements in existing
+`dist/` JavaScript and declaration files in memory. It rejects offsets,
+renames, mode changes, extra files and any unaccounted difference. Review
+`plan.before.rollbackPatch` in the check result, including the Git blob,
+patch digest and original and resulting hashes of each affected file.
+Approve the complete plan digest only after checking these changes.
+
+The candidate must use a different unmodified framework release. Publication,
+ordinary installation and the candidate verifier still reject local framework
+patches. Keep the previous Git revision and verified archives available until
+the switch and any recovery finish. Restoring dependencies does not restore
+the project's Git checkout.
+
 ### Replacing a registry SDK after a proof volume was remounted
 
 New APFS receipts bind the volume UUID and directory inode. Older receipts

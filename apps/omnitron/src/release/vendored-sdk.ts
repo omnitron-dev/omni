@@ -3,7 +3,8 @@ import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { readFrameworkLayout, type VendoredPackage } from './layout.js';
+import { previousPrismLayout, readFrameworkLayout, type FrameworkLayout, type VendoredPackage } from './layout.js';
+import { previousRegistryPatch, type PreviousPatch } from './previous-registry.js';
 import { verifyCommittedArchive } from './vendored-framework.js';
 import { bundledDependencyNames, inspectFrameworkArchive, inspectFrameworkContents, verifyFrameworkPackageFiles } from './registry-framework.js';
 import { installedGraph, requiresInstalledDependency, type InstalledPackage } from './installed-graph.js';
@@ -101,6 +102,19 @@ async function physicalInput(file: string, limit: number) {
 
 export async function inspectRegistrySdk(root: string, distribution: string, projectCommit: string, directory: string) {
   const layout = readFrameworkLayout(distribution, { requireCore: false });
+  return inspectRegistryFiles(root, layout, projectCommit, directory);
+}
+
+/** A separately reviewed predecessor can have a reproducible Prism backport.
+ * No release, restore-to-registry or target inspection uses this entry point. */
+export async function inspectPreviousRegistrySdk(root: string, distribution: string, projectCommit: string,
+  directory: string, patch: PreviousPatch) {
+  const layout = previousPrismLayout(distribution, patch.name, patch.digest);
+  return inspectRegistryFiles(root, layout, projectCommit, directory, await previousRegistryPatch(root, projectCommit, patch));
+}
+
+async function inspectRegistryFiles(root: string, layout: FrameworkLayout, projectCommit: string, directory: string,
+  patch?: Awaited<ReturnType<typeof previousRegistryPatch>>) {
   if (layout.kind !== 'registry' || !layout.packages.length || !path.isAbsolute(directory) ||
       await fs.realpath(directory) !== directory || !(await fs.lstat(directory)).isDirectory())
     throw Error('Expected a registry SDK lock and a physical release directory');
@@ -112,6 +126,7 @@ export async function inspectRegistrySdk(root: string, distribution: string, pro
     throw Error('Invalid registry SDK inventory');
   const verified = new Map<string, Awaited<ReturnType<typeof inspectFrameworkArchive>>>();
   const files: { pkg: VendoredPackage; size: number }[] = [];
+  let rollbackPatch: Awaited<ReturnType<NonNullable<typeof patch>['reproduce']>> | undefined;
   for (const pkg of layout.packages) {
     const file = encodeURIComponent(pkg.name) + '.tgz';
     const entry = artifacts.find(row => row.name === pkg.name);
@@ -121,14 +136,18 @@ export async function inspectRegistrySdk(root: string, distribution: string, pro
     const archive = await physicalInput(path.join(directory, file), 128 * 1024 * 1024);
     const evidence = await inspectFrameworkArchive(pkg, Readable.from(archive));
     if (evidence.commit !== commit) throw Error('Registry SDK source revision differs: ' + pkg.name);
+    if (patch && pkg.name === '@omnitron-dev/prism') rollbackPatch = await patch.reproduce(archive, evidence);
     verified.set(pkg.name, evidence);
     files.push({ pkg: { ...pkg, file }, size: archive.length });
   }
+  if (patch && !rollbackPatch) throw Error('Missing previous registry patch evidence');
   return {
     projectCommit, frameworkCommit: commit as string,
+    ...(rollbackPatch && { rollbackPatch }),
     release: { directory, sha256: createHash('sha256').update(bytes).digest('hex') },
     archives: [receipt, ...files.map(({ pkg }) => path.join(directory, pkg.file))],
     async verifyWorkingArchives() {
+      if (patch) await patch.verify();
       if (!bytes.equals(await physicalInput(receipt, 1024 * 1024))) throw Error('Registry SDK inventory changed');
       for (const item of files) await verifyWorkingArchive(directory, item.pkg, item.size);
     },

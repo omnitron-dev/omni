@@ -436,7 +436,7 @@ async function distributionChannel(root, graph) {
   return { mode: policy ?? working ?? (typeof head === 'string' && fileKey ? 'vendored' : 'registry'), head, fileKey };
 }
 
-async function distributionBaseline(root, distribution, consumers, required, channel, registryArtifacts) {
+async function distributionBaseline(root, distribution, consumers, required, channel, registryArtifacts, previous = false) {
   if (distribution === null) throw Error('No distribution lock is available. Restore the project lock before selecting its SDK distribution.');
   const graph = applicationDocument(distribution);
   if (!graph) throw Error('The distribution lock contains package-manager metadata only; restore the application lock before selecting its SDK distribution.');
@@ -457,8 +457,13 @@ async function distributionBaseline(root, distribution, consumers, required, cha
   } else if (registryArtifacts !== undefined) {
     if (typeof head !== 'string' || await committedSdkFile(root, head, 'pnpm-lock.yaml') !== distribution)
       throw Error('A registry SDK replacement requires the exact committed lock');
-    const { inspectRegistrySdk } = await import('../dist/release/vendored-sdk.js');
-    proof = await inspectRegistrySdk(root, distribution, head, registryArtifacts);
+    const registry = await import('../dist/release/vendored-sdk.js');
+    if (previous && patches.length === 1 && patches[0].name.startsWith('@omnitron-dev/prism@')) {
+      await verifyDistributionCheckout(root, head);
+      proof = await registry.inspectPreviousRegistrySdk(root, distribution, head, registryArtifacts, patches[0]);
+    } else {
+      proof = await registry.inspectRegistrySdk(root, distribution, head, registryArtifacts);
+    }
   }
   const result = new Map(), sections = ['dependencies', 'devDependencies', 'optionalDependencies'];
   for (const { directory, manifest } of consumers.values()) {
@@ -1156,6 +1161,8 @@ async function registryPreparation(root, candidate, plan, after) {
   const transition = await sdkTransitionStatus(root, false, direct);
   const record = stack ? await startAttempt(root, stack) : undefined;
   const serving = transition?.launch ? { id: transition.id, launch: transition.launch } : undefined;
+  if (serving && plan.before.rollbackPatch)
+    throw Error('A patched predecessor cannot replace an existing SDK launch receipt');
   if (direct && !serving) return;
   let stopped, owner, retired;
   if (serving) {
@@ -1273,9 +1280,9 @@ async function distributionChange(root, values, channel) {
   const candidate = values.prepare ? await sdkSource(root, values.prepare) : root;
   if (inside(source, candidate) || inside(candidate, source)) throw Error('Keep the next and retained SDK checkouts separate');
   const guards = [];
-  async function side(directory, mode, artifacts) {
+  async function side(directory, mode, artifacts, previous = false) {
     const consumers = await inventory(directory);
-    const baseline = await distributionBaseline(directory, await distributionLock(directory), consumers, mode, undefined, artifacts);
+    const baseline = await distributionBaseline(directory, await distributionLock(directory), consumers, mode, undefined, artifacts, previous);
     if (!baseline.proof?.archives.length || !baseline.imports.size)
       throw Error('A verified, nonempty SDK distribution is required');
     if (artifacts && [root, source, candidate].some(base => inside(base, artifacts) || inside(artifacts, base)))
@@ -1296,13 +1303,28 @@ async function distributionChange(root, values, channel) {
     };
     const identity = { directory, revision, framework: baseline.proof.frameworkCommit,
       ...(artifacts && { release: baseline.proof.release }),
+      ...(baseline.proof.rollbackPatch && { rollbackPatch: baseline.proof.rollbackPatch }),
       lock: lockIdentity(baseline.distribution), inputs: await consumerInputDigest(directory, consumers),
       pnpm: await inspectionPnpmVersion(directory), imports: baseline.imports.size };
     return { baseline, identity, verify, consumers };
   }
   const oldRelease = values['previous-registry-artifacts'];
-  const before = await side(source, oldRelease ? 'registry' : 'vendored', oldRelease);
+  // Never treat modified files as a new release. Only the first, scoped
+  // registry switch can retain a separately proved local rollback image.
+  const initial = Boolean(channel === 'registry' && oldRelease && stack &&
+    (values.prepare || (values.prepared && start)));
+  const before = await side(source, oldRelease ? 'registry' : 'vendored', oldRelease, initial);
   const after = await side(candidate, channel, values['registry-artifacts']);
+  if (before.identity.rollbackPatch) {
+    const pkg = '@omnitron-dev/prism@';
+    const prior = before.identity.rollbackPatch.selector.slice(pkg.length);
+    const next = Object.keys(after.baseline.graph.packages).find(name => name.startsWith(pkg))?.slice(pkg.length);
+    if (!next || !/^\d+\.\d+\.\d+$/.test(next) || next === prior ||
+        before.identity.framework === after.identity.framework ||
+        after.baseline.patches.some(patch => patch.name.startsWith(scope))) {
+      throw Error('A patched predecessor requires a different unmodified registry release');
+    }
+  }
   if (!sameConsumerFormat(before.identity.revision, after.identity.revision))
     throw Error('Previous and candidate SDK checkouts must use the same Git object format');
   if (before.identity.lock === after.identity.lock) throw Error('Expected distinct vendored distribution locks');
@@ -1336,6 +1358,12 @@ async function distributionChange(root, values, channel) {
     await verifyInputs();
     if (values.prepare) {
       await verifyDistributionCheckout(root, before.identity.revision);
+      const patch = before.identity.rollbackPatch;
+      if (patch) {
+        const file = path.join(root, patch.file);
+        if (await fs.realpath(file) !== file || !(await fs.lstat(file)).isFile() || sha256(await fs.readFile(file)) !== patch.digest)
+          throw Error('The serving project differs from the retained registry patch');
+      }
       if (lockIdentity(await distributionLock(root)) !== before.identity.lock ||
           !isDeepStrictEqual(await consumerInputs(root, await inventory(root)), await consumerInputs(source, before.consumers)))
         throw Error('The serving project differs from the retained SDK inputs');

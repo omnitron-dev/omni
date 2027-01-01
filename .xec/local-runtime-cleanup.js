@@ -139,13 +139,14 @@ async function produce(base, revision, onJob, build, progress, verify, retiremen
 
 // A cached retry has no live build workspace. Give the verified duplicate its own
 // receipt before detaching it. A crash leaves the cache or a recoverable job.
-export async function queueRuntimeCopy(base, revision, directory, checked, onJob, progress) {
+export async function queueRuntimeCopy(base, revision, directory, checked, onJob, progress, beforeDetach) {
   if (directory !== path.join(base, [revision, process.platform, process.arch, process.version].join('-')) ||
       !/^[a-f0-9]{40}$/.test(revision)) throw Error('Unexpected runtime cache location');
   await produce(base, revision, onJob, async tree => {
     const current = await privateDirectory(directory);
     if (current.dev !== checked.dev || current.ino !== checked.ino || current.ctimeNs !== checked.ctimeNs)
       throw Error('The verified runtime cache directory changed');
+    await beforeDetach();
     await fs.rename(directory, path.join(tree, 'runtime'));
     await syncDirectory(tree);
     await syncDirectory(base);

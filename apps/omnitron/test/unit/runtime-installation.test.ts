@@ -171,6 +171,40 @@ it.skipIf(process.platform !== 'darwin').each(['match', 'same volume', 'differen
     expect(await runtimeArtifactDigest(store.releasePath(first.hash))).toBe(first.hash);
   });
 
+it('cancelling a package copy drains admitted writes before removing staging and preserves selection', async () => {
+  const { store, make } = await fixture(), first = await make('first'), next = await make('next');
+  await store.exclusive(async () => { await store.install(first.source); await store.select(first.hash, 0); });
+  const selection = store.selection(), packages = path.join(next.source, 'packages');
+  for (let i = 1; i < 9; i++) {
+    await fs.mkdir(path.join(packages, String(i)));
+    await fs.writeFile(path.join(packages, String(i), 'index.js'), String(i));
+  }
+  const file = path.join(next.source, 'RUNTIME.json');
+  const manifest = { ...JSON.parse(await fs.readFile(file, 'utf8')), packages: 9, sha256: await runtimeArtifactDigest(next.source) };
+  await fs.writeFile(file, JSON.stringify(manifest));
+  const abort = new AbortController(), copy = fs.cp.bind(fs);
+  let active = 0, calls = 0, draining = -1;
+  const remove = fs.rm.bind(fs);
+  vi.spyOn(fs, 'rm').mockImplementation(async (...args) => {
+    if (path.basename(String(args[0])).startsWith('.install-')) draining = active;
+    return remove(...args);
+  });
+  vi.spyOn(fs, 'cp').mockImplementation(async (...args) => {
+    if (path.dirname(String(args[0])) !== packages) return copy(...args);
+    active++;
+    if (++calls === 4) abort.abort(Error('cancelled package staging'));
+    try { await new Promise<void>(resolve => setImmediate(resolve)); await copy(...args); }
+    finally { active--; }
+  });
+  await expect(store.exclusive(() => store.install(next.source, abort.signal))).rejects.toThrow('cancelled package staging');
+  expect(draining).toBe(0);
+  expect(active).toBe(0);
+  expect(calls).toBe(4);
+  expect(await fs.readdir(store.releases)).toEqual([first.hash]);
+  expect(store.selection()).toEqual(selection);
+  expect(await runtimeArtifactDigest(next.source)).toBe(manifest.sha256);
+});
+
 it('flushes independent files concurrently and directories only after their descendants', async () => {
   const { store, make } = await fixture(), first = await make('first', true, 40);
   const open = fs.open.bind(fs), completed: Array<{ file: string; directory: boolean }> = [];

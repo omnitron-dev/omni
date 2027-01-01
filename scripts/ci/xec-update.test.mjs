@@ -1351,6 +1351,102 @@ test('a refused plan keeps the sealed build and never releases an unrelated inst
   assert.equal((await localCleanup(cache, { status: true })).jobs.length, 1);
 });
 
+test('a staged candidate runs subsequent preflights from the verified installation under both locks', finalizationOptions, async t => {
+  const commit = 'a'.repeat(40);
+  const { cache, directory, run } = await finalizationFixture(t, { commit });
+  const instance = path.join(cache, 'independent');
+  await withLocalRuntime(process.cwd(), cache, run, () => {}, async () => 'staged', defer);
+  const { sha256: artifact } = await verifyRuntimeArtifact(directory);
+  const installed = await installFixture(directory, instance, artifact);
+  const sync = use => withLocalRuntime(process.cwd(), cache, run, () => {}, async dist => {
+    assert.equal(dist, path.join(installed, 'packages/0/dist'));
+    for (const lock of [directory + '.reader.lock', path.join(instance, 'runtime/readers.lock')])
+      await assert.rejects(withKernelFileLock(lock, () => assert.fail('unlocked'), 0), /Kernel lock was not acquired/);
+    return use();
+  }, { ...defer, instance, prepareInWorkspace: true });
+  await assert.rejects(sync(() => { throw Error('busy'); }), /busy/);
+  await verifyRuntimeArtifact(directory, artifact);
+  const marker = directory + '.installed.json';
+  await assert.rejects(fs.stat(marker), { code: 'ENOENT' });
+  for (const root of [installed, directory]) {
+    const file = path.join(root, 'packages/0/dist/BUILD.json');
+    const original = await fs.readFile(file);
+    await fs.appendFile(file, ' ');
+    await assert.rejects(sync(() => assert.fail('changed copy was used')), /changed after sealing/);
+    await fs.writeFile(file, original);
+  }
+  const manifest = path.join(installed, 'RUNTIME.json');
+  const original = await fs.readFile(manifest);
+  await fs.appendFile(manifest, ' ');
+  await assert.rejects(sync(() => assert.fail('unmatched manifests')), /Runtime seals differ/);
+  await fs.writeFile(manifest, original);
+  const plan = { instance, target: { commit, artifact } };
+  await assert.rejects(sync(() => ({ plan: { ...plan, instance: cache } })), /does not identify/);
+  await assert.rejects(fs.stat(marker), { code: 'ENOENT' });
+  assert.deepEqual(await sync(() => ({ plan })), { plan });
+  assert.deepEqual(await resolveLocalRuntime(cache, commit, instance), { directory: installed, artifact });
+});
+
+test('staged preflight retains its build on cancellation, marker drift or loss of either proof', finalizationOptions, async t => {
+  const commit = 'b'.repeat(40);
+  const { cache, directory, run } = await finalizationFixture(t, { commit });
+  const instance = path.join(cache, 'independent');
+  await withLocalRuntime(process.cwd(), cache, run, () => {}, async () => 'staged', defer);
+  const { sha256: artifact } = await verifyRuntimeArtifact(directory);
+  const installed = await installFixture(directory, instance, artifact);
+  const marker = directory + '.installed.json';
+  const foreign = JSON.stringify({ protocol: 1, commit, artifact: 'e'.repeat(64) });
+  const plan = { instance, target: { commit, artifact } };
+  let calls = 0;
+  const sync = mutate => withLocalRuntime(process.cwd(), cache, run, () => {}, async dist => {
+    calls++;
+    assert.equal(dist, path.join(installed, 'packages/0/dist'));
+    await mutate();
+    return { plan };
+  }, { ...defer, instance, prepareInWorkspace: true });
+  const abort = new AbortController();
+  await assert.rejects(within({ signal: abort.signal }, () => sync(() => abort.abort(Error('stop preflight')))), /stop preflight/);
+  await assert.rejects(fs.stat(marker), { code: 'ENOENT' });
+  await assert.rejects(sync(() => fs.writeFile(marker, foreign, { mode: 0o600 })), /reference changed/);
+  assert.equal(await fs.readFile(marker, 'utf8'), foreign);
+  await fs.unlink(marker);
+  for (const root of [installed, directory]) {
+    const file = path.join(root, 'RUNTIME.json'), original = await fs.readFile(file);
+    await assert.rejects(sync(() => fs.appendFile(file, ' ')), /changed after verification/);
+    await fs.writeFile(file, original);
+    await assert.rejects(fs.stat(marker), { code: 'ENOENT' });
+  }
+  const rename = fs.rename.bind(fs);
+  // Simulate disappearance after publication of the marker. Do not
+  // enqueue the last regular cache entry without the durable reference.
+  t.mock.method(fs, 'rename', async (from, to) => {
+    await rename(from, to);
+    if (to === marker) await fs.unlink(marker);
+  });
+  assert.deepEqual(await sync(async () => {}), { plan });
+  assert.equal(calls, 5);
+  await assert.rejects(fs.stat(marker), { code: 'ENOENT' });
+  assert.deepEqual(await resolveLocalRuntime(cache, commit, instance), { directory });
+  await verifyRuntimeArtifact(directory, artifact);
+});
+
+test('reader lock handoff rejects a cache tree replacing the selected installed marker', finalizationOptions, async t => {
+  const commit = 'c'.repeat(40);
+  const { cache, directory, run } = await finalizationFixture(t, { commit });
+  const instance = path.join(cache, 'independent');
+  await withLocalRuntime(process.cwd(), cache, run, () => {}, async dist => {
+    const source = path.resolve(dist, '../../..');
+    const { sha256: artifact } = await verifyRuntimeArtifact(source);
+    await installFixture(source, instance, artifact);
+    return { plan: { instance, target: { commit, artifact } } };
+  }, { ...defer, instance, prepareInWorkspace: true });
+  await assert.rejects(withLocalRuntime(process.cwd(), cache, run, () => {},
+    () => assert.fail('unverified replacement used'), {
+      instance, prepareInWorkspace: true, deferCleanup: true,
+      schedule: async () => fs.mkdir(directory, { mode: 0o700 }),
+    }), /changed before acquiring reader lock/);
+});
+
 test('successful retry releases the refused build only after the matching installation is independently sealed', finalizationOptions, async t => {
   const commit = 'e'.repeat(40);
   let builds = 0, installed;

@@ -12,6 +12,7 @@ import type { DaemonStateStore } from './daemon-state-store.service.js';
 import type { BackendArtifact } from './backend-candidate.js';
 import { RuntimeObservationPending } from './runtime-observation.js';
 import { publishRuntimeTree } from './runtime-publication.js';
+import { copyRuntimeTree } from './runtime-copy.js';
 
 export interface RuntimeSelection {
   protocol: 1;
@@ -577,8 +578,9 @@ export class RuntimeInstallation {
   }
 
   /** Copies only a prebuilt, sealed dependency closure. Never moves or rewrites a live release. */
-  async install(source: string): Promise<BackendArtifact> {
+  async install(source: string, signal?: AbortSignal): Promise<BackendArtifact> {
     if (!this.lease) throw new Error('Runtime installation requires an exclusive operation');
+    signal?.throwIfAborted();
     const sourceRoot = path.resolve(source);
     if (path.dirname(sourceRoot) === this.releases) {
       // Installed directories are addressed by their pinned digest. Use the
@@ -587,6 +589,7 @@ export class RuntimeInstallation {
     }
     const { checkBackendCandidate, backendCopyBytes } = await import('./backend-candidate.js');
     const candidate = await checkBackendCandidate(path.join(source, 'packages/0/dist'));
+    signal?.throwIfAborted();
     const destination = this.releasePath(candidate.runtimeHash);
     try {
       await fs.lstat(destination);
@@ -597,13 +600,13 @@ export class RuntimeInstallation {
     try {
       const current = process.platform === 'darwin' && this.selection()?.current;
       const stagedNode = current && await stageSelectedNode(candidate.execPath, this.releasePath(current), staging);
-      await fs.cp(candidate.runtimeRoot, staging, {
-        recursive: true, verbatimSymlinks: true, force: false, errorOnExist: true,
-        mode: constants.COPYFILE_FICLONE,
-        ...(stagedNode && { filter: (file: string) => file !== candidate.execPath }),
-      });
+      await copyRuntimeTree(candidate.runtimeRoot, staging, stagedNode ? candidate.execPath : undefined, signal);
       await verifyRuntimeArtifact(staging, candidate.runtimeHash);
-      await publishRuntimeTree(staging, destination, () => requireInstallationSpace(this.releases));
+      signal?.throwIfAborted();
+      await publishRuntimeTree(staging, destination, async () => {
+        await requireInstallationSpace(this.releases);
+        signal?.throwIfAborted();
+      });
       return await this.artifact(candidate.runtimeHash);
     } finally {
       // Only this operation's unpublished staging tree is disposable.

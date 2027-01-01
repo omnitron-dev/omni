@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { getExecutionSignal } from '@xec-sh/core';
 import { buildInWorkspace, cleanWorkspace, physicalCache, queueRuntimeCopy, scheduleLocalCleanup, syncDirectory, workspaceLockSeconds, workspaceOperationMs } from './local-runtime-cleanup.js';
 import { preparationTimer, withLocalDependencies } from './local-runtime-dependencies.js';
@@ -87,7 +88,7 @@ async function checkProducer(directory, manifest, revision, expectedDigest) {
 // A name or an installation record alone never authorizes collection. Reopen
 // both seals and both pairs of stamps under the reader lock. RUNTIME.json is
 // excluded from its own digest, so compare its bytes separately.
-async function duplicate(base, revision, instance, { status, onJob, progress, expected, signal }) {
+async function duplicate(base, revision, instance, { status, onJob, progress, expected, signal, useInstalled }) {
   const directory = cacheEntry(base, revision);
   const checked = await fs.lstat(directory, { bigint: true }).catch(absent);
   if (!checked) return;
@@ -101,15 +102,29 @@ async function duplicate(base, revision, instance, { status, onJob, progress, ex
   if (!target) return;
   if (target !== location || target.startsWith(directory + path.sep) || directory.startsWith(target + path.sep) ||
       target === directory) throw Error('Expected an independent installed runtime');
-  const inspect = () => compareCopies({ base, revision, directory, location, artifact, checked, status, onJob, progress, signal });
-  return status ? inspect() : withInstalledReader(instance, inspect);
+  const inspect = () => compareCopies({ base, revision, directory, location, artifact, checked, status, onJob, progress, signal, useInstalled });
+  if (status) return inspect();
+  // A still-running stage may hold its reader lock until installation.
+  // Only join that lock when an independent destination actually exists.
+  if (useInstalled) return withKernelFileLock(directory + '.reader.lock', () => withInstalledReader(instance, inspect));
+  return withInstalledReader(instance, inspect);
 }
 
-async function compareCopies({ base, revision, directory, location, artifact, checked, status, onJob, progress, signal }) {
+async function compareCopies({ base, revision, directory, location, artifact, checked, status, onJob, progress, signal, useInstalled }) {
   const marker = directory + '.installed.json';
+  const selected = await fs.lstat(location, { bigint: true });
+  if (!selected.isDirectory() || await fs.realpath(location) !== location)
+    throw Error('Expected an independent installed runtime');
   const record = await readPrivateRecord(marker);
-  if (record && (record.protocol !== 1 || record.commit !== revision || record.artifact !== artifact))
+  const reference = { protocol: 1, commit: revision, artifact };
+  if (record !== null && !isDeepStrictEqual(record, reference))
     throw Error('Different installation already owns this reference');
+  const ensureMarker = async expected => {
+    if (!isDeepStrictEqual(await readPrivateRecord(marker), expected) ||
+        (expected === null && await fs.lstat(marker).catch(absent)))
+      throw Error('Local installation reference changed while comparing runtime copies');
+    signal?.throwIfAborted();
+  };
   // The installed and build trees are independent. Drain both audits before
   // releasing either reader lock, including when one fails or is cancelled.
   const both = async checks => {
@@ -128,8 +143,29 @@ async function compareCopies({ base, revision, directory, location, artifact, ch
   if (!saved.equals(copy)) throw Error('Runtime seals differ');
   if (!status) {
     await both(proofs.map(proof => proof.assertUnchanged()));
-    await writePrivateRecord(marker, { protocol: 1, commit: revision, artifact });
-    await queueRuntimeCopy(base, revision, directory, checked, onJob, progress);
+    await ensureMarker(record);
+    // A stage can finish before the workspace collector runs. Keep both
+    // locks through preflight. A refusal must leave the build copy intact.
+    if (useInstalled) {
+      await useInstalled(location, artifact);
+      signal?.throwIfAborted();
+      await both(proofs.map(proof => proof.assertUnchanged()));
+      await ensureMarker(record);
+    }
+    try {
+      if (!record) await writePrivateRecord(marker, reference);
+      await queueRuntimeCopy(base, revision, directory, checked, onJob, progress, async () => {
+        const current = await fs.lstat(location, { bigint: true });
+        if (current.dev !== selected.dev || current.ino !== selected.ino || current.ctimeNs !== selected.ctimeNs ||
+            await fs.realpath(location) !== location) throw Error('Installed runtime changed before detaching copy');
+        await ensureMarker(reference);
+      });
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (!useInstalled) throw error;
+      progress('Runtime copy cleanup unconfirmed: ' + error.message);
+      return { revision, artifact, state: 'retained' };
+    }
   }
   return { revision, artifact, state: status ? 'verified' : 'queued' };
 }
@@ -195,14 +231,29 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
     return changed;
   };
   const stale = () => Error('The development checkout changed during runtime preparation. Prepare the current commit again');
-  let job, candidate, failure, prepared;
+  let job, candidate, failure, prepared, installedArtifact;
   const prepare = () => withKernelFileLock(destination + '.lock', async () => {
     if (await superseded()) throw stale();
     const saved = await resolveLocalRuntime(base, revision, instance);
     if (saved) {
       // Verify a pinned reader under its use lock, including an installation
       // selected by a concurrent cleanup between the two locks.
-      if (pinned || saved.artifact) return dist;
+      if (pinned || saved.artifact) {
+        installedArtifact = saved.artifact;
+        return dist;
+      }
+      if (prepareInWorkspace) {
+        const staged = await duplicate(base, revision, instance, { signal, progress, onJob: id => { job = id; },
+          async useInstalled(location, artifact) {
+            if (await superseded()) throw stale();
+            progress('Using verified staged installation ' + revision);
+            prepared = await use(path.join(location, 'packages/0/dist'), signal);
+            const plan = prepared?.plan;
+            if (plan?.instance !== instance || plan.target?.commit !== revision || plan.target.artifact !== artifact)
+              throw Error('The native plan does not identify the sealed development installation');
+          } });
+        if (staged) return null;
+      }
       const artifact = await verify(saved.directory);
       progress('Using local runtime ' + revision);
       if (prepareInWorkspace) {
@@ -338,6 +389,8 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
   if (candidate === dist) {
     result = await withLocalReader(base, revision, async saved => {
       if (!saved) throw Error('Verified local runtime is no longer available');
+      if (installedArtifact && installedArtifact !== saved.artifact)
+        throw Error('Installed runtime changed before acquiring reader lock');
       if (pinned || saved.artifact) await verify(saved.directory, saved.artifact);
       if (saved.artifact) progress('Using installed runtime ' + revision);
       return consume(path.join(saved.directory, 'packages/0/dist'));

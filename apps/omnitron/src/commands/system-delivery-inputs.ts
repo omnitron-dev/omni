@@ -23,10 +23,15 @@ const provenance = {
   workflow: revision, run: decimal, attempt: decimal, operator: revision, operatorDigest: digest,
   applied: z.literal(true), restored: z.literal(true), finalRevision: positive, resultSha256: digest,
 };
+const userPair = z.strictObject({
+  schema: z.literal(1), scope: z.literal('user'), owner: digest, backend: digest, operator: digest,
+  applied: z.literal(true), restored: z.literal(true), resultSha256: digest,
+});
 const rehearsal = z.discriminatedUnion('schema', [
   z.strictObject({ schema: z.literal(2), ...provenance, builds: z.tuple([nativeBuild, nativeBuild, nativeBuild]),
     mixed: roundTrip(2), retained: roundTrip(3) }),
-  z.strictObject({ schema: z.literal(3), ...provenance, builds: z.tuple([nativeBuild, nativeBuild]), ...directEvidence }),
+  z.strictObject({ schema: z.literal(3), ...provenance, builds: z.tuple([nativeBuild, nativeBuild]), ...directEvidence,
+    userPair: userPair.optional() }),
 ]);
 
 const sha256 = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
@@ -67,6 +72,10 @@ export function verifyOperatorInputs(descriptor: Buffer, review: string, native:
   if (result.data.schema === 3) {
     if (!directSequence.safeParse(result.data).success)
       throw Error('Missing automatic rollback followed by a completed direct transition and return');
+    const pair = result.data.userPair;
+    if (pair && (pair.owner !== result.data.builds[0].runtime || pair.backend !== result.data.builds[1].runtime ||
+        pair.operator !== operatorDigest || pair.resultSha256 === result.data.resultSha256))
+      throw Error('User manager rehearsal differs from the independent operator or its native builds');
   } else {
     const { mixed, retained } = result.data;
     const [start, applied, restored] = mixed.revisions;
@@ -75,7 +84,8 @@ export function verifyOperatorInputs(descriptor: Buffer, review: string, native:
         finalRevision !== retained.revisions[2] + 1)
       throw Error('Missing completed mixed and retained transitions and returns');
   }
-  return { operator, operatorDigest, archiveSha256, bytes, builds };
+  return { operator, operatorDigest, archiveSha256, bytes, builds,
+    ...(result.data.schema === 3 && result.data.userPair && { userPair: result.data.userPair }) };
 }
 
 /** The saved file and the compact host assessment have distinct digests. Neither authorizes activation. */

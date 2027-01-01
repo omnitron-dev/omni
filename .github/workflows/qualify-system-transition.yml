@@ -16,6 +16,10 @@ on:
         description: 'Optional compact JSON pair of consecutive A,C native receipts for a direct replacement and return'
         type: string
         default: ''
+      user_pair:
+        description: Rehearse the native user manager and verify automatic return for this exact A,C pair
+        type: boolean
+        default: false
       delivery:
         description: Exercise passive receipt of the independently rehearsed administrator build and the retained plan
         type: boolean
@@ -52,6 +56,7 @@ jobs:
       TURBO_FORCE: 'true'
       TURBO_CONCURRENCY: '2'
       DIRECT_BUILDS: ${{ inputs.direct_builds }}
+      CHECK_USER_PAIR: ${{ inputs.user_pair }}
       CHECK_FORWARD: ${{ matrix.exercise == 'forward' }}
       CHECK_DELIVERY: ${{ inputs.delivery && matrix.exercise == 'systemd' }}
       RECEIVER_OPERATOR: ${{ inputs.receiver_operator }}
@@ -74,6 +79,9 @@ jobs:
           git cat-file -e "$OPERATOR:apps/omnitron/src/commands/systemd-pair-transition.ts"
           git cat-file -e HEAD:apps/omnitron/test/runtime/system-transition.ts
           pins=.xec/host-update/system-transition-builds.json
+          if [[ "$CHECK_USER_PAIR" == true ]]; then
+            test -n "$DIRECT_BUILDS"
+          fi
           test "${{ inputs.delivery && inputs.forward }}" = false
           test "${{ inputs.receiver_operator && (inputs.delivery || inputs.forward) }}" = false
           if [[ "$CHECK_DELIVERY" == true || "$RECEIVER_OPERATOR" == true ]]; then
@@ -171,6 +179,19 @@ jobs:
           printf '%s  operator.json\n' "$review" | (cd "$RUNNER_TEMP/delivery-source" && sha256sum -c -)
           jq -e --slurpfile pin "$pin" '.operator == $pin[0].commit and .operatorDigest == $pin[0].artifact' \
             "$RUNNER_TEMP/delivery-source/operator.json"
+      - name: Rehearse the selected backend under the native user manager
+        if: inputs.user_pair && matrix.exercise == 'systemd'
+        run: |
+          set -euo pipefail
+          uid="$(id -u)"
+          test "$uid" -ne 0
+          sudo systemctl start "user@$uid.service"
+          export XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
+          install -d -m 0700 "$HOME/.config/systemd/user"
+          systemctl --user show-environment > /dev/null
+          TMPDIR=/tmp node apps/omnitron/test/runtime/managed-backend.mjs \
+            "$A/packages/0/dist" "$C/packages/0/dist" \
+            --systemd-user --owner-roundtrip --initial-backend "$C/packages/0/dist"
       - name: Exercise the direct replacement and return to the source pair
         if: matrix.exercise == 'systemd' && inputs.direct_builds != ''
         run: |

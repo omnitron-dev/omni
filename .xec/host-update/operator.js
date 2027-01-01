@@ -10,6 +10,8 @@ import { githubQualification } from '../github-qualification.mjs';
 import { digest, uuid } from './inventory.js';
 import { checkRoundTrip, reviewInputs } from './system-transition.js';
 import { checkForwardProof } from './forward-proof.js';
+import { userStep } from './user-rehearsal.js';
+import { OMNITRON_HOME } from '../../apps/omnitron/src/config/defaults.ts';
 import legacyBuilds from './system-transition-builds.json' with { type: 'json' };
 import receiverBuilds from './receiver-builds.json' with { type: 'json' };
 import qualified from '../../apps/omnitron/src/shared/qualified-system-operator.json' with { type: 'json' };
@@ -115,6 +117,8 @@ export async function prepareOperator(operator, values, options = {}) {
   const root = options.root ?? process.cwd(), run = options.run ?? releaseCommand;
   const signal = getExecutionSignal();
   const direct = values.directBuilds !== undefined;
+  const user = values.userPair === true;
+  if (user && (!direct || values.receiverOperator)) throw Error('User operation requires an independent direct build pair');
   const pair = direct ? JSON.parse(await readFile(values.directBuilds, false, signal)) : undefined;
   if (direct) {
     if (values.requireForward) throw Error('Direct transition proofs have their own rollback rehearsal');
@@ -165,6 +169,8 @@ export async function prepareOperator(operator, values, options = {}) {
   // share one immutable rehearsal chain. Choose it before downloading or
   // interpreting any artifact. Never fall back to another predecessor.
   const deliveryStep = 'Fetch the independent operator and compare both qualification receipts';
+  const userRun = direct && successful('systemd', [userStep]);
+  if (user && !userRun) throw Error('Missing successful native user-manager rehearsal');
   const markers = jobs.jobs.find(job => job.name === 'systemd').steps.filter(step => step.name === deliveryStep);
   if (markers.length > 1 || markers.some(step => !['success', 'skipped'].includes(step.conclusion)))
     throw Error('Ambiguous passive receiver qualification');
@@ -213,6 +219,7 @@ export async function prepareOperator(operator, values, options = {}) {
       { timeoutMs: 60_000, signal });
     const proof = await readFile(path.join(output, proofName));
     const binding = transitionProof(proof, operator, runId, attempt, intent, builds);
+    if (userRun !== Object.hasOwn(binding, 'userPair')) throw Error('User-manager proof differs from the successful workflow steps');
     if (!isDeepStrictEqual(await fs.readdir(output), [proofName])) throw Error('Unexpected transition proof files');
     let extra;
     if (extraName) {
@@ -244,6 +251,23 @@ export async function prepareOperator(operator, values, options = {}) {
     await fs.writeFile(path.join(output, 'operator.json'), bytes, { mode: 0o600, flag: 'wx' });
     const { id, digest } = reviewed.primary;
     const result = { directory: output, sha256: hash(bytes), descriptor, rehearsal: { runId, attempt, id, digest } };
+    if (user) {
+      const native = await readFile(path.join(output, 'NATIVE.json'), false, signal);
+      const { tsImport } = await import('tsx/esm/api');
+      const { verifyOperatorInputs } = await tsImport(
+        '../../apps/omnitron/src/commands/system-delivery-inputs.ts', import.meta.url);
+      const checked = verifyOperatorInputs(Buffer.from(bytes), result.sha256, native, proof);
+      if (!checked.userPair || !isDeepStrictEqual(checked.userPair, binding.userPair))
+        throw Error('Missing authenticated user-manager evidence');
+      signal?.throwIfAborted();
+      const verified = { schema: 1, scope: 'user', operatorReview: result.sha256, operator,
+        operatorDigest: descriptor.operatorDigest, activationAuthorized: false };
+      await retainUserProof(options.home ?? OMNITRON_HOME, result.sha256, {
+        'operator.json': Buffer.from(bytes), 'NATIVE.json': native, [proofName]: proof,
+        'verified.json': Buffer.from(JSON.stringify(verified)),
+      });
+      return { ...result, userPair: verified };
+    }
     if (!extra) return result;
     // The base installer requires exactly four files. Keep the additional
     // receipt beside that directory, with its own non-overwriting publication.
@@ -254,6 +278,45 @@ export async function prepareOperator(operator, values, options = {}) {
   } catch (error) {
     await fs.rm(output, { recursive: true, force: true });
     throw error;
+  }
+}
+
+// One private publication of the verified bytes. No executable or host
+// authorization is installed on the controller by this step.
+async function retainUserProof(home, review, files) {
+  const trusted = async folder => {
+    const st = await fs.lstat(folder);
+    if (!st.isDirectory() || st.uid !== process.getuid() || (st.mode & 0o022) || await fs.realpath(folder) !== folder)
+      throw Error('Use a trusted physical controller directory');
+    return st;
+  };
+  await trusted(home);
+  const base = path.join(home, 'user-pair-operators');
+  await fs.mkdir(base, { mode: 0o700 }).catch(e => { if (e.code !== 'EEXIST') throw e; });
+  if ((await trusted(base)).mode & 0o077) throw Error('Operator registry must be private');
+  const destination = path.join(base, review);
+  const verify = async () => {
+    if ((await trusted(destination)).mode & 0o077 ||
+        !isDeepStrictEqual((await fs.readdir(destination)).sort(), Object.keys(files).sort()))
+      throw Error('Conflicting user operator inventory');
+    for (const [name, bytes] of Object.entries(files)) {
+      const file = path.join(destination, name);
+      const st = await fs.lstat(file);
+      if (st.uid !== process.getuid() || (st.mode & 0o7777) !== 0o600 || !(await readFile(file)).equals(bytes))
+        throw Error('Conflicting user operator receipt');
+    }
+  };
+  if (await fs.lstat(destination).catch(e => { if (e.code !== 'ENOENT') throw e; })) return verify();
+  const pending = await fs.mkdtemp(path.join(base, '.pending-'));
+  let published = false;
+  try {
+    for (const [name, bytes] of Object.entries(files))
+      await fs.writeFile(path.join(pending, name), bytes, { mode: 0o600, flag: 'wx', flush: true });
+    await fs.rename(pending, destination);
+    published = true;
+    await verify();
+  } finally {
+    if (!published) await fs.rm(pending, { recursive: true, force: true });
   }
 }
 

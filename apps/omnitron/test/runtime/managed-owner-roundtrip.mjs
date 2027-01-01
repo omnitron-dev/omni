@@ -506,5 +506,9 @@ export async function managedOwnerRoundtrip(context) {
     ...(fixedSelection && { baseline, selection: fixedSelection, restoredUnitBytes: true, automaticRollback }), platform: process.platform, root, previous, candidate: candidate.build,
     rounds, sourceRefresh, verifiedLogs, ...(applicationRuntime && { applicationRuntime }), liveMutation: false, success: true };
   await fs.writeFile(path.join(root, 'owner-roundtrip.json'), JSON.stringify(result, null, 2) + '\n');
+  if (fixedSelection && process.env.CHECK_USER_PAIR === 'true') {
+    const summary = path.join(process.env.RUNNER_TEMP, 'user-roundtrip.json');
+    await fs.writeFile(summary, JSON.stringify(result, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+  }
   return result;
 }

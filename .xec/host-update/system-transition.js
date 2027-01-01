@@ -13,6 +13,7 @@ import { digest, uuid } from './inventory.js';
 import { readInventory, rehearsalBuilds, rehearsalInputs, stageInventory, usesReceiverChain } from './receiver-rehearsal.js';
 import { readInput, sha256 } from './tree-verifier.js';
 import { forwardProof } from './forward-proof.js';
+import { userEvidence } from './user-rehearsal.js';
 
 const revision = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
@@ -137,6 +138,7 @@ export async function qualifySystemTransition(operation, env = process.env) {
   if (receiverChain && (env.GITHUB_SHA !== operator || env.CHECK_FORWARD !== 'false'))
     throw Error('Use a separate receiver qualification with its independently pinned operator');
   const builds = direct ? JSON.parse(env.DIRECT_BUILDS) : rehearsalBuilds(receiverChain);
+  if (env.CHECK_USER_PAIR === 'true' && !direct) throw Error('A user rehearsal requires the exact direct builds');
   reviewInputs(builds, operator, node, direct);
   const { inputs, readerDirectory } = rehearsalInputs(temp, builds, receiverChain);
   const root = process.cwd();
@@ -188,6 +190,9 @@ export async function qualifySystemTransition(operation, env = process.env) {
   if (result.receiverReview !== env.RECEIVER_REVIEW || !digest(result.receiverReview))
     throw Error('The privileged rehearsal lacks the reviewed receiver inventory');
   const summary = { schema: direct ? 3 : 2, intent, workflow: env.GITHUB_SHA, run: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT,
+    ...(env.CHECK_USER_PAIR === 'true' && {
+      userPair: userEvidence(await readInput(path.join(temp, 'user-roundtrip.json'), 1024 * 1024), builds, reader.sha256),
+    }),
     ...(direct ? { automaticReturn: result.automaticReturn, direct: result.direct }
       : { mixed: result.mixed, retained: result.retained }), finalRevision: result.finalRevision,
     operator, operatorDigest: reader.sha256, builds, applied: true, restored: true,

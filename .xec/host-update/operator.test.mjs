@@ -7,6 +7,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { prepareOperator, describePlan, savePlanDescriptor, operatorCoverage, requireOperatorCoverage } from './operator.js';
 import { forwardProof } from './forward-proof.js';
+import { userEvidence, userStep } from './user-rehearsal.js';
+import { reviewColdOwnerUpdate } from './cold-owner-update.js';
 import { command } from '../commands/host-operator.js';
 import { command as hostCommand } from '../commands/host-update.js';
 import builds from './system-transition-builds.json' with { type: 'json' };
@@ -415,6 +417,72 @@ async function directHost(t, chain = builds) {
   const options = { nativeRun: '11', proofRun: '13', output: f.output, directBuilds };
   return { ...f, pins, directBuilds, prepare: overrides => prepareOperator(operator, { ...options, ...overrides }, f.options) };
 }
+
+test('a system transition alone cannot admit a user operator or publish its catalog', async t => {
+  const f = await directHost(t);
+  f.options.home = f.root;
+  await assert.rejects(f.prepare({ userPair: true }), /Missing successful native user/);
+  f.job.steps.push({ name: userStep, conclusion: 'success' });
+  await assert.rejects(f.prepare({ userPair: true }), /User-manager proof/);
+  const [a, c] = f.pins;
+  f.proof.userPair = { schema: 1, scope: 'user', owner: a.runtime, backend: c.runtime,
+    operator: a.runtime, applied: true, restored: true, resultSha256: sha('user') };
+  await assert.rejects(f.prepare({ userPair: true }), /User manager rehearsal/);
+  f.proof.userPair.operator = operatorDigest;
+  const prepared = await f.prepare({ userPair: true });
+  assert.equal(prepared.userPair.activationAuthorized, false);
+  const dir = path.join(f.root, 'user-pair-operators', prepared.sha256);
+  assert.deepEqual((await fs.readdir(dir)).sort(), ['NATIVE.json', 'operator.json', 'system-transition-proof.json', 'verified.json']);
+  for (const file of await fs.readdir(dir)) {
+    const full = path.join(dir, file);
+    assert.equal((await fs.stat(full)).mode & 0o7777, 0o600);
+    if (file !== 'verified.json') assert.deepEqual(await fs.readFile(full), await fs.readFile(path.join(f.output, file)));
+  }
+  await fs.rename(f.output, path.join(f.root, 'initial'));
+  await f.prepare({ userPair: true });
+  await fs.rename(f.output, path.join(f.root, 'repeat'));
+  const file = path.join(dir, 'verified.json');
+  await fs.writeFile(file, 'changed');
+  await assert.rejects(f.prepare({ userPair: true }), /Conflicting user/);
+  assert.equal(await fs.readFile(file, 'utf8'), 'changed');
+});
+
+test('the user rehearsal binds all native roles, the retained selection and the lost restore acknowledgement', () => {
+  const [a, c] = builds, scope = 'test', revision = 9;
+  const obs = (pair, n) => ({ ownerId: 'p' + n, ownerPid: n, guardianPid: n + 1,
+    backendPid: n + 2, applicationPid: n + 3, applicationGeneration: 'g' + n,
+    ownerCommit: pair.commit, guardianCommit: pair.commit, backendCommit: c.commit, selectionRevision: revision });
+  const state = (pair, s) => ({ scope, revision, owner: pair.runtime, guardian: pair.runtime, backend: c.runtime,
+    ownerId: s.ownerId, ownerPid: s.ownerPid, guardianPid: s.guardianPid, backendPid: s.backendPid,
+    applications: sha(JSON.stringify(['probe/local/counter', s.applicationGeneration, s.applicationPid])) });
+  const baseline = obs(a, 10);
+  const rounds = [c, a].map((pair, i) => {
+    const observed = obs(pair, i ? 30 : 20);
+    return { phase: i ? 'owner-rollback' : 'owner-forward', observed, ...observed, owner: pair.runtime,
+      guardian: pair.runtime, backend: c.runtime, commit: c.commit, previousOwnerCleanExit: true,
+      stoppedIntentPreserved: true, reviewedInfrastructureEmpty: true };
+  });
+  const result = { test: 'systemd-user-owner-roundtrip', platform: 'linux', liveMutation: false,
+    success: true, restoredUnitBytes: true, selection: { current: c.runtime, revision }, baseline,
+    previous: { owner: a.runtime, guardian: a.runtime, backend: c.runtime, commit: c.commit },
+    candidate: { commit: c.commit, dirty: false }, rounds,
+    automaticRollback: { status: 'rolled-back', reason: 'verification-failed', reconciled: ['rollback:restore'],
+      review: reviewColdOwnerUpdate({ scope, before: state(a, baseline), target: c.runtime }),
+      forward: state(c, rounds[0].observed), restored: state(a, rounds[1].observed) } };
+  const evidence = value => userEvidence(Buffer.from(encode(value)), [a, c], operatorDigest);
+  assert.equal(evidence(result).resultSha256, sha(encode(result)));
+  for (const mutate of [
+    r => { r.restoredUnitBytes = false; }, r => { r.selection.revision++; },
+    r => { r.rounds[0].observed.applicationGeneration = 'g10'; },
+    r => { r.automaticRollback.forward.backend = a.runtime; },
+    r => { r.automaticRollback.reconciled = []; }, r => { r.rounds.pop(); },
+    r => { r.baseline.ownerCommit = c.commit; }, r => { r.rounds[1].previousOwnerCleanExit = false; },
+  ]) {
+    const broken = structuredClone(result);
+    mutate(broken);
+    assert.throws(() => evidence(broken));
+  }
+});
 
 test('a Node 22 direct proof requires a native operator built on exactly the same Node', async t => {
   const chain = builds.map(pin => ({ ...pin, node: 'v22.23.4' }));

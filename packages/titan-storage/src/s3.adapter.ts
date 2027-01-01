@@ -92,6 +92,12 @@ function verifiedRoute(pin: S3Destination) {
     (req.path === prefix || req.path.startsWith(prefix + '/'));
 }
 
+function unambiguousKey(key: string) {
+  return typeof key === 'string' && !!key && key.isWellFormed() && Buffer.byteLength(key) <= 1024 &&
+    !Array.from(key).some(char => char < ' ' || char === '\x7f' || char === '\\') &&
+    !key.split('/').some(part => part === '.' || part === '..');
+}
+
 const STORAGE_INFO_CACHE_TTL = 60_000; // 60 seconds
 
 // Keep opaque tokens intact. A single list() can detect a stalled page,
@@ -198,6 +204,33 @@ export class S3Adapter implements StorageAdapter {
       // The settings reader's exception might contain connection information.
     }
     throw destinationError();
+  }
+
+  // The bucket-wide check runs before deserialization middleware. Recheck
+  // the exact object immediately before transport and the pin on return.
+  private objectRoute(key: string, method: 'PUT' | 'GET' | 'HEAD') {
+    if (!this.#verified) return undefined;
+    const active = this.#active;
+    if (!active || !unambiguousKey(key)) throw destinationError();
+    const matches = verifiedRoute(active);
+    const host = (active.forcePathStyle ? '' : active.bucket + '.') + new URL(active.endpoint).host;
+    const path = (active.forcePathStyle ? '/' + active.bucket : '') + '/' + escapeUriPath(key);
+    const action = { PUT: 'PutObject', GET: 'GetObject', HEAD: 'HeadObject' }[method];
+    const assertCurrent = () => this.assertCurrent(active);
+    let checked = false;
+    return {
+      confirm() {
+        if (!checked) throw destinationError();
+        assertCurrent();
+      },
+      check(req: unknown) {
+        assertCurrent();
+        if (!HttpRequest.isInstance(req) || !matches(req) || req.method !== method || req.path !== path ||
+            req.headers['host'] !== host || req.headers['x-amz-copy-source'] !== undefined ||
+            Object.keys(req.query).some(k => k !== 'x-id' || req.query[k] !== action)) throw destinationError();
+        checked = true;
+      },
+    };
   }
 
   private settings(): S3Config {
@@ -323,13 +356,18 @@ export class S3Adapter implements StorageAdapter {
   private async putOnce(key: string, command: PutObjectCommand) {
     // The last middleware stage wraps the HTTP handler. Preserve validation and
     // signing errors raised before a request could have reached the store.
+    const route = this.objectRoute(key, 'PUT');
     let dispatched = false;
     command.middlewareStack.add(next => async args => {
+      if (dispatched) throw destinationError();
+      route?.check(args.request);
       dispatched = true;
       return next(args);
     }, { name: 'observePutDispatch', step: 'deserialize', priority: 'low' });
     try {
-      return await this.singleAttemptClient.send(command);
+      const result = await this.singleAttemptClient.send(command);
+      route?.confirm();
+      return result;
     } catch (error) {
       const failure = error as { name?: string; $metadata?: { httpStatusCode?: number } } | null;
       const status = failure?.$metadata?.httpStatusCode;
@@ -358,13 +396,21 @@ export class S3Adapter implements StorageAdapter {
     }
 
     const command = new GetObjectCommand(input);
+    const route = this.objectRoute(key, 'GET');
+    if (route) command.middlewareStack.add(next => async args => {
+      route.check(args.request);
+      return next(args);
+    }, { name: 'verifyS3GetObject', step: 'deserialize', priority: 'low' });
     const result = await this.observeRead('GET', signal ? this.client.send(command, { abortSignal: signal }) : this.client.send(command));
     const body = result.Body as Readable;
     // The transport can finish with headers while cancellation is in flight.
     // Release an unclaimed response before rejecting the read.
-    if (signal?.aborted) {
+    try {
+      signal?.throwIfAborted();
+      route?.confirm();
+    } catch (error) {
       body?.destroy();
-      signal.throwIfAborted();
+      throw error;
     }
     if (signal) addAbortSignal(signal, body);
 
@@ -387,9 +433,15 @@ export class S3Adapter implements StorageAdapter {
       Bucket: this.bucket,
       Key: key,
     });
+    const route = this.objectRoute(key, 'HEAD');
+    if (route) command.middlewareStack.add(next => async args => {
+      route.check(args.request);
+      return next(args);
+    }, { name: 'verifyS3HeadObject', step: 'deserialize', priority: 'low' });
 
     const result = await this.observeRead('HEAD', signal ? this.client.send(command, { abortSignal: signal }) : this.client.send(command));
     signal?.throwIfAborted();
+    route?.confirm();
 
     return {
       key,
@@ -406,9 +458,7 @@ export class S3Adapter implements StorageAdapter {
     // A null version can refer to new bytes in a bucket with suspended versioning.
     // Pass opaque version IDs literally so the SDK encodes the query exactly once.
     if (typeof versionId !== 'string' || !/^[!-~]{1,1024}$/.test(versionId) || /^(?:null|undefined|\*)$/i.test(versionId) ||
-        typeof key !== 'string' || !key || !key.isWellFormed() || Buffer.byteLength(key) > 1024 ||
-        Array.from(key).some(char => char < ' ' || char === '\x7f' || char === '\\') ||
-        key.split('/').some(part => part === '.' || part === '..')) {
+        !unambiguousKey(key)) {
       throw Error('Invalid S3 version deletion target');
     }
     const pin = { ...expected };

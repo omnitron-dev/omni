@@ -1,8 +1,12 @@
 import { once } from 'node:events';
 import { createServer, type RequestListener } from 'node:http';
+import { Readable } from 'node:stream';
 import { text } from 'node:stream/consumers';
+import type { S3Client } from '@aws-sdk/client-s3';
+import { HttpRequest, HttpResponse } from '@smithy/core/protocols';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { S3Adapter, S3PutAcknowledgementError, S3PutOutcomeUnknownError, type PutOptions, type S3Destination } from '../src/index.js';
+import { ReadHttpHandler } from '../src/s3-read-metrics.js';
 import { realS3Adapter } from './real-adapters.js';
 
 const onceOnly: PutOptions = { contentType: 'text/plain', singleAttempt: true };
@@ -73,6 +77,93 @@ function settings(pin: S3Destination) {
   const info = vi.fn();
   return { source, get, info, config: { get } as never, logger: { logger: { info } } as never };
 }
+
+// Exercise the complete AWS serializer and retry stack without opening a socket.
+async function verifiedObject(forcePathStyle = true) {
+  const pin = { ...destination('https://objects.invalid:9443'), forcePathStyle };
+  const { config, logger, source } = settings(pin);
+  const adapter = await S3Adapter.createVerified(config, logger, pin);
+  const transport = vi.spyOn(ReadHttpHandler.prototype, 'handle').mockImplementation(async () => ({
+    response: new HttpResponse({ statusCode: 200, headers: { etag: '"saved"' }, body: Readable.from([]) }),
+  }));
+  onTestFinished(() => { transport.mockRestore(); adapter.onDestroy(); });
+  const { singleAttemptClient, client } = adapter as unknown as { singleAttemptClient: S3Client; client: S3Client };
+  const key = 'data/a%2Fb/тест +';
+  const run = {
+    PUT: () => adapter.put(key, Buffer.from('body'), onceOnly),
+    HEAD: () => adapter.head(key),
+    GET: () => adapter.get(key),
+  };
+  return { run, singleAttemptClient, client, source, transport };
+}
+
+it.each([true, false])('keeps the exact verified object through PUT, HEAD and GET, path style %s', async style => {
+  const { run, transport } = await verifiedObject(style);
+  await expect(run.PUT()).resolves.toMatchObject({ etag: 'saved' });
+  await expect(run.HEAD()).resolves.toMatchObject({ etag: 'saved' });
+  (await run.GET()).body.destroy();
+  expect(transport.mock.calls.map(([req]) => req.method)).toEqual(['PUT', 'HEAD', 'GET']);
+  for (const [req] of transport.mock.calls) {
+    expect(req.path).toBe((style ? '/test-storage' : '') + '/data/a%252Fb/%D1%82%D0%B5%D1%81%D1%82%20%2B');
+  }
+});
+
+it.each(['PUT', 'HEAD', 'GET'] as const)('refuses a changed serialized %s before sending it', async method => {
+  const { run, transport, singleAttemptClient, client } = await verifiedObject();
+  let field: string;
+  (method === 'PUT' ? singleAttemptClient : client).middlewareStack.add(next => async args => {
+    const req = args.request;
+    if (!HttpRequest.isInstance(req)) throw Error('Missing S3 request');
+    if (field === 'key') req.path = '/test-storage/other';
+    if (field === 'host') req.headers['host'] = 'other.invalid';
+    if (field === 'method') req.method = 'DELETE';
+    if (field === 'version') req.query['versionId'] = 'other';
+    return next(args);
+  }, { name: 'changedObjectRequest', step: 'deserialize', priority: 'normal' });
+  for (field of ['key', 'host', 'method', 'version']) await expect(run[method]()).rejects.toThrow(/destination/);
+  expect(transport).not.toHaveBeenCalled();
+});
+
+it.each(['PUT', 'HEAD', 'GET'] as const)('refuses a %s receipt that skipped dispatch', async method => {
+  const { run, transport, singleAttemptClient, client } = await verifiedObject();
+  (method === 'PUT' ? singleAttemptClient : client).middlewareStack.add(() => async () => ({
+    response: new HttpResponse({ statusCode: 200, headers: { etag: '"cached"' }, body: Readable.from([]) }),
+    output: { $metadata: { httpStatusCode: 200 } },
+  }), { name: 'cachedReceipt', step: 'deserialize', priority: 'normal' });
+  await expect(run[method]()).rejects.toThrow(/destination/);
+  expect(transport).not.toHaveBeenCalled();
+});
+
+it('retains an uncertain outcome when the route changes before a PUT receipt arrives', async () => {
+  const { run, transport, source } = await verifiedObject();
+  transport.mockImplementationOnce(async () => {
+    source.bucket = 'changed';
+    return { response: new HttpResponse({ statusCode: 200, headers: { etag: '"saved"' }, body: Readable.from([]) }) };
+  });
+  await expect(run.PUT()).rejects.toBeInstanceOf(S3PutOutcomeUnknownError);
+  expect(transport).toHaveBeenCalledOnce();
+});
+
+it.each(['HEAD', 'GET'] as const)('discards a late %s receipt when the destination changed', async method => {
+  const { run, transport, source } = await verifiedObject();
+  const body = Readable.from([]);
+  transport.mockImplementationOnce(async () => {
+    source.bucket = 'changed';
+    return { response: new HttpResponse({ statusCode: 200, headers: { etag: '"saved"' }, body }) };
+  });
+  await expect(run[method]()).rejects.toThrow(/destination/);
+  if (method === 'GET') expect(body.destroyed).toBe(true);
+});
+
+it('prevents a duplicate dispatch even if middleware tries the PUT twice', async () => {
+  const { run, transport, singleAttemptClient } = await verifiedObject();
+  singleAttemptClient.middlewareStack.add(next => async args => {
+    await next(args);
+    return next(args);
+  }, { name: 'duplicatePut', step: 'deserialize', priority: 'normal' });
+  await expect(run.PUT()).rejects.toBeInstanceOf(S3PutOutcomeUnknownError);
+  expect(transport).toHaveBeenCalledOnce();
+});
 
 it('counts only complete fresh prefix scans over the actual S3 transport', async () => {
   const queries: URLSearchParams[] = [];

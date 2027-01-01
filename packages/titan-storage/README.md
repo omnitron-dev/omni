@@ -69,6 +69,12 @@ before each SDK request, including retries. A mismatch stops dispatch. Recreate 
 after changing settings or rotating credentials. This check cannot identify storage behind
 a DNS name or proxy, cancel already dispatched operations, or establish authorization.
 
+On a pinned adapter, single-attempt PUT and its reconciliation reads (HEAD and GET)
+also verify the exact serialized object key, method, host and query before dispatch.
+Pass literal keys without dot segments, backslashes or control characters. A changed
+destination before a successful PUT response leaves the outcome unknown. A read whose
+destination changed cannot supply evidence for that job.
+
 ## Counting a prefix for quota reconciliation
 
 Use `await storage.scanPrefix(expected, prefix, { signal, maxPages })` with an

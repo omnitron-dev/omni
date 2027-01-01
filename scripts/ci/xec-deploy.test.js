@@ -773,6 +773,31 @@ for (const operation of ['review', 'install', 'inspect']) {
   }
 }
 
+for (const message of [
+  'Runtime reserve refusal confirmed before copy. Release slot vacant. Do not repeat install.',
+  'Release slot vacant. Original installation outcome unknown. Do not repeat install.',
+]) {
+  test('a vacant passive receiver never authorizes staging or another install: ' + message, async t => {
+    const ctx = await withReceiver(t), { call } = ctx.services;
+    ctx.fault.lostInstall = true;
+    ctx.services.call = async (args, timeout) => {
+      const value = await call(args, timeout);
+      if (args[2] === 'receiver' && args[3] === 'inspect') throw Error(message);
+      return value;
+    };
+    await assert.rejects(ctx.run(), { message });
+    const intent = await fs.readFile(ctx.history);
+    assert.equal(JSON.parse(intent).phase, 'receiver-requested');
+    for (const dryRun of [true, false]) {
+      await assert.rejects(ctx.run(dryRun), { message });
+      assert.deepEqual(await fs.readFile(ctx.history), intent);
+    }
+    assert.deepEqual(ctx.actions, ['receiver:review', 'receiver:install',
+      'receiver:inspect', 'receiver:inspect', 'receiver:inspect']);
+    ctx.check();
+  });
+}
+
 test('a lost passive install reply is resolved by inspecting both original trees before stage', async t => {
   const ctx = await withReceiver(t);
   ctx.fault.lostInstall = true;

@@ -7,7 +7,8 @@ import { shellEscape } from '../shared/shell-escape.js';
 import { stageFenceRecipient } from './legacy-stage-fence.js';
 import { recordDelivery, sha } from './fleet-delivery-inputs.js';
 import { loadReceiver, type ReceiverRequest } from './fleet-receiver-inputs.js';
-import { bootstrapReceiver, type ReceiverStep } from './receiver-bootstrap.js';
+import { RuntimeCopyRefused } from '../shared/runtime-space.js';
+import { bootstrapReceiver, VacantReceiverSlot, type ReceiverStep } from './receiver-bootstrap.js';
 import type { DeployTarget, RemoteDeployer } from './remote-deployer.service.js';
 
 type Input = Awaited<ReturnType<typeof loadReceiver>>;
@@ -37,10 +38,14 @@ function checkAttempt(dir: string, request: ReceiverRequest, extension = false) 
   }
 }
 
+const refusal = 'copy-refused.json';
+const present = (dir: string, name: string) => !!fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false });
+
 // A missing install reply can be reconciled only by a positive inspection of
 // both runtime trees under the same lease. Never replace an existing receipt.
 function verifyInstallation(dir: string, request: ReceiverRequest, result: FleetReceiverReceipt, recordMissing = false) {
   checkAttempt(dir, request, result.previousArtifact !== undefined);
+  if (present(dir, refusal)) throw Error('Conflicting receiver refusal');
   const expected = bytes({ request, result });
   const file = path.join(dir, 'verified.json');
   if (recordMissing && !fs.lstatSync(file, { throwIfNoEntry: false })) recordDelivery(dir, 'verified.json', expected);
@@ -91,14 +96,16 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
   if (b.previous) await deployer.admitMaintenanceRuntime(target, b.previous.artifact);
   await confirm();
   await authority.audit(q, 'requested');
+  let outcome: 'refused' | 'vacant' | undefined;
   let step: ReceiverStep | 'installation record' | 'node lease' | 'final confirmation' = 'installation record';
   try {
     const install = { ...q, operation: 'install' as const };
+    const negative = bytes({ request: install, reply: RuntimeCopyRefused.reply(descriptor.entry.artifact) });
     if (q.operation === 'inspect') checkAttempt(dir, install, !!b.previous);
     step = 'node lease';
     await confirm();
-    await deployer.underLease(target, 'passive receiver ' + b.inboxId, async () => {
-      await bootstrapReceiver(q.operation, b.inboxId, descriptor, {
+    const inspected = await deployer.underLease(target, 'passive receiver ' + b.inboxId, async () => {
+      const vacant = await bootstrapReceiver(q.operation, b.inboxId, descriptor, {
         step: name => { step = name; },
         run: async args => {
           await confirm();
@@ -108,7 +115,7 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
         },
         begin: () => {
           verifyPrevious(input);
-          if (['verified.json', 'install-requested.json'].some(file => fs.lstatSync(path.join(dir, file), { throwIfNoEntry: false })))
+          if (['verified.json', 'install-requested.json', refusal].some(file => present(dir, file)))
             throw Error('Receiver receipt already exists');
           recordDelivery(dir, 'attempt.json', bytes(q));
         },
@@ -117,22 +124,49 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
           checkAttempt(dir, q);
           recordDelivery(dir, 'install-requested.json', bytes(q));
         },
+        refusedBeforeCopy: () => {
+          verifyPrevious(input);
+          checkAttempt(dir, install, true);
+          if (present(dir, 'verified.json')) throw Error('Conflicting receiver acceptance');
+          recordDelivery(dir, refusal, negative);
+        },
         upload: async (file, remote) => {
           await confirm();
           await deployer.uploadToNode(target, input[file], remote);
           await confirm();
         },
-      }, input.previous);
+      }, input.previous).catch(error => {
+        if (error instanceof VacantReceiverSlot) return true;
+        throw error;
+      });
       step = 'final confirmation';
       await confirm();
       verifyPrevious(input);
+      if (vacant) {
+        if (q.operation !== 'inspect' || !input.previous || present(dir, 'verified.json'))
+          throw Error('Inconsistent receiver observation');
+        checkAttempt(dir, install, true);
+        if (!present(dir, refusal)) return 'vacant' as const;
+        if (!readOwnedServiceBytes(path.join(dir, refusal), process.getuid!(), 4096, true).equals(negative))
+          throw Error('Conflicting receiver refusal');
+        return 'refused' as const;
+      }
       if (q.operation !== 'review') verifyInstallation(dir, install, result, true);
+      return undefined;
     }, undefined, confirm);
     await confirm();
+    if (inspected) {
+      outcome = inspected;
+      throw Error('No passive installation');
+    }
     await authority.audit(q, result.phase);
     return result;
   } catch {
-    await authority.audit(q, 'unconfirmed');
+    await authority.audit(q, outcome === 'refused' ? 'refused-before-copy' : 'unconfirmed');
+    if (outcome === 'refused')
+      throw Error('Runtime reserve refusal confirmed before copy. Release slot vacant. Do not repeat install.');
+    if (outcome === 'vacant')
+      throw Error('Release slot vacant. Original installation outcome unknown. Do not repeat install.');
     const failure = q.operation === 'install' ? 'Installation unconfirmed. Inspect the original ID. Do not repeat install.'
       : 'No verified passive receiver observation.';
     throw Error(`${failure} Failed at ${step}.`);

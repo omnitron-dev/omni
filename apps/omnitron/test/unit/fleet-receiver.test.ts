@@ -48,7 +48,8 @@ function fixture(registrationId: string = randomUUID(), build = 'a') {
   const home = '/root/.omnitron-maintenance';
   const installed = home + '/runtime/releases/' + entry.artifact;
   const uploads: string[] = [];
-  let executable = false;
+  let executable = false, occupied = false;
+  const install = vi.fn<() => { code: number; stdout: string; stderr: string } | undefined>();
   const answer = (args: string[]) => {
     const cmd = args[0], last = args.at(-1)!;
     const prior = input.previous;
@@ -62,7 +63,9 @@ function fixture(registrationId: string = randomUUID(), build = 'a') {
         args.includes('-f') ? '4096:520000000:4000000\n' :
         '0:0:' + (file.endsWith('.tgz') ? '600:regular file'
           : file.endsWith('verify-tree') ? (old || executable ? '500' : '600') + ':regular file' : '700:directory') + '\n').join('');
-      case '/usr/bin/find': case '/usr/bin/mkdir': case '/usr/bin/tar': return '';
+      case '/usr/bin/find': return args.includes('-depth')
+        ? (occupied && args.includes(entry.artifact) ? installed + '\n' : '') + args[1] + '\n' : '';
+      case '/usr/bin/mkdir': case '/usr/bin/tar': return '';
       case '/usr/bin/chmod': executable = true; return '';
       case '/usr/bin/sha256sum': return (last.endsWith('.tgz') ? entry.archive : last.endsWith('RUNTIME.json')
         ? inventory.manifestSha256 : inventory.verifier.sha256) + '  ' + last + '\n';
@@ -88,6 +91,11 @@ function fixture(registrationId: string = randomUUID(), build = 'a') {
       steps.push(cmd);
       const args = cmd.slice(1, -1).split("' '");
       expect(args.splice(0, 4)).toEqual(['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'LC_ALL=C']);
+      if (args.includes('install')) {
+        const rejection = install();
+        if (rejection) return rejection;
+        occupied = true;
+      }
       return { code: 0, stdout: alter(cmd, answer(args)), stderr: '' };
     },
     uploadToNode: async (_, file, remote) => {
@@ -102,7 +110,7 @@ function fixture(registrationId: string = randomUUID(), build = 'a') {
   };
   const send = (operation: ReceiverRequest['operation'], review?: string) =>
     deliverReceiver({ ...q, operation, ...(review && { review }) }, authority, channel);
-  return { b, authority, steps, uploads, send, alter, input, dir, pin, revoke: () => { revoke = true; } };
+  return { b, authority, steps, uploads, send, alter, input, dir, pin, install, revoke: () => { revoke = true; } };
 }
 
 async function extension() {
@@ -382,6 +390,79 @@ it('withholds acceptance if the previous release changes after install', async (
   expect(fs.existsSync(path.join(f.dir, 'verified.json'))).toBe(false);
   await expect(f.send('inspect', review)).rejects.toThrow();
 });
+
+function negative(artifact: string) {
+  return { code: 1, stderr: '', stdout: JSON.stringify({ ok: false, error: 'Runtime reserve would be exceeded before copy',
+    data: { schema: 1, kind: 'runtime-copy-refused', artifact } }) + '\n' };
+}
+
+it('preserves a pre-copy refusal for the same extension without accepting a later independent installation', async () => {
+  const f = await extension();
+  const { review } = await f.send('review');
+  const artifact = f.input.descriptor.entry.artifact;
+  f.install.mockReturnValue(negative(artifact));
+  await expect(f.send('install', review)).rejects.toThrow('Do not repeat install');
+  const refusal = path.join(f.dir, 'copy-refused.json');
+  const proof = fs.readFileSync(refusal, 'utf8');
+  expect(JSON.parse(proof)).toEqual({ request: { ...f.input.q, operation: 'install', review },
+    reply: JSON.parse(negative(artifact).stdout) });
+  for (let i = 0; i < 2; i++) await expect(f.send('inspect', review)).rejects.toThrow('refusal confirmed before copy');
+  expect(f.authority.audit).toHaveBeenLastCalledWith(expect.objectContaining({ operation: 'inspect' }), 'refused-before-copy');
+  f.alter.mockImplementation((cmd, out) => cmd.includes('/find') ?
+    '/root/.omnitron-maintenance/runtime/releases/' + artifact + '\n' + out : out);
+  await expect(f.send('inspect', review)).rejects.toThrow('Failed at final confirmation');
+  f.alter.mockImplementation((_cmd, out) => out);
+  fs.writeFileSync(refusal, proof.replace(artifact, sha('other')));
+  await expect(f.send('inspect', review)).rejects.toThrow('Failed at final confirmation');
+  await expect(f.send('install', review)).rejects.toThrow();
+  expect(fs.existsSync(path.join(f.dir, 'verified.json'))).toBe(false);
+  expect(f.install).toHaveBeenCalledOnce();
+  expect(f.uploads).toEqual(['binary', 'archive']);
+});
+
+it.each(['lost', 'older error', 'other artifact', 'different exit', 'extra field', 'stderr'])(
+  'keeps a vacant slot unknown after %s and never retries the original command', async fault => {
+    const f = await extension();
+    const { review } = await f.send('review');
+    f.install.mockImplementation(() => {
+      if (fault === 'lost') throw Error('private transport details');
+      if (fault === 'older error') return { code: 1, stdout: '', stderr: 'Insufficient runtime installation space before copy' };
+      const response = negative(fault === 'other artifact' ? sha('other') : f.input.descriptor.entry.artifact);
+      if (fault === 'different exit') response.code = 125;
+      if (fault === 'extra field') response.stdout = response.stdout.replace('{"ok"', '{"extra":true,"ok"');
+      if (fault === 'stderr') response.stderr = 'private diagnostic';
+      return response;
+    });
+    await expect(f.send('install', review)).rejects.toThrow('Do not repeat install');
+    expect(fs.existsSync(path.join(f.dir, 'copy-refused.json'))).toBe(false);
+    f.steps.length = 0;
+    await expect(f.send('inspect', review)).rejects.toThrow(/^Release slot vacant\. Original installation outcome unknown\. Do not repeat install\.$/);
+    expect(f.steps.some(cmd => cmd.includes("'install'") || cmd.includes('/mkdir') || cmd.includes('/chmod'))).toBe(false);
+    expect(f.install).toHaveBeenCalledOnce();
+    expect(f.uploads).toEqual(['binary', 'archive']);
+    expect(fs.existsSync(path.join(f.dir, 'verified.json'))).toBe(false);
+  });
+
+it.each(['changed predecessor', 'source changed', 'late contender', 'truncated result', 'lost output'])(
+  'requires a stable empty slot and both inputs for refusal inspection (%s)', async fault => {
+    const f = await extension();
+    const { review } = await f.send('review');
+    f.install.mockReturnValue(negative(f.input.descriptor.entry.artifact));
+    await expect(f.send('install', review)).rejects.toThrow();
+    let slots = 0;
+    f.alter.mockImplementation((cmd, out) => {
+      if (fault === 'changed predecessor' && cmd.includes(f.pin.artifact) && cmd.includes('/RUNTIME.json')) return 'changed';
+      if (fault === 'source changed' && cmd.includes('/source/RUNTIME.json')) return 'changed';
+      if (fault === 'late contender' && cmd.includes('/find') && ++slots === 2)
+        return '/root/.omnitron-maintenance/runtime/releases/' + f.input.descriptor.entry.artifact + '\n' + out;
+      if (fault === 'truncated result' && cmd.includes('/find')) return '\n';
+      if (fault === 'lost output' && cmd.includes('/find')) return '';
+      return out;
+    });
+    await expect(f.send('inspect', review)).rejects.toThrow('No verified passive receiver observation');
+    expect(fs.existsSync(path.join(f.dir, 'verified.json'))).toBe(false);
+    expect(f.install).toHaveBeenCalledOnce();
+  });
 
 it('requires both trees after a lost reply, then records one exact acceptance using inspection alone', async () => {
   const f = await extension();

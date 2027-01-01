@@ -4,6 +4,7 @@ import { createDaemonClient, isRequestTimeout } from '../daemon/daemon-client.js
 import type { BackendRpcService } from '../daemon/backend.rpc-service.js';
 import { replaceBackend, recoverBackend, abortBackendReplacement, type BackendReplacementPreflight } from '../daemon/backend-upgrade.js';
 import { emitJson, emitError, emitInfo, emitStep } from './output.js';
+import { RuntimeCopyRefused } from '../shared/runtime-space.js';
 import { RuntimeInstallation, assertOrdinaryRecoveryAllowed } from '../daemon/runtime-installation.js';
 import { PidManager } from '../daemon/pid-manager.js';
 import { DEFAULT_DAEMON_CONFIG, DEFAULT_SOCKET_PATH, OMNITRON_HOME } from '../config/defaults.js';
@@ -82,8 +83,13 @@ export async function backendInstallCommand(directory: string): Promise<void> {
       emitInfo(`Installed ${artifact.build.commit}: ${artifact.runtimeHash}`);
       emitInfo('Running applications and the startup selection are unchanged.');
     }
-  } catch (error) { emitError(error); process.exitCode = 1; }
-  finally { await installation?.close(); }
+  } catch (error) {
+    if (error instanceof RuntimeCopyRefused) {
+      const reply = RuntimeCopyRefused.reply(error.artifact);
+      if (!emitJson(reply.data, reply.error)) emitError(error);
+    } else emitError(error);
+    process.exitCode = 1;
+  } finally { await installation?.close(); }
 }
 
 export async function backendInstallationCommand(options: { recovery?: boolean } = {}): Promise<void> {

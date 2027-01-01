@@ -7,7 +7,7 @@ import { openSqliteDatabase } from '@omnitron-dev/titan-database/sqlite';
 import { compareProcessLifetimes, readHostBootIdentity, readProcessLifetime } from '@omnitron-dev/common/process-identity';
 import { OMNITRON_HOME } from '../config/defaults.js';
 import { readRuntimeManifest, verifyRuntimeArtifact } from '../shared/runtime-artifact.js';
-import { runtimeReserveBytes } from '../shared/runtime-space.js';
+import { RuntimeCopyRefused, runtimeReserveBytes } from '../shared/runtime-space.js';
 import type { DaemonStateStore } from './daemon-state-store.service.js';
 import type { BackendArtifact } from './backend-candidate.js';
 import { RuntimeObservationPending } from './runtime-observation.js';
@@ -72,15 +72,17 @@ export interface CertifiedSourceDecision {
 }
 const HASH = /^[a-f0-9]{64}$/;
 
-async function requireInstallationSpace(directory: string, estimate?: (blockSize: bigint) => bigint) {
+async function requireInstallationSpace(directory: string, copy?: { artifact: string; estimate(blockSize: bigint): bigint }) {
   const { bsize, blocks, bavail } = await fs.statfs(directory, { bigint: true });
   if (bsize <= 0n || blocks <= 0n || bavail < 0n || bavail > blocks)
     throw Error('Cannot determine available runtime installation space on ' + directory);
   const reserve = BigInt(runtimeReserveBytes(Number(blocks * bsize)));
-  const required = reserve + (estimate?.(bsize) ?? 0n);
-  if (bavail * bsize < required)
-    throw Error(`Insufficient runtime installation space on ${directory} before ${estimate ? 'copy' : 'publication'}: ` +
-      `${bavail * bsize} bytes available, ${required} required including ${reserve} reserved`);
+  const required = reserve + (copy?.estimate(bsize) ?? 0n);
+  if (bavail * bsize < required) {
+    const message = `Insufficient runtime installation space on ${directory} before ${copy ? 'copy' : 'publication'}: ` +
+      `${bavail * bsize} bytes available, ${required} required including ${reserve} reserved`;
+    throw copy ? new RuntimeCopyRefused(copy.artifact, message) : Error(message);
+  }
 }
 
 async function executableDigest(file: string): Promise<string> {
@@ -595,7 +597,9 @@ export class RuntimeInstallation {
       await fs.lstat(destination);
       return await this.artifact(candidate.runtimeHash);
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-    await requireInstallationSpace(this.releases, blockSize => backendCopyBytes(candidate, blockSize));
+    await requireInstallationSpace(this.releases, {
+      artifact: candidate.runtimeHash, estimate: blockSize => backendCopyBytes(candidate, blockSize),
+    });
     const staging = path.join(this.releases, `.install-${this.lease.token}`);
     try {
       const current = process.platform === 'darwin' && this.selection()?.current;

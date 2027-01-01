@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { runtimeReserveBytes } from '../shared/runtime-space.js';
+import { RuntimeCopyRefused, runtimeReserveBytes } from '../shared/runtime-space.js';
 import type { loadReceiver } from './fleet-receiver-inputs.js';
 
 type Inventory = Awaited<ReturnType<typeof loadReceiver>>['descriptor'];
@@ -15,6 +15,7 @@ interface IO {
   run(args: string[]): Promise<{ stdout: string; stderr: string; code: number }>;
   begin(): void;
   authorizeExtension?(): void;
+  refusedBeforeCopy?(): void;
   upload(file: 'archive' | 'binary', path: string): Promise<void>;
 }
 const home = '/root/.omnitron-maintenance';
@@ -23,6 +24,7 @@ const hash = /^[a-f0-9]{64}$/;
 const inbox = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
 interface PreviousReceiver { inboxId: string; descriptor: Inventory }
+export class VacantReceiverSlot extends Error {}
 
 function checkInventory(id: string, d: Inventory) {
   if (!inbox.test(id) || ![d.entry.artifact, d.entry.archive, d.manifestSha256, d.verifier.sha256, d.tree.sha256]
@@ -45,8 +47,16 @@ export async function bootstrapReceiver(operation: Operation, id: string, d: Inv
   const stage = '/root/.omnitron-receiver-' + id;
   const helper = stage + '/verify-tree', source = stage + '/source', archive = stage + '/runtime.tgz';
   const installed = releases + '/' + entry.artifact;
+  const command = (dir: string, ...args: string[]) => ['OMNITRON_HOME=' + home, dir + '/node',
+    dir + '/packages/0/dist/cli/omnitron.js', '--json', ...args];
   const run = async (...argv: string[]) => {
     const result = await io.run(['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'LC_ALL=C', ...argv]);
+    // Only the pinned install command can attest a refusal before staging.
+    // stderr, transport errors and older unstructured replies remain unknown.
+    if (operation === 'install' && previous && result.code === 1 && result.stderr === '' &&
+        isDeepStrictEqual(argv, command(source, 'backend', 'install', source)) &&
+        result.stdout === JSON.stringify(RuntimeCopyRefused.reply(entry.artifact)) + '\n')
+      io.refusedBeforeCopy?.();
     if (result.code !== 0 || result.stderr !== '' || Buffer.byteLength(result.stdout) > 65536)
       throw Error('Unconfirmed administrative operation');
     return result.stdout;
@@ -78,8 +88,7 @@ export async function bootstrapReceiver(operation: Operation, id: string, d: Inv
     await digest(dir + '/RUNTIME.json', inventory.manifestSha256);
   };
   const cli = async (dir: string, ...args: string[]) => {
-    const reply = JSON.parse(await run('OMNITRON_HOME=' + home, dir + '/node',
-      dir + '/packages/0/dist/cli/omnitron.js', '--json', ...args));
+    const reply = JSON.parse(await run(...command(dir, ...args)));
     if (reply?.ok !== true || !reply.data) throw Error('Missing runtime confirmation');
     return reply.data;
   };
@@ -107,9 +116,18 @@ export async function bootstrapReceiver(operation: Operation, id: string, d: Inv
     await protocol(prior, previous.descriptor.entry);
     await passive(prior);
   };
-  const vacant = () => {
+  const slot = async () => {
     io.step?.('release slot');
-    return silent('/usr/bin/find', releases, '-maxdepth', '1', '-name', entry.artifact, '-print');
+    // Depth-first traversal emits the parent last. Missing or truncated
+    // stdout must never be mistaken for an observation of an empty slot.
+    const found = await run('/usr/bin/find', releases, '-maxdepth', '1', '-depth',
+      '(', '-name', entry.artifact, '-o', '-path', releases, ')', '-print');
+    const end = releases + '\n';
+    if (!found.endsWith(end)) throw Error('Incomplete release slot observation');
+    return found.slice(0, -end.length);
+  };
+  const vacant = async () => {
+    if (await slot() !== '') throw Error('Receiver slot not empty');
   };
   // The archive and unpacked source remain on disk while the installer
   // copies the tree. Check the installer's reserve before any upload, and
@@ -194,6 +212,19 @@ export async function bootstrapReceiver(operation: Operation, id: string, d: Inv
   // chmod, select, or invoke the original installer during reconciliation.
   io.step?.('installed directories');
   await privateDirectories(stage, home);
+  if (operation === 'inspect' && previous) {
+    const found = await slot();
+    if (found === '') {
+      // Absence today says nothing about the original command's result.
+      // Revalidate the retained source and predecessor without installing.
+      io.step?.('source tree');
+      await verify(source);
+      await checkPrevious();
+      await vacant();
+      throw new VacantReceiverSlot('The reviewed receiver slot is currently empty');
+    }
+    if (found !== installed + '\n') throw Error('Unexpected receiver slot');
+  }
   await verify(installed);
   io.step?.('installed runtime');
   await protocol(installed);

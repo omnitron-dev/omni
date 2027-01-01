@@ -7,6 +7,18 @@ export function runtimeReserveBytes(totalBytes: number): number {
   return Math.min(8192, Math.max(1024, share)) * MiB;
 }
 
+/** The only negative backend installation result that precedes creation of a copy.
+ * This does not assert that a prior transfer or an unrelated installer had no effect. */
+export class RuntimeCopyRefused extends Error {
+  readonly artifact: string;
+  constructor(artifact: string, message: string) { super(message); this.artifact = artifact; }
+
+  static reply(artifact: string) {
+    return { ok: false, error: 'Runtime reserve would be exceeded before copy',
+      data: { schema: 1, kind: 'runtime-copy-refused', artifact } };
+  }
+}
+
 /** Single-drive MinIO reserves twice the known PUT or part size, or 1 GiB
  * when the size is unknown. More than the 1% floor must remain afterwards.
  * These bounds alone never establish that the bucket accepts a write. */

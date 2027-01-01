@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
 import { RuntimeInstallation, selectedBackend, selectedControlClient } from '../../src/daemon/runtime-installation.js';
+import { RuntimeCopyRefused } from '../../src/shared/runtime-space.js';
 import { runtimeArtifactDigest } from '../../src/shared/runtime-artifact.js';
 import { assertBackendArtifactUnchanged } from '../../src/daemon/backend-candidate.js';
 import * as candidates from '../../src/daemon/backend-candidate.js';
@@ -75,13 +76,36 @@ it('requires room on the destination for a full new copy plus its reserve, even 
   const entries = BigInt(1 + (await fs.readdir(first.source, { recursive: true })).length);
   const space = vi.spyOn(fs, 'statfs').mockResolvedValue(volume(reserveBlocks + entries - 1n));
   const copy = vi.spyOn(fs, 'cp');
-  await expect(store.exclusive(() => store.install(first.source))).rejects.toThrow('before copy');
+  const rejected = store.exclusive(() => store.install(first.source));
+  await expect(rejected).rejects.toThrow('before copy');
+  await expect(rejected).rejects.toBeInstanceOf(RuntimeCopyRefused);
+  await expect(rejected).rejects.toMatchObject({ artifact: first.hash });
   expect(space.mock.calls).toEqual([[store.releases, { bigint: true }]]);
   expect(copy).not.toHaveBeenCalled();
   expect(await fs.readdir(store.releases)).toEqual([]);
   space.mockResolvedValueOnce(volume(reserveBlocks + entries)).mockResolvedValueOnce(volume(reserveBlocks));
   await store.exclusive(() => store.install(first.source));
   expect(await fs.readdir(store.releases)).toEqual([first.hash]);
+});
+
+it('reports a typed pre-copy refusal for the pinned artifact in JSON mode', async () => {
+  const { store, make } = await fixture();
+  const first = await make('first');
+  const { backendInstallCommand } = await import('../../src/commands/backend.js');
+  vi.spyOn(await import('../../src/shared/env-config.js'), 'isJsonOutput').mockReturnValue(true);
+  vi.spyOn(RuntimeInstallation, 'open').mockResolvedValue(store);
+  vi.spyOn(store, 'close').mockResolvedValue(undefined);
+  vi.spyOn(fs, 'statfs').mockResolvedValue(volume(reserveBlocks));
+  const previousExit = process.exitCode;
+  const out = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+  try {
+    await backendInstallCommand(first.source);
+    expect(process.exitCode).toBe(1);
+    expect(out).toHaveBeenCalledExactlyOnceWith(JSON.stringify({ ok: false,
+      error: 'Runtime reserve would be exceeded before copy',
+      data: { schema: 1, kind: 'runtime-copy-refused', artifact: first.hash } }) + '\n');
+  } finally { process.exitCode = previousExit; out.mockRestore(); }
+  expect(await fs.readdir(store.releases)).toEqual([]);
 });
 
 it('removes only staging and preserves the active runtime when space drops before publication', async () => {
@@ -92,7 +116,9 @@ it('removes only staging and preserves the active runtime when space drops befor
   const space = vi.spyOn(fs, 'statfs').mockResolvedValueOnce(volume(reserveBlocks * 2n))
     .mockResolvedValueOnce(volume(reserveBlocks - 1n));
   const copy = vi.spyOn(fs, 'cp');
-  await expect(store.exclusive(() => store.install(next.source))).rejects.toThrow('before publication');
+  const rejected = store.exclusive(() => store.install(next.source));
+  await expect(rejected).rejects.toThrow('before publication');
+  await expect(rejected).rejects.not.toBeInstanceOf(RuntimeCopyRefused);
   expect(copy).toHaveBeenCalledOnce();
   expect(space).toHaveBeenCalledTimes(2);
   expect(store.selection()).toEqual(selection);

@@ -5,6 +5,7 @@ import { redactDiagnosticText } from '@omnitron-dev/titan/diagnostics';
 import { commandFailure } from '../execution/command-failure.js';
 import { shellEscape } from '../shared/shell-escape.js';
 import { resolveKernelBuild } from './kernel-catalog.js';
+import { retainedKernelArchive } from './retained-kernel-archive.js';
 import { loadRuntimeExtractor } from '../release/runtime-extractor.js';
 import { publishRuntimeTree, syncRuntimeEntries } from '../daemon/runtime-publication.js';
 import { assertRolloutOwnerAvailable, managedApplicationCommand, pinnedRolloutEndpoint, type RolloutOwnerPolicy } from './managed-rollout.js';
@@ -72,12 +73,12 @@ export async function stageCatalogRuntime(
     managed.backendPid, managed.backendArtifact, revision,
     entry.commit, entry.artifact, entry.archive,
   ])).digest('hex');
-  const invoke = async (phase: 'observe' | 'prepare' | 'install', revision?: number) => {
+  const invoke = async (phase: 'observe' | 'prepare' | 'install', revision?: number, input = archivePath) => {
     const artifact = managed.backendArtifact;
     const args = ['--input-type=module', '-e', receiver, phase, registry, artifact, JSON.stringify(entry)];
     if (revision !== undefined) args.push(String(revision));
     const owner = managedApplicationCommand(account, { artifact, args });
-    const command = phase === 'install' ? owner + ' < ' + shellEscape(archivePath) : owner;
+    const command = phase === 'install' ? owner + ' < ' + shellEscape(input) : owner;
     const answer = JSON.parse(await read(command, phase, revision === undefined ? undefined : scope(revision))) as
       { artifact: string; installed: boolean; revision: number };
     if (answer.artifact !== entry.artifact || typeof answer.installed !== 'boolean' ||
@@ -92,6 +93,13 @@ export async function stageCatalogRuntime(
   }
   const prepared = await invoke('prepare');
   if (!prepared.installed) {
+    const retained = await retainedKernelArchive(target, entry, command => deployer.readFromNode(target, command, 300_000));
+    if (retained) {
+      if (!(await invoke('install', prepared.revision, retained)).installed)
+        throw Error('Receiver did not confirm sealed runtime installation');
+      // The other inbox owns this file, including after a lost reply.
+      return entry.artifact;
+    }
     const inspect = remoteNode(`import fs from 'node:fs';const file=${JSON.stringify(archivePath)};
       const stat=fs.lstatSync(file,{throwIfNoEntry:false});
       if(stat&&(!stat.isFile()||stat.uid!==process.getuid()||stat.nlink!==1||(stat.mode&0o077)||stat.size!==${entry.bytes}))

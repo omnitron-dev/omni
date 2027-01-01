@@ -5,6 +5,8 @@ import { hostVolume, observationLifetime } from '../infrastructure/storage-obser
 import { storageMargin } from '../shared/runtime-space.js';
 
 const minute = 60_000;
+const scrapeInterval = 5_000;
+const scrapeGauges = new Set(['omnitron_app_cpu_percent', 'omnitron_app_memory_bytes', 'omnitron_app_uptime_seconds', 'omnitron_app_restarts']);
 const processGauges = new Set(['cpu_percent', 'heap_used_bytes', 'heap_total_bytes', 'rss_bytes', 'external_bytes', 'uptime_seconds']);
 const appGauges = new Set(['cpu_percent', 'memory_bytes', 'latency_p50_ms', 'latency_p95_ms', 'latency_p99_ms']);
 const stateGauges = new Set(['app_status', 'app_restarts', 'app_instances', 'requests_total', 'errors_5xx_total', 'errors_4xx_total']);
@@ -24,20 +26,26 @@ export class ControllerMetricsStorage<DB extends MetricsDatabase> extends Postgr
     private readonly measure: typeof hostVolume = hostVolume,
   ) { super(db); }
 
-  /** Only the daemon poll and the child process sampler have these shapes.
+  /** Match only the daemon poll, child sampler and Prometheus bridge shapes.
    * Preserve transitions, traffic deltas, explicit identities and RPC events. */
   archiveObservation(sample: MetricSample, hasRoom: boolean): boolean {
     const { name, labels, timestamp } = sample;
     const app = labels['app'];
     const width = Object.keys(labels).length;
     const process = width === 2 && labels['source'] === 'daemon' && processGauges.has(name);
-    const state = width === 1 && stateGauges.has(name);
-    if (!app || (!process && !state && !(width === 1 && appGauges.has(name)))) return true;
-    const key = JSON.stringify([app, name, labels['source']]);
+    const status = width === 2 && name === 'omnitron_app_status' && !!labels['status'];
+    const scrape = status || (width === 1 && scrapeGauges.has(name));
+    const state = status || (width === 1 && (stateGauges.has(name) || name === 'omnitron_app_restarts'));
+    if (!app || (!scrape && !process && !state && !(width === 1 && appGauges.has(name)))) return true;
+    const key = JSON.stringify([app, name, labels['source'], labels['status']]);
     const prior = this.latest.get(key);
-    if (prior && timestamp <= prior.sample.timestamp) return true;
-    const include = !this.limited || !prior || prior.missed || timestamp - prior.archived >= minute ||
-      (state && sample.value !== prior.sample.value) || (name === 'uptime_seconds' && sample.value < prior.sample.value);
+    if (prior && timestamp < prior.sample.timestamp) return !scrape;
+    if (prior && timestamp === prior.sample.timestamp && !scrape) return true;
+    // Concurrent readers can scrape the same inventory in the same millisecond.
+    const period = this.limited ? minute : scrape ? scrapeInterval : 0;
+    const uptime = name === 'uptime_seconds' || name === 'omnitron_app_uptime_seconds';
+    const include = !prior || prior.missed || timestamp - prior.archived >= period ||
+      (state && sample.value !== prior.sample.value) || (uptime && sample.value < prior.sample.value);
     this.latest.delete(key);
     this.latest.set(key, {
       sample, archived: include && hasRoom ? timestamp : prior?.archived ?? 0, missed: include && !hasRoom,
@@ -48,6 +56,11 @@ export class ControllerMetricsStorage<DB extends MetricsDatabase> extends Postgr
 
   protected override *liveObservations() {
     for (const { sample } of this.latest.values()) yield sample;
+  }
+
+  protected override acceptsSnapshotMetric(name: string): boolean {
+    // Polling Prometheus does not establish a fresh process heartbeat.
+    return name !== 'omnitron_app_status' && !scrapeGauges.has(name);
   }
 
   override async evictApp(app: string): Promise<void> {

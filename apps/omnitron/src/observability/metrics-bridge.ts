@@ -29,7 +29,7 @@
  *    drop them between scrapes.
  */
 
-import type { IMetricsService } from '@omnitron-dev/titan-metrics';
+import type { IMetricsService, MetricSample } from '@omnitron-dev/titan-metrics';
 import type { ResetInfo } from '@omnitron-dev/titan/utils';
 import type { JanitorSweepMetrics } from '../orchestrator/process-janitor.js';
 import type { OrchestratorControl as OrchestratorService } from '../orchestrator/execution-contract.js';
@@ -84,21 +84,32 @@ export class MetricsBridge {
   refreshAppGauges(): void {
     if (!this.orchestrator) return;
     const apps = this.orchestrator.list();
+    if (!apps.length) return;
+    // These gauges are defined on registration. Publish the whole inventory
+    // as one observation so archive sampling never delays Prometheus updates.
+    const timestamp = Date.now();
+    const samples: MetricSample[] = [];
     for (const app of apps) {
+      const labels = { app: app.name };
       // One gauge series per (app, status) pair — value 1 if the app
       // is currently in that status, else 0. Lets Grafana plot
       // `omnitron_app_status{status="online"}` as a stacked bar.
       for (const status of APP_STATUSES) {
-        this.gauge('omnitron_app_status', { app: app.name, status }, app.status === status ? 1 : 0);
+        samples.push({ name: 'omnitron_app_status', labels: { ...labels, status }, timestamp, value: app.status === status ? 1 : 0 });
       }
-      this.gauge('omnitron_app_restarts', { app: app.name }, app.restarts ?? 0);
-      this.gauge('omnitron_app_uptime_seconds', { app: app.name }, app.uptime ?? 0);
+      samples.push({ name: 'omnitron_app_restarts', labels, timestamp, value: app.restarts ?? 0 });
+      samples.push({ name: 'omnitron_app_uptime_seconds', labels, timestamp, value: app.uptime ?? 0 });
       if (typeof app.cpu === 'number') {
-        this.gauge('omnitron_app_cpu_percent', { app: app.name }, app.cpu);
+        samples.push({ name: 'omnitron_app_cpu_percent', labels, timestamp, value: app.cpu });
       }
       if (typeof app.memory === 'number') {
-        this.gauge('omnitron_app_memory_bytes', { app: app.name }, app.memory);
+        samples.push({ name: 'omnitron_app_memory_bytes', labels, timestamp, value: app.memory });
       }
+    }
+    try {
+      this.metrics.recordBatch(samples);
+    } catch (err) {
+      this.logger?.warn?.({ err }, 'metrics-bridge: app gauge batch failed');
     }
   }
 
@@ -305,8 +316,8 @@ export class MetricsBridge {
     });
   }
 
-  // Thin record helpers — wrap the unified `recordTyped` entry
-  // point so every metric the bridge emits appears in BOTH the
+  // Event recorders use the unified `recordTyped` entry
+  // point so every event appears in BOTH the
   // Prometheus exposition (`/metrics`) AND the storage-backed
   // `querySeries()` API (T#74). Errors are swallowed so a metrics-
   // pipeline hiccup never crashes the broader daemon.

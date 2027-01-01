@@ -392,6 +392,9 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
   /** A sampling storage may keep a more recent live value between archive ticks. */
   protected liveObservations?(): Iterable<MetricSample>;
 
+  /** A collector may also store exporter series that do not prove application liveness. */
+  protected acceptsSnapshotMetric(_name: string): boolean { return true; }
+
   async getLatest(apps?: string[], opts?: IMetricsLatestOptions): Promise<MetricsSnapshot> {
     const now = Date.now();
     const from = Math.max(0, now - (opts?.staleAfterMs ?? 300_000));
@@ -400,6 +403,7 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
     const appMap = new Map<string, Map<string, MetricSample>>();
     if (this.liveObservations) {
       for (const sample of this.liveObservations()) {
+        if (!this.acceptsSnapshotMetric(sample.name)) continue;
         const name = sample.labels['app'];
         if (!name || sample.timestamp < from || sample.timestamp > now || (apps && !apps.includes(name))) continue;
         const app = appMap.get(name) ?? new Map<string, MetricSample>();
@@ -409,6 +413,7 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
     }
     const series = await this.query({ ...(apps && { apps }), from, to: now, limit: 1 });
     for (const group of series) {
+      if (!this.acceptsSnapshotMetric(group.name)) continue;
       const point = group.points.at(-1)!;
       const app = appMap.get(group.app) ?? new Map<string, MetricSample>();
       retainSnapshotSample(app, { ...point, name: group.name, labels: { ...group.labels, app: group.app } });

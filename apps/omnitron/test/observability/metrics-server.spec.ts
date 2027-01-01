@@ -6,34 +6,9 @@
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import http from 'node:http';
-import { MetricsRegistry } from '@omnitron-dev/titan-metrics';
-import type { IMetricsService } from '@omnitron-dev/titan-metrics';
+import { MemoryMetricsStorage, MetricsService } from '@omnitron-dev/titan-metrics';
 import { MetricsServer } from '../../src/observability/metrics-server.js';
 import { MetricsBridge } from '../../src/observability/metrics-bridge.js';
-
-function makeMetricsService(registry: MetricsRegistry): IMetricsService {
-  return {
-    recordDurable: async () => { throw new Error('Unexpected durable write in registry fixture'); },
-    getStorageStatus: () => { throw new Error('Unexpected storage query in registry fixture'); },
-    record: () => {},
-    recordBatch: () => {},
-    // T#74: bridge writes via recordTyped — delegate to the registry like the real service.
-    recordTyped: (type, name, labels, value) => {
-      if (type === 'counter') registry.counter(name, labels, value);
-      else if (type === 'histogram') registry.histogram(name, labels, value);
-      else registry.gauge(name, labels, value);
-    },
-    evictApp: async () => {},
-    getSnapshot: async () => ({ apps: [] }) as never,
-    querySeries: async () => [],
-    getPrometheusText: async () => registry.toPrometheusText(),
-    start: () => {},
-    stop: async () => {},
-    flush: async () => {},
-    cleanup: async () => {},
-    getRegistry: () => registry,
-  };
-}
 
 const noopLogger = {
   trace: () => {},
@@ -63,12 +38,12 @@ async function fetchText(url: string): Promise<{ status: number; body: string }>
 describe('MetricsServer', () => {
   let server: MetricsServer;
   let port: number;
-  let registry: MetricsRegistry;
+  const app = { name: 'main', status: 'online', cpu: 11, memory: 1024, uptime: 60, restarts: 0 };
 
   beforeAll(async () => {
-    registry = new MetricsRegistry();
-    const metrics = makeMetricsService(registry);
+    const metrics = new MetricsService({ appName: 'control', collection: { enabled: false } }, new MemoryMetricsStorage(64));
     const bridge = new MetricsBridge(metrics);
+    bridge.attachOrchestrator({ list: () => [app] } as unknown as Parameters<MetricsBridge['attachOrchestrator']>[0]);
     bridge.recordJanitorSweep({
       swept: true,
       scannedAt: new Date(),
@@ -100,6 +75,11 @@ describe('MetricsServer', () => {
     expect(r.status).toBe(200);
     expect(r.body).toContain('omnitron_workers_alive 7');
     expect(r.body).toContain('# HELP omnitron_workers_alive');
+    expect(r.body).toContain('omnitron_app_cpu_percent{app="main"} 11');
+    app.cpu = 42;
+    const next = await fetchText(`http://127.0.0.1:${port}/metrics`);
+    expect(next.status).toBe(200);
+    expect(next.body).toContain('omnitron_app_cpu_percent{app="main"} 42');
   });
 
   it('GET /healthz returns ok', async () => {

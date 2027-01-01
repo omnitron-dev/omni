@@ -111,7 +111,11 @@ each volume reaches three times its reserve, and reduces frequency again
 below twice the reserve. Current values still update between archive ticks.
 `sampledOut` counts these intentional omissions separately. State changes,
 traffic deltas, caller IDs and durable writes bypass sampling. A failed
-automatic flush waits for the scheduled retry.
+automatic flush waits for the scheduled retry. Each Prometheus request
+refreshes the live application gauges. Repeated requests archive each
+series at most once every five seconds with ample space or once a minute
+under pressure. Status transitions, restart counts that change and
+uptime resets are recorded immediately.
 
 The trusted local scheduler can use `runStorageBatch` from
 `@omnitron-dev/omnitron/storage-batch` with its authorized `OmnitronInfra`

@@ -1,9 +1,8 @@
 /**
  * MetricsBridge unit tests.
  *
- * The bridge is a thin DAO over `IMetricsService.getRegistry()`. We use
- * the real `MetricsRegistry` (in-memory, no I/O) and a stub IMetricsService
- * that delegates to it. That way we exercise:
+ * The real metrics service with in-memory storage exercises both
+ * Prometheus output and the archive path:
  *   - definition pre-registration produces the expected HELP lines
  *   - event-driven recorders bump the right counters/histograms
  *   - refreshAppGauges() polls the orchestrator and updates per-app
@@ -11,36 +10,10 @@
  */
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { MetricsRegistry } from '@omnitron-dev/titan-metrics';
-import type { IMetricsService } from '@omnitron-dev/titan-metrics';
+import { MemoryMetricsStorage, MetricsService, type MetricsRegistry } from '@omnitron-dev/titan-metrics';
 import { MetricsBridge } from '../../src/observability/metrics-bridge.js';
 import type { ProcessInfoDto } from '../../src/config/types.js';
 import type { OrchestratorService } from '../../src/orchestrator/orchestrator.service.js';
-
-function makeMetricsService(registry: MetricsRegistry): IMetricsService {
-  return {
-    recordDurable: async () => { throw new Error('Unexpected durable write in registry fixture'); },
-    getStorageStatus: () => { throw new Error('Unexpected storage query in registry fixture'); },
-    record: () => {},
-    recordBatch: () => {},
-    // T#74: the bridge writes via recordTyped — delegate to the registry
-    // exactly as the real MetricsService does so samples reach toPrometheusText.
-    recordTyped: (type, name, labels, value) => {
-      if (type === 'counter') registry.counter(name, labels, value);
-      else if (type === 'histogram') registry.histogram(name, labels, value);
-      else registry.gauge(name, labels, value);
-    },
-    evictApp: async () => {},
-    getSnapshot: async () => ({ apps: [] }) as never,
-    querySeries: async () => [],
-    getPrometheusText: async () => registry.toPrometheusText(),
-    start: () => {},
-    stop: async () => {},
-    flush: async () => {},
-    cleanup: async () => {},
-    getRegistry: () => registry,
-  };
-}
 
 function fakeOrchestrator(apps: ProcessInfoDto[]): OrchestratorService {
   return {
@@ -50,12 +23,12 @@ function fakeOrchestrator(apps: ProcessInfoDto[]): OrchestratorService {
 
 describe('MetricsBridge', () => {
   let registry: MetricsRegistry;
-  let metrics: IMetricsService;
+  let metrics: MetricsService;
   let bridge: MetricsBridge;
 
   beforeEach(() => {
-    registry = new MetricsRegistry();
-    metrics = makeMetricsService(registry);
+    metrics = new MetricsService({ appName: 'control', collection: { enabled: false } }, new MemoryMetricsStorage(64));
+    registry = metrics.getRegistry();
     bridge = new MetricsBridge(metrics);
   });
 
@@ -68,7 +41,9 @@ describe('MetricsBridge', () => {
     expect(text).toContain('# HELP lifecycle_shutdown_phase_duration_seconds');
   });
 
-  it('refreshAppGauges sets app status gauge to 1 only for the current status', () => {
+  it('publishes one timestamped inventory to Prometheus and history, keeping each status distinct', async () => {
+    const batch = vi.spyOn(metrics, 'recordBatch');
+    const typed = vi.spyOn(metrics, 'recordTyped');
     const orchestrator = fakeOrchestrator([
       makeApp('payments', 'online', 5),
       makeApp('main', 'errored', 2),
@@ -76,6 +51,12 @@ describe('MetricsBridge', () => {
     bridge.attachOrchestrator(orchestrator);
     bridge.refreshAppGauges();
 
+    expect(batch).toHaveBeenCalledTimes(1);
+    expect(typed).not.toHaveBeenCalled();
+    const samples = batch.mock.calls[0]![0];
+    expect(samples).toHaveLength(20);
+    expect(new Set(samples.map(sample => sample.timestamp)).size).toBe(1);
+    expect(samples.every(sample => sample.id === undefined)).toBe(true);
     const text = registry.toPrometheusText();
     expect(text).toMatch(/omnitron_app_status{app="payments",status="online"} 1/);
     expect(text).toMatch(/omnitron_app_status{app="payments",status="errored"} 0/);
@@ -83,6 +64,26 @@ describe('MetricsBridge', () => {
     expect(text).toMatch(/omnitron_app_status{app="main",status="online"} 0/);
     expect(text).toMatch(/omnitron_app_restarts{app="payments"} 5/);
     expect(text).toMatch(/omnitron_app_restarts{app="main"} 2/);
+    await metrics.flush();
+    const series = await metrics.querySeries({ apps: ['payments'], names: ['omnitron_app_status'] });
+    expect(series).toHaveLength(6);
+    expect(series.find(s => s.labels['status'] === 'online')?.points)
+      .toEqual([{ timestamp: samples[0]!.timestamp, value: 1 }]);
+  });
+
+  it('reports a failed scrape batch once without retrying or losing the next scrape', () => {
+    const warn = vi.fn();
+    const reporter = new MetricsBridge(metrics, { warn });
+    const batch = vi.spyOn(metrics, 'recordBatch').mockImplementationOnce(() => { throw new Error('unavailable'); });
+    reporter.attachOrchestrator(fakeOrchestrator([]));
+    reporter.refreshAppGauges();
+    expect(batch).not.toHaveBeenCalled();
+    reporter.attachOrchestrator(fakeOrchestrator([makeApp('main', 'online', 0)]));
+    expect(() => reporter.refreshAppGauges()).not.toThrow();
+    expect(batch).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledTimes(1);
+    reporter.refreshAppGauges();
+    expect(registry.toPrometheusText()).toContain('omnitron_app_status{app="main",status="online"} 1');
   });
 
   it('recordJanitorSweep gauges current orphan/owned counts and bumps the total', () => {
@@ -156,13 +157,8 @@ describe('MetricsBridge', () => {
 
   it('swallows registry errors via the optional logger', () => {
     const warn = vi.fn();
-    const stub = { warn };
-    const broken = makeMetricsService(registry);
-    const origGauge = registry.gauge.bind(registry);
-    registry.gauge = ((..._args: unknown[]) => {
-      throw new Error('boom');
-    }) as typeof registry.gauge;
-    const b = new MetricsBridge(broken, stub);
+    vi.spyOn(registry, 'gauge').mockImplementation(() => { throw new Error('boom'); });
+    const b = new MetricsBridge(metrics, { warn });
 
     expect(() => b.recordJanitorSweep({
       swept: true,
@@ -174,8 +170,6 @@ describe('MetricsBridge', () => {
       killErrors: 0,
     })).not.toThrow();
     expect(warn).toHaveBeenCalled();
-
-    registry.gauge = origGauge;
   });
 });
 

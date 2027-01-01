@@ -3,6 +3,7 @@ import { DummyDriver, Kysely, PostgresAdapter, PostgresIntrospector, PostgresQue
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { StorageRootPolicy } from '../../src/config/storage-roots.js';
 import { ControllerMetricsStorage } from '../../src/monitoring/controller-metrics-storage.js';
+import { MetricsBridge } from '../../src/observability/metrics-bridge.js';
 
 const GiB = 1024 ** 3;
 const initial = 1_800_000_000_000;
@@ -62,6 +63,41 @@ function fixture(limits: { maxBufferSize?: number; maxBufferBytes?: number } = {
 afterEach(() => vi.restoreAllMocks());
 
 describe('controller metrics storage under disk pressure', () => {
+  it('bounds concurrent scrapes while publishing live gauges and archiving status transitions and restarts', async () => {
+    const { service, storage, space, clock, receipt, inserted } = fixture();
+    const exporter = { name: 'omnitron_app_status', app: 'worker', labels: { status: 'online' }, points: [{ timestamp: initial, value: 1 }] };
+    const query = vi.spyOn(storage, 'query').mockResolvedValue([exporter]);
+    const app = { name: 'worker', status: 'online', uptime: 17, restarts: 1, cpu: 10, memory: 100 };
+    const bridge = new MetricsBridge(service);
+    bridge.attachOrchestrator({ list: () => [app] } as unknown as Parameters<MetricsBridge['attachOrchestrator']>[0]);
+    bridge.refreshAppGauges();
+    bridge.refreshAppGauges();
+    clock.mockReturnValue(initial + 5_000);
+    Object.assign(app, { status: 'errored', uptime: 2, restarts: 2, cpu: 42 });
+    bridge.refreshAppGauges();
+    await service.flush();
+    expect(inserted.slice(0, 10).filter(row => row['name'] === 'omnitron_app_status')).toHaveLength(6);
+    expect(inserted.slice(10).map(row => [row['name'], row['value']])).toEqual([
+      ['omnitron_app_status', 0], ['omnitron_app_status', 1], ['omnitron_app_restarts', 2], ['omnitron_app_uptime_seconds', 2],
+    ]);
+    expect(service.getRegistry().toPrometheusText()).toContain('omnitron_app_cpu_percent{app="worker"} 42');
+    expect(service.getStorageStatus()).toMatchObject({ writtenSamples: 14, sampledOut: 16, droppedSamples: 0 });
+    expect((await service.getSnapshot()).apps).toEqual({});
+    query.mockResolvedValue([exporter, { ...exporter, name: 'cpu_percent', labels: {}, points: [{ timestamp: initial, value: 12 }] }]);
+    expect((await service.getSnapshot()).apps).toMatchObject({ worker: { cpu: 12 } });
+    expect(await service.querySeries({ apps: ['worker'] })).toHaveLength(2);
+
+    await service.evictApp('worker');
+    space.vm = space.backing = 100 * GiB;
+    await receipt();
+    for (const delta of [0, 0, 1_000, 4_999, 5_000]) {
+      clock.mockReturnValue(initial + 5_000 + delta);
+      bridge.refreshAppGauges();
+    }
+    await service.flush();
+    expect(inserted).toHaveLength(34);
+  });
+
   it.each(['vm', 'backing'] as const)('holds writes and receipts before a transaction when committed debt consumes the %s reserve', async role => {
     const { space, service, transaction, receipt, inserted } = fixture();
     space[role] = 9 * GiB;

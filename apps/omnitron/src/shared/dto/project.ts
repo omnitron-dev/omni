@@ -1138,8 +1138,31 @@ export interface StackMaintenanceRequest {
   userHold?: string | undefined;
 }
 
+interface UserMaintenanceSite {
+  project: string;
+  stack: string;
+  prefix: string;
+  db: number;
+  redis: { id: string; startedAt: string };
+  gateway: { id: string; startedAt: string };
+}
+
+/** Wire shape only. The operator validates the full receipt before use. */
+export interface UserMaintenanceReceipt {
+  review: string;
+  baseline: { bootId: string; site: UserMaintenanceSite };
+  state: 'ready' | 'held' | 'released';
+  maintenance?: {
+    protocol: 1;
+    bootId: string;
+    notBefore: number;
+    expiresAt: number;
+    sites: Array<UserMaintenanceSite & { holdReview: string }>;
+  } | undefined;
+}
+
 export interface IStackMaintenance {
-  userHold?: import('../../services/user-pair-hold-schema.js').UserHoldReply;
+  userHold?: UserMaintenanceReceipt;
   where: string;
   /** SHA-256 of this manual hold on creation only. Recheck actual ownership at dispatch. */
   holdReview?: string;

@@ -87,8 +87,8 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
   async submitStorage(ticket: StorageTicket) { return this.storageOwner(ticket).submit(ticket); }
 
   @Public({ auth: { roles: CONTROL_PLANE_ROLES } })
-  async settleStorage(data: { ticket: StorageTicket; outcome: 'committed' | 'rolled-back' | 'cancel-unsubmitted' }) {
-    this.storageOwner().settle(data.ticket, data.outcome);
+  async settleStorage(data: { ticket: StorageTicket; outcome: 'committed' | 'rolled-back' | 'cancel-unsubmitted'; snapshot?: string }) {
+    this.storageOwner().settle(data.ticket, data.outcome, data.snapshot);
   }
 
   private gatewayFence?: import('./project.service.js').ProjectService['withStoppedGateway'];

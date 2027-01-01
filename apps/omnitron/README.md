@@ -117,6 +117,12 @@ series at most once every five seconds with ample space or once a minute
 under pressure. Status transitions, restart counts that change and
 uptime resets are recorded immediately.
 
+For application requests, [bind a storage job](docs/storage-jobs.md) in the
+trusted scheduler. The application supplies a business ID. The scheduler
+owns the destination policy, durable journal and controller connection.
+After dispatch, the controller requires a fresh observation of the same
+destinations before releasing the reservation.
+
 The trusted local scheduler can use `runStorageBatch` from
 `@omnitron-dev/omnitron/storage-batch` with its authorized `OmnitronInfra`
 client. Keep controller permissions with the scheduler. Use one stable job

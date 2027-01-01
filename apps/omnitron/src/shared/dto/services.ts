@@ -705,7 +705,7 @@ export interface IOmnitronInfraService {
   storageStatus(scope: import('./storage.js').StorageScope): Promise<import('./storage.js').StorageStatus>;
   reserveStorage(input: import('./storage.js').StorageBatch): Promise<import('./storage.js').StorageDecision>;
   submitStorage(ticket: import('./storage.js').StorageTicket): Promise<import('./storage.js').StorageDecision>;
-  settleStorage(data: { ticket: import('./storage.js').StorageTicket; outcome: 'committed' | 'rolled-back' | 'cancel-unsubmitted' }): Promise<void>;
+  settleStorage(data: { ticket: import('./storage.js').StorageTicket; outcome: 'committed' | 'rolled-back' | 'cancel-unsubmitted'; snapshot?: string }): Promise<void>;
   getConnectionInfo(data: { service: string; project?: string; stack?: string }): Promise<Record<string, unknown> | null>;
   startContainer(data: ManagedContainerTarget): Promise<{ success: boolean }>;
   stopContainer(data: ManagedContainerTarget & { timeout?: number }): Promise<{ success: boolean }>;

@@ -31,6 +31,8 @@ export interface StorageHostVolume {
 export interface StorageBatch {
   /** Owner incarnation and local storage policy pinned when the scheduler verified the job's destinations. */
   expectedOwner: string;
+  /** Require a new observation of the same destinations before releasing submitted work. */
+  observedSettlement?: true;
   project: string;
   stack: string;
   job: string;
@@ -49,6 +51,7 @@ export interface StorageTicket extends StorageScope {
   token: string;
 }
 export interface StorageReservation extends StorageTicket {
+  observedSettlement?: true;
   owner: string;
   expiresAt: string;
   revision: number;

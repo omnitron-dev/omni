@@ -65,6 +65,59 @@ function fixture(configure?: (snapshot: StorageSnapshot) => void) {
 
 afterEach(() => { vi.useRealTimers(); });
 describe('shared storage admission', () => {
+  it('keeps a submitted debt until a separate current observation confirms the same owner and destinations', async () => {
+    let missing = false;
+    const { db, service, params, collect } = fixture(s => { if (missing) s.gaps.push('inventory'); });
+    const input = { ...page((await service.observe()).id), observedSettlement: true as const };
+    const result = await service.reserve(input);
+    if (result.state !== 'reserved') throw Error('Reservation missing');
+    const ticket = result.reservation;
+    expect(ticket.observedSettlement).toBe(true);
+    const { observedSettlement: _, ...stripped } = ticket;
+    expect(await service.submit(stripped)).toMatchObject({ reason: 'changed' });
+    expect(await service.submit(ticket)).toEqual({ state: 'admitted', reservation: ticket });
+    const submit = await collect.mock.results.at(-1)!.value;
+    const confirm = (id?: string) => service.settle(ticket, 'committed', id);
+    expect(() => confirm()).toThrow(/settlement/);
+    expect(() => confirm(submit.id)).toThrow(/settlement/);
+    const old = await service.observe();
+    const started = params.startedAt;
+    params.startedAt = new Date().toISOString();
+    const switched = await service.observe();
+    expect(() => confirm(old.id)).toThrow(/settlement/);
+    expect(() => confirm(switched.id)).toThrow(/settlement/);
+    params.startedAt = started;
+    missing = true;
+    const incomplete = await service.observe();
+    incomplete.gaps.length = 0;
+    expect(() => confirm(incomplete.id)).toThrow(/settlement/);
+    missing = false;
+    const sample = await service.observe();
+    params.owner = 'two';
+    expect(() => confirm(sample.id)).toThrow(/settlement/);
+    params.owner = 'one';
+    vi.advanceTimersByTime(60_000);
+    expect(() => confirm(sample.id)).toThrow(/settlement/);
+    expect(reservedHostBytes(db, Date.now())).toBe(4 * GiB);
+    expect(service.status(scope)).toMatchObject({ revision: 0, submitted: true, outstanding: ticket });
+    params.room = 0;
+    const receipt = await service.observe();
+    expect(() => service.settle(stripped, 'rolled-back', receipt.id)).toThrow(/ticket/);
+    confirm(receipt.id);
+    confirm(receipt.id);
+    expect(service.status(scope)).toEqual({ revision: 1, submitted: false, lastCommitted: ticket.batch });
+  });
+
+  it('rejects invalid observation modes and allows cancelling an unused guarded reservation', async () => {
+    const { service } = fixture();
+    const input = page((await service.observe()).id);
+    await expect(service.reserve({ ...input, observedSettlement: false } as unknown as StorageBatch)).rejects.toThrow(/identity/);
+    const result = await service.reserve({ ...input, observedSettlement: true });
+    if (result.state !== 'reserved') throw Error('Reservation missing');
+    service.settle(result.reservation, 'cancel-unsubmitted');
+    expect(service.status(scope)).toEqual({ revision: 1, submitted: false });
+  });
+
   it('counts one host peak per job for telemetry until settlement, including expired handoffs', async () => {
     const { db, service, params } = fixture();
     params.room = 24 * GiB;

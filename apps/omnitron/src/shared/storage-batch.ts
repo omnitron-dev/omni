@@ -74,6 +74,7 @@ export async function runStorageBatch(
     throw Error('Unexpected storage reservation');
   if (request.observedSettlement && ticket.observedSettlement !== true) {
     // Earlier owners may ignore this field. Never hand them a write.
+    if (withdrawalDigest !== undefined) return { state: 'reconcile', batch };
     await owner.settleStorage({ ticket, outcome: 'cancel-unsubmitted' });
     return { state: 'reconcile', batch };
   }
@@ -82,7 +83,9 @@ export async function runStorageBatch(
   if (admission.state === 'paused_capacity') {
     // A changed owner, inventory or ticket cannot attest the previous
     // handoff. Keep the original debt until the scheduler reconciles it.
-    if (admission.reason !== 'insufficient' && admission.reason !== 'expired')
+    // A plain cancellation would advance the revision while the journal
+    // remains ready. Only declineReady can retire that approval and its quota.
+    if (withdrawalDigest !== undefined || (admission.reason !== 'insufficient' && admission.reason !== 'expired'))
       return { state: 'reconcile', batch: ticket.batch };
     await owner.settleStorage({ ticket, outcome: 'cancel-unsubmitted' });
     return admission;
@@ -91,6 +94,7 @@ export async function runStorageBatch(
     throw Error('Unexpected storage admission');
   if (pin && !bound(await owner.storageStatus(scope), ticket, true, pin)) return { state: 'reconcile', batch };
   if (!(Date.now() < Date.parse(ticket.expiresAt))) {
+    if (withdrawalDigest !== undefined) return { state: 'reconcile', batch };
     await settleSubmitted(owner, ticket, 'rolled-back', pin);
     return { state: 'paused_capacity', reason: 'expired', resource: job };
   }

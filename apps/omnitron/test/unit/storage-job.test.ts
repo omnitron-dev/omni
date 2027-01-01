@@ -560,6 +560,43 @@ it('takes its final observation after a slower settlement claim and another read
   expect(x.execute).toHaveBeenCalledOnce();
 });
 
+it.each(['missing flag', 'pressure', 'expiry before submit', 'expiry after submit'] as const)(
+  'retains the withdrawable revision until an explicit decline on %s', async reason => {
+    const x = fixture();
+    const proof = 'c'.repeat(64);
+    const withdrawalDigest = createHash('sha256').update(proof).digest('hex');
+    x.entry.key.version = 'a'.repeat(64);
+    x.journal.withdrawalDigest = () => withdrawalDigest;
+    if (reason === 'missing flag') x.reserve.mockImplementationOnce(async request => {
+      const decision = await InfrastructureRpcService.prototype.reserveStorage.call(x.rpc, request);
+      if (decision.state === 'reserved') delete decision.reservation.observedSettlement;
+      return decision;
+    });
+    x.submit.mockImplementationOnce(async ticket => {
+      if (reason === 'pressure') x.model.available = 0;
+      if (reason === 'expiry before submit') vi.advanceTimersByTime(30_001);
+      const decision = await InfrastructureRpcService.prototype.submitStorage.call(x.rpc, ticket);
+      if (reason === 'expiry after submit') vi.advanceTimersByTime(30_001);
+      return decision;
+    });
+    expect(await x.run(id)).toEqual(pending);
+    expect(x.entry.state).toBe('ready');
+    expect(x.claim).not.toHaveBeenCalled();
+    expect(x.execute).not.toHaveBeenCalled();
+    expect(x.settle).not.toHaveBeenCalled();
+    const state = x.status();
+    expect(state).toMatchObject({ revision: 0, submitted: reason === 'expiry after submit', withdrawalDigest });
+    expect(() => x.openAdmission().assertDrained()).toThrow(/handoff/);
+    // Model the winning journal CAS and use the real owner to confirm the original key.
+    x.entry.state = 'withdrawn';
+    const snapshot = await x.rpc.observeStorage();
+    await x.rpc.settleStorage({ outcome: 'declined-ready', key: x.entry.key, proof,
+      snapshot: snapshot.id, submitted: state.submitted, ticket: state.outstanding! });
+    expect(x.status()).toMatchObject({ revision: 1, submitted: false, declined: { ...x.entry.key, withdrawalDigest } });
+    expect(() => x.openAdmission().assertDrained()).not.toThrow();
+  }
+);
+
 it('stops before execution if capacity shrinks at handoff', async () => {
   const x = fixture();
   x.model.change = s => { if (x.model.observations.length === 3) s.host[0]!.availableBytes = 0; };

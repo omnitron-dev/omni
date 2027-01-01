@@ -65,6 +65,38 @@ function fixture(configure?: (snapshot: StorageSnapshot) => void) {
 
 afterEach(() => { vi.useRealTimers(); });
 describe('shared storage admission', () => {
+  it('blocks owner handoff on a persisted hold even when a refusal hides it in activity', async () => {
+    const { service, open, params, wrote } = fixture();
+    expect(service.assertDrained()).toBeUndefined();
+    params.room = 0;
+    expect(await service.reserve(page((await service.observe()).id))).toMatchObject({ reason: 'insufficient' });
+    expect(service.assertDrained()).toBeUndefined();
+    expect(wrote).not.toHaveBeenCalled();
+
+    params.room = 12 * GiB;
+    const result = await service.reserve({ ...page((await service.observe()).id), observedSettlement: true });
+    if (result.state !== 'reserved') throw Error('Reservation missing');
+    params.room = 0;
+    expect(await service.submit(result.reservation)).toMatchObject({ reason: 'insufficient' });
+    expect(service.activity().map(row => row.phase)).toEqual(['paused_capacity']);
+    expect(() => service.assertDrained()).toThrow(/^Storage reservations must be settled before owner handoff$/);
+    vi.advanceTimersByTime(30_001);
+    const next = open();
+    expect(() => next.assertDrained()).toThrow(/reservations/);
+    expect(wrote).toHaveBeenCalledOnce();
+    next.settle(result.reservation, 'cancel-unsubmitted');
+    expect(service.assertDrained()).toBeUndefined();
+  });
+
+  it('refuses owner handoff on unreadable storage state without exposing private fields', () => {
+    const { db, corrupt, service } = fixture();
+    const read = vi.spyOn(db, 'kvGetSync').mockImplementationOnce(() => { throw Error('private detail'); });
+    expect(() => service.assertDrained()).toThrow(/^Cannot verify storage reservations before owner handoff$/);
+    expect(read).toHaveBeenCalledWith('storage.batch.v1', { strict: true });
+    corrupt({ jobs: { broken: { revision: 0, hold: {} } }, sampledAfter: 1 });
+    expect(() => service.assertDrained()).toThrow(/^Cannot verify storage reservations before owner handoff$/);
+  });
+
   it('keeps a submitted debt until a separate current observation confirms the same owner and destinations', async () => {
     let missing = false;
     const { db, service, params, collect } = fixture(s => { if (missing) s.gaps.push('inventory'); });
@@ -100,12 +132,14 @@ describe('shared storage admission', () => {
     expect(() => confirm(sample.id)).toThrow(/settlement/);
     expect(reservedHostBytes(db, Date.now())).toBe(4 * GiB);
     expect(service.status(scope)).toMatchObject({ revision: 0, submitted: true, outstanding: ticket });
+    expect(() => service.assertDrained()).toThrow(/reservations/);
     params.room = 0;
     const receipt = await service.observe();
     expect(() => service.settle(stripped, 'rolled-back', receipt.id)).toThrow(/ticket/);
     confirm(receipt.id);
     confirm(receipt.id);
     expect(service.status(scope)).toEqual({ revision: 1, submitted: false, lastCommitted: ticket.batch });
+    expect(service.assertDrained()).toBeUndefined();
   });
 
   it('rejects invalid observation modes and allows cancelling an unused guarded reservation', async () => {
@@ -157,7 +191,9 @@ describe('shared storage admission', () => {
       const { outstanding } = right.status(scope);
       if (!outstanding) throw Error('Lost storage ticket');
       expect(await right.submit(outstanding)).toMatchObject({ state: 'admitted' });
+      expect(() => left.assertDrained()).toThrow(/reservations/);
       left.settle(outstanding, 'committed');
+      expect(right.assertDrained()).toBeUndefined();
       expect(right.status(scope).lastCommitted).toBe('page-1');
     } finally {
       vi.useRealTimers();

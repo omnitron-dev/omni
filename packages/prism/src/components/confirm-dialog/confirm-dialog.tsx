@@ -9,7 +9,7 @@
  * @module components/confirm-dialog
  */
 
-import { useId, useState, type ReactNode } from 'react';
+import { useId, useRef, useState, type ReactNode } from 'react';
 import Dialog from '@mui/material/Dialog';
 import DialogTitle from '@mui/material/DialogTitle';
 import DialogContent from '@mui/material/DialogContent';
@@ -107,39 +107,37 @@ export function ConfirmDialog({
   const titleId = useId();
   const descriptionId = useId();
 
-  // Re-entry guard for the destructive action.
-  //
-  // The only thing standing between a double-click and two deletions used to
-  // be the caller's `loading` prop — and most callers don't thread one
-  // through, because the dialog's own example doesn't. An impatient operator
-  // clicking twice fired `onConfirm` twice.
-  //
-  // Tracked here rather than relying on the caller: this component knows when
-  // the action it started is still running.
+  // A second event can arrive before React commits the disabled buttons,
+  // including a click dispatched inside the first callback.
+  const acting = useRef(false);
   const [confirming, setConfirming] = useState(false);
   const busy = loading || confirming;
 
-  const handleConfirm = () => {
-    if (busy) return;
-
-    const result = onConfirm();
-    if (!(result instanceof Promise)) return;
-
-    setConfirming(true);
-    result
-      .catch(() => {
-        // The parent owns error reporting; the dialog only owns the button
-        // state. Swallowing here prevents an unhandled rejection, and the
-        // `finally` below makes sure a failure leaves the operator able to
-        // retry instead of stuck behind a spinner.
-      })
-      .finally(() => setConfirming(false));
+  const handleAction = (confirm: boolean) => {
+    if (!open || busy || acting.current || (confirm && disabled)) return;
+    acting.current = true;
+    let result: void | Promise<void> = undefined;
+    try {
+      if (confirm) result = onConfirm();
+      else onClose();
+    } finally {
+      // Keep synchronous actions guarded for this turn, including throws.
+      // A pending confirmation stays guarded until its own promise settles.
+      if (result) setConfirming(true);
+      const release = () => {
+        acting.current = false;
+        if (result) setConfirming(false);
+      };
+      // The caller owns error reporting. Synchronous errors still propagate.
+      void Promise.resolve(result).then(release, release);
+    }
   };
+  const handleClose = () => handleAction(false);
 
   return (
     <Dialog
       open={open}
-      onClose={busy ? undefined : onClose}
+      onClose={busy ? undefined : handleClose}
       maxWidth={maxWidth}
       fullWidth
       aria-labelledby={titleId}
@@ -159,11 +157,11 @@ export function ConfirmDialog({
       )}
 
       <DialogActions sx={{ px: 3, pb: 2 }}>
-        <Button onClick={onClose} color="inherit" disabled={busy} variant="outlined">
+        <Button onClick={handleClose} color="inherit" disabled={busy} variant="outlined">
           {cancelLabel}
         </Button>
 
-        <Button onClick={handleConfirm} color={confirmColor} variant="contained" loading={busy} disabled={disabled}>
+        <Button onClick={() => handleAction(true)} color={confirmColor} variant="contained" loading={busy} disabled={disabled}>
           {confirmLabel}
         </Button>
       </DialogActions>

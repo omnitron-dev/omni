@@ -306,6 +306,53 @@ test('a missing workspace bin cannot traverse an intermediate symlink', supporte
   assert.equal(f.installs, 2);
 });
 
+test('only the pack list of a direct, linked workspace may differ across verified installs', supported, async t => {
+  const f = await fixture(t);
+  f.files['package.json'] = json({ ...f.pkg, devDependencies: { cli: 'workspace:*' } });
+  const manifest = { name: 'cli', files: ['dist'], scripts: { build: 'compile' } };
+  const save = () => { f.files['apps/cli/package.json'] = json(manifest); };
+  save();
+  await f.prepare();
+  manifest.files.push('bin/worker.js');
+  save();
+  await f.prepare(async cwd => assert.deepEqual(JSON.parse(await fs.readFile(path.join(cwd, 'node_modules/cli/package.json'))), manifest));
+  assert.equal(f.installs, 1);
+  for (const change of [
+    () => { manifest.scripts.build = 'other'; },
+    () => { manifest.dependencies = { dependency: '1.0.0' }; },
+    () => { f.env.pnpm_config_offline = 'false'; },
+    () => { f.files['pnpm-lock.yaml'] += 'settings: {}\n'; },
+    () => { manifest.scripts.preinstall = 'install'; },
+    () => {},
+  ]) {
+    const before = f.installs;
+    change();
+    manifest.files.push('file-' + before);
+    save();
+    await f.prepare();
+    assert.equal(f.installs, before + 1);
+  }
+});
+
+test('the files shortcut requires actual workspace links and refuses injection and malformed declarations', supported, async t => {
+  for (const mode of ['mismatch', 'metadata', 'config', 'environment', 'unlinked', 'tamper', 'format']) {
+    const f = await fixture(t);
+    f.files['package.json'] = json({ ...f.pkg, dependencies: mode === 'unlinked' ? {} : { cli: 'workspace:*' },
+      ...(mode === 'metadata' && { dependenciesMeta: { cli: { injected: true } } }) });
+    if (mode === 'config') f.files['.npmrc'] = 'inject-workspace-packages=true\n';
+    if (mode === 'environment') f.env.npm_config_inject_workspace_packages = 'true';
+    const file = mode === 'mismatch' ? 'other/package.json' : 'apps/cli/package.json';
+    if (mode === 'mismatch') f.files['apps/cli/package.json'] = json({ name: 'another' });
+    const set = item => { f.files[file] = json({ name: 'cli', files: [item] }) + (mode === 'format' ? ' ' : ''); };
+    set('dist');
+    await f.prepare();
+    if (mode === 'tamper') await fs.writeFile(path.join(f.modules, 'lib.js'), 'evil');
+    set('bin/worker.js');
+    await f.prepare();
+    assert.equal(f.installs, 2, mode);
+  }
+});
+
 test('any lockfile, manifest, policy, patch, tool, environment or config change invalidates the slot', supported, async t => {
   const f = await fixture(t);
   await f.prepare();
@@ -473,7 +520,8 @@ test('local-runtime performs one real offline frozen install and two separate so
   await fs.writeFile(path.join(repo, 'pnpm-workspace.yaml'),
     'nodeLinker: hoisted\nverifyDepsBeforeRun: error\npackages:\n  - packages/*\n');
   await fs.writeFile(path.join(repo, '.gitignore'), 'node_modules/\n');
-  await fs.writeFile(path.join(repo, 'packages/lib/package.json'), json({ name: 'example', version: '1.0.0', main: 'index.js' }));
+  const pkg = { name: 'example', version: '1.0.0', main: 'index.js', files: ['index.js'] };
+  await fs.writeFile(path.join(repo, 'packages/lib/package.json'), json(pkg));
   // Pin the manager even on a fresh machine with no registry metadata.
   const lock = await fs.readFile(new URL('../../pnpm-lock.yaml', import.meta.url), 'utf8');
   const [manager, dependencies] = lock.replaceAll('\r\n', '\n').split('\n---\n');
@@ -515,6 +563,10 @@ test('local-runtime performs one real offline frozen install and two separate so
     return '';
   };
   for (contents of ['first', 'second']) {
+    if (contents === 'second') {
+      pkg.files.push('bin/helper.js');
+      await fs.writeFile(path.join(repo, 'packages/lib/package.json'), json(pkg));
+    }
     process.env.CODEX_THREAD_ID = 'launcher-' + contents;
     await fs.writeFile(path.join(repo, 'packages/lib/index.js'), 'module.exports = ' + json(contents));
     await git('add', '.');

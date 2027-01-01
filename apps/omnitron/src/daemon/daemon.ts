@@ -341,6 +341,7 @@ export class OmnitronDaemon {
   private execution: ExecutionClient | null = null;
   private handingOffBackend = false;
   private preparingBackend = false;
+  private storageAdmission?: import('../infrastructure/storage-admission.js').StorageAdmission;
   private backendAdmitted = true;
   private stopApplicationsOnExit = false;
   private backendControl: Awaited<ReturnType<typeof startBackendControl>> | null = null;
@@ -365,6 +366,12 @@ export class OmnitronDaemon {
 
   private assertBackendReady(): void {
     if (!this.backendAdmitted) throw Errors.unavailable('Omnitron backend', 'The replacement is restoring its checkpoint; retry after readiness');
+  }
+
+  private assertStorageReady(): void {
+    this.assertBackendReady();
+    if (this.isShuttingDown || this.preparingBackend || this.handingOffBackend || this.runtimeRestartAdmission)
+      throw Error('Storage owner is draining');
   }
 
   backendControlAddress(): string {
@@ -569,7 +576,11 @@ export class OmnitronDaemon {
         throw error;
       }
     };
-    const ready = prepare();
+    // A submitted job must settle under its original authority. Read the
+    // durable ledger and close admission in the same turn, before work that
+    // can transfer a backup window, cancel jobs or suspend applications.
+    this.storageAdmission?.assertDrained();
+    const ready = Promise.resolve().then(prepare);
     this.runtimeRestartAdmission = { digest: request.planDigest, request: structuredClone(request), ready };
     return ready;
   }
@@ -622,6 +633,7 @@ export class OmnitronDaemon {
     const gate = this.app?.netron?.inbound, execution = this.execution;
     if (caller.state !== 'alive' || !gate || !execution || this.isShuttingDown || this.preparingBackend || this.handingOffBackend || this.runtimeRestartAdmission || this.backupWindow?.active)
       throw Error('The serving controller cannot hold this rollback');
+    this.storageAdmission?.assertDrained();
     this.preparingBackend = true;
     let observing = false;
     const timer = setInterval(() => {
@@ -697,8 +709,27 @@ export class OmnitronDaemon {
       if (active.length) throw new Error(`Finish active work before replacing the backend: ${active.map(([name, count]) => `${name}=${count}`).join(', ')}`);
     };
     assertIdle(true);
+    this.storageAdmission?.assertDrained();
     this.preparingBackend = true;
-    await this.recoveryMonitor?.close(true);
+    const monitor = this.recoveryMonitor;
+    try {
+      await monitor?.close(true);
+    } catch (error) {
+      // close marks the monitor closed before invalidating its journal. A
+      // failed invalidation can leave the old listener attached. Finish that
+      // local teardown before attaching a replacement, without issuing work.
+      try {
+        await monitor?.close(true);
+        this.recoveryMonitor = null;
+        const replacement = await this.initializeRecoveryMonitor();
+        if (!replacement) throw Error('Recovery monitor unavailable', { cause: error });
+        this.preparingBackend = false;
+        await replacement.start();
+      } catch (recoveryError) {
+        throw new AggregateError([error, recoveryError], 'Backend handoff failed and recovery monitoring could not resume', { cause: recoveryError });
+      }
+      throw error;
+    }
     this.recoveryMonitor = null;
     const gate = this.app.netron.inbound;
     let projects: ProjectService | undefined;
@@ -1460,8 +1491,7 @@ export class OmnitronDaemon {
     const { observeStorage } = await import('../infrastructure/storage-observation.js');
     const instance = (await import('node:crypto')).randomUUID();
     const storageOwner = (scope?: { project: string; stack: string }) => {
-      this.assertBackendReady();
-      if (this.isShuttingDown || this.preparingBackend || this.handingOffBackend) throw Error('Storage owner is draining');
+      this.assertStorageReady();
       if (scope) projectService.assertInfrastructureMutable({ project: scope.project, stack: scope.stack });
       if (!this.execution) return instance;
       const current = this.execution.state();
@@ -1472,7 +1502,7 @@ export class OmnitronDaemon {
     const readRoots = storageRootReader();
     const authority = (policy: ReturnType<typeof readRoots>, scope?: { project: string; stack: string }) =>
       storageOwner(scope) + '/' + (policy?.digest ?? 'unavailable');
-    infraRpcService.setStorageAdmission(new StorageAdmission(stateStore, async () => {
+    this.storageAdmission = new StorageAdmission(stateStore, async () => {
       const policy = readRoots();
       const owner = authority(policy);
       const snapshot = await observeStorage(() => infraRpcService.listContainers(), owner,
@@ -1480,7 +1510,8 @@ export class OmnitronDaemon {
       if (this.execution) await this.execution.controlledOwnerSnapshot();
       if (authority(readRoots()) !== owner) throw Error('Storage authority changed while measuring');
       return snapshot;
-    }, scope => scope ? authority(readRoots(), scope) : storageOwner()));
+    }, scope => scope ? authority(readRoots(), scope) : storageOwner());
+    infraRpcService.setStorageAdmission(this.storageAdmission);
     await this.app.netron.peer.exposeService(infraRpcService);
     await this.app.netron.peer.exposeService(projectRpcService);
 

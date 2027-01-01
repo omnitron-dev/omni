@@ -10,7 +10,7 @@
 
 import { useState } from 'react';
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { Window as HappyWindow } from 'happy-dom';
 import { ThemeProvider } from '@mui/material/styles';
@@ -104,6 +104,91 @@ describe('ConfirmDialog', () => {
 
     await user.click(screen.getByRole('button', { name: 'Cancel' }));
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('admits only one immediate confirm, including a nested click before the callback returns', async () => {
+    const onClose = vi.fn();
+    const onConfirm = vi.fn(() => {});
+    render(<ConfirmDialog open onClose={onClose} onConfirm={onConfirm} />);
+    const confirm = screen.getByRole('button', { name: 'Confirm' });
+    onConfirm.mockImplementationOnce(() => confirm.click());
+    await act(async () => {
+      confirm.click();
+      confirm.click();
+      screen.getByRole('button', { name: 'Cancel' }).click();
+    });
+    expect(onConfirm).toHaveBeenCalledOnce();
+    expect(onClose).not.toHaveBeenCalled();
+    await userEvent.setup().click(confirm);
+    expect(onConfirm).toHaveBeenCalledTimes(2);
+  });
+
+  it('guards confirm, cancel and Escape before React commits and across external loading', async () => {
+    let finish!: () => void;
+    const onConfirm = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+    const onClose = vi.fn();
+    const props = { onConfirm, onClose };
+    const { rerender } = render(<DeleteDialog {...props} open />);
+    const confirm = screen.getByRole('button', { name: 'Delete' });
+    const cancel = screen.getByRole('button', { name: 'Cancel' });
+    act(() => {
+      confirm.click();
+      confirm.click();
+      cancel.click();
+      fireEvent.keyDown(confirm, { key: 'Escape' });
+    });
+    expect(onConfirm).toHaveBeenCalledOnce();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(confirm).toBeDisabled();
+    rerender(<DeleteDialog {...props} open={false} />);
+    rerender(<DeleteDialog {...props} open loading />);
+    await act(async () => finish());
+    expect(screen.getByRole('button', { name: 'Delete' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+    rerender(<DeleteDialog {...props} open />);
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(onConfirm).toHaveBeenCalledOnce();
+  });
+
+  it('allows a deliberate retry after a synchronous exception', async () => {
+    const failure = new Error('Unable to confirm');
+    const onConfirm = vi.fn().mockImplementationOnce(() => { throw failure; });
+    const reported = vi.fn((event: ErrorEvent) => {
+      if (event.error === failure) event.preventDefault();
+    });
+    window.addEventListener('error', reported);
+    try {
+      render(<ConfirmDialog open onClose={() => {}} onConfirm={onConfirm} />);
+      const confirm = screen.getByRole('button', { name: 'Confirm' });
+      await act(async () => {
+        confirm.click();
+        confirm.click();
+      });
+      expect(reported).toHaveBeenCalledWith(expect.objectContaining({ error: failure }));
+      expect(onConfirm).toHaveBeenCalledOnce();
+      await userEvent.setup().click(confirm);
+      expect(onConfirm).toHaveBeenCalledTimes(2);
+    } finally {
+      window.removeEventListener('error', reported);
+    }
+  });
+
+  it('accepts cancellation first and permits a fresh confirmation after reopening', async () => {
+    const onClose = vi.fn();
+    const onConfirm = vi.fn();
+    const props = { onConfirm, onClose };
+    const { rerender } = render(<ConfirmDialog {...props} open />);
+    await act(async () => {
+      screen.getByRole('button', { name: 'Cancel' }).click();
+      screen.getByRole('button', { name: 'Confirm' }).click();
+    });
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(onConfirm).not.toHaveBeenCalled();
+    rerender(<ConfirmDialog {...props} open={false} />);
+    rerender(<ConfirmDialog {...props} open />);
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Confirm' }));
+    expect(onConfirm).toHaveBeenCalledOnce();
   });
 
   it('fires a slow confirm only once, however many times it is clicked', async () => {

@@ -369,6 +369,65 @@ describe('AdminDataTable', () => {
 
   // --- Pagination ---------------------------------------------------------
 
+  it('keeps navigation but hides the size selector for a fixed page size', async () => {
+    const user = userEvent.setup();
+    const warn = vi.spyOn(console, 'warn');
+    const onPageChange = vi.fn();
+    const props = { data: rows, columns, total: 42, page: 0, pageSize: 20, onPageChange };
+    const { rerender } = render(<AdminDataTable {...props} />);
+    expect(screen.queryByRole('combobox')).toBeNull();
+    expect(screen.queryByText('Rows per page:')).toBeNull();
+    expect(screen.getByText('1–20 of 42')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: /next page/i }));
+    expect(onPageChange).toHaveBeenCalledExactlyOnceWith(1);
+
+    rerender(<AdminDataTable {...props} page={1} pageSizeOptions={[10, 20, 30]} refreshing />);
+    expect(screen.queryByRole('combobox')).toBeNull();
+    expect(screen.getByText('21–40 of 42')).toBeVisible();
+    expect(screen.getByRole('button', { name: /next page/i })).toBeDisabled();
+    expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('out-of-range value'));
+  });
+
+  it('shows a controlled size outside the default options and keeps every default choice', async () => {
+    const user = userEvent.setup();
+    const warn = vi.spyOn(console, 'warn');
+    const onPageChange = vi.fn();
+    const onPageSizeChange = vi.fn();
+    renderTable({ total: 80, page: 1, pageSize: 20, onPageChange, onPageSizeChange });
+    const size = screen.getByRole('combobox');
+    expect(size).toHaveTextContent('20');
+    await user.click(size);
+    expect(screen.getAllByRole('option').map(option => option.textContent)).toEqual(['10', '25', '50', '100', '20']);
+    expect(screen.getByRole('option', { selected: true })).toHaveTextContent('20');
+    await user.click(screen.getByRole('option', { name: '25' }));
+    expect(onPageSizeChange).toHaveBeenCalledExactlyOnceWith(25);
+    expect(onPageChange).toHaveBeenCalledExactlyOnceWith(0);
+    expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('out-of-range value'));
+  });
+
+  it('recomputes custom options on each read without retaining an old page size', async () => {
+    const user = userEvent.setup();
+    const warn = vi.spyOn(console, 'warn');
+    const onPageSizeChange = vi.fn();
+    const pageSizeOptions = [50, 5];
+    const props = { columns, data: rows, total: 80, page: 0, onPageChange: vi.fn(), pageSizeOptions };
+    const { rerender } = render(<AdminDataTable {...props} pageSize={20} onPageSizeChange={onPageSizeChange} />);
+    expect(screen.getByRole('combobox')).toHaveTextContent('20');
+    rerender(<AdminDataTable {...props} pageSize={7} onPageSizeChange={onPageSizeChange} refreshing />);
+    expect(screen.getByRole('combobox')).toHaveTextContent('7');
+    expect(screen.getByRole('combobox')).toHaveAttribute('aria-disabled', 'true');
+    rerender(<AdminDataTable {...props} pageSize={5} onPageSizeChange={onPageSizeChange} />);
+    await user.click(screen.getByRole('combobox'));
+    expect(screen.getAllByRole('option').map(option => option.textContent)).toEqual(['50', '5']);
+    await user.keyboard('{Escape}');
+    rerender(<AdminDataTable {...props} pageSize={5} />);
+    expect(screen.queryByRole('combobox')).toBeNull();
+    expect(pageSizeOptions).toEqual([50, 5]);
+    expect(onPageSizeChange).not.toHaveBeenCalled();
+    expect(props.onPageChange).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('out-of-range value'));
+  });
+
   it('reports the requested page', async () => {
     const user = userEvent.setup();
     const onPageChange = vi.fn();

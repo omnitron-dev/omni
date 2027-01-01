@@ -17,7 +17,7 @@ const privateOwner = s => !process.getuid || s.uid === BigInt(process.getuid());
 const inside = (dir, file) => file === dir || file.startsWith(dir + path.sep);
 const config = ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', '.npmrc', '.pnpmrc',
   'pnpmfile.*', '.pnpmfile.*', '.pnpm-config.*', 'patches/**', '*.patch', '*.tgz', 'yarn.lock',
-  '.node-version', '.nvmrc', 'package-lock.json', 'npm-shrinkwrap.json'].map(name => ':(top,glob)**/' + name);
+  '.node-version', '.nvmrc', 'package-lock.json', 'npm-shrinkwrap.json', 'binding.gyp'].map(name => ':(top,glob)**/' + name);
 const generated = ['.tmp', '.cache', '.vite', '.vite-temp', '.pnpm-task-run-state-v1'];
 const stateFile = '.pnpm-workspace-state-v1.json';
 // Invocation metadata is removed from the installer itself, never just
@@ -25,6 +25,7 @@ const stateFile = '.pnpm-workspace-state-v1.json';
 const invocationKeys = ['CODEX_TOOL_CALL_ID', 'CODEX_SESSION_ID', 'CODEX_THREAD_ID', 'CODEX_TURN_ID', 'CODEX_EXEC_SESSION_ID',
   'TERM_SESSION_ID', 'ITERM_SESSION_ID', 'SSH_CLIENT', 'SSH_CONNECTION', 'SSH_TTY', 'SHLVL', 'OLDPWD', '_'];
 const externalHook = /^\s*['"]?(?:global[-_]?)?pnpmfile['"]?\s*[:=]/im;
+const injected = /inject[-_]?workspace[-_]?packages|["']?injected["']?\s*[:=]/i;
 
 const chunkSize = 256 * 1024;
 async function bytes(file, stat, signal, { inspectConfig, buffer } = {}) {
@@ -59,9 +60,10 @@ async function bytes(file, stat, signal, { inspectConfig, buffer } = {}) {
 async function inputs(source, env, command, signal) {
   if (Object.keys(env).some(key => /^(?:pnpm|npm)_config_(?:global[-_]?)?pnpmfile$/i.test(key))) return;
   const omit = new Set(invocationKeys.filter(name => Object.hasOwn(env, name)));
-  let hasHook = false;
+  let hasHook = false, copies = Object.keys(env).some(key => injected.test(key));
   const inspectConfig = data => {
     if (externalHook.test(data)) hasHook = true;
+    if (injected.test(data)) copies = true;
     for (const name of omit) if (data.includes('${' + name)) omit.delete(name);
   };
   const list = (await command('git', ['ls-files', '-z', '--', ...config])).split('\0').filter(Boolean).sort();
@@ -81,7 +83,8 @@ async function inputs(source, env, command, signal) {
       if ((current && stamp(current)) !== before) throw Error('Locked dependency inputs changed during preparation');
     });
   };
-  let manager;
+  let manager, workspace;
+  const lists = new Map();
   for (const name of list) {
     signal.throwIfAborted();
     const file = path.join(source, name);
@@ -91,13 +94,23 @@ async function inputs(source, env, command, signal) {
     const data = await fs.readFile(file);
     if (['.npmrc', '.pnpmrc', 'pnpm-workspace.yaml', 'package.json'].includes(path.basename(name)) ||
         path.basename(name).startsWith('.pnpm-config.')) inspectConfig(data);
+    if (path.basename(name) === 'binding.gyp') return;
     if (path.basename(name) === 'package.json') {
       const pkg = JSON.parse(data);
-      if (name === 'package.json') manager = pkg.packageManager;
-      if (['preinstall', 'install', 'postinstall', 'preprepare', 'prepare', 'postprepare', 'pnpm:devPreinstall']
+      if (name === 'package.json') { manager = pkg.packageManager; workspace = pkg; }
+      if (Object.values(pkg.dependenciesMeta ?? {}).some(meta => meta?.injected)) copies = true;
+      if (['preinstall', 'install', 'postinstall', 'prepublish', 'preprepare', 'prepare', 'postprepare', 'pnpm:devPreinstall']
         .some(item => pkg.scripts?.[item])) return;
       const root = path.dirname(name);
       roots.push(root);
+      // Only the top-level pack list in an unambiguous JSON representation.
+      // Keep even formatting, duplicate keys and nested "files" significant.
+      if (root !== '.' && typeof pkg.name === 'string' && /^(?:@[\w-]+\/)?[\w-][\w.-]*$/.test(pkg.name) &&
+          Array.isArray(pkg.files) && pkg.files.every(file => typeof file === 'string' && /^[\w./-]+$/.test(file))) {
+        const suffix = data.at(-1) === 10 ? '\n' : '';
+        if (data.equals(Buffer.from(JSON.stringify(pkg, null, 2) + suffix)))
+          lists.set(name, { root, name: pkg.name, digest: fingerprint(JSON.stringify({ ...pkg, files: [] }, null, 2) + suffix) });
+      }
       const bins = typeof pkg.bin === 'string' && pkg.name ? { [path.basename(pkg.name)]: pkg.bin } : pkg.bin;
       for (const [bin, rel] of Object.entries(bins ?? {})) {
         if (!bin || path.basename(bin) !== bin || typeof rel !== 'string' || path.isAbsolute(rel)) continue;
@@ -148,7 +161,22 @@ async function inputs(source, env, command, signal) {
   if ('pnpm@' + (await command('pnpm', ['--version'], installEnv)).trim() !== manager) return;
   // Never persist the environment or registry configuration.
   const key = fingerprint(JSON.stringify([source, versions, tools, environment, files]));
-  return { key, roots: roots.sort(), executables, installEnv, assertCurrent };
+  const input = { key, roots: roots.sort(), executables, installEnv, assertCurrent };
+  if (!copies && lists.size) {
+    const links = new Map();
+    const projected = files.map(entry => {
+      const item = lists.get(entry[0]);
+      if (!item || ![workspace.dependencies, workspace.devDependencies].some(deps => deps?.[item.name] === 'workspace:*'))
+        return entry;
+      const link = path.join('node_modules', item.name);
+      if (links.has(link)) copies = true;
+      links.set(link, path.join(source, item.root));
+      return [entry[0], item.digest];
+    });
+    if (!copies && links.size) return { ...input, links,
+      linkedKey: fingerprint(JSON.stringify(['workspace-links-v1', source, versions, tools, environment, projected])) };
+  }
+  return input;
 }
 
 // A slot owns its read buffer until the descriptor has closed. Retire
@@ -208,7 +236,7 @@ export function preparationTimer(progress, stage, counts = () => '') {
 
 // The receipt is for the graph *before* Turbo runs. Never bless post-build
 // changes. Check every file, mode, link and name before executing a hit.
-async function seal(source, roots, signal, executables, progress) {
+async function seal(source, roots, signal, executables, progress, requiredLinks) {
   const graph = hash(), metadata = [], links = new Map();
   let files = 0, totalBytes = 0n;
   const scanned = preparationTimer(progress, 'seal bytes', () =>
@@ -228,6 +256,7 @@ async function seal(source, roots, signal, executables, progress) {
       const physical = await fs.realpath(file).catch(missing);
       if (physical) {
         if (!inside(source, physical)) throw Error('External dependency link');
+        if (requiredLinks?.get(name) === physical) requiredLinks.delete(name);
       } else if (!await missingWorkspaceBinary(source, file, target, dest, executables)) {
         throw Error('Undeclared missing dependency link');
       }
@@ -265,6 +294,7 @@ async function seal(source, roots, signal, executables, progress) {
     if (i < pending.length) scanned(false);
   }
   const aliases = [...links.values()];
+  if (requiredLinks?.size) throw Error('Expected a direct workspace dependency link');
   if (aliases.some(link => link.remaining)) throw Error('External dependency hard link');
   graph.update(JSON.stringify(aliases.map(link => link.names.sort()).sort((a, b) => a[0] < b[0] ? -1 : 1)));
   scanned();
@@ -303,8 +333,11 @@ async function acquire(base, stage) {
   return { slot, previous, receipt, publish: receipt => writePrivateRecord(owner, { ...identity, receipt }) };
 }
 
+const matching = (receipt, input) => receipt?.key === input.key ||
+  Boolean(input.linkedKey && receipt?.linkedKey === input.linkedKey);
+
 async function attach(source, previous, receipt, input, signal, progress) {
-  if (receipt?.key !== input.key || !Array.isArray(receipt.indices) || !receipt.indices.includes(0)) return false;
+  if (!matching(receipt, input) || !Array.isArray(receipt.indices) || !receipt.indices.includes(0)) return false;
   const moved = [];
   const attached = preparationTimer(progress, 'attach', () => ' roots=' + moved.length);
   try {
@@ -317,7 +350,10 @@ async function attach(source, previous, receipt, input, signal, progress) {
       moved.push([dir, target]);
     }
     attached();
-    if (receipt.digest !== await seal(source, receipt.indices.map(i => input.roots[i]), signal, input.executables, progress))
+    // A workspace declaration alone cannot prove that pnpm linked it.
+    // Require the actual link in the sealed graph before accepting a different pack list.
+    const links = receipt.key !== input.key ? new Map(input.links) : undefined;
+    if (receipt.digest !== await seal(source, receipt.indices.map(i => input.roots[i]), signal, input.executables, progress, links))
       throw Error('Dependency snapshot changed');
     return true;
   } catch {
@@ -383,7 +419,7 @@ export async function withLocalDependencies({ base, stage, env, command, signal,
       receipt = cache.receipt;
       progress('Reusing verified locked dependencies from an earlier local build');
     } else {
-      if (input && cache.receipt) progress(input.key === cache.receipt.key
+      if (input && cache.receipt) progress(matching(cache.receipt, input)
         ? 'Installed dependency tree could not be verified' : 'Locked dependency inputs changed');
       await install(source, input?.installEnv);
       if (input) {
@@ -406,7 +442,7 @@ export async function withLocalDependencies({ base, stage, env, command, signal,
     signal.throwIfAborted();
     const result = await build(source, input?.installEnv ?? env);
     signal.throwIfAborted();
-    if (receipt) await detach(source, input, receipt, cache, stage, pristine);
+    if (receipt) await detach(source, input, { ...receipt, linkedKey: input.linkedKey }, cache, stage, pristine);
     return result;
   } finally { await fs.rename(source, checkout); }
 }

@@ -175,6 +175,19 @@ export class StorageAdmission {
     private readonly owner: (scope?: StorageScope) => string,
   ) {}
 
+  /** Call with new admissions fenced. Activity can hide a hold behind a
+   * refusal, and expiry alone never proves that a writer has finished. */
+  assertDrained(): void {
+    let ledger: Ledger;
+    try {
+      ledger = readLedger(this.db.kvGetSync<Ledger>(key, { strict: true }));
+    } catch {
+      throw Error('Cannot verify storage reservations before owner handoff');
+    }
+    if (Object.values(ledger.jobs).some(job => Object.hasOwn(job, 'hold')))
+      throw Error('Storage reservations must be settled before owner handoff');
+  }
+
   async observe(): Promise<StorageSnapshot> {
     if (!this.current) this.current = this.collect().then(snapshot => {
       this.latest = snapshot.id;

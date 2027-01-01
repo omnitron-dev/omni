@@ -79,7 +79,7 @@ export interface AdminDataTableProps<T> {
   pageSize: number;
   /** Page change handler */
   onPageChange: (page: number) => void;
-  /** Page size change handler */
+  /** Omit for a fixed page size. Page navigation remains available. */
   onPageSizeChange?: (size: number) => void;
   /** Current sort column key */
   sortBy?: string;
@@ -153,7 +153,7 @@ export interface AdminDataTableProps<T> {
    * pipeline run history and the trace list.
    */
   renderExpanded?: (row: T, index: number) => ReactNode;
-  /** Page size options for the selector */
+  /** Choices when resizing is enabled. The current page size is always included. */
   pageSizeOptions?: number[];
   /** Sticky header */
   stickyHeader?: boolean;
@@ -408,10 +408,13 @@ export function AdminDataTable<T>({
     [busy, onPageChange]
   );
 
+  // MUI hides the selector for a single choice. Keep a controlled size in
+  // the menu even when it came from elsewhere, such as a saved view.
+  const sizes = onPageSizeChange ? [...new Set([...pageSizeOptions, pageSize])] : [pageSize];
   const handlePageSizeChange = useCallback(
     (event: React.ChangeEvent<HTMLInputElement>) => {
-      if (busy) return;
-      onPageSizeChange?.(parseInt(event.target.value, 10));
+      if (busy || !onPageSizeChange) return;
+      onPageSizeChange(parseInt(event.target.value, 10));
       onPageChange(0);
     },
     [busy, onPageSizeChange, onPageChange]
@@ -652,7 +655,7 @@ export function AdminDataTable<T>({
           count={total}
           page={page}
           rowsPerPage={pageSize}
-          rowsPerPageOptions={pageSizeOptions}
+          rowsPerPageOptions={sizes}
           onPageChange={handlePageChange}
           onRowsPerPageChange={handlePageSizeChange}
           {...(paginationLabels?.rowsPerPage != null && { labelRowsPerPage: paginationLabels.rowsPerPage })}

@@ -74,15 +74,21 @@ async function liveControllerFixture() {
   const watchConfig = { ...DEFAULT_ECOSYSTEM, apps: [] };
   const daemon = Object.create(OmnitronDaemon.prototype) as OmnitronDaemon;
   const gate = { drain: vi.fn(async () => ({ drained: true })), reopen: vi.fn() };
-  const monitor = new BackendRecoveryMonitor(directory, { runtimeHash: 'a'.repeat(64),
+  const createMonitor = () => new BackendRecoveryMonitor(directory, { runtimeHash: 'a'.repeat(64),
     entry: fileURLToPath(new URL('../../src/daemon/daemon-entry.js', import.meta.url)) } as never, dc, execution as never,
   () => ({ watchConfig, projects: project as never, infrastructure: null }));
+  let monitor = createMonitor();
   const journal = new BackendRecoveryJournal(directory);
   Object.assign(daemon, { dc, watchConfig, backupService: backups, execution, recoveryMonitor: monitor,
     app: { netron: { inbound: gate }, container: { resolveAsync: async () => project } },
     initializeRecoveryMonitor: async () => null });
   await monitor.start();
   return { daemon, control: new BackendControlService(daemon, vi.fn()), journal, gate, execution,
+    replaceMonitor: async () => {
+      monitor = createMonitor();
+      Object.assign(daemon, { recoveryMonitor: monitor });
+      return monitor;
+    },
     close: async () => { await monitor.close(false); await journal.close(); } };
 }
 
@@ -783,6 +789,61 @@ describe('durable backup execution', () => {
       for (const receipt of backups.listOperations()) await backups.cancelOperation(receipt.id, receipt.revision);
       await Promise.all([first, second]);
     } finally { await controller.close(); }
+  });
+
+  it('keeps the current owner live when a storage hold appears after backend review', async () => {
+    const controller = await liveControllerFixture();
+    try {
+      const { admission } = await controller.control.handoffReview();
+      const storageAdmission = { assertDrained: vi.fn(() => { throw Error('Pending storage work'); }) };
+      Object.assign(controller.daemon, { storageAdmission });
+      const prepare = vi.spyOn(backups, 'prepareHandoff');
+      await expect(controller.control.prepare({ candidateId: randomUUID(), admission })).rejects.toThrow('Pending storage work');
+      expect(storageAdmission.assertDrained).toHaveBeenCalledOnce();
+      expect(prepare).not.toHaveBeenCalled();
+      expect(controller.gate.drain).not.toHaveBeenCalled();
+      expect(controller.execution.prepare).not.toHaveBeenCalled();
+    } finally { await controller.close(); }
+  });
+
+  it('restores the original owner when closing the recovery monitor fails before detaching', async () => {
+    const controller = await liveControllerFixture();
+    try {
+      const { admission } = await controller.control.handoffReview();
+      Object.assign(controller.daemon, { backendAdmitted: true, initializeRecoveryMonitor: controller.replaceMonitor });
+      const prepare = vi.spyOn(backups, 'prepareHandoff');
+      vi.spyOn(BackendRecoveryJournal.prototype, 'invalidate').mockImplementationOnce(() => { throw Error('Journal busy'); });
+      await expect(controller.control.prepare({ candidateId: randomUUID(), admission })).rejects.toThrow('Journal busy');
+      expect(prepare).not.toHaveBeenCalled();
+      expect(controller.gate.drain).not.toHaveBeenCalled();
+      expect(controller.execution.prepare).not.toHaveBeenCalled();
+      (controller.daemon as unknown as { assertStorageReady(): void }).assertStorageReady();
+      expect(controller.journal.read()?.status).toBe('ready');
+      expect((await controller.control.handoffReview()).admission.backend).toEqual(admission.backend);
+    } finally { await controller.close(); }
+  });
+
+  it('holds storage admission across runtime preparation and reopens it on failure', async () => {
+    const daemon = Object.create(OmnitronDaemon.prototype) as OmnitronDaemon;
+    const storage = daemon as unknown as { assertStorageReady(): void };
+    const transfer = vi.fn();
+    const assertDrained = vi.fn().mockImplementationOnce(() => { throw Error('Pending storage work'); });
+    const review = vi.fn(async () => {
+      expect(() => storage.assertStorageReady()).toThrow('draining');
+      throw Error('Changed plan');
+    });
+    Object.assign(daemon, { storageAdmission: { assertDrained }, backendAdmitted: true,
+      reviewRuntimeRestart: review, backupWindow: { transfer } });
+    const request = { planDigest: 'f'.repeat(64), configurationSha256: 'a'.repeat(64), stacks: [], backups: [] };
+    await expect(daemon.prepareRuntimeRestart(request)).rejects.toThrow('Pending storage work');
+    expect(review).not.toHaveBeenCalled();
+    storage.assertStorageReady();
+    const preparing = daemon.prepareRuntimeRestart(request);
+    expect(() => storage.assertStorageReady()).toThrow('draining');
+    await expect(preparing).rejects.toThrow('Changed plan');
+    expect(transfer).not.toHaveBeenCalled();
+    expect(assertDrained).toHaveBeenCalledTimes(2);
+    storage.assertStorageReady();
   });
 
   it('reviews a busy backup without a certificate, then admits only after cancellation and strict capture', async () => {

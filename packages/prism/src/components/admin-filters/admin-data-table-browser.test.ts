@@ -41,7 +41,7 @@ it.runIf(process.env.PRISM_CHROMIUM_PATH)('keeps keyboard focus across inert ref
       await read('ready');
       expect(await focused(last)).toBe(true);
       await press('Enter');
-      expect(await page.title()).toBe('b');
+      expect(await page.title()).toBe('one/b');
       await read('busy');
       await press('Tab');
       await read('ready');
@@ -50,6 +50,15 @@ it.runIf(process.env.PRISM_CHROMIUM_PATH)('keeps keyboard focus across inert ref
       await press('End');
       await read('busy');
       await read('replace');
+      expect(await focused(region)).toBe(true);
+      // Same id and label, different composite rowKey. The replacement
+      // must require a new explicit navigation before it can be opened.
+      await press('Enter');
+      expect(await page.title()).toBe('one/b');
+      await press('End');
+      await press('Enter');
+      expect(await page.title()).toBe('two/b');
+      await read('replace-busy');
       expect(await focused(region)).toBe(true);
       await read('checks');
       await press('Tab');

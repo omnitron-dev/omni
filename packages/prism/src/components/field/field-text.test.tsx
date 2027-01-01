@@ -139,6 +139,28 @@ describe('Field.Select', () => {
     await waitFor(() => expect(onValue).toHaveBeenLastCalledWith('log'));
   });
 
+  it('reopens at the form value, retaining the select slot callback and its menu settings', async () => {
+    const user = userEvent.setup();
+    const changed = vi.fn();
+    const opened = vi.fn();
+    render(
+      <Harness defaultValues={{ value: 'metric' }}>
+        <FieldSelect name="value" label="Type" options={options} rules={{ onChange: changed }}
+          slotProps={{ select: () => ({ onOpen: opened, MenuProps: { transitionDuration: { exit: 5000 } } }) }} />
+      </Harness>
+    );
+    await user.tab();
+    await user.keyboard('{Enter}{ArrowDown}');
+    expect(screen.getByRole('option', { name: 'Log' })).toHaveFocus();
+    await user.keyboard('{Escape}{Enter}');
+    expect(screen.getByRole('option', { name: 'Metric', selected: true })).toHaveFocus();
+    expect(opened).toHaveBeenCalledTimes(2);
+    expect(changed).not.toHaveBeenCalled();
+    await user.keyboard('{ArrowDown}{Enter}');
+    expect(changed).toHaveBeenCalledOnce();
+    expect(screen.getByRole('combobox')).toHaveTextContent('Log');
+  });
+
   it('exposes required state to assistive technology', () => {
     render(
       <Harness defaultValues={{ value: '' }}>

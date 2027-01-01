@@ -18,6 +18,7 @@ import TableHead from '@mui/material/TableHead';
 import TableRow from '@mui/material/TableRow';
 import TableSortLabel from '@mui/material/TableSortLabel';
 import TablePagination from '@mui/material/TablePagination';
+import { usePageSizeOptions } from '../../ui/select.js';
 import Checkbox from '@mui/material/Checkbox';
 import Skeleton from '@mui/material/Skeleton';
 import Paper from '@mui/material/Paper';
@@ -276,9 +277,11 @@ export function Table<T>({
     [onPageChange]
   );
 
+  const sizes = usePageSizeOptions(rowsPerPage, rowsPerPageOptions, !!onRowsPerPageChange);
   const handleRowsPerPageChange = useCallback(
     (event: ChangeEvent<HTMLInputElement>) => {
-      onRowsPerPageChange?.(parseInt(event.target.value, 10));
+      if (!onRowsPerPageChange) return;
+      onRowsPerPageChange(parseInt(event.target.value, 10));
       onPageChange?.(0);
     },
     [onRowsPerPageChange, onPageChange]
@@ -451,7 +454,7 @@ export function Table<T>({
           count={total}
           page={page}
           rowsPerPage={rowsPerPage}
-          rowsPerPageOptions={rowsPerPageOptions}
+          {...sizes}
           onPageChange={handlePageChange}
           onRowsPerPageChange={handleRowsPerPageChange}
         />

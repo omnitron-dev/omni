@@ -22,6 +22,7 @@ import TableHead from '@mui/material/TableHead';
 import TableRow from '@mui/material/TableRow';
 import TableSortLabel from '@mui/material/TableSortLabel';
 import TablePagination from '@mui/material/TablePagination';
+import { usePageSizeOptions } from '../../ui/select.js';
 import Paper from '@mui/material/Paper';
 import Box from '@mui/material/Box';
 import Stack from '@mui/material/Stack';
@@ -433,9 +434,7 @@ export function AdminDataTable<T>({
     [busy, onPageChange]
   );
 
-  // MUI hides the selector for a single choice. Keep a controlled size in
-  // the menu even when it came from elsewhere, such as a saved view.
-  const sizes = onPageSizeChange ? [...new Set([...pageSizeOptions, pageSize])] : [pageSize];
+  const sizes = usePageSizeOptions(pageSize, pageSizeOptions, !!onPageSizeChange);
   const handlePageSizeChange = useCallback(
     (event: React.ChangeEvent<HTMLInputElement>) => {
       if (busy || !onPageSizeChange) return;
@@ -692,7 +691,7 @@ export function AdminDataTable<T>({
           count={total}
           page={page}
           rowsPerPage={pageSize}
-          rowsPerPageOptions={sizes}
+          {...sizes}
           onPageChange={handlePageChange}
           onRowsPerPageChange={handlePageSizeChange}
           {...(paginationLabels?.rowsPerPage != null && { labelRowsPerPage: paginationLabels.rowsPerPage })}

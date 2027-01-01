@@ -11,7 +11,7 @@
 import type { ReactNode, ComponentProps } from 'react';
 import { useId } from 'react';
 import { Controller, useFormContext, type RegisterOptions } from 'react-hook-form';
-import TextField from '@mui/material/TextField';
+import { TextField } from '../../ui/select.js';
 import MenuItem from '@mui/material/MenuItem';
 import type { SelectOption } from '../../types/components.js';
 
@@ -85,17 +85,17 @@ export function FieldSelect({
           required={required}
           slotProps={{
             ...slotProps,
-            formHelperText: {
+            formHelperText: state => ({
               id: helperId,
-              ...slotProps?.formHelperText,
-            },
+              ...(typeof slotProps?.formHelperText === 'function' ? slotProps.formHelperText(state) : slotProps?.formHelperText),
+            }),
             // Merged, not overwritten — see field-text for the same fix.
-            select: {
+            select: state => ({
               'aria-describedby': error?.message || helperText ? helperId : undefined,
               'aria-invalid': !!error,
               'aria-required': required,
-              ...(slotProps?.select as object | undefined),
-            },
+              ...(typeof slotProps?.select === 'function' ? slotProps.select(state) : slotProps?.select),
+            }),
           }}
           {...other}
         >

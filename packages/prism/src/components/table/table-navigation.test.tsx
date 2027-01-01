@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { createTheme, ThemeProvider } from '@mui/material/styles';
 import { Table } from './table.js';
 import { AdminDataTable } from '../admin-filters/admin-data-table.js';
 
@@ -24,6 +25,47 @@ it('keeps group controls outside row navigation and retains original data indexe
 });
 
 describe.each(['Table', 'AdminDataTable'])('%s workspace navigation', (kind) => {
+  it('keeps a fixed page size and reopens a resizable page at the committed size after Escape', () => {
+    const page = vi.fn();
+    const size = vi.fn();
+    const theme = createTheme({ components: {
+      MuiTablePagination: { defaultProps: { slotProps: { select: { name: 'page-size', MenuProps: { transitionDuration: { exit: 5000 } } } } } },
+    } });
+    const data = [{ id: 'item' }];
+    const table = (resize?: (value: number) => void) => (
+      <ThemeProvider theme={theme}>
+        {kind === 'Table'
+          ? <Table data={data} columns={[{ id: 'id', label: 'Name' }]} totalRows={60} paginated page={1}
+              rowsPerPage={20} rowsPerPageOptions={[10, 25]} onPageChange={page} onRowsPerPageChange={resize} />
+          : <AdminDataTable data={data} columns={[{ key: 'id', header: 'Name', render: row => row.id }]} total={60} page={1}
+              pageSize={20} pageSizeOptions={[10, 25]} onPageChange={page} onPageSizeChange={resize} />}
+      </ThemeProvider>
+    );
+    const { rerender } = render(table());
+    expect(screen.queryByRole('combobox')).toBeNull();
+    expect(screen.getByRole('button', { name: /next page/i })).toBeEnabled();
+    rerender(table(size));
+    const field = screen.getByRole('combobox');
+    expect(field.parentElement?.querySelector('input[name="page-size"]')).toHaveValue('20');
+    act(() => field.focus());
+    const press = (key: string) => fireEvent.keyDown(document.activeElement!, { key });
+    press('Enter');
+    const first = screen.getByRole('listbox');
+    press('ArrowUp');
+    expect(screen.getByRole('option', { name: '25' })).toHaveFocus();
+    press('Escape');
+    expect(field).toHaveFocus();
+    expect(first.isConnected).toBe(true);
+    press('Enter');
+    expect(screen.getByRole('option', { name: '20', selected: true })).toHaveFocus();
+    expect(size).not.toHaveBeenCalled();
+    expect(page).not.toHaveBeenCalled();
+    press('ArrowUp');
+    press('Enter');
+    expect(size).toHaveBeenCalledExactlyOnceWith(25);
+    expect(page).toHaveBeenCalledExactlyOnceWith(0);
+  });
+
   function mount() {
     const onRowClick = vi.fn();
     const data = [{ id: 'one', name: 'Worker' }];

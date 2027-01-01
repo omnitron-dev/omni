@@ -1,6 +1,10 @@
+import { Readable } from 'node:stream';
+import type { S3Client } from '@aws-sdk/client-s3';
+import { HttpRequest, HttpResponse } from '@smithy/core/protocols';
 import { describe, expect, it, onTestFinished as afterCase, vi } from 'vitest';
 
 import { S3Adapter } from '../src/s3.adapter.js';
+import { ReadHttpHandler } from '../src/s3-read-metrics.js';
 
 // Bound every fixture so a pagination regression cannot hang the suite.
 function fixture(...pages: unknown[]) {
@@ -59,6 +63,54 @@ describe('S3 fresh prefix usage', () => {
     const scan = (maxPages = 4) => adapter.scanPrefix(pin, 'data/', { signal: controller.signal, maxPages });
     return { scan, send, source, controller, adapter };
   }
+
+  // Exercise the AWS request serializer. A valid response may legally omit
+  // the echoed Prefix, so reject a rewritten request before dispatch.
+  async function serialized(forcePathStyle = true) {
+    const route = { ...pin, endpoint: 'https://store.invalid:9443', forcePathStyle };
+    const source = { ...route, accessKeyId: 'test', secretAccessKey: 'test' };
+    const transport = vi.spyOn(ReadHttpHandler.prototype, 'handle').mockImplementation(async () => ({
+      response: new HttpResponse({ statusCode: 200, headers: { 'content-type': 'application/xml' },
+        body: Readable.from([Buffer.from('<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>')]) }),
+    }));
+    afterCase(() => transport.mockRestore());
+    const adapter = await S3Adapter.createVerified({ get: () => source } as never, { logger: { info() {} } } as never, route);
+    afterCase(() => adapter.onDestroy());
+    const scan = () => adapter.scanPrefix(route, 'data/тест +/', { signal: new AbortController().signal, maxPages: 2 });
+    return { transport, scan, client: (adapter as unknown as { client: S3Client }).client };
+  }
+
+  it.each([true, false])('pins the serialized prefix and endpoint across pages, path style %s', async style => {
+    const { transport, scan } = await serialized(style);
+    transport.mockImplementationOnce(async () => ({
+      response: new HttpResponse({ statusCode: 200, headers: { 'content-type': 'application/xml' },
+        body: Readable.from([Buffer.from('<ListBucketResult><KeyCount>1</KeyCount><IsTruncated>true</IsTruncated>' +
+          '<NextContinuationToken>cursor/+==</NextContinuationToken><Contents><Key>data/тест +/a</Key>' +
+          '<Size>7</Size></Contents></ListBucketResult>')]) }),
+    }));
+    await expect(scan()).resolves.toEqual({ objectCount: 1, usedBytes: 7 });
+    expect(transport).toHaveBeenCalledTimes(2);
+    const [req] = transport.mock.calls[1]!;
+    expect(req.query).toMatchObject({ 'list-type': '2', 'max-keys': '1000', prefix: 'data/тест +/', 'continuation-token': 'cursor/+==' });
+    expect(req.path).toBe(style ? '/fixture/' : '/');
+  });
+
+  it.each(['prefix', 'start-after', 'delimiter', 'continuation-token', 'max-keys', 'method', 'path', 'host'])(
+    'rejects a changed serialized %s before reading a partial prefix', async field => {
+      const { transport, scan, client } = await serialized();
+      client.middlewareStack.add(next => async args => {
+        const req = args.request;
+        if (!HttpRequest.isInstance(req)) throw Error('Missing S3 request');
+        if (field === 'method') req.method = 'POST';
+        else if (field === 'path') req.path = '/fixture/other';
+        else if (field === 'host') req.headers['host'] = 'other.invalid';
+        else req.query[field] = 'changed';
+        return next(args);
+      }, { name: 'rewriteInventory', step: 'deserialize', priority: 'normal' });
+      await expect(scan()).rejects.toThrow(/destination/);
+      expect(transport).not.toHaveBeenCalled();
+    }
+  );
 
   it.each([
     {}, { Contents: [] }, { IsTruncated: false }, { IsTruncated: 'false', Contents: [item()] },

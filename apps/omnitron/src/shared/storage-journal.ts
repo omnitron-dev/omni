@@ -574,6 +574,11 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     return snapshot;
   }
 
+  function released(s: StorageStatus) {
+    return s.submitted === false && s.outstanding === undefined && s.withdrawalDigest === undefined &&
+      s.outstandingTopology === undefined && s.outstandingVersionDigest === undefined;
+  }
+
   async function declineReady(options: StorageDeclineOptions): Promise<boolean> {
     const { authority, approval } = options;
     const key = verifiedKey(options.key);
@@ -581,9 +586,8 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     const scope = { project, stack, job };
     const expected = { ...key, withdrawalDigest: withdrawalDigest(key) };
     const confirmed = (s: StorageStatus) => s.revision === key.revision + 1 && s.lastCommitted !== key.id &&
-      (s.lastCommitted === undefined || id(s.lastCommitted)) && s.submitted === false && s.outstanding === undefined &&
-      s.recovered === undefined && s.withdrawalDigest === undefined && s.outstandingTopology === undefined &&
-      s.outstandingVersionDigest === undefined && same(s.declined, expected);
+      (s.lastCommitted === undefined || id(s.lastCommitted)) && released(s) &&
+      s.recovered === undefined && same(s.declined, expected);
     const state = transaction(false, () => read(key.id).row?.expires);
     if (state !== null && state !== false) return false;
     const current = structuredClone(await authority.storageStatus(scope));
@@ -596,14 +600,18 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     if (snapshot?.readyDecline !== true) return false;
     // After a lost reply this is strictly a read. A missing request cannot
     // be distinguished from one that is still in transit.
-    if (state === false) return confirmed(current) && confirmed(await authority.storageStatus(scope));
+    if (state === false) return confirmed(current) && confirmed(await authority.storageStatus(scope)) &&
+      await readReceipt(key) === undefined;
     if (current.revision !== key.revision || typeof submitted !== 'boolean' ||
-        (ticket === undefined ? submitted : !ticket || !id(ticket.token) || !Number.isFinite(Date.parse(ticket.expiresAt)) ||
+        (ticket === undefined ? !released(current) : !ticket || !id(ticket.token) || !Number.isFinite(Date.parse(ticket.expiresAt)) ||
           current.outstandingVersionDigest !== createHash('sha256').update(key.version).digest('hex') ||
           current.withdrawalDigest !== expected.withdrawalDigest ||
           !same(ticket, { ...scope, owner, batch: key.id, revision: key.revision, token: ticket.token,
             expiresAt: ticket.expiresAt, observedSettlement: true }))) return false;
-    if (!same(await authority.storageStatus(scope), current) || !matchesApproval(approval, key) ||
+    // Inventory and owner reads can outlive a late application acknowledgement.
+    // Check it again immediately before competing with claim on the ready row.
+    if (!same(await authority.storageStatus(scope), current) || await readReceipt(key) !== undefined ||
+        !matchesApproval(approval, key) ||
         !update(key, row => {
           if (row.expires !== null || row.dispatched || row.outcome !== null || row.settling || row.rollback) return false;
           row.expires = false;
@@ -629,7 +637,7 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     const current = structuredClone(await authority.storageStatus(scope));
     const ticket = current.outstanding;
     const confirmed = (status: typeof current) => status.revision === key.revision + 1 &&
-      status.submitted === false && status.outstanding === undefined && status.lastCommitted === key.id &&
+      released(status) && status.declined === undefined && status.lastCommitted === key.id &&
       same(status.recovered, recovery);
     const first = await observe(authority, successor, current);
     if (!first) return false;

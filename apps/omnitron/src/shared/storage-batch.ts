@@ -1,7 +1,8 @@
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual as same } from 'node:util';
-import { checkPolicy, identifier, positive, roleOf } from './storage-job-policy.js';
+import { checkPolicy, identifier, positive, roleOf, storageTopology } from './storage-job-policy.js';
 import type { IOmnitronInfraService } from './dto/services.js';
-import type { StorageBatch, StorageJobKey, StoragePressure, StorageReservation, StorageScope, StorageStatus, VolumeUse } from './dto/storage.js';
+import type { StorageBatch, StorageJobKey, StoragePressure, StorageReservation, StorageScope, StorageSnapshot, StorageStatus, VolumeUse } from './dto/storage.js';
 
 export {
   openStorageJournal, StorageJournalFullError, type StorageApproval, type StorageJournalOptions,
@@ -13,17 +14,32 @@ type Owner = Pick<IOmnitronInfraService, 'storageStatus' | 'observeStorage' | 'r
 type Outcome = 'committed' | 'rolled-back';
 export type StorageBatchResult = StoragePressure | { state: Outcome | 'reconcile'; batch: string };
 
+// The lease deliberately does not contain the business version or the
+// withdrawal commitment. Read back what the owner actually persisted.
+function binding(version: string | undefined, withdrawal: string | undefined, snapshot: StorageSnapshot) {
+  if (version === undefined) return;
+  return { version: createHash('sha256').update(version).digest('hex'), withdrawal, topology: storageTopology(snapshot) };
+}
+type Binding = ReturnType<typeof binding>;
+
+function bound(status: StorageStatus, ticket: StorageReservation, submitted: boolean, pin: Binding) {
+  return status.submitted === submitted && status.revision === ticket.revision && same(status.outstanding, ticket) &&
+    (!pin || (status.lastCommitted !== ticket.batch && status.recovered === undefined && status.declined === undefined &&
+      status.outstandingVersionDigest === pin.version && status.withdrawalDigest === pin.withdrawal &&
+      status.outstandingTopology === pin.topology));
+}
+
 /** A submitted lease can expire while its outcome is unknown. Check current
  * authority and the original ticket before attaching the proven outcome. */
-async function settleSubmitted(owner: Owner, ticket: StorageReservation, outcome: Outcome) {
+async function settleSubmitted(owner: Owner, ticket: StorageReservation, outcome: Outcome, pin: Binding) {
   if (!ticket.observedSettlement) return owner.settleStorage({ ticket, outcome });
   const { project, stack, job } = ticket;
   const status = await owner.storageStatus({ project, stack, job });
-  if (status.submitted !== true || status.revision !== ticket.revision || !same(status.outstanding, ticket))
-    throw Error('Storage ticket changed');
+  if (!bound(status, ticket, true, pin)) throw Error('Storage ticket changed');
   const snapshot = await owner.observeStorage();
   const now = Date.now();
   if (snapshot.owner !== ticket.owner || !snapshot.id || snapshot.gaps.length || snapshot.writeVerified !== false ||
+      (pin && pin.topology !== storageTopology(snapshot)) ||
       !(Date.parse(snapshot.measuredAt) <= now && now < Date.parse(snapshot.expiresAt)))
     throw Error('Storage settlement changed');
   return owner.settleStorage({ ticket, outcome, snapshot: snapshot.id });
@@ -36,12 +52,18 @@ export async function runStorageBatch(
   owner: Owner, request: Omit<StorageBatch, 'snapshot'>,
   write: (batch: string, expiresAt: string) => Promise<Outcome | 'unknown'>,
 ): Promise<StorageBatchResult> {
-  const { project, stack, job, batch } = request;
-  const status = await owner.storageStatus({ project, stack, job });
+  request = structuredClone(request);
+  const { project, stack, job, batch, jobVersion, withdrawalDigest } = request;
+  const scope = { project, stack, job };
+  const status = await owner.storageStatus(scope);
   if (status.outstanding) return { state: 'reconcile', batch: status.outstanding.batch };
+  if (status.submitted !== false) return { state: 'reconcile', batch };
   if (status.lastCommitted === batch) return { state: 'committed', batch };
   if (status.revision !== request.revision) return { state: 'paused_capacity', reason: 'changed', resource: job };
   const snapshot = await owner.observeStorage();
+  if (withdrawalDigest !== undefined && (jobVersion === undefined || snapshot.readyDecline !== true))
+    return { state: 'reconcile', batch };
+  const pin = binding(jobVersion, withdrawalDigest, snapshot);
   const decision = await owner.reserveStorage({ ...request, snapshot: snapshot.id });
   if (decision.state === 'paused_capacity') return decision;
   if (decision.state !== 'reserved') throw Error('Expected a fresh storage reservation');
@@ -55,6 +77,7 @@ export async function runStorageBatch(
     await owner.settleStorage({ ticket, outcome: 'cancel-unsubmitted' });
     return { state: 'reconcile', batch };
   }
+  if (pin && !bound(await owner.storageStatus(scope), ticket, false, pin)) return { state: 'reconcile', batch };
   const admission = await owner.submitStorage({ ...ticket });
   if (admission.state === 'paused_capacity') {
     // A changed owner, inventory or ticket cannot attest the previous
@@ -66,13 +89,14 @@ export async function runStorageBatch(
   }
   if (admission.state !== 'admitted' || !same({ ...admission.reservation }, ticket))
     throw Error('Unexpected storage admission');
+  if (pin && !bound(await owner.storageStatus(scope), ticket, true, pin)) return { state: 'reconcile', batch };
   if (!(Date.now() < Date.parse(ticket.expiresAt))) {
-    await settleSubmitted(owner, ticket, 'rolled-back');
+    await settleSubmitted(owner, ticket, 'rolled-back', pin);
     return { state: 'paused_capacity', reason: 'expired', resource: job };
   }
   const outcome = await write(batch, ticket.expiresAt);
   if (outcome !== 'committed' && outcome !== 'rolled-back') return { state: 'reconcile', batch };
-  await settleSubmitted(owner, ticket, outcome);
+  await settleSubmitted(owner, ticket, outcome, pin);
   return { state: outcome, batch };
 }
 
@@ -218,9 +242,11 @@ export function bindStorageJob(owner: Owner, policy: StorageJobPolicy, journal: 
           return await completed(entry, proof, status) ? { state: proof.outcome, batch: id } : pending;
         if (!repair || !submitted(status, key)) return pending;
         // Check the binding before consuming the only settlement attempt on recovery.
-        await observe();
+        const snapshot = await observe();
+        const pin = binding(/^[a-f0-9]{64}$/.test(version) ? version : undefined, journal.withdrawalDigest?.(key), snapshot);
+        if (!bound(status, status.outstanding, true, pin)) return pending;
         if (!await claimOutcome(entry, proof)) return pending;
-        await settleSubmitted(client, status.outstanding, proof.outcome);
+        await settleSubmitted(client, status.outstanding, proof.outcome, pin);
       } else {
         if (repair || entry.state !== 'ready') return pending;
         const withdrawalDigest = journal.withdrawalDigest?.(key);

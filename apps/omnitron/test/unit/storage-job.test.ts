@@ -108,6 +108,76 @@ function readyFixture({ onTestFinished }: TestContext) {
   return { ...x, writer, operator, saved, options, jobs: bindStorageJob(x.rpc, policy, writer.journal) };
 }
 
+localJournal('refuses a non-withdrawable owner before requesting a signed reservation', async context => {
+  const x = readyFixture(context);
+  vi.spyOn(x.rpc, 'observeStorage').mockImplementationOnce(async () => {
+    const snapshot = await InfrastructureRpcService.prototype.observeStorage.call(x.rpc);
+    delete snapshot.readyDecline;
+    return snapshot;
+  });
+  expect(await x.jobs.run(id)).toEqual(pending);
+  expect(x.reserve).not.toHaveBeenCalled();
+  expect(x.submit).not.toHaveBeenCalled();
+  expect(x.execute).not.toHaveBeenCalled();
+  expect(x.status()).toEqual({ revision: 0, submitted: false });
+});
+
+for (const field of ['jobVersion', 'withdrawalDigest'] as const) localJournal(
+  `checks the owner's persisted ${field} before submission`, async context => {
+    const x = readyFixture(context);
+    x.reserve.mockImplementationOnce(async request => {
+      const changed = { ...request, [field]: '0'.repeat(64) };
+      return InfrastructureRpcService.prototype.reserveStorage.call(x.rpc, changed);
+    });
+    expect(await x.jobs.run(id)).toEqual(pending);
+    expect(x.submit).not.toHaveBeenCalled();
+    expect(x.execute).not.toHaveBeenCalled();
+    expect(x.settle).not.toHaveBeenCalled();
+    expect((await x.writer.journal.resolve(id))?.state).toBe('ready');
+    expect(await x.operator.declineReady(x.options)).toBe(false);
+    expect(x.debt()).toBe(4 * GiB + 1024);
+    expect(() => x.openAdmission().assertDrained()).toThrow(/handoff/);
+  }
+);
+
+localJournal('rechecks a submitted version before claim, then permits only a verified withdrawal', async context => {
+  const x = readyFixture(context);
+  x.submit.mockImplementationOnce(async ticket => {
+    const result = await InfrastructureRpcService.prototype.submitStorage.call(x.rpc, ticket);
+    vi.spyOn(x.rpc, 'storageStatus').mockResolvedValueOnce({ ...x.status(), outstandingVersionDigest: '0'.repeat(64) });
+    return result;
+  });
+  expect(await x.jobs.run(id)).toEqual(pending);
+  expect(x.status().submitted).toBe(true);
+  expect(x.execute).not.toHaveBeenCalled();
+  expect(x.settle).not.toHaveBeenCalled();
+  expect((await x.writer.journal.resolve(id))?.state).toBe('ready');
+  expect(await x.operator.declineReady(x.options)).toBe(true);
+  expect(x.settle).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ outcome: 'declined-ready' }));
+  expect(() => x.openAdmission().assertDrained()).not.toThrow();
+});
+
+localJournal('does not consume a settlement claim for a different version of the original debt', async context => {
+  const x = readyFixture(context);
+  x.execute.mockRejectedValueOnce(Error('lost application response'));
+  expect(await x.jobs.run(id)).toEqual(pending);
+  x.records.proof = { ...x.saved, outcome: 'committed' };
+  const status = vi.spyOn(x.rpc, 'storageStatus');
+  const hold = x.status(), missingVersion = { ...hold };
+  delete missingVersion.outstandingVersionDigest;
+  for (const changed of [missingVersion, { ...hold, withdrawalDigest: '0'.repeat(64) },
+    { ...hold, outstandingVersionDigest: '0'.repeat(64) }, { ...hold, outstandingTopology: '0'.repeat(64) }]) {
+    status.mockResolvedValueOnce(changed);
+    expect(await x.jobs.reconcile(id)).toEqual(pending);
+    expect(x.settle).not.toHaveBeenCalled();
+    expect(() => x.openAdmission().assertDrained()).toThrow(/handoff/);
+  }
+  expect(await x.jobs.reconcile(id)).toEqual({ batch: id, state: 'committed' });
+  expect(x.execute).toHaveBeenCalledOnce();
+  expect(x.settle).toHaveBeenCalledOnce();
+  expect(() => x.openAdmission().assertDrained()).not.toThrow();
+});
+
 for (const phase of ['none', 'reserved', 'submitted']) localJournal(
   `withdraws a ready approval once after a lost response (${phase}), including a lost withdrawal acknowledgement`,
   async context => {
@@ -171,6 +241,32 @@ for (const phase of ['none', 'reserved', 'submitted']) localJournal(
     expect(x.settle).toHaveBeenCalledOnce();
     expect(x.execute).not.toHaveBeenCalled();
     expect(() => x.writer.approve(x.options.approval)).toThrow();
+  }
+);
+
+for (const withdrawn of [false, true]) localJournal(
+  `rejects a receipt that appears during the withdrawal observation (already withdrawn: ${withdrawn})`, async context => {
+    const x = readyFixture(context);
+    x.submit.mockImplementationOnce(async ticket => {
+      await InfrastructureRpcService.prototype.submitStorage.call(x.rpc, ticket);
+      throw Error('Lost submit response');
+    });
+    expect(await x.jobs.run(id)).toEqual(pending);
+    if (withdrawn) expect(await x.operator.declineReady(x.options)).toBe(true);
+    const original = x.status();
+    vi.spyOn(x.rpc, 'observeStorage').mockImplementationOnce(async () => {
+      const snapshot = await InfrastructureRpcService.prototype.observeStorage.call(x.rpc);
+      x.records.proof = { ...x.saved, outcome: 'committed' };
+      return snapshot;
+    });
+    expect(await x.writer.declineReady(x.options)).toBe(false);
+    expect(x.status()).toEqual(original);
+    expect(x.settle).toHaveBeenCalledTimes(withdrawn ? 1 : 0);
+    expect(x.execute).not.toHaveBeenCalled();
+    if (!withdrawn) {
+      expect((await x.writer.journal.resolve(id))?.state).toBe('ready');
+      expect(() => x.openAdmission().assertDrained()).toThrow(/handoff/);
+    }
   }
 );
 
@@ -283,6 +379,11 @@ it.runIf(typeof process.getuid === 'function' &&
     b.close();
     const restored = open();
     handles.push(restored);
+    const status = vi.spyOn(authority, 'storageStatus');
+    for (const field of ['outstandingVersionDigest', 'outstandingTopology', 'withdrawalDigest']) {
+      status.mockResolvedValueOnce({ ...x.status(), [field]: hash('orphaned hold') });
+      expect(await restored.recoverCommitted(recovery)).toBe(false);
+    }
     expect(await restored.recoverCommitted(recovery)).toBe(true);
     expect(await restored.recoverCommitted({ ...recovery,
       readFence: async () => ({ ...fence, fenceDigest: hash('other') }) })).toBe(false);

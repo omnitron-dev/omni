@@ -680,17 +680,35 @@ export class S3Adapter implements StorageAdapter {
     if (typeof prefix !== 'string' || !prefix || !prefix.isWellFormed() || Buffer.byteLength(prefix) > 1024 ||
         !Number.isSafeInteger(maxPages) || maxPages < 1) throw Error('Invalid S3 prefix scan bounds');
     signal.throwIfAborted();
-    this.assertDestination(expected);
+    const pin = { ...expected };
+    this.assertDestination(pin);
     const active = this.#active;
+    const matches = verifiedRoute(pin);
+    const host = (pin.forcePathStyle ? '' : pin.bucket + '.') + new URL(pin.endpoint).host;
+    const path = pin.forcePathStyle ? '/' + pin.bucket + '/' : '/';
     const seen = new Set<string>();
     let usedBytes = 0, objectCount = 0;
     let previousKey: Buffer | undefined, token: string | undefined;
     for (let page = 0; page < maxPages; page++) {
       signal.throwIfAborted();
       this.assertCurrent(active);
-      const result = await this.observeRead('LIST', this.client.send(new ListObjectsV2Command({
-        Bucket: this.bucket, Prefix: prefix, MaxKeys: 1000, ContinuationToken: token,
-      }), { abortSignal: signal }));
+      const cursor = token;
+      const command = new ListObjectsV2Command({
+        Bucket: pin.bucket, Prefix: prefix, MaxKeys: 1000, ContinuationToken: cursor,
+      });
+      // An empty page need not echo its prefix. Check the final request on
+      // every attempt so a different prefix or start-after cannot lower usage.
+      command.middlewareStack.add(next => async args => {
+        const req = args.request;
+        this.assertCurrent(active);
+        if (!HttpRequest.isInstance(req) || !matches(req) || req.method !== 'GET' || req.path !== path ||
+            req.headers['host'] !== host || req.query['list-type'] !== '2' || req.query['max-keys'] !== '1000' ||
+            req.query['prefix'] !== prefix || req.query['continuation-token'] !== cursor ||
+            Object.keys(req.query).some(k => !['list-type', 'max-keys', 'prefix', 'continuation-token'].includes(k) &&
+              !(k === 'x-id' && req.query[k] === 'ListObjectsV2'))) throw destinationError();
+        return next(args);
+      }, { name: 'verifyS3PrefixScan', step: 'deserialize', priority: 'low' });
+      const result = await this.observeRead('LIST', this.client.send(command, { abortSignal: signal }));
       signal.throwIfAborted();
       this.assertCurrent(active);
       const entries = result.Contents === undefined && result.KeyCount === 0 ? [] : result.Contents;

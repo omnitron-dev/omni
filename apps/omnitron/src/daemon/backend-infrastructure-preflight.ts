@@ -5,7 +5,7 @@ import type { InfrastructureHandoffState } from '../infrastructure/infrastructur
 import type { ContainerState, ResolvedContainer } from '../infrastructure/types.js';
 import { isDeepStrictEqual } from 'node:util';
 import { gatewayRedisDb } from '../infrastructure/gateway-redis-db.js';
-import { nativeProbeIssue } from '../shared/native-probe.js';
+import { nativeProbeBlocker } from '../shared/native-probe.js';
 
 const MAX_INPUT_BYTES = 16 * 1024 * 1024;
 
@@ -63,7 +63,7 @@ export interface ColdInfrastructurePreview {
   controlPlaneDatabase?: Awaited<ReturnType<typeof import('./control-plane-database.js').inspectControlPlaneDatabase>>;
   containers: Array<{ name: string; action: 'retain' | 'create' | 'start' | 'replace' | 'update-limits' | 'unknown';
     id?: string; changed?: string[]; reason?: string;
-    issue?: 'inspection-unavailable' | 'ownership-unverified' | 'unhealthy' | 'peer-unverified' | 'peer-unhealthy' | 'probe-unverified' }>;
+    issue?: 'inspection-unavailable' | 'ownership-unverified' | 'unhealthy' | 'peer-unverified' | 'peer-unhealthy' | 'probe-unverified' | 'probe-pending' }>;
 }
 
 /** Only canonical receiver directories can restore a binding. The container
@@ -146,17 +146,22 @@ async function checkoutProof(snapshot: InfrastructureHandoffState, gateway: Reso
     const { state } = await InfrastructureService.validateHandoff(snapshot);
     if (!state.ready || observations.size !== approved.containers.length)
       throw Error('Incomplete native observations');
+    let pending = false;
     for (const member of approved.containers) {
       const actual = observations.get(member.name), live = state.services[member.name], saved = snapshot.state.services[member.name];
-      if (!actual || !live || !saved || !isCheckoutGatewayStartedAt(live.startedAt) || nativeProbeIssue(live) ||
+      if (!actual || !live || !saved || !isCheckoutGatewayStartedAt(live.startedAt) ||
           [actual, live, saved].some(c => c.containerId !== member.id || c.status !== 'running' ||
             c.startedAt !== live.startedAt || c.health !== live.health || c.specHash !== live.specHash) ||
           !isDeepStrictEqual(actual.resources, live.resources) || actual.networkAttached !== live.networkAttached ||
           actual.image !== live.image || actual.stopTimeoutSeconds !== live.stopTimeoutSeconds)
         throw Error('Container identity or configuration changed during gateway inspection');
+      const blocker = nativeProbeBlocker(live);
+      if (blocker && !blocker.pending) throw Error('Unverified gateway group probe');
+      if (blocker) pending = true;
     }
     if (!isDeepStrictEqual(receipt, await readGatewayReceipt(checkout)) || await readGatewayReceipt(record))
       throw Error('The gateway receipt changed during validation');
+    return pending ? 'probe-pending' as const : 'retain' as const;
   };
 }
 
@@ -168,7 +173,7 @@ export async function previewColdInfrastructure(input: Buffer): Promise<ColdInfr
   const { createDefaultRegistry } = await import('../infrastructure/presets/index.js');
   const { getContainerState, hasLegacyContainerSpec, planContainerAction, containerSpecHash, containerSpecHashMatches } = await import('../infrastructure/container-runtime.js');
   const { assertReplacementVolumes, ownedContainerId } = await import('../infrastructure/owned-container.js');
-  const { planLegacyContainer } = await import('../infrastructure/existing-containers.js');
+  const { planLegacyContainer, LegacyProbePending } = await import('../infrastructure/existing-containers.js');
   const containers: ColdInfrastructurePreview['containers'] = [];
   for (const snapshot of infrastructure) {
     const retained = snapshot.containers;
@@ -186,7 +191,7 @@ export async function previewColdInfrastructure(input: Buffer): Promise<ColdInfr
       const observed = new Map<string, ContainerState>();
       const firstMember = containers.length;
       let checkout: { entry: ColdInfrastructurePreview['containers'][number];
-        verify: (observations: ReadonlyMap<string, ContainerState>) => Promise<void> } | undefined;
+        verify: (observations: ReadonlyMap<string, ContainerState>) => Promise<'probe-pending' | 'retain'> } | undefined;
       for (const prior of retained) {
         const original = previouslyResolved.find(c => c.name === prior.name);
         const desired = original ? next.find(c => c.name === prior.name) : prior;
@@ -232,9 +237,13 @@ export async function previewColdInfrastructure(input: Buffer): Promise<ColdInfr
           }
           else if (action.type === 'noop' || action.type === 'start') containers.push({ ...metadata, id, action: action.type === 'noop' ? 'retain' : 'start' });
           else throw Error('Unexpected existing container action');
-        } catch {
+        } catch (error) {
           // Only report health for an identified member of this allocation.
           const member = observed.get(prior.name);
+          if (error instanceof LegacyProbePending && member?.containerId) {
+            containers.push({ ...metadata, id: member.containerId, action: 'unknown', issue: 'probe-pending' });
+            continue;
+          }
           const issue = !inspected ? 'inspection-unavailable' : !member ? 'ownership-unverified' :
             member.health === 'unhealthy' ? 'unhealthy' : undefined;
           containers.push({ ...metadata, action: 'unknown', ...(issue && { issue }),
@@ -244,8 +253,8 @@ export async function previewColdInfrastructure(input: Buffer): Promise<ColdInfr
       if (checkout) {
         const { entry } = checkout;
         try {
-          await checkout.verify(observed);
-          entry.action = 'retain';
+          if (await checkout.verify(observed) === 'retain') entry.action = 'retain';
+          else entry.issue = 'probe-pending';
         } catch {
           entry.reason = 'Preserved checkout or native generation could not be verified';
           // The gateway proof spans the group. Report missing or unhealthy peers
@@ -259,13 +268,13 @@ export async function previewColdInfrastructure(input: Buffer): Promise<ColdInfr
       for (const entry of containers.slice(firstMember)) {
         if (entry.action !== 'retain') continue;
         const actual = observed.get(entry.name);
-        const issue = actual && entry.id === actual.containerId
-          ? nativeProbeIssue(actual, retained.some(c => c.name === entry.name && !!c.healthCheck))
-          : 'native identity is unknown';
-        if (issue) {
+        const blocker = actual && entry.id === actual.containerId
+          ? nativeProbeBlocker(actual, retained.some(c => c.name === entry.name && !!c.healthCheck))
+          : { issue: 'native identity is unknown', pending: false };
+        if (blocker) {
           entry.action = 'unknown';
-          entry.issue = actual?.health === 'unhealthy' ? 'unhealthy' : 'probe-unverified';
-          entry.reason = issue;
+          entry.issue = blocker.pending ? 'probe-pending' : actual?.health === 'unhealthy' ? 'unhealthy' : 'probe-unverified';
+          entry.reason = blocker.issue;
         }
       }
     });

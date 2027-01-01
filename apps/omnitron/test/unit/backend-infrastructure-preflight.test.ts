@@ -173,6 +173,11 @@ it('reports native health only after ownership has been verified and never forwa
     expect(JSON.stringify(refused)).not.toContain('private diagnostic');
     runtime.inspect.mockResolvedValueOnce({ ...peer, health: 'healthy' });
     expect((await previewColdInfrastructure(input)).containers[0]).not.toHaveProperty('issue');
+    runtime.inspect.mockResolvedValueOnce({ ...peer, health: 'healthy' });
+    plan.mockRejectedValueOnce(new existing.LegacyProbePending('private diagnostic'));
+    const pending = await previewColdInfrastructure(input);
+    expect(pending.containers).toMatchObject([{ action: 'unknown', id: peer.containerId, issue: 'probe-pending' }]);
+    expect(JSON.stringify(pending)).not.toContain('private diagnostic');
   } finally {
     plan.mockRestore();
   }
@@ -187,11 +192,13 @@ it('requires a current native success even for a cold noop without checkout or l
   const input = Buffer.from(JSON.stringify({ protocol: 1, infrastructure: [snapshot] }));
   const preview = async () => (await previewColdInfrastructure(input)).containers;
   expect(await preview()).toMatchObject([{ action: 'unknown', issue: 'probe-unverified' }]);
-  observed.healthCheck = { completedAt: new Date().toISOString(), exitCode: -1 };
+  observed.healthCheck = { completedAt: new Date(Date.now() + 60_000).toISOString(), exitCode: 0 };
   expect(await preview()).toMatchObject([{ action: 'unknown', issue: 'probe-unverified' }]);
+  observed.healthCheck = { completedAt: new Date().toISOString(), exitCode: -1 };
+  expect(await preview()).toMatchObject([{ action: 'unknown', issue: 'probe-pending', id: observed.containerId }]);
   observed.healthCheck = { completedAt: new Date().toISOString(), exitCode: 0 };
   expect(await preview()).toMatchObject([{ action: 'retain', id: observed.containerId }]);
-  expect(runtime.inspect).toHaveBeenCalledTimes(3);
+  expect(runtime.inspect).toHaveBeenCalledTimes(4);
   expect(runtime.start).not.toHaveBeenCalled();
   expect(runtime.create).not.toHaveBeenCalled();
   expect(runtime.remove).not.toHaveBeenCalled();

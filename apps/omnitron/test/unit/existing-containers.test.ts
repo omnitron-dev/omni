@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existingContainerMismatch, existingContainerProbes, inspectExistingInfrastructure, nativeFingerprint, planLegacyContainer, preservationDigest,
+import { LegacyProbePending, existingContainerMismatch, existingContainerProbes, inspectExistingInfrastructure, nativeFingerprint, planLegacyContainer, preservationDigest,
   preservationIssues, reconcileLegacyContainer, recoverPreservedExit, reviewExistingContainers, verifyGatewayCreation } from '../../src/infrastructure/existing-containers.js';
 import { InfrastructureService } from '../../src/infrastructure/infrastructure.service.js';
 import { stackServiceObservation } from '../../src/infrastructure/provisioning-outcome.js';
@@ -228,7 +228,11 @@ describe('preservation from actual Docker resources', () => {
     const { state } = await inspectExistingInfrastructure([desired], probes);
     const prior = state.services[desired.name]!;
     native.State.Health.Log.push({ End: completed, ExitCode: -1 });
-    await expect(planLegacyContainer(desired, native.Id, probes, prior)).rejects.toThrow('native readiness');
+    await expect(planLegacyContainer(desired, native.Id, probes, prior)).rejects.toBeInstanceOf(LegacyProbePending);
+    await expect(planLegacyContainer(desired, native.Id, probes, { ...prior, health: 'unhealthy' })).rejects.not.toBeInstanceOf(LegacyProbePending);
+    native.Mounts[0]!.RW = false;
+    await expect(planLegacyContainer(desired, native.Id, probes, prior)).rejects.not.toBeInstanceOf(LegacyProbePending);
+    native.Mounts[0]!.RW = true;
     expect((await planLegacyContainer(desired, native.Id, probes)).args).toEqual([]);
     native.State.Health.Log.push({ End: completed, ExitCode: 0 });
     native.State.StartedAt = '2026-11-13T00:00:00Z';

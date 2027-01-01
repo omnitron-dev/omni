@@ -3,7 +3,7 @@ import { promisify } from 'node:util';
 import { isDeepStrictEqual } from 'node:util';
 import { mountSourceMatches, ownedContainerId } from './owned-container.js';
 import { DEFAULT_STARTUP_MS, healthDurationNs as duration, laterContainerStart } from './container-lifecycle.js';
-import { currentInstanceProbe, nativeProbeIssue } from '../shared/native-probe.js';
+import { currentInstanceProbe, nativeProbeBlocker, nativeProbeIssue } from '../shared/native-probe.js';
 import { containerObservation, containerResources, containerSpecHash, inspectStackContainerOwnership, startContainer } from './container-runtime.js';
 import { DEFAULT_PORT_BIND_HOST, type ContainerState, type InfrastructureState, type ResolvedContainer } from './types.js';
 import { stackDefinitionFingerprint } from '../project/node-stack-stop.js';
@@ -196,19 +196,26 @@ function matchesHandoffOrder(desired: readonly ResolvedContainer[], approved: Ex
   return isDeepStrictEqual(prior, approved);
 }
 
+/** Only a fully matched, unchanged legacy container can wait for a new sample. */
+export class LegacyProbePending extends Error {}
+
 /** Read the same native evidence for preview and apply, including the complete predicted configuration. */
 export async function planLegacyContainer(desired: ResolvedContainer, id: string, probes = existingContainerProbes,
   admission?: ContainerState) {
   const [before] = await probes.inspect([id]);
   if (!before || before['Id'] !== id) throw Error('Historical container identity changed during reconciliation');
-  if (admission) {
-    const fresh = containerObservation(before, desired.name, true);
-    if (admission.containerId !== id || !admission.startedAt || fresh.startedAt !== admission.startedAt ||
-        nativeProbeIssue(fresh, !!desired.healthCheck))
-      throw Error('Historical container generation or native readiness changed during review');
-  }
+  const fresh = admission && containerObservation(before, desired.name, true);
+  if (admission && (admission.containerId !== id || !admission.startedAt || fresh?.startedAt !== admission.startedAt))
+    throw Error('Historical container generation changed during review');
   const image = await probes.image(desired.image);
   const mismatch = existingContainerMismatch(desired, before, image);
+  const blocker = fresh && nativeProbeBlocker(fresh, !!desired.healthCheck);
+  if (blocker) {
+    const prior = admission && nativeProbeBlocker(admission, !!desired.healthCheck);
+    if (!mismatch && blocker.pending && (!prior || prior.pending))
+      throw new LegacyProbePending('Historical container native readiness is pending');
+    throw Error('Historical container native readiness changed during review');
+  }
   const beforeFingerprint = nativeFingerprint(before);
   if (!mismatch) return { args: [], beforeFingerprint, expectedFingerprint: beforeFingerprint, image };
   if (mismatch !== 'resource limits differ') throw Error(`Cannot adopt existing ${desired.name}: ${mismatch}`);

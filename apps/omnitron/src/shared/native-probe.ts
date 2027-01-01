@@ -34,14 +34,21 @@ export function currentInstanceProbe(state: Observation): ContainerState['health
   };
 }
 
+/** A stale or failed sample on this still healthy generation can be observed
+ * again. Missing, foreign or future evidence never establishes that fact. */
+export function nativeProbeBlocker(state: Observation, required = false, now = Date.now()): { issue: string; pending: boolean } | null {
+  if (!required && !state.healthCheckDeclared && (!state.health || state.health === 'none')) return null;
+  if (state.health !== 'healthy') return { issue: 'native health is not ready', pending: false };
+  const probe = currentInstanceProbe(state);
+  if (!probe) return { issue: 'latest native probe is unknown', pending: false };
+  const age = now - Date.parse(probe.completedAt);
+  if (!Number.isFinite(age) || age < 0 || age > (probe.maxAgeMs ?? DEFAULT_PROBE_AGE_MS))
+    return { issue: 'latest native probe is not fresh', pending: Number.isFinite(age) && age >= 0 };
+  return probe.exitCode === 0 && !probe.failingStreak ? null : { issue: 'latest native probe failed', pending: true };
+}
+
 /** Admission only. An engine may still report healthy until the configured failure threshold.
  * Never reinterpret that aggregate or count failed observations as restart authority. */
 export function nativeProbeIssue(state: Observation, required = false, now = Date.now()): string | null {
-  if (!required && !state.healthCheckDeclared && (!state.health || state.health === 'none')) return null;
-  if (state.health !== 'healthy') return 'native health is not ready';
-  const probe = currentInstanceProbe(state);
-  if (!probe) return 'latest native probe is unknown';
-  const age = now - Date.parse(probe.completedAt);
-  if (!Number.isFinite(age) || age < 0 || age > (probe.maxAgeMs ?? DEFAULT_PROBE_AGE_MS)) return 'latest native probe is not fresh';
-  return probe.exitCode === 0 && !probe.failingStreak ? null : 'latest native probe failed';
+  return nativeProbeBlocker(state, required, now)?.issue ?? null;
 }

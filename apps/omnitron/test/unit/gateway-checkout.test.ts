@@ -419,8 +419,14 @@ it('previews a preserved checkout across a reload and a return only with live ev
   expect(snapshot.normalizedServices).toEqual({});
   expect(await preview()).toMatchObject({ id, action: 'retain' });
   expect(observations).toHaveBeenCalledWith(f.database.name, { orThrow: true, fullId: true });
+  const log = f.db.State.Health.Log;
+  log.push({ End: log[0]!.End, ExitCode: -1 });
+  expect(await preview()).toMatchObject({ id, action: 'unknown', issue: 'probe-pending' });
   changedId = true;
-  expect(await preview()).toMatchObject({ action: 'unknown' });
+  const changed = await preview();
+  expect(changed).toMatchObject({ action: 'unknown' });
+  expect(changed).not.toHaveProperty('issue', 'probe-pending');
+  log.pop();
   changedId = false;
   restarted = true;
   expect(await preview()).toMatchObject({ action: 'unknown' });

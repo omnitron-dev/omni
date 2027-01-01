@@ -53,7 +53,7 @@ interface ColdStartObservation {
     coverage: string;
     reason?: string;
     intentDigest?: string;
-    containers?: Array<{ name: string; id?: string; action: string; issue?: string }>;
+    containers?: Array<{ name: string; id?: string; action: string; issue?: string; changed?: string[] }>;
     controlPlaneDatabase?: { id?: string; action: string };
   };
 }
@@ -68,11 +68,13 @@ const runtimeInspections = new WeakMap<VerifiedRuntimeReference, Awaited<ReturnT
 
 // Candidate output can include native error details. Only known observations
 // belong in the durable refusal, and none of them authorizes retention.
-const previewIssues = new Set(['inspection-unavailable', 'ownership-unverified', 'unhealthy', 'peer-unverified', 'peer-unhealthy', 'probe-unverified']);
+const previewIssues = new Set(['inspection-unavailable', 'ownership-unverified', 'unhealthy', 'peer-unverified', 'peer-unhealthy', 'probe-unverified', 'probe-pending']);
 
 /** Both the foreground stack stop and native restart use the candidate's own cold-start prediction. */
 export async function reviewRuntimeInfrastructure(artifact: string, call: RuntimeUpdateCall,
-  { requireLive = false, separateConsole = false } = {}): Promise<{ current: string | null; infrastructure: RuntimeUpdateInfrastructure;
+  { requireLive = false, separateConsole = false, started }: {
+    requireLive?: boolean; separateConsole?: boolean; started?: RuntimeUpdateInfrastructure;
+  } = {}): Promise<{ current: string | null; infrastructure: RuntimeUpdateInfrastructure;
     preparedConsoleProtocol?: 1; preservationRenewalProtocol?: 1; directPairRestartProtocol?: 1 }> {
   const response = await call<ColdStartObservation>(['backend', 'select', artifact, '--check']);
   const infra = response.infrastructure;
@@ -93,20 +95,31 @@ export async function reviewRuntimeInfrastructure(artifact: string, call: Runtim
         return `${item.name}: unknown (${item.issue})`;
       return `${item.name}: ${item.action}`;
     });
-  if (changes.length) throw Error(`Cold start requires retained infrastructure. ${changes.join(', ')}. ${inspect}`);
+  const infrastructure: RuntimeUpdateInfrastructure = {
+    schemaScope: response.schemaScope,
+    ...(response.coldStackAdmissionProtocol === 1 && { coldStackAdmissionProtocol: 1 }),
+    ...(response.runtimeRestartProtocol === 1 && { runtimeRestartProtocol: 1 }),
+    digest: infra.intentDigest,
+    containers: infra.containers.map(({ name, id }) => ({ name, id: id! })).sort((a, b) => a.name.localeCompare(b.name)),
+    database: database?.id ?? null,
+  };
+  if (changes.length) {
+    // Only an explicit probe blocker on the complete live, reviewed allocation
+    // can defer post-start acceptance. Repeat the whole observation, never start.
+    if (started && coverage === 'reviewed-declarations' && response.current === artifact &&
+        (!database || database.action === 'retain') && infra.containers.every(item => item.changed === undefined) &&
+        resources.every(item => item.id && hash.test(item.id) && (item.action === 'retain' ||
+          (item.action === 'unknown' && 'issue' in item && item.issue === 'probe-pending'))) &&
+        isDeepStrictEqual(infrastructure, started))
+      throw new RuntimeObservationPending('infrastructure', 'Waiting for fresh native probes: ' + changes.join(', '));
+    throw Error(`Cold start requires retained infrastructure. ${changes.join(', ')}. ${inspect}`);
+  }
   return {
     current: response.current,
     ...(response.preparedConsoleProtocol === 1 && { preparedConsoleProtocol: 1 }),
     ...(response.preservationRenewalProtocol === 1 && { preservationRenewalProtocol: 1 }),
     ...(response.directPairRestartProtocol === 1 && { directPairRestartProtocol: 1 }),
-    infrastructure: {
-      schemaScope: response.schemaScope,
-      ...(response.coldStackAdmissionProtocol === 1 && { coldStackAdmissionProtocol: 1 }),
-      ...(response.runtimeRestartProtocol === 1 && { runtimeRestartProtocol: 1 }),
-      digest: infra.intentDigest,
-      containers: infra.containers.map(({ name, id }) => ({ name, id: id! })).sort((a, b) => a.name.localeCompare(b.name)),
-      database: database?.id ?? null,
-    },
+    infrastructure,
   };
 }
 
@@ -864,8 +877,8 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
     else throw Error('Saved launch and reviewed release disagree for ' + projectKey(stack));
     return { digest: review.digest, selection };
   };
-  const coldPreview = async (artifact: string, observation?: RuntimeObservation) =>
-    (await reviewRuntimeInfrastructure(artifact, args => observeCall(args, observation))).infrastructure;
+  const coldPreview = async (artifact: string, observation?: RuntimeObservation, started?: RuntimeUpdateInfrastructure) =>
+    (await reviewRuntimeInfrastructure(artifact, args => observeCall(args, observation), started ? { started } : {})).infrastructure;
   const stopped = async (previous: RuntimeUpdateRetiringIdentity) => {
     const config = await readManagedRuntime(home);
     if (!config || config.scope !== previous.scope) throw Error('Native service instance changed');
@@ -935,7 +948,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
           throw new RuntimeObservationConflict('Launch declaration, volumes or runtime selection changed for ' + projectKey(prior));
       }
       let actual: RuntimeUpdateInfrastructure;
-      try { actual = await coldPreview(expect, observation); }
+      try { actual = await coldPreview(expect, observation, inspected ? undefined : plan.infrastructure); }
       catch (error) {
         // JSON carries an explicit pending code from the serving process. A
         // foreign lease or an unclassified transport error is not startup work.

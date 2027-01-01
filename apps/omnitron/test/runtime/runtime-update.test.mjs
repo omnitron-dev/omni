@@ -12,10 +12,10 @@ import { RedisHealthIndicator } from '@omnitron-dev/titan-health';
 import { register } from 'tsx/esm/api';
 const loader = register({ namespace: 'runtime-update-test' });
 const { runRuntimeUpdate, readRuntimeUpdateReceipt, readPreparedRuntimeUpdate, runtimeUpdateHealthRegression } = await loader.import('../../src/daemon/runtime-update.ts', import.meta.url);
-const { assertRetiringOwnerExited, assertLocalIdle, assertLocalReview, assertReviewedBoot, assertSameSavedSelection, registeredStackInventory, assertRegistryScope, assertRegistryInventory, assertRegistryServing, inspectRegistryGroup, assertLocalServiceTargets, assertRetainedRuntimeInfrastructure, assertRollbackStackScope, withServingRollbackAdmission } = await loader.import('../../src/daemon/runtime-update-host.ts', import.meta.url);
+const { reviewRuntimeInfrastructure, assertRetiringOwnerExited, assertLocalIdle, assertLocalReview, assertReviewedBoot, assertSameSavedSelection, registeredStackInventory, assertRegistryScope, assertRegistryInventory, assertRegistryServing, inspectRegistryGroup, assertLocalServiceTargets, assertRetainedRuntimeInfrastructure, assertRollbackStackScope, withServingRollbackAdmission } = await loader.import('../../src/daemon/runtime-update-host.ts', import.meta.url);
 const { readRetiringRuntimeProcesses } = await loader.import('../../src/daemon/runtime-update-processes.ts', import.meta.url);
 const { assertReviewableBackendActivity, retainReviewedBackups } = await loader.import('../../src/shared/backup-admission.ts', import.meta.url);
-const { RuntimeObservationPending, RuntimeObservationTimeout, RuntimeObservationUnconfirmed } = await loader.import('../../src/daemon/runtime-observation.ts', import.meta.url);
+const { observeRuntimeUntil, RuntimeObservationPending, RuntimeObservationTimeout, RuntimeObservationUnconfirmed } = await loader.import('../../src/daemon/runtime-observation.ts', import.meta.url);
 import { BACKEND_ACTIVITY_COUNTERS } from '../../src/shared/dto/backend.ts';
 
 test('local and standalone fleet review distinguish missing, invalid and active operations', () => {
@@ -1109,6 +1109,69 @@ test('reconciliation confirms a serving candidate after a lost result without re
   await fs.writeFile(path.join(directory, 'current.json'), JSON.stringify({ ...pending, restoreAttempted: true }));
   await assert.rejects(runRuntimeUpdate({ actions, directory, operation: 'reconcile', digest: review.digest }), /entered restoration/);
   assert.equal(starts, 1); assert.equal(stops, 1);
+});
+
+function retainedPreview(pending) {
+  const containers = ['example-api', 'example-db', 'example-gateway'].map((name, index) => ({
+    name, id: String(index + 1).repeat(64),
+    ...(pending ? { action: 'unknown', issue: 'probe-pending' } : { action: 'retain' }),
+  }));
+  return { checked: true, candidate: target, current: target, schemaScope: 'all',
+    infrastructure: { coverage: 'reviewed-declarations', intentDigest: 'd'.repeat(64), containers,
+      controlPlaneDatabase: { action: 'retain', id: 'e'.repeat(64) } } };
+}
+
+test('post-start admission waits for all fresh native probes without repeating the start', async t => {
+  const directory = await privateInstance(t);
+  const plan = planFor(directory, { pid: process.pid, generation: 'original' });
+  const { infrastructure } = await reviewRuntimeInfrastructure(target, async () => retainedPreview(false));
+  plan.infrastructure = infrastructure;
+  let stops = 0, starts = 0, reads = 0;
+  const actions = {
+    async prepare() { return plan; }, async admit() {}, async validateStop() {},
+    async stop() { stops++; }, async assertStopped() {}, async start() { starts++; },
+    validateRestore: validateFixtureRestore,
+    async accept() {
+      return observeRuntimeUntil(async () => {
+        const reviewed = await reviewRuntimeInfrastructure(target, async args => {
+          assert.deepEqual(args, ['backend', 'select', target, '--check']);
+          return retainedPreview(++reads < 3);
+        }, { started: infrastructure });
+        assert.deepEqual(reviewed.infrastructure, infrastructure);
+        return { ownerId: 'replacement' };
+      }, 1000, 'native admission', 1);
+    },
+  };
+  const { digest } = await runRuntimeUpdate({ actions, directory, operation: 'prepare' });
+  const result = await runRuntimeUpdate({ actions, directory, operation: 'apply', digest });
+  assert.equal(result.phase, 'accepted');
+  assert.deepEqual([stops, starts, reads], [1, 1, 3]);
+});
+
+test('only the exact live allocation can wait, within the original post-start deadline', async () => {
+  const { infrastructure: started } = await reviewRuntimeInfrastructure(target, async () => retainedPreview(false));
+  const pending = async () => retainedPreview(true);
+  await assert.rejects(reviewRuntimeInfrastructure(target, pending), /Cold start requires retained/);
+  await assert.rejects(observeRuntimeUntil(() => reviewRuntimeInfrastructure(target, pending, { started }), 40, 'native admission', 1),
+    error => error instanceof RuntimeObservationTimeout && error.details.lastObservation.stage === 'infrastructure');
+  for (const change of [
+    p => { p.current = previous; },
+    p => { p.infrastructure.coverage = 'certified-declarations'; },
+    p => { p.infrastructure.intentDigest = 'c'.repeat(64); },
+    p => { p.infrastructure.controlPlaneDatabase.action = 'move-network'; },
+    p => { p.infrastructure.containers.pop(); },
+    p => { p.infrastructure.containers[0].changed = ['healthCheck']; },
+    p => { p.infrastructure.containers[0].id = '9'.repeat(64); },
+    p => { delete p.infrastructure.containers[0].id; },
+    p => { delete p.infrastructure.containers[0].issue; },
+    p => { p.infrastructure.containers[0].issue = 'unhealthy'; },
+    p => { p.infrastructure.containers[0].issue = 'probe-unverified'; },
+    p => { p.infrastructure.containers[0].action = 'replace'; },
+  ]) {
+    const preview = retainedPreview(true);
+    change(preview);
+    await assert.rejects(reviewRuntimeInfrastructure(target, async () => preview, { started }), /Cold start requires retained/);
+  }
 });
 
 for (const error of [

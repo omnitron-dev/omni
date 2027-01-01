@@ -160,6 +160,10 @@ test('prepared ancestor publication requires exact inputs before opening a check
     ['--finish', ...pin, '--workspace', 'relative', '--managed-registry'],
     ['--finish', ...pin, ...target, '--profile', 'stack'],
     ['--finish', ...pin, ...target, '--registry', 'http://localhost:4444/'],
+    ['--receive', '42', ...pin, ...target],
+    ['--receive', '42', ...pin, '--workspace', 'relative'],
+    ['--receive', '0', ...pin, '--workspace', repo],
+    ['--receive', '42', '--prepared-commit', 'main', '--workspace', repo],
   ]) {
     await assert.rejects(releaseProgram().parseAsync(['release', '1.2.3', ...args], { from: 'user' }),
       /--prepared-commit requires/);
@@ -610,7 +614,16 @@ for (const name of ['base', 'client']) writeFileSync('packages/' + name + '/inde
   await assert.rejects(fs.stat(producerDirectory), { code: 'ENOENT' });
   await assert.rejects(git('rev-parse', 'refs/tags/v' + version));
   await fs.writeFile(portable, accepted);
-  await release('--receive', '7101');
+  const physical = await fs.realpath(workspace);
+  const receive = revision => release('--receive', '7101', '--workspace', physical, '--prepared-commit', revision);
+  await assert.rejects(receive(commit), /Prepared checkout must match/);
+  // Only the mocked GitHub artifact reader is used here. Restore the local
+  // test remote before exercising any publication operation.
+  await git('remote', 'set-url', 'origin', 'https://github.com/omnitron-dev/omni.git');
+  try {
+    await assert.rejects(receive(before), /Prepared checkout must match/);
+    await receive(commit);
+  } finally { await git('remote', 'set-url', 'origin', origin); }
   await release('--receive', '7101');
   const prepared = await status();
   assert.equal(prepared.phase, 'prepared');

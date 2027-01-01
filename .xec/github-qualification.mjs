@@ -247,16 +247,24 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
     const select = () => selectArtifact(selection, evidence, name, limit, preparation);
     const artifact = await select();
     progress('Receiving ' + name + ' · ' + artifact.size_in_bytes + ' bytes');
-    // A caller supplying its own transport owns all I/O. Only the public GitHub
-    // endpoint with a bounded native pair uses parallel byte ranges.
-    if (!preparation && run === releaseCommand && (!process.env.GH_HOST || process.env.GH_HOST === 'github.com') &&
-        artifact.size_in_bytes >= 8 * 1024 ** 2 && artifact.size_in_bytes <= maxZip) {
+    // Custom transports still own all their I/O. On public GitHub send
+    // large, immutable artifacts through the same bounded range reader.
+    const ranged = run === releaseCommand && (!process.env.GH_HOST || process.env.GH_HOST === 'github.com') &&
+      artifact.size_in_bytes >= 8 * 1024 ** 2 && artifact.size_in_bytes <= maxZip;
+    if (ranged && preparation && context.preparationFiles) {
+      const { receiveArtifactZip } = await import('./native-transfer.js');
+      const { extractPreparationZip } = await import('./preparation-zip.js');
+      const zip = await receiveArtifactZip({ root, repo, context, evidence, artifact, select, progress,
+        timeoutMs: policy.qualification.timeoutMs });
+      return extractPreparationZip(zip, directory, context.preparationFiles, context.signal);
+    } else if (ranged && !preparation) {
       const { receiveNative } = await import('./native-transfer.js');
       return receiveNative({ root, repo, context, evidence, directory, artifact, select, progress,
         timeoutMs: policy.qualification.timeoutMs });
+    } else {
+      await run(root, 'gh', ['run', 'download', String(evidence.id), '--repo', repo, '--name', name, '--dir', directory],
+        { timeoutMs: policy.qualification.timeoutMs, signal: context.signal });
     }
-    await run(root, 'gh', ['run', 'download', String(evidence.id), '--repo', repo, '--name', name, '--dir', directory],
-      { timeoutMs: policy.qualification.timeoutMs, signal: context.signal });
     if (preparation) {
       const current = await select();
       if (current.id !== artifact.id || current.size_in_bytes !== artifact.size_in_bytes || current.digest !== artifact.digest)

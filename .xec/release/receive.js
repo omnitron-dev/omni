@@ -20,7 +20,8 @@ export async function receivePreparation(root, plan, runId, run = releaseCommand
     ...packages.map(pkg => encodeURIComponent(pkg.name) + '.tgz')].sort();
   let installed = false;
   try {
-    await githubQualification({ root, policy, run }).downloadPreparation({ ...plan, request: saved }, runId, staging);
+    await githubQualification({ root, policy, run, progress: console.error }).downloadPreparation(
+      { ...plan, request: saved, preparationFiles: files }, runId, staging);
     const entries = await fs.readdir(staging, { withFileTypes: true });
     assert.ok(entries.every(entry => entry.isFile()), 'Preparation contains a nonregular file');
     assert.deepEqual(entries.map(entry => entry.name).sort(), files, 'Preparation file inventory differs');

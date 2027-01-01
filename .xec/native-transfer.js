@@ -1,5 +1,6 @@
 // GitHub's artifact ID is immutable within an attempt. Keep bytes private until a
-// second selection and both the ZIP and native digests agree. No mutation is retried.
+// second selection and the ZIP digest agree. No mutation is retried.
+import { createHash } from 'node:crypto';
 import { Writable } from 'node:stream';
 import { setTimeout as pause } from 'node:timers/promises';
 import { writeFile } from 'node:fs/promises';
@@ -9,7 +10,7 @@ import { decodeNativeZip, maxZip } from './native-zip.js';
 
 class Refusal extends Error {}
 function ensure(ok, reason) {
-  if (!ok) throw new Refusal('Native artifact: ' + reason);
+  if (!ok) throw new Refusal('GitHub artifact: ' + reason);
 }
 const width = 6,
   blockSize = 1024 ** 2;
@@ -93,16 +94,13 @@ function sliceReply(raw, range, size) {
   return body;
 }
 
-export async function receiveNative(
-  { root, repo, artifact, context, evidence, directory, select, timeoutMs, progress },
-  get = capture
-) {
+async function receive({ root, repo, artifact, context, evidence, select, timeoutMs, progress }, get, kind) {
   const { id, size_in_bytes: size, digest, name } = artifact;
   const { commit, previous, node } = context;
-  const source = evidence.workflowCommit ?? commit;
+  const source = kind === 'native' ? (evidence.workflowCommit ?? commit) : commit;
   const taggedAttempt = artifact.workflow_run?.run_attempt;
   const runId = evidence.id,
-    attempt = evidence.attempt;
+    attempt = kind === 'native' ? evidence.attempt : evidence.run_attempt;
   const valid = (a) =>
     a?.id === id &&
     a.name === name &&
@@ -114,12 +112,25 @@ export async function receiveNative(
     a.workflow_run.run_attempt === taggedAttempt &&
     (taggedAttempt === undefined || taggedAttempt === attempt);
   ensure(
-    valid(artifact) &&
+    Number.isSafeInteger(runId) &&
+      runId > 0 &&
+      Number.isSafeInteger(attempt) &&
+      attempt > 0 &&
+      (evidence.run_attempt === undefined || evidence.run_attempt === attempt) &&
+      (evidence.attempt === undefined || evidence.attempt === attempt) &&
+      (evidence.commit === undefined || evidence.commit === commit) &&
+      (evidence.head_sha === undefined || evidence.head_sha === source) &&
+      (evidence.workflowCommit === undefined || evidence.workflowCommit === source) &&
+      /^[a-f0-9]{40}$/.test(source) &&
+      valid(artifact) &&
       Number.isSafeInteger(id) &&
       id > 0 &&
+      typeof name === 'string' &&
+      name.length > 0 &&
       Number.isSafeInteger(size) &&
       size > 0 &&
       size <= maxZip &&
+      typeof digest === 'string' &&
       /^sha256:[a-f0-9]{64}$/.test(digest),
     'invalid identity'
   );
@@ -171,7 +182,7 @@ export async function receiveNative(
         sliceReply(bytes, { from, to }, size).copy(archive, from);
         completed += to - from + 1;
         if (completed === size || completed % (16 * blockSize) === 0)
-          progress('Received ' + completed + '/' + size + ' native bytes');
+          progress('Received ' + completed + '/' + size + ' ' + kind + ' bytes');
       }
     } catch (error) {
       group.abort(error);
@@ -185,7 +196,7 @@ export async function receiveNative(
       signal.throwIfAborted();
       ranges = pass.deferred;
       if (ranges.length) {
-        progress('Deferred ' + ranges.length + ' native ranges, retry ' + (retry + 1) + '/2');
+        progress('Deferred ' + ranges.length + ' ' + kind + ' ranges, retry ' + (retry + 1) + '/2');
         try {
           await pause(1000 * 2 ** retry, undefined, { signal });
         } catch (error) {
@@ -196,17 +207,32 @@ export async function receiveNative(
     }
   }
   ensure(completed === size, 'incomplete transfer');
-  const { meta, body } = decodeNativeZip(archive, {
-    size_in_bytes: size,
-    digest,
-    runId,
-    attempt,
-    commit,
-    previous,
-    node,
-  });
+  // The native decoder checks the same digest before reading either member.
+  // Keep both paths single-pass over the ZIP and re-select only after validation.
+  let payload = archive;
+  if (kind === 'native') {
+    payload = decodeNativeZip(archive, { size_in_bytes: size, digest, runId, attempt, commit, previous, node });
+  } else {
+    ensure('sha256:' + createHash('sha256').update(archive).digest('hex') === digest, 'GitHub archive digest');
+  }
   ensure(valid(await select()), 'selection changed during download');
   signal.throwIfAborted();
+  return { payload, signal };
+}
+
+// The caller owns archive-specific validation and extraction. Never write a
+// member or a partial ZIP to the supplied directory.
+export async function receiveArtifactZip(input, get = capture) {
+  const { payload } = await receive(input, get, 'artifact');
+  return payload;
+}
+
+export async function receiveNative(input, get = capture) {
+  const { directory } = input;
+  const {
+    payload: { meta, body },
+    signal,
+  } = await receive(input, get, 'native');
   // The caller supplies an exclusive staging directory. It verifies the complete
   // inventory and publishes it as a single unit after the native runtime check.
   for (const [name, data] of [

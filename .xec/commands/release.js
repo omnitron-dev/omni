@@ -85,14 +85,16 @@ async function runRelease(version, operation, values, source = defaultRoot, gith
   if (actions && (!['plan', 'list', 'status', 'prepare'].includes(operation) || values.managedRegistry ||
       values.registry || values.pushSource || values.previous || values.fromQualified || values.profile !== undefined))
     throw Error('Publishing or confirming a release requires the operator');
-  const ancestor = values.preparedCommit !== undefined;
-  if (ancestor && (operation !== 'finish' || !version || !values.managedRegistry || values.registry !== undefined ||
+  const pinnedReceipt = operation === 'receive' && values.preparedCommit !== undefined;
+  const ancestor = operation === 'finish' && values.preparedCommit !== undefined;
+  if (values.preparedCommit !== undefined && ((!ancestor && !pinnedReceipt) || !version ||
+      (pinnedReceipt ? values.managedRegistry || !/^[1-9][0-9]*$/.test(values.receive) : !values.managedRegistry) || values.registry !== undefined ||
       values.profile !== undefined || !/^[a-f0-9]{40}$/.test(values.preparedCommit) ||
       !values.workspace || !path.isAbsolute(values.workspace)))
-    throw Error('--prepared-commit requires --finish, a full commit, --managed-registry and an absolute --workspace');
-  if (values.workspace !== undefined && !ancestor &&
+    throw Error('--prepared-commit requires a full commit, an absolute --workspace and either --receive ID or --finish --managed-registry');
+  if (values.workspace !== undefined && !ancestor && !pinnedReceipt &&
       (operation !== 'github' || !values.workspace.trim() || !version || values.profile !== undefined))
-    throw Error('--workspace requires --github-only or a reviewed --finish with --prepared-commit');
+    throw Error('--workspace requires --github-only or --prepared-commit with --receive or --finish');
   const root = path.resolve(values.workspace ?? source);
   const intake = [values.issuer, values.out, values.destination];
   if (intake.some(value => value !== undefined) && (!values.profile || operation !== 'ship'))
@@ -169,9 +171,10 @@ async function runRelease(version, operation, values, source = defaultRoot, gith
   }
   const recover = operation === 'github';
   if (values.workspace !== undefined) {
-    if (ancestor) await assertPreparedCheckout(root, values.preparedCommit);
+    if (ancestor || pinnedReceipt) await assertPreparedCheckout(root, values.preparedCommit);
     await assertCleanReleaseTree(root);
-    if (!await assertReleaseHead(root, version)) throw Error('Historical recovery requires the exact local tag at HEAD');
+    // The receipt creates the tag. Publication and historical recovery require that tag.
+    if (!pinnedReceipt && !await assertReleaseHead(root, version)) throw Error('Historical recovery requires the exact local tag at HEAD');
   }
   // Refuse unsupported installed build dependencies before changing versions or
   // starting costly qualification. Sealed resume/publication does not rebuild.
@@ -264,8 +267,17 @@ async function runRelease(version, operation, values, source = defaultRoot, gith
     }
 
     if (operation === 'receive') {
+      if (pinnedReceipt) {
+        await assertPreparedCheckout(root, values.preparedCommit);
+        if (plan.commit !== values.preparedCommit) throw Error('Preparation plan changed');
+      }
       await releaseSection(root, plan.commit, version);
       const { prepared } = await receivePreparation(root, plan, values.receive, githubRun);
+      if (pinnedReceipt) {
+        await assertPreparedCheckout(root, values.preparedCommit);
+        await assertCleanReleaseTree(root);
+        if (prepared.commit !== values.preparedCommit) throw Error('Prepared commit changed during receipt');
+      }
       await ensureReleaseTag(root, version);
       console.log(`Accepted ${prepared.artifacts.length} archives from GitHub run ${values.receive}. Publish with xec release ${version} --finish --managed-registry.`);
       return;
@@ -371,8 +383,8 @@ export function command(program, options = {}) {
     .option('--from-qualified <commit>', 'Reuse qualified code after an exact metadata-only version change')
     .option('--push-source', 'Push the exact source branch for CI before qualification, without tags')
     .option('--registry <url>', 'Omnitron registry or an isolated loopback test registry')
-    .option('--workspace <directory>', 'Use a clean tag checkout for --github-only or --finish with --prepared-commit')
-    .option('--prepared-commit <sha>', 'Finish a verified ancestor of main without updating the branch')
+    .option('--workspace <directory>', 'Use a clean checkout for --github-only or --receive / --finish with --prepared-commit')
+    .option('--prepared-commit <sha>', 'Receive archives or finish a verified release without updating the branch')
     .option('--managed-registry', 'Check public availability on dry run and authorize the local publisher for uploads')
     .option('--profile <file>', 'Publish a verified application build to its registered project Git remote')
     .option('--issuer <file>', 'Reviewed application intake request for --ship')
@@ -381,6 +393,7 @@ export function command(program, options = {}) {
     .addHelpText('after', `
 Prepare accepted npm bytes: xec release VERSION --prepare
 Publish accepted bytes: xec release VERSION --finish --managed-registry
+Receive an interrupted download: xec release VERSION --receive RUN_ID --workspace ABSOLUTE_DIR --prepared-commit SHA
 Finish an earlier preparation: xec release VERSION --finish --managed-registry --workspace ABSOLUTE_DIR --prepared-commit SHA
 Resume after the tag is pushed: xec release VERSION --resume --managed-registry
 Recover only the GitHub release: xec release VERSION --github-only --workspace DIR

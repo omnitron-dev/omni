@@ -1,16 +1,17 @@
-// This delivery has exactly two regular files. Never extract a member path.
-// Both the GitHub ZIP digest and the inner receipt are required before publication.
+// GitHub Actions produces flat, streamed ZIPs. Never extract a member path.
+// Each caller supplies an independent allowlist, after verifying the archive digest.
 import { createHash } from 'node:crypto';
 import { crc32, inflateRawSync } from 'node:zlib';
 function check(ok, reason) {
-  if (!ok) throw Error('Invalid native ZIP: ' + reason);
+  if (!ok) throw Error('Invalid GitHub ZIP: ' + reason);
 }
 const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
 export const maxZip = 160 * 1024 ** 2;
 const maxTgz = maxZip + 1024 ** 2;
-export function decodeNativeZip(bytes, pin) {
-  const { commit, previous, attempt, node } = pin;
-  check(bytes.length === pin.size_in_bytes && 'sha256:' + sha(bytes) === pin.digest, 'GitHub archive digest');
+export function decodeActionsZip(bytes, limits, totalLimit, signal) {
+  const expected = limits.size;
+  check(Buffer.isBuffer(bytes) && expected > 0 && expected <= 128, 'member inventory');
+  signal?.throwIfAborted();
   const u16 = (p) => bytes.readUInt16LE(p),
     u32 = (p) => bytes.readUInt32LE(p);
   const u64 = (p) => {
@@ -35,18 +36,18 @@ export function decodeNativeZip(bytes, pin) {
         u64(end + 4) === 44 &&
         !u32(end + 16) &&
         !u32(end + 20) &&
-        u64(end + 24) === 2 &&
-        u64(end + 32) === 2 &&
-        (count === 65535 || count === 2) &&
+        u64(end + 24) === expected &&
+        u64(end + 32) === expected &&
+        (count === 65535 || count === expected) &&
         (size === 0xffffffff || size === u64(end + 40)) &&
         (offset === 0xffffffff || offset === u64(end + 48)),
       'ZIP64 end'
     );
-    count = 2;
+    count = expected;
     size = u64(end + 40);
     offset = u64(end + 48);
   }
-  check(count === 2 && offset + size === end && size <= 4096, 'central directory');
+  check(count === expected && offset + size === end && size <= 2048 * count, 'central directory');
   // ZIP64 extension only for explicit sentinel fields. Arbitrary alternate
   // names, link metadata, file comments and encrypted members are unsupported.
   function expand(pos, len, fields) {
@@ -62,7 +63,8 @@ export function decodeNativeZip(bytes, pin) {
     return fields;
   }
   const entries = [];
-  let p = offset;
+  const remaining = new Map(limits);
+  let p = offset, total = 0;
   for (let i = 0; i < count; i++) {
     check(p + 46 <= end && u32(p) === 0x02014b50 && !u16(p + 32) && !u16(p + 34), 'central record');
     const flags = u16(p + 8),
@@ -70,17 +72,15 @@ export function decodeNativeZip(bytes, pin) {
       nl = u16(p + 28),
       ext = u16(p + 30),
       attrs = u32(p + 38);
+    check(nl > 0 && nl <= 255 && p + 46 + nl + ext <= end, 'central member bounds');
     const name = bytes.subarray(p + 46, p + 46 + nl);
-    const key = name.equals(Buffer.from('runtime.tgz'))
-      ? 'body'
-      : name.equals(Buffer.from('NATIVE.json'))
-        ? 'meta'
-        : null;
-    check(key && !entries.some((entry) => entry.key === key), 'unexpected or duplicate name');
+    const key = name.toString('utf8');
+    const limit = remaining.get(key);
+    check(remaining.delete(key) && name.equals(Buffer.from(key)), 'unexpected or duplicate name');
     check(
       (flags & ~0x80e) === 0 &&
         (method === 8 || (method === 0 && !(flags & 6))) &&
-        !(attrs & 0x10) &&
+        !(attrs & 0x418) &&
         [0, 8].includes(attrs >>> 28) &&
         !((attrs >>> 16) & 0o6000),
       'file flags, type or mode'
@@ -90,9 +90,11 @@ export function decodeNativeZip(bytes, pin) {
       packed: u32(p + 20),
       at: u32(p + 42),
     });
+    total += plain;
     check(
       plain > 0 &&
-        plain <= (key === 'body' ? maxTgz : 16384) &&
+        plain <= limit &&
+        total <= totalLimit &&
         packed > 0 &&
         packed <= maxZip &&
         (method === 8 || plain === packed),
@@ -114,8 +116,9 @@ export function decodeNativeZip(bytes, pin) {
   }
   entries.sort((a, b) => a.at - b.at);
   check(p === end && entries[0].at === 0, 'unexpected directory or prefix');
-  const result = {};
+  const result = new Map();
   for (const [i, entry] of entries.entries()) {
+    signal?.throwIfAborted();
     const { key, flags, method, name, plain, packed, at, crc, version, time } = entry;
     const next = entries[i + 1]?.at ?? offset;
     check(
@@ -160,8 +163,17 @@ export function decodeNativeZip(bytes, pin) {
       output = z.buffer;
     }
     check(output.length === plain && crc32(output) === crc, 'member integrity');
-    result[key] = output;
+    result.set(key, output);
   }
+  return result;
+}
+
+// Both the GitHub ZIP digest and the inner native receipt are required before publication.
+export function decodeNativeZip(bytes, pin) {
+  const { commit, previous, attempt, node } = pin;
+  check(bytes.length === pin.size_in_bytes && 'sha256:' + sha(bytes) === pin.digest, 'GitHub archive digest');
+  const files = decodeActionsZip(bytes, new Map([['runtime.tgz', maxTgz], ['NATIVE.json', 16384]]), maxTgz + 16384);
+  const result = { body: files.get('runtime.tgz'), meta: files.get('NATIVE.json') };
   const proof = JSON.parse(new TextDecoder('utf8', { fatal: true }).decode(result.meta));
   check(typeof proof?.runtime === 'string' && /^[a-f0-9]{64}$/.test(proof.runtime), 'proof runtime');
   check(['arm64', 'x64'].includes(proof.arch), 'architecture');

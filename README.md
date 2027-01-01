@@ -193,6 +193,22 @@ Run `pnpm exec xec release <version> --status` in the same clean checkout. This 
 | `partial-publication` | Check `uploads` below. Once resolved, use `--resume --managed-registry` with the original version and archives. |
 | `registry-receipts-complete` | Run `--published` to compare both destinations. If GitHub creation was interrupted, use `--github-only`. |
 
+If GitHub finished preparing a release and the download was interrupted,
+keep the original checkout and its dispatch receipt. A qualified operator
+can fetch that exact run into the clean release checkout. The run, attempt,
+source and inventory must match. Use the original full commit ID.
+
+```sh
+pnpm exec xec release "$VERSION" --receive "$RUN_ID" \
+  --workspace "$ABSOLUTE_CHECKOUT" --prepared-commit "$COMMIT"
+```
+
+The receipt step creates only a local tag. Large supported GitHub archives
+are read in bounded ranges. A transient read error keeps completed ranges
+in memory and reduces concurrency. If the process exits, the next attempt
+downloads the archive again. Xec verifies the archive digest and exact
+file list before accepting the package batch.
+
 For a local build, use `--prepare` followed by `--finish --managed-registry` with the same version. To push only the prepared commit and annotated tag, use `--push`.
 
 After the exact tag is on the remote, `--publish` and `--resume` are equivalent. Both reuse the sealed archives, reconcile previous uploads and complete the release on Verdaccio and GitHub. A missing or different remote tag blocks uploads.

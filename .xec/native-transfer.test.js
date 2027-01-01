@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createHash } from 'node:crypto';
 import { crc32, deflateRawSync, gzipSync } from 'node:zlib';
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,7 +11,8 @@ import { ExecutionEngine } from '@xec-sh/core';
 import { releaseCommand } from '@xec-sh/ops/release';
 import { githubQualification } from './github-qualification.mjs';
 import { decodeNativeZip } from './native-zip.js';
-import { receiveNative } from './native-transfer.js';
+import { extractPreparationZip } from './preparation-zip.js';
+import { receiveArtifactZip, receiveNative } from './native-transfer.js';
 
 const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const block = 1024 ** 2;
@@ -22,6 +24,8 @@ const policy = { repository: repo, branch: 'main', qualification: { timeoutMs: 2
 // Write the ZIP independently of the decoder, with realistic streamed members.
 // Accommodate both ordinary descriptors and the ZIP64 form produced by Actions.
 function archive({
+  members,
+  utf8 = true,
   size = 1024,
   method = 8,
   stream = true,
@@ -73,7 +77,7 @@ function archive({
   const length = (x) => u32(zip64 ? 0xffffffff : x);
   const extra = (...values) =>
     zip64 ? Buffer.concat([u16(1), u16(values.length * 8), ...values.map(u64)]) : Buffer.alloc(0);
-  const entries = [
+  const entries = members ? [...members] : [
     [name, body],
     ['NATIVE.json', meta],
   ];
@@ -85,7 +89,7 @@ function archive({
     const packed = method ? deflateRawSync(bytes) : bytes;
     const payload = trailing ? Buffer.concat([packed, Buffer.from([1])]) : packed;
     const crc = crc32(bytes);
-    const shared = Buffer.concat([u16(zip64 ? 45 : 20), u16(stream ? 0x808 : 0x800), u16(method), u32(0x58210000)]);
+    const shared = Buffer.concat([u16(zip64 ? 45 : 20), u16((utf8 ? 0x800 : 0) | (stream ? 8 : 0)), u16(method), u32(0x58210000)]);
     const fields = extra(bytes.length, payload.length);
     const extended = extra(bytes.length, payload.length, offset);
     const record = Buffer.concat([
@@ -135,8 +139,8 @@ function archive({
         u16(45),
         u32(0),
         u32(0),
-        u64(2),
-        u64(2),
+        u64(entries.length),
+        u64(entries.length),
         u64(directory.length),
         u64(offset),
         u32(0x07064b50),
@@ -145,7 +149,7 @@ function archive({
         u32(1),
       ])
     : Buffer.alloc(0);
-  const count = u16(zip64 ? 0xffff : 2);
+  const count = u16(zip64 ? 0xffff : entries.length);
   const zip = Buffer.concat([
     ...local,
     directory,
@@ -160,6 +164,87 @@ function archive({
   ]);
   return { body, meta, zip, offset };
 }
+
+async function zipStage(t) {
+  const root = await mkdtemp(join(tmpdir(), 'npm-preparation-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const stage = join(root, 'stage');
+  await mkdir(stage, { mode: 0o700 });
+  return { root, stage };
+}
+
+const batch = ['release.json', 'producer.json', 'PREPARATION.json', 'NOTES.md',
+  ...Array.from({ length: 35 }, (_, i) => encodeURIComponent('@example/package-' + i) + '.tgz')];
+const members = batch.map((name, i) => [name, Buffer.from([i, 0, 255, 1])]);
+
+for (const options of [{ method: 0, stream: false, utf8: false }, { method: 0, signature: false },
+  { method: 8, reverse: true }, { method: 8, zip64: true }]) {
+  test('preparation ZIP retains all 39 exact basenames and bytes ' + JSON.stringify(options), async (t) => {
+    const { stage } = await zipStage(t);
+    const { zip } = archive({ ...options, members });
+    const saving = extractPreparationZip(zip, stage, [...batch].sort());
+    zip.fill(0);
+    await saving;
+    assert.deepEqual((await readdir(stage)).sort(), [...batch].sort());
+    for (const [name, data] of members) {
+      const file = join(stage, name);
+      assert.deepEqual(await readFile(file), data);
+      assert.equal((await stat(file)).mode & 0o777, 0o600);
+    }
+  });
+}
+
+test('preparation ZIP rejects aliases, path traversal, extra entries and corruption before writing', async (t) => {
+  const { stage } = await zipStage(t);
+  const reject = async (input, expected = batch) => {
+    await assert.rejects(extractPreparationZip(input, stage, expected));
+    assert.deepEqual(await readdir(stage), []);
+  };
+  for (const name of ['../escape', '/absolute', 'nested/file', 'a\\b', 'dir/', '.hidden', 'file\0', 'release.json', 'RELEASE.json']) {
+    const changed = [...members.slice(0, -1), [name, Buffer.from('x')]];
+    const { zip } = archive({ members: changed });
+    await reject(zip);
+    await reject(zip, changed.map(([key]) => key));
+  }
+  await reject(archive({ members: members.slice(1) }).zip);
+  await reject(archive({ members: [...members, ['extra', Buffer.from('x')]] }).zip);
+  await reject(archive({ members, trailing: true }).zip);
+  const { zip, offset } = archive({ members, method: 0 });
+  for (const [at, value] of [[offset + 41, 0xa1], [offset + 38, 0x10], [offset + 8, 9],
+    [offset - 1, 1], [30, 0], [offset - 17, 0]]) {
+    const damaged = Buffer.from(zip);
+    damaged[at] = value;
+    await reject(damaged);
+  }
+  await reject(archive({ members: [['release.json', Buffer.alloc(block + 1)]] }).zip, ['release.json']);
+  const pair = members.slice(4, 6);
+  const big = archive({ members: pair });
+  for (const start of [big.offset, big.offset + 46 + pair[1][0].length]) big.zip.writeUInt32LE(81 * block, start + 24);
+  await assert.rejects(extractPreparationZip(big.zip, stage, pair.map(([name]) => name)), /member lengths/);
+  assert.deepEqual(await readdir(stage), []);
+});
+
+test('preparation ZIP requires a private, empty, real stage and removes partial files on abort', async (t) => {
+  const { root, stage } = await zipStage(t);
+  const { zip } = archive({ members });
+  await symlink(stage, join(root, 'link'));
+  await assert.rejects(extractPreparationZip(zip, join(root, 'link'), batch), /private/);
+  await chmod(stage, 0o755);
+  await assert.rejects(extractPreparationZip(zip, stage, batch), /private/);
+  await chmod(stage, 0o700);
+  const abort = new AbortController();
+  t.mock.method(abort.signal, 'throwIfAborted', () => {
+    if (existsSync(join(stage, batch[0]))) abort.abort(Error('cancelled after first file'));
+    AbortSignal.prototype.throwIfAborted.call(abort.signal);
+  });
+  await assert.rejects(extractPreparationZip(zip, stage, batch, abort.signal), /cancelled after first file/);
+  assert.deepEqual(await readdir(stage), []);
+  await writeFile(join(root, 'existing'), 'keep');
+  await symlink(join(root, 'existing'), join(stage, batch[0]));
+  await assert.rejects(extractPreparationZip(zip, stage, batch), /empty/);
+  assert.equal(await readFile(join(root, 'existing'), 'utf8'), 'keep');
+  assert.deepEqual(await readdir(stage), [batch[0]]);
+});
 
 const identify = (zip) => ({ size_in_bytes: zip.length, digest: 'sha256:' + sha(zip) });
 const decode = (zip) =>
@@ -286,6 +371,74 @@ function reply(bytes, from = 0, to = bytes.length - 1, change = (text) => text) 
     '\r\n\r\n';
   return Buffer.concat([Buffer.from(change(headers), 'latin1'), bytes.subarray(from, to + 1)]);
 }
+
+async function preparation(t, size = 1024) {
+  const sample = await fixture(t, archive({ name: 'sample-package.tgz', method: 0, size }));
+  const { input } = sample;
+  input.context = { commit: context.commit };
+  input.evidence = { id: evidence.id, run_attempt: evidence.attempt, head_sha: context.commit };
+  input.artifact.name = 'npm-1.0.0-' + context.commit + '-' + evidence.attempt;
+  return sample;
+}
+
+test('preparation recovers the last range and returns exact ZIP bytes without writing or extracting', async (t) => {
+  const { input, selected, zip } = await preparation(t, 7 * block);
+  delete input.artifact.workflow_run.run_attempt;
+  const calls = [];
+  t.mock.method(ExecutionEngine.prototype, 'execute', async ({ args, stdout }) => {
+    const [from, to] = rangeOf(args);
+    calls.push(from / block);
+    if (to === zip.length - 1 && calls.length === 8) {
+      stdout.write(reply(zip, from, to).subarray(0, -1));
+      return { exitCode: 1 };
+    }
+    await new Promise((resolve) => stdout.end(reply(zip, from, to), resolve));
+    return { exitCode: 0 };
+  });
+  const result = await receiveArtifactZip(input);
+  assert.deepEqual(calls, [0, 1, 2, 3, 4, 5, 6, 7, 7]);
+  assert.equal(selected.mock.callCount(), 1);
+  assert.ok(Buffer.isBuffer(result) && result.equals(zip));
+  assert.deepEqual(await readdir(input.directory), []);
+});
+
+test('preparation requires a pinned attempt, published source and exact ZIP digest before re-selection', async (t) => {
+  const { input, selected, zip } = await preparation(t);
+  const bytes = Buffer.from(zip);
+  bytes[bytes.length - 1] ^= 1;
+  const read = t.mock.fn(async () => reply(bytes));
+  for (const change of [
+    { evidence: { ...input.evidence, run_attempt: undefined } },
+    { evidence: { ...input.evidence, run_attempt: evidence.attempt + 1 } },
+    { evidence: { ...input.evidence, head_sha: context.previous } },
+    { evidence: { ...input.evidence, workflowCommit: context.previous } },
+    { artifact: { ...input.artifact, digest: undefined } },
+    { artifact: { ...input.artifact, digest: sha(zip) } },
+    { artifact: { ...input.artifact, size_in_bytes: 161 * block } },
+  ]) {
+    await assert.rejects(receiveArtifactZip({ ...input, ...change }, read), /invalid identity/);
+  }
+  assert.equal(read.mock.callCount(), 0);
+  await assert.rejects(receiveArtifactZip(input, read), /archive digest/);
+  assert.equal(read.mock.callCount(), 1);
+  assert.equal(selected.mock.callCount(), 0);
+  assert.deepEqual(await readdir(input.directory), []);
+});
+
+test('preparation refuses changed selection or late cancellation before handing off the ZIP', async (t) => {
+  const { input, zip } = await preparation(t);
+  const read = async () => reply(zip);
+  const select = async () => ({ ...input.artifact, id: input.artifact.id + 1 });
+  await assert.rejects(receiveArtifactZip({ ...input, select }, read), /selection changed/);
+  const stop = new AbortController();
+  input.context.signal = stop.signal;
+  input.select = async () => {
+    stop.abort(new Error('cancelled after transfer'));
+    return input.artifact;
+  };
+  await assert.rejects(receiveArtifactZip(input, read), /cancelled after transfer/);
+  assert.deepEqual(await readdir(input.directory), []);
+});
 
 test('six independent binary reads finish out of order, ordered bytes and exact receipts reach the stage', async (t) => {
   const { input, events, selected, verify, zip } = await fixture(t, archive({ size: 8 * block, method: 0 }));
@@ -642,11 +795,7 @@ test('caller-selected GitHub transport still owns the entire download of a large
   ]);
 });
 
-test('public GitHub path streams binary bytes through Xec and checks the selection again', async (t) => {
-  const { input, zip, verify } = await fixture(t, archive({ size: 8 * block, method: 0 }));
-  const { root, artifact, directory } = input;
-  await writeFile(join(root, 'sample.zip'), zip);
-  await writeFile(join(root, 'selection.json'), JSON.stringify({ artifacts: [artifact], total_count: 1 }));
+function offlineGitHub(t, root) {
   const local = fileURLToPath(new URL('./native-transfer.fixture.js', import.meta.url));
   const { PATH, GH_HOST } = process.env;
   const calls = [];
@@ -671,9 +820,84 @@ test('public GitHub path streams binary bytes through Xec and checks the selecti
       command: process.execPath,
       args: [local, ...options.args],
       envMode: 'replace',
-      env: options.env ?? {},
+      env: { ...options.env, FIXTURE_VISIT: String(calls.filter((args) => args[1] === options.args[1]).length) },
     });
   });
+  return calls;
+}
+
+for (const drift of ['none', 'artifact', 'attempt']) {
+  test('public npm preparation through Xec verifies ranges, selection and final run, drift: ' + drift, async (t) => {
+    const { root, stage } = await zipStage(t);
+    const files = [...members.slice(0, -1), [batch.at(-1), Buffer.alloc(8 * block, 0xab)]];
+    const { zip } = archive({ method: 0, members: files });
+    const version = '1.0.0';
+    const { commit } = context;
+    const name = 'npm-' + version + '-' + commit + '-2';
+    const artifact = { id: 71, name, expired: false, workflow_run: { id: 42, head_sha: commit }, ...identify(zip) };
+    await writeFile(join(root, 'sample.zip'), zip);
+    await writeFile(join(root, 'npm.json'), JSON.stringify({ artifact, drift, files: batch }));
+    const calls = offlineGitHub(t, root);
+    const provider = githubQualification({ root, policy, run: releaseCommand });
+    const request = { version, commit, preparation: evidence, preparationFiles: batch };
+    const download = provider.downloadPreparation(request, '42', stage);
+    if (drift === 'artifact') await assert.rejects(download, /selection changed/);
+    else if (drift === 'attempt') await assert.rejects(download, /Preparation attempt changed/);
+    else await download;
+    const run = 'repos/' + repo + '/actions/runs/42';
+    const listing = run + '/artifacts?per_page=100&name=' + name;
+    assert.deepEqual(
+      calls.filter((args) => !args.includes('-i')).map((args) => args[1]),
+      [run, run + '/attempts/2/jobs?per_page=100', listing, listing, ...(drift === 'artifact' ? [] : [run])]
+    );
+    assert.deepEqual(
+      calls.filter((args) => args.includes('-i')).map(rangeOf),
+      Array.from({ length: 9 }, (_, i) => [i * block, Math.min(zip.length, (i + 1) * block) - 1])
+    );
+    if (drift === 'artifact') {
+      assert.deepEqual(await readdir(stage), []);
+      return;
+    }
+    // A changed run must reject even when all verified files reached the private stage.
+    assert.deepEqual((await readdir(stage)).sort(), [...batch].sort());
+    for (const [file, bytes] of files) assert.ok((await readFile(join(stage, file))).equals(bytes), file);
+  });
+}
+
+test('an injected npm transport owns the transfer even with a large ZIP and planned inventory', async (t) => {
+  const { root, stage } = await zipStage(t);
+  const { commit } = context;
+  const version = '1.0.0';
+  const name = 'npm-' + version + '-' + commit + '-2';
+  const artifact = {
+    id: 71,
+    name,
+    expired: false,
+    workflow_run: { id: 42, head_sha: commit },
+    size_in_bytes: 9 * block,
+    digest: 'sha256:' + 'b'.repeat(64),
+  };
+  await writeFile(join(root, 'npm.json'), JSON.stringify({ artifact, files: [] }));
+  const calls = offlineGitHub(t, root);
+  const transfers = [];
+  const run = async (cwd, command, args, options) => {
+    if (args[0] === 'api') return releaseCommand(cwd, command, args, options);
+    transfers.push(args);
+    return '';
+  };
+  const provider = githubQualification({ root, policy, run });
+  await provider.downloadPreparation({ version, commit, preparationFiles: batch }, '42', stage);
+  assert.deepEqual(transfers, [['run', 'download', '42', '--repo', repo, '--name', name, '--dir', stage]]);
+  assert.ok(calls.every((args) => !args.includes('-i')));
+  assert.deepEqual(await readdir(stage), []);
+});
+
+test('public GitHub path streams binary bytes through Xec and checks the selection again', async (t) => {
+  const { input, zip, verify } = await fixture(t, archive({ size: 8 * block, method: 0 }));
+  const { root, artifact, directory } = input;
+  await writeFile(join(root, 'sample.zip'), zip);
+  await writeFile(join(root, 'selection.json'), JSON.stringify({ artifacts: [artifact], total_count: 1 }));
+  const calls = offlineGitHub(t, root);
   const provider = githubQualification({ root, policy, run: releaseCommand });
   await provider.downloadNative(input.context, input.evidence, directory);
   assert.equal(

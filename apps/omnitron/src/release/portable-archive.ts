@@ -59,7 +59,9 @@ export async function writePortableArchive(directory: string, destination: strin
   const temporary = path.join(path.dirname(destination), '.archive-' + randomUUID());
   try {
     await create({ cwd, file: temporary, gzip: true, portable: true, noMtime: true, strict: true,
-    noDirRecurse: true, jobs: 1, filter: (_name, stat) => {
+    // tar reads ahead but emits in queue order. Split the previous single
+    // 16 MiB file buffer across four paths, streaming larger files in order.
+    noDirRecurse: true, jobs: 4, maxReadSize: 4 * 1024 * 1024, filter: (_name, stat) => {
       // Readonly vs writable owner is a property of the staging directory.
       // Preserve executable semantics, never group/other write permission.
       if ('isFile' in stat) {

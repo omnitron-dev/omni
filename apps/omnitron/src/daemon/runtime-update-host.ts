@@ -323,8 +323,12 @@ type RegistryPhase = 'prepare' | 'admit' | 'shutdown' | 'accept' | 'restore' | '
 type RegistryInventory = LocalRuntimeInventory & { ownerId: string | undefined };
 type RegistryRead = { stack: ReviewedRuntimeUpdateStack; registeredPath: string; stop: string | undefined };
 
-/** Refill either of two SDK readers as soon as it finishes. Drain every
- * issued read on failure and preserve the original order of the proofs. */
+// Independent projects share the process-wide file and tree limits in
+// registry-framework and sdk-transition. Never multiply those pools here.
+const REGISTRY_PROJECT_CONCURRENCY = 3;
+
+/** Refill free slots within one phase. Drain every issued read on failure
+ * and preserve the original order of the proofs. */
 export async function inspectRegistryGroup(reads: readonly RegistryRead[], phase: RegistryPhase,
   owner: { instance: string; ownerId: string; archiveScope?: object }, inspect: typeof import('../../bin/sdk.js').inspectRuntimeRegistrySdk,
   progress: (message: string) => void, signal?: AbortSignal) {
@@ -362,14 +366,14 @@ export async function inspectRegistryGroup(reads: readonly RegistryRead[], phase
   let failure: { reason: unknown } | undefined;
   try {
     for (let index = 0; index < reads.length; index++) {
-      while (active.size >= 2 || [...active.keys()].some(other => overlaps(index, other))) {
+      while (active.size >= REGISTRY_PROJECT_CONCURRENCY || [...active.keys()].some(other => overlaps(index, other))) {
         const running = [...active.keys()];
         await Promise.race(active.values());
-        // Recheck both readers' registrations, including the one that
-        // just completed. Either link can move while its peer is working.
+        // Any registration can move while its peers work, including
+        // one whose verification has just finished.
         for (const other of running) await checkRoot(other);
       }
-      if (index > 1 || (index === 1 && overlaps(0, index))) await checkRoot(index);
+      if (index > 0) await checkRoot(index);
       signal?.throwIfAborted();
       if (failure) throw failure.reason;
       active.set(index, verify(index).catch(reason => { failure ??= { reason }; }).finally(() => active.delete(index)));

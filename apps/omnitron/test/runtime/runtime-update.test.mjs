@@ -275,11 +275,11 @@ test('an in-flight operation must be clear before a review can stop the private 
   assert.equal((await runRuntimeUpdate({ ...config, operation: 'prepare' })).digest, digest);
 });
 
-async function registryReaders(t) {
+async function registryReaders(t, projects = ['site', 'site-api', 'jobs']) {
   const directory = await fs.realpath(await privateInstance(t));
   const owner = { instance: directory, ownerId: 'serving' };
   const reads = [];
-  for (const project of ['site', 'site-api', 'jobs']) {
+  for (const project of projects) {
     const registeredPath = path.join(directory, project), stop = project + '-stop';
     await fs.mkdir(registeredPath);
     const registrySdk = { root: registeredPath, registeredPath, stop, revision: source };
@@ -288,36 +288,37 @@ async function registryReaders(t) {
   return { directory, owner, reads };
 }
 
-test('registry SDK checks overlap two projects and keep plan order after reversed completion', async t => {
+test('registry SDK checks overlap three projects and keep plan order after reversed completion', async t => {
   const { reads, owner } = await registryReaders(t);
   const entered = [], completed = [], lines = [];
-  const release = Promise.withResolvers();
+  const first = Promise.withResolvers(), second = Promise.withResolvers();
   const proofs = await inspectRegistryGroup(reads, 'prepare', owner, async (root, stack, stop, signal, observed) => {
     assert.equal(root, stack.registrySdk.root);
     assert.equal(stop, stack.registrySdk.stop);
     assert.equal(observed, owner);
     entered.push(stack.project);
-    if (stack.project === 'site') await release.promise;
-    if (stack.project === 'site-api') release.resolve();
-    if (stack.project === 'jobs') assert.equal(completed.length, 2);
+    if (stack.project === 'site') await first.promise;
+    if (stack.project === 'site-api') { await second.promise; first.resolve(); }
+    if (stack.project === 'jobs') second.resolve();
     completed.push(stack.project);
     return stack.project === 'site-api' ? undefined : stack.registrySdk;
   }, line => lines.push(line));
   assert.deepEqual(entered, ['site', 'site-api', 'jobs']);
-  assert.deepEqual(completed, ['site-api', 'site', 'jobs']);
+  assert.deepEqual(completed, ['jobs', 'site-api', 'site']);
   assert.deepEqual(proofs, [reads[0].stack.registrySdk, undefined, reads[2].stack.registrySdk]);
   assert.match(lines.at(-1), /^Registry SDK review \(prepare\) elapsedMs=\d+$/);
 });
 
-test('registry SDK checks fill a free slot while the first project is still reading', async t => {
-  const { reads, owner } = await registryReaders(t);
+test('registry SDK checks refill the third slot while two slower projects are still reading', async t => {
+  const { reads, owner } = await registryReaders(t, ['site', 'site-api', 'jobs', 'worker']);
   const slow = Promise.withResolvers(), last = Promise.withResolvers();
   let active = 0, peak = 0;
   const finished = [];
-  const result = inspectRegistryGroup(reads, 'admit', owner, async (_root, stack) => {
+  const result = inspectRegistryGroup(reads, 'admit', owner, async (root, stack) => {
     peak = Math.max(peak, ++active);
-    if (stack.project === 'site') await slow.promise;
-    if (stack.project === 'jobs') last.resolve();
+    if (stack.project === 'site' || stack.project === 'site-api') await slow.promise;
+    if (stack.project === 'jobs') await fs.realpath(root);
+    if (stack.project === 'worker') last.resolve();
     finished.push(stack.project);
     active--;
     return stack.registrySdk;
@@ -325,13 +326,13 @@ test('registry SDK checks fill a free slot while the first project is still read
   const timeout = new AbortController();
   try {
     await Promise.race([last.promise, result, delay(2000, null, { signal: timeout.signal })]);
-    assert.deepEqual(finished, ['site-api', 'jobs']);
+    assert.deepEqual(finished, ['jobs', 'worker']);
   } finally {
     timeout.abort();
     slow.resolve();
     await result;
   }
-  assert.equal(peak, 2);
+  assert.equal(peak, 3);
   assert.deepEqual(await result, reads.map(read => read.stack.registrySdk));
 });
 
@@ -361,7 +362,7 @@ test('registry SDK checks refuse a moved alias while the other project finishes'
   reads[0].registeredPath = alias;
   reads[0].stack.registrySdk.registeredPath = alias;
   await assert.rejects(inspectRegistryGroup(reads, 'start', owner, async (root, stack) => {
-    if (root !== alias) {
+    if (root === reads[1].registeredPath) {
       await fs.unlink(alias);
       await fs.symlink(root, alias, 'dir');
     }
@@ -369,47 +370,69 @@ test('registry SDK checks refuse a moved alias while the other project finishes'
   }, () => {}), /Registered project changed/);
 });
 
-test('registry SDK checks drain a slower peer on failure or cancellation and issue no further reads', async t => {
-  const { reads, owner } = await registryReaders(t);
+test('registry SDK checks refuse a queued alias redirected into a peer before reading it', async t => {
+  const { reads, owner } = await registryReaders(t, ['site', 'site-api', 'jobs', 'worker']);
+  const queued = reads[3];
+  const alias = path.join(owner.instance, 'queued');
+  await fs.symlink(queued.registeredPath, alias, 'dir');
+  queued.registeredPath = alias;
+  queued.stack.registrySdk.registeredPath = alias;
+  const entered = [];
+  const moved = Promise.withResolvers();
+  await assert.rejects(inspectRegistryGroup(reads, 'restore', owner, async (root, stack) => {
+    entered.push(stack.project);
+    if (stack.project === 'jobs') {
+      try {
+        await fs.unlink(alias);
+        await fs.symlink(root, alias, 'dir');
+      } finally { moved.resolve(); }
+    } else await moved.promise;
+    return stack.registrySdk;
+  }, () => {}), /Registered project changed/);
+  assert.deepEqual(entered, ['site', 'site-api', 'jobs']);
+});
+
+test('registry SDK checks drain both slower peers on failure or cancellation and issue no further reads', async t => {
+  const { reads, owner } = await registryReaders(t, ['site', 'site-api', 'jobs', 'worker']);
   for (const cancel of [false, true]) {
     const controller = new AbortController(), failed = Error('SDK check failed');
     const entered = [];
-    const release = Promise.withResolvers(), second = Promise.withResolvers();
+    const release = Promise.withResolvers(), third = Promise.withResolvers();
     let finished = false;
     const check = () => inspectRegistryGroup(reads, 'accept', owner, async (_root, stack, _stop, signal) => {
       assert.equal(signal, controller.signal);
       entered.push(stack.project);
-      if (stack.project === 'site') {
+      if (stack.project === 'site' || stack.project === 'site-api') {
         await release.promise;
         return stack.registrySdk;
       }
-      second.resolve();
+      third.resolve();
       if (cancel) controller.abort(failed);
       else throw failed;
       return stack.registrySdk;
     }, () => {}, controller.signal);
     const result = assert.rejects(check().finally(() => { finished = true; }), error => error === failed);
     try {
-      await Promise.race([second.promise, result]);
+      await Promise.race([third.promise, result]);
       await delay(0);
       assert.equal(finished, false);
     } finally { release.resolve(); }
     await result;
     if (cancel) await assert.rejects(check(), error => error === failed);
-    assert.deepEqual(entered, ['site', 'site-api']);
+    assert.deepEqual(entered, ['site', 'site-api', 'jobs']);
   }
 });
 
-test('registry SDK checks read both projects again after admission and refuse shutdown on drift', { skip: !native }, async t => {
+test('registry SDK checks read all three projects again after admission and refuse shutdown on drift', { skip: !native }, async t => {
   const { directory, reads, owner } = await registryReaders(t);
   const plan = planFor(directory, { pid: process.pid, generation: owner.ownerId });
   const events = [];
-  const verify = phase => inspectRegistryGroup(reads.slice(0, 2), phase, owner, async (root, stack) => {
+  const verify = phase => inspectRegistryGroup(reads, phase, owner, async (root, stack) => {
     events.push(phase + ':' + stack.project);
     const revision = await fs.readFile(path.join(root, 'revision'), 'utf8');
     return { ...stack.registrySdk, revision };
   }, () => {});
-  for (const { registeredPath, stack } of reads.slice(0, 2)) {
+  for (const { registeredPath, stack } of reads) {
     await fs.writeFile(path.join(registeredPath, 'revision'), source);
     plan.stacks.push({ ...stack, apps: [{ handleKey: stack.project + '/dev/api', generation: 'one', status: 'online', health: 'healthy' }] });
   }
@@ -417,7 +440,7 @@ test('registry SDK checks read both projects again after admission and refuse sh
     async prepare() { return plan; },
     async admit() {
       await verify('admit');
-      await fs.writeFile(path.join(reads[1].registeredPath, 'revision'), 'changed');
+      await fs.writeFile(path.join(reads[2].registeredPath, 'revision'), 'changed');
     },
     async validateStop() { await verify('shutdown'); },
     async releaseAdmission() { events.push('release'); },
@@ -425,7 +448,7 @@ test('registry SDK checks read both projects again after admission and refuse sh
   };
   const { digest } = await runRuntimeUpdate({ actions, directory, operation: 'prepare' });
   await assert.rejects(runRuntimeUpdate({ actions, directory, operation: 'apply', digest }), /Registry SDK evidence changed/);
-  assert.deepEqual(events, ['admit:site', 'admit:site-api', 'shutdown:site', 'shutdown:site-api', 'release']);
+  assert.deepEqual(events, ['admit:site', 'admit:site-api', 'admit:jobs', 'shutdown:site', 'shutdown:site-api', 'shutdown:jobs', 'release']);
 });
 
 test('registry review reports the phase and exact drift without disclosing compared values', () => {

@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { runtimeReserveBytes } from '../shared/runtime-space.js';
 import type { loadReceiver } from './fleet-receiver-inputs.js';
 
 type Inventory = Awaited<ReturnType<typeof loadReceiver>>['descriptor'];
@@ -7,7 +8,8 @@ type Operation = 'review' | 'install' | 'inspect';
 export type ReceiverStep = 'host platform' | 'administrator directory' | 'previous directories'
   | 'previous release' | 'maintenance directory or staging slot' | 'release slot' | 'available space'
   | 'staging' | 'verifier transfer' | 'archive transfer' | 'archive extraction' | 'source tree'
-  | 'source runtime' | 'passive install' | 'installed directories' | 'installed tree' | 'installed runtime';
+  | 'source runtime' | 'installation space' | 'passive install' | 'installed directories' | 'installed path'
+  | 'installed verifier' | 'installed tree' | 'installed manifest' | 'installed runtime';
 interface IO {
   step?(name: ReceiverStep): void;
   run(args: string[]): Promise<{ stdout: string; stderr: string; code: number }>;
@@ -65,10 +67,14 @@ export async function bootstrapReceiver(operation: Operation, id: string, d: Inv
   const digest = (file: string, expected: string) =>
     expect(expected + '  ' + file + '\n', '/usr/bin/sha256sum', '--', file);
   const verify = async (dir: string, inventory = d, binary = helper) => {
+    if (dir === installed) io.step?.('installed path');
     await physical(dir);
+    if (dir === installed) io.step?.('installed verifier');
     await stat(binary, '500:regular file');
     await digest(binary, inventory.verifier.sha256);
+    if (dir === installed) io.step?.('installed tree');
     await expect(JSON.stringify(inventory.tree) + '\n', binary, dir, inventory.tree.sha256);
+    if (dir === installed) io.step?.('installed manifest');
     await digest(dir + '/RUNTIME.json', inventory.manifestSha256);
   };
   const cli = async (dir: string, ...args: string[]) => {
@@ -105,6 +111,35 @@ export async function bootstrapReceiver(operation: Operation, id: string, d: Inv
     io.step?.('release slot');
     return silent('/usr/bin/find', releases, '-maxdepth', '1', '-name', entry.artifact, '-print');
   };
+  // The archive and unpacked source remain on disk while the installer
+  // copies the tree. Check the installer's reserve before any upload, and
+  // again before issuing the install. A separate release mount must pass too.
+  const capacity = async (originalDevices?: string) => {
+    const staging = originalDevices === undefined;
+    io.step?.(staging ? 'available space' : 'installation space');
+    const paths = previous ? ['/root', releases] : ['/root'];
+    const devices = await run('/usr/bin/stat', '-c', '%d', '--', ...paths);
+    const ids = devices.split('\n');
+    if (ids.pop() !== '' || ids.length !== paths.length || ids.some(device => !/^(0|[1-9]\d{0,19})$/.test(device)) ||
+        (!staging && devices !== originalDevices)) throw Error('Receiver filesystems changed or unavailable');
+    const shared = ids.length === 1 || ids[0] === ids[1];
+    const reply = await run('/usr/bin/stat', '-f', '-c', '%S:%b:%a', '--', ...paths);
+    const rows = reply.split('\n');
+    if (rows.pop() !== '' || rows.length !== paths.length) throw Error('Incomplete receiver capacity');
+    for (const [index, row] of rows.entries()) {
+      if (!/^[1-9]\d{0,15}:[1-9]\d{0,19}:\d{1,20}$/.test(row)) throw Error('Invalid receiver capacity');
+      const [block, count, free] = row.split(':').map(BigInt) as [bigint, bigint, bigint];
+      if (free > count) throw Error('Inconsistent receiver capacity');
+      const reserve = BigInt(runtimeReserveBytes(Number(block * count)));
+      // Allow a block for every rounded-up entry, the root and manifest.
+      // The separately pinned verifier is bounded to one MiB on import.
+      const copy = BigInt(tree.bytes) + (BigInt(tree.entries) + 2n) * block;
+      const scratch = staging && (shared || index === 0) ? BigInt(entry.bytes) + 1048576n + 3n * block + copy : 0n;
+      const permanent = shared || index === 1 ? copy : 0n;
+      if (free * block < reserve + permanent + scratch) throw Error('Insufficient receiver capacity');
+    }
+    return devices;
+  };
 
   io.step?.('host platform');
   await expect('Linux x86_64\n', '/usr/bin/uname', '-sm');
@@ -116,11 +151,7 @@ export async function bootstrapReceiver(operation: Operation, id: string, d: Inv
     await silent('/usr/bin/find', '/root', '-maxdepth', '1', '(',
       ...(previous ? [] : ['-name', home.slice(6), '-o']), '-name', stage.slice(6), ')', '-print');
     if (previous) await vacant();
-    io.step?.('available space');
-    const space = await run('/usr/bin/df', '-B1', '--output=avail', '/root');
-    const remaining = Number(space.trim().split('\n')[1]);
-    if (!Number.isSafeInteger(remaining) || remaining < entry.bytes + 2 * tree.bytes + 1024 ** 3)
-      throw Error('Insufficient storage for an independent receiver');
+    const devices = await capacity();
     if (operation === 'review') return;
     io.step?.('staging');
     io.begin();
@@ -145,6 +176,7 @@ export async function bootstrapReceiver(operation: Operation, id: string, d: Inv
     io.step?.('source runtime');
     await protocol(source);
     await verify(source);
+    await capacity(devices);
     if (previous) {
       // Upload may take minutes. Check the original passive selector and the
       // unused, digest-addressed slot again before the exclusive native install.
@@ -162,7 +194,6 @@ export async function bootstrapReceiver(operation: Operation, id: string, d: Inv
   // chmod, select, or invoke the original installer during reconciliation.
   io.step?.('installed directories');
   await privateDirectories(stage, home);
-  io.step?.('installed tree');
   await verify(installed);
   io.step?.('installed runtime');
   await protocol(installed);

@@ -471,6 +471,14 @@ Linux architecture, private administrator paths, sufficient space, an unused
 new slot and a verified, unselected previous receiver. Compare the endpoint
 and receipts before using the new review digest for one passive installation.
 
+The receiver checks available filesystem blocks before the transfer. The
+budget covers the archive, verifier, unpacked source and final copy, with
+rounding for every entry and the runtime installer's reserve of 1/64 of
+capacity (1–8 GiB). Existing release storage is checked separately. The
+receiver repeats the copy budget check after unpacking. Inspection of an
+existing request remains read-only even when the disk is low. An installed
+path, verifier, tree or manifest error does not authorize another install.
+
 ```sh
 omnitron --json fleet rollout receiver install "$RECEIVER_ID" \
   --manifest "$MANIFEST" --review "$REVIEW"

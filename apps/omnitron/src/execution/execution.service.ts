@@ -2,6 +2,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
+import { uploadAttempts, uploadDeadlineMs } from '../shared/fleet-transition-timing.js';
 import { shellEscape } from '../shared/shell-escape.js';
 import type {
   Command, ExecutionEngine, ExecutionResult, ExecutionResource, ExecutionResourceObservation,
@@ -92,10 +93,6 @@ export function describeXecError(error: unknown): string {
  * and a dead one fails in minutes, with its words, instead of never.
  */
 export const UPLOAD_STALL_MS = 120_000;
-
-export function uploadDeadlineMs(bytes: number): number {
-  return 60_000 + Math.ceil(bytes / (32 * 1024)) * 1000;
-}
 
 /** Shared authentication, trust and keepalive policy for commands, tunnels and uploads. */
 export function sshConfig(target: SSHTarget): Omit<SSHAdapterOptions, 'type'> {
@@ -294,7 +291,7 @@ export class ExecutionService {
       if (out.exitCode !== 0) throw new Error(`Upload verification command failed (${out.exitCode}): ${out.stderr}`);
       return out.stdout.trim();
     };
-    for (let attempt = 1; attempt <= 2; attempt++) {
+    for (let attempt = 1; attempt <= uploadAttempts; attempt++) {
       const temporary = remotePath + '.upload-' + randomUUID() + '.part';
       const engine = await this.createTransferEngine();
       let stop = false;
@@ -379,7 +376,7 @@ export class ExecutionService {
         const cause = error instanceof Error ? error : new Error(String(error));
         failure = uncertain && !(error instanceof ExecutionOutcomeUnknownError)
           ? new ExecutionOutcomeUnknownError({ adapter: 'ssh', cause }) : cause;
-        retry = !uncertain && !promotionAttempted && attempt < 2;
+        retry = !uncertain && !promotionAttempted && attempt < uploadAttempts;
         if (retry) this.logger.warn(
           { remotePath, attempt, error: describeXecError(error) },
           'Upload failed before promotion; retrying with a fresh isolated connection'

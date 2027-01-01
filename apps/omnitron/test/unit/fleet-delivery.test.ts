@@ -294,6 +294,25 @@ it('stops if the registration changes mid-transfer and never invokes the install
   expect(steps).toEqual(['lease', 'review', 'inbox', 'operator.json']);
 });
 
+it('retains the original registration check on operator upload renewals', async () => {
+  const { channel, authority, pin, send, steps } = await setup();
+  const original = channel.underLease;
+  const transport: Pick<RemoteDeployer, 'underLease'> = channel;
+  let checked = false;
+  transport.underLease = async (node, purpose, run, _kernel, renew) => original(node, purpose, async () => {
+    channel.uploadToNode = async () => {
+      if (!renew) throw Error('missing renewal guard');
+      authority.confirm.mockResolvedValueOnce({ ...pin, endpointSha256: sha('drift') });
+      checked = true;
+      await renew();
+    };
+    return run();
+  });
+  await expect(send()).rejects.toThrow();
+  expect(checked).toBe(true);
+  expect(steps).toEqual(['lease', 'review', 'inbox']);
+});
+
 it('rejects revoked authority, a changed destination and a wrong review before inbox allocation', async () => {
   const { send, steps, target, authority } = await setup();
   authority.confirm.mockRejectedValueOnce(Error('expired'));

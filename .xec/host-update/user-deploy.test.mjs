@@ -35,11 +35,11 @@ async function setup(t, backend) {
   const actions = [], drop = new Set();
   const state = { broken: false, changed: false };
   let result;
-  const services = { root, backend, qualified() {}, async site({ result: replacement }) {
+  const services = { root, backend, qualified() { return 124_595_154; }, async site({ result: replacement }) {
     if (!replacement) return before;
     if (state.broken) throw Error('Unhealthy application');
     return { generation: next, resources };
-  }, async call(args) {
+  }, async call(args, timeout) {
     if (args[0] === 'stack') return f.invoke(args[4], args);
     assert.deepEqual(args.slice(0, 2), ['fleet', 'rollout']);
     const [, , action, item, , id] = args;
@@ -47,6 +47,7 @@ async function setup(t, backend) {
       return state.changed ? { ...identity.recipient, nodeId: randomUUID() } : identity.recipient;
     const key = action === 'user-pair' ? item : action + (args.includes('--inspect') ? '-inspect' : '');
     actions.push(key);
+    if (action === 'user-operator') assert.equal(timeout, args.includes('--inspect') ? 3_060_000 : 10_906_000);
     const reply = data => {
       if (drop.delete(key)) throw Object.assign(Error('reply lost'), { code: 'ECONNRESET' });
       return data;

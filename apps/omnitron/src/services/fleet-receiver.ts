@@ -127,7 +127,7 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
       await confirm();
       verifyPrevious(input);
       if (q.operation !== 'review') verifyInstallation(dir, install, result, true);
-    });
+    }, undefined, confirm);
     await confirm();
     await authority.audit(q, result.phase);
     return result;

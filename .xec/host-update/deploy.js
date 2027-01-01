@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
+import { archiveTiming } from '../../apps/omnitron/src/shared/fleet-transition-timing.ts';
 import { deliveryRecipient, platformDeployment as platform } from '../../apps/omnitron/src/shared/host-deployment-policy.ts';
 import { parseStrict } from '../../apps/omnitron/data/operations/recovery-observations.js';
 import { OMNITRON_HOME } from '../../apps/omnitron/src/config/defaults.ts';
@@ -227,7 +228,7 @@ async function localManifest(file, expected) {
 
 // The inbox selects its own remote endpoint. Bind the exact local import
 // to this node before even the first read-only RPC using the inbox.
-async function receiverRequest(root, p) {
+async function receiverRequest(root, p, home = OMNITRON_HOME) {
   const { inboxId, manifest, review, previousArtifact } = p.receiverInstall;
   const file = path.join(root, '.release-artifacts', 'host-delivery', inboxId + '.json');
   const binding = await read(file);
@@ -237,7 +238,14 @@ async function receiverRequest(root, p) {
       hash({ schema: 1, kind: 'passive-receiver-install', binding, manifest,
         receiverArtifact: p.receiverArtifact, activationAuthorized: false }) !== review)
     throw Error('Receiver installation differs from the authorized node or passive runtime');
+  // Size the outer wait from the exact receipt, not an untrusted CLI option.
+  // The CLI and daemon still verify the complete inbox and archive.
+  const raw = await text(path.join(home, 'system-receiver-inputs', inboxId, 'receiver.json'));
+  const { entry } = parseStrict(raw);
+  if (createHash('sha256').update(raw).digest('hex') !== binding.receiverReview || entry.artifact !== p.receiverArtifact)
+    throw Error('Receiver inventory differs from the approved manifest');
   return {
+    installTimeout: archiveTiming('receiver', entry.bytes).client,
     command: operation => fleet('receiver', operation, inboxId, '--manifest', manifest,
       ...(operation === 'review' ? [] : ['--review', review])),
     check: (reply, phase) => {
@@ -251,7 +259,7 @@ async function receiverRequest(root, p) {
 async function preflight(p, s) {
   const builds = await directInputs(p, s);
   const [a, c] = builds;
-  await verifyOperator(p.operatorDirectory, p.operatorReview, [a, c]);
+  const operator = await verifyOperator(p.operatorDirectory, p.operatorReview, [a, c]);
   const sample = await certifiedHost(async budget => ({
     status: await s.call(['remote', 'status', p.nodeId, '--health'], budget()), node: p.nodeId, previous: a.commit,
   }), ({ status }, host) => {
@@ -265,7 +273,7 @@ async function preflight(p, s) {
     return host;
   }, undefined, s.signal, { wait: s.wait,
     onStall: () => s.progress('Waiting for the serving daemon to confirm healthy event-loop reports') });
-  return { a, c, sample, builds };
+  return { a, c, sample, builds, operatorBytes: operator.bytes };
 }
 
 async function preview(p, operator, directory, services, preflightBuilds) {
@@ -472,9 +480,9 @@ export async function deploy(file, { dryRun, review: unitReview }, services) {
       }
     };
     if (log?.plan?.verified) return activate();
-    const { a, c, sample, builds } = await (services.preflight ?? preflight)(p, observations);
+    const { a, c, sample, builds, operatorBytes } = await (services.preflight ?? preflight)(p, observations);
     checkReleaseTrees(sample.apps, p.releaseTrees);
-    const receiver = p.receiverInstall && await receiverRequest(root, p);
+    const receiver = p.receiverInstall && await receiverRequest(root, p, services.home);
     if (log?.receiverConflict) throw Error('Conflicting receiver installation receipt requires reconciliation');
     if (receiver && !log?.receiverRequested)
       receiver.check(await inspect(receiver.command('review'), 1_800_000), 'reviewed');
@@ -494,11 +502,11 @@ export async function deploy(file, { dryRun, review: unitReview }, services) {
       let needsInspection = log.receiverRequested;
       if (!log.receiverRequested) {
         await pin();
-        await receiverRequest(root, p);
+        await receiverRequest(root, p, services.home);
         signal?.throwIfAborted();
         await record({ receiverRequested: true, phase: 'receiver-requested' });
         let reply;
-        try { reply = await call(receiver.command('install'), 1_800_000); }
+        try { reply = await call(receiver.command('install'), receiver.installTimeout); }
         catch {
           signal?.throwIfAborted();
           needsInspection = true;
@@ -566,7 +574,7 @@ export async function deploy(file, { dryRun, review: unitReview }, services) {
       if (!entry.review) {
         entry = { ...entry, review: recipient.review, ...(!isPlan && unitReview && { unitsReviewed: true }) };
         await intent({ [kind]: entry, phase: kind + '-requested' }, { kind, entry, manifest });
-        try { result = await call(delivery(kind), 1_800_000); }
+        try { result = await call(delivery(kind), isPlan ? 1_800_000 : archiveTiming('operator', operatorBytes).client); }
         catch {
           signal?.throwIfAborted();
           needsInspection = true;

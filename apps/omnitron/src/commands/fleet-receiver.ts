@@ -1,3 +1,4 @@
+import { archiveTiming } from '../shared/fleet-transition-timing.js';
 import { createDaemonClient, LONG_REQUEST_TIMEOUT } from '../daemon/daemon-client.js';
 import { importReceiver, loadReceiver, receiverCatalogReview, receiverRequest } from '../services/fleet-receiver-inputs.js';
 import { checkReceiverReply } from '../services/fleet-receiver.js';
@@ -33,8 +34,9 @@ export async function fleetReceiver(operation: string, inboxId: string, options:
   try {
     const request = receiverRequest.parse({ ...options, operation, inboxId });
     const input = await loadReceiver(request);
-    // Match Xec's install budget. A client timeout leaves the daemon installing the archive.
-    client = createDaemonClient(undefined, request.operation === 'install' ? 30 * 60_000 : LONG_REQUEST_TIMEOUT);
+    // Leave the outer Xec process time to collect a receipt after the daemon request.
+    client = createDaemonClient(undefined, request.operation === 'install'
+      ? archiveTiming('receiver', input.descriptor.entry.bytes).rpc : LONG_REQUEST_TIMEOUT);
     if (!(await requireDaemon(client, 'cannot verify the administrative receiver'))) { process.exitCode = 1; return; }
     const nodes = await client.service<IOmnitronNodesService>('OmnitronNodes');
     awaitingInstall = request.operation === 'install';

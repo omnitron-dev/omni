@@ -58,9 +58,10 @@ function fixture(registrationId: string = randomUUID(), build = 'a') {
       case '/usr/bin/uname': return 'Linux x86_64\n';
       case '/usr/bin/realpath': return args.slice(args.indexOf('--') + 1).join('\n') + '\n';
       case '/usr/bin/stat': return args.slice(args.indexOf('--') + 1).map(file =>
+        args.includes('%d') ? '44\n' :
+        args.includes('-f') ? '4096:520000000:4000000\n' :
         '0:0:' + (file.endsWith('.tgz') ? '600:regular file'
           : file.endsWith('verify-tree') ? (old || executable ? '500' : '600') + ':regular file' : '700:directory') + '\n').join('');
-      case '/usr/bin/df': return 'Avail\n9876543210\n';
       case '/usr/bin/find': case '/usr/bin/mkdir': case '/usr/bin/tar': return '';
       case '/usr/bin/chmod': executable = true; return '';
       case '/usr/bin/sha256sum': return (last.endsWith('.tgz') ? entry.archive : last.endsWith('RUNTIME.json')
@@ -75,9 +76,14 @@ function fixture(registrationId: string = randomUUID(), build = 'a') {
       : { directory: home + '/runtime', selection: null, activation: null } });
   };
   const alter = vi.fn((_command: string, stdout: string) => stdout);
+  let revoke = false;
+  let renew: (() => Promise<void>) | undefined;
   const channel: Parameters<typeof deliverReceiver>[2] = {
     admitMaintenanceRuntime: vi.fn(async () => {}),
-    underLease: async (_target, _purpose, run) => run(),
+    underLease: async (_target, _purpose, run, _kernel, authorizeRenewal) => {
+      renew = authorizeRenewal;
+      return run();
+    },
     readReceiverOutput: async (_, cmd) => {
       steps.push(cmd);
       const args = cmd.slice(1, -1).split("' '");
@@ -88,11 +94,15 @@ function fixture(registrationId: string = randomUUID(), build = 'a') {
       expect(fs.existsSync(path.join(dir, 'attempt.json'))).toBe(true);
       expect(remote.startsWith('/root/.omnitron-receiver-' + inboxId + '/')).toBe(true);
       uploads.push(file);
+      if (file === 'archive' && revoke && renew) {
+        authority.confirm.mockRejectedValueOnce(Error('session revoked'));
+        await renew();
+      }
     },
   };
   const send = (operation: ReceiverRequest['operation'], review?: string) =>
     deliverReceiver({ ...q, operation, ...(review && { review }) }, authority, channel);
-  return { b, authority, steps, uploads, send, alter, input, dir, pin };
+  return { b, authority, steps, uploads, send, alter, input, dir, pin, revoke: () => { revoke = true; } };
 }
 
 async function extension() {
@@ -106,6 +116,18 @@ async function extension() {
   next.input.previous = { ...pin, b, dir, descriptor };
   return { ...next, previous: next.input.previous, pin };
 }
+
+it('rechecks a revoked session at archive lease renewal and never reissues the transfer', async () => {
+  const f = await extension();
+  const { review } = await f.send('review');
+  f.revoke();
+  await expect(f.send('install', review)).rejects.toThrow('Do not repeat install');
+  expect(fs.existsSync(path.join(f.dir, 'install-requested.json'))).toBe(false);
+  expect(fs.existsSync(path.join(f.dir, 'verified.json'))).toBe(false);
+  await expect(f.send('inspect', review)).rejects.toThrow();
+  await expect(f.send('install', review)).rejects.toThrow();
+  expect(f.uploads).toEqual(['binary', 'archive']);
+});
 
 it('confirms the original archive before the first execution and never selects a runtime', async () => {
   const f = fixture();
@@ -132,7 +154,7 @@ it.each(['wrong architecture', 'existing store', 'no space', 'helper', 'archive'
     f.alter.mockImplementation((cmd, out) => {
       if (fault === 'wrong architecture' && cmd.includes('/uname')) return 'Linux aarch64\n';
       if (fault === 'existing store' && cmd.includes('/find')) return 'existing\n';
-      if (fault === 'no space' && cmd.includes('/df')) return 'Avail\n1\n';
+      if (fault === 'no space' && cmd.includes('%S:%b:%a')) return '4096:520000000:1\n';
       if (cmd.includes('/sha256sum') && cmd.includes(({ helper: 'verify-tree', archive: 'runtime.tgz',
         manifest: 'RUNTIME.json' } as Record<string, string>)[fault] ?? 'none')) return 'bad checksum';
       if (fault === 'tree' && out.includes('"entries"')) return out.trim();
@@ -172,6 +194,66 @@ it.each(['truncated', 'reordered', 'wrong mode', 'transport'])('rejects %s direc
   expect(f.steps.some(command => command.includes('/verify-tree'))).toBe(false);
 });
 
+it.each([
+  ['less than the runtime reserve', '4096:520000000:1758160\n'],
+  ['no space for two rounded trees', '4096:520000000:2097300\n'],
+  ['more than the volume', '4096:520000000:520000001\n'],
+  ['missing block size', ':520000000:4000000\n'],
+  ['truncated', '4096:520000000:4000000'],
+])('refuses %s before transferring a passive receiver', async (_, reply) => {
+  const f = fixture();
+  const { review } = await f.send('review');
+  f.alter.mockImplementation((cmd, out) => cmd.includes('%S:%b:%a') ? reply : out);
+  await expect(f.send('install', review)).rejects.toThrow('Failed at available space');
+  expect(f.uploads).toEqual([]);
+  expect(fs.existsSync(path.join(f.dir, 'attempt.json'))).toBe(false);
+});
+
+it('requires space on the existing release mount independently of staging', async () => {
+  const f = await extension();
+  f.alter.mockImplementation((cmd, out) => cmd.includes('%S:%b:%a') ?
+    '4096:520000000:4000000\n4096:520000000:1758160\n' : out);
+  await expect(f.send('review')).rejects.toThrow('Failed at available space');
+  expect(f.uploads).toEqual([]);
+});
+
+it('charges the archive and source only to staging when the release tree has its own volume', async () => {
+  const f = await extension();
+  f.alter.mockImplementation((cmd, out) => {
+    if (cmd.includes("'%d'")) return '44\n45\n';
+    if (cmd.includes('%S:%b:%a')) return '4096:520000000:2098600\n4096:520000000:2098250\n';
+    return out;
+  });
+  const { review } = await f.send('review');
+  await expect(f.send('install', review)).resolves.toMatchObject({ phase: 'installed' });
+  const same = await extension();
+  same.alter.mockImplementation((cmd, out) => cmd.includes('%S:%b:%a') ? '4096:520000000:2098600\n4096:520000000:2098250\n' : out);
+  await expect(same.send('review')).rejects.toThrow('Failed at available space');
+});
+
+it.each(['remounted', 'staging depleted'])('rejects a late volume change (%s) without issuing the install', async fault => {
+  const f = await extension();
+  const { review } = await f.send('review');
+  f.alter.mockImplementation((cmd, out) => {
+    if (cmd.includes("'%d'")) return fault === 'remounted' && f.uploads.length ? '44\n46\n' : '44\n45\n';
+    if (cmd.includes('%S:%b:%a') && f.uploads.length) return '4096:520000000:123\n4096:520000000:4000000\n';
+    return out;
+  });
+  await expect(f.send('install', review)).rejects.toThrow('Failed at installation space');
+  expect(fs.existsSync(path.join(f.dir, 'install-requested.json'))).toBe(false);
+});
+
+it('checks the final copy budget after transport and before recording an install request', async () => {
+  const f = await extension();
+  const { review } = await f.send('review');
+  f.alter.mockImplementation((cmd, out) => cmd.includes('%S:%b:%a') && f.uploads.length > 0 ?
+    '4096:520000000:4000000\n4096:520000000:2097152\n' : out);
+  await expect(f.send('install', review)).rejects.toThrow('Failed at installation space');
+  expect(f.uploads).toEqual(['binary', 'archive']);
+  expect(f.steps.some(cmd => cmd.includes("'install'"))).toBe(false);
+  expect(fs.existsSync(path.join(f.dir, 'install-requested.json'))).toBe(false);
+});
+
 it('keeps the original intent after a lost reply and reconciles by inspection only', async () => {
   const f = fixture();
   const { review } = await f.send('review');
@@ -201,7 +283,11 @@ it('adds a distinct passive release, preserving both the earlier tree and its im
   const receipt = path.join(f.previous.dir, 'verified.json');
   const before = fs.readFileSync(receipt);
   const approved = await f.send('review');
-  expect(f.steps.filter(s => s.includes("'/usr/bin/stat'") && s.includes('/runtime/releases') && !s.includes('verify-tree'))).toHaveLength(1);
+  const checks = f.steps.filter(s => s.includes("'/usr/bin/stat'") && s.includes('/runtime/releases') && !s.includes('verify-tree'));
+  expect(checks).toHaveLength(3);
+  expect(checks[0]).toContain("'%u:%g:%a:%F'");
+  expect(checks[1]).toContain("'%d' '--' '/root' '/root/.omnitron-maintenance/runtime/releases'");
+  expect(checks[2]).toContain("'%S:%b:%a' '--' '/root' '/root/.omnitron-maintenance/runtime/releases'");
   expect(approved.previousArtifact).toBe(f.pin.artifact);
   expect(f.uploads).toEqual([]);
   expect(() => checkReceiverReply(f.input, { ...approved, previousArtifact: sha('other') })).toThrow();
@@ -307,6 +393,13 @@ it('requires both trees after a lost reply, then records one exact acceptance us
   await expect(f.send('install', review)).rejects.toThrow('Do not repeat');
   const file = path.join(f.dir, 'verified.json');
   f.steps.length = 0;
+  const target = f.input.descriptor.entry.artifact;
+  f.alter.mockImplementation((cmd, out) => cmd.includes('/realpath') && cmd.includes(target) ? '' : out);
+  await expect(f.send('inspect', review)).rejects.toThrow('Failed at installed path.');
+  expect(fs.existsSync(file)).toBe(false);
+  f.alter.mockImplementation((cmd, out) => cmd.includes('/verify-tree') && cmd.includes(target) ? 'changed' : out);
+  await expect(f.send('inspect', review)).rejects.toThrow('Failed at installed tree.');
+  expect(fs.existsSync(file)).toBe(false);
   for (const artifact of [f.pin.artifact, f.input.descriptor.entry.artifact]) {
     f.alter.mockImplementation((cmd, out) => cmd.includes(artifact) && cmd.includes('/RUNTIME.json') ? 'changed' : out);
     await expect(f.send('inspect', review)).rejects.toThrow();

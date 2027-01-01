@@ -136,7 +136,7 @@ export async function deliverToRegisteredHost(request: DeliveryRequest, authorit
       if (!isDeepStrictEqual(receipt, observed)) throw Error('Delivery inspection differs');
       recordDelivery(dir, 'verified.json', Buffer.from(JSON.stringify({ request: q, inbox, observed })));
       return observed;
-    });
+    }, undefined, confirm);
     await confirm();
     await authority.audit(q, result.phase);
     return result;

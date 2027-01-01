@@ -6,7 +6,7 @@ import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { tsImport } from 'tsx/esm/api';
 import { parseStrict } from '../../apps/omnitron/data/operations/recovery-observations.js';
 import { OMNITRON_HOME } from '../../apps/omnitron/src/config/defaults.ts';
-import { fleetTransitionTiming } from '../../apps/omnitron/src/shared/fleet-transition-timing.ts';
+import { archiveTiming, fleetTransitionTiming } from '../../apps/omnitron/src/shared/fleet-transition-timing.ts';
 import { privateFile } from '../release/stack-auto.js';
 import { saveEvidence } from '../evidence.js';
 import { confirmUserMaintenance, holdUserMaintenance, planUserHold, releaseUserMaintenance, verifyUserHoldPlan }
@@ -43,6 +43,7 @@ function qualified(p, builds) {
   const [a, c] = op.builds;
   assert((!builds || same(op.builds, builds)) && a.commit === p.sourceCommit && c.commit === p.targetCommit &&
     a.runtime === p.request.owner && c.runtime === p.request.target, 'Expected the exact rehearsed native pair');
+  return op.bytes;
 }
 
 // A supplied backend release starts with Fleet. Otherwise the target
@@ -66,17 +67,18 @@ export async function deployUser(file, { dryRun, review }, services) {
   const authorize = async () => {
     signal?.throwIfAborted();
     assert(same(schema.parse(await read(file)), policy), 'User deployment authorization changed');
-    (services.qualified ?? qualified)(policy);
+    return (services.qualified ?? qualified)(policy);
   };
   const pin = async () => {
     await authorize();
     const current = await services.call(fleet('delivery-recipient', nodeId), 30_000);
     assert(same(recipient, current), 'Registered deployment recipient changed');
-    await authorize();
+    return authorize();
   };
   const call = async (args, timeout = fleetTransitionTiming.client) => {
-    await pin();
-    const data = await services.call(args, timeout);
+    const bytes = await pin();
+    const placement = args[2] === 'user-operator' && !args.includes('--inspect');
+    const data = await services.call(args, placement ? archiveTiming('placement', bytes).client : timeout);
     await authorize();
     return data;
   };

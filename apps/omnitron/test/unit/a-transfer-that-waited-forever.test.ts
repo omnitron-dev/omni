@@ -4,7 +4,8 @@ import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
-import { ExecutionService, UPLOAD_STALL_MS, uploadDeadlineMs } from '../../src/execution/execution.service.js';
+import { ExecutionService, UPLOAD_STALL_MS } from '../../src/execution/execution.service.js';
+import { archiveTiming, uploadDeadlineMs } from '../../src/shared/fleet-transition-timing.js';
 const dirs: string[] = [];
 afterEach(() => {
   vi.useRealTimers();
@@ -85,6 +86,18 @@ it('reports a stalled transfer as unknown without replay and lets an independent
   await next;
   expect(f.dispose).toHaveBeenCalledTimes(2);
 });
+it('leaves room for both bounded attempts and a reply without lengthening the upload or stall deadline', () => {
+  const bytes = 124_595_154;
+  expect(uploadDeadlineMs(bytes)).toBe(3_863_000);
+  expect(UPLOAD_STALL_MS).toBe(120_000);
+  for (const kind of ['receiver', 'operator', 'placement'] as const) {
+    const { rpc, client } = archiveTiming(kind, bytes);
+    expect(rpc).toBeGreaterThan(2 * uploadDeadlineMs(bytes));
+    expect(client).toBeGreaterThan(rpc);
+    expect(archiveTiming(kind, bytes + 32_768).rpc).toBe(rpc + 2_000);
+  }
+});
+
 it('retains a size-dependent total deadline in addition to no-progress detection', () => {
   expect(uploadDeadlineMs(0)).toBe(60000);
   expect(uploadDeadlineMs(7 * 1024 * 1024)).toBe(284000);

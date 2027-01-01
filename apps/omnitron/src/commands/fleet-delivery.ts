@@ -1,3 +1,4 @@
+import { archiveTiming } from '../shared/fleet-transition-timing.js';
 import { createDaemonClient } from '../daemon/daemon-client.js';
 import { deliveryRequest, importDelivery, loadDelivery } from '../services/fleet-delivery-inputs.js';
 import { checkDeliveryReply } from '../services/fleet-delivery.js';
@@ -33,16 +34,16 @@ export async function fleetSystemPreview(inboxId: string, options: {
 }
 
 export async function fleetDelivery(operation: string, inboxId: string, options: { manifest: string; review?: string }) {
-  // Four bounded remote calls, the operator upload and lease checks must
-  // finish before the outer 30-minute Xec deadline.
-  const client = createDaemonClient(undefined, 28 * 60_000);
+  let client: ReturnType<typeof createDaemonClient> | undefined;
   try {
     const request = deliveryRequest.parse({ operation, inboxId, ...options });
     const input = await loadDelivery(request);
+    client = createDaemonClient(undefined, request.operation === 'operator'
+      ? archiveTiming('operator', input.operator.bytes).rpc : 28 * 60_000);
     if (!(await requireDaemon(client, 'cannot inspect the administrative endpoint'))) { process.exitCode = 1; return; }
     const nodes = await client.service<IOmnitronNodesService>('OmnitronNodes');
     const result = checkDeliveryReply(input, request.operation, await nodes.deliverSystemInputs(request));
     if (!emitJson(result)) emitInfo('Passive system delivery ' + result.phase + ' · ' + result.review);
   } catch (error) { emitError((error as Error).message); process.exitCode = 1; }
-  finally { await client.disconnect(); }
+  finally { await client?.disconnect(); }
 }

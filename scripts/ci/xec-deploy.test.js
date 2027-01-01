@@ -38,7 +38,7 @@ async function setup(t) {
   const site = { review: h('f'), recipient: { ...p }, activationAuthorized: false };
   const actions = [], imports = new Map(), fault = {};
   let accepted = false;
-  const services = { root, progress() {}, wait: async () => {}, preflight: async () => ({ sample, a, c }),
+  const services = { root, progress() {}, wait: async () => {}, preflight: async () => ({ sample, a, c, operatorBytes: 124_595_154 }),
     async stage(_policy, _builds, beforeStage) {
       await beforeStage();
       actions.push('stage');
@@ -626,7 +626,13 @@ async function withReceiver(t, override = {}) {
   const { root, p, services, actions, fault } = ctx;
   const pin = { nodeId: p.nodeId, sshFingerprint: p.sshFingerprint, endpointSha256: p.endpointSha256, ...override };
   const inboxId = randomUUID(), previous = { inboxId: randomUUID(), manifest: h('1'), review: h('2'), artifact: h('3') };
-  const binding = { schema: 1, inboxId, ...pin, receiverReview: h('4'), qualificationSha256: h('5'),
+  services.home = root;
+  const dir = path.join(root, 'system-receiver-inputs', inboxId);
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+  const raw = JSON.stringify({ entry: { artifact: p.receiverArtifact, bytes: 124_595_154 } });
+  await fs.writeFile(path.join(dir, 'receiver.json'), raw, { mode: 0o600 });
+  const receiverReview = createHash('sha256').update(raw).digest('hex');
+  const binding = { schema: 1, inboxId, ...pin, receiverReview, qualificationSha256: h('5'),
     operatorReview: h('6'), previous };
   const file = path.join(root, '.release-artifacts', 'host-delivery', inboxId + '.json');
   const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -682,13 +688,33 @@ async function withReceiver(t, override = {}) {
   const check = () => {
     assert.ok(requests.filter(({ args }) => args[3] === 'install').length <= 1);
     for (const { args, timeout } of requests) {
-      assert.ok(timeout > 0 && timeout <= 1_800_000);
+      if (args[3] === 'install') assert.equal(timeout, 9_646_000);
+      else assert.ok(timeout > 0 && timeout <= 1_800_000);
       assert.deepEqual(args, ['fleet', 'rollout', 'receiver', args[3], inboxId, '--manifest', manifest,
         ...(args[3] === 'review' ? [] : ['--review', review])]);
     }
   };
   return { ...ctx, pins, binding, receiverFile: file, history, check };
 }
+
+test('reserves both transfer windows for the operator archive, without extending plan delivery', async t => {
+  const ctx = await setup(t);
+  const call = ctx.services.call, writes = [];
+  ctx.services.call = async (args, timeout) => {
+    if (args[2] === 'delivery' && ['operator', 'plan'].includes(args[3])) writes.push([args[3], timeout]);
+    return call(args, timeout);
+  };
+  await ctx.run();
+  assert.deepEqual(writes, [['operator', 9_526_000], ['plan', 1_800_000]]);
+});
+
+test('rejects a different receiver archive budget before the first delivery intent', async t => {
+  const ctx = await withReceiver(t);
+  const file = path.join(ctx.root, 'system-receiver-inputs', ctx.pins.inboxId, 'receiver.json');
+  await fs.writeFile(file, JSON.stringify({ entry: { artifact: ctx.p.receiverArtifact, bytes: 1 } }));
+  await assert.rejects(ctx.run(), /Receiver inventory/);
+  assert.deepEqual(ctx.actions, []);
+});
 
 test('dry-run reviews a bound passive receiver without installing, staging or recording an intent', async t => {
   const ctx = await withReceiver(t);

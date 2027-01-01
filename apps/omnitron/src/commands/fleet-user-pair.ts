@@ -1,27 +1,31 @@
+import path from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import { stagePlacement } from '../services/fleet-user-operator.js';
-import { placementReply } from '../services/user-operator-placement.js';
+import { OMNITRON_HOME } from '../config/defaults.js';
+import { operatorMetadata, readPlacement, placementReply } from '../services/user-operator-placement.js';
 import { createDaemonClient } from '../daemon/daemon-client.js';
 import { userPairResult, userPairSelector } from '../services/user-pair-binding.js';
 import { approvedUserPair, stageUserPair, stageUserPairProposal } from '../services/user-pair-import.js';
 import { importReview, readUserPairInput } from '../services/user-pair-files.js';
 import { confirmUserEnrollment, userEnrollmentRequest } from '../shared/dto/user-enrollment.js';
 import type { IOmnitronNodesService } from '../shared/dto/services.js';
-import { fleetTransitionTiming } from '../shared/fleet-transition-timing.js';
+import { archiveTiming, fleetTransitionTiming } from '../shared/fleet-transition-timing.js';
 import { requireDaemon } from './daemon-required.js';
 import { emitError, emitInfo, emitJson } from './output.js';
 import { reviewedUserPair } from './user-pair-preparation.js';
 
-async function call(run: (nodes: IOmnitronNodesService) => Promise<unknown>, failure: string) {
-  const client = createDaemonClient(undefined, fleetTransitionTiming.client);
+async function call(run: (nodes: IOmnitronNodesService) => Promise<unknown>, failure: string,
+  timeout: () => number = () => fleetTransitionTiming.client) {
+  let client: ReturnType<typeof createDaemonClient> | undefined;
   try {
+    client = createDaemonClient(undefined, timeout());
     if (!(await requireDaemon(client, 'cannot verify the user manager operator'))) { process.exitCode = 1; return; }
     const result = await run(await client.service<IOmnitronNodesService>('OmnitronNodes'));
     if (!emitJson(result)) emitInfo(JSON.stringify(result, null, 2));
   } catch {
     emitError(failure);
     process.exitCode = 1;
-  } finally { await client.disconnect(); }
+  } finally { await client?.disconnect(); }
 }
 
 export function fleetUserEnrollment(file: string) {
@@ -40,7 +44,12 @@ export function fleetUserOperator(file: string, options: { review?: string; insp
     const result = await nodes.placeUserOperator(request);
     if (!same(result, placementReply(request.commandId, true))) throw Error('Unexpected operator receipt');
     return result;
-  }, 'Unconfirmed operator placement. Inspect the original placement before any further action.');
+  }, 'Unconfirmed operator placement. Inspect the original placement before any further action.', () => {
+    if (options.review === undefined || options.inspect) return fleetTransitionTiming.client;
+    const placement = readPlacement(file, options.review);
+    const dir = path.join(OMNITRON_HOME, 'user-pair-operators', placement.qualification);
+    return archiveTiming('placement', operatorMetadata(dir, placement, 'source').op.bytes).rpc;
+  });
 }
 
 export function fleetUserPairPrepare(file: string, review: string) {

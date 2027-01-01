@@ -89,13 +89,13 @@ function fixture(audited = true) {
 
 it('sends only the validated selector to the audited RPC and checks its reply against the local input', async () => {
   const { invoke, record, manager, validateSession } = fixture();
-  const input = { q: install, ...paths };
+  const input = { q: install, descriptor: { entry: { bytes: 124_595_154 } }, ...paths };
   local.loadReceiver.mockResolvedValue(input);
   client.service.mockResolvedValue(client);
   client.deliverSystemReceiver.mockImplementation(invoke);
   receiver.checkReceiverReply.mockReturnValue(receipt);
   await fleetReceiver('install', inboxId, { manifest, review });
-  expect(connect).toHaveBeenCalledExactlyOnceWith(undefined, 1_800_000);
+  expect(connect).toHaveBeenCalledExactlyOnceWith(undefined, 9_526_000);
   expect(client.service).toHaveBeenCalledExactlyOnceWith('OmnitronNodes');
   expect(client.deliverSystemReceiver).toHaveBeenCalledExactlyOnceWith(install);
   expect(manager.nodeToDeployTarget).toHaveBeenCalledWith(nodeId, { registrationOnly: true });
@@ -107,6 +107,13 @@ it('sends only the validated selector to the audited RPC and checks its reply ag
   expect(receiver.checkReceiverReply).toHaveBeenCalledExactlyOnceWith(input, receipt);
   expect(output.emitJson).toHaveBeenCalledExactlyOnceWith(receipt);
   expect(client.disconnect).toHaveBeenCalledOnce();
+});
+
+it.each([undefined, 0, -1, 1.25, 2 ** 31 + 1])('rejects unverified archive size %s before RPC', async bytes => {
+  local.loadReceiver.mockResolvedValue({ q: install, descriptor: { entry: { bytes } } });
+  await fleetReceiver('install', inboxId, { manifest, review });
+  expect(connect).not.toHaveBeenCalled();
+  expect(process.exitCode).toBe(1);
 });
 
 it.each(['review', 'inspect'])('keeps the ordinary timeout for receiver %s', async operation => {
@@ -147,7 +154,7 @@ it('fails closed when durable audit is unavailable or the administrator, session
 });
 
 it.each(['lost', 'invalid'])('directs the operator to inspect a %s install receipt without a second attempt', async failure => {
-  local.loadReceiver.mockResolvedValue({ q: install });
+  local.loadReceiver.mockResolvedValue({ q: install, descriptor: { entry: { bytes: 124_595_154 } } });
   client.service.mockResolvedValue(client);
   if (failure === 'lost') client.deliverSystemReceiver.mockRejectedValueOnce(Error('reply lost'));
   else {

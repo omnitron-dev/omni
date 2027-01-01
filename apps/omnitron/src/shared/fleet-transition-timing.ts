@@ -10,6 +10,24 @@ export const fleetTransitionTiming = Object.freeze({
   observation, operator, inspection, rpc, client: rpc + minute,
 });
 
+// One transfer can retry once on a known failure before promotion. These
+// are caller wait budgets only, never an extension of the machine lease,
+// an execution fence or the period in which an operation may be issued.
+export const uploadAttempts = 2;
+export function uploadDeadlineMs(bytes: number): number {
+  return 60_000 + Math.ceil(bytes / (32 * 1024)) * 1000;
+}
+
+export function archiveTiming(kind: 'receiver' | 'operator' | 'placement', bytes: number) {
+  if (!Number.isSafeInteger(bytes) || bytes < 1 || bytes > 2 * 1024 ** 3)
+    throw Error('Expected a verified native archive size');
+  // Keep the original non-transfer budgets for admission, verification
+  // and extraction. Leave time for CLI work outside the daemon request.
+  const base = kind === 'receiver' ? 30 * minute : kind === 'operator' ? 28 * minute : fleetTransitionTiming.client;
+  const requestTimeout = base + uploadAttempts * uploadDeadlineMs(bytes);
+  return { rpc: requestTimeout, client: requestTimeout + 2 * minute };
+}
+
 // Only an explicit transport code allows consulting a durable reply after a
 // failed CLI invocation. An error message alone does not classify a refusal.
 export function transitionTransportCode(error: unknown): string | number | undefined {

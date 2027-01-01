@@ -447,7 +447,7 @@ async function detach(source, input, receipt, cache, stage, pristine) {
   await cache.publish(receipt);
 }
 
-export async function withLocalDependencies({ base, stage, env, command, signal, progress }, build) {
+export async function withLocalDependencies({ base, stage, env, command, signal, progress, allowReuse = true }, build) {
   const checkout = path.join(stage, 'source');
   const install = async (source, installEnv = env) => {
     progress('Installing locked dependencies');
@@ -463,7 +463,8 @@ export async function withLocalDependencies({ base, stage, env, command, signal,
   env.OMNITRON_HOME = path.join(cache.slot, 'home');
   await fs.rename(checkout, source);
   try {
-    const input = await inputs(source, env, (exe, args, childEnv) => command(source, exe, args, signal, childEnv), signal);
+    const inspectedInputs = await inputs(source, env, (exe, args, childEnv) => command(source, exe, args, signal, childEnv), signal);
+    const input = allowReuse ? inspectedInputs : undefined;
     inspected();
     let receipt;
     if (input && await runBuildPhase(base, 'install', signal, execution => attach(source, cache.previous, cache.receipt, input, execution, progress))) {
@@ -472,7 +473,7 @@ export async function withLocalDependencies({ base, stage, env, command, signal,
     } else {
       if (input && cache.receipt) progress(matching(cache.receipt, input)
         ? 'Installed dependency tree could not be verified' : 'Locked dependency inputs changed');
-      await install(source, input?.installEnv);
+      await install(source, inspectedInputs?.installEnv);
       if (input) {
         try { receipt = await runBuildPhase(base, 'build', signal, execution => capture(source, input, execution, progress)); }
         catch (error) {
@@ -483,15 +484,15 @@ export async function withLocalDependencies({ base, stage, env, command, signal,
         }
       }
       if (!receipt) progress('This dependency layout requires a fresh install on the next revision' +
-        (input ? ' (unconfirmed tree)' : ' (unconfirmed install inputs)'));
+        (!allowReuse ? ' (ambiguous launcher path)' : input ? ' (unconfirmed tree)' : ' (unconfirmed install inputs)'));
       else progress('Verified the frozen dependency tree for reuse');
     }
-    await input?.assertCurrent();
+    await inspectedInputs?.assertCurrent();
     const original = path.join(source, 'node_modules', stateFile);
     const pristine = receipt && (await inspect(original))?.isFile() ? path.join(stage, 'workspace-state') : null;
     if (pristine) await fs.copyFile(original, pristine, fs.constants.COPYFILE_EXCL);
     signal.throwIfAborted();
-    const result = await build(source, input?.installEnv ?? env);
+    const result = await build(source, inspectedInputs?.installEnv ?? env);
     signal.throwIfAborted();
     if (receipt) await detach(source, input, { ...receipt, linkedKey: input.linkedKey }, cache, stage, pristine);
     return result;

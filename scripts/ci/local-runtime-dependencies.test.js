@@ -476,6 +476,20 @@ test('operator sessions share a frozen graph only when pnpm receives the same ef
   assert.doesNotMatch(receipt + f.events.join('\n'), /fixture-private-input|NPM_TOKEN|APP_SESSION_ID/);
 });
 
+test('the external pnpm executable stays byte-bound even when its path, version and size are unchanged', supported, async t => {
+  const f = await fixture(t);
+  await f.prepare();
+  await f.prepare();
+  assert.equal(f.installs, 1);
+  const original = await fs.readFile(f.tool);
+  original[0] ^= 1;
+  await fs.writeFile(f.tool, original);
+  await f.prepare();
+  assert.equal(f.installs, 2);
+  assert.deepEqual(f.probes[2], f.probes[0]);
+  assert.ok(f.events.includes('Locked dependency inputs changed'));
+});
+
 test('independent operator shells share only a sealed graph and never share scratch files', supported, async t => {
   const f = await fixture(t);
   f.files['package.json'] = json({ ...f.pkg, devDependencies: { cli: 'workspace:*' } });
@@ -655,7 +669,7 @@ test('a replaced slot cannot move someone else’s directory to the cleanup queu
 
 // Exercise the regular local producer, two clean commits and real pnpm workspace
 // resolution. Only the costly compiler, application artifact and service are doubles.
-test('local-runtime performs one real offline frozen install and two separate source checks and seals', supported, async t => {
+test('local-runtime performs one real offline frozen install across two pnpm exec checkouts and seals both', supported, async t => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'local-runtime-producer-')));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const inherited = process.env;
@@ -663,7 +677,7 @@ test('local-runtime performs one real offline frozen install and two separate so
     pnpm_config_offline: 'true', pnpm_config_store_dir: path.join(root, 'store') };
   t.after(() => { process.env = inherited; });
   const cache = path.join(root, 'cache');
-  const repo = path.join(root, 'repo');
+  let repo = path.join(root, 'repo');
   await fs.mkdir(path.join(repo, 'packages/lib'), { recursive: true });
   const { packageManager } = JSON.parse(await fs.readFile(new URL('../../package.json', import.meta.url)));
   await fs.writeFile(path.join(repo, 'package.json'), json({ name: 'local', private: true, packageManager,
@@ -682,9 +696,12 @@ test('local-runtime performs one real offline frozen install and two separate so
     { env: process.env, envMode: 'replace' });
   const git = (...args) => releaseCommand(repo, 'git', args);
   await git('init', '--quiet');
+  const external = path.join(root, 'operator', 'node_modules/.bin');
+  const launchPath = [external, process.env.PATH].join(path.delimiter);
   const events = [], progress = [];
-  let revision, contents;
+  let revision, contents, expectedPath;
   const run = async (cwd, exe, args, opts) => {
+    if (opts?.envMode === 'replace') assert.equal(opts.env.PATH, expectedPath);
     if (exe === 'git' || exe === '/bin/rm') return releaseCommand(cwd, exe, args, opts);
     if (exe === 'pnpm') {
       if (args[0] === 'install') events.push(args[0]);
@@ -713,8 +730,11 @@ test('local-runtime performs one real offline frozen install and two separate so
     }
     return '';
   };
-  for (contents of ['first', 'second']) {
+  for (contents of ['first', 'second', 'explicit-bin']) {
     if (contents === 'second') {
+      const next = path.join(root, 'other');
+      await git('clone', '--quiet', '--local', repo, next);
+      repo = next;
       pkg.files.push('bin/helper.js');
       await fs.writeFile(path.join(repo, 'packages/lib/package.json'), json(pkg));
     }
@@ -723,8 +743,23 @@ test('local-runtime performs one real offline frozen install and two separate so
     await git('add', '.');
     await git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--no-gpg-sign', '--quiet', '-m', contents);
     revision = await git('rev-parse', 'HEAD');
+    // Observe the workspace manager's real launcher variables. This outer
+    // checkout intentionally has no installation; the producer owns it.
+    const bin = path.join(repo, 'node_modules/.bin');
+    const userPath = contents === 'explicit-bin' ? bin + path.delimiter + launchPath : launchPath;
+    expectedPath = path.dirname(process.execPath) + path.delimiter + userPath;
+    const launcher = JSON.parse(await releaseCommand(repo, 'pnpm', ['exec', 'node', '-p',
+      "JSON.stringify(Object.fromEntries(['PATH','INIT_CWD','PNPM_PACKAGE_NAME','npm_command','npm_config_user_agent'].map(k=>[k,process.env[k]])))"],
+    { env: { ...process.env, PATH: userPath, pnpm_config_verify_deps_before_run: 'false' }, envMode: 'replace' }));
+    assert.deepEqual(launcher.PATH.split(path.delimiter).slice(0, 2), [bin, bin]);
+    Object.assign(process.env, launcher);
     await withLocalRuntime(repo, cache, run, line => progress.push(line), async () => 'staged', { instance: path.join(root, 'instance') });
+    assert.equal(process.env.PATH, launcher.PATH);
+    if (contents === 'second') assert.deepEqual(events, ['install', 'check', 'seal', 'check', 'seal']);
   }
-  assert.deepEqual(events, ['install', 'check', 'seal', 'check', 'seal']);
-  assert.equal(progress.filter(line => /^Local preparation checkout done elapsedMs=\d+$/.test(line)).length, 2);
+  assert.deepEqual(events.slice(5), ['install', 'check', 'seal']);
+  assert.ok(progress.some(line => line.includes('ambiguous launcher path')));
+  assert.equal(progress.filter(line => line.startsWith('Reusing verified locked dependencies')).length, 1);
+  assert.equal(progress.filter(line => line.includes('seal bytes done')).length, 2);
+  assert.equal(progress.filter(line => /^Local preparation checkout done elapsedMs=\d+$/.test(line)).length, 3);
 });

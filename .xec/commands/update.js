@@ -421,10 +421,11 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
   update.command('supersede-deploy <node-id> <request-id>').allowExcessArguments(false)
     .description('Retire an unresolved preparation after a separate accepted direct installation of the same release')
     .requiredOption('--accepted <file>', 'The exact host-auto binding of the later accepted transition')
+    .option('--relocation-evidence <file>', 'Private verified-launch witnesses of an externally accepted relocation')
     .option('--dry-run', 'Review the evidence without closing the deployment (default)')
     .option('--review <digest>', 'Record supersession locally without dispatch or activation')
     .action((node, requestId, values, cmd) => runUpdate('supersede-deploy', node, {
-      requestId, accepted: values.accepted, review: values.review,
+      requestId, accepted: values.accepted, review: values.review, relocationEvidence: values.relocationEvidence,
       dryRun: !!(values.dryRun || cmd.optsWithGlobals().dryRun || values.review === undefined),
     }, options));
   update.command('deploy <policy>').allowExcessArguments(false)

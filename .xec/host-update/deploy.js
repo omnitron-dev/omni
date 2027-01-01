@@ -13,6 +13,7 @@ import { prepareDelivery } from '../commands/host-delivery.js';
 import { certifiedHost, digest, inventory, requireHostHealth, uuid, verifyStage } from './inventory.js';
 import { directInputs, hostPlan, receiverQualification } from './plan.js';
 import { verifyOperator } from './operator.js';
+import { historicalRelocation } from './relocation.js';
 import { hostAuto, interrupted } from './auto.js';
 
 const hash = v => createHash('sha256').update(JSON.stringify(v)).digest('hex');
@@ -45,6 +46,7 @@ function supersededOwner(log) {
   const { requestId, policy } = intent;
   if (terminal !== 'superseded' || !supersession || !digest(policy) || !uuid(requestId) ||
       supersession.intent !== hash(intent) || !digest(supersession.acceptance) || !digest(supersession.current) ||
+      (Object.hasOwn(supersession, 'relocation') && !digest(supersession.relocation)) ||
       !digest(supersession.original) || !uuid(supersession.rollout) || !uuid(supersession.inboxId) ||
       !digest(supersession.hostReview) || supersession.rollout === requestId)
     throw Error('Incomplete supersession evidence');
@@ -75,7 +77,7 @@ async function deploymentSite(home, journal) {
 
 /** Close only a stale prepare, never an uncertain apply. There is deliberately
  * no dispatch capability here, including host-auto's usual recovery observers. */
-export async function supersedeDeployment(nodeId, requestId, accepted, { review, dryRun },
+export async function supersedeDeployment(nodeId, requestId, accepted, { review, dryRun, relocationEvidence },
     { root, home = OMNITRON_HOME, call, signal, wait, progress }) {
   if (!uuid(nodeId) || !uuid(requestId) || review !== undefined && (!digest(review) || dryRun))
     throw Error('Use the exact node, request and either a preview or its review digest');
@@ -101,6 +103,7 @@ export async function supersedeDeployment(nodeId, requestId, accepted, { review,
         next.nodeId !== nodeId || next.targetCommit !== old.targetCommit || next.revision < old.revision ||
         old.inboxId === next.inboxId || old.hostReview === next.hostReview)
       throw Error('Expected distinct transitions of the same registered node and publication');
+    const relocationFile = relocationEvidence === undefined ? null : path.resolve(root, relocationEvidence);
     const check = async (file, binding, expected) => {
       const original = file === transition;
       let journal, sample;
@@ -144,12 +147,33 @@ export async function supersedeDeployment(nodeId, requestId, accepted, { review,
         from.plan.host.target !== to.plan.host.target || to.plan.host.epoch < from.plan.host.epoch ||
         (to.plan.host.epoch === from.plan.host.epoch) !== (to.plan.host.ownerId === from.plan.host.ownerId))
       throw Error('The accepted installation does not prove a later replacement on this machine');
-    const live = await check(accepted, next, to);
+    // Only an independently observed external acceptance can carry historical
+    // relocation evidence. Normal host-auto always checks the original tree.
+    const relocation = relocationFile && await historicalRelocation(relocationFile, to.journal);
+    const recheck = async () => {
+      if (relocation && (await historicalRelocation(relocationFile, to.journal)).digest !== relocation.digest)
+        throw Error('Historical release observations changed');
+    };
+    const observe = async () => {
+      if (!relocation) return check(accepted, next, to);
+      // A historical witness is stricter than "a new generation". Require
+      // these exact processes and launch receipts twice, under the same pin.
+      let sample;
+      for (let i = 0; i < 2; i++) {
+        if (i) await (wait ?? delay)(2000, undefined, { signal });
+        signal?.throwIfAborted();
+        if (!same(to, await check(accepted, next))) throw Error('External transition changed');
+        sample = relocation.confirm(await call(['remote', 'status', nodeId, '--health'], 30_000));
+      }
+      return sample;
+    };
+    const live = await observe();
     const prior = new Set(from.plan.host.apps.map(app => app.generation));
     if (live.epoch <= from.plan.host.epoch || live.ownerId === from.plan.host.ownerId ||
         live.apps.some(app => prior.has(app.generation)))
       throw Error('The old execution owner or generation is still present');
     const proof = { intent: hash(log),
+      ...(relocation && { relocation: relocation.digest }),
       original: hash(from.journal), rollout: to.plan.rollout, inboxId: next.inboxId, hostReview: next.hostReview,
       acceptance: hash(to.journal), current: hash(live) };
     const closed = { ...log, terminal: 'superseded', supersession: proof };
@@ -158,10 +182,12 @@ export async function supersedeDeployment(nodeId, requestId, accepted, { review,
       throw Error('Supersession evidence differs from the reviewed replacement');
     const guard = async expected => {
       signal?.throwIfAborted();
+      await recheck();
       if (!same(to, await check(accepted, next)) ||
           !same(from, await check(transition, old)) || !same(old, await evidence(transition)) ||
           !same(next, await evidence(accepted)) || !same(current, await evidence(active)) ||
           !same(expected, await evidence(history))) throw Error('Deployment changed during supersession');
+      await recheck();
       signal?.throwIfAborted();
     };
     await guard(saved);

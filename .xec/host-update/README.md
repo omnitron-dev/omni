@@ -38,6 +38,24 @@ record from host-auto. Confirm the returned digest with `--review` only while
 the machine, registration and healthy generations still agree. This operation
 updates the local journal only. It cannot retire an unresolved activation.
 
+If a previously accepted external handoff relocated an immutable release,
+the physical tree digest can change because it includes resolved link paths.
+For this historical case, supply `--relocation-evidence FILE` on both the
+preview and the reviewed command. Use a private file with schema 1 and
+kind `historical-relocation`. Copy `externalReview`, `hostReview`, `inboxId`,
+`revision` and `nodeId` from the accepted journal. Both `before` and `after`
+must contain two chronological references to original healthy status
+responses. Each reference and the separate `comparison` reference contains
+the physical file path in `file` and the exact file digest in `sha256`.
+The comparison must record each pair of installed tree hashes in application
+order, the number of links and a successful, non-dereferencing comparison
+excluding only the installation receipt. Keep all five original files.
+
+The controller checks the archived process identities against two fresh
+observations. A different launch, changed registration, missing comparison
+or different application content prevents closure. This evidence cannot
+authorize deployment or change the acceptance rules for a new transition.
+
 If a qualification and a single-node stage already exist, reuse their exact
 outputs. Otherwise run the two preparation commands separately. Qualification
 may start CI. Staging installs the candidate passively and records a Fleet plan.

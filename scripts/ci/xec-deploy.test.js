@@ -314,11 +314,21 @@ test('deploy retains the original request until the actual host-auto confirms he
 
 const sha = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-async function supersession(t, { changed = {}, delay = 1 } = {}) {
+async function supersession(t, { changed = {}, delay = 1, relocated = false } = {}) {
   const ctx = await setup(t);
   const { p, sample, services, root } = ctx;
   const commit = 'a'.repeat(40);
-  Object.assign(sample, inventory(directSite(ctx, 1), p.nodeId, commit));
+  const source = directSite(ctx, 1);
+  const seal = (host, tree, at) => {
+    for (const [i, app] of host.apps.entries()) {
+      app.name = p.stacks[i] + '/app' + i;
+      app.release = { state: 'confirmed', releaseId: 'build', manifestSha256: h('a'),
+        artifactSha256: h('b'), treeSha256: i ? h('e') : tree, launchId: app.generation,
+        observedAt: new Date(at).toISOString(), basis: 'verified-launch' };
+    }
+  };
+  if (relocated) seal(source, h('5'), 100);
+  Object.assign(sample, inventory(source, p.nodeId, commit));
   unitReview(ctx, { ownerUnitSha256: p.ownerUnitSha256, guardianUnitSha256: p.guardianUnitSha256 });
   const plan = (id, time) => ({ schema: 5, rollout: id, host: sample, baseline: { commit }, candidate: { commit: p.targetCommit },
     publication: { commit: p.targetCommit, version: p.version },
@@ -358,6 +368,7 @@ async function supersession(t, { changed = {}, delay = 1 } = {}) {
   const after = { ...await journal(next, replacement, ctx.site), phase: 'accepted', receipt: {
     ...ctx.receipt, hostReview: next.hostReview, phase: 'accepted', nativeReview: h('1'), residentReview: h('2') } };
   const live = directSite(ctx, 2, p.targetCommit, p.version);
+  if (relocated) seal(live, h('6'), 400);
   const seen = [];
   const call = async args => {
     seen.push(args);
@@ -372,8 +383,78 @@ async function supersession(t, { changed = {}, delay = 1 } = {}) {
   };
   const options = { ...services, call, home: root };
   const reconcile = review => supersedeDeployment(p.nodeId, p.requestId, accepted, { review }, options);
-  return { ...ctx, active, history, read, before, after, options, live, seen, next, saveFile: save, reconcile };
+  return { ...ctx, source, active, history, read, before, after, options, live, seen, next, saveFile: save, reconcile };
 }
+
+async function relocatedDelivery(t) {
+  const ctx = await supersession(t, { relocated: true });
+  const { root, next, source, live, after, saveFile, options, p } = ctx;
+  after.externalReview = after.receipt.review;
+  const pin = async (name, data) => {
+    const file = path.join(root, name + '.json');
+    await saveFile(file, data);
+    return { file, sha256: sha(data) };
+  };
+  const status = (host, at) => pin(String(at), { ok: true, data: healthy(host, at) });
+  const declaration = { schema: 1, kind: 'historical-relocation', externalReview: after.externalReview,
+    hostReview: next.hostReview, nodeId: p.nodeId, inboxId: next.inboxId, revision: next.revision,
+    before: [await status(source, 200), await status(source, 300)],
+    after: [await status(live, 500), await status(live, 600)],
+    comparison: await pin('comparison', { pairs: { app0: [h('5'), h('6')], app1: [h('e'), h('e')] },
+      links: [3, 0], diff: [0, 0],
+      source: 'service receipts and diff -qr --no-dereference excluding only .omnitron-release.json' }) };
+  const file = path.join(root, 'witness.json');
+  await saveFile(file, declaration);
+  const close = review => supersedeDeployment(p.nodeId, p.requestId, path.join(root, 'accepted.json'),
+    { review, relocationEvidence: file }, options);
+  return { ...ctx, close, declaration, file, pin };
+}
+
+test('historical supersession requires named original and accepted launches and binds their files to review', async t => {
+  const ctx = await relocatedDelivery(t);
+  await assert.rejects(ctx.reconcile(), /Unexpected application/);
+  const { review } = await ctx.close();
+  assert.equal((await ctx.close(review)).phase, 'superseded');
+  const proof = (await ctx.read(ctx.history)).supersession;
+  assert.match(proof.relocation, /^[0-9a-f]{64}$/);
+  assert.equal((await ctx.close(review)).review, review);
+  assert.equal(ctx.seen.filter(argv => argv[0] === 'remote').length, 7);
+});
+
+test('no unobserved tree, launch, label, receipt, evidence path or file replacement can close a prepare', async t => {
+  const ctx = await relocatedDelivery(t);
+  const { close, after, live, declaration, active, history, read, file, saveFile, pin } = ctx;
+  const prior = await read(active), record = await read(history);
+  const { review } = await close();
+  for (const change of [
+    c => { delete c.after.externalReview; },
+    c => { c.after.externalReview = h('b'); },
+    c => { c.live.apps[0].release.basis = 'unknown'; },
+    c => { c.live.apps[0].release.treeSha256 = h('1'); },
+    c => { c.live.apps[0].release.artifactSha256 = h('9'); },
+    c => { c.live.apps[0].release.observedAt = new Date(450).toISOString(); },
+    c => { c.live.apps[0].release.launchId = c.live.apps[0].generation = randomUUID(); },
+    c => { c.live.apps[0].name = 'one/dev/app2'; },
+  ]) {
+    const saved = structuredClone({ after, live });
+    change(ctx);
+    await assert.rejects(close(review));
+    Object.assign(after, saved.after);
+    Object.assign(live, saved.live);
+  }
+  const old = await read(declaration.comparison.file);
+  const changed = { ...declaration, comparison: await pin('alternate', old) };
+  await saveFile(file, changed);
+  await assert.rejects(close(review), /differs from the reviewed/);
+  old.pairs.app0.reverse();
+  await saveFile(file, { ...declaration, comparison: await pin('wrong', old) });
+  await assert.rejects(close(), /historical release/);
+  await saveFile(file, declaration);
+  ctx.options.wait = async () => fs.appendFile(declaration.after[1].file, ' ');
+  await assert.rejects(close(), /historical release/);
+  assert.deepEqual(await read(active), prior);
+  assert.deepEqual(await read(history), record);
+});
 
 test('only the reviewed, independently accepted replacement retires an unconfirmed prepare without any dispatch', async t => {
   const ctx = await supersession(t);

@@ -35,16 +35,24 @@ export type UserPairBinding = z.infer<typeof userPairBinding>;
 // Only independent pins are valid before observing the enrolled services.
 // Neither an authorization nor a resident or cold review can be supplied.
 const { scope, recipient, machineIdSha256, receiverArtifact, qualification, account, request, maintenance } = userPairBinding.shape;
+const name = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/);
+const managed = z.strictObject({
+  origin: z.strictObject({ project: name, stack: name }),
+  release: z.strictObject({ id: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,254}$/).refine(id => !id.includes('..')), manifestSha256: digest }),
+  applications: z.array(z.strictObject({ name, artifactSha256: digest, treeSha256: digest })).min(1).max(256)
+    .refine(apps => apps.every((app, i) => !i || app.name > apps[i - 1]!.name)),
+});
 export const userPairProposal = z.strictObject({
   scope, activationAuthorized: z.literal(false), recipient, machineIdSha256, receiverArtifact, qualification,
   account, request: request.omit({ hostReview: true }), generation: z.strictObject({ ...generation, epoch: common.epoch }),
   stackReviews: z.array(z.strictObject({
-    stack: z.string(), revision: z.int().nonnegative(), digest, definitionSha256: digest,
+    stack: z.string(), revision: z.int().nonnegative(), digest, definitionSha256: digest, managed: managed.optional(),
   })).min(1).max(8),
   maintenance,
 }).refine(({ request: r, generation: g, stackReviews, maintenance: m }) =>
   r.owner === r.guardian && r.backend === r.target && r.owner !== r.target && new Set(pids(g)).size === 3 &&
-  stackReviews.length === m.sites.length && stackReviews.every((s, i) => s.stack === stackExecutionKey(m.sites[i]!)));
+  stackReviews.length === m.sites.length && stackReviews.every((s, i) => s.stack === stackExecutionKey(m.sites[i]!) &&
+    (!s.managed || s.stack === s.managed.origin.project + '/deployed')));
 export type UserPairProposal = z.infer<typeof userPairProposal>;
 
 // This is all an installed operator may receive. A nonce names a single machine lease.

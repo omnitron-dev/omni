@@ -112,16 +112,18 @@ export async function observeSystemPair(home: string, status: RuntimeUpdateStatu
   } finally { await client.close(); }
 }
 
-export async function systemPairInventory(status: RuntimeUpdateStatusObservation, call: RuntimeUpdateCall) {
+export async function systemPairInventory(status: RuntimeUpdateStatusObservation, call: RuntimeUpdateCall,
+  reviewed?: Parameters<typeof localStackInventory>[3]) {
   const projects = await call<RuntimeUpdateProjectObservation>(['project', 'list']);
   if (projects?.online !== true || !projects.projects?.length) throw Error('An online local registry is required');
   const groups = await call<RuntimeUpdateStackObservation[]>(['stack', 'list']);
-  const inventory = localStackInventory(projects, groups, status);
+  const inventory = localStackInventory(projects, groups, status, reviewed);
   // The shared inventory projects both missing and inconsistent release evidence
   // to null. Never reinterpret a modified or partly observed release as a project.
   const owners = new Map(status.apps.map(app => [app.name, app]));
   for (const group of groups) for (const stack of group.stacks) {
-    if (stack.type !== 'local' || Object.hasOwn(stack, 'selectedRelease')) continue;
+    if (stack.type !== 'local' || Object.hasOwn(stack, 'selectedRelease') ||
+        inventory.targets.some(s => s.project === group.project && s.stack === stack.name && s.managedOrigin)) continue;
     for (const app of stack.apps) {
       for (const release of [app.release, owners.get(app.handleKey)?.release]) {
         if (release !== undefined && (release?.state !== 'unreported' || release.releaseId !== undefined))
@@ -179,7 +181,7 @@ export function assertSystemPairStop(stack: RuntimeUpdateStack, definitionSha256
     return found;
   });
   const replay = stackStopReview(scope, [{ node: 'local', inventory: {
-    ...scope, protocol: 1, applications: true, keepInfrastructure: true, definition: definitionSha256,
+    ...(stack.managedOrigin ?? scope), protocol: 1, applications: true, keepInfrastructure: true, definition: definitionSha256,
     execution: { ...scope, phase: 'running', revision, apps }, containers,
   } }], true);
   if (replay.digest !== report.digest || !isDeepStrictEqual(replay.targets, report.targets))
@@ -250,15 +252,20 @@ export function reviewSystemPairStack(stack: RuntimeUpdateStack, review: StackSt
   const release = stack.selection;
   const target = review.targets?.[0];
   const retained = target?.infrastructure;
-  const selection = project && release.kind === 'working-tree' ? { workingTree: true } :
+  const managed = Boolean(stack.managedOrigin);
+  const selection = managed ? !project && release.kind === 'release' ? { workingTree: true } : null :
+    project && release.kind === 'working-tree' ? { workingTree: true } :
     !project && release.kind === 'release' ? { release: release.id } : null;
+  const verifiedTarget = managed
+    ? isDeepStrictEqual(target, { node: 'local', applicationOnly: true }) && stack.infrastructureMode === 'preserve'
+    : target?.node === 'local' && !target.reason && !target.applicationOnly &&
+      retained?.protocol === 1 && retained.mode === 'preserve' && retained.digest && sha.test(retained.digest) &&
+      Array.isArray(retained.containers) && retained.containers.every(container =>
+        infrastructure.containers.some(item => item.name === container.name && item.id === container.id));
   if (stack.status !== 'running' || !stack.enabled || !stack.apps.length || !selection ||
       review.protocol !== 1 || review.project !== stack.project || review.stack !== stack.stack ||
       review.infrastructure !== 'preserve' || !review.digest || !isDeepStrictEqual(review.selection, selection) ||
-      review.targets.length !== 1 || target?.node !== 'local' || target.reason || target.applicationOnly ||
-      !retained || retained.protocol !== 1 || retained.mode !== 'preserve' || !retained.digest || !sha.test(retained.digest) ||
-      !Array.isArray(retained.containers) || retained.containers.some(container =>
-        !infrastructure.containers.some(item => item.name === container.name && item.id === container.id)))
+      review.targets.length !== 1 || !verifiedTarget)
     throw new RuntimeObservationConflict('A verified preserved local release is required for ' + stack.project + '/' + stack.stack);
   for (const app of stack.apps) {
     if (!app.generation || app.status !== 'online' || app.health !== 'healthy' ||

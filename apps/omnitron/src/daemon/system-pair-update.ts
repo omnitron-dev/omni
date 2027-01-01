@@ -106,7 +106,7 @@ function actionsFor(options: SystemPairUpdateOptions, scope: 'system' | 'user' =
     throw Error('Each affected stack requires a separate immutable stop review');
   const projectFor = (stack: RuntimeUpdateStack) => projects?.find(item => item.stack === stack.project + '/' + stack.stack);
   const observeStacks = async (status: RuntimeUpdateStatusObservation, invoke: RuntimeUpdateCall) => {
-    const inventory = await systemPairInventory(status, invoke);
+    const inventory = await systemPairInventory(status, invoke, user ? stops : undefined);
     if (inventory.targets.length !== stops.size) throw Error('Different number of system pair stack reviews and local targets');
     return { targets: bindSystemPairProjects(inventory.targets, projects), excluded: inventory.excluded };
   };

@@ -361,7 +361,8 @@ export async function verifyLaunchRelease(entry: IEcosystemAppEntry, launchId: s
       catch { return unavailable('This launch uses Node options not permitted for a verified release.'); }
       if (receipt.nodeOptions !== options) return unavailable('The Node resource settings differ from the settings sealed at build time.');
       const ownerPackage = await fs.realpath(fileURLToPath(new URL('../../', import.meta.url)));
-      if (receipt.ownerPackage !== ownerPackage)
+      if (receipt.ownerPackage !== ownerPackage &&
+          !await (await import('./managed-restart.js')).matchesManagedRestart(ownerPackage, entry, receipt))
         return { state: 'modified', releaseId: receipt.origin.releaseId, reason: 'This launch uses a different execution owner than the verified delivery.' };
       const target = await targetRuntime();
       if (Object.keys(target).some(k => target[k as keyof TargetRuntime] !== receipt.target?.[k as keyof TargetRuntime]))

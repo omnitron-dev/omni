@@ -10,7 +10,7 @@ import { assertAttemptedApplicationOwner, deferredRuntimeApplications, interrupt
 import type { RuntimeUpdateReceipt } from '../shared/dto/runtime-update.js';
 import type { HostStartupObservation, IOmnitronInfraService } from '../shared/dto/services.js';
 import { reviewTargetFailures } from '../shared/command-result.js';
-import type { RuntimeRestartConfiguration, RuntimeRestartStack } from '../shared/dto/runtime-update.js';
+import type { RuntimeRestartConfiguration, RuntimeRestartScope, RuntimeRestartStack } from '../shared/dto/runtime-update.js';
 import { readProjectStacks, resolveProjectStacks } from '../config/project-stacks.js';
 import { createProjectDirectory, reviewProjectCreation } from '../project/project-creation.js';
 import { assertApplicationInstances } from '../config/define-ecosystem.js';
@@ -2195,7 +2195,7 @@ export class ProjectService extends EventEmitter {
 
   /** Used only by private local runtime preparation; ordinary deployment keeps
    * source admission. Every recorded entry must match the owner's next start. */
-  async captureRuntimeRestart(scopes: readonly StackExecutionScope[]): Promise<Pick<RuntimeRestartConfiguration, 'projects' | 'stacks'>> {
+  async captureRuntimeRestart(scopes: readonly RuntimeRestartScope[]): Promise<Pick<RuntimeRestartConfiguration, 'projects' | 'stacks'>> {
     // A read-only health sweep may overlap either boundary. Wait for that
     // observation to settle without repeating installed-payload verification.
     // The daemon still brackets the whole capture with its ownership revision.
@@ -2204,12 +2204,15 @@ export class ProjectService extends EventEmitter {
     const projects = structuredClone([...this.configRegistry]);
     for (const [name, loaded] of projects) loaded.config.stacks = structuredClone(this.resolveStacks(loaded.config, name));
     const stacks: RuntimeRestartStack[] = [];
-    for (const scope of scopes) {
+    for (const { managed, ...scope } of scopes) {
       const registration = this.registry.get(scope.project), config = this.getLoadedConfig(scope.project);
       const definition = config && this.resolveStack(config, scope.project, scope.stack);
-      if (!registration || !config || definition?.type !== 'local' || definition.managedOrigin ||
-          !registration.enabledStacks?.includes(scope.stack)) throw Error('Runtime restart requires an enabled, independently owned local stack');
+      if (!registration || !config || definition?.type !== 'local' || !isDeepStrictEqual(definition.managedOrigin, managed?.origin) ||
+          !registration.enabledStacks?.includes(scope.stack)) throw Error('Runtime restart requires an enabled local stack with verified ownership');
       const selection = this.localSelection(scope.project, scope.stack).read().release;
+      if (managed && (selection || ownsStackInfrastructure(definition) || definition.installedHandoff ||
+          definition.infrastructureOwnership !== 'controller' || scope.project !== managed.origin.project || scope.stack !== 'deployed'))
+        throw Error('Runtime restart cannot change the managed allocation');
       const { entries, installation } = await this.inspectLaunch(scope.project, scope.stack, definition, config);
       // The full installed payload was just verified. Retain its captured
       // declarations and original review identity across owner-bound relocation.
@@ -2221,7 +2224,8 @@ export class ProjectService extends EventEmitter {
       const build = this.stackEntryBuilder(scope.project, scope.stack, definition, config, declarations, environment);
       const launches = entries.map(entry => {
         const expected = build(entry), actual = this.orchestrator.getHandle(expected.name)?.entry;
-        if (!actual || !isDeepStrictEqual(restartLaunchIntent(actual), restartLaunchIntent(expected)))
+        if (!actual || !(managed ? isDeepStrictEqual(actual, expected) :
+          isDeepStrictEqual(restartLaunchIntent(actual), restartLaunchIntent(expected))))
           throw Error('Retained next-start definition differs from the effective configuration for ' + expected.name);
         return structuredClone(actual);
       });
@@ -2229,6 +2233,12 @@ export class ProjectService extends EventEmitter {
         definition: structuredClone(definition), selection: structuredClone(selection), environment: structuredClone(environment),
         declarations: structuredClone([...declarations]), entries: structuredClone(retainedPayload?.entries ?? entries), launches,
         review: { protocol: 1, ...scope, infrastructure: 'preserve', checkedAt: '', digest: null, targets: [], deferred: [] } };
+      if (managed) {
+        const owner = await this.orchestrator.getExecutionOwnerRuntime?.();
+        assertResidentApplicationRuntime(owner);
+        const { captureManagedReceipts } = await import('../release/managed-restart.js');
+        retained.managedReceipts = await captureManagedReceipts(retained, managed, owner);
+      }
       retained.review = await this.reviewStackStartIntent(scope.project, scope.stack, { infrastructure: 'preserve' }, { retained, installation });
       if (!retained.review.digest) {
         const reasons = reviewTargetFailures(retained.review.targets);
@@ -3049,6 +3059,14 @@ export class ProjectService extends EventEmitter {
         throw Errors.conflict(stackStartRefusals[reason], { reason });
       }
       if (infrastructure.cold) {
+        if (stackConfig.managedOrigin) {
+          if (!infrastructure.retained?.managedReceipts) throw Error('No retained release receipts for the managed allocation');
+          const owner = await this.orchestrator.getExecutionOwnerRuntime?.();
+          assertResidentApplicationRuntime(owner);
+          const { verifyManagedBoot } = await import('../release/managed-restart.js');
+          await verifyManagedBoot(path.dirname(path.dirname(this.daemonStateStore.dbPath)), infrastructure.cold.digest,
+            infrastructure.retained, owner);
+        }
         // A review can take time. Losing the persisted direction before the first effect revokes authority.
         const intent = await this.readColdBatch();
         if (!intent || intent.digest !== infrastructure.cold.digest || intent.direction !== infrastructure.cold.direction ||
@@ -7946,7 +7964,8 @@ export class ProjectService extends EventEmitter {
       const result = build(entry);
       if (retained) {
         const expected = retained.launches.find(value => value.name === result.name);
-        if (!expected || !isDeepStrictEqual(restartLaunchIntent(result), restartLaunchIntent(expected)))
+        if (!expected || !(retained.managedReceipts ? isDeepStrictEqual(JSON.parse(JSON.stringify(result)), expected) :
+          isDeepStrictEqual(restartLaunchIntent(result), restartLaunchIntent(expected))))
           throw Error('Launch differs from the retained next-start intent for ' + result.name);
       }
       return result;

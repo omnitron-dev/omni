@@ -6,6 +6,17 @@ import type { OperationReceipt } from './execution-operations.js';
 /** Scope of the platform service supervising the runtime. */
 export type ServiceScope = 'user' | 'system';
 
+/** Controller-selected, installed on a recipient without a local selector. */
+export interface ManagedReleasePin {
+  origin: StackExecutionScope;
+  release: SelectedRelease;
+  applications: Array<{ name: string; artifactSha256: string; treeSha256: string }>;
+}
+
+export interface RuntimeRestartScope extends StackExecutionScope {
+  managed?: ManagedReleasePin;
+}
+
 /** The definitions retained for the next start of this stack. */
 export interface RuntimeRestartStack extends StackExecutionScope {
   path: string;
@@ -16,6 +27,8 @@ export interface RuntimeRestartStack extends StackExecutionScope {
   declarations: Array<[string, IAppDefinition]>;
   entries: IEcosystemAppEntry[];
   launches: IEcosystemAppEntry[];
+  /** Original physical installation receipts indexed by the exact managed launch. */
+  managedReceipts?: Record<string, string>;
   review: StackStartReview;
 }
 
@@ -44,7 +57,7 @@ export interface RuntimeRestartReview {
 
 export interface RuntimeRestartPrepareRequest {
   planDigest: string;
-  stacks: StackExecutionScope[];
+  stacks: RuntimeRestartScope[];
   configurationSha256: string;
   backups: OperationReceipt[];
 }
@@ -70,6 +83,7 @@ export interface RuntimeUpdateApplication {
 
 export interface RuntimeUpdateStack extends StackExecutionScope {
   runtimeScope: StackExecutionScope;
+  managedOrigin?: StackExecutionScope;
   path: string;
   enabled: boolean;
   status: IStackInfo['status'];
@@ -238,7 +252,7 @@ export interface RuntimeUpdatePlan {
     residentReview: string;
     /** The service-account worker retains approved release stops inside the
      * cold digest. System-manager operators keep their own independent copy. */
-    userStops?: Array<{ stack: string; revision: number; digest: string; definitionSha256: string }>;
+    userStops?: Array<{ stack: string; revision: number; digest: string; definitionSha256: string; managed?: ManagedReleasePin }>;
     restartSha256: string;
     intentSha256: string;
     /** Cold A/A/A to C/C/C. The candidate consumes the private launch snapshot.

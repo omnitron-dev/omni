@@ -28,7 +28,8 @@ function assertRoles(now: RuntimeUpdateIdentity, expected: UserPairGeneration, r
 }
 
 function stopBindings(input: Stops) {
-  const list = input.map(({ stack, revision, digest, definitionSha256 }) => ({ stack, revision, digest, definitionSha256 }));
+  const list = input.map(({ stack, revision, digest, definitionSha256, managed }) =>
+    ({ stack, revision, digest, definitionSha256, ...(managed && { managed: structuredClone(managed) }) }));
   if (!same(list, input) || list.some(s => typeof s.stack !== 'string' || s.stack.split('/').length !== 2))
     throw Error('Invalid user release stop identity');
   return list;
@@ -145,9 +146,12 @@ async function worker(lease: UserLifecycleLease, j: Journal, stops: Stops, obser
     },
   }, operation, check);
   const { admit, withRollbackAdmission, accept } = hooks;
-  hooks.admit = (plan, digest) => {
+  hooks.admit = async (plan, digest) => {
     check(true);
-    return admit(plan, digest);
+    await admit(plan, digest);
+    check(true);
+    const { indexManagedRestart } = await import('../release/managed-restart.js');
+    await indexManagedRestart(plan, digest);
   };
   hooks.withRollbackAdmission = (plan, retiring, stop) => {
     check(true);

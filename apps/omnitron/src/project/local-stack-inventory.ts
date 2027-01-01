@@ -4,7 +4,7 @@ import { readStackRelease, type ReleaseApplicationObservation } from '../shared/
 
 import type { ProcessInfoDto } from '../config/types.js';
 import type { IProjectInfo, IStackInfo, SelectedRelease, RuntimeStackScope } from '../shared/dto/project.js';
-import type { LocalRuntimeInventory, RuntimeUpdateApplication, RuntimeUpdateSelection, RuntimeUpdateProjectObservation, RuntimeUpdateStackObservation, RuntimeUpdateStatusObservation } from '../shared/dto/runtime-update.js';
+import type { LocalRuntimeInventory, ManagedReleasePin, RuntimeUpdateApplication, RuntimeUpdateSelection, RuntimeUpdateProjectObservation, RuntimeUpdateStackObservation, RuntimeUpdateStatusObservation } from '../shared/dto/runtime-update.js';
 
 const name = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && !value.includes('/') && value.trim() === value;
 const digest = /^[a-f0-9]{64}$/;
@@ -89,7 +89,8 @@ function observeApps(stack: IStackInfo, scope: string, processes: Map<string, Pr
 }
 
 /** Join the data from project list, stack list and status without guessing a runtime namespace or release. */
-export function localStackInventory(projectsReply: RuntimeUpdateProjectObservation, stackGroups: RuntimeUpdateStackObservation[], status: RuntimeUpdateStatusObservation): LocalRuntimeInventory {
+export function localStackInventory(projectsReply: RuntimeUpdateProjectObservation, stackGroups: RuntimeUpdateStackObservation[],
+  status: RuntimeUpdateStatusObservation, reviewed?: ReadonlyMap<string, { managed?: ManagedReleasePin }>): LocalRuntimeInventory {
   requireObservation(projectsReply?.online === true, 'project registry is offline');
   requireObservation(status?.execution?.connection?.status === 'connected', 'process owner is disconnected or unobserved');
   const projects = index(projectsReply.projects, 'name', 'registered projects');
@@ -127,7 +128,28 @@ export function localStackInventory(projectsReply: RuntimeUpdateProjectObservati
       const apps = observeApps(stack, scope, processes, covered);
       const enabled = project.enabledStacks.includes(stack.name);
       const inactive = !enabled && stack.status === 'stopped' && apps.every(app => app.status === 'stopped');
-      if (stack.config.managedOrigin) {
+      const pin = reviewed?.get(label)?.managed;
+      if (pin) {
+        // A recipient has no release selector. Require both independent launch
+        // observations to identify the controller's exact installed payload.
+        const origin = stack.config.managedOrigin;
+        requireObservation(enabled && scope === label && stack.name === 'deployed' && origin?.project === project.name &&
+          origin.project === pin.origin.project && origin.stack === pin.origin.stack && name(origin.stack) &&
+          stack.config.infrastructureOwnership === 'controller' && stack.infrastructureMode === 'preserve' &&
+          stack.infrastructureReview && !stack.sourceRenewals && !Object.hasOwn(stack, 'selectedRelease') &&
+          apps.length && apps.length === pin.applications.length && new Set(pin.applications.map(a => a.name)).size === apps.length,
+        'unverified controller allocation for ' + label);
+        for (const app of apps) {
+          const expected = pin.applications.find(a => a.name === app.name);
+          const release = stack.apps.find(a => a.name === app.name)?.release;
+          const owner = processes.get(app.handleKey)?.release;
+          requireObservation(expected && digest.test(expected.treeSha256) && app.release?.id === pin.release.id &&
+            app.release.manifestSha256 === pin.release.manifestSha256 &&
+            [release, owner].every(r => r?.state === 'confirmed' && r.releaseId === pin.release.id &&
+              r.manifestSha256 === pin.release.manifestSha256 && r.treeSha256 === expected.treeSha256 &&
+              r.artifactSha256 === expected.artifactSha256), 'unconfirmed managed launch for ' + app.handleKey);
+        }
+      } else if (stack.config.managedOrigin) {
         requireObservation(inactive, 'local allocation ' + label + ' must be recovered by its deployment controller');
       }
       if (inactive) {
@@ -144,7 +166,8 @@ export function localStackInventory(projectsReply: RuntimeUpdateProjectObservati
         infrastructureMode: stack.infrastructureMode ?? null,
         infrastructureReview: stack.infrastructureReview ?? null,
         ...(stack.sourceRenewals && { sourceRenewals: stack.sourceRenewals }),
-        selection: selection(stack, label), apps });
+        ...(pin && { managedOrigin: pin.origin }),
+        selection: pin ? { kind: 'release', ...pin.release } : selection(stack, label), apps });
     }
   }
   for (const process of processes.values()) {

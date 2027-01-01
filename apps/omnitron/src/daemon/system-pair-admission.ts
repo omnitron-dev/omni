@@ -96,7 +96,7 @@ async function receiptFor(scope: Manager, plan: RuntimeUpdatePlan, digest: strin
  * Keep the registry, effective configuration and every launch binding private. */
 function intent(configuration: RuntimeRestartConfiguration): string {
   return restartIntentDigest({ ...configuration, ownerId: '', inventoryDigest: '',
-    stacks: configuration.stacks.map(stack => ({ ...stack,
+    stacks: configuration.stacks.map(stack => stack.managedReceipts ? stack : ({ ...stack,
       entries: stack.entries.map(restartLaunchIntent), launches: stack.launches.map(restartLaunchIntent) })) });
 }
 
@@ -147,9 +147,21 @@ function bindConfiguration(plan: RuntimeUpdatePlan, configuration: RuntimeRestar
     if (!keep && plan.before.owner !== plan.target.artifact &&
         [...captured.entries, ...captured.launches].some(entry => entry.releaseRoot || entry.releaseFrom))
       throw new RuntimeObservationConflict('Changing the owner of an installed release requires a retained launch and a qualified return to the selected backend');
-    const selection = captured.selection ? { kind: 'release', ...captured.selection } : { kind: 'working-tree' };
+    const stop = pair.userStops?.find(s => s.stack === key);
+    const managed = stop?.managed;
+    if (!isDeepStrictEqual(managed?.origin, stack.managedOrigin) || !isDeepStrictEqual(stack.managedOrigin, definition?.managedOrigin) ||
+        (managed ? !keep || plan.before.scope !== 'user' || captured.selection !== null || !definition ||
+          definition.infrastructureOwnership !== 'controller' || definition.installedHandoff ||
+          key !== managed.origin.project + '/deployed' || stop.definitionSha256 !== stackDefinitionFingerprint([
+            captured.project, captured.stack, definition, projects.get(captured.project)!.config.apps]) ||
+          !isDeepStrictEqual(Object.keys(captured.managedReceipts ?? {}).sort(), stack.apps.map(a => a.handleKey).sort()) ||
+          !stack.apps.every(a => hash(captured.managedReceipts?.[a.handleKey])) :
+          captured.managedReceipts !== undefined))
+      throw new RuntimeObservationConflict('Managed allocation or installation receipts changed');
+    const selected = managed?.release ?? captured.selection;
+    const selection = selected ? { kind: 'release', ...selected } : { kind: 'working-tree' };
     if (scopes.has(key) || stackExecutionKey(captured) !== key || !stack.enabled || captured.path !== stack.path ||
-        !path.isAbsolute(stack.path) || !definition || definition.type !== 'local' || definition.managedOrigin ||
+        !path.isAbsolute(stack.path) || !definition || definition.type !== 'local' ||
         !isDeepStrictEqual(definition, captured.definition) || !isDeepStrictEqual(selection, stack.selection) ||
         !isDeepStrictEqual(stack.selection, stack.savedSelection) ||
         review.protocol !== 1 || stackExecutionKey(review) !== key || review.infrastructure !== 'preserve' ||
@@ -169,7 +181,7 @@ function bindConfiguration(plan: RuntimeUpdatePlan, configuration: RuntimeRestar
       const actual = afterRestart ? observed?.[index] : stack;
       if (!actual || stackExecutionKey(actual.runtimeScope) !== key || actual.path !== stack.path ||
           actual.infrastructureMode !== stack.infrastructureMode || actual.infrastructureReview !== stack.infrastructureReview ||
-          !isDeepStrictEqual(actual.selection, stack.selection) ||
+          !isDeepStrictEqual(actual.selection, stack.selection) || !isDeepStrictEqual(actual.managedOrigin, stack.managedOrigin) ||
           !isDeepStrictEqual(actual.apps.map(app => app.handleKey).sort(), captured.launches.map(entry => entry.name).sort()) ||
           !isDeepStrictEqual(actual.apps.map(app => app.name).sort(), captured.entries.map(entry => entry.name).sort()) ||
           !captured.entries.every(resolvedLaunch) || !captured.launches.every(resolvedLaunch))
@@ -228,6 +240,10 @@ async function assertRegisteredStartup(plan: RuntimeUpdatePlan, watchConfig: IEc
 /** Use the resident private control service in the service account's mount view.
  * runRuntimeUpdate owns the kernel lock and writes the only admission journal. */
 export function createSystemPairAdmission(control: SystemPairAdmissionControl, scope: Manager = 'system') {
+  const restartScopes = (plan: RuntimeUpdatePlan) => plan.stacks.map(stack => {
+    const managed = scope === 'user' && plan.systemPair?.userStops?.find(s => s.stack === stackExecutionKey(stack.runtimeScope))?.managed;
+    return managed ? { ...stack.runtimeScope, managed } : stack.runtimeScope;
+  });
   const currentReceipt = (plan: RuntimeUpdatePlan, digest: string, phases: RuntimeUpdatePhase[]) => receiptFor(scope, plan, digest, phases);
   const validate = (plan: RuntimeUpdatePlan) => assertSystemPairRestart(plan, scope);
   let issued = false;
@@ -254,7 +270,7 @@ export function createSystemPairAdmission(control: SystemPairAdmissionControl, s
     const readStatus = () => status(plan, live);
     stage?.('restart-snapshot');
     const configuration = await observeRestartProbe(probe, readStatus, async () => {
-      const result = await control.runtimeRestartReview({ stacks: plan.stacks.map(stack => stack.runtimeScope) });
+      const result = await control.runtimeRestartReview({ stacks: restartScopes(plan) });
       if (!Array.isArray(result.backups) || result.backups.length)
         throw new RuntimeObservationConflict('Backup operations changed before the system transition');
       return result.configuration;
@@ -294,7 +310,7 @@ export function createSystemPairAdmission(control: SystemPairAdmissionControl, s
           await validate(plan);
           if (issued) throw new RuntimeObservationConflict('System restart admission was already issued');
           issued = true;
-          try { return await control.runtimeRestartPrepare(request); }
+          try { return await control.runtimeRestartPrepare({ ...request, stacks: restartScopes(plan) }); }
           catch { throw new RuntimeObservationUnconfirmed('System backup admission did not return a confirmed reply'); }
         },
       }, () => {});

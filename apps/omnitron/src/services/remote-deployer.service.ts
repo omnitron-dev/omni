@@ -2277,12 +2277,17 @@ export class RemoteDeployer {
    * to the node with no lease at all, and are exactly a second writer: the
    * activation restarts the node's daemon under whatever else is deploying.
    */
-  async underLease<T>(target: DeployTarget, purpose: string, work: () => Promise<T>, verifyKernelInstall?: LeaseCandidate['verifyKernelInstall']): Promise<T> {
+  async underLease<T>(target: DeployTarget, purpose: string, work: () => Promise<T>,
+    verifyKernelInstall?: LeaseCandidate['verifyKernelInstall'], authorizeRenewal?: LeaseCandidate['authorizeRenewal']): Promise<T> {
     const machine = `${target.host}:${target.sshPort ?? 22}`;
     const held = this.deploymentLeases.getStore();
-    if (held?.has(machine)) return work();
+    if (held?.has(machine)) {
+      if (authorizeRenewal) throw Error('A separately authorized deployment needs its own lease');
+      return work();
+    }
     return withNodeLeases(
-      [{ node: machine, machine, run: this.leaseRunner(target), ...(verifyKernelInstall && { verifyKernelInstall }) }],
+      [{ node: machine, machine, run: this.leaseRunner(target), ...(verifyKernelInstall && { verifyKernelInstall }),
+        ...(authorizeRenewal && { authorizeRenewal }) }],
       purpose,
       this.logger,
       async (leases) => {

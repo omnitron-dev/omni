@@ -6,6 +6,7 @@ import { assertCleanManagedShutdown, withOwnerBootFence } from '../daemon/owner-
 import { privateControlClient } from '../daemon/private-control-client.js';
 import { guardianGroupIdentity, observeServiceFence } from '../daemon/system-guardian-cgroup.js';
 import { observePairCompilers } from '../daemon/system-pair-compiler.js';
+import type { ColdUserServices } from '../daemon/user-service-recovery.js';
 import { EXECUTION_INVENTORY } from '../orchestrator/execution-contract.js';
 import { residentUserPairCommand, type ResidentPairRequest } from './service-resident-pair.js';
 import { captureUserPair, type UserPairGeneration } from './user-pair-native.js';
@@ -49,20 +50,25 @@ async function drained(native: NativePair, intent: Intent, backend: string) {
   const tools = [...ownerTools, ...backendTools];
   const retiring = [guardianPid, backendPid, ...tools.map(tool => tool.pid)];
   const pids = [ownerPid, ...retiring];
-  const sample = () => {
-    const { services } = native.inspect(false);
+  const sample = (remaining = false) => {
+    const { services } = native.inspect(remaining ? 'guardian-stopped' : false);
     const owner = guardianGroupIdentity(path.join('/sys/fs/cgroup', services[0]!.group), [ownerPid, ...ownerTools.map(tool => tool.pid)]);
-    const guardian = guardianGroupIdentity(path.join('/sys/fs/cgroup', services[1]!.group),
+    const guardian = remaining ? null : guardianGroupIdentity(path.join('/sys/fs/cgroup', services[1]!.group),
       [guardianPid, backendPid, ...backendTools.map(tool => tool.pid)]);
     for (const tool of tools) {
       const now = readProcessLifetime(tool.pid);
+      if (remaining && backendTools.includes(tool)) {
+        if (now.state !== 'dead') throw Error('Guardian compiler did not exit');
+        continue;
+      }
       if (now.state !== 'alive' || now.identity !== tool.lifetime) throw Error('A reviewed compiler changed');
     }
     return { owner, guardian };
   };
   const boundary = await observeServiceFence(pids, sample);
-  return { retiring, check() {
-    if (!isDeepStrictEqual(sample(), boundary)) throw Error('The native user service stop set changed');
+  return { retiring, check(remaining: boolean) {
+    if (!isDeepStrictEqual(sample(remaining), remaining ? { ...boundary, guardian: null } : boundary))
+      throw Error('The native user service stop set changed');
   } };
 }
 
@@ -105,28 +111,44 @@ export async function prepareUserPairReceiver(lease: UserPairLease, input: Resid
   if (action !== 'review' && (result.review !== intent.review ||
       (action === 'restore' ? result.commandId === intent.commandId : action !== 'apply' && result.commandId !== intent.commandId)))
     throw Error('The reviewed resident command changed');
-  if (action !== 'apply' && action !== 'restore') return { result };
+  if (action !== 'apply' && action !== 'restore') return { writable: false as const, result };
 
   const { commandId, review } = intent;
   const group = await drained(native, intent, request.backend);
   let consumed = false;
-  function beforeStop() {
+  let published: ColdUserServices | undefined;
+  function beforeStop(remaining = false) {
     if (consumed) throw Error('The user pair stop was already consumed');
     assertLease();
-    group.check();
+    group.check(remaining);
     assertLease();
   }
+  async function assertStopped() {
+    const stopped = observe(true);
+    await assertCleanManagedShutdown(native.config, { pid: intent.ownerPid, lifetime: native.ownerLifetime },
+      group.retiring, undefined, stopped);
+    observe(true);
+  }
+  function checkStart(count: 'reload' | 0 | 1 | 2) {
+    if (!published) throw Error('No confirmed user pair publication');
+    assertLease();
+    const { services } = native.inspect(true, count === 'reload' ? undefined : { approved: published, count });
+    if (services.some((s, i) => s.sha256 !== published?.services[i]?.sha256)) throw Error('Published user units changed');
+    assertLease();
+    return services.map(s => Number(s.facts['MainPID']));
+  }
   beforeStop();
-  return { result, beforeStop, async publish() {
+  return { writable: true as const, result, beforeStop, assertStopped, checkStart, directory: native.config.directory,
+    ownerLifetime: native.ownerLifetime, async publish() {
     assertLease();
     if (consumed) throw Error('The user pair publication was already consumed');
     consumed = true;
     return withOwnerBootFence(native.config, async () => {
-      const stopped = observe(true);
-      await assertCleanManagedShutdown(native.config, { pid: intent.ownerPid, lifetime: native.ownerLifetime },
-        group.retiring, undefined, stopped);
+      await assertStopped();
+      let checked: ColdUserServices | undefined;
       const fence: UserPairFence = { signal, inspect() {
-        const { binding: manager, services } = observe(true);
+        checked = observe(true);
+        const { binding: manager, services } = checked;
         if (group.retiring.some(pid => readProcessLifetime(pid).state !== 'dead'))
           throw Error('A retiring user process has not verifiably exited');
         return { manager, hostReview, ownerUnitSha256: services[0]!.sha256, guardianUnitSha256: services[1]!.sha256,
@@ -134,10 +156,13 @@ export async function prepareUserPairReceiver(lease: UserPairLease, input: Resid
       } };
       fence.inspect();
       const reply = await residentUserPairCommand(fence, action, request, review);
-      fence.inspect();
-      if (reply.review !== review || reply.commandId !== commandId ||
+      if (!checked || reply.review !== review || reply.commandId !== commandId ||
           !isDeepStrictEqual(reply.active, action === 'apply' ? result.to : result.from))
         throw Error('User pair publication did not confirm the intended direction');
+      // Keep the hashes from the final validated publication, never rebase
+      // them on files that could have changed after releasing the lease.
+      published = checked;
+      checkStart('reload');
       return reply;
     });
   } };

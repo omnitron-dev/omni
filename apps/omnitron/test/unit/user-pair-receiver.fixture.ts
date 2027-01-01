@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import paths from 'node:path';
 import promises from 'node:fs/promises';
@@ -19,7 +20,8 @@ export async function userManager(home: string, pathsByRole: { owner: string; ba
   const uid = process.getuid!(), root = '/user.slice/user-' + uid + '.slice/user@' + uid + '.service';
   const boot = '993aaa5c-90bd-4826-a9c9-a802ae668429';
   const group = (unit: string) => root + '/app.slice/' + unit;
-  const scenario = { stopped: false, manager: 1, activePid: 0, job: '', busy: false, socket: false,
+  const retired = new Set<number>();
+  const scenario = { stopped: false, guardianStopped: false, manager: 1, activePid: 0, job: '', busy: false, socket: false,
     fenced: false, foreign: false, substate: '', reloadOnRead: false, ownerPid: 0, guardianPid: 0, backendPid: 0 };
   const serving = () => JSON.parse(fs.readFileSync(paths.join(home, 'runtime/supervision.json'), 'utf8')) as ManagedRuntime;
   function jobs() {
@@ -38,21 +40,44 @@ export async function userManager(home: string, pathsByRole: { owner: string; ba
   function owner(clean: boolean) {
     write('managed-owner.json', { pid: scenario.ownerPid, bootId: boot, clean });
   }
-  function start(pid: number) {
+  function start(pid: number, epoch = 1) {
     loaded = jobs();
-    const current = { ownerId: 'id-' + pid, epoch: 1, ownerPid: pid, guardianPid: pid + 1, backendPid: pid + 2 };
-    Object.assign(scenario, current, { stopped: false });
+    const current = { ownerId: 'id-' + pid, epoch, ownerPid: pid, guardianPid: pid + 1, backendPid: pid + 2 };
+    Object.assign(scenario, current, { stopped: false, guardianStopped: false });
     const record = { protocol: 1, owner: { id: current.ownerId, pid, startedAt: new Date(0).toISOString() },
-      grant: { ownerId: current.ownerId, controllerId: 'worker', epoch: 1 } };
+      grant: { ownerId: current.ownerId, controllerId: 'worker', epoch } };
     write('controller.json', record);
     owner(false);
     snapshots.push({ protocol: 1, revision: 1, devMode: false, watchEnabled: false, watchedApps: [],
       apps: [], workers: [], status: { phase: 'active', pending: null, inFlight: 0, owner: record.owner, controller: record.grant } });
     return current;
   }
+  function stopGuardian() {
+    scenario.guardianStopped = true;
+    retired.add(scenario.guardianPid);
+    retired.add(scenario.backendPid);
+  }
   function stop() {
+    stopGuardian();
+    retired.add(scenario.ownerPid);
     scenario.stopped = true;
     owner(true);
+  }
+  function startOwner(pid: number, epoch: number) {
+    scenario.ownerPid = pid;
+    scenario.stopped = false;
+    owner(false);
+    const id = 'id-' + pid;
+    const record = { protocol: 1, owner: { id, pid, startedAt: new Date(0).toISOString() },
+      grant: { ownerId: id, controllerId: 'unclaimed', epoch } };
+    write('controller.json', record);
+    write('owner.sock', {});
+    const inventory = { apps: [], workers: [] };
+    const snapshot = { protocol: 1, ownerBuild: { dirty: false, commit: serving().owner.artifact.slice(0, 40) },
+      devMode: false, watchEnabled: false, watchedApps: [], ...inventory,
+      inventoryDigest: createHash('sha256').update(JSON.stringify(inventory)).digest('hex'),
+      status: { phase: 'active', pending: null, inFlight: 0, owner: record.owner, controller: record.grant } };
+    snapshots.push({ ...snapshot, revision: 1 }, { ...snapshot, revision: 2 });
   }
 
   vi.spyOn(registration, 'serviceInventory').mockImplementation(() => ({ owned: { scope: 'user', managed: serving(), jobs: jobs() }, foreign: [] }));
@@ -62,20 +87,21 @@ export async function userManager(home: string, pathsByRole: { owner: string; ba
     expect(args.slice(0, 2)).toEqual(['show', '--all']);
     const item = (scenario.reloadOnRead ? jobs() : loaded).find(job => job.name === args[2])!;
     const owner = item.definition.role === 'owner';
+    const inactive = scenario.stopped || !owner && scenario.guardianStopped;
     const stale = fs.readFileSync(item.file, 'utf8') !== item.body;
     const { argv, workdir } = item.definition;
     const facts = { ...Object.fromEntries(guardianStopProperties.map(key => [key, ''])),
       Id: item.name, FragmentPath: item.file, Slice: 'app.slice', NeedDaemonReload: stale ? 'yes' : 'no',
-      LoadState: 'loaded', ActiveState: scenario.stopped ? 'inactive' : 'active', Job: scenario.job,
-      SubState: scenario.substate || (scenario.stopped ? 'dead' : 'running'), ControlGroup: scenario.stopped ? '' : group(item.name),
-      MainPID: scenario.stopped ? 0 : owner ? scenario.ownerPid : scenario.guardianPid,
+      LoadState: 'loaded', ActiveState: inactive ? 'inactive' : 'active', Job: scenario.job,
+      SubState: scenario.substate || (inactive ? 'dead' : 'running'), ControlGroup: inactive ? '' : group(item.name),
+      MainPID: inactive ? 0 : owner ? scenario.ownerPid : scenario.guardianPid,
       Delegate: 'no', KillMode: 'control-group', WorkingDirectory: workdir, SendSIGKILL: owner ? 'no' : 'yes',
       Restart: owner ? 'no' : 'on-failure', ExecStart: '{ path=' + argv[0] + ' ; argv[]=' + argv.join(' ') + ' ; }' };
     return Object.entries(facts).map(([key, value]) => key + '=' + value).join('\n');
   });
   vi.spyOn(identity, 'readProcessLifetime').mockImplementation(pid =>
     pid === 100 ? { state: 'alive', identity: boot + ':' + scenario.manager } :
-      scenario.stopped && pid !== scenario.activePid ? { state: 'dead' } : { state: 'alive', identity: boot + ':' + pid });
+      (scenario.stopped || retired.has(pid)) && pid !== scenario.activePid ? { state: 'dead' } : { state: 'alive', identity: boot + ':' + pid });
   vi.spyOn(identity, 'readHostBootIdentity').mockReturnValue(boot);
   vi.spyOn(compilers, 'observePairCompilers').mockResolvedValue(undefined);
   vi.spyOn(cgroup, 'guardianGroupIdentity').mockImplementation((path, pids) => {
@@ -117,5 +143,5 @@ export async function userManager(home: string, pathsByRole: { owner: string; ba
     const match = String(file).match(/^\/proc\/(\d+)\/exe$/);
     return match ? args(Number(match[1]))[0] : real(file, ...params);
   }) as typeof fs.realpathSync);
-  return { scenario, start, stop, owner, write };
+  return { scenario, start, stop, owner, write, boot, stopGuardian, startOwner, reload() { loaded = jobs(); } };
 }

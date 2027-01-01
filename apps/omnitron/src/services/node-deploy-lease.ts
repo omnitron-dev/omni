@@ -415,6 +415,7 @@ export class NodeLease {
     stack: string,
     private readonly timing: LeaseTiming = DEFAULT_LEASE_TIMING,
     now: () => number = Date.now,
+    private readonly authorizeRenewal?: () => Promise<void>,
   ) {
     assertTiming(timing);
     this.record = {
@@ -476,11 +477,20 @@ export class NodeLease {
     if (this.lost || this.renewing) return;
     this.renewing = true;
     try {
-      const answer = parseRenew(this.node, await this.run(renewScript(this.timing, this.record.token)));
-      if (answer.kind === 'lost') this.lost = `it was taken over by ${describeHolder(answer.holder)}`;
+      const answer = await this.renew();
+      if (answer.kind === 'lost') this.lost ??= `it was taken over by ${describeHolder(answer.holder)}`;
     } finally {
       this.renewing = false;
     }
+  }
+
+  private async renew(): Promise<RenewAnswer> {
+    if (this.authorizeRenewal) {
+      try { await this.authorizeRenewal(); }
+      catch { this.lost = 'the deployment authorization could not be renewed'; }
+      if (this.lost) return { kind: 'lost', holder: null };
+    }
+    return parseRenew(this.node, await this.run(renewScript(this.timing, this.record.token)));
   }
 
   /**
@@ -492,14 +502,14 @@ export class NodeLease {
     if (!this.lost) {
       let answer: RenewAnswer;
       try {
-        answer = parseRenew(this.node, await this.run(renewScript(this.timing, this.record.token)));
+        answer = await this.renew();
       } catch (err) {
         throw new Error(`Stopped before ${step} on ${this.node}: could not confirm the deploy lease — ${(err as Error).message}`, {
           cause: err,
         });
       }
-      if (answer.kind === 'renewed') return;
-      this.lost = `it was taken over by ${describeHolder(answer.holder)}`;
+      if (answer.kind === 'renewed' && !this.lost) return;
+      if (answer.kind === 'lost') this.lost ??= `it was taken over by ${describeHolder(answer.holder)}`;
     }
     throw new Error(
       `Stopped before ${step} on ${this.node}: the deploy lease is no longer this deployment's — ${this.lost}. ` +
@@ -531,6 +541,8 @@ export interface LeaseCandidate {
   run: LeaseRunner;
   /** Only a passive Fleet plan may verify the effect of a witnessed kernel installation. */
   verifyKernelInstall?(scope: string): Promise<void>;
+  /** A scoped writer must still be authorized before extending its host lease. */
+  authorizeRenewal?(): Promise<void>;
 }
 
 export interface HeldLeases {
@@ -608,7 +620,7 @@ async function acquireAndDeploy<T>(
         unreachable.set(candidate.node, lost);
         continue;
       }
-      const lease = new NodeLease(candidate.node, candidate.run, stack, timing);
+      const lease = new NodeLease(candidate.node, candidate.run, stack, timing, Date.now, candidate.authorizeRenewal);
       let answer: AcquireAnswer;
       try {
         answer = await lease.acquire(candidate.verifyKernelInstall);

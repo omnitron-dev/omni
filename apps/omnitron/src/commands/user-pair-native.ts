@@ -97,8 +97,9 @@ export async function captureUserPair(generation: UserPairGeneration, resident: 
       throw Error('User service process or sealed runtime changed');
   };
 
-  function inspect(stopped: boolean): ColdUserServices {
+  function inspect(state: boolean | 'guardian-stopped', launch?: { approved: ColdUserServices; count: 0 | 1 | 2 }): ColdUserServices {
     const services = units.map(({ unit, group, file, slice, argv, cwd, role, expected }, i) => {
+      const stopped = launch ? i >= launch.count : state === true || state === 'guardian-stopped' && i === 1;
       const facts = properties(unit);
       const bytes = readOwnedServiceBytes(file, uid, 128 * 1024);
       const sha256 = hash(bytes);
@@ -107,37 +108,42 @@ export async function captureUserPair(generation: UserPairGeneration, resident: 
       // the next show. Allow exactly the old loaded image until reload or
       // the canonical new image on disk. userPairUnits checks both hashes.
       const stale = facts['NeedDaemonReload'] === 'yes';
-      checkGuardianStopEffects(facts, !stopped || !changed);
-      const current = changed && stopped && !stale ? readServiceDefinition(bytes.toString('utf8'), 'linux', 'user', unit, '/') : undefined;
+      if (launch && (!changed || launch.approved.binding !== manager || launch.approved.services[i]?.sha256 !== sha256))
+        throw Error('Published user unit differs from its approved image');
+      checkGuardianStopEffects(facts, !!launch || !stopped || !changed);
+      const current = changed && (stopped || launch) && !stale ? readServiceDefinition(bytes.toString('utf8'), 'linux', 'user', unit, '/') : undefined;
       const loaded = current?.argv ?? argv;
       if (facts['Id'] !== unit || facts['Slice'] !== slice || facts['FragmentPath'] !== file ||
           facts['Delegate'] !== 'no' || facts['Job'] !== '' || facts['WorkingDirectory'] !== (current?.workdir ?? cwd) ||
           facts['Restart'] !== (role === 'owner' ? 'no' : 'on-failure') ||
           facts['SendSIGKILL'] !== (role === 'owner' ? 'no' : 'yes') ||
           !facts['ExecStart']?.startsWith('{ path=' + loaded[0] + ' ; argv[]=' + loaded.join(' ') + ' ;') ||
-          facts['ExecStart'].includes('} {') || (!stale && facts['NeedDaemonReload'] !== 'no') || (changed && !stopped))
+          facts['ExecStart'].includes('} {') || (!stale && facts['NeedDaemonReload'] !== 'no') || (changed && !stopped && !launch))
         throw Error('Loaded user service changed before publication completed');
       if (stopped) {
         if (facts['SubState'] !== 'dead') throw Error('A native user unit is still active');
         verifyStoppedServiceGroup(unit, { group }, facts);
       } else {
-        if (facts['MainPID'] !== String(pids[i]) || facts['ActiveState'] !== 'active' ||
+        const pid = launch ? Number(facts['MainPID']) : pids[i]!;
+        if (!Number.isSafeInteger(pid) || pid <= 1 || (launch && pids.includes(pid)) ||
+            facts['MainPID'] !== String(pid) || facts['ActiveState'] !== 'active' ||
             facts['SubState'] !== 'running' || facts['ControlGroup'] !== group) throw Error('Unexpected active user service');
-        observeProcess(pids[i]!, group, argv);
+        observeProcess(pid, group, loaded);
       }
       return { unit, group, file, facts, sha256 };
     });
-    if (!stopped) {
+    if (!state && !launch) {
       const release = path.join(OMNITRON_HOME, 'runtime/releases', backend);
       observeProcess(backendPid, units[1]!.group, [path.join(release, 'node'), path.join(release, 'packages/0/dist/daemon/daemon-entry.js')]);
       if (Number(fs.readFileSync('/proc/' + backendPid + '/status', 'utf8').match(/^PPid:\s+(\d+)$/m)?.[1]) !== guardianPid)
         throw Error('The selected backend does not belong to this guardian');
     }
-    if (!isDeepStrictEqual(read('controller.json'), record) ||
-        !isDeepStrictEqual(read('managed-owner.json'), { bootId: boot, pid: ownerPid, clean: stopped }) ||
+    if ((!launch?.count && (!isDeepStrictEqual(read('controller.json'), record) ||
+        !isDeepStrictEqual(read('managed-owner.json'), { bootId: boot, pid: ownerPid, clean: state === true }))) ||
         !isDeepStrictEqual(paths(), roots) || readHostBootIdentity() !== boot || alive(domain.pid) !== domain.lifetime ||
         fs.readFileSync('/proc/' + domain.pid + '/cgroup', 'utf8').trim() !== domain.membership ||
-        pids.some((pid, i) => stopped ? readProcessLifetime(pid).state !== 'dead' : alive(pid) !== lifetimes[i]))
+        pids.some((pid, i) => state === true || state === 'guardian-stopped' && i !== 0
+          ? readProcessLifetime(pid).state !== 'dead' : alive(pid) !== lifetimes[i]))
       throw Error('Owner shutdown, controller grant, manager or process identity changed');
     return { binding: manager, services };
   }

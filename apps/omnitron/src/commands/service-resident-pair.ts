@@ -120,12 +120,22 @@ function selectedAfter(before: RuntimeSelection, after: RuntimeSelection, target
 
 /** owner.pid precedes the journal and RPC listener. Only an empty, unclaimed owner may advance to guardian start. */
 export async function confirmUnclaimedOwner(ownerPid: number, expectedCommit: string): Promise<{ ownerId: string; ownerLifetime: string }> {
+  return confirmOwnerStartup(ownerPid, expectedCommit, 'system');
+}
+
+export async function confirmUnclaimedUserOwner(ownerPid: number, expectedCommit: string, resident: string) {
+  if (!digest(resident)) throw Error('Missing reviewed user owner artifact');
+  return confirmOwnerStartup(ownerPid, expectedCommit, 'user', resident);
+}
+
+async function confirmOwnerStartup(ownerPid: number, expectedCommit: string, scope: 'system' | 'user', resident?: string) {
   if (process.platform !== 'linux' || !process.getuid?.() || !Number.isSafeInteger(ownerPid) || ownerPid < 2 ||
       typeof expectedCommit !== 'string' || !/^[0-9a-f]{40}$/.test(expectedCommit)) throw Error('Invalid system owner binding');
   const config = await readManagedRuntime(OMNITRON_HOME);
-  if (!config || config.scope !== 'system' || config.owner.unit !== OWNER_SYSTEMD_UNIT ||
+  if (!config || config.scope !== scope || (scope === 'user' && config.owner.artifact !== resident) ||
+      config.owner.unit !== OWNER_SYSTEMD_UNIT ||
       config.backend.unit !== SYSTEMD_UNIT || config.owner.artifact !== config.backend.artifact)
-    throw Error('Expected a registered system pair');
+    throw Error('Expected a registered ' + scope + ' pair');
   const life = readProcessLifetime(ownerPid);
   if (life.state !== 'alive') throw Error('The starting owner lifetime is unknown');
   const marker = new PidManager(path.join(config.directory, 'owner.pid'));

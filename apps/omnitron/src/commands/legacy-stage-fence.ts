@@ -13,23 +13,28 @@ type Intent = { schema: number; id: string; token: string; timeoutMs: number };
 
 /** Decode the exact bytes produced by the historical lease and guard. The bearer token never leaves this process. */
 export function readLegacyStageRecords(leaseBytes: Buffer, executionBytes: Buffer) {
+  return readMachineExecution(leaseBytes, executionBytes, 'stage managed kernel');
+}
+
+/** Only the installed receiver derives the expected purpose. Never accept a purpose from a lease file. */
+export function readMachineExecution(leaseBytes: Buffer, executionBytes: Buffer, expectedPurpose: string) {
   let lease: Partial<LeaseRecord>, intent: Partial<Intent>;
   try {
     lease = JSON.parse(leaseBytes.toString());
     intent = JSON.parse(executionBytes.toString());
   } catch { throw Error('Invalid protected machine fence records'); }
-  if (!lease || lease.stack !== 'stage managed kernel' || typeof lease.token !== 'string' || !uuid.test(lease.token) ||
+  if (!lease || lease.stack !== expectedPurpose || typeof lease.token !== 'string' || !uuid.test(lease.token) ||
       typeof lease.holder !== 'string' || !lease.holder || typeof lease.startedAt !== 'string' ||
       !Number.isFinite(Date.parse(lease.startedAt)) || new Date(lease.startedAt).toISOString() !== lease.startedAt)
-    throw Error('The lease does not identify a legacy passive stage');
+    throw Error('The lease does not identify the expected deployment');
   if (!intent || intent.schema !== 1 || intent.token !== lease.token || typeof intent.id !== 'string' || !uuid.test(intent.id) ||
       intent.id === lease.token || typeof intent.timeoutMs !== 'number' || !Number.isSafeInteger(intent.timeoutMs) ||
       intent.timeoutMs < 1 || intent.timeoutMs > 86_400_000)
-    throw Error('The records do not identify a matching legacy passive-stage lease and command');
+    throw Error('The records do not identify a matching deployment lease and command');
   const expectedLease = JSON.stringify({ token: lease.token, holder: lease.holder, stack: lease.stack, startedAt: lease.startedAt });
   const expectedIntent = JSON.stringify({ schema: 1, id: intent.id, token: intent.token, timeoutMs: intent.timeoutMs }) + '\n';
   if (!leaseBytes.equals(Buffer.from(expectedLease)) || !executionBytes.equals(Buffer.from(expectedIntent)))
-    throw Error('The records differ from the original passive-stage encoding');
+    throw Error('The records differ from the original lease and command encoding');
   return { commandId: intent.id, timeoutMs: intent.timeoutMs, leaseSha256: hash(leaseBytes), executionSha256: hash(executionBytes) };
 }
 
@@ -86,7 +91,7 @@ export function withExistingStageGuards<T>(directory: string, uid: number, inspe
 }
 
 /** Pin each physical ancestor before opening the next component. Only deployment's fixed lock directory is inspected. */
-export function openMachineStageGuards(readingTerminal = false) {
+export function openMachineLeaseDirectory() {
   if (process.platform !== 'linux' || process.getuid?.() !== 0) throw Error('Machine fence inspection requires the Linux host administrator');
   const directory = DEFAULT_LEASE_TIMING.dir;
   const descriptors: number[] = [];
@@ -108,16 +113,27 @@ export function openMachineStageGuards(readingTerminal = false) {
         throw Error('Machine fence directory changed during inspection');
     };
     checkDirectory();
-    const guards = lockStageGuards(opened, 0, readingTerminal);
     return {
       directory: opened,
-      check: (terminal = false) => { checkDirectory(); guards.check(terminal); },
-      close: () => { guards.close(); for (const fd of descriptors.reverse()) fs.closeSync(fd); },
+      check: checkDirectory,
+      close: () => { for (const fd of descriptors.reverse()) fs.closeSync(fd); },
     };
   } catch (error) {
     for (const fd of descriptors.reverse()) fs.closeSync(fd);
     throw error;
   }
+}
+
+export function openMachineStageGuards(readingTerminal = false) {
+  const root = openMachineLeaseDirectory();
+  try {
+    const guards = lockStageGuards(root.directory, 0, readingTerminal);
+    return {
+      directory: root.directory,
+      check: (terminal = false) => { root.check(); guards.check(terminal); },
+      close: () => { try { guards.close(); } finally { root.close(); } },
+    };
+  } catch (error) { root.close(); throw error; }
 }
 
 export function readStageMachineIdentity() {

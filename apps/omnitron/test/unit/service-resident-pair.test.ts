@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RuntimeSelection } from '../../src/daemon/runtime-installation.js';
+import type { UserLifecycleIntent, UserLifecycleResult } from '../../src/commands/user-pair-journal.js';
 
 const a = 'a'.repeat(64), b = 'b'.repeat(64), c = 'c'.repeat(64);
 const request = { owner: a, guardian: a, backend: b, target: c, revision: 24, hostReview: 'd'.repeat(64) };
@@ -14,6 +15,21 @@ const state = vi.hoisted(() => ({
   ownerPid: 0, marker: 0, lifetime: '', snapshots: [] as unknown[], closed: 0, observations: [] as boolean[],
   afterFirst: undefined as (() => Promise<void>) | undefined,
   markerRead: undefined as (() => void) | undefined,
+  dispatch: undefined as ((args: readonly string[]) => void) | undefined,
+}));
+vi.mock('@xec-sh/ops/release', () => ({
+  async releaseCommand(cwd: string, command: string, args: readonly string[], options: { signal: AbortSignal }) {
+    expect(cwd).toBe(state.home);
+    expect(command).toBe('/usr/bin/systemctl');
+    expect(args.slice(0, 2)).toEqual(['--user', '--no-ask-password']);
+    options.signal.throwIfAborted();
+    if (!state.dispatch) throw Error('No native user service fixture');
+    state.dispatch(args.slice(2));
+    return '';
+  },
+}));
+vi.mock('@xec-sh/ops/utils/file-lock', () => ({
+  withKernelFileLock: async (_file: string, action: () => Promise<unknown>) => action(),
 }));
 vi.mock('@omnitron-dev/common/process-identity', async importOriginal => ({
   ...await importOriginal<typeof import('@omnitron-dev/common/process-identity')>(),
@@ -25,6 +41,12 @@ vi.mock('../../src/daemon/managed-runtime.js', async importOriginal => ({
 }));
 vi.mock('../../src/daemon/private-control-client.js', () => ({
   privateControlClient: async (socket: string, service: string) => {
+    if (service === 'OmnitronSupervisor') {
+      expect(socket).toBe(path.join(state.home, '../exec/supervisor.sock'));
+      expect(state.lease).toBe(false);
+      return { service: { status: async () => JSON.parse(readFileSync(path.join(state.home, '../exec/supervisor-state.json'), 'utf8')) },
+        close: async () => {} };
+    }
     expect(socket).toBe(path.join(state.home, '../exec/owner.sock'));
     expect(service).toBe('OmnitronExecution');
     return {
@@ -136,6 +158,7 @@ beforeEach(async () => {
   state.activation = state.running = state.busy = false;
   state.ownerPid = state.marker = state.closed = 0;
   state.markerRead = undefined;
+  state.dispatch = undefined;
   state.afterFirst = undefined; state.snapshots = []; state.observations = [];
   state.reads = []; state.starts = []; state.required = 1; state.writerOpens = 0;
   vi.stubEnv('OMNITRON_HOME', state.home);
@@ -509,8 +532,166 @@ describe.skipIf(!process.getuid?.())('reviewed Linux user pair after a backend h
       intent = { ...scope, ...current, action, review, commandId: sha(command) };
     };
     select('apply');
-    return { ...f, ...host, open, select, restart(pid: number) { current = host.start(pid); } };
+    return { ...f, ...host, open, select, review, scope, restart(pid: number) { current = host.start(pid); } };
   }
+
+  async function lifecycle() {
+    const f = await receiver();
+    const { prepareUserPairLifecycle, readUserPairLifecycle } = await import('../../src/commands/user-pair-lifecycle.js');
+    const { SYSTEMD_UNIT, OWNER_SYSTEMD_UNIT } = await import('../../src/commands/service-units.js');
+    const updates = path.join(state.home, 'runtime/local-updates');
+    const file = path.join(state.home, 'runtime/resident-user-lifecycle.json');
+    const last = () => JSON.parse(readFileSync(file, 'utf8'));
+    const write = (name: string, data: unknown) => writeFileSync(path.join(updates, name + '.json'), JSON.stringify(data), { mode: 0o600 });
+    await fs.mkdir(updates, { mode: 0o700 });
+    const scope = { project: 'fixture', stack: 'local' };
+    const stack = { ...scope, path: root };
+    const digest = sha('inventory'), startReview = sha('start');
+    const retained = { protocol: 1, projects: [], registryDigest: sha('registry'), ownerId: f.scope.ownerId, inventoryDigest: digest,
+      stacks: [{ ...stack, review: { digest: startReview, infrastructure: 'preserve' } }] };
+    const configuration = { sha256: sha(JSON.stringify(retained)), basis: 'retained-next-start' };
+    const configurationName = 'configuration-' + configuration.sha256;
+    write(configurationName, retained);
+    function identity(gen: UserLifecycleResult['generation'], owner: string) {
+      return { ...gen, scope: 'user', owner, guardian: owner, backend: b, ownerCommit: owner.slice(0, 40), backendCommit: b.slice(0, 40),
+        ownerLifetime: f.boot + ':' + gen.ownerPid, revision: f.input.revision, processInventory: { epoch: gen.epoch, digest } };
+    }
+    const plan = { protocol: 1, instance: state.home, stackAdmissionProtocol: 1, configuration,
+      target: { artifact: b, commit: b.slice(0, 40) }, before: { ...identity(f.scope, a), console: null, consoleCommit: null },
+      infrastructure: { runtimeRestartProtocol: 1, coldStackAdmissionProtocol: 1, database: null },
+      stacks: [{ ...stack, runtimeScope: scope, enabled: true, startReview, infrastructureMode: 'preserve',
+        selection: { kind: 'working-tree' }, savedSelection: { kind: 'working-tree' } }], backupOperations: [], watches: [], excluded: [] };
+    const coldReview = sha(JSON.stringify(plan));
+    const approved = { ...f.scope, review: f.review, coldReview };
+    const first = { ...approved, action: 'apply' as const, commandId: sha('apply') };
+    let intent: UserLifecycleIntent = first;
+    const lease = { signal: f.abort.signal, current: () => intent };
+    function phase(start: boolean) {
+      const restore = intent.action === 'restore';
+      write('current', { protocol: 1, plan, digest: coldReview, updatedAt: new Date(0).toISOString(),
+        phase: restore ? start ? 'restoring' : 'stopping-candidate' : start ? 'starting' : 'stopping',
+        ...(restore && { rollbackOwner: identity(intent, b), ...(start && { restoreAttempted: true }) }) });
+    }
+    const issued: string[] = [];
+    const script = { lose: '', changed: '', after: (_stage: string) => {} };
+    state.dispatch = args => {
+      const stage = last().stage;
+      const expected: Record<string, string[]> = {
+        'stop-guardian': ['stop', SYSTEMD_UNIT], 'stop-owner': ['stop', OWNER_SYSTEMD_UNIT],
+        'start-guardian': ['start', SYSTEMD_UNIT], 'start-owner': ['start', OWNER_SYSTEMD_UNIT],
+      };
+      expect(args).toEqual(stage === 'reload' ? ['daemon-reload'] : ['--job-mode=fail', ...expected[stage]!]);
+      expect(state.lease).toBe(!stage.startsWith('stop'));
+      issued.push(stage);
+      const pid = intent.ownerPid + 10;
+      if (stage === 'stop-guardian') f.stopGuardian();
+      if (stage === 'stop-owner') f.stop();
+      if (stage === 'reload') f.reload();
+      if (stage === 'start-owner') {
+        state.ownerPid = state.marker = pid;
+        f.startOwner(pid, intent.epoch + 1);
+      }
+      if (stage === 'start-guardian') {
+        const gen = f.start(pid, intent.epoch + 2);
+        const commit = (intent.action === 'apply' ? b : a).slice(0, 40);
+        f.write('supervisor-state.json', { ...gen, pid: gen.guardianPid, state: 'ready', operationPending: false, build: { commit, dirty: false } });
+      }
+      script.after(stage);
+      if (stage === script.lose) throw Error('lost response');
+      if (stage === script.changed) intent = { ...intent, commandId: sha('different') };
+    };
+    phase(false);
+    const prepare = () => prepareUserPairLifecycle(lease, f.input);
+    const run = async () => {
+      const step = await prepare();
+      await step.stop();
+      await step.assertStopped();
+      phase(true);
+      return step.start();
+    };
+    return { ...f, file, issued, script, run, prepare, last, phase, read: () => readUserPairLifecycle(lease, f.input),
+      replaceConfiguration: () => write(configurationName, { ...retained, ownerId: 'foreign' }),
+      inverse(previous: UserLifecycleResult, applyCommandId = first.commandId) {
+        intent = { ...approved, ...previous.generation, action: 'restore', commandId: sha('restore'), applyCommandId };
+        phase(false);
+      } };
+  }
+
+  const sequence = ['stop-guardian', 'stop-owner', 'reload', 'start-owner', 'start-guardian'];
+
+  it('runs the two native directions under their cold phases and reads the live result without issuing a command', async () => {
+    const f = await lifecycle();
+    const journal = await import('../../src/daemon/execution-journal.js');
+    const read = journal.readPrivateRecord;
+    let recovering = true;
+    vi.spyOn(journal, 'readPrivateRecord').mockImplementation(async file => {
+      if (recovering && file.endsWith('/supervisor-state.json')) {
+        recovering = false;
+        return { state: 'recovering', pid: 842, ownerPid: 841, backendPid: null, reason: 'Checking resident ownership' };
+      }
+      return read(file);
+    });
+    const applied = await f.run();
+    expect(recovering).toBe(false);
+    f.expectPair(b);
+    expect(applied.generation).toMatchObject({ ownerPid: 841, guardianPid: 842, backendPid: 843, epoch: 3 });
+    expect(await f.read()).toEqual(applied);
+    expect(f.issued).toEqual(sequence);
+    f.inverse(applied);
+    const restored = await f.run();
+    f.expectPair(a);
+    expect(restored.generation).toMatchObject({ ownerPid: 851, guardianPid: 852, backendPid: 853, epoch: 5 });
+    expect(await f.read()).toEqual(restored);
+    f.scenario.manager++;
+    await expect(f.read()).rejects.toThrow();
+    expect(f.issued).toEqual([...sequence, ...sequence]);
+    expect(readFileSync(f.file, 'utf8')).not.toContain('fixture-private-variable');
+  });
+
+  it.each(sequence)('does not repeat the native command after a lost %s response', async stage => {
+    const f = await lifecycle();
+    f.script.lose = stage;
+    const step = await f.prepare();
+    await expect((async () => { await step.stop(); f.phase(true); await step.start(); })())
+      .rejects.toMatchObject({ code: 'RUNTIME_OBSERVATION_UNCONFIRMED', cause: { message: 'lost response' } });
+    await expect(step.stop()).rejects.toThrow();
+    await expect(step.start()).rejects.toThrow();
+    await expect(f.read()).rejects.toThrow();
+    expect(f.issued).toEqual(sequence.slice(0, sequence.indexOf(stage) + 1));
+    expect(f.last().stage).toBe(stage);
+    expect(state.selected).toEqual(f.initial);
+  });
+
+  it('requires the precise command predecessor on return', async () => {
+    const f = await lifecycle();
+    const applied = await f.run();
+    f.inverse(applied, sha('other'));
+    await expect(f.run()).rejects.toThrow(/exact/);
+    expect(f.issued).toEqual(sequence);
+    f.expectPair(b);
+  });
+
+  it.each(['wrong phase', 'lost lease', 'changed command', 'occupied', 'configuration', 'receipt', 'selection', 'bad grant', 'guardian'])(
+    'rejects %s without issuing a subsequent native command', async fault => {
+      const f = await lifecycle();
+      if (fault === 'wrong phase') f.phase(true);
+      if (fault === 'changed command') f.script.changed = 'stop-guardian';
+      f.script.after = stage => {
+        if (stage === 'stop-guardian') {
+          if (fault === 'lost lease') f.abort.abort();
+          if (fault === 'occupied') f.scenario.foreign = true;
+          if (fault === 'configuration') f.replaceConfiguration();
+          if (fault === 'receipt') writeFileSync(f.file, '{}');
+        }
+        if (stage === 'reload' && fault === 'selection') state.selected.revision++;
+        if (stage === 'start-owner' && fault === 'bad grant') f.write('controller.json', {});
+        if (stage === 'start-guardian' && fault === 'guardian') f.write('supervisor-state.json', { pid: 842, state: 'blocked' });
+      };
+      await expect(f.run()).rejects.toMatchObject({ code: 'RUNTIME_OBSERVATION_UNCONFIRMED' });
+      await expect(f.read()).rejects.toThrow();
+      const index = fault === 'wrong phase' ? 0 : fault === 'selection' ? 3 : fault === 'bad grant' ? 4 : fault === 'guardian' ? 5 : 1;
+      expect(f.issued).toEqual(sequence.slice(0, index));
+    });
 
   it.each([true, false])('derives the native stop fence for both directions, reload on observation %s', async reload => {
     const f = await receiver();

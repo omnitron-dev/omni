@@ -9,7 +9,7 @@
  * @module components/confirm-dialog
  */
 
-import { useId, useRef, useState, type ReactNode } from 'react';
+import { useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import Dialog from '@mui/material/Dialog';
 import DialogTitle from '@mui/material/DialogTitle';
 import DialogContent from '@mui/material/DialogContent';
@@ -112,6 +112,15 @@ export function ConfirmDialog({
   const acting = useRef(false);
   const [confirming, setConfirming] = useState(false);
   const busy = loading || confirming;
+  const actions = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    // Disabling the focused button can send focus to the document body.
+    // Keep Escape in this dialog even when a rejection is immediate.
+    const bar = actions.current;
+    if (open && busy && bar?.contains(bar.ownerDocument.activeElement)) {
+      bar.closest<HTMLElement>('[role="dialog"]')?.focus({ preventScroll: true });
+    }
+  }, [open, busy]);
 
   const handleAction = (confirm: boolean) => {
     if (!open || busy || acting.current || (confirm && disabled)) return;
@@ -157,6 +166,7 @@ export function ConfirmDialog({
       )}
 
       <DialogActions
+        ref={actions}
         sx={{ px: 3, pb: 2 }}
         onKeyDown={(event) => {
           // Holding Enter can generate new native clicks after a synchronous action has settled.

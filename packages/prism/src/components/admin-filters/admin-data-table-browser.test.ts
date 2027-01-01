@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { expect, it } from 'vitest';
 import { browserAssets } from '../../../tests/fixtures/browser-assets.js';
 
-it.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_FIELD_BROWSER === '1')('keeps keyboard focus across inert refresh only for the same row', async () => {
+it.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_FIELD_BROWSER === '1')('keeps focus on the valid row and cancels interrupted page choices', async () => {
   const { build } = await import('vite');
   const { chromium } = await import('@playwright/test');
   const origin = 'https://table.invalid/';
@@ -69,6 +69,106 @@ it.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_FIELD_BROWSER === 
       expect(await focused(region)).toBe(true);
       await read('checks');
       expect(await focused(checkbox)).toBe(true);
+
+      // A portalled size choice cannot outlive a refresh or a change of scope.
+      await page.addStyleTag({ content: 'html { font-size: 200% !important; }' });
+      await read('size');
+      const before = await page.title();
+      const pager = page.locator('.MuiTablePagination-root');
+      expect(await pager.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+      await region.focus();
+      await press('Tab');
+      const size = page.getByRole('combobox');
+      expect(await focused(size)).toBe(true);
+      await press('Enter');
+      await press('ArrowUp');
+      expect(await page.evaluate(() => document.activeElement?.textContent)).toBe('100');
+      await read('size-busy');
+      expect(await page.getByRole('listbox').count()).toBe(0);
+      expect(await focused(region)).toBe(true);
+      await read('size');
+      await press('Enter');
+      expect(await page.title()).toBe(before);
+      await press('Tab');
+      await press('Enter');
+      expect(await page.getByRole('option', { selected: true }).textContent()).toBe('20');
+      await read('loading');
+      expect(await page.getByRole('table').getAttribute('aria-busy')).toBe('true');
+      expect(await page.getByRole('listbox').count()).toBe(0);
+      expect(await pager.count()).toBe(0);
+      expect(await focused(region)).toBe(true);
+      await read('empty');
+      await press('Tab');
+      expect(await focused(page.getByRole('button', { name: 'Previous page' }))).toBe(true);
+      await press('Enter');
+      expect(await page.title()).toBe('page-0');
+
+      // Fixed-size pagination. Don't lose the keyboard when Next or Previous
+      // becomes disabled or the separate empty-page return button unmounts.
+      const next = page.getByRole('button', { name: /next page/i });
+      const previous = page.getByRole('button', { name: /previous page/i });
+      await read('loading');
+      expect(await focused(region)).toBe(true);
+      await read('first');
+      expect(await size.count()).toBe(0);
+      expect(await focused(next)).toBe(true);
+      for (const delayed of [false, true]) {
+        for (const [key, index, target] of [
+          ['Enter', 1, next], ['Enter', 2, previous], ['Space', 1, previous], ['Space', 0, next],
+        ] as const) {
+          await press(key);
+          expect(await page.title()).toBe('page-' + index);
+          if (delayed) {
+            await read('loading');
+            expect(await focused(region)).toBe(true);
+            expect(await pager.count()).toBe(0);
+          }
+          await read(['first', 'middle', 'last'][index]!);
+          expect(await focused(target)).toBe(true);
+          expect(await next.isDisabled()).toBe(index === 2);
+          expect(await previous.isDisabled()).toBe(index === 0);
+        }
+      }
+      await read('ready');
+      expect(await focused(region)).toBe(true);
+      await read('first');
+      await press('Tab');
+      await press('Enter');
+      await read('loading');
+      await press('Tab');
+      const after = page.getByRole('button', { name: 'After table' });
+      expect(await focused(after)).toBe(true);
+      await read('middle');
+      expect(await focused(after)).toBe(true);
+      await read('partial');
+      expect(await page.getByRole('status').evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+
+      // An immediate failure must not strand Escape on the document body.
+      await press('Enter');
+      const dialog = page.getByRole('dialog', { name: 'Clear list?' });
+      const confirm = dialog.getByRole('button', { name: 'Confirm' });
+      await dialog.waitFor();
+      expect(await dialog.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+      await press('Tab');
+      await press('Tab');
+      expect(await focused(confirm)).toBe(true);
+      await press('Enter');
+      await press('Escape');
+      expect(await page.title()).toBe('confirm');
+      expect(await dialog.getByRole('button', { name: 'Cancel' }).isDisabled()).toBe(true);
+      await page.evaluate(() => { dispatchEvent(new Event('refuse')); });
+      await expect.poll(() => confirm.isEnabled()).toBe(true);
+      expect(await focused(dialog)).toBe(true);
+      await press('Escape');
+      await dialog.waitFor({ state: 'hidden' });
+      expect(await focused(after)).toBe(true);
+      await press('Enter');
+      await dialog.waitFor();
+      await press('Tab');
+      expect(await focused(dialog.getByRole('button', { name: 'Cancel' }))).toBe(true);
+      await press('Enter');
+      await dialog.waitFor({ state: 'hidden' });
+      expect(await focused(after)).toBe(true);
       await page.close();
     }
   } finally {

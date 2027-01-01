@@ -438,6 +438,53 @@ describe('AdminDataTable', () => {
     expect(onPageChange).toHaveBeenCalledWith(1);
   });
 
+  it('returns lost pagination focus to the results but never away from the filter', async () => {
+    const user = userEvent.setup();
+    const view = (total: number) => <>
+      <input aria-label="Filter" />
+      <AdminDataTable columns={columns} data={rows} total={total} page={0} pageSize={20} onPageChange={() => {}} />
+    </>;
+    const { rerender } = render(view(21));
+    const next = screen.getByRole('button', { name: /next page/i });
+    const filter = screen.getByRole('textbox');
+    await user.click(next);
+    expect(next).toHaveFocus();
+    rerender(view(3));
+    expect(screen.getByRole('region')).toHaveFocus();
+    rerender(view(21));
+    await user.click(next);
+    await user.click(filter);
+    rerender(view(3));
+    expect(filter).toHaveFocus();
+  });
+
+  it('resumes keyboard paging after loading only while the reader stays on the results', async () => {
+    const user = userEvent.setup();
+    const onPageChange = vi.fn();
+    const view = (page: number, loading = false) => <>
+      <AdminDataTable columns={columns} data={rows} total={43} page={page} pageSize={20}
+        loading={loading} onPageChange={onPageChange} />
+      <input aria-label="Notes" />
+    </>;
+    const { rerender } = render(view(0));
+    await user.tab();
+    await user.tab();
+    for (const page of [1, 2]) {
+      expect(screen.getByRole('button', { name: /next page/i })).toHaveFocus();
+      await user.keyboard('{Enter}');
+      expect(onPageChange).toHaveBeenLastCalledWith(page);
+      rerender(view(page, true));
+      expect(screen.getByRole('region')).toHaveFocus();
+      rerender(view(page));
+    }
+    expect(screen.getByRole('button', { name: /previous page/i })).toHaveFocus();
+    await user.keyboard(' ');
+    rerender(view(1, true));
+    await user.tab();
+    rerender(view(1));
+    expect(screen.getByRole('textbox')).toHaveFocus();
+  });
+
   it('shows a skeleton while loading rather than an empty state', () => {
     renderTable({ loading: true, data: [], total: 0, emptyMessage: 'Nothing here yet' });
     expect(screen.queryByText('Nothing here yet')).not.toBeInTheDocument();
@@ -660,6 +707,26 @@ describe('AdminDataTable read states', () => {
     expect(screen.getByRole('button', { name: 'Delete' })).toBeEnabled();
     await user.keyboard('{ArrowDown}{Enter}');
     expect(act).toHaveBeenCalledExactlyOnceWith(rows[0]);
+  });
+
+  it.each(['refreshing', 'loading'] as const)('drops an open size menu when %s interrupts a keyboard choice', async pending => {
+    const user = userEvent.setup();
+    const onPageChange = vi.fn(), onPageSizeChange = vi.fn();
+    const props = { ...table, data: rows, total: 45, page: 1, pageSize: 20, pageSizeOptions: [20, 25],
+      onPageChange, onPageSizeChange };
+    const { rerender } = render(<AdminDataTable {...props} />);
+    await user.click(screen.getByRole('combobox'));
+    await user.keyboard('{ArrowDown}');
+    expect(screen.getByRole('option', { name: '25' })).toHaveFocus();
+    rerender(<AdminDataTable {...props} loading={pending === 'loading'} refreshing={pending === 'refreshing'} />);
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(screen.getByRole('table')).toHaveAttribute('aria-busy', 'true');
+    if (pending === 'loading') expect(screen.queryByText('Alpha')).toBeNull();
+    rerender(<AdminDataTable {...props} />);
+    await user.keyboard('{Enter}');
+    expect(onPageSizeChange).not.toHaveBeenCalled();
+    expect(onPageChange).not.toHaveBeenCalled();
+    expect(screen.getByRole('combobox')).toHaveTextContent('20');
   });
 
   it('blocks portalled row controls while their result is refreshing', async () => {

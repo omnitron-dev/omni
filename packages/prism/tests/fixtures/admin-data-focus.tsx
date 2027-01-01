@@ -1,20 +1,49 @@
+import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
+import { ThemeProvider } from '@mui/material/styles';
+import { createPrismTheme } from '../../src/theme/create-theme.js';
 import { AdminDataTable } from '../../src/components/admin-filters/admin-data-table.js';
+import { ConfirmDialog } from '../../src/components/confirm-dialog/confirm-dialog.js';
 
 const root = createRoot(document.querySelector('main')!);
 const rows = [{ id: 'a', group: 'one' }, { id: 'b', group: 'one' }];
-const render = (state: string) => flushSync(() => root.render(
-  <>
-    <AdminDataTable data={state.startsWith('replace') ? [rows[0]!, { id: 'b', group: 'two' }] : rows}
-      rowKey={row => row.group + '/' + row.id}
-      columns={[{ key: 'id', header: 'Name', render: row => row.id }]}
-      page={0} pageSize={20} total={2} onPageChange={() => {}} refreshing={state.endsWith('busy')}
-      selectable={state.startsWith('checks')}
-      scrollLabel="Items" onRowClick={row => { document.title = row.group + '/' + row.id; }} />
-    <button>After table</button>
-  </>
-));
+const results = Array.from({ length: 41 }, (_, index) => ({ id: String(index + 1), group: 'results' }));
+const theme = createPrismTheme();
+
+function Decision() {
+  const [open, setOpen] = useState(false);
+  return <>
+    <button onClick={() => setOpen(true)}>After table</button>
+    <ConfirmDialog mobileSheet open={open} title="Clear list?" content="Discard all entries in the current list?"
+      onClose={() => setOpen(false)} onConfirm={() => new Promise<void>((_, reject) => {
+        document.title = 'confirm';
+        window.addEventListener('refuse', () => reject(Error('Refused')), { once: true });
+      })} />
+  </>;
+}
+
+function render(state: string) {
+  const page = ['first', 'middle', 'last'].indexOf(state);
+  const data = page >= 0 ? results.slice(20 * page, 20 * (page + 1))
+    : state === 'empty' ? [] : state.startsWith('replace') ? [rows[0]!, { id: 'b', group: 'two' }] : rows;
+  flushSync(() => root.render(
+    <ThemeProvider theme={theme}>
+      <AdminDataTable data={data}
+        rowKey={row => row.group + '/' + row.id}
+        columns={[{ key: 'id', header: 'Name', render: row => row.id }]}
+        loading={state === 'loading'}
+        loadError={state === 'partial' ? 'Unavailable-' + 'x'.repeat(40) : undefined}
+        page={page >= 0 ? page : state === 'empty' ? 1 : 0} pageSize={20}
+        total={page >= 0 ? results.length : state.startsWith('size') ? 2_000_000 : 2}
+        onPageChange={index => { document.title = 'page-' + index; }} refreshing={state.endsWith('busy')}
+        onPageSizeChange={state.startsWith('size') ? size => { document.title = 'size-' + size; } : undefined}
+        selectable={state.startsWith('checks')}
+        scrollLabel="Items" onRowClick={row => { document.title = row.group + '/' + row.id; }} />
+      <Decision />
+    </ThemeProvider>
+  ));
+}
 
 window.addEventListener('read', event => render((event as CustomEvent<string>).detail));
 render('ready');

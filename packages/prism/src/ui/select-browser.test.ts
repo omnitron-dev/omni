@@ -30,6 +30,7 @@ it.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_FIELD_BROWSER === 
           return file ? route.fulfill(file) : route.abort();
         });
         await page.goto(origin + '#' + kind);
+        if (!size) await page.addStyleTag({ content: 'html { font-size: 200% !important; }' });
         const field = page.getByRole('combobox', { name: size ? /rows per page/i : 'Topic' });
         await field.waitFor();
         const press = (key: string) => page.keyboard.press(key);

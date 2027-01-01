@@ -12,7 +12,7 @@ import { EmptyIcon } from '../../icons/empty.js';
  */
 
 import { Fragment } from 'react';
-import type { ReactNode, SyntheticEvent } from 'react';
+import type { FocusEvent, ReactNode, SyntheticEvent } from 'react';
 import { useCallback, useLayoutEffect, useMemo, useRef } from 'react';
 import MuiTable from '@mui/material/Table';
 import TableBody from '@mui/material/TableBody';
@@ -261,6 +261,8 @@ function blockRowAction(event: SyntheticEvent) {
   event.stopPropagation();
 }
 
+const unavailable = (node: HTMLElement) => !node.isConnected || node.matches(':disabled, [aria-disabled="true"]');
+
 // =============================================================================
 // COMPONENT
 // =============================================================================
@@ -339,15 +341,42 @@ export function AdminDataTable<T>({
   // Native inert blurs a focused row. Keep keyboard navigation in its
   // viewport and restore only the same keyed DOM node, never a row index.
   const bodyRef = useRef<HTMLTableSectionElement>(null);
+  const pager = useRef<HTMLDivElement>(null);
+  const pageRequest = useRef<{ page: number; direction: 'previous' | 'next' } | null>(null);
+  const pagerTarget = useRef<HTMLElement | null>(null);
+  const pagerFocus = {
+    onFocusCapture(event: FocusEvent<HTMLElement>) { pagerTarget.current = event.target; },
+    onBlurCapture(event: FocusEvent<HTMLElement>) {
+      if (event.relatedTarget || !unavailable(event.target)) pagerTarget.current = null;
+    },
+  };
   const scope = useMemo(() => ({ page, pageSize, sortBy, sortOrder }), [page, pageSize, sortBy, sortOrder]);
   const parked = useRef<{ node: HTMLElement; scope: typeof scope } | null>(null);
-  const cancelReturn = () => { parked.current = null; };
+  const cancelReturn = () => { parked.current = null; pageRequest.current = null; };
   useLayoutEffect(() => {
-    if (!refreshing && !parked.current) return;
+    const action = pagerTarget.current;
+    const request = pageRequest.current;
+    if (!refreshing && !parked.current && !action && !request) return;
     const body = bodyRef.current;
     const viewport = body?.closest<HTMLElement>('[role="region"]');
     if (!body || !viewport) return;
     const active = body.ownerDocument.activeElement;
+    // MUI can move focus to the opposite arrow. Fall back to the results
+    // when both arrows are disabled or the focused control disappeared.
+    if (action && unavailable(action)) {
+      pagerTarget.current = null;
+      if (active === action || active === body.ownerDocument.body) viewport.focus({ preventScroll: true });
+    }
+    // A first read removes pagination. Resume keyboard paging only if the
+    // requested page arrived and focus never left the parked viewport.
+    if (request && (!busy || body.ownerDocument.activeElement !== viewport)) {
+      pageRequest.current = null;
+      if (!busy && !loadError && page === request.page && body.ownerDocument.activeElement === viewport) {
+        const buttons = Array.from(pager.current?.querySelectorAll<HTMLElement>('[data-mui-pagination-action]') ?? [])
+          .filter(button => !unavailable(button) && button.tabIndex >= 0);
+        (buttons.find(button => button.dataset.muiPaginationAction === request.direction) ?? buttons[0])?.focus();
+      }
+    }
     const saved = parked.current;
     if (saved && (scope !== saved.scope || !hasRows || active !== viewport || !body.contains(saved.node))) {
       cancelReturn();
@@ -428,10 +457,13 @@ export function AdminDataTable<T>({
   );
 
   const handlePageChange = useCallback(
-    (_: unknown, newPage: number) => {
-      if (!busy) onPageChange(newPage);
+    (event: React.MouseEvent<HTMLElement> | null, newPage: number) => {
+      if (busy) return;
+      pageRequest.current = event?.detail === 0 && event.currentTarget === pagerTarget.current
+        ? { page: newPage, direction: newPage > page ? 'next' : 'previous' } : null;
+      onPageChange(newPage);
     },
-    [busy, onPageChange]
+    [busy, page, onPageChange]
   );
 
   const sizes = usePageSizeOptions(pageSize, pageSizeOptions, !!onPageSizeChange);
@@ -487,6 +519,8 @@ export function AdminDataTable<T>({
           role="status"
           sx={{
             display: 'flex',
+            flexWrap: 'wrap',
+            overflowWrap: 'anywhere',
             alignItems: 'center',
             gap: 1,
             px: 2,
@@ -678,7 +712,7 @@ export function AdminDataTable<T>({
             {loadError && <Typography variant="caption">{loadError}</Typography>}
           </Box>
           {page > 0 && (
-            <Button type="button" disabled={busy} onClick={() => onPageChange(page - 1)}>
+            <Button {...pagerFocus} type="button" disabled={busy} onClick={event => handlePageChange(event, page - 1)}>
               {paginationLabels?.previousPage ?? 'Previous page'}
             </Button>
           )}
@@ -686,6 +720,11 @@ export function AdminDataTable<T>({
       )}
       {hasRows && (
         <TablePagination
+          // MUI disables the trigger but leaves an open, portalled size menu
+          // alive. Discard any uncommitted option when a read interrupts it.
+          key={busy ? 'pending' : 'ready'}
+          ref={pager}
+          {...pagerFocus}
           component="div"
           disabled={busy}
           count={total}

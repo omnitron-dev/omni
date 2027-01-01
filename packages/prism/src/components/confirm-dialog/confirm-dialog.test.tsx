@@ -231,6 +231,22 @@ describe('ConfirmDialog', () => {
     expect(onConfirm).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps Escape in the dialog when a keyboard confirmation is refused', async () => {
+    const user = userEvent.setup();
+    let refuse!: () => void;
+    const onConfirm = vi.fn(() => new Promise<void>((_, reject) => { refuse = () => reject(Error('Refused')); }));
+    const onClose = vi.fn();
+    render(<ConfirmDialog open onClose={onClose} onConfirm={onConfirm} />);
+    act(() => screen.getByRole('button', { name: 'Confirm' }).focus());
+    await user.keyboard('{Enter}{Escape}');
+    expect(onConfirm).toHaveBeenCalledOnce();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog')).toHaveFocus();
+    await act(async () => refuse());
+    await user.keyboard('{Escape}');
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
   it('re-enables the confirm button after a failed confirm', async () => {
     // A rejected action must leave the operator able to retry — not stuck
     // behind a permanently spinning button.

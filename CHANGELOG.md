@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.46] - 2027-01-01
+
 ### Added
 
 - Trusted schedulers can use `openStorageJournal` and `bindStorageJob` to persist bounded approvals, reserve shared capacity and reconcile an interrupted submission by its original business ID. The journal requires a private POSIX directory and a Node.js SQLite runtime with defensive mode. See the storage jobs guide for deployment requirements.

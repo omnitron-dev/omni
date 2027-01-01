@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A trusted storage scheduler can withdraw an unclaimed job with `declineReady` and reconcile a proven commit after a fenced owner change with `recoverCommitted`. Both paths verify the original approval and reservation. A missing acknowledgement keeps the obligation open.
+- Titan Storage exposes `scanPrefix` for a bounded, uncached S3 inventory and `deleteVersionOnce` for one reviewed version in a versioned bucket. An incomplete listing fails. An uncertain delete must be reconciled using the same key and version.
+
+### Changed
+
+- Local preparation overlaps independent package copies and reads nearby files together while preserving the ordered content digest. A verified installation can serve a subsequent preflight without rebuilding the runtime.
+- Application delivery shares archive verification across SDK readers and overlaps independent release checks. GitHub native builds can be downloaded in bounded ranges with verification of the workflow, artifact, archive and contained runtime.
+
+### Fixed
+
+- The controller checks outstanding storage obligations before handing over execution. Versioned jobs now confirm the stored version, withdrawal proof and storage topology before a worker can execute.
+- Prism restores the committed selection after a quick Escape and reopen in Select, TextField, form fields and pagination. Tables preserve focus by row identity during refresh and hide the size selector for fixed pages. ConfirmDialog suppresses duplicate submissions and dismissal during a pending confirmation.
+- Console keeps earlier pipeline pages reachable on a failed request and reconciles uncertain rollout actions before accepting another command. Fleet reports the original selection revision when reconciling an independently completed transition.
+
 ## [0.4.46] - 2027-01-01
 
 ### Added

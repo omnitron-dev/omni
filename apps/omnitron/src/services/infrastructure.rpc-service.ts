@@ -90,7 +90,10 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
 
   @Public({ auth: { roles: CONTROL_PLANE_ROLES } })
   async settleStorage(data: StorageSettlement) {
-    if (data.outcome === 'declined-ready') return this.storageOwner(data.key).declineReady(data);
+    if (data.outcome === 'declined-ready') {
+      this.storageOwner(data.key).declineReady(data);
+      return;
+    }
     this.storageOwner(data.recovery ? data.ticket : undefined).settle(data.ticket, data.outcome, data.snapshot, data.recovery);
   }
 

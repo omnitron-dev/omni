@@ -76,8 +76,8 @@ function selectionFile({ b }: Input['delivery'], prepared: FleetTransitionReceip
 }
 
 /** Local controller evidence only. Never interpret a missing result as permission to dispatch. */
-export async function readTransitionJournal(request: Request, home?: string) {
-  const { q, binding, delivery, planData } = await transitionBinding(request, home);
+export async function readTransitionJournal(original: Request, home?: string) {
+  const { q, binding, delivery, planData } = await transitionBinding(original, home);
   if (q.operation !== 'prepare') throw Error('Inspect the original selection without a new operation');
   const { dir, b } = delivery;
   const input: Input = { q, binding, delivery };

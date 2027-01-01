@@ -564,12 +564,12 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     const now = Date.now();
     if (snapshot.owner !== expected || !id(snapshot.id) || snapshot.gaps.length || snapshot.writeVerified !== false ||
         (current.outstanding && storageTopology({ ...snapshot, owner }) !== current.outstandingTopology) ||
-        !(Date.parse(snapshot.measuredAt) <= now && now < Date.parse(snapshot.expiresAt))) return;
+        !(Date.parse(snapshot.measuredAt) <= now && now < Date.parse(snapshot.expiresAt))) return undefined;
     const uses = snapshot.volumes.flatMap(v => v.uses);
     for (const pin of pins) {
       const found = uses.filter(u => u.project === project && u.stack === stack && roleOf(pin, u));
       if (found.length !== 1 || found[0]!.containerId !== pin.containerId ||
-          found[0]!.startedAt !== pin.startedAt || found[0]!.mount !== pin.mount) return;
+          found[0]!.startedAt !== pin.startedAt || found[0]!.mount !== pin.mount) return undefined;
     }
     return snapshot;
   }
@@ -579,9 +579,8 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
       s.outstandingTopology === undefined && s.outstandingVersionDigest === undefined;
   }
 
-  async function declineReady(options: StorageDeclineOptions): Promise<boolean> {
-    const { authority, approval } = options;
-    const key = verifiedKey(options.key);
+  async function declineReady({ authority, approval, key: input }: StorageDeclineOptions): Promise<boolean> {
+    const key = verifiedKey(input);
     if (!key || !matchesApproval(approval, key)) return false;
     const scope = { project, stack, job };
     const expected = { ...key, withdrawalDigest: withdrawalDigest(key) };
@@ -623,9 +622,8 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     return confirmed(await authority.storageStatus(scope)) && await readReceipt(key) === undefined;
   }
 
-  async function recoverCommitted(options: StorageRecoveryOptions): Promise<boolean> {
-    const { authority, successor, approval, readFence } = options;
-    const key = verifiedKey(options.key);
+  async function recoverCommitted({ authority, successor, approval, readFence, key: input }: StorageRecoveryOptions): Promise<boolean> {
+    const key = verifiedKey(input);
     if (!key || !storageSuccessor(owner, successor) || !matchesApproval(approval, key)) return false;
     const scope = { project, stack, job };
     const evidence = Object.freeze({ ...key, outcome: 'committed' as const });

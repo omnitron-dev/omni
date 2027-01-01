@@ -17,13 +17,13 @@ export type StorageBatchResult = StoragePressure | { state: Outcome | 'reconcile
 // The lease deliberately does not contain the business version or the
 // withdrawal commitment. Read back what the owner actually persisted.
 function binding(version: string | undefined, withdrawal: string | undefined, snapshot: StorageSnapshot) {
-  if (version === undefined) return;
+  if (version === undefined) return undefined;
   return { version: createHash('sha256').update(version).digest('hex'), withdrawal, topology: storageTopology(snapshot) };
 }
 type Binding = ReturnType<typeof binding>;
 
-function bound(status: StorageStatus, ticket: StorageReservation, submitted: boolean, pin: Binding) {
-  return status.submitted === submitted && status.revision === ticket.revision && same(status.outstanding, ticket) &&
+function bound(status: StorageStatus, ticket: StorageReservation, expectedSubmission: boolean, pin: Binding) {
+  return status.submitted === expectedSubmission && status.revision === ticket.revision && same(status.outstanding, ticket) &&
     (!pin || (status.lastCommitted !== ticket.batch && status.recovered === undefined && status.declined === undefined &&
       status.outstandingVersionDigest === pin.version && status.withdrawalDigest === pin.withdrawal &&
       status.outstandingTopology === pin.topology));

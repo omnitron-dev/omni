@@ -904,6 +904,8 @@ test('check builds one isolated local revision and apply consumes the same verif
     if (args[0] === 'status') return dirty ? ' M pkg.ts' : '';
     if (args[0]?.endsWith('/freeze-backend.mjs')) {
       const directory = args[2];
+      // Match freeze-backend's private root even with the runner's default umask.
+      await fs.mkdir(directory, { recursive: true, mode: 0o700 });
       for (const dir of ['dist', 'webapp/dist']) {
         const target = path.join(directory, 'packages/0', dir);
         await fs.mkdir(target, { recursive: true });
@@ -925,6 +927,11 @@ test('check builds one isolated local revision and apply consumes the same verif
   ]);
   assert.equal(events.filter(call => call.includes('upgrade')).length, 2);
   assert.ok(!events.some(call => call.includes('test') || call.includes('publish')));
+  const produced = path.resolve(dist, '../../..');
+  await fs.chmod(produced, 0o755);
+  await assert.rejects(runUpdate(['local-sync', '--cache-dir', cache], options), /Invalid local runtime cache entry/);
+  assert.equal(events.filter(call => call.includes('update')).length, 0);
+  await fs.chmod(produced, 0o700);
   await runUpdate(['local-sync', '--cache-dir', cache], options);
   await runUpdate(['local-sync', '--cache-dir', cache, '--review', 'a'.repeat(64)], options);
   assert.deepEqual(events.filter(call => call.includes('update')).map(call => call.slice(-4)), [

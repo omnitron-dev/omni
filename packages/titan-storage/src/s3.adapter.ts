@@ -407,7 +407,8 @@ export class S3Adapter implements StorageAdapter {
     // Pass opaque version IDs literally so the SDK encodes the query exactly once.
     if (typeof versionId !== 'string' || !/^[!-~]{1,1024}$/.test(versionId) || /^(?:null|undefined|\*)$/i.test(versionId) ||
         typeof key !== 'string' || !key || !key.isWellFormed() || Buffer.byteLength(key) > 1024 ||
-        /[\\\x00-\x1f\x7f]/.test(key) || key.split('/').some(part => part === '.' || part === '..')) {
+        Array.from(key).some(char => char < ' ' || char === '\x7f' || char === '\\') ||
+        key.split('/').some(part => part === '.' || part === '..')) {
       throw Error('Invalid S3 version deletion target');
     }
     const pin = { ...expected };

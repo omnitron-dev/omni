@@ -115,10 +115,37 @@ test('live inspection works without building or preparing another revision and n
 });
 
 test('reconciles the exact accepted receipt after lost acknowledgement, no repeated apply on the next call', async () => {
-  const { review, calls } = fixture();
-  assert.equal((await synchronizeDevelopment(review)).state, 'accepted');
+  const { review, calls, accepted } = fixture();
+  let passes = 0;
+  review.afterAccepted = (receipt, digest) => {
+    passes++;
+    assert.equal(receipt, accepted);
+    assert.equal(digest, accepted.digest);
+    assert.equal(calls.at(-1).status, true);
+    return { state: 'deferred' };
+  };
+  const result = await synchronizeDevelopment(review);
+  assert.equal(result.state, 'accepted');
+  assert.equal(result.cleanup.state, 'deferred');
   assert.equal((await synchronizeDevelopment(review)).state, 'current');
+  assert.equal(passes, 1);
   assert.equal(calls.filter(call => call.review).length, 1);
+});
+
+test('no acceptance cleanup on dry run, changed head or failed live verification', async () => {
+  for (const mode of ['preview', 'superseded', 'stale']) {
+    const { review } = fixture();
+    let current = revision;
+    review.head = async () => current;
+    review.afterAccepted = () => assert.fail('unexpected cleanup');
+    review.verify = () => {
+      if (mode === 'stale') throw Error('unconfirmed');
+      current = old;
+    };
+    if (mode === 'stale') await assert.rejects(synchronizeDevelopment(review), /unconfirmed/);
+    else assert.equal((await synchronizeDevelopment({ ...review, dryRun: mode === 'preview' })).state,
+      mode === 'preview' ? 'reviewed' : 'superseded');
+  }
 });
 
 test('unchanged mixed policies retain the same one-shot preserve review across a lost acknowledgement', async () => {

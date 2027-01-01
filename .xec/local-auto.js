@@ -134,13 +134,17 @@ export function automaticReview(previous, prepared, revision) {
     watches: next.watches.length };
 }
 
-export async function verifyDevelopment(receipt, status, readConsole, fresh) {
-  const { plan, acceptance } = acceptedDevelopment(receipt);
-  const { execution } = status;
-  if (execution?.phase !== 'active' || execution.owner?.id !== acceptance.ownerId ||
+export function verifyAcceptedOwner({ execution }, ownerId) {
+  if (execution?.phase !== 'active' || execution.owner?.id !== ownerId ||
       execution.connection?.status !== 'connected' || !Number.isFinite(execution.observedAgeMs) ||
       execution.observedAgeMs < 0 || execution.observedAgeMs > 5000)
     throw Error('Cannot verify a fresh snapshot of the accepted execution owner');
+}
+
+export async function verifyDevelopment(receipt, status, readConsole, fresh) {
+  const { plan, acceptance } = acceptedDevelopment(receipt);
+  const { execution } = status;
+  verifyAcceptedOwner(status, acceptance.ownerId);
   const { address, port } = plan.consolePublication ?? {};
   if (!['127.0.0.1', '::1', 'localhost'].includes(address) || !Number.isInteger(port) || port < 1 || port > 65535)
     throw Error('Expected a local Console endpoint');
@@ -238,10 +242,13 @@ export async function synchronizeDevelopment(options) {
   same(receipt.plan.target.commit, commit, 'accepted revision');
   const live = await verify(receipt, true);
   const current = await head();
-  return { state: commit === current ? 'accepted' : 'superseded', ...review, current, updatedAt: receipt.updatedAt, live };
+  const outcome = { state: commit === current ? 'accepted' : 'superseded', ...review, current, updatedAt: receipt.updatedAt, live };
+  if (outcome.state === 'accepted' && options.afterAccepted)
+    outcome.cleanup = await options.afterAccepted(receipt, review.digest, live);
+  return outcome;
 }
 
-export async function localAuto(root, values, sync, { run = releaseCommand, onProgress = console.error, resolveLocalRuntime }) {
+export async function localAuto(root, values, sync, { run = releaseCommand, onProgress = console.error, resolveLocalRuntime, afterAccepted }) {
   const git = args => run(root, 'git', args, { timeoutMs: 30_000 });
   const head = async () => {
     if (await git(['branch', '--show-current']) !== 'main' ||
@@ -264,7 +271,7 @@ export async function localAuto(root, values, sync, { run = releaseCommand, onPr
   const file = path.join(base, 'last-local-auto.json');
   return withKernelFileLock(file + '.lock', async () => {
     const result = await synchronizeDevelopment({
-      root, head, sync, verify, progress: onProgress, dryRun: values.dryRun, expected: values.commit,
+      root, head, sync, verify, afterAccepted, progress: onProgress, dryRun: values.dryRun, expected: values.commit,
       lookup: commit => resolveLocalRuntime(base, commit),
       ancestor: (old, commit) => git(['merge-base', '--is-ancestor', old, commit]),
       listStacks: async () => readCommandResult(await run(root, 'omnitron', ['--json', 'stack', 'list'],

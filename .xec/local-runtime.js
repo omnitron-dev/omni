@@ -103,7 +103,7 @@ async function checkProducer(directory, manifest, revision, expectedDigest) {
 // A name or an installation record alone never authorizes collection. Reopen
 // both seals and both pairs of stamps under the reader lock. RUNTIME.json is
 // excluded from its own digest, so compare its bytes separately.
-async function duplicate(base, revision, instance, { status, onJob, progress, expected, signal, useInstalled }) {
+async function duplicate(base, revision, instance, { status, onJob, progress, expected, signal, useInstalled, confirm }) {
   const directory = cacheEntry(base, revision);
   const checked = await fs.lstat(directory, { bigint: true }).catch(absent);
   if (!checked) return;
@@ -117,7 +117,7 @@ async function duplicate(base, revision, instance, { status, onJob, progress, ex
   if (!target) return;
   if (target !== location || target.startsWith(directory + path.sep) || directory.startsWith(target + path.sep) ||
       target === directory) throw Error('Expected an independent installed runtime');
-  const inspect = () => compareCopies({ base, revision, directory, location, artifact, checked, status, onJob, progress, signal, useInstalled });
+  const inspect = () => compareCopies({ base, revision, directory, location, artifact, checked, status, onJob, progress, signal, useInstalled, confirm });
   if (status) return inspect();
   // A still-running stage may hold its reader lock until installation.
   // Only join that lock when an independent destination actually exists.
@@ -125,7 +125,7 @@ async function duplicate(base, revision, instance, { status, onJob, progress, ex
   return withInstalledReader(instance, inspect);
 }
 
-async function compareCopies({ base, revision, directory, location, artifact, checked, status, onJob, progress, signal, useInstalled }) {
+async function compareCopies({ base, revision, directory, location, artifact, checked, status, onJob, progress, signal, useInstalled, confirm }) {
   const marker = directory + '.installed.json';
   const selected = await fs.lstat(location, { bigint: true });
   if (!selected.isDirectory() || await fs.realpath(location) !== location)
@@ -168,12 +168,14 @@ async function compareCopies({ base, revision, directory, location, artifact, ch
       await ensureMarker(record);
     }
     try {
+      await confirm?.();
       if (!record) await writePrivateRecord(marker, reference);
       await queueRuntimeCopy(base, revision, directory, checked, onJob, progress, async () => {
         const current = await fs.lstat(location, { bigint: true });
         if (current.dev !== selected.dev || current.ino !== selected.ino || current.ctimeNs !== selected.ctimeNs ||
             await fs.realpath(location) !== location) throw Error('Installed runtime changed before detaching copy');
         await ensureMarker(reference);
+        await confirm?.();
       });
     } catch (error) {
       signal?.throwIfAborted();
@@ -186,14 +188,14 @@ async function compareCopies({ base, revision, directory, location, artifact, ch
 }
 
 /** Also recover duplicates from successful retries made by earlier controllers. */
-export async function installedCopies(base, jobs, { status, progress, instance = OMNITRON_HOME, signal }) {
+export async function installedCopies(base, jobs, { status, progress, instance = OMNITRON_HOME, signal, confirm }) {
   const copies = [];
   for (const revision of new Set(jobs.filter(job => job.state === 'cleaned').map(job => job.revision))) {
     signal?.throwIfAborted();
     if (!/^[a-f0-9]{40}$/.test(revision)) continue;
     const directory = cacheEntry(base, revision);
     if (!await fs.lstat(directory).catch(absent)) continue;
-    const inspect = () => duplicate(base, revision, instance, { status, progress, signal, onJob() {} });
+    const inspect = () => duplicate(base, revision, instance, { status, progress, signal, confirm, onJob() {} });
     try {
       const copy = status ? await inspect() : await withKernelFileLock(directory + '.lock',
         () => withKernelFileLock(directory + '.reader.lock', inspect, 0), 0);

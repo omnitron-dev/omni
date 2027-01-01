@@ -1068,7 +1068,9 @@ test('a reviewed update uses its installed producer with an empty cache and refu
     return JSON.stringify({ ok: true, data: { digest, phase: 'accepted' } });
   } };
   const apply = () => runUpdate(['local-sync', '--cache-dir', cache, '--review', digest], options);
-  assert.equal((await apply()).phase, 'accepted');
+  const result = await apply();
+  assert.equal(result.phase, 'accepted');
+  assert.equal(result.cleanup.reason, 'acceptance-unconfirmed');
   await assert.rejects(fs.stat(cache), { code: 'ENOENT' });
   head = 'c'.repeat(40);
   await assert.rejects(apply(), /checkout changed/);
@@ -1634,6 +1636,9 @@ test('cleanup previews only independently verified copies and never races a nati
   const { sha256: artifact } = await verifyRuntimeArtifact(directory);
   const target = await installFixture(directory, instance, artifact);
   assert.deepEqual(await installedCopies(cache, [], { instance }), []);
+  const [retained] = await installedCopies(cache, jobs, { instance, confirm: () => { throw Error('owner changed'); } });
+  assert.equal(retained.state, 'retained');
+  assert.match(retained.reason, /owner changed/);
   assert.deepEqual(await collect(true), [{ revision: commit, artifact, state: 'verified' }]);
   await assert.rejects(fs.stat(directory + '.installed.json'), { code: 'ENOENT' });
   await withLocalReader(cache, commit, async reader => {

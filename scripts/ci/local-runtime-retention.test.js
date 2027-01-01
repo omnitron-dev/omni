@@ -9,7 +9,7 @@ import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { sealRuntimeArtifact } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
 import { localCleanup } from '../../.xec/local-runtime-cleanup.js';
 import { runtimeRetention } from '../../.xec/local-runtime-retention.js';
-import { retireRuntimes } from '../../.xec/local-runtime-retirement.js';
+import { cleanupAccepted, retireRuntimes } from '../../.xec/local-runtime-retirement.js';
 
 const id = index => index.toString(16).padStart(64, '0');
 const stamp = { dirty: false, commit: 'd'.repeat(40), builtAt: new Date(0).toISOString() };
@@ -166,6 +166,78 @@ async function reviewFixture(t) {
   assert.deepEqual(preview.candidates.map(c => c.artifact), [sha256]);
   return { ...context, installed, sha256, inspectUsage, review: preview.digest };
 }
+
+async function acceptedFixture(t) {
+  const context = await reviewFixture(t);
+  const { home, put, file, inspectUsage } = context;
+  const current = 'runtime/local-updates/current.json';
+  const receipt = JSON.parse(await fs.readFile(file(current), 'utf8'));
+  receipt.plan.target.commit = stamp.commit;
+  receipt.digest = createHash('sha256').update(JSON.stringify(receipt.plan)).digest('hex');
+  receipt.acceptance = { ownerId: 'serving', owner: id(1), backend: id(1), guardian: id(1) };
+  const grant = epoch => put('execution/controller.json', { protocol: 1,
+    owner: { id: 'serving', pid: 1234, startedAt: stamp.builtAt },
+    grant: { ownerId: 'serving', epoch, controllerId: 'active' } });
+  await grant(1);
+  await put(current, receipt);
+  const cleanup = overrides => cleanupAccepted(home, receipt, { review: receipt.digest, inspectUsage,
+    verify: async () => {}, cleanupCache: async () => ({ jobs: [] }), ...overrides });
+  return { ...context, receipt, cleanup, grant };
+}
+
+test('after acceptance only an unused sealed installation is retired and busy work stays visible', supported, async t => {
+  const { cleanup, file, installed, release } = await acceptedFixture(t);
+  const result = await cleanup({ cleanupCache: async confirm => {
+    await confirm();
+    return { jobs: [{ state: 'cleaned' }, { state: 'running' }], copies: [{ state: 'retained' }] };
+  } });
+  assert.equal(result.state, 'deferred');
+  assert.deepEqual(result.cache, { state: 'deferred', pending: 1, retained: 1, queued: 0 });
+  assert.deepEqual(result.installed, { state: 'complete', retired: 1, protected: 19 });
+  await assert.rejects(fs.lstat(installed), { code: 'ENOENT' });
+  for (const n of [1, 2, 3, 7, 8, 12]) assert.ok((await fs.lstat(file(release(n)))).isDirectory());
+  const next = await cleanup();
+  assert.equal(next.state, 'complete');
+  assert.equal(next.installed.retired, 0);
+});
+
+test('changed owner grant under lock, wrong receipt or failed observation never authorize retirement', supported, async t => {
+  const { cleanup, grant, installed, inspectUsage, receipt, put } = await acceptedFixture(t);
+  let calls = 0;
+  const cleanupCache = async () => { calls++; throw Error('private diagnostic'); };
+  for (const override of [{ review: id(100) }, { verify: () => { throw Error('stale'); } }])
+    assert.equal((await cleanup({ cleanupCache, ...override })).reason, 'acceptance-unconfirmed');
+  await put('runtime/local-updates/current.json', { ...receipt, phase: 'restoring' });
+  assert.equal((await cleanup({ cleanupCache })).reason, 'acceptance-unconfirmed');
+  assert.equal(calls, 0);
+  await put('runtime/local-updates/current.json', receipt);
+  let reads = 0;
+  const result = await cleanup({ cleanupCache, inspectUsage: async () => {
+    if (++reads === 2) await grant(2);
+    return inspectUsage();
+  } });
+  assert.equal(reads, 2);
+  assert.equal(calls, 1);
+  assert.equal(result.installed.state, 'deferred');
+  assert.equal(result.cache.state, 'deferred');
+  assert.doesNotMatch(JSON.stringify(result), /private diagnostic/);
+  assert.ok((await fs.lstat(installed)).isDirectory());
+});
+
+test('automatic collection leaves interrupted retirement for a new explicit review', supported, async t => {
+  const { cleanup, home, installed, inspectUsage } = await acceptedFixture(t);
+  const abort = new AbortController();
+  const rename = fs.rename;
+  t.mock.method(fs, 'rename', async (source, next) => {
+    await rename(source, next);
+    if (source === installed) abort.abort();
+  });
+  assert.equal((await cleanup({ signal: abort.signal })).installed.state, 'deferred');
+  const pending = await retireRuntimes(home, { inspectUsage });
+  assert.equal(pending.pending.length, 1);
+  assert.equal((await cleanup()).installed.state, 'deferred');
+  assert.deepEqual(await retireRuntimes(home, { inspectUsage }), pending);
+});
 
 test('review is bound to the fresh consumer set and to both busy kernel locks', supported, async t => {
   const { home, file, installed, inspectUsage, review, sha256 } = await reviewFixture(t);

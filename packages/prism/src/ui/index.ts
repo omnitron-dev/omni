@@ -1,7 +1,6 @@
 /**
- * Theme-native composition primitives. These are the original MUI components,
- * with their complete types, keyboard behavior and slot APIs, under Prism's
- * supported package surface. No duplicate state, styling engine or wrappers.
+ * Theme-native composition primitives with MUI's types and slot APIs.
+ * Select and TextField share one menu focus boundary for rapid reopening.
  * Use createPrismTheme / PrismThemeProvider when composing a small application;
  * use PrismProvider for the full settings/localization stack.
  */
@@ -66,7 +65,6 @@ export {
   Radio,
   RadioGroup,
   Rating,
-  Select,
   Skeleton,
   Slider,
   Snackbar,
@@ -84,13 +82,13 @@ export {
   TableRow,
   TableSortLabel,
   Tab,
-  TextField,
   ToggleButton,
   ToggleButtonGroup,
   Toolbar,
   Tooltip,
   Typography,
 } from '@mui/material';
+export { Select, TextField } from './select.js';
 export { default as Tabs } from '@mui/material/Tabs';
 export { multilineChipSx } from '../theme/components/Chip.js';
 export type {

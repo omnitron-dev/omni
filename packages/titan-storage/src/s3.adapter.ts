@@ -134,6 +134,14 @@ export class S3PutAcknowledgementError extends Error {
   constructor() { super('S3 PUT returned no usable ETag. Check application evidence before proceeding.'); }
 }
 
+/** Once dispatched, a missing or conflicting receipt must never release quota. */
+export class S3DeleteVersionOutcomeUnknownError extends Error {
+  override readonly name = 'S3DeleteVersionOutcomeUnknownError';
+  readonly code = 'S3_DELETE_VERSION_OUTCOME_UNKNOWN';
+
+  constructor() { super('S3 version deletion is unconfirmed. Reconcile the original version before releasing quota.'); }
+}
+
 @Injectable()
 export class S3Adapter implements StorageAdapter {
   #active: S3Destination | undefined;
@@ -391,6 +399,47 @@ export class S3Adapter implements StorageAdapter {
       lastModified: result.LastModified || new Date(),
       ...(result.Metadata !== undefined && { metadata: result.Metadata }),
     };
+  }
+
+  /** Private scheduler only. The approved version must identify an object, never a delete marker. */
+  async deleteVersionOnce(expected: S3Destination, key: string, versionId: string): Promise<{ versionId: string }> {
+    // A null version can refer to new bytes in a bucket with suspended versioning.
+    // Pass opaque version IDs literally so the SDK encodes the query exactly once.
+    if (typeof versionId !== 'string' || !/^[!-~]{1,1024}$/.test(versionId) || /^(?:null|undefined|\*)$/i.test(versionId) ||
+        typeof key !== 'string' || !key || !key.isWellFormed() || Buffer.byteLength(key) > 1024 ||
+        /[\\\x00-\x1f\x7f]/.test(key) || key.split('/').some(part => part === '.' || part === '..')) {
+      throw Error('Invalid S3 version deletion target');
+    }
+    const pin = { ...expected };
+    this.assertDestination(pin);
+    const active = this.#active;
+    const matches = verifiedRoute(pin);
+    const host = (pin.forcePathStyle ? '' : pin.bucket + '.') + new URL(pin.endpoint).host;
+    const path = (pin.forcePathStyle ? '/' + pin.bucket : '') + '/' + escapeUriPath(key);
+    const command = new DeleteObjectCommand({ Bucket: pin.bucket, Key: key, VersionId: versionId });
+    let dispatched = false;
+    command.middlewareStack.add(next => async args => {
+      const req = args.request;
+      this.assertCurrent(active);
+      if (dispatched || !HttpRequest.isInstance(req) || !matches(req) || req.method !== 'DELETE' || req.path !== path ||
+          req.headers['host'] !== host || req.query['versionId'] !== versionId ||
+          Object.keys(req.query).some(k => k !== 'versionId' && !(k === 'x-id' && req.query[k] === 'DeleteObject'))) {
+        throw destinationError();
+      }
+      dispatched = true;
+      return next(args);
+    }, { name: 'verifyS3VersionDeletion', step: 'deserialize', priority: 'low' });
+    try {
+      const result = await this.singleAttemptClient.send(command);
+      this.assertCurrent(active);
+      if (dispatched && result.$metadata.httpStatusCode === 204 && result.VersionId === versionId && !result.DeleteMarker) {
+        return { versionId };
+      }
+    } catch (error) {
+      if (!dispatched) throw error;
+    }
+    // A second DELETE cannot verify the first. Keep provider text and object IDs private.
+    throw new S3DeleteVersionOutcomeUnknownError();
   }
 
   async delete(key: string): Promise<void> {

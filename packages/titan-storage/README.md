@@ -83,6 +83,31 @@ must exclude concurrent changes across all writers through the accounting
 commit and include outstanding reservations. Account separately for old
 versions, unfinished uploads and the physical disk reserve.
 
+## Deleting one approved S3 object version
+
+Use `await storage.deleteVersionOnce(expected, key, versionId)` on the private
+`S3Adapter` returned by `S3Adapter.createVerified`. The scheduler must first
+verify the caller, original operation, destination, key and immutable object
+version against a durable receipt. Exclude delete markers and confirm that
+removing this version may safely expose any older version. Claim the removal
+in the durable journal before calling the adapter. Each call is a separate
+attempt. Keep permission to delete versions out of ordinary application roles.
+
+Pass the literal version ID returned by the store. The method rejects empty
+IDs, the mutable S3 null version, wildcards and ambiguous paths. It checks
+the resolved route, key and version again before dispatch. The SDK makes
+at most one DELETE attempt without following redirects. Ordinary `delete`
+and `deleteMany` keep their existing contract.
+
+A matching HTTP 204 confirmation returns `{ versionId }`. After dispatch any
+missing or conflicting receipt, transport failure or unsuccessful response
+raises `S3DeleteVersionOutcomeUnknownError` with code
+`S3_DELETE_VERSION_OUTCOME_UNKNOWN`. Retain the hold and reconcile by
+operation ID. Never retry the delete or fall back to key-only deletion.
+Before crediting any space, verify removal of the exact version against an
+authoritative version inventory and record the application outcome. A normal
+prefix scan sees only current objects. It cannot prove version removal.
+
 ## Single-attempt S3 uploads
 
 Use `singleAttempt: true` when the application must reconcile an uncertain write before

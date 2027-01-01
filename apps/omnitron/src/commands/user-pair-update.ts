@@ -7,6 +7,7 @@ import { readPreparedRuntimeUpdate, readRuntimeUpdateReceipt, runRuntimeUpdate, 
 import { verifyRuntimeUpdateTarget } from '../daemon/runtime-update-host.js';
 import { userPairUpdateActions, type SystemPairOperator, type SystemPairUpdateOptions } from '../daemon/system-pair-update.js';
 import { assertSystemPairAccount } from '../daemon/system-pair-update-observation.js';
+import type { UserPairProposal } from '../services/user-pair-binding.js';
 import type { PreparedRuntimeUpdate, RuntimeUpdateIdentity, RuntimeUpdatePlan } from '../shared/dto/runtime-update.js';
 import { callRuntime } from './runtime-update.js';
 import type { ResidentPairRequest } from './service-resident-pair.js';
@@ -27,7 +28,7 @@ function assertRoles(now: RuntimeUpdateIdentity, expected: UserPairGeneration, r
     throw Error('The user release or execution generations changed');
 }
 
-function stopBindings(input: Stops) {
+function stopBindings(input: UserPairProposal['stackReviews'] | Stops): Stops {
   const list = input.map(({ stack, revision, digest, definitionSha256, managed }) =>
     ({ stack, revision, digest, definitionSha256, ...(managed && { managed: structuredClone(managed) }) }));
   if (!same(list, input) || list.some(s => typeof s.stack !== 'string' || s.stack.split('/').length !== 2))
@@ -57,7 +58,9 @@ async function actions(request: ResidentPairRequest, review: string, stackReview
 
 /** Private preparation under separate host and application stop reviews.
  * Retain the definitions for both directions, never publish any service. */
-export async function prepareUserPairUpdate(lease: UserPairLease, input: ResidentPairRequest, stops: Stops): Promise<PreparedRuntimeUpdate> {
+export async function prepareUserPairUpdate(
+  lease: UserPairLease, input: ResidentPairRequest, stops: UserPairProposal['stackReviews'],
+): Promise<PreparedRuntimeUpdate> {
   const { signal } = lease;
   const intent = structuredClone(lease.current());
   const request = Object.freeze({ ...input });

@@ -37,16 +37,17 @@ async function directory(dir) {
     await fs.realpath(dir) === dir, 'Use a private physical deployment directory');
 }
 
-function qualified(p) {
+function qualified(p, builds) {
   const source = path.join(OMNITRON_HOME, 'user-pair-operators', p.placement.qualification);
   const { op } = operatorMetadata(source, p.placement, 'source');
   const [a, c] = op.builds;
-  assert(a.commit === p.sourceCommit && c.commit === p.targetCommit &&
+  assert((!builds || same(op.builds, builds)) && a.commit === p.sourceCommit && c.commit === p.targetCommit &&
     a.runtime === p.request.owner && c.runtime === p.request.target, 'Expected the exact rehearsed native pair');
 }
 
-// This is the user-manager continuation after Fleet has activated the
-// backend. The same node lock also serializes system-manager deployments.
+// A supplied backend release starts with Fleet. Otherwise the target
+// backend must already be serving with the previous owner and guardian.
+// The same node lock also serializes system-manager deployments.
 // Every step with side effects has a durable, non-replayable claim. A lost
 // response is resolved by inspecting the original ID on the same recipient.
 export async function deployUser(file, { dryRun, review }, services) {
@@ -100,13 +101,16 @@ export async function deployUser(file, { dryRun, review }, services) {
         'Another deployment owns this node or the request was superseded');
     }
     await pin();
-    const before = saved?.before ?? await inspect();
-    const expected = reviewOf(before);
-    const initial = { ...owner, before, review: expected };
+    const backend = policy.backend && (services.backend ?? await import('./user-backend.js'));
+    const control = { ...services, call, qualified: services.qualified ?? qualified };
+    const prepared = !saved && backend ? await backend.reviewUserBackend(policy, control) : undefined;
+    const source = saved?.source ?? prepared?.source ?? await inspect();
+    const expected = reviewOf(source);
+    const initial = { ...owner, source, review: expected };
     if (saved) assert(same(initial, saved), 'Deployment history changed');
     if (review === undefined || dryRun) {
       return { phase: current?.requestId === requestId ? current.terminal ?? 'pending' : 'reviewed',
-        requestId, review: expected, before, targetCommit: policy.targetCommit, activationAuthorized: false };
+        requestId, review: expected, source, targetCommit: policy.targetCommit, activationAuthorized: false };
     }
     assert(review === expected, 'Use the exact user deployment review');
     if (current?.requestId !== requestId) {
@@ -114,7 +118,8 @@ export async function deployUser(file, { dryRun, review }, services) {
       await directory(dir);
       // An interrupted local publication may leave just the first record
       // before ownership. Nothing could have been sent in that window.
-      if (saved) assert(same(await inspect(), before), 'Changed source before admission');
+      if (saved) assert(same(backend ? (await backend.reviewUserBackend(policy, control)).source : await inspect(), source),
+        'Changed source before admission');
       else assert((await fs.readdir(dir)).length === 0, 'The request directory is not new');
       await store('initial', initial);
       await saveEvidence(active, owner);
@@ -141,7 +146,7 @@ export async function deployUser(file, { dryRun, review }, services) {
       const intent = { requestId, review, operation, id };
       if (await claim(intent, true) === 'new') {
         try { return await call(issue); }
-        catch (error) {
+        catch {
           signal?.throwIfAborted();
           progress('Verifying the recorded ' + operation + ' request without repeating it');
         }
@@ -149,6 +154,36 @@ export async function deployUser(file, { dryRun, review }, services) {
       await check();
       return call(observe);
     };
+    const terminal = await readOne('accepted');
+    assert(!current?.terminal || terminal, 'Missing original acceptance');
+    if (!terminal) {
+      await check();
+      const commandId = placementReview(place);
+      const placementArgs = fleet('user-operator', evidence('placement'), '--review', commandId);
+      await store('placement', place);
+      if (!(await readOne('placed'))) {
+        const response = await once('place', commandId, placementArgs, [...placementArgs, '--inspect']);
+        assert(same(response, placementReply(commandId, true)), 'Unconfirmed passive operator');
+        await store('placed', response);
+      }
+      assert(same(await readOne('placed'), placementReply(commandId, true)), 'Different placement receipt');
+    }
+    let before = source;
+    if (backend) {
+      const handoff = await readOne('handoff');
+      if (handoff) {
+        assert(handoff.review === review && handoff.requestId === requestId, 'Different backend handoff');
+        before = handoff.site;
+      } else {
+        assert(!terminal && !await readOne('claim-hold'), 'Missing backend handoff receipt');
+        await check();
+        before = await backend.ensureUserBackend(policy, source, { ...control, claim }, prepared?.builds);
+        await check();
+        await store('handoff', { requestId, review, site: before });
+      }
+      assert(same(before.resources, source.site.resources) && before.retained === source.site.retained,
+        'The backend handoff changed the retained infrastructure');
+    }
     const verify = async result => {
       await pin();
       const actual = await inspect(before, result);
@@ -160,7 +195,6 @@ export async function deployUser(file, { dryRun, review }, services) {
     const holdInput = { ...policy, resources: before.resources, binding: { ...identity, request }, invoke };
     const propose = maintenance => userPairProposal.parse({ ...identity, scope: 'user', activationAuthorized: false,
       request, maintenance, generation: before.generation, stackReviews: before.stackReviews });
-    const terminal = await readOne('accepted');
     if (terminal) {
       const plan = verifyUserHoldPlan(holdInput, await readOne('hold-plan'));
       const proposal = propose(await readOne('maintenance'));
@@ -174,17 +208,6 @@ export async function deployUser(file, { dryRun, review }, services) {
       if (!current.terminal) await saveEvidence(active, { ...owner, terminal: 'accepted' });
       return terminal;
     }
-    await check();
-    const commandId = placementReview(place);
-    const placementArgs = fleet('user-operator', evidence('placement'), '--review', commandId);
-    await store('placement', place);
-    if (!(await readOne('placed'))) {
-      const response = await once('place', commandId, placementArgs, [...placementArgs, '--inspect']);
-      assert(same(response, placementReply(commandId, true)), 'Unconfirmed passive operator');
-      await store('placed', response);
-    }
-    assert(same(await readOne('placed'), placementReply(commandId, true)), 'Different placement receipt');
-
     const plan = verifyUserHoldPlan(holdInput, await readOne('hold-plan') ?? await planUserHold(holdInput));
     await store('hold-plan', plan);
     const gateway = { plan, invoke, claim };

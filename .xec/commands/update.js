@@ -224,13 +224,8 @@ async function runUpdate(operation, target, values, options) {
     }
     if (operation === 'deploy') {
       const cancellation = getExecutionSignal();
-      if (values.kind === 'user') {
-        const { deployUser } = await import('../host-update/user-deploy.js');
-        return deployUser(path.resolve(root, target), values, { root, progress, signal: cancellation,
-          call: (args, timeout) => invoke(executable, prefix, args, cancellation, timeout),
-        });
-      }
-      return deploy(path.resolve(root, target), values, { root, run, progress, signal: cancellation,
+      const deliver = values.kind === 'user' ? (await import('../host-update/user-deploy.js')).deployUser : deploy;
+      return deliver(path.resolve(root, target), values, { root, run, progress, signal: cancellation, wait: options.wait,
         call: (args, timeout) => invoke(executable, prefix, args, cancellation, timeout),
         stage: (p, builds, beforeStage) => {
           const input = { node: [p.nodeId], requestId: p.requestId, runtime: [p.runtime], managedRegistry: p.managedRegistry };

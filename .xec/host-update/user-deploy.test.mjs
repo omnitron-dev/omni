@@ -16,7 +16,7 @@ const { importReview } =
 import { fixture, sha } from './user-maintenance.fixture.js';
 import { deployUser } from './user-deploy.js';
 
-async function setup(t) {
+async function setup(t, backend) {
   const f = fixture();
   const { project, stack, runtimeScope, requestId, resources, binding: { request, ...identity } } = f;
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'user-transaction-')));
@@ -30,12 +30,12 @@ async function setup(t) {
     request: { ...request, guardian: request.owner, backend: request.target, revision: 3 } };
   const file = path.join(root, 'policy.json');
   await fs.writeFile(file, JSON.stringify(policy), { mode: 0o600 });
-  const before = { generation, resources, apps: ['web'],
+  const before = { generation, resources, apps: ['web'], retained: sha('preserve'),
     stackReviews: [{ stack: 'sample/deployed', revision: 2, digest: sha('stop'), definitionSha256: sha('definition') }] };
   const actions = [], drop = new Set();
   const state = { broken: false, changed: false };
   let result;
-  const services = { root, qualified() {}, async site({ result: replacement }) {
+  const services = { root, backend, qualified() {}, async site({ result: replacement }) {
     if (!replacement) return before;
     if (state.broken) throw Error('Unhealthy application');
     return { generation: next, resources };
@@ -126,6 +126,39 @@ test('unconfirmed operator placement and mismatched policy never reach maintenan
   await assert.rejects(f.run(review), /original user deployment/);
   assert.deepEqual(f.effects(), []);
   assert.deepEqual(f.actions, ['user-operator', 'user-operator-inspect']);
+});
+
+test('a full update resumes from its sealed backend handoff without restaging the operator or the backend', async t => {
+  const history = [];
+  const retained = sha('preserve');
+  const backend = {
+    async reviewUserBackend(policy) {
+      assert.equal(policy.backend.managedRegistry, true);
+      const site = { ...f.before, generation: { ...f.before.generation, backendPid: 20 } };
+      return { source: { host: { release: policy.release }, site }, builds: ['a', 'c'] };
+    },
+    async ensureUserBackend(policy, source, { claim }, builds) {
+      assert.deepEqual(f.actions, ['user-operator']);
+      assert.deepEqual(f.effects(), []);
+      assert.equal(source.site.retained, retained);
+      assert.deepEqual(builds, ['a', 'c']);
+      const intent = { operation: 'backend-apply', id: policy.requestId, review: sha('apply') };
+      assert.equal(await claim(intent, true), 'new');
+      history.push('apply');
+      return f.before;
+    },
+  };
+  const f = await setup(t, backend);
+  f.policy.backend = { baseline: path.join(f.dir, 'NATIVE.json'), runtime: path.join(f.dir, 'runtime'), managedRegistry: true };
+  await fs.writeFile(f.file, JSON.stringify(f.policy));
+  const { review } = await f.run();
+  f.drop.add('user-pair-prepare');
+  await assert.rejects(f.run(review), /reply lost/);
+  assert.equal((await f.run(review)).phase, 'accepted');
+  assert.equal((await f.run(review)).phase, 'accepted');
+  assert.deepEqual(history, ['apply']);
+  assert.deepEqual(f.effects(), ['hold', 'release']);
+  assert.deepEqual(f.actions, ['user-operator', 'user-pair-prepare', 'user-pair-prepare', 'user-pair-import', 'execute']);
 });
 
 test('a second interruption retains the hold and resumes only observation', async t => {

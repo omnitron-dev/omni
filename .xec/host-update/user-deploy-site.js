@@ -115,13 +115,13 @@ function replacement(before, observed, result) {
 
 /** Read only. The caller provides a pinned registration, command-result
  * decoder and durable previous review. A return retains the selected backend. */
-export async function reviewUserSite({ call, signal, policy, result, before, wait }) {
+export async function reviewUserSite({ call, signal, policy, result, before, wait, source = false, checkHost }) {
   const p = structuredClone(policy);
   const node = p.placement.recipient.nodeId;
   if (!uuid(node) || ![p.project, p.stack, p.runtimeScope.project, p.runtimeScope.stack, p.release.id].every(component) ||
       p.project !== p.runtimeScope.project || !digest(p.release.manifestSha256) ||
       ![p.sourceCommit, p.targetCommit].every(commit => /^[0-9a-f]{40}$/.test(commit)) || p.sourceCommit === p.targetCommit ||
-      result && (!before || !['apply', 'restore'].includes(result.action) ||
+      result && (source || !before || !['apply', 'restore'].includes(result.action) ||
         ![result.review, result.coldReview, result.commandId].every(digest)))
     throw Error('Expected a qualified user pair and a single pinned release');
   const read = async (args, timeout = 120_000) => {
@@ -137,12 +137,14 @@ export async function reviewUserSite({ call, signal, policy, result, before, wai
   const serving = { version: p.version, commit: p.targetCommit };
   const observation = (expected, after) => certifiedHost(async budget => ({
     status: await read(['remote', 'status', node, '--health'], budget()), node,
-    previous: full ? p.targetCommit : p.sourceCommit, ...(!full && { serving }),
+    previous: full ? p.targetCommit : p.sourceCommit, ...(!full && !source && { serving }),
   }), ({ status }, host) => {
-    if (status.build?.commit !== p.targetCommit || status.build.dirty !== false || host.version !== p.version ||
+    if (status.build?.commit !== (source ? p.sourceCommit : p.targetCommit) || status.build.dirty !== false ||
+        (source ? host.version === p.version : host.version !== p.version) ||
         !same(host.stacks, [key(p.runtimeScope)]) || host.apps.some(app => app.origin.state !== 'confirmed' ||
           app.origin.releaseId !== p.release.id || app.origin.manifestSha256 !== p.release.manifestSha256))
       throw Error('Different serving build, stack or application release');
+    checkHost?.(status, host);
     if (result) replacement(before, host, result);
     return { host, at: requireHostHealth(status, host, after) };
   }, expected, signal, { wait });

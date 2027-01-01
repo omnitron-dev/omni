@@ -17,8 +17,11 @@ export type Placement = z.infer<typeof placement>;
 const commit = z.string().regex(/^[a-f0-9]{40}$/);
 const name = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/);
 const digest = placement.shape.qualification;
+const physical = z.string().refine(file => path.isAbsolute(file) && path.resolve(file) === file && !file.includes('\0'));
 export const userDeploymentPolicy = z.strictObject({
   schema: z.literal(1), kind: z.literal('user'), requestId: z.uuidv4(), placement,
+  backend: z.strictObject({ baseline: physical, runtime: physical, managedRegistry: z.boolean(),
+    handoffIntent: z.uuidv4().optional() }).optional(),
   sourceCommit: commit, targetCommit: commit, version: z.string().regex(/^\d+\.\d+\.\d+$/),
   project: name, stack: name, runtimeScope: z.strictObject({ project: name, stack: name }),
   release: z.strictObject({ id: name, manifestSha256: digest }),

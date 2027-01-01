@@ -1093,10 +1093,14 @@ the cutover. A renamed directory can invalidate absolute paths in the registry.
 
 #### Completing a registered Linux user-manager update
 
-Use this path for one managed release stack after Fleet has switched its
-backend. A and C are the retained source and target native builds. The
-owner and guardian must still run A and the backend must run C. A system
-service receipt cannot authorize a user service replacement.
+Use this path for one managed release stack. A and C are the retained
+source and target native builds. For a complete replacement, supply
+`backend.baseline` (the absolute path to A's NATIVE.json), `backend.runtime`
+(C's native runtime directory), `backend.managedRegistry` and, when
+applicable, the exact `backend.handoffIntent`. Fleet checks A, stages C
+and replaces the backend while A still owns the processes. Omit `backend`
+only when C already serves the backend with the owner and guardian on A.
+A system service receipt cannot authorize a user service replacement.
 
 1. Retain the original native receipts for A and C in order. Qualify an
    independent operator on that pair with the user-manager rehearsal.

@@ -80,6 +80,33 @@ it('reuses a complete passive installation through a read-only descriptor, with 
   expect(f.read).toHaveBeenCalledTimes(1);
 });
 
+it('never transfers, removes or reinstalls after losing an install reply from a retained archive', async () => {
+  const f = fixture();
+  for (const line of f.replies) f.read.mockResolvedValueOnce(f.respond(line));
+  f.read.mockRejectedValueOnce(Error('lost reply'));
+  await expect(stageCatalogRuntime(f.sender, f.target, f.entry.commit)).rejects.toThrow('lost reply');
+  const scope = f.read.mock.calls.at(-1)![3]!;
+  expect(scope).toMatch(/^[a-f0-9]{64}$/);
+  expect(f.read.mock.calls.at(-1)![1]).toContain(" < '" + f.file + "'");
+  for (const response of [f.attached(false), JSON.stringify({ installed: true, artifact: f.entry.artifact, revision: 8 })]) {
+    f.read.mockReset().mockResolvedValueOnce(f.respond(response));
+    await expect(stageCatalogRuntime(f.sender, f.target, f.entry.commit, {}, scope)).rejects.toThrow('differs from the completed command');
+    expect(f.read).toHaveBeenCalledTimes(1);
+    expect(f.read.mock.calls[0]![1]).not.toContain(f.file);
+  }
+  f.read.mockReset().mockResolvedValueOnce(f.respond(f.attached(true)));
+  await expect(stageCatalogRuntime(f.sender, f.target, f.entry.commit, {}, scope)).resolves.toBe(f.entry.artifact);
+  expect(f.read).toHaveBeenCalledTimes(1);
+  expect(f.sender.uploadToNode).not.toHaveBeenCalled();
+});
+
+it('never accepts a sibling runtime profile with the same artifact identity', async () => {
+  const f = fixture();
+  const read = vi.fn();
+  await expect(retained.retainedKernelArchive(f.target, { ...f.entry, nodeVersion: 'v22.23.4' }, read)).rejects.toThrow('differs');
+  expect(read).not.toHaveBeenCalled();
+});
+
 it.each([0, 1, 2, 3])('refuses an unconfirmed local archive at step %i without a second transfer', async bad => {
   const f = fixture();
   for (const [i, line] of f.replies.entries()) f.read.mockResolvedValueOnce(f.respond(i === bad ? line + 'x' : line));

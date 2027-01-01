@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { localCleanup, scheduleLocalCleanup, workspaceOperationMs } from '../../.xec/local-runtime-cleanup.js';
 import { existsSync } from 'node:fs';
-import { installedCopies, resolveLocalRuntime, withLocalReader, withLocalRuntime } from '../../.xec/local-runtime.js';
+import { installedCopies, resolveLocalRuntime, verifyLocalRuntime, withLocalReader, withLocalRuntime } from '../../.xec/local-runtime.js';
 import { ExecutionEngine, within } from '@xec-sh/core';
 import test from 'node:test';
 import fs from 'node:fs/promises';
@@ -13,7 +13,7 @@ import { releaseCommand, ReleaseCommandError } from '@xec-sh/ops/release';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { command as registerUpdate, receiverQualification } from '../../.xec/commands/update.js';
 import { locateQualifiedLocalRuntime } from '../../.xec/qualification.mjs';
-import { runtimeArtifactDigest, verifyRuntimeArtifact } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
+import { runtimeArtifactDigest, sealRuntimeArtifact, verifyRuntimeArtifact } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
 
 const { Command } = createRequire(import.meta.resolve('@xec-sh/cli'))('commander');
 
@@ -882,6 +882,26 @@ test('target-specific preparation refusals survive Xec with their complete revie
   }), error => error.isUserError && error.exitCode === 1 && error.message === 'local: Pinned declarations changed');
   assert.deepEqual(JSON.parse(output[0]), review);
   assert.equal(calls, 1);
+});
+
+test('the Xec verifier resolves its source export without root SDK links, a build or candidate code', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'xec-source-reader-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const app = 'apps/omnitron';
+  await fs.mkdir(path.join(root, app, 'src/shared'), { recursive: true });
+  for (const file of ['package.json', 'src/shared/runtime-artifact.ts'])
+    await fs.copyFile(new URL('../../' + app + '/' + file, import.meta.url), path.join(root, app, file));
+  await fs.mkdir(path.join(root, 'node_modules'));
+  const tsx = createRequire(import.meta.url).resolve('tsx/package.json');
+  await fs.symlink(path.dirname(tsx), path.join(root, 'node_modules/tsx'), 'dir');
+  const runtime = path.join(root, 'candidate');
+  await fs.mkdir(runtime, { mode: 0o700 });
+  const file = path.join(runtime, 'node');
+  await fs.writeFile(file, 'never execute this');
+  const sealed = await sealRuntimeArtifact(runtime, 1);
+  assert.deepEqual(await verifyLocalRuntime(root, 'candidate', releaseCommand), sealed);
+  await fs.appendFile(file, ' altered');
+  await assert.rejects(verifyLocalRuntime(root, runtime, releaseCommand), /changed after sealing/);
 });
 
 test('check builds one isolated local revision and apply consumes the same verified bytes', { skip: !['linux', 'darwin'].includes(process.platform) }, async t => {

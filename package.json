@@ -35,7 +35,6 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@omnitron-dev/omnitron": "workspace:*",
     "@types/add": "^2.0.3",
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "26.6.12",

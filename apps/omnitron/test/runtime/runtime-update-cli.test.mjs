@@ -258,7 +258,7 @@ test('public artifact verification uses the same bytes as the explicit source ex
   const runtime = await candidate(home);
   assert.deepEqual(JSON.parse((await invoke('runtime', 'verify', runtime.directory)).stdout).data, runtime.manifest);
   const source = await execute(process.execPath, ['--conditions=omnitron-source', '--import=tsx/esm', '--input-type=module', '--eval',
-    "import { verifyRuntimeArtifact } from '@omnitron-dev/omnitron/runtime-artifact'; process.stdout.write(JSON.stringify(await verifyRuntimeArtifact(process.argv[1])));", runtime.directory], { cwd: root });
+    "import { verifyRuntimeArtifact } from '@omnitron-dev/omnitron/runtime-artifact'; process.stdout.write(JSON.stringify(await verifyRuntimeArtifact(process.argv[1])));", runtime.directory], { cwd: path.join(root, 'apps/omnitron') });
   assert.deepEqual(JSON.parse(source.stdout), runtime.manifest);
   await assert.rejects(fs.access(runtime.called));
   await fs.appendFile(path.join(runtime.directory, 'packages/0/dist/cli/omnitron.js'), '// Changed\n');

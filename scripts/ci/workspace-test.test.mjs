@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, mkdir, copyFile, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, copyFile, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
@@ -183,6 +183,39 @@ test('a failing Vitest config is not hidden by another successful runner', async
   assert.equal(result.collectionFailures.length, 1);
   assert.deepEqual(result.collectionFailures[0].configs, ['vitest.config.js']);
   assert.match(result.collectionFailures[0].error, /vitest declaration refused/);
+});
+
+test('controller edits invalidate the controller and Console but preserve upstream Turbo keys', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'omni-turbo-inputs-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const root = new URL('../../', import.meta.url);
+  const copy = async file => {
+    await mkdir(dirname(join(directory, file)), { recursive: true });
+    await copyFile(new URL(file, root), join(directory, file));
+  };
+  // Reproduce the workspace graph with just the real manifests and one source.
+  for (const file of ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'turbo.json',
+    'apps/omnitron/package.json', 'apps/omnitron/webapp/package.json']) await copy(file);
+  for (const entry of await readdir(new URL('packages/', root), { withFileTypes: true }))
+    if (entry.isDirectory()) await copy('packages/' + entry.name + '/package.json');
+  const turbo = createRequire(import.meta.url).resolve('turbo/bin/turbo');
+  const plan = async revision => {
+    await writeFile(join(directory, 'apps/omnitron/controller.ts'), 'export const revision = ' + revision);
+    const result = spawnSync(process.execPath, [turbo, 'run', 'build', '--filter=@omnitron-dev/omnitron',
+      '--filter=@omnitron/console', '--dry=json'], {
+      cwd: directory, encoding: 'utf8', timeout: 30_000, maxBuffer: 4 * 1024 * 1024,
+      env: { PATH: process.env.PATH, HOME: directory, TURBO_TELEMETRY_DISABLED: '1',
+        TURBO_CACHE_DIR: join(directory, '.turbo/cache'), TURBO_NO_UPDATE_NOTIFIER: '1' },
+    });
+    assert.equal(result.status, 0, result.stderr || result.error?.message);
+    return new Map(JSON.parse(result.stdout).tasks.map(task => [task.taskId, task.hash]));
+  };
+  const before = await plan(1), after = await plan(2);
+  assert.ok(before.size > 2);
+  assert.deepEqual([...after.keys()].sort(), [...before.keys()].sort());
+  const changed = [...after.keys()].filter(id => before.get(id) !== after.get(id));
+  assert.deepEqual(changed.sort(), ['@omnitron-dev/omnitron#build', '@omnitron/console#build']);
+  t.diagnostic((before.size - changed.length) + ' of ' + before.size + ' build keys retained');
 });
 
 test('strict Turbo mode carries the isolated test endpoints and home into the test cache key', () => {

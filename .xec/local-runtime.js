@@ -65,10 +65,12 @@ export async function verifyLocalRuntime(root, directory, run, signal = getExecu
   // A full digest and the second metadata walk traverse the same external
   // volume as the build. No service has been stopped at this point.
   signal?.throwIfAborted();
-  const result = await run(root, process.execPath, [
+  // Resolve the public source export from its own package. A dependency on
+  // the controller at workspace root puts its sources in every Turbo hash.
+  const result = await run(path.join(root, 'apps/omnitron'), process.execPath, [
     '--conditions=omnitron-source', '--import=tsx/esm', '--input-type=module', '--eval',
     "import { verifyRuntimeArtifact } from '@omnitron-dev/omnitron/runtime-artifact'; process.stdout.write(JSON.stringify(await verifyRuntimeArtifact(process.argv[1])));",
-    directory,
+    path.resolve(root, directory),
   ], { timeoutMs: verificationMs, ...(signal && { signal }) });
   signal?.throwIfAborted();
   return JSON.parse(result);

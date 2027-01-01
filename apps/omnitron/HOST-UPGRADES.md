@@ -1091,6 +1091,41 @@ Check each kernel UID, GID, process, cgroup and serving backend reply. A
 rollback also needs the previous private record and the data accepted since
 the cutover. A renamed directory can invalidate absolute paths in the registry.
 
+#### Completing a registered Linux user-manager update
+
+Use this path for one managed release stack after Fleet has switched its
+backend. A and C are the retained source and target native builds. The
+owner and guardian must still run A and the backend must run C. A system
+service receipt cannot authorize a user service replacement.
+
+1. Retain the original native receipts for A and C in order. Qualify an
+   independent operator on that pair with the user-manager rehearsal.
+   Run `pnpm exec xec host-operator "$operator" --native-run "$native" --proof-run "$proof" --direct-builds "$pair" --user-pair --output "$newDirectory"`.
+   The controller registers the exact archive and the verified proof. The
+   host also needs an independently installed passive receiver that supports
+   `service user-operator`. Neither receipt selects an active service.
+2. Use a private file with schema 1 and kind `user`. Follow
+   [userDeploymentPolicy](src/services/user-operator-placement.ts) for the
+   exact fields. Pin the enrolled recipient, service account, machine,
+   receiver installation receipt and operator qualification. Include the
+   registered project and stack, their runtime scope, the active release ID
+   and manifest, both source commits, target version, runtime hashes and
+   selection revision. Use a fresh request UUID for a new operation.
+3. Run `pnpm exec xec update deploy "$policy" --dry-run`. Check the original
+   generations, retained services, application artifacts, release and
+   both stop inventories. Run `pnpm exec xec update deploy "$policy" --review "$review"`
+   with the exact digest. The command places the operator first, then
+   holds the gateway, prepares the replacement, submits it once, verifies
+   recovery and releases its own hold. It verifies readiness again after
+   release.
+
+Resume with the same file and digest in the same checkout. An interrupted
+transfer uses inspection and an uncertain application uses observation
+under the original command ID. Preserve the private deployment journal,
+operator catalog and node receipts. A missing or expired hold, changed
+enrollment or unconfirmed application recovery prevents acceptance. A
+return requires a separately reviewed command bound to the original apply.
+
 #### Passive delivery of an administrator build and a reviewed plan
 
 Use an independently trusted receiver with `service system-delivery` on the

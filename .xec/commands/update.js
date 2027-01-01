@@ -224,6 +224,12 @@ async function runUpdate(operation, target, values, options) {
     }
     if (operation === 'deploy') {
       const cancellation = getExecutionSignal();
+      if (values.kind === 'user') {
+        const { deployUser } = await import('../host-update/user-deploy.js');
+        return deployUser(path.resolve(root, target), values, { root, progress, signal: cancellation,
+          call: (args, timeout) => invoke(executable, prefix, args, cancellation, timeout),
+        });
+      }
       return deploy(path.resolve(root, target), values, { root, run, progress, signal: cancellation,
         call: (args, timeout) => invoke(executable, prefix, args, cancellation, timeout),
         stage: (p, builds, beforeStage) => {
@@ -429,12 +435,13 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
   update.command('deploy <policy>').allowExcessArguments(false)
     .description('Update one project or a complete qualified Linux host with verification and automatic return')
     .option('--dry-run', 'Check the policy and observe without staging or activation')
-    .option('--review <digest>', 'Pin both changed system units by recipient review before the first platform operator delivery and on resume')
+    .option('--review <digest>', 'Pin the reviewed system units or user manager deployment and use the same digest to resume')
     .action(async (name, values, cmd) => {
       const file = path.resolve(options.root ?? process.cwd(), name);
       const dryRun = !!(values.dryRun || cmd.optsWithGlobals().dryRun);
       await privateFile(file);
       const input = await fs.readJson(file);
+      if (input?.kind === 'user') return runUpdate('deploy', file, { dryRun, review: values.review, kind: 'user' }, options);
       if (input?.kind === 'platform') return runUpdate('deploy', file, { dryRun, review: values.review }, options);
       if (values.review !== undefined) throw new UserError('--review is only available for platform deployments');
       if (input?.kind === 'owner') {

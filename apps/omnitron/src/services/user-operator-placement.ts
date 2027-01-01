@@ -2,7 +2,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual as same } from 'node:util';
 import { z } from 'zod';
-import { userPairBinding } from './user-pair-binding.js';
+import { userPairBinding, userPairProposal } from './user-pair-binding.js';
 import { readUserPairInput, userOperatorEvidence } from './user-pair-files.js';
 
 const sha = z.string().regex(/^[0-9a-f]{64}$/);
@@ -13,6 +13,19 @@ export const placement = z.strictObject({
   receiver: z.strictObject({ inboxId: z.uuidv4(), manifest: sha, review: sha }),
 });
 export type Placement = z.infer<typeof placement>;
+
+const commit = z.string().regex(/^[a-f0-9]{40}$/);
+const name = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/);
+const digest = placement.shape.qualification;
+export const userDeploymentPolicy = z.strictObject({
+  schema: z.literal(1), kind: z.literal('user'), requestId: z.uuidv4(), placement,
+  sourceCommit: commit, targetCommit: commit, version: z.string().regex(/^\d+\.\d+\.\d+$/),
+  project: name, stack: name, runtimeScope: z.strictObject({ project: name, stack: name }),
+  release: z.strictObject({ id: name, manifestSha256: digest }),
+  request: userPairProposal.shape.request,
+}).refine(p => p.sourceCommit !== p.targetCommit && p.request.owner !== p.request.target &&
+  p.request.owner === p.request.guardian && p.request.target === p.request.backend);
+
 export const placementSelector = z.strictObject({ commandId: sha, operation: z.enum(['place', 'inspect-placement']) });
 export type PlacementRequest = z.infer<typeof placementSelector>;
 export const placementReview = (p: Placement) => createHash('sha256')

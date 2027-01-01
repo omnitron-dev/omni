@@ -1,7 +1,9 @@
 import { isDeepStrictEqual as same } from 'node:util';
-import { userHoldOrigin, userHoldInput, userHoldBytes, userHoldReply, userHoldReview, userHoldBaseline }
-  from '../../apps/omnitron/src/services/user-pair-hold-schema.ts';
-import { userPairMaintenanceReview } from '../../apps/omnitron/src/services/user-pair-maintenance-schema.ts';
+import { tsImport } from 'tsx/esm/api';
+const { userHoldOrigin, userHoldInput, userHoldBytes, userHoldReply, userHoldReview, userHoldBaseline } =
+  await tsImport('../../apps/omnitron/src/services/user-pair-hold-schema.ts', import.meta.url);
+const { userPairMaintenanceReview } =
+  await tsImport('../../apps/omnitron/src/services/user-pair-maintenance-schema.ts', import.meta.url);
 import { fleetTransitionTiming } from '../../apps/omnitron/src/shared/fleet-transition-timing.ts';
 import { interrupted } from './auto.js';
 
@@ -44,15 +46,21 @@ async function read(invoke, operation, { origin, review }, holdReview) {
 export async function planUserHold(options) {
   const origin = originOf(options);
   const { baseline, review } = await read(options.invoke, 'review', { origin });
+  return verifyUserHoldPlan(options, { schema: 1, kind: 'user-maintenance', origin, baseline, review });
+}
+
+export function verifyUserHoldPlan(options, value) {
+  const plan = checked(value);
+  if (!same(plan.origin, originOf(options))) throw Error('The saved gateway belongs to a different deployment');
   const resources = options.resources;
-  const { prefix, gateway, redis } = baseline.site;
+  const { prefix, gateway, redis } = plan.baseline.site;
   const pinned = [{ name: prefix + '-gateway', id: gateway.id }, { name: prefix + '-redis', id: redis.id }];
   if (!Array.isArray(resources) || new Set(resources.map(r => r.id)).size !== resources.length ||
       new Set(resources.map(r => r.name)).size !== resources.length ||
       !pinned.every(p => resources.some(r => same(p, r))) ||
       resources.some(r => r.name.endsWith('-gateway') && r.id !== gateway.id))
     throw Error('The reviewed resources do not cover this gateway');
-  return checked({ schema: 1, kind: 'user-maintenance', origin, baseline, review });
+  return plan;
 }
 
 async function intent(claim, plan, operation, create = false) {

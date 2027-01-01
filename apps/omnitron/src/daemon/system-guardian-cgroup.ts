@@ -98,7 +98,9 @@ export function guardianGroupIdentity(directory: string, permitted: number[]): s
 
 /** For read-only observations. A concurrent native query may briefly add a child.
  * Re-read the complete unit and fence. Never signal, adopt or allow that PID. */
-export async function observeServiceFence<T>(pids: readonly number[], inspect: () => T | Promise<T>): Promise<T> {
+export async function observeServiceFence<T>(
+  pids: readonly number[], inspect: () => T | Promise<T>, revalidate?: () => Promise<void>,
+): Promise<T> {
   if (!pids.length || !pids.every(pid => Number.isSafeInteger(pid) && pid > 0) || new Set(pids).size !== pids.length)
     throw Error('Expected the complete set of distinct service PIDs');
   const original = pids.map(readProcessLifetime);
@@ -111,7 +113,15 @@ export async function observeServiceFence<T>(pids: readonly number[], inspect: (
   for (;;) {
     try {
       const fence = await inspect();
-      if (waited && (!unchanged() || !isDeepStrictEqual(fence, await inspect()) || !unchanged()))
+      if (!waited) return fence;
+      if (!unchanged()) throw Error('Service process or cgroup identity changed while waiting for its cgroup');
+      // The first clean read only establishes quiescence. Reopen the caller's
+      // evidence before the final synchronous decision, even for a brief delay.
+      if (revalidate) {
+        await revalidate();
+        if (performance.now() >= deadline) throw Error('Timed out revalidating the service cgroup');
+      }
+      if (!isDeepStrictEqual(fence, await inspect()) || !unchanged())
         throw Error('Service process or cgroup identity changed while waiting for its cgroup');
       return fence;
     } catch (error) {

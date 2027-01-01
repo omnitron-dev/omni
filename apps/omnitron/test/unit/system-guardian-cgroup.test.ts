@@ -128,6 +128,30 @@ it('prepares only after an extra root member leaves and the original lifetimes a
   } finally { vi.useRealTimers(); }
 });
 
+it.each(['stable', 'new checkpoint', 'reappearing process'])('reopens the drained checkpoint before the final pinned group read: %s', async mode => {
+  mountFixture(); vi.useFakeTimers();
+  try {
+    const expected = checkGuardianStopFence(group, guardian, backend);
+    const file = path.join(root, 'cgroup.procs');
+    const inspect = vi.fn(async () => checkGuardianStopFence(group, guardian, backend, expected));
+    const revalidate = vi.fn(async () => {
+      if (mode === 'new checkpoint') throw Error('checkpoint changed');
+      if (mode === 'reappearing process') fs.writeFileSync(file, '101\n102\n999\n');
+    });
+    fs.writeFileSync(file, '101\n102\n999\n');
+    const pending = observeServiceFence([guardian, backend], inspect, revalidate);
+    const result = mode === 'stable' ? expect(pending).resolves.toEqual(expected)
+      : expect(pending).rejects.toThrow(mode === 'new checkpoint' ? /checkpoint changed/ : /observed/);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(revalidate).not.toHaveBeenCalled();
+    fs.writeFileSync(file, '101\n102\n');
+    await vi.advanceTimersByTimeAsync(1600);
+    await result;
+    expect(revalidate).toHaveBeenCalledOnce();
+    if (mode === 'stable') expect(inspect).toHaveBeenCalledTimes(3);
+  } finally { vi.useRealTimers(); }
+});
+
 it.each(['owner', 'worker', 'group'])('refuses a changed %s while attesting the whole pair', async change => {
   vi.mocked(readProcessLifetime).mockImplementation(pid => ({ state: 'alive', identity: 'boot:' + pid }));
   vi.useFakeTimers();

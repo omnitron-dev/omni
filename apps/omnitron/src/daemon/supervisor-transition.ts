@@ -26,7 +26,7 @@ import { readPrivateRecord, writePrivateRecord } from './execution-journal.js';
 import { ExecutionClient } from './execution-client.js';
 import { PidManager } from './pid-manager.js';
 import { checkRootGuardianCredentials, checkSystemGuardian, guardianUnitProperties, replaceGuardianExec } from './system-guardian-unit.js';
-import type { GuardianStopFence } from './system-guardian-cgroup.js';
+import { observeServiceFence, type GuardianStopFence } from './system-guardian-cgroup.js';
 import { expandPath } from '../shared/paths.js';
 import { projectExecutionIdentity, compareExecutionIdentityEvidence, describeExecutionIdentityDrift, type ExecutionIdentityEvidence } from '../shared/execution-identity.js';
 import { assertGuardianUnloaded, assertReviewedBackendRecoveryFence, checkPreparedSourceAdoption, checkReviewedBackendRecovery, prepareReviewedBackendRecovery, type ReviewedBackendRecoveryFence } from './reviewed-backend-recovery.js';
@@ -369,12 +369,12 @@ export async function prepareSupervisorTransition(directory: string, socket?: st
   } finally { await installation?.close(); await control?.close(); }
 }
 
-async function verifyStopBoundary(plan: SupervisorTransition, retired: boolean): Promise<void> {
+async function verifyStopBoundary(plan: SupervisorTransition, retired: boolean): Promise<GuardianStopFence> {
   if (!plan.linuxStop) {
     if (plan.phase === 'prepared' && !plan.checkpoint) throw Error('This Linux guardian plan predates the stop fence. Prepare a new plan before retirement.');
     throw Error('This Linux checkpoint predates the stop fence. Reconcile the original backend and ticket; an unretired ticket can be aborted before preparing a new plan.');
   }
-  await managedGuardianStopFence(plan.before, plan.guardianPid, plan.backend.pid, plan.linuxStop, retired);
+  return managedGuardianStopFence(plan.before, plan.guardianPid, plan.backend.pid, plan.linuxStop, retired);
 }
 
 function summarize(plan: SupervisorTransition) {
@@ -611,7 +611,20 @@ export async function applySupervisorTransition(file: string, options: { checkOn
               }
               // The drain can outlive a child process or a change in cgroup membership.
               assertSameOwner(plan, await inventory(plan.before));
-              if (process.platform === 'linux') await verifyStopBoundary(plan, false);
+              // Draining can overlap a short-lived native query in the
+              // guardian's group. Only repeat read-only observations here.
+              // Never repeat prepare, activation, retirement or systemctl stop.
+              if (process.platform === 'linux') await observeServiceFence(
+                [plan.guardianPid, plan.backend.pid, plan.owner.pid],
+                () => verifyStopBoundary(plan, false),
+                async () => {
+                  assertSameOwner(plan, await inventory(plan.before));
+                  if (!isDeepStrictEqual(await readBackendBootRecord(prepared.file), record) ||
+                      !isDeepStrictEqual(await readSupervisorTransition(file), plan) ||
+                      !isDeepStrictEqual(installation.selection(), selected) || !isDeepStrictEqual(installation.activation(), activation))
+                    throw Error('Guardian checkpoint or selection changed while waiting for the drained service');
+                },
+              );
               if (!activation) installation.beginActivation(plan.backend.runtime, plan.backend.runtime, prepared.file);
             } catch (refusal) {
               // Only this invocation's new ticket is known not to have been retired.

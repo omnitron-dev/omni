@@ -19,6 +19,9 @@ describe('the same persistence reading for health, CLI and Console', () => {
     expect(metricsStorageReading(status).severity).toBe('success');
   });
   it('distinguishes write refusal, retention, delayed writes and loss after recovery', () => {
+    const limited = metricsStorageReading({ ...status, sampledOut: 22 });
+    expect(limited.detail).toContain('22 periodic readings kept live only');
+    expect(limited.detail).not.toContain('lost');
     expect(metricsStorageReading({ ...status, lastError: 'disk full' }).detail).toContain('Write failed: disk full');
     expect(metricsStorageReading({ ...status, cleanupError: 'locked' }).detail).toContain('Retention failed: locked');
     expect(metricsStorageReading({ ...status, pendingSamples: 2, oldestPendingAt: new Date(now - 65000).toISOString() }, now).severity).toBe('warning');

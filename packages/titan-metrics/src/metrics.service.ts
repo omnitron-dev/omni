@@ -78,6 +78,7 @@ export class MetricsService implements IMetricsService {
   private flushTimer: ReturnType<typeof setInterval> | null = null;
   private cleanupTimer: ReturnType<typeof setInterval> | null = null;
   private flushing: Promise<void> | null = null;
+  private autoFlushAfter = 0;
   private cleaning: Promise<void> | null = null;
   private retentionRetryMs = 30_000;
   private readonly durableWrites = new Set<Promise<MetricsWriteReceipt>>();
@@ -91,6 +92,7 @@ export class MetricsService implements IMetricsService {
   private dropped = 0;
   private failedWrites = 0;
   private writtenSamples = 0;
+  private sampledOut = 0;
   private lastWriteAt: string | null = null;
   private lastError: string | null = null;
   private cleanupError: string | null = null;
@@ -206,7 +208,7 @@ export class MetricsService implements IMetricsService {
         this.registry.gauge(name, labels, value);
         break;
     }
-    this.enqueue([{ name, value, timestamp: Date.now(), labels }]);
+    this.enqueue([{ name, value, timestamp: Date.now(), labels }], false);
     this.autoFlush();
   }
 
@@ -430,6 +432,7 @@ export class MetricsService implements IMetricsService {
       pendingBytes: this.pendingBytes, capacityBytes: this.capacityBytes,
       oldestPendingAt: this.storageBuffer.length ? new Date(this.queuedMetadata.get(this.storageBuffer[0]!)!.at).toISOString() : null,
       writtenSamples: this.writtenSamples, droppedSamples: this.dropped + (this.collector?.totalDropped ?? 0),
+      ...(this.sampledOut && { sampledOut: this.sampledOut }),
       failedWrites: this.failedWrites, lastWriteAt: this.lastWriteAt, lastError: this.lastError,
       cleanupError: this.cleanupError, syncError: this.syncError,
       ...(this.retentionDueSince !== null && Date.now() - this.retentionDueSince >= this.cleanupIntervalMs
@@ -438,15 +441,22 @@ export class MetricsService implements IMetricsService {
     };
   }
 
-  private enqueue(samples: MetricSample[]): void {
+  private enqueue(samples: MetricSample[], observations = true): void {
     for (const sample of samples) {
       // Keep the in-flight prefix intact; neither overflow nor retry may
       // change an already-issued write. Loss is cumulative and visible.
-      if (this.storageBuffer.length >= this.capacity) { this.dropped++; continue; }
       try {
+        const full = this.storageBuffer.length >= this.capacity;
+        const observe = observations && sample.id === undefined;
+        if (full && (!observe || !this.storage.archiveObservation)) { this.dropped++; continue; }
         const prepared = prepareMetricSample(sample);
-        const bytes = Buffer.byteLength(JSON.stringify(prepared));
-        if (this.pendingBytes + bytes > this.capacityBytes) { this.dropped++; continue; }
+        const bytes = full ? 0 : Buffer.byteLength(JSON.stringify(prepared));
+        const hasRoom = !full && this.pendingBytes + bytes <= this.capacityBytes;
+        if (observe && this.storage.archiveObservation?.(prepared, hasRoom) === false) {
+          this.sampledOut++;
+          continue;
+        }
+        if (!hasRoom) { this.dropped++; continue; }
         this.storageBuffer.push(prepared);
         this.queuedMetadata.set(prepared, { at: Date.now(), bytes });
         this.pendingBytes += bytes;
@@ -459,17 +469,23 @@ export class MetricsService implements IMetricsService {
   }
 
   private autoFlush(): void {
-    if (!this.flushing && this.storageBuffer.length >= this.batchSize) void this.flush().catch(() => { /* reported in writeBatch */ });
+    if (this.flushing || this.storageBuffer.length < this.batchSize) return;
+    // A failed page stays at the head. Let the scheduled flush retry it, or
+    // admit one threshold retry per interval when used without start().
+    if (this.autoFlushAfter && (this.flushTimer || performance.now() < this.autoFlushAfter)) return;
+    void this.flush().catch(() => { /* reported in writeBatch */ });
   }
 
   private async writeBatch(batch: MetricSample[]): Promise<void> {
     try {
       await this.storage.write(batch);
     } catch (error) {
+      this.autoFlushAfter = performance.now() + this.flushIntervalMs;
       this.failedWrites++;
       this.lastError = this.report(error, 'write');
       throw error;
     }
+    this.autoFlushAfter = 0;
     this.storageBuffer.splice(0, batch.length);
     for (const sample of batch) {
       this.pendingBytes -= this.queuedMetadata.get(sample)!.bytes;

@@ -11,6 +11,8 @@ export interface StorageObject {
 
 export interface PutOptions {
   contentType: string;
+  /** Limit this S3 PutObject to one SDK attempt. The default uses the SDK retry policy. */
+  singleAttempt?: boolean;
   contentLength?: number;
   metadata?: Record<string, string>;
   cacheControl?: string;

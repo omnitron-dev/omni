@@ -38,6 +38,45 @@ unchanged token. Pass the token through unchanged and track previous tokens when
 pages. The built-in `getStorageInfo()` scan also detects longer cycles and shares a cold scan
 across simultaneous callers. Only a complete scan populates the cache.
 
+## Single-attempt S3 uploads
+
+Use `singleAttempt: true` when the application must reconcile an uncertain write before
+submitting another one. The Node.js S3 adapter limits that `PutObject` call to one AWS SDK
+attempt and disables SDK region redirects. The default PUT policy, concurrent requests,
+reads, copies and multipart operations keep their usual retry settings. The local filesystem
+adapter already writes without network retries.
+
+```ts
+import { S3PutOutcomeUnknownError, type StorageAdapter } from '@omnitron-dev/titan-storage';
+
+async function upload(storage: StorageAdapter, key: string, bytes: Buffer, operationId: string) {
+  try {
+    const receipt = await storage.put(key, bytes, {
+      contentType: 'application/octet-stream',
+      metadata: { operation: operationId },
+      singleAttempt: true,
+    });
+    return { outcome: 'acknowledged', receipt } as const;
+  } catch (error) {
+    if (!(error instanceof S3PutOutcomeUnknownError)) throw error;
+    return { outcome: 'unknown', key: error.key, operationId } as const;
+  }
+}
+```
+
+Record a unique key, operation ID and expected content digest before dispatch. A lost connection,
+HTTP 408 or an ambiguous server failure can leave the object stored. In this mode the adapter
+throws `S3PutOutcomeUnknownError` with code `S3_PUT_OUTCOME_UNKNOWN`, the original `key` and
+the underlying `cause`. Request validation and explicit rejections such as HTTP 403 or
+`XMinioStorageFull` retain the original error.
+
+Keep the operation pending while you reconcile it. Check `head(key)` for the operation metadata
+and size, then verify the content digest with `get(key)` when required. A failed check, a
+missing object while the write could still be in flight, or a mismatched object leaves the
+outcome unresolved. Avoid replaying the write or publishing the reference in that state.
+The SDK attempt limit cannot prevent separate calls from application code, browser redirects
+or retries by proxies and other intermediaries. It provides no exactly-once delivery guarantee.
+
 ## S3 read diagnostics
 
 On an initialized `S3Adapter`, call `getReadMetrics()` to sample the existing

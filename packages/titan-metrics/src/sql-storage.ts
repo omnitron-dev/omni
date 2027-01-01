@@ -389,10 +389,25 @@ class SqlMetricsStorage<DB extends MetricsDatabase> implements IMetricsStorage {
     return series;
   }
 
+  /** A sampling storage may keep a more recent live value between archive ticks. */
+  protected liveObservations?(): Iterable<MetricSample>;
+
   async getLatest(apps?: string[], opts?: IMetricsLatestOptions): Promise<MetricsSnapshot> {
     const now = Date.now();
-    const series = await this.query({ apps, from: Math.max(0, now - (opts?.staleAfterMs ?? 300_000)), to: now, limit: 1 });
+    const from = Math.max(0, now - (opts?.staleAfterMs ?? 300_000));
+    // Capture the live values at the same cutoff as SQL. A newer reading
+    // arriving during the query may replace the last one within this window.
     const appMap = new Map<string, Map<string, MetricSample>>();
+    if (this.liveObservations) {
+      for (const sample of this.liveObservations()) {
+        const name = sample.labels['app'];
+        if (!name || sample.timestamp < from || sample.timestamp > now || (apps && !apps.includes(name))) continue;
+        const app = appMap.get(name) ?? new Map<string, MetricSample>();
+        retainSnapshotSample(app, sample);
+        appMap.set(name, app);
+      }
+    }
+    const series = await this.query({ ...(apps && { apps }), from, to: now, limit: 1 });
     for (const group of series) {
       const point = group.points.at(-1)!;
       const app = appMap.get(group.app) ?? new Map<string, MetricSample>();

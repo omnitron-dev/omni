@@ -98,6 +98,21 @@ Before a local policy has been saved, the running daemon can take its initial
 directories from `OMNITRON_STORAGE_VM_ROOT`, `OMNITRON_STORAGE_BACKING_ROOT`
 and `OMNITRON_STORAGE_SCRATCH_ROOT` in its own environment.
 
+On a managed virtual host with configured storage roots, the controller
+checks both host volumes before opening a metrics write transaction.
+It subtracts unsettled reservations on each volume and leaves an extra
+sixteenth of its reserve for in-flight writes. Missing or stale observations
+defer the write. The bounded queue reports overflow as `droppedSamples`.
+Retention can still run while new metrics writes are deferred.
+
+The controller starts by archiving repeated process and application gauges
+once per minute. It resumes full frequency when the remaining margin on
+each volume reaches three times its reserve, and reduces frequency again
+below twice the reserve. Current values still update between archive ticks.
+`sampledOut` counts these intentional omissions separately. State changes,
+traffic deltas, caller IDs and durable writes bypass sampling. A failed
+automatic flush waits for the scheduled retry.
+
 The trusted local scheduler can use `runStorageBatch` from
 `@omnitron-dev/omnitron/storage-batch` with its authorized `OmnitronInfra`
 client. Keep controller permissions with the scheduler. Use one stable job

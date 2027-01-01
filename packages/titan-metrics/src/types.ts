@@ -203,6 +203,12 @@ export interface MetricsCleanupResult {
 
 /** Pluggable storage backend contract */
 export interface IMetricsStorage {
+  /** Optional archive cadence for untyped local observations. False keeps the
+   * value live only. The storage must include it in getLatest until stale.
+   * When hasRoom is false, refresh live values without advancing the archive
+   * cursor. Returning true then counts a dropped archive sample.
+   * Caller IDs, typed measurements and durable receipts bypass it. */
+  archiveObservation?(sample: MetricSample, hasRoom: boolean): boolean;
   /** Missing capabilities mean unknown, never proof of durability. */
   readonly capabilities?: MetricsStorageCapabilities;
   /** Includes transactions submitted directly to the backend, such as replication receipts. */
@@ -311,6 +317,8 @@ export interface MetricsWriteReceipt {
 
 /** Counts describe this process; database history survives its restart. */
 export interface MetricsStorageStatus extends MetricsStorageCapabilities {
+  /** Local observations kept live but omitted from the archive by policy. */
+  sampledOut?: number;
   pendingSamples: number;
   capacity: number;
   pendingBytes: number;

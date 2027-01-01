@@ -32,6 +32,10 @@ import { LogManager } from '../monitoring/log-manager.js';
 import { StateStore } from './state-store.js';
 import { DaemonStateStore } from './daemon-state-store.service.js';
 import { InfrastructureGate } from '../infrastructure/infrastructure-gate.js';
+import { reservedHostBytes } from '../infrastructure/storage-admission.js';
+import { ControllerMetricsStorage } from '../monitoring/controller-metrics-storage.js';
+import { storageRootReader } from '../config/storage-roots.js';
+import { readSavedDaemonConfig } from '../config/saved.js';
 import {
   ORCHESTRATOR_TOKEN,
   LOG_MANAGER_TOKEN,
@@ -348,9 +352,17 @@ export function createDaemonModule(ecosystemConfig: IEcosystemConfig, dc: IDaemo
         scope: Scope.Singleton,
       }],
       [METRICS_STORAGE_TOKEN, {
-        useFactory: async (database: Kysely<OmnitronDatabase> | SlaveStorageService, logger: ILoggerModule, sync: SyncService) => {
+        useFactory: async (database: Kysely<OmnitronDatabase> | SlaveStorageService, logger: ILoggerModule, sync: SyncService, state: DaemonStateStore) => {
           metricsLogger = logger;
-          if (!isSlave) return new PostgresMetricsStorage(database as Kysely<OmnitronDatabase>);
+          if (!isSlave) {
+            const db = database as Kysely<OmnitronDatabase>;
+            const managed = !process.env['OMNITRON_DATABASE_URL'] && process.env['OMNITRON_NO_INFRA'] !== '1';
+            const saved = managed && readSavedDaemonConfig()?.storageRoots;
+            if (managed && (saved ? saved.mode === 'virtual' : process.env['OMNITRON_STORAGE_VM_ROOT'] || process.env['OMNITRON_STORAGE_BACKING_ROOT'])) {
+              return new ControllerMetricsStorage(db, storageRootReader(), start => reservedHostBytes(state, start));
+            }
+            return new PostgresMetricsStorage(db);
+          }
           const db = await (database as SlaveStorageService).getDb();
           const storage = new SQLiteMetricsStorage(db as unknown as Kysely<MetricsDatabase>, {
             afterWrite: (trx, samples) => sync.bufferBatch(samples.map(sample => ({ category: 'metrics',
@@ -360,7 +372,7 @@ export function createDaemonModule(ecosystemConfig: IEcosystemConfig, dc: IDaemo
           await storage.initialize();
           return storage;
         },
-        inject: [isSlave ? SLAVE_STORAGE_TOKEN : OMNITRON_DB_TOKEN, LOGGER_SERVICE_TOKEN, SYNC_SERVICE_TOKEN],
+        inject: [isSlave ? SLAVE_STORAGE_TOKEN : OMNITRON_DB_TOKEN, LOGGER_SERVICE_TOKEN, SYNC_SERVICE_TOKEN, DAEMON_STATE_STORE_TOKEN],
         scope: Scope.Singleton,
       }],
       // Ecosystem config

@@ -6,7 +6,7 @@ import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DaemonStateStore } from '../../src/daemon/daemon-state-store.service.js';
 import type { StorageBatch, StorageSnapshot, VolumeUse } from '../../src/shared/dto/storage.js';
-import { StorageAdmission, storageBudget } from '../../src/infrastructure/storage-admission.js';
+import { reservedHostBytes, StorageAdmission, storageBudget } from '../../src/infrastructure/storage-admission.js';
 
 import { InfrastructureRpcService } from '../../src/services/infrastructure.rpc-service.js';
 import { runStorageBatch } from '../../src/shared/storage-batch.js';
@@ -60,11 +60,35 @@ function fixture(configure?: (snapshot: StorageSnapshot) => void) {
     },
   };
   const open = () => new StorageAdmission(db, collect, () => params.owner);
-  return { open, service: open(), params, collect, wrote, corrupt: (value: unknown) => { record = value; } };
+  return { db, open, service: open(), params, collect, wrote, corrupt: (value: unknown) => { record = value; } };
 }
 
 afterEach(() => { vi.useRealTimers(); });
 describe('shared storage admission', () => {
+  it('counts one host peak per job for telemetry until settlement, including expired handoffs', async () => {
+    const { db, service, params } = fixture();
+    params.room = 24 * GiB;
+    const reserve = async (job: string) => {
+      const result = await service.reserve({ ...page((await service.observe()).id), job });
+      if (result.state !== 'reserved') throw Error('Reservation missing');
+      return result.reservation;
+    };
+    const first = await reserve('first');
+    expect((await service.submit(first)).state).toBe('admitted');
+    const second = await reserve('second');
+    expect(reservedHostBytes(db, Date.now())).toBe(8 * GiB);
+    vi.advanceTimersByTime(60_000);
+    const startedAt = Date.now();
+    expect(reservedHostBytes(db, startedAt)).toBe(8 * GiB);
+    service.settle(second, 'cancel-unsubmitted');
+    vi.advanceTimersByTime(1);
+    expect(reservedHostBytes(db, Date.now())).toBe(4 * GiB);
+    service.settle(first, 'committed');
+    expect(() => reservedHostBytes(db, startedAt)).toThrow(/settlement/);
+    expect(() => reservedHostBytes(db, Date.now())).toThrow(/settlement/);
+    vi.advanceTimersByTime(1);
+    expect(reservedHostBytes(db, Date.now())).toBe(0);
+  });
   it('preserves outstanding work across independent SQLite handles and a lost response', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'storage-ledger-'));
     const db = () => new DaemonStateStore(createNullLogger(), join(dir, 'node.db'));

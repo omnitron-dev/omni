@@ -72,9 +72,25 @@ function nextObjectToken(page: ListObjectsV2CommandOutput, previous?: string, se
  */
 const S3_DELETE_BATCH = 1_000;
 
+/** A single-attempt PUT may have committed. Reconcile the original key before taking further action. */
+export class S3PutOutcomeUnknownError extends Error {
+  override readonly name = 'S3PutOutcomeUnknownError';
+  readonly code = 'S3_PUT_OUTCOME_UNKNOWN';
+  readonly #key: string;
+
+  constructor(key: string, cause: unknown) {
+    super('S3 PUT outcome unknown. Verify the original object before retrying.', { cause });
+    this.#key = key;
+  }
+
+  // Keep object identifiers out of the error message and enumerable fields.
+  get key(): string { return this.#key; }
+}
+
 @Injectable()
 export class S3Adapter implements StorageAdapter {
   private client!: S3Client;
+  private singleAttemptClient!: S3Client;
   private transport?: ReadHttpHandler;
   private bucket!: string;
   private storageInfoCache: { data: StorageInfo; expiresAt: number } | null = null;
@@ -119,7 +135,7 @@ export class S3Adapter implements StorageAdapter {
       connectionTimeout: s3Config.connectionTimeout || 5000,
       socketTimeout: s3Config.socketTimeout || 30000,
     });
-    this.client = new S3Client({
+    const clientConfig = {
       ...(s3Config.endpoint !== undefined && { endpoint: s3Config.endpoint }),
       region: s3Config.region || 'us-east-1',
       forcePathStyle: s3Config.forcePathStyle ?? true,
@@ -128,7 +144,10 @@ export class S3Adapter implements StorageAdapter {
         secretAccessKey: s3Config.secretAccessKey,
       },
       requestHandler: transport,
-    });
+    };
+    this.client = new S3Client(clientConfig);
+    // Share the socket pool, but never mutate retry settings on a client serving other requests.
+    this.singleAttemptClient = new S3Client({ ...clientConfig, maxAttempts: 1, followRegionRedirects: false });
     this.transport = transport;
 
     this.bucket = s3Config.bucket;
@@ -139,6 +158,7 @@ export class S3Adapter implements StorageAdapter {
   onDestroy(): void {
     this.clearStorageInfo();
     this.client?.destroy();
+    this.singleAttemptClient?.destroy();
   }
 
   getReadMetrics(): S3ReadMetrics {
@@ -178,12 +198,33 @@ export class S3Adapter implements StorageAdapter {
       ChecksumSHA256: options.checksumSHA256,
     });
 
-    const result = await this.client.send(command);
+    const result = options.singleAttempt
+      ? await this.putOnce(key, command)
+      : await this.client.send(command);
 
     return {
       etag: result.ETag?.replace(/"/g, '') || '',
       ...(result.VersionId !== undefined && { versionId: result.VersionId }),
     };
+  }
+
+  private async putOnce(key: string, command: PutObjectCommand) {
+    // The last middleware stage wraps the HTTP handler. Preserve validation and
+    // signing errors raised before a request could have reached the store.
+    let dispatched = false;
+    command.middlewareStack.add(next => async args => {
+      dispatched = true;
+      return next(args);
+    }, { name: 'observePutDispatch', step: 'deserialize', priority: 'low' });
+    try {
+      return await this.singleAttemptClient.send(command);
+    } catch (error) {
+      const failure = error as { name?: string; $metadata?: { httpStatusCode?: number } } | null;
+      const status = failure?.$metadata?.httpStatusCode;
+      if (!dispatched || failure?.name === 'XMinioStorageFull' || status === 507 ||
+          (status !== undefined && status >= 300 && status < 500 && status !== 408)) throw error;
+      throw new S3PutOutcomeUnknownError(key, error);
+    }
   }
 
   async get(key: string, options?: GetOptions): Promise<GetResult> {

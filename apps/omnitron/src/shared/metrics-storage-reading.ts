@@ -25,6 +25,7 @@ export function metricsStorageReading(status: MetricsStorageStatus | null | unde
     severity: issues.length ? 'warning' as const : status.lastWriteAt ? 'success' as const : 'info' as const,
     summary: issues.length ? `Metrics storage needs attention · ${status.type}` : `${status.type} · ${status.lastWriteAt ? 'database writes confirmed' : 'awaiting first write'}`,
     detail: [...issues, `${status.pendingSamples}/${status.capacity} samples awaiting write`, commit,
+      ...(status.sampledOut ? [`${status.sampledOut} periodic readings kept live only by archive policy`] : []),
       ...(retention ? [`Retention removed ${retention.removed} samples in ${retention.batches} batches at ${retention.completedAt}`,
         retention.more ? 'Further cleanup pending' : 'No expired samples remained at that check'] : []),
       'Acknowledgements cover database commit, not backup or replica availability'].join('. '),

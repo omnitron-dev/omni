@@ -51,6 +51,24 @@ function readLedger(current: Ledger | null): Ledger {
   return current;
 }
 
+/** Each virtual reservation repeats its peak on both host devices. Count it
+ * once, including expired tickets whose outcome has not been reconciled. */
+export function reservedHostBytes(db: Pick<Store, 'kvGetSync'>, startedAt: number): number {
+  const ledger = readLedger(db.kvGetSync<Ledger>(key, { strict: true }));
+  if (!(startedAt > ledger.sampledAfter)) throw Error('Host observation predates settlement');
+  let total = 0;
+  for (const { hold } of Object.values(ledger.jobs)) {
+    if (!hold) continue;
+    let peak = 0;
+    for (const [device, bytes] of Object.entries(hold.debts)) {
+      if (device.startsWith('host/')) peak = Math.max(peak, bytes);
+    }
+    total += peak;
+    if (!peak || !Number.isSafeInteger(total)) throw Error('Unconfirmed host reservation');
+  }
+  return total;
+}
+
 function topology(snapshot: StorageSnapshot) {
   const identities = [
     snapshot.owner,

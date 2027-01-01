@@ -48,6 +48,84 @@ describe('one bounded queue and an awaited write boundary', () => {
     expect(errors).toHaveBeenCalledTimes(1);
   });
 
+  it('retries a failed page on the existing flush interval, not on every sample', async () => {
+    vi.useFakeTimers();
+    const storage = new MemoryMetricsStorage();
+    const write = vi.spyOn(storage, 'write').mockRejectedValue(new Error('database unavailable'));
+    const svc = new MetricsService({ appName: 'test', collection: { enabled: false },
+      storage: { type: 'memory', batchSize: 2, flushInterval: 200 } }, storage);
+    try {
+      svc.start();
+      // A threshold flush fails shortly before a scheduled flush. The latter
+      // must still run on time, even though the last failure was only 20 ms ago.
+      await vi.advanceTimersByTimeAsync(180);
+      svc.recordBatch([sample(1), sample(2)]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(svc.getStorageStatus().failedWrites).toBe(1);
+      for (let n = 3; n <= 10; n++) {
+        svc.record(sample(n));
+        await vi.advanceTimersByTimeAsync(1);
+      }
+      expect(write).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(12);
+      expect(write).toHaveBeenCalledTimes(2);
+      const first = write.mock.calls[0]![0];
+      expect(write.mock.calls[1]![0]).toEqual(first);
+      await vi.advanceTimersByTimeAsync(199);
+      svc.recordTyped('gauge', 'cpu', { app: 'api' }, 11);
+      svc.recordBatch([sample(12)]);
+      expect(write).toHaveBeenCalledTimes(2);
+      expect(svc.getStorageStatus()).toMatchObject({ pendingSamples: 12, failedWrites: 2, droppedSamples: 0 });
+      write.mockResolvedValue(undefined);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(write.mock.calls[2]![0]).toEqual(first);
+      const committed = write.mock.calls.slice(2).flatMap(([page]) => page);
+      expect(committed.map(s => s.value)).toEqual(Array.from({ length: 12 }, (_, i) => i + 1));
+      expect(new Set(committed.map(s => s.id)).size).toBe(12);
+      expect(svc.getStorageStatus()).toMatchObject({ writtenSamples: 12, pendingSamples: 0, pendingBytes: 0, lastError: null });
+      svc.recordBatch([sample(13), sample(14)]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(svc.getStorageStatus().writtenSamples).toBe(14);
+    } finally {
+      write.mockResolvedValue(undefined);
+      try { await svc.stop(); } finally { vi.useRealTimers(); }
+    }
+  });
+
+  it('does not delay explicit, durable or stop writes and recovers without a periodic timer', async () => {
+    vi.useFakeTimers();
+    const storage = new MemoryMetricsStorage();
+    const write = vi.spyOn(storage, 'write').mockResolvedValue(undefined).mockRejectedValueOnce(new Error('busy'));
+    const svc = new MetricsService({ appName: 'test', collection: { enabled: false },
+      storage: { type: 'postgres', batchSize: 1, flushInterval: 100 } }, {
+      capabilities: { type: 'postgres', durability: 'persistent' }, write,
+      query: storage.query.bind(storage), getLatest: storage.getLatest.bind(storage),
+      cleanup: storage.cleanup.bind(storage), evictApp: storage.evictApp.bind(storage),
+    });
+    try {
+      svc.record(sample(1));
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(svc.recordDurable([sample(2)])).resolves.toMatchObject({ samples: 1 });
+      await vi.advanceTimersByTimeAsync(99);
+      svc.record(sample(3));
+      expect(write).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      svc.record(sample(4));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(svc.getStorageStatus().writtenSamples).toBe(4);
+      expect(write.mock.calls[2]![0]).toEqual(write.mock.calls[0]![0]);
+      write.mockRejectedValueOnce(new Error('busy'));
+      svc.record(sample(5));
+      await vi.advanceTimersByTimeAsync(0);
+      write.mockRejectedValueOnce(new Error('still busy'));
+      await expect(svc.flush()).rejects.toThrow('still busy');
+      await svc.stop();
+      expect(svc.getStorageStatus()).toMatchObject({ failedWrites: 3, pendingSamples: 0, writtenSamples: 5 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('bounds UTF-8 bytes and exposes rejected samples without an unhandled rejection', async () => {
     const storage = new MemoryMetricsStorage();
     vi.spyOn(storage, 'write').mockRejectedValue(new Error('offline'));

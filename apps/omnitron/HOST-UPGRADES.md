@@ -2389,7 +2389,12 @@ replace must still match before it is launched. An unproven
 execution owner requires inspection before a new installation can start.
 
 The automatic path requires independent supervision and retained containers.
-Preparation checks both installed binaries with `backend select <artifact> --check`.
+Preparation runs `backend select <artifact> --check --check-return <current>`
+when changing versions. One read-only command checks both installed artifacts,
+compares the migration sets in each direction and previews each cold start.
+Both previews must agree on retained containers and the control plane database.
+Selection and configuration must still match after the previews. For an unchanged
+artifact the command uses `--check` alone.
 The target controller must advertise `coldStackAdmissionProtocol: 1`; it
 performs stack restoration in both directions. Each replacement owner may consume the exact
 infrastructure review once per enabled local stack in each direction. A retry

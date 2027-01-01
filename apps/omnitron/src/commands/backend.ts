@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import fs from 'node:fs/promises';
 import { createDaemonClient, isRequestTimeout } from '../daemon/daemon-client.js';
 import type { BackendRpcService } from '../daemon/backend.rpc-service.js';
@@ -185,17 +186,23 @@ export async function coldStartPreview(artifact: BackendArtifact, config: typeof
   } finally { await journal.close(); }
 }
 
-export async function backendSelectCommand(id: string, checkOnly = false, options: { schemaPlan?: string } = {}): Promise<void> {
+export async function backendSelectCommand(id: string, checkOnly = false, options: { schemaPlan?: string; checkReturn?: string } = {}): Promise<void> {
   let installation: RuntimeInstallation | null = null;
   try {
+    const rollback = options.checkReturn;
+    if (rollback !== undefined && (!checkOnly || options.schemaPlan !== undefined || rollback === id ||
+        typeof rollback !== 'string' || !/^[a-f0-9]{64}$/.test(rollback)))
+      throw Error('--check-return needs --check and a distinct selected runtime without a schema plan');
     installation = checkOnly ? await RuntimeInstallation.openReadOnly() : await RuntimeInstallation.open(undefined, { existing: true });
     if (!installation) throw new Error('Cannot open runtime installation');
     const registry = installation;
-    const check = async () => {
-      const config = { ...DEFAULT_DAEMON_CONFIG, ...savedDaemonOverrides(readSavedDaemonConfig()) };
+    const configuration = () => ({ ...DEFAULT_DAEMON_CONFIG, ...savedDaemonOverrides(readSavedDaemonConfig()) });
+    const check = async (candidate: string, returningFrom?: BackendArtifact) => {
+      const config = configuration();
       if (registry.activation()) throw new Error('An activation is unfinished; recover or abort its checkpoint before selecting another release');
       const selected = checkOnly ? registry.settledSelection({ allowEmpty: true }) : registry.selection();
-      const artifact = await registry.artifact(id);
+      if (rollback !== undefined && selected?.current !== rollback) throw Error('The selected runtime differs from the requested return');
+      const artifact = await registry.artifact(candidate);
       await (await import('../execution/operation-journal.js')).assertOperationJournalCompatibility(registry.home, artifact.directory);
       if (!selected?.bootstrap) {
         try { await fs.access(path.join(artifact.directory, 'cli/installed.js')); }
@@ -209,26 +216,48 @@ export async function backendSelectCommand(id: string, checkOnly = false, option
       if (options.schemaPlan && (!selected || config.role !== 'master'))
         throw new Error('Applied schema selection requires an installed master runtime');
       if (selected) {
-        const previous = await registry.artifact(selected.current);
+        // A return is from the verified target to the incumbent. Comparing
+        // the incumbent with itself would repeat an unrelated migration read.
+        const previous = returningFrom ?? await registry.artifact(selected.current);
         if (options.schemaPlan) {
           const { validateSchemaTransitionForSelection } = await import('../daemon/schema-transition.js');
           schema = await validateSchemaTransitionForSelection(options.schemaPlan, previous, artifact, registry);
         } else await assertBackendMigrationsCompatible(previous.directory, artifact.directory, scope);
       }
-      return { selected, scope, config, artifact, schema, serviceScope: managed?.scope };
+      return { selected, scope, config, artifact, schema, managed };
     };
     if (checkOnly) {
       await registry.inspect(async () => {
-        const { selected, scope, artifact, config, schema, serviceScope } = await check();
-        const infrastructure = await coldStartPreview(artifact, config, registry.home, serviceScope);
+        const { selected, scope, artifact, config, schema, managed } = await check(id);
+        const infrastructure = await coldStartPreview(artifact, config, registry.home, managed?.scope);
+        let returnCheck;
+        if (rollback !== undefined) {
+          // Both previews need independent live observations. Keep them in this
+          // read-only inspection so that the source bytes are verified once.
+          const previous = await check(rollback, artifact);
+          if (!selected || !isDeepStrictEqual(previous.selected, selected) || previous.scope !== scope ||
+              !isDeepStrictEqual(previous.managed, managed) || !isDeepStrictEqual(previous.config, config))
+            throw Error('Runtime selection or service configuration changed during the check');
+          const observed = await coldStartPreview(previous.artifact, previous.config, registry.home, previous.managed?.scope);
+          // These are process-local snapshot checks, including changes during
+          // the return preview. No proof may outlive registry.inspect().
+          await registry.artifact(id);
+          await registry.artifact(rollback);
+          if (!isDeepStrictEqual(config, configuration()) || !isDeepStrictEqual(await readManagedRuntime(registry.home), managed))
+            throw Error('Runtime service configuration changed during the return preview');
+          returnCheck = { checked: true, current: selected.current, revision: selected.revision,
+            candidate: rollback, schemaScope: scope, infrastructure: observed };
+        }
         const confirmed = registry.settledSelection({ allowEmpty: true });
-        if (confirmed?.revision !== selected?.revision || confirmed?.current !== selected?.current) throw new Error('Runtime selection changed during the check');
+        if (!isDeepStrictEqual(confirmed, selected)) throw new Error('Runtime selection changed during the check');
         if (!emitJson({ checked: true, current: selected?.current ?? null, candidate: id, schemaScope: scope, coldStackAdmissionProtocol: artifact.coldStackAdmissionProtocol ?? null,
           preservationRenewalProtocol: artifact.preservationRenewalProtocol ?? null,
           ...(artifact.directPairRestartProtocol === 1 && { directPairRestartProtocol: 1 }),
           runtimeRestartProtocol: artifact.runtimeRestartProtocol ?? null, coldConsoleProtocol: artifact.coldConsoleProtocol ?? null,
-          preparedConsoleProtocol: artifact.preparedConsoleProtocol ?? null, infrastructure, ...(schema && { schema }) })) {
+          preparedConsoleProtocol: artifact.preparedConsoleProtocol ?? null, infrastructure,
+          ...(returnCheck && { returnCheck }), ...(schema && { schema }) })) {
           emitInfo(`Runtime selection and ${scope} migrations verified for ${id}.`);
+          if (returnCheck) emitInfo(`Return preview for ${returnCheck.candidate} at revision ${returnCheck.revision}: ${returnCheck.infrastructure.coverage}.`);
           if ('containers' in infrastructure) {
             emitInfo(`Cold stack preview from ${infrastructure.coverage} at ${infrastructure.capturedAt}. Startup rechecks current declarations and native containers.`);
             if ('ownerActions' in infrastructure && infrastructure.ownerActions) {
@@ -247,7 +276,7 @@ export async function backendSelectCommand(id: string, checkOnly = false, option
       return;
     }
     const result = await registry.exclusive(async () => {
-      const { selected, config, schema } = await check();
+      const { selected, config, schema } = await check(id);
       if (new PidManager(expandPath(config.pidFile)).isRunning() ||
           new PidManager(path.join(executionDirectory(config), 'owner.pid')).isRunning()) {
         throw new Error('A backend or execution owner is running; use backend upgrade to retain application ownership');

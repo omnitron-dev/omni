@@ -72,11 +72,34 @@ const previewIssues = new Set(['inspection-unavailable', 'ownership-unverified',
 
 /** Both the foreground stack stop and native restart use the candidate's own cold-start prediction. */
 export async function reviewRuntimeInfrastructure(artifact: string, call: RuntimeUpdateCall,
-  { requireLive = false, separateConsole = false, started }: {
+  { requireLive = false, separateConsole = false, started, rollback }: {
     requireLive?: boolean; separateConsole?: boolean; started?: RuntimeUpdateInfrastructure;
+    rollback?: Pick<RuntimeUpdateIdentity, 'backend' | 'revision'>;
   } = {}): Promise<{ current: string | null; infrastructure: RuntimeUpdateInfrastructure;
     preparedConsoleProtocol?: 1; preservationRenewalProtocol?: 1; directPairRestartProtocol?: 1 }> {
-  const response = await call<ColdStartObservation>(['backend', 'select', artifact, '--check']);
+  const response = await call<ColdStartObservation & { returnCheck?: ColdStartObservation & { revision: number } }>(
+    ['backend', 'select', artifact, '--check', ...(rollback ? ['--check-return', rollback.backend] : [])]);
+  const target = validateColdPreview(artifact, response, { requireLive, separateConsole, paired: !!rollback, ...(started && { started }) });
+  if (rollback) {
+    const previous = response.returnCheck;
+    if (artifact === rollback.backend || response.current !== rollback.backend || !previous ||
+        !['node', 'enrolled-node', 'all'].includes(response.schemaScope) || !Number.isSafeInteger(rollback.revision) || rollback.revision < 1 ||
+        previous.current !== rollback.backend || previous.revision !== rollback.revision ||
+        previous.schemaScope !== response.schemaScope)
+      throw Error('Missing or stale return preview for the selected runtime');
+    const source = validateColdPreview(rollback.backend, previous, { requireLive, paired: true }).infrastructure;
+    if (response.infrastructure.coverage !== previous.infrastructure.coverage ||
+        source.digest !== target.infrastructure.digest || source.database !== target.infrastructure.database ||
+        !isDeepStrictEqual(source.containers, target.infrastructure.containers))
+      throw Error('Return preview does not match the reviewed infrastructure');
+  }
+  return target;
+}
+
+function validateColdPreview(artifact: string, response: ColdStartObservation,
+  { requireLive, separateConsole, paired, started }: {
+    requireLive: boolean; separateConsole?: boolean; paired: boolean; started?: RuntimeUpdateInfrastructure;
+  }) {
   const infra = response.infrastructure;
   if (separateConsole && response.coldConsoleProtocol !== 1)
     throw Error('The cold controller cannot restore the independently selected Console');
@@ -84,10 +107,17 @@ export async function reviewRuntimeInfrastructure(artifact: string, call: Runtim
   const inspect = `Inspect omnitron backend select ${artifact} --check`;
   if (response.checked !== true || response.candidate !== artifact ||
       !(coverage === 'reviewed-declarations' || (!requireLive && coverage === 'certified-declarations')) ||
-      !Array.isArray(infra?.containers) || !infra.intentDigest || !hash.test(infra.intentDigest))
+      !Array.isArray(infra?.containers) || !infra.intentDigest ||
+      (paired && typeof infra.intentDigest !== 'string') || !hash.test(infra.intentDigest))
     throw Error(`Cannot verify retained infrastructure for the cold start (${infra?.reason ?? coverage ?? 'missing preview'}). ${inspect}`);
   const database = infra.controlPlaneDatabase;
   const resources = database ? [...infra.containers, { ...database, name: 'Control-plane PostgreSQL' }] : infra.containers;
+  // Compare only well-formed observations. A falsy database must not become
+  // an absent one, and RegExp.test would coerce a singleton array to a hash.
+  if (paired && ((database !== undefined && (!database || typeof database !== 'object' || Array.isArray(database))) ||
+      infra.containers.some(item => !item || typeof item.name !== 'string' || !item.name.trim()) ||
+      resources.some(item => item.id !== undefined && typeof item.id !== 'string')))
+    throw Error(`Malformed retained infrastructure preview. ${inspect}`);
   const changes = resources.filter(item => item.action !== 'retain' || !item.id || !hash.test(item.id))
     .map(item => {
       if (item.action === 'retain') return `${item.name}: retain (unverified container ID)`;
@@ -116,9 +146,9 @@ export async function reviewRuntimeInfrastructure(artifact: string, call: Runtim
   }
   return {
     current: response.current,
-    ...(response.preparedConsoleProtocol === 1 && { preparedConsoleProtocol: 1 }),
-    ...(response.preservationRenewalProtocol === 1 && { preservationRenewalProtocol: 1 }),
-    ...(response.directPairRestartProtocol === 1 && { directPairRestartProtocol: 1 }),
+    ...(response.preparedConsoleProtocol === 1 && { preparedConsoleProtocol: 1 as const }),
+    ...(response.preservationRenewalProtocol === 1 && { preservationRenewalProtocol: 1 as const }),
+    ...(response.directPairRestartProtocol === 1 && { directPairRestartProtocol: 1 as const }),
     infrastructure,
   };
 }
@@ -131,13 +161,17 @@ async function runtimeBuildCommit(runtimeRoot: string, console = false): Promise
 
 export async function verifyRuntimeUpdateTarget(runtime: string, expectedHash?: string): Promise<VerifiedRuntimeReference> {
   const directory = await fs.realpath(runtime);
-  const inspection = await inspectRuntimeArtifact(directory, expectedHash), { manifest } = inspection;
-  const sourceCommit = await runtimeBuildCommit(directory);
-  if (await runtimeBuildCommit(directory, true) !== sourceCommit) throw Error('Runtime and Console have different source revisions');
   const node = path.join(directory, 'node');
   const cli = path.join(directory, cliDist, 'cli/omnitron.js');
-  if (await fs.realpath(node) !== node || await fs.realpath(cli) !== cli) throw Error('Native runtime entry points must be regular files at their sealed locations');
-  await inspection.assertUnchanged();
+  let sourceCommit: string | undefined;
+  const inspection = await inspectRuntimeArtifact(directory, expectedHash, undefined, async root => {
+    if (root !== directory) throw Error('Runtime directory changed during verification');
+    sourceCommit = await runtimeBuildCommit(directory);
+    if (await runtimeBuildCommit(directory, true) !== sourceCommit) throw Error('Runtime and Console have different source revisions');
+    if (await fs.realpath(node) !== node || await fs.realpath(cli) !== cli) throw Error('Native runtime entry points must be regular files at their sealed locations');
+  });
+  if (!sourceCommit) throw Error('Unconfirmed runtime revision');
+  const { manifest } = inspection;
   const reference = Object.freeze({ artifact: manifest.sha256, commit: sourceCommit, directory, node, cli,
     nodeVersion: manifest.nodeVersion, platform: manifest.platform, arch: manifest.arch });
   runtimeInspections.set(reference, inspection);
@@ -619,11 +653,11 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
   };
   const [{ readManagedRuntime, verifyManagedIsolation }, { assertCleanManagedShutdown }, { assertResidentServicesStopped },
     { getContainerState, listManagedContainers }, { assertConsoleOwnership, consoleContainerName, assertConsoleBuild, inspectInstalledConsole }, { readSavedDaemonConfig },
-    { createDaemonClient }, { assertBackendMigrationsCompatible }] = await Promise.all([
+    { createDaemonClient }] = await Promise.all([
     import('./managed-runtime.js'), import('./owner-reconciliation.js'), import('../commands/service-resident.js'),
     import('../infrastructure/container-runtime.js'), import('../webapp/console-container.js'),
     import('../config/saved.js'),
-    import('./daemon-client.js'), import('./backend-candidate.js'),
+    import('./daemon-client.js'),
   ]);
   // Human-only lifecycle commands must not inherit the enclosing JSON RPC envelope.
   const raw = (id: string, args: string[]) => run(home, path.join(installed(id), 'node'), [path.join(installed(id), cliDist, 'cli/omnitron.js'), ...args], {
@@ -1031,11 +1065,8 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       } else candidate = await call<{ id: string; directory: string; build: BuildStamp }>(['backend', 'install', runtime]);
       if (candidate.id !== manifest.sha256 || candidate.directory !== installed(candidate.id) || !cleanBuild(candidate.build) || candidate.build.commit !== await runtimeBuildCommit(runtime, true)) throw Error('Installed candidate or Console differs from the sealed checkout');
       const { infrastructure, preparedConsoleProtocol, preservationRenewalProtocol } = await reviewRuntimeInfrastructure(candidate.id, call,
-        { separateConsole: web.artifact !== null && web.artifact !== candidate.id });
-      if (before.backend !== candidate.id) {
-        await assertBackendMigrationsCompatible(path.join(installed(candidate.id), cliDist), path.join(installed(before.backend), cliDist), infrastructure.schemaScope);
-        await coldPreview(before.backend);
-      }
+        { separateConsole: web.artifact !== null && web.artifact !== candidate.id,
+          ...(before.backend !== candidate.id && { rollback: before }) });
       if (infrastructure.runtimeRestartProtocol !== 1 || infrastructure.coldStackAdmissionProtocol !== 1)
         throw Error('The target controller cannot restore retained next-start definitions');
       const protocol = 1;

@@ -211,8 +211,11 @@ export async function sealRuntimeArtifact(root: string, packages: number): Promi
   } finally { await handle.close(); }
 }
 
-/** A process-local proof can be reused only while the complete filesystem snapshot stays unchanged. */
-export async function inspectRuntimeArtifact(root: string, expectedHash?: string, unchangedSince?: number): Promise<{
+/** A process-local proof can be reused only while the complete filesystem snapshot stays unchanged.
+ * Extra reads run after matching the digest and before the final snapshot.
+ * Keep them side-effect free and consume their results only once inspection succeeds. */
+export async function inspectRuntimeArtifact(root: string, expectedHash?: string, unchangedSince?: number,
+  readDetails?: (directory: string) => Promise<void>): Promise<{
   manifest: RuntimeArtifact; copyBytes: (blockSize: bigint) => bigint; assertUnchanged: () => Promise<void>;
 }> {
   root = await fs.realpath(root);
@@ -224,9 +227,17 @@ export async function inspectRuntimeArtifact(root: string, expectedHash?: string
   const manifestAfter = inspected.entries.get('RUNTIME.json');
   if (!manifestAfter || !same(manifestBefore, manifestAfter)) throw new Error('Runtime manifest changed during verification');
   if (inspected.sha256 !== manifest.sha256) throw new Error('Runtime files or dependencies changed after sealing; activation is refused');
-  // Detect changes to an earlier entry while later files were being hashed.
-  await inspectTree(root, unchangedSince, inspected.entries);
   let valid = true;
+  const assertUnchanged = async () => {
+    if (!valid) throw new Error('Runtime verification was invalidated by a filesystem change');
+    try {
+      if (await fs.realpath(root) !== root) throw new Error('Runtime directory changed after verification');
+      await inspectTree(root, unchangedSince, inspected.entries);
+    } catch (error) { valid = false; throw error; }
+  };
+  // One final check covers changes during hashing and any subsequent reads.
+  if (readDetails) await readDetails(root);
+  await assertUnchanged();
   // Count the actual entries already inspected, including directories, links
   // and the manifest. A clone may fall back to a full copy on another volume.
   const copyBytes = (blockSize: bigint) => {
@@ -236,13 +247,7 @@ export async function inspectRuntimeArtifact(root: string, expectedHash?: string
       blocks += size > 0n ? (size + blockSize - 1n) / blockSize : 1n;
     return blocks * blockSize;
   };
-  return { manifest: Object.freeze(manifest), copyBytes, async assertUnchanged() {
-    if (!valid) throw new Error('Runtime verification was invalidated by a filesystem change');
-    try {
-      if (await fs.realpath(root) !== root) throw new Error('Runtime directory changed after verification');
-      await inspectTree(root, unchangedSince, inspected.entries);
-    } catch (error) { valid = false; throw error; }
-  } };
+  return { manifest: Object.freeze(manifest), copyBytes, assertUnchanged };
 }
 
 export async function verifyRuntimeArtifact(root: string, expectedHash?: string, unchangedSince?: number): Promise<RuntimeArtifact> {

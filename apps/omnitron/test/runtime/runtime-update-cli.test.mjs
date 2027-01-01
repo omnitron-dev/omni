@@ -166,6 +166,51 @@ test('native lifecycle children use human output even when the parent is in JSON
   assert.equal(called, true);
 });
 
+test('preparation verifies both cold previews with one invocation pinned to the selected revision', async () => {
+  const backend = 'a'.repeat(64), target = 'b'.repeat(64), rollback = { backend, revision: 7 };
+  const resource = { name: 'sample-db', id: 'c'.repeat(64), action: 'retain' };
+  const preview = candidate => ({
+    checked: true, candidate, current: backend, schemaScope: 'all',
+    infrastructure: { coverage: 'reviewed-declarations', intentDigest: 'd'.repeat(64), containers: [{ ...resource }] },
+  });
+  const response = () => ({ ...preview(target), returnCheck: { ...preview(backend), revision: 7 } });
+  const calls = [];
+  const inspected = await reviewRuntimeInfrastructure(target, async args => {
+    calls.push(args);
+    return response();
+  }, { rollback });
+  assert.deepEqual(calls, [['backend', 'select', target, '--check', '--check-return', backend]]);
+  assert.equal(inspected.current, backend);
+  assert.equal(inspected.infrastructure.containers[0].id, resource.id);
+  for (const change of [
+    sample => { delete sample.returnCheck; },
+    sample => { sample.returnCheck.revision++; },
+    sample => { sample.current = target; },
+    sample => { sample.returnCheck.current = target; },
+    sample => { sample.returnCheck.candidate = target; },
+    sample => { sample.returnCheck.schemaScope = 'node'; },
+    sample => { delete sample.schemaScope; delete sample.returnCheck.schemaScope; },
+    sample => { sample.returnCheck.checked = false; },
+    sample => { sample.returnCheck.infrastructure.coverage = 'historical-declarations'; },
+    sample => { sample.returnCheck.infrastructure.coverage = 'certified-declarations'; },
+    sample => { sample.returnCheck.infrastructure.intentDigest = 'f'.repeat(64); },
+    sample => { sample.returnCheck.infrastructure.containers.length = 0; },
+    sample => { sample.returnCheck.infrastructure.containers[0].id = 'f'.repeat(64); },
+    sample => { sample.infrastructure.controlPlaneDatabase = { id: 'e'.repeat(64), action: 'retain' }; },
+    sample => { sample.returnCheck.infrastructure.containers[0].action = 'replace'; },
+    sample => { sample.infrastructure.containers[0].action = 'start'; },
+  ]) {
+    const snapshot = response();
+    change(snapshot);
+    let attempts = 0;
+    await assert.rejects(reviewRuntimeInfrastructure(target, async () => {
+      attempts++;
+      return snapshot;
+    }, { rollback }), /preview|retained infrastructure/i);
+    assert.equal(attempts, 1);
+  }
+});
+
 test('native shutdown admission names each resource the cold candidate would change', async t => {
   const { home } = await instance(t), runtime = await candidate(home);
   const actions = await runtimeUpdateActions({ runtime: await verifyRuntimeUpdateTarget(runtime.directory), instance: home,

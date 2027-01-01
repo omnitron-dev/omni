@@ -57,6 +57,93 @@ async function fixture() {
   return { root, home, store, make };
 }
 
+it.each(['stable', 'selection changed', 'files changed', 'wrong return', 'configuration changed'] as const)(
+  'checks a deployment and return in one read-only inspection (%s)', async scenario => {
+    const { home, store, make } = await fixture();
+    const current = await make('first'), next = await make('second');
+    await store.exclusive(async () => {
+      await store.install(current.source);
+      await store.install(next.source);
+      await store.select(current.hash, 0);
+    });
+    const original = store.selection()!;
+    const reader = (await RuntimeInstallation.openReadOnly(home))!;
+    const { backendSelectCommand } = await import('../../src/commands/backend.js');
+    const output = await import('../../src/commands/output.js');
+    const saved = await import('../../src/config/saved.js');
+    const readConfig = vi.spyOn(saved, 'readSavedDaemonConfig').mockReturnValue(null);
+    if (scenario === 'configuration changed')
+      readConfig.mockReturnValueOnce(null).mockReturnValueOnce(null).mockReturnValueOnce({
+        initialized: true, initializedAt: new Date().toISOString(), role: 'master', port: 48123,
+      });
+    vi.spyOn(RuntimeInstallation, 'openReadOnly').mockResolvedValueOnce(reader);
+    const preflight = vi.spyOn(candidates, 'checkBackendCandidate');
+    const verify = candidates.assertBackendMigrationsCompatible;
+    const migration = vi.spyOn(candidates, 'assertBackendMigrationsCompatible');
+    const emit = vi.spyOn(output, 'emitJson').mockReturnValue(true);
+    const error = vi.spyOn(output, 'emitError').mockReturnValue(true);
+    const select = reader.settledSelection.bind(reader);
+    let reads = 0;
+    vi.spyOn(reader, 'settledSelection').mockImplementation(() => {
+      const now = select();
+      return ++reads > 1 && scenario === 'selection changed' ? { ...now, revision: now.revision + 1 } : now;
+    });
+    if (scenario === 'files changed') {
+      migration.mockImplementation(async (from, to, scope) => {
+        const result = await verify(from, to, scope);
+        if (from === path.join(store.releasePath(next.hash), 'packages/0/dist'))
+          await fs.writeFile(path.join(from, 'dependency.js'), 'changed during return');
+        return result;
+      });
+    }
+    const exit = process.exitCode;
+    try {
+      await backendSelectCommand(next.hash, true, { checkReturn: scenario === 'wrong return' ? 'f'.repeat(64) : current.hash });
+      expect(store.selection()).toEqual(original);
+      if (scenario !== 'stable') {
+        expect(emit).not.toHaveBeenCalled();
+        expect(error).toHaveBeenCalledOnce();
+        expect(String(error.mock.calls[0]![0])).toMatch(scenario === 'files changed' ? /changed|invalidated/ : /selection|selected|configuration/);
+        return;
+      }
+      expect(error).not.toHaveBeenCalled();
+      expect(emit).toHaveBeenCalledWith(expect.objectContaining({
+        checked: true, candidate: next.hash, current: current.hash,
+        returnCheck: expect.objectContaining({ checked: true, candidate: current.hash, revision: original.revision }),
+      }));
+      const dist = (id: string) => path.join(store.releasePath(id), 'packages/0/dist');
+      expect(preflight.mock.calls.map(([directory]) => directory)).toEqual([dist(next.hash), dist(current.hash)]);
+      expect(migration.mock.calls.map(([from, to]) => [from, to])).toEqual([
+        [dist(current.hash), dist(next.hash)], [dist(next.hash), dist(current.hash)],
+      ]);
+    } finally { process.exitCode = exit; }
+  });
+
+it('rejects malformed values even when both cold previews would compare equal', async () => {
+  const { reviewRuntimeInfrastructure } = await import('../../src/daemon/runtime-update-host.js');
+  const backend = 'a'.repeat(64), target = 'b'.repeat(64), revision = 3;
+  const id = 'c'.repeat(64), intentDigest = 'd'.repeat(64);
+  const preview = (candidate: string, fields: object) => ({
+    candidate, checked: true, current: backend, schemaScope: 'all',
+    infrastructure: { coverage: 'reviewed-declarations', intentDigest, containers: [], ...fields },
+  });
+  const check = (next: object, previous = next) => reviewRuntimeInfrastructure(target,
+    vi.fn().mockResolvedValue({ ...preview(target, next), returnCheck: { ...preview(backend, previous), revision } }),
+    { rollback: { backend, revision } });
+
+  await expect(check({})).resolves.toMatchObject({ infrastructure: { database: null, containers: [] } });
+  await expect(check({ controlPlaneDatabase: { action: 'retain', id } })).resolves.toMatchObject({ infrastructure: { database: id } });
+  for (const controlPlaneDatabase of [false, null, 0, '']) {
+    await expect(check({}, { controlPlaneDatabase })).rejects.toThrow(/malformed.*preview/i);
+    await expect(check({ controlPlaneDatabase }, {})).rejects.toThrow(/malformed.*preview/i);
+  }
+  for (const resource of [
+    { id }, { id, name: 1 }, { id, name: '  ' }, { id: [id], name: 'sample' },
+  ]) await expect(check({ containers: [{ action: 'retain', ...resource }] })).rejects.toThrow(/malformed.*preview/i);
+  await expect(check({ controlPlaneDatabase: { action: 'retain', id: [id] } })).rejects.toThrow(/malformed.*preview/i);
+  await expect(check({ intentDigest: [intentDigest] })).rejects.toThrow(/cannot verify/i);
+});
+
 it('installs an independent verified copy without changing the running selection or source', async () => {
   const { store, make } = await fixture(); const first = await make('first');
   const artifact = await store.exclusive(() => store.install(first.source));

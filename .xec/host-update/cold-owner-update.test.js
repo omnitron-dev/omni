@@ -144,3 +144,96 @@ test('partial stops, inconsistent refusals, owner reuse and mismatched returns f
   await assert.rejects(f.run(), /Restored owner verification failed/);
   assert.deepEqual(f.calls, [...forward, ...rollback]);
 });
+
+function userCase() {
+  const abort = new AbortController();
+  const userPairReview = 'd'.repeat(64);
+  const user = { ...plan, userPairReview };
+  const token = reviewColdOwnerUpdate(user);
+  const calls = [];
+  let state = { ...before };
+  let commandId;
+  const from = { owner: a, guardian: a, backend: b, record: '5'.repeat(64) };
+  const to = { owner: b, guardian: b, backend: b, record: '6'.repeat(64) };
+  const apply = async command => {
+    assert.equal(command.review, token);
+    assert.deepEqual(command.expected, state);
+    calls.push(command.direction + ':' + command.action);
+    if (command.action === 'start') state = { ...state, applications: command.id };
+    else if (command.action === 'stop') state = { ...state, applications: null };
+    else {
+      commandId = command.id;
+      const pid = state.ownerPid + 10;
+      state = { ...state, owner: command.target, guardian: command.target, ownerId: command.id,
+        ownerPid: pid, guardianPid: pid + 1, backendPid: pid + 2 };
+    }
+    return { id: command.id, outcome: 'applied', state };
+  };
+  const adapter = {
+    async read() { return { state }; },
+    async userPair(action) {
+      calls.push('pair:' + action);
+      return { scope: 'user', commandId, review: userPairReview, revision: before.revision, selectionRevision: before.revision,
+        from, to, active: action === 'verify' ? to : from };
+    },
+    stop: apply, replace: apply, start: apply, restore: apply,
+    async verify(c) { return c.direction === 'rollback'; },
+  };
+  return { user, token, abort, adapter, calls, run: () => runColdOwnerUpdate(user, token, adapter, abort.signal) };
+}
+
+test('user manager evidence must match the sealed pair before either stop and every restart', async () => {
+  const f = userCase();
+  const result = await f.run();
+  assert.equal(result.status, 'rolled-back');
+  assert.equal(result.restored.backend, b);
+  assert.equal(result.restored.revision, before.revision);
+  assert.deepEqual(f.calls, ['pair:review', 'forward:stop', 'forward:replace', 'pair:verify', 'forward:start',
+    'pair:verify', 'rollback:stop', 'rollback:restore', 'pair:verify-restore', 'rollback:start']);
+});
+
+test('no downgrade to an unbound owner adapter and no stop on another manager, pair, revision, or cancellation', async () => {
+  const missing = userCase();
+  await assert.rejects(runColdOwnerUpdate(plan, review, missing.adapter));
+  delete missing.adapter.userPair;
+  await assert.rejects(missing.run());
+  assert.deepEqual(missing.calls, []);
+  for (const change of [{ scope: 'system' }, { review: 'e'.repeat(64) }, { selectionRevision: 10 }, { active: {} }]) {
+    const f = userCase(), read = f.adapter.userPair;
+    f.adapter.userPair = async a => ({ ...await read(a), ...change });
+    await assert.rejects(f.run(), /differs/);
+    assert.deepEqual(f.calls, ['pair:review']);
+  }
+  const f = userCase(), read = f.adapter.read;
+  f.adapter.read = async () => { f.abort.abort(); return read(); };
+  await assert.rejects(f.run(), { name: 'AbortError' });
+  assert.deepEqual(f.calls, ['pair:review']);
+  const cancelled = userCase();
+  cancelled.abort.abort();
+  await assert.rejects(cancelled.run(), { name: 'AbortError' });
+  assert.deepEqual(cancelled.calls, []);
+});
+
+test('a partial publication cannot start applications or stop another pair', async () => {
+  for (const failAt of [2, 3, 4]) {
+    const f = userCase(), read = f.adapter.userPair;
+    let count = 0;
+    f.adapter.userPair = async a => {
+      const response = await read(a);
+      return ++count === failAt ? { ...response, ...(failAt === 2 ? { commandId: '0'.repeat(64) } :
+        { active: { ...response.active, guardian: '7'.repeat(64) } }) } : response;
+    };
+    await assert.rejects(f.run(), /differs/);
+    assert.equal(f.calls.at(-1), failAt === 4 ? 'pair:verify-restore' : 'pair:verify');
+    assert.ok(!f.calls.includes('rollback:start'));
+    if (failAt === 2) assert.ok(!f.calls.includes('forward:start'));
+    if (failAt === 3) assert.ok(!f.calls.includes('rollback:stop'));
+  }
+});
+
+test('cancellation after dispatch does not abandon an admitted rollback', async () => {
+  const f = userCase(), stop = f.adapter.stop;
+  f.adapter.stop = async command => { f.abort.abort(); return stop(command); };
+  assert.equal((await f.run()).status, 'rolled-back');
+  assert.equal(f.calls.at(-1), 'rollback:start');
+});

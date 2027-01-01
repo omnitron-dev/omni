@@ -20,6 +20,7 @@ import { observeRuntimeUntil, RuntimeObservationPending } from '../daemon/runtim
 import { assertOperationJournalCompatibility } from '../execution/operation-journal.js';
 import { EXECUTION_INVENTORY } from '../orchestrator/execution-contract.js';
 import { expandPath } from '../shared/paths.js';
+import { userPairUnits, type UserPairFence } from './user-pair-units.js';
 import { readOwnedServiceBytes } from './service-record.js';
 import { assertResidentServicesStopped } from './service-resident.js';
 import { LAUNCHD_LABEL, SYSTEMD_UNIT, OWNER_LAUNCHD_LABEL, OWNER_SYSTEMD_UNIT } from './service-units.js';
@@ -52,6 +53,8 @@ export interface ResidentPairReview {
   selectionRevision: number;
 }
 
+export type ResidentUserPairReview = ResidentPairReview & { scope: 'user'; commandId?: string };
+
 interface Receipt {
   protocol: 1;
   review: string;
@@ -59,6 +62,7 @@ interface Receipt {
   initial: RuntimeSelection;
   selection: RuntimeSelection;
   record: string;
+  units?: { count: number; apply: string; restore?: string };
 }
 
 const sha = (input: Buffer | string) => createHash('sha256').update(input).digest('hex');
@@ -168,6 +172,21 @@ export async function confirmUnclaimedOwner(ownerPid: number, expectedCommit: st
 /** Instance-side half of the dedicated system pair. The root operator owns both units and all starts/stops. */
 export async function residentPairCommand(action: string, request: ResidentPairRequest, review?: string,
   startOwner?: () => Promise<number>): Promise<ResidentPairReview> {
+  return publishPair(action, request, review, startOwner);
+}
+
+/** Only the qualified user-manager receiver can supply this local authority.
+ * No initial selection, backend mutation, manager change or start is permitted. */
+export async function residentUserPairCommand(fence: UserPairFence, action: string,
+  request: ResidentPairRequest, review?: string): Promise<ResidentUserPairReview> {
+  if (!fence || request.backend !== request.target || request.previousBackend !== undefined)
+    throw Error('User pair replacement requires the reviewed completed backend handoff');
+  fence.signal.throwIfAborted();
+  return { ...await publishPair(action, request, review, undefined, fence), scope: 'user' };
+}
+
+async function publishPair(action: string, request: ResidentPairRequest, review?: string,
+  startOwner?: () => Promise<number>, user?: UserPairFence): Promise<ResidentPairReview & { commandId?: string }> {
   const { owner, guardian, backend, target, revision } = request;
   if (process.platform !== 'linux' || !process.getuid?.() || process.geteuid?.() !== process.getuid() ||
       !process.getgid?.() || process.getegid?.() !== process.getgid()) throw Error('A dedicated Linux instance account is required');
@@ -181,7 +200,7 @@ export async function residentPairCommand(action: string, request: ResidentPairR
 
   // A stop can precede any instance-side dispatch. A standalone check stays read-only.
   // A requested restart still needs the lease, even with the original record intact.
-  if (!startOwner && action === 'restore' && receiptAt(path.join(OMNITRON_HOME, 'runtime/resident-pair.json'))?.review !== review)
+  if (!user && !startOwner && action === 'restore' && receiptAt(path.join(OMNITRON_HOME, 'runtime/resident-pair.json'))?.review !== review)
     return residentPairCommand('verify-restore', request, review);
   const instance = writing ? await RuntimeInstallation.open(undefined, { existing: true }) : await RuntimeInstallation.openReadOnly();
   if (!instance) throw Error('A registered runtime installation is required');
@@ -198,12 +217,16 @@ export async function residentPairCommand(action: string, request: ResidentPairR
     const retained = (id: string) => path.join(directory, 'resident-pair-' + id + '.original');
     const activeFile = managedRuntimeFile(home);
     const original = receiptAt(file);
+    let expectedReceipt = original;
     const saved = original && original.review === review ? original : undefined;
     const observed = selection();
     if (original && !saved && !['applied', 'restored'].includes(original.phase))
       throw Error('An unfinished resident pair operation requires its original review');
-    if (!saved && (action === 'verify' || action === 'restore' && !startOwner)) throw Error('No matching resident pair receipt');
+    if (!saved && (user && action === 'verify-restore' || action === 'verify' || action === 'restore' && !startOwner)) throw Error('No matching resident pair receipt');
     const initial = saved?.initial ?? observed;
+    if (user && (initial.previous !== owner || initial.bootstrap !== target ||
+        !isDeepStrictEqual(initial, observed) || saved && !isDeepStrictEqual(saved.selection, initial)))
+      throw Error('The reviewed user handoff predecessor or selection changed');
     if (initial.revision !== revision || initial.current !== backend || !digest(initial.bootstrap))
       throw Error('The resident pair backend selection or revision changed');
     if (request.previousBackend !== undefined && (backend !== target || !digest(request.previousBackend) ||
@@ -215,7 +238,7 @@ export async function residentPairCommand(action: string, request: ResidentPairR
     const source = parse(bytes);
     assertManagedRuntime(source, home);
     if (home !== OMNITRON_HOME || !config.executionHost?.enabled || source.directory !== executionDirectory(config) ||
-        source.scope !== 'system' || source.instanceHome !== home ||
+        source.scope !== (user ? 'user' : 'system') || source.instanceHome !== home ||
         source.owner.unit !== OWNER_SYSTEMD_UNIT || source.owner.label !== OWNER_LAUNCHD_LABEL || source.owner.artifact !== owner ||
         source.backend.unit !== SYSTEMD_UNIT || source.backend.label !== LAUNCHD_LABEL || source.backend.artifact !== guardian ||
         source.cwd !== path.join(instance.releasePath(guardian), 'packages/0'))
@@ -231,11 +254,29 @@ export async function residentPairCommand(action: string, request: ResidentPairR
     const to = { owner: target, guardian: target, backend: target, record: sha(proposed) };
     const scope = backendSchemaScope(config);
     const pidFile = expandPath(config.pidFile);
+    const units = user && userPairUnits(user, home, request.hostReview, owner, target, action, review);
     // A retained transition can restore all these bytes without moving the
     // selector. A fresh host review must still own a distinct publication.
     const token = sha(JSON.stringify(['resident-pair-v2', request.hostReview, request.previousBackend ?? null,
-      home, process.getuid!(), process.getgid!(), anchor, pidFile, scope, initial, from, to]));
+      home, process.getuid!(), process.getgid!(), anchor, pidFile, scope, initial, from, to, ...(units ? [units.binding] : [])]));
     if (review !== undefined && review !== token) throw Error('The resident pair review no longer matches this installation');
+    if (units) {
+      const count = units.progress, history = saved?.units;
+      if (saved) {
+        if (!history || !digest(history.apply) || !Number.isInteger(history.count) || history.count < 0 || history.count > 2 ||
+            (['restoring', 'returning', 'restored'].includes(saved.phase) ? !digest(history.restore) : history.restore !== undefined) ||
+            (action === 'apply' && history.apply !== units.commandId) ||
+            (action === 'restore' && (history.apply === units.commandId || history.restore && history.restore !== units.commandId)))
+          throw Error('Unconfirmed user pair operation receipt');
+        // A crash can leave only one unacknowledged atomic unit replacement.
+        const ahead = saved.phase === 'publishing' ? 1 : saved.phase === 'returning' ? -1 : 0;
+        if (count !== history.count && count !== history.count + ahead ||
+            count > 0 && sha(read(activeFile)) !== to.record ||
+            saved.phase === 'applied' && count !== 2 ||
+            (saved.phase === 'applying' || saved.phase === 'restored') && count !== 0)
+          throw Error('Unexpected user pair recovery boundary');
+      } else if (count !== 0) throw Error('An original user pair is required');
+    }
     const archived = (id: string) => path.join(directory, 'resident-pair-' + id + '.receipt');
     // A crash between retaining the original and writing 'applying' can
     // still restore the untouched source under its existing native fence.
@@ -256,18 +297,25 @@ export async function residentPairCommand(action: string, request: ResidentPairR
 
     const currentRecord = () => sha(read(activeFile));
     const guard = (expected: RuntimeSelection, record: string) => {
+      units?.check();
+      if (units && !isDeepStrictEqual(expectedReceipt, receiptAt(file)))
+        throw Error('User pair receipt changed during publication');
       if (!isDeepStrictEqual(anchor, registry()) || !isDeepStrictEqual(selection(), expected) || currentRecord() !== record)
         throw Error('Resident pair selection, registry or supervision record changed');
     };
     const cold = (expected: RuntimeSelection, record: string) => {
-      assertResidentServicesStopped('system');
+      assertResidentServicesStopped(source.scope);
       if (new PidManager(pidFile).isRunning() || new PidManager(path.join(source.directory, 'owner.pid')).isRunning())
         throw Error('The instance still has a running owner or backend');
       guard(expected, record);
     };
     const result = (active: PairBinding, snapshot: RuntimeSelection): ResidentPairReview => {
       guard(snapshot, active.record);
-      return { review: token, revision, from, to, active, selectionRevision: snapshot.revision };
+      const commandId = units && action !== 'review'
+        ? (active === to ? expectedReceipt?.units?.apply : expectedReceipt?.units?.restore) : undefined;
+      if (units && action !== 'review' && !digest(commandId)) throw Error('Missing user pair terminal receipt');
+      return { review: token, revision, from, to, active, selectionRevision: snapshot.revision,
+        ...(commandId && { commandId }) };
     };
     const start = async (active: PairBinding, snapshot: RuntimeSelection) => {
       if (startOwner) {
@@ -286,12 +334,17 @@ export async function residentPairCommand(action: string, request: ResidentPairR
     if (!saved && action === 'restore') return start(from, initial);
 
     const save = async (phase: Receipt['phase'], snapshot: RuntimeSelection, record: string) => {
-      const entry: Receipt = { protocol: 1, phase, review: token, initial, selection: snapshot, record };
+      if (units) cold(snapshot, phase === 'publishing' && units.progress > 0 ? to.record : record);
+      const entry: Receipt = { protocol: 1, phase, review: token, initial, selection: snapshot, record,
+        ...(units && { units: { count: units.progress, apply: saved?.units?.apply ?? units.commandId!,
+          ...(action === 'restore' && { restore: units.commandId! }) } }) };
       await writePrivateRecord(file, entry);
       if (!isDeepStrictEqual(receiptAt(file), entry)) throw Error('Resident pair receipt was not confirmed');
+      expectedReceipt = entry;
     };
     const switchSelection = async (id: string, record: string) => {
       cold(observed, record);
+      if (units && id !== observed.current) throw Error('A user pair cannot change runtime selection');
       const chosen = observed.current === id ? observed : await instance.select(id, observed.revision);
       if (!selectedAfter(observed, chosen, id)) throw Error('Unexpected resident pair selection successor');
       cold(chosen, record);
@@ -301,7 +354,23 @@ export async function residentPairCommand(action: string, request: ResidentPairR
       cold(snapshot, before);
       if (backend !== target && snapshot.revision !== revision) await instance.writeLauncher();
       cold(snapshot, before);
+      // Publish record, owner, guardian. Unwind in reverse. The receipt is
+      // durable before the next rename, including a crash on the return path.
+      if (units && binding === from) {
+        while (units.progress > 0) {
+          cold(snapshot, before);
+          units.step();
+          await save('returning', snapshot, before);
+        }
+      }
       if (before !== binding.record) await writePrivateFile(activeFile, contents);
+      if (units && binding === to) {
+        while (units.progress < 2) {
+          cold(snapshot, binding.record);
+          units.step();
+          await save('publishing', snapshot, before);
+        }
+      }
       cold(snapshot, binding.record);
       if (sha(read(retained(token))) !== from.record) throw Error('Resident pair predecessor was not preserved');
       await save(binding === to ? 'applied' : 'restored', snapshot, binding.record);

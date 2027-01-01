@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,7 +9,7 @@ import type { RuntimeSelection } from '../../src/daemon/runtime-installation.js'
 const a = 'a'.repeat(64), b = 'b'.repeat(64), c = 'c'.repeat(64);
 const request = { owner: a, guardian: a, backend: b, target: c, revision: 24, hostReview: 'd'.repeat(64) };
 const state = vi.hoisted(() => ({
-  home: '', selected: {} as RuntimeSelection, activation: false, lease: false, writerOpens: 0,
+  home: '', nativeScope: 'system', selected: {} as RuntimeSelection, activation: false, lease: false, writerOpens: 0,
   onSelect: '', crash: '', running: false, busy: false, required: 1, reads: [] as string[], starts: [] as string[],
   ownerPid: 0, marker: 0, lifetime: '', snapshots: [] as unknown[], closed: 0, observations: [] as boolean[],
   afterFirst: undefined as (() => Promise<void>) | undefined,
@@ -41,7 +41,7 @@ vi.mock('../../src/daemon/private-control-client.js', () => ({
 }));
 vi.mock('../../src/commands/service-resident.js', () => ({
   assertResidentServicesStopped(scope: string) {
-    if (scope !== 'system' || !state.lease || state.running) throw Error('services running');
+    if (scope !== state.nativeScope || !state.lease || state.running) throw Error('services running');
   },
 }));
 vi.mock('../../src/daemon/pid-manager.js', () => ({ PidManager: class {
@@ -130,6 +130,7 @@ beforeEach(async () => {
   vi.resetModules();
   root = await fs.mkdtemp(path.join(os.tmpdir(), 'pair-'));
   state.home = path.join(root, 'i');
+  state.nativeScope = 'system';
   state.selected = { protocol: 1, current: b, previous: a, revision: 24, bootstrap: b, selectedAt: new Date(0).toISOString() };
   state.onSelect = state.crash = '';
   state.activation = state.running = state.busy = false;
@@ -438,5 +439,181 @@ describe.skipIf(!process.getuid?.())('dedicated instance pair with an independen
     await fs.writeFile(path.join(state.home, 'runtime/resident-pair-' + review + '.original'), source + ' ');
     await expect(command('restore', request, review)).rejects.toThrow();
     expect(state.starts).toEqual([c]);
+  });
+});
+
+describe.skipIf(!process.getuid?.())('reviewed Linux user pair after a backend handoff', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  async function fixture() {
+    const { residentUserPairCommand } = await import('../../src/commands/service-resident-pair.js');
+    const { renderSystemdUnit, unitPathFor } = await import('../../src/commands/service-units.js');
+    const home = await fs.realpath(root), account = os.userInfo();
+    vi.spyOn(os, 'userInfo').mockReturnValue({ ...account, homedir: home });
+    state.nativeScope = 'user';
+    source = source.replace('"system"', '"user"');
+    await fs.writeFile(active, source);
+    const paths = { owner: unitPathFor('linux', 'user', home, true), backend: unitPathFor('linux', 'user', home) };
+    await fs.mkdir(path.dirname(paths.owner), { recursive: true, mode: 0o700 });
+    const bytes = (role: 'owner' | 'backend', hash: string) => {
+      const release = path.join(state.home, 'runtime/releases', hash), workdir = path.join(release, 'packages/0');
+      return renderSystemdUnit({ scope: 'user', execPath: path.join(release, 'node'), workdir,
+        entryPath: path.join(workdir, 'dist/daemon/managed-entry.js'), path: '/usr/bin:/bin',
+        environment: { OMNITRON_HOME: state.home }, stderrLog: '', nodeArgs: [], args: [role],
+        ...(role === 'owner' && { restart: false, forceKill: false }) });
+    };
+    for (const role of ['owner', 'backend'] as const) await fs.writeFile(paths[role], bytes(role, a), { mode: 0o600 });
+    const input = { ...request, target: b };
+    const initial = structuredClone(state.selected);
+    const evidence = { manager: sha('manager'), claim: true, drift: false, interrupt: '' };
+    const abort = new AbortController();
+    const run = (action: string, review?: string, id = sha(action)) => residentUserPairCommand({
+      signal: abort.signal,
+      inspect() {
+        const owner = readFileSync(paths.owner, 'utf8'), guardian = readFileSync(paths.backend, 'utf8');
+        const phase = (owner.includes(b) ? 'B' : 'A') + (guardian.includes(b) ? 'B' : 'A');
+        if (evidence.interrupt === phase) {
+          evidence.interrupt = '';
+          throw Error('lost after unit rename');
+        }
+        return { hostReview: input.hostReview, manager: evidence.manager, ownerUnitSha256: sha(owner),
+          guardianUnitSha256: evidence.drift ? sha('foreign') : sha(guardian),
+          ...(review && evidence.claim && (action === 'apply' || action === 'restore') ?
+            { stopped: { action, review, commandId: id } } : {}) };
+      },
+    }, action, input, review);
+    function expectPair(id: string) {
+      expect(state.selected).toEqual(initial);
+      expect(state.starts).toEqual([]);
+      for (const role of ['owner', 'backend'] as const) expect(readFileSync(paths[role], 'utf8')).toBe(bytes(role, id));
+      if (id === a) expect(readFileSync(active, 'utf8')).toBe(source);
+    }
+    return { input, initial, paths, run, expectPair, evidence, abort, bytes };
+  }
+
+  it('reconciles a lost return reply through the original Xec protocol and the on-disk publication receipt', async () => {
+    const { reviewColdOwnerUpdate, runColdOwnerUpdate } = await import('../../../../.xec/host-update/cold-owner-update.js');
+    const f = await fixture();
+    const { review } = await f.run('review');
+    const before = { scope: f.input.hostReview, owner: a, guardian: a, backend: b, revision: f.input.revision,
+      ownerId: 'original', ownerPid: 71, guardianPid: 72, backendPid: 73, applications: sha('generation') };
+    const plan = { scope: before.scope, before, target: b, userPairReview: review };
+    let live: Omit<typeof before, 'applications'> & { applications: string | null } = before;
+    let replacements = 0;
+    type Adapter = Parameters<typeof runColdOwnerUpdate>[2];
+    const replace = async (action: 'apply' | 'restore', id: string) => {
+      expect(live.applications).toBeNull();
+      const { active, commandId } = await f.run(action, review, id);
+      expect(commandId).toBe(id);
+      const pid = 100 + 10 * ++replacements;
+      live = { ...live, owner: active.owner, guardian: active.guardian, ownerId: id,
+        ownerPid: pid, guardianPid: pid + 1, backendPid: pid + 2 };
+      if (action === 'restore') throw Error('lost return reply');
+      return { id, outcome: 'applied' as const, state: live };
+    };
+    const adapter: Adapter = {
+      async read(lost) {
+        if (!lost) return { state: live };
+        expect(lost.action).toBe('restore');
+        const { commandId } = await f.run('verify-restore', review);
+        expect(commandId).toBe(lost.id);
+        return { state: live, receipt: { id: commandId!, state: live, outcome: 'applied' } };
+      },
+      async userPair(action) { return f.run(action, action === 'review' ? undefined : review); },
+      async stop({ id }) { live = { ...live, applications: null }; return { id, state: live, outcome: 'applied' }; },
+      replace: ({ id }) => replace('apply', id),
+      restore: ({ id }) => replace('restore', id),
+      async start({ id }) { live = { ...live, applications: id }; return { id, state: live, outcome: 'applied' }; },
+      async verify({ direction }) { return direction === 'rollback'; },
+    };
+    const result = await runColdOwnerUpdate(plan, reviewColdOwnerUpdate(plan), adapter);
+    expect(result).toMatchObject({ status: 'rolled-back', reconciled: ['rollback:restore'] });
+    expect(replacements).toBe(2);
+    f.expectPair(a);
+  });
+
+  it('returns both exact original unit definitions and private bytes without selecting another backend', async () => {
+    const f = await fixture();
+    const { review } = await f.run('review');
+    const applied = await f.run('apply', review);
+    expect(applied.active).toMatchObject({ owner: b, guardian: b, backend: b });
+    f.expectPair(b);
+    expect(await f.run('verify', review)).toEqual(applied);
+    await expect(f.run('apply', review, sha('other'))).rejects.toThrow(/receipt/);
+    await expect(f.run('restore', review, sha('apply'))).rejects.toThrow(/receipt/);
+    const restored = await f.run('restore', review);
+    expect(restored.active).toMatchObject({ owner: a, guardian: a, backend: b });
+    expect(await f.run('verify-restore', review)).toEqual(restored);
+    expect(await f.run('restore', review)).toEqual(restored);
+    await expect(f.run('apply', review)).rejects.toThrow();
+    expect(JSON.stringify(restored) + readFileSync(receipt(), 'utf8')).not.toContain('fixture-private-variable');
+    f.expectPair(a);
+  });
+
+  it.each(['record', 'BA', 'BB'])('only unwinds an interrupted forward publication after %s', async boundary => {
+    const f = await fixture();
+    const { review } = await f.run('review');
+    if (boundary === 'record') state.crash = 'published';
+    else f.evidence.interrupt = boundary;
+    await expect(f.run('apply', review)).rejects.toThrow(/lost after/);
+    state.crash = '';
+    await expect(f.run('verify', review)).rejects.toThrow();
+    await expect(f.run('apply', review)).rejects.toThrow();
+    await f.run('restore', review);
+    f.expectPair(a);
+  });
+
+  it.each(['record', 'BA', 'AA'])('resumes the original return after %s, refusing a different claim', async boundary => {
+    const f = await fixture();
+    const { review } = await f.run('review');
+    await f.run('apply', review);
+    if (boundary === 'record') state.crash = 'published';
+    else f.evidence.interrupt = boundary;
+    await expect(f.run('restore', review)).rejects.toThrow(/lost after/);
+    state.crash = '';
+    await expect(f.run('verify-restore', review)).rejects.toThrow();
+    await expect(f.run('restore', review, sha('other'))).rejects.toThrow(/receipt/);
+    await f.run('restore', review);
+    f.expectPair(a);
+  });
+
+  it('rejects a missing stop receipt, manager drift, a running unit and cancellation before publication', async () => {
+    const f = await fixture();
+    const { review } = await f.run('review');
+    await expect(command('apply', f.input, review)).rejects.toThrow(/record/);
+    f.evidence.claim = false;
+    await expect(f.run('apply', review)).rejects.toThrow(/evidence/);
+    f.evidence.claim = true;
+    f.evidence.manager = sha('other');
+    await expect(f.run('apply', review)).rejects.toThrow(/review/);
+    f.evidence.manager = sha('manager');
+    f.evidence.drift = true;
+    await expect(f.run('apply', review)).rejects.toThrow(/observation/);
+    f.evidence.drift = false;
+    state.running = true;
+    await expect(f.run('apply', review)).rejects.toThrow(/services running/);
+    state.running = false;
+    f.abort.abort();
+    await expect(f.run('apply', review)).rejects.toThrow();
+    await expect(fs.stat(receipt())).rejects.toMatchObject({ code: 'ENOENT' });
+    f.expectPair(a);
+  });
+
+  it('refuses a later revision of the same backend, an unacknowledged pair and a changed unit', async () => {
+    const f = await fixture();
+    const { review } = await f.run('review');
+    await expect(f.run('restore', review)).rejects.toThrow(/receipt/);
+    await f.run('apply', review);
+    state.selected.revision++;
+    await expect(f.run('restore', review)).rejects.toThrow(/selection/);
+    state.selected = structuredClone(f.initial);
+    f.expectPair(b);
+    await fs.writeFile(f.paths.owner, f.bytes('owner', a));
+    await expect(f.run('restore', review)).rejects.toThrow(/order/);
+    await fs.writeFile(f.paths.owner, f.bytes('owner', b));
+    await fs.appendFile(f.paths.backend, '# edited');
+    await expect(f.run('restore', review)).rejects.toThrow();
+    expect(readFileSync(f.paths.backend, 'utf8')).toContain('# edited');
+    expect(state.starts).toEqual([]);
   });
 });

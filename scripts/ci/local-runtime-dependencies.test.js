@@ -213,6 +213,47 @@ test('a slow dependency does not fence later batches and ordered reads each own 
   assert.equal(f.installs, 1);
 });
 
+test('reads span discovery batches in inode order without changing the v1 digest', supported, async t => {
+  const f = await fixture(t);
+  // Model more than one discovery batch without creating thousands of files.
+  // The second layout reverses allocation order but has identical names and bytes.
+  const base = path.join(path.dirname(f.modules), 'source/node_modules');
+  const count = 16 * 1024 + 1;
+  const names = Array.from({ length: count }, (_, i) => 'part-' + String(i).padStart(5, '0'));
+  const seed = await fs.lstat(f.tool, { bigint: true });
+  const prefix = path.join(base, 'part-');
+  let reverse = false;
+  const info = index => Object.assign(Object.create(seed), {
+    ino: 2n ** 60n + BigInt(reverse ? count - index : index), size: 4n,
+  });
+  const { readdir, lstat, open } = fs;
+  const order = [];
+  t.mock.method(fs, 'readdir', async (file, ...args) => {
+    const entries = await readdir(file, ...args);
+    return file === base ? entries.concat(names) : entries;
+  });
+  t.mock.method(fs, 'lstat', async (file, ...args) => typeof file === 'string' && file.startsWith(prefix)
+    ? info(Number(file.slice(prefix.length))) : lstat(file, ...args));
+  t.mock.method(fs, 'open', async (file, ...args) => {
+    if (typeof file !== 'string' || !file.startsWith(prefix)) return open(file, ...args);
+    const index = Number(file.slice(prefix.length));
+    order.push(index);
+    return {
+      stat: async () => info(index),
+      read: async buffer => ({ bytesRead: buffer.writeUInt32LE(index) }),
+      close: async () => {},
+    };
+  });
+  await f.prepare();
+  const ascending = names.map((_, i) => i);
+  assert.deepEqual(order, ascending);
+  order.length = 0;
+  reverse = true;
+  await f.prepare();
+  assert.equal(f.installs, 1);
+  assert.deepEqual(order, ascending.reverse());
+});
+
 test('replacing queued contents before open invalidates the slot even with the same bytes and mode', supported, async t => {
   const f = await fixture(t);
   f.payloads = ['unchanged'];

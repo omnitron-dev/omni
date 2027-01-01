@@ -63,10 +63,11 @@ const externalHook = /^\s*['"]?(?:global[-_]?)?pnpmfile['"]?\s*[:=]/im;
 const injected = /inject[-_]?workspace[-_]?packages|["']?injected["']?\s*[:=]/i;
 
 const chunkSize = 256 * 1024;
-async function bytes(file, stat, signal, { inspectConfig, buffer } = {}) {
+async function bytes(file, before, signal, { inspectConfig, buffer } = {}) {
   const fd = await fs.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
-    if (!stat.isFile() || stamp(await fd.stat({ bigint: true })) !== stamp(stat)) throw Error('Dependency changed during inspection');
+    const stat = await fd.stat({ bigint: true });
+    if (!stat.isFile() || stamp(stat) !== before) throw Error('Dependency changed during inspection');
     if (inspectConfig) {
       const data = await fd.readFile({ signal });
       inspectConfig(data);
@@ -173,7 +174,7 @@ async function inputs(source, env, command, signal) {
     for (const executable of [process.execPath, pnpm]) {
       const stat = await remember(executable);
       if (!stat?.isFile() || !(stat.mode & 0o111n)) return;
-      tools.push([executable, await bytes(executable, stat, signal)]);
+      tools.push([executable, await bytes(executable, stamp(stat), signal)]);
     }
     break;
   }
@@ -188,7 +189,7 @@ async function inputs(source, env, command, signal) {
     if (!path.isAbsolute(file)) return;
     const stat = await remember(file);
     if (stat && (!stat.isFile() || stat.size > 256n * 1024n)) return;
-    files.push([file, stat && await bytes(file, stat, signal, { inspectConfig })]);
+    files.push([file, stat && await bytes(file, stamp(stat), signal, { inspectConfig })]);
     if (hasHook) return;
   }
   const environment = await producer.materialize();
@@ -217,8 +218,10 @@ async function inputs(source, env, command, signal) {
 // A slot owns its read buffer until the descriptor has closed. Retire
 // outstanding reads before moving a failed workspace or starting an install.
 const readers = 16;
-// Bound retained stats separately from descriptors and read buffers.
-const readWindow = 16 * 1024;
+// Keep directory discovery bounded. A larger read window groups files from
+// different depths of a package without keeping their BigIntStats alive.
+const visitWindow = 16 * 1024;
+const readWindow = 128 * 1024;
 async function settle(batch, signal, fn, rows) {
   let next = 0;
   const results = await Promise.allSettled(Array.from({ length: Math.min(readers, batch.length) }, async (_, slot) => {
@@ -284,8 +287,8 @@ async function seal(source, roots, signal, executables, progress, requiredLinks)
   const visit = async name => {
     const file = path.join(source, name), stat = await inspect(file);
     if (!stat || !privateOwner(stat) || stat.dev !== device) throw Error('Foreign dependency entry');
-    const row = [name, Number(stat.mode)];
-    metadata.push([file, stamp(stat)]);
+    const mode = Number(stat.mode), before = stamp(stat);
+    metadata.push([file, before]);
     if (stat.isSymbolicLink()) {
       const target = await fs.readlink(file);
       const dest = path.resolve(path.dirname(file), target);
@@ -297,9 +300,9 @@ async function seal(source, roots, signal, executables, progress, requiredLinks)
       } else if (!await missingWorkspaceBinary(source, file, target, dest, executables)) {
         throw Error('Undeclared missing dependency link');
       }
-      row.push(target);
+      return { row: [name, mode, target] };
     } else if (stat.isDirectory()) {
-      return { row, children: (await fs.readdir(file)).sort().map(child => path.join(name, child)) };
+      return { row: [name, mode], children: (await fs.readdir(file)).sort().map(child => path.join(name, child)) };
     } else if (stat.isFile()) {
       if (stat.nlink > 1n) {
         // esbuild can link its executable into another package in this
@@ -309,34 +312,34 @@ async function seal(source, roots, signal, executables, progress, requiredLinks)
         links.set(stat.ino, count);
         count.names.push(name);
       }
-      return { row, file, stat };
+      return { row: [name, mode, null], file, before, ino: stat.ino, size: stat.size };
     } else throw Error('Unsupported dependency entry');
-    return { row };
   };
-  const read = async ({ row, file, stat }, slot) => {
+  const read = async ({ row, file, before, size }, slot) => {
     buffers[slot] ??= Buffer.allocUnsafe(chunkSize + 1);
-    row.push(await bytes(file, stat, signal, { buffer: buffers[slot] }));
-    totalBytes += stat.size;
+    row[2] = await bytes(file, before, signal, { buffer: buffers[slot] });
+    totalBytes += size;
     if (++files % 1024 === 0) scanned(false);
   };
   for (let i = 0; i < pending.length;) {
     const rows = [], work = [];
     while (i < pending.length && rows.length < readWindow) {
       signal.throwIfAborted();
-      const batch = pending.slice(i, i + readWindow - rows.length);
+      const batch = pending.slice(i, i + Math.min(visitWindow, readWindow - rows.length));
       i += batch.length;
       const entries = new Array(batch.length);
       await settle(batch, signal, visit, entries);
       for (const entry of entries) {
         rows.push(entry.row);
-        if (entry.stat) work.push(entry);
+        if (entry.file) work.push(entry);
         if (entry.children) for (const child of entry.children) pending.push(child);
       }
+      if (i < pending.length) scanned(false);
     }
     // Keep nearby allocations together on a cold volume. Inode order is
     // only a scheduling hint: every name still gets its own checked open,
     // full read and final metadata check. Hash the original v1 row order.
-    work.sort((a, b) => Number(a.stat.ino - b.stat.ino));
+    work.sort((a, b) => a.ino < b.ino ? -1 : Number(a.ino > b.ino));
     await settle(work, signal, read);
     for (const row of rows) graph.update(JSON.stringify(row)).update('\0');
     if (i < pending.length) scanned(false);

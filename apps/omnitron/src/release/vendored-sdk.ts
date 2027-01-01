@@ -100,9 +100,34 @@ async function physicalInput(file: string, limit: number) {
   } finally { await handle.close(); }
 }
 
-export async function inspectRegistrySdk(root: string, distribution: string, projectCommit: string, directory: string) {
+// Only the result of the deterministic tar parser can be shared. Every user
+// must independently open the physical archive and prove the same bytes. Keep
+// mutable patch reproductions, release inventory and installed trees out.
+const archiveParses = new WeakMap<object, Map<string, ReturnType<typeof inspectFrameworkArchive>>>();
+async function registryEvidence(pkg: Parameters<typeof inspectFrameworkArchive>[0], bytes: Buffer, scope?: object) {
+  if (!scope) return inspectFrameworkArchive(pkg, Readable.from(bytes));
+  let parses = archiveParses.get(scope);
+  if (!parses) {
+    parses = new Map();
+    archiveParses.set(scope, parses);
+  }
+  const key = JSON.stringify([pkg.name, pkg.version, pkg.integrity]);
+  const parsed = parses.get(key);
+  if (parsed) {
+    if ('sha512-' + createHash('sha512').update(bytes).digest('base64') !== pkg.integrity)
+      throw Error('Framework archive differs from the committed SHA-512: ' + pkg.name);
+    return parsed;
+  }
+  const pending = inspectFrameworkArchive(pkg, Readable.from(bytes));
+  if (parses.size >= 64) return pending;
+  parses.set(key, pending);
+  try { return await pending; }
+  catch (error) { parses.delete(key); throw error; }
+}
+
+export async function inspectRegistrySdk(root: string, distribution: string, projectCommit: string, directory: string, archiveScope?: object) {
   const layout = readFrameworkLayout(distribution, { requireCore: false });
-  return inspectRegistryFiles(root, layout, projectCommit, directory);
+  return inspectRegistryFiles(root, layout, projectCommit, directory, undefined, archiveScope);
 }
 
 /** A separately reviewed predecessor can have a reproducible Prism backport.
@@ -114,7 +139,7 @@ export async function inspectPreviousRegistrySdk(root: string, distribution: str
 }
 
 async function inspectRegistryFiles(root: string, layout: FrameworkLayout, projectCommit: string, directory: string,
-  patch?: Awaited<ReturnType<typeof previousRegistryPatch>>) {
+  patch?: Awaited<ReturnType<typeof previousRegistryPatch>>, archiveScope?: object) {
   if (layout.kind !== 'registry' || !layout.packages.length || !path.isAbsolute(directory) ||
       await fs.realpath(directory) !== directory || !(await fs.lstat(directory)).isDirectory())
     throw Error('Expected a registry SDK lock and a physical release directory');
@@ -134,7 +159,7 @@ async function inspectRegistryFiles(root: string, layout: FrameworkLayout, proje
         entry.file !== file || verified.has(pkg.name))
       throw Error('Registry SDK inventory differs from the committed lock: ' + pkg.name);
     const archive = await physicalInput(path.join(directory, file), 128 * 1024 * 1024);
-    const evidence = await inspectFrameworkArchive(pkg, Readable.from(archive));
+    const evidence = await registryEvidence(pkg, archive, patch ? undefined : archiveScope);
     if (evidence.commit !== commit) throw Error('Registry SDK source revision differs: ' + pkg.name);
     if (patch && pkg.name === '@omnitron-dev/prism') rollbackPatch = await patch.reproduce(archive, evidence);
     verified.set(pkg.name, evidence);

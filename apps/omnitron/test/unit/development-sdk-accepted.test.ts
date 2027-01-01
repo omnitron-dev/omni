@@ -764,10 +764,14 @@ it.each([[false, 'sha1'], [true, 'sha256']] as const)('reattests once per stop w
     const runtime = { ...planned, startReview: launchDigest, infrastructureReview: launchDigest,
       apps: live.apps.map(app => ({ ...app, release: null })) };
     delete runtime.registrySdk;
-    const authority = { instance: home, ownerId: status.execution.owner.id };
-    const inspect = (stack = runtime, owner = authority) =>
+    const authority = { instance: home, ownerId: status.execution.owner.id, archiveScope: {} };
+    const inspect = (stack = runtime, owner: Parameters<typeof sdk.inspectRuntimeRegistrySdk>[4] = authority) =>
       sdk.inspectRuntimeRegistrySdk(checkout, stack, live.stopOperation.id, undefined, owner);
+    const gate = (reviewed?: (typeof runtime)[]) => sdk.preflightRuntimeRegistrySdks(
+      [{ registeredPath: checkout, stack: runtime, stop: live.stopOperation.id }], authority, reviewed);
+    if (!changedLaunch) await gate();
     if (changedLaunch) {
+      await expect(gate()).rejects.toThrow('exact accepted');
       await expect(sdk.reattestRegistrySdk(checkout, 'dev', revision)).rejects.toThrow('approve the exact digest');
       await expect(inspect()).rejects.toThrow('exact accepted');
       const sample = await reviewStart();
@@ -812,12 +816,29 @@ it.each([[false, 'sha1'], [true, 'sha256']] as const)('reattests once per stop w
       otherGeneration.apps[1]!.generation = randomUUID();
       await expect(inspect(otherGeneration)).rejects.toThrow('owner or serving generations');
       ports.runtimeFiles.mockClear();
+      const archives = ports.archive.mock.calls.length;
+      await gate();
       await fs.writeFile(path.join(source, 'entry.js'), 'void 2');
+      await expect(gate()).rejects.toThrow('clean vendored checkouts');
+      expect(ports.archive).toHaveBeenCalledTimes(archives);
+      expect(ports.runtimeFiles).not.toHaveBeenCalled();
       await expect(inspect()).rejects.toThrow('clean vendored checkouts');
       await fs.writeFile(path.join(source, 'entry.js'), 'void 0');
       const pin = await inspect();
+      expect(ports.archive.mock.calls.at(-1)?.[4]).toBe(authority.archiveScope);
       expect(ports.runtimeFiles).toHaveBeenCalledTimes(2);
       expect(pin?.scopedReview).toEqual({ startReview: launchDigest, digest: preview.digest });
+      const approved = [{ ...runtime, registrySdk: pin! }];
+      await gate(approved);
+      const parsed = ports.archive.mock.calls.length;
+      await fs.writeFile(path.join(checkout, 'entry.js'), 'void 3');
+      await expect(gate()).rejects.toThrow('clean vendored checkouts');
+      await commit(checkout, 'changed checkout');
+      await expect(gate()).rejects.toThrow('clean vendored checkouts');
+      await expect(gate(approved)).rejects.toThrow('clean vendored checkouts');
+      await git(checkout, 'checkout', '-q', '--detach', revision);
+      expect(ports.archive).toHaveBeenCalledTimes(parsed);
+      expect(ports.runtimeFiles).toHaveBeenCalledTimes(2);
       // Two Docker renewals before the first handoff keep the original scoped
       // approval. Both the live SDK reader and the cold admission must agree.
       const renewed = twice(initial, false, checkout);
@@ -825,6 +846,7 @@ it.each([[false, 'sha1'], [true, 'sha256']] as const)('reattests once per stop w
       Object.assign(live, renewed);
       const launch = await reviewStart();
       reviewStart.mockResolvedValue({ ...launch, digest: renewed.infrastructureReview });
+      await gate();
       expect(await inspect()).toEqual(pin);
       expect(await sdk.inspectSdk(checkout, 'dev')).toMatchObject({ refresh: {
         evidence: { kind: 'stack-reattest', review: preview.digest } } });

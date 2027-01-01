@@ -309,6 +309,32 @@ test('registry SDK checks overlap two projects and keep plan order after reverse
   assert.match(lines.at(-1), /^Registry SDK review \(prepare\) elapsedMs=\d+$/);
 });
 
+test('registry SDK checks fill a free slot while the first project is still reading', async t => {
+  const { reads, owner } = await registryReaders(t);
+  const slow = Promise.withResolvers(), last = Promise.withResolvers();
+  let active = 0, peak = 0;
+  const finished = [];
+  const result = inspectRegistryGroup(reads, 'admit', owner, async (_root, stack) => {
+    peak = Math.max(peak, ++active);
+    if (stack.project === 'site') await slow.promise;
+    if (stack.project === 'jobs') last.resolve();
+    finished.push(stack.project);
+    active--;
+    return stack.registrySdk;
+  }, () => {});
+  const timeout = new AbortController();
+  try {
+    await Promise.race([last.promise, result, delay(2000, null, { signal: timeout.signal })]);
+    assert.deepEqual(finished, ['site-api', 'jobs']);
+  } finally {
+    timeout.abort();
+    slow.resolve();
+    await result;
+  }
+  assert.equal(peak, 2);
+  assert.deepEqual(await result, reads.map(read => read.stack.registrySdk));
+});
+
 test('registry SDK checks serialize physical aliases, nested roots and stacks of one project', async t => {
   const { reads, owner } = await registryReaders(t);
   const [first, second] = reads;

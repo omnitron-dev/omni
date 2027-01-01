@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { create } from 'tar';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import * as framework from '../../src/release/registry-framework.js';
 import { previousPrismLayout, readFrameworkLayout, readReleaseGraph } from '../../src/release/layout.js';
 import { inspectPreviousRegistrySdk, inspectRegistrySdk } from '../../src/release/vendored-sdk.js';
 
@@ -28,7 +29,7 @@ let dir: string;
 beforeEach(async () => { dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'previous-registry-'))); });
 afterEach(async () => { await fs.rm(dir, { recursive: true, force: true }); });
 
-async function fixture(text = changes, hashFormat = 'sha256') {
+async function fixture(text = changes, hashFormat = 'sha256', patched = true) {
   const root = path.join(dir, 'previous'), artifacts = path.join(dir, 'artifacts'), installed = path.join(dir, 'installed');
   const modules = path.join(installed, 'node_modules');
   const git = (...args: string[]) => exec('git', args, { cwd: root });
@@ -38,7 +39,7 @@ async function fixture(text = changes, hashFormat = 'sha256') {
   await fs.writeFile(path.join(root, 'pnpm-workspace.yaml'), JSON.stringify({ patchedDependencies: { [selector]: projectPatch } }));
   await fs.mkdir(artifacts);
   const manifest = { dependencies: { [name]: version, [sibling]: version } };
-  const ref = version + '(patch_hash=' + patch.digest + ')';
+  const ref = patched ? version + '(patch_hash=' + patch.digest + ')' : version;
   const packages: Record<string, { resolution: { integrity: string } }> = {}, archives = [];
   for (const key of [name, sibling]) {
     const entry = path.join(modules, key), cwd = path.join(dir, path.basename(key)), pkg = path.join(cwd, 'package');
@@ -52,13 +53,13 @@ async function fixture(text = changes, hashFormat = 'sha256') {
     archives.push({ name: key, version, file, integrity });
     packages[key + '@' + version] = { resolution: { integrity } };
     await fs.cp(pkg, entry, { recursive: true });
-    if (key === name) {
+    if (patched && key === name) {
       await fs.writeFile(path.join(entry, js), updated);
       await fs.writeFile(path.join(entry, types), 'after\n');
     }
   }
   const lock = {
-    patchedDependencies: { [selector]: patch.digest },
+    patchedDependencies: patched ? { [selector]: patch.digest } : undefined,
     importers: { '.': { dependencies: { [name]: { version: ref }, [sibling]: { version } } } },
     packages, snapshots: { [name + '@' + ref]: {}, [sibling + '@' + version]: {} },
   };
@@ -70,10 +71,38 @@ async function fixture(text = changes, hashFormat = 'sha256') {
   await git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Fixture');
   const revision = (await git('rev-parse', 'HEAD')).stdout.trim();
   const inspect = () => inspectPreviousRegistrySdk(root, distribution, revision, artifacts, patch);
-  const verify = (proof: Awaited<ReturnType<typeof inspect>>) =>
+  const verify = (proof: Pick<Awaited<ReturnType<typeof inspect>>, 'verifyInstallation'>) =>
     proof.verifyInstallation([{ directory: installed, manifest }], [modules], lock, installed);
   return { root, artifacts, modules, revision, distribution, patch, lock, git, inspect, verify };
 }
+
+it('shares only identical archive parses within one update, never the inventory or installed bytes', async () => {
+  const f = await fixture(changes, 'sha256', false);
+  const scope = {};
+  const inspect = (update = scope) => inspectRegistrySdk(f.root, f.distribution, f.revision, f.artifacts, update);
+  const parse = vi.spyOn(framework, 'inspectFrameworkArchive');
+  try {
+    const [a, b] = await Promise.all([inspect(), inspect()]);
+    await f.verify(a);
+    await f.verify(b);
+    expect(parse).toHaveBeenCalledTimes(2); // two archives, two consumers
+    await inspect({});
+    expect(parse).toHaveBeenCalledTimes(4);
+    const file = path.join(f.artifacts, encodeURIComponent(name) + '.tgz');
+    const original = await fs.readFile(file);
+    const damaged = Buffer.from(original);
+    damaged[4] = damaged[4]! ^ 1;
+    await fs.writeFile(file, damaged);
+    await expect(inspect()).rejects.toThrow(/SHA-512/);
+    await fs.writeFile(file, original);
+    await fs.writeFile(path.join(f.modules, name, js), updated);
+    await expect(f.verify(await inspect())).rejects.toThrow(/differs/);
+    const inventory = path.join(f.artifacts, 'release.json');
+    await fs.writeFile(inventory, (await fs.readFile(inventory, 'utf8')).replace(gitHead, 'e'.repeat(40)));
+    await expect(inspect()).rejects.toThrow(/source revision differs/);
+    expect(parse).toHaveBeenCalledTimes(4);
+  } finally { parse.mockRestore(); }
+});
 
 it.each(['sha1', 'sha256'])('replays the exact archived files for an isolated %s predecessor only', async format => {
   const f = await fixture(changes, format);

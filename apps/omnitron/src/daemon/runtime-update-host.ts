@@ -323,48 +323,65 @@ type RegistryPhase = 'prepare' | 'admit' | 'shutdown' | 'accept' | 'restore' | '
 type RegistryInventory = LocalRuntimeInventory & { ownerId: string | undefined };
 type RegistryRead = { stack: ReviewedRuntimeUpdateStack; registeredPath: string; stop: string | undefined };
 
-/** Share the SDK module's bounded readers across two distinct projects. Drain
- * every issued read before rejecting a phase or starting the next pair. */
+/** Refill either of two SDK readers as soon as it finishes. Drain every
+ * issued read on failure and preserve the original order of the proofs. */
 export async function inspectRegistryGroup(reads: readonly RegistryRead[], phase: RegistryPhase,
-  owner: { instance: string; ownerId: string }, inspect: typeof import('../../bin/sdk.js').inspectRuntimeRegistrySdk,
+  owner: { instance: string; ownerId: string; archiveScope?: object }, inspect: typeof import('../../bin/sdk.js').inspectRuntimeRegistrySdk,
   progress: (message: string) => void, signal?: AbortSignal) {
   const started = performance.now();
-  const proofs: (RuntimeRegistrySdk | undefined)[] = [];
-  for (let offset = 0; offset < reads.length;) {
-    const pair = reads.slice(offset, offset + 2);
-    const roots: string[] = [];
-    for (const read of pair) {
-      signal?.throwIfAborted();
-      roots.push(await fs.realpath(read.registeredPath));
-    }
-    // Registered aliases and nested checkouts may share the same SDK state.
-    const [a, b] = roots;
-    if (a && b && (pair[0]!.stack.project === pair[1]!.stack.project || a === b ||
-        a.startsWith(path.join(b, path.sep)) || b.startsWith(path.join(a, path.sep)))) pair.pop();
-    const settled = await Promise.allSettled(pair.map(async ({ stack, registeredPath, stop }, index) => {
-      signal?.throwIfAborted();
-      const label = 'installed registry SDK for ' + projectKey(stack) + ' (' + phase + ')';
-      if (phase !== 'prepare') progress('Verifying ' + label);
-      const start = performance.now();
-      const measured = await inspect(registeredPath, stack, stop, signal, owner);
-      signal?.throwIfAborted();
-      if ((measured && measured.root !== roots[index]) ||
-          (phase !== 'prepare' && (!measured || !isDeepStrictEqual(stack.registrySdk, measured))))
-        throw Error('Registry SDK evidence changed for ' + projectKey(stack));
-      if (measured) progress('Verified ' + label + ' elapsedMs=' + Math.round(performance.now() - start));
-      return measured;
-    }));
+  const proofs: (RuntimeRegistrySdk | undefined)[] = new Array(reads.length);
+  const roots: string[] = [];
+  for (const read of reads) {
     signal?.throwIfAborted();
-    for (const [index, result] of settled.entries()) {
-      if (result.status === 'rejected') throw result.reason;
-      // One registration can move after its own read, while its peer finishes.
-      if (await fs.realpath(pair[index]!.registeredPath) !== roots[index])
-        throw Error('Registered project changed during SDK review');
-      signal?.throwIfAborted();
-      proofs.push(result.value);
-    }
-    offset += pair.length;
+    roots.push(await fs.realpath(read.registeredPath));
   }
+  const overlaps = (i: number, j: number) => {
+    const a = roots[i]!, b = roots[j]!;
+    return reads[i]!.stack.project === reads[j]!.stack.project || a === b ||
+      a.startsWith(path.join(b, path.sep)) || b.startsWith(path.join(a, path.sep));
+  };
+  const checkRoot = async (index: number) => {
+    signal?.throwIfAborted();
+    if (await fs.realpath(reads[index]!.registeredPath).catch(() => undefined) !== roots[index])
+      throw Error('Registered project changed during SDK review');
+  };
+  const verify = async (index: number) => {
+    const { stack, registeredPath, stop } = reads[index]!;
+    const label = 'installed registry SDK for ' + projectKey(stack) + ' (' + phase + ')';
+    if (phase !== 'prepare') progress('Verifying ' + label);
+    const start = performance.now();
+    const measured = await inspect(registeredPath, stack, stop, signal, owner);
+    signal?.throwIfAborted();
+    if ((measured && measured.root !== roots[index]) ||
+        (phase !== 'prepare' && (!measured || !isDeepStrictEqual(stack.registrySdk, measured))))
+      throw Error('Registry SDK evidence changed for ' + projectKey(stack));
+    if (measured) progress('Verified ' + label + ' elapsedMs=' + Math.round(performance.now() - start));
+    proofs[index] = measured;
+  };
+  const active = new Map<number, Promise<void>>();
+  let failure: { reason: unknown } | undefined;
+  try {
+    for (let index = 0; index < reads.length; index++) {
+      while (active.size >= 2 || [...active.keys()].some(other => overlaps(index, other))) {
+        const running = [...active.keys()];
+        await Promise.race(active.values());
+        // Recheck both readers' registrations, including the one that
+        // just completed. Either link can move while its peer is working.
+        for (const other of running) await checkRoot(other);
+      }
+      if (index > 1 || (index === 1 && overlaps(0, index))) await checkRoot(index);
+      signal?.throwIfAborted();
+      if (failure) throw failure.reason;
+      active.set(index, verify(index).catch(reason => { failure ??= { reason }; }).finally(() => active.delete(index)));
+    }
+  } finally {
+    await Promise.all(active.values());
+  }
+  signal?.throwIfAborted();
+  if (failure) throw failure.reason;
+  // Also catch a completed project moving while a slower peer drains.
+  for (let index = 0; index < reads.length; index++) await checkRoot(index);
+  signal?.throwIfAborted();
   progress('Registry SDK review (' + phase + ') elapsedMs=' + Math.round(performance.now() - started));
   return proofs;
 }
@@ -678,6 +695,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
     const rows = projects.projects.length ? await observeCall<RuntimeUpdateStackObservation[]>(['stack', 'list'], observation) : [];
     return registeredStackInventory(projects, rows, status);
   };
+  const archiveScope = {};
   const checkRegistry = async (plan: RuntimeUpdatePlan, phase: RegistryPhase, live?: Awaited<ReturnType<typeof inventory>>, observation?: RuntimeObservation) => {
     if (!plan.stacks.some(stack => stack.registrySdk)) return undefined;
     const { inspectRuntimeRegistrySdk, retainedStopId } = await import('../../bin/sdk.js');
@@ -694,7 +712,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
     // The new owner must independently confirm it again before acceptance.
     const reads = plan.stacks.flatMap(stack => stack.registrySdk
       ? [{ stack, registeredPath: stack.registrySdk.registeredPath, stop: stack.registrySdk.stop }] : []);
-    await inspectRegistryGroup(reads, phase, { instance: home, ownerId: plan.before.ownerId },
+    await inspectRegistryGroup(reads, phase, { instance: home, ownerId: plan.before.ownerId, archiveScope },
       inspectRuntimeRegistrySdk, progress, observation?.signal);
     if (!live) return undefined;
     // The byte scan can outlast an owner or a worker. Never publish the old
@@ -1028,10 +1046,11 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
         targets.push(target);
       }
       if (consumers.length) {
-        const { inspectRuntimeRegistrySdk, retainedStopId } = await import('../../bin/sdk.js');
+        const { inspectRuntimeRegistrySdk, preflightRuntimeRegistrySdks, retainedStopId } = await import('../../bin/sdk.js');
         const reads = consumers.map(stack => ({ stack, registeredPath: stacks.projectRootFor(stack), stop: retainedStopId(stacks.stopFor(stack)) }));
-        const proofs = await inspectRegistryGroup(reads, 'prepare', { instance: home, ownerId: before.ownerId },
-          inspectRuntimeRegistrySdk, progress);
+        const owner = { instance: home, ownerId: before.ownerId, archiveScope };
+        await preflightRuntimeRegistrySdks(reads, owner, reviewed?.stacks);
+        const proofs = await inspectRegistryGroup(reads, 'prepare', owner, inspectRuntimeRegistrySdk, progress);
         for (const [i, proof] of proofs.entries()) if (proof) consumers[i]!.registrySdk = proof;
       }
       const watching = await watches(stacks.targets);

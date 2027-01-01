@@ -75,7 +75,13 @@ export function inspectRuntimeRegistrySdk(registeredPath: string, target: {
   selection: { kind: string }; savedSelection: { kind: string }; preservationRenewal?: unknown;
   apps: readonly { handleKey: string; name: string; generation?: string | null; pid?: number | null }[];
 }, stopId?: string, signal?: AbortSignal,
-  owner?: { instance: string; ownerId: string }): Promise<RuntimeRegistrySdk | undefined>;
+  owner?: { instance: string; ownerId: string; archiveScope?: object }): Promise<RuntimeRegistrySdk | undefined>;
+export function preflightRuntimeRegistrySdks(
+  reads: readonly { registeredPath: string; stack: Parameters<typeof inspectRuntimeRegistrySdk>[1]; stop: string | undefined }[],
+  owner: { instance: string; ownerId: string },
+  reviewed?: readonly { project: string; stack: string; registrySdk?: RuntimeRegistrySdk }[],
+  signal?: AbortSignal,
+): Promise<void>;
 export function withMigrationSdk<T>(projectDirectory: string, reference: import('./sdk-operation.js').MigrationSdkReference,
   body: (hold: import('./sdk-operation.js').MigrationSdkHold) => Promise<T>): Promise<T>;
 export function sdkCommand(args: string[]): Promise<void>;

@@ -1741,8 +1741,17 @@ work concurrently, with results hashed in path traversal order. A slow file
 leaves other readers available. Cancellation drains open reads before moving
 the workspace. Use the separate byte and metadata timings to identify slow
 storage. Each registry SDK verification also reports its phase and elapsed
-milliseconds. The controller rechecks the live inventory after the scan
-whenever an owner is available. Timings never authorize reuse or a restart.
+milliseconds. Before reading SDK trees, preparation checks the Git status
+of all active registry consumers. A new review can use a clean later revision.
+An existing review requires the exact revisions it recorded.
+
+Each phase checks up to two independent SDK roots at once. When one finishes,
+the next eligible project can start. Stacks sharing a project, a physical
+directory or a parent directory remain sequential. Every consumer verifies
+its installed files and the SHA-512 of every archive. During one update only
+the parsed contents of an identical, unpatched archive can be reused.
+The controller rechecks the live inventory after the scan whenever an owner
+is available. Timings never authorize reuse or a restart.
 
 For a local working tree, an earlier Redis preset may have inherited the
 two-minute infrastructure wait. The current preset waits up to 30 minutes for

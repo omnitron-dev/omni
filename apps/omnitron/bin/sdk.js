@@ -437,7 +437,7 @@ async function distributionChannel(root, graph) {
   return { mode: policy ?? working ?? (typeof head === 'string' && fileKey ? 'vendored' : 'registry'), head, fileKey };
 }
 
-async function distributionBaseline(root, distribution, consumers, required, channel, registryArtifacts, previous = false) {
+async function distributionBaseline(root, distribution, consumers, required, channel, registryArtifacts, previous = false, archiveScope) {
   if (distribution === null) throw Error('No distribution lock is available. Restore the project lock before selecting its SDK distribution.');
   const graph = applicationDocument(distribution);
   if (!graph) throw Error('The distribution lock contains package-manager metadata only; restore the application lock before selecting its SDK distribution.');
@@ -463,7 +463,7 @@ async function distributionBaseline(root, distribution, consumers, required, cha
       await verifyDistributionCheckout(root, head);
       proof = await registry.inspectPreviousRegistrySdk(root, distribution, head, registryArtifacts, patches[0]);
     } else {
-      proof = await registry.inspectRegistrySdk(root, distribution, head, registryArtifacts);
+      proof = await registry.inspectRegistrySdk(root, distribution, head, registryArtifacts, archiveScope);
     }
   }
   const result = new Map(), sections = ['dependencies', 'devDependencies', 'optionalDependencies'];
@@ -1141,14 +1141,14 @@ export async function prepareDevelopmentSdk(projectDirectory, checkout) {
   } finally { process.off('SIGINT', stop); process.off('SIGTERM', stop); }
 }
 
-async function cleanDistributionCheckout(directory) {
+async function cleanDistributionCheckout(directory, signal) {
   const { stdout } = await exec('git', ['--no-replace-objects', '--no-optional-locks', 'status',
-    '--porcelain', '--untracked-files=normal', '--ignore-submodules=none'], { cwd: directory });
+    '--porcelain', '--untracked-files=normal', '--ignore-submodules=none'], { cwd: directory, signal });
   return !stdout;
 }
 
-async function verifyDistributionCheckout(directory, revision) {
-  if (!await cleanDistributionCheckout(directory) || await checkoutRevision(directory) !== revision)
+async function verifyDistributionCheckout(directory, revision, signal) {
+  if (!await cleanDistributionCheckout(directory, signal) || await checkoutRevision(directory, signal) !== revision)
     throw Error('Expected clean vendored checkouts including lifecycle scripts at their reviewed revisions');
 }
 
@@ -2478,11 +2478,11 @@ async function runtimeLaunchEvidence(root, attempt, live, client, previous, inst
     updates: chain.map(r => r.digest).reverse() };
 }
 
-async function verifyDistributionFiles(root, attempt, launch, signal, allowReviewedRevision, verifyInstallation = verifySdkInstallation) {
+async function verifyDistributionFiles(root, attempt, launch, signal, allowReviewedRevision, verifyInstallation = verifySdkInstallation, archiveScope) {
   const expected = attempt.distribution;
   const transition = await sdkTransitionStatus(root);
   assertDistributionReceipt(root, transition, attempt, launch);
-  const installed = await inspectSdkBindings(root, undefined, { registryArtifacts: expected.release?.directory });
+  const installed = await inspectSdkBindings(root, undefined, { registryArtifacts: expected.release?.directory, archiveScope });
   if (installed.mode !== attempt.mode || !isDeepStrictEqual(installed.release, expected.release) ||
       (!allowReviewedRevision && installed.projectCommit !== expected.revision) ||
       installed.frameworkCommit !== expected.framework || installed.verifiedImports !== expected.imports ||
@@ -2568,7 +2568,35 @@ export async function inspectRuntimeRegistrySdk(registeredPath, target, stop, si
   return proof;
 }
 
-async function inspectRegistryCheckout(registeredPath, root, target, stop, signal, owner) {
+// Reject stale consumers before starting *any* of the full SDK walks. Nothing
+// from this gate is reused as positive evidence, even in the same preparation.
+export async function preflightRuntimeRegistrySdks(reads, owner, reviewed, signal) {
+  for (const { registeredPath, stack, stop } of reads) {
+    signal?.throwIfAborted();
+    if (!isProjectPath(registeredPath)) throw Error('Expected an absolute registered project path');
+    const root = await fs.realpath(registeredPath);
+    const active = await registryInspectionLaunch(registeredPath, root, stack);
+    let pin = reviewed && reviewedStack(reviewed, stack)?.registrySdk;
+    if (!active) {
+      if (pin) throw Error('Registry SDK evidence changed during local review');
+      continue;
+    }
+    const { attempt } = active.record;
+    // An ordinary new review may endorse a clean new revision. A scoped
+    // reattestation binds a specific checkout even before the first handoff.
+    if (!pin && await reviewedSourceLaunch(stack, owner, stop) !== attempt.digest) {
+      const saved = await readStackReview(scopedReviewFile(root, owner.instance, attempt.target, stop));
+      pin = saved?.plan?.registrySdk;
+      if (!pin) throw Error('Changed preserve launch requires an exact accepted sdk reattest review for this stack and stop');
+    }
+    if (pin && (pin.registeredPath !== registeredPath || pin.root !== root || !matchesRegistryAnchor(attempt, pin, stop)))
+      throw Error('Registry SDK evidence changed during local review');
+    await verifyDistributionCheckout(root, pin?.revision ?? await checkoutRevision(root, signal), signal);
+    await verifyDistributionCheckout(attempt.profile.source, attempt.previousRevision, signal);
+  }
+}
+
+async function registryInspectionLaunch(registeredPath, root, target) {
   // A released launch leaves the historical attempt on disk. Only a current
   // selection with a live launch can make that attempt authoritative.
   const selection = await sdkTransitionStatus(root);
@@ -2604,7 +2632,15 @@ async function inspectRegistryCheckout(registeredPath, root, target, stop, signa
       [...launch.applications].some(([key, [name]]) => applications.get(key) !== name) ||
       await fs.realpath(root) !== root) throw Error('Registry SDK launch does not match the reviewed stack');
   await assertSourceAvailable(attempt.profile.source);
-  const installed = await verifyDistributionFiles(root, attempt, launch, signal, true, verifyRuntimeRegistryInstallation);
+  return { record, launch };
+}
+
+async function inspectRegistryCheckout(registeredPath, root, target, stop, signal, owner) {
+  const active = await registryInspectionLaunch(registeredPath, root, target);
+  if (!active) return undefined;
+  const { record, launch } = active;
+  const { attempt } = record;
+  const installed = await verifyDistributionFiles(root, attempt, launch, signal, true, verifyRuntimeRegistryInstallation, owner?.archiveScope);
   const anchor = await registryAnchor(registeredPath, root, attempt, installed, stop);
   const sourceReview = await reviewedSourceLaunch(target, owner, stop);
   if (sourceReview !== attempt.digest)
@@ -3261,7 +3297,7 @@ async function inspectSdkBindings(projectDirectory, stack, options) {
       return { ...installed, refresh };
     }
     const consumers = await inventory(root);
-    const baseline = await distributionBaseline(root, distribution, consumers, undefined, undefined, options?.registryArtifacts);
+    const baseline = await distributionBaseline(root, distribution, consumers, undefined, undefined, options?.registryArtifacts, false, options?.archiveScope);
     return { mode: baseline.mode, ...(baseline.proof?.release && { release: baseline.proof.release }), verifiedImports: await verifyLinks(root, null, consumers, baseline, options),
       ...(baseline.proof && { projectCommit: baseline.proof.projectCommit, frameworkCommit: baseline.proof.frameworkCommit }),
       ...(transition && { transition }) };

@@ -447,6 +447,68 @@ describe('AdminDataTable', () => {
 describe('AdminDataTable read states', () => {
   const table = { columns, page: 0, pageSize: 10, onPageChange: () => {}, data: [], total: 0 };
 
+  it('parks row focus during a refresh and follows only the same keyed element', async () => {
+    const user = userEvent.setup();
+    const props = { ...table, data: rows, total: 3, onRowClick: vi.fn() };
+    const { rerender } = render(<AdminDataTable {...props} />);
+    const region = screen.getByRole('region');
+    await user.tab();
+    await user.keyboard('{ArrowDown}');
+    const alpha = screen.getByText('Alpha').closest('tr')!;
+    expect(alpha).toHaveFocus();
+    rerender(<AdminDataTable {...props} refreshing />);
+    expect(region).toHaveFocus();
+    rerender(<AdminDataTable {...props} refreshing />);
+    rerender(<AdminDataTable {...props} data={[...rows].reverse()} />);
+    expect(alpha).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(props.onRowClick).toHaveBeenCalledExactlyOnceWith(rows[0]);
+  });
+
+  it.each(['replaced', 'scope', 'page', 'sort', 'tab', 'pointer', 'wheel', 'error'])('cancels row focus restoration on %s', async reason => {
+    const user = userEvent.setup();
+    const props = { ...table, data: rows, total: 18, onRowClick: vi.fn() };
+    const view = (options: Partial<React.ComponentProps<typeof AdminDataTable<Row>>> = {}) => (
+      <><AdminDataTable {...props} {...options} /><button>Outside</button></>
+    );
+    const { rerender } = render(view());
+    const region = screen.getByRole('region');
+    await user.tab();
+    await user.keyboard('{ArrowDown}');
+    rerender(view({ refreshing: true }));
+    expect(region).toHaveFocus();
+    if (reason === 'tab') {
+      await user.tab();
+      expect(screen.getByRole('button', { name: 'Outside' })).toHaveFocus();
+      await user.tab({ shift: true });
+      expect(region).toHaveFocus();
+    }
+    if (reason === 'pointer') fireEvent.pointerDown(region);
+    if (reason === 'wheel') fireEvent.wheel(region);
+    if (reason === 'scope') rerender(view({ refreshing: true, loading: true }));
+    rerender(view({
+      ...(reason === 'replaced' && { data: rows.slice(1) }),
+      ...(reason === 'page' && { page: 1 }),
+      ...(reason === 'sort' && { sortBy: 'name' }),
+      ...(reason === 'error' && { loadError: 'Unavailable' }),
+    }));
+    expect(region).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(props.onRowClick).not.toHaveBeenCalled();
+  });
+
+  it('never returns focus by position alone', async () => {
+    const user = userEvent.setup();
+    const props = { ...table, total: 1, columns: [{ key: 'name', header: 'Name', render: (item: string) => item }] };
+    const { rerender } = render(<AdminDataTable {...props} data={['First']} />);
+    await user.tab();
+    await user.keyboard('{ArrowDown}');
+    expect(screen.getByText('First').closest('tr')).toHaveFocus();
+    rerender(<AdminDataTable {...props} data={['First']} refreshing />);
+    rerender(<AdminDataTable {...props} data={['Other']} />);
+    expect(screen.getByRole('region')).toHaveFocus();
+  });
+
   it('withholds the range until the first successful page and announces loading outside the busy table', () => {
     const displayedRows = vi.fn(({ from, to, count }) => `${from}–${to} из ${count}`);
     const props = { ...table, paginationLabels: { displayedRows }, loadingLabel: 'Загрузка списка' };

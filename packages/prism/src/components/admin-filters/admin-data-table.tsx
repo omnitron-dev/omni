@@ -13,7 +13,7 @@ import { EmptyIcon } from '../../icons/empty.js';
 
 import { Fragment } from 'react';
 import type { ReactNode, SyntheticEvent } from 'react';
-import { useCallback, useMemo } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef } from 'react';
 import MuiTable from '@mui/material/Table';
 import TableBody from '@mui/material/TableBody';
 import TableCell from '@mui/material/TableCell';
@@ -334,6 +334,31 @@ export function AdminDataTable<T>({
   const hasRows = !loading && data.length > 0;
   const empty = !busy && !hasRows;
   const showPlaceholders = busy && !hasRows;
+
+  // Native inert blurs a focused row. Keep keyboard navigation in its
+  // viewport and restore only the same keyed DOM node, never a row index.
+  const bodyRef = useRef<HTMLTableSectionElement>(null);
+  const scope = useMemo(() => ({ page, pageSize, sortBy, sortOrder }), [page, pageSize, sortBy, sortOrder]);
+  const parked = useRef<{ node: HTMLElement; scope: typeof scope } | null>(null);
+  const cancelReturn = () => { parked.current = null; };
+  useLayoutEffect(() => {
+    if (!refreshing && !parked.current) return;
+    const body = bodyRef.current;
+    const viewport = body?.closest<HTMLElement>('[role="region"]');
+    if (!body || !viewport) return;
+    const active = body.ownerDocument.activeElement;
+    const saved = parked.current;
+    if (saved && (scope !== saved.scope || !hasRows || active !== viewport || !body.contains(saved.node))) {
+      cancelReturn();
+    } else if (saved && !refreshing) {
+      cancelReturn();
+      if (!loadError) saved.node.focus();
+    } else if (refreshing && hasRows && active instanceof HTMLElement && body.contains(active)) {
+      viewport.focus({ preventScroll: true });
+      if (active.closest('tr')?.hasAttribute('data-keyed')) parked.current = { node: active, scope };
+    }
+  });
+
   const getRowKey = useCallback(
     (row: T, index: number): string => {
       if (rowKey) return rowKey(row);
@@ -504,7 +529,15 @@ export function AdminDataTable<T>({
           {bulkActions(selection)}
         </Stack>
       )}
-      <TableViewport label={scrollLabel} maxHeight={maxHeight} keyboardNavigation={!busy}>
+      <TableViewport
+        label={scrollLabel}
+        maxHeight={maxHeight}
+        keyboardNavigation={!busy}
+        onBlur={cancelReturn}
+        onPointerDown={cancelReturn}
+        onWheel={cancelReturn}
+        onKeyDown={cancelReturn}
+      >
         <MuiTable aria-busy={busy} sx={{ minWidth }} size={dense ? 'small' : 'medium'} stickyHeader={stickyHeader}>
           <StyledTableHead>
             <TableRow>
@@ -549,6 +582,7 @@ export function AdminDataTable<T>({
           </StyledTableHead>
 
           <TableBody
+            ref={bodyRef}
             inert={busy}
             onPointerDownCapture={busy ? blockRowAction : undefined}
             onPointerUpCapture={busy ? blockRowAction : undefined}
@@ -568,13 +602,16 @@ export function AdminDataTable<T>({
               ? skeletonRows
               : data.map((row, index) => {
                   const key = getRowKey(row, index);
+                  const keyed = !!rowKey || (row as Record<string, unknown>)['id'] != null;
+                  const reactKey = (keyed ? 'key:' : 'position:') + key;
                   const isSelected = selectable && selection.has(key);
                   const body = (
                     <StyledTableRow
-                      key={key}
+                      key={reactKey}
+                      data-keyed={keyed || undefined}
                       hover
                       selected={isSelected}
-                      tabIndex={!busy && (rowClick || selectable) ? -1 : undefined}
+                      tabIndex={onRowClick || selectable ? -1 : undefined}
                       data-row-action={rowClick ? true : undefined}
                       onClick={rowClick ? event => { if (isRowActionTarget(event.target)) rowClick(row); } : undefined}
                       sx={{
@@ -611,7 +648,7 @@ export function AdminDataTable<T>({
                   const detail = renderExpanded?.(row, index);
                   if (detail == null) return body;
                   return (
-                    <Fragment key={`${key}-group`}>
+                    <Fragment key={`${reactKey}-group`}>
                       {body}
                       {/*
                         `hover` and the row styling are deliberately absent:

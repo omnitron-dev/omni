@@ -263,7 +263,7 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
           columns={definitionColumns}
           rowKey={(item) => item.id}
           total={definitionTotal ?? 0}
-          page={definitionTotal && page * pageSize < definitionTotal ? page : 0}
+          page={page}
           pageSize={pageSize}
           onPageChange={setPage}
           onPageSizeChange={(size) => {

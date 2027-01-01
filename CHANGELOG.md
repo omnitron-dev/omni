@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.47] - 2027-01-01
+
 ### Added
 
 - A trusted storage scheduler can withdraw an unclaimed job with `declineReady` and reconcile a proven commit after a fenced owner change with `recoverCommitted`. Both paths verify the original approval and reservation. A missing acknowledgement keeps the obligation open.

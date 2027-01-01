@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { retainNativeHandoff, retainNativeRuntime } from '../../.xec/native-delivery.mjs';
 import { runtimeArtifactDigest } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
 import './xec-host-update.test.js';
+import '../../.xec/native-transfer.test.js';
 
 async function seal(root, nodeVersion, platform = process.platform, arch = process.arch) {
   const sha256 = await runtimeArtifactDigest(root);

@@ -1,0 +1,192 @@
+// GitHub's artifact ID is immutable within an attempt. Keep bytes private until a
+// second selection and both the ZIP and native digests agree. No mutation is retried.
+import { Writable } from 'node:stream';
+import { setTimeout as pause } from 'node:timers/promises';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { $ } from '@xec-sh/core';
+import { decodeNativeZip, maxZip } from './native-zip.js';
+
+class Refusal extends Error {}
+function ensure(ok, reason) {
+  if (!ok) throw new Refusal('Native artifact: ' + reason);
+}
+const width = 6,
+  blockSize = 1024 ** 2;
+// Capture binary bytes in a bounded private Writable, never as decoded stdout,
+// and give Xec no stderr destination or sensitive argument.
+async function capture(root, argv, signal, max) {
+  const output = [],
+    controller = new AbortController();
+  let bytes = 0;
+  const sink = new Writable({
+    write(chunk, _encoding, done) {
+      bytes += chunk.length;
+      if (bytes > max) controller.abort();
+      else output.push(Buffer.from(chunk));
+      done();
+    },
+  });
+  let result;
+  try {
+    result = await $.execute({
+      command: 'gh',
+      args: argv,
+      cwd: root,
+      adapter: 'local',
+      shell: false,
+      stdout: sink,
+      stderr: 'ignore',
+      signal: AbortSignal.any([signal, controller.signal]),
+      env: {
+        GH_PROMPT_DISABLED: '1',
+        GH_NO_UPDATE_NOTIFIER: '1',
+        GH_DEBUG: '',
+        GH_FORCE_TTY: '',
+        NO_COLOR: '1',
+        GH_NO_EXTENSION_UPDATE_NOTIFIER: '1',
+      },
+      progress: { enabled: false },
+      maxBuffer: max,
+      timeout: 180000,
+      nothrow: true,
+      throwOnNonZeroExit: false,
+    });
+  } catch {
+    throw new Refusal(bytes > max ? 'response too large' : 'GET failed');
+  }
+  signal.throwIfAborted();
+  ensure(bytes <= max, 'response too large');
+  if (result.exitCode !== 0 || result.signal || result.aborted || !sink.writableFinished) throw new Refusal('GET failed');
+  return Buffer.concat(output);
+}
+function sliceReply(raw, range, size) {
+  const { from, to } = range;
+  const prefix = raw.subarray(0, 65536).toString('latin1');
+  const end = /\r?\n\r?\n/.exec(prefix);
+  ensure(end, 'missing response boundary');
+  const lines = prefix.slice(0, end.index).split(/\r?\n/);
+  ensure(/^HTTP\/(?:1\.[01]|2(?:\.0)?|3(?:\.0)?) 206(?: |$)/i.test(lines.shift()), 'expected partial response');
+  const fields = new Map();
+  for (const line of lines) {
+    const m = /^([a-zA-Z0-9!#$%&'*+.^_`|~-]+):[ \t]*(.*?)\s*$/.exec(line);
+    ensure(m, 'response syntax');
+    const name = m[1].toLowerCase();
+    if (['content-range', 'content-length', 'content-encoding', 'content-type'].includes(name)) {
+      ensure(!fields.has(name), 'duplicate response field');
+      fields.set(name, m[2]);
+    }
+  }
+  const body = raw.subarray(end.index + end[0].length);
+  ensure(fields.get('content-range') === 'bytes ' + from + '-' + to + '/' + size, 'range mismatch');
+  ensure(
+    body.length === to - from + 1 &&
+      (!fields.has('content-length') || fields.get('content-length') === String(body.length)),
+    'length mismatch'
+  );
+  ensure(
+    (fields.get('content-encoding') ?? 'identity').toLowerCase() === 'identity' &&
+      !/^multipart\//i.test(fields.get('content-type') ?? ''),
+    'unexpected encoding'
+  );
+  return body;
+}
+
+export async function receiveNative(
+  { root, repo, artifact, context, evidence, directory, select, timeoutMs, progress },
+  get = capture
+) {
+  const { id, size_in_bytes: size, digest, name } = artifact;
+  const { commit, previous, node } = context;
+  const source = evidence.workflowCommit ?? commit;
+  const taggedAttempt = artifact.workflow_run?.run_attempt;
+  const runId = evidence.id,
+    attempt = evidence.attempt;
+  const valid = (a) =>
+    a?.id === id &&
+    a.name === name &&
+    a.expired === false &&
+    a.digest === digest &&
+    a.size_in_bytes === size &&
+    a.workflow_run?.id === runId &&
+    a.workflow_run.head_sha === source &&
+    a.workflow_run.run_attempt === taggedAttempt &&
+    (taggedAttempt === undefined || taggedAttempt === attempt);
+  ensure(
+    valid(artifact) &&
+      Number.isSafeInteger(id) &&
+      id > 0 &&
+      Number.isSafeInteger(size) &&
+      size > 0 &&
+      size <= maxZip &&
+      /^sha256:[a-f0-9]{64}$/.test(digest),
+    'invalid identity'
+  );
+  const group = new AbortController();
+  const budget = AbortSignal.timeout(timeoutMs);
+  const signal = AbortSignal.any(context.signal ? [group.signal, budget, context.signal] : [group.signal, budget]);
+  signal.throwIfAborted();
+  const archive = Buffer.allocUnsafe(size);
+  let next = 0,
+    completed = 0;
+  async function worker() {
+    try {
+      while (next < size) {
+        signal.throwIfAborted();
+        const from = next,
+          to = Math.min(size, from + blockSize) - 1;
+        next = to + 1;
+        const args = [
+          'api',
+          '--hostname',
+          'github.com',
+          '--method',
+          'GET',
+          '-i',
+          '-H',
+          'Accept-Encoding: identity',
+          '-H',
+          'Range: bytes=' + from + '-' + to,
+          'repos/' + repo + '/actions/artifacts/' + id + '/zip',
+        ];
+        for (let retry = 0; ; retry++) {
+          try {
+            const bytes = await get(root, args, signal, to - from + 1 + 65536);
+            signal.throwIfAborted();
+            sliceReply(bytes, { from, to }, size).copy(archive, from);
+            break;
+          } catch (error) {
+            signal.throwIfAborted();
+            if (retry >= 2 || !(error instanceof Refusal) || error.message !== 'GET failed') throw error;
+            await pause(1000 * 2 ** retry, undefined, { signal });
+          }
+        }
+        completed += to - from + 1;
+        if (completed === size || completed % (16 * blockSize) === 0)
+          progress('Received ' + completed + '/' + size + ' native bytes');
+      }
+    } catch (error) {
+      group.abort(error);
+    }
+  }
+  await Promise.all(Array.from({ length: width }, worker));
+  signal.throwIfAborted();
+  const { meta, body } = decodeNativeZip(archive, {
+    size_in_bytes: size,
+    digest,
+    runId,
+    attempt,
+    commit,
+    previous,
+    node,
+  });
+  ensure(valid(await select()), 'selection changed during download');
+  signal.throwIfAborted();
+  // The caller supplies an exclusive staging directory. It verifies the complete
+  // inventory and publishes it as a single unit after the native runtime check.
+  for (const [name, data] of [
+    ['NATIVE.json', meta],
+    ['runtime.tgz', body],
+  ])
+    await writeFile(join(directory, name), data, { flag: 'wx', mode: 0o600, signal, flush: true });
+}

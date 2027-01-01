@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { verifyReleaseJobs } from '@xec-sh/ops/release';
+import { releaseCommand, verifyReleaseJobs } from '@xec-sh/ops/release';
+import { maxZip } from './native-zip.js';
 import { setTimeout as delay } from 'node:timers/promises';
 
 export function verifyPreparationRequest(request, { commit, version }) {
@@ -230,8 +231,8 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
     if (matches.length !== 1 || artifact.expired || !Number.isSafeInteger(artifact.size_in_bytes) ||
         artifact.size_in_bytes < 1 || artifact.size_in_bytes > limit || artifact.workflow_run?.head_sha !== context.commit ||
         ((preparation || context.receiver || artifact.workflow_run.id !== undefined) && artifact.workflow_run.id !== evidence.id) ||
-        (preparation && (artifact.expired !== false || !Number.isSafeInteger(artifact.id) || artifact.id < 1 ||
-          (reply.total_count !== undefined && reply.total_count !== reply.artifacts.length))))
+        (reply.total_count !== undefined && reply.total_count !== reply.artifacts.length) ||
+        (preparation && (artifact.expired !== false || !Number.isSafeInteger(artifact.id) || artifact.id < 1)))
       throw Error(`Qualified artifact is missing, expired or ambiguous (run ${evidence.id}, ${name})`);
     return artifact;
   }
@@ -242,9 +243,18 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
     await selectArtifact({ commit: pin.commit, receiver: true }, { id: pin.runId }, name, 2 * 1024 ** 3, false);
   }
   async function downloadArtifact(context, evidence, directory, name, limit, preparation = false) {
-    const select = () => selectArtifact(context, evidence, name, limit, preparation);
+    const selection = preparation ? context : { ...context, commit: evidence.workflowCommit };
+    const select = () => selectArtifact(selection, evidence, name, limit, preparation);
     const artifact = await select();
     progress('Receiving ' + name + ' · ' + artifact.size_in_bytes + ' bytes');
+    // A caller supplying its own transport owns all I/O. Only the public GitHub
+    // endpoint with a bounded native pair uses parallel byte ranges.
+    if (!preparation && run === releaseCommand && (!process.env.GH_HOST || process.env.GH_HOST === 'github.com') &&
+        artifact.size_in_bytes >= 8 * 1024 ** 2 && artifact.size_in_bytes <= maxZip) {
+      const { receiveNative } = await import('./native-transfer.js');
+      return receiveNative({ root, repo, context, evidence, directory, artifact, select, progress,
+        timeoutMs: policy.qualification.timeoutMs });
+    }
     await run(root, 'gh', ['run', 'download', String(evidence.id), '--repo', repo, '--name', name, '--dir', directory],
       { timeoutMs: policy.qualification.timeoutMs, signal: context.signal });
     if (preparation) {
@@ -270,7 +280,7 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
           !evidence.receiverTitle || current.display_title !== evidence.receiverTitle)
         throw Error('Installed receiver qualification changed before download');
     }
-    return downloadArtifact({ ...context, commit: workflowCommit }, evidence, directory,
+    return downloadArtifact(context, { ...evidence, workflowCommit }, directory,
       'native-' + context.commit + '-' + context.node + '-' + evidence.attempt, 2 * 1024 ** 3);
   }
   async function downloadPreparation(context, runId, directory) {

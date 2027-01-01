@@ -1086,6 +1086,9 @@ async function installFixture(source, instance, artifact) {
 
 const finalizationOptions = { skip: !['linux', 'darwin'].includes(process.platform), timeout: 10_000 };
 test('local sync skips stale Turbo and freeze work without losing the verified graph on retry', finalizationOptions, async t => {
+  // This test drives three successive fake HEADs and checks the exact build
+  // calls. Keep host image enumeration out of each fake checkout.
+  withoutHostImages(t);
   const first = 'a'.repeat(40), second = 'b'.repeat(40), latest = 'c'.repeat(40);
   const { cache, run } = await finalizationFixture(t, { commit: latest });
   const root = await fs.realpath(cache), instance = path.join(root, 'independent');

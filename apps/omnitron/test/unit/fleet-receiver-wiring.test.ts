@@ -2,7 +2,8 @@ import 'reflect-metadata';
 import { randomUUID } from 'node:crypto';
 import { METADATA_KEYS } from '@omnitron-dev/titan/decorators';
 import { afterEach, expect, it, vi } from 'vitest';
-import { fleetReceiver, importFleetReceiver, importFleetReceiverCatalog } from '../../src/commands/fleet-receiver.js';
+import { fleetReceiver, fleetReceiverCompletion, importFleetReceiver, importFleetReceiverCatalog } from '../../src/commands/fleet-receiver.js';
+import { completionDigest, completionReceipt, type ReceiverCompletionRequest } from '../../src/shared/dto/receiver-completion.js';
 import { runWithAuth } from '../../src/services/auth-context.js';
 import { scrubDetails } from '../../src/services/audit.service.js';
 import type { deliverReceiver } from '../../src/services/fleet-receiver.js';
@@ -11,8 +12,9 @@ import type { FleetReceiverRequest } from '../../src/shared/dto/nodes.js';
 
 const output = vi.hoisted(() => ({ emitJson: vi.fn(() => true), emitInfo: vi.fn(), emitError: vi.fn() }));
 const local = vi.hoisted(() => ({ importReceiver: vi.fn(), loadReceiver: vi.fn(), receiverCatalogReview: vi.fn() }));
-const receiver = vi.hoisted(() => ({ deliverReceiver: vi.fn(), checkReceiverReply: vi.fn() }));
-const client = vi.hoisted(() => ({ service: vi.fn(), disconnect: vi.fn(), deliverSystemReceiver: vi.fn() }));
+const receiver = vi.hoisted(() => ({ deliverReceiver: vi.fn(), checkReceiverReply: vi.fn(),
+  receiverCompletionInputs: vi.fn(), completeFleetReceiver: vi.fn() }));
+const client = vi.hoisted(() => ({ service: vi.fn(), disconnect: vi.fn(), deliverSystemReceiver: vi.fn(), completeSystemReceiver: vi.fn() }));
 const connect = vi.hoisted(() => vi.fn(() => client));
 const catalog = vi.hoisted(() => vi.fn());
 vi.mock('../../src/services/receiver-catalog.js', () => ({ importReceiverCatalog: catalog }));
@@ -77,6 +79,7 @@ function fixture(audited = true) {
   const rpc = new NodeManagerRpcService(manager as never, audited ? { record } as never : undefined, undefined, { validateSession });
   rpc.setRemoteDeployer({} as never);
   const invoke = (q: FleetReceiverRequest = install) => runWithAuth(principal as never, () => rpc.deliverSystemReceiver(q));
+  const finish = (q: ReceiverCompletionRequest) => runWithAuth(principal as never, () => rpc.completeSystemReceiver(q));
   receiver.deliverReceiver.mockImplementation(async (q: FleetReceiverRequest, authority: Parameters<typeof deliverReceiver>[1]) => {
     await authority.confirm(nodeId);
     await authority.resolve(nodeId);
@@ -85,8 +88,38 @@ function fixture(audited = true) {
     await authority.audit(q, receipt.phase);
     return receipt;
   });
-  return { principal, validateSession, record, manager, invoke };
+  return { principal, validateSession, record, manager, invoke, finish };
 }
+
+it('accepts only a strictly selected admin completion and never retries an unconfirmed reply', async () => {
+  expect(Reflect.getMetadata(METADATA_KEYS.METHOD_AUTH, NodeManagerRpcService.prototype, 'completeSystemReceiver')?.roles)
+    .toEqual(['admin']);
+  const selector = { inboxId, manifest, review, inspector: randomUUID(), inspectorManifest: review, inspectorReview: manifest };
+  const plan = { schema: 1, kind: 'passive-receiver-completion', activationAuthorized: false, selector,
+    nodeId, endpointSha256: manifest, sshFingerprint: 'SHA256:' + 'a'.repeat(43), receiverArtifact: '1'.repeat(64),
+    inspectorArtifact: '2'.repeat(64), previousArtifact: '3'.repeat(64), manifestSha256: manifest, archive: review, bytes: 512 } as const;
+  const command = { operation: 'complete', plan, completion: completionDigest(plan) } as const;
+  const request = { ...selector, operation: command.operation, completion: command.completion };
+  const { finish, principal } = fixture();
+  await expect(fixture(false).finish(request)).rejects.toThrow('audited administrator');
+  principal.roles = ['operator'];
+  await expect(finish(request)).rejects.toThrow('admin');
+  principal.roles = ['admin'];
+  for (const extra of [{ completion: undefined }, { inspector: inboxId }, { source: '/tmp' }, { operation: 'install' }]) {
+    await expect(finish({ ...request, ...extra } as ReceiverCompletionRequest)).rejects.toThrow();
+  }
+  expect(receiver.completeFleetReceiver).not.toHaveBeenCalled();
+  receiver.receiverCompletionInputs.mockResolvedValue({ command });
+  client.service.mockResolvedValue(client);
+  client.completeSystemReceiver.mockImplementation(finish);
+  receiver.completeFleetReceiver.mockResolvedValue({ ...completionReceipt(command), selected: true });
+  await fleetReceiverCompletion(request);
+  expect(receiver.completeFleetReceiver).toHaveBeenCalledOnce();
+  expect(client.deliverSystemReceiver).not.toHaveBeenCalled();
+  expect(output.emitJson).not.toHaveBeenCalled();
+  expect(output.emitError).toHaveBeenCalledWith(expect.stringContaining('receiver-completion inspect'));
+  expect(client.disconnect).toHaveBeenCalledOnce();
+});
 
 it('sends only the validated selector to the audited RPC and checks its reply against the local input', async () => {
   const { invoke, record, manager, validateSession } = fixture();

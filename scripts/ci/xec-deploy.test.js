@@ -9,9 +9,9 @@ import { ReleaseCommandError } from '@xec-sh/ops/release';
 import { command as receiverCommand } from '../../.xec/commands/host-receiver-bind.js';
 import { command } from '../../.xec/commands/update.js';
 import { platformDeployment as platform } from '../../apps/omnitron/src/shared/host-deployment-policy.ts';
-import { deploy, supersedeDeployment } from '../../.xec/host-update/deploy.js';
+import { deploy, sealDeployment, supersedeDeployment } from '../../.xec/host-update/deploy.js';
 import { inventory } from '../../.xec/host-update/inventory.js';
-import { pairPreviewSource } from '../../apps/omnitron/src/shared/system-preview.ts';
+import { originalPrepare, pairPreviewSource, sealDigest } from '../../apps/omnitron/src/shared/system-preview.ts';
 
 const { Command } = createRequire(import.meta.resolve('@xec-sh/cli'))('commander');
 const h = c => c.repeat(64);
@@ -61,7 +61,7 @@ async function setup(t) {
     },
     async plan(version, opts) {
       assert.equal(opts.direct, true);
-      assert.equal(opts.stackReview.length, 4);
+      assert.equal(opts.stackReview.length, p.stacks.length * 2);
       assert.equal(version, p.version);
       assert.equal(opts.save, true);
       assert.equal(opts.check, undefined);
@@ -606,11 +606,16 @@ test('deploy retains the original request until the actual host-auto confirms he
 
 const sha = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-async function supersession(t, { changed = {}, delay = 1, relocated = false } = {}) {
+async function supersession(t, { changed = {}, delay = 1, relocated = false, single = false } = {}) {
   const ctx = await setup(t);
   const { p, sample, services, root } = ctx;
+  if (single) {
+    p.stacks.pop();
+    await ctx.save();
+  }
   const commit = 'a'.repeat(40);
   const source = directSite(ctx, 1);
+  if (single) source.appsTotal = source.appsOnline = 1;
   const seal = (host, tree, at) => {
     for (const [i, app] of host.apps.entries()) {
       app.name = p.stacks[i] + '/app' + i;
@@ -677,6 +682,80 @@ async function supersession(t, { changed = {}, delay = 1, relocated = false } = 
   const reconcile = review => supersedeDeployment(p.nodeId, p.requestId, accepted, { review }, options);
   return { ...ctx, source, active, history, read, before, after, options, live, seen, next, saveFile: save, reconcile };
 }
+
+async function unresolvedPrepare(t) {
+  const ctx = await supersession(t, { single: true, relocated: true });
+  const { p, before, options, root } = ctx;
+  const pins = { operatorInbox: randomUUID(), operatorManifest: h('0'), operatorRecipient: h('6'),
+    priorReview: h('2'), priorHostReview: h('3'), priorNativeReview: h('4'), priorResidentReview: h('5') };
+  const file = path.join(root, 'pins.json');
+  await ctx.saveFile(file, pins);
+  const { inboxId, manifest, recipientReview, revision, hostReview } = before;
+  const { source } = pairPreviewSource({ project: 'one', stack: 'dev' }, before.source.apps);
+  const evidence = { requestId: p.requestId, nodeId: p.nodeId, inboxId, manifest, recipientReview, revision, hostReview,
+    ...pins, sourceUnits: { ownerUnitSha256: p.ownerUnitSha256, guardianUnitSha256: p.guardianUnitSha256 },
+    attemptSha256: sha(originalPrepare(before)), stateSha256: h('8'),
+    boot: { protocol: 1, mode: 'preserve', source, savedStart: h('0'), currentStart: h('1') } };
+  const calls = [], fault = {};
+  const call = async (argv, timeout) => {
+    if (argv[2] !== 'system-seal') return options.call(argv, timeout);
+    const op = argv[3];
+    calls.push(op);
+    const sealReview = sealDigest(evidence);
+    assert.deepEqual(argv, ['fleet', 'rollout', 'system-seal', op, inboxId, '--manifest', manifest,
+      '--recipient-review', recipientReview, '--revision', String(revision), '--host-review', hostReview,
+      '--operator-inbox', pins.operatorInbox, '--operator-manifest', pins.operatorManifest,
+      '--operator-recipient', pins.operatorRecipient, ...(op === 'review' ? [] : ['--seal-review', sealReview])]);
+    if (op === 'seal' && fault.lost) throw Error('lost seal response');
+    return { schema: 1, phase: op === 'review' ? 'reviewed' : 'sealed', evidence: structuredClone(evidence), sealReview };
+  };
+  const seal = (review, observe = false) =>
+    sealDeployment(p.nodeId, p.requestId, file, { review, observe }, { ...options, call });
+  return { ...ctx, pins, evidence, calls, fault, seal };
+}
+
+test('deploy seals only an independently observed blocked prepare under its original deployment lock', async t => {
+  const ctx = await unresolvedPrepare(t);
+  const { review, phase } = await ctx.seal();
+  assert.equal(phase, 'reviewed');
+  assert.equal((await ctx.read(ctx.active)).terminal, undefined);
+  assert.equal((await ctx.seal(review)).phase, 'sealed');
+  assert.deepEqual(ctx.calls, ['review', 'review', 'seal', 'observe']);
+  assert.equal((await ctx.read(ctx.active)).terminal, 'sealed');
+  assert.equal((await ctx.read(ctx.history)).sealed.proof.sealReview, review);
+  await assert.rejects(ctx.run(), /cannot be resumed/);
+  await assert.rejects(ctx.seal(review));
+  assert.equal((await ctx.seal(review, true)).phase, 'sealed');
+  assert.equal(ctx.calls.filter(x => x === 'seal').length, 1);
+});
+
+test('a lost seal reply permits only observation, never a second dispatch or another deploy', async t => {
+  const ctx = await unresolvedPrepare(t);
+  const { review } = await ctx.seal();
+  ctx.fault.lost = true;
+  await assert.rejects(ctx.seal(review), /lost seal/);
+  await assert.rejects(ctx.run(), /cannot be resumed/);
+  await assert.rejects(ctx.reconcile(), /pending preparation seal/);
+  await assert.rejects(ctx.seal(review), /Observe/);
+  await assert.rejects(ctx.seal(h('3'), true), /Observe/);
+  assert.equal((await ctx.read(ctx.active)).terminal, undefined);
+  assert.equal((await ctx.seal(review, true)).phase, 'sealed');
+  assert.deepEqual(ctx.calls, ['review', 'review', 'seal', 'observe']);
+});
+
+test('a different prior acceptance, state, or pending operation cannot retire a deployment', async t => {
+  const ctx = await unresolvedPrepare(t);
+  const { review } = await ctx.seal();
+  ctx.evidence.priorReview = h('b');
+  await assert.rejects(ctx.seal(review), /Different host/);
+  ctx.evidence.priorReview = ctx.pins.priorReview;
+  ctx.evidence.stateSha256 = h('9');
+  await assert.rejects(ctx.seal(review), /Different preparation seal/);
+  ctx.before.pending = 'apply';
+  await assert.rejects(ctx.seal(review));
+  assert.deepEqual(ctx.calls, ['review', 'review', 'review']);
+  assert.equal((await ctx.read(ctx.active)).terminal, undefined);
+});
 
 async function relocatedDelivery(t) {
   const ctx = await supersession(t, { relocated: true });

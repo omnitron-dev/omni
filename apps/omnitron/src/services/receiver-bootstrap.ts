@@ -11,6 +11,7 @@ export type ReceiverStep = 'host platform' | 'administrator directory' | 'previo
   | 'source runtime' | 'installation space' | 'passive install' | 'installed directories' | 'installed path'
   | 'installed verifier' | 'installed tree' | 'installed manifest' | 'installed runtime';
 interface IO {
+  requireCopySpace?: boolean;
   /** Collect extra evidence for an unresolved extension, never for admission. */
   observeVacancy?: boolean;
   step?(name: ReceiverStep): void;
@@ -141,14 +142,14 @@ export async function bootstrapReceiver(operation: Operation, id: string, d: Inv
   // The archive and unpacked source remain on disk while the installer
   // copies the tree. Check the installer's reserve before any upload, and
   // again before issuing the install. A separate release mount must pass too.
-  const capacity = async (originalDevices?: string) => {
-    const staging = originalDevices === undefined;
+  const capacity = async (originalDevices?: string, retained = false) => {
+    const staging = originalDevices === undefined && !retained;
     io.step?.(staging ? 'available space' : 'installation space');
     const paths = previous ? ['/root', releases] : ['/root'];
     const devices = await run('/usr/bin/stat', '-c', '%d', '--', ...paths);
     const ids = devices.split('\n');
     if (ids.pop() !== '' || ids.length !== paths.length || ids.some(device => !/^(0|[1-9]\d{0,19})$/.test(device)) ||
-        (!staging && devices !== originalDevices)) throw Error('Receiver filesystems changed or unavailable');
+        (originalDevices !== undefined && devices !== originalDevices)) throw Error('Receiver filesystems changed or unavailable');
     const shared = ids.length === 1 || ids[0] === ids[1];
     const reply = await run('/usr/bin/stat', '-f', '-c', '%S:%b:%a', '--', ...paths);
     const rows = reply.split('\n');
@@ -250,6 +251,7 @@ export async function bootstrapReceiver(operation: Operation, id: string, d: Inv
       io.step?.('source tree');
       await verify(source);
       await checkPrevious();
+      if (io.requireCopySpace) await capacity(undefined, true);
       if (await slot(io.observeVacancy) !== '') throw Error('Receiver slot not empty');
       if (before) {
         await checkArchive();

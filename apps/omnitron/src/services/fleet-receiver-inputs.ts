@@ -190,8 +190,9 @@ function verifyInputs(dir: string, b: z.infer<typeof bindingSchema>, previous: b
   return descriptor;
 }
 
-async function checkNativeArchive(file: string, entry: z.infer<typeof inventory>['entry']) {
-  const before = identity(file, entry.bytes, true);
+export async function checkNativeArchive(file: string, entry: Pick<z.infer<typeof inventory>['entry'], 'archive' | 'bytes'>,
+  downloaded = true) {
+  const before = identity(file, entry.bytes, downloaded);
   const handle = await fs.promises.open(file, serviceReadFlags);
   try {
     const st = await handle.stat({ bigint: true });
@@ -199,7 +200,7 @@ async function checkNativeArchive(file: string, entry: z.infer<typeof inventory>
       throw Error('The native archive changed before verification');
     const hash = createHash('sha256');
     for await (const chunk of handle.createReadStream({ autoClose: false, end: entry.bytes - 1 })) hash.update(chunk);
-    if (hash.digest('hex') !== entry.archive || !isDeepStrictEqual(before, identity(file, entry.bytes, true)))
+    if (hash.digest('hex') !== entry.archive || !isDeepStrictEqual(before, identity(file, entry.bytes, downloaded)))
       throw Error('The native archive differs from its receipt');
   } finally { await handle.close(); }
 }

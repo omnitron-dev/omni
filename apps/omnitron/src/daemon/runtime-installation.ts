@@ -6,7 +6,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { openSqliteDatabase } from '@omnitron-dev/titan-database/sqlite';
 import { compareProcessLifetimes, readHostBootIdentity, readProcessLifetime } from '@omnitron-dev/common/process-identity';
 import { OMNITRON_HOME } from '../config/defaults.js';
-import { readRuntimeManifest, verifyRuntimeArtifact } from '../shared/runtime-artifact.js';
+import { inspectRuntimeArtifact, readRuntimeManifest, verifyRuntimeArtifact } from '../shared/runtime-artifact.js';
+import type { ReceiverCompletionCommand } from '../shared/dto/receiver-completion.js';
 import { RuntimeCopyRefused, runtimeReserveBytes } from '../shared/runtime-space.js';
 import type { DaemonStateStore } from './daemon-state-store.service.js';
 import type { BackendArtifact } from './backend-candidate.js';
@@ -523,12 +524,12 @@ export class RuntimeInstallation {
   }
 
   /** Exclusive across CLI processes; SQLite releases its own write lock even after SIGKILL. */
-  async exclusive<T>(operation: () => Promise<T>, options?: { stageFenceScope: string }): Promise<T> {
+  async exclusive<T>(operation: () => Promise<T>, options?: { stageFenceScope: string } | { passiveReceiver: true }): Promise<T> {
     if (this.inspection) throw new Error('A read-only runtime inspection cannot claim the installation lease');
     const { PidManager } = await loadPidManager();
     if (this.lease) throw new Error('Runtime operation is already in progress');
     const lease: InstallationLease = { token: randomUUID(), pid: process.pid, acquiredAt: new Date().toISOString() };
-    if (options) {
+    if (options && 'stageFenceScope' in options) {
       const lifetime = readProcessLifetime(process.pid);
       if (!HASH.test(options.stageFenceScope) || lifetime.state !== 'alive') throw Error('Cannot identify the stage selection holder');
       lease.stageFence = { scope: options.stageFenceScope, lifetime: lifetime.identity };
@@ -536,7 +537,9 @@ export class RuntimeInstallation {
     this.store.initSync().transaction(() => {
       const previous = this.read<InstallationLease>('runtime.lease');
       if (options && this.activation()) throw Error('The runtime registry has an unsettled activation');
-      if (previous && options) {
+      if (options && 'passiveReceiver' in options && (previous || this.selection()))
+        throw Error('Expected an idle passive receiver without an earlier installation lease');
+      if (previous && options && 'stageFenceScope' in options) {
         if (!previous.stageFence || previous.stageFence.scope !== options.stageFenceScope || !previous.token ||
             typeof previous.stageFence.lifetime !== 'string' ||
             compareProcessLifetimes(previous.stageFence.lifetime, previous.stageFence.lifetime) !== 'same' ||
@@ -589,7 +592,7 @@ export class RuntimeInstallation {
       // same verification as cold start before running their preflight.
       return this.artifact(path.basename(sourceRoot));
     }
-    const { checkBackendCandidate, backendCopyBytes } = await import('./backend-candidate.js');
+    const { checkBackendCandidate } = await import('./backend-candidate.js');
     const candidate = await checkBackendCandidate(path.join(source, 'packages/0/dist'));
     signal?.throwIfAborted();
     const destination = this.releasePath(candidate.runtimeHash);
@@ -597,9 +600,70 @@ export class RuntimeInstallation {
       await fs.lstat(destination);
       return await this.artifact(candidate.runtimeHash);
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    return this.copyCandidate(candidate, signal);
+  }
+
+  /** A separately reviewed completion never claims an existing release or
+   * takes over a stale lease. Only its own durable publication can settle it. */
+  async completeReceiver(c: ReceiverCompletionCommand, source: string, confirm: () => void) {
+    const { receiverArtifact: artifact, selector } = c.plan;
+    const destination = this.releasePath(artifact);
+    const key = 'runtime.receiver-completion:' + selector.inboxId;
+    const issued = { completion: c.completion, artifact, phase: 'issued' };
+    const published = { ...issued, phase: 'published' };
+    const passive = (expected: typeof issued | null) => {
+      confirm();
+      const conflict = this.inspection ? this.settledSelection({ allowEmpty: true })
+        : this.selection() || this.activation() || !isDeepStrictEqual(this.read('runtime.lease'), this.lease);
+      if (conflict || !isDeepStrictEqual(this.read(key), expected))
+        throw Error('Unsettled or conflicting receiver completion');
+    };
+    const vacant = async (own?: string) => {
+      const entries = await fs.readdir(this.releases);
+      if (entries.some(name => name === artifact || (name.startsWith('.install-') && name !== own)))
+        throw Error('Receiver slot or staging is occupied');
+    };
+    if (c.operation !== 'complete') {
+      if (!this.inspection) throw Error('Receiver observation requires a read-only registry');
+      const expected = c.operation === 'inspect' ? published : null;
+      passive(expected);
+      const checked = await inspectRuntimeArtifact(source, artifact);
+      if (expected) await verifyRuntimeArtifact(destination, artifact);
+      else {
+        await requireInstallationSpace(this.releases, { artifact, estimate: checked.copyBytes });
+        await vacant();
+      }
+      passive(expected);
+      return;
+    }
+    await this.exclusive(async () => {
+      passive(null);
+      await vacant();
+      const { checkBackendCandidate } = await import('./backend-candidate.js');
+      const candidate = await checkBackendCandidate(path.join(source, 'packages/0/dist'), undefined, artifact);
+      const record = (before: typeof issued | null, next: typeof issued) => {
+        this.store.initSync().transaction(() => {
+          passive(before);
+          this.store.kvSetSync(key, next);
+        }).immediate();
+      };
+      await this.copyCandidate(candidate, undefined, async staging => {
+        await vacant(staging);
+        if (staging) passive(issued);
+        else record(null, issued);
+      });
+      record(issued, published);
+    }, { passiveReceiver: true });
+  }
+
+  private async copyCandidate(candidate: BackendArtifact, signal?: AbortSignal, guard?: (ownStage?: string) => Promise<void>) {
+    if (!this.lease) throw Error('Missing installation lease');
+    const { backendCopyBytes } = await import('./backend-candidate.js');
+    const destination = this.releasePath(candidate.runtimeHash);
     await requireInstallationSpace(this.releases, {
       artifact: candidate.runtimeHash, estimate: blockSize => backendCopyBytes(candidate, blockSize),
     });
+    if (guard) await guard();
     const staging = path.join(this.releases, `.install-${this.lease.token}`);
     try {
       const current = process.platform === 'darwin' && this.selection()?.current;
@@ -609,6 +673,7 @@ export class RuntimeInstallation {
       signal?.throwIfAborted();
       await publishRuntimeTree(staging, destination, async () => {
         await requireInstallationSpace(this.releases);
+        if (guard) await guard(path.basename(staging));
         signal?.throwIfAborted();
       });
       return await this.artifact(candidate.runtimeHash);

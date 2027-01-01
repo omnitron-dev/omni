@@ -9,7 +9,7 @@ import policy from '../release-policy.mjs';
 import { publishedPlatform } from '../release/published.js';
 import { planStackRecovery, runStackProfile, stackTransitions } from '../release/stack.js';
 import { privateFile, stackAuto } from '../release/stack-auto.js';
-import { deploy, supersedeDeployment } from '../host-update/deploy.js';
+import { deploy, sealDeployment, supersedeDeployment } from '../host-update/deploy.js';
 import { retainNativeHandoff } from '../native-delivery.mjs';
 import { installedCopies, resolveLocalRuntime, withLocalReader, withLocalRuntime, verifyLocalRuntime } from '../local-runtime.js';
 import { localCleanup, physicalCache } from '../local-runtime-cleanup.js';
@@ -157,7 +157,8 @@ async function runUpdate(operation, target, values, options) {
     try { return readCommandResult(response, argv.join(' '), failure ? failure.status || 1 : 0, failure); }
     catch (error) {
       if (!(error instanceof CommandResultError)) throw error;
-      if (operation === 'supersede-deploy') throw new UserError('Unable to verify the registered deployment evidence');
+      if (operation === 'supersede-deploy' || operation === 'seal-deploy')
+        throw new UserError('Unable to verify the registered deployment evidence');
       if (['deploy', 'host-auto', 'reattest', 'revalidate'].includes(operation)) throw error;
       const reply = error.reply;
       if (reply?.ok === true) output(JSON.stringify(reply.data, null, 2));
@@ -215,6 +216,13 @@ async function runUpdate(operation, target, values, options) {
     const executable = runtime ? path.join(runtime, 'node') : values.cli ?? 'omnitron';
     const prefix = candidate ? [path.join(candidate, 'cli/omnitron.js')] : [];
     const call = argv => invoke(executable, prefix, argv, signal);
+    if (operation === 'seal-deploy') {
+      const cancellation = getExecutionSignal();
+      return sealDeployment(target, values.requestId, path.resolve(root, values.pins), values, {
+        root, progress, signal: cancellation, wait: options.wait,
+        call: (args, timeout) => invoke(executable, prefix, args, cancellation, timeout),
+      });
+    }
     if (operation === 'supersede-deploy') {
       const cancellation = getExecutionSignal();
       return supersedeDeployment(target, values.requestId, path.resolve(root, values.accepted), values, {
@@ -418,6 +426,16 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .action((profile, options) => planStackRecovery(profile, options));
   const transitionOption = () => program.createOption('--transition <mode>',
     'Keep infrastructure by default (preserve), require verified overlap (seamless), or allow a full stop (reconcile)').choices(stackTransitions);
+  update.command('seal-deploy <node-id> <request-id>').allowExcessArguments(false)
+    .description('Fence an unresolved direct prepare with an independently verified operator')
+    .requiredOption('--pins <file>', 'Private JSON binding the independent operator and prior acceptance')
+    .option('--dry-run', 'Check the original attempt and generate a seal review without closing it (default)')
+    .option('--review <digest>', 'Seal the exact reviewed preparation once and independently observe its result')
+    .option('--observe', 'Only observe and reconcile a previously issued seal for --review')
+    .action((node, requestId, values, cmd) => runUpdate('seal-deploy', node, {
+      requestId, pins: values.pins, review: values.review, observe: values.observe,
+      dryRun: !!(values.dryRun || cmd.optsWithGlobals().dryRun || values.review === undefined),
+    }, options));
   update.command('supersede-deploy <node-id> <request-id>').allowExcessArguments(false)
     .description('Retire an unresolved preparation after a separate accepted direct installation of the same release')
     .requiredOption('--accepted <file>', 'The exact host-auto binding of the later accepted transition')

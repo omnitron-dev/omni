@@ -1,13 +1,17 @@
 import fs from 'node:fs';
+import { parseStrict } from '../../data/operations/recovery-observations.js';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { readOwnedServiceBytes } from '../commands/service-record.js';
 import type { FleetReceiverReceipt, StageFenceRecipient } from '../shared/dto/nodes.js';
 import { shellEscape } from '../shared/shell-escape.js';
-import { stageFenceRecipient } from './legacy-stage-fence.js';
+import { adminStageCommand, stageFenceRecipient } from './legacy-stage-fence.js';
+import { fleetTransitionTiming } from '../shared/fleet-transition-timing.js';
 import { recordDelivery, sha } from './fleet-delivery-inputs.js';
 import { loadReceiver, type ReceiverRequest } from './fleet-receiver-inputs.js';
 import { RuntimeCopyRefused } from '../shared/runtime-space.js';
+import { completionDigest, completionPurpose, completionReceipt, decodeCompletion, encodeCompletion, receiverCompletionRequest,
+  type ReceiverCompletionCommand, type ReceiverCompletionRequest } from '../shared/dto/receiver-completion.js';
 import { bootstrapReceiver, VacantReceiverSlot, type ReceiverStep } from './receiver-bootstrap.js';
 import type { DeployTarget, RemoteDeployer } from './remote-deployer.service.js';
 
@@ -39,6 +43,7 @@ function checkAttempt(dir: string, request: ReceiverRequest, extension = false) 
 }
 
 const refusal = 'copy-refused.json';
+const issued = 'completion-requested.json', published = 'completion.json';
 const present = (dir: string, name: string) => !!fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false });
 
 // A controller observation is not an installation receipt. It describes
@@ -61,6 +66,16 @@ export type ReceiverVacancyObservation = ReturnType<typeof vacancyObservation>;
 function verifyInstallation(dir: string, request: ReceiverRequest, result: FleetReceiverReceipt, recordMissing = false) {
   checkAttempt(dir, request, result.previousArtifact !== undefined);
   if (present(dir, refusal)) throw Error('Conflicting receiver refusal');
+  if (present(dir, issued) || present(dir, published)) {
+    if (!result.previousArtifact || present(dir, 'verified.json')) throw Error('Conflicting installation histories');
+    const intent = readCompletion(dir);
+    const { selector } = intent.plan;
+    if (selector.inboxId !== request.inboxId || selector.review !== request.review || selector.manifest !== request.manifest ||
+        intent.plan.receiverArtifact !== result.receiverArtifact || intent.plan.previousArtifact !== result.previousArtifact)
+      throw Error('Different receiver completion');
+    confirmPublication(dir, intent, false);
+    return;
+  }
   const expected = bytes({ request, result });
   const file = path.join(dir, 'verified.json');
   if (recordMissing && !fs.lstatSync(file, { throwIfNoEntry: false })) recordDelivery(dir, 'verified.json', expected);
@@ -83,6 +98,7 @@ function verifyPrevious({ previous, b }: Input) {
 export async function verifiedReceiver(request: { inboxId: string; manifest: string; review: string }, home: string) {
   const input = await loadReceiver({ ...request, operation: 'inspect' }, home);
   verifyPrevious(input);
+  await recheckInspector(input, home);
   verifyInstallation(input.dir, { ...input.q, operation: 'install' }, receipt(input));
   const { nodeId, sshFingerprint, endpointSha256 } = input.b;
   return { recipient: { nodeId, sshFingerprint, endpointSha256 }, entry: input.descriptor.entry };
@@ -99,6 +115,7 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
   const { q, b, descriptor, dir } = input;
   const result = receipt(input);
   verifyPrevious(input);
+  await recheckInspector(input, home);
   const expected = { nodeId: b.nodeId, sshFingerprint: b.sshFingerprint, endpointSha256: b.endpointSha256 };
   const confirm = async () => {
     if (!isDeepStrictEqual(await authority.confirm(b.nodeId), expected)) throw Error('Receiver registration changed');
@@ -134,7 +151,7 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
         },
         begin: () => {
           verifyPrevious(input);
-          if (['verified.json', 'install-requested.json', refusal].some(file => present(dir, file)))
+          if (['verified.json', 'install-requested.json', refusal, issued, published].some(file => present(dir, file)))
             throw Error('Receiver receipt already exists');
           recordDelivery(dir, 'attempt.json', bytes(q));
         },
@@ -200,5 +217,139 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
     const failure = q.operation === 'install' ? 'Installation unconfirmed. Inspect the original ID. Do not repeat install.'
       : 'No verified passive receiver observation.';
     throw Error(`${failure} Failed at ${step}.`);
+  }
+}
+
+function readCompletion(dir: string) {
+  const raw = readOwnedServiceBytes(path.join(dir, issued), process.getuid!(), 4096, true);
+  const command = decodeCompletion(raw.toString('base64url'));
+  if (command.operation !== 'complete') throw Error('Invalid original completion intent');
+  return command;
+}
+
+async function recheckInspector(input: Input, home?: string) {
+  if (!present(input.dir, issued)) return;
+  const { plan, completion } = readCompletion(input.dir);
+  const current = await receiverCompletionInputs({ ...plan.selector, operation: 'inspect', completion }, home);
+  if (!isDeepStrictEqual(current.original, input)) throw Error('Receiver completion no longer matches the inspected import');
+}
+
+function confirmPublication(dir: string, c: ReceiverCompletionCommand, record: boolean) {
+  if (!isDeepStrictEqual(readCompletion(dir), { ...c, operation: 'complete' }) ||
+      present(dir, 'verified.json') || present(dir, refusal)) throw Error('Conflicting receiver completion');
+  const proof = bytes(completionReceipt(c));
+  if (record && !present(dir, published)) recordDelivery(dir, published, proof);
+  if (!readOwnedServiceBytes(path.join(dir, published), process.getuid!(), 4096, true).equals(proof))
+    throw Error('Unconfirmed receiver completion');
+}
+
+/** The independent inspector must already be installed via the ordinary
+ * three-build bootstrap on this recipient, with the same verified predecessor. */
+export async function receiverCompletionInputs(data: ReceiverCompletionRequest, home?: string) {
+  const { operation, completion, ...selector } = receiverCompletionRequest.parse(data);
+  const { inboxId, manifest, review, inspector, inspectorManifest, inspectorReview } = selector;
+  const original = await loadReceiver({ operation: 'inspect', inboxId, manifest, review }, home);
+  const other = await loadReceiver({ operation: 'inspect', inboxId: inspector, manifest: inspectorManifest, review: inspectorReview }, home);
+  const { b, descriptor: { entry, manifestSha256 }, dir } = original;
+  if (!b.previous || !isDeepStrictEqual(b.previous, other.b.previous) || entry.commit === other.descriptor.entry.commit ||
+      present(other.dir, issued) || present(other.dir, published) || present(dir, refusal) || present(dir, 'verified.json'))
+    throw Error('Expected a separate original inspector and an unresolved extension');
+  verifyPrevious(original);
+  verifyPrevious(other);
+  receipt(original);
+  checkAttempt(dir, { ...original.q, operation: 'install' }, true);
+  verifyInstallation(other.dir, { ...other.q, operation: 'install' }, receipt(other));
+  const { nodeId, endpointSha256, sshFingerprint } = b;
+  const recipient = { nodeId, endpointSha256, sshFingerprint };
+  const plan = { schema: 1, kind: 'passive-receiver-completion', activationAuthorized: false, selector, ...recipient,
+    receiverArtifact: entry.artifact, previousArtifact: b.previous.artifact, inspectorArtifact: other.descriptor.entry.artifact,
+    manifestSha256, archive: entry.archive, bytes: entry.bytes } as const;
+  const command = { operation, plan, completion: completionDigest(plan) };
+  if (operation !== 'review' && completion !== command.completion) throw Error('Wrong receiver completion approval');
+  if (operation === 'inspect') {
+    if (!isDeepStrictEqual(readCompletion(dir), { ...command, operation: 'complete' })) throw Error('Different completion intent');
+  } else if (present(dir, issued) || present(dir, published)) throw Error('Use completion inspect; do not repeat');
+  return { command, recipient, original, other };
+}
+
+interface CompletionAuthority extends Pick<Authority, 'confirm' | 'resolve'> {
+  audit(q: ReceiverCompletionRequest, phase: string): Promise<void>;
+}
+
+export async function completeFleetReceiver(data: ReceiverCompletionRequest, authority: CompletionAuthority,
+  deployer: Omit<Channel, 'uploadToNode'>, home?: string) {
+  const q = receiverCompletionRequest.parse(data);
+  const inputs = await receiverCompletionInputs(q, home);
+  const { command, recipient, original, other } = inputs;
+  const reply = completionReceipt(command);
+  const confirm = async () => {
+    if (!isDeepStrictEqual(await authority.confirm(recipient.nodeId), recipient)) throw Error('Receiver registration changed');
+  };
+  await confirm();
+  const target = Object.freeze({ ...await authority.resolve(recipient.nodeId) });
+  if (target.username !== 'root' || !isDeepStrictEqual(stageFenceRecipient(target), recipient))
+    throw Error('Unconfirmed completion recipient');
+  for (const artifact of [reply.inspectorArtifact, reply.receiverArtifact, reply.previousArtifact])
+    await deployer.admitMaintenanceRuntime(target, artifact);
+  await confirm();
+  await authority.audit(q, 'requested');
+  try {
+    await deployer.underLease(target, completionPurpose(command), async () => {
+      const fresh = async (operation: 'review' | 'complete' | 'inspect') => {
+        const checked = await receiverCompletionInputs({ ...q, operation }, home);
+        if (!isDeepStrictEqual(checked, { ...inputs, command: { ...command, operation } }))
+          throw Error('Completion inputs changed');
+        await deployer.confirmLease(target, 'recheck receiver completion');
+        await confirm();
+      };
+      const inspect = async (input: Input, vacant: boolean) => {
+        const forbidden = (): never => { throw Error('Inspection cannot stage a receiver'); };
+        try {
+          await bootstrapReceiver('inspect', input.b.inboxId, input.descriptor, {
+            observeVacancy: vacant, requireCopySpace: vacant, begin: forbidden, upload: forbidden,
+            run: async args => {
+              await confirm();
+              const answer = await deployer.readReceiverOutput(target, args.map(shellEscape).join(' '), fleetTransitionTiming.inspection);
+              await confirm();
+              return answer;
+            },
+          }, input.previous);
+        } catch (error) {
+          if (vacant && error instanceof VacantReceiverSlot && error.observedAt) return;
+          throw error;
+        }
+        if (vacant) throw Error('Receiver slot occupied');
+      };
+      await inspect(other, false);
+      if (q.operation !== 'inspect') await inspect(original, true);
+      const invoke = async (input: ReceiverCompletionCommand) => {
+        const encoded = encodeCompletion(input);
+        const cmd = adminStageCommand(reply.inspectorArtifact, 'receiver-completion --request ' + encoded);
+        if (input.operation === 'complete') recordDelivery(original.dir, issued, Buffer.from(encoded, 'base64url'));
+        const result = await deployer.readReceiverOutput(target, cmd, fleetTransitionTiming.inspection);
+        await deployer.confirmLease(target, 'confirm receiver completion');
+        await confirm();
+        if (result.code !== 0 || result.stderr !== '' || Buffer.byteLength(result.stdout) > 4096 ||
+            !isDeepStrictEqual(parseStrict(result.stdout), { ok: true, data: completionReceipt(input) }))
+          throw Error('Missing completion response');
+      };
+      if (q.operation === 'complete') {
+        await confirm();
+        await invoke({ ...command, operation: 'preflight' });
+      }
+      await fresh(q.operation);
+      await invoke(command);
+      if (q.operation !== 'review') {
+        await inspect(original, false);
+        await fresh('inspect');
+        confirmPublication(original.dir, command, true);
+      }
+    }, undefined, confirm);
+    await confirm();
+    await authority.audit(q, reply.phase);
+    return reply;
+  } catch {
+    await authority.audit(q, 'unconfirmed');
+    throw Error('Receiver completion unconfirmed. Inspect the original completion before any further action.');
   }
 }

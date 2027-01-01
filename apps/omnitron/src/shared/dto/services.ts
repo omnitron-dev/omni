@@ -871,11 +871,14 @@ export interface IOmnitronNodesService {
   recoverLegacyStageFence(data: { action: 'prepare' | 'finish'; recordId: string; nodeId: string; inspectorArtifact: string }): Promise<import('./nodes.js').RegisteredStageRecoveryReceipt>;
   getSystemDeliveryRecipient(data: { nodeId: string }): Promise<import('./nodes.js').StageFenceRecipient>;
   deliverSystemReceiver(data: import('./nodes.js').FleetReceiverRequest): Promise<import('./nodes.js').FleetReceiverReceipt>;
+  completeSystemReceiver(data: import('./receiver-completion.js').ReceiverCompletionRequest):
+    Promise<import('./receiver-completion.js').ReceiverCompletionReceipt>;
   deliverSystemInputs(data: import('./nodes.js').FleetDeliveryRequest): Promise<{
     activationAuthorized: false; review: string; phase: string;
   }>;
   previewSystemPair(data: import('./nodes.js').FleetPreviewRequest): Promise<{ revision: number; reports: unknown[] }>;
   transitionSystemPair(data: import('./nodes.js').FleetTransitionRequest): Promise<import('./nodes.js').FleetTransitionReceipt | { phase: 'pending' }>;
+  sealSystemPreparation(data: import('../system-preview.js').SealRequest): Promise<import('../system-preview.js').SealResult>;
   prepareUserPair(data: import('./nodes.js').FleetUserPairPreparation): Promise<{ binding: unknown; review: string }>;
   inspectUserEnrollment(data: import('./user-enrollment.js').UserEnrollmentRequest):
     Promise<import('./user-enrollment.js').UserEnrollment>;

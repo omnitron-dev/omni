@@ -6,12 +6,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { dataChannelRequest, fromDataChannel } from '../../src/execution/data-channel.js';
-import { checkReceiverReply, deliverReceiver } from '../../src/services/fleet-receiver.js';
-import { loadReceiver, type ReceiverRequest } from '../../src/services/fleet-receiver-inputs.js';
+import { checkReceiverReply, completeFleetReceiver, deliverReceiver, verifiedReceiver } from '../../src/services/fleet-receiver.js';
+import { completionReceipt, decodeCompletion, type ReceiverCompletionRequest } from '../../src/shared/dto/receiver-completion.js';
+import { loadReceiver, receiverRequest, type ReceiverRequest } from '../../src/services/fleet-receiver-inputs.js';
 import { sha } from '../../src/services/fleet-delivery-inputs.js';
 import { stageFenceRecipient } from '../../src/services/legacy-stage-fence.js';
 
-vi.mock('../../src/services/fleet-receiver-inputs.js', () => ({ loadReceiver: vi.fn() }));
+vi.mock('../../src/services/fleet-receiver-inputs.js', async load => ({
+  ...await load<typeof import('../../src/services/fleet-receiver-inputs.js')>(), loadReceiver: vi.fn(),
+}));
 const dispose: string[] = [];
 afterEach(() => {
   for (const dir of dispose.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
@@ -116,7 +119,8 @@ function fixture(registrationId: string = randomUUID(), build = 'a') {
   };
   const send = (operation: ReceiverRequest['operation'], review?: string) =>
     deliverReceiver({ ...q, operation, ...(review && { review }) }, authority, channel);
-  return { b, authority, steps, uploads, send, alter, input, dir, pin, install, confirmLease, revoke: () => { revoke = true; } };
+  return { b, authority, steps, uploads, send, alter, input, dir, pin, install, confirmLease, channel,
+    publish: () => { occupied = true; }, revoke: () => { revoke = true; } };
 }
 
 async function extension() {
@@ -130,6 +134,101 @@ async function extension() {
   next.input.previous = { ...pin, b, dir, descriptor };
   return { ...next, previous: next.input.previous, pin };
 }
+
+async function unsettledExtension() {
+  const f = await extension();
+  const { review } = await f.send('review');
+  f.install.mockImplementation(() => { throw Error('unknown'); });
+  await expect(f.send('install', review)).rejects.toThrow('Do not repeat');
+  const other = fixture(f.b.nodeId, 'c');
+  other.input.previous = f.previous;
+  other.input.b.previous = f.pin;
+  const { review: inspectorReview } = await other.send('review');
+  await other.send('install', inspectorReview);
+  const selector = { inboxId: f.b.inboxId, manifest: f.input.q.manifest, review,
+    inspector: other.b.inboxId, inspectorManifest: other.input.q.manifest, inspectorReview };
+  vi.mocked(loadReceiver).mockImplementation(async q => {
+    const input = q.inboxId === selector.inspector ? other.input : f.input;
+    if (q.inboxId !== input.b.inboxId || q.manifest !== input.q.manifest) throw Error('Unexpected input');
+    return { ...input, q: receiverRequest.parse(q) };
+  });
+  const calls: string[] = [];
+  let lose = false, refuse = false;
+  const channel: Parameters<typeof completeFleetReceiver>[2] = {
+    ...f.channel,
+    readReceiverOutput: async (target, cmd, timeout) => {
+      const payload = cmd.split(' service receiver-completion --request ')[1];
+      if (!payload) {
+        const control = cmd.includes(other.b.inboxId) || cmd.includes(other.input.descriptor.entry.artifact);
+        return (control ? other : f).channel.readReceiverOutput(target, cmd, timeout);
+      }
+      expect(cmd).toContain('/releases/' + other.input.descriptor.entry.artifact + '/node');
+      const command = decodeCompletion(payload);
+      calls.push(command.operation);
+      if (command.operation === 'preflight' && refuse) throw Error('Missing protocol or unsettled registry');
+      if (command.operation === 'complete') {
+        expect(fs.existsSync(path.join(f.dir, 'completion-requested.json'))).toBe(true);
+        f.publish();
+        if (lose) throw Error('lost after publication');
+      }
+      return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, data: completionReceipt(command) }) + '\n' };
+    },
+  };
+  const run = (operation: ReceiverCompletionRequest['operation'], completion?: string) =>
+    completeFleetReceiver({ ...selector, operation, ...(completion && { completion }) }, f.authority, channel);
+  return { f, other, selector, run, calls, lose: () => { lose = true; }, refuse: () => { refuse = true; } };
+}
+
+it.each([true, false])('binds one distinct completion to the original extension without replay (lost=%s)', async lost => {
+  const { f, selector, run, calls, lose } = await unsettledExtension();
+  const request = { inboxId: selector.inboxId, manifest: selector.manifest, review: selector.review };
+  const prior = fs.readFileSync(path.join(f.dir, 'install-requested.json'));
+  const { completion } = await run('review');
+  await expect(run('inspect', completion)).rejects.toThrow();
+  await expect(run('complete', sha('other'))).rejects.toThrow();
+  if (lost) {
+    lose();
+    await expect(run('complete', completion)).rejects.toThrow('unconfirmed');
+    await expect(f.send('inspect', selector.review)).rejects.toThrow();
+    await expect(verifiedReceiver(request, 'fixture')).rejects.toThrow();
+  } else await expect(run('complete', completion)).resolves.toMatchObject({ phase: 'published', originalOutcome: 'unknown' });
+  await expect(run('complete', completion)).rejects.toThrow('do not repeat');
+  await expect(run('review')).rejects.toThrow();
+  for (let n = 0; n < 2; n++) await expect(run('inspect', completion)).resolves.toMatchObject({
+    ...selector, phase: 'published', completion, selected: false, activationAuthorized: false, originalOutcome: 'unknown',
+  });
+  await expect(verifiedReceiver(request, 'fixture')).resolves.toMatchObject({ entry: f.input.descriptor.entry });
+  expect(calls).toEqual(['review', 'preflight', 'complete', 'inspect', 'inspect']);
+  expect(f.install).toHaveBeenCalledOnce();
+  expect(f.uploads).toEqual(['binary', 'archive']);
+  expect(fs.readFileSync(path.join(f.dir, 'install-requested.json'))).toEqual(prior);
+  for (const file of ['verified.json', 'copy-refused.json']) expect(fs.existsSync(path.join(f.dir, file))).toBe(false);
+  fs.writeFileSync(path.join(f.dir, 'completion.json'), '{}');
+  await expect(verifiedReceiver(request, 'fixture')).rejects.toThrow();
+  await expect(run('inspect', completion)).rejects.toThrow();
+});
+
+it.each(['capacity', 'archive', 'slot', 'predecessor', 'intent', 'inspector', 'lease', 'refusal', 'preflight'])(
+  'requires fresh completion evidence before issuing (%s)', async fault => {
+    const { f, other, run, calls, refuse } = await unsettledExtension();
+    const { completion } = await run('review');
+    if (fault === 'slot') f.publish();
+    if (fault === 'preflight') refuse();
+    if (fault === 'lease') f.confirmLease.mockRejectedValueOnce(Error('lease lost'));
+    if (fault === 'intent') fs.writeFileSync(path.join(f.dir, 'attempt.json'), '{}');
+    if (fault === 'refusal') fs.writeFileSync(path.join(f.dir, 'copy-refused.json'), '{}');
+    if (fault === 'inspector') fs.writeFileSync(path.join(other.dir, 'verified.json'), '{}');
+    if (fault === 'predecessor') fs.writeFileSync(path.join(f.previous.dir, 'verified.json'), '{}');
+    f.alter.mockImplementation((cmd, out) => {
+      if (fault === 'capacity' && cmd.includes('%S:%b:%a')) return '4096:520000000:1\n'.repeat(2);
+      if (fault === 'archive' && cmd.includes('/sha256sum') && cmd.includes('.tgz')) return 'changed';
+      return out;
+    });
+    await expect(run('complete', completion)).rejects.toThrow();
+    expect(calls).toEqual(['lease', 'preflight'].includes(fault) ? ['review', 'preflight'] : ['review']);
+    expect(fs.existsSync(path.join(f.dir, 'completion-requested.json'))).toBe(false);
+    expect(f.install).toHaveBeenCalledOnce();
+  });
 
 it('rechecks a revoked session at archive lease renewal and never reissues the transfer', async () => {
   const f = await extension();

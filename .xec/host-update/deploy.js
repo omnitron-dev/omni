@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import { archiveTiming, receiverInspectionTiming } from '../../apps/omnitron/src/shared/fleet-transition-timing.ts';
-import { pairPreviewSource, previewBootProof, requirePreviewBoot } from '../../apps/omnitron/src/shared/system-preview.ts';
+import { pairPreviewSource, previewBootProof, requirePreviewBoot, sealRequest, sealResult } from '../../apps/omnitron/src/shared/system-preview.ts';
 import { readOwnedServiceBytes } from '../../apps/omnitron/src/commands/service-record.ts';
 import { deliveryRecipient, platformDeployment as platform } from '../../apps/omnitron/src/shared/host-deployment-policy.ts';
 import { parseStrict } from '../../apps/omnitron/data/operations/recovery-observations.js';
@@ -92,6 +92,8 @@ export async function supersedeDeployment(nodeId, requestId, accepted, { review,
   await deploymentDirectory(base);
   const run = async () => {
     const current = await evidence(active), saved = await evidence(history);
+    if (await existing(path.join(directory, 'seal-intent.json')) !== undefined)
+      throw Error('Observe the pending preparation seal before any other operation');
     const { terminal, supersession, ...log } = saved;
     const owner = { requestId, policy: log.policy };
     if (log.requestId !== requestId || log.nodeId !== nodeId || !digest(log.policy) ||
@@ -206,6 +208,132 @@ export async function supersedeDeployment(nodeId, requestId, accepted, { review,
       review: final.review };
   };
   return review ? withKernelFileLock(active + '.lock', run) : run();
+}
+
+function sealedOwner(record) {
+  const { terminal, sealed, ...original } = record;
+  const { requestId, policy, nodeId, plan, review } = original;
+  const proof = sealResult.parse(sealed?.proof);
+  const e = proof.evidence;
+  if (terminal !== 'sealed' || proof.phase !== 'sealed' || !uuid(requestId) || !digest(policy) ||
+      sealed.intent !== hash(original) || !digest(sealed.journal) || !digest(sealed.pins) ||
+      e.nodeId !== nodeId || e.requestId !== requestId || e.inboxId !== plan.inboxId ||
+      e.manifest !== plan.manifest || e.recipientReview !== plan.review ||
+      e.revision !== review.revision || e.hostReview !== review.hostReview)
+    throw Error('Incomplete prepare seal');
+  return { requestId, policy, terminal, review: hash(['seal-deploy/v1', nodeId, requestId, policy, sealed]) };
+}
+
+// A timeout does not imply refusal. Only a separate operator holding the
+// platform lock can exclude a late prepare. No apply/prepare capability here.
+export async function sealDeployment(nodeId, requestId, pinsFile, { review, observe, dryRun },
+    { root, home = OMNITRON_HOME, call, signal, wait, progress }) {
+  if (!uuid(nodeId) || !uuid(requestId) || (review !== undefined && (!digest(review) || dryRun)) ||
+      (observe && review === undefined)) throw Error('Expected exact deployment identifiers and one seal mode');
+  const base = path.join(root, '.release-artifacts', 'deployment');
+  const active = path.join(base, nodeId + '.json');
+  const dir = path.join(base, nodeId, requestId);
+  const history = path.join(dir, 'operation.json'), transition = path.join(dir, 'transition.json');
+  const pending = path.join(dir, 'seal-intent.json');
+  await deploymentDirectory(base);
+  return withKernelFileLock(active + '.lock', async () => {
+    const current = await evidence(active), saved = await evidence(history);
+    const { terminal, sealed, ...log } = saved;
+    const initial = { requestId, policy: log.policy };
+    if (log.requestId !== requestId || log.nodeId !== nodeId || !digest(log.policy) ||
+        log.phase !== 'plan-verified' || log.stageRequested !== true || log.plan?.verified !== true ||
+        log.operator?.verified !== true || log.plan.review !== log.operator.review ||
+        (terminal === undefined ? sealed !== undefined || !same(current, initial) :
+          !observe || terminal !== 'sealed' || !same(current, initial) && !same(current, sealedOwner(saved))))
+      throw Error('Expected the original plan-verified request');
+    const binding = await evidence(transition), pins = await evidence(pinsFile);
+    const { inboxId, manifest, recipientReview, revision, hostReview } = binding;
+    const { operatorInbox, operatorManifest, operatorRecipient,
+      priorReview, priorHostReview, priorNativeReview, priorResidentReview } = pins;
+    if (binding.nodeId !== nodeId || revision !== log.review?.revision || hostReview !== log.review.hostReview ||
+        inboxId !== log.plan.inboxId || manifest !== log.plan.manifest || recipientReview !== log.plan.review ||
+        !same(pins, { operatorInbox, operatorManifest, operatorRecipient, priorReview, priorHostReview,
+          priorNativeReview, priorResidentReview }) || operatorInbox === log.operator.inboxId ||
+        ![priorReview, priorHostReview, priorNativeReview, priorResidentReview].every(digest))
+      throw Error('Different transition, operator or prior acceptance');
+    const pin = { inboxId, manifest, recipientReview, revision, hostReview, operatorInbox, operatorManifest, operatorRecipient };
+    sealRequest.parse({ ...pin, operation: 'review' });
+    const argv = op => fleet('system-seal', op, inboxId, '--manifest', manifest, '--recipient-review', recipientReview,
+      '--revision', String(revision), '--host-review', hostReview, '--operator-inbox', operatorInbox,
+      '--operator-manifest', operatorManifest, '--operator-recipient', operatorRecipient);
+    const status = fleet('system-transition', 'status', inboxId, '--manifest', manifest,
+      '--recipient-review', recipientReview, '--revision', String(revision));
+    const check = async () => {
+      let journal;
+      await hostAuto(transition, { dryRun: true }, async (args, timeout) => {
+        const reading = same(args, status);
+        if (!reading && !same(args, fleet('delivery-recipient', nodeId))) throw Error('Unexpected seal operation');
+        const response = await call(args, timeout);
+        if (reading) journal = response;
+        return response;
+      }, progress, signal, wait);
+      if (journal.phase !== 'unconfirmed' || journal.pending !== 'prepare')
+        throw Error('Only an unconfirmed preparation can be sealed');
+      const { plan, site, planReview } = await deploymentSite(home, journal);
+      if (plan.rollout !== requestId || log.source !== hash(plan.host) || log.review.planReview !== planReview ||
+          plan.host.stacks.length !== 1 || log.review.applications !== plan.host.apps.length ||
+          log.review.containers !== plan.pair.stackReviews.resources.containers.length)
+        throw Error('Different deployment scope');
+      const [project, stack] = plan.host.stacks[0].split('/');
+      const { source, release } = pairPreviewSource({ project, stack }, plan.host.apps);
+      if (!release) throw Error('Missing installed release');
+      return { journal, source, units: unitPair(site) };
+    };
+    const snapshot = await check();
+    const { source, units: sourceUnits, journal } = snapshot;
+    const inputs = { intent: hash(log), pins: hash(pins), journal: hash(journal) };
+    const requested = await evidence(pending).catch(missing);
+    if (observe ? !requested || !same(requested, { ...inputs, review }) : requested !== undefined)
+      throw Error('Observe the original preparation seal using its exact review');
+    const requireSame = async expected => {
+      signal?.throwIfAborted();
+      if (!same(snapshot, await check()) || !same(binding, await evidence(transition)) ||
+          !same(pins, await evidence(pinsFile)) || !same(expected, await evidence(history)) ||
+          !same(current, await evidence(active)))
+        throw Error('Deployment changed while checking prepare seal');
+      signal?.throwIfAborted();
+    };
+    const inspect = async (operation, digest) => {
+      const proof = sealResult.parse(await call([...argv(operation), ...(digest ? ['--seal-review', digest] : [])], 1_800_000));
+      const { evidence: e } = proof;
+      if (proof.phase !== (operation === 'review' ? 'reviewed' : 'sealed') ||
+          digest !== undefined && proof.sealReview !== digest ||
+          !same(e, { ...e, requestId, nodeId, ...pin, ...pins, sourceUnits }) || source !== e.boot.source)
+        throw Error('Different host, attempt, operator, acceptance or source');
+      return proof;
+    };
+    const summary = proof => ({ nodeId, requestId, phase: proof.phase, review: proof.sealReview,
+      original: 'unconfirmed', pending: 'prepare', evidence: proof.evidence });
+    if (!observe) {
+      const preview = await inspect('review');
+      await requireSame(saved);
+      if (review === undefined) return summary(preview);
+      if (review !== preview.sealReview) throw Error('Different preparation seal review');
+      const intent = { ...inputs, review };
+      await saveEvidence(pending, intent);
+      await requireSame(saved);
+      if (!same(intent, await evidence(pending))) throw Error('Preparation seal intent changed');
+      signal?.throwIfAborted();
+      await inspect('seal', review);
+    }
+    const proof = await inspect('observe', review);
+    const closed = { ...log, terminal: 'sealed', sealed: { ...inputs, proof } };
+    const final = sealedOwner(closed);
+    if (terminal && !same(saved, closed)) throw Error('Different saved preparation seal');
+    await requireSame(saved);
+    if (!same({ ...inputs, review }, await evidence(pending))) throw Error('Preparation seal intent changed');
+    if (!terminal) {
+      await saveEvidence(history, closed);
+      await requireSame(closed);
+    }
+    if (!same(current, final)) await saveEvidence(active, final);
+    return summary(proof);
+  });
 }
 
 function matchesRecipient(p, reply, review) {
@@ -463,8 +591,17 @@ export async function deploy(file, { dryRun, review: unitReview }, services) {
     const current = await existing(active);
     let log = await existing(history);
     if (current?.terminal !== undefined &&
-        !['accepted', 'aborted', 'rolled-back', 'not-dispatched', 'superseded'].includes(current.terminal))
+        !['accepted', 'aborted', 'rolled-back', 'not-dispatched', 'superseded', 'sealed'].includes(current.terminal))
       throw Error('Unrecognized deployment terminal evidence');
+    if (log?.terminal === 'sealed' || current?.terminal === 'sealed' && current.requestId === requestId ||
+        log && await existing(path.join(directory, 'seal-intent.json')) !== undefined)
+      throw Error('A deployment with a prepare seal intent cannot be resumed');
+    if (current?.terminal === 'sealed') {
+      if (!uuid(current.requestId)) throw Error('Invalid sealed deployment');
+      const previous = await evidence(path.join(base, nodeId, current.requestId, 'operation.json'));
+      if (previous.nodeId !== nodeId || !same(current, sealedOwner(previous)))
+        throw Error('Seal differs from the original deployment');
+    }
     if (log?.terminal === 'superseded' || current?.terminal === 'superseded' && current.requestId === requestId)
       throw Error('A superseded deployment cannot be resumed');
     if (current?.terminal === 'superseded') {

@@ -403,6 +403,16 @@ service.command('recover-stage-fence <action>')
     if (!emitJson(receipt)) emitInfo('Legacy passive stage ' + receipt.recordId + ': ' + receipt.state);
   });
 
+service.command('receiver-completion').allowExcessArguments(false)
+  .description('Handle a guarded passive receiver completion from an independent installation')
+  .requiredOption('--request <base64url>', 'Canonical Fleet request under the matching deployment lease')
+  .structuredAction(async (options: { request: string }) => {
+    const { receiveCompletion } = await import('../commands/receiver-completion.js');
+    const { emitJson, emitInfo } = await import('../commands/output.js');
+    const report = await receiveCompletion(options.request);
+    if (!emitJson(report)) emitInfo('Passive receiver completion ' + report.phase);
+  });
+
 service.command('recover-installation')
   .description('Review a dead installer or retire its exact lease in the enrolled Linux instance')
   .option('--check', 'Read the selected runtime and the abandoned installation review')
@@ -531,6 +541,25 @@ service.command('system-preview').allowExcessArguments(false)
     const { emitJson, emitInfo } = await import('../commands/output.js');
     const result = await systemPreview(options);
     if (!emitJson(result)) emitInfo('Native selection revision ' + result.revision);
+  });
+
+service.command('system-seal', { hidden: true }).allowExcessArguments(false)
+  .description('Verify an unconfirmed direct preparation under the original instance and operator locks')
+  .requiredOption('--account <name>', 'Registered service account')
+  .requiredOption('--instance <path>', 'Registered service instance')
+  .requiredOption('--state <path>', 'Physical instance directory')
+  .requiredOption('--plan-review <digest>', 'Original delivered plan descriptor')
+  .requiredOption('--request <encoded>', 'Single verified Fleet seal request')
+  .structuredAction(async options => {
+    const { systemSealCommand } = await import('../commands/systemd-pair-seal.js');
+    const { emitError, emitInfo, emitJson } = await import('../commands/output.js');
+    try {
+      const result = await systemSealCommand(options);
+      if (!emitJson(result)) emitInfo('Preparation seal ' + result.phase + ' · ' + result.sealReview);
+    } catch {
+      emitError('No confirmed direct preparation seal. Do not repeat the original action.');
+      process.exitCode = 1;
+    }
   });
 
 service.command('system-transition <operation>').allowExcessArguments(false)
@@ -1429,6 +1458,19 @@ rollout.command('import-receiver <binding>').allowExcessArguments(false)
     await importFleetReceiver(binding, options);
   });
 
+rollout.command('receiver-completion <operation> <inboxId>').allowExcessArguments(false)
+  .description('Review, complete once, or inspect an unresolved passive extension without repeating install')
+  .requiredOption('--manifest <sha256>', 'Original receiver manifest')
+  .requiredOption('--review <sha256>', 'Original installation review')
+  .requiredOption('--inspector <uuid>', 'Independently installed receiver inbox')
+  .requiredOption('--inspector-manifest <sha256>', 'Independent receiver manifest')
+  .requiredOption('--inspector-review <sha256>', 'Independent receiver installation review')
+  .option('--completion <sha256>', 'Separate review digest required for complete and inspect')
+  .structuredAction(async (operation: string, inboxId: string, options) => {
+    const { fleetReceiverCompletion } = await import('../commands/fleet-receiver.js');
+    await fleetReceiverCompletion({ operation, inboxId, ...options });
+  });
+
 rollout.command('receiver <operation> <inboxId>').allowExcessArguments(false)
   .description('Review, install or inspect the administrative receiver without selecting a runtime')
   .requiredOption('--manifest <sha256>', 'Digest returned by the local receiver import')
@@ -1507,6 +1549,21 @@ rollout.command('system-preview <inboxId>').allowExcessArguments(false)
   .structuredAction(async (inboxId: string, options) => {
     const { fleetSystemPreview } = await import('../commands/fleet-delivery.js');
     await fleetSystemPreview(inboxId, options);
+  });
+
+rollout.command('system-seal <operation> <inboxId>').allowExcessArguments(false)
+  .description('Review, seal or observe a refused direct preparation without starting a replacement')
+  .requiredOption('--manifest <sha256>', 'Original plan manifest')
+  .requiredOption('--recipient-review <sha256>', 'Original plan recipient')
+  .requiredOption('--revision <number>', 'Original native selection revision')
+  .requiredOption('--host-review <sha256>', 'Original host review')
+  .requiredOption('--operator-inbox <uuid>', 'Independent verified operator inbox')
+  .requiredOption('--operator-manifest <sha256>', 'Independent operator manifest')
+  .requiredOption('--operator-recipient <sha256>', 'Independent operator recipient')
+  .option('--seal-review <sha256>', 'Exact approval required for seal and observe')
+  .structuredAction(async (operation: string, inboxId: string, options) => {
+    const { fleetSystemSeal } = await import('../commands/fleet-system-transition.js');
+    await fleetSystemSeal(operation, inboxId, options);
   });
 
 rollout.command('system-transition <operation> <inboxId>').allowExcessArguments(false)

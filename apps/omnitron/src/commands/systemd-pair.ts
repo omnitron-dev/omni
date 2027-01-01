@@ -132,7 +132,7 @@ export function systemInstanceAnchor(state: string, uid: number): string {
   return readPrivateRuntime({ state }, uid, (_directory, anchor) => anchor);
 }
 
-function readPairUpdates<T>(request: Pick<SystemPairRequest, 'state'>, uid: number, read: (dir: string, runtime: string) => T): T {
+export function readPairUpdates<T>(request: Pick<SystemPairRequest, 'state'>, uid: number, read: (dir: string, runtime: string) => T): T {
   return readPrivateRuntime(request, uid, directory => {
     const updates = fs.openSync(directory + '/local-updates', serviceReadFlags | fs.constants.O_DIRECTORY);
     try {

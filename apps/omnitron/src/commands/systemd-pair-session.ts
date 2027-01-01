@@ -128,7 +128,7 @@ export function checkActiveReceipt(value: unknown, expected: string, phase: Runt
 }
 
 /** An incomplete dispatch, an extra intent or any action in the reverse direction is outside this observation. */
-function completedReplacement(entry: RecordFile) {
+export function completedReplacement(entry: RecordFile) {
   const started = entry.started?.target;
   const forward = [
     { action: 'stop', role: 'backend', direction: 'previous' },
@@ -209,7 +209,7 @@ export interface TransitionResult {
 
 const evidenceHash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-const preparations = {
+export const preparations = {
   read(id: string) {
     const file = path.join(root, 'prepared-' + id + '.json');
     if (!fs.lstatSync(file, { throwIfNoEntry: false })) return undefined;
@@ -229,7 +229,8 @@ const preparations = {
   },
 };
 
-const preparationKey = (task: PairTask) => evidenceHash([task.hostReview, task.request.revision]);
+export const preparationKey = (task: Pick<PairTask, 'hostReview'> & { request: { revision: number } }) =>
+  evidenceHash([task.hostReview, task.request.revision]);
 
 /** Check before a second worker could replace the original prepared.json. */
 export function requireFreshDirectPreparation(task: PairTask, journal = preparations) {
@@ -241,7 +242,12 @@ export function requireFreshDirectPreparation(task: PairTask, journal = preparat
 export function requireUnusedDirectPreparation(task: PairTask, journal = preparations,
   native = () => fs.lstatSync(root, { throwIfNoEntry: false }) && { load: pairStore(false).load, files: fs.readdirSync(root) }) {
   requireFreshDirectPreparation(task, journal);
-  const store = native();
+  requireNoNativePreparation(task.hostReview, task.request.revision, native());
+}
+
+export function requireNoNativePreparation(hostReview: string, revision: number,
+  store: { load(id: string): Pick<RecordFile, 'protocol' | 'review' | 'hostReview'> &
+    { resident: Pick<ResidentPairReview, 'revision'> } | undefined; files: string[] } | undefined) {
   if (!store) return;
   for (const file of store.files) {
     const review = /^([0-9a-f]{64})\.json$/.exec(file)?.[1];
@@ -250,7 +256,7 @@ export function requireUnusedDirectPreparation(task: PairTask, journal = prepara
     if (entry?.protocol !== 1 || entry.review !== review || !hash(entry.hostReview) ||
         !Number.isSafeInteger(entry.resident?.revision) || entry.resident.revision < 1)
       throw Error('Unconfirmed native preparation record');
-    if (entry.hostReview === task.hostReview && entry.resident.revision === task.request.revision)
+    if (entry.hostReview === hostReview && entry.resident.revision === revision)
       throw Error('A native preparation already exists for this host review and revision');
   }
 }

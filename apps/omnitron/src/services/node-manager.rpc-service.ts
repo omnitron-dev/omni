@@ -586,11 +586,18 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
       confirm,
       resolve: (id: string) => this.nodeManager.nodeToDeployTarget(id),
       audit: (q: FleetDeliveryRequest | FleetReceiverRequest | FleetTransitionRequest | import('../shared/dto/nodes.js').FleetPreviewRequest
+        | import('../shared/dto/receiver-completion.js').ReceiverCompletionRequest
         | import('../shared/dto/user-enrollment.js').UserEnrollmentRequest
         | import('../shared/dto/nodes.js').FleetUserOperatorRequest
+        | import('../shared/system-preview.js').SealRequest
         | import('../shared/dto/nodes.js').FleetUserPairPreparation
         | import('../shared/dto/nodes.js').FleetUserPairRequest | import('../shared/dto/nodes.js').FleetUserPairImport,
         phase: string, observation?: import('./fleet-receiver.js').ReceiverVacancyObservation) => {
+        if ('inspectorManifest' in q) return audit.record({
+          action: 'node.system-receiver.completion.' + q.operation, resourceType, resourceId: q.inboxId,
+          outcome: phase === 'unconfirmed' ? 'failed' : 'ok',
+          details: { phase, manifest: q.manifest, review: q.review, inspector: q.inspector, completion: q.completion ?? null },
+        }, true);
         if ('observerArtifact' in q) {
           return audit.record({
             action: 'node.' + resourceType + '.enrollment', resourceType, resourceId: q.recipient.nodeId,
@@ -598,6 +605,12 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
             details: { phase, review: q.receiver.review },
           }, true);
         }
+        if ('operatorInbox' in q) return audit.record({
+          action: 'node.system-transition.seal.' + q.operation, resourceType, resourceId: q.inboxId,
+          outcome: phase === 'unconfirmed' ? 'failed' : 'ok',
+          details: { phase, manifest: q.manifest, hostReview: q.hostReview, revision: q.revision,
+            operatorInbox: q.operatorInbox, sealReview: q.sealReview ?? null },
+        }, true);
         const failed = phase === 'unconfirmed' ||
           ('recipientReview' in q && phase !== 'requested' && !fleetTransitionSucceeded(q.operation, phase));
         return audit.record({
@@ -630,10 +643,25 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
   }
 
   @Public({ auth: { roles: ADMIN_ROLES } })
+  async completeSystemReceiver(data: import('../shared/dto/receiver-completion.js').ReceiverCompletionRequest) {
+    const authority = await this.systemDeliveryAuthority('system-receiver');
+    const { receiverCompletionRequest } = await import('../shared/dto/receiver-completion.js');
+    const { completeFleetReceiver } = await import('./fleet-receiver.js');
+    return completeFleetReceiver(receiverCompletionRequest.parse(data), authority, this.deployer());
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
   async previewSystemPair(data: import('../shared/dto/nodes.js').FleetPreviewRequest) {
     const authority = await this.systemDeliveryAuthority('system-transition');
     const { previewRegisteredPair } = await import('./fleet-system-preview.js');
     return previewRegisteredPair(data, authority, this.deployer());
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async sealSystemPreparation(data: import('../shared/system-preview.js').SealRequest) {
+    const authority = await this.systemDeliveryAuthority('system-transition');
+    const { runFleetSeal } = await import('./fleet-system-seal.js');
+    return runFleetSeal(data, authority, this.deployer());
   }
 
   @Public({ auth: { roles: ADMIN_ROLES } })

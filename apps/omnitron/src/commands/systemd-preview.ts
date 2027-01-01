@@ -103,7 +103,7 @@ export async function readPairPreviews(request: unknown, read: (args: string[]) 
   return checkedPairPreview({ ...result, boot }, scope, [baseline, target]);
 }
 
-export async function systemPreview(options: unknown) {
+export async function systemPreview(options: unknown, original?: { verifyRoles(input: unknown): void; selection: unknown }) {
   const request = input.parse(options);
   const { account, instance, state, baseline, target } = request;
   const { uid, gid, group } = systemPairHost.identity(account);
@@ -114,7 +114,7 @@ export async function systemPreview(options: unknown) {
   properties.push('--property=TimeoutStopSec=3s', '--property=KillMode=control-group');
   const node = trustedTool(process.execPath);
   const cli = trustedTool(fileURLToPath(new URL('../cli/omnitron.js', import.meta.url)));
-  return readPairPreviews(request, async args => {
+  const read = async (args: string[]) => {
     // 2 selector reads, 2 stack observations and 3 reviews fit the 390s Fleet bound.
     const seconds = args[0] === 'backend' ? 20 : args[1] === 'status' ? 25 : 90;
     const { stdout } = await run('/usr/bin/systemd-run', ['--system', '--no-ask-password', '--quiet', '--pipe',
@@ -124,6 +124,13 @@ export async function systemPreview(options: unknown) {
       .catch(() => { throw Error('Dedicated account preview failed'); });
     const result = JSON.parse(stdout);
     if (result?.ok !== true) throw Error('Unconfirmed read-only preview');
+    if (original && args[0] === 'backend' && args[1] === 'installation' &&
+        !isDeepStrictEqual(original.selection, result.data?.selection))
+      throw Error('The current selector no longer matches the accepted service publication');
     return result.data;
-  });
+  };
+  if (original) original.verifyRoles(await read(['backend', 'status']));
+  const preview = await readPairPreviews(request, read);
+  if (original) original.verifyRoles(await read(['backend', 'status']));
+  return preview;
 }

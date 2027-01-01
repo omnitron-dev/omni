@@ -87,3 +87,32 @@ export function checkedPairPreview(data: unknown, scope: { project: string; stac
     throw Error('The two runtime previews do not identify the same running stack and retained resources');
   return parsed;
 }
+
+// Xec reads this module as native TypeScript. Keep the sealing envelope and
+// the ordinary preview on the same boot schema without runtime path aliases.
+const pin = z.strictObject({
+  inboxId: z.uuidv4(), manifest: digest, recipientReview: digest, revision: z.int().positive().max(Number.MAX_SAFE_INTEGER - 2),
+  hostReview: digest, operatorInbox: z.uuidv4(), operatorManifest: digest, operatorRecipient: digest,
+});
+const action = z.enum(['review', 'seal', 'observe']);
+export const sealRequest = pin.extend({ operation: action, sealReview: digest.optional() })
+  .refine(q => (q.operation === 'review') === (q.sealReview === undefined) &&
+    q.inboxId !== q.operatorInbox && q.manifest !== q.operatorManifest && q.recipientReview !== q.operatorRecipient);
+export type SealRequest = z.infer<typeof sealRequest>;
+
+export const originalPrepare = ({ inboxId, manifest, recipientReview, revision }: z.infer<typeof pin>) =>
+  ({ operation: 'prepare' as const, inboxId, manifest, recipientReview, revision });
+export const evidenceHash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+export const sealBinding = z.strictObject({ requestId: z.guid(), nodeId: z.guid(), ...pin.shape, attemptSha256: digest });
+export const sealEvidence = sealBinding.extend({
+  priorReview: digest, priorHostReview: digest, priorNativeReview: digest, priorResidentReview: digest,
+  sourceUnits: z.strictObject({ ownerUnitSha256: digest, guardianUnitSha256: digest }),
+  stateSha256: digest, boot: previewBootProof,
+}).refine(e => e.attemptSha256 === evidenceHash(originalPrepare(e)) &&
+  e.hostReview !== e.priorHostReview && e.boot.mode === 'preserve' && e.boot.savedStart !== e.boot.currentStart);
+export type SealEvidence = z.infer<typeof sealEvidence>;
+export const sealDigest = (evidence: SealEvidence) => evidenceHash(['system-prepare-seal/v1', sealEvidence.parse(evidence)]);
+export const sealResult = z.strictObject({
+  schema: z.literal(1), phase: z.enum(['reviewed', 'sealed']), evidence: sealEvidence, sealReview: digest,
+}).refine(receipt => receipt.sealReview === sealDigest(receipt.evidence));
+export type SealResult = z.infer<typeof sealResult>;

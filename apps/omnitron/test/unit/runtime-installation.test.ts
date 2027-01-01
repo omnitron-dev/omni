@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
 import { RuntimeInstallation, selectedBackend, selectedControlClient } from '../../src/daemon/runtime-installation.js';
 import { RuntimeCopyRefused } from '../../src/shared/runtime-space.js';
+import { completionDigest, type ReceiverCompletionCommand } from '../../src/shared/dto/receiver-completion.js';
 import { runtimeArtifactDigest } from '../../src/shared/runtime-artifact.js';
 import { assertBackendArtifactUnchanged } from '../../src/daemon/backend-candidate.js';
 import * as candidates from '../../src/daemon/backend-candidate.js';
@@ -69,6 +70,80 @@ it('installs an independent verified copy without changing the running selection
 
 const reserveBlocks = 1024n ** 3n / 4096n;
 const volume = (bavail: bigint) => ({ bsize: 4096n, blocks: reserveBlocks * 2n, bavail } as Awaited<ReturnType<typeof fs.statfs>>);
+
+async function pendingCompletion() {
+  const { store, make, home } = await fixture();
+  const { source, hash, dist } = await make('completion');
+  const pin = 'a'.repeat(64);
+  const plan = {
+    schema: 1, kind: 'passive-receiver-completion', activationAuthorized: false, nodeId: randomUUID(),
+    selector: { inboxId: randomUUID(), manifest: pin, review: pin, inspector: randomUUID(), inspectorManifest: pin, inspectorReview: pin },
+    previousArtifact: pin, inspectorArtifact: 'b'.repeat(64), receiverArtifact: hash, manifestSha256: pin, archive: pin,
+    bytes: 512, sshFingerprint: 'SHA256:' + 'a'.repeat(43), endpointSha256: pin,
+  } as const;
+  const command = { plan, completion: completionDigest(plan) };
+  const run = async (operation: ReceiverCompletionCommand['operation'], check = () => {}) => {
+    const registry = operation === 'complete' ? store : await RuntimeInstallation.openReadOnly(home);
+    if (!registry) throw Error('Missing fixture');
+    try { await registry.completeReceiver({ ...command, operation }, source, check); }
+    finally { if (registry !== store) await registry.close(); }
+  };
+  return { store, source, hash, dist, home, command, run };
+}
+
+it('publishes a separate passive completion once and reconciles from a freshly opened registry', async () => {
+  const { run, store, hash, source } = await pendingCompletion();
+  const copy = vi.spyOn(fs, 'cp');
+  await run('review');
+  await run('preflight');
+  await expect(run('inspect')).rejects.toThrow();
+  expect(copy).not.toHaveBeenCalled();
+  await run('complete');
+  await expect(run('complete')).rejects.toThrow();
+  await run('inspect');
+  await run('inspect');
+  expect(copy).toHaveBeenCalledOnce();
+  expect(await runtimeArtifactDigest(source)).toBe(hash);
+  expect(await fs.readdir(store.releases)).toEqual([hash]);
+  expect(store.settledSelection({ allowEmpty: true })).toBeNull();
+  await fs.writeFile(path.join(store.releasePath(hash), 'node'), 'changed');
+  await expect(run('inspect')).rejects.toThrow();
+});
+
+it.each(['foreign slot', 'source', 'residual', 'stale lease', 'capacity'])(
+  'never adopts an unrelated installation or overrides an unresolved receiver (%s)', async fault => {
+    const { run, store, source, hash, dist } = await pendingCompletion();
+    if (fault === 'foreign slot') await store.exclusive(() => store.install(source));
+    if (fault === 'source') await fs.writeFile(path.join(dist, 'dependency.js'), 'changed');
+    if (fault === 'residual') await fs.mkdir(path.join(store.releases, '.install-previous'));
+    if (fault === 'stale lease') {
+      const db = openSqliteDatabase(path.join(store.directory, 'state.db'));
+      try {
+        db.prepare('INSERT INTO state_kv (key,value,updated_at) VALUES (?,?,?)').run('runtime.lease',
+          JSON.stringify({ pid: 2147483647, token: randomUUID(), acquiredAt: new Date().toISOString() }), Date.now());
+      } finally { db.close(); }
+    }
+    if (fault === 'capacity') vi.spyOn(fs, 'statfs').mockResolvedValue(volume(reserveBlocks));
+    const copy = vi.spyOn(fs, 'cp');
+    await expect(run('review')).rejects.toThrow();
+    await expect(run('complete')).rejects.toThrow();
+    await expect(run('inspect')).rejects.toThrow();
+    if (fault === 'stale lease') expect(() => store.settledSelection({ allowEmpty: true })).toThrow('lease');
+    if (fault === 'foreign slot') expect(await runtimeArtifactDigest(store.releasePath(hash))).toBe(hash);
+    expect(copy).not.toHaveBeenCalled();
+  });
+
+it('keeps an issued completion unresolved if the external guard is lost after copying', async () => {
+  const { store, run } = await pendingCompletion();
+  const copy = vi.spyOn(fs, 'cp');
+  await expect(run('complete', () => {
+    if (copy.mock.calls.length) throw Error('lease lost');
+  })).rejects.toThrow('lease lost');
+  expect(await fs.readdir(store.releases)).toEqual([]);
+  await expect(run('complete')).rejects.toThrow();
+  await expect(run('inspect')).rejects.toThrow();
+  expect(copy).toHaveBeenCalledOnce();
+});
 
 it('requires room on the destination for a full new copy plus its reserve, even with cloning', async () => {
   const { store, make } = await fixture();

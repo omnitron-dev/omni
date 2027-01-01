@@ -11,6 +11,9 @@ import { previewFixture } from './systemd-preview.fixture.js';
 import { importDelivery, loadDelivery, sha, type DeliveryRequest } from '../../src/services/fleet-delivery-inputs.js';
 import { stageFenceRecipient } from '../../src/services/legacy-stage-fence.js';
 import { loadTransition, readTransitionJournal, runFleetTransition } from '../../src/services/fleet-system-transition.js';
+import { loadSeal, runFleetSeal } from '../../src/services/fleet-system-seal.js';
+import { originalPrepare, sealEvidence, sealRequest } from '../../src/shared/system-preview.js';
+import { sealSlot } from '../../src/commands/systemd-pair-seal.js';
 import { supervisedApply } from '../../src/services/fleet-transition-argv.js';
 import type { FleetTransitionRequest } from '../../src/shared/dto/nodes.js';
 import { runWithAuth } from '../../src/services/auth-context.js';
@@ -29,10 +32,10 @@ afterEach(() => { for (const dir of temp.splice(0)) fs.rmSync(dir, { recursive: 
 const compact = (value: unknown) => Buffer.from(JSON.stringify(value));
 const pretty = (value: unknown) => Buffer.from(JSON.stringify(value, null, 2) + '\n');
 
-async function setup(isPlan = false, direct = false) {
-  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'fleet-inputs-'));
-  temp.push(home);
-  const source = path.join(home, 'operator');
+async function setup(isPlan = false, direct = false, seal?: { home?: string; nodeId?: string }) {
+  const home = seal?.home ?? fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'fleet-inputs-'));
+  if (!seal?.home) temp.push(home);
+  const source = path.join(home, seal?.home ? 'replacement' : 'operator');
   fs.mkdirSync(source, { mode: 0o700 });
   const write = (file: string, bytes: Buffer) => {
     fs.writeFileSync(file, bytes, { mode: 0o600 });
@@ -40,8 +43,16 @@ async function setup(isPlan = false, direct = false) {
   };
   const prior = systemPairHandoffFixture().raw;
   const raw = direct ? directPairFixture().raw : prior;
+  if (seal) {
+    Reflect.deleteProperty(raw.pair, 'projects');
+    raw.host.stacks = raw.host.stacks.slice(0, 1);
+    raw.host.apps = raw.host.apps.slice(0, 1);
+    raw.pair.stackReviews.stacks = raw.pair.stackReviews.stacks.slice(0, 1);
+    if (seal.nodeId) Object.assign(raw.host, { nodeId: seal.nodeId });
+  }
   const bytes = Buffer.from('opaque archive bytes');
-  const operator = sha('operator').slice(0, 40), operatorDigest = sha('runtime');
+  const operator = sha(seal?.home ? 'other operator' : 'operator').slice(0, 40);
+  const operatorDigest = sha(seal?.home ? 'other runtime' : 'runtime');
   const native = compact({ schema: 1, commit: operator, previous: raw.candidate.commit, runId: 42, attempt: 1,
     node: raw.candidate.node, runtime: operatorDigest, platform: 'linux', arch: 'x64', archive: sha(bytes), bytes: bytes.length });
   const proof = pretty({ intent: randomUUID(), workflow: operator, run: '43', attempt: '2',
@@ -69,7 +80,7 @@ async function setup(isPlan = false, direct = false) {
   const account = 'worker', state = '/srv/work', instance = '/srv/work';
   const binding = { schema: 1, inboxId, receiverArtifact, operatorReview, ...pin, account, state, instance,
     ...(isPlan && { planReview: sha(plan) }) };
-  const file = write(path.join(home, 'binding'), pretty(binding));
+  const file = write(path.join(home, seal?.home ? 'replacement-binding' : 'binding'), pretty(binding));
   const { manifest } = await importDelivery(file, source, options, home);
   const recipient = { schema: 1, kind: 'system-delivery-recipient', activationAuthorized: false, ...pin, operatorReview,
     machineSha256: sha('machine'), account, uid: 1001, gid: 1001, group: 'group', instance, state, anchor: '1:22',
@@ -112,6 +123,84 @@ async function setup(isPlan = false, direct = false) {
     deliverToRegisteredHost({ ...request, ...override }, authority, channel, home);
   return { send, steps, authority, pin, target, request, respond, channel, home, final, file, source, options };
 }
+
+async function sealCase() {
+  const original = await setup(true, true, {});
+  const { home, pin, channel, authority, request, final } = original;
+  const next = await setup(false, true, { home, nodeId: pin.nodeId });
+  if (!('hostReview' in final)) throw Error('Missing test plan');
+  await original.send();
+  await next.send();
+  const q = sealRequest.parse({ operation: 'review', inboxId: request.inboxId, manifest: request.manifest,
+    recipientReview: request.review, revision: 6, hostReview: final.hostReview, operatorInbox: next.request.inboxId,
+    operatorManifest: next.request.manifest, operatorRecipient: next.request.review });
+  const initial = originalPrepare(q);
+  const { delivery: { dir } } = await loadTransition(initial, home);
+  const attempt = path.join(dir, 'transition-prepare-attempt.json');
+  fs.writeFileSync(attempt, compact(initial), { mode: 0o600, flag: 'wx' });
+  const input = await loadSeal(q, home);
+  const { ownerUnitSha256, guardianUnitSha256 } = final.recipient;
+  const evidence = sealEvidence.parse({ ...input.pin, stateSha256: sha('state'), priorReview: sha('prior'),
+    priorHostReview: sha('prior host'), priorNativeReview: sha('native'), priorResidentReview: sha('resident'),
+    sourceUnits: { ownerUnitSha256, guardianUnitSha256 }, boot: { source: input.source, mode: 'preserve', protocol: 1,
+      savedStart: sha('old'), currentStart: sha('now') } });
+  const slots = new Map<string, Buffer>();
+  const journal = { read: (id: string) => slots.get(id), load: vi.fn(),
+    append: vi.fn((id: string, bytes: Buffer) => { slots.set(id, bytes); }) };
+  const calls: string[] = [];
+  const faults = { lost: false, changed: false };
+  const readFromNode = vi.fn<RemoteDeployer['readFromNode']>(async (_, command) => {
+    const reply = (data: unknown) => ({ code: 0, stdout: JSON.stringify({ ok: true, data }), stderr: '' });
+    if (command.includes('service system-delivery inspect'))
+      return reply(command.includes(q.recipientReview) ? final : next.final);
+    expect(command).toContain(next.final.cli);
+    expect(command).not.toContain('system-transition');
+    const encoded = /'--request' '([a-zA-Z0-9_-]+)'$/.exec(command)![1]!;
+    const asked = sealRequest.parse(JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')));
+    calls.push(asked.operation);
+    const receipt = sealSlot(asked, evidence, journal);
+    if (faults.lost) throw Error('reply unavailable');
+    if (faults.changed) fs.writeFileSync(attempt, compact({ ...initial, revision: 7 }));
+    return reply(receipt);
+  });
+  const run = (options = q) => runFleetSeal(options, authority, { ...channel, readFromNode }, home);
+  return { q, calls, attempt, faults, journal, run, initial, home, dir, channel };
+}
+
+it('recovers a lost seal response by exact observation only, preserving the unconfirmed Fleet preparation', async () => {
+  const { q, run, calls, faults, journal, initial, home, dir, channel } = await sealCase();
+  const result = await run();
+  expect(result.phase).toBe('reviewed');
+  expect(journal.append).not.toHaveBeenCalled();
+  const approved = { ...q, operation: 'seal' as const, sealReview: result.sealReview };
+  faults.lost = true;
+  await expect(run(approved)).rejects.toThrow('Unconfirmed preparation seal');
+  faults.lost = false;
+  await expect(run(approved)).rejects.toThrow();
+  const observed = { ...approved, operation: 'observe' as const };
+  await expect(run({ ...observed, sealReview: sha('other') })).rejects.toThrow();
+  const receipt = await run(observed);
+  expect(receipt).toEqual({ ...result, phase: 'sealed' });
+  expect(await run(observed)).toEqual(receipt);
+  expect(calls).toEqual(['review', 'seal', 'observe', 'observe']);
+  expect(channel.confirmLease).toHaveBeenCalled();
+  expect(journal.append).toHaveBeenCalledOnce();
+  expect((await readTransitionJournal(initial, home)).pending).toBe('prepare');
+  await expect(loadTransition(initial, home)).rejects.toThrow();
+  expect(fs.readFileSync(path.join(dir, 'transition-seal-confirmed.json'))).toEqual(compact(receipt));
+});
+
+it('refuses a changed registration, changed attempt and a late Fleet preparation without certifying a seal', async () => {
+  const { q, run, faults, journal, dir, initial, attempt } = await sealCase();
+  await expect(run({ ...q, recipientReview: sha('different') })).rejects.toThrow();
+  faults.changed = true;
+  await expect(run()).rejects.toThrow();
+  fs.writeFileSync(attempt, compact(initial));
+  fs.writeFileSync(path.join(dir, 'transition-prepare-result.json'), '{}', { mode: 0o600 });
+  await expect(run()).rejects.toThrow();
+  expect(journal.append).not.toHaveBeenCalled();
+  expect(fs.existsSync(path.join(dir, 'transition-seal-confirmed.json'))).toBe(false);
+});
 
 async function previewSetup(direct = true) {
   const { request, final, home, channel, authority, pin, steps, target } = await setup(false, direct);

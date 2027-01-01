@@ -6,6 +6,28 @@ import { fleetTransitionTiming, transitionTransportCode } from '../shared/fleet-
 import type { IOmnitronNodesService } from '../shared/dto/services.js';
 import { requireDaemon } from './daemon-required.js';
 import { emitError, emitInfo, emitJson } from './output.js';
+import { sealRequest } from '../shared/system-preview.js';
+
+export async function fleetSystemSeal(operation: string, inboxId: string, options: { revision: string }) {
+  let client: ReturnType<typeof createDaemonClient> | undefined;
+  try {
+    if (!/^[1-9]\d*$/.test(options.revision)) throw Error('Invalid selection revision');
+    const request = sealRequest.parse({ ...options, operation, inboxId, revision: Number(options.revision) });
+    const { loadSeal, checkSealReply } = await import('../services/fleet-system-seal.js');
+    const input = await loadSeal(request);
+    client = createDaemonClient(undefined, fleetTransitionTiming.rpc);
+    if (!(await requireDaemon(client, 'cannot verify the preparation seal'))) { process.exitCode = 1; return; }
+    const nodes = await client.service<IOmnitronNodesService>('OmnitronNodes');
+    const response = checkSealReply(input, await nodes.sealSystemPreparation(request));
+    const next = { ...request, operation: request.operation === 'seal' ? 'observe' as const : request.operation };
+    if (!isDeepStrictEqual(await loadSeal(next), { ...input, q: next }))
+      throw Error('The original seal inputs changed');
+    if (!emitJson(response)) emitInfo('Preparation seal ' + response.phase + ' · ' + response.sealReview);
+  } catch {
+    emitError('Unconfirmed direct preparation seal. Inspect the original request. Never repeat preparation or seal.');
+    process.exitCode = 1;
+  } finally { await client?.disconnect(); }
+}
 
 export async function fleetSystemTransition(operation: string, inboxId: string, options: {
   manifest: string; recipientReview: string; revision: string; review?: string;

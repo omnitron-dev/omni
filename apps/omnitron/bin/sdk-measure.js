@@ -113,19 +113,24 @@ function walker(io, signal, append, parallel = undefined) {
 // behind an earlier sibling. The parent hashes those pages in original order.
 async function splitDirectory(dir, relative, names, child, append, signal) {
   const { shared, extraReaders } = workerData;
-  const count = extraReaders && Atomics.exchange(extraReaders, 0, 0);
-  if (!count) return false;
+  if (!extraReaders) return false;
+  let count = 0;
   const readers = [];
   try {
-    for (let i = 0; i < count; i++) {
-      const worker = new Worker(new URL(import.meta.url), {
-        workerData: { kind: 'sdk-measure-run', dir, relative, shared }, execArgv: [],
-      });
-      readers.push({ worker, pages: on(worker, 'message', { close: ['exit'] }) });
-    }
     const run = 8;
     for (let start = 0; start < names.length; start += run * (1 + count)) {
       signal.throwIfAborted();
+      // A shorter project can return both helpers while this walk is still
+      // in progress. Borrow only at a run boundary, never for the short tail.
+      if (!count && names.length - start >= 128) {
+        count = Atomics.exchange(extraReaders, 0, 0);
+        for (let i = 0; i < count; i++) {
+          const worker = new Worker(new URL(import.meta.url), {
+            workerData: { kind: 'sdk-measure-run', dir, relative, shared }, execArgv: [],
+          });
+          readers.push({ worker, pages: on(worker, 'message', { close: ['exit'] }) });
+        }
+      }
       const active = readers.filter((_, i) => start + run * (i + 1) < names.length);
       for (const [i, { worker }] of active.entries()) {
         const offset = start + run * (i + 1);

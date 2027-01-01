@@ -91,6 +91,30 @@ test('a wide package store preserves ordered rows, byte counts and cancellation 
   assert.deepEqual(changed, await measureEntry(root, before, undefined, synchronous));
 });
 
+test('a busy store borrows helpers released during the walk, but not for the short tail', async t => {
+  const { root } = await fixture(t, [19]);
+  for (let i = 1; i < 512; i++) await fs.link(path.join(root, '000'), path.join(root, String(i).padStart(3, '0')));
+  const before = await fs.lstat(root, { bigint: true });
+  const expected = await measureEntry(root, before, undefined, synchronous);
+  for (const releaseAfter of [8, 504]) {
+    const extraReaders = new Int32Array(new SharedArrayBuffer(4));
+    const shared = new Int32Array(new SharedArrayBuffer(4));
+    const opened = new Int32Array(new SharedArrayBuffer(4));
+    const worker = new Worker(new URL('./sdk-measure-contention.fixture.js', import.meta.url), {
+      workerData: { kind: 'sdk-measure', file: root, before, shared, extraReaders, opened, releaseAfter }, execArgv: [],
+    });
+    let result;
+    await new Promise((resolve, reject) => {
+      worker.once('message', value => { result = value; });
+      worker.once('error', reject);
+      worker.once('exit', code => code ? reject(Error('Measurement failed')) : resolve());
+    });
+    assert.deepEqual(result, expected);
+    assert.equal(Atomics.load(extraReaders, 0), 2);
+    assert.equal(Atomics.load(opened, 0), releaseAfter === 8 ? 8 + (512 - 8) / 3 : 512);
+  }
+});
+
 test('a listed child cannot become an absent row in the SDK image', async t => {
   const { root, start } = await fixture(t, [1]);
   const rows = [];

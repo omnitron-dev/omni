@@ -6620,9 +6620,28 @@ export class ProjectService extends EventEmitter {
     }
     const prefix = stackConfig.settings?.containerPrefix ?? `${projectName}-${stackName}`;
     if (request.userHold !== undefined || !['status', 'on', 'off'].includes(request.action)) {
+      // The reviewed operator belongs to the selected release's enrollment.
+      // Never infer its registration from an SSH address or the request.
+      const scope = { project: projectName, stack: stackName };
+      const journal = new StackTargets(this.daemonStateStore);
+      const before = journal.inspect(scope), selected = before.placement?.selected;
+      if (!selected) throw Error('User maintenance requires a selected remote release');
+      const { nodeId } = selected;
+      const recipient = this.placementRecipient(nodeId, selected);
+      const node = confirmReleaseRecipient(stackConfig, nodeId, recipient);
+      const check = () => {
+        if (journal.inspect(scope).revision !== before.revision ||
+            !isDeepStrictEqual(this.placementRecipient(nodeId, selected), recipient))
+          throw Error('The selected maintenance release or recipient changed');
+      };
       const { requestUserHold } = await import('./user-pair-hold.js');
-      return requestUserHold(projectName, stackName, prefix, request,
-        () => this.targetForStackNode(nodes[0]!), this.deployer);
+      return requestUserHold(projectName, stackName, prefix, request, async () => {
+        check();
+        const admin = await this.publicationTarget(node, nodeId, recipient);
+        const target = await this.enrolledPublisher(nodeId, recipient, admin);
+        check();
+        return target;
+      }, this.deployer);
     }
     const lockModule = await import('./maintenance-lock.js');
     const target = await this.targetForStackNode(nodes[0]!);

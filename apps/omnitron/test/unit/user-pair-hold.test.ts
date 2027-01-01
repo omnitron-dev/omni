@@ -8,6 +8,9 @@ import { ExecutionEngine } from '@xec-sh/core';
 import { operateUserHold } from '../../src/commands/user-pair-hold.js';
 import * as fence from '../../src/commands/legacy-stage-fence.js';
 import { requestUserHold } from '../../src/services/user-pair-hold.js';
+import { meshManagementIdentity } from '../../src/cluster/mesh-link.js';
+import { StackTargets } from '../../src/project/stack-targets.js';
+import { ProjectService } from '../../src/services/project.service.js';
 import { userHoldOrigin, userHoldInput, userHoldBytes, userHoldPurpose, userHoldInvocation, readUserHold,
   type UserHoldInput } from '../../src/services/user-pair-hold-schema.js';
 import { setup, sha } from './fleet-user-transition.fixture.js';
@@ -104,8 +107,66 @@ function gateway() {
     return (await requestUserHold('sample', 'test', site.prefix, { action: operation, userHold },
       async () => f.target, channel)).userHold!;
   }
-  return { state, effects, run, origin, target: f.target };
+  return { state, effects, run, origin, target: f.target, channel };
 }
+
+// Exercise the actual stack resolver. The credential lookup returns an
+// SSHTarget, deliberately without the registration ID used by Fleet.
+function registeredGateway() {
+  const { origin, target, effects, channel } = gateway();
+  const { host, username, expectedHostFingerprint, registrationId: nodeId } = target;
+  const ssh = { host, port: 22, username, expectedHostFingerprint };
+  const recipient = { host, port: 9700, sshPort: ssh.port, fingerprint: expectedHostFingerprint, pin: sha('enrollment'),
+    managementIdentity: meshManagementIdentity(nodeId, ssh) };
+  const selected = { nodeId, host, port: recipient.port, pin: recipient.pin };
+  const record = { revision: 4, placement: { selected } };
+  vi.spyOn(StackTargets.prototype, 'inspect').mockImplementation(() => structuredClone(record) as never);
+  const node = { nodeId, host, port: recipient.port };
+  const project: ProjectService = Object.assign(Object.create(ProjectService.prototype), {
+    loadProjectConfig: async () => ({}), resolveStack: () => ({ type: 'remote', nodes: [node] }),
+    deployer: channel,
+  });
+  project.setReleaseRecipientResolver(id => {
+    expect(id).toBe(nodeId);
+    return { ...recipient };
+  });
+  project.setNodeCredentialResolver(async () => ({ ...ssh }));
+  const run = (action: UserHoldInput['operation'], review?: string, holdReview?: string) =>
+    project.stackMaintenance('sample', 'test', {
+      action, userHold: userHoldBytes(userHoldInput.parse({ operation: action, origin, review, holdReview })),
+    });
+  return { run, origin, record, node, ssh, recipient, effects, channel };
+}
+
+it('binds the registered stack to the reviewed user operator for the full hold lifecycle', async () => {
+  const { run, origin, channel, effects } = registeredGateway();
+  const review = (await run('review')).userHold!.review;
+  expect(channel.admitMaintenanceRuntime).toHaveBeenCalledWith(expect.objectContaining({
+    registrationId: origin.recipient.nodeId, expectedHostFingerprint: origin.recipient.sshFingerprint,
+  }), origin.receiverArtifact);
+  const held = (await run('hold', review)).userHold!;
+  expect((await run('verify', review)).userHold).toEqual(held);
+  expect((await run('release', review, held.maintenance!.sites[0]!.holdReview)).userHold?.state).toBe('released');
+  expect(effects).toEqual(['claim', 'release']);
+});
+
+it.each(['policy', 'endpoint', 'node', 'enrollment', 'ssh', 'revision'])(
+  'refuses a changed %s before sending a reviewed gateway hold', async change => {
+    const { run, origin, record, node, ssh, recipient, effects, channel } = registeredGateway();
+    const review = (await run('review')).userHold!.review;
+    channel.readReceiverOutput.mockClear();
+    const lease = vi.spyOn(channel, 'underLease');
+    if (change === 'policy') origin.recipient.nodeId = randomUUID();
+    if (change === 'endpoint') origin.recipient.endpointSha256 = sha('other endpoint');
+    if (change === 'node') node.nodeId = randomUUID();
+    if (change === 'enrollment') recipient.pin = sha('replacement');
+    if (change === 'ssh') ssh.username = 'other';
+    if (change === 'revision') channel.admitMaintenanceRuntime.mockImplementationOnce(async () => { record.revision++; });
+    await expect(run('hold', review)).rejects.toThrow(/recipient|enrollment|registration|endpoint|account|release/i);
+    expect(lease).not.toHaveBeenCalled();
+    expect(channel.readReceiverOutput).not.toHaveBeenCalled();
+    expect(effects).toEqual([]);
+  });
 
 it('checks the real RPC adapter, exact CLI selector, stable gateway and private before-effect records', async () => {
   const { state, effects, run } = gateway();

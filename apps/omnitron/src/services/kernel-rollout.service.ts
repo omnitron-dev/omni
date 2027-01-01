@@ -48,6 +48,18 @@ type Record = {
   revision: number;
 };
 
+function rolloutView(record: Record): KernelRollout {
+  const { rollout } = record;
+  // Project only the saved revision from the validated per-recipient evidence.
+  // A read must not rewrite a historical plan or expose endpoint/admission data.
+  return { ...rollout, targets: rollout.targets.map((target, i) => {
+    const view = { ...target }, pin = record.observations[i];
+    if (pin) view.preflightSelectionRevision = pin.preflight.selectionRevision;
+    else delete view.preflightSelectionRevision;
+    return view;
+  }) };
+}
+
 function checkIndex(index: Index | null) {
   if (index === null) return null;
   const { active } = index;
@@ -228,7 +240,7 @@ export class KernelRolloutService {
       rollout.state = 'uncertain'; rollout.reason = 'The originating rollout worker stopped. Reconcile the recorded dispatch before updating that node.';
       for (const target of rollout.targets) if (target.state === 'running') { target.state = 'uncertain'; target.reason = rollout.reason; }
     }
-    return rollout;
+    return rolloutView(record);
   }
 
   private abandonPlanning(rollout: KernelRollout) {
@@ -472,7 +484,7 @@ export class KernelRolloutService {
     await revalidate();
     this.assertController();
     this.assertRemoteOwner(proof.ownerId);
-    return this.change(id, (current, index) => {
+    return rolloutView(this.change(id, (current, index) => {
       if (!holders(index).includes(id) || current.revision !== record.revision || current.rollout.state !== 'uncertain' ||
           !current.writer || this.mayStillRun(id, current.writer))
         throw Error('Rollout changed while its replacement was being observed');
@@ -484,7 +496,7 @@ export class KernelRolloutService {
       current.rollout.reason = 'Superseded. No remaining targets were started. Create a new plan.';
       current.writer = null;
       release(index, id);
-    }).rollout;
+    }));
   }
 
   async reconcile(id: string): Promise<KernelRollout> {
@@ -513,7 +525,7 @@ export class KernelRolloutService {
       }
     }
     this.assertController();
-    return this.change(id, (current, index) => {
+    return rolloutView(this.change(id, (current, index) => {
       if (!holders(index).includes(id) || current.revision !== record.revision) throw Error('Rollout changed while its node was being observed');
       if (result) {
         const target = current.rollout.targets[i]!;
@@ -528,6 +540,6 @@ export class KernelRolloutService {
       current.rollout.state = complete ? 'succeeded' : 'failed';
       current.rollout.reason = complete ? 'Confirmed by reconciliation' : 'Reconciled. Create a new plan for remaining targets.';
       current.writer = null; release(index, id);
-    }).rollout;
+    }));
   }
 }

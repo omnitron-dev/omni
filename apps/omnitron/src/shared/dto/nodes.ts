@@ -548,6 +548,8 @@ export interface KernelRolloutTarget {
   candidate: string | null;
   ownerId: string | null;
   ownerPid: number | null;
+  /** Selection observed before handoff. Neither the owner epoch nor a live reading. */
+  preflightSelectionRevision?: number;
   /** Reviewed attempts only. Absent on historical plans without cancellation authority. */
   backupOperations?: OperationReceipt[];
   supersession?: KernelReplacement & { observedAt: string; originalReason: string | null };

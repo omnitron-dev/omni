@@ -66,6 +66,37 @@ function fixture() {
 }
 
 describe('durable managed fleet kernel controller', () => {
+  it('projects only the saved selection revision per target without touching historical stage evidence', async () => {
+    const { service, observer, store, driver, nodes, proof } = fixture();
+    driver.inspectManagedRollout.mockImplementation(async target => {
+      const observed = proof(target.host);
+      observed.selectionRevision = target.host === 'b' ? 17 : 31;
+      return observed;
+    });
+    const { id } = await service.plan(commit, ['b', 'a'], undefined, true);
+    await vi.waitFor(() => expect(observer.get(id)?.state).toBe('planned'));
+    const key = recordKey(id);
+    const saved = store.kvGetSync<{ rollout: NonNullable<ReturnType<typeof service.get>>;
+      observations: { preflight: ManagedRolloutObservation }[] }>(key)!;
+    const view = { ...saved.rollout, targets: saved.rollout.targets.map(target => ({
+      ...target, preflightSelectionRevision: target.nodeId === 'b' ? 17 : 31,
+    })) };
+    expect(observer.get(id)).toStrictEqual(view);
+    expect(service.get()).toStrictEqual(view);
+    expect(store.kvGetSync(key)).toStrictEqual(saved);
+    expect(nodes.nodeToDeployTarget).toHaveBeenCalledTimes(2);
+    expect(driver.inspectManagedRollout).toHaveBeenCalledTimes(2);
+    expect(driver.activateManagedRollout).not.toHaveBeenCalled();
+    driver.inspectManagedRollout.mockRejectedValueOnce(Error('preflight unavailable'));
+    const blocked = await ready(service, commit, ['a']);
+    expect(blocked.targets[0]?.state).toBe('blocked');
+    expect(blocked.targets[0]).not.toHaveProperty('preflightSelectionRevision');
+    expect(observer.get(id)).toStrictEqual(view);
+    saved.observations[0]!.preflight.selectionRevision = 0;
+    store.kvSetSync(key, saved);
+    expect(() => observer.get(id)).toThrow('Corrupt kernel rollout record');
+  });
+
   it('stages and hands off an independent node while preserving the lost dispatch across SQLite connections', async () => {
     const { service, observer, driver, switchRuntime, store } = fixture();
     const original = await ready(service, commit, ['a', 'b']);

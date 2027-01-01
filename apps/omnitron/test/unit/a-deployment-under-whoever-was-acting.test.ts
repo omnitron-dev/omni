@@ -25,7 +25,9 @@ import {
   NOTICE_KEY,
   MaintenanceLock,
   gatewayCommand,
+  readMaintenanceState,
   redisCommand,
+  runningGatewaySite,
   runningGatewaySites,
   type MaintenanceTiming,
 } from '../../src/services/maintenance-lock.js';
@@ -341,6 +343,75 @@ describe.skipIf(binary === undefined)('maintenance ownership on Redis', () => {
 });
 
 describe('warned, then held', () => {
+  it('reads the state and the exact database in a single checked container inspection', async () => {
+    const run = vi.fn(async (_command: string) => 'running "REDIS_DB=0"\n');
+    await expect(runningGatewaySite(run, 'sample-test', 'by-hand')).resolves.toEqual({
+      run, prefix: 'sample-test', release: 'by-hand', db: 0,
+    });
+    expect(run).toHaveBeenCalledTimes(1);
+    const script = run.mock.calls[0]![0];
+    expect(script).not.toMatch(/\||2>\/dev\/null|println/);
+    const args = words(script);
+    expect(args.slice(0, 5)).toEqual(['docker', 'inspect', '--type', 'container', '--format']);
+    expect(args[5]).toContain('{{.State.Status}}');
+    expect(args[5]).toContain('{{if eq (index (split . "=") 0) "REDIS_DB"}} {{json .}}{{end}}');
+    expect(args.at(-1)).toBe('sample-test-gateway');
+  });
+
+  it('does not report an unavailable inspection as a stopped gateway or expose node diagnostics', async () => {
+    const run = vi.fn(async () => { throw Error('private node detail'); });
+    await expect(runningGatewaySite(run, 'sample-test', 'by-hand')).rejects.toThrow(/^Gateway inspection failed$/);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['exited', 'paused', 'restarting'])('rejects an observed %s gateway even with a valid route', async status => {
+    const run = vi.fn(async () => status + ' "REDIS_DB=15"');
+    await expect(runningGatewaySite(run, 'sample-test', 'by-hand')).rejects.toThrow(`Gateway container state is ${status}`);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['running', 'running "REDIS_DB=-1"', 'running "REDIS_DB=1" "REDIS_DB=1"',
+    'running "REDIS_DB=9007199254740992"', 'running "REDIS_DB=1"\nprivate detail', 'unknown "REDIS_DB=1"'])(
+    'refuses an unconfirmed maintenance route without inferring a database (%s)', async line => {
+      const run = vi.fn(async () => line);
+      await expect(runningGatewaySite(run, 'sample-test', 'by-hand')).rejects.toThrow(
+        /^Could not confirm the running gateway maintenance database$/);
+      expect(run).toHaveBeenCalledTimes(1);
+    });
+
+  it('keeps transport and malformed response details out of maintenance status errors', async () => {
+    const run = vi.fn<() => Promise<string>>().mockRejectedValueOnce(Error('private node detail'))
+      .mockResolvedValueOnce('private gateway body').mockResolvedValueOnce('{"active":false}');
+    const target = { run, prefix: 'sample-test' };
+    await expect(readMaintenanceState(target)).rejects.toThrow(/^Gateway maintenance request failed$/);
+    await expect(readMaintenanceState(target)).rejects.toThrow(/^Invalid gateway maintenance response$/);
+    await expect(readMaintenanceState(target)).resolves.toMatchObject({ active: false });
+  });
+
+  it('blocks every manual operation before Redis or HTTP when the observed database is unknown', async () => {
+    await import('reflect-metadata');
+    const { ProjectService } = await import('../../src/services/project.service.js');
+    const run = vi.fn(async (_command: string) => 'running');
+    const service = {
+      loadProjectConfig: async () => ({}),
+      resolveStack: () => ({ type: 'remote', nodes: [{}] }),
+      targetForStackNode: async () => ({ host: 'private.invalid' }),
+      deployer: { leaseRunner: () => run },
+    };
+    for (const action of ['status', 'on', 'off'] as const) {
+      run.mockClear();
+      await expect(ProjectService.prototype.stackMaintenance.call(service as never, 'sample', 'test', { action }))
+        .rejects.toThrow(/^Could not confirm the running gateway maintenance database$/);
+      expect(run).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/^docker inspect /));
+    }
+  });
+
+  it.each(['{"active":false,"reason":"deploy"}', '{"active":false,"notice":"unknown"}'])(
+    'does not present an ambiguous gateway response as open (%s)', async body => {
+      await expect(readMaintenanceState({ run: async () => body, prefix: 'sample-test' }))
+        .rejects.toThrow(/^Invalid gateway maintenance response$/);
+    });
+
   it('distinguishes empty discovery from a failed lookup or an unknown gateway', async () => {
     await expect(runningGatewaySites(async () => '', 'v')).resolves.toEqual([]);
     await expect(runningGatewaySites(async () => { throw Error('transport unavailable'); }, 'v')).rejects.toThrow(/transport/);

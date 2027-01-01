@@ -409,8 +409,15 @@ export interface MaintenanceState {
 
 /** Ask the gateway itself: the lock as it is enforced, not as it was written. */
 export async function readMaintenanceState(site: Pick<MaintenanceSite, 'run' | 'prefix'>): Promise<MaintenanceState> {
-  const raw = JSON.parse(await site.run(gatewayCommand(site, '/_/maintenance'))) as Partial<MaintenanceState>;
-  if (typeof raw?.active !== 'boolean') throw Error('Invalid gateway maintenance response');
+  let body: string;
+  try { body = await site.run(gatewayCommand(site, '/_/maintenance')); }
+  catch { throw Error('Gateway maintenance request failed'); }
+  let raw: Partial<MaintenanceState>;
+  try { raw = JSON.parse(body); }
+  catch { throw Error('Invalid gateway maintenance response'); }
+  if (typeof raw?.active !== 'boolean' || (!raw.active && raw.reason != null) ||
+      (raw.notice != null && (typeof raw.notice !== 'object' || Array.isArray(raw.notice))))
+    throw Error('Invalid gateway maintenance response');
   return {
     active: raw.active,
     reason: typeof raw.reason === 'string' ? raw.reason : null,
@@ -453,17 +460,23 @@ export async function releaseByHand(site: Pick<MaintenanceSite, 'run' | 'prefix'
  * Where the RUNNING gateway reads its lock: the stack's `<prefix>-gateway`
  * container and the REDIS_DB it was given — asked of the container, so a lock
  * written by hand or around a fleet upgrade goes where this gateway looks, not
- * where a rule says it should. Only the REDIS_DB line crosses the wire; the
- * container's other variables (a Redis password among them) stay on the node.
- * `null` when the node has no such gateway.
+ * where a rule says it should. Project state and REDIS_DB together inside
+ * Docker. A failed inspection proves neither absence nor a stopped gateway.
+ * Do not forward transport errors or other environment entries.
  */
-export async function runningGatewaySite(run: NodeRunner, prefix: string, release: string): Promise<MaintenanceSite | null> {
-  const gateway = shellEscape(`${prefix}-gateway`);
-  const line = await run(
-    `docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' ${gateway} 2>/dev/null | grep '^REDIS_DB=' || true`,
-  ).catch(() => '');
-  const db = Number(/^REDIS_DB=(\d+)\s*$/.exec(line)?.[1] ?? NaN);
-  return Number.isSafeInteger(db) && db >= 0 ? { run, prefix, db, release } : null;
+export async function runningGatewaySite(run: NodeRunner, prefix: string, release: string): Promise<MaintenanceSite> {
+  const format = '{{.State.Status}}{{range .Config.Env}}{{if eq (index (split . "=") 0) "REDIS_DB"}} {{json .}}{{end}}{{end}}';
+  let line: string;
+  try {
+    line = (await run(`docker inspect --type container --format ${shellEscape(format)} -- ${shellEscape(prefix + '-gateway')}`)).trim();
+  } catch {
+    throw Error('Gateway inspection failed');
+  }
+  const unavailable = /^(created|restarting|paused|removing|exited|dead)(?: |$)/.exec(line);
+  if (unavailable) throw Error(`Gateway container state is ${unavailable[1]}`);
+  const db = Number(/^running "REDIS_DB=(0|[1-9]\d*)"$/.exec(line)?.[1] ?? NaN);
+  if (!Number.isSafeInteger(db)) throw Error('Could not confirm the running gateway maintenance database');
+  return { run, prefix, db, release };
 }
 
 /** Every stack gateway on a node (omnitron labels them), each where it reads. */
@@ -475,9 +488,7 @@ export async function runningGatewaySites(run: NodeRunner, release: string): Pro
   for (const name of names.split('\n').map((n) => n.trim())) {
     if (!name) continue;
     if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*-gateway$/.test(name)) throw Error('Unrecognized running gateway name');
-    const site = await runningGatewaySite(run, name.slice(0, -'-gateway'.length), release);
-    if (!site) throw Error('Could not confirm the running gateway maintenance database');
-    sites.push(site);
+    sites.push(await runningGatewaySite(run, name.slice(0, -'-gateway'.length), release));
   }
   return sites;
 }

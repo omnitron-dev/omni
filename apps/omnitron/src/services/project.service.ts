@@ -6629,7 +6629,6 @@ export class ProjectService extends EventEmitter {
     // Where the gateway that is RUNNING reads — asked of it, not computed: by
     // hand one acts on the platform as it is.
     const site = await lockModule.runningGatewaySite(this.deployer.leaseRunner(target), prefix, 'by-hand');
-    if (!site) throw new Error(`${projectName}/${stackName} has no running gateway (${prefix}-gateway) on ${target.host}`);
     let holdReview: string | undefined;
     if (request.action === 'on') {
       holdReview = await lockModule.holdByHand(site, request.minutes ?? 15);

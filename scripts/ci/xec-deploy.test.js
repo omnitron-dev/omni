@@ -240,6 +240,37 @@ test('verified Fleet replies need no extra inspection and a conflicting reply st
   }
 });
 
+test('direct deployment checks all archive and tree pins before any write, including unchanged apps', async t => {
+  const ctx = await setup(t);
+  const rows = ctx.p.stacks.map((key, i) => ({ name: key + '/api', manifestSha256: h('d'), artifactSha256: h('c'),
+    from: h('a'), to: h(i ? 'a' : 'b') }));
+  ctx.sample.apps = rows.map(({ name, manifestSha256, artifactSha256, from }) => ({
+    name, origin: { state: 'confirmed', manifestSha256, artifactSha256, treeSha256: from },
+  }));
+  for (const releaseTrees of [[], [rows[1]], [rows[0], rows[0]], [...rows].reverse(),
+    [{ ...rows[0], name: 'outside' }], [{ ...rows[0], extra: true }], [{ ...rows[0], from: 'x' }]])
+    assert.throws(() => platform.parse({ ...ctx.p, releaseTrees }));
+  for (const releaseTrees of [rows.slice(0, 1), ...['manifestSha256', 'artifactSha256', 'from'].map(k =>
+    [{ ...rows[0], [k]: h('f') }, rows[1]])]) {
+    await ctx.save({ ...ctx.p, releaseTrees });
+    await assert.rejects(ctx.run(), /release tree review|Release tree review/);
+    assert.deepEqual(ctx.actions, []);
+  }
+  const received = [], follow = ctx.services.hostAuto;
+  ctx.services.hostAuto = async (file, options) => {
+    received.push(options.releaseTrees);
+    return follow(file, options);
+  };
+  await ctx.save({ ...ctx.p, releaseTrees: rows });
+  await ctx.run(true);
+  assert.deepEqual(ctx.actions, []);
+  await ctx.run();
+  assert.deepEqual(received, [rows, rows]);
+  await ctx.save({ ...ctx.p, releaseTrees: [{ ...rows[0], to: h('e') }, rows[1]] });
+  await assert.rejects(ctx.run());
+  assert.deepEqual(received, [rows, rows]);
+});
+
 test('deploy previews without a write and observes a completed request on the next call', async t => {
   const ctx = await setup(t);
   assert.equal((await ctx.run(true)).phase, 'qualified');

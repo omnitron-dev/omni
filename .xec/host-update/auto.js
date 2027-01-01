@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ReleaseCommandError } from '@xec-sh/ops/release';
+import { reviewedReleaseTrees } from '../../apps/omnitron/src/shared/host-deployment-policy.ts';
 import semver from 'semver';
 import { privateFile } from '../release/stack-auto.js';
 import { isSshHostFingerprint } from '../../apps/omnitron/src/services/node-host-key.ts';
@@ -71,7 +72,21 @@ function verifyJournal(policy, journal) {
   return journal;
 }
 
-function verifyReplacement(journal, sample) {
+export function checkReleaseTrees(apps, pins) {
+  if (pins === undefined) return;
+  const trees = reviewedReleaseTrees.parse(pins);
+  const releases = apps.filter(app => app.origin.state === 'confirmed');
+  if (trees.length !== releases.length) throw Error('Incomplete release tree review');
+  for (const [index, { name, origin }] of releases.entries()) {
+    const pin = trees[index];
+    if (name !== pin.name || origin.manifestSha256 !== pin.manifestSha256 ||
+        origin.artifactSha256 !== pin.artifactSha256 || origin.treeSha256 !== pin.from)
+      throw Error('Release tree review differs from the source installation');
+  }
+  return new Map(trees.map(pin => [pin.name, pin.to]));
+}
+
+function verifyReplacement(journal, sample, targetTrees) {
   const { source, version } = journal;
   if (sample.target !== source.target || sample.version !== version || sample.ownerId === source.ownerId ||
       sample.epoch <= source.epoch || !isDeepStrictEqual(sample.stacks, source.stacks) || sample.apps.length !== source.apps.length)
@@ -82,9 +97,13 @@ function verifyReplacement(journal, sample) {
     name, instances, critical, mode, origin, children: children.map(({ name, type, instances }) => ({ name, type, instances })),
   });
   for (const app of sample.apps) {
+    const original = apps.get(app.name);
+    const expected = targetTrees?.has(app.name) && original
+      ? { ...original, origin: { ...original.origin, treeSha256: targetTrees.get(app.name) } }
+      : original;
     if (!apps.has(app.name) || prior.has(app.generation) || app.restarts !== 0 ||
         app.children.some(child => child.restarts !== null && child.restarts !== 0) ||
-        !isDeepStrictEqual(shape(app), shape(apps.get(app.name))))
+        !isDeepStrictEqual(shape(app), shape(expected)))
       throw Error('Unexpected application generation, restart, process layout or release for ' + app.name);
   }
 }
@@ -126,6 +145,7 @@ export async function hostAuto(file, options, call, progress, signal, wait = del
       throw Error('Host policy or registration changed');
   };
   let healthAt = 0;
+  let targetTrees;
   const observe = async (journal, applied, expected, restored = false) => certifiedHost(async budget => ({
     status: await inspect(['remote', 'status', journal.source.target,
       ...(journal.ownerCommit === journal.backendCommit ? ['--health'] : [])], budget()), node: nodeId,
@@ -135,8 +155,12 @@ export async function hostAuto(file, options, call, progress, signal, wait = del
     const backend = applied ? (restored ? journal.ownerCommit : targetCommit) : journal.backendCommit;
     if (status.build?.commit !== backend || status.build.dirty !== false)
       throw Error('Serving backend build does not match the reviewed transition');
+    if (targetTrees && status.apps.some(app => targetTrees.has(app.name) &&
+        (app.release?.basis !== 'verified-launch' || app.release.launchId !== app.generation)))
+      throw Error('Missing verified launch for a reviewed release tree');
     if (applied) {
-      verifyReplacement(restored ? { ...journal, version: journal.source.version } : journal, sample);
+      verifyReplacement(restored ? { ...journal, version: journal.source.version } : journal, sample,
+        restored ? undefined : targetTrees);
     }
     if (journal.ownerCommit === journal.backendCommit && status.execution.recovery.status === 'ready')
       healthAt = requireHostHealth(status, sample, healthAt);
@@ -146,6 +170,10 @@ export async function hostAuto(file, options, call, progress, signal, wait = del
     progress('Waiting for healthy daemon reports after an event-loop stall');
   } });
   let journal = await read();
+  if (options.releaseTrees !== undefined) {
+    if (journal.ownerCommit !== journal.backendCommit) throw Error('Release tree relocation requires a direct transition');
+    targetTrees = checkReleaseTrees(journal.source.apps, options.releaseTrees);
+  }
   await checkPin(journal);
   const review = options.review;
   const checkReview = () => {

@@ -14,7 +14,7 @@ import { certifiedHost, digest, inventory, requireHostHealth, uuid, verifyStage 
 import { directInputs, hostPlan, receiverQualification } from './plan.js';
 import { verifyOperator } from './operator.js';
 import { historicalRelocation } from './relocation.js';
-import { hostAuto, interrupted } from './auto.js';
+import { checkReleaseTrees, hostAuto, interrupted } from './auto.js';
 
 const hash = v => createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const fleet = (...args) => ['fleet', 'rollout', ...args];
@@ -441,7 +441,8 @@ export async function deploy(file, { dryRun, review: unitReview }, services) {
       const follow = async options => {
         await pin();
         if (!same(await read(transition), binding)) throw Error('Transition binding changed');
-        return (services.hostAuto ?? hostAuto)(transition, options, async (args, timeout) => {
+        const admission = p.releaseTrees ? { ...options, releaseTrees: p.releaseTrees } : options;
+        return (services.hostAuto ?? hostAuto)(transition, admission, async (args, timeout) => {
           if (args[2] === 'system-transition' && ['prepare', 'apply'].includes(args[3])) {
             if (log.terminal) throw Error('A terminal deployment cannot be dispatched again');
             await pin();
@@ -472,6 +473,7 @@ export async function deploy(file, { dryRun, review: unitReview }, services) {
     };
     if (log?.plan?.verified) return activate();
     const { a, c, sample, builds } = await (services.preflight ?? preflight)(p, observations);
+    checkReleaseTrees(sample.apps, p.releaseTrees);
     const receiver = p.receiverInstall && await receiverRequest(root, p);
     if (log?.receiverConflict) throw Error('Conflicting receiver installation receipt requires reconciliation');
     if (receiver && !log?.receiverRequested)

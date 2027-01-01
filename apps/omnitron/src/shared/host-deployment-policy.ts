@@ -16,6 +16,15 @@ export const deliveryRecipient = z.strictObject({
   instance: z.string(), state: z.string(), anchor: z.string().min(1), ownerUnitSha256: sha, guardianUnitSha256: sha,
 }).transform(recipient => ({ recipient, review: createHash('sha256').update(JSON.stringify(recipient)).digest('hex') }));
 
+// The installed digest includes absolute symlink targets. Pin both physical
+// layouts before dispatch. Equal entries account for apps with no such links.
+export const reviewedReleaseTrees = z.array(z.strictObject({
+  name: z.string().refine(s => s.split('/').length === 3 && s.split('/').every(component)),
+  manifestSha256: sha, artifactSha256: sha, from: sha, to: sha,
+})).min(1).refine(rows => rows.some(row => row.from !== row.to) &&
+  rows.every((row, i) => i === 0 || row.name > rows[i - 1]!.name),
+'Pin all released applications in name order with at least one relocation');
+
 export const platformDeployment = z.strictObject({
   schema: z.literal(1), kind: z.literal('platform'), requestId: z.uuidv4(), nodeId: id,
   version: z.string().min(1), targetCommit: z.string().regex(/^[a-f0-9]{40}$/),
@@ -28,6 +37,7 @@ export const platformDeployment = z.strictObject({
   endpointSha256: sha, sshFingerprint: z.string().regex(/^SHA256:[A-Za-z0-9+/]{43}$/), machineSha256: sha,
   ownerUnitSha256: sha, guardianUnitSha256: sha, managedRegistry: z.boolean(),
   stacks: z.array(key).min(1).refine(v => same(v, [...new Set(v)].sort())),
+  releaseTrees: reviewedReleaseTrees.optional(),
   projects: z.array(z.strictObject({ report: absolute, reportDigest: sha, acceptance: absolute,
     acceptanceDigest: sha, archive: absolute })),
 }).refine(p => !p.receiverInstall || (p.receiverInstall.previousArtifact !== p.receiverArtifact &&

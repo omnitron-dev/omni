@@ -56,6 +56,19 @@ observations. A different launch, changed registration, missing comparison
 or different application content prevents closure. This evidence cannot
 authorize deployment or change the acceptance rules for a new transition.
 
+For a new direct system transition that relocates installed applications,
+include `releaseTrees` in the platform policy before the dry run. List every
+confirmed application in ascending order by its full `project/stack/app`
+name. Each row has exactly five fields, `name`, `manifestSha256`,
+`artifactSha256`, `from` and `to`. Compute both installed tree digests from
+the verified application archive and the two physical owner bindings. Include
+unchanged trees too. Omit the list when all trees are unchanged.
+
+The policy pins the source hashes before staging. Acceptance checks the
+predicted target hashes and the original release and consumer identities on
+each observation. Rollback checks the original hashes. Never use first-seen
+post-update digests as predictions.
+
 If a qualification and a single-node stage already exist, reuse their exact
 outputs. Otherwise run the two preparation commands separately. Qualification
 may start CI. Staging installs the candidate passively and records a Fleet plan.

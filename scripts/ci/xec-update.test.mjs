@@ -12,6 +12,7 @@ import { createRequire } from 'node:module';
 import { releaseCommand, ReleaseCommandError } from '@xec-sh/ops/release';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { command as registerUpdate, receiverQualification } from '../../.xec/commands/update.js';
+import { hostAuto } from '../../.xec/host-update/auto.js';
 import { locateQualifiedLocalRuntime } from '../../.xec/qualification.mjs';
 import { runtimeArtifactDigest, sealRuntimeArtifact, verifyRuntimeArtifact } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
 
@@ -45,7 +46,7 @@ async function runUpdate(args, options = {}) {
 }
 
 
-async function hostFixture(t, direct = false) {
+async function hostFixture(t, direct = false, releases = []) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'host-auto-')));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const { inventory } = await import('../../.xec/host-update/inventory.js');
@@ -72,12 +73,22 @@ async function hostFixture(t, direct = false) {
   before.roles.owner.version = before.roles.guardian.version = '1.0.0';
   const after = status(policy.targetCommit, policy.targetCommit, '1.0.2', 2);
   const restored = status(initial, initial, '1.0.0', 3);
+  for (const host of [before, after, restored]) {
+    for (const { name, manifestSha256, artifactSha256, from, to } of releases) {
+      const generation = randomUUID();
+      host.apps.push({ ...host.apps[0], name, generation, pid: host.apps[0].pid + host.apps.length,
+        release: { state: 'confirmed', basis: 'verified-launch', releaseId: 'bundle', launchId: generation,
+          manifestSha256, artifactSha256, treeSha256: host === after ? to : from,
+          consumer: { app: name.split('/').at(-1), releaseId: 'selected', manifestSha256: '7'.repeat(64) } } });
+    }
+    host.appsOnline = host.appsTotal = host.apps.length;
+  }
   const source = inventory(before, policy.nodeId, initial, direct ? undefined : { commit: serving, version: before.version });
   const journal = { ...policy, ...registration, source, ownerCommit: initial, backendCommit: serving,
     phase: 'delivered', version: after.version };
   const review = '0'.repeat(64);
   const receipt = { hostReview: policy.hostReview, review, residentReview: '4'.repeat(64),
-    nativeReview: '5'.repeat(64), stacks: source.stacks, applications: 1, containers: 2 };
+    nativeReview: '5'.repeat(64), stacks: source.stacks, applications: source.apps.length, containers: 2 };
   const mutations = [], state = { journal, before, after, restored, registration, mutations, file, policy, review, liveReads: 0 };
   const run = async (cwd, program, argv, options) => {
     assert.equal(cwd, root);
@@ -91,14 +102,14 @@ async function hostFixture(t, direct = false) {
       if (!direct) return ok(status);
       // The two dates are on the remote node. Its clock need not match the controller.
       const timestamp = 1_800_000_000_000 + state.liveReads * 2000;
-      const { name, generation } = status.apps[0];
-      const app = { generation, status: 'healthy', checks: [{ name: 'heartbeat', status: 'pass' }] };
-      const health = { timestamp, overall: 'healthy', apps: { [name]: app },
+      const apps = Object.fromEntries(status.apps.map(({ name, generation }) =>
+        [name, { generation, status: 'healthy', checks: [{ name: 'heartbeat', status: 'pass' }] }]));
+      const health = { timestamp, overall: 'healthy', apps,
         daemon: { status: 'healthy', indicators: [{ name: 'memory', status: 'pass' }] } };
       const live = structuredClone(status);
       live.execution.connection.observedAt = new Date(timestamp - live.execution.observedAgeMs).toISOString();
       live.health = health;
-      state.probe?.(live, app);
+      state.probe?.(live, apps[status.apps[0].name]);
       return ok(live);
     }
     if (argv[3] === 'delivery-recipient') return ok(registration);
@@ -136,6 +147,10 @@ async function hostFixture(t, direct = false) {
   state.invoke = (...args) => runUpdate(['host-auto', file, ...args], { root, run,
     wait: async () => { state.onWait?.(); } });
   state.apply = () => state.invoke('--review', review);
+  // Only deploy passes the reviewed trees. The standalone host-auto CLI gets no such option.
+  state.withTrees = (releaseTrees, review) => hostAuto(file, { releaseTrees, review },
+    async (args, timeoutMs) => JSON.parse(await run(root, 'omnitron', ['--json', ...args], { timeoutMs })).data,
+    () => {}, undefined, async () => { state.onWait?.(); });
   return state;
 }
 
@@ -285,6 +300,68 @@ test('host-auto confirms a direct A/A/A to C/C/C transition across interrupted r
   assert.equal(result.current.generations[0].generation, ctx.after.apps[0].generation);
   assert.deepEqual(await ctx.invoke(), result);
   assert.deepEqual(await ctx.apply(), result);
+  assert.deepEqual(ctx.mutations, ['prepare', 'apply']);
+});
+
+const releaseTrees = [
+  { name: 'demo/main/api', manifestSha256: '1'.repeat(64), artifactSha256: '2'.repeat(64),
+    from: '3'.repeat(64), to: '4'.repeat(64) },
+  { name: 'demo/main/worker', manifestSha256: '1'.repeat(64), artifactSha256: '5'.repeat(64),
+    from: '6'.repeat(64), to: '6'.repeat(64) },
+];
+
+test('host-auto requires a direct transition and an exact review of every confirmed source tree', async t => {
+  const mixed = await hostFixture(t, false, releaseTrees);
+  await assert.rejects(mixed.withTrees(releaseTrees), /direct transition/);
+  assert.deepEqual(mixed.mutations, []);
+  const ctx = await hostFixture(t, true, releaseTrees);
+  const [api, worker] = releaseTrees;
+  for (const invalid of [[], [worker, api], [api, api], [{ ...api, to: api.from }, worker]])
+    await assert.rejects(ctx.withTrees(invalid), { name: 'ZodError' });
+  await assert.rejects(ctx.withTrees([api]), /Incomplete release tree/);
+  for (const change of [{ name: 'demo/main/app' }, { manifestSha256: api.to }, { artifactSha256: worker.artifactSha256 },
+    { from: worker.from }])
+    await assert.rejects(ctx.withTrees([{ ...api, ...change }, worker]), /differs from the source/);
+  ctx.before.apps[2].release.basis = 'unverified';
+  await assert.rejects(ctx.withTrees(releaseTrees), /verified launch/);
+  assert.deepEqual(ctx.mutations, []);
+});
+
+test('host-auto accepts only the reviewed physical relocation and rechecks verified launches on replay', async t => {
+  const ctx = await hostFixture(t, true, releaseTrees);
+  assert.equal((await ctx.withTrees(releaseTrees)).phase, 'prepared');
+  ctx.before.apps[1].release.treeSha256 = releaseTrees[0].to;
+  await assert.rejects(ctx.withTrees(releaseTrees, ctx.review), /inventory changed/);
+  assert.deepEqual(ctx.mutations, ['prepare']);
+  ctx.before.apps[1].release.treeSha256 = releaseTrees[0].from;
+  ctx.lost = true;
+  const result = await ctx.withTrees(releaseTrees, ctx.review);
+  assert.equal(result.phase, 'accepted');
+  assert.equal(result.stableObservations, 2);
+  assert.deepEqual(await ctx.withTrees(releaseTrees), result);
+  await assert.rejects(ctx.invoke(), /release for demo\/main\/api/);
+  const [, api, worker] = ctx.after.apps;
+  const original = api.release;
+  for (const change of [{ treeSha256: releaseTrees[0].from }, { releaseId: 'other' },
+    { manifestSha256: 'b'.repeat(64) }, { artifactSha256: 'c'.repeat(64) },
+    { consumer: { ...original.consumer, releaseId: 'other' } }, { launchId: randomUUID() }, { basis: undefined }]) {
+    api.release = { ...original, ...change };
+    await assert.rejects(ctx.withTrees(releaseTrees), /release for|serving generation|verified launch/);
+  }
+  api.release = original;
+  ctx.onWait = () => { worker.release.treeSha256 = releaseTrees[0].to; };
+  await assert.rejects(ctx.withTrees(releaseTrees), /release for demo\/main\/worker/);
+  assert.deepEqual(ctx.mutations, ['prepare', 'apply']);
+});
+
+test('host-auto requires original verified release trees on return, including after a lost reply', async t => {
+  const ctx = await hostFixture(t, true, releaseTrees);
+  await ctx.withTrees(releaseTrees);
+  ctx.terminal = 'rolled-back';
+  ctx.lost = true;
+  await assert.rejects(ctx.withTrees(releaseTrees, ctx.review), { code: 'HOST_ROLLBACK_VERIFIED' });
+  ctx.restored.apps[1].release.treeSha256 = releaseTrees[0].to;
+  await assert.rejects(ctx.withTrees(releaseTrees), /release for demo\/main\/api/);
   assert.deepEqual(ctx.mutations, ['prepare', 'apply']);
 });
 

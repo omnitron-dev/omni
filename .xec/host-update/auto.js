@@ -155,6 +155,8 @@ export async function hostAuto(file, options, call, progress, signal, wait = del
     const backend = applied ? (restored ? journal.ownerCommit : targetCommit) : journal.backendCommit;
     if (status.build?.commit !== backend || status.build.dirty !== false)
       throw Error('Serving backend build does not match the reviewed transition');
+    if (options.targetVersion !== undefined && status.build.version !== undefined && status.build.version !== sample.version)
+      throw Error('Serving backend build version differs from the active roles');
     if (targetTrees && status.apps.some(app => targetTrees.has(app.name) &&
         (app.release?.basis !== 'verified-launch' || app.release.launchId !== app.generation)))
       throw Error('Missing verified launch for a reviewed release tree');
@@ -170,6 +172,9 @@ export async function hostAuto(file, options, call, progress, signal, wait = del
     progress('Waiting for healthy daemon reports after an event-loop stall');
   } });
   let journal = await read();
+  if (options.targetVersion !== undefined && (journal.ownerCommit !== journal.backendCommit ||
+      journal.version !== options.targetVersion))
+    throw Error('Direct transition differs from the approved platform version');
   if (options.releaseTrees !== undefined) {
     if (journal.ownerCommit !== journal.backendCommit) throw Error('Release tree relocation requires a direct transition');
     targetTrees = checkReleaseTrees(journal.source.apps, options.releaseTrees);
@@ -294,6 +299,9 @@ export async function hostAuto(file, options, call, progress, signal, wait = del
   for (let round = 0; round < 3; round++) {
     first = await observe(journal, true, first, restored);
     const start = gaps;
+    // Only a direct deploy requests this read. Bracket it with two healthy
+    // observations of the same accepted generation and the original journal.
+    const acceptedUnits = !restored && options.observeUnits ? await options.observeUnits(inspect) : undefined;
     await wait(2000, undefined, { signal });
     if (!isDeepStrictEqual(journal, await read())) throw Error('Transition changed during the stability window');
     const second = await observe(journal, true, first, restored);
@@ -304,7 +312,7 @@ export async function hostAuto(file, options, call, progress, signal, wait = del
       error.code = 'HOST_ROLLBACK_VERIFIED';
       throw error;
     }
-    if (gaps === start) return { ...report(), stableObservations: 2,
+    if (gaps === start) return { ...report(), stableObservations: 2, ...(acceptedUnits && { acceptedUnits }),
       current: { ownerId: second.ownerId, epoch: second.epoch,
         generations: second.apps.map(({ name, generation }) => ({ name, generation })) } };
   }

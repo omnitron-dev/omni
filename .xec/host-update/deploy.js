@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import { archiveTiming } from '../../apps/omnitron/src/shared/fleet-transition-timing.ts';
+import { readOwnedServiceBytes } from '../../apps/omnitron/src/commands/service-record.ts';
 import { deliveryRecipient, platformDeployment as platform } from '../../apps/omnitron/src/shared/host-deployment-policy.ts';
 import { parseStrict } from '../../apps/omnitron/data/operations/recovery-observations.js';
 import { OMNITRON_HOME } from '../../apps/omnitron/src/config/defaults.ts';
@@ -215,6 +216,78 @@ function matchesRecipient(p, reply, review) {
   const checked = deliveryRecipient.safeParse(site);
   return checked.success && same(site, checked.data.recipient) && checked.data.review === review && reply.review === review &&
     site.ownerUnitSha256 !== p.ownerUnitSha256 && site.guardianUnitSha256 !== p.guardianUnitSha256;
+}
+
+function unitPair({ ownerUnitSha256, guardianUnitSha256 }) {
+  return { ownerUnitSha256, guardianUnitSha256 };
+}
+
+// Older requests saved the recipient digest but not the two original hashes.
+// Never infer them from today's units or a stale enrollment. Fleet status still
+// verifies the complete catalog, both replies, and every journal record.
+async function originalUnits(p, log, home = OMNITRON_HOME) {
+  const { plan, operator, review: { planReview, hostReview } } = log;
+  const { inboxId, manifest, review } = plan;
+  if (!uuid(inboxId) || ![manifest, review, planReview, hostReview].every(digest) ||
+      operator.verified !== true || plan.verified !== true || operator.review !== review)
+    throw Error('Missing original verified service delivery');
+  const base = path.join(home, 'system-delivery-inputs'), dir = path.join(base, inboxId);
+  await deploymentDirectory(base);
+  await deploymentDirectory(dir);
+  const bytes = name => readOwnedServiceBytes(path.join(dir, name), process.getuid(), 1024 * 1024, true);
+  const load = (name, expected) => {
+    const raw = bytes(name);
+    if (createHash('sha256').update(raw).digest('hex') !== expected)
+      throw Error('Original delivery file differs from its reviewed digest');
+    return parseStrict(raw);
+  };
+  const { nodeId, sshFingerprint, endpointSha256, receiverArtifact, operatorReview, account, instance, state } = p;
+  const binding = load('manifest.json', manifest);
+  const descriptor = load('plan.json', planReview);
+  if (!same(binding, { schema: 1, inboxId, nodeId, sshFingerprint, endpointSha256, receiverArtifact, operatorReview,
+    account, instance, state, planReview }) || descriptor.schema !== 1 || descriptor.kind !== 'system-transition-plan' ||
+      descriptor.activationAuthorized !== false || descriptor.hostReview !== hostReview ||
+      !digest(descriptor.planSha256) || !digest(descriptor.operatorDigest) || !/^[a-f0-9]{40}$/.test(descriptor.operator))
+    throw Error('Original delivery belongs to a different recipient or plan');
+  const host = load('host.json', descriptor.planSha256);
+  if (hash(host) !== hostReview || host.schema !== 5 || host.host?.nodeId !== nodeId ||
+      host.rollout !== p.requestId || host.pair?.stage?.id !== p.requestId ||
+      host.publication?.version !== p.version || host.publication.commit !== p.targetCommit ||
+      host.candidate?.commit !== p.targetCommit)
+    throw Error('Different original deployment or target version');
+  const record = bytes('verified.json');
+  const verified = parseStrict(record);
+  const { observed } = verified;
+  const site = deliveryRecipient.safeParse(observed?.recipient);
+  if (!site.success || site.data.review !== review ||
+      !matchesRecipient(p, observed, operator.unitsReviewed ? review : undefined) ||
+      !same(verified, { request: { operation: 'plan', inboxId, manifest, review }, observed,
+        inbox: { ...site.data, activationAuthorized: false, phase: 'inbox-ready', inboxId, planReview } }) ||
+      observed.activationAuthorized !== false || observed.phase !== 'plan-verified' ||
+      observed.inboxId !== inboxId || observed.review !== review || observed.hostReview !== hostReview ||
+      observed.planReview !== planReview || observed.planSha256 !== descriptor.planSha256 ||
+      observed.operator !== descriptor.operator || observed.operatorDigest !== descriptor.operatorDigest)
+    throw Error('Unconfirmed original service pair for this deployment');
+  await deploymentDirectory(dir);
+  return { pair: unitPair(site.data.recipient), evidence: createHash('sha256').update(record).digest('hex') };
+}
+
+// Reconstruct the *reviewed* recipient from the new observation. This binds
+// the machine, account, UID/GID, group, instance anchor and operator even if
+// a different original pair was explicitly admitted with --review.
+function installedUnits(p, plan, reply) {
+  const site = deliveryRecipient.safeParse(reply?.recipient);
+  const before = unitPair(plan.sourceUnits);
+  if (!site.success || !same(reply, { phase: 'reviewed', activationAuthorized: false, ...site.data }) ||
+      !matchesRecipient({ ...p, ...before }, reply, site.data.review) ||
+      hash({ ...site.data.recipient, ...before }) !== plan.review)
+    throw Error('Installed service review differs from the enrolled recipient or original pair');
+  const { ownerUnitSha256, guardianUnitSha256 } = site.data.recipient;
+  if (ownerUnitSha256 === guardianUnitSha256 || ownerUnitSha256 === before.guardianUnitSha256 ||
+      guardianUnitSha256 === before.ownerUnitSha256)
+    throw Error('Installed services must identify two distinct replacement units');
+  return { nodeId: p.nodeId, version: p.version, targetCommit: p.targetCommit,
+    recipientReview: site.data.review, ownerUnitSha256, guardianUnitSha256 };
 }
 
 async function localManifest(file, expected) {
@@ -434,26 +507,51 @@ export async function deploy(file, { dryRun, review: unitReview }, services) {
         throw error;
       }
     };
-    const done = async phase => {
-      await record({ terminal: phase });
+    const done = async (phase, acceptedUnits) => {
+      await record({ terminal: phase, ...(acceptedUnits && { acceptedUnits }) });
       await saveEvidence(active, { requestId, policy, terminal: phase });
     };
     const activate = async () => {
       const { plan, review } = log;
+      const original = !Object.hasOwn(plan, 'sourceUnits') && await originalUnits(p, log, services.home);
+      const sourceUnits = original ? original.pair : plan.sourceUnits;
+      if (!sourceUnits || !same(sourceUnits, unitPair(sourceUnits)) ||
+          ![sourceUnits.ownerUnitSha256, sourceUnits.guardianUnitSha256].every(digest) ||
+          (log.operator.unitsReviewed ? sourceUnits.ownerUnitSha256 === p.ownerUnitSha256 ||
+            sourceUnits.guardianUnitSha256 === p.guardianUnitSha256 : !same(sourceUnits, unitPair(p))))
+        throw Error('Different source service pair for this deployment');
+      const checkOriginal = async () => {
+        if (original && !same(original, await originalUnits(p, log, services.home)))
+          throw Error('Original service receipt changed during deployment');
+      };
       const binding = { schema: 1, inboxId: plan.inboxId, manifest: plan.manifest, recipientReview: plan.review,
         revision: review.revision, hostReview: review.hostReview, nodeId, targetCommit };
       const prior = await existing(transition);
       if (prior && !same(prior, binding)) throw Error('Transition binding changed');
       if (!prior && !dryRun) await saveEvidence(transition, binding);
       if (!prior && dryRun) return describe('plan-verified');
+      const observeUnits = async inspectHost => {
+        await authorize();
+        const site = await inspectHost(fleet('delivery', 'review', plan.inboxId, '--manifest', plan.manifest), 1_800_000);
+        await authorize();
+        if (!same(await read(transition), binding) || !same(await read(history), log))
+          throw Error('Deployment changed while verifying installed services');
+        await checkOriginal();
+        const units = installedUnits(p, { ...plan, sourceUnits }, site);
+        if (log.acceptedUnits && !same(units, log.acceptedUnits))
+          throw Error('Installed service units differ from the saved acceptance');
+        return units;
+      };
       const follow = async options => {
         await pin();
         if (!same(await read(transition), binding)) throw Error('Transition binding changed');
-        const admission = p.releaseTrees ? { ...options, releaseTrees: p.releaseTrees } : options;
+        const admission = { ...options, targetVersion: p.version, observeUnits,
+          ...(p.releaseTrees && { releaseTrees: p.releaseTrees }) };
         return (services.hostAuto ?? hostAuto)(transition, admission, async (args, timeout) => {
           if (args[2] === 'system-transition' && ['prepare', 'apply'].includes(args[3])) {
             if (log.terminal) throw Error('A terminal deployment cannot be dispatched again');
             await pin();
+            await checkOriginal();
             if (!same(await read(transition), binding)) throw Error('Transition binding changed');
             signal?.throwIfAborted();
           }
@@ -471,7 +569,13 @@ export async function deploy(file, { dryRun, review: unitReview }, services) {
         }
         if (status.phase !== 'accepted' || status.stableObservations !== 2 || status.targetCommit !== targetCommit)
           throw Error('No stable acceptance for this publication');
-        await done('accepted');
+        if (!status.acceptedUnits) throw Error('Missing post-activation service review');
+        await pin();
+        await checkOriginal();
+        if (!same(await read(transition), binding) || !same(await read(history), log))
+          throw Error('Deployment changed before recording installed services');
+        signal?.throwIfAborted();
+        await done('accepted', status.acceptedUnits);
         return { ...status, requestId };
       } catch (error) {
         if (error.code === 'HOST_ROLLBACK_VERIFIED') await done('rolled-back');
@@ -588,6 +692,7 @@ export async function deploy(file, { dryRun, review: unitReview }, services) {
           result.activationAuthorized !== false || !same(result.recipient, recipient.recipient) ||
           isPlan && (result.planReview !== log.review.planReview || result.hostReview !== log.review.hostReview))
         throw Error('Unconfirmed ' + kind + ' delivery. No redispatch.');
+      if (isPlan) entry.sourceUnits = unitPair(recipient.recipient);
       entry.verified = true;
       await record({ [kind]: entry, phase: result.phase });
     };

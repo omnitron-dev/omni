@@ -35,7 +35,8 @@ async function setup(t) {
   const plan = { schema: 5, host: sample, publication: { commit: c.commit, version: p.version },
     pair: { stackReviews: { resources: { containers: [{}] } } } };
   const receipt = { review: h('9'), hostReview: h('b'), stacks: p.stacks, applications: 2, containers: 1 };
-  const site = { review: h('f'), recipient: { ...p }, activationAuthorized: false };
+  const site = { activationAuthorized: false };
+  unitReview({ p, site }, { ownerUnitSha256: p.ownerUnitSha256, guardianUnitSha256: p.guardianUnitSha256 });
   const actions = [], imports = new Map(), fault = {};
   let accepted = false;
   const services = { root, progress() {}, wait: async () => {}, preflight: async () => ({ sample, a, c, operatorBytes: 124_595_154 }),
@@ -101,9 +102,11 @@ async function setup(t) {
         assert.equal(options.review, receipt.review);
         actions.push('apply');
         accepted = true;
+        unitReview({ p, site }, { ownerUnitSha256: h('a'), guardianUnitSha256: h('b') });
         if (fault.after) throw Error('lost after acceptance');
       }
-      return { phase: 'accepted', stableObservations: fault.unstable ? 1 : 2, targetCommit: c.commit };
+      return { phase: 'accepted', stableObservations: fault.unstable ? 1 : 2, targetCommit: c.commit,
+        acceptedUnits: await options.observeUnits(services.call) };
     },
   };
   return { p, file, actions, save, site, sample, fault, target, receipt, root, services, imports,
@@ -304,6 +307,235 @@ function healthy(site, timestamp) {
   return live;
 }
 
+const deploymentEvidence = async ({ root, p }) => JSON.parse(await fs.readFile(path.join(root,
+  '.release-artifacts', 'deployment', p.nodeId, p.requestId, 'operation.json')));
+
+async function historicalDelivery(t) {
+  const ctx = await setup(t);
+  const { root, p, sample, site, services, receipt } = ctx;
+  const source = directSite(ctx, 1), commit = source.roles.owner.commit;
+  Object.assign(sample, inventory(source, p.nodeId, commit));
+  const { plan: makePlan, call } = services;
+  const host = { schema: 5, host: sample, publication: { commit: p.targetCommit, version: p.version },
+    rollout: p.requestId, baseline: { commit }, candidate: { commit: p.targetCommit },
+    pair: { stage: { id: p.requestId }, stackReviews: { resources: { containers: [{}] } } } };
+  const descriptor = { schema: 1, kind: 'system-transition-plan', activationAuthorized: false,
+    operator: 'd'.repeat(40), operatorDigest: h('d'), hostReview: sha(host), planSha256: sha(host) };
+  const planReview = sha(descriptor);
+  receipt.hostReview = descriptor.hostReview;
+  services.home = root;
+  services.plan = async (...args) => ({ ...await makePlan(...args), plan: host, digest: descriptor.hostReview,
+    delivery: { descriptor, sha256: planReview } });
+  services.hostAuto = async () => { throw Error('unconfirmed preparation'); };
+  const review = unitReview(ctx);
+  const resume = () => deploy(ctx.file, { review }, services);
+  await assert.rejects(ctx.run(), /different site/);
+  await assert.rejects(resume(), /unconfirmed preparation/);
+  const history = await deploymentEvidence(ctx);
+  const { inboxId, manifest } = history.plan;
+  const save = (file, value) => fs.writeFile(file, JSON.stringify(value), { mode: 0o600 });
+  const historyFile = path.join(root, '.release-artifacts/deployment', p.nodeId, p.requestId, 'operation.json');
+  assert.equal(history.operator.unitsReviewed, true);
+  delete history.plan.sourceUnits;
+  await save(historyFile, history);
+  const dir = path.join(root, 'system-delivery-inputs', inboxId);
+  await fs.mkdir(dir, { mode: 0o700, recursive: true });
+  const verified = { request: { operation: 'plan', inboxId, manifest, review },
+    inbox: { ...site, phase: 'inbox-ready', inboxId, planReview },
+    observed: { ...site, phase: 'plan-verified', inboxId, planReview, hostReview: descriptor.hostReview,
+      operator: descriptor.operator, operatorDigest: descriptor.operatorDigest, planSha256: descriptor.planSha256 } };
+  const file = path.join(dir, 'verified.json');
+  await fs.copyFile(path.join(root, '.release-artifacts/host-delivery', inboxId + '.json'), path.join(dir, 'manifest.json'));
+  await save(path.join(dir, 'plan.json'), descriptor);
+  await save(path.join(dir, 'host.json'), host);
+  await save(file, verified);
+  delete services.hostAuto;
+  const journal = { schema: 1, source: sample, phase: 'unconfirmed', pending: 'prepare', nodeId: p.nodeId,
+    targetCommit: p.targetCommit, endpointSha256: p.endpointSha256, sshFingerprint: p.sshFingerprint, version: p.version,
+    ownerCommit: commit, backendCommit: commit, revision: 4, hostReview: receipt.hostReview, inboxId, manifest,
+    recipientReview: review };
+  const after = directSite(ctx, 2, p.targetCommit, p.version), steps = [];
+  let timestamp = 1_800_000_000_000;
+  services.call = async args => {
+    if (args[0] === 'remote') return healthy(journal.phase === 'accepted' ? after : source, timestamp += 2000);
+    if (args[2] !== 'system-transition') return call(args);
+    const op = args[3];
+    if (op === 'status') return structuredClone(journal);
+    steps.push(op);
+    assert.ok(['observe-prepare', 'apply'].includes(op));
+    assert.equal(args[4], inboxId);
+    assert.equal(args[6], manifest);
+    assert.equal(args[8], review);
+    delete journal.pending;
+    journal.phase = op === 'observe-prepare' ? 'prepared' : 'accepted';
+    journal.receipt = { ...receipt, phase: journal.phase, nativeReview: h('1'), residentReview: h('2') };
+    if (op === 'observe-prepare') return structuredClone(journal);
+    unitReview(ctx, { ownerUnitSha256: h('a'), guardianUnitSha256: h('b') });
+    return journal.receipt;
+  };
+  return { ctx, resume, journal, file, dir, verified, save, steps, history };
+}
+
+test('recover a legacy reviewed source from its verified delivery and observe an existing prepare without dispatch', async t => {
+  const { ctx, journal, resume, steps, history } = await historicalDelivery(t);
+  await assert.rejects(ctx.run(), /original native unit/);
+  journal.version = '1.0.3';
+  await assert.rejects(resume(), /approved platform version/);
+  journal.version = ctx.p.version;
+  assert.deepEqual(await deploymentEvidence(ctx), history);
+  assert.deepEqual(steps, []);
+  const result = await resume();
+  assert.equal(result.phase, 'accepted');
+  assert.deepEqual(result.acceptedUnits, { nodeId: ctx.p.nodeId, targetCommit: ctx.p.targetCommit,
+    version: ctx.p.version, recipientReview: ctx.site.review, ownerUnitSha256: h('a'), guardianUnitSha256: h('b') });
+  assert.deepEqual((await resume()).acceptedUnits, result.acceptedUnits);
+  assert.deepEqual(steps, ['observe-prepare', 'apply']);
+});
+
+test('legacy evidence cannot be replaced by a different, incomplete, duplicated or non-private delivery', async t => {
+  const { ctx, resume, file, verified, steps, save, dir, history } = await historicalDelivery(t);
+  for (const change of [
+    v => { v.request.manifest = h('0'); }, v => { v.request.inboxId = randomUUID(); },
+    v => { v.inbox.recipient.anchor = '9:42'; }, v => { v.observed.recipient.uid++; },
+    v => { v.observed.recipient.ownerUnitSha256 = ctx.p.ownerUnitSha256; },
+    v => { v.observed.hostReview = h('1'); }, v => { v.observed.phase = 'operator-verified'; },
+    v => { v.observed.planReview = h('1'); }, v => { v.observed.operator = 'a'.repeat(40); },
+    v => { v.observed.activationAuthorized = true; }, v => { delete v.inbox; },
+  ]) {
+    const copy = structuredClone(verified);
+    change(copy);
+    await save(file, copy);
+    await assert.rejects(resume(), /Unconfirmed original service/);
+  }
+  await fs.writeFile(file, '{"request":null,' + JSON.stringify(verified).slice(1));
+  await assert.rejects(resume(), /Duplicate JSON key/);
+  await save(file, verified);
+  await fs.chmod(file, 0o644);
+  await assert.rejects(resume(), /mode/);
+  await fs.chmod(file, 0o600);
+  await fs.link(file, file + '.copy');
+  await assert.rejects(resume(), /mode/);
+  await fs.unlink(file);
+  await fs.symlink(file + '.copy', file);
+  await assert.rejects(resume(), { code: 'ELOOP' });
+  await fs.unlink(file);
+  await assert.rejects(resume(), { code: 'ENOENT' });
+  await fs.rename(file + '.copy', file);
+  await fs.appendFile(path.join(dir, 'host.json'), ' ');
+  await assert.rejects(resume(), /reviewed digest/);
+  assert.deepEqual(await deploymentEvidence(ctx), history);
+  assert.deepEqual(steps, []);
+});
+
+test('legacy confirmation rechecks the original bytes before allowing apply', async t => {
+  const { ctx, file, verified, save, resume, steps } = await historicalDelivery(t);
+  const call = ctx.services.call;
+  ctx.services.call = async args => {
+    const result = await call(args);
+    if (args[3] === 'observe-prepare') await save(file, { ...verified, observed: { ...verified.observed, review: h('a') } });
+    return result;
+  };
+  await assert.rejects(resume(), /Unconfirmed original service/);
+  assert.deepEqual(steps, ['observe-prepare']);
+  assert.equal((await deploymentEvidence(ctx)).acceptedUnits, undefined);
+});
+
+test('direct deploy refuses a stale serving binary version even when all three reported roles agree', async t => {
+  const { ctx, resume, steps } = await historicalDelivery(t);
+  const call = ctx.services.call;
+  ctx.services.call = async args => {
+    const response = await call(args);
+    if (args[0] === 'remote') response.build = { ...response.build, version: '1.0.6' };
+    return response;
+  };
+  await assert.rejects(resume(), /backend build version/);
+  assert.deepEqual(steps, ['observe-prepare']);
+  assert.equal((await deploymentEvidence(ctx)).acceptedUnits, undefined);
+});
+
+test('direct deploy brackets the installed unit receipt with healthy observations and resumes only reads', async t => {
+  const ctx = await setup(t), { p, sample, services } = ctx;
+  const { call } = services;
+  delete services.hostAuto;
+  const commit = 'a'.repeat(40), before = directSite(ctx, 1), after = directSite(ctx, 2, p.targetCommit, p.version);
+  Object.assign(sample, inventory(before, p.nodeId, commit));
+  const journal = { schema: 1, source: sample, phase: 'delivered', nodeId: p.nodeId, targetCommit: p.targetCommit,
+    endpointSha256: p.endpointSha256, sshFingerprint: p.sshFingerprint, version: '1.0.3',
+    ownerCommit: commit, backendCommit: commit, revision: 4, hostReview: ctx.receipt.hostReview };
+  const sequence = [];
+  let timestamp = 1_800_000_000_000, unavailable = true, disconnect = true;
+  services.call = async args => {
+    if (args[0] === 'remote') {
+      if (journal.phase === 'accepted') sequence.push('health');
+      return healthy(journal.phase === 'accepted' ? after : before, timestamp += 2000);
+    }
+    if (journal.phase === 'accepted' && args[2] === 'delivery') {
+      assert.deepEqual(args, ['fleet', 'rollout', 'delivery', 'review', journal.inboxId, '--manifest', journal.manifest]);
+      sequence.push('units');
+      if (unavailable) throw Error('post-activation observation unavailable');
+      if (disconnect) { disconnect = false; throw interrupted(); }
+    }
+    if (args[2] !== 'system-transition') return call(args);
+    const [, , , op, inboxId, , manifest, , recipientReview] = args;
+    if (!journal.inboxId) Object.assign(journal, { inboxId, manifest, recipientReview });
+    if (op === 'status') return structuredClone(journal);
+    ctx.actions.push(op);
+    journal.phase = op === 'prepare' ? 'prepared' : 'accepted';
+    journal.receipt = { ...ctx.receipt, phase: journal.phase, nativeReview: h('1'), residentReview: h('2') };
+    if (op === 'apply') unitReview(ctx, { ownerUnitSha256: h('a'), guardianUnitSha256: h('b') });
+    return journal.receipt;
+  };
+  await assert.rejects(ctx.run(), /approved platform version/);
+  assert.equal(ctx.actions.includes('prepare'), false);
+  journal.version = p.version;
+  await assert.rejects(ctx.run(), /observation unavailable/);
+  assert.equal((await deploymentEvidence(ctx)).terminal, undefined);
+  unavailable = false;
+  sequence.length = 0;
+  const expected = { nodeId: p.nodeId, version: p.version, targetCommit: p.targetCommit, recipientReview: ctx.site.review,
+    ownerUnitSha256: h('a'), guardianUnitSha256: h('b') };
+  assert.deepEqual((await ctx.run()).acceptedUnits, expected);
+  assert.deepEqual(sequence, ['health', 'units', 'units', 'health', 'health', 'units', 'health']);
+  sequence.length = 0;
+  assert.deepEqual((await ctx.run()).acceptedUnits, expected);
+  assert.deepEqual(sequence, ['health', 'units', 'health']);
+  const history = await deploymentEvidence(ctx);
+  assert.equal(history.terminal, 'accepted');
+  assert.deepEqual(history.acceptedUnits, expected);
+  assert.deepEqual(history.plan.sourceUnits, { ownerUnitSha256: p.ownerUnitSha256, guardianUnitSha256: p.guardianUnitSha256 });
+  unitReview(ctx);
+  await assert.rejects(ctx.run(), /saved acceptance/);
+  assert.deepEqual(await deploymentEvidence(ctx), history);
+  assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'review', 'plan', 'prepare', 'apply']);
+});
+
+test('installed unit evidence refuses recipient drift, stale or exchanged units and altered replies', async t => {
+  const ctx = await setup(t), { p, site } = ctx;
+  ctx.fault.after = true;
+  await assert.rejects(ctx.run(), /lost after acceptance/);
+  for (const changes of [
+    { nodeId: randomUUID() }, { endpointSha256: h('a') }, { sshFingerprint: 'SHA256:' + 'Y'.repeat(43) },
+    { account: 'other' }, { machineSha256: h('5') }, { state: '/other' }, { instance: '/other' },
+    { operatorReview: h('4') }, { uid: 1003 }, { gid: 1004 }, { group: 'different' }, { anchor: '9:42' },
+    { ownerUnitSha256: p.ownerUnitSha256 }, { guardianUnitSha256: p.guardianUnitSha256 },
+    { ownerUnitSha256: p.guardianUnitSha256, guardianUnitSha256: p.ownerUnitSha256 },
+    { ownerUnitSha256: h('7') }, { ownerUnitSha256: 'bad' }, { extra: true },
+  ]) {
+    unitReview(ctx, changes);
+    await assert.rejects(ctx.run(), /Installed service/);
+  }
+  unitReview(ctx);
+  site.review = h('0');
+  await assert.rejects(ctx.run(), /Installed service/);
+  unitReview(ctx);
+  site.activationAuthorized = true;
+  await assert.rejects(ctx.run(), /Installed service/);
+  assert.equal((await deploymentEvidence(ctx)).acceptedUnits, undefined);
+  site.activationAuthorized = false;
+  assert.equal((await ctx.run()).phase, 'accepted');
+  assert.equal(ctx.actions.filter(x => x === 'apply').length, 1);
+});
+
 test('deploy retains the original request until the actual host-auto confirms healthy rollback', async t => {
   const ctx = await setup(t), { p, sample, services } = ctx;
   const { call } = services;
@@ -341,6 +573,7 @@ test('deploy retains the original request until the actual host-auto confirms he
   assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'review', 'plan', 'prepare', 'apply']);
   const active = path.join(ctx.root, '.release-artifacts', 'deployment', p.nodeId + '.json');
   assert.equal(JSON.parse(await fs.readFile(active)).terminal, 'rolled-back');
+  assert.equal((await deploymentEvidence(ctx)).acceptedUnits, undefined);
 });
 
 const sha = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -878,7 +1111,7 @@ test('both local import replies can be lost in one command, each catalog is revi
   };
   assert.equal((await ctx.run()).phase, 'accepted');
   assert.equal(imports.size, 2);
-  assert.deepEqual(reviewed, [...imports.keys()]);
+  assert.deepEqual(reviewed, [...imports.keys(), [...imports.keys()].at(-1)]);
   assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview', 'preview', 'review', 'plan', 'prepare', 'apply']);
 });
 

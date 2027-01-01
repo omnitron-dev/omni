@@ -30,6 +30,30 @@ per-build locks. If the reader is busy, retry **fetch** with the same inputs.
 Xec checks the saved download before unpacking it. This retry applies only to
 fetching artifacts, never to activation.
 
+### Reuse the installed unit fingerprints
+
+For direct system deployments, `xec update deploy` reads the installed service
+files through the existing Fleet delivery review between two healthy reports
+from the accepted generation. It checks the original recipient, exact release
+version and commit, then saves `acceptedUnits` in the result and in
+`.release-artifacts/deployment/<nodeId>/<requestId>/operation.json`.
+
+For the next enrollment, use `acceptedUnits.ownerUnitSha256` and
+`acceptedUnits.guardianUnitSha256` as the corresponding policy inputs. Require
+`terminal === "accepted"` in the operation file and match the node, version and
+commit to the intended baseline. Retain `acceptedUnits.recipientReview` for
+audit. A new operator has its own review. Xec still verifies the policy against
+the current registered recipient before delivery.
+
+If the read fails after activation, resume the same request with its original
+inputs. Xec consults the original journal and repeats observations only.
+Returning to the baseline or aborting produces no replacement fingerprints.
+Older deployments without `plan.sourceUnits` recover the original pair from
+the private `system-delivery-inputs/<inboxId>/verified.json` under the controller
+home. The manifest, plan descriptor, host assessment, exact recipient review
+and original authorization must agree. Keep the original `--review` on resume
+when it was required. Missing or conflicting evidence stops the deployment.
+
 If an earlier preparation is unconfirmed, retain its request ID and inspect
 the current installation. After a separate accepted installation of the same
 release, use `pnpm exec xec update supersede-deploy "$NODE_ID" "$REQUEST_ID" --accepted "$TRANSITION"`

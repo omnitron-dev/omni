@@ -324,6 +324,99 @@ test('six independent binary reads finish out of order, ordered bytes and exact 
   await verify();
 });
 
+test('transient range failures yield to fresh reads, reduce concurrency and retry only missing slices', async (t) => {
+  const { input, zip, verify, selected, events } = await fixture(t, archive({ size: 10 * block, method: 0 }));
+  const calls = [],
+    active = [0, 0, 0],
+    peak = [0, 0, 0];
+  const count = Math.ceil(zip.length / block);
+  t.mock.method(ExecutionEngine.prototype, 'execute', async ({ args, stdout, timeout }) => {
+    const [from, to] = rangeOf(args);
+    const index = from / block;
+    const attempt = calls.filter((entry) => entry.index === index).length;
+    calls.push({ index, timeout });
+    peak[attempt] = Math.max(peak[attempt], ++active[attempt]);
+    await new Promise((resolve) => setImmediate(resolve));
+    active[attempt]--;
+    if (attempt === 0 && index < 4) {
+      stdout.write(Buffer.from('truncated transfer'));
+      return { exitCode: 1 };
+    }
+    if (index === 0 && attempt === 1) throw new Error('private transport detail');
+    await new Promise((resolve) => stdout.end(reply(zip, from, to), resolve));
+    return { exitCode: 0 };
+  });
+  await receiveNative(input);
+  assert.deepEqual(peak, [6, 2, 1]);
+  assert.deepEqual(
+    calls.map(({ index }) => index),
+    [...Array.from({ length: count }, (_, i) => i), 0, 1, 2, 3, 0]
+  );
+  assert.ok(calls.every(({ timeout }) => timeout === 300000));
+  assert.ok(events.every((event) => !event.includes('private')));
+  assert.equal(events.at(-1), 'Received ' + zip.length + '/' + zip.length + ' native bytes');
+  assert.equal(selected.mock.callCount(), 1);
+  await verify();
+});
+
+test('exhaustion of one deferred range never selects or stages the incomplete archive', async (t) => {
+  const { input, selected, zip } = await fixture(t, archive({ size: block, method: 0 }));
+  const calls = [];
+  t.mock.method(ExecutionEngine.prototype, 'execute', async ({ args, stdout }) => {
+    const [from, to] = rangeOf(args);
+    calls.push(from);
+    if (!from) return { exitCode: 1 };
+    await new Promise((resolve) => stdout.end(reply(zip, from, to), resolve));
+    return { exitCode: 0 };
+  });
+  await assert.rejects(receiveNative(input), /^Error: GET failed$/);
+  assert.deepEqual(calls, [0, block, 0, 0]);
+  assert.equal(selected.mock.callCount(), 0);
+  assert.deepEqual(await readdir(input.directory), []);
+});
+
+test('an outage stops at one window and the original deadline interrupts deferred reads', async (t) => {
+  const { input, selected } = await fixture(t, archive({ size: 8 * block, method: 0 }));
+  input.timeoutMs = 100;
+  const execute = t.mock.method(ExecutionEngine.prototype, 'execute', async () => ({ exitCode: 1 }));
+  await assert.rejects(receiveNative(input), { name: 'TimeoutError' });
+  assert.equal(execute.mock.callCount(), 6);
+  assert.equal(selected.mock.callCount(), 0);
+  assert.deepEqual(await readdir(input.directory), []);
+});
+
+test('recovery after a full failed window resumes untouched ranges without a new transfer', async (t) => {
+  const { input, zip, verify } = await fixture(t, archive({ size: 7 * block, method: 0 }));
+  const calls = [];
+  t.mock.method(ExecutionEngine.prototype, 'execute', async ({ args, stdout }) => {
+    const [from, to] = rangeOf(args);
+    calls.push(from / block);
+    if (calls.length <= 6) throw new Error('offline');
+    await new Promise((resolve) => stdout.end(reply(zip, from, to), resolve));
+    return { exitCode: 0 };
+  });
+  await receiveNative(input);
+  assert.deepEqual(calls, [0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 6, 7]);
+  await verify();
+});
+
+test('an oversized transfer or an unrelated GET error is never deferred', async (t) => {
+  const { input, selected } = await fixture(t);
+  const read = t.mock.fn(async () => {
+    throw new Error('GET failed');
+  });
+  await assert.rejects(receiveNative(input, read), /GET failed/);
+  assert.equal(read.mock.callCount(), 1);
+  const execute = t.mock.method(ExecutionEngine.prototype, 'execute', async ({ stdout, maxBuffer }) => {
+    stdout.write(Buffer.alloc(maxBuffer + 1));
+    throw new Error('closed');
+  });
+  await assert.rejects(receiveNative(input), /response too large/);
+  assert.equal(execute.mock.callCount(), 1);
+  assert.equal(selected.mock.callCount(), 0);
+  assert.deepEqual(await readdir(input.directory), []);
+});
+
 for (const mode of ['cancel', 'failure']) {
   test(
     'range ' + mode + ' drains every outstanding read before rejection and starts no additional requests',
@@ -426,7 +519,10 @@ test('a second listing cannot mutate the original selection in place', async (t)
     input.artifact.name = 'other';
     return input.artifact;
   };
-  await assert.rejects(receiveNative(input, async () => reply(zip)), /selection changed/);
+  await assert.rejects(
+    receiveNative(input, async () => reply(zip)),
+    /selection changed/
+  );
   assert.deepEqual(await readdir(input.directory), []);
 });
 

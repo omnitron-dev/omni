@@ -48,7 +48,7 @@ async function capture(root, argv, signal, max) {
       },
       progress: { enabled: false },
       maxBuffer: max,
-      timeout: 180000,
+      timeout: 300000,
       nothrow: true,
       throwOnNonZeroExit: false,
     });
@@ -57,7 +57,8 @@ async function capture(root, argv, signal, max) {
   }
   signal.throwIfAborted();
   ensure(bytes <= max, 'response too large');
-  if (result.exitCode !== 0 || result.signal || result.aborted || !sink.writableFinished) throw new Refusal('GET failed');
+  if (result.exitCode !== 0 || result.signal || result.aborted || !sink.writableFinished)
+    throw new Refusal('GET failed');
   return Buffer.concat(output);
 }
 function sliceReply(raw, range, size) {
@@ -127,15 +128,17 @@ export async function receiveNative(
   const signal = AbortSignal.any(context.signal ? [group.signal, budget, context.signal] : [group.signal, budget]);
   signal.throwIfAborted();
   const archive = Buffer.allocUnsafe(size);
-  let next = 0,
-    completed = 0;
-  async function worker() {
+  const fresh = Array.from({ length: Math.ceil(size / blockSize) }, (_, i) => i * blockSize);
+  let completed = 0,
+    limit = width;
+  async function worker(pass, retry) {
     try {
-      while (next < size) {
+      // An outage must not generate one failed request per block in the archive.
+      // At most one window of missing ranges can accumulate before backoff.
+      while (pass.ranges.length && pass.active < limit && pass.active + pass.deferred.length < width) {
         signal.throwIfAborted();
-        const from = next,
+        const from = pass.ranges.shift(),
           to = Math.min(size, from + blockSize) - 1;
-        next = to + 1;
         const args = [
           'api',
           '--hostname',
@@ -149,18 +152,23 @@ export async function receiveNative(
           'Range: bytes=' + from + '-' + to,
           'repos/' + repo + '/actions/artifacts/' + id + '/zip',
         ];
-        for (let retry = 0; ; retry++) {
-          try {
-            const bytes = await get(root, args, signal, to - from + 1 + 65536);
-            signal.throwIfAborted();
-            sliceReply(bytes, { from, to }, size).copy(archive, from);
-            break;
-          } catch (error) {
-            signal.throwIfAborted();
-            if (retry >= 2 || !(error instanceof Refusal) || error.message !== 'GET failed') throw error;
-            await pause(1000 * 2 ** retry, undefined, { signal });
-          }
+        let bytes;
+        pass.active++;
+        try {
+          bytes = await get(root, args, signal, to - from + 1 + 65536);
+        } catch (error) {
+          signal.throwIfAborted();
+          if (retry >= 2 || !(error instanceof Refusal) || error.message !== 'GET failed') throw error;
+          // Retire excess workers as their reads finish. A verified range
+          // never enters the retry queue.
+          limit = Math.max(2, Math.ceil(limit / 2));
+          pass.deferred.push(from);
+          continue;
+        } finally {
+          pass.active--;
         }
+        signal.throwIfAborted();
+        sliceReply(bytes, { from, to }, size).copy(archive, from);
         completed += to - from + 1;
         if (completed === size || completed % (16 * blockSize) === 0)
           progress('Received ' + completed + '/' + size + ' native bytes');
@@ -169,8 +177,25 @@ export async function receiveNative(
       group.abort(error);
     }
   }
-  await Promise.all(Array.from({ length: width }, worker));
-  signal.throwIfAborted();
+  while (fresh.length) {
+    let ranges = fresh;
+    for (let retry = 0; ranges.length; retry++) {
+      const pass = { ranges, active: 0, deferred: [] };
+      await Promise.all(Array.from({ length: limit }, () => worker(pass, retry)));
+      signal.throwIfAborted();
+      ranges = pass.deferred;
+      if (ranges.length) {
+        progress('Deferred ' + ranges.length + ' native ranges, retry ' + (retry + 1) + '/2');
+        try {
+          await pause(1000 * 2 ** retry, undefined, { signal });
+        } catch (error) {
+          signal.throwIfAborted();
+          throw error;
+        }
+      }
+    }
+  }
+  ensure(completed === size, 'incomplete transfer');
   const { meta, body } = decodeNativeZip(archive, {
     size_in_bytes: size,
     digest,

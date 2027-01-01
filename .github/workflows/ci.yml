@@ -183,8 +183,12 @@ jobs:
           pnpm exec vitest run --maxWorkers=1 test/unit/development-sdk-bootstrap.test.ts -t 'running peer'
       - name: Verify object listing progress, concurrent scans and read cancellation
         run: pnpm --dir packages/titan-storage exec vitest run --maxWorkers=1 test
-      - name: SQLite permissions preserve concurrent storage
-        run: pnpm --filter @omnitron-dev/omnitron test:private-storage
+      - name: Check concurrent storage and trusted attachment to a sealed application
+        working-directory: apps/omnitron
+        run: |
+          pnpm run test:private-storage
+          pnpm exec vitest run --maxWorkers=1 test/unit/bootstrap-local-attachment.test.ts test/unit/runtime-target-snapshot.test.ts
+          node test/runtime/storage-bootstrap.js dist
       - name: Cluster takeover, installed application recovery and recipient authority
         working-directory: apps/omnitron
         env:

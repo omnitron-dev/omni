@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, readFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -262,11 +262,30 @@ export async function prepareOperator(operator, values, options = {}) {
       signal?.throwIfAborted();
       const verified = { schema: 1, scope: 'user', operatorReview: result.sha256, operator,
         operatorDigest: descriptor.operatorDigest, activationAuthorized: false };
-      await retainUserProof(options.home ?? OMNITRON_HOME, result.sha256, {
+      // Publish exactly the native gzip from the rehearsal. Repacking it
+      // would produce a different immutable build even for identical files.
+      const home = options.home ?? OMNITRON_HOME;
+      const expected = { commit: operator, platform: 'linux', arch: 'x64', nodeVersion: checked.builds[0].node,
+        artifact: checked.operatorDigest, archive: checked.archiveSha256, bytes: checked.bytes };
+      const archive = path.join(output, 'runtime.tgz');
+      const ensureReviewed = () => {
+        signal?.throwIfAborted();
+        for (const [file, original] of [['operator.json', Buffer.from(bytes)], ['NATIVE.json', native], [proofName, proof]]) {
+          if (!readFileSync(path.join(output, file), { flag: constants.O_RDONLY | constants.O_NOFOLLOW }).equals(original))
+            throw Error('Reviewed native operator inputs changed');
+        }
+      };
+      const register = options.importArchive ?? (await tsImport(
+        '../../apps/omnitron/src/services/kernel-catalog.ts', import.meta.url)).importKernelArchive;
+      ensureReviewed();
+      const { entry } = await register(archive, expected, ensureReviewed, home);
+      ensureReviewed();
+      if (!isDeepStrictEqual(entry, expected)) throw Error('Different native operator catalog entry');
+      await retainUserProof(home, result.sha256, {
         'operator.json': Buffer.from(bytes), 'NATIVE.json': native, [proofName]: proof,
         'verified.json': Buffer.from(JSON.stringify(verified)),
       });
-      return { ...result, userPair: verified };
+      return { ...result, userPair: verified, entry };
     }
     if (!extra) return result;
     // The base installer requires exactly four files. Keep the additional

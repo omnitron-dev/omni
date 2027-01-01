@@ -429,6 +429,17 @@ test('a system transition alone cannot admit a user operator or publish its cata
     operator: a.runtime, applied: true, restored: true, resultSha256: sha('user') };
   await assert.rejects(f.prepare({ userPair: true }), /User manager rehearsal/);
   f.proof.userPair.operator = operatorDigest;
+  f.options.importArchive = async () => ({ entry: {} });
+  await assert.rejects(f.prepare({ userPair: true }), /Different native operator catalog entry/);
+  await assert.rejects(fs.access(path.join(f.root, 'user-pair-operators')), /ENOENT/);
+  f.options.importArchive = async (file, entry, check, home) => {
+    assert.equal(file, path.join(f.output, 'runtime.tgz'));
+    assert.equal(home, f.root);
+    check();
+    assert.deepEqual(entry, { commit: operator, platform: 'linux', arch: 'x64', nodeVersion: a.node,
+      artifact: operatorDigest, archive: sha(await fs.readFile(file)), bytes: (await fs.stat(file)).size });
+    return { entry };
+  };
   const prepared = await f.prepare({ userPair: true });
   assert.equal(prepared.userPair.activationAuthorized, false);
   const dir = path.join(f.root, 'user-pair-operators', prepared.sha256);

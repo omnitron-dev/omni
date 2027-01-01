@@ -12,7 +12,7 @@ import { EmptyIcon } from '../../icons/empty.js';
  */
 
 import { Fragment } from 'react';
-import type { ReactNode } from 'react';
+import type { KeyboardEvent, MouseEvent, ReactNode } from 'react';
 import { useCallback, useMemo } from 'react';
 import MuiTable from '@mui/material/Table';
 import TableBody from '@mui/material/TableBody';
@@ -26,6 +26,7 @@ import Paper from '@mui/material/Paper';
 import Box from '@mui/material/Box';
 import Stack from '@mui/material/Stack';
 import Checkbox from '@mui/material/Checkbox';
+import Button from '@mui/material/Button';
 import Typography from '@mui/material/Typography';
 import Skeleton from '@mui/material/Skeleton';
 import { styled, alpha } from '@mui/material/styles';
@@ -59,8 +60,14 @@ export interface AdminDataTableProps<T> {
   data: T[];
   /** Total number of rows (for pagination) */
   total: number;
-  /** Loading state */
+  /** First read or a change of scope. Hides all previous results and takes priority over refreshing. */
   loading?: boolean;
+  /** Keep the supplied result read-only during a refresh of the exact same authorized query. */
+  refreshing?: boolean;
+  /** Localized status during a first read or change of scope. */
+  loadingLabel?: string;
+  /** Localized status while the current result is read-only. */
+  refreshingLabel?: string;
   /**
    * Placeholder rows drawn while `loading`, capped by `pageSize`.
    * Defaults to 5 — see the note where they are built.
@@ -164,6 +171,10 @@ export interface AdminDataTableProps<T> {
    * need a translated UI pass the strings from their i18n layer.
    */
   paginationLabels?: {
+    /** Return action on an empty page after the first. */
+    previousPage?: string;
+    /** The requested page is empty but the query has a positive total. */
+    emptyPage?: string;
     /** "Rows per page:" label next to the page-size selector */
     rowsPerPage?: string;
     /** Renderer for the "1–10 of 42" line. Same signature as MUI's labelDisplayedRows. */
@@ -241,9 +252,13 @@ const StyledTableRow = styled(TableRow)(({ theme }) => ({
 // when `selectedKeys` is omitted.
 const EMPTY_SELECTION: ReadonlySet<string> = new Set<string>();
 
-// =============================================================================
-// EMPTY STATE ICON
-// =============================================================================
+// Native inert covers the DOM subtree. React events from a portalled cell
+// control can still reach the table through the component tree.
+function blockRowAction(event: KeyboardEvent | MouseEvent) {
+  if ('key' in event && (event.key === 'Tab' || event.key === 'Escape')) return;
+  event.preventDefault();
+  event.stopPropagation();
+}
 
 // =============================================================================
 // COMPONENT
@@ -283,6 +298,9 @@ export function AdminDataTable<T>({
   data,
   total,
   loading = false,
+  refreshing = false,
+  loadingLabel = 'Loading data…',
+  refreshingLabel = 'Refreshing data…',
   loadingRows = 5,
   page,
   pageSize,
@@ -312,6 +330,9 @@ export function AdminDataTable<T>({
   onSelectionChange,
   bulkActions,
 }: AdminDataTableProps<T>): ReactNode {
+  const busy = loading || refreshing;
+  const hasRows = !loading && data.length > 0;
+  const empty = !loading && !hasRows;
   const getRowKey = useCallback(
     (row: T, index: number): string => {
       if (rowKey) return rowKey(row);
@@ -343,8 +364,8 @@ export function AdminDataTable<T>({
   const selectRow = selectionLabels?.selectRow ?? 'select row';
 
   const pageRowKeys = useMemo(
-    () => (selectable ? data.map((row, index) => getRowKey(row, index)) : []),
-    [selectable, data, getRowKey]
+    () => (selectable && hasRows ? data.map((row, index) => getRowKey(row, index)) : []),
+    [selectable, hasRows, data, getRowKey]
   );
 
   const allPageSelected = pageRowKeys.length > 0 && pageRowKeys.every((k) => selection.has(k));
@@ -381,17 +402,18 @@ export function AdminDataTable<T>({
 
   const handlePageChange = useCallback(
     (_: unknown, newPage: number) => {
-      onPageChange(newPage);
+      if (!busy) onPageChange(newPage);
     },
-    [onPageChange]
+    [busy, onPageChange]
   );
 
   const handlePageSizeChange = useCallback(
     (event: React.ChangeEvent<HTMLInputElement>) => {
+      if (busy) return;
       onPageSizeChange?.(parseInt(event.target.value, 10));
       onPageChange(0);
     },
-    [onPageSizeChange, onPageChange]
+    [busy, onPageSizeChange, onPageChange]
   );
 
   // Skeleton rows for loading state.
@@ -403,90 +425,36 @@ export function AdminDataTable<T>({
   // deployments and flashed 25. Enough rows to read as a table, capped by the
   // page size so a deliberately small page does not overshoot.
   const skeletonRowCount = Math.max(1, Math.min(pageSize, loadingRows));
-  const skeletonRows = useMemo(
-    () =>
-      Array.from({ length: skeletonRowCount }, (_, i) => (
-        <TableRow key={`skeleton-${i}`}>
-          {selectable && (
-            <TableCell padding="checkbox">
-              <Skeleton variant="rectangular" width={18} height={18} sx={{ borderRadius: 0.5 }} />
-            </TableCell>
-          )}
-          {columns.map((col) => (
-            <TableCell key={col.key} align={col.align ?? 'left'}>
-              <Skeleton
-                variant="text"
-                width={col.align === 'right' ? '60%' : '80%'}
-                sx={{
-                  ml: col.align === 'right' ? 'auto' : 0,
-                  borderRadius: 0.5,
-                }}
-              />
-            </TableCell>
-          ))}
-        </TableRow>
-      )),
-    [skeletonRowCount, columns, selectable]
-  );
+  const skeletonRows = loading && Array.from({ length: skeletonRowCount }, (_, i) => (
+    <TableRow key={`skeleton-${i}`} aria-hidden="true">
+      {selectable && (
+        <TableCell padding="checkbox">
+          <Skeleton variant="rectangular" width={18} height={18} sx={{ borderRadius: 0.5 }} />
+        </TableCell>
+      )}
+      {columns.map((col) => (
+        <TableCell key={col.key} align={col.align ?? 'left'}>
+          <Skeleton
+            variant="text"
+            width={col.align === 'right' ? '60%' : '80%'}
+            sx={{ ml: col.align === 'right' ? 'auto' : 0, borderRadius: 0.5 }}
+          />
+        </TableCell>
+      ))}
+    </TableRow>
+  ));
 
-  const showBulkBar = selectable && selection.size > 0 && !!bulkActions;
-
-  // Empty state
-  if (!loading && data.length === 0) {
-    return (
-      <StyledTableContainer sx={sx}>
-        <TableViewport label={scrollLabel}>
-          <MuiTable sx={{ minWidth }} size={dense ? 'small' : 'medium'} stickyHeader={stickyHeader}>
-            <StyledTableHead>
-              <TableRow>
-                {selectable && <TableCell padding="checkbox" />}
-                {columns.map((col) => (
-                  <TableCell
-                    key={col.key}
-                    align={col.align ?? 'left'}
-                    style={{ width: col.width, minWidth: col.minWidth }}
-                  >
-                    {col.header}
-                  </TableCell>
-                ))}
-              </TableRow>
-            </StyledTableHead>
-          </MuiTable>
-        </TableViewport>
-        <Box
-          sx={{
-            py: 6,
-            px: 2,
-            textAlign: 'center',
-            overflowWrap: 'anywhere',
-            display: 'flex',
-            flexDirection: 'column',
-            alignItems: 'center',
-            gap: 1.5,
-          }}
-        >
-          <EmptyIcon />
-          <Typography
-            variant="body2"
-            // `text.secondary` rather than `text.disabled` for a failure: a
-            // reason the reader needs must not be the palette's quietest text.
-            sx={{ color: loadError ? 'text.secondary' : 'text.disabled' }}
-          >
-            {loadError ? (loadErrorLabels?.empty ?? 'Could not load this data') : emptyMessage}
-          </Typography>
-          {loadError && (
-            <Typography variant="caption" sx={{ color: 'text.disabled', maxWidth: 420, textAlign: 'center' }}>
-              {loadError}
-            </Typography>
-          )}
-        </Box>
-      </StyledTableContainer>
-    );
-  }
+  const showBulkBar = hasRows && !busy && selectable && selection.size > 0 && !!bulkActions;
+  const rowClick = busy ? undefined : onRowClick;
 
   return (
     <StyledTableContainer sx={sx}>
-      {loadError && (
+      {busy && (
+        <Typography role="status" variant="body2" sx={{ color: 'text.secondary', px: 2, py: 1, overflowWrap: 'anywhere' }}>
+          {loading ? loadingLabel : refreshingLabel}
+        </Typography>
+      )}
+      {hasRows && loadError && (
         <Box
           role="status"
           sx={{
@@ -532,8 +500,8 @@ export function AdminDataTable<T>({
           {bulkActions(selection)}
         </Stack>
       )}
-      <TableViewport label={scrollLabel} maxHeight={maxHeight}>
-        <MuiTable sx={{ minWidth }} size={dense ? 'small' : 'medium'} stickyHeader={stickyHeader}>
+      <TableViewport label={scrollLabel} maxHeight={maxHeight} keyboardNavigation={!busy}>
+        <MuiTable aria-busy={busy} sx={{ minWidth }} size={dense ? 'small' : 'medium'} stickyHeader={stickyHeader}>
           <StyledTableHead>
             <TableRow>
               {selectable && (
@@ -542,7 +510,7 @@ export function AdminDataTable<T>({
                     size="small"
                     indeterminate={somePageSelected}
                     checked={allPageSelected}
-                    disabled={loading || pageRowKeys.length === 0}
+                    disabled={busy || pageRowKeys.length === 0}
                     onChange={toggleAllOnPage}
                     slotProps={{
                       input: { 'aria-label': selectionLabels?.selectAllOnPage ?? 'select all rows on page' },
@@ -557,8 +525,11 @@ export function AdminDataTable<T>({
                   style={{ width: col.width, minWidth: col.minWidth }}
                   sortDirection={sortBy === col.key ? sortOrder : false}
                 >
-                  {col.sortable && onSort ? (
+                  {!empty && col.sortable && onSort ? (
                     <TableSortLabel
+                      component="button"
+                      type="button"
+                      disabled={busy}
                       active={sortBy === col.key}
                       direction={sortBy === col.key ? sortOrder : 'asc'}
                       onClick={() => handleSort(col.key)}
@@ -573,7 +544,11 @@ export function AdminDataTable<T>({
             </TableRow>
           </StyledTableHead>
 
-          <TableBody>
+          <TableBody
+            inert={busy}
+            onClickCapture={busy ? blockRowAction : undefined}
+            onKeyDownCapture={busy ? blockRowAction : undefined}
+          >
             {loading
               ? skeletonRows
               : data.map((row, index) => {
@@ -584,11 +559,11 @@ export function AdminDataTable<T>({
                       key={key}
                       hover
                       selected={isSelected}
-                      tabIndex={onRowClick || selectable ? -1 : undefined}
-                      data-row-action={onRowClick ? true : undefined}
-                      onClick={onRowClick ? event => { if (isRowActionTarget(event.target)) onRowClick(row); } : undefined}
+                      tabIndex={!busy && (rowClick || selectable) ? -1 : undefined}
+                      data-row-action={rowClick ? true : undefined}
+                      onClick={rowClick ? event => { if (isRowActionTarget(event.target)) rowClick(row); } : undefined}
                       sx={{
-                        cursor: onRowClick ? 'pointer' : 'default',
+                        cursor: rowClick ? 'pointer' : 'default',
                         '&:focus-visible': { outline: '2px solid', outlineColor: 'primary.main', outlineOffset: -2 },
                         ...rowSx?.(row, index),
                       }}
@@ -602,6 +577,7 @@ export function AdminDataTable<T>({
                         >
                           <Checkbox
                             size="small"
+                            disabled={busy}
                             checked={isSelected}
                             onChange={() => toggleRow(key)}
                             slotProps={{
@@ -639,26 +615,42 @@ export function AdminDataTable<T>({
           </TableBody>
         </MuiTable>
       </TableViewport>
-      <TablePagination
-        component="div"
-        count={total}
-        page={page}
-        rowsPerPage={pageSize}
-        rowsPerPageOptions={pageSizeOptions}
-        onPageChange={handlePageChange}
-        onRowsPerPageChange={handlePageSizeChange}
-        {...(paginationLabels?.rowsPerPage != null && { labelRowsPerPage: paginationLabels.rowsPerPage })}
-        {...(paginationLabels?.displayedRows != null && { labelDisplayedRows: paginationLabels.displayedRows })}
-        sx={{
-          borderTop: (theme) => `1px solid ${theme.palette.divider}`,
-          '& .MuiTablePagination-displayedRows': {
-            fontSize: '0.8rem',
-          },
-          '& .MuiTablePagination-selectLabel': {
-            fontSize: '0.8rem',
-          },
-        }}
-      />
+      {empty && (
+        <Stack spacing={1.5} sx={{ px: 2, py: 6, alignItems: 'center', textAlign: 'center', overflowWrap: 'anywhere' }}>
+          <EmptyIcon />
+          <Box role="status" sx={{ color: 'text.secondary', maxWidth: '100%' }}>
+            <Typography variant="body2">
+              {loadError
+                ? (loadErrorLabels?.empty ?? 'Could not load this data')
+                : total > 0 ? (paginationLabels?.emptyPage ?? 'No rows on this page') : emptyMessage}
+            </Typography>
+            {loadError && <Typography variant="caption">{loadError}</Typography>}
+          </Box>
+          {page > 0 && (
+            <Button type="button" disabled={busy} onClick={() => onPageChange(page - 1)}>
+              {paginationLabels?.previousPage ?? 'Previous page'}
+            </Button>
+          )}
+        </Stack>
+      )}
+      {hasRows && (
+        <TablePagination
+          component="div"
+          disabled={busy}
+          count={total}
+          page={page}
+          rowsPerPage={pageSize}
+          rowsPerPageOptions={pageSizeOptions}
+          onPageChange={handlePageChange}
+          onRowsPerPageChange={handlePageSizeChange}
+          {...(paginationLabels?.rowsPerPage != null && { labelRowsPerPage: paginationLabels.rowsPerPage })}
+          {...(paginationLabels?.displayedRows != null && { labelDisplayedRows: paginationLabels.displayedRows })}
+          sx={{
+            borderTop: (theme) => `1px solid ${theme.palette.divider}`,
+            '& .MuiTablePagination-displayedRows, & .MuiTablePagination-selectLabel': { fontSize: '0.8rem' },
+          }}
+        />
+      )}
     </StyledTableContainer>
   );
 }

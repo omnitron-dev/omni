@@ -10,8 +10,9 @@
  */
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { createPortal } from 'react-dom';
 
 import { AdminDataTable } from './admin-data-table.js';
 import type { ColumnDef } from './admin-data-table.js';
@@ -381,6 +382,143 @@ describe('AdminDataTable', () => {
   it('shows a skeleton while loading rather than an empty state', () => {
     renderTable({ loading: true, data: [], total: 0, emptyMessage: 'Nothing here yet' });
     expect(screen.queryByText('Nothing here yet')).not.toBeInTheDocument();
+  });
+});
+
+describe('AdminDataTable read states', () => {
+  const table = { columns, page: 0, pageSize: 10, onPageChange: () => {}, data: [], total: 0 };
+
+  it('withholds the range until the first successful page and announces loading outside the busy table', () => {
+    const displayedRows = vi.fn(({ from, to, count }) => `${from}–${to} из ${count}`);
+    const props = { ...table, paginationLabels: { displayedRows }, loadingLabel: 'Загрузка списка' };
+    const { rerender } = render(<AdminDataTable {...props} loading />);
+    expect(screen.getByRole('table')).toHaveAttribute('aria-busy', 'true');
+    expect(screen.getByRole('status')).toHaveTextContent('Загрузка списка');
+    expect(screen.getByRole('status').closest('[aria-busy="true"]')).toBeNull();
+    expect(screen.getAllByRole('row')).toHaveLength(1);
+    expect(screen.queryByRole('combobox')).toBeNull();
+    expect(screen.queryByText('No data found')).toBeNull();
+    expect(displayedRows).not.toHaveBeenCalled();
+
+    rerender(<AdminDataTable {...props} data={rows} total={3} />);
+    expect(screen.getByRole('table')).toHaveAttribute('aria-busy', 'false');
+    expect(screen.getByText('1–3 из 3')).toBeVisible();
+    expect(screen.queryByText('Загрузка списка')).toBeNull();
+  });
+
+  it('distinguishes an unsuccessful first read, a confirmed zero and a later empty page', async () => {
+    const user = userEvent.setup();
+    const onPageChange = vi.fn();
+    const displayedRows = vi.fn(() => 'unconfirmed range');
+    const props = { ...table, onPageChange, emptyMessage: 'Нет заказов',
+      paginationLabels: { displayedRows, previousPage: 'Назад', emptyPage: 'На странице нет заказов' } };
+    const { rerender } = render(<AdminDataTable {...props} loadError="Offline" />);
+    expect(screen.getByRole('status')).toHaveTextContent('Offline');
+    expect(screen.queryByText('Нет заказов')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Назад' })).toBeNull();
+
+    rerender(<AdminDataTable {...props} />);
+    expect(screen.getByRole('status')).toHaveTextContent('Нет заказов');
+    expect(screen.queryByText('Offline')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Назад' })).toBeNull();
+
+    rerender(<AdminDataTable {...props} page={1} total={15} loading />);
+    expect(screen.queryByText('На странице нет заказов')).toBeNull();
+    rerender(<AdminDataTable {...props} page={1} total={15} />);
+    expect(screen.getByRole('status')).toHaveTextContent('На странице нет заказов');
+    await user.tab();
+    expect(screen.getByRole('region')).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole('button', { name: 'Назад' })).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(onPageChange).toHaveBeenCalledExactlyOnceWith(0);
+
+    rerender(<AdminDataTable {...props} page={1} loadError="Retry later" />);
+    expect(screen.getByRole('status')).toHaveTextContent('Retry later');
+    expect(screen.getByRole('button', { name: 'Назад' })).toBeEnabled();
+    expect(displayedRows).not.toHaveBeenCalled();
+  });
+
+  it('keeps the same result visible but disables all actions while refreshing, including keyboard and custom controls', async () => {
+    const user = userEvent.setup();
+    const act = vi.fn();
+    const props = {
+      ...table, data: rows, total: 15, pageSize: 3, pageSizeOptions: [3, 10], refreshingLabel: 'Обновление списка',
+      selectable: true, selectedKeys: new Set(['a']),
+      onSelectionChange: act, onRowClick: act, onPageChange: act, onPageSizeChange: act, onSort: act,
+      columns: [...columns, { key: 'action', header: 'Action', render: () => <button onClick={act}>Inspect</button> }],
+      bulkActions: () => <button onClick={act}>Delete</button>,
+      renderExpanded: () => <button onClick={act}>Edit detail</button>,
+    };
+    const { rerender } = render(<AdminDataTable {...props} />);
+    expect(screen.getByRole('button', { name: 'Delete' })).toBeEnabled();
+    rerender(<AdminDataTable {...props} refreshing />);
+    expect(screen.getByRole('table')).toHaveAttribute('aria-busy', 'true');
+    expect(screen.getByRole('status')).toHaveTextContent('Обновление списка');
+    expect(screen.getByText('1–3 of 15')).toBeVisible();
+    expect(screen.getByText('Alpha')).toBeVisible();
+    expect(screen.getByText('Alpha').closest('tbody')).toHaveAttribute('inert');
+    expect(screen.queryByText('Delete')).toBeNull();
+    expect(screen.getByRole('button', { name: /next page/i })).toBeDisabled();
+    expect(screen.getByRole('combobox')).toHaveAttribute('aria-disabled', 'true');
+    expect(screen.getByRole('button', { name: 'Name' })).toBeDisabled();
+    expect(screen.getByRole('checkbox', { name: /select all/i })).toBeDisabled();
+    const region = screen.getByRole('region');
+    region.focus();
+    await user.keyboard('{ArrowDown}{Enter} ');
+    expect(region).toHaveFocus();
+    fireEvent.click(screen.getByText('Alpha'));
+    fireEvent.click(screen.getAllByText('Inspect')[0]!);
+    fireEvent.click(screen.getAllByText('Edit detail')[0]!);
+    expect(act).not.toHaveBeenCalled();
+
+    rerender(<AdminDataTable {...props} />);
+    expect(screen.getByText('Alpha').closest('tbody')).not.toHaveAttribute('inert');
+    expect(screen.getByRole('button', { name: 'Delete' })).toBeEnabled();
+    await user.keyboard('{ArrowDown}{Enter}');
+    expect(act).toHaveBeenCalledExactlyOnceWith(rows[0]);
+  });
+
+  it('blocks portalled row controls while their result is refreshing', async () => {
+    const act = vi.fn();
+    const user = userEvent.setup();
+    const props = {
+      ...table, data: rows.slice(0, 1), total: 1,
+      renderExpanded: () => createPortal(<button onClick={act} onKeyDown={act}>Edit</button>, document.body),
+    };
+    const { rerender } = render(<AdminDataTable {...props} refreshing />);
+    const edit = screen.getByRole('button', { name: 'Edit' });
+    await user.click(edit);
+    await user.keyboard('{Enter}');
+    expect(act).not.toHaveBeenCalled();
+    expect(fireEvent.keyDown(edit, { key: 'Escape' })).toBe(true);
+    expect(fireEvent.keyDown(edit, { key: 'Tab' })).toBe(true);
+    act.mockClear();
+    rerender(<AdminDataTable {...props} />);
+    await user.click(edit);
+    expect(act).toHaveBeenCalledOnce();
+  });
+
+  it('never carries rows, selection, errors or totals into a different read, even with both flags set', () => {
+    const bulkActions = vi.fn(() => <button>Delete</button>);
+    const rowKey = vi.fn((row: Row) => row.id);
+    const props = { ...table, data: rows, total: 3, selectable: true, selectedKeys: new Set(['a']),
+      loadError: 'Old warning', bulkActions, rowKey, renderExpanded: () => 'Old details' };
+    const { rerender } = render(<AdminDataTable {...props} />);
+    expect(screen.getByText('Old warning')).toBeVisible();
+    bulkActions.mockClear();
+    rowKey.mockClear();
+    rerender(<AdminDataTable {...props} loading refreshing />);
+    expect(screen.queryByText('Alpha')).toBeNull();
+    expect(screen.queryByText('Old warning')).toBeNull();
+    expect(screen.queryByText('Old details')).toBeNull();
+    expect(screen.queryByText('1–3 of 3')).toBeNull();
+    expect(screen.queryByText('Delete')).toBeNull();
+    expect(bulkActions).not.toHaveBeenCalled();
+    expect(rowKey).not.toHaveBeenCalled();
+    rerender(<AdminDataTable {...table} refreshing />);
+    expect(screen.queryByText('Alpha')).toBeNull();
+    expect(screen.queryByText('1–3 of 3')).toBeNull();
   });
 });
 

@@ -343,6 +343,29 @@ on a narrow screen and desktop. Compare initial and first-use JavaScript and
 CSS sizes, including lazy resources. Check server markup, keyboard navigation,
 touch, focus during resizing and the failure case for each replaced control.
 
+### Reading a page with AdminDataTable
+
+Import `AdminDataTable` from `@omnitron-dev/prism/components/admin-filters/admin-data-table`.
+The caller owns the result and its scope. The table keeps no previous page.
+
+| Read state | Props | What the reader sees |
+|---|---|---|
+| First read or a different query | `loading` | Skeleton rows and a loading message. The previous rows, errors, selection, actions and page count are hidden. |
+| Same authorized page updating | `refreshing` with the last confirmed `data` and `total` | Visible result and refresh message. Row actions, selection, sorting and paging are unavailable until the read settles. |
+| Confirmed zero | `data={[]}`, `total={0}` | `emptyMessage` with no range. |
+| Empty page with a positive total | `data={[]}`, `total={count}` | A page-specific message. An empty page with `page > 0` offers a previous-page action. |
+| Read failed | `loadError` with a localized reason | An empty table announces the failure without a range. Supplied rows stay visible with a partial-result warning. |
+
+Both pending modes set `aria-busy` on the table and announce a status outside it.
+Use `loadingLabel`, `refreshingLabel`, `loadErrorLabels`, and
+`paginationLabels.emptyPage` and `paginationLabels.previousPage` for translations.
+`loading` takes precedence when both flags are set.
+
+Only opt into `refreshing` for the same user, permissions, workspace, filters,
+sort and page. On any change clear the previous result, selection, open actions
+and error, start with `loading`, and discard late responses from older requests.
+The application controls access and the lifecycle of custom menus outside the table.
+
 ## Application updates
 
 Create the monitor in your browser bootstrap with `@omnitron-dev/prism/update-monitor`.

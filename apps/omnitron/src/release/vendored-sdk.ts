@@ -26,7 +26,7 @@ type DependencyMap<T> = {
 };
 interface SdkLock {
   importers: Record<string, DependencyMap<{ version: string }>>;
-  packages: Record<string, { name?: string; version?: string }>;
+  packages: Record<string, { name?: string; version?: string; resolution?: { integrity?: string } }>;
   snapshots: Record<string, DependencyMap<string>>;
 }
 

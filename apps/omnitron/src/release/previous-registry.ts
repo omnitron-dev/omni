@@ -57,7 +57,7 @@ function replacements(bytes: Buffer) {
       if (!header) throw invalid();
       const before: string[] = [], after: string[] = [];
       let changed = false;
-      while (i < input.length && /^[ +\-]/.test(input[i]!)) {
+      while (i < input.length && /^[ +-]/.test(input[i]!)) {
         const line = input[i++]!;
         if (line[0] !== '+') before.push(line.slice(1));
         if (line[0] !== '-') after.push(line.slice(1));
@@ -114,7 +114,7 @@ export async function previousRegistryPatch(root: string, commit: string, patch:
       let retained = 0;
       const members = inspectTarMembers(entry => {
         const name = entry.path.slice('package/'.length);
-        if (!changes.has(name)) return;
+        if (!changes.has(name)) return undefined;
         retained += entry.size;
         if (retained > 8 * patchLimit) throw Error('Previous registry patch targets exceed the size limit');
         return { retain: true, finish(_digest, data) { if (data) files.set(name, data); } };

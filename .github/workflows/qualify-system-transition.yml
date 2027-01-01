@@ -90,7 +90,7 @@ jobs:
             pins=.xec/host-update/receiver-builds.json
           fi
           if [[ -n "$DIRECT_BUILDS" ]]; then
-            test "$CHECK_DELIVERY" = false && test "$CHECK_FORWARD" = false || exit 1
+            test "${{ inputs.delivery || inputs.receiver_operator || inputs.forward }}" = false
             test "$OPERATOR" = "$GITHUB_SHA"
             pins="$RUNNER_TEMP/direct-builds.json"
             printf '%s' "$DIRECT_BUILDS" | jq -es '
@@ -115,6 +115,7 @@ jobs:
             case "$key" in A) index=0 ;; B) index=1 ;; C) index=2 ;; esac
             rev="$(jq -er ".[$index].commit" "$pins")"
             [[ "$rev" =~ ^[a-f0-9]{40}$ ]]
+            test "$rev" != "$OPERATOR"
             git merge-base --is-ancestor "$rev" "$OPERATOR"
             echo "$key=$RUNNER_TEMP/omnitron-handoff-$rev" >> "$GITHUB_ENV"
           done
@@ -140,6 +141,25 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: pnpm exec xec run .xec/qualify-system-transition.mjs preflight
+      - name: Fetch the independent operator and compare both qualification receipts
+        if: inputs.delivery && matrix.exercise == 'systemd'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$OPERATOR" = "$GITHUB_SHA"
+          pin=apps/omnitron/src/shared/qualified-system-operator.json
+          commit="$(jq -er '.commit' "$pin")"
+          native="$(jq -er '.nativeRun' "$pin")"
+          proof="$(jq -er '.proofRun' "$pin")"
+          review="$(jq -er '.review' "$pin")"
+          [[ "$commit" =~ ^[a-f0-9]{40}$ && "$commit" != "$OPERATOR" && "$review" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$native" =~ ^[1-9][0-9]*$ && "$proof" =~ ^[1-9][0-9]*$ && "$native" != "$proof" ]]
+          pnpm exec xec host-operator "$commit" --receiver-operator \
+            --native-run "$native" --proof-run "$proof" --output "$RUNNER_TEMP/delivery-source"
+          printf '%s  operator.json\n' "$review" | (cd "$RUNNER_TEMP/delivery-source" && sha256sum -c -)
+          jq -e --slurpfile pin "$pin" '.operator == $pin[0].commit and .operatorDigest == $pin[0].artifact' \
+            "$RUNNER_TEMP/delivery-source/operator.json"
       - name: Build the operator from the exact independent revision
         run: |
           set -euo pipefail
@@ -160,25 +180,6 @@ jobs:
           set -euo pipefail
           pnpm exec xec run .xec/qualify-system-transition.mjs inventory
           echo "RECEIVER_REVIEW=$(sha256sum "$RUNNER_TEMP/receiver-input/receiver.json" | cut -d' ' -f1)" >> "$GITHUB_ENV"
-      - name: Fetch the independent operator and compare both qualification receipts
-        if: inputs.delivery && matrix.exercise == 'systemd'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          test "$OPERATOR" = "$GITHUB_SHA"
-          pin=apps/omnitron/src/shared/qualified-system-operator.json
-          commit="$(jq -er '.commit' "$pin")"
-          native="$(jq -er '.nativeRun' "$pin")"
-          proof="$(jq -er '.proofRun' "$pin")"
-          review="$(jq -er '.review' "$pin")"
-          [[ "$commit" =~ ^[a-f0-9]{40}$ && "$commit" != "$OPERATOR" && "$review" =~ ^[a-f0-9]{64}$ ]]
-          [[ "$native" =~ ^[1-9][0-9]*$ && "$proof" =~ ^[1-9][0-9]*$ && "$native" != "$proof" ]]
-          pnpm exec xec host-operator "$commit" --receiver-operator \
-            --native-run "$native" --proof-run "$proof" --output "$RUNNER_TEMP/delivery-source"
-          printf '%s  operator.json\n' "$review" | (cd "$RUNNER_TEMP/delivery-source" && sha256sum -c -)
-          jq -e --slurpfile pin "$pin" '.operator == $pin[0].commit and .operatorDigest == $pin[0].artifact' \
-            "$RUNNER_TEMP/delivery-source/operator.json"
       - name: Rehearse the selected backend under the native user manager
         if: inputs.user_pair && matrix.exercise == 'systemd'
         run: |

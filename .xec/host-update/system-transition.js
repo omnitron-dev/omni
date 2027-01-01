@@ -27,7 +27,8 @@ export function reviewInputs(builds, operator, node, direct = false) {
       builds.some((pin, i) => pin?.schema !== 1 || !revision(pin.commit) || !revision(pin.previous) ||
         pin.previous === pin.commit || pin.commit === operator || pin.platform !== 'linux' ||
         pin.arch !== 'x64' || pin.node !== 'v' + node || !digest(pin.archive) || !digest(pin.runtime) ||
-        !positive(pin.bytes) || !positive(pin.runId) || !positive(pin.attempt) ||
+        !positive(pin.bytes) || pin.bytes > 2 * 1024 ** 3 || Object.keys(pin).length !== 11 ||
+        !positive(pin.runId) || !positive(pin.attempt) ||
         (i > 0 && pin.previous !== builds[i - 1].commit)) ||
       ['runtime', 'commit', 'archive', 'runId'].some(key => new Set(builds.map(pin => pin[key])).size !== count))
     throw Error('Expected consecutive, independently qualified Linux builds and a separate operator');
@@ -56,13 +57,29 @@ export function checkRoundTrip(result, builds, operatorDigest) {
     throw Error('Expected a verified system transition and return with the same four builds');
 }
 
-export async function restoreBuild(pin, operator, localRuntime, directory, provider, retain = retainNativeRuntime) {
+async function reviewedBuild(pin, operator, provider) {
   const context = { previous: pin.previous, commit: pin.commit, node: pin.node.slice(1), name: 'Qualified system runtime',
     observeOnly: true, receiver: { runId: pin.runId, digest: pin.runtime, candidate: operator } };
   const evidence = await provider.native(context, { runId: pin.runId, workflowCommit: pin.commit });
   if (evidence.id !== pin.runId || evidence.attempt !== pin.attempt ||
       evidence.commit !== pin.commit || evidence.workflowCommit !== pin.commit)
     throw Error('Pinned workflow revision or qualification attempt changed');
+  return { context, evidence };
+}
+
+// A rerun can leave a previous attempt's archive downloadable. Validate
+// the authoritative run before compiling, then read it again at restore.
+export async function preflightBuilds(inputs, operator, provider) {
+  if (inputs.some(({ pin }) => pin.commit === operator))
+    throw Error('The operator cannot be its own inventory reader');
+  await Promise.all(inputs.map(async ({ pin }) => {
+    await reviewedBuild(pin, operator, provider);
+    await provider.preflightNative(pin);
+  }));
+}
+
+export async function restoreBuild(pin, operator, localRuntime, directory, provider, retain = retainNativeRuntime) {
+  const { context, evidence } = await reviewedBuild(pin, operator, provider);
   // Never use a cached runtime as a substitute for a newly downloaded artifact.
   const scratch = await fs.mkdtemp(path.join(directory, 'qualified-'));
   const runtime = await retain({ directory: path.join(scratch, 'native'), localRuntime, readerCommit: operator, checkoutReader: true,
@@ -144,7 +161,7 @@ export async function qualifySystemTransition(operation, env = process.env) {
   const root = process.cwd();
   if (operation === 'preflight') {
     const provider = githubQualification({ root, policy, run: releaseCommand });
-    await Promise.all(inputs.map(({ pin }) => provider.preflightNative(pin)));
+    await preflightBuilds(inputs, operator, provider);
     return;
   }
   const operatorRoot = runtimeRoot(temp, operator);

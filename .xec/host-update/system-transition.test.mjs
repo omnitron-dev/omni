@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { checkDeliveryIdentity, checkRoundTrip, receiverEvidence, restoreBuild, reviewInputs } from './system-transition.js';
+import { checkDeliveryIdentity, checkRoundTrip, preflightBuilds, receiverEvidence, restoreBuild, reviewInputs } from './system-transition.js';
 import { rehearsalBuilds, rehearsalInputs, usesReceiverChain } from './receiver-rehearsal.js';
 import qualified from '../../apps/omnitron/src/shared/qualified-system-operator.json' with { type: 'json' };
 import { runtimeArtifactDigest } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
@@ -83,6 +83,35 @@ test('a direct rehearsal pins the catalog reader to the Node version of both end
   assert.throws(() => rehearsalInputs(tmp, [reader22, target].map(pin => ({ ...pin, node: 'v22.23.3' }))), /No reviewed/);
 });
 
+test('preflight checks both endpoints and the separate reader even when the old archive still exists', async () => {
+  for (const node of ['22.23.4', '24.10.0']) {
+    const pair = builds.slice(0, 2).map(pin => ({ ...pin, node: 'v' + node }));
+    const { inputs } = rehearsalInputs('/runner/temp', pair);
+    assert.equal(inputs.length, 3);
+    const reader = inputs.at(-1).pin;
+    const checked = [];
+    let changed;
+    const provider = {
+      async native(context, saved) {
+        const { pin } = inputs.find(entry => entry.pin.runId === saved.runId);
+        assert.equal(context.observeOnly, true);
+        assert.equal(context.previous, pin.previous);
+        assert.equal(context.node, node);
+        assert.deepEqual(context.receiver, { runId: pin.runId, digest: pin.runtime, candidate: operator });
+        assert.equal(saved.workflowCommit, pin.commit);
+        return { id: pin.runId, attempt: pin.attempt, commit: pin.commit, workflowCommit: pin.commit,
+          ...(pin === reader && changed) };
+      },
+      async preflightNative(pin) { checked.push(pin); },
+    };
+    await assert.rejects(preflightBuilds(inputs, reader.commit, provider), /own inventory reader/);
+    await preflightBuilds(inputs, operator, provider);
+    assert.deepEqual(checked, [...pair, reader]);
+    for (changed of [{ attempt: reader.attempt + 1 }, { id: pair[0].runId }, { workflowCommit: operator }])
+      await assert.rejects(preflightBuilds(inputs, operator, provider), /revision or qualification attempt changed/);
+  }
+});
+
 test('restore all native bytes without any executable reader in the candidate', async t => {
   const temp = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'independent-reader-'));
   t.after(() => fs.rm(temp, { recursive: true, force: true }));
@@ -146,7 +175,7 @@ test('qualify the exact mixed chain with an independent operator', () => {
   assert.throws(() => reviewInputs(builds, builds[2].commit, '24.10.0'), /separate operator/);
   for (const change of [{ previous: builds[0].previous }, { arch: 'arm64' }, { platform: 'darwin' },
     { runtime: builds[0].runtime }, { runId: builds[0].runId }, { archive: builds[2].archive },
-    { attempt: 0 }, { node: 'v22.23.4' }, { bytes: -1 }]) {
+    { attempt: 0 }, { node: 'v22.23.4' }, { bytes: -1 }, { bytes: 2 * 1024 ** 3 + 1 }, { extra: true }]) {
     const mismatched = [builds[0], { ...builds[1], ...change }, builds[2]];
     assert.throws(() => reviewInputs(mismatched, operator, '24.10.0'), /consecutive/);
   }
@@ -159,6 +188,7 @@ test('the reviewed job attempt and all receipt fields are bound before extractio
   const [pin] = builds;
   let attempt = pin.attempt, receipt = pin, downloaded = 0, extracted = 0;
   const provider = {
+    async preflightNative(input) { assert.equal(input, pin); },
     async native(context, saved) {
       assert.equal(context.observeOnly, true);
       assert.equal(context.receiver.digest, pin.runtime);
@@ -181,6 +211,7 @@ test('the reviewed job attempt and all receipt fields are bound before extractio
     await fs.mkdir(runtime);
     return runtime;
   });
+  await preflightBuilds([{ pin }], operator, provider);
   attempt++;
   await assert.rejects(run(), /attempt changed/);
   assert.equal(downloaded, 0);

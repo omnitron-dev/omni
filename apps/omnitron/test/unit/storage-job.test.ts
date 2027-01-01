@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi, type TestContext } from 'vitest';
 import { StorageAdmission, reservedHostBytes } from '../../src/infrastructure/storage-admission.js';
 import { InfrastructureRpcService } from '../../src/services/infrastructure.rpc-service.js';
 import type { StorageSnapshot, VolumeUse } from '../../src/shared/dto/storage.js';
@@ -35,7 +35,7 @@ function fixture() {
     },
   };
   const model = { owner, available: 24 * GiB, observations: [] as string[], change: (_s: StorageSnapshot) => {} };
-  const admission = new StorageAdmission(db, async () => {
+  const openAdmission = () => new StorageAdmission(db, async () => {
     const measuredAt = new Date().toISOString();
     const capacity = { totalBytes: 512 * GiB, availableBytes: model.available, observedAt: measuredAt };
     const uses: VolumeUse[] = destinations.map(pin => ({ ...pin, ...scope, container: pin.service, ...capacity }));
@@ -49,6 +49,7 @@ function fixture() {
     model.change(snapshot);
     return snapshot;
   }, () => model.owner);
+  const admission = openAdmission();
   const rpc = new InfrastructureRpcService(() => null);
   rpc.setStorageAdmission(admission);
   const settle = vi.spyOn(rpc, 'settleStorage');
@@ -83,11 +84,215 @@ function fixture() {
     rollbackConfirmation: async () => records.rollback,
   };
   const bind = () => bindStorageJob(rpc, policy, journal);
-  return { rpc, model, journal, entry, records, claim, execute, reserve, submit, settle, bind, ...bind(),
+  return { rpc, model, journal, entry, records, claim, execute, reserve, submit, settle, bind, openAdmission, ...bind(),
     debt: () => reservedHostBytes(db, Date.now()), status: () => admission.status(scope) };
 }
 
 afterEach(() => { vi.useRealTimers(); });
+
+const localJournal = it.runIf(typeof process.getuid === 'function' &&
+  typeof process.getBuiltinModule('node:sqlite')?.DatabaseSync.prototype.enableDefensive === 'function');
+
+function readyFixture({ onTestFinished }: TestContext) {
+  const x = fixture();
+  const dir = mkdtempSync(join(tmpdir(), 'unused-storage-'));
+  const file = join(dir, 'job.sqlite'), integrityKey = randomBytes(32);
+  const approval = { id, revision: 0, volumes: x.entry.volumes, scratchBytes: 1024,
+    subjectHash: 'a'.repeat(64), sourceHash: 'b'.repeat(64), cursorHash: 'c'.repeat(64), intentHash: 'd'.repeat(64) };
+  const open = (create = false) => openStorageJournal({ file, integrityKey, policy, create, maxEntries: 1,
+    execute: x.execute, readReceipt: async () => x.records.proof });
+  const writer = open(true), operator = open();
+  const saved = writer.approve(approval);
+  onTestFinished(() => { writer.close(); operator.close(); rmSync(dir, { recursive: true, force: true }); });
+  const options = { key: saved, approval, authority: x.rpc };
+  return { ...x, writer, operator, saved, options, jobs: bindStorageJob(x.rpc, policy, writer.journal) };
+}
+
+for (const phase of ['none', 'reserved', 'submitted']) localJournal(
+  `withdraws a ready approval once after a lost response (${phase}), including a lost withdrawal acknowledgement`,
+  async context => {
+    const x = readyFixture(context);
+    if (phase === 'submitted') x.submit.mockImplementationOnce(async ticket => {
+      await InfrastructureRpcService.prototype.submitStorage.call(x.rpc, ticket);
+      throw Error('Lost submit response');
+    });
+    else x.reserve.mockImplementationOnce(async request => {
+      if (phase === 'reserved') await InfrastructureRpcService.prototype.reserveStorage.call(x.rpc, request);
+      throw Error('No response');
+    });
+    expect(await x.jobs.run(id)).toEqual(pending);
+    const old = x.status();
+    expect(old.submitted).toBe(phase === 'submitted');
+    expect(!!old.outstanding).toBe(phase !== 'none');
+    if (old.outstanding) {
+      const snapshot = (await x.rpc.observeStorage()).id;
+      await expect(InfrastructureRpcService.prototype.settleStorage.call(x.rpc, {
+        outcome: 'declined-ready', key: x.saved, proof: '0'.repeat(64), ticket: old.outstanding,
+        submitted: old.submitted, snapshot,
+      })).rejects.toThrow(/withdrawal/);
+    }
+    expect(await x.operator.declineReady({ ...x.options, approval: {
+      ...x.options.approval, sourceHash: 'e'.repeat(64),
+    } })).toBe(false);
+    x.model.owner = 'changed';
+    expect(await x.operator.declineReady(x.options)).toBe(false);
+    x.model.owner = owner;
+    x.records.proof = { ...x.saved, outcome: 'committed' };
+    expect(await x.operator.declineReady(x.options)).toBe(false);
+    delete x.records.proof;
+    expect(x.status()).toEqual(old);
+    expect((await x.operator.journal.resolve(id))?.state).toBe('ready');
+    x.settle.mockImplementationOnce(async data => {
+      await InfrastructureRpcService.prototype.settleStorage.call(x.rpc, data);
+      throw Error('Lost refusal response');
+    });
+    await expect(x.operator.declineReady(x.options)).rejects.toThrow('Lost refusal response');
+    x.operator.close();
+    expect((await x.writer.journal.resolve(id))?.state).toBe('withdrawn');
+    const status = x.status();
+    vi.spyOn(x.rpc, 'storageStatus').mockResolvedValueOnce({ ...status, declined: {
+      ...status.declined!, version: 'e'.repeat(64),
+    } });
+    expect(await x.writer.declineReady(x.options)).toBe(false);
+    expect(await x.writer.declineReady(x.options)).toBe(true);
+    expect(x.status()).toMatchObject({ revision: 1, submitted: false, declined: x.saved });
+    expect(x.status().outstanding).toBeUndefined();
+    expect(await x.writer.journal.claim(x.saved, new Date(Date.now() + 60_000).toISOString())).toBe(false);
+    expect(await x.jobs.run(id)).toEqual(pending);
+    expect(await x.jobs.reconcile(id)).toEqual(pending);
+    vi.advanceTimersByTime(1);
+    expect(x.debt()).toBe(0);
+    const late = { ...x.reserve.mock.calls[0]![0], snapshot: (await x.rpc.observeStorage()).id };
+    expect(await InfrastructureRpcService.prototype.reserveStorage.call(x.rpc, late)).toMatchObject({ reason: 'changed' });
+    expect(await InfrastructureRpcService.prototype.reserveStorage.call(x.rpc, { ...late, revision: 1 }))
+      .toMatchObject({ reason: 'changed' });
+    if (old.outstanding)
+      expect(await InfrastructureRpcService.prototype.submitStorage.call(x.rpc, old.outstanding)).toMatchObject({ reason: 'changed' });
+    expect(x.settle).toHaveBeenCalledOnce();
+    expect(x.execute).not.toHaveBeenCalled();
+    expect(() => x.writer.approve(x.options.approval)).toThrow();
+  }
+);
+
+localJournal('keeps a withdrawn approval unresolved until the delayed owner acknowledgement arrives', async context => {
+  const x = readyFixture(context);
+  x.submit.mockImplementationOnce(async ticket => {
+    await InfrastructureRpcService.prototype.submitStorage.call(x.rpc, ticket);
+    throw Error('Lost submit response');
+  });
+  expect(await x.jobs.run(id)).toEqual(pending);
+  x.settle.mockRejectedValueOnce(Error('Unknown withdrawal'));
+  await expect(x.operator.declineReady(x.options)).rejects.toThrow('Unknown withdrawal');
+  const observations = x.model.observations.length;
+  expect(await x.writer.declineReady(x.options)).toBe(false);
+  expect(x.model.observations).toHaveLength(observations);
+  expect(await x.writer.journal.claim(x.saved, x.status().outstanding!.expiresAt)).toBe(false);
+  expect(x.status().submitted).toBe(true);
+  expect(x.debt()).toBe(4 * GiB + 1024);
+  const request = x.settle.mock.calls[0]![0];
+  await InfrastructureRpcService.prototype.settleStorage.call(x.rpc, request);
+  expect(await x.writer.declineReady(x.options)).toBe(true);
+  expect(x.settle).toHaveBeenCalledOnce();
+  expect(x.execute).not.toHaveBeenCalled();
+});
+
+localJournal('an atomic claim on another worker wins before withdrawal and keeps an uncertain effect outstanding', async context => {
+  const x = readyFixture(context);
+  x.submit.mockImplementationOnce(async ticket => {
+    await InfrastructureRpcService.prototype.submitStorage.call(x.rpc, ticket);
+    throw Error('Lost submit response');
+  });
+  expect(await x.jobs.run(id)).toEqual(pending);
+  const state = x.status();
+  vi.spyOn(x.rpc, 'storageStatus').mockImplementationOnce(async () => {
+    expect(await x.writer.journal.claim(x.saved, state.outstanding!.expiresAt)).toBe(true);
+    return state;
+  });
+  expect(await x.operator.declineReady(x.options)).toBe(false);
+  expect(await x.operator.declineReady(x.options)).toBe(false);
+  expect(x.status()).toEqual(state);
+  expect(x.settle).not.toHaveBeenCalled();
+  expect(x.debt()).toBe(4 * GiB + 1024);
+});
+
+it.runIf(typeof process.getuid === 'function' &&
+  typeof process.getBuiltinModule('node:sqlite')?.DatabaseSync.prototype.enableDefensive === 'function')(
+  'recovers only a fenced commit after owner loss, with one durable recovery across readers and a lost acknowledgement',
+  async ({ onTestFinished }) => {
+    const x = fixture();
+    const dir = mkdtempSync(join(tmpdir(), 'storage-owner-'));
+    const file = join(dir, 'job.sqlite');
+    const integrityKey = randomBytes(32);
+    const hash = (s: string) => createHash('sha256').update(s).digest('hex');
+    const executor = randomUUID();
+    const previous = [randomUUID(), executor, 7, hash('roots')].join('/');
+    const successor = [randomUUID(), executor, 8, hash('roots')].join('/');
+    const original = { ...policy, expectedOwner: previous };
+    const approval = { id, revision: 0, volumes: x.entry.volumes, scratchBytes: 1024,
+      subjectHash: hash('owner'), sourceHash: hash('input'), cursorHash: hash('cursor'), intentHash: hash('intent') };
+    const execute = vi.fn(async () => { throw Error('Business reply lost'); });
+    const open = (create = false) => openStorageJournal({ file, create, integrityKey, policy: original, maxEntries: 1,
+      execute, readReceipt: async () => x.records.proof });
+    const store = open(true);
+    const handles = [store];
+    onTestFinished(() => { handles.forEach(h => h.close()); rmSync(dir, { recursive: true, force: true }); });
+    const saved = store.approve(approval);
+    x.model.owner = previous;
+    expect(await bindStorageJob(x.rpc, original, store.journal).run(id)).toEqual(pending);
+    const ticket = x.status().outstanding!;
+    expect(x.status().outstandingVersionDigest).toBe(hash(saved.version));
+    store.close();
+    const a = open(), b = open();
+    handles.push(a, b);
+    x.model.owner = successor;
+    const authority = new InfrastructureRpcService(() => null);
+    authority.setStorageAdmission(x.openAdmission());
+    const settle = vi.spyOn(authority, 'settleStorage');
+    const reserve = vi.spyOn(authority, 'reserveStorage'), submit = vi.spyOn(authority, 'submitStorage');
+    const fence = { ...saved, outcome: 'committed' as const, successor, fenceDigest: hash('writer stopped') };
+    const recovery = { authority, approval, key: saved, successor, readFence: async () => fence };
+    expect(await a.recoverCommitted(recovery)).toBe(false);
+    x.records.proof = { ...saved, outcome: 'committed' };
+    expect(await a.recoverCommitted(recovery)).toBe(false); // unexpired reservation
+    vi.advanceTimersByTime(60_000);
+    expect(await a.recoverCommitted({ ...recovery, approval: { ...approval, intentHash: hash('other') } })).toBe(false);
+    expect(await a.recoverCommitted({ ...recovery, readFence: async () => undefined })).toBe(false);
+    expect(await a.recoverCommitted({ ...recovery, readFence: async () => ({ ...fence, version: hash('other') }) })).toBe(false);
+    expect(await a.recoverCommitted({ ...recovery, successor: previous })).toBe(false);
+    x.model.change = sample => { sample.host[1]!.device = 'changed-backing'; };
+    expect(await a.recoverCommitted(recovery)).toBe(false);
+    x.model.change = () => {};
+    expect(await bindStorageJob(authority, original, a.journal).reconcile(id)).toEqual(pending);
+    // The old process might have claimed its acknowledgement before dying.
+    expect(await a.journal.claimSettlement(x.records.proof)).toBe(true);
+    expect(await b.journal.claimSettlement(x.records.proof)).toBe(false);
+    let reads = 0;
+    expect(await a.recoverCommitted({ ...recovery,
+      readFence: async () => ++reads === 1 ? fence : undefined })).toBe(false);
+    expect(x.debt()).toBe(4 * GiB + 1024);
+    expect(x.status().outstanding).toEqual(ticket);
+    expect(settle).not.toHaveBeenCalled();
+    // A late observer can read the committed result, never issue another effect.
+    settle.mockImplementationOnce(async data => {
+      await InfrastructureRpcService.prototype.settleStorage.call(authority, data);
+      throw Error('Settlement reply lost');
+    });
+    const attempts = await Promise.allSettled([a.recoverCommitted(recovery), b.recoverCommitted(recovery)]);
+    expect(attempts.filter(r => r.status === 'rejected')).toHaveLength(1);
+    a.close();
+    b.close();
+    const restored = open();
+    handles.push(restored);
+    expect(await restored.recoverCommitted(recovery)).toBe(true);
+    expect(await restored.recoverCommitted({ ...recovery,
+      readFence: async () => ({ ...fence, fenceDigest: hash('other') }) })).toBe(false);
+    expect(x.status()).toEqual({ revision: 1, submitted: false, lastCommitted: id, recovered: fence });
+    vi.advanceTimersByTime(1);
+    expect(x.debt()).toBe(0);
+    for (const call of [x.reserve, x.submit, execute, settle]) expect(call).toHaveBeenCalledOnce();
+    for (const call of [x.settle, reserve, submit]) expect(call).not.toHaveBeenCalled();
+  }
+);
 
 it.runIf(typeof process.getuid === 'function' &&
   typeof process.getBuiltinModule('node:sqlite')?.DatabaseSync.prototype.enableDefensive === 'function')(

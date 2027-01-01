@@ -69,6 +69,20 @@ before each SDK request, including retries. A mismatch stops dispatch. Recreate 
 after changing settings or rotating credentials. This check cannot identify storage behind
 a DNS name or proxy, cancel already dispatched operations, or establish authorization.
 
+## Counting a prefix for quota reconciliation
+
+Use `await storage.scanPrefix(expected, prefix, { signal, maxPages })` with an
+approved destination, a nonempty literal prefix and a bounded deadline. Include
+the trailing slash when counting a directory. Each call reads fresh ordered
+pages, rejects missing sizes, repeated keys and incomplete pagination, and
+returns `{ usedBytes, objectCount }` only after the final page. An exception
+leaves the previous quota in force.
+
+This counts current logical objects in a general-purpose bucket. The scheduler
+must exclude concurrent changes across all writers through the accounting
+commit and include outstanding reservations. Account separately for old
+versions, unfinished uploads and the physical disk reserve.
+
 ## Single-attempt S3 uploads
 
 Use `singleAttempt: true` when the application must reconcile an uncertain write before

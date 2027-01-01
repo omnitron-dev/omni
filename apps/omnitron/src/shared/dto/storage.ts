@@ -33,6 +33,10 @@ export interface StorageBatch {
   expectedOwner: string;
   /** Require a new observation of the same destinations before releasing submitted work. */
   observedSettlement?: true;
+  /** Durable business version pinned before reservation, required for recovery across owners. */
+  jobVersion?: string;
+  /** Only the journal that permanently withdraws the ready key can reveal the matching proof. */
+  withdrawalDigest?: string;
   project: string;
   stack: string;
   job: string;
@@ -56,6 +60,34 @@ export interface StorageReservation extends StorageTicket {
   expiresAt: string;
   revision: number;
 }
+/** Version also binds the principal, authorized input, cursor, destinations and peak estimates. */
+export interface StorageJobKey extends StorageScope {
+  id: string;
+  revision: number;
+  version: string;
+  owner: string;
+}
+/** A trusted scheduler attests an irreversible application commit and a
+ * durable fence against further effects by the previous generation. */
+export interface StorageRecovery extends StorageJobKey {
+  outcome: 'committed';
+  successor: string;
+  fenceDigest: string;
+}
+export type StorageSettlement = {
+  ticket: StorageTicket;
+  outcome: 'committed' | 'rolled-back' | 'cancel-unsubmitted';
+  snapshot?: string;
+  recovery?: StorageRecovery;
+} | {
+  outcome: 'declined-ready';
+  key: StorageJobKey;
+  proof: string;
+  snapshot: string;
+  ticket?: StorageReservation;
+  submitted: boolean;
+  recovery?: never;
+};
 export interface StoragePressure {
   state: 'paused_capacity';
   reason: 'unknown' | 'changed' | 'expired' | 'busy' | 'insufficient';
@@ -81,9 +113,17 @@ export interface StorageStatus {
   lastCommitted?: string;
   outstanding?: StorageReservation;
   submitted: boolean;
+  /** Commitment only. Reading an outstanding ticket cannot produce the missing business version. */
+  outstandingVersionDigest?: string;
+  outstandingTopology?: string;
+  withdrawalDigest?: string;
+  recovered?: StorageRecovery;
+  declined?: StorageJobKey & { withdrawalDigest: string };
 }
 
 export interface StorageSnapshot {
+  /** The owner supports closing an unused revision without issuing a reservation. */
+  readyDecline?: true;
   id: string;
   owner: string;
   measuredAt: string;

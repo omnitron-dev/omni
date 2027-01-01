@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished as afterCase, vi } from 'vitest';
 
 import { S3Adapter } from '../src/s3.adapter.js';
 
@@ -38,10 +38,68 @@ describe('S3 object pages', () => {
     const { adapter, calls } = fixture(prefix(token), { ...last(2), NextContinuationToken: token });
     const page = await adapter.list();
     expect(page).toMatchObject({ isTruncated: true, continuationToken: token });
+    if (page.continuationToken === undefined) throw Error('Missing continuation token');
     const end = await adapter.list({ continuationToken: page.continuationToken });
     expect(end.isTruncated).toBe(false);
     expect(end).not.toHaveProperty('continuationToken');
     expect(calls.map(row => row.ContinuationToken)).toEqual([undefined, token]);
+  });
+});
+
+describe('S3 fresh prefix usage', () => {
+  const pin = { endpoint: 'http://localhost:9000', bucket: 'fixture', region: 'us-east-1', forcePathStyle: true };
+  const item = (key = 'data/a', size = 1) => ({ Key: key, Size: size });
+  const page = (key: string, token: string) => ({ IsTruncated: true, NextContinuationToken: token, Contents: [item(key)] });
+  async function reader(...pages: unknown[]) {
+    const source = { ...pin, accessKeyId: 'test', secretAccessKey: 'test' };
+    const adapter = await S3Adapter.createVerified({ get: () => source } as never, { logger: { info: vi.fn() } } as never, pin);
+    const controller = new AbortController();
+    const send = vi.fn(async () => pages.shift());
+    vi.spyOn((adapter as unknown as { client: { send: typeof send } }).client, 'send').mockImplementation(send);
+    const scan = (maxPages = 4) => adapter.scanPrefix(pin, 'data/', { signal: controller.signal, maxPages });
+    return { scan, send, source, controller, adapter };
+  }
+
+  it.each([
+    {}, { Contents: [] }, { IsTruncated: false }, { IsTruncated: 'false', Contents: [item()] },
+    ...[{}, { Key: 'data/a' }, { Size: 0 }, item('x'), item('data/a', -1), item('data/a', 1.5),
+      item('data/a', Number.NaN), item('data/a', Number.MAX_SAFE_INTEGER + 1)]
+      .map(obj => ({ IsTruncated: false, Contents: [obj] })),
+    { IsTruncated: false, KeyCount: 2, Contents: [item()] },
+    { IsTruncated: false, Contents: [item()], CommonPrefixes: [{ Prefix: 'data/b/' }] },
+    { IsTruncated: false, Contents: [item()], NextContinuationToken: 'X' },
+    { IsTruncated: false, Contents: [item(), item()] },
+    { IsTruncated: false, Contents: [item(), item('data/b', Number.MAX_SAFE_INTEGER)] },
+  ])('rejects incomplete or inconsistent usage %#', async reply => {
+    const { scan, adapter } = await reader(reply);
+    afterCase(() => adapter.onDestroy());
+    await expect(scan()).rejects.toThrow(/prefix/);
+  });
+
+  it('detects long token cycles and duplicate keys across pages', async ({ onTestFinished }) => {
+    const { scan, send, adapter } = await reader(page('data/a', 'A'), page('data/b', 'B'), page('data/c', 'A'),
+      page('data/a', 'A'), page('data/a', 'B'), page('data/a', 'A'), { KeyCount: 0, IsTruncated: false });
+    onTestFinished(() => adapter.onDestroy());
+    await expect(scan()).rejects.toThrow(/continuation token/);
+    await expect(scan()).rejects.toThrow(/Unordered/);
+    await expect(scan(1)).rejects.toThrow(/page limit/);
+    await expect(scan()).resolves.toEqual({ usedBytes: 0, objectCount: 0 });
+    expect(send).toHaveBeenCalledTimes(7);
+  });
+
+  it('checks cancellation and the approved route even after the last response', async ({ onTestFinished }) => {
+    const pending = Promise.withResolvers<unknown>();
+    const { scan, adapter, source, controller, send } = await reader(pending.promise);
+    onTestFinished(() => adapter.onDestroy());
+    await expect(scan(0)).rejects.toThrow(/bounds/);
+    const active = scan();
+    source.bucket = 'other';
+    pending.resolve({ Contents: [item()], IsTruncated: false });
+    await expect(active).rejects.toThrow(/destination/);
+    await expect(scan()).rejects.toThrow(/destination/);
+    controller.abort();
+    await expect(scan()).rejects.toMatchObject({ name: 'AbortError' });
+    expect(send).toHaveBeenCalledTimes(1);
   });
 });
 

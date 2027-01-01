@@ -74,6 +74,30 @@ function settings(pin: S3Destination) {
   return { source, get, info, config: { get } as never, logger: { logger: { info } } as never };
 }
 
+it('counts only complete fresh prefix scans over the actual S3 transport', async () => {
+  const queries: URLSearchParams[] = [];
+  const pin = destination(await listen((req, res) => {
+    queries.push(new URL(req.url!, 'http://localhost').searchParams);
+    const first = queries.length === 1;
+    const missing = queries.length === 4;
+    res.writeHead(200, { 'Content-Type': 'application/xml' }).end(
+      '<ListBucketResult><Prefix>data/</Prefix><KeyCount>1</KeyCount>' +
+      '<IsTruncated>' + first + '</IsTruncated>' +
+      (first ? '<NextContinuationToken>opaque/+==</NextContinuationToken>' : '') +
+      '<Contents><Key>data/' + queries.length + '</Key>' +
+      (missing ? '' : '<Size>' + (first ? 0 : 5) + '</Size>') + '</Contents></ListBucketResult>');
+  }));
+  const { config, logger } = settings(pin);
+  const adapter = await S3Adapter.createVerified(config, logger, pin);
+  onTestFinished(() => adapter.onDestroy());
+  const scan = () => adapter.scanPrefix(pin, 'data/', { signal: AbortSignal.timeout(5000), maxPages: 2 });
+  await expect(scan()).resolves.toEqual({ usedBytes: 5, objectCount: 2 });
+  await expect(scan()).resolves.toEqual({ usedBytes: 5, objectCount: 1 });
+  await expect(scan()).rejects.toThrow(/prefix/);
+  expect(queries.map(q => q.get('continuation-token'))).toEqual([null, 'opaque/+==', null, null]);
+  expect(queries.every(q => q.get('prefix') === 'data/' && !q.has('delimiter'))).toBe(true);
+});
+
 it('uses one pinned adapter to write once and verify a lost response, then refuses configuration drift', async () => {
   const requests: string[] = [];
   const pin = destination(await listen(async (req, res) => {

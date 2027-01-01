@@ -4,7 +4,9 @@ import { createHash, createHmac } from 'node:crypto';
 import fs, { closeSync, lstatSync, openSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
-import { checkPolicy, identifier as id, positive as validSize } from './storage-job-policy.js';
+import { checkPolicy, identifier as id, positive as validSize, roleOf, storageSuccessor, storageTopology } from './storage-job-policy.js';
+import type { IOmnitronInfraService } from './dto/services.js';
+import type { StorageRecovery, StorageStatus } from './dto/storage.js';
 import type {
   StorageJobEntry,
   StorageJobJournal,
@@ -55,11 +57,26 @@ export interface StorageJournalCapacity {
   settlementReserveBytes: number;
   quotaBytes: number;
 }
+export interface StorageDeclineOptions {
+  authority: Pick<IOmnitronInfraService, 'observeStorage' | 'storageStatus' | 'settleStorage'>;
+  key: Readonly<StorageJobKey>;
+  approval: Readonly<StorageApproval>;
+}
+/** Trusted operator only. The receiver must already have durably excluded
+ * the old writer. Read the independent fence by the original business key. */
+export interface StorageRecoveryOptions extends StorageDeclineOptions {
+  successor: string;
+  readFence(key: Readonly<StorageJobKey>): Promise<StorageRecovery | undefined>;
+}
 export interface TrustedJournal {
   readonly journal: StorageJobJournal;
   approve(input: Readonly<StorageApproval>): StorageJobKey;
   /** Read only. A false result or error must never trigger automatic approval. */
   matchesApproval(input: Readonly<StorageApproval>, key: Readonly<StorageJobKey>): boolean;
+  /** Permanently prevent dispatch before acknowledging an unused approval. */
+  declineReady(options: StorageDeclineOptions): Promise<boolean>;
+  /** True only after reading back the successor's exact committed receipt. */
+  recoverCommitted(options: StorageRecoveryOptions): Promise<boolean>;
   capacity(): Readonly<StorageJournalCapacity>;
   close(): void;
 }
@@ -70,10 +87,11 @@ type Row = {
   sizes: number[];
   scratch: number | null;
   version: string;
-  expires: string | null;
+  // Only null is claimable. False fences even a worker with the previous reader.
+  expires: string | null | false;
   dispatched: boolean;
   outcome: StorageJobReceipt['outcome'] | null;
-  settling: boolean;
+  settling: boolean | 'recovery';
   rollback: boolean;
 };
 
@@ -147,8 +165,8 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
   }
   const { DatabaseSync } = sqlite;
   const { file, create = false, maxEntries = 1024, execute, readReceipt } = options;
-  // 32 bounded destinations with safe-integer peaks fit in 880 ASCII bytes,
-  // even with a 27-character ISO expiry and terminal rollback outcome.
+  // 32 bounded destinations with safe-integer peaks fit in 882 ASCII bytes,
+  // even with a 27-character ISO expiry and the emergency claim marker.
   const pageBytes = 8192,
     rowBytes = 896,
     overheadPages = 32;
@@ -462,7 +480,10 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     });
     return valid ? Object.freeze({ ...key, outcome }) : undefined;
   }
+  const withdrawal = (key: Readonly<StorageJobKey>) => sign('withdraw-ready/1', key.version);
+  const withdrawalDigest = (key: Readonly<StorageJobKey>) => createHash('sha256').update(withdrawal(key)).digest('hex');
   const journal: StorageJobJournal = {
+    withdrawalDigest,
     async resolve(businessId) {
       if (!id(businessId)) return undefined;
       return transaction(false, () => {
@@ -471,7 +492,7 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
         if (row.expires === null) requireSpace();
         return {
           key: keyOf(businessId, row),
-          state: row.expires === null ? 'ready' : 'started',
+          state: row.expires === null ? 'ready' : row.expires === false ? 'withdrawn' : 'started',
           volumes: pins.map(({ maxBytes, ...pin }, i) => ({ ...pin, bytes: row.sizes[i]! })),
           ...(row.scratch === null ? {} : { scratchBytes: row.scratch }),
         };
@@ -538,5 +559,102 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
       });
     },
   };
-  return Object.freeze({ journal: Object.freeze(journal), approve, matchesApproval, capacity, close });
+  async function observe(authority: StorageDeclineOptions['authority'], expected: string, current: StorageStatus) {
+    const snapshot = await authority.observeStorage();
+    const now = Date.now();
+    if (snapshot.owner !== expected || !id(snapshot.id) || snapshot.gaps.length || snapshot.writeVerified !== false ||
+        (current.outstanding && storageTopology({ ...snapshot, owner }) !== current.outstandingTopology) ||
+        !(Date.parse(snapshot.measuredAt) <= now && now < Date.parse(snapshot.expiresAt))) return;
+    const uses = snapshot.volumes.flatMap(v => v.uses);
+    for (const pin of pins) {
+      const found = uses.filter(u => u.project === project && u.stack === stack && roleOf(pin, u));
+      if (found.length !== 1 || found[0]!.containerId !== pin.containerId ||
+          found[0]!.startedAt !== pin.startedAt || found[0]!.mount !== pin.mount) return;
+    }
+    return snapshot;
+  }
+
+  async function declineReady(options: StorageDeclineOptions): Promise<boolean> {
+    const { authority, approval } = options;
+    const key = verifiedKey(options.key);
+    if (!key || !matchesApproval(approval, key)) return false;
+    const scope = { project, stack, job };
+    const expected = { ...key, withdrawalDigest: withdrawalDigest(key) };
+    const confirmed = (s: StorageStatus) => s.revision === key.revision + 1 && s.lastCommitted !== key.id &&
+      (s.lastCommitted === undefined || id(s.lastCommitted)) && s.submitted === false && s.outstanding === undefined &&
+      s.recovered === undefined && s.withdrawalDigest === undefined && s.outstandingTopology === undefined &&
+      s.outstandingVersionDigest === undefined && same(s.declined, expected);
+    const state = transaction(false, () => read(key.id).row?.expires);
+    if (state !== null && state !== false) return false;
+    const current = structuredClone(await authority.storageStatus(scope));
+    const { outstanding: ticket, submitted } = current;
+    // A read while the one decline request is still in flight must not
+    // supersede its observation by starting another inventory scan.
+    if ((state === false && !confirmed(current)) || current.lastCommitted === key.id ||
+        await readReceipt(key) !== undefined) return false;
+    const snapshot = await observe(authority, owner, current);
+    if (snapshot?.readyDecline !== true) return false;
+    // After a lost reply this is strictly a read. A missing request cannot
+    // be distinguished from one that is still in transit.
+    if (state === false) return confirmed(current) && confirmed(await authority.storageStatus(scope));
+    if (current.revision !== key.revision || typeof submitted !== 'boolean' ||
+        (ticket === undefined ? submitted : !ticket || !id(ticket.token) || !Number.isFinite(Date.parse(ticket.expiresAt)) ||
+          current.outstandingVersionDigest !== createHash('sha256').update(key.version).digest('hex') ||
+          current.withdrawalDigest !== expected.withdrawalDigest ||
+          !same(ticket, { ...scope, owner, batch: key.id, revision: key.revision, token: ticket.token,
+            expiresAt: ticket.expiresAt, observedSettlement: true }))) return false;
+    if (!same(await authority.storageStatus(scope), current) || !matchesApproval(approval, key) ||
+        !update(key, row => {
+          if (row.expires !== null || row.dispatched || row.outcome !== null || row.settling || row.rollback) return false;
+          row.expires = false;
+          return true;
+        })) return false;
+    // Only the durable CAS winner can disclose this proof to the controller.
+    await authority.settleStorage({ outcome: 'declined-ready', key, proof: withdrawal(key), snapshot: snapshot.id,
+      submitted, ...(ticket && { ticket }) });
+    return confirmed(await authority.storageStatus(scope)) && await readReceipt(key) === undefined;
+  }
+
+  async function recoverCommitted(options: StorageRecoveryOptions): Promise<boolean> {
+    const { authority, successor, approval, readFence } = options;
+    const key = verifiedKey(options.key);
+    if (!key || !storageSuccessor(owner, successor) || !matchesApproval(approval, key)) return false;
+    const scope = { project, stack, job };
+    const evidence = Object.freeze({ ...key, outcome: 'committed' as const });
+    const recovery = structuredClone(await readFence(key));
+    if (!recovery || !sha(recovery.fenceDigest) ||
+        !same(recovery, { ...evidence, successor, fenceDigest: recovery.fenceDigest }) ||
+        !same(await receipt(key), evidence)) return false;
+
+    const current = structuredClone(await authority.storageStatus(scope));
+    const ticket = current.outstanding;
+    const confirmed = (status: typeof current) => status.revision === key.revision + 1 &&
+      status.submitted === false && status.outstanding === undefined && status.lastCommitted === key.id &&
+      same(status.recovered, recovery);
+    const first = await observe(authority, successor, current);
+    if (!first) return false;
+    if (!ticket) return confirmed(current) && transaction(false, () => read(key.id).row?.settling === 'recovery') &&
+      confirmed(await authority.storageStatus(scope));
+    if (current.submitted !== true || current.revision !== key.revision || current.lastCommitted === key.id ||
+        current.outstandingVersionDigest !== createHash('sha256').update(key.version).digest('hex') || !id(ticket.token) ||
+        !same(ticket, { ...scope, owner, batch: key.id, revision: key.revision, token: ticket.token,
+          expiresAt: ticket.expiresAt, observedSettlement: true }) ||
+        !(Date.parse(first.measuredAt) > Date.parse(ticket.expiresAt))) return false;
+
+    // The normal settlement might already have been claimed before a crash.
+    // A separate durable CAS allows one recovery, including across processes.
+    // Complete all application reads before consuming that one attempt.
+    if (!same(await readFence(key), recovery) || !same(await receipt(key), evidence) ||
+        !matchesApproval(approval, key) || !same(await authority.storageStatus(scope), current)) return false;
+    const snapshot = await observe(authority, successor, current);
+    if (!snapshot || snapshot.id === first.id || !(Date.parse(snapshot.measuredAt) > Date.parse(ticket.expiresAt)) ||
+        !update(key, r => {
+          if (r.settling === 'recovery' || r.expires !== ticket.expiresAt || !r.dispatched || r.outcome !== 'committed') return false;
+          r.settling = 'recovery';
+          return true;
+        })) return false;
+    await authority.settleStorage({ ticket, outcome: 'committed', snapshot: snapshot.id, recovery });
+    return confirmed(await authority.storageStatus(scope));
+  }
+  return Object.freeze({ journal: Object.freeze(journal), approve, matchesApproval, declineReady, recoverCommitted, capacity, close });
 }

@@ -2,8 +2,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { DaemonStateStore } from '../daemon/daemon-state-store.service.js';
 import type {
-  StorageActivity, StorageBatch, StorageDecision, StoragePressure, StorageReservation, StorageScope, StorageSnapshot, StorageTicket,
+  StorageActivity, StorageBatch, StorageDecision, StoragePressure, StorageRecovery, StorageReservation, StorageScope,
+  StorageSettlement, StorageSnapshot, StorageStatus, StorageTicket,
 } from '../shared/dto/storage.js';
+import { storageGrant, storageSuccessor, storageTopology as topology } from '../shared/storage-job-policy.js';
 import { storageMargin } from '../shared/runtime-space.js';
 import { observationLifetime } from './storage-observation.js';
 
@@ -21,12 +23,14 @@ interface Job {
   revision: number;
   hold?: Hold;
   lastCommitted?: string;
-  settled?: { token: string; batch: string; outcome: 'committed' | 'rolled-back' | 'cancel-unsubmitted' };
+  settled?: { token?: string; batch: string; outcome: StorageSettlement['outcome'];
+    recovery?: StorageRecovery; lease?: StorageReservation; declined?: StorageStatus['declined'] };
 }
-interface Ledger { jobs: Record<string, Job>; sampledAfter: number }
+interface Ledger { jobs: Record<string, Job>; sampledAfter: number; minimumEpoch?: number }
 type Store = Pick<DaemonStateStore, 'kvGetSync' | 'kvUpdateSync'>;
 const key = 'storage.batch.v1';
 const valid = (s: string) => typeof s === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(s);
+const digest = (s: string) => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s);
 const bytes = (n: number) => Number.isSafeInteger(n) && n > 0;
 function jobKey({ project, stack, job }: StorageScope) {
   if (![project, stack, job].every(valid)) throw Error('Invalid storage scope');
@@ -39,7 +43,8 @@ function pause(reason: StoragePressure['reason'], resource: string): StoragePres
 function readLedger(current: Ledger | null): Ledger {
   if (current === null) return { jobs: {}, sampledAfter: 0 };
   if (!current.jobs || typeof current.jobs !== 'object' || Array.isArray(current.jobs) ||
-      !Number.isSafeInteger(current.sampledAfter) || current.sampledAfter < 0)
+      !Number.isSafeInteger(current.sampledAfter) || current.sampledAfter < 0 ||
+      (current.minimumEpoch !== undefined && !bytes(current.minimumEpoch)))
     throw Error('Invalid storage ledger');
   for (const [id, record] of Object.entries(current.jobs)) {
     const { hold, revision } = record;
@@ -47,6 +52,8 @@ function readLedger(current: Ledger | null): Ledger {
       (hold && (!valid(hold.lease.token) || jobKey(hold.lease) !== id || jobKey(hold.request) !== id ||
         hold.request.batch !== hold.lease.batch || hold.request.revision !== revision || hold.lease.revision !== revision ||
         hold.request.observedSettlement !== hold.lease.observedSettlement ||
+        (hold.request.jobVersion !== undefined && (!hold.request.observedSettlement || !digest(hold.request.jobVersion))) ||
+        (hold.request.withdrawalDigest !== undefined && (!hold.request.jobVersion || !digest(hold.request.withdrawalDigest))) ||
         (hold.request.observedSettlement !== undefined && (hold.request.observedSettlement !== true ||
           !hold.observation || !valid(hold.observation) || !Number.isFinite(Date.parse(hold.measuredAt)))) ||
         !Number.isFinite(Date.parse(hold.lease.expiresAt)) || typeof hold.submitted !== 'boolean' ||
@@ -72,16 +79,6 @@ export function reservedHostBytes(db: Pick<Store, 'kvGetSync'>, startedAt: numbe
     if (!peak || !Number.isSafeInteger(total)) throw Error('Unconfirmed host reservation');
   }
   return total;
-}
-
-function topology(snapshot: StorageSnapshot) {
-  const identities = [
-    snapshot.owner,
-    ...snapshot.host.map(h => JSON.stringify([h.role, h.device])),
-    ...snapshot.volumes.flatMap(g => g.uses.map(u => JSON.stringify([g.engine, g.device, g.filesystemId,
-      u.project, u.stack, u.service, u.role, u.containerId, u.startedAt, u.mount]))),
-  ];
-  return createHash('sha256').update(JSON.stringify(identities.sort())).digest('hex');
 }
 
 /** Sum the work, never the capacities. Keep the most restrictive reserve
@@ -213,6 +210,13 @@ export class StorageAdmission {
       revision: job?.revision ?? 0, submitted: job?.hold?.submitted ?? false,
       ...(job?.lastCommitted && { lastCommitted: job.lastCommitted }),
       ...(job?.hold && { outstanding: job.hold.lease }),
+      ...(job?.hold?.request.jobVersion && {
+        outstandingVersionDigest: createHash('sha256').update(job.hold.request.jobVersion).digest('hex'),
+        outstandingTopology: job.hold.topology,
+      }),
+      ...(!job?.hold && job?.settled?.recovery && { recovered: job.settled.recovery }),
+      ...(job?.hold?.request.withdrawalDigest && { withdrawalDigest: job.hold.request.withdrawalDigest }),
+      ...(!job?.hold && job?.settled?.declined && { declined: job.settled.declined }),
     };
   }
 
@@ -253,10 +257,14 @@ export class StorageAdmission {
     const id = jobKey(input);
     if (!valid(input.batch) || !valid(input.snapshot) || !Number.isSafeInteger(input.revision) || input.revision < 0 ||
         (input.observedSettlement !== undefined && input.observedSettlement !== true) ||
+        (input.jobVersion !== undefined && (!input.observedSettlement || !digest(input.jobVersion))) ||
+        (input.withdrawalDigest !== undefined && (!input.jobVersion || !digest(input.withdrawalDigest))) ||
         !Array.isArray(input.volumes) || input.volumes.length > 32) throw Error('Invalid batch identity');
     const { project, stack, job, batch, snapshot, revision, scratchBytes, expectedOwner } = input;
     const request = { project, stack, job, batch, snapshot, revision, expectedOwner, ...(scratchBytes !== undefined && { scratchBytes }),
       ...(input.observedSettlement && { observedSettlement: true as const }),
+      ...(input.jobVersion && { jobVersion: input.jobVersion }),
+      ...(input.withdrawalDigest && { withdrawalDigest: input.withdrawalDigest }),
       volumes: input.volumes.map(volume => ({ role: volume.role, service: volume.service, bytes: volume.bytes })) };
     const prior = this.recent.get(snapshot);
     if (!prior || !fresh(prior, Date.now(), 0))
@@ -290,6 +298,7 @@ export class StorageAdmission {
     const update = (current: Ledger | null): Ledger => {
       if (request.expectedOwner !== next.owner || this.owner(request) !== next.owner) return deny(pause('changed', 'owner'));
       const ledger = readLedger(current);
+      if ((storageGrant(next.owner)?.epoch ?? 0) < (ledger.minimumEpoch ?? 0)) return deny(pause('changed', 'owner'));
       const prior = ledger.jobs[id];
       const hold = prior?.hold;
       const now = Date.now();
@@ -302,7 +311,7 @@ export class StorageAdmission {
         if (Date.parse(hold.lease.expiresAt) <= now) return deny(pause('expired', 'ticket'));
       } else {
         if (hold) return deny(pause('busy', job));
-        if ((prior?.revision ?? 0) !== revision || prior?.lastCommitted === batch)
+        if ((prior?.revision ?? 0) !== revision || prior?.lastCommitted === batch || prior?.settled?.declined?.id === batch)
           return deny(pause('changed', job));
         if (!prior && Object.keys(ledger.jobs).length >= 1024) return deny(pause('busy', 'job limit'));
       }
@@ -334,9 +343,45 @@ export class StorageAdmission {
     return this.record(request, decision, next.measuredAt);
   }
 
+  /** A durable ready -> withdrawn CAS precludes claim, even for an accepted
+   * submission. Consume the exact revision also when a late reserve is in flight. */
+  declineReady(input: Extract<StorageSettlement, { outcome: 'declined-ready' }>): void {
+    const { key: intent, ticket, snapshot, submitted, proof } = input;
+    const scope = jobKey(intent);
+    const { project, stack, job, owner, revision, version, id } = intent;
+    if (!valid(id) || !digest(version) || !digest(proof) || typeof owner !== 'string' || !owner ||
+        !Number.isSafeInteger(revision) || revision < 0 || !Number.isSafeInteger(revision + 1) ||
+        !isDeepStrictEqual(intent, { project, stack, job, owner, id, revision, version }) || 'recovery' in input)
+      throw Error('Invalid withdrawal');
+    const withdrawalDigest = createHash('sha256').update(proof).digest('hex');
+    this.db.kvUpdateSync<Ledger>(key, current => {
+      const ledger = readLedger(current);
+      const record = ledger.jobs[scope], hold = record?.hold;
+      const sample = this.recent.get(snapshot);
+      if (!sample || sample.id !== this.latest || sample.owner !== owner || this.owner(intent) !== owner ||
+          (storageGrant(owner)?.epoch ?? 0) < (ledger.minimumEpoch ?? 0) ||
+          !fresh(sample, Date.now(), ledger.sampledAfter) || sample.gaps.length || sample.writeVerified !== false ||
+          (!record && Object.keys(ledger.jobs).length >= 1024) || (record?.revision ?? 0) !== revision ||
+          record?.lastCommitted === id || record?.settled?.declined?.id === id ||
+          !isDeepStrictEqual(hold?.lease, ticket) || (hold?.submitted ?? false) !== submitted)
+        throw Error('Storage withdrawal changed');
+      if (hold && (hold.lease.owner !== owner || hold.lease.batch !== id || !hold.lease.observedSettlement ||
+          hold.request.expectedOwner !== owner || hold.request.jobVersion !== version ||
+          hold.request.withdrawalDigest !== withdrawalDigest || hold.observation === snapshot ||
+          Date.parse(sample.measuredAt) < Date.parse(hold.measuredAt) || topology(sample) !== hold.topology ||
+          !(storageBudget(sample, hold.request) instanceof Map))) throw Error('Storage withdrawal changed');
+      ledger.jobs[scope] = { revision: revision + 1, ...(record?.lastCommitted && { lastCommitted: record.lastCommitted }),
+        settled: { batch: id, outcome: 'declined-ready', declined: { ...intent, withdrawalDigest } } };
+      ledger.sampledAfter = Math.max(Date.now(), ledger.sampledAfter);
+      return ledger;
+    });
+    if (this.denied.get(scope)?.batch === id) this.denied.delete(scope);
+  }
+
   /** Caller first reconciles uncertain commits by batch ID. A repeated
    * acknowledgement cannot release a newer reservation. */
-  settle(ticket: StorageTicket, outcome: 'committed' | 'rolled-back' | 'cancel-unsubmitted', snapshot?: string): void {
+  settle(ticket: StorageTicket, outcome: 'committed' | 'rolled-back' | 'cancel-unsubmitted', snapshot?: string,
+    recovery?: StorageRecovery): void {
     const id = jobKey(ticket);
     const { token, batch } = ticket;
     if (!valid(token) || !valid(batch) || !['committed', 'rolled-back', 'cancel-unsubmitted'].includes(outcome)) throw Error('Invalid result');
@@ -346,26 +391,50 @@ export class StorageAdmission {
       const ledger = readLedger(current);
       const job = ledger?.jobs[id];
       if (!ledger || !job) throw Error('Unknown storage ticket');
-      if (job.settled?.token === token && job.settled.batch === batch && job.settled.outcome === outcome) return ledger;
+      if (ledger.minimumEpoch && (storageGrant(this.owner(ticket))?.epoch ?? 0) < ledger.minimumEpoch)
+        throw Error('Storage owner fenced');
+      if (job.settled?.token === token && job.settled.batch === batch && job.settled.outcome === outcome) {
+        if (!isDeepStrictEqual(job.settled.recovery, recovery) || (recovery &&
+            (!isDeepStrictEqual(job.settled.lease, ticket) || this.owner(ticket) !== recovery.successor)))
+          throw Error('Storage recovery changed');
+        return ledger;
+      }
       if (job.hold?.lease.token !== token || job.hold.lease.batch !== batch ||
         (outcome === 'committed' && !job.hold.submitted) ||
         (outcome === 'cancel-unsubmitted' && job.hold.submitted)) throw Error('Storage ticket changed');
       const hold = job.hold;
       if (hold.request.observedSettlement && !isDeepStrictEqual(hold.lease, ticket)) throw Error('Storage ticket changed');
+      let authority = hold.lease.owner;
+      if (recovery !== undefined) {
+        const { project, stack, job: name, revision } = hold.lease;
+        const version = hold.request.jobVersion;
+        const epoch = recovery && storageSuccessor(authority, recovery.successor);
+        if (!epoch || !hold.submitted || !hold.request.observedSettlement || authority !== hold.request.expectedOwner ||
+            !version || !digest(version) || outcome !== 'committed' || !digest(recovery.fenceDigest) ||
+            !isDeepStrictEqual(recovery, { project, stack, job: name, owner: authority, id: batch, revision,
+              version, outcome, successor: recovery.successor, fenceDigest: recovery.fenceDigest }))
+          throw Error('Storage recovery changed');
+        authority = recovery.successor;
+        // Persist the execution grant floor with the receipt. An old handle
+        // racing a fresh reservation must lose even after the debt is gone.
+        ledger.minimumEpoch = epoch;
+      }
       if ((hold.request.observedSettlement && hold.submitted) || snapshot !== undefined) {
         // The original authorization can expire during reconciliation. Verify
         // identity and inventory again, without demanding room for a second write.
         const sample = snapshot && this.recent.get(snapshot);
         if (!sample || snapshot !== this.latest || snapshot === hold.observation ||
-            sample.owner !== hold.lease.owner || this.owner(hold.request) !== sample.owner ||
+            sample.owner !== authority || this.owner(hold.request) !== sample.owner ||
+            (recovery && Date.parse(sample.measuredAt) <= Date.parse(hold.lease.expiresAt)) ||
             Date.parse(sample.measuredAt) < Date.parse(hold.measuredAt) ||
-            !fresh(sample, Date.now(), ledger.sampledAfter) || topology(sample) !== hold.topology ||
+            !fresh(sample, Date.now(), ledger.sampledAfter) ||
+            topology({ ...sample, owner: hold.lease.owner }) !== hold.topology ||
             !(storageBudget(sample, hold.request) instanceof Map)) throw Error('Storage settlement changed');
       }
       settled = job.hold.submitted;
       delete job.hold;
       job.revision++;
-      job.settled = { token, batch, outcome };
+      job.settled = { token, batch, outcome, ...(recovery && { recovery, lease: hold.lease }) };
       if (outcome === 'committed') job.lastCommitted = batch;
       ledger.sampledAfter = Math.max(Date.now(), ledger.sampledAfter);
       return ledger;

@@ -621,6 +621,57 @@ export class S3Adapter implements StorageAdapter {
     await this.client.send(command);
   }
 
+  /**
+   * Fresh logical usage of a prefix in an ordered, general-purpose bucket.
+   * The caller must exclude concurrent writers until the count is recorded.
+   * Never join a cached bucket scan or publish an incomplete count.
+   */
+  async scanPrefix(expected: S3Destination, prefix: string,
+    { signal, maxPages }: { signal: AbortSignal; maxPages: number }): Promise<StorageInfo> {
+    if (typeof prefix !== 'string' || !prefix || !prefix.isWellFormed() || Buffer.byteLength(prefix) > 1024 ||
+        !Number.isSafeInteger(maxPages) || maxPages < 1) throw Error('Invalid S3 prefix scan bounds');
+    signal.throwIfAborted();
+    this.assertDestination(expected);
+    const active = this.#active;
+    const seen = new Set<string>();
+    let usedBytes = 0, objectCount = 0;
+    let previousKey: Buffer | undefined, token: string | undefined;
+    for (let page = 0; page < maxPages; page++) {
+      signal.throwIfAborted();
+      this.assertCurrent(active);
+      const result = await this.observeRead('LIST', this.client.send(new ListObjectsV2Command({
+        Bucket: this.bucket, Prefix: prefix, MaxKeys: 1000, ContinuationToken: token,
+      }), { abortSignal: signal }));
+      signal.throwIfAborted();
+      this.assertCurrent(active);
+      const entries = result.Contents === undefined && result.KeyCount === 0 ? [] : result.Contents;
+      if (typeof result.IsTruncated !== 'boolean' || !Array.isArray(entries) || entries.length > 1000 ||
+          (result.KeyCount !== undefined && result.KeyCount !== entries.length) ||
+          (result.Name !== undefined && result.Name !== this.bucket) ||
+          (result.Prefix !== undefined && result.Prefix !== prefix) ||
+          (result.ContinuationToken !== undefined && result.ContinuationToken !== token) ||
+          (result.CommonPrefixes !== undefined && (!Array.isArray(result.CommonPrefixes) || result.CommonPrefixes.length)) ||
+          (result.IsTruncated ? !entries.length : result.NextContinuationToken !== undefined))
+        throw Error('Incomplete or inconsistent S3 prefix page');
+      for (const entry of entries) {
+        const key = entry?.Key, size = entry?.Size;
+        if (typeof key !== 'string' || !key.startsWith(prefix) || !key.isWellFormed() || Buffer.byteLength(key) > 1024 ||
+            typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0 || !Number.isSafeInteger(usedBytes + size))
+          throw Error('Invalid S3 prefix object');
+        // S3 orders keys by UTF-8 bytes, not JavaScript UTF-16 code units.
+        const encoded = Buffer.from(key);
+        if (previousKey && previousKey.compare(encoded) >= 0) throw Error('Unordered S3 prefix objects');
+        previousKey = encoded;
+        usedBytes += size;
+        objectCount++;
+      }
+      token = nextObjectToken(result, token, seen);
+      if (token === undefined) return { usedBytes, objectCount };
+      seen.add(token);
+    }
+    throw Error('S3 prefix scan exceeded its page limit');
+  }
+
   async getStorageInfo(): Promise<StorageInfo> {
     if (this.#verified) this.assertCurrent(this.#active);
     if (this.storageInfoCache && Date.now() < this.storageInfoCache.expiresAt) {

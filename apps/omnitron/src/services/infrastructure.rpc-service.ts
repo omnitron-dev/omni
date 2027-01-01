@@ -8,7 +8,7 @@
 import { stackExecutionKey, type StackExecutionScope } from '../shared/dto/stack-execution.js';
 import { HostIngressService } from '../infrastructure/host-ingress.service.js';
 import { StorageAdmission } from '../infrastructure/storage-admission.js';
-import type { StorageScope, StorageBatch, StorageTicket } from '../shared/dto/storage.js';
+import type { StorageScope, StorageBatch, StorageSettlement, StorageSnapshot, StorageTicket } from '../shared/dto/storage.js';
 import type { HostIngressApply, HostIngressRemove, HostIngressSettings, HostIngressOwnerRestore, HostIngressTakeoverRollback } from '../infrastructure/host-ingress-types.js';
 import { Service, Public } from '@omnitron-dev/titan/decorators';
 import { Errors } from '@omnitron-dev/titan/errors';
@@ -71,7 +71,9 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
   }
 
   @Public({ auth: { roles: CONTROL_PLANE_READ_ROLES } })
-  async observeStorage() { return this.storageOwner().observe(); }
+  async observeStorage(): Promise<StorageSnapshot> {
+    return { ...await this.storageOwner().observe(), readyDecline: true };
+  }
 
   @Public({ auth: { roles: CONTROL_PLANE_READ_ROLES } })
   async storageActivity() { return this.storageOwner().activity(); }
@@ -87,8 +89,9 @@ export class InfrastructureRpcService implements IOmnitronInfraService {
   async submitStorage(ticket: StorageTicket) { return this.storageOwner(ticket).submit(ticket); }
 
   @Public({ auth: { roles: CONTROL_PLANE_ROLES } })
-  async settleStorage(data: { ticket: StorageTicket; outcome: 'committed' | 'rolled-back' | 'cancel-unsubmitted'; snapshot?: string }) {
-    this.storageOwner().settle(data.ticket, data.outcome, data.snapshot);
+  async settleStorage(data: StorageSettlement) {
+    if (data.outcome === 'declined-ready') return this.storageOwner(data.key).declineReady(data);
+    this.storageOwner(data.recovery ? data.ticket : undefined).settle(data.ticket, data.outcome, data.snapshot, data.recovery);
   }
 
   private gatewayFence?: import('./project.service.js').ProjectService['withStoppedGateway'];

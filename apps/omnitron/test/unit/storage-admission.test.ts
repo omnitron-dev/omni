@@ -65,6 +65,68 @@ function fixture(configure?: (snapshot: StorageSnapshot) => void) {
 
 afterEach(() => { vi.useRealTimers(); });
 describe('shared storage admission', () => {
+  it('settles only the original submitted version on identical roots and topology under a newer execution grant', async () => {
+    const { db, open, service, params } = fixture();
+    const executor = randomUUID(), roots = 'e'.repeat(64);
+    const oldOwner = [randomUUID(), executor, 16, roots].join('/');
+    const successor = [randomUUID(), executor, 17, roots].join('/');
+    params.owner = oldOwner;
+    const input = { ...page((await service.observe()).id), expectedOwner: oldOwner, observedSettlement: true as const,
+      jobVersion: 'c'.repeat(64) };
+    const result = await service.reserve(input);
+    if (result.state !== 'reserved') throw Error('Expected reservation');
+    const ticket = result.reservation;
+    const proof = { ...scope, id: input.batch, revision: 0, version: input.jobVersion, owner: oldOwner,
+      outcome: 'committed' as const, successor, fenceDigest: 'a'.repeat(64) };
+    const next = open();
+    expect(() => next.settle(ticket, 'committed', input.snapshot, proof)).toThrow();
+    expect((await service.submit(ticket)).state).toBe('admitted');
+    params.owner = successor;
+    const early = await next.observe();
+    expect(() => next.settle(ticket, 'committed', early.id, proof)).toThrow();
+    vi.advanceTimersByTime(31_000);
+    for (const changed of [
+      oldOwner, [randomUUID(), executor, 15, roots].join('/'), [randomUUID(), executor, 16, roots].join('/'),
+      [randomUUID(), executor, 17, 'd'.repeat(64)].join('/'), 'standalone/' + roots,
+    ]) {
+      params.owner = changed;
+      const seen = await next.observe();
+      expect(() => next.settle(ticket, 'committed', seen.id, { ...proof, successor: changed })).toThrow();
+    }
+    params.owner = successor;
+    const previousStart = params.startedAt;
+    params.startedAt = new Date().toISOString();
+    const mismatched = await next.observe();
+    expect(() => next.settle(ticket, 'committed', mismatched.id, proof)).toThrow();
+    params.startedAt = previousStart;
+    const stale = await next.observe();
+    const snapshot = await next.observe();
+    expect(() => next.settle(ticket, 'committed', stale.id, proof)).toThrow();
+    expect(() => next.settle(ticket, 'committed', snapshot.id)).toThrow();
+    expect(() => next.settle(ticket, 'rolled-back', snapshot.id, proof)).toThrow();
+    expect(() => next.settle({ ...ticket, token: randomUUID() }, 'committed', snapshot.id, proof)).toThrow();
+    for (const patch of [
+      { owner: successor }, { id: 'other' }, { revision: 1 }, { version: 'b'.repeat(64) },
+      { fenceDigest: '' }, { job: 'other' }, { extra: true },
+    ]) expect(() => next.settle(ticket, 'committed', snapshot.id, { ...proof, ...patch })).toThrow();
+    expect(reservedHostBytes(db, Date.now())).toBe(4 * GiB);
+    expect(() => next.assertDrained()).toThrow();
+    next.settle(ticket, 'committed', snapshot.id, proof);
+    expect(next.status(scope)).toEqual({ submitted: false, revision: 1, lastCommitted: input.batch, recovered: proof });
+    next.settle(ticket, 'committed', snapshot.id, proof);
+    expect(() => next.settle(ticket, 'committed', snapshot.id, { ...proof, fenceDigest: 'f'.repeat(64) })).toThrow();
+    next.assertDrained();
+    vi.advanceTimersByTime(1);
+    expect(reservedHostBytes(db, Date.now())).toBe(0);
+    params.owner = oldOwner;
+    expect(() => service.settle(ticket, 'committed', snapshot.id, proof)).toThrow(/fenced/);
+    expect(await service.reserve({ ...input, snapshot: (await service.observe()).id, revision: 1, batch: 'page-2' }))
+      .toMatchObject({ state: 'paused_capacity', reason: 'changed', resource: 'owner' });
+    params.owner = successor;
+    expect(await next.reserve({ ...input, expectedOwner: successor, snapshot: (await next.observe()).id, revision: 1,
+      batch: 'page-2' })).toMatchObject({ state: 'reserved' });
+  });
+
   it('blocks owner handoff on a persisted hold even when a refusal hides it in activity', async () => {
     const { service, open, params, wrote } = fixture();
     expect(service.assertDrained()).toBeUndefined();

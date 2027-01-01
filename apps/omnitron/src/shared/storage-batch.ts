@@ -1,12 +1,13 @@
 import { isDeepStrictEqual as same } from 'node:util';
 import { checkPolicy, identifier, positive, roleOf } from './storage-job-policy.js';
 import type { IOmnitronInfraService } from './dto/services.js';
-import type { StorageBatch, StoragePressure, StorageReservation, StorageScope, StorageStatus, VolumeUse } from './dto/storage.js';
+import type { StorageBatch, StorageJobKey, StoragePressure, StorageReservation, StorageScope, StorageStatus, VolumeUse } from './dto/storage.js';
 
 export {
   openStorageJournal, StorageJournalFullError, type StorageApproval, type StorageJournalOptions,
-  type StorageJournalCapacity, type TrustedJournal,
+  type StorageJournalCapacity, type StorageDeclineOptions, type StorageRecoveryOptions, type TrustedJournal,
 } from './storage-journal.js';
+export type { StorageJobKey, StorageRecovery } from './dto/storage.js';
 
 type Owner = Pick<IOmnitronInfraService, 'storageStatus' | 'observeStorage' | 'reserveStorage' | 'submitStorage' | 'settleStorage'>;
 type Outcome = 'committed' | 'rolled-back';
@@ -87,16 +88,10 @@ export interface StorageJobPolicy extends StorageScope {
   maxScratchBytes?: number;
 }
 
-/** Version also binds the principal, authorized input, cursor, destinations and peak estimates. */
-export interface StorageJobKey extends StorageScope {
-  owner: string;
-  id: string;
-  version: string;
-  revision: number;
-}
 export interface StorageJobEntry {
   key: StorageJobKey;
-  state: 'ready' | 'started';
+  /** Withdrawn prevents dispatch. Only declineReady verifies the owner acknowledgement. */
+  state: 'ready' | 'started' | 'withdrawn';
   volumes: readonly (Destination & { bytes: number })[];
   scratchBytes?: number;
 }
@@ -106,6 +101,8 @@ export interface StorageJobReceipt extends StorageJobKey { outcome: Outcome }
  * compare-and-set, including across workers and restarts. Never recycle IDs. */
 export interface StorageJobJournal {
   resolve(id: string): Promise<StorageJobEntry | undefined>;
+  /** Public commitment for the owner's reservation. The journal retains the private proof. */
+  withdrawalDigest?(key: Readonly<StorageJobKey>): string;
   /** Accept the immutable key once, ready -> started, only before expiry. */
   claim(key: Readonly<StorageJobKey>, expiresAt: string): Promise<boolean>;
   /** Recheck the deadline before the effect. Never retry an uncertain write. */
@@ -226,8 +223,11 @@ export function bindStorageJob(owner: Owner, policy: StorageJobPolicy, journal: 
         await settleSubmitted(client, status.outstanding, proof.outcome);
       } else {
         if (repair || entry.state !== 'ready') return pending;
+        const withdrawalDigest = journal.withdrawalDigest?.(key);
         const result = await runStorageBatch(client, {
           ...scope, batch: id, revision, expectedOwner, volumes, observedSettlement: true,
+          ...(/^[a-f0-9]{64}$/.test(version) && { jobVersion: version }),
+          ...(withdrawalDigest !== undefined && { withdrawalDigest }),
           ...(entry.scratchBytes !== undefined && { scratchBytes: entry.scratchBytes }),
         }, async (batch, expiresAt) => {
           if (batch !== id || await journal.claim(key, expiresAt) !== true ||

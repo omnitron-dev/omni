@@ -680,10 +680,20 @@ test('a remote topology placement opens only its own registry log stream', async
   await expect.poll(() => calls.some(c => c.method === 'OmnitronLogs.streamLogs' && c.arg.app === 'alpha/deployed/api' &&
     c.arg.nodeId === 'worker-a' && c.arg.appPrefixes?.includes('alpha/deployed/'))).toBe(true);
 
+  const inspectLogs = async () => {
+    // React Flow mounts a hidden node before its first measurement. focus()
+    // can return then without moving the keyboard target to the node.
+    await expect(appNode).toBeVisible();
+    await appNode.focus();
+    await expect(appNode).toBeFocused();
+    await page.keyboard.press('Enter');
+    const details = page.getByRole('tablist', { name: 'Node details' });
+    await expect(details).toBeVisible();
+    await details.getByRole('tab', { name: 'Logs', exact: true }).click();
+  };
   await page.goBack();
-  await appNode.focus();
-  await page.keyboard.press('Enter');
-  await page.getByRole('tab', { name: 'Logs', exact: true }).click();
+  await expect(page).toHaveURL(url + path);
+  await inspectLogs();
   await expect.poll(() => calls.some(c => c.method === 'OmnitronLogs.streamLogs' && c.arg.tail === 30 &&
     c.arg.app === 'alpha/deployed/api' && c.arg.nodeId === 'worker-a')).toBe(true);
 
@@ -693,9 +703,8 @@ test('a remote topology placement opens only its own registry log stream', async
   await expect(menu).toBeVisible();
   await expect(logs).toHaveCount(0);
   await page.keyboard.press('Escape');
-  await appNode.focus();
-  await page.keyboard.press('Enter');
-  await page.getByRole('tab', { name: 'Logs', exact: true }).click();
+  await expect(menu).toBeHidden();
+  await inspectLogs();
   await expect(page.getByText('The log stream for this placement is unconfirmed.')).toBeVisible();
   expect(calls.filter(c => c.method === 'OmnitronLogs.streamLogs' && c.arg.app === 'alpha/deployed/api' && !c.arg.nodeId)).toEqual([]);
 });

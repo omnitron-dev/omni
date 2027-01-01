@@ -655,7 +655,7 @@ export function AdminDataTable<T>({
                         its own, and giving it its own hover state makes the
                         pair read as two records.
                       */}
-                      <TableRow>
+                      <TableRow data-keyed={keyed || undefined}>
                         <TableCell colSpan={columns.length + (selectable ? 1 : 0)} sx={{ py: 0, borderBottom: 0 }}>
                           {detail}
                         </TableCell>

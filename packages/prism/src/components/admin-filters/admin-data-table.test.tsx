@@ -465,6 +465,45 @@ describe('AdminDataTable read states', () => {
     expect(props.onRowClick).toHaveBeenCalledExactlyOnceWith(rows[0]);
   });
 
+  it('restores a detail control only while its keyed row survives the refresh', async () => {
+    const user = userEvent.setup();
+    const edit = vi.fn();
+    const props = {
+      ...table, data: rows, total: rows.length,
+      renderExpanded: (row: Row) => <button onClick={() => edit(row.id)}>Edit {row.name}</button>,
+    };
+    const { rerender } = render(<AdminDataTable {...props} />);
+    const region = screen.getByRole('region');
+    const detail = screen.getByRole('button', { name: 'Edit Alpha' });
+    detail.focus();
+    rerender(<AdminDataTable {...props} refreshing />);
+    expect(region).toHaveFocus();
+
+    const reordered = [...rows].reverse();
+    rerender(<AdminDataTable {...props} data={reordered} />);
+    expect(detail).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(edit).toHaveBeenCalledExactlyOnceWith('a');
+
+    rerender(<AdminDataTable {...props} data={reordered} refreshing />);
+    rerender(<AdminDataTable {...props} data={reordered.map(row => ({ ...row, id: row.id + '-new' }))} />);
+    expect(region).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(edit).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not restore a positional detail control onto a different record', () => {
+    const props = {
+      ...table, total: 1, columns: [{ key: 'name', header: 'Name', render: (name: string) => name }],
+      renderExpanded: (name: string) => <button>Edit {name}</button>,
+    };
+    const { rerender } = render(<AdminDataTable {...props} data={['First']} />);
+    screen.getByRole('button', { name: 'Edit First' }).focus();
+    rerender(<AdminDataTable {...props} data={['First']} refreshing />);
+    rerender(<AdminDataTable {...props} data={['Other']} />);
+    expect(screen.getByRole('region')).toHaveFocus();
+  });
+
   it.each(['replaced', 'scope', 'page', 'sort', 'tab', 'pointer', 'wheel', 'error'])('cancels row focus restoration on %s', async reason => {
     const user = userEvent.setup();
     const props = { ...table, data: rows, total: 18, onRowClick: vi.fn() };

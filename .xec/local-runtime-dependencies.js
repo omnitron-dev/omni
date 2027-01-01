@@ -312,7 +312,8 @@ async function seal(source, roots, signal, executables, progress, requiredLinks)
         links.set(stat.ino, count);
         count.names.push(name);
       }
-      return { row: [name, mode, null], file, before, ino: stat.ino, size: stat.size };
+      return { row: [name, mode, null], file, before, ino: stat.ino, size: stat.size,
+        written: process.platform === 'darwin' ? stat.mtimeNs : 0n };
     } else throw Error('Unsupported dependency entry');
   };
   const read = async ({ row, file, before, size }, slot) => {
@@ -336,10 +337,11 @@ async function seal(source, roots, signal, executables, progress, requiredLinks)
       }
       if (i < pending.length) scanned(false);
     }
-    // Keep nearby allocations together on a cold volume. Inode order is
-    // only a scheduling hint: every name still gets its own checked open,
-    // full read and final metadata check. Hash the original v1 row order.
-    work.sort((a, b) => a.ino < b.ino ? -1 : Number(a.ino > b.ino));
+    // APFS clones get new inodes in import order but share blocks allocated
+    // when the store files were written. Group by that time on Darwin, using
+    // inode order for ties. Neither hint is evidence: read and recheck every
+    // name, then hash the original v1 row order.
+    work.sort((a, b) => Number(a.written - b.written || a.ino - b.ino));
     await settle(work, signal, read);
     for (const row of rows) graph.update(JSON.stringify(row)).update('\0');
     if (i < pending.length) scanned(false);

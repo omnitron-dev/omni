@@ -171,7 +171,7 @@ test('a slow dependency does not fence later batches and ordered reads each own 
   const stats = new Map(), reads = [];
   t.mock.method(fs, 'lstat', async (file, ...args) => {
     const stat = await lstat(file, ...args);
-    if (path.basename(file).startsWith('payload-')) stats.set(file, stat.ino);
+    if (path.basename(file).startsWith('payload-')) stats.set(file, stat);
     return stat;
   });
   const busy = new Set();
@@ -205,15 +205,47 @@ test('a slow dependency does not fence later batches and ordered reads each own 
   await f.prepare();
   assert.equal(await gate.promise, true);
   assert.equal(started, f.payloads.length);
-  assert.equal(new Set(reads).size, f.payloads.length);
-  assert.deepEqual(reads, [...reads].sort((a, b) => Number(a - b)));
+  assert.equal(new Set(reads.map(stat => stat.ino)).size, f.payloads.length);
+  assert.deepEqual(reads, [...reads].sort((a, b) => {
+    if (process.platform === 'darwin' && a.mtimeNs !== b.mtimeNs) return a.mtimeNs < b.mtimeNs ? -1 : 1;
+    return Number(a.ino - b.ino);
+  }));
   assert.equal(overlapping, false);
   assert.ok(peak > 1 && peak <= 16);
   assert.equal(busy.size, 0);
   assert.equal(f.installs, 1);
 });
 
-test('reads span discovery batches in inode order without changing the v1 digest', supported, async t => {
+test('Darwin reads clones by original write order and still hashes every byte on reuse', { skip: process.platform !== 'darwin' }, async t => {
+  const f = await fixture(t);
+  f.payloads = ['AAAA', 'BBBB', 'CCCC', 'DDDD'];
+  await f.prepare();
+  const payloads = await Promise.all(f.payloads.map(async (_, index) => {
+    const file = path.join(f.modules, 'payload-' + index);
+    return { file, ino: (await fs.lstat(file, { bigint: true })).ino };
+  }));
+  // An APFS clone gets a new inode while sharing the original data blocks.
+  // Simulate a different import order, including equal timestamps.
+  payloads.sort((a, b) => Number(a.ino - b.ino));
+  const times = [3, 2, 2, 1].map(offset => 1700000000 + offset);
+  for (const [i, item] of payloads.entries()) await fs.utimes(item.file, times[i], times[i]);
+  const names = payloads.map(item => path.basename(item.file));
+  const open = fs.open, reads = [];
+  t.mock.method(fs, 'open', async (file, ...args) => {
+    if (names.includes(path.basename(file))) reads.push(path.basename(file));
+    return open(file, ...args);
+  });
+  await f.prepare();
+  assert.equal(f.installs, 1);
+  assert.deepEqual(reads, [names[3], names[1], names[2], names[0]]);
+  // Restoring length and modification time cannot turn altered bytes into a hit.
+  await fs.writeFile(payloads[0].file, 'XXXX');
+  await fs.utimes(payloads[0].file, times[0], times[0]);
+  await f.prepare();
+  assert.equal(f.installs, 2);
+});
+
+test('equal write times span discovery batches in inode order without changing the v1 digest', supported, async t => {
   const f = await fixture(t);
   // Model more than one discovery batch without creating thousands of files.
   // The second layout reverses allocation order but has identical names and bytes.

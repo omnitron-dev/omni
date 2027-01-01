@@ -173,6 +173,18 @@ jobs:
             "$RUNNER_TEMP/omnitron-handoff-$PREVIOUS/packages/0/dist" \
             "$RUNNER_TEMP/omnitron-handoff-$CANDIDATE/packages/0/dist" \
             --systemd-user --reviewed-recovery --writer-exit
+      - name: Rehearse user owner replacement and automatic return with the selected backend
+        run: |
+          uid="$(id -u)"
+          test "$uid" -ne 0
+          export XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
+          systemctl --user show-environment > /dev/null
+          # The fixture allocates a private instance with unique units. Keep
+          # socket paths short even on a runner with a long temporary path.
+          candidate="$RUNNER_TEMP/omnitron-handoff-$CANDIDATE/packages/0/dist"
+          TMPDIR=/tmp node apps/omnitron/test/runtime/managed-backend.mjs \
+            "$RUNNER_TEMP/omnitron-handoff-$PREVIOUS/packages/0/dist" "$candidate" \
+            --systemd-user --owner-roundtrip --initial-backend "$candidate"
       - name: Recover, update and roll back while a supervised application serves requests
         run: |
           stage=/opt/omnitron-handoff-qualification

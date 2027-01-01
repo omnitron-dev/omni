@@ -175,7 +175,11 @@ export function bindStorageJob(owner: Owner, policy: StorageJobPolicy, journal: 
   // Complete durable journal I/O before acquiring the final owner snapshot.
   // Another job's observation could otherwise supersede it during a slow claim.
   async function claimOutcome(entry: StorageJobEntry, proof: StorageJobReceipt) {
-    return await journal.claimSettlement(proof) === true && same(await evidence(entry), proof);
+    // Authorization can lapse during any business read. Finish those reads
+    // before consuming the one durable settlement claim. The journal claims
+    // only this exact receipt. Recheck its binding without another remote read.
+    return same(await evidence(entry), proof) && await journal.claimSettlement(proof) === true &&
+      same(await journal.resolve(entry.key.id), { ...entry, state: 'started' });
   }
 
   async function completed(entry: StorageJobEntry, proof: StorageJobReceipt, current: StorageStatus) {

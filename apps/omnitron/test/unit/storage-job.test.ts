@@ -103,8 +103,13 @@ it.runIf(typeof process.getuid === 'function' &&
       intentHash: digest('write-page'), volumes: x.entry.volumes, scratchBytes: 1024,
     };
     const execute = vi.fn(async () => { throw Error('Lost response'); });
+    let revokeOnRead = 0;
     const open = (create: boolean) => openStorageJournal({
-      file, integrityKey, policy, create, maxEntries: 1, execute, readReceipt: async () => x.records.proof,
+      file, integrityKey, policy, create, maxEntries: 1, execute,
+      readReceipt: async () => {
+        if (revokeOnRead > 0 && --revokeOnRead === 0) throw Error('Session revoked');
+        return x.records.proof;
+      },
     });
     let store = open(true);
     onTestFinished(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -128,11 +133,20 @@ it.runIf(typeof process.getuid === 'function' &&
     x.model.owner = 'replacement';
     expect(await recovered.reconcile(id)).toEqual(pending);
     x.model.owner = owner;
+    // Revocation on the final read must leave the same ID recoverable
+    // across restart, without another submission or a second execution.
+    revokeOnRead = 3;
+    expect(await recovered.reconcile(id)).toEqual(pending);
+    expect(revokeOnRead).toBe(0);
+    expect(x.settle).not.toHaveBeenCalled();
+    store.close();
+    store = open(false);
+    const authorized = bindStorageJob(x.rpc, policy, store.journal);
     expect(x.debt()).toBe(4 * GiB + 1024);
-    expect(await recovered.reconcile(id)).toEqual({ state: 'committed', batch: id });
+    expect(await authorized.reconcile(id)).toEqual({ state: 'committed', batch: id });
     vi.advanceTimersByTime(1);
     expect(x.debt()).toBe(0);
-    expect(await recovered.reconcile(id)).toEqual({ state: 'committed', batch: id });
+    expect(await authorized.reconcile(id)).toEqual({ state: 'committed', batch: id });
     for (const call of [execute, x.reserve, x.submit, x.settle]) expect(call).toHaveBeenCalledOnce();
   }
 );

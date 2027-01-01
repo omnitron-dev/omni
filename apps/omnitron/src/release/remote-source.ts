@@ -7,8 +7,8 @@ import type { IAppDefinition, IEcosystemAppEntry, IStackConfig, IStackNode } fro
 import { defineEcosystem } from '../config/define-ecosystem.js';
 import { readProjectStacks } from '../config/project-stacks.js';
 import { resolveAppPath } from '../config/app-path.js';
-import { readCapturedSource, sourceFileDigest, type CapturedSource } from './source-capture.js';
-import { matchesGitBlob } from './source-data.js';
+import { matchesGitBlob, readCapturedSource, sourceFileDigest, type CapturedSource } from './source-data.js';
+import { readLocalGit } from './workspace-source.js';
 import { withDeclaredConfig, type DeclaredConfig } from '../project/declared-config.js';
 import { isSshHostFingerprint } from '../services/node-host-key.js';
 import type { RemoteReleaseSourceInput } from '../shared/dto/project.js';
@@ -185,7 +185,8 @@ export async function openRemoteReleaseSource(registration: RemoteSourceRegistra
  * verified archive. Controller admission neither imports a bootstrap nor uses live metadata. */
 export async function remoteSourceDeclarations(root: string, commit: string, entries: IEcosystemAppEntry[],
   archived: ReadonlyMap<string, DeclaredConfig>, captured: CapturedSource['declarations']) {
-  const repository = await fs.realpath(await git(root, ['rev-parse', '--show-toplevel']));
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) throw Error('Expected an exact release commit');
+  const repository = await fs.realpath(await readLocalGit(root, ['rev-parse', '--show-toplevel']));
   const inside = (file: string) => {
     const relative = path.relative(repository, file);
     return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
@@ -193,6 +194,32 @@ export async function remoteSourceDeclarations(root: string, commit: string, ent
   const definitions = new Map<string, IAppDefinition>();
   const records = new Map(captured.map(row => [row.app, row]));
   if (records.size !== captured.length) throw Error('Duplicate captured bootstrap');
+  // Only immutable Git metadata is shared. Keep argv bounded, never retain a batch of
+  // source buffers and still verify the producer record for every app sharing a file.
+  const pending: { name: string; bootstrap: string; physical: string; relative: string; digest: string }[] = [];
+  let argumentBytes = 0;
+  const verify = async () => {
+    if (!pending.length) return;
+    const paths = new Set(pending.map(item => item.relative));
+    const listing = await readLocalGit(repository, ['--literal-pathspecs', 'ls-tree', '-z', '--full-tree', commit, '--', ...paths]);
+    const blobs = new Map<string, string>();
+    if (!listing.endsWith('\0')) throw Error('Incomplete committed bootstrap inventory');
+    for (const row of listing.slice(0, -1).split('\0')) {
+      const tab = row.indexOf('\t'), file = row.slice(tab + 1);
+      const oid = /^100(?:644|755) blob ([a-f0-9]{40}|[a-f0-9]{64})$/.exec(row.slice(0, tab))?.[1];
+      if (tab < 0 || !oid || oid.length !== commit.length || !paths.delete(file)) throw Error('Unexpected committed bootstrap entry');
+      blobs.set(file, oid);
+    }
+    if (paths.size) throw Error('Incomplete committed bootstrap inventory');
+    for (const { name, bootstrap, physical, relative, digest } of pending) {
+      if (await fs.realpath(bootstrap) !== physical) throw Error('Bootstrap path changed for ' + name);
+      const bytes = await fs.readFile(physical);
+      if (sourceFileDigest(bytes) !== digest) throw Error('Incomplete or changed release source declaration for ' + name);
+      if (!matchesGitBlob(bytes, blobs.get(relative)!)) throw Error('Bootstrap bytes differ from the committed source for ' + name);
+    }
+    pending.length = 0;
+    argumentBytes = 0;
+  };
   for (const entry of entries) {
     if (!entry.bootstrap) continue;
     const name = entry.name, declared = archived.get(name), record = records.get(name);
@@ -205,12 +232,13 @@ export async function remoteSourceDeclarations(root: string, commit: string, ent
         !sha256.test(record.sha256))
       throw Error('Incomplete or changed release source declaration for ' + name);
     const relative = path.relative(repository, physical).split(path.sep).join('/');
-    const [bytes, committedBlob] = await Promise.all([fs.readFile(physical), git(repository, ['rev-parse', '--verify', commit + ':' + relative])]);
-    if (sourceFileDigest(bytes) !== record.sha256) throw Error('Incomplete or changed release source declaration for ' + name);
-    if (!matchesGitBlob(bytes, committedBlob))
-      throw Error('Bootstrap bytes differ from the committed source for ' + name);
+    const size = Buffer.byteLength(relative) + 1;
+    if (argumentBytes + size > 32 * 1024) await verify();
+    pending.push({ name, bootstrap, physical, relative, digest: record.sha256 });
+    argumentBytes += size;
     definitions.set(name, withDeclaredConfig({ name, version: '', processes: [], ...record.definition }, declared));
   }
+  await verify();
   if (records.size !== definitions.size) throw Error('Producer bootstrap inventory differs from the release source');
   return definitions;
 }

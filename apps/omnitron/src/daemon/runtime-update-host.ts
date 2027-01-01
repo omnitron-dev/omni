@@ -14,7 +14,7 @@ import { localStackInventory } from '../project/local-stack-inventory.js';
 import { assertRenewalAuthority, renewalOwnerInventory, reviewRetainedPreservation } from '../project/preservation-renewal.js';
 import { assertBackendHandoffReview } from './backend-handoff-types.js';
 import { sourceControllerJournalCheck } from './controller-journal-compatibility.js';
-import type { LocalRuntimeInventory } from '../shared/dto/runtime-update.js';
+import type { LocalRuntimeInventory, RuntimeRegistrySdk } from '../shared/dto/runtime-update.js';
 import { readRestartConfiguration, saveRestartConfiguration, restartConfigurationDigest, restartIntentDigest, restartLaunchIntent, assertRestartOwnerDefaults } from '../project/runtime-restart.js';
 import { privateControlClient } from './private-control-client.js';
 import { runtimeUpdateHealthRegression, runtimeUpdatePlanDigest } from './runtime-update.js';
@@ -321,6 +321,53 @@ export function assertSameSavedSelection(prior: ReviewedRuntimeUpdateStack, now:
 
 type RegistryPhase = 'prepare' | 'admit' | 'shutdown' | 'accept' | 'restore' | 'start';
 type RegistryInventory = LocalRuntimeInventory & { ownerId: string | undefined };
+type RegistryRead = { stack: ReviewedRuntimeUpdateStack; registeredPath: string; stop: string | undefined };
+
+/** Share the SDK module's bounded readers across two distinct projects. Drain
+ * every issued read before rejecting a phase or starting the next pair. */
+export async function inspectRegistryGroup(reads: readonly RegistryRead[], phase: RegistryPhase,
+  owner: { instance: string; ownerId: string }, inspect: typeof import('../../bin/sdk.js').inspectRuntimeRegistrySdk,
+  progress: (message: string) => void, signal?: AbortSignal) {
+  const started = performance.now();
+  const proofs: (RuntimeRegistrySdk | undefined)[] = [];
+  for (let offset = 0; offset < reads.length;) {
+    const pair = reads.slice(offset, offset + 2);
+    const roots: string[] = [];
+    for (const read of pair) {
+      signal?.throwIfAborted();
+      roots.push(await fs.realpath(read.registeredPath));
+    }
+    // Registered aliases and nested checkouts may share the same SDK state.
+    const [a, b] = roots;
+    if (a && b && (pair[0]!.stack.project === pair[1]!.stack.project || a === b ||
+        a.startsWith(path.join(b, path.sep)) || b.startsWith(path.join(a, path.sep)))) pair.pop();
+    const settled = await Promise.allSettled(pair.map(async ({ stack, registeredPath, stop }, index) => {
+      signal?.throwIfAborted();
+      const label = 'installed registry SDK for ' + projectKey(stack) + ' (' + phase + ')';
+      if (phase !== 'prepare') progress('Verifying ' + label);
+      const start = performance.now();
+      const measured = await inspect(registeredPath, stack, stop, signal, owner);
+      signal?.throwIfAborted();
+      if ((measured && measured.root !== roots[index]) ||
+          (phase !== 'prepare' && (!measured || !isDeepStrictEqual(stack.registrySdk, measured))))
+        throw Error('Registry SDK evidence changed for ' + projectKey(stack));
+      if (measured) progress('Verified ' + label + ' elapsedMs=' + Math.round(performance.now() - start));
+      return measured;
+    }));
+    signal?.throwIfAborted();
+    for (const [index, result] of settled.entries()) {
+      if (result.status === 'rejected') throw result.reason;
+      // One registration can move after its own read, while its peer finishes.
+      if (await fs.realpath(pair[index]!.registeredPath) !== roots[index])
+        throw Error('Registered project changed during SDK review');
+      signal?.throwIfAborted();
+      proofs.push(result.value);
+    }
+    offset += pair.length;
+  }
+  progress('Registry SDK review (' + phase + ') elapsedMs=' + Math.round(performance.now() - started));
+  return proofs;
+}
 
 /** Keep the catalogue binding in the observation. Only the SDK proof carries
  * the registered root into a plan, independently of the retained launch path. */
@@ -643,19 +690,12 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       }
     };
     if (live) for (const stack of plan.stacks) if (stack.registrySdk) verifyScope(live, stack);
-    for (const stack of plan.stacks) {
-      if (!stack.registrySdk) continue;
-      // Between retirement and startup only the approved stop ID is available.
-      // The new owner must independently confirm it again before acceptance.
-      const label = 'installed registry SDK for ' + projectKey(stack) + ' (' + phase + ')';
-      progress('Verifying ' + label);
-      const started = performance.now();
-      const measured = await inspectRuntimeRegistrySdk(stack.registrySdk.registeredPath, stack, stack.registrySdk.stop,
-        observation?.signal, { instance: home, ownerId: plan.before.ownerId });
-      if (!isDeepStrictEqual(stack.registrySdk, measured))
-        throw Error('Registry SDK evidence changed for ' + projectKey(stack));
-      progress('Verified ' + label + ' elapsedMs=' + Math.round(performance.now() - started));
-    }
+    // Between retirement and startup only the approved stop ID is available.
+    // The new owner must independently confirm it again before acceptance.
+    const reads = plan.stacks.flatMap(stack => stack.registrySdk
+      ? [{ stack, registeredPath: stack.registrySdk.registeredPath, stop: stack.registrySdk.stop }] : []);
+    await inspectRegistryGroup(reads, phase, { instance: home, ownerId: plan.before.ownerId },
+      inspectRuntimeRegistrySdk, progress, observation?.signal);
     if (!live) return undefined;
     // The byte scan can outlast an owner or a worker. Never publish the old
     // observation as evidence for a registration or generation that moved.
@@ -816,6 +856,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
   const sameOwner = (a: RuntimeUpdateIdentity, b: RuntimeUpdateIdentity) => (['scope', 'ownerId', 'ownerLifetime', 'ownerPid', 'guardianPid', 'backendPid', 'revision', 'backend', 'guardian', 'owner'] as const).every(k => a[k] === b[k]);
   const accept = async (plan: RuntimeUpdatePlan, direction: 'target' | 'previous', inspected = false, interim = false) => {
     const target = direction === 'target', expect = target || interim ? plan.target.artifact : plan.before.backend;
+    let registry: ReturnType<typeof checkRegistry> | undefined;
     const observe = async (observation?: RuntimeObservation) => {
       const status = await observeStartingController(() => observeCall<RuntimeUpdateStatusObservation>(['status'], observation));
       const roles = await identity(status, { requireIdle: false, observation });
@@ -885,7 +926,9 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       observation?.remaining();
       const retained = await listManagedContainers({ orThrow: true, checkNames: new Set(plan.infrastructure.containers.map(container => container.name)) });
       assertRetainedRuntimeInfrastructure(plan.infrastructure, actual, retained);
-      await checkRegistry(plan, 'accept', stacks, observation);
+      observation?.remaining();
+      registry = checkRegistry(plan, 'accept', stacks, observation);
+      await registry;
       observation?.remaining();
       return { backend: roles.backend, owner: roles.owner, guardian: roles.guardian, ownerId: roles.ownerId, console: web, stacks: results, watches: watching };
     };
@@ -897,8 +940,13 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       }
     };
     if (!inspected) progress('Waiting for the serving Console and independently observed application generations');
-    return inspected ? withRuntimeObservation(verify, 15 * 60_000, 'Local batch inspection remains unconfirmed')
-      : observeRuntimeUntil(verify, 15 * 60_000, 'Local batch acceptance remains unconfirmed', 2000, progress);
+    try {
+      return await (inspected ? withRuntimeObservation(verify, 15 * 60_000, 'Local batch inspection remains unconfirmed')
+        : observeRuntimeUntil(verify, 15 * 60_000, 'Local batch acceptance remains unconfirmed', 2000, progress));
+    } finally {
+      // A deadline can reject the observation before the cancelled readers exit.
+      if (registry) await Promise.allSettled([registry]);
+    }
   };
 
   const restoredStatus = (observation: RuntimeObservation) =>
@@ -965,6 +1013,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
       await verifyPreviousOwnerDefaults(configuration);
       const renewals = await preservationRenewals(stacks.targets, configuration, before, preservationRenewalProtocol);
       const targets: ReviewedRuntimeUpdateStack[] = [];
+      const consumers: ReviewedRuntimeUpdateStack[] = [];
       for (const stack of stacks.targets) {
         const retained = configuration.stacks.find(value => value.project === stack.runtimeScope.project && value.stack === stack.runtimeScope.stack);
         if (!retained?.review.digest || retained.path !== stack.path) throw Error('Retained stack review is incomplete');
@@ -974,13 +1023,16 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
           ...(renewal && { preservationRenewal: renewal }) };
         if (renewal) assertRenewalAuthority(target, target.startReview, renewal, infrastructure);
         else assertReviewedBoot(stack, target.startReview, protocol);
-        if (protocol === 1 && !renewal && selection.kind === 'working-tree' && stack.infrastructureMode === 'preserve') {
-          const { inspectRuntimeRegistrySdk, retainedStopId } = await import('../../bin/sdk.js');
-          const proof = await inspectRuntimeRegistrySdk(stacks.projectRootFor(stack), target, retainedStopId(stacks.stopFor(stack)),
-            undefined, { instance: home, ownerId: before.ownerId });
-          if (proof) target.registrySdk = proof;
-        }
+        if (protocol === 1 && !renewal && selection.kind === 'working-tree' && stack.infrastructureMode === 'preserve')
+          consumers.push(target);
         targets.push(target);
+      }
+      if (consumers.length) {
+        const { inspectRuntimeRegistrySdk, retainedStopId } = await import('../../bin/sdk.js');
+        const reads = consumers.map(stack => ({ stack, registeredPath: stacks.projectRootFor(stack), stop: retainedStopId(stacks.stopFor(stack)) }));
+        const proofs = await inspectRegistryGroup(reads, 'prepare', { instance: home, ownerId: before.ownerId },
+          inspectRuntimeRegistrySdk, progress);
+        for (const [i, proof] of proofs.entries()) if (proof) consumers[i]!.registrySdk = proof;
       }
       const watching = await watches(stacks.targets);
       for (const id of new Set([before.backend, before.owner, before.guardian, web.artifact].filter((artifact): artifact is string => typeof artifact === 'string'))) {

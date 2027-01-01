@@ -49,14 +49,61 @@ export function releasesRoot(): string {
   return fs.realpathSync(configured);
 }
 
-function sha256Of(file: string): Promise<string> {
-  return new Promise((resolve, reject) => {
+const archiveWindow = 4;
+const readFlags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+
+interface PinnedFile {
+  file: string;
+  physical: string;
+  before: fs.BigIntStats;
+}
+
+function unchanged(pin: PinnedFile, current: fs.BigIntStats): void {
+  const { before } = pin;
+  if (!current.isFile() || current.dev !== before.dev || current.ino !== before.ino || current.size !== before.size ||
+      current.mtimeNs !== before.mtimeNs || current.ctimeNs !== before.ctimeNs || current.nlink !== before.nlink)
+    throw Error(`Release file changed during verification: ${pin.file}`);
+}
+
+function recheck(pin: PinnedFile): void {
+  if (fs.realpathSync.native(pin.file) !== pin.physical)
+    throw Error(`Release path changed during verification: ${pin.file}`);
+  unchanged(pin, fs.lstatSync(pin.file, { bigint: true }));
+}
+
+function readManifest(pin: PinnedFile): Buffer {
+  if (pin.before.size > BigInt(MAX_RELEASE_MANIFEST_BYTES)) throw Error('Release manifest exceeds 8 MiB');
+  const fd = fs.openSync(pin.file, readFlags);
+  try {
+    unchanged(pin, fs.fstatSync(fd, { bigint: true }));
+    const bytes = Buffer.allocUnsafe(Number(pin.before.size));
+    for (let offset = 0; offset < bytes.length;) {
+      const read = fs.readSync(fd, bytes, offset, bytes.length - offset, null);
+      if (!read) throw Error('Release manifest changed during verification');
+      offset += read;
+    }
+    unchanged(pin, fs.fstatSync(fd, { bigint: true }));
+    return bytes;
+  } finally { fs.closeSync(fd); }
+}
+
+async function sha256Of(pin: PinnedFile): Promise<string> {
+  const handle = await fs.promises.open(pin.file, readFlags);
+  try {
+    unchanged(pin, await handle.stat({ bigint: true }));
     const hash = crypto.createHash('sha256');
-    fs.createReadStream(file)
-      .on('data', (chunk) => hash.update(chunk))
-      .on('error', reject)
-      .on('end', () => resolve(hash.digest('hex')));
-  });
+    // Stream only the declared bytes. A growing file cannot prolong a scan.
+    let remaining = Number(pin.before.size);
+    const buffer = Buffer.allocUnsafe(Math.min(512 * 1024, remaining));
+    while (remaining > 0) {
+      const { bytesRead } = await handle.read(buffer, 0, Math.min(remaining, buffer.length), null);
+      if (!bytesRead) throw Error(`Release file changed during verification: ${pin.file}`);
+      hash.update(buffer.subarray(0, bytesRead));
+      remaining -= bytesRead;
+    }
+    unchanged(pin, await handle.stat({ bigint: true }));
+    return hash.digest('hex');
+  } finally { await handle.close(); }
 }
 
 // The qualified-pair Xec reader also consumes this export.
@@ -76,11 +123,12 @@ export async function loadRelease(id: string, root: string = releasesRoot()): Pr
     const Failure = fs.lstatSync(dir, { throwIfNoEntry: false }) ? Error : MissingReleaseError;
     throw new Failure(`No release '${id}' on this machine — ${manifestPath} does not exist. \`ls ${root}\` lists what was built.`);
   }
-  if (fs.realpathSync(manifestPath) !== path.join(fs.realpathSync(root), id, 'manifest.json') ||
-      !fs.lstatSync(manifestPath).isFile()) throw Error('Release manifest must be a physical file in its store');
-  if (fs.statSync(manifestPath).size > MAX_RELEASE_MANIFEST_BYTES) throw Error('Release manifest exceeds 8 MiB');
-  const manifestBytes = fs.readFileSync(manifestPath);
-  if (manifestBytes.length > MAX_RELEASE_MANIFEST_BYTES) throw Error('Release manifest exceeds 8 MiB');
+  const physicalDir = path.join(fs.realpathSync.native(root), id);
+  const header = { file: manifestPath, physical: path.join(physicalDir, 'manifest.json'),
+    before: fs.lstatSync(manifestPath, { bigint: true }) };
+  if (fs.realpathSync.native(manifestPath) !== header.physical || !header.before.isFile())
+    throw Error('Release manifest must be a physical file in its store');
+  const manifestBytes = readManifest(header);
   let manifest: unknown;
   try { manifest = parseStrict(manifestBytes); }
   catch { throw Error('Release manifest is not valid JSON'); }
@@ -93,34 +141,52 @@ export async function loadRelease(id: string, root: string = releasesRoot()): Pr
   const files: Array<LoadedRelease['files'][number]> = [];
   const seen = new Set<string>();
   if (!Array.isArray(manifest.artifacts) || manifest.artifacts.length > 256) throw Error('Invalid release artifact inventory');
-  for (const a of manifest.artifacts) {
+  // Pin every path before yielding, including later windows. Defer a metadata
+  // error until earlier hashes finish so diagnostics stay in manifest order.
+  const pins: PinnedFile[] = [];
+  const prepare = (a: ReleaseManifest['artifacts'][number]) => {
     if (!a ||
       typeof a.version !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._+-]*$/.test(a.version) || a.version.includes('..') ||
       seen.has(a.app) || !Number.isSafeInteger(a.bytes) || a.bytes <= 0 || !/^[a-f0-9]{64}$/.test(a.sha256))
       throw Error('Invalid or duplicate release artifact');
     seen.add(a.app);
     const file = path.join(dir, 'artifacts', `${a.app}-${a.version}.tar.gz`);
-    if (!fs.existsSync(file)) throw new Error(`Release ${id} names ${a.app}@${a.version}, and ${file} is not there`);
+    const before = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (!before) throw new Error(`Release ${id} names ${a.app}@${a.version}, and ${file} is not there`);
     // Size first: it tells a truncated copy from a different file, which a
     // checksum mismatch alone does not.
-    const stat = fs.lstatSync(file);
-    if (!stat.isFile() || fs.realpathSync(file) !== path.join(fs.realpathSync(root), id, 'artifacts', path.basename(file)))
+    const physical = path.join(physicalDir, 'artifacts', path.basename(file));
+    if (!before.isFile() || fs.realpathSync.native(file) !== physical)
       throw Error('Release artifact must be a physical file in its store');
-    const bytes = stat.size;
-    if (bytes !== a.bytes) {
-      throw new Error(`Release ${id}: ${a.app}'s tarball is ${bytes} bytes, and the manifest recorded ${a.bytes}`);
+    if (before.size !== BigInt(a.bytes)) {
+      throw new Error(`Release ${id}: ${a.app}'s tarball is ${before.size} bytes, and the manifest recorded ${a.bytes}`);
     }
-    const sum = await sha256Of(file);
-    if (sum !== a.sha256) {
-      throw new Error(`Release ${id}: ${a.app}'s tarball hashes to ${sum.slice(0, 12)}…, and the manifest recorded ${a.sha256.slice(0, 12) || '(nothing)'}…`);
+    pins.push({ file, physical, before });
+  };
+  let failure: { reason: unknown } | undefined;
+  try { for (const artifact of manifest.artifacts) prepare(artifact); }
+  catch (reason) { failure = { reason }; }
+  for (let start = 0; start < pins.length; start += archiveWindow) {
+    const results = await Promise.allSettled(pins.slice(start, start + archiveWindow).map(sha256Of));
+    for (const [index, result] of results.entries()) {
+      if (result.status === 'rejected') throw result.reason;
+      const a = manifest.artifacts[start + index]!;
+      const pin = pins[start + index]!;
+      const sum = result.value;
+      if (sum !== a.sha256)
+        throw new Error(`Release ${id}: ${a.app}'s tarball hashes to ${sum.slice(0, 12)}…, and the manifest recorded ${a.sha256.slice(0, 12)}…`);
+      files.push({ app: a.app, version: a.version, path: pin.file, sha256: sum, bytes: a.bytes, inputs: a.inputs ?? sum });
     }
-    files.push({ app: a.app, version: a.version, path: file, sha256: sum, bytes, inputs: a.inputs ?? sum });
   }
+  if (failure) throw failure.reason;
 
   const staticsDir = manifest.statics ? path.join(dir, 'statics') : null;
   if (staticsDir && !fs.existsSync(staticsDir)) {
     throw new Error(`Release ${id} records a static bundle for ${manifest.statics!.stack}, and ${staticsDir} is not there`);
   }
+  // Earlier windows must still name the same files when the last one closes.
+  recheck(header);
+  for (const pin of pins) recheck(pin);
   return { id, root: dir, manifest, manifestSha256, files, staticsDir };
 }
 

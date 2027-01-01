@@ -8,13 +8,13 @@ import type { IEcosystemAppEntry } from '../config/types.js';
 import { assertApplicationInstances } from '../config/define-ecosystem.js';
 import { validateReadiness } from '../health/contracts.js';
 import { CLOSURE_FILE } from './application-closure.js';
-import { assertFrozenDirectory as assertDirectory, frozenMember as member, extractFrozenArchive, verifyFrozenApplication, verifyFrozenPayload } from './frozen-installation.js';
+import { assertFrozenDirectory as assertDirectory, assertNoReleaseMetadata, frozenMember as member, extractFrozenArchive, verifyFrozenApplication, verifyFrozenPayload } from './frozen-installation.js';
 import type { LoadedRelease } from './load.js';
 import { assertOwnerExecutable } from './owner-executable.js';
 import type { ReleaseLaunch } from './manifest.js';
 import { releaseArtifactOrigins, assertImportableArtifact } from './origin.js';
 import { sha256File } from './portable-archive.js';
-import { RELEASE_RECEIPT, releaseTreeDigest } from './runtime-provenance.js';
+import { RELEASE_RECEIPT } from './runtime-provenance.js';
 import { InstalledReleaseLocationMismatch, readInstalledReleaseReceipt, writeInstalledReleaseReceipt, type ReleaseArtifactOrigin } from './installed-origin.js';
 import { assertReleaseTarget, releaseOptionsForEnv, targetRuntime, type TargetRuntime } from './target-runtime.js';
 
@@ -64,8 +64,9 @@ async function installationRoot(group: string, archive: string, binding: string,
   return root;
 }
 
-async function verify(root: string, launch: ReleaseLaunch, entry: IEcosystemAppEntry, runtime: TargetRuntime, installed?: { origin: ReleaseArtifactOrigin; ownerPackage: string }): Promise<string> {
-  const file = await verifyFrozenApplication(root, launch, runtime, releaseOptionsForEnv(entry.env));
+async function verify(root: string, launch: ReleaseLaunch, entry: IEcosystemAppEntry, runtime: TargetRuntime, installed?: { origin: ReleaseArtifactOrigin; ownerPackage: string }) {
+  let treeSha256 = '';
+  const file = await verifyFrozenApplication(root, launch, runtime, releaseOptionsForEnv(entry.env), tree => { treeSha256 = tree; });
   // Archives cannot inject operational evidence. A prepared installation must match its exact admitted origin.
   if (installed) {
     const receipt = await readInstalledReleaseReceipt(root);
@@ -73,13 +74,13 @@ async function verify(root: string, launch: ReleaseLaunch, entry: IEcosystemAppE
         receipt.ownerPackage !== installed.ownerPackage || receipt.nodeOptions !== releaseOptionsForEnv(entry.env) ||
         !isDeepStrictEqual(receipt.target, runtime) || receipt.artifactPayloadUnchanged !== true ||
         receipt.frameworkContentUnchanged !== true || receipt.installedFrameworkCommit !== installed.origin.frameworkCommit ||
-        receipt.treeSha256 !== await releaseTreeDigest(root)) throw Error('Local installed origin changed');
+        receipt.treeSha256 !== treeSha256) throw Error('Local installed origin changed');
   }
   for (const name of installed ? ['.artifact-sha256'] : [RELEASE_RECEIPT, '.artifact-sha256']) {
     if (await fs.lstat(path.join(root, name)).then(() => true, error => { if (absent(error)) return false; throw error; }))
       throw Error('Unexpected operational metadata in local release: ' + name);
   }
-  return file;
+  return { file, treeSha256 };
 }
 
 /** Selection is stored by the caller. This only materializes verified immutable inputs;
@@ -138,7 +139,8 @@ export async function inspectLocalReleaseInstallation(release: LoadedRelease, st
         await fs.copyFile(artifact.path, copied, constants.COPYFILE_FICLONE);
         if ((await fs.stat(copied)).size !== artifact.bytes || await sha256File(copied) !== artifact.sha256) throw Error('Local release archive changed before installation');
         await extractFrozenArchive(copied, contents);
-        await verify(contents, launch, entry, runtime);
+        await verifyFrozenApplication(contents, launch, runtime, releaseOptionsForEnv(entry.env));
+        await assertNoReleaseMetadata(contents);
         try { await fs.rename(contents, root); }
         catch (race) { if (!['EEXIST','ENOTEMPTY'].includes((race as NodeJS.ErrnoException).code ?? '')) throw race; }
       } finally { await fs.rm(tmp, { recursive: true, force: true }); }
@@ -147,9 +149,9 @@ export async function inspectLocalReleaseInstallation(release: LoadedRelease, st
       if (absent(error)) return false; throw error;
     })) {
       try {
-        await verify(root, launch, entry, runtime);
+        const { treeSha256 } = await verify(root, launch, entry, runtime);
         const receipt = { version: 2 as const, root, origin, ownerPackage, target: runtime,
-          nodeOptions: releaseOptionsForEnv(entry.env), treeSha256: await releaseTreeDigest(root),
+          nodeOptions: releaseOptionsForEnv(entry.env), treeSha256,
           installedFrameworkCommit: origin.frameworkCommit, frameworkContentUnchanged: true, artifactPayloadUnchanged: true };
         try { await writeInstalledReleaseReceipt(root, receipt); }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
@@ -164,7 +166,7 @@ export async function inspectLocalReleaseInstallation(release: LoadedRelease, st
         await verify(root, launch, entry, runtime, { origin, ownerPackage });
       }
     }
-    const executable = await verify(root, launch, entry, runtime, { origin, ownerPackage });
+    const { file: executable } = await verify(root, launch, entry, runtime, { origin, ownerPackage });
     for (const relative of options.requiredFiles?.[entry.name] ?? []) {
       try { await member(root, relative); }
       catch { throw Error(`Requested release file is unavailable or is not a physical compiled member: ${entry.name}/${relative}`); }
@@ -206,7 +208,7 @@ export async function inspectLocalReleasePayloads(release: LoadedRelease, entrie
     const { origin } = source;
     const binding = createHash('sha256').update(JSON.stringify({ origin, use: 'artifact-volume' })).digest('hex');
     const root = await installationRoot(group, file.sha256, binding, origin);
-    const verifyPayload = () => verifyFrozenPayload(root, closureSha256, source.manifest.builtWith.target!);
+    const verifyPayload = () => verifyFrozenPayload(root, closureSha256, source.manifest.builtWith.target!, undefined, true);
     const exists = await fs.lstat(root).then(() => true, error => { if (absent(error)) return false; throw error; });
     if (!exists) {
       if (!prepare) throw new LocalReleaseNotPreparedError('Local payload has not been prepared: ' + source.app);
@@ -222,15 +224,16 @@ export async function inspectLocalReleasePayloads(release: LoadedRelease, entrie
       } finally { await fs.rm(tmp, { recursive: true, force: true }); }
     }
     if (prepare && !await fs.lstat(path.join(root, RELEASE_RECEIPT)).then(() => true, error => { if (absent(error)) return false; throw error; })) {
-      await verifyPayload();
-      const receipt = { version: 1 as const, root, origin, treeSha256: await releaseTreeDigest(root),
+      const treeSha256 = await verifyPayload();
+      if (!treeSha256) throw Error('Missing verified installation digest');
+      const receipt = { version: 1 as const, root, origin, treeSha256,
         installedFrameworkCommit: origin.frameworkCommit, frameworkContentUnchanged: true, artifactPayloadUnchanged: true };
       try { await writeInstalledReleaseReceipt(root, receipt); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
     }
-    await verifyPayload();
+    const installedTree = await verifyPayload();
     const receipt = await readInstalledReleaseReceipt(root);
-    if (receipt.version !== 1 || !isDeepStrictEqual(receipt.origin, origin) || receipt.treeSha256 !== await releaseTreeDigest(root) ||
+    if (receipt.version !== 1 || !isDeepStrictEqual(receipt.origin, origin) || !installedTree || receipt.treeSha256 !== installedTree ||
         receipt.installedFrameworkCommit !== origin.frameworkCommit || receipt.frameworkContentUnchanged !== true || receipt.artifactPayloadUnchanged !== true)
       throw Error('Local installed payload origin changed');
     if (await fs.lstat(path.join(root, '.artifact-sha256')).then(() => true, error => { if (absent(error)) return false; throw error; }))

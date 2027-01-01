@@ -15,7 +15,7 @@ import { readInstalledReleaseReceipt, type ReleaseArtifactOrigin } from './insta
 import { isReleaseId, loadRelease, releasesRoot } from './load.js';
 import type { ReleaseLaunch } from './manifest.js';
 import { releaseArtifactOrigins, requestOnlyArtifactOrigins } from './origin.js';
-import { RELEASE_RECEIPT, releaseTreeDigest } from './runtime-provenance.js';
+import { RELEASE_RECEIPT } from './runtime-provenance.js';
 import { readReleaseManifestRecord } from './store.js';
 import { assertReleaseTarget, releaseNodeOptions } from './target-runtime.js';
 
@@ -128,8 +128,8 @@ export async function verifyPublishedInstallations(payload: string) {
           receipt.installedFrameworkCommit !== origin.frameworkCommit || !receipt.artifactPayloadUnchanged ||
           !receipt.frameworkContentUnchanged || !isDeepStrictEqual(receipt.target, owner.target))
         throw Error('Published application binding changed');
-      await verifyFrozenApplication(root, launch, owner.target, nodeOptions);
-      const tree = await releaseTreeDigest(root);
+      let tree = '';
+      await verifyFrozenApplication(root, launch, owner.target, nodeOptions, value => { tree = value; });
       if (tree !== receipt.treeSha256)
         throw Error('Published application tree or receipt changed');
       return tree;

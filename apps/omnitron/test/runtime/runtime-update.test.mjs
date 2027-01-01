@@ -12,7 +12,7 @@ import { RedisHealthIndicator } from '@omnitron-dev/titan-health';
 import { register } from 'tsx/esm/api';
 const loader = register({ namespace: 'runtime-update-test' });
 const { runRuntimeUpdate, readRuntimeUpdateReceipt, readPreparedRuntimeUpdate, runtimeUpdateHealthRegression } = await loader.import('../../src/daemon/runtime-update.ts', import.meta.url);
-const { assertRetiringOwnerExited, assertLocalIdle, assertLocalReview, assertReviewedBoot, assertSameSavedSelection, registeredStackInventory, assertRegistryScope, assertRegistryInventory, assertRegistryServing, assertLocalServiceTargets, assertRetainedRuntimeInfrastructure, assertRollbackStackScope, withServingRollbackAdmission } = await loader.import('../../src/daemon/runtime-update-host.ts', import.meta.url);
+const { assertRetiringOwnerExited, assertLocalIdle, assertLocalReview, assertReviewedBoot, assertSameSavedSelection, registeredStackInventory, assertRegistryScope, assertRegistryInventory, assertRegistryServing, inspectRegistryGroup, assertLocalServiceTargets, assertRetainedRuntimeInfrastructure, assertRollbackStackScope, withServingRollbackAdmission } = await loader.import('../../src/daemon/runtime-update-host.ts', import.meta.url);
 const { readRetiringRuntimeProcesses } = await loader.import('../../src/daemon/runtime-update-processes.ts', import.meta.url);
 const { assertReviewableBackendActivity, retainReviewedBackups } = await loader.import('../../src/shared/backup-admission.ts', import.meta.url);
 const { RuntimeObservationPending, RuntimeObservationTimeout, RuntimeObservationUnconfirmed } = await loader.import('../../src/daemon/runtime-observation.ts', import.meta.url);
@@ -273,6 +273,133 @@ test('an in-flight operation must be clear before a review can stop the private 
   await assert.rejects(runRuntimeUpdate({ ...config, operation: 'apply', digest }), /omitted required activity counters: backupOperations$/);
   blockers.backupOperations = 0;
   assert.equal((await runRuntimeUpdate({ ...config, operation: 'prepare' })).digest, digest);
+});
+
+async function registryReaders(t) {
+  const directory = await fs.realpath(await privateInstance(t));
+  const owner = { instance: directory, ownerId: 'serving' };
+  const reads = [];
+  for (const project of ['site', 'site-api', 'jobs']) {
+    const registeredPath = path.join(directory, project), stop = project + '-stop';
+    await fs.mkdir(registeredPath);
+    const registrySdk = { root: registeredPath, registeredPath, stop, revision: source };
+    reads.push({ registeredPath, stop, stack: { project, stack: 'dev', registrySdk } });
+  }
+  return { directory, owner, reads };
+}
+
+test('registry SDK checks overlap two projects and keep plan order after reversed completion', async t => {
+  const { reads, owner } = await registryReaders(t);
+  const entered = [], completed = [], lines = [];
+  const release = Promise.withResolvers();
+  const proofs = await inspectRegistryGroup(reads, 'prepare', owner, async (root, stack, stop, signal, observed) => {
+    assert.equal(root, stack.registrySdk.root);
+    assert.equal(stop, stack.registrySdk.stop);
+    assert.equal(observed, owner);
+    entered.push(stack.project);
+    if (stack.project === 'site') await release.promise;
+    if (stack.project === 'site-api') release.resolve();
+    if (stack.project === 'jobs') assert.equal(completed.length, 2);
+    completed.push(stack.project);
+    return stack.project === 'site-api' ? undefined : stack.registrySdk;
+  }, line => lines.push(line));
+  assert.deepEqual(entered, ['site', 'site-api', 'jobs']);
+  assert.deepEqual(completed, ['site-api', 'site', 'jobs']);
+  assert.deepEqual(proofs, [reads[0].stack.registrySdk, undefined, reads[2].stack.registrySdk]);
+  assert.match(lines.at(-1), /^Registry SDK review \(prepare\) elapsedMs=\d+$/);
+});
+
+test('registry SDK checks serialize physical aliases, nested roots and stacks of one project', async t => {
+  const { reads, owner } = await registryReaders(t);
+  const [first, second] = reads;
+  const alias = path.join(owner.instance, 'alias'), nested = path.join(first.registeredPath, 'nested');
+  await fs.symlink(first.registeredPath, alias, 'dir');
+  await fs.mkdir(nested);
+  for (const pair of [[first, { ...second, registeredPath: alias }], [{ ...second, registeredPath: nested }, first],
+    [first, { ...second, stack: { ...second.stack, project: first.stack.project, stack: 'other' } }]]) {
+    let active = 0;
+    const proofs = await inspectRegistryGroup(pair, 'prepare', owner, async root => {
+      assert.equal(++active, 1);
+      const physical = await fs.realpath(root);
+      active--;
+      return { root: physical };
+    }, () => {});
+    assert.equal(proofs.length, 2);
+  }
+});
+
+test('registry SDK checks refuse a moved alias while the other project finishes', async t => {
+  const { reads, owner } = await registryReaders(t);
+  const alias = path.join(owner.instance, 'alias');
+  await fs.symlink(reads[0].registeredPath, alias, 'dir');
+  reads[0].registeredPath = alias;
+  reads[0].stack.registrySdk.registeredPath = alias;
+  await assert.rejects(inspectRegistryGroup(reads, 'start', owner, async (root, stack) => {
+    if (root !== alias) {
+      await fs.unlink(alias);
+      await fs.symlink(root, alias, 'dir');
+    }
+    return stack.registrySdk;
+  }, () => {}), /Registered project changed/);
+});
+
+test('registry SDK checks drain a slower peer on failure or cancellation and issue no further reads', async t => {
+  const { reads, owner } = await registryReaders(t);
+  for (const cancel of [false, true]) {
+    const controller = new AbortController(), failed = Error('SDK check failed');
+    const entered = [];
+    const release = Promise.withResolvers(), second = Promise.withResolvers();
+    let finished = false;
+    const check = () => inspectRegistryGroup(reads, 'accept', owner, async (_root, stack, _stop, signal) => {
+      assert.equal(signal, controller.signal);
+      entered.push(stack.project);
+      if (stack.project === 'site') {
+        await release.promise;
+        return stack.registrySdk;
+      }
+      second.resolve();
+      if (cancel) controller.abort(failed);
+      else throw failed;
+      return stack.registrySdk;
+    }, () => {}, controller.signal);
+    const result = assert.rejects(check().finally(() => { finished = true; }), error => error === failed);
+    try {
+      await Promise.race([second.promise, result]);
+      await delay(0);
+      assert.equal(finished, false);
+    } finally { release.resolve(); }
+    await result;
+    if (cancel) await assert.rejects(check(), error => error === failed);
+    assert.deepEqual(entered, ['site', 'site-api']);
+  }
+});
+
+test('registry SDK checks read both projects again after admission and refuse shutdown on drift', { skip: !native }, async t => {
+  const { directory, reads, owner } = await registryReaders(t);
+  const plan = planFor(directory, { pid: process.pid, generation: owner.ownerId });
+  const events = [];
+  const verify = phase => inspectRegistryGroup(reads.slice(0, 2), phase, owner, async (root, stack) => {
+    events.push(phase + ':' + stack.project);
+    const revision = await fs.readFile(path.join(root, 'revision'), 'utf8');
+    return { ...stack.registrySdk, revision };
+  }, () => {});
+  for (const { registeredPath, stack } of reads.slice(0, 2)) {
+    await fs.writeFile(path.join(registeredPath, 'revision'), source);
+    plan.stacks.push({ ...stack, apps: [{ handleKey: stack.project + '/dev/api', generation: 'one', status: 'online', health: 'healthy' }] });
+  }
+  const actions = {
+    async prepare() { return plan; },
+    async admit() {
+      await verify('admit');
+      await fs.writeFile(path.join(reads[1].registeredPath, 'revision'), 'changed');
+    },
+    async validateStop() { await verify('shutdown'); },
+    async releaseAdmission() { events.push('release'); },
+    async stop() { assert.fail('never stop a changed installation'); },
+  };
+  const { digest } = await runRuntimeUpdate({ actions, directory, operation: 'prepare' });
+  await assert.rejects(runRuntimeUpdate({ actions, directory, operation: 'apply', digest }), /Registry SDK evidence changed/);
+  assert.deepEqual(events, ['admit:site', 'admit:site-api', 'shutdown:site', 'shutdown:site-api', 'release']);
 });
 
 test('registry review reports the phase and exact drift without disclosing compared values', () => {

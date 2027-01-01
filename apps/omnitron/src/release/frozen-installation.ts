@@ -85,20 +85,26 @@ export async function assertFrozenDirectory(dir: string) {
 
 /** The packed application owns every dependency and its bootstrap adapter. The
  * execution owner supplies the exact Node image, lifecycle and authorization. */
-export async function verifyFrozenApplication(root: string, launch: ReleaseLaunch, runtime: TargetRuntime, nodeOptions: string): Promise<string> {
+export async function verifyFrozenApplication(root: string, launch: ReleaseLaunch, runtime: TargetRuntime, nodeOptions: string,
+  record?: (tree: string) => void): Promise<string> {
   assertFrozenLaunch(launch);
-  await verifyFrozenPayload(root, launch.closureSha256, runtime, nodeOptions);
+  const tree = await verifyFrozenPayload(root, launch.closureSha256, runtime, nodeOptions, !!record);
   const file = await frozenMember(root, launch.file);
   if (launch.mode === 'bootstrap') {
     const adapter = await fs.realpath(createRequire(file).resolve('@omnitron-dev/omnitron'));
     if (!inside(root, adapter) || !inside(root, await fs.realpath(await applicationBootstrapRuntime(file, adapter))))
       throw Error('Frozen release must supply its own aligned Omnitron adapter');
   }
+  if (record) {
+    if (!tree) throw Error('Missing verified installation digest');
+    record(tree);
+  }
   return file;
 }
 
 /** Immutable payload proof does not require or execute a JavaScript launch entry. */
-export async function verifyFrozenPayload(root: string, closureSha256: string, runtime: TargetRuntime, nodeOptions?: string): Promise<void> {
+export async function verifyFrozenPayload(root: string, closureSha256: string, runtime: TargetRuntime,
+  nodeOptions?: string, withTree = false): Promise<string | undefined> {
   if (!digest(closureSha256)) throw Error('Frozen payload requires a recorded closure digest');
   await assertFrozenDirectory(root);
   const handle = await fs.open(path.join(root, CLOSURE_FILE), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -114,7 +120,12 @@ export async function verifyFrozenPayload(root: string, closureSha256: string, r
     releaseNodeOptions(c.nodeOptions) !== c.nodeOptions || (nodeOptions !== undefined && c.nodeOptions !== nodeOptions))
     throw Error('Frozen release closure, execution target or Node options differ from the build');
   assertReleaseTarget(c.runtime, runtime);
-  if (await releaseTreeDigest(root, true, false, [CLOSURE_FILE]) !== c.payloadSha256) throw Error('Frozen release files differ from the admitted payload');
+  let tree: string | undefined;
+  const proof = withTree ? { closureSha256, record: (value: string) => { tree = value; } } : undefined;
+  if (await releaseTreeDigest(root, true, false, [CLOSURE_FILE], undefined, 'service', proof) !== c.payloadSha256)
+    throw Error('Frozen release files differ from the admitted payload');
+  if (withTree && !tree) throw Error('Missing verified installation digest');
+  return tree;
 }
 
 /** A receipt is operational evidence, never a trusted member of a build archive. */
@@ -159,8 +170,8 @@ await extractFrozenArchive(archive,root);
 const after=await fs.lstat(archive,{bigint:true});
 if(before.ino!==after.ino||before.dev!==after.dev||before.ctimeNs!==after.ctimeNs)throw Error('Delivered archive changed while extracting');
 await fs.unlink(archive);await assertNoReleaseMetadata(root);
-const target=await targetRuntime();await verifyFrozenApplication(root,${JSON.stringify(launch)},target,${JSON.stringify(nodeOptions)});
-const treeSha256=await releaseTreeDigest(root);
+const target=await targetRuntime();let treeSha256;
+await verifyFrozenApplication(root,${JSON.stringify(launch)},target,${JSON.stringify(nodeOptions)},value=>{treeSha256=value});
 await writeInstalledReleaseReceipt(root,{version:2,root,origin,ownerPackage:await fs.realpath(${JSON.stringify(owner.root)}),target,
 nodeOptions:${JSON.stringify(nodeOptions)},treeSha256,installedFrameworkCommit:origin.frameworkCommit,
 frameworkContentUnchanged:true,artifactPayloadUnchanged:true});

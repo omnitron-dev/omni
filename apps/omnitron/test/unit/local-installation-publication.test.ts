@@ -52,14 +52,15 @@ afterEach(async () => {
 });
 
 /** Publish after the real tree walk takes its initial directory metadata.
- * First two reads belong to payload verification; the third starts the seal.
+ * Payload and seal now share that initial read. Change the fixture before
+ * either encoding finishes, never after the final identity check.
  * No digest, filesystem result or verification failure is mocked. */
 function duringSeal(action: () => Promise<void>) {
   const original = fs.lstat.bind(fs);
   let reads = 0, invoked = false;
   vi.spyOn(fs, 'lstat').mockImplementation((async (...args: Parameters<typeof fs.lstat>) => {
     const value = await original(...args);
-    if (args[0] === root && args[1]?.bigint && ++reads === 3) {
+    if (args[0] === root && args[1]?.bigint && ++reads === 1) {
       invoked = true;
       await action();
     }

@@ -182,6 +182,8 @@ async function inputs(source, env, command, signal) {
 // A slot owns its read buffer until the descriptor has closed. Retire
 // outstanding reads before moving a failed workspace or starting an install.
 const readers = 16;
+// Bound retained stats separately from descriptors and read buffers.
+const readWindow = 16 * 1024;
 async function settle(batch, signal, fn, rows) {
   let next = 0;
   const results = await Promise.allSettled(Array.from({ length: Math.min(readers, batch.length) }, async (_, slot) => {
@@ -244,7 +246,7 @@ async function seal(source, roots, signal, executables, progress, requiredLinks)
   const pending = roots.map(dir => path.join(dir, 'node_modules'));
   const device = (await inspect(source)).dev;
   const buffers = [];
-  const visit = async (name, index) => {
+  const visit = async name => {
     const file = path.join(source, name), stat = await inspect(file);
     if (!stat || !privateOwner(stat) || stat.dev !== device) throw Error('Foreign dependency entry');
     const row = [name, Number(stat.mode)];
@@ -272,25 +274,36 @@ async function seal(source, roots, signal, executables, progress, requiredLinks)
         links.set(stat.ino, count);
         count.names.push(name);
       }
-      buffers[index] ??= Buffer.allocUnsafe(chunkSize + 1);
-      row.push(await bytes(file, stat, signal, { buffer: buffers[index] }));
-      files++;
-      totalBytes += stat.size;
+      return { row, file, stat };
     } else throw Error('Unsupported dependency entry');
     return { row };
   };
+  const read = async ({ row, file, stat }, slot) => {
+    buffers[slot] ??= Buffer.allocUnsafe(chunkSize + 1);
+    row.push(await bytes(file, stat, signal, { buffer: buffers[slot] }));
+    totalBytes += stat.size;
+    if (++files % 1024 === 0) scanned(false);
+  };
   for (let i = 0; i < pending.length;) {
-    signal.throwIfAborted();
-    // Bound queued results independently of I/O concurrency. Completion order
-    // cannot affect the breadth-first graph or the order of child paths.
-    const batch = pending.slice(i, i + 1024);
-    i += batch.length;
-    const rows = new Array(batch.length);
-    await settle(batch, signal, visit, rows);
-    for (const { row, children } of rows) {
-      graph.update(JSON.stringify(row)).update('\0');
-      if (children) for (const child of children) pending.push(child);
+    const rows = [], work = [];
+    while (i < pending.length && rows.length < readWindow) {
+      signal.throwIfAborted();
+      const batch = pending.slice(i, i + readWindow - rows.length);
+      i += batch.length;
+      const entries = new Array(batch.length);
+      await settle(batch, signal, visit, entries);
+      for (const entry of entries) {
+        rows.push(entry.row);
+        if (entry.stat) work.push(entry);
+        if (entry.children) for (const child of entry.children) pending.push(child);
+      }
     }
+    // Keep nearby allocations together on a cold volume. Inode order is
+    // only a scheduling hint: every name still gets its own checked open,
+    // full read and final metadata check. Hash the original v1 row order.
+    work.sort((a, b) => Number(a.stat.ino - b.stat.ino));
+    await settle(work, signal, read);
+    for (const row of rows) graph.update(JSON.stringify(row)).update('\0');
     if (i < pending.length) scanned(false);
   }
   const aliases = [...links.values()];

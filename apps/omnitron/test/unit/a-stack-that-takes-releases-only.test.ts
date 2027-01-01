@@ -108,6 +108,97 @@ function releaseOnDisk(id: string, contents: Record<string, string>): string {
 }
 
 describe('the files on this disk are the release that was built', () => {
+  it('opens at most four archives together and returns manifest order even when a large first archive finishes last', async () => {
+    const contents = { first: 'a'.repeat(1024 * 1024 + 17), second: 'b', third: 'c', fourth: 'd', fifth: 'e' };
+    const root = releaseOnDisk('windows', contents);
+    const original = fs.promises.open;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const closed: string[] = [];
+    let peak = 0, active = 0;
+    const opens = vi.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+      const app = path.basename(String(args[0])).split('-')[0]!;
+      peak = Math.max(peak, ++active);
+      if (app === 'first') await gate;
+      const handle = await original(...args);
+      const close = handle.close.bind(handle);
+      vi.spyOn(handle, 'close').mockImplementation(async () => {
+        await close();
+        active--;
+        closed.push(app);
+        if (closed.length === 3) release();
+      });
+      return handle;
+    });
+    try {
+      const pending = loadRelease('windows', root);
+      expect(opens).toHaveBeenCalledTimes(4);
+      const result = await pending;
+      expect(result.files.map(f => f.app)).toEqual(Object.keys(contents));
+      expect(closed.slice(3)).toEqual(['first', 'fifth']);
+      expect(peak).toBe(4);
+      expect(active).toBe(0);
+    } finally { release(); opens.mockRestore(); }
+  });
+
+  it('drains the entire failed window and reports the first bad archive before later I/O or metadata errors', async () => {
+    const root = releaseOnDisk('order', { first: 'a', second: 'b', third: 'c', fourth: 'd', fifth: 'e', sixth: 'f' });
+    const artifacts = path.join(root, 'order', 'artifacts');
+    fs.writeFileSync(path.join(artifacts, 'first-0.0.1.tar.gz'), 'x');
+    fs.unlinkSync(path.join(artifacts, 'sixth-0.0.1.tar.gz'));
+    const original = fs.promises.open;
+    let unblock!: () => void;
+    const pending = new Promise<void>(resolve => { unblock = resolve; });
+    const closed: string[] = [];
+    const opens = vi.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+      const app = path.basename(String(args[0])).split('-')[0]!;
+      if (app === 'second') throw Error('Later open failure');
+      if (app === 'third') await pending;
+      const handle = await original(...args);
+      const close = handle.close.bind(handle);
+      vi.spyOn(handle, 'close').mockImplementation(async () => {
+        await close();
+        closed.push(app);
+      });
+      return handle;
+    });
+    try {
+      let settled = false;
+      const failure = loadRelease('order', root).catch((error: Error) => { settled = true; return error; });
+      await new Promise(resolve => setImmediate(resolve));
+      expect(settled).toBe(false);
+      unblock();
+      expect(await failure).toMatchObject({ message: expect.stringContaining("first's tarball hashes to") });
+      expect(opens).toHaveBeenCalledTimes(4);
+      expect(closed.sort()).toEqual(['first', 'fourth', 'third']);
+    } finally { unblock(); opens.mockRestore(); }
+  });
+
+  it.each(['manifest', 'earlier', 'later', 'directory'])('rejects a %s path replacement even with identical bytes', async victim => {
+    const id = 'replace-' + victim;
+    const root = releaseOnDisk(id, { first: 'a', second: 'b', third: 'c', fourth: 'd', fifth: 'e' });
+    const dir = path.join(root, id), artifacts = path.join(dir, 'artifacts');
+    const original = fs.promises.open;
+    const opens = vi.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+      const app = path.basename(String(args[0])).split('-')[0]!;
+      if (app === (victim === 'later' ? 'first' : 'fifth')) {
+        if (victim === 'directory') {
+          fs.renameSync(artifacts, artifacts + '-moved');
+          fs.symlinkSync(artifacts + '-moved', artifacts, 'dir');
+        } else {
+          const file = victim === 'manifest' ? path.join(dir, 'manifest.json') :
+            path.join(artifacts, (victim === 'earlier' ? 'first' : 'fifth') + '-0.0.1.tar.gz');
+          fs.copyFileSync(file, file + '.copy');
+          fs.renameSync(file + '.copy', file);
+        }
+      }
+      return original(...args);
+    });
+    try {
+      await expect(loadRelease(id, root)).rejects.toThrow(/changed during verification/);
+    } finally { opens.mockRestore(); }
+  });
+
   it('loads a release whose artifacts match their manifest', async () => {
     const root = releaseOnDisk('r1', { main: 'main-bytes', geo: 'geo-bytes' });
     const file = path.join(root, 'r1', 'manifest.json');

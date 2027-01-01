@@ -161,17 +161,28 @@ test('bounded reads reproduce the v1 digest for empty files, chunk boundaries an
   assert.equal(f.installs, 2);
 });
 
-test('a slow dependency does not block free readers and each in-flight read owns a buffer', supported, async t => {
+test('a slow dependency does not fence later batches and ordered reads each own a buffer', supported, async t => {
   const f = await fixture(t);
-  f.payloads = Array.from({ length: 64 }, (_, i) => Buffer.alloc(32, i));
+  // Creation order differs from lexical breadth-first order (1, 10, 100, ...).
+  // More files than the old 1024-entry window expose the former drain barrier.
+  f.payloads = Array.from({ length: 1040 }, (_, i) => Buffer.alloc(32, i % 256));
   await f.prepare();
-  const open = fs.open;
+  const open = fs.open, lstat = fs.lstat;
+  const stats = new Map(), reads = [];
+  t.mock.method(fs, 'lstat', async (file, ...args) => {
+    const stat = await lstat(file, ...args);
+    if (path.basename(file).startsWith('payload-')) stats.set(file, stat.ino);
+    return stat;
+  });
   const busy = new Set();
   const gate = Promise.withResolvers();
-  const deadline = setTimeout(() => gate.resolve(false), 3000);
+  // Bound a deadlock from the first payload, excluding the separate tool
+  // identity and workspace checks. The assertion below tests order, not speed.
+  let deadline;
   t.after(() => clearTimeout(deadline));
   let started = 0, peak = 0, overlapping = false;
   t.mock.method(fs, 'open', async (file, ...args) => {
+    if (path.basename(file).startsWith('payload-')) reads.push(stats.get(file));
     const fd = await open(file, ...args);
     if (!path.basename(file).startsWith('payload-')) return fd;
     const read = fd.read.bind(fd);
@@ -180,9 +191,12 @@ test('a slow dependency does not block free readers and each in-flight read owns
       busy.add(buffer);
       peak = Math.max(peak, busy.size);
       const position = ++started;
-      if (position === 32) gate.resolve(true);
+      if (position === f.payloads.length) gate.resolve(true);
       try {
-        if (position === 1) await gate.promise;
+        if (position === 1) {
+          deadline = setTimeout(() => gate.resolve(false), 30_000);
+          await gate.promise;
+        }
         return await read(buffer, ...rest);
       } finally { busy.delete(buffer); }
     };
@@ -190,11 +204,32 @@ test('a slow dependency does not block free readers and each in-flight read owns
   });
   await f.prepare();
   assert.equal(await gate.promise, true);
-  assert.equal(started, 64);
+  assert.equal(started, f.payloads.length);
+  assert.equal(new Set(reads).size, f.payloads.length);
+  assert.deepEqual(reads, [...reads].sort((a, b) => Number(a - b)));
   assert.equal(overlapping, false);
   assert.ok(peak > 1 && peak <= 16);
   assert.equal(busy.size, 0);
   assert.equal(f.installs, 1);
+});
+
+test('replacing queued contents before open invalidates the slot even with the same bytes and mode', supported, async t => {
+  const f = await fixture(t);
+  f.payloads = ['unchanged'];
+  await f.prepare();
+  const open = fs.open;
+  let replaced = false;
+  t.mock.method(fs, 'open', async (file, ...args) => {
+    if (!replaced && file.endsWith('/node_modules/payload-0')) {
+      replaced = true;
+      await fs.writeFile(file + '.new', f.payloads[0]);
+      await fs.rename(file + '.new', file);
+    }
+    return open(file, ...args);
+  });
+  await f.prepare();
+  assert.equal(replaced, true);
+  assert.equal(f.installs, 2);
 });
 
 test('cancellation retires all admitted readers before returning the workspace', supported, async t => {

@@ -13,16 +13,31 @@ export const RELEASE_RECEIPT = '.omnitron-release.json';
 
 /** Self-contained so exactly this implementation also seals the remote candidate. */
 export async function releaseTreeDigest(directory: string, portable = false, skipDependencies = false, excludedRootEntries: readonly string[] = [],
-  inspectWorkspaceBinding?: (link: string, target: string) => Promise<boolean | undefined>, publisher: 'service' | 'administrator' = 'service'): Promise<string> {
+  inspectWorkspaceBinding?: (link: string, target: string) => Promise<boolean | undefined>, publisher: 'service' | 'administrator' = 'service',
+  installation?: { closureSha256: string; record: (tree: string) => void }): Promise<string> {
   const io = await import('node:fs/promises');
   const paths = await import('node:path');
   const { createHash } = await import('node:crypto');
   const digest = createHash('sha256'), seen = new Map<string, string>();
+  // A frozen installation needs two encodings of the same bytes. Only the
+  // installed receipt binds link text, physical paths and the closure.
+  const closure = '.omnitron-closure.json';
+  if (installation && (!portable || inspectWorkspaceBinding || skipDependencies || publisher !== 'service' ||
+      excludedRootEntries.length !== 1 || excludedRootEntries[0] !== closure))
+    throw Error('Expected a frozen application for paired verification');
+  const installed = installation ? createHash('sha256') : undefined;
+  const physical = new Map<string, string>();
+  let closureRead = false;
   const ownerUid = publisher === 'administrator' ? 0 : process.getuid?.();
   const owner = ownerUid === undefined ? undefined : BigInt(ownerUid);
   const chunkSize = 64 * 1024, windowSize = 12;
   type Stats = import('node:fs').BigIntStats;
   type Handle = import('node:fs/promises').FileHandle;
+  // Revalidate earlier paths after the last byte, including link identities.
+  const pins: [string, bigint, bigint, bigint][] = [];
+  const pin = (file: string, s: Stats) => {
+    if (installed) pins.push([file, s.dev, s.ino, s.ctimeNs]);
+  };
   const handles = new Set<Handle>();
   const close = async (handle: Handle) => { if (handles.delete(handle)) await handle.close(); };
   let root: string, entriesRead = 0, fileCount = 0, totalBytes = 0;
@@ -44,7 +59,7 @@ export async function releaseTreeDigest(directory: string, portable = false, ski
     if (!stat.isSymbolicLink() && (stat.mode & 0o022n) !== 0n) throw new Error('Release tree is writable by another user');
   };
   const changed = () => new Error('Release tree changed during verification');
-  const read = async (file: string, fd: Handle, before: Stats, stream: boolean) => {
+  const read = async (file: string, fd: Handle, before: Stats, emit?: (bytes: Buffer) => void) => {
     const size = Number(before.size), buffer = Buffer.allocUnsafe(Math.min(size, chunkSize));
     for (let offset = 0; offset < size;) {
       check();
@@ -56,7 +71,7 @@ export async function releaseTreeDigest(directory: string, portable = false, ski
         check(true);
         filled += bytesRead;
       }
-      if (stream) digest.update(buffer.subarray(0, length));
+      emit?.(buffer.subarray(0, length));
       offset += length;
     }
     // The descriptor still pins the inode. The final pathname stat verifies both
@@ -65,8 +80,10 @@ export async function releaseTreeDigest(directory: string, portable = false, ski
     check(true);
     return buffer;
   };
-  const regular = async (file: string, label: string, previous?: Promise<void>, expected?: Stats) => {
+  const regular = async (file: string, label: string, previous?: Promise<void>, expected?: Stats, local = label) => {
     check();
+    const isClosure = installed && file === paths.join(root, closure);
+    if (isClosure && (label !== './' + closure || closureRead)) throw Error('Invalid frozen closure alias');
     const reference = seen.get(file);
     if (reference !== undefined) {
       const current = expected ?? await io.lstat(file, { bigint: true });
@@ -75,6 +92,7 @@ export async function releaseTreeDigest(directory: string, portable = false, ski
       await previous;
       check(true);
       digest.update(`reference\0${label}\0${reference}\0`);
+      installed?.update(`reference\0${local}\0${physical.get(file)}\0`);
       return;
     }
     const fd = await io.open(file, io.constants.O_RDONLY | io.constants.O_NOFOLLOW | io.constants.O_NONBLOCK);
@@ -87,24 +105,40 @@ export async function releaseTreeDigest(directory: string, portable = false, ski
       checkOwner(before);
       if (++fileCount > 200_000 || (totalBytes += Number(before.size)) > 2_147_483_648 || before.size > 268_435_456n)
         throw new Error('Release tree exceeds verification capacity');
-      const contents = before.size <= BigInt(chunkSize) ? await read(file, fd, before, false) : undefined;
+      pin(file, before);
+      const contents = before.size <= BigInt(chunkSize) ? await read(file, fd, before) : undefined;
       if (contents) await close(fd);
       // Adjacent regular files can be read ahead, but only their predecessor can
       // release this position in the canonical byte stream.
       await previous;
       check();
       seen.set(file, label);
-      digest.update(`file\0${label}\0${portable ? (before.mode & 0o111n ? 0o111n : 0n) : before.mode & 0o111n}\0`);
-      if (contents) digest.update(contents);
-      else await read(file, fd, before, true);
-      digest.update('\0');
+      if (installed) {
+        physical.set(file, local);
+        installed.update(`file\0${local}\0${before.mode & 0o111n}\0`);
+      }
+      const closureDigest = isClosure ? createHash('sha256') : undefined;
+      if (!isClosure) digest.update(`file\0${label}\0${portable ? (before.mode & 0o111n ? 0o111n : 0n) : before.mode & 0o111n}\0`);
+      const emit = (bytes: Buffer) => {
+        (closureDigest ?? digest).update(bytes);
+        installed?.update(bytes);
+      };
+      if (contents) emit(contents);
+      else await read(file, fd, before, emit);
+      installed?.update('\0');
+      if (closureDigest) {
+        if (closureDigest.digest('hex') !== installation!.closureSha256) throw changed();
+        closureRead = true;
+      } else digest.update('\0');
     } finally { await close(fd); }
   };
-  const walk = async (absolute: string, label: string): Promise<void> => {
+  const walk = async (absolute: string, label: string, local = label): Promise<void> => {
     check();
     const before = await io.lstat(absolute, { bigint: true });
     check();
     checkOwner(before);
+    if (!before.isFile()) pin(absolute, before);
+    if (installed && absolute === paths.join(root, closure) && !before.isFile()) throw changed();
     if (before.isSymbolicLink()) {
       const target = await io.realpath(absolute);
       check();
@@ -120,7 +154,8 @@ export async function releaseTreeDigest(directory: string, portable = false, ski
         digest.update(`workspace-package\0${label}\0${await io.readlink(absolute)}\0${target}\0`);
       } else {
         if (!portable) digest.update(`link\0${label}\0${await io.readlink(absolute)}\0${target}\0`);
-        await walk(target, portable ? label : `resolved:${target}`);
+        installed?.update(`link\0${local}\0${await io.readlink(absolute)}\0${target}\0`);
+        await walk(target, portable ? label : `resolved:${target}`, `resolved:${target}`);
       }
       check();
       const after = await io.lstat(absolute, { bigint: true });
@@ -128,17 +163,22 @@ export async function releaseTreeDigest(directory: string, portable = false, ski
           binding && await io.realpath(absolute) !== target)
         throw new Error('Release dependency binding changed during verification');
     } else if (before.isFile()) {
-      await regular(absolute, label, undefined, before);
+      await regular(absolute, label, undefined, before, local);
     } else if (seen.has(absolute)) {
+      installed?.update(`reference\0${local}\0${physical.get(absolute)}\0`);
       digest.update(`reference\0${label}\0${seen.get(absolute)}\0`);
     } else if (before.isDirectory()) {
       seen.set(absolute, label);
+      if (installed) {
+        physical.set(absolute, local);
+        installed.update(`directory\0${local}\0`);
+      }
       digest.update(`directory\0${label}\0`);
       const entries: import('node:fs').Dirent[] = [];
       for await (const entry of await io.opendir(absolute, { bufferSize: 256 })) {
         check(true);
         if (++entriesRead > 400_000) throw new Error('Release tree exceeds verification capacity');
-        if (absolute === root && (skipDependencies && entry.name === 'node_modules' || excludedRootEntries.includes(entry.name) ||
+        if (absolute === root && (skipDependencies && entry.name === 'node_modules' || (!installed && excludedRootEntries.includes(entry.name)) ||
             entry.name === '.omnitron-release.json' || entry.name === '.artifact-sha256')) continue;
         entries.push(entry);
       }
@@ -149,14 +189,14 @@ export async function releaseTreeDigest(directory: string, portable = false, ski
           const file = paths.join(absolute, entry.name), child = label + '/' + entry.name;
           if (entry.isFile()) {
             if (pending.length === windowSize) await pending.shift();
-            const next = regular(file, child, pending.at(-1));
+            const next = regular(file, child, pending.at(-1), undefined, local + '/' + entry.name);
             // A later read can fail before its slot reaches the front.
             void next.catch(() => {});
             pending.push(next);
           } else {
             await Promise.all(pending);
             pending.length = 0;
-            await walk(file, child);
+            await walk(file, child, local + '/' + entry.name);
           }
         }
         await Promise.all(pending);
@@ -182,6 +222,19 @@ export async function releaseTreeDigest(directory: string, portable = false, ski
   const verify = async () => {
     root = await io.realpath(directory);
     await walk(root, '.');
+    if (installed) {
+      if (!closureRead) throw changed();
+      for (let i = 0; i < pins.length; i += windowSize) {
+        check();
+        const checked = await Promise.allSettled(pins.slice(i, i + windowSize).map(async ([file, dev, ino, ctime]) => {
+          const current = await io.lstat(file, { bigint: true });
+          if (current.dev !== dev || current.ino !== ino || current.ctimeNs !== ctime) throw changed();
+        }));
+        for (const result of checked) if (result.status === 'rejected') throw result.reason;
+        check(true);
+      }
+      installation!.record(installed.digest('hex'));
+    }
     return digest.digest('hex');
   };
   try { return await Promise.race([verify(), timeout]); }

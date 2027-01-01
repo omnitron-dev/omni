@@ -12,6 +12,56 @@ import { stackFixture, stackAppFixture } from '../helpers/stack-fixture.js';
 import { selectNodeApps } from '../../src/project/node-app-config.js';
 
 const directories: string[] = [];
+it('verifies both canonical encodings from one read per frozen payload file', async () => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'dual-tree-')));
+  directories.push(root);
+  const closure = '.omnitron-closure.json', data = Buffer.alloc(140_000, 17);
+  await fs.mkdir(path.join(root, 'pkg'));
+  const large = path.join(root, 'pkg', 'run.js');
+  await fs.writeFile(large, data);
+  await fs.chmod(large, 0o740);
+  await fs.symlink('pkg', path.join(root, 'alias-dir'));
+  await fs.symlink('pkg/run.js', path.join(root, 'alias-file'));
+  for (let i = 0; i < 25; ++i) await fs.writeFile(path.join(root, 'file-' + i), Buffer.alloc(i));
+  await fs.writeFile(path.join(root, closure), data);
+  await fs.writeFile(path.join(root, RELEASE_RECEIPT), 'ignored');
+  const payload = await releaseTreeDigest(root, true, false, [closure]);
+  const tree = await releaseTreeDigest(root);
+  const closureSha256 = createHash('sha256').update(data).digest('hex');
+  const record = vi.fn(), spy = vi.spyOn(fs, 'open');
+  syncBuiltinESMExports();
+  try {
+    expect(await releaseTreeDigest(root, true, false, [closure], undefined, 'service', { closureSha256, record })).toBe(payload);
+    expect(record).toHaveBeenCalledExactlyOnceWith(tree);
+    expect(spy.mock.calls.filter(([name]) => name === large)).toHaveLength(1);
+    expect(spy.mock.calls).toHaveLength(27);
+  } finally { spy.mockRestore(); syncBuiltinESMExports(); }
+});
+
+it('withholds the installed digest when an earlier path changes or the closure is replaced', async () => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'dual-change-')));
+  directories.push(root);
+  const closure = '.omnitron-closure.json', record = vi.fn();
+  const closureSha256 = createHash('sha256').update('original').digest('hex');
+  const paired = () => releaseTreeDigest(root, true, false, [closure], undefined, 'service', { closureSha256, record });
+  await fs.writeFile(path.join(root, closure), 'replaced');
+  await expect(paired()).rejects.toThrow('changed');
+  await fs.writeFile(path.join(root, closure), 'original');
+  const first = path.join(root, 'a'), last = path.join(root, 'z', 'late');
+  await fs.writeFile(first, 'first');
+  await fs.mkdir(path.dirname(last));
+  await fs.writeFile(last, 'last');
+  const open = fs.open.bind(fs);
+  const spy = vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+    if (args[0] === last) await fs.writeFile(first, 'changed in place');
+    return open(...args);
+  });
+  syncBuiltinESMExports();
+  try { await expect(paired()).rejects.toThrow('changed'); }
+  finally { spy.mockRestore(); syncBuiltinESMExports(); }
+  expect(record).not.toHaveBeenCalled();
+});
+
 it('refuses a working package file replaced after opening it', async () => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'migration-tree-change-')));
   directories.push(root);

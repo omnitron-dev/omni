@@ -17,7 +17,8 @@ import * as serviceRecords from '../../src/commands/service-record.js';
 import * as pairSessions from '../../src/commands/systemd-pair-session.js';
 import { parsePairPlan } from '../../src/commands/systemd-pair-plan.js';
 import { executePairTask, pairFrames, type PairTask, type NativeRequest } from '../../src/commands/systemd-pair-worker.js';
-import { pairFailureSite, systemTransitionCommand, workerProperties } from '../../src/commands/systemd-pair-transition.js';
+import { pairFailureSite } from '../../src/shared/system-pair-diagnostic.js';
+import { systemTransitionCommand, workerProperties } from '../../src/commands/systemd-pair-transition.js';
 import { renderSystemdUnit } from '../../src/commands/service-units.js';
 import { directPairFixture, systemPairHandoffFixture, systemPairPlanFixture, systemPairProjectFixture } from './systemd-pair-plan.fixture.js';
 

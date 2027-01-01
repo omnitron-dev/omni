@@ -587,8 +587,12 @@ async function directCase(losePreparation: boolean | 'external' = false) {
     containers: binding.resources.containers.length, phase: 'prepared' };
   const apply = { ...prepare, operation: 'apply', review: prepared.review } as const;
   const observe = { ...apply, operation: 'observe' } as const;
-  const host = { lost: true, phase: 'accepted', reply: {} as object, pending: false, busy: false };
+  const host = { lost: true, phase: 'accepted', reply: {} as object, pending: false, busy: false, diagnostic: undefined as string[] | undefined };
   const read: typeof channel.readFromNode = async (_, command) => {
+    if (host.diagnostic && command.startsWith("'/usr/bin/env' '-i' 'PATH=/usr/bin:/bin' 'LC_ALL=C'")) {
+      steps.push('diagnostic');
+      return { code: 0, stdout: host.diagnostic.shift()!, stderr: '' };
+    }
     const reply = (data: unknown, code = 0) => ({ code, stdout: JSON.stringify({ ok: true, data }), stderr: '' });
     const inspect = /service system-delivery ([-a-z]+)/.exec(command);
     if (inspect) {
@@ -602,6 +606,7 @@ async function directCase(losePreparation: boolean | 'external' = false) {
     if (op === 'prepare' && losePreparation) throw Error('SSH disconnected');
     if (op === 'prepare') return reply(prepared);
     if (op === 'observe-prepare') {
+      if (host.diagnostic) return { code: 1, stdout: '', stderr: 'private failure detail' };
       expect(command).not.toMatch(/--review|systemd-run/);
       return host.pending ? reply({ phase: 'pending' }) : reply({ ...prepared, ...host.reply });
     }
@@ -696,6 +701,27 @@ it('accepts no pending, foreign, refused or unaudited native result as an extern
   await expect(loadTransition({ ...request, manifest: mixed.request.manifest, inboxId: mixed.request.inboxId,
     recipientReview: mixed.request.review! }, mixed.home)).rejects.toThrow('direct plan');
 });
+
+it.each(['exact', 'unknown', 'extra', 'revision', 'duplicate', 'changed', 'wrong file', 'mode'])(
+  'projects only the matching preparation diagnostic without confirming or replaying (%s)', async kind => {
+    const { host, run, prepare, prepared, journal, steps } = await directCase(true);
+    const name = 'refusal-' + prepared.hostReview + '-' + randomUUID() + '.json';
+    const location = 'worker system-pair-update:360 [restart-snapshot]';
+    const raw = JSON.stringify({ operation: 'prepare', hostReview: prepared.hostReview,
+      revision: kind === 'revision' ? 7 : prepare.revision, location: kind === 'unknown' ? 'private' : location,
+      ...(kind === 'extra' && { data: 'private string' }) });
+    const stat = '0:600:regular file:1:' + Buffer.byteLength(raw) + ':1:2:2026-11-11';
+    host.diagnostic = ['/var/lib/omnitron-system-pair', '0:700:directory',
+      kind === 'wrong file' ? '../private' : kind === 'duplicate' ? name + '\n' + name : name,
+      kind === 'mode' ? stat.replace('600', '644') : stat, raw, kind === 'changed' ? stat + 'x' : stat, name];
+    const error = await run({ ...prepare, operation: 'observe-prepare' }).catch((e: Error) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe('The original direct prepare could not be confirmed by its independent operator' +
+      (kind === 'exact' ? '. Diagnostic for this host review and revision: ' + location : ''));
+    expect(steps.filter(step => step === 'prepare')).toHaveLength(1);
+    expect(steps).not.toContain('apply');
+    expect(await journal()).toMatchObject({ phase: 'unconfirmed', pending: 'prepare' });
+  });
 
 it('confirms a lost native preparation under a new lease without preparing twice or consuming the selection', async () => {
   const { host, run, prepare, prepared, apply, journal, steps, authority } = await directCase(true);

@@ -7,7 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { RuntimeApplicationChild, RuntimeUpdateIdentity, RuntimeUpdatePlan, RuntimeUpdateReceipt } from '../shared/dto/runtime-update.js';
 import { runtimeUpdatePlanDigest } from '../daemon/runtime-update.js';
-import { pairObservationStages } from '../shared/system-pair-observation.js';
+import { knownPairLocation, pairJournalRoot as root } from '../shared/system-pair-diagnostic.js';
 import { checkForwardReceipt, forwardHash, forwardPlan } from '../daemon/system-pair-forward.js';
 import { readOwnedServiceBytes } from './service-record.js';
 import { assertTargetGeneration, inspectTransition, nativePairDigest, pairDriver, type NativePairSite, type PairJournal } from './systemd-pair-driver.js';
@@ -16,7 +16,6 @@ import { readPairPreparation, readPairReceipt, systemPairHost } from './systemd-
 import type { ResidentPairReview } from './service-resident-pair.js';
 import type { IdleEvidence, NativeRequest, PairTask } from './systemd-pair-worker.js';
 
-const root = '/var/lib/omnitron-system-pair';
 const hash = (id: string) => typeof id === 'string' && /^[0-9a-f]{64}$/.test(id);
 
 interface RecordFile {
@@ -41,10 +40,7 @@ function requirePairDirectory(create = true) {
 /** A transport error can hide the worker's refusal. Store only an allowlisted
  * source location, outside the namespace of usable transition reviews. */
 export function recordPairRefusal(hostReview: string, revision: number, location: string) {
-  const diagnostic = /^worker system-pair-update:[1-9]\d{0,5} \[([a-z-]+)\]$/.exec(location);
-  if (!hash(hostReview) || !Number.isSafeInteger(revision) || revision < 1 ||
-      (!/^[a-zA-Z]{1,32}(?: [a-z-]{1,48}:[1-9]\d{0,5})?$/.test(location) &&
-        !pairObservationStages.some(stage => stage === diagnostic?.[1])))
+  if (!hash(hostReview) || !Number.isSafeInteger(revision) || revision < 1 || !knownPairLocation(location))
     throw Error('Invalid system pair diagnostic');
   requirePairDirectory();
   const file = path.join(root, 'refusal-' + hostReview + '-' + randomUUID() + '.json');

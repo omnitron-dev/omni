@@ -12,6 +12,7 @@ import { checkDeliveryReply, deliveryCommand, type DeliveryAuthority } from './f
 import { loadDelivery, recordDelivery, sha } from './fleet-delivery-inputs.js';
 import { deploymentExecuting } from './node-deploy-lease.js';
 import { supervisedApply, transitionArgv } from './fleet-transition-argv.js';
+import { readPrepareDiagnostic } from './fleet-prepare-diagnostic.js';
 import { stageFenceRecipient } from './legacy-stage-fence.js';
 import type { RemoteDeployer } from './remote-deployer.service.js';
 
@@ -234,6 +235,7 @@ export async function runFleetTransition(request: Request, authority: Authority,
   const confirmUnderLease = direct || (q.operation === 'prepare' && input.binding.ownerCommit === input.binding.backendCommit);
   let issued = false;
   let acquired = false;
+  let diagnostic: string | undefined;
   try {
     const result = await deployer.underLease(target, 'system transition ' + q.operation + ' ' + q.inboxId, async () => {
       acquired = true;
@@ -286,6 +288,13 @@ export async function runFleetTransition(request: Request, authority: Authority,
       const reply = await deployer.readFromNode(target, command(direct || verifyingExternal ? 'observe' : q.operation),
         direct || observing ? 30_000 : fleetTransitionTiming.operator);
       await confirm();
+      if (q.operation === 'observe-prepare' && reply.code !== 0) {
+        const location = await readPrepareDiagnostic(hostReview, q.revision, cmd => deployer.readFromNode(target, cmd, 10_000))
+          .catch(() => undefined);
+        await confirm();
+        if (location && isDeepStrictEqual(await loadTransition(q, home), input)) diagnostic = location;
+        throw Error('Preparation observation failed');
+      }
       if (Buffer.byteLength(reply.stdout) > 65536) throw Error('Unexpected transition reply');
       const body = JSON.parse(reply.stdout);
       if (body?.ok !== true) throw Error('No transition acknowledgement');
@@ -374,7 +383,8 @@ export async function runFleetTransition(request: Request, authority: Authority,
   } catch {
     await authority.audit(q, 'unconfirmed');
     if (verifyingExternal) throw Error('No independently verified external acceptance. No transition was dispatched.');
-    if (observing) throw Error('The original direct ' + originalOperation + ' could not be confirmed by its independent operator');
+    if (observing) throw Error('The original direct ' + originalOperation + ' could not be confirmed by its independent operator' +
+      (diagnostic ? '. Diagnostic for this host review and revision: ' + diagnostic : ''));
     throw Error(issued ? 'Transition unconfirmed. Inspect the original host and operator receipts. Do not repeat the request.'
       : 'System transition refused before dispatch. Verify the original delivery, registration and selection.');
   }

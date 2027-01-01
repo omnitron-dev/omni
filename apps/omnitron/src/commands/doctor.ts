@@ -44,6 +44,7 @@ import { readHostStorage } from '../monitoring/host-storage.js';
 import type { IDaemonConfig } from '../config/types.js';
 import type { VolumeGroup } from '../shared/dto/storage.js';
 import { compareVolumeReport } from './volume-changes.js';
+import { jobCoverage, readDoctorJob, type JobCoverage } from './doctor-storage-job.js';
 import { minioHeadroom, storageMargin } from '../shared/runtime-space.js';
 import { createVolumeObserver } from '../infrastructure/storage-observation.js';
 import { currentInstanceProbe, nativeProbeIssue } from '../shared/native-probe.js';
@@ -1822,9 +1823,36 @@ function render(findings: Findings): void {
 // Command
 // ---------------------------------------------------------------------------
 
-export async function doctorCommand(options: { volumesOnly?: boolean; compareVolumes?: string } = {}): Promise<void> {
+export async function doctorCommand(options: { volumesOnly?: boolean; compareVolumes?: string; storageJob?: string } = {}): Promise<void> {
+  if (options.storageJob !== undefined && options.compareVolumes !== undefined)
+    throw Error('Use --storage-job and --compare-volumes separately. Job coverage is not a volume baseline.');
+  const job = options.storageJob === undefined ? undefined : readDoctorJob(options.storageJob);
   const findings = new Findings();
   const client = createDaemonClient();
+
+  if (job) {
+    // Only the controller can associate the running owner's policy with the same volume observation.
+    let coverage: JobCoverage;
+    try {
+      const infra = await client.service<import('../shared/dto/services.js').IOmnitronInfraService>('OmnitronInfra');
+      coverage = jobCoverage(job, await infra.observeStorage());
+    } catch {
+      coverage = jobCoverage(job);
+    } finally { await client.disconnect().catch(() => undefined); }
+    if (coverage.reason && ['unavailable', 'incomplete', 'stale'].includes(coverage.reason))
+      findings.skip('infra.volume-capacity', 'Storage observation ' + coverage.reason);
+    if (!coverage.complete) {
+      findings.add({
+        id: 'infra.storage-job',
+        severity: 'error',
+        title: 'Storage job coverage incomplete',
+        evidence: coverage.reason ? [coverage.reason] : coverage.issues.map(i => 'Target ' + i.target + ' is ' + i.reason),
+        remedy: 'Check the current owner, approved destinations and mounts. Verify the job again before requesting space.',
+      });
+    }
+    printReport(findings, true, undefined, coverage);
+    return;
+  }
 
   if (options.volumesOnly || options.compareVolumes) {
     try { await checkInfrastructure(findings, client, true); }
@@ -1991,7 +2019,7 @@ export async function doctorCommand(options: { volumesOnly?: boolean; compareVol
   printReport(findings);
 }
 
-function printReport(findings: Findings, volumesOnly = false, baseline?: string): void {
+function printReport(findings: Findings, volumesOnly = false, baseline?: string, coverage?: JobCoverage): void {
   const changes = baseline === undefined ? undefined : compareVolumeReport(baseline, [...findings.volumes.values()]);
   const skipped = findings.skipped();
   const comparisonComplete = changes && changes.length > 0 && skipped.length === 0 && changes.every(c => c.comparable);
@@ -2010,7 +2038,7 @@ function printReport(findings: Findings, volumesOnly = false, baseline?: string)
   if (isJsonMode()) {
     emitJson({
       ok: items.length === 0 && (!volumesOnly || skipped.length === 0),
-      volumeCapacity: [...findings.volumes.values()],
+      ...(coverage ? { jobCoverage: coverage } : { volumeCapacity: [...findings.volumes.values()] }),
       ...(changes && { volumeChanges: changes, comparisonComplete }),
       ...(volumesOnly && { writeVerified: false }),
       // `ok` alone cannot carry this: a run where the database was unreachable
@@ -2024,6 +2052,8 @@ function printReport(findings: Findings, volumesOnly = false, baseline?: string)
     });
   } else {
     render(findings);
+    if (coverage)
+      log.info(`Matched ${coverage.matched} of ${coverage.expected} storage targets. No space reserved or write verified.`);
     if (changes) {
       log.info('Changes describe shared filesystems, not individual service usage. Do not add them.');
       for (const change of changes) {

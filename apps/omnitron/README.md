@@ -38,8 +38,11 @@ PostgreSQL filesystems on demand through Xec, without a test upload, SQL,
 log reads or changes to health checks and restart policy. For PostgreSQL
 17 Alpine and PostGIS 17-3.5 Alpine it checks the postmaster's working
 directory against the data mount and follows `pg_wal` to its filesystem.
-Unknown images, layouts, generations, remote endpoints and unavailable
-`stat` readings appear in `data.skipped` and set `data.complete` to false.
+For recognized storage services, unsupported images, layouts, generations,
+remote endpoints and unavailable `stat` readings appear in `data.skipped` and
+set `data.complete` to false. An application that embeds a database in its own
+image may have no built-in probe. Use [the job coverage check](docs/storage-jobs.md#checking-destination-coverage)
+to confirm that the observation includes the intended destinations.
 
 `data.volumeCapacity[]` groups observations by local socket fingerprint,
 device and filesystem ID. Each group reports the earliest `observedAt` and

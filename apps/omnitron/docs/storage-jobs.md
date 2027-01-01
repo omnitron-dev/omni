@@ -12,6 +12,25 @@ scheduler cancels an unsubmitted reservation missing the flag and stops. Never
 fall back to an unprotected write. Existing users of `runStorageBatch` can keep
 their current protocol.
 
+## Checking destination coverage
+
+Before requesting a reservation, the scheduler operator can run
+`omnitron --json doctor --storage-job "$POLICY"` with the reviewed
+`StorageJobPolicy` JSON. Use a local file owned by the operator, at most
+128 KiB, without links or group or world write access. The policy stays on
+the controller. The check requests a fresh observation, so run it outside an
+in-flight admission or settlement. It neither reserves space nor sends a write.
+
+Read `data.jobCoverage.complete`, `matched`, `expected` and `issues`.
+Issue numbers refer to the destinations in file order starting at one.
+A host scratch requirement counts as a separate target. A successful probe
+of one database does not cover a second service with its own data and WAL.
+When a destination is missing, ambiguous or changed, check the volume
+mapping and the current generation before reviewing the policy again.
+The general `data.complete` field describes the built-in checks only.
+Even a complete match leaves `writeVerified` false. The job still needs a
+fresh admission for its actual peak, including shared volume limits.
+
 ## Binding
 
 ```ts

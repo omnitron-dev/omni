@@ -4,6 +4,7 @@ import { METADATA_KEYS } from '@omnitron-dev/titan/decorators';
 import { afterEach, expect, it, vi } from 'vitest';
 import { fleetReceiver, importFleetReceiver, importFleetReceiverCatalog } from '../../src/commands/fleet-receiver.js';
 import { runWithAuth } from '../../src/services/auth-context.js';
+import { scrubDetails } from '../../src/services/audit.service.js';
 import type { deliverReceiver } from '../../src/services/fleet-receiver.js';
 import { NodeManagerRpcService } from '../../src/services/node-manager.rpc-service.js';
 import type { FleetReceiverRequest } from '../../src/shared/dto/nodes.js';
@@ -114,6 +115,29 @@ it.each([undefined, 0, -1, 1.25, 2 ** 31 + 1])('rejects unverified archive size 
   await fleetReceiver('install', inboxId, { manifest, review });
   expect(connect).not.toHaveBeenCalled();
   expect(process.exitCode).toBe(1);
+});
+
+it('retains the verified point-in-time vacancy in the failed inspection audit without accepting caller evidence', async () => {
+  const { invoke, record } = fixture();
+  const inspect = { ...install, operation: 'inspect' } as const;
+  const observation = {
+    schema: 1, kind: 'passive-receiver-vacancy', observedAt: new Date().toISOString(),
+    nodeId, endpointSha256: '1'.repeat(64), attemptSha256: '2'.repeat(64),
+    receiverArtifact: receipt.receiverArtifact, previousArtifact: '3'.repeat(64),
+    archiveSha256: '4'.repeat(64), sourceTreeSha256: '5'.repeat(64),
+    slot: 'vacant', installStaging: 'absent', selection: null, activation: null,
+    originalOutcome: 'unknown', replayAuthorized: false, activationAuthorized: false,
+  } as const;
+  await expect(invoke({ ...inspect, observation } as FleetReceiverRequest)).rejects.toThrow();
+  expect(record).not.toHaveBeenCalled();
+  receiver.deliverReceiver.mockImplementationOnce(async (q: FleetReceiverRequest, authority: Parameters<typeof deliverReceiver>[1]) => {
+    await authority.audit(q, 'unconfirmed', observation);
+    throw Error('Do not repeat install');
+  });
+  await expect(invoke(inspect)).rejects.toThrow('Do not repeat install');
+  expect(record).toHaveBeenCalledExactlyOnceWith({ action: 'node.system-receiver.inspect', resourceType: 'system-receiver',
+    resourceId: inboxId, outcome: 'failed', details: { manifest, review, phase: 'unconfirmed', observation } }, true);
+  expect(scrubDetails({ observation })).toEqual({ observation });
 });
 
 it.each(['review', 'inspect'])('keeps the ordinary timeout for receiver %s', async operation => {

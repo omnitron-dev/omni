@@ -58,7 +58,9 @@ function fixture(registrationId: string = randomUUID(), build = 'a') {
     switch (cmd) {
       case '/usr/bin/uname': return 'Linux x86_64\n';
       case '/usr/bin/realpath': return args.slice(args.indexOf('--') + 1).join('\n') + '\n';
-      case '/usr/bin/stat': return args.slice(args.indexOf('--') + 1).map(file =>
+      case '/usr/bin/stat': return args.slice(args.indexOf('--') + 1).map((file, index) =>
+        args.includes('%d:%i:%z') ? '44:' + (100 + index) + ':2026-01-01 12:34:56.123456789 +0000\n' :
+        args.includes('%u:%g:%a:%F:%s') && file.endsWith('.tgz') ? '0:0:600:regular file:' + entry.bytes + '\n' :
         args.includes('%d') ? '44\n' :
         args.includes('-f') ? '4096:520000000:4000000\n' :
         '0:0:' + (file.endsWith('.tgz') ? '600:regular file'
@@ -81,11 +83,15 @@ function fixture(registrationId: string = randomUUID(), build = 'a') {
   const alter = vi.fn((_command: string, stdout: string) => stdout);
   let revoke = false;
   let renew: (() => Promise<void>) | undefined;
+  let held = false;
+  const confirmLease = vi.fn(async () => { if (!held) throw Error('No active lease'); });
   const channel: Parameters<typeof deliverReceiver>[2] = {
+    confirmLease,
     admitMaintenanceRuntime: vi.fn(async () => {}),
     underLease: async (_target, _purpose, run, _kernel, authorizeRenewal) => {
       renew = authorizeRenewal;
-      return run();
+      held = true;
+      try { return await run(); } finally { held = false; }
     },
     readReceiverOutput: async (_, cmd) => {
       steps.push(cmd);
@@ -110,7 +116,7 @@ function fixture(registrationId: string = randomUUID(), build = 'a') {
   };
   const send = (operation: ReceiverRequest['operation'], review?: string) =>
     deliverReceiver({ ...q, operation, ...(review && { review }) }, authority, channel);
-  return { b, authority, steps, uploads, send, alter, input, dir, pin, install, revoke: () => { revoke = true; } };
+  return { b, authority, steps, uploads, send, alter, input, dir, pin, install, confirmLease, revoke: () => { revoke = true; } };
 }
 
 async function extension() {
@@ -461,6 +467,113 @@ it.each(['changed predecessor', 'source changed', 'late contender', 'truncated r
     });
     await expect(f.send('inspect', review)).rejects.toThrow('No verified passive receiver observation');
     expect(fs.existsSync(path.join(f.dir, 'verified.json'))).toBe(false);
+    expect(f.install).toHaveBeenCalledOnce();
+  });
+
+it('records only the observed state of an unresolved extension, preserving the original intent and unknown outcome', async () => {
+  const f = await extension();
+  const { review } = await f.send('review');
+  f.install.mockImplementation(() => { throw Error('lost reply'); });
+  await expect(f.send('install', review)).rejects.toThrow('Do not repeat');
+  const records = () => fs.readdirSync(f.dir).sort().map(name => [name, fs.readFileSync(path.join(f.dir, name), 'utf8')]);
+  const original = records();
+  f.steps.length = 0;
+  const { entry, tree } = f.input.descriptor;
+  for (let i = 0; i < 2; i++) {
+    await expect(f.send('inspect', review)).rejects.toThrow('Original installation outcome unknown');
+    expect(f.authority.audit).toHaveBeenLastCalledWith({ ...f.input.q, operation: 'inspect', review }, 'unconfirmed', {
+      schema: 1, kind: 'passive-receiver-vacancy', observedAt: expect.any(String),
+      nodeId: f.b.nodeId, endpointSha256: f.b.endpointSha256,
+      attemptSha256: sha(fs.readFileSync(path.join(f.dir, 'install-requested.json'))),
+      previousArtifact: f.pin.artifact, receiverArtifact: entry.artifact,
+      archiveSha256: entry.archive, sourceTreeSha256: tree.sha256,
+      slot: 'vacant', installStaging: 'absent', selection: null, activation: null,
+      originalOutcome: 'unknown', replayAuthorized: false, activationAuthorized: false,
+    });
+  }
+  expect(records()).toEqual(original);
+  expect(f.steps.filter(cmd => cmd.includes('/sha256sum') && cmd.includes('/runtime.tgz'))).toHaveLength(2);
+  expect(f.steps.filter(cmd => cmd.includes('.install-*') && cmd.endsWith("'-print' '-quit'"))).toHaveLength(4);
+  expect(f.confirmLease).toHaveBeenCalledTimes(2);
+  expect(f.steps.some(cmd => cmd.includes("'install'") || cmd.includes('/mkdir') || cmd.includes('/chmod') || cmd.includes('/source/node'))).toBe(false);
+  expect(f.uploads).toEqual(['binary', 'archive']);
+  expect(f.install).toHaveBeenCalledOnce();
+});
+
+it.each(['larger', 'shorter', 'truncated size', 'changed after hash'])(
+  'bounds the retained archive before reading and rejects a changed final size (%s)', async fault => {
+    const f = await extension();
+    const { review } = await f.send('review');
+    f.install.mockImplementation(() => { throw Error('lost reply'); });
+    await expect(f.send('install', review)).rejects.toThrow();
+    f.steps.length = 0;
+    let checks = 0;
+    const late = fault === 'changed after hash';
+    f.alter.mockImplementation((cmd, out) => {
+      if (!cmd.includes('%u:%g:%a:%F:%s') || !cmd.includes('/runtime.tgz')) return out;
+      checks++;
+      if (late && checks === 1) return out;
+      if (fault === 'truncated size') return out.trimEnd();
+      return '0:0:600:regular file:' + (f.input.descriptor.entry.bytes + (fault === 'shorter' ? -1 : 1)) + '\n';
+    });
+    await expect(f.send('inspect', review)).rejects.toThrow('No verified passive receiver observation');
+    expect(checks).toBe(late ? 2 : 1);
+    expect(f.steps.filter(cmd => cmd.includes('/sha256sum') && cmd.includes('/runtime.tgz'))).toHaveLength(late ? 1 : 0);
+    expect(f.authority.audit).toHaveBeenLastCalledWith(expect.objectContaining({ operation: 'inspect' }), 'unconfirmed');
+    expect(f.install).toHaveBeenCalledOnce();
+  });
+
+it('discards the observation if the lease is lost while reloading the original inputs', async () => {
+  const f = await extension();
+  const { review } = await f.send('review');
+  f.install.mockImplementation(() => { throw Error('lost reply'); });
+  await expect(f.send('install', review)).rejects.toThrow();
+  const reload = vi.mocked(loadReceiver);
+  reload.mockClear();
+  reload.mockImplementationOnce(async q => ({ ...f.input, q })).mockImplementationOnce(async q => {
+    f.confirmLease.mockRejectedValueOnce(Error('lease revoked during verification'));
+    return { ...f.input, q };
+  });
+  await expect(f.send('inspect', review)).rejects.toThrow('Failed at final confirmation');
+  expect(reload).toHaveBeenCalledTimes(2);
+  expect(f.confirmLease).toHaveBeenCalledOnce();
+  expect(f.authority.audit).toHaveBeenLastCalledWith(expect.objectContaining({ operation: 'inspect' }), 'unconfirmed');
+  expect(f.install).toHaveBeenCalledOnce();
+  expect(f.uploads).toEqual(['binary', 'archive']);
+  for (const file of ['verified.json', 'copy-refused.json']) expect(fs.existsSync(path.join(f.dir, file))).toBe(false);
+});
+
+it.each(['residual', 'late residual', 'archive', 'source', 'registration', 'input', 'receipt', 'truncated', 'mount', 'identity',
+  'same-size rewrite', 'staging after scan'])(
+  'never attests a vacant release after a partial or conflicting inspection (%s)', async fault => {
+    const f = await extension();
+    const { review } = await f.send('review');
+    f.install.mockImplementation(() => { throw Error('lost reply'); });
+    await expect(f.send('install', review)).rejects.toThrow();
+    let checks = 0;
+    f.alter.mockImplementation((cmd, out) => {
+      if (fault === 'archive' && cmd.includes('/sha256sum') && cmd.includes('/runtime.tgz')) return 'changed';
+      if (fault === 'source' && cmd.includes('/source/RUNTIME.json')) return 'changed';
+      if (fault === 'identity' && cmd.includes('%d:%i')) return out.trimEnd();
+      if (fault === 'mount' && cmd.includes('%d:%i') && checks === 2) return out.replace('44:104', '46:104');
+      if (cmd.includes('%d:%i:%z') && checks === 2 && (fault === 'same-size rewrite' || fault === 'staging after scan')) {
+        const file = fault === 'same-size rewrite' ? 103 : 104;
+        return out.replace('44:' + file + ':2026-', '44:' + file + ':2027-');
+      }
+      if (!cmd.includes('.install-*')) return out;
+      checks++;
+      if (fault === 'residual' || (checks === 2 && fault === 'late residual')) return out.trimEnd() + '/.install-partial\n' + out;
+      if (checks === 2) {
+        if (fault === 'truncated') return '';
+        if (fault === 'registration') f.authority.confirm.mockResolvedValueOnce({ ...f.b, nodeId: randomUUID() });
+        if (fault === 'input') vi.mocked(loadReceiver).mockResolvedValueOnce({ ...f.input, dir: 'changed' });
+        if (fault === 'receipt') fs.writeFileSync(path.join(f.dir, 'install-requested.json'), '{}');
+      }
+      return out;
+    });
+    await expect(f.send('inspect', review)).rejects.toThrow('No verified passive receiver observation');
+    expect(f.authority.audit).toHaveBeenLastCalledWith(expect.objectContaining({ operation: 'inspect' }), 'unconfirmed');
+    for (const file of ['copy-refused.json', 'verified.json']) expect(fs.existsSync(path.join(f.dir, file))).toBe(false);
     expect(f.install).toHaveBeenCalledOnce();
   });
 

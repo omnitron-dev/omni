@@ -12,11 +12,11 @@ import { bootstrapReceiver, VacantReceiverSlot, type ReceiverStep } from './rece
 import type { DeployTarget, RemoteDeployer } from './remote-deployer.service.js';
 
 type Input = Awaited<ReturnType<typeof loadReceiver>>;
-type Channel = Pick<RemoteDeployer, 'admitMaintenanceRuntime' | 'underLease' | 'readReceiverOutput' | 'uploadToNode'>;
+type Channel = Pick<RemoteDeployer, 'admitMaintenanceRuntime' | 'underLease' | 'confirmLease' | 'readReceiverOutput' | 'uploadToNode'>;
 interface Authority {
   confirm(id: string): Promise<StageFenceRecipient>;
   resolve(id: string): Promise<DeployTarget>;
-  audit(request: ReceiverRequest, phase: string): Promise<void>;
+  audit(request: ReceiverRequest, phase: string, observation?: ReceiverVacancyObservation): Promise<void>;
 }
 const bytes = (data: unknown) => Buffer.from(JSON.stringify(data));
 
@@ -40,6 +40,21 @@ function checkAttempt(dir: string, request: ReceiverRequest, extension = false) 
 
 const refusal = 'copy-refused.json';
 const present = (dir: string, name: string) => !!fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false });
+
+// A controller observation is not an installation receipt. It describes
+// only a completed, leased inspection, never the old process's exit status.
+function vacancyObservation({ b, descriptor }: Input, install: ReceiverRequest, observedAt: string) {
+  if (!b.previous) throw Error('Expected an issued receiver extension');
+  return {
+    schema: 1, kind: 'passive-receiver-vacancy', observedAt,
+    nodeId: b.nodeId, endpointSha256: b.endpointSha256, attemptSha256: sha(bytes(install)),
+    receiverArtifact: descriptor.entry.artifact, previousArtifact: b.previous.artifact,
+    archiveSha256: descriptor.entry.archive, sourceTreeSha256: descriptor.tree.sha256,
+    slot: 'vacant', installStaging: 'absent', selection: null, activation: null,
+    originalOutcome: 'unknown', replayAuthorized: false, activationAuthorized: false,
+  } as const;
+}
+export type ReceiverVacancyObservation = ReturnType<typeof vacancyObservation>;
 
 // A missing install reply can be reconciled only by a positive inspection of
 // both runtime trees under the same lease. Never replace an existing receipt.
@@ -89,7 +104,7 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
     if (!isDeepStrictEqual(await authority.confirm(b.nodeId), expected)) throw Error('Receiver registration changed');
   };
   await confirm();
-  const target = await authority.resolve(b.nodeId);
+  const target = Object.freeze({ ...await authority.resolve(b.nodeId) });
   if (target.username !== 'root' || !isDeepStrictEqual(stageFenceRecipient(target), expected))
     throw Error('Unconfirmed receiver endpoint');
   await deployer.admitMaintenanceRuntime(target, descriptor.entry.artifact);
@@ -97,6 +112,7 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
   await confirm();
   await authority.audit(q, 'requested');
   let outcome: 'refused' | 'vacant' | undefined;
+  let observation: ReceiverVacancyObservation | undefined;
   let step: ReceiverStep | 'installation record' | 'node lease' | 'final confirmation' = 'installation record';
   try {
     const install = { ...q, operation: 'install' as const };
@@ -105,7 +121,10 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
     step = 'node lease';
     await confirm();
     const inspected = await deployer.underLease(target, 'passive receiver ' + b.inboxId, async () => {
+      const observeVacancy = q.operation === 'inspect' && !!input.previous &&
+        !present(dir, refusal) && !present(dir, 'verified.json');
       const vacant = await bootstrapReceiver(q.operation, b.inboxId, descriptor, {
+        observeVacancy,
         step: name => { step = name; },
         run: async args => {
           await confirm();
@@ -136,13 +155,23 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
           await confirm();
         },
       }, input.previous).catch(error => {
-        if (error instanceof VacantReceiverSlot) return true;
+        if (error instanceof VacantReceiverSlot) return error;
         throw error;
       });
       step = 'final confirmation';
       await confirm();
       verifyPrevious(input);
       if (vacant) {
+        if (observeVacancy) {
+          if (!vacant.observedAt) throw Error('Incomplete receiver inspection');
+          const fresh = await loadReceiver(q, home);
+          await deployer.confirmLease(target, 'confirm the passive receiver vacancy observation');
+          await confirm();
+          if (!isDeepStrictEqual(fresh, input) || present(dir, refusal))
+            throw Error('Receiver inputs changed during observation');
+          verifyPrevious(fresh);
+          observation = vacancyObservation(input, install, vacant.observedAt);
+        }
         if (q.operation !== 'inspect' || !input.previous || present(dir, 'verified.json'))
           throw Error('Inconsistent receiver observation');
         checkAttempt(dir, install, true);
@@ -162,7 +191,8 @@ export async function deliverReceiver(request: ReceiverRequest, authority: Autho
     await authority.audit(q, result.phase);
     return result;
   } catch {
-    await authority.audit(q, outcome === 'refused' ? 'refused-before-copy' : 'unconfirmed');
+    if (outcome === 'vacant' && observation) await authority.audit(q, 'unconfirmed', observation);
+    else await authority.audit(q, outcome === 'refused' ? 'refused-before-copy' : 'unconfirmed');
     if (outcome === 'refused')
       throw Error('Runtime reserve refusal confirmed before copy. Release slot vacant. Do not repeat install.');
     if (outcome === 'vacant')

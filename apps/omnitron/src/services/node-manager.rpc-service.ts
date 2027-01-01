@@ -589,7 +589,8 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
         | import('../shared/dto/user-enrollment.js').UserEnrollmentRequest
         | import('../shared/dto/nodes.js').FleetUserOperatorRequest
         | import('../shared/dto/nodes.js').FleetUserPairPreparation
-        | import('../shared/dto/nodes.js').FleetUserPairRequest | import('../shared/dto/nodes.js').FleetUserPairImport, phase: string) => {
+        | import('../shared/dto/nodes.js').FleetUserPairRequest | import('../shared/dto/nodes.js').FleetUserPairImport,
+        phase: string, observation?: import('./fleet-receiver.js').ReceiverVacancyObservation) => {
         if ('observerArtifact' in q) {
           return audit.record({
             action: 'node.' + resourceType + '.enrollment', resourceType, resourceId: q.recipient.nodeId,
@@ -603,6 +604,7 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
           action: 'node.' + resourceType + '.' + q.operation, resourceType, resourceId: 'commandId' in q ? q.commandId : q.inboxId,
           outcome: failed ? 'failed' : 'ok',
           details: 'commandId' in q ? { phase, ...('review' in q && { review: q.review }) } : { manifest: q.manifest, review: q.review, phase,
+            ...(resourceType === 'system-receiver' && q.operation === 'inspect' && phase === 'unconfirmed' && observation && { observation }),
             ...('recipientReview' in q && { recipientReview: q.recipientReview, revision: q.revision }) },
         }, true);
       },

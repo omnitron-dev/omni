@@ -7,10 +7,12 @@ type Operation = 'review' | 'install' | 'inspect';
 // Fixed labels only. Never forward command output, paths or exception text to Fleet.
 export type ReceiverStep = 'host platform' | 'administrator directory' | 'previous directories'
   | 'previous release' | 'maintenance directory or staging slot' | 'release slot' | 'available space'
-  | 'staging' | 'verifier transfer' | 'archive transfer' | 'archive extraction' | 'source tree'
+  | 'staging' | 'verifier transfer' | 'archive transfer' | 'retained archive' | 'archive extraction' | 'source tree'
   | 'source runtime' | 'installation space' | 'passive install' | 'installed directories' | 'installed path'
   | 'installed verifier' | 'installed tree' | 'installed manifest' | 'installed runtime';
 interface IO {
+  /** Collect extra evidence for an unresolved extension, never for admission. */
+  observeVacancy?: boolean;
   step?(name: ReceiverStep): void;
   run(args: string[]): Promise<{ stdout: string; stderr: string; code: number }>;
   begin(): void;
@@ -24,7 +26,13 @@ const hash = /^[a-f0-9]{64}$/;
 const inbox = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
 interface PreviousReceiver { inboxId: string; descriptor: Inventory }
-export class VacantReceiverSlot extends Error {}
+export class VacantReceiverSlot extends Error {
+  readonly observedAt: string | undefined;
+  constructor(observedAt?: string) {
+    super('The reviewed receiver slot is currently empty');
+    this.observedAt = observedAt;
+  }
+}
 
 function checkInventory(id: string, d: Inventory) {
   if (!inbox.test(id) || ![d.entry.artifact, d.entry.archive, d.manifestSha256, d.verifier.sha256, d.tree.sha256]
@@ -116,12 +124,13 @@ export async function bootstrapReceiver(operation: Operation, id: string, d: Inv
     await protocol(prior, previous.descriptor.entry);
     await passive(prior);
   };
-  const slot = async () => {
+  const slot = async (includeStaging = false) => {
     io.step?.('release slot');
     // Depth-first traversal emits the parent last. Missing or truncated
     // stdout must never be mistaken for an observation of an empty slot.
     const found = await run('/usr/bin/find', releases, '-maxdepth', '1', '-depth',
-      '(', '-name', entry.artifact, '-o', '-path', releases, ')', '-print');
+      '(', '-name', entry.artifact, ...(includeStaging ? ['-o', '-name', '.install-*'] : []),
+      '-o', '-path', releases, ')', '-print', ...(includeStaging ? ['-quit'] : []));
     const end = releases + '\n';
     if (!found.endsWith(end)) throw Error('Incomplete release slot observation');
     return found.slice(0, -end.length);
@@ -217,11 +226,36 @@ export async function bootstrapReceiver(operation: Operation, id: string, d: Inv
     if (found === '') {
       // Absence today says nothing about the original command's result.
       // Revalidate the retained source and predecessor without installing.
+      const identity = async () => {
+        // Bind both scans to the same source and release directories. Do
+        // not expose OS identifiers or accept them in place of byte checks.
+        const paths = [stage, source, helper, archive, releases];
+        const value = await run('/usr/bin/stat', '-c', '%d:%i:%z', '--', ...paths);
+        const rows = value.split('\n');
+        if (rows.pop() !== '' || rows.length !== paths.length ||
+            rows.some(row => !/^\d+:[1-9]\d*:\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{9} [+-]\d{4}$/.test(row)) ||
+            new Set(rows.map(row => row.split(':', 2).join(':'))).size !== paths.length)
+          throw Error('Incomplete receiver identity');
+        return value;
+      };
+      const checkArchive = () => expect('0:0:600:regular file:' + entry.bytes + '\n',
+        '/usr/bin/stat', '-c', '%u:%g:%a:%F:%s', '--', archive);
+      const before = io.observeVacancy ? await identity() : undefined;
+      if (before) {
+        if (await slot(true) !== '') throw Error('Unresolved receiver staging');
+        io.step?.('retained archive');
+        await checkArchive();
+        await digest(archive, entry.archive);
+      }
       io.step?.('source tree');
       await verify(source);
       await checkPrevious();
-      await vacant();
-      throw new VacantReceiverSlot('The reviewed receiver slot is currently empty');
+      if (await slot(io.observeVacancy) !== '') throw Error('Receiver slot not empty');
+      if (before) {
+        await checkArchive();
+        if (await identity() !== before) throw Error('Receiver inspection changed');
+      }
+      throw new VacantReceiverSlot(before ? new Date().toISOString() : undefined);
     }
     if (found !== installed + '\n') throw Error('Unexpected receiver slot');
   }

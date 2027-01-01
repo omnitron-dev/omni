@@ -514,6 +514,20 @@ Fleet records the intent before creating the private staging directory.
 After a missing reply use only `inspect` with the same ID and digests.
 Inspection can confirm a lost installation response after checking both
 trees and the recorded request. It never installs or selects another build.
+If an extension has no conclusive receipt and its slot is empty, inspection
+still fails. Look up the observation with
+`omnitron --json audit --action node.system-receiver.inspect`. Match the
+inbox ID, manifest, review and time of this inspection. A failed entry with
+`details.observation.kind` equal to `passive-receiver-vacancy` records that
+Fleet rechecked the original recipient and intent, passive predecessor,
+retained archive and source tree, and observed an empty slot and no
+`.install-*` staging entry under the deployment lease. The passive runtime
+reads selection and activation separately. Neither these reads nor the
+empty slot establish that an installer exited or relinquished its own
+runtime lease. Missing evidence
+or an older row cannot establish current state. The original outcome stays
+unknown even after space is freed. This observation cannot authorize an
+installation, selection or retry.
 Incomplete staging requires reconciliation. Do not allocate a replacement
 ID to get around an uncertain result. The independently pinned Xec helper
 stays outside the candidate. Fleet checks its hash before execution,

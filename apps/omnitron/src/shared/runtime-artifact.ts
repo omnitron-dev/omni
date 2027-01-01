@@ -44,7 +44,8 @@ export function runtimeDigestRecord(relative: string, entry: { mode: number } | 
 }
 
 /** The same walk owns byte admission and subsequent metadata freshness checks. */
-async function inspectTree(root: string, unchangedSince?: number, expected?: RuntimeSnapshot): Promise<{ sha256: string; entries: RuntimeSnapshot }> {
+async function inspectTree(root: string, unchangedSince?: number, check?: RuntimeSnapshot | 'before-final-snapshot'): Promise<{ sha256: string; entries: RuntimeSnapshot }> {
+  const expected = check instanceof Map ? check : undefined;
   const digest = createHash('sha256'), entries: RuntimeSnapshot = new Map();
   const deadline = unchangedSince === undefined ? undefined : BigInt(Math.trunc(unchangedSince * 1_000_000));
   const inventory = new Map<string, RuntimeEntry>(), pending = [''];
@@ -77,7 +78,10 @@ async function inspectTree(root: string, unchangedSince?: number, expected?: Run
     offset += next.length;
     const batch = await settle(next.map(inspect));
     for (const entry of batch) {
-      inventory.set(entry.relative, entry); entries.set(entry.relative, entry.before);
+      // A freshness walk needs the full set of names and identities, but
+      // only directories and links need another structural check at the end.
+      if (!expected || !entry.stat.isFile()) inventory.set(entry.relative, entry);
+      entries.set(entry.relative, entry.before);
       for (const child of entry.children ?? []) pending.push(child);
     }
   }
@@ -139,7 +143,10 @@ async function inspectTree(root: string, unchangedSince?: number, expected?: Run
           digest.update('\0');
         }
       }
-      await settle(batch.map(recheck));
+      // The sealed reader checks all names after the last byte, including
+      // early files modified while later batches were being read. Standalone
+      // digests and producers still check each batch before returning/writing.
+      if (check !== 'before-final-snapshot') await settle(batch.map(recheck));
     }
   }
   // Metadata-only files finish at lstat; links and directories must remain stable through the whole walk.
@@ -213,7 +220,7 @@ export async function inspectRuntimeArtifact(root: string, expectedHash?: string
   const manifest = await readRuntimeManifest(root);
   if (manifest.platform !== process.platform || manifest.arch !== process.arch ||
       (expectedHash && expectedHash !== manifest.sha256)) throw new Error('Runtime manifest does not match this release or host');
-  const inspected = await inspectTree(root, unchangedSince);
+  const inspected = await inspectTree(root, unchangedSince, 'before-final-snapshot');
   const manifestAfter = inspected.entries.get('RUNTIME.json');
   if (!manifestAfter || !same(manifestBefore, manifestAfter)) throw new Error('Runtime manifest changed during verification');
   if (inspected.sha256 !== manifest.sha256) throw new Error('Runtime files or dependencies changed after sealing; activation is refused');

@@ -66,6 +66,39 @@ it('preserves protocol 1 bytes and reuses a proof without reading file contents 
   expect(open).not.toHaveBeenCalled(); expect(read).not.toHaveBeenCalled();
 });
 
+it('checks each payload name once before opening and once after the full digest on admission', async () => {
+  const { root, sha256, entry } = await sealed();
+  const stat = vi.spyOn(fs, 'lstat'), open = vi.spyOn(fs, 'open');
+  const proof = await inspectRuntimeArtifact(root, sha256);
+  expect(stat.mock.calls.filter(([name]) => name === entry)).toHaveLength(2);
+  expect(open.mock.calls.filter(([name]) => name === entry)).toHaveLength(1);
+  await proof.assertUnchanged();
+  expect(stat.mock.calls.filter(([name]) => name === entry)).toHaveLength(3);
+  expect(open.mock.calls.filter(([name]) => name === entry)).toHaveLength(1);
+});
+
+it('rejects a same-size rewrite of the first batch after the final batch opens', async () => {
+  const { root, entry } = await sealed();
+  await fs.unlink(path.join(root, 'RUNTIME.json'));
+  for (let i = 0; i < 20; i++) await fs.writeFile(path.join(root, 'files', 'z' + String(i).padStart(2, '0')), 'tail');
+  const fixed = new Date('2020-01-01T00:00:00Z');
+  await fs.utimes(entry, fixed, fixed);
+  const manifest = await sealRuntimeArtifact(root, 1);
+  const open = fs.open.bind(fs);
+  let changed = false;
+  vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+    const handle = await open(...args);
+    if (args[0] === path.join(root, 'files/z19')) {
+      await fs.writeFile(entry, 'wrong');
+      await fs.utimes(entry, fixed, fixed);
+      changed = true;
+    }
+    return handle;
+  });
+  await expect(inspectRuntimeArtifact(root, manifest.sha256)).rejects.toThrow('changed after verification: files/a');
+  expect(changed).toBe(true);
+});
+
 it('estimates full allocation on a different volume without another directory or byte walk', async () => {
   const { root, entry } = await sealed();
   await fs.unlink(path.join(root, 'RUNTIME.json'));

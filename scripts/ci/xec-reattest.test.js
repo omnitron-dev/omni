@@ -140,7 +140,9 @@ async function sealedReader(t, options = {}) {
   }
   const state = { branch: 'main', gitDir: path.join(root, '.git'), head: reader, status: '', scans: 0, checks: 0 };
   const subject = fixture(async (cwd, exe, argv) => {
-    assert.equal(cwd, root);
+    const verify = exe === process.execPath && argv[0] === '--conditions=omnitron-source';
+    // The verifier imports the controller through its own package exports.
+    assert.equal(cwd, verify ? path.join(root, 'apps/omnitron') : root);
     if (exe === 'git') {
       switch (argv.join(' ')) {
         case 'rev-parse --verify HEAD^{commit}': return state.head;
@@ -152,7 +154,8 @@ async function sealedReader(t, options = {}) {
           return state.status;
       }
     }
-    if (exe === process.execPath && argv[0] === '--conditions=omnitron-source') {
+    if (verify) {
+      assert.match(argv[4], /from '@omnitron-dev\/omnitron\/runtime-artifact'/);
       assert.equal(argv.at(-1), runtime);
       const manifest = await verifyRuntimeArtifact(runtime);
       state.scans++;

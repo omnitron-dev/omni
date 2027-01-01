@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Trusted schedulers can use `openStorageJournal` and `bindStorageJob` to persist bounded approvals, reserve shared capacity and reconcile an interrupted submission by its original business ID. The journal requires a private POSIX directory and a Node.js SQLite runtime with defensive mode. See the storage jobs guide for deployment requirements.
+- Titan Storage supports `singleAttempt` for individual S3 PUTs, independent of read retries. `S3Adapter.createVerified` and `assertDestination` pin the bucket, endpoint, region and addressing mode for reads and writes.
+- Prism `AdminDataTable` supports explicit refreshes of the same page. Callers can retain rows while interaction is disabled and must clear them when the query or access scope changes.
+
+### Fixed
+
+- The controller limits metrics ingestion under disk pressure and bounds concurrent archive writes while preserving live process health.
+- Storage jobs verify the current owner before acknowledging a receipt. A PUT without a usable ETag needs reconciliation. Bulk deletion accounts for each requested key and rejects inconsistent acknowledgements.
+- Tables suppress premature empty totals, keep backward navigation on empty later pages and block actions from portalled cells during refresh.
+- SDK transitions verify full Git object IDs in both supported object formats. A first registry transition can retain a previous, committed Prism patch for rollback after exact verification of its lock, patch and installed files.
+
 ## [0.4.45] - 2026-12-31
 
 ### Added

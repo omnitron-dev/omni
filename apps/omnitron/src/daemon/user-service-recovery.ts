@@ -15,7 +15,7 @@ const serviceProperties = ['Id', 'LoadState', 'ActiveState', 'MainPID', 'Control
   'FragmentPath', 'DropInPaths', 'NeedDaemonReload', 'Delegate', 'Job', 'ExecStart'];
 
 /** Slice names encode their parent slices. The root slice denotes the manager itself. */
-function sliceGroup(root: string, slice: string): string {
+export function userSliceGroup(root: string, slice: string): string {
   if (slice === '-.slice') return root;
   if (!/^(?:[a-zA-Z0-9_:.]|\\x[0-9a-fA-F]{2})+(?:-(?:[a-zA-Z0-9_:.]|\\x[0-9a-fA-F]{2})+)*\.slice$/.test(slice))
     throw Error('Cannot identify the registered user service slice');
@@ -23,15 +23,15 @@ function sliceGroup(root: string, slice: string): string {
   return path.join(root, ...parts.map((_, i) => parts.slice(0, i + 1).join('-') + '.slice'));
 }
 
-/** systemd removes an empty unit cgroup. Its expected name must be established independently of MainPID. */
-export async function readColdUserServices(config: ManagedRuntime, plan: Pick<SupervisorTransition, 'linuxStop' | 'unit' | 'recovery'>): Promise<ColdUserServices | undefined> {
-  if (process.platform !== 'linux' || config.scope !== 'user') return undefined;
+/** Resolve the account manager through the system manager and the kernel, never a user-supplied group. */
+export async function readUserManager() {
+  if (process.platform !== 'linux') throw Error('Expected a native Linux user manager');
   const uid = process.getuid!();
   const managerUnit = 'user@' + uid + '.service';
   const manager = await managedSystemdProperties({ scope: 'system' }, managerUnit, ['Id', 'LoadState', 'ActiveState', 'MainPID', 'ControlGroup']);
   const root = manager['ControlGroup'];
   const pid = Number(manager['MainPID']);
-  if (uid !== process.geteuid!() || !plan.linuxStop || manager['Id'] !== managerUnit ||
+  if (uid !== process.geteuid!() || manager['Id'] !== managerUnit ||
       manager['LoadState'] !== 'loaded' || manager['ActiveState'] !== 'active' || !Number.isSafeInteger(pid) || pid <= 0 ||
       !root || !path.isAbsolute(root) || path.normalize(root) !== root || path.basename(root) !== managerUnit)
     throw Error('Cannot identify the systemd user manager for this recovery');
@@ -43,11 +43,19 @@ export async function readColdUserServices(config: ManagedRuntime, plan: Pick<Su
       (await fs.statfs('/sys/fs/cgroup')).type !== 0x63677270)
     throw Error('Cannot bind the user manager to this account and unified cgroup hierarchy');
 
+  return { uid, root, pid, lifetime: lifetime.identity, membership };
+}
+
+/** systemd removes an empty unit cgroup. Its expected name must be established independently of MainPID. */
+export async function readColdUserServices(config: ManagedRuntime, plan: Pick<SupervisorTransition, 'linuxStop' | 'unit' | 'recovery'>): Promise<ColdUserServices | undefined> {
+  if (process.platform !== 'linux' || config.scope !== 'user') return undefined;
+  if (!plan.linuxStop) throw Error('Cannot identify the systemd user manager for this recovery');
+  const { uid, root, lifetime } = await readUserManager();
   const services = await Promise.all((['owner', 'backend'] as const).map(async role => {
     const { unit, artifact } = config[role];
     const facts = await managedSystemdProperties(config, unit, serviceProperties);
     const slice = facts['Slice'] ?? '';
-    const parentGroup = sliceGroup(root, slice);
+    const parentGroup = userSliceGroup(root, slice);
     const group = path.join(parentGroup, unit);
     const file = path.join(path.dirname(plan.unit.file), unit);
     const mainPid = Number(facts['MainPID']);
@@ -83,7 +91,7 @@ export async function readColdUserServices(config: ManagedRuntime, plan: Pick<Su
       throw Error('The guardian definition differs from its reviewed transition');
     return { unit, group, file, sha256: createHash('sha256').update(contents).digest('hex'), facts };
   }));
-  const binding = createHash('sha256').update(JSON.stringify([uid, root, lifetime.identity,
+  const binding = createHash('sha256').update(JSON.stringify([uid, root, lifetime,
     services.map(({ unit, group, file, sha256 }) => [unit, group, file, sha256])])).digest('hex');
   return { binding, services };
 }

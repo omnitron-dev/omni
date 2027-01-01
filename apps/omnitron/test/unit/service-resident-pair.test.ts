@@ -491,6 +491,79 @@ describe.skipIf(!process.getuid?.())('reviewed Linux user pair after a backend h
     return { input, initial, paths, run, expectPair, evidence, abort, bytes };
   }
 
+  async function receiver() {
+    const f = await fixture();
+    const { userManager } = await import('./user-pair-receiver.fixture.js');
+    const host = await userManager(state.home, f.paths, b, state.snapshots);
+    const { prepareUserPairReceiver } = await import('../../src/commands/user-pair-receiver.js');
+    let current = host.start(831);
+    const scope = { hostReview: f.input.hostReview, ...current };
+    type Intent = ReturnType<import('../../src/commands/user-pair-receiver.js').UserPairLease['current']>;
+    let intent: Intent = { ...scope, action: 'review' };
+    const lease = { signal: f.abort.signal, current: () => intent };
+    const open = () => prepareUserPairReceiver(lease, f.input);
+    const inspected = await open();
+    expect(inspected.publish).toBeUndefined();
+    const { review } = inspected.result;
+    const select = (action: 'apply' | 'restore' | 'verify' | 'verify-restore', command: string = action) => {
+      intent = { ...scope, ...current, action, review, commandId: sha(command) };
+    };
+    select('apply');
+    return { ...f, ...host, open, select, restart(pid: number) { current = host.start(pid); } };
+  }
+
+  it.each([true, false])('derives the native stop fence for both directions, reload on observation %s', async reload => {
+    const f = await receiver();
+    f.scenario.reloadOnRead = reload;
+    for (const [action, verify, artifact, pid] of [['apply', 'verify', b, 841], ['restore', 'verify-restore', a, 851]] as const) {
+      f.select(action);
+      const step = await f.open();
+      step.beforeStop!();
+      f.stop();
+      const published = await step.publish!();
+      expect(published.commandId).toBe(sha(action));
+      expect(f.scenario.fenced).toBe(false);
+      await expect(step.publish!()).rejects.toThrow(/consumed/);
+      f.expectPair(artifact);
+      f.restart(pid);
+      f.select(verify, action);
+      expect((await f.open()).result).toEqual(published);
+    }
+  });
+
+  it.each(['before stop', 'dirty', 'owner socket', 'queued restart', 'grant', 'manager', 'lease', 'active PID',
+    'occupied group', 'command', 'unit restarting'])('refuses a false stop proof after %s', async failure => {
+    const f = await receiver();
+    const step = await f.open();
+    if (failure !== 'before stop') f.stop();
+    if (failure === 'dirty') f.owner(false);
+    if (failure === 'owner socket') f.scenario.socket = true;
+    if (failure === 'queued restart') f.scenario.job = '/pending';
+    if (failure === 'grant') f.write('controller.json', { grant: { epoch: 34 } });
+    if (failure === 'manager') f.scenario.manager++;
+    if (failure === 'lease') f.abort.abort();
+    if (failure === 'active PID') f.scenario.activePid = f.scenario.backendPid;
+    if (failure === 'occupied group') f.scenario.foreign = true;
+    if (failure === 'command') f.select('apply', 'other');
+    if (failure === 'unit restarting') f.scenario.substate = 'auto-restart';
+    await expect(step.publish!()).rejects.toThrow();
+    expect(state.writerOpens).toBe(0);
+    expect(f.scenario.fenced).toBe(false);
+    f.expectPair(a);
+  });
+
+  it('blocks a stop for undrained applications or a kernel child absent from the private inventory', async () => {
+    const f = await receiver();
+    const first = state.snapshots[0] as { workers: unknown[] };
+    state.snapshots.push(structuredClone(first));
+    first.workers.push({ pid: 954 });
+    await expect(f.open()).rejects.toThrow(/drained/);
+    f.scenario.busy = true;
+    await expect(f.open()).rejects.toThrow(/unexpected child/);
+    expect(state.writerOpens).toBe(0);
+    f.expectPair(a);
+  });
+
   it('reconciles a lost return reply through the original Xec protocol and the on-disk publication receipt', async () => {
     const { reviewColdOwnerUpdate, runColdOwnerUpdate } = await import('../../../../.xec/host-update/cold-owner-update.js');
     const f = await fixture();

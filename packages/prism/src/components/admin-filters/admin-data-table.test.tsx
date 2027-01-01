@@ -492,6 +492,29 @@ describe('AdminDataTable read states', () => {
     expect(edit).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps expanded and ordinary row identities distinct for arbitrary row keys', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const edit = vi.fn();
+      const props = {
+        ...table, data: rows.slice(0, 2), total: 2,
+        rowKey: (row: Row) => row.id === 'a' ? 'order' : 'order-group',
+        renderExpanded: (row: Row) => row.id === 'a' ? <button onClick={() => edit(row.id)}>Edit item</button> : null,
+      };
+      const { rerender } = render(<AdminDataTable {...props} />);
+      const detail = screen.getByRole('button', { name: 'Edit item' });
+      detail.focus();
+      rerender(<AdminDataTable {...props} refreshing />);
+      rerender(<AdminDataTable {...props} data={[...props.data].reverse()} />);
+      expect(detail).toHaveFocus();
+      await userEvent.setup().keyboard('{Enter}');
+      expect(edit).toHaveBeenCalledExactlyOnceWith('a');
+      expect(errors.mock.calls.flat().join(' ')).not.toMatch(/same key/);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
   it('does not restore a positional detail control onto a different record', () => {
     const props = {
       ...table, total: 1, columns: [{ key: 'name', header: 'Name', render: (name: string) => name }],

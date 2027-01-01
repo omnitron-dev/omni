@@ -123,6 +123,17 @@ describe('ConfirmDialog', () => {
     expect(onConfirm).toHaveBeenCalledTimes(2);
   });
 
+  it.each(['Confirm', 'Cancel'])('does not submit %s again on an auto-repeated Enter', async label => {
+    const action = vi.fn();
+    render(<ConfirmDialog open onClose={action} onConfirm={action} />);
+    act(() => screen.getByRole('button', { name: label }).focus());
+    const user = userEvent.setup();
+    await user.keyboard('{Enter>3/}');
+    expect(action).toHaveBeenCalledOnce();
+    await user.keyboard('{Enter}');
+    expect(action).toHaveBeenCalledTimes(2);
+  });
+
   it('guards confirm, cancel and Escape before React commits and across external loading', async () => {
     let finish!: () => void;
     const onConfirm = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));

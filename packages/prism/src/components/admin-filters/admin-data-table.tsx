@@ -647,7 +647,7 @@ export function AdminDataTable<T>({
                   const detail = renderExpanded?.(row, index);
                   if (detail == null) return body;
                   return (
-                    <Fragment key={`${reactKey}-group`}>
+                    <Fragment key={`group:${reactKey}`}>
                       {body}
                       {/*
                         `hover` and the row styling are deliberately absent:

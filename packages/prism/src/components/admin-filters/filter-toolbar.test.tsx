@@ -9,7 +9,7 @@
 
 import { describe, it, expect, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createTheme, ThemeProvider } from '@mui/material/styles';
 import { LocalizationProvider } from '@mui/x-date-pickers/LocalizationProvider';
@@ -57,6 +57,65 @@ describe('FilterToolbar', () => {
   it('seeds the search box from the applied value', () => {
     renderToolbar({ search: 'widgets' });
     expect(screen.getByDisplayValue('widgets')).toBeInTheDocument();
+  });
+
+  it.each(['recipient', undefined])('discards a pending search when the field changes to %s', key => {
+    vi.useFakeTimers();
+    try {
+      const onChange = vi.fn();
+      const view = (field?: string) => <FilterToolbar
+        filters={field ? [{ type: 'search', label: 'Query', key: field }] : []}
+        values={{}} searchDebounce={100} onChange={onChange}
+      />;
+      const { rerender } = render(view('sender'));
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'old' } });
+      rerender(view(key));
+      act(() => { vi.advanceTimersByTime(150); });
+      expect(onChange).not.toHaveBeenCalled();
+      if (key) expect(screen.getByRole('textbox')).toHaveValue('');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not send the old search after an external filter change and another render', () => {
+    vi.useFakeTimers();
+    try {
+      const onChange = vi.fn();
+      const view = (search: string, status: string) => <FilterToolbar
+        filters={filters} values={{ search, status }} onChange={onChange} searchDebounce={100}
+      />;
+      const { rerender } = render(view('old', 'open'));
+      rerender(view('new', 'open'));
+      rerender(view('new', 'closed'));
+      act(() => { vi.advanceTimersByTime(150); });
+      expect(onChange).not.toHaveBeenCalled();
+      expect(screen.getByDisplayValue('new')).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('merges a pending search with the latest sibling filter and does not publish reset twice', () => {
+    vi.useFakeTimers();
+    try {
+      const onChange = vi.fn();
+      const view = (status: string) => <FilterToolbar
+        filters={filters} values={{ search: 'old', status }} onChange={onChange} searchDebounce={100}
+      />;
+      const { rerender } = render(view('open'));
+      fireEvent.change(screen.getByPlaceholderText('Search orders...'), { target: { value: 'new' } });
+      act(() => { vi.advanceTimersByTime(75); });
+      rerender(view('closed'));
+      act(() => { vi.advanceTimersByTime(30); });
+      expect(onChange).toHaveBeenCalledExactlyOnceWith({ search: 'new', status: 'closed' });
+      fireEvent.click(screen.getByRole('button', { name: /reset/i }));
+      act(() => { vi.advanceTimersByTime(150); });
+      expect(onChange).toHaveBeenCalledTimes(2);
+      expect(onChange).toHaveBeenLastCalledWith({ search: '', status: '' });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('propagates typed search after the debounce', async () => {

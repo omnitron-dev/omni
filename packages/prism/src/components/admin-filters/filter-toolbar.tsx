@@ -13,7 +13,8 @@ import { FilterIcon } from '../../icons/controls.js';
  */
 
 import type { ReactNode, ChangeEvent } from 'react';
-import { useState, useCallback, useMemo, useRef, useEffect, useTransition } from 'react';
+import { useState, useCallback, useMemo, useRef, useLayoutEffect, useTransition } from 'react';
+import { useEventCallback } from '@mui/material/utils';
 import Stack from '@mui/material/Stack';
 import TextField from '@mui/material/TextField';
 import Chip from '@mui/material/Chip';
@@ -109,17 +110,6 @@ export interface FilterToolbarProps {
 // HELPERS
 // =============================================================================
 
-function useDebounce(value: string, delay: number): string {
-  const [debouncedValue, setDebouncedValue] = useState(value);
-
-  useEffect(() => {
-    const timer = setTimeout(() => setDebouncedValue(value), delay);
-    return () => clearTimeout(timer);
-  }, [value, delay]);
-
-  return debouncedValue;
-}
-
 function selections(value: unknown): string[] {
   // Select emits arrays. A restored URL or browser autofill can supply a string.
   const items: readonly unknown[] = typeof value === 'string' ? value.split(',') : Array.isArray(value) ? value : [];
@@ -189,40 +179,31 @@ export function FilterToolbar({
 }: FilterToolbarProps): ReactNode {
   const [, startTransition] = useTransition();
 
-  // Track local search text so the input feels responsive (debounce only propagates)
-  const searchFilter = filters.find((f) => f.type === 'search');
-  const [localSearch, setLocalSearch] = useState<string>((values[searchFilter?.key ?? 'search'] as string) ?? '');
-  const debouncedSearch = useDebounce(localSearch, searchDebounce);
-  const prevDebouncedRef = useRef(debouncedSearch);
+  const searchKey = filters.find((f) => f.type === 'search')?.key;
+  const searchValue = searchKey === undefined ? '' : (values[searchKey] as string | undefined) ?? '';
+  const [localSearch, setLocalSearch] = useState(searchValue);
+  const applied = useRef({ key: searchKey, value: searchValue });
 
-  // Propagate debounced search to parent
-  useEffect(() => {
-    if (debouncedSearch !== prevDebouncedRef.current) {
-      prevDebouncedRef.current = debouncedSearch;
-      const key = searchFilter?.key ?? 'search';
-      startTransition(() => {
-        onChange({ ...values, [key]: debouncedSearch });
-      });
-    }
-  }, [debouncedSearch, searchFilter?.key, onChange, values]);
-
-  // Adopt an EXTERNAL change to the search value.
-  //
-  // The text box holds its own state so typing stays responsive, seeded from
-  // `values` once at mount. Nothing re-seeded it, so a reset performed by the
-  // parent — switching tabs, clearing filters programmatically, restoring a
-  // saved view — left the box showing a term that was no longer filtering
-  // anything. The operator reads a search that isn't applied.
-  //
-  // Only external changes are adopted: `prevDebouncedRef` holds the last
-  // value this toolbar itself sent up, so a value echoed back from the parent
-  // mid-typing does not overwrite what is being typed.
-  const searchValue = (values[searchFilter?.key ?? 'search'] as string | undefined) ?? '';
-  useEffect(() => {
-    if (searchValue === prevDebouncedRef.current) return;
-    prevDebouncedRef.current = searchValue;
+  // A new field or external search replaces the draft. An echo of our last
+  // submission must leave subsequent keystrokes alone.
+  useLayoutEffect(() => {
+    if (searchKey === applied.current.key && searchValue === applied.current.value) return;
+    applied.current = { key: searchKey, value: searchValue };
     setLocalSearch(searchValue);
-  }, [searchValue]);
+  }, [searchKey, searchValue]);
+
+  // Keep the pending edit bound to its own field. Merge other filters as
+  // they stand when it fires, without restarting the timer on each render.
+  const publishSearch = useEventCallback((key: string, value: string) => {
+    if (key !== searchKey || value === applied.current.value) return;
+    applied.current = { key, value };
+    startTransition(() => onChange({ ...values, [key]: value }));
+  });
+  useLayoutEffect(() => {
+    if (searchKey === undefined || localSearch === applied.current.value) return;
+    const timer = setTimeout(() => publishSearch(searchKey, localSearch), searchDebounce);
+    return () => clearTimeout(timer);
+  }, [searchKey, localSearch, searchDebounce, publishSearch]);
 
   // Count active filters (excluding search)
   const activeCount = useMemo(
@@ -246,6 +227,7 @@ export function FilterToolbar({
   );
 
   const handleReset = useCallback(() => {
+    applied.current = { key: searchKey, value: '' };
     setLocalSearch('');
     if (onReset) {
       onReset();
@@ -267,7 +249,7 @@ export function FilterToolbar({
       }
       onChange(resetValues);
     }
-  }, [onReset, onChange, filters]);
+  }, [onReset, onChange, filters, searchKey]);
 
   // Render individual filter
   const renderFilter = useCallback(

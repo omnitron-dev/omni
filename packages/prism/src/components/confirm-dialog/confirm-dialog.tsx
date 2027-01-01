@@ -156,7 +156,13 @@ export function ConfirmDialog({
         </DialogContent>
       )}
 
-      <DialogActions sx={{ px: 3, pb: 2 }}>
+      <DialogActions
+        sx={{ px: 3, pb: 2 }}
+        onKeyDown={(event) => {
+          // Holding Enter can generate new native clicks after a synchronous action has settled.
+          if (event.key === 'Enter' && event.repeat) event.preventDefault();
+        }}
+      >
         <Button onClick={handleClose} color="inherit" disabled={busy} variant="outlined">
           {cancelLabel}
         </Button>

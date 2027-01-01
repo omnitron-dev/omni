@@ -13,7 +13,7 @@ export interface TableViewportProps extends TableContainerProps {
   keyboardNavigation?: boolean;
 }
 
-const rowControls = 'input,textarea,select,button,a,summary,[contenteditable="true"],[role="button"],[role="checkbox"]';
+const rowControls = 'input,textarea,select,button,a,summary,[contenteditable="true"],[role="button"],[role="checkbox"],[role="combobox"],[role="option"]';
 
 export function isRowActionTarget(target: EventTarget) {
   return target instanceof Element && !target.closest(rowControls);
@@ -52,7 +52,7 @@ function browseRows(event: KeyboardEvent<HTMLDivElement>): void {
     const selection = event.key === ' ' ? row.querySelector<HTMLInputElement>('input[type="checkbox"]:not(:disabled)') : null;
     if (selection || event.key === 'Enter' || row.hasAttribute('data-row-action')) {
       event.preventDefault();
-      (selection ?? row).click();
+      if (!event.repeat) (selection ?? row).click();
     }
   }
 }

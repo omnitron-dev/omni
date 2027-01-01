@@ -499,6 +499,43 @@ describe('AdminDataTable read states', () => {
     expect(act).toHaveBeenCalledOnce();
   });
 
+  it('announces only progress if a refresh starts without a usable result', () => {
+    const props = { ...table, page: 1, loadError: 'Earlier failure', refreshingLabel: 'Checking again' };
+    const { rerender } = render(<AdminDataTable {...props} refreshing />);
+    expect(screen.getAllByRole('status')).toHaveLength(1);
+    expect(screen.getByRole('status')).toHaveTextContent('Checking again');
+    expect(screen.queryByText('Earlier failure')).toBeNull();
+    expect(screen.queryByText('No data found')).toBeNull();
+    expect(screen.queryByRole('combobox')).toBeNull();
+    rerender(<AdminDataTable {...props} />);
+    expect(screen.getByRole('status')).toHaveTextContent('Earlier failure');
+    expect(screen.getByRole('button', { name: 'Previous page' })).toBeEnabled();
+  });
+
+  it('stops early activation and submission from a portalled editor during a refresh', () => {
+    const act = vi.fn();
+    const props = {
+      ...table, data: rows.slice(0, 1), total: 1,
+      renderExpanded: () => createPortal(
+        <form aria-label="Edit row" onSubmit={event => { event.preventDefault(); act(); }}>
+          <button type="submit" onPointerDown={act} onMouseDown={act} onTouchStart={act}
+            onKeyUp={act} onContextMenu={act}>Confirm</button>
+        </form>, document.body),
+    };
+    const { rerender } = render(<AdminDataTable {...props} refreshing />);
+    const button = screen.getByRole('button', { name: 'Confirm' });
+    fireEvent.pointerDown(button);
+    fireEvent.mouseDown(button);
+    fireEvent.touchStart(button);
+    fireEvent.keyUp(button, { key: 'Enter' });
+    fireEvent.contextMenu(button);
+    fireEvent.submit(screen.getByRole('form', { name: 'Edit row' }));
+    expect(act).not.toHaveBeenCalled();
+    rerender(<AdminDataTable {...props} />);
+    fireEvent.submit(screen.getByRole('form', { name: 'Edit row' }));
+    expect(act).toHaveBeenCalledOnce();
+  });
+
   it('never carries rows, selection, errors or totals into a different read, even with both flags set', () => {
     const bulkActions = vi.fn(() => <button>Delete</button>);
     const rowKey = vi.fn((row: Row) => row.id);

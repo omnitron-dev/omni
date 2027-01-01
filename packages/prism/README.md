@@ -360,6 +360,11 @@ Both pending modes set `aria-busy` on the table and announce a status outside it
 Use `loadingLabel`, `refreshingLabel`, `loadErrorLabels`, and
 `paginationLabels.emptyPage` and `paginationLabels.previousPage` for translations.
 `loading` takes precedence when both flags are set.
+If a refresh has no usable rows, only the pending state is shown until it
+settles. A previous error or an unconfirmed zero cannot describe the new read.
+Row controls rendered through React portals also ignore pointer, keyboard
+activation and form submission while the result is busy. Escape and Tab remain
+available for dismissal and navigation.
 
 Only opt into `refreshing` for the same user, permissions, workspace, filters,
 sort and page. On any change clear the previous result, selection, open actions

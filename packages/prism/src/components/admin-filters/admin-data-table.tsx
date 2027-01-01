@@ -12,7 +12,7 @@ import { EmptyIcon } from '../../icons/empty.js';
  */
 
 import { Fragment } from 'react';
-import type { KeyboardEvent, MouseEvent, ReactNode } from 'react';
+import type { ReactNode, SyntheticEvent } from 'react';
 import { useCallback, useMemo } from 'react';
 import MuiTable from '@mui/material/Table';
 import TableBody from '@mui/material/TableBody';
@@ -254,7 +254,7 @@ const EMPTY_SELECTION: ReadonlySet<string> = new Set<string>();
 
 // Native inert covers the DOM subtree. React events from a portalled cell
 // control can still reach the table through the component tree.
-function blockRowAction(event: KeyboardEvent | MouseEvent) {
+function blockRowAction(event: SyntheticEvent) {
   if ('key' in event && (event.key === 'Tab' || event.key === 'Escape')) return;
   event.preventDefault();
   event.stopPropagation();
@@ -332,7 +332,8 @@ export function AdminDataTable<T>({
 }: AdminDataTableProps<T>): ReactNode {
   const busy = loading || refreshing;
   const hasRows = !loading && data.length > 0;
-  const empty = !loading && !hasRows;
+  const empty = !busy && !hasRows;
+  const showPlaceholders = busy && !hasRows;
   const getRowKey = useCallback(
     (row: T, index: number): string => {
       if (rowKey) return rowKey(row);
@@ -425,7 +426,7 @@ export function AdminDataTable<T>({
   // deployments and flashed 25. Enough rows to read as a table, capped by the
   // page size so a deliberately small page does not overshoot.
   const skeletonRowCount = Math.max(1, Math.min(pageSize, loadingRows));
-  const skeletonRows = loading && Array.from({ length: skeletonRowCount }, (_, i) => (
+  const skeletonRows = showPlaceholders && Array.from({ length: skeletonRowCount }, (_, i) => (
     <TableRow key={`skeleton-${i}`} aria-hidden="true">
       {selectable && (
         <TableCell padding="checkbox">
@@ -454,7 +455,7 @@ export function AdminDataTable<T>({
           {loading ? loadingLabel : refreshingLabel}
         </Typography>
       )}
-      {hasRows && loadError && (
+      {hasRows && !busy && loadError && (
         <Box
           role="status"
           sx={{
@@ -546,10 +547,21 @@ export function AdminDataTable<T>({
 
           <TableBody
             inert={busy}
+            onPointerDownCapture={busy ? blockRowAction : undefined}
+            onPointerUpCapture={busy ? blockRowAction : undefined}
+            onMouseDownCapture={busy ? blockRowAction : undefined}
+            onMouseUpCapture={busy ? blockRowAction : undefined}
+            onTouchStartCapture={busy ? blockRowAction : undefined}
+            onTouchEndCapture={busy ? blockRowAction : undefined}
             onClickCapture={busy ? blockRowAction : undefined}
+            onDoubleClickCapture={busy ? blockRowAction : undefined}
+            onContextMenuCapture={busy ? blockRowAction : undefined}
             onKeyDownCapture={busy ? blockRowAction : undefined}
+            onKeyUpCapture={busy ? blockRowAction : undefined}
+            onSubmitCapture={busy ? blockRowAction : undefined}
+            onChangeCapture={busy ? blockRowAction : undefined}
           >
-            {loading
+            {showPlaceholders
               ? skeletonRows
               : data.map((row, index) => {
                   const key = getRowKey(row, index);

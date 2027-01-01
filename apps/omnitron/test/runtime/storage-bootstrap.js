@@ -21,6 +21,7 @@ if (process.argv[3] !== undefined) assert.equal(build.commit, process.argv[3]);
 const load = file => import(pathToFileURL(path.join(dist, file + '.js')).href);
 const { writePortableArchive, sha256File, releaseFileHashes } = await load('release/portable-archive');
 const { extractFrozenArchive } = await load('release/frozen-installation');
+const { releaseArtifactOrigins } = await load('release/origin');
 const { sealReleaseArtifactCommand, verifyLaunchRelease } = await load('release/runtime-provenance');
 const temp = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'storage-bootstrap-')));
 
@@ -102,42 +103,47 @@ try {
   await writePortableArchive(source, archive, { exclusive: true });
   const artifactSha256 = await sha256File(archive), artifactBytes = (await fs.stat(archive)).size;
   const entry = { mode: 'bootstrap', relativeFile: 'dist/bootstrap.js' };
-  const releaseId = 'storage-fixture', app = 'catalog', frameworkCommit = build.commit;
-  const manifest = { releaseId, app, frameworkCommit, artifactSha256, artifactBytes, entry, files };
-  const manifestSha256 = createHash('sha256').update(JSON.stringify(manifest)).digest('hex');
-  // The project is synthetic. The archive, executable, package and installed tree are real.
-  const origin = {
-    releaseId, app, frameworkCommit, artifactSha256, artifactBytes, manifestSha256,
-    runtimeOrigin: { projectCommit: 'a'.repeat(40), producerApp: app,
-      consumer: { app, releaseId, manifestSha256 }, entry },
-  };
-  await fs.mkdir(root, { mode: 0o700 });
-  await extractFrozenArchive(archive, root);
-  assert.deepEqual(await releaseFileHashes(root), files);
-  assert.equal(await sha256File(archive), artifactSha256);
-  const seal = sealReleaseArtifactCommand(root, origin, build.commit, true, true, {
-    nodeOptions: '', executable: process.execPath, ownerPackage,
-  });
-  await promisify(exec)(seal, { cwd: temp, timeout: 30000,
-    env: { PATH: '/usr/bin:/bin', HOME: temp, TMPDIR: temp, NODE_DISABLE_COMPILE_CACHE: '1' } });
-  const bootstrapPath = path.join(root, entry.relativeFile);
-  const reader = path.join(root, 'dist/reader.js'), pair = path.join(root, 'dist/pair.js');
-  const verify = () => verifyLaunchRelease({ name: app, releaseRoot: root, bootstrap: bootstrapPath },
-    'fixture-launch', [reader, pair]);
-  const evidence = await verify();
-  assert.equal(evidence.state, 'confirmed');
-  const runtime = await verifyInstalledRuntime(pathToFileURL(bootstrapPath));
-  assert.equal(runtime.state, 'verified');
-  assert.equal(runtime.payloadSha256, evidence.treeSha256);
-  assert.equal(runtime.producer.artifactSha256, artifactSha256);
-  assert.equal(runtime.producer.frameworkCommit, build.commit);
-  assert.equal(runtime.consumer.manifestSha256, manifestSha256);
-  const { default: Reader } = await import(pathToFileURL(reader).href);
-  const { open, events } = await import(pathToFileURL(pair).href);
   const approval = Object.freeze({ cursor: 'reviewed' });
   const recoveryId = 'original-id';
-  const base = { bootstrapPath, processName: 'reader', root: Reader, runtime, approval, recoveryId };
-  const work = () => ({ ...base, executor: open(approval, recoveryId), current: () => true });
+  async function install(directory, app) {
+    // Release names belong to the manifest, independently of the name inside the bundle.
+    const manifest = {
+      id: 'storage-fixture', project: { repo: 'fixture-project', commit: 'a'.repeat(40) },
+      omni: { repo: 'fixture-framework', commit: build.commit },
+      artifacts: [{ app, version: '1.0.0', sha256: artifactSha256, bytes: artifactBytes,
+        launch: { mode: entry.mode, file: entry.relativeFile } }],
+    };
+    const manifestSha256 = createHash('sha256').update(JSON.stringify(manifest)).digest('hex');
+    const [{ origin }] = releaseArtifactOrigins(manifest, manifestSha256);
+    await fs.mkdir(directory, { mode: 0o700 });
+    await extractFrozenArchive(archive, directory);
+    assert.deepEqual(await releaseFileHashes(directory), files);
+    assert.equal(await sha256File(archive), artifactSha256);
+    const seal = sealReleaseArtifactCommand(directory, origin, build.commit, true, true, {
+      nodeOptions: '', executable: process.execPath, ownerPackage,
+    });
+    await promisify(exec)(seal, { cwd: temp, timeout: 30000,
+      env: { PATH: '/usr/bin:/bin', HOME: temp, TMPDIR: temp, NODE_DISABLE_COMPILE_CACHE: '1' } });
+    const bootstrapPath = path.join(directory, entry.relativeFile);
+    const reader = path.join(directory, 'dist/reader.js'), pair = path.join(directory, 'dist/pair.js');
+    const verify = () => verifyLaunchRelease({ name: app, releaseRoot: directory, bootstrap: bootstrapPath },
+      'fixture-launch', [reader, pair]);
+    const evidence = await verify();
+    assert.equal(evidence.state, 'confirmed');
+    const runtime = await verifyInstalledRuntime(pathToFileURL(bootstrapPath));
+    assert.equal(runtime.state, 'verified');
+    assert.equal(runtime.payloadSha256, evidence.treeSha256);
+    assert.equal(runtime.producer.artifactSha256, artifactSha256);
+    assert.equal(runtime.producer.frameworkCommit, build.commit);
+    assert.equal(runtime.consumer.manifestSha256, manifestSha256);
+    assert.equal(runtime.consumer.app, app);
+    const { default: Reader } = await import(pathToFileURL(reader).href);
+    const { open, events } = await import(pathToFileURL(pair).href);
+    const base = { bootstrapPath, processName: 'reader', root: Reader, runtime, approval, recoveryId };
+    const work = () => ({ ...base, executor: open(approval, recoveryId), current: () => true });
+    return { base, work, open, events, reader, evidence, verify };
+  }
+  const { base, work, open, events, reader, evidence, verify } = await install(root, 'catalog');
   const active = await api.startStorageBootstrap(work());
   const startup = ['staged', 'attached', 'cancel', 'started'];
   try {
@@ -160,13 +166,28 @@ try {
   assert.deepEqual(events.splice(0), lifecycle);
   assert.equal((await verify()).state, 'confirmed');
 
+  const alias = await install(path.join(temp, 'alias'), 'shop-reader');
+  assert.equal(alias.evidence.treeSha256, evidence.treeSha256);
+  await assert.rejects(api.startStorageBootstrap(alias.work()), /application or process/);
+  await assert.rejects(api.startStorageBootstrap({ ...alias.work(), definitionName: 'shop-reader' }), /application or process/);
+  const reviewed = alias.base.runtime;
+  await assert.rejects(api.startStorageBootstrap({ ...alias.work(), definitionName: 'catalog',
+    runtime: { ...reviewed, consumer: { ...reviewed.consumer, app: 'catalog' } } }), /runtime changed/);
+  assert.deepEqual(alias.events.splice(0), ['closed', 'closed', 'closed']);
+  const renamed = await api.startStorageBootstrap({ ...alias.work(), definitionName: 'catalog' });
+  try { assert.equal(renamed.attached, true); }
+  finally { await renamed.shutdown(); }
+  assert.deepEqual(alias.events, lifecycle);
+  assert.deepEqual(events, []);
+
   // A cached ESM namespace must not authorize the next launch on changed bytes.
   await fs.appendFile(reader, '\n// changed after review\n');
   assert.equal((await verify()).state, 'modified');
   await assert.rejects(api.startStorageBootstrap(work()), /payload changed/);
   assert.deepEqual(events, ['closed']);
   console.log(JSON.stringify({ test: 'installed-storage-bootstrap', commit: build.commit, artifactSha256,
-    treeSha256: evidence.treeSha256, confirmed: true, revokedAfterStart: true, rejectedChangedBytes: true }));
+    treeSha256: evidence.treeSha256, confirmed: true, explicitAlias: true,
+    revokedAfterStart: true, rejectedChangedBytes: true }));
 } finally {
   await fs.rm(temp, { recursive: true, force: true });
 }

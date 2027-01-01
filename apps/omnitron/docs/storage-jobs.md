@@ -102,7 +102,15 @@ try {
 Here `review`, `ReaderModule`, `job`, `lease` and `owner` belong to the trusted
 launcher. Supply the approved verified runtime from `verifyInstalledRuntime`.
 The worker independently verifies the installed entry and compares producer,
-consumer, entry, payload and executable. `current()` must confirm the exact
+consumer, entry, payload and executable. By default the bootstrap definition
+must have the exact installed consumer name. If a release called `shop-reader`
+installs a definition named `catalog`, pin `definitionName: 'catalog'`
+alongside the separately reviewed `runtime.consumer.app === 'shop-reader'`.
+Approve both names under the lease. Do not derive one by removing a prefix
+or from the file currently on disk. A changed release alias still requires a
+new review. Patterns and empty names are rejected.
+
+`current()` must confirm the exact
 review under the lease, including the job version and owner generation. It
 is checked at startup boundaries. The job must continue to check authority
 on every operation. The owner drains and stops the worker on lease loss.

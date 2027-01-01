@@ -393,7 +393,7 @@ class BootstrapProcess {
     this.definition = await loadBootstrapConfig(bootstrapPath, { devMode: hasTsx || !!bundledModulePath });
     reportStage('config:loaded', this.definition.name);
     if (attachment && ('requestOnly' in this.definition || installedContext.state !== 'verified' ||
-        installedContext.consumer.app !== this.definition.name || !resolvedProcessName ||
+        attachment.definitionName !== this.definition.name || !resolvedProcessName ||
         this.definition.processes.filter(p => p.name === resolvedProcessName).length !== 1))
       throw Error('Storage application or process changed');
 

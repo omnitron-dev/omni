@@ -73,6 +73,9 @@ try {
   const external = path.join(root, 'external');
   const link = path.join(root, 'alias.db');
   fs.writeFileSync(external, 'private', { mode: 0o644 });
+  // A restrictive build umask may already have removed the bits the alias
+  // test must prove are untouched. Set the control mode before linking.
+  fs.chmodSync(external, 0o644);
   fs.symlinkSync(external, link);
   assert.throws(() => sealSqliteFiles(link), /without aliases/);
   assert.equal(fs.statSync(external).mode & 0o777, 0o644);

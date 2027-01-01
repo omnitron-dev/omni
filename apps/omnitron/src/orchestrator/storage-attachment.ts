@@ -21,6 +21,8 @@ export interface StorageExecutor<Approval> {
 export interface StorageBootstrapOptions<Approval> {
   readonly bootstrapPath: string;
   readonly processName: string;
+  /** Pin the declaration separately when its name differs from the installed application. */
+  readonly definitionName?: string;
   readonly root: Root;
   readonly runtime: Installed;
   readonly executor: StorageExecutor<Approval>;
@@ -31,6 +33,7 @@ export interface StorageBootstrapOptions<Approval> {
 }
 
 interface Attachment {
+  readonly definitionName: string;
   readonly root: Root;
   verify(runtime: InstalledRuntimeContext): Promise<void>;
   run(app: Application, afterCreate: () => Promise<void>): Promise<void>;
@@ -40,7 +43,8 @@ interface Attachment {
 // Neither the launch authority nor its lookup key can come from worker dependencies.
 const claims = new WeakSet<object>();
 const attachments = new WeakMap<BootstrapProcess, Attachment>();
-const launchFields = new Set(['bootstrapPath', 'processName', 'root', 'runtime', 'executor', 'approval', 'recoveryId', 'current']);
+const launchFields = new Set(['bootstrapPath', 'processName', 'definitionName', 'root', 'runtime', 'executor',
+  'approval', 'recoveryId', 'current']);
 export function storageAttachment(worker: BootstrapProcess) {
   return attachments.get(worker);
 }
@@ -81,7 +85,12 @@ export async function launchStorageWorker<Approval>(worker: BootstrapProcess, op
   try {
     const { bootstrapPath, processName, root, approval, recoveryId } = options;
     const expected = structuredClone(installed(options.runtime));
+    // A release alias belongs to the consumer. Never infer a declaration name
+    // by stripping a prefix, reading the live definition or trying the producer.
+    const definitionName = Object.hasOwn(options, 'definitionName') ? options.definitionName : expected.consumer.app;
     if (Object.keys(options).some(k => !launchFields.has(k)) ||
+        typeof definitionName !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(definitionName) ||
+        definitionName.includes('..') ||
         !isAbsolute(bootstrapPath) || !processName || typeof root !== 'function' ||
         root.prototype?.constructor !== root || approval == null ||
         (recoveryId !== undefined && (typeof recoveryId !== 'string' || !recoveryId)))
@@ -92,7 +101,7 @@ export async function launchStorageWorker<Approval>(worker: BootstrapProcess, op
       if (await current() !== true) throw Error('Storage owner not confirmed');
     };
     attachments.set(worker, {
-      root,
+      root, definitionName,
       async verify(context) {
         if (!isDeepStrictEqual(expected, installed(context))) throw Error('Storage runtime changed');
         await check();

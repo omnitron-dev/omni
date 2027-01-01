@@ -162,6 +162,35 @@ it.each(['unverified', 'standby', 'override', 'changed', 'process', 'owner', 'ro
   }
 );
 
+it.each(['', ' ', ' catalog', 'catalog ', '*', 'cat*', 'cat?', 'cat.al..og', 'cat/alog', 'c[at]alog'])(
+  'rejects non-literal definition name %j before touching the installation', async definitionName => {
+    const f = await fixture(), run = f.launch();
+    await expect(api.startStorageBootstrap({ ...run.options, definitionName })).rejects.toThrow(/launch binding/);
+    expect(f.verify).not.toHaveBeenCalled();
+    expect(run.close).toHaveBeenCalledOnce();
+  }
+);
+
+it('pins the declaration separately from the reviewed consumer and withholds it from the hook', async () => {
+  const f = await fixture();
+  const runtime = { ...installed, consumer: { ...installed.consumer, app: 'shop-reader' } };
+  f.verify.mockResolvedValue(runtime);
+  const launch = (options: Partial<api.StorageBootstrapOptions<Approval>>) => {
+    const run = f.launch();
+    return api.startStorageBootstrap({ ...run.options, runtime, ...options });
+  };
+  await expect(launch({})).rejects.toThrow(/application or process/);
+  await expect(launch({ definitionName: 'Catalog' })).rejects.toThrow(/application or process/);
+  await expect(launch({ definitionName: 'catalog', runtime: installed })).rejects.toThrow(/runtime changed/);
+  expect(f.create).not.toHaveBeenCalled();
+  const run = f.launch();
+  const worker = await api.startStorageBootstrap({ ...run.options, runtime, definitionName: 'catalog' });
+  try {
+    expect(worker.attached).toBe(true);
+    expect(run.consume).toHaveBeenCalledExactlyOnceWith(2);
+  } finally { await worker.shutdown(); }
+});
+
 it.each(['unstaged', 'unconsumed', 'rejected'])('keeps the optional writer closed for %s', async reason => {
   const f = await fixture(), run = f.launch();
   if (reason === 'unstaged') run.prepareAttachment.mockResolvedValue({ staged: false });

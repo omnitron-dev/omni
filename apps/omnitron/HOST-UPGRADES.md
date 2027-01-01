@@ -1108,14 +1108,32 @@ A system service receipt cannot authorize a user service replacement.
    The controller registers the exact archive and the verified proof. The
    host also needs an independently installed passive receiver that supports
    `service user-operator`. Neither receipt selects an active service.
-2. Use a private file with schema 1 and kind `user`. Follow
+2. Obtain a current enrollment observation with
+   `omnitron --json fleet rollout user-enrollment "$observation"`. Use a physical
+   file owned by the operator with mode 0600, encoded as compact JSON or
+   two-space indented JSON with a final newline. Supply schema 1, scope
+   `user`, `activationAuthorized: false`, the registered `recipient` from
+   `fleet rollout delivery-recipient`, the inspected passive receiver
+   `{inboxId, manifest, review}`, its runtime digest as `observerArtifact` and
+   the expected selected runtime digest in `current`. The receiver must
+   support `service user-enrollment`. An independently qualified observer
+   can coexist with the receiver used to place the operator. Keep the
+   placement receiver independent of the operator revision.
+
+   Compare the current selection and recipient before using the returned
+   `account`, `machineIdSha256` and `revision`. The revision is the current
+   selection counter. For a pending backend replacement, the pair proposal
+   uses the next counter, checked against Fleet's preflight. An observation
+   cannot install, stop or select a runtime. A stale observation requires a
+   fresh review. Keep the receipt private.
+3. Use a private file with schema 1 and kind `user`. Follow
    [userDeploymentPolicy](src/services/user-operator-placement.ts) for the
    exact fields. Pin the enrolled recipient, service account, machine,
    receiver installation receipt and operator qualification. Include the
    registered project and stack, their runtime scope, the active release ID
    and manifest, both source commits, target version, runtime hashes and
    selection revision. Use a fresh request UUID for a new operation.
-3. Run `pnpm exec xec update deploy "$policy" --dry-run`. Check the original
+4. Run `pnpm exec xec update deploy "$policy" --dry-run`. Check the original
    generations, retained services, application artifacts, release and
    both stop inventories. Run `pnpm exec xec update deploy "$policy" --review "$review"`
    with the exact digest. The command places the operator first, then

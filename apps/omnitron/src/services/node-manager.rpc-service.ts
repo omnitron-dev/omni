@@ -586,9 +586,17 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
       confirm,
       resolve: (id: string) => this.nodeManager.nodeToDeployTarget(id),
       audit: (q: FleetDeliveryRequest | FleetReceiverRequest | FleetTransitionRequest | import('../shared/dto/nodes.js').FleetPreviewRequest
+        | import('../shared/dto/user-enrollment.js').UserEnrollmentRequest
         | import('../shared/dto/nodes.js').FleetUserOperatorRequest
         | import('../shared/dto/nodes.js').FleetUserPairPreparation
         | import('../shared/dto/nodes.js').FleetUserPairRequest | import('../shared/dto/nodes.js').FleetUserPairImport, phase: string) => {
+        if ('observerArtifact' in q) {
+          return audit.record({
+            action: 'node.' + resourceType + '.enrollment', resourceType, resourceId: q.recipient.nodeId,
+            outcome: phase === 'unconfirmed' ? 'failed' : 'ok',
+            details: { phase, review: q.receiver.review },
+          }, true);
+        }
         const failed = phase === 'unconfirmed' ||
           ('recipientReview' in q && phase !== 'requested' && !fleetTransitionSucceeded(q.operation, phase));
         return audit.record({
@@ -638,6 +646,13 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
     const authority = await this.systemDeliveryAuthority('user-pair');
     const { prepareUserPair } = await import('./user-pair-import.js');
     return prepareUserPair(data, authority, this.deployer());
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async inspectUserEnrollment(data: import('../shared/dto/user-enrollment.js').UserEnrollmentRequest) {
+    const authority = await this.systemDeliveryAuthority('user-pair');
+    const { inspectUserEnrollment } = await import('./fleet-user-enrollment.js');
+    return inspectUserEnrollment(data, authority, this.deployer());
   }
 
   @Public({ auth: { roles: ADMIN_ROLES } })

@@ -11,7 +11,7 @@ import { publishOperatorDirectory } from './system-delivery.js';
 import { installOperatorRuntime, verifyOperatorRuntime } from './system-delivery-runtime.js';
 import { guarded, verifyUserEnrollment } from './user-pair-operator.js';
 
-function passiveReceiver() {
+export function passiveReceiver() {
   const base = '/root/.omnitron-maintenance/runtime/releases';
   const dir = path.dirname(process.execPath);
   const id = path.basename(dir);

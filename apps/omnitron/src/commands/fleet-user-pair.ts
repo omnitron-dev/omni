@@ -4,7 +4,8 @@ import { placementReply } from '../services/user-operator-placement.js';
 import { createDaemonClient } from '../daemon/daemon-client.js';
 import { userPairResult, userPairSelector } from '../services/user-pair-binding.js';
 import { approvedUserPair, stageUserPair, stageUserPairProposal } from '../services/user-pair-import.js';
-import { importReview } from '../services/user-pair-files.js';
+import { importReview, readUserPairInput } from '../services/user-pair-files.js';
+import { confirmUserEnrollment, userEnrollmentRequest } from '../shared/dto/user-enrollment.js';
 import type { IOmnitronNodesService } from '../shared/dto/services.js';
 import { fleetTransitionTiming } from '../shared/fleet-transition-timing.js';
 import { requireDaemon } from './daemon-required.js';
@@ -21,6 +22,15 @@ async function call(run: (nodes: IOmnitronNodesService) => Promise<unknown>, fai
     emitError(failure);
     process.exitCode = 1;
   } finally { await client.disconnect(); }
+}
+
+export function fleetUserEnrollment(file: string) {
+  return call(async nodes => {
+    const request = userEnrollmentRequest.parse(readUserPairInput(file));
+    const result = await nodes.inspectUserEnrollment(structuredClone(request));
+    if (!same(request, userEnrollmentRequest.parse(readUserPairInput(file)))) throw Error('Enrollment request changed');
+    return confirmUserEnrollment(request, result);
+  }, 'The service account or current runtime selection could not be verified');
 }
 
 export function fleetUserOperator(file: string, options: { review?: string; inspect?: boolean }) {

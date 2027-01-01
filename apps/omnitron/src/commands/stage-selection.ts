@@ -4,7 +4,8 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { fork } from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
-import { RuntimeInstallation } from '../daemon/runtime-installation.js';
+import { readProcessLifetime } from '@omnitron-dev/common/process-identity';
+import { RuntimeInstallation, type RuntimeSelection } from '../daemon/runtime-installation.js';
 import { managedJobPid, readManagedRuntime, verifyManagedIsolation } from '../daemon/managed-runtime.js';
 import { stageSelectionChecks, stageSelectionRefusals, validStageSelection } from '../shared/stage-selection.js';
 import type { StageSelection } from '../shared/dto/nodes.js';
@@ -19,8 +20,21 @@ type Reply = { stage: 'ready' } | { stage: 'selected'; selection: StageSelection
 
 /** The callback confirms a specific incident and fsyncs its root-owned decision while the service UID holds its own selection lease. */
 export async function withStageSelection<T>(scope: string, work: (selection: StageSelection, confirm: (challenge: string) => Promise<void>) => Promise<T>): Promise<T> {
+  return selectionWorker('--stage-selection', scope, work);
+}
+
+/** No confirmation challenge, installation lease or recovery is available in this worker. */
+export function observeUserSelection(current: string) {
+  return selectionWorker('--observe-selection', current, async selection => {
+    if (selection.current !== current || !selection.uid || !selection.gid) throw Error('Different enrolled user selection');
+    return selection;
+  });
+}
+
+async function selectionWorker<T>(mode: '--stage-selection' | '--observe-selection', scope: string,
+  work: (selection: StageSelection, confirm: (challenge: string) => Promise<void>) => Promise<T>): Promise<T> {
   if (!digest.test(scope)) throw Error('Invalid stage selection scope');
-  const worker = fork(fileURLToPath(import.meta.url), ['--stage-selection'], { execPath: process.execPath, execArgv: [],
+  const worker = fork(fileURLToPath(import.meta.url), [mode], { execPath: process.execPath, execArgv: [],
     env: { PATH: '/usr/bin:/bin', HOME: '/root', LC_ALL: 'C' }, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
   let deadline: NodeJS.Timeout | undefined;
   let listener: ((message: unknown) => void) | undefined;
@@ -77,9 +91,65 @@ export async function withStageSelection<T>(scope: string, work: (selection: Sta
   }
 }
 
-async function serve(check: (phase: keyof typeof stageSelectionChecks) => void) {
+type Check = (phase: keyof typeof stageSelectionChecks) => void;
+
+async function supervisor(home: string, check: Check) {
+  check('supervisor');
+  const config = await readManagedRuntime(home);
+  if (!config) throw Error('No enrolled managed supervisor');
+  check('processes');
+  const pids = await Promise.all([managedJobPid(config, 'owner'), managedJobPid(config, 'backend')]);
+  await verifyManagedIsolation(config, pids[0], pids[1]);
+  for (const [job, pid] of [['owner', pids[0]], ['backend', pids[1]]] as const) {
+    if (fs.realpathSync('/proc/' + pid + '/exe') !== join(home, 'runtime/releases', config[job].artifact, 'node'))
+      throw Error('The managed service process differs from its enrolled runtime');
+  }
+  return { config, pids };
+}
+
+function describe(home: string, value: RuntimeSelection): StageSelection {
+  return { uid: process.getuid!(), gid: process.getgid!(), homeSha256: hash(home),
+    current: value.current, revision: value.revision, selectionSha256: hash(JSON.stringify(value)) };
+}
+
+/** The two reads use separate read-only handles. Check both the file and
+ * the processes, so a registry replacement or PID reuse cannot look stable. */
+async function observeSettledUser(home: string, current: string, check: Check) {
+  if (!process.getuid?.() || !process.getgid?.()) throw Error('Expected a dedicated service account');
+  const { config, pids } = await supervisor(home, check);
+  if (config.scope !== 'user') throw Error('Expected a user manager');
+  const lifetimes = pids.map(pid => {
+    const life = readProcessLifetime(pid);
+    if (life.state !== 'alive') throw Error('Unconfirmed service lifetime');
+    return life.identity;
+  });
+  check('registry');
+  const file = join(home, 'runtime/state.db');
+  const { dev, ino } = fs.lstatSync(file, { bigint: true });
+  const runtime = await RuntimeInstallation.openReadOnly(home);
+  if (!runtime) throw Error('No installed runtime');
+  try {
+    const value = runtime.settledSelection();
+    const after = fs.lstatSync(file, { bigint: true });
+    if (after.dev !== dev || after.ino !== ino || value.current !== current)
+      throw Error('The enrolled runtime selection changed');
+    return { selection: describe(home, value), pids, dev, ino, lifetimes, supervisor: hash(JSON.stringify(config)) };
+  } finally { await runtime.close(); }
+}
+
+export async function withObservedUser(home: string, current: string,
+  ready: (selection: StageSelection, pids: number[]) => Promise<void>, check: Check = () => {}) {
+  const before = await observeSettledUser(home, current, check);
+  await ready(before.selection, before.pids);
+  if (!isDeepStrictEqual(before, await observeSettledUser(home, current, check)))
+    throw Error('Changed user service or selection');
+}
+
+async function serve(check: Check, observing: boolean) {
   if (process.platform !== 'linux' || process.getuid!() !== 0 || !process.send) throw Error('Requires the administrative Linux runtime');
   const { enterManagedInstance } = await import(new URL('../../data/operations/managed-account.mjs', import.meta.url).href);
+  // Load the native SQLite driver before permanently leaving the private
+  // administrative tree. Preloading alone opens no on-disk registry.
   await RuntimeInstallation.preloadExclusive();
   check('account');
   const { home } = enterManagedInstance('/root/.omnitron') as { home: string };
@@ -96,16 +166,15 @@ async function serve(check: (phase: keyof typeof stageSelectionChecks) => void) 
   process.send({ stage: 'ready' } satisfies Reply);
   const start = await opened;
   if (start?.stage !== 'open' || !digest.test(start.scope)) throw Error('Invalid stage scope');
-  check('supervisor');
-  const config = await readManagedRuntime(home);
-  if (!config) throw Error('No enrolled managed supervisor');
-  check('processes');
-  const pids = await Promise.all([managedJobPid(config, 'owner'), managedJobPid(config, 'backend')]);
-  await verifyManagedIsolation(config, pids[0], pids[1]);
-  for (const [job, pid] of [['owner', pids[0]], ['backend', pids[1]]] as const) {
-    if (fs.realpathSync('/proc/' + pid + '/exe') !== join(home, 'runtime/releases', config[job].artifact, 'node'))
-      throw Error('The managed service process differs from its enrolled runtime');
+  if (observing) {
+    await withObservedUser(home, start.scope, async (selection, pids) => {
+      const finish = receive();
+      process.send!({ stage: 'selected', home, pids, selection } satisfies Reply);
+      if ((await finish).stage !== 'finished') throw Error('Unexpected enrollment operation');
+    }, check);
+    return;
   }
+  const { pids } = await supervisor(home, check);
   check('registry');
   const runtime = await RuntimeInstallation.open(home, { existing: true });
   if (!runtime) throw Error('No installed runtime');
@@ -114,8 +183,7 @@ async function serve(check: (phase: keyof typeof stageSelectionChecks) => void) 
     await runtime.exclusive(async () => {
       const value = runtime.selection();
       if (!value) throw Error('The enrolled service account has no selected runtime');
-      const selection: StageSelection = { uid: process.getuid!(), gid: process.getgid!(), homeSha256: hash(home),
-        current: value.current, revision: value.revision, selectionSha256: hash(JSON.stringify(value)) };
+      const selection = describe(home, value);
       const confirmation = receive();
       process.send!({ stage: 'selected', home, pids, selection } satisfies Reply);
       const confirm = await confirmation;
@@ -129,9 +197,9 @@ async function serve(check: (phase: keyof typeof stageSelectionChecks) => void) 
   } finally { await runtime.close(); }
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url) && process.argv[2] === '--stage-selection') {
+if (process.argv[1] === fileURLToPath(import.meta.url) && (process.argv[2] === '--stage-selection' || process.argv[2] === '--observe-selection')) {
   let phase: keyof typeof stageSelectionChecks = 'runtime';
-  try { await serve(next => { phase = next; }); } catch (error) {
+  try { await serve(next => { phase = next; }, process.argv[2] === '--observe-selection'); } catch (error) {
     const reason = error instanceof Error && stageSelectionRefusals.includes(error.message) ? error.message : stageSelectionChecks[phase];
     if (process.connected) process.send?.({ stage: 'error', reason } satisfies Reply);
     process.exitCode = 1;

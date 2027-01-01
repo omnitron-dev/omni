@@ -436,6 +436,18 @@ service.command('user-pair-prepare').allowExcessArguments(false)
     if (!emitJson(result)) emitInfo(JSON.stringify(result));
   });
 
+service.command('user-enrollment').allowExcessArguments(false)
+  .description('Verify the current user service selection through the passive administrative receiver')
+  .requiredOption('--request <input>', 'Canonical enrollment request from the registered controller')
+  .structuredAction(async (options) => {
+    const { isJsonMode, emitJson } = await import('../commands/output.js');
+    if (!isJsonMode()) throw Error('Enrollment observation requires --json');
+    const { decodeUserEnrollmentRequest, confirmUserEnrollment } = await import('../shared/dto/user-enrollment.js');
+    const { observeUserEnrollment } = await import('../commands/user-enrollment.js');
+    const request = decodeUserEnrollmentRequest(options.request);
+    emitJson(confirmUserEnrollment(request, await observeUserEnrollment(structuredClone(request))));
+  });
+
 service.command('user-operator <operation>').allowExcessArguments(false)
   .description('Receive or inspect a qualified, inactive user manager operator under the Fleet lease')
   .requiredOption('--review <digest>', 'Exact recipient and operator placement review')
@@ -1450,6 +1462,13 @@ rollout.command('user-pair-prepare <file>').allowExcessArguments(false)
   .structuredAction(async (file: string, options) => {
     const { fleetUserPairPrepare } = await import('../commands/fleet-user-pair.js');
     await fleetUserPairPrepare(file, options.review);
+  });
+
+rollout.command('user-enrollment <file>').allowExcessArguments(false)
+  .description('Check a registered user service account and selected runtime without changing them')
+  .structuredAction(async (file: string) => {
+    const { fleetUserEnrollment } = await import('../commands/fleet-user-pair.js');
+    await fleetUserEnrollment(file);
   });
 
 rollout.command('user-operator <file>').allowExcessArguments(false)

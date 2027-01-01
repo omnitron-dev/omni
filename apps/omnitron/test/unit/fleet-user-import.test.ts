@@ -141,7 +141,7 @@ it('inspects an uncertain operator placement without retrying the archive transf
 
 it('limits user-manager delivery and execution to administrators', () => {
   expect(Reflect.getMetadata(METADATA_KEYS.METHOD_AUTH, NodeManagerRpcService.prototype, 'placeUserOperator').roles).toEqual(['admin']);
-  for (const name of ['transitionUserPair', 'importUserPair', 'prepareUserPair'])
+  for (const name of ['transitionUserPair', 'importUserPair', 'prepareUserPair', 'inspectUserEnrollment'])
     expect(Reflect.getMetadata(METADATA_KEYS.METHOD_AUTH, NodeManagerRpcService.prototype, name).roles).toEqual(['admin']);
 });
 

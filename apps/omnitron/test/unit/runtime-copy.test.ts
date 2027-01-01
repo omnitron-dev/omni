@@ -34,12 +34,35 @@ it.each([true, false])('retains the full seal, executable and verbatim links wit
     await fs.mkdir(staging);
     await fs.copyFile(node, path.join(staging, 'node'));
   }
+  const copy = vi.spyOn(fs, 'cp');
   await copyRuntimeTree(source, staging, prefilled ? node : undefined);
+  if (prefilled) {
+    expect(copy.mock.calls.some(([src, dst]) => src === node || dst === staging || dst === path.join(staging, 'node'))).toBe(false);
+    expect(copy.mock.calls.every(([, , options]) => options?.errorOnExist && !options.force)).toBe(true);
+  }
   expect(await fs.readlink(path.join(staging, 'packages/0/link'))).toBe('../1');
   expect(await verifyRuntimeArtifact(staging, seal.sha256)).toEqual(seal);
   await fs.writeFile(path.join(staging, 'packages/1/run'), 'x');
   await expect(verifyRuntimeArtifact(staging, seal.sha256)).rejects.toThrow('changed after sealing');
   await verifyRuntimeArtifact(source, seal.sha256);
+});
+
+it('rejects unexpected prefilled entries before copying and never adopts a link as the cloned Node', async () => {
+  const { source, staging, node } = await fixture();
+  await fs.mkdir(staging);
+  const staged = path.join(staging, 'node');
+  const foreign = path.join(staging, 'packages');
+  await fs.symlink(node, staged);
+  await fs.writeFile(foreign, 'unrelated');
+  const copy = vi.spyOn(fs, 'cp');
+  await expect(copyRuntimeTree(source, staging, node)).rejects.toThrow(/prefilled/);
+  expect(await fs.readFile(foreign, 'utf8')).toBe('unrelated');
+  await fs.unlink(foreign);
+  await expect(copyRuntimeTree(source, staging, node)).rejects.toThrow(/independent/);
+  await fs.unlink(staged);
+  await fs.link(node, staged);
+  await expect(copyRuntimeTree(source, staging, node)).rejects.toThrow(/independent/);
+  expect(copy).not.toHaveBeenCalled();
 });
 
 it('copies a read-only package parent in one pass without changing permissions', async () => {

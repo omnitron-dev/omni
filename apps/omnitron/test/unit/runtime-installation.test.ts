@@ -143,8 +143,13 @@ it.skipIf(process.platform !== 'darwin').each(['match', 'same volume', 'differen
       return stat;
     });
     let prefilled = false;
-    vi.spyOn(fs, 'cp').mockImplementation(async (...args) => {
-      const target = path.join(String(args[1]), 'node');
+    // Observe the first copy only. With a prefilled root, cp receives the
+    // individual entries inside staging, never the already existing root.
+    vi.spyOn(fs, 'cp').mockImplementationOnce(async (...args) => {
+      const destination = String(args[1]);
+      const staging = path.basename(destination).startsWith('.install-') ? destination : path.dirname(destination);
+      expect(path.basename(staging)).toMatch(/^\.install-/);
+      const target = path.join(staging, 'node');
       prefilled = await fs.lstat(target).then(() => true, () => false);
       if (prefilled) {
         expect((await fs.lstat(target)).ino).not.toBe((await fs.lstat(local)).ino);

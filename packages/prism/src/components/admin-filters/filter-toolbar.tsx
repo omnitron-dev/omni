@@ -200,7 +200,7 @@ export function FilterToolbar({
     startTransition(() => onChange({ ...values, [key]: value }));
   });
   useLayoutEffect(() => {
-    if (searchKey === undefined || localSearch === applied.current.value) return;
+    if (searchKey === undefined || localSearch === applied.current.value) return undefined;
     const timer = setTimeout(() => publishSearch(searchKey, localSearch), searchDebounce);
     return () => clearTimeout(timer);
   }, [searchKey, localSearch, searchDebounce, publishSearch]);

@@ -5,6 +5,51 @@ compares the registered receiver with a published release, a successful Linux
 handoff rehearsal and the retained rollback build. It supports systemd user
 and system installations. All modes leave the receiver running.
 
+## Measure allocated space before staging
+
+`pnpm exec xec host-usage --node-id "$NODE_ID" --fingerprint "$PIN"`
+exports a manual Pipeline for a registered Linux node. Use the reviewed
+Pipeline check, save, prepare and start flow. The pin check must pass before
+the fixed, idle-priority GNU du command starts. Read the completed step with
+`pipeline status --output`. Only a successful, untruncated result gives the
+scope total. Expiry leaves partial observations. The limit is six minutes
+for general scopes and twenty minutes for the separate Linux producer.
+
+The default scope is the root filesystem. Each row includes its descendants.
+Hard links count once per traversal. The command reports directories down to
+depth five with at least two billion bytes allocated. Separate mounts,
+including a separately mounted home partition, are excluded. For the standard
+service home use `--tree service-data` to separate rootless Docker volumes or
+`--tree runtime` to measure controller releases. `--tree outside-service`
+skips the service home when it has already been measured. For a large
+producer, split that pass into `outside-workers` and `producer`. A large tree is
+not evidence of obsolescence. The inspection never prunes objects.
+
+## Resolve an unconfirmed direct preparation
+
+For a single registered release where the saved preserve review differs from
+the current one, first verify a separate operator with the same receiver and
+the same two builds. Keep the original request, policy, terminal receipts
+and service units. Supply a private JSON file containing `operatorInbox`,
+`operatorManifest`, `operatorRecipient` from the independent delivery and
+`priorReview`, `priorHostReview`, `priorNativeReview`, `priorResidentReview`
+from the preceding accepted transition. Compare them with the previous
+controller receipt before approving any write.
+
+```sh
+pnpm exec xec update seal-deploy "$NODE_ID" "$REQUEST_ID" --pins "$PINS" --dry-run
+pnpm exec xec update seal-deploy "$NODE_ID" "$REQUEST_ID" --pins "$PINS" --review "$REVIEW"
+```
+
+Xec holds the deployment lock, checks the original journal and records the
+intent before dispatch. Under the native and resident locks, the independent
+operator must prove that the existing installation is unchanged and occupy
+the original preparation slot. After a lost reply use only the second command
+with `--observe`. A missing confirmation keeps the deployment blocked.
+Sealing preserves the historical unknown outcome. It neither renews a
+preserve policy nor starts an installation. Requalify the installed
+release and review a fresh deployment separately.
+
 ## Inputs
 
 Use the project checkout and the same physical development cache throughout.

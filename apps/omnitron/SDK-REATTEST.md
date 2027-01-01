@@ -28,8 +28,14 @@ equivalent direct command is
 omnitron --json sdk reattest --project-dir "$PROJECT" --stack "$STACK" --revision "$COMMIT"
 ```
 
-Supply the full 40-character project commit already selected by the
-deployment. This command never stops or starts a service. It checks the
+Supply the full project commit already selected by the deployment. Use
+`git -C "$PROJECT" rev-parse --verify 'HEAD^{commit}'` for the checked-out
+commit. Both consumer checkouts must use the same Git object format.
+SHA-1 uses 40 lowercase hexadecimal characters and SHA-256 uses 64. The
+CLI verifies the commit and tree in the repository's storage format and
+rejects abbreviations. Framework and runtime commits remain SHA-1.
+
+This command never stops or starts a service. It checks the
 existing start, so wait for startup to finish before calling it. The JSON
 result reports `state` as `accepted`, the review digest, application names,
 the current registry binding and the predecessor platform receipt. To

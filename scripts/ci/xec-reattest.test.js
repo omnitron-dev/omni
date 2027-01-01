@@ -51,9 +51,20 @@ for (const [mode, argv, extra] of [
   assert.deepEqual(output, [data]);
 });
 
+test('reattest carries full SHA-256 consumer IDs alongside a SHA-1 framework', async () => {
+  const { invoke, calls, data, output } = fixture();
+  const commit = 'c'.repeat(64);
+  data.revision = data.evidence.registrySdk.revision = commit;
+  data.evidence.registrySdk.tree = '1'.repeat(64);
+  await invoke(args.with(-1, commit));
+  assert.deepEqual(calls[0].slice(0, 3), [root, 'omnitron', command.with(-1, commit)]);
+  assert.deepEqual(output, [data]);
+});
+
 test('invalid revisions, ambiguous stacks and dry-run conflicts issue no command', async () => {
   const { invoke, calls } = fixture();
-  for (const argv of [args.with(-1, revision.slice(1)), args.with(4, 'wrong/dev'), [...args, '--review', 'x'],
+  for (const argv of [args.with(-1, revision.slice(1)), args.with(-1, '1'.repeat(63)), args.with(-1, 'A'.repeat(64)),
+    args.with(4, 'wrong/dev'), [...args, '--review', 'x'],
     [...args, '--dry-run', '--review', digest], ['--dry-run', ...args, '--review', digest], [...args, '--cli', 'untrusted']])
     await assert.rejects(invoke(argv));
   assert.equal(calls.length, 0);
@@ -76,6 +87,8 @@ for (const [label, change] of [
   ['wrong registration', (_, __, sdk) => { sdk.registeredPath = path.dirname(root); }],
   ['unexpected registry field', (_, __, sdk) => { sdk.extra = null; }],
   ['wrong revision binding', (_, __, sdk) => { sdk.revision = 'f'.repeat(40); }],
+  ['mixed Git tree format', (_, __, sdk) => { sdk.tree = '1'.repeat(64); }],
+  ['wrong framework format', (_, __, sdk) => { sdk.framework = 'f'.repeat(64); }],
   ['missing lock', (_, __, sdk) => { delete sdk.lock; }],
   ['missing imports', (_, __, sdk) => { sdk.imports = 0; }],
   ['unknown stop', (_, __, sdk) => { sdk.stop = 'unknown'; }],

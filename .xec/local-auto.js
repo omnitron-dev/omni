@@ -4,6 +4,7 @@ import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { releaseCommand } from '@xec-sh/ops/release';
 import { physicalCache } from './local-runtime-cleanup.js';
 import { developmentCacheDirectory } from '../apps/omnitron/bin/sdk-transition.js';
+import { sameConsumerFormat } from '../apps/omnitron/bin/sdk-git.js';
 import { sourceRenewalBase } from '../apps/omnitron/bin/source-renewal.js';
 import { saveEvidence } from './evidence.js';
 import { controllerEnvironment } from './controller-cli.js';
@@ -30,7 +31,7 @@ function registryIdentity(stack) {
   if (sdk?.protocol !== 1 || stack.savedSelection.kind !== 'unreported' ||
       ![sdk.registeredPath, sdk.root, stack.path].every(absolute) ||
       ![sdk.registeredPath, sdk.root].some(base => stack.path === base || stack.path.startsWith(base + path.sep)) ||
-      ![sdk.transition, sdk.stop].every(operationId) || ![sdk.revision, sdk.tree, sdk.framework].every(sha) ||
+      ![sdk.transition, sdk.stop].every(operationId) || !sameConsumerFormat(sdk.revision, sdk.tree) || !sha(sdk.framework) ||
       ![sdk.review, sdk.attemptSha256, sdk.lock, sdk.inputs, sdk.release].every(hash) ||
       !Number.isSafeInteger(sdk.imports) || sdk.imports <= 0)
     throw Error('Automatic sync requires a complete registry SDK attestation for the registered project');
@@ -124,6 +125,7 @@ export function automaticReview(previous, prepared, revision) {
   for (const key of Object.keys(old)) same(next[key], old[key], key);
   for (const [index, stack] of plan.stacks.entries()) {
     const prior = previous.plan.stacks[index].registrySdk;
+    if (prior) same(prior.revision.length, stack.registrySdk.revision.length, 'registry SDK Git object format');
     if (prior && prior.revision === stack.registrySdk.revision) same(prior.tree, stack.registrySdk.tree, 'registry SDK Git tree');
   }
   return { digest: id, from: target.commit, to: revision, stacks: next.stacks.map(s =>

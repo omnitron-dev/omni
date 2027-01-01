@@ -10,6 +10,7 @@ import { isDeepStrictEqual, parseArgs, promisify } from 'node:util';
 import { parseAllDocuments } from 'yaml';
 import { getWantedPackageManager } from '@pnpm/config.reader';
 import { frameworkPackage } from './pnpmfile-sdk.js';
+import { consumerCommit, consumerObjectId, sameConsumerFormat } from './sdk-git.js';
 import { sourceRenewalBase, renewalRegistration } from './source-renewal.js';
 import { sdkTransitionStatus, describeSdkTransition, sdkTransitionSettled, sdkAdoptionTransition, supersedeSdkTransition,
   prepareSdkTransition, readPreparedSdkTransition, checkPreparedSdkTransition, verifyPreparedRegistrySnapshot, beginSdkTransition, finishSdkTransition, recoverSdkTransition,
@@ -1217,13 +1218,13 @@ async function registryPreparation(root, candidate, plan, after) {
     } finally { await client.disconnect(); }
   }
   if (direct) return { serving, stopped, retired: transition.source, predecessor: transition.receiptSha256 };
-  const { stdout } = await exec('git', ['--no-replace-objects', 'rev-parse', '--verify', plan.after.revision + '^{tree}'], { cwd: candidate });
+  const tree = await registryTree(candidate, plan.after.revision);
   const { framework, imports, pnpm, lock, release } = plan.after;
   const installation = await moduleConfiguration(candidate);
   const relative = path.relative(candidate, installation.virtualStoreDir);
   if (!inside(candidate, installation.virtualStoreDir)) throw Error('Expected a project-owned registry virtual store');
   const intent = sha256(JSON.stringify({ operation: 'registry-snapshot', root, stack, owner, ...(retired && { retired }), before: plan.before,
-    installed: plan.installed, abi: plan.abi, framework, imports, pnpm, lock, release, tree: stdout.trim(), next: await consumerInputs(candidate, after.consumers),
+    installed: plan.installed, abi: plan.abi, framework, imports, pnpm, lock, release, tree, next: await consumerInputs(candidate, after.consumers),
     installation: { ...installation, virtualStoreDir: relative } }));
   return { intent, stopped, serving, ...(retired && { retired: retired.root }) };
 }
@@ -1302,6 +1303,8 @@ async function distributionChange(root, values, channel) {
   const oldRelease = values['previous-registry-artifacts'];
   const before = await side(source, oldRelease ? 'registry' : 'vendored', oldRelease);
   const after = await side(candidate, channel, values['registry-artifacts']);
+  if (!sameConsumerFormat(before.identity.revision, after.identity.revision))
+    throw Error('Previous and candidate SDK checkouts must use the same Git object format');
   if (before.identity.lock === after.identity.lock) throw Error('Expected distinct vendored distribution locks');
   const oldConsumers = new Map();
   if (before.consumers.size !== after.consumers.size) throw Error('The vendored workspace set changed');
@@ -1845,6 +1848,7 @@ function assertDistributionReceipt(root, transition, attempt, launch) {
     const { plan } = attempt;
     if (!plan || sha256(JSON.stringify(plan)) !== attempt.review || plan.operation !== attempt.mode ||
         plan.before.directory !== transition?.source || plan.before.revision !== attempt.previousRevision ||
+        !sameConsumerFormat(plan.before.revision, plan.after?.revision) ||
         !isDeepStrictEqual(plan.after, attempt.distribution) || !isDeepStrictEqual(plan.start.target, attempt.target) ||
         plan.start.stop !== launch.stop || plan.start.digest !== attempt.digest ||
         attempt.mode === 'registry' && !plan.after.release?.directory)
@@ -2454,15 +2458,16 @@ function matchesRegistryAnchor(attempt, anchor, stop) {
     anchor.inputs === attempt.distribution.inputs && anchor.imports === attempt.distribution.imports &&
     anchor.release === attempt.distribution.release.sha256 && anchor.imports > 0 &&
     [anchor.review, anchor.lock, anchor.inputs, anchor.release, anchor.attemptSha256].every(h => /^[a-f0-9]{64}$/.test(h)) &&
-    [anchor.framework, anchor.revision, anchor.tree].every(h => /^[a-f0-9]{40}$/.test(h)) &&
+    typeof anchor.framework === 'string' && /^[a-f0-9]{40}$/.test(anchor.framework) &&
+    sameConsumerFormat(attempt.distribution.revision, anchor.revision, anchor.tree) &&
     anchor.attemptSha256 === sha256(JSON.stringify(attempt)) &&
     anchor.stop === stop && typeof stop === 'string' && stop.length > 0;
 }
 
 async function registryTree(root, revision) {
-  if (!/^[a-f0-9]{40}$/.test(revision)) throw Error('Registry SDK review requires a Git commit');
-  const { stdout } = await exec('git', ['--no-replace-objects', 'rev-parse', '--verify', revision + '^{tree}'], { cwd: root });
-  return stdout.trim();
+  const { tree } = await consumerCommit(revision, async args =>
+    (await exec('git', ['--no-replace-objects', ...args], { cwd: root })).stdout);
+  return tree;
 }
 
 async function registryAnchor(registeredPath, root, attempt, installed, stop) {
@@ -3122,7 +3127,7 @@ export async function explainSdkStatus(projectDirectory, stack) {
     assertDistributionReceipt(root, receipt.transition, attempt, acknowledgedLaunch(root, stack, scope, attempt));
     previous = receipt.previous;
     expected = attempt.distribution;
-    if (typeof expected.revision !== 'string' || !/^[a-f0-9]{40}$/.test(expected.revision) ||
+    if (!consumerObjectId(expected.revision) ||
         !Number.isSafeInteger(expected.imports) || expected.imports < 1)
       throw Error('Incomplete registry baseline');
   } catch (error) {
@@ -3131,8 +3136,8 @@ export async function explainSdkStatus(projectDirectory, stack) {
   }
 
   const head = await checkoutRevision(root).catch(() => null);
-  const revision = typeof head === 'string' && /^[a-f0-9]{40}$/.test(head) ? head : null;
-  const readTree = commit => registryTree(root, commit).then(tree => /^[a-f0-9]{40}$/.test(tree) ? tree : null, () => null);
+  const revision = consumerObjectId(head) ? head : null;
+  const readTree = commit => registryTree(root, commit).catch(() => null);
   const tree = revision && await readTree(revision);
   const checkout = { revision, tree, recordedRevision: expected.revision,
     recordedTree: revision === expected.revision ? tree : await readTree(expected.revision),
@@ -3335,7 +3340,7 @@ export async function reconcileSdkLaunch(projectDirectory, stack) {
  * installation. The scoped receipt is readable only by SDK status. */
 export async function reattestRegistrySdk(projectDirectory, stack, revision, { check = false, review } = {}) {
   if (typeof stack !== 'string' || !stack || stack.includes('/') || stack.trim() !== stack ||
-      typeof revision !== 'string' || !/^[a-f0-9]{40}$/.test(revision) || typeof check !== 'boolean' ||
+      !consumerObjectId(revision) || typeof check !== 'boolean' ||
       review !== undefined && (check || typeof review !== 'string' || !/^[a-f0-9]{64}$/.test(review)))
     throw Error('Use sdk reattest --stack NAME --revision SHA [--check | --review DIGEST]');
   const root = await fs.realpath(projectDirectory);

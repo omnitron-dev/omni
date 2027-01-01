@@ -224,7 +224,7 @@ async function servingRegistry(paths = [modules], recorded?: { revision: string;
   const name = 'sample/local/api', target = { ...scope, infrastructure: 'preserve', workingTree: true };
   const start = { target, scope, stop: 'prior-stop', digest: '1'.repeat(64), applications: [[name, ['api', 'g0']]] };
   const digest = (text: string) => createHash('sha256').update(text).digest('hex');
-  const plan = { operation: 'registry', start, before: { directory: source, revision: '3'.repeat(40) },
+  const plan = { operation: 'registry', start, before: { directory: source, revision: '3'.repeat(recorded?.revision.length ?? 40) },
     after: { ...recorded, directory: root, imports: 1, lock: digest('current'), release: { directory: cache } } };
   const priorReview = recorded ? digest(JSON.stringify(plan)) : '2'.repeat(64), generations = [[name, 'g1']];
   await fs.writeFile(lock, 'current');
@@ -267,7 +267,7 @@ async function servingRegistry(paths = [modules], recorded?: { revision: string;
     next: { ...start, applications, stop: stopped.stop } };
 }
 
-it('explains checkout, import, profile and remount differences without admitting the stack', async () => {
+it.each(['sha1', 'sha256'])('explains %s checkout, import, profile and remount differences without admitting the stack', async format => {
   const manifest = { name: 'sample', packageManager: 'pnpm@12.1.0', dependencies: { '@omnitron-dev/example': '0.4.9' } };
   const installed = path.join(root, 'node_modules/@omnitron-dev/example');
   await fs.mkdir(installed, { recursive: true });
@@ -275,7 +275,7 @@ it('explains checkout, import, profile and remount differences without admitting
   await fs.writeFile(path.join(root, 'package.json'), JSON.stringify(manifest));
   for (const name of ['active', 'install']) await fs.unlink(path.join(state, name + '.json'));
   const git = (...args: string[]) => childProcess.execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
-  git('init', '-q');
+  git('init', '-q', '--object-format=' + format);
   await fs.writeFile(path.join(root, '.gitignore'), 'node_modules/\n.omnitron/\n');
   await fs.writeFile(path.join(root, 'pnpm-lock.yaml'), 'current');
   const commit = () => git('-c', 'user.email=test@example.org', '-c', 'user.name=Fixture',

@@ -177,6 +177,16 @@ it('confirms only a newly reviewed registry checkout with independent file and o
   expect(acceptsRuntimeLaunch({ ...input, binding: undefined })).toBe(false);
 });
 
+it('rejects a signed-off tree and commit in a different Git format from the installed consumer', () => {
+  const input = newReview();
+  input.binding.revision = digest('different format');
+  input.binding.tree = digest('matching tree length');
+  input.receipt.plan.stacks[0]!.registrySdk = { ...input.binding };
+  input.receipt.acceptance.stacks[0]!.registrySdk = { ...input.binding };
+  input.status.execution.consoleStartup.review.digest = input.receipt.digest = digest(input.receipt.plan);
+  expect(acceptsRuntimeLaunch(input)).toBe(false);
+});
+
 it('accepts a registered project alias with the canonical SDK root', () => {
   const input = newReview('/fixture/registered');
   expect(input.binding.registeredPath).not.toBe(input.attempt.profile.root);
@@ -571,7 +581,7 @@ vi.mock('../../dist/project/sdk-checkout.js', () => import('../../src/project/sd
 vi.mock('/dist/project/sdk-checkout.js', () => import('../../src/project/sdk-checkout.js'));
 vi.mock('../../dist/commands/stack-readiness.js', () => import('../../src/commands/stack-readiness.js'));
 
-it.each([false, true])('reattests once per stop without reissuing launches (new preserve digest=%s)', async changedLaunch => {
+it.each([[false, 'sha1'], [true, 'sha256']] as const)('reattests once per stop without reissuing launches (%s, %s)', async (changedLaunch, format) => {
   const temp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'registry-stack-')));
   const checkout = path.join(temp, 'current'), source = path.join(temp, 'previous');
   const home = path.join(temp, 'home'), records = path.join(home, 'runtime/local-updates');
@@ -600,7 +610,7 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
     for (const dir of [source, checkout]) {
       await fs.mkdir(state(dir), { recursive: true, mode: 0o700 });
       await fs.writeFile(path.join(state(dir), 'operation.sqlite'), '', { mode: 0o600 });
-      await git(dir, 'init', '-q');
+      await git(dir, 'init', '-q', '--object-format=' + format);
       await fs.writeFile(path.join(dir, '.gitignore'), 'node_modules/\n.omnitron/\n');
       await json(path.join(dir, 'package.json'), manifest);
       await fs.writeFile(path.join(dir, 'pnpm-workspace.yaml'), settings);
@@ -640,6 +650,7 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
     const planned = receipt.plan.stacks[0]!, accepted = receipt.acceptance.stacks[0]!;
     planned.path = checkout;
     const base = { ...planned.registrySdk!, root: checkout, registeredPath: checkout, attemptSha256: digest(attempt),
+      revision: previousRevision, tree: await git(source, 'rev-parse', 'HEAD^{tree}'),
       review: attempt.review, lock: distribution.lock, inputs: distribution.inputs, imports: 1 };
     planned.registrySdk = accepted.registrySdk = base;
     receipt.plan.instance = home;
@@ -689,6 +700,8 @@ it.each([false, true])('reattests once per stop without reissuing launches (new 
     await sdk.sdkCommand([...args, '--check']);
     const preview = JSON.parse(String(log.mock.calls.at(-1)![0]));
     expect(preview).toMatchObject({ state: 'reviewed', revision, confirmed: names });
+    expect(preview.evidence.registrySdk).toMatchObject({ revision, tree: await git(checkout, 'rev-parse', 'HEAD^{tree}'),
+      framework: distribution.framework });
     // Count actual child launches. Each settings pair checks its own pin,
     // including the final read after verifying the installed files.
     const calls = vi.mocked(spawn).mock.calls.filter(([program]) => program === 'pnpm').map(([, argv]) => argv);

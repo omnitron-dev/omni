@@ -207,6 +207,8 @@
   "files": [
     "OWNER-ACCESS-RECOVERY.md",
     "bin/sdk.js",
+    "bin/sdk-git.js",
+    "bin/sdk-git.d.ts",
     "bin/sdk-transition.js",
     "bin/source-renewal.js",
     "bin/source-renewal.d.ts",

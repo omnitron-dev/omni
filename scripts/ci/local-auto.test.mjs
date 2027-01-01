@@ -172,6 +172,19 @@ test('accepts a re-attested checkout and retained migration stop on the same reg
   assert.deepEqual(calls.filter(call => call.review), [{ review: input.digest }]);
 });
 
+test('preserves SHA-256 consumer pins through automatic review and recovery after a lost reply', async () => {
+  const { review, calls, input, previous, accepted } = fixture({ mixed: true, registry: true });
+  Object.assign(previous.plan.stacks[0].registrySdk, { revision: id('9'), tree: id('7') });
+  Object.assign(input.plan.stacks[0].registrySdk, { revision: id('1'), tree: id('2') });
+  for (const receipt of [previous, accepted]) {
+    receipt.acceptance.stacks = structuredClone(receipt.plan.stacks);
+    receipt.digest = digest(receipt.plan);
+  }
+  input.digest = digest(input.plan);
+  assert.equal((await synchronizeDevelopment(review)).state, 'accepted');
+  assert.deepEqual(calls.filter(call => call.review), [{ review: input.digest }]);
+});
+
 test('cannot drop, add, replace or incompletely re-attest a registry SDK during automatic review', async () => {
   for (const side of ['previous', 'candidate']) {
     for (const change of [
@@ -183,6 +196,9 @@ test('cannot drop, add, replace or incompletely re-attest a registry SDK during 
       stack => { stack.registrySdk.root = '/physical/other'; },
       stack => { stack.registrySdk.transition = 'cfbe4fa8-e4dd-4829-9a28-d565e6001949'; },
       stack => { stack.registrySdk.framework = '3'.repeat(40); },
+      stack => { stack.registrySdk.framework = id('3'); },
+      stack => { stack.registrySdk.tree = id('2'); },
+      stack => { Object.assign(stack.registrySdk, { revision: id('1'), tree: id('2') }); },
       stack => { stack.registrySdk.imports++; },
       ...['review', 'attemptSha256', 'lock', 'inputs', 'release'].map(key => stack => { stack.registrySdk[key] = id('9'); }),
       ...['stop', 'revision', 'tree'].map(key => stack => { delete stack.registrySdk[key]; }),

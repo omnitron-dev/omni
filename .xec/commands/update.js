@@ -14,6 +14,7 @@ import { retainNativeRuntime } from '../native-delivery.mjs';
 import { installedCopies, withLocalReader, withLocalRuntime, verifyLocalRuntime } from '../local-runtime.js';
 import { localCleanup, physicalCache } from '../local-runtime-cleanup.js';
 import { developmentCacheDirectory } from '../../apps/omnitron/bin/sdk-transition.js';
+import { consumerObjectId, sameConsumerFormat } from '../../apps/omnitron/bin/sdk-git.js';
 import { getExecutionSignal } from '@xec-sh/core';
 import { DEFAULT_SOCKET_PATH, OMNITRON_HOME } from '../../apps/omnitron/src/config/defaults.ts';
 import { inspectRuntimeUsage } from '../local-runtime-usage.js';
@@ -61,7 +62,7 @@ async function confirmReattestation(reply, directory, { stack, revision, dryRun,
     || !Array.isArray(proof.updates) || proof.updates.length !== 1 || !hash(proof.updates[0])
     || !exact(sdk, ['protocol', 'registeredPath', 'root', 'revision', 'tree', 'framework', 'imports', 'stop',
       'transition', 'review', 'attemptSha256', 'lock', 'inputs', 'release'])
-    || sdk.protocol !== 1 || sdk.root !== directory || sdk.revision !== revision || !gitSha(sdk.tree) || !gitSha(sdk.framework)
+    || sdk.protocol !== 1 || sdk.root !== directory || sdk.revision !== revision || !sameConsumerFormat(revision, sdk.tree) || !gitSha(sdk.framework)
     || !positive(sdk.imports) || !uuid(sdk.stop) || !uuid(sdk.transition)
     || ![sdk.review, sdk.attemptSha256, sdk.lock, sdk.inputs, sdk.release].every(hash)
     || typeof sdk.registeredPath !== 'string' || !path.isAbsolute(sdk.registeredPath)
@@ -184,8 +185,8 @@ async function runUpdate(operation, target, values, options) {
     return reply;
   }
   if (operation === 'reattest') {
-    if (!target || !component(values.stack) || !gitSha(values.revision) || (values.dryRun && values.review))
-      throw new UserError('Use reattest <project-dir> --stack <name> --revision <40-character sha> [--dry-run | --review <digest>]');
+    if (!target || !component(values.stack) || !consumerObjectId(values.revision) || (values.dryRun && values.review))
+      throw new UserError('Use reattest <project-dir> --stack <name> --revision <full project commit> [--dry-run | --review <digest>]');
     const { readerCommit } = values;
     if (readerCommit !== undefined && (!gitSha(readerCommit) || !(values.dryRun || values.review) ||
         !cache || !path.isAbsolute(cache)))

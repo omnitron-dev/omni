@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { consumerCommit } from '../../bin/sdk-git.js';
 import * as sdk from '../../bin/sdk.js';
 
 const { registryCheckoutProbe, registryStackReview } = sdk as typeof sdk & {
@@ -37,14 +38,14 @@ beforeEach(async () => {
 });
 afterEach(async () => { await fs.rm(root, { recursive: true, force: true }); });
 
-function fixture() {
+function fixture(revision = blob('from')) {
   const scope = { project: 'example', stack: 'dev' }, start = sum(scope);
   const apps = ['ui', 'api'].map((name, i) => ({ name, handleKey: 'example/dev/' + name,
     pid: i + 10, generation: 'new-' + name, status: 'online', health: 'healthy', instances: 1, restarts: 0, release: null }));
   const distribution = { lock: sum('lock'), inputs: sum('inputs'), framework: blob('framework'), imports: 1 };
   const attempt = { protocol: 1, mode: 'registry', state: 'confirmed', profile: { root },
     target: { ...scope, workingTree: true, infrastructure: 'preserve' }, digest: start, stop: 'stop',
-    transition: 'installed', review: sum('installed'), distribution: { ...distribution, release: { sha256: sum('release') } },
+    transition: 'installed', review: sum('installed'), distribution: { ...distribution, revision, release: { sha256: sum('release') } },
     launch: { stack: 'dev', scope, stop: 'stop', applications: apps.map(a => [a.handleKey, [a.name, 'old-' + a.name]]) },
     generations: apps.map(a => [a.handleKey, 'initial-' + a.name]) };
   const base = { protocol: 1, root, registeredPath: root, ...distribution, revision: blob('from'), tree: blob(old),
@@ -83,7 +84,10 @@ function fixture() {
     expect(dir).toBe(root);
     if (args[1] === '--show-toplevel') return root;
     if (args[0] === 'ls-tree') return args.at(-1) === base.tree ? old : next;
-    if (args[0] === 'rev-parse') return args.at(-1) === base.revision + '^{tree}' ? base.tree : binding.tree;
+    if (args[1] === '--show-object-format=storage') {
+      const anchor = args.at(-1) === base.revision + '^{tree}' ? base : binding;
+      return ['sha1', anchor.revision, anchor.tree].join('\n');
+    }
     throw Error('Unexpected Git query');
   });
   return { ui, serving, retained, sample: { attempt, receipt, status, live, view, binding, registration: { registeredPath: root, directory: root } } };
@@ -116,7 +120,7 @@ it('requires the exact scoped launch even when no renewal history is present', a
   await expect(registryCheckoutReview({ ...sample, startReview })).resolves.toMatchObject({ plan: { startReview } });
 });
 
-it('compares full NUL-delimited Git manifests and rejects worktree bytes hidden from status', async () => {
+it.each(['sha1', 'sha256'])('compares full %s Git manifests and rejects worktree bytes hidden from status', async format => {
   const { readLocalGit } = await vi.importActual<typeof import('../../src/release/workspace-source.js')>(
     '../../src/release/workspace-source.js');
   const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=test@example.invalid', ...args],
@@ -127,11 +131,11 @@ it('compares full NUL-delimited Git manifests and rejects worktree bytes hidden 
     git('commit', '-qm', message);
     const revision = git('rev-parse', 'HEAD').trim(), tree = git('rev-parse', 'HEAD^{tree}').trim();
     const raw = git('ls-tree', '--full-tree', '-rz', tree);
-    expect(raw).toMatch(/100755 blob [a-f0-9]{40}\tui\/start\.js\0/);
+    expect(raw).toContain('100755 blob ' + git('rev-parse', 'HEAD:ui/start.js').trim() + '\tui/start.js\0');
     expect(raw).toContain('\tui/public/шрифт 2.woff2\0');
     return { revision, tree, sha256: createHash('sha256').update(raw).digest('hex') };
   };
-  git('init', '-q');
+  git('init', '-q', '--object-format=' + format);
   const font = path.join(root, 'ui/public/шрифт 2.woff2');
   await fs.chmod(path.join(root, 'ui/start.js'), 0o755);
   await fs.writeFile(font, Buffer.from([0, 255, 31]));
@@ -139,7 +143,17 @@ it('compares full NUL-delimited Git manifests and rejects worktree bytes hidden 
   await fs.writeFile(font, Buffer.from([0, 255, 32]));
   await fs.writeFile(path.join(root, 'ui/public/site.css'), 'body { color: navy }\n');
   const after = snapshot('assets');
-  const { sample, ui } = fixture();
+  const read = (args: string[]) => readLocalGit(root, args);
+  await expect(consumerCommit(after.revision, read)).resolves.toEqual({ format, tree: after.tree });
+  if (format === 'sha256') {
+    const prefix = after.revision.slice(0, 40);
+    expect(git('rev-parse', '--verify', prefix + '^{commit}').trim()).toBe(after.revision);
+    await expect(consumerCommit(prefix, read)).rejects.toThrow('repository object format');
+  }
+  const other = format === 'sha1' ? 'sha256' : 'sha1';
+  await expect(consumerCommit(after.revision, async () => [other, after.revision, after.tree].join('\n')))
+    .rejects.toThrow('repository object format');
+  const { sample, ui } = fixture(before.revision);
   ui.staticCheckoutFiles.push('public/шрифт 2.woff2');
   const { receipt, binding, status } = sample;
   Object.assign(receipt.plan.stacks[0]!.registrySdk, { revision: before.revision, tree: before.tree });
@@ -184,6 +198,9 @@ const cases: Array<[string, (fixture: Fixture) => void]> = [
   ['different SDK', f => { f.sample.binding.inputs = sum('new'); }],
   ['unhealthy sibling', f => { f.sample.live.apps[1]!.health = 'degraded'; }],
   ['incomplete manifest', () => { next = next.slice(0, -1); }],
+  ['mixed blob format', () => { next = next.replace(blob('api/main.ts'), sum('api/main.ts')); }],
+  ['mixed tree format', f => { f.sample.binding.tree = sum('tree'); }],
+  ['mixed commit format', f => { f.sample.binding.revision = sum('commit'); }],
   ['symlink in tree', () => { next = next.replace('100644', '120000'); }],
   ['changed sibling', () => { next = next.replace(blob('api/main.ts'), blob('other')); }],
   ['changed package', () => { next = next.replace(blob('ui/package.json'), blob('other')); }],

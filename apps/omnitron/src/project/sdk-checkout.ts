@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { constants, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { consumerCommit, sameConsumerFormat } from '../../bin/sdk-git.js';
 import { readLocalGit } from '../release/workspace-source.js';
 import { resolveAppPath } from '../config/app-path.js';
 import type { ReviewedRuntimeUpdateStack, RuntimeRegistrySdk, RuntimeUpdatePlan } from '../shared/dto/runtime-update.js';
@@ -13,6 +14,7 @@ function refuse(reason: string): never {
 }
 
 const digest = (bytes: string) => createHash('sha256').update(bytes).digest('hex');
+const blobId = (object: string) => object.slice('100644 blob '.length);
 const relative = (value: string) => value && !/[\\:\0\r\n\uFFFD]/.test(value) &&
   value.split('/').every(part => part && part !== '.' && part !== '..' && part !== '.git' && part !== 'node_modules');
 
@@ -71,40 +73,39 @@ async function declaredAssets(plan: RuntimeUpdatePlan, prior: ReviewedRuntimeUpd
 
 async function tree(root: string, anchor: RuntimeRegistrySdk) {
   const read = (args: string[]) => readLocalGit(root, args).catch(() => refuse('Git object unavailable'));
-  if (!/^[a-f0-9]{40}$/.test(anchor.revision) || !/^[a-f0-9]{40}$/.test(anchor.tree) ||
-      await read(['rev-parse', '--verify', anchor.revision + '^{tree}']) !== anchor.tree)
-    refuse('Git tree differs from its SDK anchor');
+  const commit = await consumerCommit(anchor.revision, read).catch(() => refuse('Git commit or object format differs from its SDK anchor'));
+  if (commit.tree !== anchor.tree) refuse('Git tree differs from its SDK anchor');
   const list = await read(['ls-tree', '--full-tree', '-rz', anchor.tree]);
   const files = new Map<string, string>();
   if (!list.endsWith('\0')) refuse('incomplete Git tree');
   for (const row of list.slice(0, -1).split('\0')) {
     const [object, file, extra] = row.split('\t');
-    if (!object || !/^100(?:644|755) blob [a-f0-9]{40}$/.test(object) ||
+    if (!object || !/^100(?:644|755) blob /.test(object) || !sameConsumerFormat(anchor.tree, blobId(object)) ||
         !file || !relative(file) || extra !== undefined || files.has(file))
       refuse('Git tree contains a link, submodule or ambiguous path');
     files.set(file, object);
   }
-  return { files, manifest: digest(list) };
+  return { files, manifest: digest(list), format: commit.format };
 }
 
 // Status and index stat caching alone are insufficient (skip-worktree,
 // assume-unchanged, clean/smudge filters). Check actual tracked bytes and
 // modes once, without materializing a second checkout or following links.
-async function verifyFile(file: string, object: string, buffer: Buffer) {
+async function verifyFile(file: string, object: string, format: 'sha1' | 'sha256', buffer: Buffer) {
   if (await fs.realpath(file) !== file) refuse('indirect checkout path');
   const fd = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await fd.stat({ bigint: true });
     if (!stat.isFile() || stat.nlink !== 1n || (stat.mode & 0o111n) !== (object.startsWith('100755 ') ? 0o111n : 0n))
       refuse('checkout mode or link changed');
-    const hash = createHash('sha1').update('blob ' + stat.size + '\0');
+    const hash = createHash(format).update('blob ' + stat.size + '\0');
     for (;;) {
       const { bytesRead } = await fd.read(buffer, 0, buffer.length, null);
       if (!bytesRead) break;
       hash.update(buffer.subarray(0, bytesRead));
     }
     const end = await fs.lstat(file, { bigint: true });
-    if (hash.digest('hex') !== object.slice(-40) || end.dev !== stat.dev || end.ino !== stat.ino || end.ctimeNs !== stat.ctimeNs)
+    if (hash.digest('hex') !== blobId(object) || end.dev !== stat.dev || end.ino !== stat.ino || end.ctimeNs !== stat.ctimeNs)
       refuse('checkout differs from committed files');
   } finally { await fd.close(); }
 }
@@ -118,6 +119,7 @@ export async function staticCheckoutProof(plan: RuntimeUpdatePlan, prior: Review
   if (await readLocalGit(root, ['rev-parse', '--show-toplevel']).catch(() => null) !== root)
     refuse('the registered workspace must be the repository root');
   const before = await tree(root, base), after = await tree(root, next);
+  if (before.format !== after.format) refuse('Git object format changed');
   if (!scripts.every(name => before.files.has(name)) ||
       !['ts', 'js', 'mjs'].some(ext => before.files.has('omnitron.config.' + ext)))
     refuse('the accepted application scripts and configuration must be tracked');
@@ -133,6 +135,6 @@ export async function staticCheckoutProof(plan: RuntimeUpdatePlan, prior: Review
   if (!changes) refuse('no reviewed static asset changed');
   const buffer = Buffer.allocUnsafe(64 * 1024);
   for (const [name, object] of after.files)
-    await verifyFile(path.join(root, name), object, buffer).catch(() => refuse('physical checkout differs from its Git manifest'));
+    await verifyFile(path.join(root, name), object, after.format, buffer).catch(() => refuse('physical checkout differs from its Git manifest'));
   return { app, changes, revision: base.revision, tree: base.tree, before: before.manifest, after: after.manifest };
 }

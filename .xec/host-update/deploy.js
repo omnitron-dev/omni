@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import { archiveTiming, receiverInspectionTiming } from '../../apps/omnitron/src/shared/fleet-transition-timing.ts';
+import { pairPreviewSource, previewBootProof, requirePreviewBoot } from '../../apps/omnitron/src/shared/system-preview.ts';
 import { readOwnedServiceBytes } from '../../apps/omnitron/src/commands/service-record.ts';
 import { deliveryRecipient, platformDeployment as platform } from '../../apps/omnitron/src/shared/host-deployment-policy.ts';
 import { parseStrict } from '../../apps/omnitron/data/operations/recovery-observations.js';
@@ -349,8 +350,13 @@ async function preflight(p, s) {
   return { a, c, sample, builds, operatorBytes: operator.bytes };
 }
 
-async function preview(p, operator, directory, services, preflightBuilds) {
+async function preview(p, operator, directory, services, preflightBuilds, sample) {
   const stackReview = [];
+  const proofs = new Map();
+  const source = (key, host) => {
+    const [project, stack] = key.split('/');
+    return pairPreviewSource({ project, stack }, host.apps.filter(app => app.name.startsWith(key + '/'))).source;
+  };
   let revision;
   for (const key of p.stacks) {
     const [project, stack] = key.split('/');
@@ -359,6 +365,14 @@ async function preview(p, operator, directory, services, preflightBuilds) {
     if (!Number.isSafeInteger(result?.revision) || result.revision < 1 || (revision ?? result.revision) !== result.revision ||
         !Array.isArray(result.reports) || result.reports.length !== 2) throw Error('Inconsistent native selection or stack previews');
     revision = result.revision;
+    const boot = previewBootProof.safeParse(result.boot);
+    if (!boot.success || !digest(result.reports[0]?.digest) || result.reports[0].digest !== result.reports[1]?.digest)
+      throw Error('Missing verified rollback preview. Use a boot-aware system operator.');
+    await saveEvidence(path.join(directory, 'boot-' + proofs.size + '.json'), {
+      project, stack, revision, stop: result.reports[0].digest, ...boot.data,
+    });
+    requirePreviewBoot(boot.data, source(key, sample));
+    proofs.set(key, boot.data);
     for (const row of result.reports) {
       const file = path.join(directory, 'preview-' + stackReview.length + '.json');
       await saveEvidence(file, row);
@@ -380,6 +394,7 @@ async function preview(p, operator, directory, services, preflightBuilds) {
       p.handoffIntent && (!Number.isSafeInteger(checked.plan.qualification.verifiedJob) || checked.plan.qualification.verifiedJob < 1) ||
       !same(checked.plan.host.stacks, p.stacks) || checked.plan.host.nodeId !== p.nodeId)
     throw Error('The fresh, independently rechecked deployment plan differs');
+  for (const [key, proof] of proofs) requirePreviewBoot(proof, source(key, checked.plan.host));
   return { revision, hostReview: checked.digest, planReview: checked.delivery.sha256,
     applications: checked.plan.host.apps.length, containers: checked.plan.pair.stackReviews.resources.containers.length };
 }
@@ -715,7 +730,7 @@ export async function deploy(file, { dryRun, review: unitReview }, services) {
     verifyStage(await inspect(fleet('status', requestId, '--wait'), 1_800_000), requestId, sample, a, c);
     await deliver('operator');
     if (!log.review) {
-      const review = await preview(p, log.operator, directory, observations, builds);
+      const review = await preview(p, log.operator, directory, observations, builds, sample);
       await record({ review, phase: 'rechecked' });
     }
     await deliver('plan');

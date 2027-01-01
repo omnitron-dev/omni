@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import { readPairPreviews, systemPreview } from '../../src/commands/systemd-preview.js';
+import { checkedPairPreview, pairPreviewSource, requirePreviewBoot } from '../../src/shared/system-preview.js';
 import { previewFixture } from './systemd-preview.fixture.js';
 
 const runner = vi.hoisted(() => vi.fn());
@@ -23,26 +24,33 @@ it('reads both artifacts between identical installation snapshots, including an 
   const installation = ['backend', 'installation'];
   expect(read.mock.calls.map(([args]) => args)).toEqual([installation,
     ...[request.baseline, request.target].map(runtime =>
-      ['stack', 'stop', 'store', 'live', '--keep-infrastructure', '--for-runtime', runtime, '--dry-run']), installation]);
+      ['stack', 'stop', 'store', 'live', '--keep-infrastructure', '--for-runtime', runtime, '--dry-run']),
+    ['stack', 'status', 'store', 'live'], ['stack', 'start', 'store', 'live', '--infrastructure', 'preserve', '--dry-run'],
+    ['stack', 'status', 'store', 'live'], installation]);
 });
 
 it('bounds the dedicated transient unit inside the CLI deadline and only invokes read-only commands', async () => {
   const { request, obs, data } = previewFixture();
   runner.mockReset().mockImplementation(async () => ({ stdout: JSON.stringify({ ok: true, data: obs.shift() }) }));
   await expect(systemPreview(request)).resolves.toEqual(data);
-  expect(runner).toHaveBeenCalledTimes(4);
+  expect(runner).toHaveBeenCalledTimes(7);
+  let total = 0;
   for (const [index, [exe, args, options]] of runner.mock.calls.entries()) {
+    const seconds = [20, 90, 90, 25, 90, 25, 20][index]!;
+    total += seconds;
     expect(exe).toBe('/usr/bin/systemd-run');
     expect(args).toEqual(expect.arrayContaining(['--uid=1001', '--gid=1002', '--property=NoNewPrivileges=yes',
-      '--property=BindPaths=/srv/state:/srv/view', '--property=RuntimeMaxSec=85s', '--property=TimeoutStopSec=3s',
+      '--property=BindPaths=/srv/state:/srv/view', '--property=RuntimeMaxSec=' + (seconds - 5) + 's', '--property=TimeoutStopSec=3s',
       '--property=KillMode=control-group', '--json']));
     expect(args).not.toContain('--property=RuntimeMaxSec=2h');
     expect(args).not.toContain('--review');
-    if (index === 1 || index === 2) expect(args).toContain('--dry-run');
+    if (index === 1 || index === 2 || index === 4) expect(args).toContain('--dry-run');
+    else if (index === 3 || index === 5) expect(args.slice(-4)).toEqual(['stack', 'status', 'store', 'live']);
     else expect(args.slice(-2)).toEqual(['backend', 'installation']);
-    expect(options).toEqual({ timeout: 90_000, maxBuffer: 1024 * 1024,
+    expect(options).toEqual({ timeout: seconds * 1000, maxBuffer: 1024 * 1024,
       env: { LANG: 'C', LC_ALL: 'C', PATH: '/usr/sbin:/usr/bin:/sbin:/bin' } });
   }
+  expect(total).toBeLessThan(390);
 });
 
 it.each([
@@ -50,11 +58,11 @@ it.each([
   { bootstrap: 'f'.repeat(64) }, { selectedAt: '2026-02-21T12:01:00.000Z' }, { extra: 'field' },
 ])('rejects selector drift at a stable activation fence %o', async drift => {
   const { request, installed, obs } = previewFixture();
-  obs[3] = { ...installed, selection: { ...installed.selection, ...drift } };
+  obs[6] = { ...installed, selection: { ...installed.selection, ...drift } };
   await expect(readPairPreviews(request, async () => obs.shift())).rejects.toThrow();
 });
 
-it.each([0, 3])('rejects pending activation on snapshot %d', async index => {
+it.each([0, 6])('rejects pending activation on snapshot %d', async index => {
   const { request, installed, obs } = previewFixture();
   const read = vi.fn(async () => {
     const reply = obs.shift();
@@ -92,3 +100,67 @@ it.each(invalid)('rejects divergent previews for %s', async (_label, change) => 
   change(data.reports[1]!);
   await expect(readPairPreviews(request, async () => obs.shift())).rejects.toThrow();
 });
+
+it.each(['missing', 'relocated', 'changed generation', 'other source'] as const)(
+  'projects only scoped digests and blocks an unconfirmed return (%s)', async fault => {
+    const { request, scope, obs, stack, data, start } = previewFixture();
+    if (fault === 'missing') obs[3] = obs[5] = { ...stack, infrastructureReview: null };
+    if (fault === 'relocated') start.digest = 'b'.repeat(64);
+    const result = await readPairPreviews(request, async () => obs.shift());
+    expect(JSON.stringify(result)).not.toContain('private-fixture-value');
+    const app = structuredClone(stack.apps[0]!);
+    if (fault === 'changed generation') app.generation = '12345678-0000-4000-8000-123456780000';
+    if (fault === 'other source') app.release.treeSha256 = 'f'.repeat(64);
+    const { source } = pairPreviewSource(scope, [{ name: app.handleKey, generation: app.generation, origin: app.release }]);
+    expect(() => requirePreviewBoot(result.boot!, source)).toThrow();
+    expect(checkedPairPreview(result, scope).boot?.source).toBe(data.boot.source);
+    const { revision, reports } = data;
+    expect(checkedPairPreview({ revision, reports }, scope)).toEqual({ revision, reports });
+  });
+
+it('allows a single-use reconcile return under both cold protocols and an explicitly empty review', async () => {
+  const { request, data, obs, stack } = previewFixture();
+  obs[3] = obs[5] = { ...stack, infrastructureReview: null, infrastructureMode: 'reconcile' };
+  const result = await readPairPreviews(request, async () => obs.shift());
+  expect(() => requirePreviewBoot(result.boot!, data.boot.source)).not.toThrow();
+});
+
+it.each([undefined, { state: 'unreported' }])('binds the working-tree generations with release %o', async release => {
+  const { request, obs, stack, start, scope } = previewFixture();
+  const app = { ...stack.apps[0]!, release };
+  obs[3] = obs[5] = { ...stack, selectedRelease: undefined, apps: [app] };
+  obs[4] = { ...start, selection: { workingTree: true } };
+  const result = await readPairPreviews(request, async () => obs.shift());
+  const { source } = pairPreviewSource(scope, [{ name: app.handleKey, generation: app.generation, origin: { state: 'unreported' } }]);
+  expect(() => requirePreviewBoot(result.boot!, source)).not.toThrow();
+});
+
+it.each(['managed origin', 'application only', 'unreported ID', 'modified', 'absent release'] as const)(
+  'keeps %s outside the authority of a direct rollback', async fault => {
+    const { request, obs, stack, start } = previewFixture();
+    if (fault === 'managed origin') obs[3] = { ...stack, config: { type: 'local', managedOrigin: request } };
+    else if (fault === 'application only') obs[4] = { ...start, targets: [{ node: 'local', applicationOnly: true }] };
+    else {
+      const release = fault === 'unreported ID' ? { state: 'unreported', releaseId: 'old' } :
+        fault === 'modified' ? { state: 'modified' } : undefined;
+      obs[3] = obs[5] = { ...stack, apps: [{ ...stack.apps[0]!, release }],
+        ...(fault !== 'absent release' && { selectedRelease: undefined }) };
+      if (fault !== 'absent release') obs[4] = { ...start, selection: { workingTree: true } };
+    }
+    await expect(readPairPreviews(request, async () => obs.shift())).rejects.toThrow();
+  });
+
+it.each(['consumer', 'launch', 'source', 'container', 'scope', 'policy', 'revision', 'protocol', 'target'] as const)(
+  'does not accept a drifted %s as rollback evidence', async fault => {
+    const { request, obs, stack, start, data } = previewFixture();
+    if (fault === 'consumer') stack.apps[0]!.release.consumer.manifestSha256 = 'd'.repeat(64);
+    if (fault === 'launch') stack.apps[0]!.release.launchId = '12345678-0000-4000-8000-123456780000';
+    if (fault === 'source') start.selection.release = 'producer';
+    if (fault === 'container') start.targets[0]!.infrastructure.containers[0]!.id = 'e'.repeat(64);
+    if (fault === 'scope') obs[3] = { ...stack, runtimeScope: { project: 'else', stack: 'live' } };
+    if (fault === 'policy') obs[5] = { ...stack, infrastructureReview: 'e'.repeat(64) };
+    if (fault === 'revision') obs[5] = { ...stack, selectedRelease: { ...stack.selectedRelease, id: 'new' } };
+    if (fault === 'protocol') data.reports[0]!.backupWindow.infrastructure.runtimeRestartProtocol = 2;
+    if (fault === 'target') obs[4] = { ...start, targets: [...start.targets, start.targets[0]] };
+    await expect(readPairPreviews(request, async () => obs.shift())).rejects.toThrow();
+  });

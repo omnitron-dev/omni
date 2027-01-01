@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { z } from 'zod';
-import { checkedPairPreview, previewComponent } from '../shared/system-preview.js';
+import { checkedPairPreview, pairPreviewSource, previewComponent } from '../shared/system-preview.js';
 import { systemPairHost } from './systemd-pair.js';
 import { trustedTool, workerProperties } from './systemd-pair-transition.js';
 
@@ -16,6 +16,65 @@ const selection = z.object({ activation: z.null(), selection: z.strictObject({
   previous: digest.nullable(), bootstrap: digest, selectedAt: z.iso.datetime(),
 }) });
 const run = promisify(execFile);
+
+const status = z.object({
+  name: previewComponent, type: z.literal('local'), status: z.literal('running'),
+  // A managed allocation belongs to the user-pair path with a separate
+  // authenticated stop pin. A direct transition has no such authority.
+  config: z.object({ type: z.literal('local'), managedOrigin: z.never().optional() }),
+  runtimeScope: z.strictObject({ project: previewComponent, stack: previewComponent }),
+  infrastructureMode: z.enum(['preserve', 'reconcile']), infrastructureReview: digest.nullable(),
+  selectedRelease: z.strictObject({ id: previewComponent, manifestSha256: digest }).optional(),
+  apps: z.array(z.object({ name: previewComponent, handleKey: z.string(), generation: z.string().min(1),
+    status: z.literal('online'), release: z.object({ state: z.literal('unreported'), releaseId: z.never().optional() }).or(
+      z.object({ state: z.literal('confirmed'), basis: z.literal('verified-launch'), launchId: z.string() }).passthrough()).optional() })),
+});
+const start = z.object({
+  protocol: z.literal(1), project: previewComponent, stack: previewComponent, digest, infrastructure: z.literal('preserve'),
+  selection: z.union([z.strictObject({ release: previewComponent }), z.strictObject({ workingTree: z.literal(true) })]),
+  targets: z.tuple([z.object({ node: z.literal('local'), reason: z.never().optional(), applicationOnly: z.never().optional(),
+    infrastructure: z.object({ protocol: z.literal(1), mode: z.literal('preserve'), digest,
+      scope: z.strictObject({ project: previewComponent, stack: previewComponent }).optional(),
+      containers: z.array(z.object({ name: previewComponent, id: digest })) }) })]),
+});
+
+// A direct return boots the original registration. A valid stop observation
+// cannot prove that its ordinary start still matches the durable authority.
+async function previewBoot(scope: { project: string; stack: string }, report: ReturnType<typeof checkedPairPreview>['reports'][0],
+  read: (args: string[]) => Promise<unknown>) {
+  const { project, stack } = scope;
+  const current = async () => {
+    const state = status.parse(await read(['stack', 'status', project, stack]));
+    const apps = state.apps.map(app => {
+      if (app.handleKey !== project + '/' + stack + '/' + app.name ||
+          app.release?.state === 'confirmed' && app.release.launchId !== app.generation)
+        throw Error('Unconfirmed system preview generation');
+      // Older stack views omit release on checkouts. Require the same absent
+      // selection and explicit working-tree review as systemPairInventory.
+      return { name: app.handleKey, generation: app.generation, origin: app.release ?? { state: 'unreported' } };
+    });
+    const { source, release, names } = pairPreviewSource(scope, apps);
+    if (state.name !== stack || !isDeepStrictEqual(state.runtimeScope, scope) ||
+        !isDeepStrictEqual(names, [...report.targets[0].applications].sort()) ||
+        !isDeepStrictEqual(state.selectedRelease, release ?? undefined))
+      throw Error('Different system preview selection');
+    return { source, mode: state.infrastructureMode, savedStart: state.infrastructureReview, release };
+  };
+  const { source, mode, savedStart, release } = await current();
+  const review = start.parse(await read(['stack', 'start', project, stack, '--infrastructure', 'preserve', '--dry-run']));
+  const retained = report.backupWindow.infrastructure.containers;
+  const native = review.targets[0].infrastructure;
+  const rows = native.containers;
+  if (review.project !== project || review.stack !== stack ||
+      native.scope && !isDeepStrictEqual(native.scope, scope) ||
+      !isDeepStrictEqual(review.selection, release ? { release: release.id } : { workingTree: true }) ||
+      new Set(rows.map(item => item.name)).size !== rows.length ||
+      !isDeepStrictEqual(rows.map(item => item.name).sort(), [...report.targets[0].containers].sort()) ||
+      rows.some(item => !retained.some(c => c.id === item.id && c.name === item.name)) ||
+      !isDeepStrictEqual(await current(), { source, mode, savedStart, release }))
+    throw Error('The system preview changed during rollback verification');
+  return { protocol: 1, source, mode, savedStart, currentStart: review.digest };
+}
 
 // Both previews use the service account and the identical private mount view.
 // The unprivileged CLI never receives a review, an executable or a path from the caller.
@@ -33,8 +92,15 @@ export async function readPairPreviews(request: unknown, read: (args: string[]) 
     const report = await read(['stack', 'stop', project, stack, '--keep-infrastructure', '--for-runtime', artifact, '--dry-run']);
     reports.push(report);
   }
+  const scope = { project, stack };
+  const result = checkedPairPreview({ revision: first.revision, reports }, scope, [baseline, target]);
+  if (result.reports.some(report => report.backupWindow.infrastructure.coldStackAdmissionProtocol !== 1 ||
+      report.backupWindow.infrastructure.runtimeRestartProtocol !== 1))
+    throw Error('Missing cold start or restart capability');
+  const boot = await previewBoot(scope, result.reports[0], read)
+    .catch(() => { throw Error('Unconfirmed read-only system rollback preview'); });
   if (!isDeepStrictEqual(await selected(), first)) throw Error('The native selection changed during preview');
-  return checkedPairPreview({ revision: first.revision, reports }, { project, stack }, [baseline, target]);
+  return checkedPairPreview({ ...result, boot }, scope, [baseline, target]);
 }
 
 export async function systemPreview(options: unknown) {
@@ -45,13 +111,16 @@ export async function systemPreview(options: unknown) {
   // that unit independently, including its children, inside the CLI timeout.
   const properties = workerProperties({ account, home: instance, state }, { owner: baseline, guardian: baseline, target }, group)
     .filter(property => !property.startsWith('--property=RuntimeMaxSec='));
-  properties.push('--property=RuntimeMaxSec=85s', '--property=TimeoutStopSec=3s', '--property=KillMode=control-group');
+  properties.push('--property=TimeoutStopSec=3s', '--property=KillMode=control-group');
   const node = trustedTool(process.execPath);
   const cli = trustedTool(fileURLToPath(new URL('../cli/omnitron.js', import.meta.url)));
   return readPairPreviews(request, async args => {
+    // 2 selector reads, 2 stack observations and 3 reviews fit the 390s Fleet bound.
+    const seconds = args[0] === 'backend' ? 20 : args[1] === 'status' ? 25 : 90;
     const { stdout } = await run('/usr/bin/systemd-run', ['--system', '--no-ask-password', '--quiet', '--pipe',
-      '--wait', '--collect', '--uid=' + uid, '--gid=' + gid, ...properties, '--', node, cli, '--json', ...args],
-    { timeout: 90_000, maxBuffer: 1024 * 1024, env: { LANG: 'C', LC_ALL: 'C', PATH: '/usr/sbin:/usr/bin:/sbin:/bin' } })
+      '--wait', '--collect', '--uid=' + uid, '--gid=' + gid, ...properties, '--property=RuntimeMaxSec=' + (seconds - 5) + 's',
+      '--', node, cli, '--json', ...args],
+    { timeout: seconds * 1000, maxBuffer: 1024 * 1024, env: { LANG: 'C', LC_ALL: 'C', PATH: '/usr/sbin:/usr/bin:/sbin:/bin' } })
       .catch(() => { throw Error('Dedicated account preview failed'); });
     const result = JSON.parse(stdout);
     if (result?.ok !== true) throw Error('Unconfirmed read-only preview');

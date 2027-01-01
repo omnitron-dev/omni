@@ -11,6 +11,7 @@ import { command } from '../../.xec/commands/update.js';
 import { platformDeployment as platform } from '../../apps/omnitron/src/shared/host-deployment-policy.ts';
 import { deploy, supersedeDeployment } from '../../.xec/host-update/deploy.js';
 import { inventory } from '../../.xec/host-update/inventory.js';
+import { pairPreviewSource } from '../../apps/omnitron/src/shared/system-preview.ts';
 
 const { Command } = createRequire(import.meta.resolve('@xec-sh/cli'))('commander');
 const h = c => c.repeat(64);
@@ -28,7 +29,7 @@ async function setup(t) {
   await save();
   const a = { commit: 'a'.repeat(40), runtime: h('a') }, c = { commit: p.targetCommit, runtime: h('c') };
   const sample = { nodeId: p.nodeId, target: 'alpha', ownerId: randomUUID(), pids: { owner: 17 },
-    apps: [{}, {}], stacks: p.stacks };
+    apps: p.stacks.map(k => ({ name: k + '/api', generation: randomUUID(), origin: { state: 'unreported' } })), stacks: p.stacks };
   const target = { nodeId: p.nodeId, name: sample.target, state: 'ready', ownerId: sample.ownerId,
     ownerPid: 17, previous: a.runtime, candidate: c.runtime, backupOperations: [] };
   const stage = { id: p.requestId, stage: true, state: 'planned', commit: c.commit, targets: [target] };
@@ -70,7 +71,8 @@ async function setup(t) {
       return { plan, mode: 'rechecked', digest: h(fault.changed ? '2' : 'b'),
         delivery: { sha256: h('8'), descriptor: { hostReview: h('b') } } };
     },
-    async call([, , kind, op, inboxId]) {
+    async call(args) {
+      const [, , kind, op, inboxId] = args;
       if (kind === 'delivery-recipient') {
         const { nodeId, endpointSha256, sshFingerprint } = p;
         return { nodeId, endpointSha256, sshFingerprint };
@@ -78,7 +80,12 @@ async function setup(t) {
       if (kind === 'status') return stage;
       if (kind === 'system-preview') {
         actions.push('preview');
-        return { revision: fault.drift ? actions.length : 4, reports: [{}, {}] };
+        const project = args[args.indexOf('--project') + 1], stack = args[args.indexOf('--stack') + 1];
+        const apps = sample.apps.filter(app => app.name.startsWith(project + '/' + stack + '/'));
+        const { source } = pairPreviewSource({ project, stack }, apps);
+        const boot = { protocol: 1, mode: 'preserve', savedStart: h('7'), currentStart: h('7'), source };
+        return { revision: fault.drift ? actions.length : 4, reports: [{ digest: h('6') }, { digest: h('6') }],
+          boot: fault.boot ? fault.boot(boot) : boot };
       }
       assert.equal(kind, 'delivery');
       if (op === 'review') return { ...site, phase: 'reviewed' };
@@ -248,7 +255,7 @@ test('direct deployment checks all archive and tree pins before any write, inclu
   const rows = ctx.p.stacks.map((key, i) => ({ name: key + '/api', manifestSha256: h('d'), artifactSha256: h('c'),
     from: h('a'), to: h(i ? 'a' : 'b') }));
   ctx.sample.apps = rows.map(({ name, manifestSha256, artifactSha256, from }) => ({
-    name, origin: { state: 'confirmed', manifestSha256, artifactSha256, treeSha256: from },
+    name, generation: randomUUID(), origin: { state: 'confirmed', releaseId: 'old', manifestSha256, artifactSha256, treeSha256: from },
   }));
   for (const releaseTrees of [[], [rows[1]], [rows[0], rows[0]], [...rows].reverse(),
     [{ ...rows[0], name: 'outside' }], [{ ...rows[0], extra: true }], [{ ...rows[0], from: 'x' }]])
@@ -272,6 +279,27 @@ test('direct deployment checks all archive and tree pins before any write, inclu
   await ctx.save({ ...ctx.p, releaseTrees: [{ ...rows[0], to: h('e') }, rows[1]] });
   await assert.rejects(ctx.run());
   assert.deepEqual(received, [rows, rows]);
+});
+
+for (const [failure, mutate] of [
+  ['legacy operator', () => undefined],
+  ['missing preserved approval', boot => ({ ...boot, savedStart: null })],
+  ['relocated release', boot => ({ ...boot, currentStart: h('8') })],
+  ['different source', boot => ({ ...boot, source: h('5') })],
+  ['reconcile with preserve approval', boot => ({ ...boot, mode: 'reconcile' })],
+  ['unapproved output', boot => ({ ...boot, details: 'private-only' })],
+]) test('refuses ' + failure + ' before planning or issuing a preparation', async t => {
+  const ctx = await setup(t);
+  ctx.fault.boot = mutate;
+  await assert.rejects(ctx.run(), /rollback preview|saved start|rollback review|launch source/);
+  assert.deepEqual(ctx.actions, ['stage', 'operator', 'preview']);
+  if (failure === 'relocated release') {
+    const file = path.join(ctx.root, '.release-artifacts/deployment', ctx.p.nodeId, ctx.p.requestId, 'boot-0.json');
+    const result = JSON.parse(await fs.readFile(file));
+    assert.equal(result.savedStart, h('7'));
+    assert.equal(result.currentStart, h('8'));
+    assert.equal(result.stop, h('6'));
+  }
 });
 
 test('deploy previews without a write and observes a completed request on the next call', async t => {

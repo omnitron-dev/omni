@@ -186,6 +186,7 @@ it('marks an old nonterminal report as uncertain instead of animating permanent 
   const { container } = draw([record({ at: '2026-09-20T07:40:00.000Z' })]);
   expect(screen.getByText(/Awaiting an updated report; completion is unknown/)).toBeInTheDocument();
   expect(container.querySelector('.MuiLinearProgress-indeterminate')).toBeNull();
+  expect(screen.getByRole('progressbar').getAttribute('aria-valuetext')).toMatch(/Last reported stage.*Completion unknown/);
 });
 
 it('does not infer completion or freshness from an invalid timestamp', () => {

@@ -4,7 +4,8 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { measureEntry } from '../../apps/omnitron/bin/sdk-measure.js';
+import { Worker } from 'node:worker_threads';
+import { measureEntry, synchronous } from '../../apps/omnitron/bin/sdk-measure.js';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 
@@ -24,6 +25,80 @@ async function fixture(t, sizes) {
   const expected = { digest: digest(JSON.stringify(rows)), bytes: sizes.reduce((a, b) => a + b), absent: false };
   return { root, start, expected };
 }
+
+test('a wide package store preserves ordered rows, byte counts and cancellation across readers', async t => {
+  const { root } = await fixture(t, [1025]);
+  const store = path.join(root, '.pnpm');
+  await fs.mkdir(store);
+  // The ninth sibling is in a helper's run. Its contents span multiple
+  // messages, including a row with non-ASCII characters and quoted text.
+  const original = path.join(root, '000');
+  for (let i = 0; i < 515; i++) {
+    const name = path.join(store, String(i).padStart(3, '0'));
+    if (i !== 8) await fs.link(original, name);
+    else {
+      await fs.mkdir(name);
+      await fs.symlink('../missing', path.join(name, 'unresolved'));
+      for (let j = 0; j < 512; j++) await fs.link(original, path.join(name, 'a'.repeat(176) + 'é"' + j));
+    }
+  }
+  const payload = path.join(store, '008', 'independent');
+  await fs.writeFile(payload, 'first');
+  const before = await fs.lstat(root, { bigint: true });
+  const rows = [];
+  const expected = await measureEntry(root, before, undefined, {
+    ...synchronous, onRow(row, info) {
+      assert.equal(typeof info.mtimeNs, 'bigint');
+      rows.push(row);
+    },
+  });
+  assert.equal(rows.length, 1032);
+  assert.equal(expected.digest, digest(JSON.stringify(rows)));
+  assert.equal(expected.bytes, 1027 * 1025 + 5);
+  const extraReaders = new Int32Array(new SharedArrayBuffer(4));
+  extraReaders[0] = 2;
+  const measure = async cancel => {
+    const shared = new Int32Array(new SharedArrayBuffer(4));
+    const worker = new Worker(new URL('../../apps/omnitron/bin/sdk-measure.js', import.meta.url), {
+      workerData: { kind: 'sdk-measure', file: root, before, shared, extraReaders }, execArgv: [],
+    });
+    let result, failure, borrowed = false;
+    const poll = setInterval(() => {
+      if (Atomics.load(extraReaders, 0) !== 0) return;
+      borrowed = true;
+      if (cancel) Atomics.store(shared, 0, 1);
+    }, 1);
+    const code = await new Promise(resolve => {
+      worker.once('message', value => { result = value; });
+      worker.once('error', error => { failure = error; });
+      worker.once('exit', resolve);
+    });
+    clearInterval(poll);
+    assert.ok(borrowed);
+    assert.equal(Atomics.load(extraReaders, 0), 2);
+    if (failure) throw failure;
+    assert.equal(code, 0);
+    return result;
+  };
+  await assert.rejects(measure(true), /measurement cancelled/);
+  assert.deepEqual(await measure(false), expected);
+  const info = await fs.stat(payload);
+  await fs.writeFile(payload, 'other');
+  await fs.utimes(payload, info.atime, info.mtime);
+  const changed = await measure(false);
+  assert.equal(changed.bytes, expected.bytes);
+  assert.notEqual(changed.digest, expected.digest);
+  assert.deepEqual(changed, await measureEntry(root, before, undefined, synchronous));
+});
+
+test('a listed child cannot become an absent row in the SDK image', async t => {
+  const { root, start } = await fixture(t, [1]);
+  const rows = [];
+  await assert.rejects(measureEntry(root, start, undefined, {
+    ...synchronous, readdir: () => ['000', 'missing'], onRow: row => rows.push(row),
+  }), { code: 'ENOENT' });
+  assert.deepEqual(rows.map(row => row[1]), ['directory', 'file']);
+});
 
 test('an SDK walk reuses one bounded buffer without hashing tails or sharing it with another walk', async t => {
   const { root, start, expected } = await fixture(t, [1024 * 1024 + 7, 0, 3, 7, 91, 4097]);

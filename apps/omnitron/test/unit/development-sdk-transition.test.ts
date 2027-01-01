@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { EventEmitter, getEventListeners } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { prepareSdkTransition, checkPreparedSdkTransition, readPreparedSdkTransition, beginSdkTransition, finishSdkTransition,
+import { prepareSdkTransition, checkPreparedSdkTransition, readPreparedSdkTransition, openPreparedSdkTransition, beginSdkTransition, finishSdkTransition,
   recoverSdkTransition, sdkTransitionStatus, acknowledgeSdkLaunch, fenceSdkLaunch, saveSdkBuildCheckpoint, sdkAdoptionTransition,
   supersedeSdkTransition, verifySdkInstallation, verifyRuntimeRegistryInstallation, verifyPreparedRegistrySnapshot } from '../../bin/sdk-transition.js';
 import { sdkCommand, inspectSdk, explainSdkStatus, verifyPreparedRegistryInputs } from '../../bin/sdk.js';
@@ -267,6 +267,32 @@ async function servingRegistry(paths = [modules], recorded?: { revision: string;
     next: { ...start, applications, stop: stopped.stop } };
 }
 
+it('reads both distribution pins concurrently and drains the survivor before rejecting the review', async () => {
+  for (const name of ['active', 'install']) await fs.unlink(path.join(state, name + '.json'));
+  const started: string[] = [], closed: string[] = [];
+  let overlap = false;
+  vi.spyOn(processes, 'spawn').mockImplementation(((program: string, args: string[], { cwd }: { cwd: string }) => {
+    expect(program).toBe('pnpm');
+    expect(args).toContain('--config.offline=true');
+    expect(args).toContain('--version');
+    const child = Object.assign(new EventEmitter(), { stdout: new PassThrough() });
+    started.push(cwd);
+    setImmediate(() => {
+      overlap ||= started.length === 2 && closed.length === 0;
+      const close = () => { closed.push(cwd); child.emit('close', cwd === source ? 7 : 8); };
+      // The candidate fails first. Preserve the previous error, as in serial order.
+      if (cwd === source) setImmediate(close); else close();
+    });
+    return child;
+  }) as unknown as typeof childProcess.spawn);
+  await expect(sdkCommand(['registry', '--project-dir', root, '--previous', source, '--registry-artifacts',
+    path.join(temporary, 'release'), '--check'])).rejects.toThrow('exited with 7');
+  expect(overlap).toBe(true);
+  expect(started).toEqual([source, root]);
+  expect(closed).toEqual([root, source]);
+  expect(await sdkTransitionStatus(root)).toBeNull();
+});
+
 it.each(['sha1', 'sha256'])('explains %s checkout, import, profile and remount differences without admitting the stack', async format => {
   const manifest = { name: 'sample', packageManager: 'pnpm@12.1.0', dependencies: { '@omnitron-dev/example': '0.4.9' } };
   const installed = path.join(root, 'node_modules/@omnitron-dev/example');
@@ -404,7 +430,10 @@ it('preflights an independent legacy recovery image twice before editing any inp
   const input = { ...evidence, retired: source };
   expect(prepared.proof.roots[1]?.identity).toMatchObject({ volumeUUID: uuid!.toUpperCase() });
   for (let i = 0; i < 2; i++) {
-    await verifyPreparedRegistrySnapshot(input, token);
+    const reads = holdSdkReads(path.join(prepared.journal.snapshot, '0/native.node'), payload);
+    const check = verifyPreparedRegistrySnapshot(input, token);
+    try { await reads.bothOpened(); }
+    finally { reads.release(); await check; }
     expect(await fs.readFile(receipt)).toEqual(previous);
     expect(await fs.readFile(lock, 'utf8')).toBe('current');
     expect(await fs.readFile(proofPath)).toEqual(proof);
@@ -619,6 +648,71 @@ it.each(['saved', 'installed'])('rejects %s registry drift during admission befo
   expect(await present(file('bound.json'))).toBe(false);
 });
 
+// Hold the retained descriptor until the live one opens. Then keep the
+// live descriptor open until the test has checked the admission boundary.
+function holdSdkReads(retained: string, payload: string) {
+  const events: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let liveOpened!: () => void;
+  const live = new Promise<void>(resolve => { liveOpened = resolve; });
+  const open = fs.open;
+  const spy = vi.spyOn(fs, 'open').mockImplementation(async (...args: Parameters<typeof open>) => {
+    const name = args[0] === retained ? 'snapshot' : args[0] === payload ? 'live' : undefined;
+    if (!name) return open(...args);
+    const fd = await open(...args);
+    const close = fd.close.bind(fd);
+    fd.close = async () => { await close(); events.push('closed ' + name); };
+    events.push(name);
+    if (name === 'live') { liveOpened(); await gate; }
+    else await live;
+    return fd;
+  });
+  return {
+    events,
+    bothOpened: () => vi.waitFor(() => {
+      expect(events).toContain('live');
+      expect(events).toContain('closed snapshot');
+    }),
+    release: () => { liveOpened(); release(); spy.mockRestore(); },
+  };
+}
+
+it.each(['success', 'corrupt', 'cancel'])('overlaps both stopped registry reads and drains before confirmation: %s', async outcome => {
+  const { evidence, stopped, stage, payload, receipt, previous } = await servingRegistry();
+  const { token, file } = await stage();
+  const selection = await readPreparedSdkTransition(evidence, token);
+  const retained = file('0/native.node');
+  const controller = new AbortController();
+  const { events, bothOpened, release } = holdSdkReads(retained, payload);
+  const attempt = beginSdkTransition(selection, { stopped, signal: controller.signal, admit: async () => {
+    events.push('admit');
+    if (outcome === 'corrupt') await fs.writeFile(retained, 'SERVING');
+  }, confirm: async () => { events.push('confirm'); } }).finally(() => { events.push('finished'); });
+  const checked = outcome === 'success' ? expect(attempt).resolves.toBeUndefined()
+    : expect(attempt).rejects.toThrow(outcome === 'corrupt' ? /before-image changed/ : /cancel/);
+  try {
+    await bothOpened();
+    expect(events[0]).toBe('admit');
+    expect(events.slice(1, 3).sort()).toEqual(['live', 'snapshot']);
+    expect(events).not.toContain('confirm');
+    expect(events).not.toContain('finished');
+    expect(await present(file('claimed'))).toBe(false);
+    if (outcome === 'cancel') controller.abort(Error('cancel admission'));
+  } finally {
+    release();
+    await checked;
+  }
+  expect(events.filter(event => event.startsWith('closed'))).toEqual(['closed snapshot', 'closed live']);
+  expect(events.at(-1)).toBe('finished');
+  if (outcome === 'success') expect(events.at(-2)).toBe('confirm');
+  else {
+    expect(events).not.toContain('confirm');
+    expect(await fs.readFile(receipt)).toEqual(previous);
+    expect(await present(file('claimed'))).toBe(false);
+  }
+});
+
 it('protects the bound registry proof and restores only the previous installed bytes', async () => {
   const { evidence, stopped, stage, admit, payload, lock } = await servingRegistry();
   const { token, file, proof } = await stage();
@@ -693,6 +787,24 @@ it.each(['admission', 'fence', 'mutating publication'])('cancellation at %s pres
   await finishSdkTransition(selection, true);
 });
 
+it.each(['inline', 'detached'])('refuses a retained edit between %s preparation and an unbound claim', async mode => {
+  const selection = mode === 'inline' ? await prepareSdkTransition(inputs())
+    : await openPreparedSdkTransition(inputs(), (await stage()).token);
+  const { snapshot, id, proof } = selection.journal;
+  const retained = path.join(snapshot, '1/native.node');
+  await fs.writeFile(retained, 'OLD NATIVE BYTES');
+  const token = id + '.' + proof;
+  await expect(readPreparedSdkTransition(inputs(), token)).rejects.toThrow('before-image changed');
+  const reads = holdSdkReads(retained, path.join(modules, 'native.node'));
+  const admit = vi.fn(), confirm = vi.fn(), fence = vi.fn();
+  const refused = expect(beginSdkTransition(selection, { admit, confirm, fence })).rejects.toThrow('before-image changed');
+  try { await reads.bothOpened(); }
+  finally { reads.release(); await refused; }
+  for (const effect of [admit, confirm, fence]) expect(effect).not.toHaveBeenCalled();
+  expect(await present(path.join(snapshot, 'claimed'))).toBe(false);
+  expect(await sdkTransitionStatus(root)).toBeNull();
+});
+
 it('compares stopped-stage copies and full payload reads on the same one-MiB fixture', async () => {
   const payload = path.join(output, 'payload');
   await fs.writeFile(payload, Buffer.alloc(1024 * 1024, 0x47));
@@ -706,10 +818,12 @@ it('compares stopped-stage copies and full payload reads on the same one-MiB fix
   const { token } = await stage();
   open.mockClear(); cp.mockClear();
   const warmStart = performance.now();
-  await beginSdkTransition(await readPreparedSdkTransition(inputs(), token));
+  await beginSdkTransition(await openPreparedSdkTransition(inputs(), token));
   const warmMs = Math.round(performance.now() - warmStart), warmCounts = counts();
   expect(coldCounts.copies).toBeGreaterThan(0);
-  expect(coldCounts).toMatchObject({ liveReads: 3, retainedReads: 1 });
+  // A newly created image is checked on creation and again before the
+  // caller can claim it. A prepared token only costs the latter scan.
+  expect(coldCounts).toMatchObject({ liveReads: 3, retainedReads: 2 });
   expect(warmCounts).toEqual({ copies: 0, liveReads: 1, retainedReads: 1 });
   console.log(JSON.stringify({ fixtureBytes: 1024 * 1024, cold: { ...coldCounts, ms: coldMs }, prepared: { ...warmCounts, ms: warmMs } }));
 });

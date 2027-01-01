@@ -11,6 +11,7 @@ import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { pipelines, project as projectRpc } from 'src/netron/client';
 import { pipelineRunHref, workspaceHref } from 'src/routes/workspace';
 import { formatDate, formatDuration } from 'src/utils/formatters';
+import { launchPhase } from 'src/utils/deployment-activity';
 import { DeployProgressList } from './deploy-progress';
 import { LaunchAttempts, LaunchLogs } from './deployment-launch-journal';
 import { fileTransferProgress } from './files/transfer-progress';
@@ -30,11 +31,6 @@ type Activity = {
   transfer?: NodeFileTransfer; preparation?: Preparation; operation?: Checkpoint;
   confirmation?: IStackInfo['launchConfirmation']; runtime?: IStackInfo; runtimeUnavailable?: boolean;
   progress?: readonly DeployProgressRecord[]; observationError?: string;
-};
-
-const launchPhase: Record<Checkpoint['phase'], string> = {
-  stopping: 'Stopping previous release', stopped: 'Previous release stopped',
-  selecting: 'Selecting release', selected: 'Release selected', starting: 'Starting applications', confirmed: 'Launch confirmed',
 };
 
 const statusLabel: Record<string, string> = {

@@ -28,7 +28,10 @@ function mount(url = '/nodes', nodes: INodeWithStatus[] = []) {
 }
 const grant = (...methods: string[]) => methods.forEach(method => access.granted.add('OmnitronNodes.' + method));
 beforeEach(() => { vi.resetAllMocks(); access.granted.clear(); rpc.getUpgradeProgress.mockResolvedValue([]); });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  sessionStorage.clear();
+});
 
 it('renders no inventory or actions and performs no poll without read access', () => {
   mount();
@@ -144,6 +147,73 @@ it('reads the receipt after a start timeout and does not re-send the operation',
   expect(screen.queryByRole('button', { name: 'Apply reviewed plan' })).toBeNull();
 });
 
+it('keeps the same review read-only after a lost start, a stale plan and a route remount', async () => {
+  grant('getKernelRollout', 'startKernelRollout');
+  rpc.getKernelRollout.mockResolvedValue(report);
+  rpc.startKernelRollout.mockRejectedValue(new Error('Reply lost'));
+  const view = mount('/nodes?rollout=plan-1');
+  fireEvent.click(await screen.findByRole('button', { name: 'Apply reviewed plan' }));
+  await screen.findByText(/Start has not been confirmed/);
+  expect(screen.queryByRole('button', { name: 'Apply reviewed plan' })).toBeNull();
+  view.unmount();
+
+  const onSettled = vi.fn();
+  render(<MemoryRouter initialEntries={['/nodes?rollout=plan-1']}><FleetRollout nodes={[]} onSettled={onSettled} /></MemoryRouter>);
+  await screen.findByText('Last report · planned');
+  expect(screen.queryByRole('button', { name: 'Apply reviewed plan' })).toBeNull();
+  rpc.getKernelRollout.mockResolvedValue({ ...report, state: 'running', targets: [{ ...report.targets[0], state: 'running' }] });
+  fireEvent.click(screen.getByRole('button', { name: 'Check status' }));
+  await screen.findByText('Updating west');
+  rpc.getKernelRollout.mockResolvedValue(report);
+  fireEvent.click(screen.getByRole('button', { name: 'Check status' }));
+  await screen.findByText(/earlier report/);
+  expect(screen.queryByRole('button', { name: 'Apply reviewed plan' })).toBeNull();
+  expect(onSettled).not.toHaveBeenCalled();
+  rpc.getKernelRollout.mockResolvedValue({ ...report, state: 'succeeded', targets: [{ ...report.targets[0], state: 'succeeded' }] });
+  fireEvent.click(screen.getByRole('button', { name: 'Check status' }));
+  await screen.findByText('Backend update complete');
+  expect(screen.getByRole('timer').textContent).toBe('Plan to result 3s');
+  await waitFor(() => expect(onSettled).toHaveBeenCalledOnce());
+  await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Check status' })));
+  expect(onSettled).toHaveBeenCalledOnce();
+  expect(rpc.getKernelRollout.mock.calls.every(([scope]) => scope.id === 'plan-1')).toBe(true);
+  expect(rpc.startKernelRollout.mock.calls).toEqual([[{ id: 'plan-1' }]]);
+  expect(rpc.planKernelRollout).not.toHaveBeenCalled();
+});
+
+it('cannot replace a reviewed commit with another receipt carrying the same ID', async () => {
+  grant('getKernelRollout', 'startKernelRollout');
+  rpc.getKernelRollout.mockResolvedValueOnce(report).mockResolvedValue({ ...report, commit: 'b'.repeat(40), state: 'succeeded' });
+  mount('/nodes?rollout=plan-1');
+  await screen.findByRole('button', { name: 'Apply reviewed plan' });
+  fireEvent.click(screen.getByRole('button', { name: 'Check status' }));
+  await screen.findByText(/Controller returned another rollout receipt/);
+  expect(screen.queryByText('Backend update complete')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Apply reviewed plan' }));
+  expect(rpc.startKernelRollout).not.toHaveBeenCalled();
+});
+
+it('can follow an outstanding preflight ID without replay or a late route change', async () => {
+  grant('getKernelRollout', 'planKernelRollout');
+  let finish!: (value: KernelRollout) => void;
+  rpc.planKernelRollout.mockReturnValue(new Promise(resolve => { finish = resolve; }));
+  rpc.getKernelRollout.mockImplementation(async ({ id }) => id ? { ...report, id } : null);
+  mount();
+  fireEvent.click(await screen.findByRole('button', { name: /Plan update/ }));
+  fireEvent.change(screen.getByRole('combobox', { name: /Target commit/ }), { target: { value: commit } });
+  fireEvent.click(screen.getByRole('checkbox', { name: 'All registered remote nodes' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Prepare plan' }));
+  const id = rpc.planKernelRollout.mock.calls[0]![0].requestId;
+  fireEvent.click(await screen.findByRole('button', { name: 'Follow request' }));
+  await screen.findByText('Plan ready for review');
+  expect(rpc.getKernelRollout).toHaveBeenCalledWith({ id });
+  fireEvent.click(screen.getByRole('button', { name: 'Latest rollout' }));
+  await act(async () => { finish({ ...report, id }); });
+  expect(screen.getByRole('status').textContent).toBe('');
+  expect(rpc.planKernelRollout).toHaveBeenCalledOnce();
+  expect(rpc.startKernelRollout).not.toHaveBeenCalled();
+});
+
 it('fences a mismatched read and a blocked receipt even for an administrator', async () => {
   grant('getKernelRollout', 'startKernelRollout');
   rpc.getKernelRollout.mockResolvedValue({ ...report, state: 'blocked', reason: 'Owner restart requires a maintenance window.' });
@@ -197,6 +267,55 @@ it('shows asynchronous preflight progress and holds application until the review
   await waitFor(() => expect(finish).toBeTypeOf('function'));
   await act(async () => { finish(report); });
   await screen.findByRole('button', { name: 'Apply reviewed plan' });
+  expect(rpc.startKernelRollout).not.toHaveBeenCalled();
+});
+
+it('reads a resumed preflight on the same ID after the planning worker stopped', async () => {
+  grant('getKernelRollout', 'planKernelRollout', 'startKernelRollout');
+  const interrupted = { ...report, state: 'blocked', reason: 'The preflight worker stopped.',
+    targets: [{ ...report.targets[0]!, state: 'blocked', reason: 'Preflight did not finish' }] };
+  rpc.getKernelRollout.mockResolvedValueOnce(interrupted)
+    .mockResolvedValue({ ...report, updatedAt: '2026-01-01T00:00:04Z' });
+  mount('/nodes?rollout=plan-1');
+  await screen.findByText('The preflight worker stopped.');
+  expect(screen.queryByRole('button', { name: 'Apply reviewed plan' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Check status' }));
+  await screen.findByRole('button', { name: 'Apply reviewed plan' });
+  expect(screen.queryByText('Preflight did not finish')).toBeNull();
+  expect(rpc.getKernelRollout.mock.calls.every(([scope]) => scope.id === report.id)).toBe(true);
+  expect(rpc.planKernelRollout).not.toHaveBeenCalled();
+  expect(rpc.startKernelRollout).not.toHaveBeenCalled();
+});
+
+it('keeps a blocked preflight read-only on stale time, changed staging or reordered recipients', async () => {
+  grant('getKernelRollout', 'startKernelRollout');
+  const targets = [report.targets[0]!, { ...report.targets[0]!, nodeId: 'id-2', name: 'east' }];
+  const resumed = { ...report, targets, stage: false, updatedAt: '2026-01-01T00:00:04Z' };
+  rpc.getKernelRollout.mockResolvedValueOnce({ ...report, targets, stage: false, state: 'blocked' })
+    .mockResolvedValueOnce({ ...resumed, stage: true })
+    .mockResolvedValueOnce({ ...resumed, updatedAt: report.updatedAt })
+    .mockResolvedValueOnce({ ...resumed, targets: [...targets].reverse() });
+  mount('/nodes?rollout=plan-1');
+  await screen.findByText('Preflight blocked the update');
+  for (const warning of [/another rollout receipt/, /earlier report/, /another rollout receipt/]) {
+    fireEvent.click(screen.getByRole('button', { name: 'Check status' }));
+    await screen.findByText(warning);
+    expect(screen.queryByRole('button', { name: 'Apply reviewed plan' })).toBeNull();
+  }
+  expect(rpc.startKernelRollout).not.toHaveBeenCalled();
+});
+
+it('does not mistake uncertain activation for an interrupted preflight', async () => {
+  grant('getKernelRollout', 'startKernelRollout', 'reconcileKernelRollout');
+  rpc.getKernelRollout.mockResolvedValueOnce({ ...report, state: 'uncertain' })
+    .mockResolvedValue({ ...report, updatedAt: '2026-01-01T00:00:04Z', state: 'blocked' });
+  mount('/nodes?rollout=plan-1');
+  await screen.findByText('The controller has not confirmed the outcome');
+  fireEvent.click(screen.getByRole('button', { name: 'Check status' }));
+  await screen.findByText(/earlier report/);
+  expect(screen.queryByText('Preflight blocked the update')).toBeNull();
+  expect(screen.getByRole('button', { name: 'Reconcile node status' }).hasAttribute('disabled')).toBe(true);
+  expect(rpc.reconcileKernelRollout).not.toHaveBeenCalled();
   expect(rpc.startKernelRollout).not.toHaveBeenCalled();
 });
 

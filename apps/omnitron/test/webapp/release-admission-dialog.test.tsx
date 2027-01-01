@@ -3,8 +3,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 
-const rpc = vi.hoisted(() => ({ check: vi.fn(), list: vi.fn(), start: vi.fn(), progress: vi.fn(), refresh: vi.fn(), can: vi.fn() }));
-vi.mock('src/auth/access', () => ({ useAccess: () => ({ can: rpc.can }) }));
+const rpc = vi.hoisted(() => ({ check: vi.fn(), list: vi.fn(), start: vi.fn(), progress: vi.fn(), refresh: vi.fn(), can: vi.fn(), stacks: vi.fn() }));
+vi.mock('src/auth/access', () => ({ useAccess: () => ({ can: rpc.can, snapshot: { userId: 'operator' } }) }));
 vi.mock('src/netron/client', () => ({ invokeStackLifecycle: rpc.check, daemonClient: { invoke: rpc.refresh }, project: { getDeployProgress: rpc.progress } }));
 vi.mock('src/netron/release-wire', () => ({ releaseApi: { list: rpc.list } }));
 const readErrors = vi.hoisted(() => ({} as Record<string, string>));
@@ -15,12 +15,13 @@ vi.mock('src/stores/project.store', () => {
     stacksByProject: { sample: sampleStacks,
       second: [{ name: 'test', type: 'remote', status: 'running', infrastructureMode: 'reconcile' }],
       retained: [{ name: 'test', type: 'local', status: 'running', infrastructureMode: 'preserve' }] },
-    stackReadErrors: readErrors, pendingOps, startStack: rpc.start, fetchStacks: vi.fn(),
+    stackReadErrors: readErrors, pendingOps, startStack: rpc.start, fetchStacks: rpc.stacks,
   };
   return { useProjectStore: Object.assign((select: (value: typeof state) => unknown) => select(state), { getState: () => state }) };
 });
 const { DeployReleaseDialog } = await import('../../webapp/src/components/deploy-release-dialog');
 afterEach(() => {
+  sessionStorage.clear();
   cleanup(); vi.resetAllMocks(); delete readErrors.sample; delete pendingOps['sample/test'];
   sampleStacks[0] = { ...sampleStacks[0]!, status: 'running' };
 });
@@ -188,6 +189,30 @@ it('reopens a pending deployment with the original confirmation', async () => {
   await waitFor(() => expect(rpc.start).toHaveBeenCalledExactlyOnceWith('sample', 'test', { release: 'second', deploymentReview: digest }));
 });
 
+it('opens the same submitted review for inspection after losing its reply and reopening the dialog', async () => {
+  rpc.can.mockReturnValue(true);
+  rpc.list.mockResolvedValue({ releases: [] });
+  rpc.progress.mockResolvedValue([]);
+  rpc.start.mockResolvedValue({ state: 'unconfirmed', message: 'Receipt not available' });
+  rpc.check.mockResolvedValue({ ok: true, deploymentPhase: 'starting', deployment: {
+    digest: 'd'.repeat(64), nodeId: 'receiver', rollback: { release: 'previous' }, stop: { applications: ['main'], containers: [] },
+  } });
+  function enter() {
+    const view = render(renderRelease());
+    fireEvent.change(screen.getByRole('combobox', { name: 'Release ID' }), { target: { value: 'second' } });
+    return view;
+  }
+  const view = enter();
+  fireEvent.click(await screen.findByRole('button', { name: 'Continue deployment' }));
+  await screen.findByText('Receipt not available');
+  view.unmount();
+  enter();
+  await screen.findByText(/already submitted in this tab/);
+  expect(screen.queryByRole('button', { name: 'Continue deployment' })).toBeNull();
+  expect(screen.getByRole('link', { name: 'Inspect stack' })).toBeTruthy();
+  expect(rpc.start).toHaveBeenCalledOnce();
+});
+
 const requiresDeclarations = {
   ok: false, state: 'requires-stop', declarations: 'refresh-required', because: 'The target is running',
   declarationReason: 'Verified declarations are missing for app api.',
@@ -265,6 +290,61 @@ it('keeps the submitted deployment observable if a later inventory read fails', 
   await screen.findByRole('link', { name: 'Inspect stack' });
   expect(screen.getByText('No receipt arrived')).toBeTruthy();
   expect(rpc.start).toHaveBeenCalledOnce();
+});
+
+it('follows an unconfirmed deployment by review and generation, refreshing the workspace exactly once', async () => {
+  const original = sampleStacks[0]!;
+  const nodeId = 'receiver', release = 'catalog-v2', digest = 'a'.repeat(64), manifestSha256 = 'b'.repeat(64);
+  const prepared = { nodeId, project: 'sample', stack: 'test', runId: 'run-1', issuer: 'build', release,
+    prepared: 'c'.repeat(64), projectCommit: '1'.repeat(40), omniCommit: '2'.repeat(40),
+    manifestSha256, declarationsSha256: '3'.repeat(64), testScope: '4'.repeat(64) };
+  const instance = { name: 'app', handleKey: 'app-01', pid: 6, generation: 'current', status: 'online' };
+  const current = {
+    ...original, apps: [instance], selectedRelease: { id: release, manifestSha256 },
+    placements: [{ nodeKey: 'receiver-key', appsObserved: true, apps: [{ name: 'app', expected: true,
+      process: { ...instance, name: 'app-01' } }] }],
+    deploymentOperation: { review: digest, nodeId, release, rollbackRelease: 'previous', phase: 'confirmed', manifestSha256 },
+    launchConfirmation: { id: release, manifestSha256, nodeId, node: 'receiver-key', confirmedAt: '2027-01-02T01:00:00Z',
+      apps: [{ name: 'app', handle: 'app-01', pid: 6, generation: 'current' }] },
+  };
+  rpc.can.mockReturnValue(true);
+  rpc.check.mockResolvedValue({ ok: true, deployment: { ...prepared, digest, rollback: { release: 'previous' },
+    stop: { applications: ['app'], containers: [] } } });
+  rpc.start.mockResolvedValue({ state: 'unconfirmed', message: 'Reply lost' });
+  rpc.progress.mockResolvedValue([]);
+  const confirmed = vi.fn();
+  const dialog = () => <MemoryRouter><DeployReleaseDialog open project="sample" stack="test" release={null}
+    prepared={prepared} onConfirmed={confirmed} onClose={vi.fn()} /></MemoryRouter>;
+  const view = render(dialog());
+  try {
+    rpc.stacks.mockResolvedValue(null);
+    fireEvent.click(await screen.findByRole('button', { name: 'Stop and deploy' }));
+    await screen.findByText(/Its launch outcome is still unknown/);
+    expect(screen.getByRole('timer').textContent).toContain('Since submission');
+    expect(screen.queryByRole('button', { name: 'Stop and deploy' })).toBeNull();
+    const read = async (stack: typeof current) => {
+      sampleStacks[0] = stack;
+      rpc.stacks.mockResolvedValue([stack]);
+      view.rerender(dialog());
+      const before = rpc.stacks.mock.calls.length;
+      fireEvent.click(screen.getByRole('button', { name: 'Check launch status' }));
+      await waitFor(() => expect(rpc.stacks).toHaveBeenCalledTimes(before + 1));
+    };
+    await read({ ...current, deploymentOperation: { ...current.deploymentOperation, review: 'e'.repeat(64) } });
+    expect(confirmed).not.toHaveBeenCalled();
+    expect(screen.queryByText(/Launch recorded/)).toBeNull();
+    await read({ ...current, deploymentOperation: { ...current.deploymentOperation, phase: 'starting' } });
+    expect(screen.getByText('Starting applications')).toBeTruthy();
+    await read({ ...current, deploymentOperation: { ...current.deploymentOperation, nodeId: 'elsewhere' } });
+    await read({ ...current, deploymentOperation: { ...current.deploymentOperation, manifestSha256: 'f'.repeat(64) } });
+    await read({ ...current, apps: [{ ...instance, generation: 'different' }] });
+    expect(confirmed).not.toHaveBeenCalled();
+    await read(current);
+    await waitFor(() => expect(confirmed).toHaveBeenCalledOnce());
+    await read(current);
+    expect(confirmed).toHaveBeenCalledOnce();
+    expect(rpc.start).toHaveBeenCalledExactlyOnceWith('sample', 'test', { release, deploymentReview: digest });
+  } finally { sampleStacks[0] = original; }
 });
 
 it.each([false, true])('shows the exact preservation refusal and keeps reconciliation a separate choice (partial=%s)', async partial => {

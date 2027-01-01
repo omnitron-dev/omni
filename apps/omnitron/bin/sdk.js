@@ -12,8 +12,8 @@ import { getWantedPackageManager } from '@pnpm/config.reader';
 import { frameworkPackage } from './pnpmfile-sdk.js';
 import { consumerCommit, consumerObjectId, sameConsumerFormat } from './sdk-git.js';
 import { sourceRenewalBase, renewalRegistration } from './source-renewal.js';
-import { sdkTransitionStatus, describeSdkTransition, sdkTransitionSettled, sdkAdoptionTransition, supersedeSdkTransition,
-  prepareSdkTransition, readPreparedSdkTransition, checkPreparedSdkTransition, verifyPreparedRegistrySnapshot, beginSdkTransition, finishSdkTransition, recoverSdkTransition,
+import { settledMap, sdkTransitionStatus, describeSdkTransition, sdkTransitionSettled, sdkAdoptionTransition, supersedeSdkTransition,
+  prepareSdkTransition, openPreparedSdkTransition, checkPreparedSdkTransition, verifyPreparedRegistrySnapshot, beginSdkTransition, finishSdkTransition, recoverSdkTransition,
   saveSdkBuildCheckpoint, fenceSdkLaunch, acknowledgeSdkLaunch, fenceSdkStop, releaseSdkLaunch,
   reviewedSdkStop, trackSdkFailures, verifySdkInstallation, verifyRuntimeRegistryInstallation } from './sdk-transition.js';
 import { sdkStatePath as statePath, prepareSdkState as prepareState, exclusively,
@@ -226,7 +226,7 @@ async function readOnlyPnpm(root, args, signal, capture = true) {
 async function readPnpmSettings(root, keys, signal, reader) {
   // Only simultaneous reads of the same workspace share a pin check.
   const run = reader ?? await inspectionCommands(root, signal);
-  return Promise.all(keys.map(async key => JSON.parse(await run(['--config.lockfile=false', 'config', 'get', key, '--json']))));
+  return settledMap(keys, 2, async key => JSON.parse(await run(['--config.lockfile=false', 'config', 'get', key, '--json'])));
 }
 
 async function inventory(root, reader) {
@@ -266,7 +266,8 @@ async function consumerInputs(root, consumers) {
 }
 async function consumerInputDigest(root, consumers, reader) {
   // Effective pnpm configuration can change module placement independently of workspace files.
-  const [inputs, installation] = await Promise.all([consumerInputs(root, consumers), moduleConfiguration(root, reader)]);
+  const [inputs, installation] = await settledMap([() => consumerInputs(root, consumers),
+    () => moduleConfiguration(root, reader)], 2, read => read());
   return sha256(JSON.stringify({ ...inputs, installation }));
 }
 async function desiredProfile(root, source, distribution) {
@@ -1131,7 +1132,7 @@ export async function prepareDevelopmentSdk(projectDirectory, checkout) {
         await assertSourceAvailable(source);
         const profile = await desiredProfile(root, source, await distributionLock(root));
         const evidence = await preparationInputs(root, source, profile, controller.signal);
-        const selection = await prepareSdkTransition({ ...evidence, detached: true, signal: controller.signal });
+        const selection = await prepareSdkTransition({ ...evidence, detached: true, signal: controller.signal, progress: snapshotProgress() });
         return { root, source, projectRevision: evidence.projectRevision, sourceRevision: evidence.sourceRevision,
           token: preparationToken(selection), paths: selection.proof.entries.length,
           bytes: selection.proof.entries.reduce((sum, entry) => sum + entry.before.bytes, 0) };
@@ -1255,7 +1256,30 @@ async function registryInventory(root, change, signal) {
     binding: { review: change.digest, guards: inventory.guards } };
 }
 
+// Keep preparation JSON on stdout consumable by other tools. Never expose
+// a project path, a package name or the one-use token in progress messages.
+function snapshotProgress(log = console.error) {
+  const retentionStarted = performance.now();
+  let phaseStarted = retentionStarted, previousPhase = 'discovery';
+  return ({ phase, paths, bytes, copiedFiles, copiedLinks, copiedBytes }) => {
+    const now = performance.now();
+    const elapsed = ((now - retentionStarted) / 1000).toFixed(1);
+    const duration = ((now - phaseStarted) / 1000).toFixed(1);
+    const size = bytes === undefined ? '' : `, ${(bytes / 1024 ** 2).toFixed(1)} MiB`;
+    const copied = copiedBytes === undefined ? '' :
+      `, copied ${copiedFiles} files, ${copiedLinks} links, ${(copiedBytes / 1024 ** 2).toFixed(1)} MiB`;
+    if (phase === 'retain' && phase === previousPhase) {
+      log(`SDK recovery snapshot: retain (${paths} paths${size}${copied}, ${duration}s retaining, ${elapsed}s total)`);
+      return;
+    }
+    log(`SDK recovery snapshot: ${phase} (${paths} paths${size}${copied}, ${previousPhase} took ${duration}s, ${elapsed}s total)`);
+    phaseStarted = now;
+    previousPhase = phase;
+  };
+}
+
 async function prepareRegistry(root, values, signal) {
+  const progress = snapshotProgress();
   const source = await sdkSource(root, values.previous);
   const current = await sdkTransitionStatus(root);
   if (current?.launch && (await describeSdkTransition(root)).previous.identity === 'device-changed-without-uuid')
@@ -1265,7 +1289,7 @@ async function prepareRegistry(root, values, signal) {
     const change = await distributionChange(root, values, 'registry');
     if (source !== change.source) throw Error('The retained SDK checkout changed');
     const evidence = await registryInventory(root, change, signal);
-    const selection = await prepareSdkTransition({ ...evidence, detached: true, signal, validate: change.admit });
+    const selection = await prepareSdkTransition({ ...evidence, detached: true, signal, progress, validate: change.admit });
     return { root, source, token: preparationToken(selection), paths: selection.proof.entries.length,
       bytes: selection.proof.entries.reduce((sum, entry) => sum + entry.before.bytes, 0) };
   }, signal);
@@ -1279,8 +1303,8 @@ async function distributionChange(root, values, channel) {
   const source = await sdkSource(root, previous);
   const candidate = values.prepare ? await sdkSource(root, values.prepare) : root;
   if (inside(source, candidate) || inside(candidate, source)) throw Error('Keep the next and retained SDK checkouts separate');
-  const guards = [];
   async function side(directory, mode, artifacts, previous = false) {
+    const guards = [];
     const consumers = await inventory(directory);
     const baseline = await distributionBaseline(directory, await distributionLock(directory), consumers, mode, undefined, artifacts, previous);
     if (!baseline.proof?.archives.length || !baseline.imports.size)
@@ -1306,15 +1330,20 @@ async function distributionChange(root, values, channel) {
       ...(baseline.proof.rollbackPatch && { rollbackPatch: baseline.proof.rollbackPatch }),
       lock: lockIdentity(baseline.distribution), inputs: await consumerInputDigest(directory, consumers),
       pnpm: await inspectionPnpmVersion(directory), imports: baseline.imports.size };
-    return { baseline, identity, verify, consumers };
+    return { baseline, identity, verify, consumers, guards };
   }
   const oldRelease = values['previous-registry-artifacts'];
   // Never treat modified files as a new release. Only the first, scoped
   // registry switch can retain a separately proved local rollback image.
   const initial = Boolean(channel === 'registry' && oldRelease && stack &&
     (values.prepare || (values.prepared && start)));
-  const before = await side(source, oldRelease ? 'registry' : 'vendored', oldRelease, initial);
-  const after = await side(candidate, channel, values['registry-artifacts']);
+  // Both frozen inspections are read-only and use distinct scratch roots.
+  // Drain both before releasing either lock, keeping guard and error order.
+  const [before, after] = await settledMap([
+    () => side(source, oldRelease ? 'registry' : 'vendored', oldRelease, initial),
+    () => side(candidate, channel, values['registry-artifacts']),
+  ], 2, read => read());
+  const guards = [...before.guards, ...after.guards];
   if (before.identity.rollbackPatch) {
     const pkg = '@omnitron-dev/prism@';
     const prior = before.identity.rollbackPatch.selector.slice(pkg.length);
@@ -1348,11 +1377,11 @@ async function distributionChange(root, values, channel) {
   if (start) plan.start = await distributionLaunchPlan(root, stack);
   if (values.prepared) plan.snapshot = sha256(values.prepared);
   const verifyInputs = async () => {
-    for (const side of [before, after]) {
+    await settledMap([before, after], 2, async side => {
       await side.verify();
       if (await consumerInputDigest(side.identity.directory, side.consumers) !== side.identity.inputs)
         throw Error('The effective vendored configuration changed');
-    }
+    });
   };
   const verifyBefore = async () => {
     await verifyInputs();
@@ -1426,40 +1455,48 @@ export async function verifyPreparedRegistryInputs(projectDirectory, { stack, pr
     currentLock: change.plan.before.lock, nextLock: change.plan.after.lock };
 }
 
-async function changeSelection(root, source, stack, profile, signal, operation, prepared, archiveChange) {
+// A prepared replacement can spend minutes reading the old tree before
+// pnpm starts. Only fixed phase names and elapsed times belong on stderr.
+function distributionProgress() {
+  const start = performance.now();
+  let phase, since;
+  const report = () => {
+    const now = performance.now();
+    console.error(`SDK transition: ${phase} (${((now - since) / 1000).toFixed(1)}s in phase, ${((now - start) / 1000).toFixed(1)}s total)`);
+  };
+  const timer = setInterval(report, 15_000).unref();
+  return {
+    enter(name) {
+      phase = name;
+      since = performance.now();
+      report();
+    },
+    close() { clearInterval(timer); },
+  };
+}
+
+async function changeSelection(root, source, stack, profile, signal, operation, prepared, archiveChange, progressReport) {
+  progressReport?.enter('check owner and collect inputs');
   const sourceState = await prepareState(source);
   const retired = archiveChange?.preparation?.retired;
   return exclusively(sourceState, async () => {
     await assertSourceAvailable(root);
     await assertSourceAvailable(source);
     await requireSourceStopped(root, source, stack, retired);
-    const retentionStarted = performance.now();
-    let phaseStarted = retentionStarted, previousPhase = 'discovery';
+    const progress = snapshotProgress(console.log);
     const evidence = archiveChange?.preparation ? await registryInventory(root, archiveChange, signal) : archiveChange
       ? { root, source, ...await selectionInventory(root, source, undefined, signal, archiveChange), intent: archiveChange.digest }
       : await preparationInputs(root, source, profile, signal, stack);
     const selection = prepared === undefined ? await prepareSdkTransition({ ...evidence, detached: true, signal,
-      progress: ({ phase, paths, bytes, copiedFiles, copiedLinks, copiedBytes }) => {
-        const now = performance.now();
-        const elapsed = ((now - retentionStarted) / 1000).toFixed(1);
-        const duration = ((now - phaseStarted) / 1000).toFixed(1);
-        const size = bytes === undefined ? '' : `, ${(bytes / 1024 ** 2).toFixed(1)} MiB`;
-        const copied = copiedBytes === undefined ? '' :
-          `, copied ${copiedFiles} files, ${copiedLinks} links, ${(copiedBytes / 1024 ** 2).toFixed(1)} MiB`;
-        if (phase === 'retain' && phase === previousPhase) {
-          console.log(`SDK recovery snapshot: retain (${paths} paths${size}${copied}, ${duration}s retaining, ${elapsed}s total)`);
-          return;
-        }
-        console.log(`SDK recovery snapshot: ${phase} (${paths} paths${size}${copied}, ${previousPhase} took ${duration}s, ${elapsed}s total)`);
-        phaseStarted = now;
-        previousPhase = phase;
-      },
-    }) : await readPreparedSdkTransition(evidence, prepared, signal);
-    if (profile) console.log('SDK recovery preparation: ' + preparationToken(selection));
+      progress,
+    }) : await openPreparedSdkTransition(evidence, prepared, signal);
     let ownedDistribution = await distributionLock(root);
+    progressReport?.enter('verify retained and installed files');
     await beginSdkTransition(selection, { signal, stopped: evidence.stopped, confirm: archiveChange?.confirm,
       admit: async () => {
         if (profile) {
+          console.log('SDK recovery preparation: ' + preparationToken(selection));
+          signal?.throwIfAborted();
           // A new glob input or effective pnpm setting can appear during the
           // full byte scans without changing any file in the earlier inventory.
           const current = await desiredProfile(root, source, await distributionLock(root));
@@ -1477,11 +1514,15 @@ async function changeSelection(root, source, stack, profile, signal, operation, 
     let installed = false;
     try {
       const result = await operation(value => { ownedDistribution = value; });
+      progressReport?.enter('verify and record installed outputs');
       await assertDistribution(root, lockIdentity(ownedDistribution));
       await archiveChange?.verifyInputs();
       await finishSdkTransition(selection, true);
       installed = true;
-      if (archiveChange?.plan.start) await startDistributionConsumer(root, archiveChange, selection.journal.id, signal);
+      if (archiveChange?.plan.start) {
+        progressReport?.enter('start and confirm applications');
+        await startDistributionConsumer(root, archiveChange, selection.journal.id, signal);
+      }
       await clearSourceSelection(root, source, selection.journal.id);
       return result;
     } catch (error) {
@@ -1491,6 +1532,7 @@ async function changeSelection(root, source, stack, profile, signal, operation, 
         throw new Error('SDK installation committed. Launch or finalization is unconfirmed; do not repeat the start. ' + error.message, { cause: error });
       if (signal?.aborted || error?.signal) throw new Error('SDK writer was interrupted; its outputs are unconfirmed and were not overwritten. Run sdk status.', { cause: error });
       try {
+        progressReport?.enter('check and restore previous installation');
         // An unexpected lock edit belongs to another writer, even when it was
         // made during a failing package-manager lifecycle script.
         await assertDistribution(root, lockIdentity(ownedDistribution));
@@ -3726,13 +3768,17 @@ export async function sdkCommand(argv) {
       const stop = () => controller.abort();
       process.once('SIGINT', stop);
       process.once('SIGTERM', stop);
+      const progress = distributionProgress();
       try {
         await changeSelection(root, change.source, values.stack, undefined, controller.signal, async () => {
+          progress.enter('install frozen dependencies offline');
           await command('pnpm', ['install', '--offline', '--frozen-lockfile', '--config.confirm-modules-purge=false'],
             root, false, controller.signal);
+          progress.enter('verify package bindings');
           await verifyLinks(root, null, await inventory(root), change.after.baseline);
-        }, values.prepared, change);
+        }, values.prepared, change, progress);
       } finally {
+        progress.close();
         process.off('SIGINT', stop);
         process.off('SIGTERM', stop);
       }

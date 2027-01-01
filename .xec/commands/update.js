@@ -11,7 +11,7 @@ import { planStackRecovery, runStackProfile, stackTransitions } from '../release
 import { privateFile, stackAuto } from '../release/stack-auto.js';
 import { deploy } from '../host-update/deploy.js';
 import { retainNativeRuntime } from '../native-delivery.mjs';
-import { installedCopies, withLocalReader, withLocalRuntime, verifyLocalRuntime } from '../local-runtime.js';
+import { installedCopies, resolveLocalRuntime, withLocalReader, withLocalRuntime, verifyLocalRuntime } from '../local-runtime.js';
 import { localCleanup, physicalCache } from '../local-runtime-cleanup.js';
 import { developmentCacheDirectory } from '../../apps/omnitron/bin/sdk-transition.js';
 import { consumerObjectId, sameConsumerFormat } from '../../apps/omnitron/bin/sdk-git.js';
@@ -251,7 +251,8 @@ async function runUpdate(operation, target, values, options) {
           return result;
         }
       }
-      const action = values.status ? ['status'] : values.rollback ? ['recover', values.review] : values.reconcile ? ['reconcile', values.review] :
+      const action = values.status ? ['status', ...(values.journal ? ['--journal'] : [])] :
+        values.rollback ? ['recover', values.review] : values.reconcile ? ['reconcile', values.review] :
         values.review ? ['apply', values.review] : ['prepare', runtime];
       const result = await call(['runtime', 'update', ...action]);
       return result;
@@ -541,7 +542,8 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .action(async values => {
       const progress = options.onProgress ?? console.error;
       const result = await localAuto(options.root ?? process.cwd(), values,
-        input => runUpdate('local-sync', undefined, input, { ...options, progress: () => {}, onProgress: progress }), options);
+        input => runUpdate('local-sync', undefined, input, { ...options, progress: () => {}, onProgress: progress }),
+        { ...options, resolveLocalRuntime });
       (options.progress ?? console.log)(JSON.stringify(result, null, 2));
     });
   operation('local-sync', 'Prepare or apply a reviewed local batch, including Console and selected stacks')

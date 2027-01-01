@@ -100,6 +100,7 @@ function Row({ record, now, unavailable, historical = false }: { record: DeployP
       */}
       <LinearProgress
         aria-label={`${record.app === '*' ? 'Node provisioning' : record.app} on ${record.node}`}
+        aria-valuetext={uncertain ? `Last reported stage: ${label}. Completion unknown.` : label}
         variant={live ? 'indeterminate' : 'determinate'}
         value={record.status === 'success' ? 100 : record.progress}
         color={uncertain ? 'warning' : phase.tone === 'default' ? 'inherit' : phase.tone}

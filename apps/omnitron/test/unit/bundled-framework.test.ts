@@ -146,7 +146,34 @@ it('copies independent packages concurrently with stable identities and complete
   }
 });
 
-it('drains admitted copies before failure without publishing links or starting the next package batch', async () => {
+it('fills a free copy slot while the first package is busy but defers every dependency link', async () => {
+  const graph = await installedGraph(directory);
+  const destinations = graph.map((_, id) => path.join(root, 'streaming', String(id)));
+  const copy = fs.cp.bind(fs), link = vi.spyOn(fs, 'symlink');
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let held = false, fifthCopied = false;
+  vi.spyOn(fs, 'cp').mockImplementation(async (...args) => {
+    if (args[0] === path.join(graph[0]!.root, 'package.json')) {
+      held = true;
+      await gate;
+      held = false;
+    }
+    await copy(...args);
+    if (args[0] === graph[4]!.root) fifthCopied = true;
+  });
+  const pending = materializeGraph(graph, destinations);
+  try {
+    await vi.waitFor(() => expect(held && fifthCopied).toBe(true));
+    expect(link).not.toHaveBeenCalled();
+  } finally {
+    release();
+    await pending;
+  }
+  expect(link).toHaveBeenCalledTimes(graph.reduce((sum, item) => sum + item.dependencies.size, 0));
+});
+
+it('drains admitted copies before failure without publishing links or starting a new package', async () => {
   const graph = await installedGraph(directory), destinations = graph.map((_, id) => path.join(root, 'failed', String(id)));
   const copy = fs.cp.bind(fs), started: string[] = [];
   let active = 0;
@@ -163,6 +190,27 @@ it('drains admitted copies before failure without publishing links or starting t
   expect(started.some(source => source === graph[4]!.root || source.startsWith(graph[4]!.root + path.sep))).toBe(false);
   for (const [id, pkg] of graph.entries()) for (const [dependency] of pkg.dependencies)
     await expect(fs.lstat(path.join(destinations[id]!, 'node_modules', dependency))).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it('reports failures in graph order even if the second copy fails first', async () => {
+  const graph = await installedGraph(directory);
+  const destinations = graph.map((_, id) => path.join(root, 'multi-failure', String(id)));
+  const failures = [Error('root failure'), Error('dependency failure')];
+  const copy = fs.cp.bind(fs);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  vi.spyOn(fs, 'cp').mockImplementation(async (...args) => {
+    if (args[0] === graph[1]!.root) {
+      setImmediate(release);
+      throw failures[1];
+    }
+    await gate;
+    if (args[0] === path.join(graph[0]!.root, 'package.json')) throw failures[0];
+    await copy(...args);
+  });
+  await expect(materializeGraph(graph, destinations)).rejects.toMatchObject({
+    name: 'AggregateError', errors: failures,
+  });
 });
 
 it('supports an application root containing its isolated dependency graph', async () => {

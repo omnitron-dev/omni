@@ -866,7 +866,20 @@ it.each([false, true])('verifies registry archives and restores vendored binding
     expect(await exists(path.join(snapshot, 'claimed'))).toBe(false);
     expect(await exists(observed)).toBe(false);
   }
-  await expect(apply(await review())).rejects.toThrow(/Previous SDK bytes and dependency bindings were restored/);
+  const phases: string[] = [];
+  const diagnostics = vi.spyOn(console, 'error').mockImplementation(line => {
+    if (typeof line === 'string' && line.startsWith('SDK transition: ')) phases.push(line);
+  });
+  try {
+    await expect(apply(await review())).rejects.toThrow(/Previous SDK bytes and dependency bindings were restored/);
+  } finally { diagnostics.mockRestore(); }
+  expect([...new Set(phases.map(line => line.split(' (')[0]))]).toEqual([
+    'SDK transition: check owner and collect inputs',
+    'SDK transition: verify retained and installed files',
+    'SDK transition: install frozen dependencies offline',
+    'SDK transition: check and restore previous installation',
+  ]);
+  expect(phases.every(line => /\(\d+\.\ds in phase, \d+\.\ds total\)$/.test(line) && !line.includes(root))).toBe(true);
   expect(await fs.readFile(observed, 'utf8')).toBe('18');
   expect((await sdkTransitionStatus(consumer))?.phase).toBe('restored');
   expect(await fs.readFile(locator)).toEqual(old);

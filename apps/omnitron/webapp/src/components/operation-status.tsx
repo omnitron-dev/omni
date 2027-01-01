@@ -1,5 +1,27 @@
 import { useEffect, useState } from 'react';
-import { Box, CircularProgress, Typography } from '@mui/material';
+import { Box, CircularProgress, Typography } from '@omnitron-dev/prism/ui';
+import { formatDuration } from 'src/utils/formatters';
+
+/** The timer is outside the live announcement. Do not announce every tick,
+ * or restart the clock when a new phase arrives. */
+export function OperationElapsed({ label, from, until }: { label: string; from: number; until?: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (until !== undefined || !Number.isFinite(from)) return undefined;
+    const tick = () => setNow(Date.now());
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [from, until]);
+  const elapsed = (until ?? now) - from;
+  if (!Number.isFinite(elapsed) || elapsed < 0) return null;
+  return (
+    <Typography variant="caption" component="span" role="timer" aria-live="off"
+      sx={{ color: 'text.secondary', fontVariantNumeric: 'tabular-nums' }}>
+      {label} {elapsed >= 3_600_000 && `${Math.floor(elapsed / 3_600_000)}h `}{formatDuration(elapsed % 3_600_000)}
+    </Typography>
+  );
+}
 
 /** Feedback for a real in-flight operation; elapsed time is never a completion percentage. */
 export function OperationStatus({ active, label, detail }: { active: boolean; label: string; detail?: string }) {

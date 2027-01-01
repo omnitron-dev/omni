@@ -213,6 +213,7 @@
     "bin/source-renewal.js",
     "bin/source-renewal.d.ts",
     "bin/sdk-measure.js",
+    "bin/sdk-image.js",
     "bin/sdk-operation.js",
     "bin/sdk-operation.d.ts",
     "bin/sdk.d.ts",

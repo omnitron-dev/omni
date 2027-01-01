@@ -11,8 +11,8 @@ import { stackHref } from 'src/routes/workspace';
  * away the only part an operator can act on.
  *
  * A remote deployment then takes minutes, longer than any RPC deadline, so a
- * timeout on the start call is not a failure: it means the deployment is
- * running and the place to watch it is the stack's own page.
+ * timeout on the start call leaves the outcome unknown. Follow the same
+ * reviewed launch, without issuing a second start.
  */
 
 import { useEffect, useRef, useState } from 'react';
@@ -41,6 +41,7 @@ import { releaseApi } from 'src/netron/release-wire';
 import type { CapturedBuild } from 'src/utils/deployment-activity';
 import { useProjectStore } from 'src/stores/project.store';
 import { stackCommandCurrent, stackTargetKey } from 'src/utils/stack-inventory';
+import { markSubmitted, operationMarker, wasSubmitted } from 'src/utils/submitted-operation';
 import { DeployIcon } from 'src/assets/icons';
 
 import { CommitPair, GateStrip, gateSentence } from './release-bits';
@@ -49,6 +50,8 @@ import { IssuerIdentity } from './prepare-issuer-release-dialog';
 import { DeployProgressList } from './deploy-progress';
 import { FirstWriteInspector } from './first-write-inspection';
 import { TopologyMetadataDialog } from './topology/topology-metadata-dialog';
+import { OperationStatus } from './operation-status';
+import { DeploymentObservation, type SubmittedDeployment } from './deployment-observation';
 
 export interface DeployReleaseDialogProps {
   open: boolean;
@@ -107,7 +110,7 @@ async function reviewDecision(decision: ReleaseDecision, scope: { project: strin
 }
 
 export function DeployReleaseDialog({ open, onClose, project, release: given, prepared, preparedCurrent = true, stack, onConfirmed }: DeployReleaseDialogProps) {
-  const { can } = useAccess();
+  const { can, snapshot } = useAccess();
   const canRefreshDeclarations = can('OmnitronProject.refreshTopologyMetadata');
   const navigate = useNavigate();
   const openStack = (target: string) => {
@@ -130,7 +133,8 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
   const [preparing, setPreparing] = useState(false);
   const [metadataTarget, setMetadataTarget] = useState<string | null>(null);
   const selection = useRef(0);
-  const [submission, setSubmission] = useState<{ scope: string; destination: string } | null>(null);
+  const [submission, setSubmission] = useState<SubmittedDeployment | null>(null);
+  const dispatching = useRef(false);
   const [activity, setActivity] = useState<{ records: DeployProgressRecord[]; available: boolean }>({ records: [], available: true });
   const [inspectTarget, setInspectTarget] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
@@ -167,7 +171,7 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
   // new array from every poll would otherwise re-ask the daemon for a
   // verdict it has already given.
   const releaseId = prepared?.release ?? given?.id ?? picked.trim();
-  const scope = JSON.stringify([project, target, releaseId, prepared]);
+  const scope = JSON.stringify([snapshot?.userId, project, target, releaseId, prepared]);
   const recovery = selectedRecovery?.scope === scope ? selectedRecovery : null;
   const recoveryId = recovery?.release;
   const runId = recovery?.runId;
@@ -177,9 +181,10 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
   const mode = chosen?.infrastructureMode;
   // An unhealthy inventory invalidates an unsubmitted review. Once submitted,
   // keep observing that request even if the next poll cannot see its stack.
-  const deploying = submission?.scope === scope;
+  const attempt = submission?.scope === scope ? submission : null;
+  const deploying = !!attempt && !attempt.unconfirmed;
   const transitioning = !!pending || chosen?.status === 'starting' || chosen?.status === 'stopping';
-  const destination = deploying ? submission.destination
+  const destination = attempt ? attempt.destination
     : chosen && !stackError && !transitioning ? chosen.status + ':' + stackTargetKey(chosen) : null;
   const currentTarget = () => !!chosen && stackCommandCurrent(useProjectStore.getState(), project, chosen);
   const key = JSON.stringify([scope, recoveryId, runId, probeCommit, destination]);
@@ -194,8 +199,10 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
     ? { ok: false, because: 'The deployment review does not match the prepared source and recipient. Check Registration.' }
     : admission;
   const deployment = verdict?.ok ? verdict.deployment : undefined;
+  const marker = operationMarker('deployment', snapshot?.userId, deployment?.digest);
+  const outstanding = !attempt && wasSubmitted(marker);
   const preservationRequired = verdict?.ok && mode === 'preserve' && preservationBlocked;
-  const canDeploy = !!destination && !pending && preparedCurrent && !preservationRequired && (!deployment || can('OmnitronProject.deployReviewedRelease'));
+  const canDeploy = !attempt && !!destination && !pending && preparedCurrent && !preservationRequired && (!deployment || can('OmnitronProject.deployReviewedRelease'));
   const policyAction = mode === 'reconcile' ? 'Deploy and reconcile' : mode === 'preserve' ? 'Deploy with saved review' : 'Deploy with stack policy';
 
   useEffect(() => {
@@ -273,37 +280,51 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
 
   const handleDeploy = async () => {
     if (!releaseId || !target || !verdict?.ok || verdict.declarations === 'refresh-required' || !canDeploy) return;
-    if (!destination || !currentTarget()) return;
-    setSubmission({ scope, destination });
+    if (dispatching.current || wasSubmitted(marker) || !destination || !currentTarget()) return;
+    dispatching.current = true;
+    const submitted: SubmittedDeployment = {
+      scope, destination, startedAt: Date.now(), releaseId, deployment,
+      manifest: prepared?.manifestSha256 ?? release?.manifestSha256 ?? undefined,
+      previousLaunch: chosen?.launchConfirmation?.confirmedAt,
+    };
+    setSubmission(submitted);
     setActivity({ records: [], available: true });
     setFailure(null);
-    const attempt = selection.current;
+    const generation = selection.current;
     try {
       const confirmed = reviewedDeploymentRecovery(verdict);
+      markSubmitted(marker, true);
       const outcome = await observeStackStart({ project, stack: target, release: releaseId },
         () => startStack(project, target, { release: releaseId, ...(deployment && { deploymentReview: deployment.digest }), ...(confirmed && { recovery: confirmed }) }),
         () => projectRpc.getDeployProgress({ project, stack: target }),
         (records, _changed, observable) => {
-          if (selection.current === attempt) setActivity({ records, available: observable });
+          if (selection.current === generation) setActivity({ records, available: observable });
         });
-      if (selection.current !== attempt) return;
+      if (outcome.state !== 'unconfirmed' && outcome.state !== 'busy') markSubmitted(marker, false);
+      if (selection.current !== generation) return;
       if (outcome.state !== 'confirmed') {
         setFailure(outcome.message);
-        setInspectTarget(outcome.state !== 'failed');
+        setInspectTarget(true);
+        setSubmission(outcome.state === 'unconfirmed' ? { ...submitted, unconfirmed: true } : null);
         return;
       }
+      setSubmission(null);
       if (onConfirmed) onConfirmed();
       else openStack(target);
     } catch (err) {
-      if (selection.current === attempt) setFailure((err as Error).message);
+      if (selection.current === generation) {
+        setFailure((err as Error).message);
+        setInspectTarget(true);
+        setSubmission(null);
+      }
     } finally {
-      if (selection.current === attempt) setSubmission(null);
+      dispatching.current = false;
     }
   };
 
   const needsPreparation = !prepared && !recovery && (verdict?.state === 'unprepared' || verdict?.state === 'missing');
   const needsDeclarations = verdict?.declarations === 'refresh-required';
-  const needsInspection = inspectTarget || verdict?.state === 'requires-stop' || preservationRequired;
+  const needsInspection = outstanding || inspectTarget || verdict?.state === 'requires-stop' || preservationRequired;
   const requiresRelease = chosen?.config?.release?.mode === 'required';
 
   return (
@@ -397,14 +418,8 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
             </Box>
           )}
 
-          {(checking || preparing) && (
-            <Stack direction="row" spacing={1} role="status" sx={{ alignItems: 'center' }}>
-              <CircularProgress size={16} />
-              <Typography variant="body2" sx={{ color: 'text.secondary' }}>
-                {preparing ? 'Preparing and verifying release files…' : 'Checking this release against the stack…'}
-              </Typography>
-            </Stack>
-          )}
+          <OperationStatus active={checking || preparing}
+            label={preparing ? 'Preparing and verifying release files…' : 'Checking this release against the stack…'} />
 
           {verdict && !preparing && (
             <Alert severity={needsDeclarations || deployment || (verdict.ok && preservationBlocked) ? 'warning' : verdict.ok ? 'success' : verdict.state && verdict.state !== 'replacement-unavailable' ? 'info' : 'error'}
@@ -425,7 +440,7 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
                   <Typography variant="caption">Proof SHA-256 · {deployment.postWriteRecovery.proofDigest}</Typography>
                 </>}
                 {deployment.recoveryOf && <Typography variant="body2">Recover the previous release after an incomplete start.</Typography>}
-                {preparedCurrent && !canDeploy && <Typography variant="body2">An administrator must confirm this replacement.</Typography>}
+                {preparedCurrent && !can('OmnitronProject.deployReviewedRelease') && <Typography variant="body2">An administrator must confirm this replacement.</Typography>}
               </Stack> : <Typography variant="body2" sx={{ whiteSpace: 'pre-wrap' }}>{verdict.because}</Typography>}
               {preservation && <Stack spacing={0.5} sx={{ mt: 1, overflowWrap: 'anywhere' }}>
                 <Typography variant="body2" sx={{ fontWeight: 'bold' }}>{preservation.summary}</Typography>
@@ -453,14 +468,21 @@ export function DeployReleaseDialog({ open, onClose, project, release: given, pr
             <FirstWriteInspector key={key} project={project} stack={target} release={releaseId} />}
 
           {stackError && <Alert severity="warning">Stack inventory unavailable · {stackError}</Alert>}
+          {outstanding && <Alert severity="warning">
+            This review was already submitted in this tab. Inspect the stack for its recorded outcome.
+          </Alert>}
           {!stackError && transitioning && !deploying &&
             <Typography variant="body2" role="status">Waiting for the current stack operation to finish before reviewing this release.</Typography>}
           {!stackError && target && !chosen && stacksByProject[project] && !deploying &&
             <Alert severity="warning">The selected stack is no longer in this inventory. Refresh before deploying.</Alert>}
-          {deploying && !activity.records.length && <Typography variant="body2" role="status" color="text.secondary">
-            {activity.available ? 'Start submitted. Waiting for target observations…' : 'Transfer observations unavailable. Waiting for the stack reply…'}
-          </Typography>}
-          <DeployProgressList records={activity.records} unavailable={!activity.available} />
+          {open && attempt && <DeploymentObservation key={attempt.scope} attempt={attempt} project={project} stack={target}
+            current={stackError ? undefined : chosen} transfers={activity.records.length > 0} available={activity.available}
+            onConfirmed={() => {
+              markSubmitted(marker, false);
+              if (onConfirmed) onConfirmed();
+              else openStack(target);
+            }} />}
+          <DeployProgressList records={activity.records} unavailable={!activity.available || !deploying} />
           {requiresRelease && (
             <Typography variant="caption" sx={{ color: 'text.secondary' }}>
               {target} requires an immutable release.

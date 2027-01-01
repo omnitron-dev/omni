@@ -138,11 +138,30 @@ export async function materializeGraph(
       await fs.writeFile(path.join(target, 'package.json'), JSON.stringify(manifest, null, 2) + '\n');
     }
   };
+  // A large package must not idle the other three slots until the entire
+  // group finishes. Stop assigning new work on failure and drain the active
+  // writers before reporting errors in stable package order.
+  const phase = async (operation: (item: InstalledPackage, id: number) => Promise<void>, start = 0) => {
+    let next = start;
+    const failures: { id: number; error: unknown }[] = [];
+    const worker = async () => {
+      while (!failures.length && next < packages.length) {
+        const id = next++;
+        try { await operation(packages[id]!, id); }
+        catch (error) { failures.push({ id, error }); }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, packages.length - start) }, worker));
+    if (failures.length === 1) throw failures[0]!.error;
+    if (failures.length) throw new AggregateError(failures.sort((a, b) => a.id - b.id).map(f => f.error),
+      'Package graph materialization failed');
+  };
   const locations: string[] = [];
-  for (const target of destinations) {
+  await phase(async (_, id) => {
+    const target = destinations[id]!;
     await fs.mkdir(target, { recursive: true, mode: 0o755 });
-    locations.push(await fs.realpath(target));
-  }
+    locations[id] = await fs.realpath(target);
+  });
   for (const [id, target] of locations.entries()) {
     // Application closures own dependencies under the root package's excluded
     // node_modules. Complete that root before writing the dependency packages.
@@ -151,14 +170,6 @@ export async function materializeGraph(
         packages.some(item => item.root === target || item.root.startsWith(target + path.sep) || target.startsWith(item.root + path.sep)))
       throw Error('Package destinations must be disjoint from each other and their sources');
   }
-  const phase = async (operation: (item: InstalledPackage, id: number) => Promise<void>, start = 0) => {
-    for (let offset = start; offset < packages.length; offset += 4) {
-      const results = await Promise.allSettled(packages.slice(offset, offset + 4).map((item, index) => operation(item, offset + index)));
-      const errors = results.flatMap(result => result.status === 'rejected' ? [result.reason] : []);
-      if (errors.length === 1) throw errors[0];
-      if (errors.length) throw new AggregateError(errors, 'Package graph materialization failed');
-    }
-  };
   if (options.application && packages.length) {
     await materialize(packages[0]!, 0);
     await phase(materialize, 1);

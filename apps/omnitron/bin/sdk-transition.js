@@ -10,6 +10,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { pLimit } from '@omnitron-dev/common';
 import { measureEntry } from './sdk-measure.js';
+import { imageIdentity } from './sdk-image.js';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const inside = (root, file) => file === root || file.startsWith(root + path.sep);
@@ -83,7 +84,7 @@ function directoryIdentities() {
 
 // Drain every admitted operation before reporting a failure. The caller may
 // remove its private staging directory only after all writers have finished.
-async function settledMap(items, concurrency, operation) {
+export async function settledMap(items, concurrency, operation) {
   const limit = pLimit(concurrency);
   const results = await Promise.allSettled(items.map((item, index) => limit(operation, item, index)));
   const failure = results.find(result => result.status === 'rejected');
@@ -142,21 +143,37 @@ async function needsWorker(file, signal, checkBin = false) {
 }
 
 const measureWorker = new URL('./sdk-measure.js', import.meta.url);
-async function measure(file, signal) {
+const imageWorker = new URL('./sdk-image.js', import.meta.url);
+// Shared by all concurrent roots. A broad package store may borrow at most
+// two extra readers across the process, never two per source or output.
+const extraReaders = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+extraReaders[0] = 2;
+async function measure(file, signal, inventory = undefined) {
   signal?.throwIfAborted();
   const before = await stat(file);
   if (!before?.isDirectory() || !await needsWorker(file, signal))
-    return measureFile(() => measureEntry(file, before, signal));
+    return measureFile(() => measureEntry(file, before, signal, fs, inventory));
+  const measured = await treeWorker(measureWorker, { kind: 'sdk-measure', file, before, extraReaders, inventory }, signal);
+  if (!inventory) return measured;
+  inventory.indexBytes = measured.indexBytes;
+  return measured.result;
+}
+
+function treeWorker(url, request, signal, progress = undefined) {
   return measureTree(async () => {
     signal?.throwIfAborted();
     const shared = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
     const abort = () => Atomics.store(shared, 0, 1);
-    const worker = new Worker(measureWorker, {
-      workerData: { kind: 'sdk-measure', file, shared, before }, execArgv: [],
+    const worker = new Worker(url, {
+      workerData: { ...request, shared, report: !!progress }, execArgv: [],
     });
     let result, failure;
     const exited = new Promise(resolve => {
-      worker.once('message', value => { result = value; });
+      worker.on('message', value => {
+        if (!value.progress) { result = value; return; }
+        try { progress(value.progress); }
+        catch (error) { failure = error; abort(); }
+      });
       worker.once('error', error => { failure = error; });
       worker.once('exit', resolve);
     });
@@ -168,16 +185,17 @@ async function measure(file, signal) {
       const code = await exited;
       signal?.throwIfAborted();
       if (failure) throw failure;
-      if (code !== 0 || !result) throw Error('SDK measurement stopped without a result: ' + file);
+      if (code !== 0 || !result) throw Error('SDK measurement stopped without a result: ' + request.file);
       return result;
     } finally {
       signal?.removeEventListener('abort', abort);
     }
   });
 }
-async function space(directory, bytes) {
+async function space(directory, bytes, entries = 0) {
   const available = await fs.statfs(directory);
-  if (available.bavail * available.bsize < bytes + 64 * 1024 ** 2)
+  // A sequential image expands to separate allocation units on restore.
+  if (available.bavail * available.bsize < bytes + entries * available.bsize + 64 * 1024 ** 2)
     throw Error('Insufficient free space for SDK transition in ' + directory);
 }
 async function rootIdentity(root, identify) {
@@ -565,11 +583,30 @@ async function retainCopy(from, to, pool) {
 // A cross-volume copy cannot share blocks. Use the last settled snapshot on the
 // cache volume as the clone source for unchanged dependencies. Each snapshot
 // still has its own inodes, links and complete, independently checked contents.
+const packEntry = entry => path.basename(entry.path) === 'node_modules' && entry.before.bytes >= 8 * 1024 ** 2;
 async function retainEntry(entry, destination, previous, pool) {
   const { signal } = pool;
+  // Keep large installations as ordered bytes, not a second filesystem tree.
+  // The existing layout still serves small entries and old recovery images.
+  if (packEntry(entry) && (await stat(entry.path))?.isDirectory()) {
+    let previousBytes = 0, previousFiles = 0, previousLinks = 0;
+    const report = pool.completed && (({ bytes, files, links }) => {
+      pool.completed(bytes - previousBytes, files - previousFiles, links - previousLinks);
+      previousBytes = bytes;
+      previousFiles = files;
+      previousLinks = links;
+    });
+    entry.image = await treeWorker(imageWorker, {
+      kind: 'sdk-image', file: entry.path, destination, expected: entry.before,
+    }, signal, report);
+    await sync(destination);
+    await verifyEntry(entry, destination, signal);
+    report?.({ bytes: entry.before.bytes, files: entry.image.files, links: entry.image.links });
+    return;
+  }
   if (previous && path.basename(entry.path) === 'node_modules' && !entry.before.absent) {
     const index = previous.proof.entries.findIndex(item => item.path === entry.path && same(item.before, entry.before));
-    if (index >= 0) {
+    if (index >= 0 && !previous.proof.entries[index].image) {
       const cached = path.join(previous.journal.snapshot, String(index));
       if ((await stat(cached))?.isDirectory()) {
         await retainCopy(cached, destination, pool);
@@ -632,10 +669,14 @@ export async function prepareSdkTransition({ root, source, paths, guards, progre
   for (const file of unique)
     if (![root, source].some(base => inside(base, file)) || [root, source].includes(file) || file.split(path.sep).includes('.git'))
       throw Error('SDK transition path escapes its workspace: ' + file);
+  let indexBytes = 0;
   const entries = await settledMap(unique, TREE_CONCURRENCY, async file => {
     const parent = path.dirname(file);
     await physical(parent);
-    return { path: file, parent: await identify(parent), before: await measure(file, signal) };
+    const inventory = path.basename(file) === 'node_modules' ? { indexBytes: 0 } : undefined;
+    const entry = { path: file, parent: await identify(parent), before: await measure(file, signal, inventory) };
+    if (inventory && packEntry(entry)) indexBytes += inventory.indexBytes;
+    return entry;
   });
   if (serving) requireConsumerOutputs(previous, entries);
   const measuredGuards = await settledMap([...new Set(guards)], FILE_CONCURRENCY, async file =>
@@ -645,7 +686,7 @@ export async function prepareSdkTransition({ root, source, paths, guards, progre
   const directory = path.join(cache, 'sdk-transitions');
   await sdkDirectory(directory); await owned(directory, true);
   const bytes = entries.reduce((total, entry) => total + entry.before.bytes, 0);
-  await space(directory, bytes);
+  await space(directory, bytes + indexBytes);
   const temporary = path.join(directory, id + '.preparing'), snapshot = path.join(directory, id);
   await fs.mkdir(temporary, { mode: 0o700 });
   try {
@@ -714,11 +755,54 @@ export async function checkPreparedSdkTransition(evidence, token) {
   await preparedEvidence(evidence, token);
 }
 
-async function verifyRetained({ snapshot }, proof, signal) {
-  await settledMap(proof.entries, TREE_CONCURRENCY, async (entry, index) => {
-    if (!same(await measure(path.join(snapshot, String(index)), signal), entry.before))
-      throw Error('Retained SDK before-image changed: ' + entry.path);
+const stampOf = info => info && [info.dev, info.ino, info.mode, info.size, info.mtimeNs, info.ctimeNs].map(String);
+async function verifyEntry(entry, file, signal, guard = false) {
+  if (entry.image) {
+    const stamp = await treeWorker(imageWorker, { kind: 'sdk-image', file, expected: entry.before, image: entry.image }, signal);
+    return () => same(stamp, imageIdentity(file));
+  }
+  const changed = () => Error('Retained SDK before-image changed: ' + entry.path);
+  if (!guard || entry.before.bytes >= 8 * 1024 ** 2) {
+    if (!same(await measure(file, signal), entry.before)) throw changed();
+    return async () => same(await measure(file, signal), entry.before);
+  }
+  // Small entries can sit alongside packed trees. The root's ctime alone
+  // does not cover writes to existing children during admission.
+  const initial = await stat(file);
+  const stamps = new Map();
+  const limit = 4096;
+  const actual = await measureEntry(file, initial, signal, {
+    ...fs,
+    onRow([relative], info) {
+      if (stamps.size <= limit) stamps.set(path.join(file, relative), stampOf(info));
+    },
   });
+  if (!same(actual, entry.before)) throw changed();
+  if (!initial) return async () => !await stat(file);
+  if (stamps.size > limit) return async () => same(await measure(file, signal), entry.before);
+  return async () => {
+    await settledMap([...stamps], FILE_CONCURRENCY, async ([name, before]) => {
+      signal?.throwIfAborted();
+      if (!same(before, stampOf(await stat(name)))) throw changed();
+    });
+    return true;
+  };
+}
+
+async function verifyRetained({ snapshot }, proof, signal, guard = false) {
+  return settledMap(proof.entries, TREE_CONCURRENCY, (entry, index) =>
+    verifyEntry(entry, path.join(snapshot, String(index)), signal, guard));
+}
+
+// Both checks run under the caller's lock. Never claim, confirm
+// or release the lock until all retained and live readers have exited.
+async function verifyPreparedTrees(journal, proof, signal, verifyLive) {
+  const [checks] = await settledMap([() => verifyRetained(journal, proof, signal, true), verifyLive], 2, read => read());
+  return async () => {
+    // Finish the checks of loose files before checking the sealed streams.
+    for (const packed of [false, true]) for (const [i, check] of checks.entries())
+      if (!!proof.entries[i].image === packed && !await check()) throw Error('Retained SDK before-image changed during admission');
+  };
 }
 
 /** Read-only preflight while the old consumer lock and new candidate coexist.
@@ -732,19 +816,29 @@ export async function verifyPreparedRegistrySnapshot(evidence, token, signal) {
       !same(previous.journal.launch, serving.launch))
     throw Error('The prepared registry predecessor changed');
   requireConsumerOutputs(previous, proof.entries);
-  await verifyRetained(journal, proof, signal);
-  await verifyRegistrySnapshot(previous, root, source, retired, proof.roots, signal);
+  const recheck = await verifyPreparedTrees(journal, proof, signal,
+    () => verifyRegistrySnapshot(previous, root, source, retired, proof.roots, signal));
   await verifyGuards(proof, signal);
+  await recheck();
   if (receiptDigest(await predecessor(root, stopped)) !== proof.preparation.previous ||
       await stat(path.join(journal.snapshot, 'claimed'))) throw Error('SDK preparation changed during verification');
 }
 
+/** Standalone inspection always reads the rollback bytes. It never licenses
+ * a later claim: the writer must still check its own selection under lock. */
 export async function readPreparedSdkTransition(evidence, token, signal = undefined) {
+  const selection = await openPreparedSdkTransition(evidence, token, signal);
+  await verifyRetained(selection.journal, selection.proof, signal);
+  return selection;
+}
+
+/** Resolve a writer's inputs only. beginSdkTransition verifies the bytes
+ * alongside the live tree before any claim or installation. */
+export async function openPreparedSdkTransition(evidence, token, signal = undefined) {
+  signal?.throwIfAborted();
   const { journal, proof } = await preparedEvidence(evidence, token);
-  if (!evidence.binding) {
-    await verifyRetained(journal, proof, signal);
-    return { journal, proof };
-  }
+  signal?.throwIfAborted();
+  if (!evidence.binding) return { journal, proof };
   // Only now are the next Git inputs and owner stop known. Keep proof.json
   // immutable and add the new guards, without copying retained trees again.
   const { review, guards } = evidence.binding;
@@ -769,18 +863,18 @@ export async function beginSdkTransition(transition, { signal, stopped, admit, c
   if (proof.preparation && proof.preparation.previous !== receiptDigest(previous)) throw Error('SDK preparation predecessor changed');
   if (stopped && (!previous || !admit)) throw Error('SDK predecessor requires a live stop check');
   // Registry admission may spend significant time on archive and peer checks.
-  // Scan both trees after it, exactly once, before the final owner check.
+  // For a bound selection it precedes the scans and a final confirmation.
+  // Other selections check admission after the scans, as before.
+  const verifyLive = async () => {
+    if (!same(await measurements(proof, signal), proof.entries.map(entry => entry.before)))
+      throw Error('SDK files changed after retaining the before-image');
+  };
+  if (transition.bound) await admit?.();
+  const recheck = proof.preparation ? await verifyPreparedTrees(journal, proof, signal, verifyLive) : await verifyLive();
   if (transition.bound) {
-    await admit?.();
-    await verifyRetained(journal, proof, signal);
-  }
-  if (!same(await measurements(proof, signal), proof.entries.map(entry => entry.before)))
-    throw Error('SDK files changed after retaining the before-image');
-  if (!transition.bound) await admit?.();
-  else {
     await confirm?.();
     await verifyGuards(proof, signal);
-  }
+  } else await admit?.();
   if (stopped && receiptDigest(await predecessor(proof.root, stopped)) !== receiptDigest(previous))
     throw Error('SDK predecessor changed during admission');
   await verifyLocations(proof);
@@ -788,6 +882,10 @@ export async function beginSdkTransition(transition, { signal, stopped, admit, c
   const claim = path.join(journal.snapshot, 'claimed');
   if (proof.preparation) {
     await readProof(journal);
+    signal?.throwIfAborted();
+    // The retained reader can finish before live verification and admission.
+    // Do not carry its result across a replacement, even of identical size.
+    await recheck();
     signal?.throwIfAborted();
     try { await fs.link(path.join(journal.snapshot, 'proof.json'), claim); }
     catch (error) { if (error.code === 'EEXIST') throw Error('SDK preparation has already been used'); throw error; }
@@ -922,8 +1020,7 @@ export async function recoverSdkTransition(root) {
   }
   if (journal.phase === 'mutating') throw Error('SDK build/install was interrupted before recording owned outputs; recovery cannot overwrite unproven changes');
   await verifyGuards(proof);
-  for (const [index, entry] of proof.entries.entries())
-    if (!same(await measure(path.join(journal.snapshot, String(index))), entry.before)) throw Error('Retained SDK before-image changed: ' + entry.path);
+  await verifyRetained(journal, proof);
   if (journal.phase === 'prepared') {
     if (!same(await measurements(proof), proof.entries.map(entry => entry.before))) throw Error('Prepared SDK files changed outside the transition');
   } else {
@@ -945,7 +1042,6 @@ export async function recoverSdkTransition(root) {
       if (same(await measure(entry.path), entry.before)) continue;
       let work = journal.restoration[index];
       if (!work) {
-        await space(path.dirname(entry.path), entry.before.bytes);
         const directory = path.join(path.dirname(entry.path), '.sdk-recover-' + journal.id + '-' + index);
         await fs.mkdir(directory, { mode: 0o700 });
         work = journal.restoration[index] = { directory, identity: await identify(directory) };
@@ -957,7 +1053,12 @@ export async function recoverSdkTransition(root) {
       const before = path.join(work.directory, 'before'), displaced = path.join(work.directory, 'displaced');
       if (!entry.before.absent && !same(await measure(before), entry.before)) {
         await fs.rm(before, { recursive: true, force: true });
-        await copy(path.join(journal.snapshot, String(index)), before);
+        await space(work.directory, entry.before.bytes, entry.image?.entries);
+        const file = path.join(journal.snapshot, String(index));
+        if (entry.image) await treeWorker(imageWorker, {
+          kind: 'sdk-image', file, destination: before, image: entry.image, expected: entry.before,
+        });
+        else await copy(file, before);
         if (!same(await measure(before), entry.before)) throw Error('SDK restoration copy verification failed');
       }
       const current = await measure(entry.path), moved = await measure(displaced);

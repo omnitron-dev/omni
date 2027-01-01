@@ -1506,9 +1506,9 @@ export class OrchestratorService extends EventEmitter {
     this.logger.info({ app: entry.name, mode }, 'Starting app');
 
     try {
-      if (entry.releaseRoot) {
-        // Bootstrap metadata executes application code. Authenticate the sealed
-        // tree before introspection on initial launches as well as resumes.
+      if (mode === 'bootstrap' && entry.releaseRoot) {
+        // Introspection executes bootstrap code before the final module check.
+        // Classic launches go straight to the same verifier before fork.
         handle.release = await verifyLaunchRelease(entry, handle.generation, [installedExecutable(entry, this.cwd)]);
         requireInstalledBinding(handle.release, installedEntryRevision(entry, cfg, this.cwd), installed);
       }

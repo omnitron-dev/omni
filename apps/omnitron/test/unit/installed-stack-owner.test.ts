@@ -15,12 +15,13 @@ import { ExecutionClient } from '../../src/daemon/execution-client.js';
 import { recoveryState } from '../../src/daemon/recovery-state.js';
 import { StateStore } from '../../src/daemon/state-store.js';
 import { DaemonStateStore } from '../../src/daemon/daemon-state-store.service.js';
-import { RELEASE_RECEIPT, releaseTreeDigest } from '../../src/release/runtime-provenance.js';
+import * as provenance from '../../src/release/runtime-provenance.js';
 import { stageApplicationClosure } from '../../src/release/application-closure.js';
 
 const scope = { project: 'sample', stack: 'prod' };
+const { RELEASE_RECEIPT, releaseTreeDigest } = provenance;
 const cleanups: Array<() => Promise<void>> = [];
-afterEach(async () => { vi.useRealTimers(); for (const cleanup of cleanups.splice(0)) await cleanup(); });
+afterEach(async () => { vi.useRealTimers(); vi.restoreAllMocks(); for (const cleanup of cleanups.splice(0)) await cleanup(); });
 
 async function fixture(bootstrapWorker = false) {
   const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'omni-installed-start-')));
@@ -131,8 +132,10 @@ describe('installed stack process owner', () => {
     }
   });
 
-  it('forks only the sealed retained entries, closes the fence after every IPC ready signal and refuses replay', async () => {
+  it('verifies each classic generation once before fork, closes the fence after readiness and refuses replay', async () => {
+    const verify = vi.spyOn(provenance, 'verifyLaunchRelease');
     const { owner, handles, state } = await fixture();
+    expect(verify.mock.calls.map(([, generation]) => generation)).toEqual([...handles.values()].map(h => h.generation));
     await owner.setWatchMode(true);
     const plan = await owner.inspectInstalledStack(scope);
     const first = plan.apps[0]!, second = plan.apps[1]!;
@@ -145,6 +148,7 @@ describe('installed stack process owner', () => {
     expect(() => owner.assertAppStartAllowed(first.name)).toThrow('stack start');
     await expect(owner.enableStackExecution(scope)).rejects.toThrow('unfinished installed start');
     await expect(owner.redefineApp(first.name, handles.get(first.name)!.entry)).rejects.toThrow('cannot be changed');
+    verify.mockClear(); // Inspection verifies the previous generations separately.
     await owner.resumeInstalledApp({ ...operation, name: first.name });
     expect(handles.get(first.name)?.release.state).toBe('confirmed');
     expect(state.getStackIntent(scope).remaining).toEqual([second.name]);
@@ -154,6 +158,7 @@ describe('installed stack process owner', () => {
     expect(handles.get(first.name)?.status).toBe('online');
     await expect(owner.resumeInstalledApp({ ...operation, name: first.name })).rejects.toThrow();
     await owner.resumeInstalledApp({ ...operation, name: second.name });
+    expect(verify.mock.calls.map(([, generation]) => generation)).toEqual([first, second].map(app => handles.get(app.name)!.generation));
     expect(handles.get(second.name)?.status).toBe('online');
     expect(state.getStackIntent(scope)).toEqual({ phase: 'running', revision: 2 });
     await expect(owner.openInstalledStack(operation)).rejects.toThrow('changed');

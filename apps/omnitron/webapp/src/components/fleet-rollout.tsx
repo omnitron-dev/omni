@@ -94,7 +94,7 @@ export function inFlight(phase: NodeUpgradeProgress['phase']): boolean {
   return phase !== 'done' && phase !== 'failed' && phase !== 'refused';
 }
 
-export function FleetRollout({ nodes }: { nodes: INodeWithStatus[] }) {
+export function FleetRollout({ nodes, onSettled }: { nodes: INodeWithStatus[]; onSettled?: () => void }) {
   const { can, snapshot } = useAccess();
   const [advanced, setAdvanced] = useState(false);
   const canPlan = can('OmnitronNodes.planKernelRollout');
@@ -104,7 +104,7 @@ export function FleetRollout({ nodes }: { nodes: INodeWithStatus[] }) {
     <Stack spacing={1}>
       {can('OmnitronNodes.getKernelRollout') && <ManagedFleetRollout
         key={JSON.stringify([snapshot?.userId, canPlan, canApply, canReconcile])} nodes={nodes}
-        canPlan={canPlan} canApply={canApply} canReconcile={canReconcile} />}
+        canPlan={canPlan} canApply={canApply} canReconcile={canReconcile} onSettled={onSettled} />}
       {can('OmnitronNodes.getUpgradeProgress') && <Box component="details" onToggle={e => setAdvanced(e.currentTarget.open)}>
         <Typography component="summary" variant="caption" color="text.secondary" sx={{ cursor: 'pointer', py: 1 }}>
           Advanced · workspace source bundle upgrades

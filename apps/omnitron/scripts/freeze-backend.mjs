@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { assertStandaloneNodeConfiguration, copyStandaloneNode } from './standalone-node.js';
+import { assertStagedCli } from './runtime-files.js';
 
 const [sourceInput, outputInput, ...overlayInputs] = process.argv.slice(2);
 if (!sourceInput || !outputInput) throw Error('Usage: node freeze-backend.mjs <built-package> <new-directory> [package=compiled-package-directory ...]');
@@ -44,6 +45,7 @@ fs.mkdirSync(output, { mode: 0o700, recursive: true });
 // package graph. A byte-valid snapshot is not proof that its Node can start.
 await copyStandaloneNode(path.join(output, 'node'));
 await materializeGraph(packages, packages.map((_, id) => path.join(output, 'packages', String(id))), { verifiedPackages: sealedPackages });
+assertStagedCli(packages[0].metadata, path.join(output, 'packages/0'));
 for (const proof of verifiedReleases.values()) await proof.assertUnchanged();
 // Some Linux copy implementations retain the source uid when copying as root
 // (including official Node archives). Only this new, isolated tree belongs to

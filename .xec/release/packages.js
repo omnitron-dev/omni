@@ -12,6 +12,7 @@ import { checkArchiveSourceMaps } from './build.js';
 import { withRegistrySession } from './registry-reader.js';
 import { projectRegistry } from '../release-registry.js';
 import { assertPipelineSucceeded } from '../../scripts/lib/pipeline-result.mjs';
+import { assertRuntimeFiles } from '../../apps/omnitron/scripts/runtime-files.js';
 
 /** Use the same script-free downloads and independent rebuild with or without a local reader. */
 export function consumerNpm(cwd, env, action, { file, lockOnly = false } = {}) {
@@ -135,10 +136,8 @@ export async function checkPackageArchives(root, artifacts, { consumer, reader, 
       if (hook || (files.has('binding.gyp') && manifest.gypfile !== false))
         throw Error(`${manifest.name}: archive declares an npm installation hook (${hook ?? 'binding.gyp'})`);
       if (manifest.name === '@omnitron-dev/omnitron') {
-        const declared = new Set(workspace.files.filter(file => file.startsWith('data/')));
-        const archived = [...files].filter(file => file.startsWith('data/'));
-        if (!declared.size || archived.length !== declared.size || archived.some(file => !declared.has(file)))
-          throw Error('Omnitron archive data must match its individually declared runtime files');
+        assertRuntimeFiles(workspace, files, 'data/');
+        assertRuntimeFiles(workspace, files, 'bin/');
       }
       if (manifest.name === '@omnitron-dev/lumen') {
         const native = [...files].filter(file => file.startsWith('node_modules/') &&

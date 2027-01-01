@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { releaseCommand } from '@xec-sh/ops/release';
 import { physicalCache } from './local-runtime-cleanup.js';
+import { locateQualifiedLocalRuntime } from './qualification.mjs';
 import { developmentCacheDirectory } from '../apps/omnitron/bin/sdk-transition.js';
 import { sameConsumerFormat } from '../apps/omnitron/bin/sdk-git.js';
 import { sourceRenewalBase } from '../apps/omnitron/bin/source-renewal.js';
@@ -166,24 +167,66 @@ export async function inspectDevelopment(sync, verify) {
   return { state: 'verified', digest: previous.digest, live };
 }
 
-export async function synchronizeDevelopment({ head, ancestor, sync, progress, verify, dryRun = false, expected }) {
+// Reuse only a prepared installation from this producer. The native apply
+// still recomputes the entire plan under its lock. For a stable process it
+// can retain reviewed health, so check live health before reusing a preview.
+async function canReusePreparation({ prepared, runtime, receipt }, commit, { root, lookup, listStacks }) {
+  const plan = prepared?.plan;
+  if (plan?.target?.commit !== commit || plan.instance !== receipt.plan.instance ||
+      !absolute(plan.instance) || !hash(plan.target.artifact) || prepared.digest !== digest(plan) ||
+      runtime?.artifact !== plan.target.artifact || runtime.commit !== commit ||
+      runtime.directory !== path.join(plan.instance, 'runtime/releases', runtime.artifact) ||
+      runtime.platform !== process.platform || runtime.arch !== process.arch || runtime.nodeVersion !== process.version)
+    return false;
+  const saved = await lookup(commit);
+  if (saved === null && root) {
+    // A directly qualified build creates no development cache entry. Match
+    // its independent producer proof to the fully inspected installed bytes.
+    // Never execute the qualification directory or override a cache conflict.
+    const qualified = await locateQualifiedLocalRuntime(root, commit, runtime);
+    if (qualified?.sha256 !== runtime.artifact) return false;
+  } else if (saved?.artifact !== runtime.artifact || saved.directory !== runtime.directory) return false;
+  const groups = await listStacks();
+  return plan.stacks.every(stack => {
+    const projects = groups.filter(group => group.project === stack.project);
+    if (projects.length !== 1) return false;
+    const rows = projects[0].stacks.filter(row => row.name === stack.stack);
+    if (rows.length !== 1 || rows[0].status !== 'running' || rows[0].apps.length !== stack.apps.length) return false;
+    return stack.apps.every(app => {
+      const live = rows[0].apps.filter(entry => entry.handleKey === app.handleKey);
+      return live.length === 1 && live[0].generation === app.generation && live[0].pid === app.pid &&
+        (app.pid === null || (Number.isSafeInteger(app.pid) && app.pid > 0)) &&
+        live[0].status === 'online' && live[0].health === 'healthy';
+    });
+  });
+}
+
+export async function synchronizeDevelopment(options) {
+  const { head, ancestor, sync, progress, verify, dryRun = false, expected } = options;
   const commit = await head();
   if (!sha(commit) || (expected && commit !== expected)) throw Error('The requested local revision is no longer current');
-  const previous = acceptedDevelopment((await sync({ status: true })).receipt);
+  const state = await sync({ status: true });
+  const previous = acceptedDevelopment(state.receipt);
   if (previous.plan.target.commit === commit) {
     const live = await verify(previous, false);
     same(await head(), commit, 'current source revision');
     return { state: 'current', commit, digest: previous.digest, live };
   }
   await ancestor(previous.plan.target.commit, commit);
-  const candidate = await sync({});
+  const reuse = !dryRun && expected === commit && await canReusePreparation(state, commit, options);
+  if (reuse) progress('Reusing prepared local update ' + state.prepared.digest + '. Native apply will recheck it before admission.');
+  const candidate = reuse ? state.prepared : await sync({});
   const review = automaticReview(previous, candidate, commit);
   if (dryRun) same(await head(), commit, 'source revision');
   progress('Dev restart ' + JSON.stringify(review));
   if (dryRun) return { state: 'reviewed', ...review };
-  const latest = await sync({ status: true });
+  // Only the two journal entries are needed here. local-sync --review opens
+  // and verifies the installed bytes from the trusted checkout immediately
+  // before invoking the candidate. Keep both full status observations.
+  const latest = await sync({ status: true, journal: true });
   acceptedDevelopment(latest.receipt, previous.digest);
   same(latest.prepared?.digest, review.digest, 'prepared plan');
+  same(digest(latest.prepared.plan), review.digest, 'prepared content');
   same(await head(), commit, 'source revision');
   // Never replay an activation after a lost response. An exact accepted receipt
   // can complete the operation, all other phases require native inspection.
@@ -198,7 +241,7 @@ export async function synchronizeDevelopment({ head, ancestor, sync, progress, v
   return { state: commit === current ? 'accepted' : 'superseded', ...review, current, updatedAt: receipt.updatedAt, live };
 }
 
-export async function localAuto(root, values, sync, { run = releaseCommand, onProgress = console.error } = {}) {
+export async function localAuto(root, values, sync, { run = releaseCommand, onProgress = console.error, resolveLocalRuntime }) {
   const git = args => run(root, 'git', args, { timeoutMs: 30_000 });
   const head = async () => {
     if (await git(['branch', '--show-current']) !== 'main' ||
@@ -220,9 +263,13 @@ export async function localAuto(root, values, sync, { run = releaseCommand, onPr
   const base = await physicalCache(developmentCacheDirectory(process.env.OMNITRON_DEV_CACHE), true);
   const file = path.join(base, 'last-local-auto.json');
   return withKernelFileLock(file + '.lock', async () => {
-    const result = await synchronizeDevelopment({ head, ancestor: async (old, commit) => {
-      await git(['merge-base', '--is-ancestor', old, commit]);
-    }, sync, verify, progress: onProgress, dryRun: values.dryRun, expected: values.commit });
+    const result = await synchronizeDevelopment({
+      root, head, sync, verify, progress: onProgress, dryRun: values.dryRun, expected: values.commit,
+      lookup: commit => resolveLocalRuntime(base, commit),
+      ancestor: (old, commit) => git(['merge-base', '--is-ancestor', old, commit]),
+      listStacks: async () => readCommandResult(await run(root, 'omnitron', ['--json', 'stack', 'list'],
+        { timeoutMs: 30_000, env: controllerEnvironment() }), 'stack list', 0),
+    });
     if (!values.dryRun) await saveEvidence(file, { ...result, observedAt: new Date().toISOString() });
     return result;
   }, 0);

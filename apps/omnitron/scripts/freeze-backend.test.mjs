@@ -9,9 +9,28 @@ import { test } from 'node:test';
 import { createHash } from 'node:crypto';
 import { runtimeArtifactDigest, verifyRuntimeArtifact } from '../src/shared/runtime-artifact.ts';
 import { assertStandaloneNodeConfiguration, assertSystemSharedObjects, copyStandaloneNode, verifyStandaloneNodeCopy } from './standalone-node.js';
+import { assertStagedCli } from './runtime-files.js';
 
 const run = promisify(execFile);
 const freezer = fileURLToPath(new URL('./freeze-backend.mjs', import.meta.url));
+
+test('the staged CLI contains its declared workers before sealing', async t => {
+  const { materializeGraph } = await import('../dist/release/installed-graph.js');
+  const root = path.resolve(import.meta.dirname, '..');
+  const manifest = JSON.parse(await fs.readFile(path.join(root, 'package.json'), 'utf8'));
+  const stage = await fs.mkdtemp(path.join(os.tmpdir(), 'omni-cli-'));
+  t.after(() => fs.rm(stage, { recursive: true, force: true }));
+  // Use the actual workspace publication path for just the small CLI subset.
+  const metadata = { name: manifest.name, version: manifest.version, files: manifest.files.filter(file => file.startsWith('bin/')) };
+  await materializeGraph([{ root, metadata, dependencies: new Map() }], [stage]);
+  assertStagedCli(manifest, stage);
+  const worker = path.join(stage, 'bin/sdk-image.js');
+  assert.deepEqual(await fs.readFile(worker), await fs.readFile(path.join(root, 'bin/sdk-image.js')));
+  await fs.unlink(worker);
+  assert.throws(() => assertStagedCli(manifest, stage), /bin\/sdk-image\.js/);
+  await fs.symlink('sdk-measure.js', worker);
+  assert.throws(() => assertStagedCli(manifest, stage), /regular Omnitron CLI file/);
+});
 
 async function fixture(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'omni-freeze-'));

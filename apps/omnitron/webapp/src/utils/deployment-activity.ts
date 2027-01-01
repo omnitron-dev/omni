@@ -2,6 +2,11 @@ import type { BuildRecord, PipelineRunSummary, IProjectRpcService, IStackInfo } 
 type RemoteReleasePreparationAttempt = Awaited<ReturnType<IProjectRpcService['listRemoteReleasePreparations']>>[number];
 type StackDeploymentProgress = NonNullable<IStackInfo['deploymentOperation']>;
 
+export const launchPhase: Record<StackDeploymentProgress['phase'], string> = {
+  stopping: 'Stopping previous release', stopped: 'Previous release stopped',
+  selecting: 'Selecting release', selected: 'Release selected', starting: 'Starting applications', confirmed: 'Launch confirmed',
+};
+
 /** The issuer is the build host. Only captureFor identifies the registered recipient. */
 export function capturedBuild(run: PipelineRunSummary | undefined, scope: { project: string; stack: string }, nodeId?: string) {
   const a = run?.activity;

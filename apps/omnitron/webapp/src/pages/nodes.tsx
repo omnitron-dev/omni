@@ -2116,7 +2116,7 @@ function NodeDirectory() {
         remember which ones you pressed» is not a procedure — it is how a
         node gets left three versions behind.
       */}
-      <FleetRollout nodes={nodeList} />
+      <FleetRollout nodes={nodeList} onSettled={fetchNodes} />
 
       {listError && (
         <FormAlert severity="warning" action={<Button color="inherit" size="small" disabled={refreshing}

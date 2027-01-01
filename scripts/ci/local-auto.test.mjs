@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
+import { sealRuntimeArtifact, verifyRuntimeArtifact } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
 import { controllerEnvironment } from '../../.xec/controller-cli.js';
 import { renewalDigest, renewalMembers } from '../../apps/omnitron/bin/source-renewal.js';
 import { acceptedDevelopment, automaticReview, inspectDevelopment, synchronizeDevelopment, verifyDevelopment } from '../../.xec/local-auto.js';
@@ -22,7 +25,7 @@ const sdk = { protocol: 1, registeredPath: '/source', root: '/physical/demo',
   revision: 'd'.repeat(40), tree: 'e'.repeat(40), framework: 'f'.repeat(40),
   transition: '6be854be-13b0-4a47-8109-aece34c4c732', stop: '55b2c90b-7f1d-4f54-ac3f-667620680394',
   review: id('2'), attemptSha256: id('3'), lock: id('4'), inputs: id('5'), release: id('6'), imports: 107 };
-const fixture = ({ mixed = false, registry = false } = {}) => {
+const fixture = ({ mixed = false, registry = false, candidate = id('2') } = {}) => {
   const plan = { protocol: 1, stackAdmissionProtocol: 1, target: { commit: old, artifact: id('1') }, before: { scope: 'user' },
     instance: '/dev-instance', consolePublication: { address: '127.0.0.1', port: 9999, containerId: id('4') },
     excluded: [], watches: [{ name: 'demo/dev/api', directory: '/source' }], backupOperations: [],
@@ -50,11 +53,11 @@ const fixture = ({ mixed = false, registry = false } = {}) => {
   const next = structuredClone(plan);
   if (registry) Object.assign(next.stacks[0].registrySdk, { revision: '1'.repeat(40), tree: '2'.repeat(40),
     stop: '49e1ad7c-d48c-44ee-bcec-d1c0f818b2e9' });
-  next.target = { commit: revision, artifact: id('2') };
+  next.target = { commit: revision, artifact: candidate };
   next.before = { scope: 'user', backend: id('1'), owner: id('1'), guardian: id('1'), console: id('1'),
     backendCommit: old, ownerCommit: old, consoleCommit: old, ownerId: 'one' };
   next.configuration.sha256 = id('a');
-  const accepted = accept(next, id('2'), 'two', id('3'));
+  const accepted = accept(next, candidate, 'two', id('3'));
   const input = prepared(next), calls = [];
   let status = { receipt: previous, prepared: input };
   const review = { head: async () => revision, progress: () => {}, ancestor: async (a, b) => assert.deepEqual([a,b], [old,revision]),
@@ -131,6 +134,178 @@ test('unchanged mixed policies retain the same one-shot preserve review across a
   assert.equal((await synchronizeDevelopment(review)).state, 'current');
   assert.deepEqual(calls.filter(call => call.review), [{ review: before.digest }]);
   assert.deepEqual(input, before);
+});
+
+function installedPreview(candidate) {
+  const f = fixture({ mixed: true, registry: true, candidate });
+  for (const [i, stack] of f.input.plan.stacks.entries()) stack.apps[0].pid = i ? null : 900;
+  f.input.digest = f.accepted.digest = digest(f.input.plan);
+  const target = f.input.plan.target;
+  const directory = path.join(f.input.plan.instance, 'runtime/releases', target.artifact);
+  const runtime = { ...target, directory, platform: process.platform, arch: process.arch, nodeVersion: process.version };
+  const saved = { directory, artifact: target.artifact };
+  const groups = f.input.plan.stacks.map(s => ({ project: s.project,
+    stacks: [{ name: s.stack, status: s.status, apps: structuredClone(s.apps) }] }));
+  const commands = f.review.sync;
+  const counts = { prepare: 0, full: 0, journal: 0, live: 0, apply: 0 };
+  Object.assign(f.review, {
+    expected: revision,
+    async lookup(commit) { assert.equal(commit, revision); return saved; },
+    async listStacks() { counts.live++; return groups; },
+    async sync(args) {
+      if (args.status) counts[args.journal ? 'journal' : 'full']++;
+      else counts[args.review ? 'apply' : 'prepare']++;
+      const result = await commands(args);
+      return args.status && !args.journal ? { ...result, runtime } : result;
+    },
+  });
+  return { ...f, counts, saved, runtime, groups };
+}
+
+test('pinned preview then apply prepares once, consults only the journal between full status checks, and never replays', async () => {
+  const { review, counts, calls } = installedPreview();
+  const preview = await synchronizeDevelopment({ ...review, dryRun: true });
+  assert.deepEqual(counts, { prepare: 1, full: 1, journal: 0, live: 0, apply: 0 });
+  calls.length = 0;
+  const result = await synchronizeDevelopment(review);
+  assert.equal(result.state, 'accepted');
+  assert.equal(result.digest, preview.digest);
+  assert.deepEqual(counts, { prepare: 1, full: 3, journal: 1, live: 1, apply: 1 });
+  assert.deepEqual(calls, [{ status: true }, { status: true, journal: true }, { review: preview.digest }, { status: true }]);
+  assert.equal((await synchronizeDevelopment(review)).state, 'current');
+  assert.equal(counts.apply, 1);
+});
+
+test('a direct qualification can identify the inspected installation only on a cache miss for the same producer', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'local-auto-qualified-'));
+  t.after(() => fs.rm(root, { force: true, recursive: true }));
+  const identity = { schema: 1, commit: revision, node: process.version };
+  const key = digest(identity), selection = path.join(root, '.release-artifacts/qualification', revision);
+  const directory = path.join(selection, key), build = path.join(directory, 'build');
+  const output = path.join(build, 'runtime');
+  await fs.mkdir(output, { recursive: true, mode: 0o700 });
+  await fs.writeFile(path.join(output, 'entry.js'), 'export default 1;');
+  const manifest = await sealRuntimeArtifact(output, 1);
+  const proof = { revision, independentBuilds: 2, node: process.version, sha256: manifest.sha256 };
+  const write = (base, file, value) => fs.writeFile(path.join(base, file), JSON.stringify(value));
+  await write(selection, 'selected.json', { identity, key });
+  await write(directory, 'qualification.json', { identity, completedAt: new Date().toISOString() });
+  await write(build, 'QUALIFICATION.json', proof);
+  const { review, counts, calls } = installedPreview(manifest.sha256);
+  const input = { ...review, root, lookup: async () => null };
+  const preview = await synchronizeDevelopment({ ...input, dryRun: true });
+  calls.length = 0;
+  assert.equal((await synchronizeDevelopment(input)).digest, preview.digest);
+  assert.deepEqual(counts, { prepare: 1, full: 3, journal: 1, live: 1, apply: 1 });
+
+  const refused = async (reason, artifact = manifest.sha256, saved = null) => {
+    const f = installedPreview(artifact);
+    const sync = args => {
+      if (!args.status && !args.review) throw Error('fresh preparation required');
+      return f.review.sync(args);
+    };
+    await assert.rejects(synchronizeDevelopment({ ...f.review, root, sync, lookup: async () => saved }), reason);
+    assert.equal(f.counts.apply, 0);
+  };
+  await refused(/fresh preparation required/, id('e'));
+  await refused(/fresh preparation required/, manifest.sha256, { artifact: id('e'), directory: output });
+  await write(output, 'RUNTIME.json', { ...manifest, arch: 'foreign' });
+  await refused(/fresh preparation required/);
+  await write(output, 'RUNTIME.json', manifest);
+  await write(build, 'QUALIFICATION.json', { ...proof, independentBuilds: 1 });
+  await refused(/differs from its completed build evidence/);
+  await write(directory, 'qualification.json', { identity });
+  await refused(/qualification is incomplete/);
+});
+
+test('a changed producer, cache reference, generation, PID or health requires a fresh preflight before any activation', async () => {
+  for (const change of [
+    f => { delete f.review.expected; },
+    f => { f.runtime.nodeVersion = 'v0.0.1'; },
+    f => { f.runtime.arch = 'other'; },
+    f => { f.runtime.platform = 'other'; },
+    f => { f.runtime.commit = old; },
+    f => { f.runtime.directory = '/elsewhere'; },
+    f => { f.runtime.artifact = id('a'); },
+    f => { delete f.saved.artifact; },
+    f => { f.saved.artifact = id('b'); },
+    f => { f.review.lookup = async () => null; },
+    f => { f.groups.pop(); },
+    f => { f.groups.push(f.groups[0]); },
+    f => { f.groups[0].stacks[0].apps[0].generation = 'replacement'; },
+    f => { f.groups[1].stacks[0].apps[0].pid = 123; },
+    f => { f.groups[1].stacks[0].apps[0].health = 'degraded'; },
+    f => { f.groups[0].stacks[0].apps[0].status = 'starting'; },
+    f => { f.groups[0].stacks[0].status = 'stopped'; },
+    f => { f.input.plan.configuration.sha256 = id('7'); },
+  ]) {
+    const f = installedPreview();
+    change(f);
+    const sync = async args => {
+      if (!args.status && !args.review) throw Error('fresh preparation required');
+      return f.review.sync(args);
+    };
+    await assert.rejects(synchronizeDevelopment({ ...f.review, sync }), /fresh preparation required/);
+    assert.equal(f.counts.apply, 0);
+  }
+});
+
+test('reusing an installed preview still fences a raced journal, source revision and refused native verifier', async () => {
+  for (const mode of ['owner', 'prepared', 'content', 'source', 'verifier']) {
+    const { review, counts } = installedPreview();
+    const sync = async args => {
+      if (args.review && mode === 'verifier') throw Error('native artifact changed');
+      const current = await review.sync(args);
+      if (args.journal) {
+        if (mode === 'owner') current.receipt.phase = 'draining';
+        if (mode === 'prepared') current.prepared.digest = id('e');
+        if (mode === 'content') current.prepared.plan.before.ownerId = 'elsewhere';
+      }
+      return current;
+    };
+    await assert.rejects(synchronizeDevelopment({ ...review, sync, head: async () =>
+      mode === 'source' && counts.journal ? old : revision }), /receipt|prepared|source revision|native artifact changed/);
+    assert.equal(counts.prepare, 0);
+    assert.equal(counts.apply, 0);
+  }
+});
+
+test('unavailable full status, live stacks or journal never authorizes a cached restart', async () => {
+  for (const unavailable of ['status', 'stacks', 'journal']) {
+    const { review, counts } = installedPreview();
+    const interrupted = async () => { throw Error('observation unavailable'); };
+    const sync = args => args.status && (args.journal ? 'journal' : 'status') === unavailable
+      ? interrupted() : review.sync(args);
+    await assert.rejects(synchronizeDevelopment({ ...review, sync,
+      listStacks: unavailable === 'stacks' ? interrupted : review.listStacks }), /observation unavailable/);
+    assert.equal(counts.prepare, 0);
+    assert.equal(counts.apply, 0);
+  }
+});
+
+test('the journal cannot mask changed bytes after preview or between the full read and activation', async t => {
+  for (const change of ['after preview', 'after status']) {
+    const { review, counts, saved, runtime, input } = installedPreview();
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'local-auto-bytes-'));
+    t.after(() => fs.rm(dir, { force: true, recursive: true }));
+    const dependency = path.join(dir, 'dependency.js');
+    await fs.writeFile(dependency, 'export default 1;');
+    const { sha256 } = await sealRuntimeArtifact(dir, 1);
+    saved.artifact = runtime.artifact = input.plan.target.artifact = sha256;
+    saved.directory = runtime.directory = path.join(input.plan.instance, 'runtime/releases', sha256);
+    input.digest = digest(input.plan);
+    const replace = () => fs.writeFile(dependency, 'export default 2;');
+    const sync = async args => {
+      if (args.journal && change === 'after status') await replace();
+      if ((args.status && !args.journal) || args.review) await verifyRuntimeArtifact(dir, sha256);
+      return review.sync(args);
+    };
+    await synchronizeDevelopment({ ...review, sync, dryRun: true });
+    if (change === 'after preview') await replace();
+    await assert.rejects(synchronizeDevelopment({ ...review, sync }), /changed after sealing/);
+    assert.equal(counts.prepare, 1);
+    assert.equal(counts.apply, 0);
+  }
 });
 
 test('mixed policies require full evidence on both sides and cannot change saved boot authority', async () => {

@@ -1671,6 +1671,20 @@ excluded stacks can restart. A changed selection or backup requires explicit
 review. Lost responses are checked against the exact accepted digest. Inspect
 `local-sync --status` for interrupted operations before trying another batch.
 
+For a review followed by activation, pass the same full `--commit SHA` to
+both invocations. The second invocation can reuse the prepared runtime and
+plan when the producer, instance, sealed artifact and running generations
+still match. It reads the journal again immediately before dispatch. Native
+admission still validates the installed bytes and recomputes the plan under
+its lock. A changed scope requires a fresh explicit review.
+
+Console shows elapsed time from submission separately from target progress.
+After a lost response, check the original review in the same tab. Console
+reads the controller's records for that operation without issuing another
+launch. A deployment requires a matching launch confirmation and live
+generations. If the result remains uncertain, inspect the original operation
+before requesting a new review.
+
 Both `accepted` and `current` require a fresh owner observation, the same
 clean build from the installed CLI, all three running roles and the local
 Console, and an online generation for each accepted application. The first

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Alert, Autocomplete, Box, Button, Card, CardContent, Checkbox, Chip, Dialog, DialogActions, DialogContent,
   DialogTitle, FormControlLabel, LinearProgress, Stack, TextField, Typography } from '@mui/material';
@@ -6,6 +6,8 @@ import type { INodeWithStatus, KernelRollout, KernelRolloutTarget } from '@omnit
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { daemon, nodes as nodesRpc } from 'src/netron/client';
 import { useAccess } from 'src/auth/access';
+import { markSubmitted, operationMarker, wasSubmitted } from 'src/utils/submitted-operation';
+import { OperationElapsed, OperationStatus } from './operation-status';
 import { when } from './release-bits';
 
 type Tone = 'default' | 'info' | 'success' | 'warning' | 'error';
@@ -14,14 +16,44 @@ const tone: Record<KernelRollout['state'] | KernelRolloutTarget['state'], Tone> 
   blocked: 'warning', uncertain: 'warning', failed: 'error', 'rolled-back': 'warning',
 };
 
-function RolloutReceipt({ receipt }: { receipt: KernelRollout }) {
+function complete(state: KernelRollout['state']) {
+  return state === 'succeeded' || state === 'failed' || state === 'blocked';
+}
+
+function samePlan(a: KernelRollout, b: KernelRollout) {
+  return a.id === b.id && a.commit === b.commit && a.createdAt === b.createdAt && a.stage === b.stage &&
+    a.targets.length === b.targets.length && a.targets.every((target, i) => target.nodeId === b.targets[i]?.nodeId);
+}
+
+function receiptLabel(receipt: KernelRollout) {
+  const current = receipt.targets.find(node => node.state === 'running');
+  switch (receipt.state) {
+    case 'planning': return 'Checking target nodes';
+    case 'planned': return 'Plan ready for review';
+    case 'running': return current ? `Updating ${current.name}` : 'Updating backend nodes';
+    case 'succeeded': return 'Backend update complete';
+    case 'failed': return 'Update stopped. Check the result for each node.';
+    case 'blocked': return 'Preflight blocked the update';
+    case 'uncertain': return 'The controller has not confirmed the outcome';
+    default: return 'Checking the update status';
+  }
+}
+
+function RolloutReceipt({ receipt, waiting }: { receipt: KernelRollout; waiting: boolean }) {
   const confirmed = receipt.targets.filter(t => t.state === 'succeeded' || t.state === 'current').length;
   const checking = receipt.state === 'planning';
   const completed = checking ? receipt.targets.filter(t => t.state !== 'pending').length : confirmed;
   return (
     <Stack spacing={1.25} sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+      <Stack direction="row" useFlexGap spacing={1} sx={{ alignItems: 'baseline', flexWrap: 'wrap' }}>
+        <Typography variant="subtitle2" aria-live="polite" sx={{ flex: '1 1 auto' }}>
+          {waiting ? 'Awaiting controller confirmation' : receiptLabel(receipt)}
+        </Typography>
+        <OperationElapsed label={complete(receipt.state) ? 'Plan to result' : 'Since plan creation'}
+          from={Date.parse(receipt.createdAt)} until={complete(receipt.state) ? Date.parse(receipt.updatedAt) : undefined} />
+      </Stack>
       <Stack direction="row" useFlexGap spacing={1} sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
-        <Chip size="small" color={tone[receipt.state]} label={receipt.state} />
+        <Chip size="small" color={tone[receipt.state]} label={waiting ? 'Last report · planned' : receipt.state} />
         <Typography variant="body2" aria-live="polite">{completed}/{receipt.targets.length} {checking ? 'nodes checked' : 'on target'}</Typography>
         <Typography variant="caption" color="text.secondary">Updated {when(receipt.updatedAt)}</Typography>
       </Stack>
@@ -91,6 +123,7 @@ function PlanDialog({ nodes, close, review }: {
     return build?.dirty === false && /^[a-f0-9]{40}$/.test(build.commit) ? build.commit : null;
   }, { enabled: canReadBuild, paused: true, intervalMs: 30_000, resourceKey: String(canReadBuild) });
   const [pending, setPending] = useState(false);
+  const sending = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const mounted = useRef(false);
   const lastRequest = useRef<{ inputs: string; id: string } | null>(null);
@@ -98,7 +131,8 @@ function PlanDialog({ nodes, close, review }: {
   const normalized = commit.trim().toLowerCase();
   const valid = /^[a-f0-9]{40}$/.test(normalized) && (allTargets || targets.length > 0);
   const plan = async () => {
-    if (!valid || pending) return;
+    if (!valid || sending.current) return;
+    sending.current = true;
     setPending(true); setError(null);
     try {
       const input = { commit: normalized, ...(targets.length ? { nodeIds: targets.map(node => node.id) } : {}), ...(stage && { stage: true }) };
@@ -107,8 +141,8 @@ function PlanDialog({ nodes, close, review }: {
       const prepared = await nodesRpc.planKernelRollout({ ...input, requestId: lastRequest.current.id });
       if (prepared.id !== lastRequest.current.id) throw Error('Controller returned a different request ID.');
       if (mounted.current) review(prepared.id);
-    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
-    finally { setPending(false); }
+    } catch (cause) { if (mounted.current) setError(cause instanceof Error ? cause.message : String(cause)); }
+    finally { sending.current = false; if (mounted.current) setPending(false); }
   };
   return (
     <Dialog open fullWidth maxWidth="sm" onClose={() => { if (!pending) close(); }} aria-labelledby="kernel-plan-title">
@@ -139,6 +173,11 @@ function PlanDialog({ nodes, close, review }: {
             {stage && <Typography variant="caption" color="text.secondary">
               Preparation transfers missing runtimes from the controller and installs them for native checks. Applying the reviewed plan activates them.
             </Typography>}
+            <OperationStatus active={pending} label="Requesting a preflight plan"
+              detail="You can follow this request by ID without submitting it again." />
+            {pending && lastRequest.current && <Button size="small" onClick={() => review(lastRequest.current!.id)}>
+              Follow request
+            </Button>}
             {error && <Alert severity="warning" action={lastRequest.current && <Button size="small" color="inherit"
               onClick={() => review(lastRequest.current!.id)}>Check last request</Button>}>{error}</Alert>}
           </Stack>
@@ -152,30 +191,70 @@ function PlanDialog({ nodes, close, review }: {
   );
 }
 
-export function ManagedFleetRollout({ nodes, canPlan, canApply, canReconcile }: {
+type RolloutProps = {
   nodes: INodeWithStatus[]; canPlan: boolean; canApply: boolean; canReconcile: boolean;
-}) {
+  onSettled?: () => void;
+};
+
+export function ManagedFleetRollout(props: RolloutProps) {
+  const [params] = useSearchParams();
+  const { snapshot } = useAccess();
+  const identity = JSON.stringify([snapshot?.userId, params.get('rollout')]);
+  return <RolloutView key={identity} marker={operationMarker('rollout', snapshot?.userId, params.get('rollout'))} {...props} />;
+}
+
+function RolloutView({ nodes, canPlan, canApply, canReconcile, onSettled, marker }: RolloutProps & { marker: string | null }) {
   const [params, setParams] = useSearchParams();
   const selectedId = params.get('rollout');
   const [planning, setPlanning] = useState(false);
-  const [applying, setApplying] = useState(false);
+  const [applying, setApplying] = useState<'apply' | 'reconcile' | null>(null);
+  const inFlight = useRef(false);
+  const [submitted, setSubmitted] = useState(() => !!selectedId && wasSubmitted(marker));
   const [actionError, setActionError] = useState<string | null>(null);
   const [acknowledged, setAcknowledged] = useState<KernelRollout | null>(null);
-  const [revision, reload] = useReducer(n => n + 1, 0);
-  const [running, setRunning] = useState(false);
-  const { data: observed, error, loading } = usePolledResource(async () => {
+  const [running, setRunning] = useState(submitted);
+  const { data: observed, error, loading, refresh } = usePolledResource<KernelRollout | null>(async previous => {
     const result = await nodesRpc.getKernelRollout(selectedId ? { id: selectedId } : {});
     if (selectedId && result && result.id !== selectedId) throw Error('Controller returned another rollout receipt.');
+    if (selectedId && previous) {
+      if (!result) throw Error('Controller could not find this receipt. Keep its ID for inspection.');
+      if (!samePlan(result, previous)) throw Error('Controller returned another rollout receipt.');
+      // get() reports a lost planning worker as blocked. A fresh plan request
+      // can resume that preflight under its original ID. A read never resumes it.
+      if (previous.state === 'succeeded' || previous.state === 'failed') return previous;
+      const elapsed = Date.parse(result.updatedAt) - Date.parse(previous.updatedAt);
+      if (!Number.isFinite(elapsed) || elapsed < 0 ||
+          (previous.state === 'blocked' && result.state !== 'blocked' && elapsed === 0) ||
+          (previous.state === 'running' || previous.state === 'uncertain') && ['planning', 'planned', 'blocked'].includes(result.state))
+        throw Error('Controller returned an earlier report. The last known state is shown.');
+    }
     return result;
-  }, { intervalMs: running ? 3_000 : 20_000, resourceKey: JSON.stringify([selectedId, revision]) });
+  }, { intervalMs: running ? 3_000 : 20_000, discardSuperseded: true, resourceKey: selectedId });
 
   // Terminal receipts are immutable. Keep the acknowledged result when a
   // follow-up read is delayed, fails, or still returns the pre-action state.
-  const receipt = acknowledged?.id === selectedId && (
-    ['succeeded', 'failed', 'blocked'].includes(acknowledged.state) || !observed ||
-    observed.id === acknowledged.id && observed.state === 'planned' && acknowledged.state === 'running'
+  const receipt = observed && acknowledged?.id === selectedId && (
+    complete(acknowledged.state) ||
+    observed.id === acknowledged.id && observed.state === 'planned' && acknowledged.state !== 'planned'
   ) ? acknowledged : observed;
-  useEffect(() => { setRunning(receipt?.state === 'running' || receipt?.state === 'planning'); }, [receipt?.state]);
+  const waiting = submitted && !applying && (!receipt || receipt.state === 'planned' || receipt.state === 'planning');
+  const followed = useRef<string | null>(submitted ? selectedId : null);
+  useEffect(() => {
+    const active = receipt?.state === 'running' || receipt?.state === 'planning';
+    setRunning(active || waiting || (!!applying && (!receipt || !complete(receipt.state))));
+    if (active && receipt) followed.current = receipt.id;
+    if (receipt && complete(receipt.state)) {
+      if (submitted) {
+        markSubmitted(marker, false);
+        setSubmitted(false);
+      }
+      setActionError(null);
+      if (followed.current === receipt.id) {
+        followed.current = null;
+        onSettled?.();
+      }
+    }
+  }, [receipt, applying, waiting, submitted, marker, onSettled]);
 
   const select = (id: string | null) => {
     setActionError(null); setAcknowledged(null);
@@ -186,18 +265,25 @@ export function ManagedFleetRollout({ nodes, canPlan, canApply, canReconcile }: 
     });
   };
   const submit = async (operation: 'apply' | 'reconcile') => {
-    if (applying || error || !receipt || receipt.id !== selectedId) return;
-    if (operation === 'apply' ? !canApply || receipt.state !== 'planned' : !canReconcile || receipt.state !== 'uncertain') return;
-    setApplying(true); setActionError(null);
+    if (inFlight.current || error || !receipt || receipt.id !== selectedId) return;
+    if (operation === 'apply' ? !canApply || submitted || wasSubmitted(marker) || receipt.state !== 'planned'
+      : !canReconcile || receipt.state !== 'uncertain') return;
+    inFlight.current = true;
+    followed.current = receipt.id;
+    if (operation === 'apply') {
+      markSubmitted(marker, true);
+      setSubmitted(true);
+    }
+    setApplying(operation); setActionError(null);
     try {
       const result = operation === 'apply' ? await nodesRpc.startKernelRollout({ id: receipt.id })
         : await nodesRpc.reconcileKernelRollout({ id: receipt.id });
-      if (result.id !== receipt.id) throw Error('Controller returned another rollout receipt.');
+      if (!samePlan(result, receipt)) throw Error('Controller returned another rollout receipt.');
       setAcknowledged(result);
     }
     catch (cause) {
       setActionError('Request was not confirmed. Check the controller receipt. ' + (cause instanceof Error ? cause.message : String(cause)));
-    } finally { setApplying(false); reload(); }
+    } finally { inFlight.current = false; setApplying(null); void refresh(); }
   };
   return (
     <Card variant="outlined" component="section" aria-label="Managed backend updates" sx={{ minWidth: 0 }}>
@@ -205,24 +291,29 @@ export function ManagedFleetRollout({ nodes, canPlan, canApply, canReconcile }: 
         <Stack spacing={1.5}>
           <Stack direction="row" useFlexGap spacing={1} sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
             <Typography variant="subtitle2" sx={{ flex: '1 1 auto' }}>Managed backend updates</Typography>
-            {selectedId && <Button size="small" disabled={applying} onClick={() => select(null)}>Latest rollout</Button>}
-            {canPlan && <Button size="small" variant="outlined" disabled={applying || receipt?.state === 'running' || receipt?.state === 'planning'} onClick={() => setPlanning(true)}>Plan update…</Button>}
+            {selectedId && <Button size="small" disabled={!!applying} onClick={() => select(null)}>Latest rollout</Button>}
+            {selectedId && <Button size="small" disabled={loading} onClick={() => void refresh()}>Check status</Button>}
+            {canPlan && <Button size="small" variant="outlined" disabled={!!applying || waiting || receipt?.state === 'running' || receipt?.state === 'planning'} onClick={() => setPlanning(true)}>Plan update…</Button>}
           </Stack>
           {loading && <LinearProgress aria-label="Reading rollout receipt" />}
-          {error && <Alert severity="warning" action={<Button color="inherit" size="small" onClick={reload}>Retry</Button>}>
+          {error && <Alert severity="warning" action={<Button color="inherit" size="small" onClick={() => void refresh()}>Retry</Button>}>
             Could not read the rollout receipt. {error}
           </Alert>}
           {actionError && <Alert severity="warning">{actionError}</Alert>}
+          <OperationStatus active={!!applying && (!receipt || !complete(receipt.state))}
+            label={applying === 'apply' ? 'Submitting the reviewed update' : 'Reconciling node status'} />
+          {waiting && <Alert severity="warning">Start has not been confirmed. This tab is checking the same request.
+            Use Check status to read the receipt without starting another update.</Alert>}
           {receipt ? <>
-            <RolloutReceipt receipt={receipt} />
-            {canApply && receipt.state === 'planned' && <Box>
+            <RolloutReceipt receipt={receipt} waiting={waiting} />
+            {canApply && !submitted && receipt.state === 'planned' && <Box>
               {receipt.id === selectedId
-                ? <Button color="primary" variant="contained" loading={applying} disabled={Boolean(error) || loading} onClick={() => void submit('apply')}>Apply reviewed plan</Button>
+                ? <Button color="primary" variant="contained" disabled={Boolean(error) || loading} onClick={() => void submit('apply')}>Apply reviewed plan</Button>
                 : <Button variant="outlined" disabled={Boolean(error)} onClick={() => select(receipt.id)}>Review plan</Button>}
             </Box>}
             {canReconcile && receipt.state === 'uncertain' && <Box>
               {receipt.id === selectedId
-                ? <Button variant="outlined" loading={applying} disabled={Boolean(error) || loading} onClick={() => void submit('reconcile')}>Reconcile node status</Button>
+                ? <Button variant="outlined" loading={!!applying} disabled={Boolean(error) || loading} onClick={() => void submit('reconcile')}>Reconcile node status</Button>
                 : <Button variant="outlined" disabled={Boolean(error)} onClick={() => select(receipt.id)}>Inspect uncertain rollout</Button>}
             </Box>}
           </> : !loading && !error && <Typography variant="body2" color="text.secondary">
@@ -231,7 +322,7 @@ export function ManagedFleetRollout({ nodes, canPlan, canApply, canReconcile }: 
         </Stack>
       </CardContent>
       {canPlan && planning && <PlanDialog nodes={nodes} close={() => setPlanning(false)} review={id => {
-        select(id); setPlanning(false); reload();
+        select(id); setPlanning(false); if (id === selectedId) void refresh();
       }} />}
     </Card>
   );

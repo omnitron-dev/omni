@@ -238,16 +238,17 @@ test('archive acceptance checks for npm install hooks before starting a consumer
   await checkPackageArchives(inert.root, [inert.artifact]);
 });
 
-test('pnpm packs only declared Omnitron runtime data, even with local storage and caches beside it', async t => {
+test('pnpm packs exactly the declared Omnitron runtime data and CLI helpers, including SDK workers', async t => {
   const { root } = await fixture(t);
   const project = path.join(root, 'packages/example');
   const cli = JSON.parse(await fs.readFile(new URL('../../apps/omnitron/package.json', import.meta.url), 'utf8'));
   const metadata = { name: cli.name, version: '1.0.0', files: cli.files, main: './index.js' };
   await fs.writeFile(path.join(project, 'package.json'), JSON.stringify(metadata));
   await fs.writeFile(path.join(project, 'index.js'), 'export {};');
-  const data = cli.files.filter(file => file.startsWith('data/'));
-  assert.ok(data.includes('data/images/minio/Dockerfile'));
-  for (const file of [...data, 'data/storage/example.sqlite', 'data/operations/local.env', 'data/operations/__pycache__/worker.pyc']) {
+  const runtime = cli.files.filter(file => /^(data|bin)\//.test(file));
+  assert.ok(runtime.includes('data/images/minio/Dockerfile'));
+  assert.ok(runtime.includes('bin/sdk-image.js'));
+  for (const file of [...runtime, 'bin/local.js', 'data/storage/example.sqlite', 'data/operations/local.env', 'data/operations/__pycache__/worker.pyc']) {
     await fs.mkdir(path.dirname(path.join(project, file)), { recursive: true });
     await fs.writeFile(path.join(project, file), 'synthetic fixture\n');
   }
@@ -256,15 +257,27 @@ test('pnpm packs only declared Omnitron runtime data, even with local storage an
   assert.ok(tarball);
   const file = path.join(root, tarball);
   const listing = (await releaseCommand(root, 'tar', ['-tzf', file])).split(/\r?\n/);
-  assert.deepEqual(listing.filter(name => name.startsWith('package/data/') && !name.endsWith('/')).sort(),
-    data.map(name => 'package/' + name).sort());
-  await checkPackageArchives(root, [{ name: cli.name, version: metadata.version, file, integrity: artifactIntegrity(await fs.readFile(file)) }]);
+  assert.deepEqual(listing.filter(name => /^package\/(data|bin)\//.test(name) && !name.endsWith('/')).sort(),
+    runtime.map(name => 'package/' + name).sort());
+  const verify = async () => checkPackageArchives(root, [{ name: cli.name, version: metadata.version, file,
+    integrity: artifactIntegrity(await fs.readFile(file)) }]);
+  await verify();
 
   await releaseCommand(root, 'tar', ['-xzf', file, '-C', root]);
+  // Worker URLs are not part of exports or the npm bin entry point.
+  const worker = path.join(root, 'package/bin/sdk-image.js');
+  await fs.unlink(worker);
+  await packFixture(root, file);
+  await assert.rejects(verify(), /bin\/sdk-image\.js/);
+  await fs.copyFile(path.join(project, 'bin/sdk-image.js'), worker);
+  const extra = path.join(root, 'package/bin/local.js');
+  await fs.writeFile(extra, 'synthetic');
+  await packFixture(root, file);
+  await assert.rejects(verify(), /bin\/local\.js/);
+  await fs.unlink(extra);
   const unwanted = 'package/data/storage/example.sqlite';
   await fs.mkdir(path.dirname(path.join(root, unwanted)), { recursive: true });
   await fs.writeFile(path.join(root, unwanted), 'synthetic');
   await packFixture(root, file);
-  await assert.rejects(checkPackageArchives(root, [{ name: cli.name, version: metadata.version, file,
-    integrity: artifactIntegrity(await fs.readFile(file)) }]), /individually declared runtime files/);
+  await assert.rejects(verify(), /individually declared runtime files/);
 });

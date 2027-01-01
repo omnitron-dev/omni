@@ -122,7 +122,7 @@ export function retainInstalledBundles(executable: string, id: string, keep: num
       if (fs.lstatSync(link).isSymbolicLink()) protectedRoots.push(fs.realpathSync(link));
     }
     const bindings = JSON.stringify(receipt.plan);
-    return (root: string) => protectedRoots.some(file => file === root || file.startsWith(root + path.sep)) ||
+    return (root: string) => protectedRoots.some(target => target === root || target.startsWith(root + path.sep)) ||
       bindings.includes(JSON.stringify(root).slice(1, -1));
   }
   const retained = confirmed();

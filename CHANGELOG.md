@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A dedicated worker can use `@omnitron-dev/omnitron/storage-bootstrap` to attach a trusted storage executor to the exact application and root constructor created by Titan. The launcher checks the installed release, process, declaration and lease, cancels unused approvals, waits for attachment and closes the executor once. Applications with a release alias can pin the declaration separately with `definitionName`.
+- Xec can report allocated Linux filesystem usage for a registered machine. Independent receivers can inspect the outcome of an interrupted passive installation. A separate review can close an unconfirmed preparation without repeating the delivery.
+
+### Changed
+
+- Runtime preparation checks deployment and return in one read-only command, retaining independent cold-start previews and migration checks in both directions. Verification shares the initial file inventory and checks it again after reading the release.
+- Local builds can reuse verified pnpm installations across compatible checkouts. SDK inspections share a bounded pool of readers, and a receiver can reuse a verified archive already on the host. A single added named export can retain the sealed dependency graph after direct workspace links and nested pnpm validation are checked.
+- Fleet checks capacity on the staging and installation volumes before transfer. Host updates verify the service definitions and retained applications needed for rollback.
+
+- After local acceptance, cleanup checks the current owner and the installations still needed for restart or recovery. Incomplete evidence defers cleanup. An accepted direct Linux transition can discard a verified duplicate upload while preserving its independent return operator.
+- The optional `strict-v1` JSON-RPC health probe bounds the entire process group on supported images and rejects duplicate envelope fields.
+
+### Fixed
+
+- A capacity refusal after a job is ready keeps its reservation until the owner verifies withdrawal. Partial or lower-bounded S3 list responses cannot prove an empty prefix.
+- Prism keeps keyboard focus in the results during page loads, restores an available navigation button when the requested page arrives, and respects focus moved elsewhere. Refreshing dismisses a pending page-size menu and clears stale edits. Long error messages wrap at high text zoom. A keyboard user can navigate back when the last page becomes empty. Scrollable tabs draw their focus outline inside the viewport.
+- Confirmation dialogs guard against repeated submissions and keep Escape available after an immediate failure. A delayed search cannot apply to a different field.
+- A transient child in the Linux guardian group can settle during the read-only inspection after drain. A second check binds the unchanged group, owner and checkpoint before activation.
+
 ## [0.4.47] - 2027-01-01
 
 ### Added

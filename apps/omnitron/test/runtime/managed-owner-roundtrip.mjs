@@ -55,6 +55,61 @@ export async function checkFixedSelection(RuntimeInstallation, instance, expecte
   } finally { await registry.close(); }
 }
 
+// Reproduce loss of access to the administrative dist after entering the
+// service account. Never change permissions on the installed candidate.
+async function withPrivateObserver({ root, instance, managementDist }, work) {
+  const code = await fs.mkdtemp(path.join(root, 't', 'observer-'));
+  const pkg = path.dirname(managementDist);
+  try {
+    for (const name of ['dist', 'package.json', 'data/operations/managed-account.mjs'])
+      await fs.cp(path.join(pkg, name), path.join(code, name), { recursive: true });
+    await fs.symlink(path.join(pkg, 'node_modules'), path.join(code, 'node_modules'));
+    const entry = path.join(code, 'dist/commands/stage-selection.js');
+    const { withObservedUser } = await import(pathToFileURL(entry).href);
+    assert.equal(typeof withObservedUser, 'function', 'The current candidate must provide user enrollment');
+    const { enterManagedInstance } = await import(pathToFileURL(path.join(code, 'data/operations/managed-account.mjs')).href);
+    const { RuntimeInstallation } = await import(pathToFileURL(path.join(code, 'dist/daemon/runtime-installation.js')).href);
+    await RuntimeInstallation.preloadExclusive();
+    assert.ok(process.getuid() > 0);
+    assert.equal(enterManagedInstance(instance).home, instance);
+    await fs.chmod(code, 0);
+    await assert.rejects(fs.access(entry), { code: 'EACCES' });
+    await work(withObservedUser);
+  } finally {
+    await fs.chmod(code, 0o700);
+    await fs.rm(code, { recursive: true, force: true });
+  }
+}
+
+async function checkUserObservation(observe, instance, expected, roles, checkSelection, phase) {
+  const { DatabaseSync } = await import('node:sqlite');
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  // One independent read-only connection can detect even a transient
+  // lease committed and removed between otherwise identical selections.
+  const db = new DatabaseSync(path.join(instance, 'runtime/state.db'), { readOnly: true });
+  try {
+    const version = db.prepare('PRAGMA data_version');
+    const before = version.get().data_version;
+    assert.ok(Number.isSafeInteger(before));
+    await checkSelection();
+    if (phase === 'baseline') {
+      await assert.rejects(observe(instance, expected.previous, async () => assert.fail('Accepted the prior backend')),
+        /The enrolled runtime selection changed/);
+    }
+    let acknowledgements = 0;
+    await observe(instance, expected.current, async (selection, pids) => {
+      assert.deepEqual(selection, { uid: process.getuid(), gid: process.getgid(), homeSha256: hash(instance),
+        current: expected.current, revision: expected.revision, selectionSha256: hash(JSON.stringify(expected)) });
+      assert.deepEqual(pids, [roles.ownerPid, roles.guardianPid]);
+      await checkSelection();
+      acknowledgements++;
+    });
+    assert.equal(acknowledgements, 1);
+    await checkSelection();
+    assert.equal(version.get().data_version, before, 'Enrollment changed the runtime registry');
+  } finally { db.close(); }
+}
+
 function checkUserRoles(current, pair, backend) {
   const { owner, ownerBuild, supervision } = current.execution;
   assert.equal(supervision.type, 'independent');
@@ -398,7 +453,13 @@ export async function managedOwnerRoundtrip(context) {
       reviewedInfrastructureEmpty: true, preservedMigrationHistoryRows: originalHistory.length });
     mark({ stage: target.phase, ...rounds.at(-1) });
   };
-  if (fixedSelection) {
+  const rehearseUserPair = async observe => {
+    const enroll = async (phase, observed) => {
+      if (!observe) return;
+      await checkUserObservation(observe, instance, fixedSelection, observed, checkSelection, phase);
+      mark({ stage: 'user-enrollment-verified', phase, revision: fixedSelection.revision });
+    };
+    await enroll('baseline', baseline);
     // Load the controller's exact coordinator only for the isolated user rehearsal.
     const { reviewColdOwnerUpdate, runColdOwnerUpdate } = await import('../../../../.xec/host-update/cold-owner-update.js');
     const stateOf = observed => ({
@@ -458,6 +519,7 @@ export async function managedOwnerRoundtrip(context) {
         const observed = await observeUserPair(pair);
         assert.deepEqual(stateOf(observed), command.expected);
         const returning = command.direction === 'rollback';
+        await enroll(command.direction, observed);
         await recordRound(returning ? rollback : forward, observed.ownerPid, observed);
         if (!returning) {
           mark({ stage: 'injected-negative-owner-verification', review: command.review });
@@ -472,6 +534,15 @@ export async function managedOwnerRoundtrip(context) {
     assert.equal(automaticRollback.reason, 'verification-failed');
     assert.deepEqual(automaticRollback.reconciled, ['rollback:restore']);
     assert.deepEqual(rounds.map(round => round.phase), ['owner-forward', 'owner-rollback']);
+  };
+  if (fixedSelection) {
+    // In system-transition the operator is current but the A/C pair is
+    // pinned independently. Only demand the new observer from a current U.
+    if (process.env.CANDIDATE && process.env.CANDIDATE === process.env.GITHUB_SHA) {
+      assert.equal(candidate.build.commit, process.env.CANDIDATE);
+      assert.equal(candidate.id, fixedSelection.current);
+      await withPrivateObserver(context, rehearseUserPair);
+    } else await rehearseUserPair();
   } else for (const target of [
     forward,
     ...(applicationSdk ? [{ ...forward, phase: 'owner-cold-restart' }] : []),

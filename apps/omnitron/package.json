@@ -96,6 +96,10 @@
       "types": "./dist/shared/storage-batch.d.ts",
       "default": "./dist/shared/storage-batch.js"
     },
+    "./storage-bootstrap": {
+      "types": "./dist/orchestrator/storage-bootstrap.d.ts",
+      "default": "./dist/orchestrator/storage-bootstrap.js"
+    },
     "./metrics-storage-reading": {
       "types": "./dist/shared/metrics-storage-reading.d.ts",
       "default": "./dist/shared/metrics-storage-reading.js"

@@ -23,7 +23,8 @@ import { Errors } from '@omnitron-dev/titan/errors';
 import { TransportRequestLimiter } from '@omnitron-dev/titan/netron';
 import { HttpTransport, type HttpTrafficSnapshot } from '@omnitron-dev/titan/netron/transport/http';
 import { WebSocketTransport } from '@omnitron-dev/titan/netron/transport/websocket';
-import { loadBootstrapConfig } from './bootstrap-loader.js';
+import { bootstrapDefinitionSource, loadBootstrapConfig } from './bootstrap-loader.js';
+import { storageAttachment } from './storage-attachment.js';
 import { listenerPorts, standbyTopology, type StandbyPermit } from './standby-topology.js';
 import { activationVerifier, StandbyActivation } from './standby-activation.js';
 import { openRequestOnly, type RequestOnlyRuntime } from './request-only.js';
@@ -378,11 +379,23 @@ class BootstrapProcess {
     const hasTsx = !bundledModulePath && (process.execArgv ?? []).some((a) => a.includes('tsx'));
     const bootstrapUrl = pathToFileURL(bootstrapPath);
     const installedContext = await verifyInstalledRuntime(bootstrapUrl);
+    const attachment = storageAttachment(this);
+    if (attachment) {
+      if (deps.__standby !== undefined || deps.__preparedProof !== undefined ||
+          resolvedPortOffset !== undefined || bundledModulePath !== undefined ||
+          bootstrapDefinitionSource(bootstrapPath) !== bootstrapPath)
+        throw Error('Storage attachment requires the original active entry');
+      await attachment.verify(installedContext);
+    }
     if (deps.__standby && (installedContext.state !== 'verified' || !resolvedProcessName || bundledModulePath !== undefined))
       throw Error('Standby requires an installed bootstrap and declared process');
     reportStage('config:loading', bootstrapPath);
     this.definition = await loadBootstrapConfig(bootstrapPath, { devMode: hasTsx || !!bundledModulePath });
     reportStage('config:loaded', this.definition.name);
+    if (attachment && ('requestOnly' in this.definition || installedContext.state !== 'verified' ||
+        installedContext.consumer.app !== this.definition.name || !resolvedProcessName ||
+        this.definition.processes.filter(p => p.name === resolvedProcessName).length !== 1))
+      throw Error('Storage application or process changed');
 
     if ('requestOnly' in this.definition) {
       if (deps.__standby !== undefined || deps.__preparedProof !== undefined || resolvedPortOffset !== undefined || bundledModulePath !== undefined)
@@ -431,6 +444,9 @@ class BootstrapProcess {
 
     const prepare = this.entry.hooks?.prepare;
     const deferred = this.entry.activation === 'after-ready';
+    if (attachment && (deferred || (this.entry.instances ?? 1) !== 1 ||
+        typeof (this.entry.hooks ?? this.definition.hooks)?.afterCreate !== 'function'))
+      throw Error('Storage attachment requires one active process with an afterCreate hook');
     if (deferred !== (deps.__preparedProof !== undefined) || deferred !== (typeof prepare === 'function') ||
         (deferred && (deps.__standby || this.entry.hooks?.afterStart || (this.entry.instances ?? 1) !== 1)))
       throw Error('After-ready activation requires a matching owner, prepare hook and no eager afterStart');
@@ -580,6 +596,9 @@ class BootstrapProcess {
     if (!ModuleClass) {
       ModuleClass = moduleFile;
     }
+    const attachment = storageAttachment(this);
+    if (attachment && (standby || identity !== installedContext || ModuleClass !== attachment.root))
+      throw Error('Storage module or runtime changed');
 
     // Create Titan Application
     reportStage('application:creating');
@@ -593,14 +612,19 @@ class BootstrapProcess {
     this.app = await Application.create(ModuleClass, applicationOptions);
     reportStage('application:created');
 
-    // afterCreate hook
-    if (hooks?.afterCreate) {
+    // An explicit local launch can stage this exact pair. Hooks still receive
+    // only the normal application and constructor, even in a trusted worker.
+    const afterCreate = hooks?.afterCreate;
+    if (attachment || afterCreate) {
       reportStage('hook:afterCreate');
-      // Match Titan's constructor/factory distinction. A separate bootstrap
-      // bundle can contain another copy of the class with its own static state.
-      if (typeof ModuleClass === 'function' && ModuleClass.prototype?.constructor === ModuleClass)
-        await hooks.afterCreate(this.app, ModuleClass);
-      else await hooks.afterCreate(this.app);
+      if (!afterCreate) throw Error('Storage hook changed');
+      const app = this.app;
+      const isConstructor = typeof ModuleClass === 'function' && ModuleClass.prototype?.constructor === ModuleClass;
+      if (attachment) {
+        if (!isConstructor) throw Error('Storage constructor changed');
+        await attachment.run(app, () => afterCreate.call(hooks, app, ModuleClass));
+      } else if (isConstructor) await afterCreate.call(hooks, app, ModuleClass);
+      else await afterCreate.call(hooks, app);
       reportStage('hook:afterCreate:done');
     }
 
@@ -698,6 +722,7 @@ class BootstrapProcess {
     }
 
     // Start the application
+    if (attachment) await attachment.confirm();
     reportStage('application:starting');
     await this.app.start();
     reportStage('application:started');
@@ -708,6 +733,7 @@ class BootstrapProcess {
       await hooks.afterStart(this.app);
       reportStage('hook:afterStart:done');
     }
+    if (attachment) await attachment.confirm();
     if (rollback && !this.#closing) {
       rollback.ready();
       this.#rollback = rollback;

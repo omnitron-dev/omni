@@ -63,6 +63,66 @@ cursor, destination and estimates. Keep this immutable for the lifetime of
 redelivery. Never approve a different operation under an old ID or replace
 its revision with the current revision to force a retry.
 
+## Attaching a local executor at application startup
+
+Use `@omnitron-dev/omnitron/storage-bootstrap` only in a trusted, dedicated
+owner process. It starts a **new** installed worker with the usual Titan
+bootstrap. A regular process manager launch never opens a job or discovers
+an executor from worker exports, dependencies or configuration. No active
+worker can be upgraded to this mode by a request.
+
+The owner must already hold the exclusive lease for the reviewed generation.
+Use the original job object and the exact root constructor from the checked
+worker graph. A second bundle of the same source has a different constructor
+and private attachment state. Keep the job, approval, optional original
+recovery ID and lease outside the application container.
+
+```ts
+import { startStorageBootstrap } from '@omnitron-dev/omnitron/storage-bootstrap'
+
+// The owner has checked the immutable installed entry, its consumer, the
+// destination and operation against its approved record before opening job.
+const worker = await startStorageBootstrap({
+  bootstrapPath: review.absoluteEntry,
+  processName: 'reader',
+  runtime: review.installedRuntime,
+  root: ReaderModule,
+  executor: job,
+  approval: review.pin,
+  ...(review.pendingId !== undefined && { recoveryId: review.pendingId }),
+  current: () => lease.confirms(review)
+})
+try {
+  await owner.superviseUntilDrained(worker.attached)
+} finally {
+  await worker.shutdown()
+}
+```
+
+Here `review`, `ReaderModule`, `job`, `lease` and `owner` belong to the trusted
+launcher. Supply the approved verified runtime from `verifyInstalledRuntime`.
+The worker independently verifies the installed entry and compares producer,
+consumer, entry, payload and executable. `current()` must confirm the exact
+review under the lease, including the job version and owner generation. It
+is checked at startup boundaries. The job must continue to check authority
+on every operation. The owner drains and stops the worker on lease loss.
+This entry is for one active process instance. Standby, request-only,
+after-ready and development launches cannot attach a writer.
+
+After `Application.create`, the launcher calls
+`job.prepareAttachment(app, RootModule, approval, recoveryId)`. The existing
+`afterCreate(app, RootModule)` hook can consume only the staged connection for
+that exact pair. The job handles reconciliation by the original ID. A
+`{ staged: false }` result leaves the optional writer disabled. For
+`{ staged: true, cancel, attached }`, the launcher always calls `cancel()`
+in cleanup and waits for the `attached` promise, including when the hook
+throws or returns while connection is in flight. Only confirmed attachment
+keeps the executor open. An unresolved outcome never authorizes another
+attempt. On failure or shutdown the launcher closes the executor once.
+Do not wrap the job for another launch, close it separately or pass it to
+the hook. This API does not supply a scheduler, credentials, peer topology
+or an automatic process manager deployment.
+
 ## Local scheduler on one host
 
 For workers sharing a private directory on one POSIX host, the same Node

@@ -596,7 +596,11 @@ class BootstrapProcess {
     // afterCreate hook
     if (hooks?.afterCreate) {
       reportStage('hook:afterCreate');
-      await hooks.afterCreate(this.app);
+      // Match Titan's constructor/factory distinction. A separate bootstrap
+      // bundle can contain another copy of the class with its own static state.
+      if (typeof ModuleClass === 'function' && ModuleClass.prototype?.constructor === ModuleClass)
+        await hooks.afterCreate(this.app, ModuleClass);
+      else await hooks.afterCreate(this.app);
       reportStage('hook:afterCreate:done');
     }
 

@@ -672,6 +672,12 @@ Installed bootstrap applications repeat release and runtime verification before 
 
 Application entries do not replicate a whole application with `instances`. Author configuration and activation targets containing a value other than `1` are refused before infrastructure changes, owner stop fences or launch. This includes imported releases. Historical process observations remain readable. Configure `process.instances` in `defineSystem()` and resize a declared pool with `omnitron scale <app> <count> --process <pool>`. The application's instance count remains `1`; process observations report the actual worker counts.
 
+### Bind a worker-local port
+
+In `defineSystem()`, a process or application can declare `async afterCreate(app, RootModule)` in its hooks. Omnitron calls it after `Application.create` and before startup. For a class entry, `RootModule` is the exact constructor passed to Titan, including for named exports. Use it to bind a private application port in the worker's module. Importing the same source from an independently bundled bootstrap can give you a different class with separate state.
+
+Existing `afterCreate(app)` hooks still work. For a factory or namespace fallback the second argument is absent. If the binding is required, reject startup when the class or its expected binding method is missing. The hook receives no module namespace, authorization or activation grant. Keep external effects in the approved activation path.
+
 ### Start background work after readiness
 
 Set `activation: 'after-ready'` on the process that owns a job. Supply `hooks.prepare(app, signal)` in place of `afterStart`. Keep module startup and preparation passive. Return a `PreparedOperation` from `@omnitron-dev/titan/lifecycle` with a durable `operationId` and three asynchronous methods.

@@ -4,6 +4,7 @@
  * Declarative configuration for Titan application supervision.
  */
 
+import type { ModuleConstructor } from '@omnitron-dev/titan';
 import type { IRestartPolicy, IBackoffOptions } from '@omnitron-dev/titan-pm';
 import type { CorsOptions, TransportRateLimitConfig } from '@omnitron-dev/titan/netron';
 import type { DiagnosticEvent } from '@omnitron-dev/titan/diagnostics';
@@ -33,6 +34,9 @@ export interface AppHealthAnswer {
  * `{ status: 'healthy' }`.
  */
 export type AppHealthHook = (app: any) => Promise<AppHealthAnswer>;
+
+/** The exact worker constructor passed to Application.create, absent for a factory or namespace. */
+type AfterCreateHook = (app: any, RootModule?: ModuleConstructor) => Promise<void>;
 
 export interface IAppDefinition {
   name: string;
@@ -78,7 +82,7 @@ export interface IAppDefinition {
   /** App-level lifecycle hooks — inherited by processes that don't specify their own */
   hooks?: {
     beforeCreate?: () => Promise<void>;
-    afterCreate?: (app: any) => Promise<void>;
+    afterCreate?: AfterCreateHook;
     beforeStart?: (app: any) => Promise<void>;
     afterStart?: (app: any) => Promise<void>;
     beforeStop?: (app: any) => Promise<void>;
@@ -553,7 +557,7 @@ export interface IProcessEntry {
   hooks?: {
     prepare?: (app: any, signal: AbortSignal) => Promise<PreparedOperation>;
     beforeCreate?: () => Promise<void>;
-    afterCreate?: (app: any) => Promise<void>;
+    afterCreate?: AfterCreateHook;
     beforeStart?: (app: any) => Promise<void>;
     afterStart?: (app: any) => Promise<void>;
     beforeStop?: (app: any) => Promise<void>;

@@ -6,6 +6,7 @@ import type { INodeWithStatus, KernelRollout, KernelRolloutTarget } from '@omnit
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { daemon, nodes as nodesRpc } from 'src/netron/client';
 import { useAccess } from 'src/auth/access';
+import { hasRepeatedParam } from 'src/routes/workspace';
 import { markSubmitted, operationMarker, wasSubmitted } from 'src/utils/submitted-operation';
 import { OperationElapsed, OperationStatus } from './operation-status';
 import { when } from './release-bits';
@@ -27,12 +28,13 @@ function samePlan(a: KernelRollout, b: KernelRollout) {
 
 function receiptLabel(receipt: KernelRollout) {
   const current = receipt.targets.find(node => node.state === 'running');
+  const restored = receipt.targets.find(node => node.state === 'rolled-back');
   switch (receipt.state) {
     case 'planning': return 'Checking target nodes';
     case 'planned': return 'Plan ready for review';
     case 'running': return current ? `Updating ${current.name}` : 'Updating backend nodes';
     case 'succeeded': return 'Backend update complete';
-    case 'failed': return 'Update stopped. Check the result for each node.';
+    case 'failed': return restored ? `Update stopped. ${restored.name} returned to the previous runtime.` : 'Update stopped. Check the result for each node.';
     case 'blocked': return 'Preflight blocked the update';
     case 'uncertain': return 'The controller has not confirmed the outcome';
     default: return 'Checking the update status';
@@ -40,9 +42,12 @@ function receiptLabel(receipt: KernelRollout) {
 }
 
 function RolloutReceipt({ receipt, waiting }: { receipt: KernelRollout; waiting: boolean }) {
-  const confirmed = receipt.targets.filter(t => t.state === 'succeeded' || t.state === 'current').length;
+  // A preflight match is reverified in turn. An earlier failure can stop
+  // the rollout before the controller reaches that node.
   const checking = receipt.state === 'planning';
-  const completed = checking ? receipt.targets.filter(t => t.state !== 'pending').length : confirmed;
+  const reviewed = receipt.state === 'planned' || receipt.state === 'blocked';
+  const completed = receipt.targets.filter(t => checking ? t.state !== 'pending'
+    : reviewed ? t.state === 'ready' || t.state === 'current' : t.state === 'succeeded').length;
   return (
     <Stack spacing={1.25} sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>
       <Stack direction="row" useFlexGap spacing={1} sx={{ alignItems: 'baseline', flexWrap: 'wrap' }}>
@@ -53,8 +58,10 @@ function RolloutReceipt({ receipt, waiting }: { receipt: KernelRollout; waiting:
           from={Date.parse(receipt.createdAt)} until={complete(receipt.state) ? Date.parse(receipt.updatedAt) : undefined} />
       </Stack>
       <Stack direction="row" useFlexGap spacing={1} sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
-        <Chip size="small" color={tone[receipt.state]} label={waiting ? 'Last report · planned' : receipt.state} />
-        <Typography variant="body2" aria-live="polite">{completed}/{receipt.targets.length} {checking ? 'nodes checked' : 'on target'}</Typography>
+        <Chip size="small" color={tone[receipt.state]} label={waiting ? `Last report · ${receipt.state}` : receipt.state} />
+        <Typography variant="body2" aria-live="polite">
+          {completed}/{receipt.targets.length} {checking ? 'nodes checked' : reviewed ? 'passed preflight' : 'on target'}
+        </Typography>
         <Typography variant="caption" color="text.secondary">Updated {when(receipt.updatedAt)}</Typography>
       </Stack>
       <Typography variant="caption" color="text.secondary" component="div">
@@ -69,7 +76,8 @@ function RolloutReceipt({ receipt, waiting }: { receipt: KernelRollout; waiting:
           <Box component="li" key={target.nodeId} sx={{ minWidth: 0, borderTop: 1, borderColor: 'divider', pt: 1 }}>
             <Stack direction="row" useFlexGap spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
               <Typography variant="body2" sx={{ fontWeight: 600 }}>{index + 1}. {target.name}</Typography>
-              <Chip size="small" variant="outlined" color={tone[target.state]} label={target.state} />
+              <Chip size="small" variant="outlined" color={target.state === 'current' ? 'default' : tone[target.state]}
+                label={target.state === 'current' ? 'Current at preflight' : target.state} />
             </Stack>
             {target.reason && <Typography variant="body2">{target.reason}</Typography>}
             {target.previous !== target.candidate && !!target.backupOperations?.length && <Alert severity="info" sx={{ my: 1 }}>
@@ -86,6 +94,7 @@ function RolloutReceipt({ receipt, waiting }: { receipt: KernelRollout; waiting:
               <summary>Owner and rollback details</summary>
               Node <code>{target.nodeId}</code> · Owner <code>{target.ownerId ?? 'unconfirmed'}</code>
               {target.ownerPid !== null && <> · PID {target.ownerPid}</>}<br />
+              {target.preflightSelectionRevision !== undefined && <div>Selection at preflight · {target.preflightSelectionRevision}</div>}
               Rollback target <code>{target.previous ?? 'unconfirmed'}</code><br />
               Candidate <code>{target.candidate ?? 'unconfirmed'}</code>
             </Box>
@@ -197,15 +206,23 @@ type RolloutProps = {
 };
 
 export function ManagedFleetRollout(props: RolloutProps) {
-  const [params] = useSearchParams();
+  const [params, setParams] = useSearchParams();
   const { snapshot } = useAccess();
-  const identity = JSON.stringify([snapshot?.userId, params.get('rollout')]);
-  return <RolloutView key={identity} marker={operationMarker('rollout', snapshot?.userId, params.get('rollout'))} {...props} />;
+  const selectedId = params.get('rollout');
+  if (hasRepeatedParam(params, 'rollout') || (selectedId !== null && !selectedId.trim())) {
+    return <Alert severity="warning" action={<Button color="inherit" size="small" onClick={() => {
+      const next = new URLSearchParams(params);
+      next.delete('rollout');
+      setParams(next);
+    }}>Latest rollout</Button>}>Choose one rollout ID.</Alert>;
+  }
+  return <RolloutView key={JSON.stringify([snapshot?.userId, selectedId])} operator={snapshot?.userId} {...props} />;
 }
 
-function RolloutView({ nodes, canPlan, canApply, canReconcile, onSettled, marker }: RolloutProps & { marker: string | null }) {
+function RolloutView({ nodes, canPlan, canApply, canReconcile, onSettled, operator }: RolloutProps & { operator?: string }) {
   const [params, setParams] = useSearchParams();
   const selectedId = params.get('rollout');
+  const marker = operationMarker('rollout', operator, selectedId);
   const [planning, setPlanning] = useState(false);
   const [applying, setApplying] = useState<'apply' | 'reconcile' | null>(null);
   const inFlight = useRef(false);
@@ -216,6 +233,10 @@ function RolloutView({ nodes, canPlan, canApply, canReconcile, onSettled, marker
   const { data: observed, error, loading, refresh } = usePolledResource<KernelRollout | null>(async previous => {
     const result = await nodesRpc.getKernelRollout(selectedId ? { id: selectedId } : {});
     if (selectedId && result && result.id !== selectedId) throw Error('Controller returned another rollout receipt.');
+    // Activation is only submitted after a completed, ready preflight. An
+    // earlier preflight report cannot release the dispatch guard on remount.
+    if (selectedId && (submitted || wasSubmitted(marker)) && (result?.state === 'planning' || result?.state === 'blocked'))
+      throw Error('Controller returned an earlier report. Keep checking the submitted request.');
     if (selectedId && previous) {
       if (!result) throw Error('Controller could not find this receipt. Keep its ID for inspection.');
       if (!samePlan(result, previous)) throw Error('Controller returned another rollout receipt.');
@@ -237,13 +258,14 @@ function RolloutView({ nodes, canPlan, canApply, canReconcile, onSettled, marker
     complete(acknowledged.state) ||
     observed.id === acknowledged.id && observed.state === 'planned' && acknowledged.state !== 'planned'
   ) ? acknowledged : observed;
-  const waiting = submitted && !applying && (!receipt || receipt.state === 'planned' || receipt.state === 'planning');
+  const pendingLatest = !selectedId && receipt && wasSubmitted(operationMarker('rollout', operator, receipt.id));
+  const waiting = (submitted || !!pendingLatest) && (!receipt || ['planned', 'planning', 'blocked'].includes(receipt.state));
   const followed = useRef<string | null>(submitted ? selectedId : null);
   useEffect(() => {
     const active = receipt?.state === 'running' || receipt?.state === 'planning';
     setRunning(active || waiting || (!!applying && (!receipt || !complete(receipt.state))));
     if (active && receipt) followed.current = receipt.id;
-    if (receipt && complete(receipt.state)) {
+    if (receipt && complete(receipt.state) && !waiting) {
       if (submitted) {
         markSubmitted(marker, false);
         setSubmitted(false);
@@ -302,11 +324,13 @@ function RolloutView({ nodes, canPlan, canApply, canReconcile, onSettled, marker
           {actionError && <Alert severity="warning">{actionError}</Alert>}
           <OperationStatus active={!!applying && (!receipt || !complete(receipt.state))}
             label={applying === 'apply' ? 'Submitting the reviewed update' : 'Reconciling node status'} />
-          {waiting && <Alert severity="warning">Start has not been confirmed. This tab is checking the same request.
-            Use Check status to read the receipt without starting another update.</Alert>}
+          {waiting && !applying && <Alert severity="warning" action={pendingLatest && receipt &&
+            <Button color="inherit" size="small" onClick={() => select(receipt.id)}>Follow request</Button>}>
+            Start has not been confirmed. {selectedId ? 'This tab is checking the same request. Use Check status to read it again.'
+              : 'Follow the submitted request to track its outcome by ID.'}</Alert>}
           {receipt ? <>
             <RolloutReceipt receipt={receipt} waiting={waiting} />
-            {canApply && !submitted && receipt.state === 'planned' && <Box>
+            {canApply && !submitted && !waiting && receipt.state === 'planned' && <Box>
               {receipt.id === selectedId
                 ? <Button color="primary" variant="contained" disabled={Boolean(error) || loading} onClick={() => void submit('apply')}>Apply reviewed plan</Button>
                 : <Button variant="outlined" disabled={Boolean(error)} onClick={() => select(receipt.id)}>Review plan</Button>}

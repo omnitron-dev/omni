@@ -278,9 +278,11 @@ it('reads a resumed preflight on the same ID after the planning worker stopped',
     .mockResolvedValue({ ...report, updatedAt: '2026-01-01T00:00:04Z' });
   mount('/nodes?rollout=plan-1');
   await screen.findByText('The preflight worker stopped.');
+  expect(screen.getByText('0/1 passed preflight')).toBeTruthy();
   expect(screen.queryByRole('button', { name: 'Apply reviewed plan' })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Check status' }));
   await screen.findByRole('button', { name: 'Apply reviewed plan' });
+  expect(screen.getByText('1/1 passed preflight')).toBeTruthy();
   expect(screen.queryByText('Preflight did not finish')).toBeNull();
   expect(rpc.getKernelRollout.mock.calls.every(([scope]) => scope.id === report.id)).toBe(true);
   expect(rpc.planKernelRollout).not.toHaveBeenCalled();
@@ -372,5 +374,79 @@ it('shows the exact backup cancellation scope before applying the selected plan'
   await screen.findByText(/one\/dev\/ledger.*backup-attempt-1.*revision 7/);
   expect(screen.getByText(/Completed backup archives are retained/)).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Apply reviewed plan' })).toBeTruthy();
+  expect(rpc.startKernelRollout).not.toHaveBeenCalled();
+});
+
+it('does not count a later preflight match as verified after the first node rolled back', async () => {
+  grant('getKernelRollout');
+  rpc.getKernelRollout.mockResolvedValue({ ...report, state: 'failed', targets: [
+    { ...report.targets[0]!, state: 'rolled-back', preflightSelectionRevision: 17 },
+    { ...report.targets[0]!, nodeId: 'id-2', name: 'east', previous: report.targets[0]!.candidate, state: 'current' },
+  ] });
+  mount('/nodes?rollout=plan-1');
+  await screen.findByText('rolled-back');
+  expect(screen.getByText('0/2 on target')).toBeTruthy();
+  expect(screen.getByText('Current at preflight')).toBeTruthy();
+  expect(screen.getByText(/west returned to the previous runtime/)).toBeTruthy();
+  expect(screen.getByText(/Selection at preflight/).textContent).toContain('17');
+  expect(screen.queryByRole('button', { name: /Apply|Reconcile/ })).toBeNull();
+});
+
+it('does not replace an acknowledged start with a preflight report while reading the result', async () => {
+  grant('getKernelRollout', 'startKernelRollout');
+  rpc.getKernelRollout.mockResolvedValueOnce(report).mockResolvedValue({ ...report, state: 'blocked' });
+  rpc.startKernelRollout.mockResolvedValue({ ...report, state: 'running', targets: [{ ...report.targets[0]!, state: 'running' }] });
+  const onSettled = vi.fn();
+  render(<MemoryRouter initialEntries={['/nodes?rollout=plan-1']}><FleetRollout nodes={[]} onSettled={onSettled} /></MemoryRouter>);
+  fireEvent.click(await screen.findByRole('button', { name: 'Apply reviewed plan' }));
+  await screen.findByText(/earlier report/);
+  expect(screen.getByText('Updating west')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Apply reviewed plan' })).toBeNull();
+  expect(onSettled).not.toHaveBeenCalled();
+  expect(rpc.startKernelRollout).toHaveBeenCalledOnce();
+});
+
+it('keeps a submitted rollout fenced across a stale blocked report, remount and latest view', async () => {
+  grant('getKernelRollout', 'startKernelRollout', 'planKernelRollout');
+  rpc.getKernelRollout.mockResolvedValue(report);
+  rpc.startKernelRollout.mockRejectedValue(Error('Reply lost'));
+  const first = mount('/nodes?rollout=plan-1');
+  fireEvent.click(await screen.findByRole('button', { name: 'Apply reviewed plan' }));
+  await screen.findByText(/Start has not been confirmed/);
+  first.unmount();
+
+  rpc.getKernelRollout.mockResolvedValue({ ...report, state: 'blocked' });
+  const onSettled = vi.fn();
+  render(<MemoryRouter initialEntries={['/nodes?rollout=plan-1']}><FleetRollout nodes={[]} onSettled={onSettled} /></MemoryRouter>);
+  await screen.findByText(/earlier report/);
+  expect(screen.queryByText('Preflight blocked the update')).toBeNull();
+  expect(onSettled).not.toHaveBeenCalled();
+
+  rpc.getKernelRollout.mockResolvedValue(report);
+  fireEvent.click(screen.getByRole('button', { name: 'Latest rollout' }));
+  const follow = await screen.findByRole('button', { name: 'Follow request' });
+  expect(screen.queryByRole('button', { name: 'Review plan' })).toBeNull();
+  expect(screen.getByRole('button', { name: /Plan update/ }).hasAttribute('disabled')).toBe(true);
+  fireEvent.click(follow);
+  await screen.findByText('Last report · planned');
+  expect(screen.queryByRole('button', { name: 'Apply reviewed plan' })).toBeNull();
+  rpc.getKernelRollout.mockResolvedValue({ ...report, state: 'succeeded', targets: [{ ...report.targets[0]!, state: 'succeeded' }] });
+  fireEvent.click(screen.getByRole('button', { name: 'Check status' }));
+  await screen.findByText('Backend update complete');
+  await waitFor(() => expect(onSettled).toHaveBeenCalledOnce());
+  expect(rpc.startKernelRollout).toHaveBeenCalledOnce();
+  expect(rpc.planKernelRollout).not.toHaveBeenCalled();
+});
+
+it('rejects an ambiguous rollout link before selecting a receipt or enabling actions', async () => {
+  grant('getKernelRollout', 'startKernelRollout', 'planKernelRollout');
+  rpc.getKernelRollout.mockResolvedValue(report);
+  mount('/nodes?scope=all&rollout=plan-1&rollout=plan-2');
+  expect(rpc.getKernelRollout).not.toHaveBeenCalled();
+  expect(screen.queryByRole('button', { name: /Apply|Plan update/ })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Latest rollout' }));
+  await screen.findByRole('button', { name: 'Review plan' });
+  expect(screen.getByText('?scope=all')).toBeTruthy();
+  expect(rpc.getKernelRollout.mock.calls).toEqual([[{}]]);
   expect(rpc.startKernelRollout).not.toHaveBeenCalled();
 });

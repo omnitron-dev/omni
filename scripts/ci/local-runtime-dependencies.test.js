@@ -64,14 +64,14 @@ async function fixture(t) {
       await fs.mkdir(path.join(cwd, 'apps/cli/node_modules'));
       await fs.writeFile(path.join(cwd, 'apps/cli/node_modules/native'), 'native');
     };
-    return withLocalDependencies({ stage, base, env: { ...env }, command, signal, progress: text => events.push(text) }, async cwd => {
+    return withLocalDependencies({ stage, base, env: { ...env }, command, signal, progress: text => events.push(text) }, async (cwd, buildEnv) => {
       const graph = path.join(cwd, 'node_modules');
       assert.equal(await fs.readFile(path.join(cwd, 'revision.txt'), 'utf8'), stage);
       assert.equal(await fs.readFile(path.join(graph, '.pnpm-workspace-state-v1.json'), 'utf8'), cwd);
       assert.equal(await fs.readFile(path.join(graph, 'lib.js'), 'utf8'), 'abcd');
       assert.equal(await fs.realpath(path.join(graph, 'cli')), path.join(cwd, 'apps/cli'));
       assert.equal(await fs.readFile(path.join(cwd, 'apps/cli/node_modules/native'), 'utf8'), 'native');
-      return build(cwd, graph);
+      return build(cwd, graph, buildEnv);
     });
   };
   return options;
@@ -433,6 +433,81 @@ test('operator sessions share a frozen graph only when pnpm receives the same ef
   assert.equal(f.installs, preserved.length + 1);
   const receipt = await fs.readFile(path.dirname(f.modules) + '.json', 'utf8');
   assert.doesNotMatch(receipt + f.events.join('\n'), /fixture-private-input|NPM_TOKEN|APP_SESSION_ID/);
+});
+
+test('independent operator shells share only a sealed graph and never share scratch files', supported, async t => {
+  const f = await fixture(t);
+  f.files['package.json'] = json({ ...f.pkg, devDependencies: { cli: 'workspace:*' } });
+  f.files['apps/cli/package.json'] = json({ name: 'cli', files: ['dist'] });
+  const labels = ['EXPECTED', 'RELEASE_DIR', 'OPERATOR_NOTE'];
+  const dirs = ['TMP', 'TEMP', 'TMPDIR', 'PWD', 'INIT_CWD'];
+  for (const revision of ['a', 'b', 'c']) {
+    if (revision === 'c') f.files['apps/cli/package.json'] = json({ name: 'cli', files: ['bin'] });
+    for (const key of [...labels, ...dirs]) f.env[key] = path.join(f.env.HOME, 'launch-private-' + revision);
+    const tmp = await f.prepare(async (cwd, _graph, child) => {
+      for (const key of labels) assert(!Object.hasOwn(child, key));
+      assert.deepEqual(child, f.probes.at(-1));
+      assert.deepEqual(child, f.installers[0]);
+      assert.equal(child.PWD, cwd);
+      assert.equal(child.INIT_CWD, cwd);
+      assert.equal(child.TMP, child.TMPDIR);
+      assert.equal(child.TEMP, child.TMPDIR);
+      assert.equal(path.dirname(child.TMPDIR), path.dirname(cwd));
+      assert.equal((await fs.lstat(child.TMPDIR)).mode & 0o777, 0o700);
+      await fs.writeFile(path.join(child.TMPDIR, 'only-this-build'), 'fixture', { flag: 'wx' });
+      return child.TMPDIR;
+    });
+    await missing(tmp);
+  }
+  assert.equal(f.installs, 1);
+  assert.equal(f.events.filter(line => line.includes('seal bytes done')).length, 3);
+  assert.equal(f.events.filter(line => line.includes('seal metadata done')).length, 3);
+  const receipt = await fs.readFile(path.dirname(f.modules) + '.json', 'utf8');
+  assert.doesNotMatch(receipt + f.events.join('\n'), /launch-private|OPERATOR_NOTE/);
+  await fs.writeFile(path.join(f.modules, 'lib.js'), 'dcba');
+  await f.prepare();
+  assert.equal(f.installs, 2);
+});
+
+test('declared config, native tools and hooks retain even unusual environment inputs', supported, async t => {
+  const f = await fixture(t);
+  f.files['.npmrc'] = 'store-dir=${RELEASE_DIR}/store\n';
+  f.files['pnpm-workspace.yaml'] += 'cacheDir: ${TMPDIR:-fallback}/cache\n';
+  await fs.writeFile(path.join(f.env.HOME, '.npmrc'), '//fixture.invalid/:_authToken=${PRIVATE_MIRROR}\n');
+  f.env.OMNITRON_DEV_BUILD_ENV = 'PRIVATE_COMPILER, AUX_INPUT';
+  const names = ['RELEASE_DIR', 'TMPDIR', 'PRIVATE_MIRROR', 'SOURCE_DATE_EPOCH', 'TARGET_ARCH', 'SDKROOT',
+    'npm_config_platform', 'PRIVATE_COMPILER', 'AUX_INPUT'];
+  for (const key of names) f.env[key] = 'fixture-one';
+  await f.prepare();
+  for (const key of names) {
+    assert.equal(f.installers.at(-1)[key], 'fixture-one');
+    f.env[key] = 'fixture-two';
+    await f.prepare();
+    assert.equal(f.installers.at(-1)[key], 'fixture-two');
+  }
+  assert.equal(f.installs, names.length + 1);
+  f.env.OPERATOR_NOTE = 'hook-input';
+  f.files['package.json'] = json({ ...f.pkg, scripts: { prepare: 'generate' } });
+  await f.prepare();
+  await f.prepare();
+  assert.equal(f.installs, names.length + 3);
+  assert.equal(f.installers.at(-1).OPERATOR_NOTE, 'hook-input');
+});
+
+test('installer references keep real overrides and the absence of fallback variables significant', supported, async t => {
+  const f = await fixture(t);
+  f.files['.npmrc'] = 'store-dir=${TMP:-fallback}/store\n';
+  f.env.npm_config_cache = '${RUN_CACHE}/npm';
+  f.env.RUN_CACHE = 'one';
+  await f.prepare();
+  assert(!Object.hasOwn(f.installers[0], 'TMP'));
+  assert.equal(f.installers[0].RUN_CACHE, 'one');
+  f.env.TMP = 'declared';
+  await f.prepare();
+  assert.equal(f.installers[1].TMP, 'declared');
+  f.env.RUN_CACHE = 'two';
+  await f.prepare();
+  assert.equal(f.installers[2].RUN_CACHE, 'two');
 });
 
 test('interpolations and external pnpm hooks prevent silently reusing a different configuration', supported, async t => {

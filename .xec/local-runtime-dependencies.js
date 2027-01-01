@@ -20,10 +20,45 @@ const config = ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', '.npmrc
   '.node-version', '.nvmrc', 'package-lock.json', 'npm-shrinkwrap.json', 'binding.gyp'].map(name => ':(top,glob)**/' + name);
 const generated = ['.tmp', '.cache', '.vite', '.vite-temp', '.pnpm-task-run-state-v1'];
 const stateFile = '.pnpm-workspace-state-v1.json';
-// Invocation metadata is removed from the installer itself, never just
-// from its fingerprint. A config interpolation makes even these inputs real.
-const invocationKeys = ['CODEX_TOOL_CALL_ID', 'CODEX_SESSION_ID', 'CODEX_THREAD_ID', 'CODEX_TURN_ID', 'CODEX_EXEC_SESSION_ID',
-  'TERM_SESSION_ID', 'ITERM_SESSION_ID', 'SSH_CLIENT', 'SSH_CONNECTION', 'SSH_TTY', 'SHLVL', 'OLDPWD', '_'];
+// Do not import the operator's shell into a sealed producer. Keep the host,
+// compiler, transport and package-manager inputs. Unusual inputs can also be
+// declared by the manifests/configuration or listed in OMNITRON_DEV_BUILD_ENV.
+// The probe, install and build use this exact environment via envMode: replace.
+const hostInputs = new Set([
+  'HOME', 'PATH', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LANGUAGE', 'TZ', 'TERM', 'CI', 'NO_COLOR', 'FORCE_COLOR',
+  'SSH_AUTH_SOCK', 'SOURCE_DATE_EPOCH', 'OMNITRON_HOME', 'OMNITRON_DEV_CACHE', 'DEVELOPER_DIR', 'SDKROOT',
+  'ARCHFLAGS', 'CC', 'CXX', 'CPP', 'CFLAGS', 'CPPFLAGS', 'CXXFLAGS', 'LD', 'LDFLAGS', 'AR', 'ARFLAGS', 'AS',
+  'NM', 'RANLIB', 'STRIP', 'LIBTOOL', 'MAKE', 'MAKEFLAGS', 'PYTHONPATH', 'CPATH', 'LIBRARY_PATH', 'C_INCLUDE_PATH',
+  'CPLUS_INCLUDE_PATH', 'RUSTFLAGS', 'RUSTC', 'RUSTDOC', 'GOARCH', 'GOOS', 'GOPATH', 'GOROOT', 'JAVA_HOME',
+]);
+const producerFamilies = [
+  /^(?:npm|pnpm|corepack|yarn|node|nodejs|nvm|volta|xdg|turbo|vite|tsx|esbuild|app)(?:_|$)/i,
+  /^(?:git|ssl|openssl|curl|lc|dyld|ld|macosx|pkg_config|cmake|ccache|gyp|python|rustup|cargo|cgo|target)_/i,
+  /^(?:http|https|all|no)_proxy$/i,
+];
+
+function producerEnvironment(source, env) {
+  const extra = new Set((env.OMNITRON_DEV_BUILD_ENV ?? '').split(',').map(key => key.trim()));
+  const scratch = path.join(path.dirname(source), 'tmp');
+  const defaults = new Map([['TMPDIR', scratch], ['TMP', scratch], ['TEMP', scratch], ['PWD', source], ['INIT_CWD', source]]);
+  for (const name of extra) defaults.delete(name);
+  // Even a normally absent variable must stay absent if a fallback depends on it.
+  const declare = data => {
+    for (const [, name] of data.toString().matchAll(/(?:\$\{?|process\.env\.)([A-Za-z_][A-Za-z0-9_]*)/g)) {
+      defaults.delete(name);
+      extra.add(name);
+    }
+  };
+  for (const [key, value] of Object.entries(env)) if (/^(?:pnpm|npm)_config_/i.test(key)) declare(value);
+  const materialize = async () => {
+    const effective = new Map(Object.entries(env).filter(([key]) =>
+      hostInputs.has(key) || extra.has(key) || producerFamilies.some(pattern => pattern.test(key))));
+    if ([...defaults.values()].includes(scratch)) await fs.mkdir(scratch, { mode: 0o700 });
+    for (const [key, value] of defaults) effective.set(key, value);
+    return [...effective.keys()].sort().map(key => [key, effective.get(key)]);
+  };
+  return { declare, materialize };
+}
 const externalHook = /^\s*['"]?(?:global[-_]?)?pnpmfile['"]?\s*[:=]/im;
 const injected = /inject[-_]?workspace[-_]?packages|["']?injected["']?\s*[:=]/i;
 
@@ -59,12 +94,12 @@ async function bytes(file, stat, signal, { inspectConfig, buffer } = {}) {
 // manifest contract. They continue through the ordinary installer.
 async function inputs(source, env, command, signal) {
   if (Object.keys(env).some(key => /^(?:pnpm|npm)_config_(?:global[-_]?)?pnpmfile$/i.test(key))) return;
-  const omit = new Set(invocationKeys.filter(name => Object.hasOwn(env, name)));
+  const producer = producerEnvironment(source, env);
   let hasHook = false, copies = Object.keys(env).some(key => injected.test(key));
   const inspectConfig = data => {
     if (externalHook.test(data)) hasHook = true;
     if (injected.test(data)) copies = true;
-    for (const name of omit) if (data.includes('${' + name)) omit.delete(name);
+    producer.declare(data);
   };
   const list = (await command('git', ['ls-files', '-z', '--', ...config])).split('\0').filter(Boolean).sort();
   if (!['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml'].every(name => list.includes(name))) return;
@@ -156,7 +191,7 @@ async function inputs(source, env, command, signal) {
     files.push([file, stat && await bytes(file, stat, signal, { inspectConfig })]);
     if (hasHook) return;
   }
-  const environment = Object.keys(env).filter(name => !omit.has(name)).sort().map(name => [name, env[name]]);
+  const environment = await producer.materialize();
   const installEnv = Object.fromEntries(environment);
   if ('pnpm@' + (await command('pnpm', ['--version'], installEnv)).trim() !== manager) return;
   // Never persist the environment or registry configuration.
@@ -457,5 +492,10 @@ export async function withLocalDependencies({ base, stage, env, command, signal,
     signal.throwIfAborted();
     if (receipt) await detach(source, input, { ...receipt, linkedKey: input.linkedKey }, cache, stage, pristine);
     return result;
-  } finally { await fs.rename(source, checkout); }
+  } finally {
+    await fs.rename(source, checkout);
+    // Retire the private scratch with this stage, never keep it in the sealed slot.
+    const scratch = path.join(cache.slot, 'tmp');
+    if (await inspect(scratch)) await fs.rename(scratch, path.join(stage, 'producer-tmp'));
+  }
 }

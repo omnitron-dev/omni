@@ -247,6 +247,46 @@ describe('ConfirmDialog', () => {
     expect(onClose).toHaveBeenCalledOnce();
   });
 
+  it('keeps a revoked action unavailable through completion and lets the user leave', async () => {
+    const user = userEvent.setup();
+    let settle!: () => void;
+    const onConfirm = vi.fn(() => new Promise<void>(resolve => { settle = resolve; }));
+    const onClose = vi.fn();
+    const view = (disabled: boolean) => <ConfirmDialog open onConfirm={onConfirm} onClose={onClose} disabled={disabled} />;
+    const { rerender } = render(view(false));
+    await user.click(screen.getByRole('button', { name: 'Confirm' }));
+    rerender(view(true));
+    await user.keyboard('{Enter}{Escape}');
+    expect(onClose).not.toHaveBeenCalled();
+    await act(async () => settle());
+    expect(screen.getByRole('button', { name: 'Confirm' })).toBeDisabled();
+    await user.keyboard('{Escape}');
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(onConfirm).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a previous session from unlocking a new keyed confirmation', async () => {
+    let first!: () => void;
+    let second!: () => void;
+    const one = vi.fn(() => new Promise<void>(resolve => { first = resolve; }));
+    const two = vi.fn(() => new Promise<void>(resolve => { second = resolve; }));
+    const onClose = vi.fn();
+    const { rerender } = render(<ConfirmDialog key="one" open onConfirm={one} onClose={onClose} />);
+    const button = () => screen.getByRole('button', { name: 'Confirm' });
+    const user = userEvent.setup();
+    await user.click(button());
+    rerender(<ConfirmDialog key="two" open onConfirm={two} onClose={onClose} />);
+    await user.click(button());
+    await act(async () => first());
+    expect(button()).toBeDisabled();
+    await user.keyboard('{Enter}{Escape}');
+    expect(onClose).not.toHaveBeenCalled();
+    expect(one).toHaveBeenCalledOnce();
+    expect(two).toHaveBeenCalledOnce();
+    await act(async () => second());
+    expect(button()).toBeEnabled();
+  });
+
   it('re-enables the confirm button after a failed confirm', async () => {
     // A rejected action must leave the operator able to retry — not stuck
     // behind a permanently spinning button.

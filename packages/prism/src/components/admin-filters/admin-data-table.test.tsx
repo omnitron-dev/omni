@@ -10,7 +10,7 @@
  */
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createPortal } from 'react-dom';
 
@@ -482,6 +482,50 @@ describe('AdminDataTable', () => {
     rerender(view(1, true));
     await user.tab();
     rerender(view(1));
+    expect(screen.getByRole('textbox')).toHaveFocus();
+  });
+
+  it.each([true, false])('returns keyboard focus to the only way back on an empty last page (delay=%s)', async delayed => {
+    const user = userEvent.setup();
+    const onPageChange = vi.fn();
+    const view = (page: number, loading = false) => <AdminDataTable columns={columns} data={page ? [] : rows}
+      total={page ? 20 : 21} page={page} pageSize={20} loading={loading} onPageChange={onPageChange}
+      paginationLabels={{ previousPage: 'Back to results' }} />;
+    const { rerender } = render(view(0));
+    await user.tab();
+    await user.tab();
+    expect(screen.getByRole('button', { name: /next page/i })).toHaveFocus();
+    await user.keyboard('{Enter}');
+    if (delayed) rerender(view(1, true));
+    await act(async () => rerender(view(1)));
+    expect(screen.getByRole('button', { name: 'Back to results' })).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(onPageChange.mock.calls).toEqual([[1], [0]]);
+    rerender(view(0, true));
+    await act(async () => rerender(view(0)));
+    expect(screen.getByRole('button', { name: /next page/i })).toHaveFocus();
+  });
+
+  it('does not move focus to the way back on errors or after leaving the results', async () => {
+    const user = userEvent.setup();
+    const view = (page: number, loading: boolean, loadError = '') => <>
+      <AdminDataTable columns={columns} data={page ? [] : rows} total={page ? 20 : 21} page={page} pageSize={20}
+        loading={loading} loadError={loadError} onPageChange={() => {}} />
+      <input aria-label="Notes" />
+    </>;
+    const { rerender } = render(view(0, false));
+    await user.tab();
+    await user.tab();
+    await user.keyboard('{Enter}');
+    rerender(view(1, true));
+    rerender(view(1, false, 'Offline'));
+    expect(screen.getByRole('region')).toHaveFocus();
+    rerender(view(0, false));
+    await user.tab();
+    await user.keyboard('{Enter}');
+    rerender(view(1, true));
+    await user.tab();
+    rerender(view(1, false));
     expect(screen.getByRole('textbox')).toHaveFocus();
   });
 

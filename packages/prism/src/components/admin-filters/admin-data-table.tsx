@@ -342,6 +342,7 @@ export function AdminDataTable<T>({
   // viewport and restore only the same keyed DOM node, never a row index.
   const bodyRef = useRef<HTMLTableSectionElement>(null);
   const pager = useRef<HTMLDivElement>(null);
+  const emptyPrevious = useRef<HTMLButtonElement>(null);
   const pageRequest = useRef<{ page: number; direction: 'previous' | 'next' } | null>(null);
   const pagerTarget = useRef<HTMLElement | null>(null);
   const pagerFocus = {
@@ -374,7 +375,10 @@ export function AdminDataTable<T>({
       if (!busy && !loadError && page === request.page && body.ownerDocument.activeElement === viewport) {
         const buttons = Array.from(pager.current?.querySelectorAll<HTMLElement>('[data-mui-pagination-action]') ?? [])
           .filter(button => !unavailable(button) && button.tabIndex >= 0);
-        (buttons.find(button => button.dataset.muiPaginationAction === request.direction) ?? buttons[0])?.focus();
+        // The last row can disappear between the count and the requested
+        // page. Its return button lives outside the unmounted MUI pager.
+        (buttons.find(button => button.dataset.muiPaginationAction === request.direction)
+          ?? buttons[0] ?? emptyPrevious.current)?.focus();
       }
     }
     const saved = parked.current;
@@ -712,7 +716,7 @@ export function AdminDataTable<T>({
             {loadError && <Typography variant="caption">{loadError}</Typography>}
           </Box>
           {page > 0 && (
-            <Button {...pagerFocus} type="button" disabled={busy} onClick={event => handlePageChange(event, page - 1)}>
+            <Button ref={emptyPrevious} {...pagerFocus} type="button" disabled={busy} onClick={event => handlePageChange(event, page - 1)}>
               {paginationLabels?.previousPage ?? 'Previous page'}
             </Button>
           )}

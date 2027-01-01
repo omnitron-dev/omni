@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
-import { archiveTiming } from '../../apps/omnitron/src/shared/fleet-transition-timing.ts';
+import { archiveTiming, receiverInspectionTiming } from '../../apps/omnitron/src/shared/fleet-transition-timing.ts';
 import { readOwnedServiceBytes } from '../../apps/omnitron/src/commands/service-record.ts';
 import { deliveryRecipient, platformDeployment as platform } from '../../apps/omnitron/src/shared/host-deployment-policy.ts';
 import { parseStrict } from '../../apps/omnitron/data/operations/recovery-observations.js';
@@ -592,7 +592,7 @@ export async function deploy(file, { dryRun, review: unitReview }, services) {
       receiver.check(await inspect(receiver.command('review'), 1_800_000), 'reviewed');
     if (dryRun) {
       if (receiver && log?.receiverRequested)
-        receiver.check(await inspect(receiver.command('inspect'), 1_800_000), 'installed');
+        receiver.check(await inspect(receiver.command('inspect'), receiverInspectionTiming.client), 'installed');
       return { ...describe(log?.phase ?? 'qualified'), stacks: p.stacks, previous: a.commit, dryRun: true };
     }
     if (!log) {
@@ -628,7 +628,7 @@ export async function deploy(file, { dryRun, review: unitReview }, services) {
       // lease and records the exact receipt. A lost reply or a resumed
       // process must inspect the original ID, never install again.
       await pin();
-      if (needsInspection) receiver.check(await inspect(receiver.command('inspect'), 1_800_000), 'installed');
+      if (needsInspection) receiver.check(await inspect(receiver.command('inspect'), receiverInspectionTiming.client), 'installed');
       if (!log.receiverVerified) await record({ receiverVerified: true, phase: 'receiver-verified' });
     }
     const deliver = async kind => {

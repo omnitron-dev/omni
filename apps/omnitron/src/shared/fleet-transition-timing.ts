@@ -14,6 +14,10 @@ export const fleetTransitionTiming = Object.freeze({
 // are caller wait budgets only, never an extension of the machine lease,
 // an execution fence or the period in which an operation may be issued.
 export const uploadAttempts = 2;
+// Even without a transfer the receiver can verify both retained trees,
+// their native protocols and the original archive under the same lease.
+// The RPC must leave time for local validation inside the Xec deadline.
+export const receiverInspectionTiming = Object.freeze({ rpc: 28 * minute, client: 30 * minute });
 export function uploadDeadlineMs(bytes: number): number {
   return 60_000 + Math.ceil(bytes / (32 * 1024)) * 1000;
 }

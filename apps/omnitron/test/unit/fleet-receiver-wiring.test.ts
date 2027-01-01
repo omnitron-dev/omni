@@ -140,10 +140,10 @@ it('retains the verified point-in-time vacancy in the failed inspection audit wi
   expect(scrubDetails({ observation })).toEqual({ observation });
 });
 
-it.each(['review', 'inspect'])('keeps the ordinary timeout for receiver %s', async operation => {
+it.each([['review', 600_000], ['inspect', 1_680_000]] as const)('budgets one receiver %s call within its client deadline', async (operation, timeout) => {
   client.service.mockResolvedValue(client);
   await fleetReceiver(operation, inboxId, operation === 'review' ? { manifest } : { manifest, review });
-  expect(connect).toHaveBeenCalledExactlyOnceWith(undefined, 600_000);
+  expect(connect).toHaveBeenCalledExactlyOnceWith(undefined, timeout);
   expect(client.deliverSystemReceiver).toHaveBeenCalledOnce();
 });
 

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
-import { installOperatorRuntime, verifyOperatorRuntime } from '../../src/commands/system-delivery-runtime.js';
+import { installOperatorRuntime, verifyOperatorArchive, verifyOperatorRuntime } from '../../src/commands/system-delivery-runtime.js';
 import { sha256File, writePortableArchive } from '../../src/release/portable-archive.js';
 import { runtimeArtifactDigest } from '../../src/shared/runtime-artifact.js';
 
@@ -135,3 +135,19 @@ it.each(['bytes', 'node-mode', 'hardlink', 'symlink', 'escape', 'directory', 'sp
     await expect(verifyOperatorRuntime(stage, proof)).rejects.toThrow();
     await expect(verifyOperatorRuntime(stage, proof)).rejects.toThrow();
   });
+
+it('does not authorize a substituted copy, shared inode or changed upload for retention', async () => {
+  const proof = await fixture();
+  const check = () => verifyOperatorArchive(archive, proof, process.getuid!());
+  const assertSame = await check();
+  const saved = archive + '.saved';
+  await fs.rename(archive, saved);
+  await fs.copyFile(saved, archive);
+  expect(assertSame).toThrow('archive changed');
+  await fs.link(archive, archive + '.link');
+  await expect(check()).rejects.toThrow('operator file');
+  await fs.unlink(archive + '.link');
+  await fs.writeFile(archive, Buffer.alloc(proof.bytes));
+  await expect(check()).rejects.toThrow('archive differs');
+  expect(await sha256File(saved)).toBe(proof.archiveSha256);
+});

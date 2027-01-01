@@ -180,6 +180,26 @@ describe('receipt-bound retention', () => {
     expect(retire(1)).toEqual({ removed: [], changed: [names[4], names[2]] });
     expect(fs.readdirSync(dir)).toHaveLength(8);
   }));
+  it('protects other boot aliases, contract paths and shared files', () => fixture((root, names, receipt, retire) => {
+    const entry = (n: number) => path.join(root, 'versions', names[n]!, 'dist/cli/omnitron.js');
+    fs.symlinkSync(entry(2), path.join(root, 'recovery-cli'));
+    receipt.plan.apps = [{ name: 'one/local/api', binding: { kind: 'independent' }, version: '1',
+      cwd: root, health: [entry(3)] }];
+    fs.writeFileSync(path.join(root, 'upgrade-receipts/checked.json'), JSON.stringify(receipt));
+    fs.linkSync(entry(4), path.join(root, 'pinned'));
+    expect(retire(1)).toEqual({ removed: [], changed: [names[4]] });
+    expect(fs.readdirSync(path.join(root, 'versions'))).toHaveLength(6);
+  }));
+  it('never prunes over another unresolved operation or a partial journal', () => fixture((root, names, receipt, retire) => {
+    const other = path.join(root, 'upgrade-receipts/other.json');
+    for (const outcome of ['recovery-required', 'running', 'unknown']) {
+      fs.writeFileSync(other, JSON.stringify({ ...receipt, id: 'other', phase: 'recovering', outcome }));
+      expect(() => retire(1)).toThrow('Unsettled host upgrade');
+    }
+    fs.renameSync(other, other + '.part');
+    expect(() => retire(1)).toThrow('Unconfirmed host upgrade');
+    expect(fs.readdirSync(path.join(root, 'versions'))).toHaveLength(names.length);
+  }));
   it('fails closed if the upgrade, its rollback or live selection no longer match', () => fixture((root, names, receipt, retire) => {
     expect(() => retire(0)).toThrow('retention count');
     receipt.phase = 'verifying';

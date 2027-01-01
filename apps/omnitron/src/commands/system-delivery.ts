@@ -2,10 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { isDeepStrictEqual } from 'node:util';
+import { deliveryRecipient } from '../shared/host-deployment-policy.js';
 import { readOwnedServiceBytes, serviceReadFlags } from './service-record.js';
 import { lockSystemPair, SystemPairBusy } from './systemd-pair.js';
 import { verifyOperatorInputs, verifyPlanInputs } from './system-delivery-inputs.js';
-import { installOperatorRuntime, verifyOperatorRuntime } from './system-delivery-runtime.js';
+import { installOperatorRuntime, verifyOperatorArchive, verifyOperatorRuntime } from './system-delivery-runtime.js';
 import { adminDirectory, checkDeliveryRequest, checkDeliveryUnits, deliveryRoot, deliverySite, inboxIdPattern, inboxRoot,
   type DeliveryOptions } from './system-delivery-site.js';
 
@@ -153,6 +154,56 @@ async function inspectRuntime(directory: string, live: Site, returnReview?: stri
   const inboxId = checkSite(metadata, recipient);
   await verifyOperatorRuntime(directory, operator);
   return { operator, inboxId, recipient };
+}
+
+/** After a durable direct acceptance, the system operator and its plan support
+ * inspection and return independently of the upload. Never retire the inbox,
+ * its identity, either publication, or any file in the service account. */
+export async function retireAcceptedUpload(invocation: string[], site: { account: string; home: string; state: string },
+  hostReview: string, confirmAccepted: () => void) {
+  const [node, script, host] = invocation;
+  const plan = path.dirname(host!);
+  const match = /^plan-([0-9a-f]{64})-([0-9a-f]{64})$/.exec(path.basename(plan));
+  if (!match || path.dirname(plan) !== deliveryRoot || host !== path.join(plan, 'host.json')) return;
+  const review = match[1]!, planReview = match[2]!;
+  const directory = path.join(deliveryRoot, 'operator-' + review);
+  if (node !== path.join(directory, 'node') ||
+      script !== path.join(directory, 'runtime/packages/0/dist/commands/systemd-pair-transition.js')) return;
+  inventory(plan, [...planFiles, 'recipient.json']);
+  const saved = deliveryRecipient.parse(JSON.parse(read(plan, 'recipient.json').toString('utf8')).recipient);
+  if (saved.review !== review) throw Error('Unconfirmed delivery for retention');
+  const { nodeId, sshFingerprint: fingerprint, endpointSha256: endpoint, account, instance, state, operatorReview } = saved.recipient;
+  if (site.account !== account || site.home !== instance || site.state !== state) throw Error('Different delivery instance');
+  const options = { nodeId, fingerprint, endpoint, account, instance, state, operatorReview };
+  checkDeliveryRequest('inspect-return', { ...options, review, planReview });
+  const live = deliverySite(options);
+  const { operator, inboxId, recipient } = await inspectRuntime(directory, live, review);
+  if (operator.builds.length !== 2 || live.owner === recipient.owner || live.guardian === recipient.guardian)
+    throw Error('Both direct target units required for retention');
+  const metadata = path.join(directory, 'receipts');
+  const input = path.join(inboxRoot, inboxId);
+  const archive = path.join(input, 'runtime.tgz');
+  function confirm() {
+    checkUnchanged(live, options);
+    inventory(plan, [...planFiles, 'recipient.json']);
+    checkSite(plan, recipient, planReview);
+    if (planInputs(plan, recipient, planReview, operator).hostReview !== hostReview)
+      throw Error('Unexpected accepted host plan');
+    inbox(recipient, inboxId, undefined);
+    inventory(input, [...operatorFiles, 'runtime.tgz']);
+    inventory(metadata, [...operatorFiles, 'recipient.json']);
+    if (checkSite(metadata, recipient) !== inboxId ||
+        !isDeepStrictEqual(operatorInputs(metadata, live, review).operator, operator) ||
+        operatorFiles.some(name => !read(metadata, name).equals(read(input, name))))
+      throw Error('Changed original operator delivery');
+    confirmAccepted();
+  }
+  confirm();
+  const unchanged = await verifyOperatorArchive(archive, operator, 0);
+  confirm();
+  unchanged();
+  fs.unlinkSync(archive);
+  syncDirectory(input);
 }
 
 /** A passive local administrator operation. No controller or instance RPC and no service start, stop or selection. */

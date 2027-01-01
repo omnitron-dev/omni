@@ -161,7 +161,19 @@ export async function systemTransitionCommand(operation: string, options: Transi
       throw Error('A terminal result already exists for this direct transition');
     const result = await supervise(task, properties, transitionSession(binding, site, task));
     if (direct && operation === 'prepare') return await directPreparation(binding, site, task, operator, result);
-    if (direct && operation === 'apply') directTerminal(site, task, operator, result);
+    if (direct && operation === 'apply') {
+      directTerminal(site, task, operator, result);
+      if (result.phase === 'accepted') {
+        // Still under the native lock. A cleanup failure must never turn an
+        // acknowledged replacement into an instruction to retry or restore.
+        try {
+          const { retireAcceptedUpload } = await import('./system-delivery.js');
+          await retireAcceptedUpload(operator, site, hostReview, () => {
+            if (!isDeepStrictEqual(directTerminal(site, task, operator), result)) throw Error('Acceptance changed');
+          });
+        } catch { /* Preserve the immutable acceptance and all recovery records. */ }
+      }
+    }
     return result;
   } finally { release(); }
 }

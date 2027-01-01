@@ -4,9 +4,9 @@ import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 
 import { renderSystemdUnit } from '../../src/commands/service-units.js';
-import { systemDeliveryCommand } from '../../src/commands/system-delivery.js';
+import { retireAcceptedUpload, systemDeliveryCommand } from '../../src/commands/system-delivery.js';
 import { verifyOperatorInputs, verifyPlanInputs } from '../../src/commands/system-delivery-inputs.js';
-import { deliveryRoot, deliverySite, sshPublicPin } from '../../src/commands/system-delivery-site.js';
+import { deliveryRoot, deliverySite, inboxRoot, sshPublicPin } from '../../src/commands/system-delivery-site.js';
 import { directPairFixture, systemPairHandoffFixture, systemPairPlanFixture } from './systemd-pair-plan.fixture.js';
 
 const hash = (value: Buffer | string) => createHash('sha256').update(value).digest('hex');
@@ -46,7 +46,7 @@ it('binds the two separately reviewed descriptors to all build receipts and the 
   expect(verifyPlanInputs(...planInputs())).toEqual({ hostReview: hash(compact(raw)), planSha256: hash(encode(raw)) });
 });
 
-it('requires a completed three-stack direct round trip with the two exact native receipts', () => {
+function directInputs() {
   const { raw } = directPairFixture();
   const { proof, operatorInputs, planInputs, verified } = fixture();
   const { mixed: _mixed, retained: _retained, ...common } = proof;
@@ -55,6 +55,11 @@ it('requires a completed three-stack direct round trip with the two exact native
       revisions: [3, 4, 5], phase: 'rolled-back', unhealthyMs: 30_000, observations: 3, failedGenerationSha256: hash('failed') };
   const rehearsal = { ...common, schema: 3, builds: [raw.baseline, raw.candidate], automaticReturn, direct, finalRevision: 7 };
   const check = (drift = {}) => verifyOperatorInputs(...operatorInputs(undefined, encode({ ...rehearsal, ...drift })));
+  return { check, rehearsal, raw, proof, direct, automaticReturn, planInputs, verified, operatorInputs };
+}
+
+it('requires a completed three-stack direct round trip with the two exact native receipts', () => {
+  const { check, rehearsal, raw, proof, direct, automaticReturn, planInputs, verified } = directInputs();
   const op = check();
   const plan = (value = raw, operator = op) => {
     const [descriptor, digest, bytes] = planInputs(value);
@@ -156,25 +161,29 @@ it('rejects a staged, misbound or internally inconsistent host plan even with fr
 const host = vi.hoisted(() => ({
   identity: vi.fn(() => ({ uid: 930, gid: 940, group: 'workers', machine: '1'.repeat(32) })),
   anchor: vi.fn(() => '7:100'), unit: vi.fn(), read: vi.fn(), verify: vi.fn(), unlock: vi.fn(),
+  archive: vi.fn(),
 }));
 vi.mock('../../src/commands/systemd-pair.js', async original => ({
   ...await original<typeof import('../../src/commands/systemd-pair.js')>(),
   systemPairHost: host, systemInstanceAnchor: host.anchor, lockSystemPair: () => host.unlock,
 }));
-vi.mock('../../src/commands/service-record.js', () => ({ readOwnedServiceBytes: host.read }));
-vi.mock('../../src/commands/system-delivery-runtime.js', () => ({ verifyOperatorRuntime: host.verify }));
+vi.mock('../../src/commands/service-record.js', () => ({ serviceReadFlags: 0, readOwnedServiceBytes: host.read }));
+vi.mock('../../src/commands/system-delivery-runtime.js', () => ({ verifyOperatorRuntime: host.verify, verifyOperatorArchive: host.archive }));
 afterEach(() => { vi.restoreAllMocks(); vi.clearAllMocks(); });
 
-function installed() {
+function installed(direct = false) {
+  const inputs = directInputs();
   const { raw, verified, operatorInputs, planInputs } = fixture();
-  const [operator, operatorReview, native, proof] = operatorInputs();
-  const [plan, planReview, bytes, nodeId] = planInputs();
+  const [operator, operatorReview, native, proof] = direct
+    ? inputs.operatorInputs(undefined, encode(inputs.rehearsal)) : operatorInputs();
+  const [plan, planReview, bytes] = planInputs(direct ? inputs.raw : raw);
+  const nodeId = (direct ? inputs.raw : raw).host.nodeId;
   const key = 'ssh-ed25519 ' + Buffer.concat([Buffer.from([0, 0, 0, 11]), Buffer.from('ssh-ed25519'),
     Buffer.from([0, 0, 0, 32]), Buffer.alloc(32, 1)]).toString('base64');
   const instance = '/srv/service/instance';
   const args = { operatorReview, nodeId, fingerprint: sshPublicPin(key), endpoint: hash('endpoint'),
     instance, state: instance, account: 'resident' };
-  const a = raw.ownerBaseline.runtime, b = raw.baseline.runtime, c = raw.candidate.runtime;
+  const a = direct ? inputs.raw.baseline.runtime : raw.ownerBaseline.runtime, b = raw.baseline.runtime, c = raw.candidate.runtime;
   const render = (role: 'owner' | 'backend', id: string) => {
     const root = instance + '/runtime/releases/' + id;
     return renderSystemdUnit({ scope: 'system', execPath: root + '/node', workdir: root + '/packages/0',
@@ -192,19 +201,20 @@ function installed() {
   const privateDirs = new Set<string>();
   vi.spyOn(fs, 'lstatSync').mockImplementation(((file: string, options?: { throwIfNoEntry?: boolean }) =>
     options?.throwIfNoEntry === false && !files.has(file) ? undefined : ({
-    mode: files.has(file) ? 0o600 : privateDirs.has(file) ? 0o700 : 0o755, uid: 0, nlink: 1,
+    ino: 101n, dev: 7n, mode: files.has(file) ? 0o600 : privateDirs.has(file) ? 0o700 : 0o755, uid: 0, nlink: 1,
     isFile: () => files.has(file), isDirectory: () => !files.has(file),
   })) as unknown as typeof fs.lstatSync);
   const { review, binding: recipient } = deliverySite(args);
   const directory = path.join(deliveryRoot, 'operator-' + review);
   const metadata = path.join(directory, 'receipts'), delivery = path.join(deliveryRoot, 'plan-' + review + '-' + planReview);
   const inboxId = randomUUID();
+  const operatorInbox = randomUUID();
   privateDirs.add(metadata);
   privateDirs.add(delivery);
   files.set(metadata + '/operator.json', operator);
   files.set(metadata + '/NATIVE.json', native);
   files.set(metadata + '/system-transition-proof.json', proof);
-  files.set(metadata + '/recipient.json', compact({ schema: 1, recipient, inboxId: randomUUID() }));
+  files.set(metadata + '/recipient.json', compact({ schema: 1, recipient, inboxId: operatorInbox }));
   files.set(delivery + '/plan.json', plan);
   files.set(delivery + '/host.json', bytes);
   files.set(delivery + '/recipient.json', compact({ schema: 1, recipient, inboxId, planReview }));
@@ -212,8 +222,60 @@ function installed() {
     : [...files.keys()].filter(file => path.dirname(file) === dir).map(file => path.basename(file))) as typeof fs.readdirSync);
   const options = { ...args, review, planReview };
   const inspect = (operation = 'inspect-return') => systemDeliveryCommand(operation, options);
-  return { inspect, options, directory, metadata, delivery, files, verified, units, render, a, b, c, recipient, inboxId };
+  return { inspect, options, directory, metadata, delivery, files, verified, units, render, a, b, c, recipient, inboxId,
+    privateDirs, operatorInbox, hostReview: hash(compact(inputs.raw)) };
 }
+
+function acceptedDelivery() {
+  const { directory, metadata, delivery, files, units, render, a, c, recipient, privateDirs,
+    operatorInbox, hostReview, options, inspect } = installed(true);
+  const input = path.join(inboxRoot, operatorInbox);
+  const invocation = [directory + '/node', directory + '/runtime/packages/0/dist/commands/systemd-pair-transition.js',
+    delivery + '/host.json'];
+  const site = { home: recipient.instance, state: recipient.state, account: recipient.account };
+  units.owner = render('owner', c);
+  units.backend = render('backend', c);
+  privateDirs.add(inboxRoot);
+  privateDirs.add(input);
+  files.set(input + '.json', compact({ schema: 1, inboxId: operatorInbox, review: options.review, directory: '7:101' }));
+  const archive = input + '/runtime.tgz';
+  files.set(archive, Buffer.from('archive'));
+  for (const name of ['NATIVE.json', 'operator.json', 'system-transition-proof.json'])
+    files.set(input + '/' + name, files.get(metadata + '/' + name)!);
+  const unlink = vi.spyOn(fs, 'unlinkSync').mockImplementation(file => { files.delete(String(file)); });
+  vi.spyOn(fs, 'openSync').mockImplementation(file => { expect(file).toBe(input); return 42; });
+  vi.spyOn(fs, 'fsyncSync').mockImplementation(() => {});
+  vi.spyOn(fs, 'closeSync').mockImplementation(() => {});
+  const confirm = vi.fn(), unchanged = vi.fn();
+  host.archive.mockResolvedValue(unchanged);
+  const prune = () => retireAcceptedUpload(invocation, site, hostReview, confirm);
+  return { prune, archive, input, files, unlink, confirm, unchanged, inspect, units, render, a };
+}
+
+it('retires only the duplicate upload from a confirmed direct system pair and preserves inspect-return', async () => {
+  const { prune, archive, files, unlink, inspect, confirm, unchanged } = acceptedDelivery();
+  const before = await inspect();
+  const original = [...files.keys()];
+  expect(unlink).not.toHaveBeenCalled();
+  await prune();
+  expect(unlink.mock.calls).toEqual([[archive]]);
+  expect(confirm).toHaveBeenCalledTimes(2);
+  expect(unchanged).toHaveBeenCalledTimes(1);
+  expect([...files.keys()]).toEqual(original.filter(name => name !== archive));
+  expect(await inspect()).toEqual(before);
+});
+
+it.each(['mixed', 'archive', 'publication', 'terminal', 'inbox', 'units'])('preserves the upload on %s drift', async kind => {
+  const { prune, input, files, unlink, units, render, a, confirm, unchanged } = acceptedDelivery();
+  if (kind === 'mixed') units.owner = render('owner', a);
+  if (kind === 'archive') unchanged.mockImplementation(() => { throw Error('archive'); });
+  if (kind === 'publication') host.verify.mockRejectedValueOnce(Error('unconfirmed publication'));
+  if (kind === 'terminal') confirm.mockImplementationOnce(() => {}).mockImplementationOnce(() => { throw Error('changed'); });
+  if (kind === 'inbox') files.set(input + '/operator.json', compact({ unrelated: true }));
+  if (kind === 'units') confirm.mockImplementationOnce(() => { units.backend = render('backend', a); });
+  await expect(prune()).rejects.toThrow();
+  expect(unlink).not.toHaveBeenCalled();
+});
 
 it('recovers only the original passive receipt at every intermediate A/C unit combination', async () => {
   const { inspect, directory, verified, units, render, a, c, recipient, inboxId } = installed();

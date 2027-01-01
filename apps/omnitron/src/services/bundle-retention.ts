@@ -57,6 +57,7 @@ function matchingInstallation(root: string, version: string): boolean {
     || entries?.['BUNDLE.json']?.kind !== 'file' || entries?.[cli]?.kind !== 'file'
     || entries?.['package.json']?.kind !== 'file') return false;
   const pending = new Set(Object.keys(entries));
+  const device = fs.lstatSync(root).dev;
   const buffer = Buffer.allocUnsafe(128 * 1024);
   function matches(relative: string): boolean {
     for (const name of fs.readdirSync(path.join(root, relative))) {
@@ -66,6 +67,7 @@ function matchingInstallation(root: string, version: string): boolean {
       const file = path.join(root, key);
       const entry = entries[key];
       const stat = fs.lstatSync(file);
+      if (stat.dev !== device || (!stat.isDirectory() && stat.nlink !== 1)) return false;
       if (stat.isSymbolicLink()) {
         if (entry?.kind !== 'link' || entry.link !== fs.readlinkSync(file)) return false;
       } else if (stat.isDirectory()) {
@@ -102,7 +104,26 @@ export function retainInstalledBundles(executable: string, id: string, keep: num
       return bundle.root;
     });
     if (protectedRoots[0] === protectedRoots[1]) throw Error('Host upgrade requires distinct installations');
-    return protectedRoots;
+    // Recheck the journal under the upgrade lease, including a lost terminal
+    // write. Recovery can still need either side of another unfinished plan.
+    for (const name of fs.readdirSync(path.dirname(file))) {
+      if (name === path.basename(file)) continue;
+      if (!/^[a-zA-Z0-9_-]{1,128}\.json$/.test(name)) throw Error('Unconfirmed host upgrade journal');
+      const other: HostUpgradeReceipt = readPhysical(path.join(path.dirname(file), name));
+      if (other?.schema !== 1 || name !== other.id + '.json' || !other.plan ||
+          !(other.outcome === 'rolled-back' && other.phase === 'rolled-back' ||
+          other.outcome === 'upgraded' && ['verified', 'retained', 'retention-failed'].includes(other.phase)))
+        throw Error('Unsettled host upgrade before retention');
+    }
+    // A separate boot selector or an application executable/working directory
+    // in the reviewed plan can still bind an older version.
+    for (const name of fs.readdirSync(prefix)) {
+      const link = path.join(prefix, name);
+      if (fs.lstatSync(link).isSymbolicLink()) protectedRoots.push(fs.realpathSync(link));
+    }
+    const bindings = JSON.stringify(receipt.plan);
+    return (root: string) => protectedRoots.some(file => file === root || file.startsWith(root + path.sep)) ||
+      bindings.includes(JSON.stringify(root).slice(1, -1));
   }
   const retained = confirmed();
   const installed = [];
@@ -110,7 +131,8 @@ export function retainInstalledBundles(executable: string, id: string, keep: num
     let root: string;
     try { root = versionDir({ prefix, version }); } catch { continue; }
     const stat = fs.lstatSync(root, { bigint: true });
-    if (!stat.isDirectory() || !regular(path.join(root, marker))) continue;
+    if (!stat.isDirectory() || stat.dev !== fs.lstatSync(versions, { bigint: true }).dev ||
+        !regular(path.join(root, marker))) continue;
     const suffix = version.split('.').at(-1)!;
     installed.push({ version, root, stat, stamp: /^\d+$/.test(suffix) ? BigInt(suffix) : 0n });
   }
@@ -118,9 +140,9 @@ export function retainInstalledBundles(executable: string, id: string, keep: num
   const removed: string[] = [];
   const changed: string[] = [];
   for (const { version, root, stat } of installed.slice(keep)) {
-    if (retained.includes(root)) continue;
+    if (retained(root)) continue;
     if (!matchingInstallation(root, version)) { changed.push(version); continue; }
-    confirmed();
+    if (confirmed()(root)) continue;
     const actual = fs.lstatSync(root, { bigint: true });
     if (!actual.isDirectory() || actual.dev !== stat.dev || actual.ino !== stat.ino || actual.ctimeNs !== stat.ctimeNs) {
       throw Error('Installation changed during retention');

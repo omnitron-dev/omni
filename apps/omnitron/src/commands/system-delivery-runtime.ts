@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { constants, type BigIntStats } from 'node:fs';
+import { constants, lstatSync, type BigIntStats } from 'node:fs';
 import fs from 'node:fs/promises';
 import { arch, platform, userInfo } from 'node:os';
 import path from 'node:path';
@@ -114,21 +114,29 @@ async function checkRuntime(root: string, operator: Operator, uid: number, insta
   return hashFile(path.join(root, 'node'), uid, 0o744, 268_435_456);
 }
 
+/** The final identity check must run in the same turn as the caller's effect. */
+export async function verifyOperatorArchive(archive: string, operator: Operator, uid: number) {
+  const input = await hashFile(archive, uid, 0o600, operator.bytes);
+  if (input.bytes !== operator.bytes || input.sha256 !== operator.archiveSha256)
+    throw Error('Operator archive differs from the reviewed delivery');
+  return () => {
+    if (!same(input.stat, lstatSync(archive, { bigint: true }))) throw Error('Operator archive changed during extraction or retention');
+  };
+}
+
 /** The caller owns the private stage and any cleanup of an incomplete delivery. */
 export async function installOperatorRuntime(stage: string, archive: string, operator: Operator): Promise<void> {
   const uid = await checkStage(stage, operator, true);
   const root = path.join(stage, 'runtime'), node = path.join(stage, 'node');
   await assertFrozenDirectory(path.dirname(archive));
-  const input = await hashFile(archive, uid, 0o600, operator.bytes);
-  if (input.bytes !== operator.bytes || input.sha256 !== operator.archiveSha256)
-    throw Error('Operator archive differs from the reviewed delivery');
+  const unchanged = await verifyOperatorArchive(archive, operator, uid);
   if (await fs.lstat(node).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== 'ENOENT') throw error;
     return null;
   })) throw Error('Operator Node destination already exists');
   await fs.mkdir(root, { mode: 0o700 });
   await extractFrozenArchive(archive, root);
-  if (!same(input.stat, await fs.lstat(archive, { bigint: true }))) throw Error('Operator archive changed during extraction');
+  unchanged();
   const sealed = await checkRuntime(root, operator, uid, true);
   await fs.copyFile(path.join(root, 'node'), node, constants.COPYFILE_EXCL);
   const copy = await fs.open(node, serviceReadFlags);

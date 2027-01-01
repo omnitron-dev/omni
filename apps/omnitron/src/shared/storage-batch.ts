@@ -1,6 +1,12 @@
 import { isDeepStrictEqual as same } from 'node:util';
+import { checkPolicy, identifier, positive, roleOf } from './storage-job-policy.js';
 import type { IOmnitronInfraService } from './dto/services.js';
 import type { StorageBatch, StoragePressure, StorageReservation, StorageScope, StorageStatus, VolumeUse } from './dto/storage.js';
+
+export {
+  openStorageJournal, StorageJournalFullError, type StorageApproval, type StorageJournalOptions,
+  type StorageJournalCapacity, type TrustedJournal,
+} from './storage-journal.js';
 
 type Owner = Pick<IOmnitronInfraService, 'storageStatus' | 'observeStorage' | 'reserveStorage' | 'submitStorage' | 'settleStorage'>;
 type Outcome = 'committed' | 'rolled-back';
@@ -112,25 +118,8 @@ export interface StorageJobJournal {
   rollbackConfirmation(id: string): Promise<StorageJobKey | undefined>;
 }
 
-const identifier = (value: string) => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(value);
-const positive = (value: number) => Number.isSafeInteger(value) && value > 0;
-const roleOf = (a: Destination, b: Pick<VolumeUse, 'service' | 'role'>) => a.service === b.service && a.role === b.role;
 const matches = (a: Destination, b: Pick<VolumeUse, 'containerId' | 'startedAt' | 'mount'>) =>
   a.containerId === b.containerId && a.startedAt === b.startedAt && a.mount === b.mount;
-
-function checkPolicy(policy: StorageJobPolicy) {
-  const { project, stack, job, expectedOwner, destinations, maxScratchBytes } = policy;
-  if (![project, stack, job].every(identifier) || typeof expectedOwner !== 'string' || !expectedOwner ||
-      (maxScratchBytes !== undefined && !positive(maxScratchBytes)) || (!destinations.length && !maxScratchBytes) ||
-      destinations.length > 32 || destinations.some(pin =>
-        !identifier(pin.service) || !['postgres-data', 'postgres-wal', 'minio-data'].includes(pin.role) ||
-        !/^[a-f0-9]{64}$/.test(pin.containerId) || !Number.isFinite(Date.parse(pin.startedAt)) ||
-        !pin.mount.startsWith('/') || !positive(pin.maxBytes) || destinations.filter(d => roleOf(pin, d)).length !== 1 ||
-        (pin.role !== 'minio-data' && !destinations.some(d => d.service === pin.service &&
-          d.role === (pin.role === 'postgres-data' ? 'postgres-wal' : 'postgres-data'))))) {
-    throw Error('Unverified storage job policy');
-  }
-}
 
 function submitted(status: StorageStatus, key: StorageJobKey): status is StorageStatus & { outstanding: StorageReservation } {
   const ticket = status.outstanding;

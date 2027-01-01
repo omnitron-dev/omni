@@ -44,6 +44,83 @@ cursor, destination and estimates. Keep this immutable for the lifetime of
 redelivery. Never approve a different operation under an old ID or replace
 its revision with the current revision to force a retry.
 
+## Local scheduler on one host
+
+For workers sharing a private directory on one POSIX host, the same Node
+entry point supplies `openStorageJournal`. It loads `node:sqlite` only on open.
+Use Node.js 24.13.0 as the tested baseline. The journal requires SQLite
+defensive mode and statement iteration. A runtime without those features
+rejects the call before creating or opening the journal. Other schedulers
+can implement the [journal contract](#journal-contract) on their own database.
+
+Provision a physical directory owned by the scheduler with mode 0700 and
+use umask 077. Supply a stable, independently stored random 32-byte
+`integrityKey`. Create the file once with `create: true` during provisioning.
+On every ordinary start omit `create`. Never replace a missing journal with an
+empty one. The file must be private (0600), with one link and no path aliases.
+
+```ts
+import { bindStorageJob, openStorageJournal } from '@omnitron-dev/omnitron/storage-batch'
+
+const store = openStorageJournal({
+  file, integrityKey, policy, maxEntries: 1024,
+  execute: deliverOnce, readReceipt: readApplicationReceipt,
+})
+const jobs = bindStorageJob(infra, policy, store.journal)
+
+// Only when accepting a previously unseen, authorized job.
+const key = store.approve(approval)
+await saveApprovedKey(key)
+const result = await jobs.run(key.id)
+```
+
+Generate `approval` in the scheduler from the authorized record. Persist that
+record independently before calling `approve`. Supply its immutable `id`,
+owner `revision`, and lowercase SHA-256 digests in `subjectHash`, `sourceHash`,
+`cursorHash` and `intentHash`. Cover the principal, normalized input bytes,
+starting cursor and complete operation, including the destination, expected
+application version and estimates. Use an unambiguous encoding. Build
+`volumes` in policy order, replacing each `maxBytes` with the actual peak
+`bytes` from this same record. Supply `scratchBytes` exactly when the policy
+includes `maxScratchBytes`. The journal stores digests and estimates. The
+application retains the input and the evidence of its effect.
+
+### Recovery after a worker restart
+
+Reopen the same file with the same configuration. Reconstruct the approval
+from the trusted record and verify the original key before reconciliation.
+The worker can use a rejecting `execute` callback in recovery-only mode.
+
+```ts
+if (!store.matchesApproval(reconstructedApproval, savedKey)) {
+  throw Error('Review the original approval')
+}
+const outcome = await jobs.reconcile(savedKey.id)
+```
+
+If saving the key lost its reply, use `store.journal.resolve(id)` to read
+the original key and perform that same check. Missing or inconsistent data
+requires review. Never call `approve` during recovery. After draining workers,
+call `store.close()`. A change of file or directory identity, owner, policy
+or key requires an independent review. A valid older copy cannot prove the
+latest state without the owner's revision and the application's evidence.
+
+### Capacity
+
+`store.capacity()` reports `limit`, `used`, `remaining`, `maxDatabaseBytes`,
+`settlementReserveBytes` and `quotaBytes`. Every ID consumes a slot for the
+lifetime of the file, including after rollback. The default 1024 slots allow
+8.25 MiB for the database and 17.5 MiB for rollback and filesystem overhead.
+Protect the combined 25.75 MiB per journal on the underlying physical disk.
+The local free-space check cannot exclude competing writers or reserve
+capacity on a backing volume.
+
+Only `approve` atomically claims a slot. Stop intake on
+`StorageJournalFullError` (`code: 'STORAGE_JOURNAL_FULL'`, `reason` equal to
+`limit` or `storage`). Ready jobs recheck free space before admission and
+handoff. A failed handoff after submission leaves the original reservation
+pending. Keep the journal available for reconciliation at capacity.
+
 ## Journal contract
 
 Use the application's durable transaction mechanism. Every receipt and claim

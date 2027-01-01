@@ -1,0 +1,638 @@
+import assert from 'node:assert/strict';
+import { createHash, randomBytes } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
+import fs, {
+  statSync,
+  chmodSync,
+  linkSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { createInterface } from 'node:readline';
+import { afterEach, it, vi, type TestContext } from 'vitest';
+import {
+  openStorageJournal,
+  StorageJournalFullError,
+  type StorageApproval,
+  type StorageJournalOptions,
+  type TrustedJournal,
+  type StorageJobPolicy,
+  type StorageJobReceipt,
+} from '../../src/shared/storage-batch.js';
+
+const hash = (s: string) => createHash('sha256').update(s).digest('hex');
+const business = 'batch-057-private';
+const scope = { project: 'test', stack: 'local', job: 'object-cache' };
+const owner = 'fixed-authority-generation-8';
+const payload = 'synthetic-and-sensitive-binary-object';
+const policy: StorageJobPolicy = {
+  ...scope,
+  expectedOwner: owner,
+  maxScratchBytes: 5000,
+  destinations: (['postgres-data', 'postgres-wal', 'minio-data'] as const).map((role, i) => ({
+    role,
+    service: i === 2 ? 'media' : 'db',
+    containerId: hash(i === 2 ? 'media' : 'db'),
+    mount: '/private/mount-' + i,
+    startedAt: '2026-12-22T18:03:57.333Z',
+    maxBytes: 1024,
+  })),
+};
+const work: StorageApproval = {
+  id: business,
+  revision: 0,
+  subjectHash: hash('authorized-subject'),
+  cursorHash: hash('pre-write-cursor'),
+  intentHash: hash('PUT expected version 10, request 91'),
+  sourceHash: hash(payload),
+  scratchBytes: 100,
+  volumes: policy.destinations.map(({ maxBytes, ...d }, i) => ({
+    ...d,
+    bytes: i === 2 ? Buffer.byteLength(payload) : 512,
+  })),
+};
+const expires = (offset = 60000) => new Date(Date.now() + offset).toISOString();
+
+function fixture(t: TestContext) {
+  const folder = mkdtempSync(join(tmpdir(), 'omnitron-job-'));
+  chmodSync(folder, 0o700);
+  const state: { proof?: StorageJobReceipt; executes: number; reads: number } = { executes: 0, reads: 0 };
+  const opts: StorageJournalOptions = {
+    file: join(folder, 'job.sqlite'),
+    integrityKey: randomBytes(32),
+    policy: structuredClone(policy),
+    async execute(key, due) {
+      assert(Object.isFrozen(key));
+      assert(Date.now() < Date.parse(due));
+      state.executes++;
+    },
+    async readReceipt(key) {
+      assert(Object.isFrozen(key));
+      state.reads++;
+      return state.proof;
+    },
+  };
+  const stores: TrustedJournal[] = [];
+  function open(create = false, extra: Partial<StorageJournalOptions> = {}) {
+    const store = openStorageJournal({ ...opts, create, ...extra });
+    stores.push(store);
+    return store;
+  }
+  t.onTestFinished(() => {
+    for (const s of stores) s.close();
+    rmSync(folder, { recursive: true, force: true });
+  });
+  return { opts, state, open, folder };
+}
+
+async function actor(t: TestContext, opts: StorageJournalOptions, action: Record<string, unknown>) {
+  const worker = fileURLToPath(new URL('../fixtures/storage-journal-claimant.ts', import.meta.url));
+  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '--import', 'tsx', worker], {
+    stdio: ['pipe', 'pipe', 'inherit'],
+    env: { ...process.env, TSX_DISABLE_CACHE: '1' },
+  });
+  t.onTestFinished(() => {
+    if (child.exitCode === null) child.kill();
+  });
+  const done = once(child, 'exit');
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  child.stdin.write(
+    JSON.stringify({
+      file: opts.file,
+      policy: opts.policy,
+      secret: Buffer.from(opts.integrityKey).toString('hex'),
+      ...action,
+    }) + '\n'
+  );
+  assert.equal((await lines.next()).value, 'ready');
+  return async () => {
+    child.stdin.end('go\n');
+    return [(await lines.next()).value, (await done)[0]];
+  };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+const sqlite = process.getBuiltinModule('node:sqlite');
+const supported =
+  typeof process.getuid === 'function' && typeof sqlite?.DatabaseSync.prototype.enableDefensive === 'function';
+const test = it.runIf(supported);
+
+it('rejects unsupported runtimes before file creation or opening an existing journal', (t) => {
+  const x = fixture(t);
+  if (supported) vi.spyOn(process, 'getBuiltinModule').mockReturnValue(undefined);
+  assert.throws(() => x.open(true), /node:sqlite with defensive mode/);
+  assert.deepEqual(readdirSync(x.folder), []);
+  fs.writeFileSync(x.opts.file, 'untouched', { mode: 0o600 });
+  assert.throws(() => x.open(), /node:sqlite with defensive mode/);
+  assert.equal(readFileSync(x.opts.file, 'utf8'), 'untouched');
+});
+
+test('fixed producer: complete binding, no mutable routes, no credentials or id on disk', async (t) => {
+  const x = fixture(t),
+    s = x.open(true);
+  const input = structuredClone(work);
+  const key = s.approve(input);
+  assert(Object.isFrozen(key));
+  input.volumes[0]!.bytes = 1;
+  input.intentHash = hash('different');
+  x.opts.policy.expectedOwner = 'override';
+  x.opts.policy.destinations[0]!.mount = '/';
+  const got = await s.journal.resolve(business);
+  assert.deepEqual(got, { key, state: 'ready', volumes: work.volumes, scratchBytes: work.scratchBytes });
+  got!.volumes[0]!.bytes = 2;
+  assert.deepEqual((await s.journal.resolve(business))?.volumes, work.volumes);
+  assert.throws(() => s.approve(input));
+  assert.throws(() => x.open());
+  s.close();
+  for (const name of readdirSync(x.folder)) {
+    const bytes = readFileSync(join(x.folder, name));
+    for (const needle of [
+      payload,
+      business,
+      owner,
+      work.subjectHash,
+      work.sourceHash,
+      work.intentHash,
+      work.cursorHash,
+      policy.destinations[0]!.mount,
+      Buffer.from(x.opts.integrityKey),
+      Buffer.from(x.opts.integrityKey).toString('hex'),
+    ])
+      assert.equal(bytes.includes(needle), false);
+  }
+});
+
+test('version changes with identity, authorization, input, cursor, policy, destination and peak', (t) => {
+  let serial = 0;
+  function version(change: Partial<StorageApproval>, p = policy) {
+    const x = fixture(t),
+      s = x.open(true, { policy: p });
+    serial++;
+    return s.approve({ ...work, ...change }).version;
+  }
+  const base = version({});
+  assert.equal(version({}), base);
+  const alternatives = [
+    version({ revision: 1 }),
+    version({ id: business + 'x' }),
+    version({ subjectHash: hash('a') }),
+    version({ sourceHash: hash('b') }),
+    version({ cursorHash: hash('c') }),
+    version({ intentHash: hash('d') }),
+    version({ scratchBytes: 99 }),
+    version({ volumes: work.volumes.map((v) => ({ ...v, bytes: v.bytes + 1 })) }),
+    version({}, { ...policy, expectedOwner: 'other' }),
+    version({}, { ...policy, job: 'other' }),
+    version({}, { ...policy, maxScratchBytes: 9999 }),
+    version({}, { ...policy, destinations: policy.destinations.map((d) => ({ ...d, maxBytes: d.maxBytes + 1 })) }),
+    version(
+      { volumes: work.volumes.map((v) => ({ ...v, mount: '/new' + v.mount })) },
+      { ...policy, destinations: policy.destinations.map((d) => ({ ...d, mount: '/new' + d.mount })) }
+    ),
+  ];
+  assert.equal(new Set([base, ...alternatives]).size, serial - 1);
+});
+
+test('strict input, exact pins, no untrusted extras or zero/oversized estimates', (t) => {
+  const x = fixture(t),
+    s = x.open(true);
+  for (const invalid of [
+    { id: 'foo/bar' },
+    { revision: -1 },
+    { revision: Number.MAX_SAFE_INTEGER },
+    { sourceHash: 'payload' },
+    { subjectHash: 'tim' },
+    { intentHash: '' },
+    { cursorHash: null },
+    { scratchBytes: 0 },
+    { scratchBytes: 5001 },
+    { payload },
+    { volumes: work.volumes.slice(0, 2) },
+    ...[
+      { bytes: 0 },
+      { bytes: 1025 },
+      { bytes: 0.5 },
+      { service: 'another' },
+      { role: 'minio-data' },
+      { mount: '/' },
+      { containerId: hash('z') },
+      { startedAt: expires() },
+      { url: 'https://example.invalid' },
+    ].map((bad) => ({ volumes: [{ ...work.volumes[0], ...bad }, ...work.volumes.slice(1)] })),
+  ])
+    assert.throws(() => s.approve({ ...work, ...invalid } as StorageApproval));
+  s.approve(work);
+  assert.throws(() => x.open(false, { integrityKey: randomBytes(32) }));
+  assert.throws(() => x.open(false, { policy: { ...policy, expectedOwner: 'alternate' } }));
+  assert.throws(() => x.open(false, { policy: { ...policy, destinations: policy.destinations.slice(0, 1) } }));
+});
+
+test('forged keys, mismatched deadlines, closed execution and expired claims are refused', async (t) => {
+  const x = fixture(t),
+    s = x.open(true),
+    k = s.approve(work),
+    j = s.journal,
+    due = expires();
+  const changed = [
+    { id: 'other' },
+    { revision: 1 },
+    { version: hash('x') },
+    { job: 'irrelevant' },
+    { owner: 'wrong' },
+    { stack: 'other' },
+    { project: 'stray' },
+    { metadata: true },
+  ].map((v) => ({ ...k, ...v }));
+  for (const key of changed) assert.equal(await j.claim(key, due), false);
+  for (const when of [expires(-100), 'later', '2029']) assert.equal(await j.claim(k, when), false);
+  assert.equal(await j.claim(k, due), true);
+  assert.equal(await j.claim(k, due), false);
+  for (const key of changed) {
+    await assert.rejects(j.execute(key, due));
+    assert.equal(await j.receipt(key), undefined);
+    assert.equal(await j.confirmRollback(key), false);
+  }
+  await assert.rejects(j.execute(k, expires(120000)));
+  await assert.rejects(x.open().journal.execute(k, due));
+  await j.execute(k, due);
+  await assert.rejects(j.execute(k, due));
+  assert.equal(x.state.executes, 1);
+  assert.equal(await j.receipt(k), undefined);
+  assert.equal(await j.claimSettlement({ ...k, outcome: 'committed' }), false);
+  assert.equal(await j.confirmRollback(k), false);
+  const k2 = s.approve({ ...work, id: 'expiring' });
+  assert(await j.claim(k2, due));
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.parse(due) });
+  await assert.rejects(j.execute(k2, due));
+  assert.equal(x.state.executes, 1);
+});
+
+test('crash between claim and dispatch blocks writes, a terminal application rollback fences it', async (t) => {
+  const x = fixture(t),
+    first = x.open(true),
+    k = first.approve(work),
+    due = expires();
+  assert(await first.journal.claim(k, due));
+  first.close();
+  const second = x.open(),
+    j = second.journal;
+  await assert.rejects(j.execute(k, due));
+  assert.equal(await j.claim(k, due), false);
+  x.state.proof = { ...k, outcome: 'committed' };
+  assert.equal(await j.receipt(k), undefined);
+  x.state.proof = { ...k, outcome: 'rolled-back' };
+  assert.deepEqual(await j.receipt(k), x.state.proof);
+  assert.equal(await j.confirmRollback(k), false);
+  assert(await j.claimSettlement(x.state.proof));
+  assert.equal(await j.rollbackConfirmation(business), undefined);
+  assert(await j.confirmRollback(k));
+  second.close();
+  const third = x.open().journal;
+  assert.deepEqual(await third.rollbackConfirmation(business), k);
+  assert.equal(await third.confirmRollback(k), false);
+  assert.equal(await third.claimSettlement(x.state.proof), false);
+  assert.equal(x.state.executes, 0);
+});
+
+test('authenticated application evidence only, no forged or contradictory settlement', async (t) => {
+  const x = fixture(t),
+    s = x.open(true),
+    k = s.approve(work),
+    j = s.journal,
+    deadline = expires();
+  assert(await j.claim(k, deadline));
+  await j.execute(k, deadline);
+  const valid = { ...k, outcome: 'committed' } as const;
+  for (const bad of [
+    { revision: 1 },
+    { version: hash('another') },
+    { job: 'otro' },
+    { id: 'other' },
+    { owner: 'other' },
+    { outcome: 'failed' },
+    { url: 'untrusted' },
+  ]) {
+    x.state.proof = { ...valid, ...bad } as StorageJobReceipt;
+    assert.equal(await j.receipt(k), undefined);
+    assert.equal(await j.claimSettlement(valid), false);
+  }
+  x.state.proof = valid;
+  assert.deepEqual(await j.receipt(k), valid);
+  x.state.proof = { ...k, outcome: 'rolled-back' };
+  assert.equal(await j.claimSettlement(x.state.proof), false);
+  assert.equal(await j.receipt(k), undefined);
+  delete x.state.proof;
+  assert.equal(await j.receipt(k), undefined);
+  x.state.proof = valid;
+  const won = await Promise.all([j.claimSettlement(valid), x.open().journal.claimSettlement(valid)]);
+  assert.deepEqual(won.sort(), [false, true]);
+  assert.equal(await j.confirmRollback(k), false);
+  assert.equal(await j.rollbackConfirmation(k.id), undefined);
+});
+
+test('two live Node processes race for each CAS, winners die before replies', { timeout: 15000 }, async (t) => {
+  const x = fixture(t),
+    s = x.open(true),
+    key = s.approve(work);
+  const deadline = expires();
+  const player = (phase: string) => actor(t, x.opts, { phase, deadline, id: key.id });
+  async function race(phase: string) {
+    const players = await Promise.all([player(phase), player(phase)]);
+    return (await Promise.all(players.map((go) => go()))).sort();
+  }
+  assert.deepEqual(await race('dispatch'), [
+    ['issued', 81],
+    ['lost', 0],
+  ]);
+  assert.equal((await s.journal.resolve(key.id))?.state, 'started');
+  assert.equal(await s.journal.claim(key, deadline), false);
+  await assert.rejects(s.journal.execute(key, deadline));
+  assert.equal(await s.journal.receipt(key), undefined);
+  assert.deepEqual(await race('settlement'), [
+    ['lost', 0],
+    ['settled', 82],
+  ]);
+  x.state.proof = { ...key, outcome: 'committed' };
+  assert.equal(await x.open().journal.claimSettlement(x.state.proof), false);
+});
+
+test('physical identity and private file access survive close, reuse and replacement attempts', async (t) => {
+  const x = fixture(t);
+  assert.throws(() => x.open());
+  const s = x.open(true);
+  const key = s.approve(work);
+  assert.throws(() => x.open(true));
+  const other = join(x.folder, 'alias');
+  linkSync(x.opts.file, other);
+  await assert.rejects(s.journal.resolve(key.id));
+  assert.throws(() => x.open());
+  unlinkSync(other);
+  symlinkSync(x.opts.file, other);
+  assert.throws(() => x.open(false, { file: other }));
+  unlinkSync(other);
+  chmodSync(x.opts.file, 0o644);
+  assert.throws(() => x.open());
+  chmodSync(x.opts.file, 0o600);
+  chmodSync(x.folder, 0o750);
+  assert.throws(() => x.open());
+  chmodSync(x.folder, 0o700);
+  s.close();
+  unlinkSync(x.opts.file);
+  assert.throws(() => x.open());
+});
+
+for (const attack of ['replace', 'delete', 'stale'])
+  test('refuses ' + attack + ' of a journal record', async (t) => {
+    const x = fixture(t),
+      s = x.open(true),
+      k = s.approve(work);
+    const db = new sqlite.DatabaseSync(x.opts.file);
+    const prior = db.prepare('SELECT record,tag FROM jobs').get()!;
+    assert(await s.journal.claim(k, expires()));
+    if (attack === 'replace') db.prepare("UPDATE jobs SET record='{}'").run();
+    if (attack === 'delete') db.prepare('DELETE FROM jobs').run();
+    if (attack === 'stale')
+      db.prepare('UPDATE jobs SET record=?,tag=?').run(String(prior['record']), String(prior['tag']));
+    db.close();
+    await assert.rejects(s.journal.resolve(k.id));
+    assert.throws(() => x.open().approve(work));
+  });
+
+const full = (reason: 'limit' | 'storage') => (err: unknown) =>
+  err instanceof StorageJournalFullError && err.code === 'STORAGE_JOURNAL_FULL' && err.reason === reason;
+
+test('restore validates every field against the stored key and never re-enrolls', async (t) => {
+  const x = fixture(t);
+  const p = x.open(true),
+    k = p.approve(work);
+  assert.equal(p.matchesApproval(work, k), true);
+  const deadline = expires();
+  assert(await p.journal.claim(k, deadline));
+  await p.journal.execute(k, deadline);
+  p.close();
+  const second = x.open(),
+    before = readFileSync(x.opts.file);
+  assert(second.matchesApproval(structuredClone(work), structuredClone(k)));
+  for (const change of [
+    { sourceHash: hash('new') },
+    { subjectHash: hash('new') },
+    { intentHash: hash('new') },
+    { cursorHash: hash('new') },
+    { revision: 1 },
+    { scratchBytes: 87 },
+    { id: 'another' },
+    { user: true },
+    ...['bytes', 'containerId', 'role', 'mount', 'service', 'startedAt'].map((field) => ({
+      volumes: work.volumes.map((d, i) => (i !== 2 ? d : { ...d, [field]: field === 'bytes' ? 1 : 'different' })),
+    })),
+  ])
+    assert.equal(second.matchesApproval({ ...work, ...change } as StorageApproval, k), false);
+  for (const patch of [
+    { owner: 'different' },
+    { revision: 1 },
+    { id: 'other' },
+    { version: hash('x') },
+    { other: true },
+  ])
+    assert.equal(second.matchesApproval(work, { ...k, ...patch }), false);
+  const other = fixture(t).open(true);
+  assert.equal(other.matchesApproval(work, k), false);
+  assert.deepEqual(readFileSync(x.opts.file), before);
+  assert.equal(second.capacity().used, 1);
+  assert.equal((await second.journal.resolve(k.id))?.state, 'started');
+  assert.equal(await second.journal.claim(k, expires()), false);
+});
+
+test('signed lifetime limit survives reopening and still permits settlement', async (t) => {
+  const x = fixture(t),
+    opts = { maxEntries: 1 };
+  const a = x.open(true, opts),
+    b = x.open(false, opts);
+  const k = a.approve(work),
+    due = expires();
+  assert(await b.journal.claim(k, due));
+  await b.journal.execute(k, due);
+  const before = a.capacity();
+  assert.equal(before.used, before.limit);
+  assert.equal(before.remaining, 0);
+  assert.equal(before.maxDatabaseBytes + before.settlementReserveBytes, before.quotaBytes);
+  assert.throws(() => b.approve({ ...work, id: 'new' }), full('limit'));
+  a.close();
+  b.close();
+  const bytes = readFileSync(x.opts.file);
+  for (const change of [
+    { maxEntries: 2 },
+    { policy: { ...policy, expectedOwner: 'changed' } },
+    { integrityKey: randomBytes(32) },
+  ])
+    assert.throws(() => x.open(false, { ...opts, ...change }));
+  assert.deepEqual(readFileSync(x.opts.file), bytes);
+  const reopened = x.open(false, opts);
+  assert(reopened.matchesApproval(work, k));
+  assert.deepEqual(reopened.capacity(), before);
+  assert.throws(() => reopened.approve(work), /already approved/);
+  x.state.proof = { ...k, outcome: 'committed' };
+  assert(await reopened.journal.claimSettlement(x.state.proof));
+  assert.equal(await reopened.journal.claimSettlement(x.state.proof), false);
+  assert.equal(statSync(x.opts.file).size, bytes.length);
+});
+
+test('competing process approvals for the last slot make one admission in total', { timeout: 15000 }, async (t) => {
+  const x = fixture(t),
+    maxEntries = 1;
+  const store = x.open(true, { maxEntries });
+  const ids = ['alpha', 'omega'];
+  const race = await Promise.all(
+    ids.map((id) => actor(t, x.opts, { maxEntries, phase: 'quota', approval: { ...work, id } }))
+  );
+  const results = await Promise.all(race.map((go) => go()));
+  assert.deepEqual([...results].sort(), [
+    ['approved', 0],
+    ['full', 0],
+  ]);
+  const after = x.open(false, { maxEntries });
+  for (const [i, id] of ids.entries())
+    assert.equal(!!(await after.journal.resolve(id)), results[i]?.[0] === 'approved');
+  assert.equal(store.capacity().remaining, 0);
+  assert.deepEqual(store.capacity(), after.capacity());
+});
+
+for (const lowAt of [1, 2])
+  test('low free space at approval check ' + lowAt + ' refuses new ID and preserves rollback', async (t) => {
+    const x = fixture(t),
+      s = x.open(true),
+      k = s.approve(work);
+    const deadline = expires();
+    assert(await s.journal.claim(k, deadline));
+    await s.journal.execute(k, deadline);
+    const before = s.capacity();
+    let calls = 0;
+    vi.spyOn(fs, 'statfsSync').mockImplementation(
+      () => ({ bavail: ++calls < lowAt ? 1_000_000n : 0n, bsize: 4096n }) as fs.BigIntStatsFs
+    );
+    assert.throws(() => s.approve({ ...work, id: 'blocked' }), full('storage'));
+    assert.equal(calls, lowAt);
+    assert.equal(await s.journal.resolve('blocked'), undefined);
+    assert.deepEqual(s.capacity(), before);
+    x.state.proof = { ...k, outcome: 'rolled-back' };
+    assert(await s.journal.claimSettlement(x.state.proof));
+    assert(await s.journal.confirmRollback(k));
+    assert.deepEqual(await s.journal.rollbackConfirmation(k.id), k);
+    assert.equal(calls, lowAt);
+    assert.equal(x.state.executes, 1);
+  });
+
+test('insufficient space before creation leaves no SQLite file', (t) => {
+  const x = fixture(t);
+  vi.spyOn(fs, 'statfsSync').mockImplementation(() => ({ bavail: 0n, bsize: 4096n }) as fs.BigIntStatsFs);
+  assert.throws(() => x.open(true), full('storage'));
+  assert.deepEqual(readdirSync(x.folder), []);
+});
+
+test('reopening ready work checks current space before reservation and again at claim', async (t) => {
+  const x = fixture(t),
+    s = x.open(true),
+    key = s.approve(work);
+  s.close();
+  let available = 0n;
+  vi.spyOn(fs, 'statfsSync').mockImplementation(() => ({ bavail: available, bsize: 4096n }) as fs.BigIntStatsFs);
+  const reopened = x.open();
+  await assert.rejects(reopened.journal.resolve(key.id), full('storage'));
+  available = 1_000_000n;
+  assert.equal((await reopened.journal.resolve(key.id))?.state, 'ready');
+  available = 0n;
+  await assert.rejects(reopened.journal.claim(key, expires()), full('storage'));
+  available = 1_000_000n;
+  assert.equal((await reopened.journal.resolve(key.id))?.state, 'ready');
+  assert.equal(reopened.capacity().used, 1);
+  assert.equal(x.state.executes, 0);
+});
+
+test('journal credits only allocated 512-byte blocks up to EOF', async (t) => {
+  const x = fixture(t),
+    s = x.open(true),
+    key = s.approve(work);
+  const required = BigInt(s.capacity().quotaBytes);
+  let blocks: bigint | undefined = 1n,
+    credit = 513n;
+  const st = statSync(x.opts.file, { bigint: true });
+  vi.spyOn(fs, 'lstatSync').mockImplementation(() => ({ ...st, blocks, size: 8192n }) as fs.BigIntStats);
+  vi.spyOn(fs, 'statfsSync').mockImplementation(() => ({ bavail: required - credit, bsize: 1n }) as fs.BigIntStatsFs);
+  const read = () => s.journal.resolve(key.id);
+  await assert.rejects(read(), full('storage'));
+  credit = 512n;
+  assert.equal((await read())?.state, 'ready');
+  blocks = 32n;
+  credit = 8193n;
+  await assert.rejects(read(), full('storage'));
+  credit = 8192n;
+  assert.equal((await read())?.state, 'ready');
+  credit = 1n;
+  for (const uncertain of [undefined, -1n, 0n]) {
+    blocks = uncertain;
+    await assert.rejects(read(), full('storage'));
+  }
+});
+
+for (const lowAt of [1, 2])
+  test('shortage at dispatch check ' + lowAt + ' allows only reconciliation', async (t) => {
+    const x = fixture(t),
+      s = x.open(true),
+      key = s.approve(work),
+      due = expires();
+    assert(await s.journal.claim(key, due));
+    let calls = 0;
+    vi.spyOn(fs, 'statfsSync').mockImplementation(
+      () => ({ bavail: ++calls < lowAt ? 1_000_000n : 0n, bsize: 4096n }) as fs.BigIntStatsFs
+    );
+    await assert.rejects(s.journal.execute(key, due), full('storage'));
+    await assert.rejects(s.journal.execute(key, due));
+    s.close();
+    const j = x.open().journal;
+    assert.equal((await j.resolve(key.id))?.state, 'started');
+    assert.equal(await j.claim(key, due), false);
+    await assert.rejects(j.execute(key, due));
+    x.state.proof = { ...key, outcome: 'rolled-back' };
+    assert(await j.claimSettlement(x.state.proof));
+    assert(await j.confirmRollback(key));
+    assert.deepEqual(await j.rollbackConfirmation(key.id), key);
+    assert.equal(calls, lowAt);
+    assert.equal(x.state.executes, 0);
+  });
+
+test('widest possible job finishes inside its reserved row at exact lifetime capacity', async (t) => {
+  const x = fixture(t);
+  const max = Number.MAX_SAFE_INTEGER;
+  const many = Array.from({ length: 32 }, (_, i) => ({
+    ...policy.destinations[2]!,
+    service: 'disk' + i,
+    maxBytes: max,
+  }));
+  const s = x.open(true, { maxEntries: 1, policy: { ...policy, destinations: many, maxScratchBytes: max } });
+  const k = s.approve({
+    ...work,
+    volumes: many.map(({ maxBytes, ...v }) => ({ ...v, bytes: maxBytes })),
+    scratchBytes: max,
+    revision: max - 1,
+  });
+  const before = statSync(x.opts.file).size;
+  const expiry = new Date(8640000000000000).toISOString();
+  assert(await s.journal.claim(k, expiry));
+  await s.journal.execute(k, expiry);
+  x.state.proof = { ...k, outcome: 'rolled-back' };
+  assert(await s.journal.claimSettlement(x.state.proof));
+  assert(await s.journal.confirmRollback(k));
+  assert.equal(statSync(x.opts.file).size, before);
+  assert.equal(s.capacity().remaining, 0);
+});

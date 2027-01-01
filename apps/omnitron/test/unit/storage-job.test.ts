@@ -1,10 +1,13 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { StorageAdmission, reservedHostBytes } from '../../src/infrastructure/storage-admission.js';
 import { InfrastructureRpcService } from '../../src/services/infrastructure.rpc-service.js';
 import type { StorageSnapshot, VolumeUse } from '../../src/shared/dto/storage.js';
 import {
-  bindStorageJob, type StorageJobEntry, type StorageJobJournal, type StorageJobKey,
+  bindStorageJob, openStorageJournal, type StorageJobEntry, type StorageJobJournal, type StorageJobKey,
   type StorageJobPolicy, type StorageJobReceipt,
 } from '../../src/shared/storage-batch.js';
 
@@ -85,6 +88,54 @@ function fixture() {
 }
 
 afterEach(() => { vi.useRealTimers(); });
+
+it.runIf(typeof process.getuid === 'function' &&
+  typeof process.getBuiltinModule('node:sqlite')?.DatabaseSync.prototype.enableDefensive === 'function')(
+  'reopens the local journal after dispatch and reconciles only with the original owner and evidence',
+  async ({ onTestFinished }) => {
+    const x = fixture();
+    const dir = mkdtempSync(join(tmpdir(), 'storage-job-'));
+    const file = join(dir, 'job.sqlite');
+    const integrityKey = randomBytes(32);
+    const digest = (input: string) => createHash('sha256').update(input).digest('hex');
+    const approval = {
+      id, revision: 0, subjectHash: digest('user'), sourceHash: digest('body'), cursorHash: digest('start'),
+      intentHash: digest('write-page'), volumes: x.entry.volumes, scratchBytes: 1024,
+    };
+    const execute = vi.fn(async () => { throw Error('Lost response'); });
+    const open = (create: boolean) => openStorageJournal({
+      file, integrityKey, policy, create, maxEntries: 1, execute, readReceipt: async () => x.records.proof,
+    });
+    let store = open(true);
+    onTestFinished(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+    const original = store.approve(approval);
+    const job = bindStorageJob(x.rpc, policy, store.journal);
+    x.model.owner = 'replacement';
+    expect(await job.run(id)).toEqual(pending);
+    expect(x.reserve).not.toHaveBeenCalled();
+    x.model.owner = owner;
+    expect(await job.run(id)).toEqual(pending);
+    expect(execute).toHaveBeenCalledOnce();
+    store.close();
+    vi.advanceTimersByTime(60_000);
+    store = open(false);
+    expect(store.matchesApproval(approval, original)).toBe(true);
+    expect(store.capacity().remaining).toBe(0);
+    const recovered = bindStorageJob(x.rpc, policy, store.journal);
+    expect(await recovered.run(id)).toEqual(pending);
+    expect(await recovered.reconcile(id)).toEqual(pending);
+    x.records.proof = { ...original, outcome: 'committed' };
+    x.model.owner = 'replacement';
+    expect(await recovered.reconcile(id)).toEqual(pending);
+    x.model.owner = owner;
+    expect(x.debt()).toBe(4 * GiB + 1024);
+    expect(await recovered.reconcile(id)).toEqual({ state: 'committed', batch: id });
+    vi.advanceTimersByTime(1);
+    expect(x.debt()).toBe(0);
+    expect(await recovered.reconcile(id)).toEqual({ state: 'committed', batch: id });
+    for (const call of [execute, x.reserve, x.submit, x.settle]) expect(call).toHaveBeenCalledOnce();
+  }
+);
 
 it('executes a bounded page once through the owner and verifies the original ID on replay', async () => {
   const x = fixture();

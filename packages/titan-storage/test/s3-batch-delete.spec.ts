@@ -84,6 +84,57 @@ describe('deleteMany respects the API ceiling', () => {
     expect(result).toEqual({ deleted: [], errors: [] });
   });
 
+  it('takes one snapshot, removes duplicates across batches and preserves exact key spelling', async () => {
+    const client = fakeClient();
+    const input = [...keys(1_000), 'a/b', 'a%2Fb', 'а+ #？', 'bucket/file-0'];
+    const expected = [...new Set(input)];
+    const result = adapterWith(client).deleteMany(input);
+    input[1_000] = 'other';
+    expect(await result).toEqual({ deleted: expected, errors: [] });
+    expect(client.sent.flatMap(c => c.keys)).toEqual(expected);
+  });
+
+  it('rejects invalid input in a later batch before deleting anything', async () => {
+    const client = fakeClient();
+    await expect(adapterWith(client).deleteMany([...keys(1_000), ''])).rejects.toThrow(/Invalid/);
+    expect(client.sent).toEqual([]);
+  });
+
+  it.each([
+    { Deleted: [{ Key: 'a' }] },
+    { Deleted: [{ Key: 'a' }, { Key: 'a' }] },
+    { Deleted: [{ Key: 'a' }, { Key: 'not-requested' }] },
+    { Deleted: [{ Key: 'a' }, { Key: 'b' }], Errors: [{ Key: 'a' }] },
+    { Deleted: [{ Key: 'a' }], Errors: [{ Key: 'b' }, { Key: 'b' }] },
+    { Deleted: [{ Key: 'a' }], Errors: [{}] },
+    { Deleted: [{ Key: 'a' }, {}] },
+    {},
+  ])('rejects incomplete or ambiguous successful responses %j', async response => {
+    const adapter = adapterWith({ async send() { return response; } });
+    await expect(adapter.deleteMany(['a', 'b'])).rejects.toThrow(/S3 deletion result/);
+  });
+
+  it('refuses a key belonging to another batch without sending any remaining chunks', async () => {
+    let calls = 0;
+    const client = {
+      async send() {
+        calls++;
+        return { Deleted: keys(1_001).slice(1).map(Key => ({ Key })) };
+      },
+    };
+    await expect(adapterWith(client).deleteMany(keys(1_001))).rejects.toThrow(/S3 deletion result/);
+    expect(calls).toBe(1);
+  });
+
+  it('accepts reordered replies and uses the provider code when no message is present', async () => {
+    const adapter = adapterWith({ async send() {
+      return { Deleted: [{ Key: 'c' }, { Key: 'a' }], Errors: [{ Key: 'b', Code: 'AccessDenied' }] };
+    } });
+    expect(await adapter.deleteMany(['a', 'b', 'c'])).toEqual({
+      deleted: ['c', 'a'], errors: [{ key: 'b', error: 'AccessDenied' }],
+    });
+  });
+
   it('accumulates per-key errors across chunks', async () => {
     const sent: Sent[] = [];
     const failing = {

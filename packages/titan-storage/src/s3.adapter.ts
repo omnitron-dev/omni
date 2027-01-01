@@ -19,7 +19,7 @@ import {
   type ListObjectsV2CommandOutput,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
-import { escapeUriPath } from '@smithy/core/protocols';
+import { escapeUriPath, HttpRequest } from '@smithy/core/protocols';
 import { ReadHttpHandler, type S3ReadMetrics } from './s3-read-metrics.js';
 import { Agent as HttpAgent } from 'http';
 import { Agent as HttpsAgent } from 'https';
@@ -51,6 +51,45 @@ interface S3Config {
   maxSockets?: number;
   connectionTimeout?: number;
   socketTimeout?: number;
+}
+
+/** Trusted routing inputs for a single S3 store. No credentials or object keys. */
+export interface S3Destination {
+  readonly endpoint: string;
+  readonly bucket: string;
+  readonly region: string;
+  readonly forcePathStyle: boolean;
+}
+
+function destination(config: S3Config): S3Destination {
+  return {
+    endpoint: config.endpoint ?? '',
+    bucket: config.bucket,
+    region: config.region || 'us-east-1',
+    forcePathStyle: config.forcePathStyle ?? true,
+  };
+}
+
+const destinationError = () => new Error('S3 destination is unavailable or has changed');
+function sameDestination(a: S3Destination, b: S3Destination) {
+  return a.endpoint === b.endpoint && a.bucket === b.bucket && a.region === b.region && a.forcePathStyle === b.forcePathStyle;
+}
+
+// Restrict verified stores to an explicit HTTP(S) origin. Do not accept
+// credentials, bucket ARNs, path rewrites or ambient AWS endpoint discovery.
+function verifiedRoute(pin: S3Destination) {
+  if (typeof pin.endpoint !== 'string' || !/^https?:\/\/[^/@?#\\\s]+\/?$/.test(pin.endpoint) ||
+      typeof pin.bucket !== 'string' || !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(pin.bucket) ||
+      typeof pin.region !== 'string' || !/^[a-z0-9-]+$/.test(pin.region) || typeof pin.forcePathStyle !== 'boolean' ||
+      !URL.canParse(pin.endpoint)) throw destinationError();
+  const origin = new URL(pin.endpoint);
+  const host = pin.forcePathStyle ? origin.hostname : `${pin.bucket}.${origin.hostname}`;
+  const prefix = pin.forcePathStyle ? `/${pin.bucket}` : '';
+  const defaultPort = origin.protocol === 'https:' ? 443 : 80;
+  const port = origin.port ? Number(origin.port) : defaultPort;
+  return (req: unknown) => HttpRequest.isInstance(req) && req.protocol === origin.protocol &&
+    req.hostname === host && (req.port ?? defaultPort) === port &&
+    (req.path === prefix || req.path.startsWith(prefix + '/'));
 }
 
 const STORAGE_INFO_CACHE_TTL = 60_000; // 60 seconds
@@ -87,8 +126,18 @@ export class S3PutOutcomeUnknownError extends Error {
   get key(): string { return this.#key; }
 }
 
+/** A success response with no usable receipt. Never authorize another write from this signal. */
+export class S3PutAcknowledgementError extends Error {
+  override readonly name = 'S3PutAcknowledgementError';
+  readonly code = 'S3_PUT_ACKNOWLEDGEMENT_MISSING';
+
+  constructor() { super('S3 PUT returned no usable ETag. Check application evidence before proceeding.'); }
+}
+
 @Injectable()
 export class S3Adapter implements StorageAdapter {
+  #active: S3Destination | undefined;
+  #verified = false;
   private client!: S3Client;
   private singleAttemptClient!: S3Client;
   private transport?: ReadHttpHandler;
@@ -101,7 +150,49 @@ export class S3Adapter implements StorageAdapter {
     @Inject(LOGGER_SERVICE_TOKEN) private readonly loggerModule: ILoggerModule
   ) {}
 
-  async onInit() {
+  /** For a private scheduler outside the application container. The caller owns onDestroy(). */
+  static async createVerified(config: ConfigService, logger: ILoggerModule, expected: S3Destination): Promise<S3Adapter> {
+    const adapter = new S3Adapter(config, logger);
+    try {
+      const pin = { ...expected };
+      await adapter.onInit();
+      adapter.assertDestination(pin);
+      return adapter;
+    } catch {
+      adapter.onDestroy();
+      throw destinationError();
+    }
+  }
+
+  /** Pin an initialized instance. Check the active route and the current configuration independently. */
+  assertDestination(expected: S3Destination): void {
+    const active = this.#active;
+    if (!active || !expected || !sameDestination(active, expected)) throw destinationError();
+    this.assertCurrent(active);
+    if (this.#verified) return;
+    const matches = verifiedRoute(active);
+    for (const client of [this.client, this.singleAttemptClient]) {
+      // Inside the retry loop, before PutObject's dispatch marker. A changed
+      // route is a local refusal, never an uncertain response to a sent PUT.
+      client.middlewareStack.add(next => async args => {
+        this.assertCurrent(active);
+        if (!matches(args.request)) throw destinationError();
+        return next(args);
+      }, { name: 'verifyS3Destination', step: 'deserialize', priority: 'high' });
+    }
+    this.#verified = true;
+  }
+
+  private assertCurrent(active: S3Destination | undefined) {
+    try {
+      if (active && this.#active === active && sameDestination(active, destination(this.settings()))) return;
+    } catch {
+      // The settings reader's exception might contain connection information.
+    }
+    throw destinationError();
+  }
+
+  private settings(): S3Config {
     // Try config first, fall back to orchestrator-injected generic env vars
     let s3Config = this.config.get('storage.s3') as S3Config | undefined;
 
@@ -123,6 +214,13 @@ export class S3Adapter implements StorageAdapter {
       }
     }
 
+    return s3Config;
+  }
+
+  async onInit() {
+    if (this.#verified) throw destinationError();
+    const s3Config = this.settings();
+    const active = destination(s3Config);
     // Configure connection pooling
     const maxSockets = s3Config.maxSockets || 200;
     const httpAgent = new HttpAgent({ keepAlive: true, maxSockets });
@@ -136,9 +234,9 @@ export class S3Adapter implements StorageAdapter {
       socketTimeout: s3Config.socketTimeout || 30000,
     });
     const clientConfig = {
-      ...(s3Config.endpoint !== undefined && { endpoint: s3Config.endpoint }),
-      region: s3Config.region || 'us-east-1',
-      forcePathStyle: s3Config.forcePathStyle ?? true,
+      ...(s3Config.endpoint !== undefined && { endpoint: active.endpoint }),
+      region: active.region,
+      forcePathStyle: active.forcePathStyle,
       credentials: {
         accessKeyId: s3Config.accessKeyId,
         secretAccessKey: s3Config.secretAccessKey,
@@ -150,16 +248,20 @@ export class S3Adapter implements StorageAdapter {
     this.singleAttemptClient = new S3Client({ ...clientConfig, maxAttempts: 1, followRegionRedirects: false });
     this.transport = transport;
 
-    this.bucket = s3Config.bucket;
-
-    this.loggerModule.logger.info({ bucket: this.bucket, endpoint: s3Config.endpoint }, 'S3 adapter initialized');
+    this.bucket = active.bucket;
+    this.#active = active;
+    this.loggerModule.logger.info({}, 'S3 adapter initialized');
   }
 
   onDestroy(): void {
+    this.#active = undefined;
     this.clearStorageInfo();
     this.client?.destroy();
     this.singleAttemptClient?.destroy();
   }
+
+  /** Do not serialize the injected configuration, clients or logging context. */
+  toJSON() { return { backend: 's3' }; }
 
   getReadMetrics(): S3ReadMetrics {
     if (!this.transport) throw new Error('S3 adapter is not initialized');
@@ -198,12 +300,14 @@ export class S3Adapter implements StorageAdapter {
       ChecksumSHA256: options.checksumSHA256,
     });
 
-    const result = options.singleAttempt
+    const once = options.singleAttempt;
+    const result = once
       ? await this.putOnce(key, command)
       : await this.client.send(command);
-
+    const etag = result.ETag?.replace(/"/g, '') || '';
+    if (once && !etag.trim()) throw new S3PutAcknowledgementError();
     return {
-      etag: result.ETag?.replace(/"/g, '') || '',
+      etag,
       ...(result.VersionId !== undefined && { versionId: result.VersionId }),
     };
   }
@@ -319,8 +423,10 @@ export class S3Adapter implements StorageAdapter {
     const deleted: string[] = [];
     const errors: Array<{ key: string; error: string }> = [];
 
-    for (let i = 0; i < keys.length; i += S3_DELETE_BATCH) {
-      const chunk = keys.slice(i, i + S3_DELETE_BATCH);
+    const requested = [...new Set(keys)];
+    if (requested.some(key => typeof key !== 'string' || !key)) throw new Error('Invalid S3 deletion key');
+    for (let i = 0; i < requested.length; i += S3_DELETE_BATCH) {
+      const chunk = requested.slice(i, i + S3_DELETE_BATCH);
       const command = new DeleteObjectsCommand({
         Bucket: this.bucket,
         Delete: {
@@ -330,8 +436,14 @@ export class S3Adapter implements StorageAdapter {
       });
 
       const result = await this.client.send(command);
-      for (const d of result.Deleted ?? []) deleted.push(d.Key || '');
-      for (const e of result.Errors ?? []) errors.push({ key: e.Key || '', error: e.Message || '' });
+      const pending = new Set(chunk);
+      const consume = (key?: string) => {
+        if (!key || !pending.delete(key)) throw new Error('Unexpected or repeated S3 deletion result');
+        return key;
+      };
+      for (const d of result.Deleted ?? []) deleted.push(consume(d.Key));
+      for (const e of result.Errors ?? []) errors.push({ key: consume(e.Key), error: e.Message || e.Code || 'Deletion failed' });
+      if (pending.size) throw new Error('Incomplete S3 deletion result');
     }
 
     return { deleted, errors };
@@ -393,6 +505,7 @@ export class S3Adapter implements StorageAdapter {
   }
 
   async getSignedUrl(key: string, expiresIn: number): Promise<string> {
+    if (this.#verified) this.assertCurrent(this.#active);
     const command = new GetObjectCommand({
       Bucket: this.bucket,
       Key: key,
@@ -509,6 +622,7 @@ export class S3Adapter implements StorageAdapter {
   }
 
   async getStorageInfo(): Promise<StorageInfo> {
+    if (this.#verified) this.assertCurrent(this.#active);
     if (this.storageInfoCache && Date.now() < this.storageInfoCache.expiresAt) {
       return { ...this.storageInfoCache.data };
     }

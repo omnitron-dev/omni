@@ -2,12 +2,12 @@ import { once } from 'node:events';
 import { createServer, type RequestListener } from 'node:http';
 import { text } from 'node:stream/consumers';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
-import { S3PutOutcomeUnknownError, type PutOptions } from '../src/index.js';
+import { S3Adapter, S3PutAcknowledgementError, S3PutOutcomeUnknownError, type PutOptions, type S3Destination } from '../src/index.js';
 import { realS3Adapter } from './real-adapters.js';
 
 const onceOnly: PutOptions = { contentType: 'text/plain', singleAttempt: true };
 
-async function fixture(serve: RequestListener) {
+async function listen(serve: RequestListener) {
   vi.stubEnv('AWS_MAX_ATTEMPTS', '2');
   vi.stubEnv('AWS_RETRY_MODE', 'standard');
   const server = createServer(serve);
@@ -16,12 +16,133 @@ async function fixture(serve: RequestListener) {
   onTestFinished(() => server[Symbol.asyncDispose]());
   const address = server.address();
   if (!address || typeof address === 'string') throw Error('Expected loopback HTTP listener');
-  const adapter = await realS3Adapter(`http://127.0.0.1:${address.port}`, 'test', 'test', 'put-test');
+  return `http://127.0.0.1:${address.port}`;
+}
+
+async function fixture(serve: RequestListener) {
+  const adapter = await realS3Adapter(await listen(serve), 'test', 'test', 'put-test');
   onTestFinished(() => adapter.onDestroy());
   return adapter;
 }
 
 afterEach(() => { vi.unstubAllEnvs(); });
+
+it('accounts for each literal key in a real DeleteObjects reply and rejects a conflicting receipt', async () => {
+  const bodies: string[] = [];
+  const adapter = await fixture(async (req, res) => {
+    bodies.push(await text(req));
+    const denied = bodies.length === 1 ? 'a/b' : 'a%2Fb';
+    res.writeHead(200, { 'Content-Type': 'application/xml' }).end(
+      '<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Deleted><Key>a%2Fb</Key></Deleted>' +
+      `<Error><Key>${denied}</Key><Code>AccessDenied</Code><Message>denied</Message></Error></DeleteResult>`,
+    );
+  });
+  const keys = ['a/b', 'a%2Fb'];
+  expect(await adapter.deleteMany(keys)).toEqual({ deleted: ['a%2Fb'], errors: [{ key: 'a/b', error: 'denied' }] });
+  await expect(adapter.deleteMany(keys)).rejects.toThrow(/S3 deletion result/);
+  expect(bodies).toHaveLength(2);
+  for (const body of bodies) for (const key of keys) expect(body).toContain(`<Key>${key}</Key>`);
+});
+
+it.each([301, 307])('never follows an HTTP %i Location or region change with singleAttempt', async status => {
+  const requests: string[] = [];
+  const endpoint = await listen(async (req, res) => {
+    requests.push(req.method + ' ' + req.url!.split('?')[0]);
+    await text(req);
+    res.writeHead(status, {
+      Location: endpoint + '/other-bucket/object', 'x-amz-bucket-region': 'eu-west-1',
+      'Content-Type': 'application/xml',
+    }).end(`<Error><Code>${status === 301 ? 'PermanentRedirect' : 'TemporaryRedirect'}</Code></Error>`);
+  });
+  vi.stubEnv('AWS_MAX_ATTEMPTS', '5');
+  const adapter = await realS3Adapter(endpoint, 'test', 'test', 'put-test');
+  onTestFinished(() => adapter.onDestroy());
+  await expect(adapter.put('object', Buffer.from('body'), onceOnly)).rejects.toMatchObject({
+    $metadata: { httpStatusCode: status, attempts: 1 },
+  });
+  expect(requests).toEqual(['PUT /put-test/object']);
+});
+
+const destination = (endpoint: string): S3Destination => ({
+  endpoint, region: 'us-east-1', bucket: 'test-storage', forcePathStyle: true,
+});
+
+function settings(pin: S3Destination) {
+  const source = { ...pin, accessKeyId: 'test-access', secretAccessKey: 'test-secret' };
+  const get = vi.fn(() => source);
+  const info = vi.fn();
+  return { source, get, info, config: { get } as never, logger: { logger: { info } } as never };
+}
+
+it('uses one pinned adapter to write once and verify a lost response, then refuses configuration drift', async () => {
+  const requests: string[] = [];
+  const pin = destination(await listen(async (req, res) => {
+    requests.push(req.method + ' ' + req.url!.split('?')[0]);
+    if (req.method === 'PUT') {
+      await text(req);
+      req.socket.destroy();
+    } else res.writeHead(200, { 'Content-Length': 4, ETag: '"opaque"' }).end('body');
+  }));
+  const { source, get, info, config, logger } = settings(pin);
+  const adapter = await S3Adapter.createVerified(config, logger, pin);
+  onTestFinished(() => adapter.onDestroy());
+  expect(adapter.assertDestination(pin)).toBeUndefined();
+  expect(requests).toEqual([]);
+  await expect(adapter.put('object', Buffer.from('body'), onceOnly)).rejects.toBeInstanceOf(S3PutOutcomeUnknownError);
+  expect((await adapter.head('object')).size).toBe(4);
+  expect(await text((await adapter.get('object')).body)).toBe('body');
+  source.endpoint = await listen((req, res) => { requests.push(req.method + ' other'); res.end(); });
+  // Neither the stale approval nor a pin matching just the new config is sufficient.
+  expect(() => adapter.assertDestination(pin)).toThrow(/destination/);
+  expect(() => adapter.assertDestination({ ...pin, endpoint: source.endpoint })).toThrow(/destination/);
+  await expect(adapter.put('object', Buffer.from('body'), onceOnly)).rejects.toThrow(/destination/);
+  await expect(adapter.head('object')).rejects.toThrow(/destination/);
+  await expect(adapter.get('object')).rejects.toThrow(/destination/);
+  await expect(adapter.deleteMany(['object'])).rejects.toThrow(/destination/);
+  await expect(adapter.onInit()).rejects.toThrow(/destination/);
+  get.mockImplementation(() => { throw new Error('test-secret'); });
+  expect(() => adapter.assertDestination(pin)).toThrow(/^S3 destination is unavailable or has changed$/);
+  expect(JSON.stringify([adapter, info.mock.calls])).not.toMatch(/test-access|test-secret|test-storage|127\.0\.0\.1/);
+  expect(requests).toEqual(['PUT', 'HEAD', 'GET'].map(m => `${m} /test-storage/object`));
+});
+
+it('rechecks the destination on retry and after destruction of an injected adapter', async () => {
+  let attempts = 0;
+  const pin = destination(await listen((_req, res) => {
+    attempts++;
+    source.bucket = 'other';
+    res.writeHead(503).end();
+  }));
+  const { source, config, logger } = settings(pin);
+  const adapter = new S3Adapter(config, logger);
+  expect(() => adapter.assertDestination(pin)).toThrow(/destination/);
+  await adapter.onInit();
+  onTestFinished(() => adapter.onDestroy());
+  adapter.assertDestination(pin);
+  await expect(adapter.get('object')).rejects.toThrow(/destination/);
+  source.bucket = pin.bucket;
+  adapter.onDestroy();
+  expect(() => adapter.assertDestination(pin)).toThrow(/destination/);
+  await expect(adapter.head('object')).rejects.toThrow(/destination/);
+  expect(attempts).toBe(1);
+});
+
+it.each([{ endpoint: 'http://other' }, { bucket: 'other' }, { region: 'eu-west-1' }, { forcePathStyle: false }])(
+  'rejects an unapproved S3 target before dispatch %j', async change => {
+    const pin = destination('http://localhost:9000');
+    const { config, logger } = settings(pin);
+    await expect(S3Adapter.createVerified(config, logger, { ...pin, ...change })).rejects.toThrow(/destination/);
+  },
+);
+
+it.each(['http://test-access:test-secret@localhost:9000', 'http://localhost:9000/?key=test-secret', 'http://localhost/prefix'])(
+  'requires a bare, credential-free origin even when the inputs agree', async endpoint => {
+    const pin = destination(endpoint);
+    const { config, logger, info } = settings(pin);
+    await expect(S3Adapter.createVerified(config, logger, pin)).rejects.toThrow(/^S3 destination is unavailable or has changed$/);
+    expect(JSON.stringify(info.mock.calls)).not.toContain('test-secret');
+  },
+);
 
 it('reconciles a lost acknowledgement by key after one accepted PUT while GET still retries', async () => {
   const requests: string[] = [];
@@ -83,7 +204,7 @@ it.each([408, 503])('reports an uncertain HTTP %i without repeating the PUT', as
   expect(calls).toBe(1);
 });
 
-it.each([[403, 'AccessDenied'], [507, 'XMinioStorageFull']] as const)(
+it.each([[403, 'AccessDenied'], [507, 'XMinioStorageFull'], [503, 'XMinioStorageFull']] as const)(
   'preserves the explicit HTTP %i rejection and S3 error code', async (status, code) => {
     let calls = 0;
     const adapter = await fixture((_req, res) => {
@@ -91,8 +212,36 @@ it.each([[403, 'AccessDenied'], [507, 'XMinioStorageFull']] as const)(
       res.writeHead(status, { 'Content-Type': 'application/xml' }).end(`<Error><Code>${code}</Code></Error>`);
     });
     await expect(adapter.put('object', Buffer.from('content'), onceOnly)).rejects.toMatchObject({
-      name: code, $metadata: { httpStatusCode: status },
+      name: code, $metadata: { httpStatusCode: status, attempts: 1 },
     });
     expect(calls).toBe(1);
   },
 );
+
+it('preserves a bare 507 without inferring a provider code, retrying or reporting a lost response', async () => {
+  let calls = 0;
+  const adapter = await fixture((_req, res) => { calls++; res.writeHead(507).end(); });
+  const error = await adapter.put('object', Buffer.from('body'), onceOnly).catch(failure => failure);
+  expect(error).toMatchObject({ $metadata: { httpStatusCode: 507, attempts: 1 } });
+  expect(error).not.toBeInstanceOf(S3PutOutcomeUnknownError);
+  expect(error.name).not.toBe('XMinioStorageFull');
+  expect(calls).toBe(1);
+});
+
+it.each([undefined, '""', '"  "'])('never accepts a missing or blank success ETag (%j) for singleAttempt', async etag => {
+  let calls = 0;
+  const adapter = await fixture(async (req, res) => {
+    await text(req);
+    calls++;
+    res.writeHead(200, etag ? { ETag: etag } : {}).end();
+  });
+  const error = await adapter.put('object', Buffer.from('body'), onceOnly).catch(failure => failure);
+  expect(error).toBeInstanceOf(S3PutAcknowledgementError);
+  expect(error).not.toBeInstanceOf(S3PutOutcomeUnknownError);
+  expect(error.code).toBe('S3_PUT_ACKNOWLEDGEMENT_MISSING');
+  expect(calls).toBe(1);
+  expect(await adapter.put('ordinary', Buffer.from('body'), { contentType: 'text/plain' })).toEqual({
+    etag: etag?.replace(/"/g, '') ?? '',
+  });
+  expect(calls).toBe(2);
+});

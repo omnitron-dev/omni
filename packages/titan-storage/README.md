@@ -38,6 +38,37 @@ unchanged token. Pass the token through unchanged and track previous tokens when
 pages. The built-in `getStorageInfo()` scan also detects longer cycles and shares a cold scan
 across simultaneous callers. Only a complete scan populates the cache.
 
+## Binding a scheduled job to one S3 store
+
+The scheduler must check the current owner, generation, operation, deadline and destination
+against the approved job before dispatch. Load the expected `S3Destination` from a trusted
+plan independently of the adapter's config. It contains only the exact `endpoint` string
+(an explicit HTTP or HTTPS origin), `bucket`, `region` and `forcePathStyle`. The effective
+defaults for the last two are `us-east-1` and `true`. Keep credentials, config, clients and
+raw SDK errors inside the trusted process.
+
+An application using dependency injection can pin its initialized `STORAGE_ADAPTER` before
+use. Require `storage instanceof S3Adapter` and call `storage.assertDestination(expected)`.
+An independent scheduler can create its own instance with the same check.
+
+```ts
+import { S3Adapter } from '@omnitron-dev/titan-storage';
+
+const storage = await S3Adapter.createVerified(config, logger, expected);
+try {
+  // Use this same adapter for the write and any HEAD or GET during reconciliation.
+  await runApprovedJob(storage);
+} finally {
+  storage.onDestroy();
+}
+```
+
+Verification compares the initialized destination and current configuration without a
+network request. Once pinned, the adapter checks configuration and the resolved HTTP route
+before each SDK request, including retries. A mismatch stops dispatch. Recreate the instance
+after changing settings or rotating credentials. This check cannot identify storage behind
+a DNS name or proxy, cancel already dispatched operations, or establish authorization.
+
 ## Single-attempt S3 uploads
 
 Use `singleAttempt: true` when the application must reconcile an uncertain write before
@@ -47,7 +78,7 @@ reads, copies and multipart operations keep their usual retry settings. The loca
 adapter already writes without network retries.
 
 ```ts
-import { S3PutOutcomeUnknownError, type StorageAdapter } from '@omnitron-dev/titan-storage';
+import { S3PutAcknowledgementError, S3PutOutcomeUnknownError, type StorageAdapter } from '@omnitron-dev/titan-storage';
 
 async function upload(storage: StorageAdapter, key: string, bytes: Buffer, operationId: string) {
   try {
@@ -58,6 +89,9 @@ async function upload(storage: StorageAdapter, key: string, bytes: Buffer, opera
     });
     return { outcome: 'acknowledged', receipt } as const;
   } catch (error) {
+    if (error instanceof S3PutAcknowledgementError) {
+      return { outcome: 'missing-receipt', key, operationId } as const;
+    }
     if (!(error instanceof S3PutOutcomeUnknownError)) throw error;
     return { outcome: 'unknown', key: error.key, operationId } as const;
   }
@@ -67,8 +101,15 @@ async function upload(storage: StorageAdapter, key: string, bytes: Buffer, opera
 Record a unique key, operation ID and expected content digest before dispatch. A lost connection,
 HTTP 408 or an ambiguous server failure can leave the object stored. In this mode the adapter
 throws `S3PutOutcomeUnknownError` with code `S3_PUT_OUTCOME_UNKNOWN`, the original `key` and
-the underlying `cause`. Request validation and explicit rejections such as HTTP 403 or
-`XMinioStorageFull` retain the original error.
+the underlying `cause`. The Node.js client also stops at HTTP 301 and 307 without following
+`Location`, even when the normal SDK retry policy allows multiple attempts.
+Request validation failures and explicit rejections such as HTTP 403, HTTP 507 or
+`XMinioStorageFull` retain the original error. HTTP 507 alone does not identify the provider.
+
+A successful HTTP response with a missing or blank ETag raises `S3PutAcknowledgementError`
+with code `S3_PUT_ACKNOWLEDGEMENT_MISSING`. This is a separate reason to stop. Neither this
+error nor a later successful read proves that the application committed the operation.
+Only accept durable application evidence bound to the original operation and version.
 
 Keep the operation pending while you reconcile it. Check `head(key)` for the operation metadata
 and size, then verify the content digest with `get(key)` when required. A failed check, a
@@ -76,6 +117,14 @@ missing object while the write could still be in flight, or a mismatched object 
 outcome unresolved. Avoid replaying the write or publishing the reference in that state.
 The SDK attempt limit cannot prevent separate calls from application code, browser redirects
 or retries by proxies and other intermediaries. It provides no exactly-once delivery guarantee.
+
+## Bulk deletion receipts
+
+S3 `deleteMany(keys)` snapshots distinct, nonempty keys before sending batches of up to 1,000.
+Each key must appear exactly once in its batch's deleted or error list, with the original
+spelling. Inspect `errors` even when the promise resolves. Missing, duplicated, contradictory
+or unrelated keys cause rejection before any remaining batches. Earlier requests may already
+have changed objects. Reconcile those keys before scheduling more work.
 
 ## S3 read diagnostics
 

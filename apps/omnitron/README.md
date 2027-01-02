@@ -1396,6 +1396,21 @@ For a local stack, use `omnitron stack status acme dev --wait-healthy 30`.
 
 Use the `deployment.digest` from the first command. The controller records the stop, selection and start. After a disconnect, reopen the dialog and choose **Continue deployment**, or repeat the CLI confirmation with the same release and digest. The controller checks the running generations before confirming an unacknowledged start. To return, review the previous release and confirm its new digest. A partial start permits a return to the recorded previous release when the recipient accounts for every remaining process.
 
+For a local working tree already stopped with `--keep-infrastructure`, review the
+retained services, then use the returned digest to start once and wait.
+
+```sh
+omnitron stack start acme dev --working-tree --infrastructure preserve --dry-run
+omnitron stack start acme dev --working-tree --infrastructure preserve --review "$digest" --wait-healthy 120
+```
+
+The CLI checks the same stop, runtime scope, review and acknowledged process
+generations through two distinct healthy observations. JSON includes the prior
+`stopOperationId` and `infrastructureReview`. If the reply is lost or waiting
+times out, inspect `omnitron stack status acme dev --json` before any further
+action. A later status describes the current processes and cannot prove a
+missing start acknowledgement.
+
 Both the deploy dialog and explicit placement changes require a migration history the candidate and return release can each preserve. `omnitron stack check-release acme prod "$next_release" --json` reports the migration paths and the reason in `migrationHistory`. Editing or removing a recorded file invalidates the candidate. An added file permits forward migration but can prevent the previous application from handling later writes. A mismatch between a release's inventory and its Git source leaves the comparison unverified. For a move from or back to the original registered working tree, the controller compares every conventionally named migration in both exact Git revisions, including workspace packages outside `apps/`.
 
 On `main` after 0.4.18, prepare a distinct return release when the incumbent predates the candidate schema. An administrator can generate the native qualification Pipeline for the prepared releases, the application probe at its full Git commit, and an enrolled isolated QA node. Run it through the ordinary Pipeline workflow. Retain the successful run ID with the release and probe commit.

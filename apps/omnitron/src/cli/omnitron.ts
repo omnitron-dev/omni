@@ -1069,7 +1069,7 @@ stack
   .option('--deployment-review <digest>', 'Replace a release on the selected recipient using the complete deployment review')
   .option('--add-application <name>', 'Confirm the named addition in the preserved deployment review')
   .option('--return-expansion <digest>', 'Confirm return from this expansion under a separate deployment review')
-  .option('--wait-healthy <seconds>', 'Confirm stable health after a reviewed deployment (1–3600 seconds)')
+  .option('--wait-healthy <seconds>', 'Wait 1–3600 seconds after --deployment-review or a local --working-tree --infrastructure preserve --review DIGEST following --keep-infrastructure')
   .option('--review <digest>', 'Start in preserve mode only if launch and infrastructure still match this review')
   // For an operator who doubts a node's record of what an app runs: every
   // artifact is shipped and every app restarted, whatever the record says.

@@ -1,7 +1,8 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { stackConfirmStartCommand, stackPlanRecoveryCommand, stackPrepareRehearsalCommand, stackRehearseMigrationsCommand, stackReleaseAdmissionCommand, stackSelectPlacementCommand, stackStartCommand } from '../../src/commands/stack.js';
 
 const rpc = vi.hoisted(() => ({
+  getStack: vi.fn(), getDeployProgress: vi.fn(async () => []),
   preflightRemotePlacement: vi.fn(), reviewRemotePlacement: vi.fn(), selectRemotePlacement: vi.fn(), confirmServingRelease: vi.fn(),
   planRecoveryQualification: vi.fn(), checkRelease: vi.fn(), inspectFirstWrite: vi.fn(), prepareRehearsal: vi.fn(), rehearseMigrations: vi.fn(), startStack: vi.fn(), deployReviewedRelease: vi.fn(), reviewStackStart: vi.fn(),
 }));
@@ -26,6 +27,103 @@ const request = { project: 'sample', stack: 'prod', fromNodeId: options.fromNode
   destination: { release: options.release, prepared: options.prepared } };
 const exitCode = process.exitCode;
 afterEach(() => { vi.clearAllMocks(); process.exitCode = exitCode; });
+
+describe('waiting for a reviewed local working-tree start', () => {
+  const scope = { project: 'sample', stack: 'import/dev' };
+  const runtimeScope = { project: 'source', stack: 'dev' };
+  const digest = 'a'.repeat(64), selection = { workingTree: true };
+  const options = { workingTree: true, infrastructure: 'preserve' as const, review: digest, waitHealthy: '120' };
+  const plan = { ...scope, protocol: 1, selection, infrastructure: 'preserve', digest,
+    targets: [{ node: 'local', infrastructure: { protocol: 1, mode: 'preserve', scope: runtimeScope, digest: 'b'.repeat(64), checks: [] } }] };
+  const run = () => stackStartCommand(scope.project, scope.stack, options);
+  const at = (ms: number) => new Date(ms).toISOString();
+  const stopped = { name: scope.stack, type: 'local', config: { type: 'local' }, runtimeScope, status: 'stopped',
+    apps: [{ name: 'api', handleKey: 'source/dev/api', status: 'stopped', pid: null, generation: 'old' }],
+    stopOperation: { id: 'a1be1902-99c2-4fb1-9c8e-505ff9b89179', phase: 'stopped', intentCommitted: true,
+      keepInfrastructure: true, startedAt: at(1), completedAt: at(2), nodes: [] } };
+  const serving = (ms: number) => ({ ...stopped, status: 'running', startedAt: at(3),
+    infrastructureMode: 'preserve', infrastructureReview: digest, infrastructure: { ready: true, services: {} },
+    stopOperation: { ...stopped.stopOperation, supersededAt: at(4) },
+    apps: [{ ...stopped.apps[0]!, status: 'online', pid: 321, generation: 'new', instances: 1, restarts: 0, health: 'healthy',
+      release: { state: 'unreported', reason: 'No installed release boundary was recorded for this launch.' } }],
+    health: { status: 'healthy', observedAt: at(ms), apps: [{ name: 'api', node: 'local', status: 'healthy', checks: [] }] } });
+  beforeEach(() => {
+    vi.useFakeTimers();
+    rpc.reviewStackStart.mockReset().mockResolvedValue(plan);
+    rpc.getStack.mockReset().mockResolvedValueOnce(stopped);
+    rpc.startStack.mockReset().mockResolvedValue(serving(5));
+  });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('observes only the acknowledged launch through two different healthy samples', async () => {
+    rpc.getStack.mockResolvedValueOnce(serving(6)).mockResolvedValueOnce(serving(6)).mockResolvedValueOnce(serving(7));
+    await Promise.all([run(), vi.advanceTimersByTimeAsync(4000)]);
+    expect(rpc.startStack).toHaveBeenCalledExactlyOnceWith({ ...scope, ...selection, infrastructure: 'preserve', review: digest });
+    expect(rpc.getStack).toHaveBeenCalledTimes(4);
+    expect(rpc.getStack).toHaveBeenCalledWith(scope);
+    expect(output.emitJson).toHaveBeenCalledWith(expect.objectContaining({ outcome: 'confirmed', health: serving(7).health,
+      stopOperationId: stopped.stopOperation.id, infrastructureReview: digest }));
+    expect(output.emitError).not.toHaveBeenCalled();
+  });
+
+  it.each(['review', 'stop', 'scope', 'start', 'membership', 'generation', 'pid', 'restart', 'sample', 'release'] as const)(
+    'refuses a healthy replacement after %s changes without starting again', async field => {
+      const changed = serving(7);
+      if (field === 'review') changed.infrastructureReview = 'c'.repeat(64);
+      if (field === 'stop') changed.stopOperation.id = 'a50b9943-c43f-46d4-bfbf-ddd487ae98ce';
+      if (field === 'scope') changed.runtimeScope = { ...runtimeScope, stack: 'other' };
+      if (field === 'start') changed.startedAt = at(4);
+      if (field === 'membership') changed.apps.push(changed.apps[0]!);
+      if (field === 'generation') changed.apps[0]!.generation = 'replacement';
+      if (field === 'pid') changed.apps[0]!.pid++;
+      if (field === 'restart') changed.apps[0]!.restarts++;
+      if (field === 'sample') Object.assign(changed.health.apps[0]!, { generation: 'old' });
+      if (field === 'release') Object.assign(changed.apps[0]!.release, { releaseId: 'installed' });
+      rpc.getStack.mockResolvedValueOnce(serving(6)).mockResolvedValueOnce(changed);
+      await Promise.all([run(), vi.advanceTimersByTimeAsync(2000)]);
+      expect(process.exitCode).toBe(1);
+      expect(rpc.startStack).toHaveBeenCalledOnce();
+      expect(rpc.getStack).toHaveBeenCalledTimes(3);
+      expect(output.emitJson).not.toHaveBeenCalled();
+    });
+
+  it('rejects a changed review or missing retained stop before submitting', async () => {
+    rpc.reviewStackStart.mockResolvedValueOnce({ ...plan, digest: 'b'.repeat(64) });
+    await run();
+    rpc.getStack.mockReset().mockResolvedValue({ ...stopped, stopOperation: undefined });
+    await run();
+    expect(rpc.startStack).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('never accepts an unrelated reply or repeats a lost start', async () => {
+    rpc.startStack.mockResolvedValueOnce({ ...serving(5), infrastructureReview: 'b'.repeat(64) });
+    await run();
+    expect(rpc.startStack).toHaveBeenCalledOnce();
+    expect(rpc.getStack).toHaveBeenCalledOnce();
+    rpc.getStack.mockResolvedValueOnce(stopped);
+    rpc.startStack.mockRejectedValueOnce(Error('response lost'));
+    await run();
+    expect(rpc.startStack).toHaveBeenCalledTimes(2);
+    expect(rpc.getStack).toHaveBeenCalledTimes(2);
+    expect(output.emitJson).not.toHaveBeenCalled();
+  });
+
+  it('bounds a missing health reply and only points to status', async () => {
+    rpc.getStack.mockReturnValueOnce(new Promise(() => {}));
+    await Promise.all([run(), vi.advanceTimersByTimeAsync(120000)]);
+    expect(rpc.startStack).toHaveBeenCalledOnce();
+    expect(output.emitError).toHaveBeenCalledWith(expect.stringContaining('stack status'), expect.anything());
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('requires explicit preserve and exact review before opening a connection', async () => {
+    for (const extra of [{ review: '' }, { workingTree: false }, { infrastructure: 'reconcile' as const },
+      { dryRun: true }, { release: 'other' }, { reinstall: true }, { allowDirty: true }])
+      await expect(stackStartCommand(scope.project, scope.stack, { ...options, ...extra })).rejects.toThrow('--wait-healthy');
+    expect(client.service).not.toHaveBeenCalled();
+  });
+});
 
 it('reviews, runs and reads the same private migration operation using the ordinary CLI', async () => {
   const operation = 'caf62778-98cc-4841-bea1-f0626e0c234a', review = 'b'.repeat(64), app = 'ledger';

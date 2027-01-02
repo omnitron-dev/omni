@@ -1,10 +1,61 @@
-import type { IStackInfo } from '../shared/dto/project.js';
+import { isDeepStrictEqual } from 'node:util';
+import type { IStackInfo, StackStartReview } from '../shared/dto/project.js';
 import { matchesReviewedLaunch, readStackRelease, readStackStart } from '../shared/release-reading.js';
 
 export function readinessTimeout(value: string): number {
   if (!/^[1-9]\d{0,3}$/.test(value) || Number(value) > 3600)
     throw Error('--wait-healthy expects 1 to 3600 seconds');
   return Number(value) * 1000;
+}
+
+/** Local preserve has no deployment operation. Bind the reviewed allocation
+ * to the retained stop, then pin the exact launch acknowledged by startStack. */
+export function preservedHealthReader(before: IStackInfo, review: StackStartReview) {
+  const stop = before.stopOperation, scope = before.runtimeScope, [target] = review.targets;
+  const members = new Map(before.apps.map(app => [app.handleKey, app]));
+  if (before.type !== 'local' || before.config.managedOrigin || before.name !== review.stack || before.status !== 'stopped' ||
+      before.selectedRelease || !scope?.project || !scope.stack || review.targets.length !== 1 || target?.node !== 'local' ||
+      !isDeepStrictEqual(target.infrastructure?.scope, scope) || !isDeepStrictEqual(review.selection, { workingTree: true }) ||
+      !stop?.id || stop.phase !== 'stopped' || !stop.intentCommitted || !stop.keepInfrastructure || stop.error !== undefined ||
+      stop.supersededAt !== undefined || !stop.completedAt || !(Date.parse(stop.startedAt) <= Date.parse(stop.completedAt)) ||
+      !members.size || members.size !== before.apps.length || before.apps.some(app => app.status !== 'stopped' || app.pid !== null ||
+        !app.name || app.handleKey !== scope.project + '/' + scope.stack + '/' + app.name))
+    throw Error('Local --wait-healthy needs a stopped working tree with a confirmed --keep-infrastructure stop and matching review');
+
+  const completed = Date.parse(stop.completedAt);
+  const failure = () => Error('Cannot confirm the same preserved launch. Inspect stack status before any further action.');
+  const identity = (stack: IStackInfo) => {
+    const { supersededAt, ...prior } = stack.stopOperation ?? {};
+    if (stack.type !== 'local' || stack.config.managedOrigin || stack.name !== before.name || stack.selectedRelease ||
+        stack.deploymentOperation || stack.launchConfirmation || stack.infrastructureMode !== 'preserve' ||
+        stack.infrastructureReview !== review.digest || !isDeepStrictEqual(stack.runtimeScope, scope) ||
+        !isDeepStrictEqual(prior, stop) || !supersededAt || !stack.startedAt ||
+        !(Date.parse(stack.startedAt) >= completed && Date.parse(supersededAt) >= Date.parse(stack.startedAt)) ||
+        (stack.health?.observedAt != null && !(Date.parse(stack.health.observedAt) >= Date.parse(supersededAt))) ||
+        stack.apps.length !== members.size || new Set(stack.apps.map(app => app.handleKey)).size !== members.size ||
+        new Set(stack.apps.map(app => app.generation)).size !== members.size)
+      throw failure();
+    const processes = new Map(stack.apps.map(app => {
+      const stopped = members.get(app.handleKey);
+      if (!stopped || stopped.name !== app.name || app.status !== 'online' ||
+          (app.release && (app.release.state !== 'unreported' || app.release.releaseId !== undefined)) ||
+          typeof app.generation !== 'string' || !app.generation || app.generation === stopped.generation ||
+          !Number.isSafeInteger(app.restarts) || app.restarts < 0 ||
+          (app.pid !== null && (!Number.isSafeInteger(app.pid) || app.pid <= 0)) ||
+          stack.health?.apps.some(row => row.name === app.name && row.generation !== undefined && row.generation !== app.generation))
+        throw failure();
+      return [app.handleKey, [app.generation, app.pid, app.restarts, app.instances]];
+    }));
+    return { startedAt: stack.startedAt, supersededAt, processes };
+  };
+  return (started: IStackInfo, read: () => Promise<IStackInfo>) => {
+    const acknowledged = identity(started);
+    return async () => {
+      const stack = await read();
+      if (!isDeepStrictEqual(identity(stack), acknowledged)) throw failure();
+      return stack;
+    };
+  };
 }
 
 /** Only observe. A lost connection or a late health report must never reissue a start. */

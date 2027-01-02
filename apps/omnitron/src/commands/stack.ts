@@ -1,5 +1,5 @@
 import { stackHealthReading, healthLabel } from '../shared/stack-reading.js';
-import { readinessTimeout, waitForStackHealth } from './stack-readiness.js';
+import { preservedHealthReader, readinessTimeout, waitForStackHealth } from './stack-readiness.js';
 import { assertPreparationReceipt, migrationHistoryAdvice, observeStackStart, preparationFromRun, readPreservationReview, reviewedDeploymentRecovery } from '../shared/release-reading.js';
 /**
  * Stack CLI Commands — manage stacks on the running daemon
@@ -753,7 +753,10 @@ export async function stackStartCommand(
   stackName: string,
   opts?: import('../shared/dto/project.js').StackStartOptions & RecoveryFlags & { dryRun?: boolean; prepared?: string; deploymentReview?: string; waitHealthy?: string },
 ): Promise<void> {
-  if (opts?.waitHealthy !== undefined && !opts.deploymentReview) throw Error('Use --wait-healthy with --deployment-review, or watch stack status separately');
+  const preserveWait = opts?.waitHealthy !== undefined && opts.deploymentReview === undefined;
+  if (preserveWait && (!opts.workingTree || opts.infrastructure !== 'preserve' || !/^[a-f0-9]{64}$/.test(opts.review ?? '') ||
+      opts.dryRun || opts.release !== undefined || opts.prepared !== undefined || opts.reinstall || opts.allowDirty))
+    throw Error('Use --wait-healthy with --deployment-review or a local --working-tree --infrastructure preserve --review DIGEST after --keep-infrastructure');
   const duration = opts?.waitHealthy === undefined ? 0 : readinessTimeout(opts.waitHealthy);
   // Only an actual start can include restoration of a persistent data set.
   // The recipient and controller enforce the shorter per-service deadlines.
@@ -805,7 +808,8 @@ export async function stackStartCommand(
     const review = opts?.prepared !== undefined
       ? await svc.reviewPreparedStackStart({ project: projectName, stack: stackName, release: opts.release!, digest: opts.prepared })
       : opts?.dryRun || (opts?.infrastructure === 'preserve' && !applicationReview)
-        ? await svc.reviewStackStart({ project: projectName, stack: stackName, ...opts, infrastructure: 'preserve' }) : null;
+        ? await svc.reviewStackStart({ project: projectName, stack: stackName,
+          ...(preserveWait ? { workingTree: true } : opts), infrastructure: 'preserve' }) : null;
     const scope = { project: projectName, stack: stackName, ...(opts?.release && { release: opts.release }) };
     const preservation = review && readPreservationReview(review, { ...scope,
       ...(opts?.prepared !== undefined && { prepared: opts.prepared }), ...(opts?.workingTree && { workingTree: true }) }, admitted);
@@ -835,6 +839,8 @@ export async function stackStartCommand(
       throw Errors.conflict(['Current infrastructure or launch differs from the review; no start was requested. Inspect again, or reconcile separately.',
         ...(preservation?.reasons ?? [])].join('\n'), { reason });
     }
+    const read = () => svc.getStack({ project: projectName, stack: stackName });
+    const bind = preserveWait && review ? preservedHealthReader(await read(), review) : undefined;
     emitStep(`Starting stack ${projectName}/${stackName}...`);
 
     const start = () => opts?.deploymentReview
@@ -860,7 +866,7 @@ export async function stackStartCommand(
         for (const row of changed) emitInfo(`${row.node}  ${row.app}  ${row.status}  ${row.message}`);
       }, 3000, LONG_REQUEST_TIMEOUT);
     const stack = duration && readStackStart(started).confirmed
-      ? await waitForStackHealth(() => svc.getStack({ project: projectName, stack: stackName }), duration, message => {
+      ? await waitForStackHealth(bind ? bind(started, read) : read, duration, message => {
           if (!isJsonMode()) emitInfo(message);
         }, opts?.deploymentReview)
       : started;
@@ -878,6 +884,7 @@ export async function stackStartCommand(
       total,
       infrastructure: stack.infrastructure,
       infrastructureMode: stack.infrastructureMode,
+      ...(bind && confirmed && { stopOperationId: stack.stopOperation?.id, infrastructureReview: stack.infrastructureReview }),
       ...(duration && { health: stack.health, deploymentOperation: stack.deploymentOperation, launchConfirmation: stack.launchConfirmation }),
       ...(stack.notUp?.length ? { notUp: stack.notUp } : {}),
       ...(issues.length ? { issues } : {}),
@@ -885,6 +892,7 @@ export async function stackStartCommand(
 
     if (confirmed) {
       emitSuccess(`Stack ${projectName}/${stackName} started — ${online}/${total} apps online`);
+      if (bind) emitInfo('Stable health confirmed after retained stop ' + stack.stopOperation?.id);
     } else {
       emitError(
         `Stack ${projectName}/${stackName}: ${online}/${total} apps online. ${issues.join('; ')}. ` +
@@ -903,7 +911,7 @@ export async function stackStartCommand(
     reportLifecycleError(err, `stack ${projectName}/${stackName} to start`, {
       project: projectName,
       stack: stackName,
-    }, true);
+    }, !preserveWait);
   } finally {
     await client.disconnect();
   }

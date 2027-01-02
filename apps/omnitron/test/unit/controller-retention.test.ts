@@ -98,7 +98,7 @@ async function fixture(scope: RuntimeRetention['scope'] = 'system') {
     const phaseEnteredAt = Object.fromEntries(['draining', 'stopping', 'starting', 'verifying', 'accepted']
       .map((phase, n) => [phase, time(i * 10 + n)]));
     const digest = sha(plan);
-    const receipt = { protocol: 1, digest, plan, phase: 'accepted', acceptance, updatedAt: phaseEnteredAt.accepted, phaseEnteredAt };
+    const receipt = { protocol: 1, digest, plan, phase: 'accepted', acceptance, updatedAt: phaseEnteredAt['accepted'], phaseEnteredAt };
     const file = path.join(updates, i === 3 ? 'current.json' : digest + '.json');
     write(file, receipt);
     const base = path.join(directory, 'resident-pair-' + residentReview);

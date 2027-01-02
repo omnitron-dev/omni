@@ -280,6 +280,22 @@ localJournal('does not consume a settlement claim for a different version of the
   expect(() => x.openAdmission().assertDrained()).not.toThrow();
 });
 
+localJournal('a withdrawn evidenced approval never yields a claim or a dispatch after reopening', async context => {
+  const x = readyFixture(context, evidence);
+  expect(x.writer.readClaim(x.saved, x.options.approval)).toBeUndefined();
+  expect(await x.operator.declineReady(x.options)).toBe(true);
+  const reopened = x.open();
+  try {
+    expect((await reopened.journal.resolve(id))?.state).toBe('withdrawn');
+    expect(reopened.matchesApproval(x.options.approval, x.saved)).toBe(true);
+    expect(reopened.readClaim(x.saved, x.options.approval)).toBeUndefined();
+    expect(await reopened.journal.claim(x.saved, new Date(Date.now() + 60_000).toISOString())).toBe(false);
+    expect(x.execute).not.toHaveBeenCalled();
+  } finally {
+    reopened.close();
+  }
+});
+
 for (const phase of ['none', 'reserved', 'submitted']) localJournal(
   `withdraws a ready approval once after a lost response (${phase}), including a lost withdrawal acknowledgement`,
   async context => {

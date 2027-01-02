@@ -60,6 +60,7 @@ const work: StorageApproval = {
   })),
 };
 const expires = (offset = 60000) => new Date(Date.now() + offset).toISOString();
+const reviewedWork = { ...work, evidence: { proofSha256: hash('proof'), review: hash('review') } };
 
 function fixture(t: TestContext) {
   const folder = mkdtempSync(join(tmpdir(), 'omnitron-job-'));
@@ -222,6 +223,60 @@ test('only complete digest pairs can be attached at approval, never added during
   assert(!s.matchesApproval({ ...work, evidence: { ...evidence, proofSha256: hash('other') } }, key));
   assert.throws(() => x.open(false, { policy: { ...policy, destinations: policy.destinations.map(
     d => d.role === 'postgres-wal' ? { ...d, maxBytes: d.maxBytes + 1 } : d) } }));
+});
+
+test('reads only the original evidenced claim across connections, dispatch, expiry and settlement', async (t) => {
+  const x = fixture(t);
+  const writer = x.open(true), reader = x.open();
+  const key = writer.approve(reviewedWork), due = expires(), deadlineMs = Date.parse(due);
+  assert.equal(reader.readClaim(key, reviewedWork), undefined);
+  assert(await writer.journal.claim(key, due));
+  const before = readFileSync(x.opts.file);
+  const claimed = reader.readClaim(key, reviewedWork);
+  assert.deepEqual(claimed, { deadlineMs, dispatched: false });
+  assert(Object.isFrozen(claimed));
+  assert.deepEqual(readFileSync(x.opts.file), before);
+  await assert.rejects(reader.journal.execute(key, due));
+  await writer.journal.execute(key, due);
+  assert.deepEqual(claimed, { deadlineMs, dispatched: false });
+  const sent = { deadlineMs, dispatched: true };
+  assert.deepEqual(reader.readClaim(key, reviewedWork), sent);
+  writer.close();
+  reader.close();
+  vi.spyOn(Date, 'now').mockReturnValue(deadlineMs + 1);
+  const reopened = x.open();
+  const bytes = readFileSync(x.opts.file);
+  assert.deepEqual(reopened.readClaim(structuredClone(key), structuredClone(reviewedWork)), sent);
+  assert.deepEqual(reopened.readClaim(key, reviewedWork), sent);
+  assert.deepEqual(readFileSync(x.opts.file), bytes);
+  assert.deepEqual(x.state, { executes: 1, reads: 0 });
+  assert.equal(await reopened.journal.claim(key, expires()), false);
+  x.state.proof = { ...key, outcome: 'committed' };
+  assert(await reopened.journal.claimSettlement(x.state.proof));
+  assert.deepEqual(reopened.readClaim(key, reviewedWork), sent);
+});
+
+test('claim history requires the exact key, approval and both original evidence digests', async (t) => {
+  const x = fixture(t), store = x.open(true);
+  const key = store.approve(reviewedWork);
+  assert(await store.journal.claim(key, expires()));
+  assert.equal(fixture(t).open(true).readClaim(key, reviewedWork), undefined);
+  const bytes = readFileSync(x.opts.file);
+  for (const patch of [{ owner: 'other' }, { version: hash('other') }, { id: 'other' }, { revision: 1 },
+    { project: 'other' }, { job: 'other' }, { stack: 'other' }, { extra: true }])
+    assert.equal(store.readClaim({ ...key, ...patch }, reviewedWork), undefined);
+  for (const patch of [{ subjectHash: hash('other') }, { cursorHash: hash('other') }, { sourceHash: hash('other') },
+    { intentHash: hash('other') }, { scratchBytes: 50 }, { revision: 1 }, { extra: true },
+    { volumes: work.volumes.map(d => ({ ...d, bytes: 1 })) },
+    { evidence: { ...reviewedWork.evidence, proofSha256: hash('other') } },
+    { evidence: { ...reviewedWork.evidence, review: hash('other') } }])
+    assert.equal(store.readClaim(key, { ...reviewedWork, ...patch }), undefined);
+  assert.equal(store.readClaim(key, work), undefined);
+  assert.deepEqual(readFileSync(x.opts.file), bytes);
+  const legacy = fixture(t).open(true), old = legacy.approve(work);
+  assert(await legacy.journal.claim(old, expires()));
+  assert.equal(legacy.readClaim(old, work), undefined);
+  assert.equal(legacy.readClaim(old, reviewedWork), undefined);
 });
 
 test('strict input, exact pins, no untrusted extras or zero/oversized estimates', (t) => {
@@ -416,7 +471,7 @@ for (const attack of ['replace', 'delete', 'stale'])
   test('refuses ' + attack + ' of a journal record', async (t) => {
     const x = fixture(t),
       s = x.open(true),
-      k = s.approve(work);
+      k = s.approve(reviewedWork);
     const db = new sqlite.DatabaseSync(x.opts.file);
     const prior = db.prepare('SELECT record,tag FROM jobs').get()!;
     assert(await s.journal.claim(k, expires()));
@@ -425,6 +480,7 @@ for (const attack of ['replace', 'delete', 'stale'])
     if (attack === 'stale')
       db.prepare('UPDATE jobs SET record=?,tag=?').run(String(prior['record']), String(prior['tag']));
     db.close();
+    assert.throws(() => s.readClaim(k, reviewedWork), /Unverified storage journal/);
     await assert.rejects(s.journal.resolve(k.id));
     assert.throws(() => x.open().approve(work));
   });

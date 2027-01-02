@@ -210,6 +210,21 @@ to retry a write or release capacity. Only the application receipt can
 establish the business outcome. Older approvals without evidence cannot
 recover those two digests.
 
+### Inspecting a claim after settlement
+
+The trusted scheduler can call `store.readClaim(key, approval)` on the
+original journal even after the owner closes the ticket. Supply the exact
+key and original approval, including both evidence digests. This local
+read returns the original `deadlineMs` and the `dispatched` flag from a
+single snapshot. Expiry does not erase a claim. A missing, withdrawn,
+unclaimed, mismatched or unevidenced entry returns `undefined`. Treat a
+failed integrity check as an unresolved operation.
+
+The journal sets `dispatched` before invoking the executor. A live worker
+can still dispatch after a read returns `false`. Neither value establishes
+whether the application committed. Reconcile using the independent
+application receipt and never infer permission to resubmit from this read.
+
 ### Capacity
 
 `store.capacity()` reports `limit`, `used`, `remaining`, `maxDatabaseBytes`,

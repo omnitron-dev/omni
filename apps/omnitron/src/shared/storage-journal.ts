@@ -84,6 +84,11 @@ export interface TrustedJournal {
   approve(input: Readonly<StorageApproval>): StorageJobKey;
   /** Read only. A false result or error must never trigger automatic approval. */
   matchesApproval(input: Readonly<StorageApproval>, key: Readonly<StorageJobKey>): boolean;
+  /** Local claim history, including expired claims. Neither dispatch marker proves the business outcome. */
+  readClaim(
+    key: Readonly<StorageJobKey>,
+    approval: Readonly<StorageApproval>
+  ): Readonly<{ deadlineMs: number; dispatched: boolean }> | undefined;
   /** Read an unresolved, evidenced obligation without issuing, claiming or settling it. */
   readObligation(
     id: string,
@@ -444,29 +449,38 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     };
     return { businessId, row };
   }
-  function matchesApproval(input: Readonly<StorageApproval>, key: Readonly<StorageJobKey>): boolean {
+  function matchedRow(input: Readonly<StorageApproval>, key: Readonly<StorageJobKey>): Row | undefined {
     const pinned = verifiedKey(key);
-    if (!pinned) return false;
+    if (!pinned) return undefined;
     let expected: ReturnType<typeof envelope>;
     try {
       expected = envelope(input);
     } catch {
-      return false;
+      return undefined;
     }
     const { businessId, row } = expected;
-    if (!same(pinned, keyOf(businessId, row))) return false;
+    if (!same(pinned, keyOf(businessId, row))) return undefined;
     return transaction(false, () => {
       const actual = read(businessId).row;
-      return (
-        !!actual &&
-        same(keyOf(businessId, actual), pinned) &&
-        actual.inputs === row.inputs &&
-        same(actual.evidence, row.evidence) &&
-        same(actual.sizes, row.sizes) &&
-        actual.scratch === row.scratch
-      );
+      if (!actual || !same(keyOf(businessId, actual), pinned) || actual.inputs !== row.inputs ||
+          !same(actual.evidence, row.evidence) || !same(actual.sizes, row.sizes) || actual.scratch !== row.scratch)
+        return undefined;
+      return actual;
     });
   }
+  function matchesApproval(input: Readonly<StorageApproval>, key: Readonly<StorageJobKey>): boolean {
+    return matchedRow(input, key) !== undefined;
+  }
+  const readClaim: TrustedJournal['readClaim'] = (key, approval) => {
+    // Read the claim from the same authenticated snapshot as its approval.
+    // A live worker can still dispatch after a false marker was observed.
+    const row = matchedRow(approval, key);
+    if (!row?.evidence || typeof row.expires !== 'string') return undefined;
+    const deadlineMs = Date.parse(row.expires);
+    if (!Number.isFinite(deadlineMs) || new Date(deadlineMs).toISOString() !== row.expires ||
+        typeof row.dispatched !== 'boolean') return undefined;
+    return Object.freeze({ deadlineMs, dispatched: row.dispatched });
+  };
   function capacity() {
     return transaction(false, () => capacityOf(count()));
   }
@@ -730,6 +744,6 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     await authority.settleStorage({ ticket, outcome: 'committed', snapshot: snapshot.id, recovery });
     return confirmed(await authority.storageStatus(scope));
   }
-  return Object.freeze({ journal: Object.freeze(journal), approve, matchesApproval, readObligation,
+  return Object.freeze({ journal: Object.freeze(journal), approve, matchesApproval, readClaim, readObligation,
     declineReady, recoverCommitted, capacity, close });
 }

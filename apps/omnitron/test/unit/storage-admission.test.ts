@@ -9,7 +9,7 @@ import type { StorageBatch, StorageSnapshot, VolumeUse } from '../../src/shared/
 import { reservedHostBytes, StorageAdmission, storageBudget } from '../../src/infrastructure/storage-admission.js';
 
 import { InfrastructureRpcService } from '../../src/services/infrastructure.rpc-service.js';
-import { readStorageHeadroom, runStorageBatch, storageTopology } from '../../src/shared/storage-batch.js';
+import { bindStorageJob, readStorageHeadroom, runStorageBatch, storageTopology } from '../../src/shared/storage-batch.js';
 import { volumeChanges } from '../../src/commands/volume-changes.js';
 
 const GiB = 1024 ** 3;
@@ -354,6 +354,82 @@ describe('shared storage admission', () => {
     expect(service.status({ ...scope, headroom }).headroom).toBeUndefined();
     expect(wrote).toHaveBeenCalledOnce();
   });
+
+  it.each(['missing host', 'missing scratch', 'changed during submit', 'extended lease'] as const)(
+    'keeps an unverified reservation out of claim (%s)', async damage => {
+      let changeDuringScan: (() => void) | undefined;
+      const { service, db, corrupt, wrote } = fixture(sample => {
+        // Data shares capacity with the object store, WAL has a separate quota.
+        const group = sample.volumes[0]!;
+        const [wal] = group.uses.splice(1, 1);
+        sample.volumes.push({ ...group, uses: [wal!], device: '101', filesystemId: 'wal' });
+        sample.host.find(h => h.role === 'backing')!.availableBytes = 8 * GiB + 134;
+        changeDuringScan?.();
+      });
+      const owner = new InfrastructureRpcService(() => null);
+      owner.setStorageAdmission(service);
+      const peak = { volumes: [
+        { service: 'db', role: 'postgres-data', bytes: 75 },
+        { service: 'db', role: 'postgres-wal', bytes: 42 },
+      ], scratchBytes: 8 } as const;
+      const volumes = peak.volumes.map(item => ({ ...item, containerId: 'a'.repeat(64),
+        startedAt: '2026-05-30T17:19:00.000000123Z', mount: '/data' }));
+      const policy = { ...scope, expectedOwner: 'one', maxScratchBytes: 8,
+        destinations: volumes.map(({ bytes, ...pin }) => ({ ...pin, maxBytes: bytes })) };
+      const key = { ...scope, owner: 'one', id: 'page-1', revision: 0, version: 'e'.repeat(64) };
+      const claim = vi.fn(async () => false), execute = vi.fn(async () => {});
+      const worker = bindStorageJob(owner, policy, {
+        resolve: async () => ({ key, volumes, scratchBytes: 8, state: 'ready' }),
+        claim, execute, receipt: async () => undefined, claimSettlement: async () => false,
+        confirmRollback: async () => false, rollbackConfirmation: async () => undefined,
+      });
+      const ledger = () => db.kvGetSync<{ jobs: Record<string, { hold: {
+        request: StorageBatch; debts: Record<string, number>; lease: { expiresAt: string };
+      } }> }>('storage.batch.v1')!;
+      let damaged: ReturnType<typeof ledger> | undefined;
+      const damageHold = () => {
+        const current = ledger();
+        const hold = Object.values(current.jobs)[0]!.hold;
+        if (damage === 'missing host') {
+          expect(hold.debts['host/2']).toBe(10);
+          delete hold.debts['host/2'];
+        } else if (damage === 'extended lease') {
+          hold.lease.expiresAt = new Date(Date.parse(hold.lease.expiresAt) + 1000).toISOString();
+        } else {
+          expect(Object.values(hold.debts).sort((a, b) => a - b)).toEqual([50, 125, 125, 125]);
+          delete hold.request.scratchBytes;
+          // A concurrent change could leave the persisted request and debts
+          // internally consistent but different from the submitter's read.
+          if (damage === 'changed during submit') {
+            for (const device of Object.keys(hold.debts)) hold.debts[device] = hold.debts[device]! - 8;
+          }
+        }
+        corrupt(current);
+        damaged = current;
+      };
+      const before = await owner.observeStorage();
+      expect(await readStorageHeadroom(owner, policy, before, peak)).toMatchObject({ fitsPeak: true });
+      if (damage === 'missing host') {
+        expect((await service.reserve({ ...page(before.id), job: 'other', volumes: [], scratchBytes: 10 })).state)
+          .toBe('reserved');
+        damageHold();
+        expect(await readStorageHeadroom(owner, policy, await owner.observeStorage(), peak)).toMatchObject({ state: 'unknown' });
+      } else {
+        vi.spyOn(owner, 'submitStorage').mockImplementationOnce(async ticket => {
+          if (damage === 'missing scratch') damageHold();
+          else changeDuringScan = damageHold;
+          return service.submit(ticket);
+        });
+      }
+      const result = await worker.run(key.id);
+      expect(result).toMatchObject(damage === 'missing host'
+        ? { state: 'paused_capacity', reason: 'unknown' } : { state: 'reconcile' });
+      expect(damaged).toBeDefined();
+      expect(ledger()).toEqual(damaged);
+      expect(wrote).toHaveBeenCalledOnce();
+      expect(claim).not.toHaveBeenCalled();
+      expect(execute).not.toHaveBeenCalled();
+    });
 
   it.each([null, false, 0, ''])('rejects a damaged hold (%j) even with an earlier settlement', async invalid => {
     const { service, db, corrupt, wrote } = fixture();

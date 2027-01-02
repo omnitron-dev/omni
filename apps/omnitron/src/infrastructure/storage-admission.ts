@@ -165,11 +165,32 @@ function holdBinding(ledger: Ledger) {
   return createHash('sha256').update(JSON.stringify(holds)).digest('hex');
 }
 
+function storagePlan(snapshot: StorageSnapshot, request: StorageBatch) {
+  const pools = storagePools(snapshot);
+  return { pools, plan: pools ? budgetFor(snapshot, request, pools) : pause('unknown', 'inventory') };
+}
+
 /** Sum the work, never the capacities. Keep the most restrictive reserve
  * even when the job writes to another service on the shared device. */
 export function storageBudget(snapshot: StorageSnapshot, request: StorageBatch): Map<string, Budget> | StoragePressure {
-  const pools = storagePools(snapshot);
-  return pools ? budgetFor(snapshot, request, pools) : pause('unknown', 'inventory');
+  return storagePlan(snapshot, request).plan;
+}
+
+// Validate every hold, including the one submit will exclude from the sum.
+// Otherwise a missing device looks free or a shortened request shrinks its own debt.
+function unverifiedHolds(ledger: Ledger, sample: StorageSnapshot, signature: string,
+  pools: ReturnType<typeof storagePools>): StoragePressure | undefined {
+  for (const { hold } of Object.values(ledger.jobs)) {
+    if (!hold) continue;
+    if (hold.topology !== signature || hold.lease.owner !== sample.owner ||
+        hold.request.expectedOwner !== sample.owner) return pause('changed', 'unsettled inventory');
+    if (!pools) return pause('unknown', 'inventory');
+    const plan = budgetFor(sample, hold.request, pools);
+    if (!(plan instanceof Map) || plan.size !== Object.keys(hold.debts).length ||
+        [...plan].some(([device, demand]) => hold.debts[device] !== demand.requiredBytes))
+      return pause('unknown', 'ledger');
+  }
+  return undefined;
 }
 
 function fresh(snapshot: StorageSnapshot, now: number, settled: number): boolean {
@@ -250,17 +271,7 @@ export class StorageAdmission {
         !sample.host.length || sample.host.some(h => !['vm', 'backing', 'scratch'].includes(h.role)) ||
         sample.host.some(h => h.role === 'vm') !== sample.host.some(h => h.role === 'backing')) return undefined;
     const pools = storagePools(sample);
-    if (!pools) return undefined;
-    const signature = topology(sample);
-    for (const { hold } of Object.values(ledger.jobs)) {
-      if (!hold) continue;
-      if (hold.topology !== signature || hold.lease.owner !== sample.owner ||
-          hold.request.expectedOwner !== sample.owner) return undefined;
-      // Never interpret a missing device in an old or damaged debt map as zero.
-      const plan = budgetFor(sample, hold.request, pools);
-      if (!(plan instanceof Map) || plan.size !== Object.keys(hold.debts).length ||
-          [...plan].some(([device, demand]) => hold.debts[device] !== demand.requiredBytes)) return undefined;
-    }
+    if (!pools || unverifiedHolds(ledger, sample, topology(sample), pools)) return undefined;
     const debts = [...pools.keys()].map(device => heldBytes(ledger, device));
     const now = Date.now();
     if (!fresh(sample, now, Math.max(ledger.sampledAfter, ledger.lastGuards?.[jobKey(scope)]?.released ?? 0)) ||
@@ -364,14 +375,14 @@ export class StorageAdmission {
     const hold = readLedger(this.db.kvGetSync<Ledger>(key, { strict: true })).jobs[id]?.hold;
     if (!hold || hold.lease.token !== ticket.token || hold.lease.batch !== ticket.batch ||
         (hold.request.observedSettlement && !isDeepStrictEqual(hold.lease, ticket))) return pause('changed', 'ticket');
-    return this.admit(id, hold.request, [await this.freshObservation()], ticket.token);
+    return this.admit(id, hold.request, [await this.freshObservation()], hold);
   }
 
-  private admit(id: string, request: StorageBatch, samples: StorageSnapshot[], token?: string): StorageDecision {
+  private admit(id: string, request: StorageBatch, samples: StorageSnapshot[], expected?: Hold): StorageDecision {
     const next = samples.at(-1)!;
     const signature = topology(next);
     const { project, stack, job, batch, revision } = request;
-    const plans = samples.map(s => storageBudget(s, request));
+    const plans = samples.map(s => storagePlan(s, request));
     let decision: StorageDecision = pause('unknown', 'ledger');
     // Abort the SQLite transaction on refusal. Rewriting a full ledger on
     // every poll would create WAL traffic precisely when space is scarce.
@@ -387,12 +398,14 @@ export class StorageAdmission {
       if (closed && ((closed.pin.result === 'declined-unapproved' && closed.pin.id === batch) ||
           samples.some(s => Date.parse(s.measuredAt) <= closed.released))) return deny(pause('changed', job));
       const hold = prior?.hold;
+      const invalid = unverifiedHolds(ledger, next, signature, plans.at(-1)!.pools);
+      if (invalid) return deny(invalid);
       const now = Date.now();
-      if (Object.values(ledger.jobs).some(j => j.hold && j.hold.topology !== signature))
-        return deny(pause('changed', 'unsettled inventory'));
       if (samples.some(s => !fresh(s, now, ledger.sampledAfter))) return deny(pause('expired', 'snapshot'));
-      if (token) {
-        if (!hold || hold.lease.token !== token || hold.submitted || hold.topology !== signature)
+      if (expected) {
+        // The new scan ran outside the transaction. Never dispatch a different
+        // request or lease, even if it still has the same token and valid debts.
+        if (!hold || hold.submitted || !isDeepStrictEqual(hold, expected))
           return deny(pause('changed', 'ticket'));
         if (Date.parse(hold.lease.expiresAt) <= now) return deny(pause('expired', 'ticket'));
       } else {
@@ -402,7 +415,7 @@ export class StorageAdmission {
         if (!prior && Object.keys(ledger.jobs).length >= 1024) return deny(pause('busy', 'job limit'));
       }
       const debts: Record<string, number> = {};
-      for (const plan of plans) {
+      for (const { plan } of plans) {
         if (!(plan instanceof Map)) return deny(plan);
         for (const [device, budget] of plan) {
           const pressure = insufficientSpace(budget, heldBytes(ledger, device, hold));
@@ -414,8 +427,8 @@ export class StorageAdmission {
         ...(request.observedSettlement && { observedSettlement: true as const }),
         owner: next.owner, expiresAt: next.expiresAt };
       ledger.jobs[id] = { ...prior, revision, hold: { lease, request, debts, topology: signature,
-        ...(request.observedSettlement && { observation: next.id }), measuredAt: next.measuredAt, submitted: !!token } };
-      decision = { state: token ? 'admitted' : 'reserved', reservation: lease };
+        ...(request.observedSettlement && { observation: next.id }), measuredAt: next.measuredAt, submitted: !!expected } };
+      decision = { state: expected ? 'admitted' : 'reserved', reservation: lease };
       return ledger;
     };
     try { this.db.kvUpdateSync<Ledger>(key, update); }

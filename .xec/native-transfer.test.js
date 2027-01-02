@@ -1189,6 +1189,58 @@ for (const [mode, refusal] of [
   });
 }
 
+for (const outcome of ['progress', 'idle', 'deadline', 'cancel']) {
+  test('native full GET beyond five minutes with two chunks: ' + outcome, async (t) => {
+    const { input, zip, selected, verify } = await fixture(t);
+    const stop = new AbortController();
+    input.context.signal = stop.signal;
+    const timeoutMs = outcome === 'deadline' ? 510_000 : 3_600_000;
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+    // AbortSignal.timeout uses Node's internal timers, outside the mock clock.
+    t.mock.method(AbortSignal, 'timeout', (ms) => {
+      const deadline = new AbortController();
+      setTimeout(() => deadline.abort(new DOMException('Transfer expired', 'TimeoutError')), ms);
+      return deadline.signal;
+    });
+    const aborted = [];
+    const execute = t.mock.method(ExecutionEngine.prototype, 'execute', async ({ stdout, signal }) => {
+      const advance = (ms) => {
+        t.mock.timers.tick(ms);
+        aborted.push(signal.aborted);
+      };
+      const middle = Math.floor(zip.length / 2);
+      advance(200_000);
+      stdout.write(zip.subarray(0, middle));
+      advance(200_000);
+      stdout.write(zip.subarray(middle, outcome === 'progress' ? zip.length : -1));
+      // Pass the first chunk's idle limit. Only the second chunk can renew it.
+      advance(outcome === 'idle' ? 299_999 : 109_999);
+      if (outcome === 'cancel') stop.abort(Error('cancel mid-transfer'));
+      advance(2);
+      await new Promise(resolve => stdout.end(resolve));
+      return signal.aborted ? { exitCode: 1, aborted: true } : { exitCode: 0 };
+    });
+    const transfer = receiveNative({ ...input, fullGet: true, timeoutMs });
+    if (outcome === 'progress') {
+      await transfer;
+      await verify();
+    } else {
+      await assert.rejects(transfer, {
+        cancel: /cancel mid-transfer/,
+        deadline: { name: 'TimeoutError' },
+        idle: /archive GET stalled/,
+      }[outcome]);
+      assert.deepEqual(await readdir(input.directory), []);
+    }
+    assert.deepEqual(aborted, [false, false, false, outcome !== 'progress']);
+    assert.equal(execute.mock.callCount(), 1);
+    const [options] = execute.mock.calls[0].arguments;
+    assert.equal(options.timeout, timeoutMs);
+    assert.equal(options.args.includes('-i'), false);
+    assert.equal(selected.mock.callCount(), outcome === 'progress' ? 1 : 0);
+  });
+}
+
 test('CI fallback retains the original deadline and propagates it into re-selection', async (t) => {
   const { input } = await fixture(t);
   const execute = t.mock.method(ExecutionEngine.prototype, 'execute', async () => ({ exitCode: 1 }));

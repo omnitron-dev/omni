@@ -20,28 +20,47 @@ const width = 6,
   blockSize = 1024 ** 2;
 // Capture binary bytes in a bounded private Writable, never as decoded stdout,
 // and give Xec no stderr destination or sensitive argument.
-async function capture(root, argv, signal, max, destination) {
+async function capture(root, argv, signal, max, destination, transfer) {
   const output = [],
     controller = new AbortController();
-  let bytes = 0;
+  // A whole ZIP may take longer than a single range. Bound inactivity
+  // separately while the original receive deadline covers all requests.
+  const idleMs = 300_000, reportStep = 16 * blockSize;
+  let bytes = 0, idle, nextReport = reportStep;
+  const stalled = () => controller.abort(new Refusal('archive GET stalled'));
+  function watch() {
+    clearTimeout(idle);
+    idle = setTimeout(stalled, idleMs);
+    idle.unref?.();
+  }
+  function checkTransfer() {
+    signal.throwIfAborted();
+    ensure(bytes <= max, 'response too large');
+    controller.signal.throwIfAborted();
+  }
   const sink = new Writable({
     write(chunk, _encoding, done) {
       bytes += chunk.length;
       if (bytes > max) controller.abort();
-      else if (destination) destination.set(chunk, bytes - chunk.length);
-      else output.push(Buffer.from(chunk));
+      else if (destination) {
+        destination.set(chunk, bytes - chunk.length);
+        if (chunk.length && idle && !signal.aborted && !controller.signal.aborted) watch();
+        if (bytes >= nextReport && bytes < max) {
+          nextReport = (Math.floor(bytes / reportStep) + 1) * reportStep;
+          transfer.progress('Received ' + bytes + '/' + max + ' native bytes');
+        }
+      } else output.push(Buffer.from(chunk));
       done();
     },
   });
   function interrupted() {
-    signal.throwIfAborted();
-    ensure(bytes <= max, 'response too large');
     // A partial or otherwise failed body is not an empty transport outage.
     ensure(!destination || bytes === 0, 'interrupted archive response');
     throw new InterruptedGet();
   }
   let result;
   try {
+    if (destination) watch();
     result = await $.execute({
       command: 'gh',
       args: argv,
@@ -61,17 +80,19 @@ async function capture(root, argv, signal, max, destination) {
       },
       progress: { enabled: false },
       maxBuffer: max,
-      timeout: 300000,
+      timeout: destination ? transfer.timeoutMs : idleMs,
       nothrow: true,
       throwOnNonZeroExit: false,
     });
   } catch (error) {
-    signal.throwIfAborted();
-    if (destination && bytes <= max && error?.name === 'AbortError') throw new Refusal('archive GET cancelled');
+    checkTransfer();
+    if (destination && error?.name === 'AbortError') throw new Refusal('archive GET cancelled');
     interrupted();
+  } finally {
+    clearTimeout(idle);
+    idle = undefined;
   }
-  signal.throwIfAborted();
-  ensure(bytes <= max, 'response too large');
+  checkTransfer();
   if (destination) {
     ensure(!result.aborted && !result.signal, 'archive GET cancelled');
     if (result.exitCode !== 0) interrupted();
@@ -305,7 +326,7 @@ async function receive({ root, repo, artifact, context, evidence, select, timeou
     // failure before any bytes arrived may use the shared range deadline.
     const args = ['api', '--hostname', 'github.com', '--method', 'GET', '-H', 'Accept-Encoding: identity', route];
     try {
-      await capture(root, args, signal, size, archive);
+      await capture(root, args, signal, size, archive, { timeoutMs, progress });
       signal.throwIfAborted();
       completed = size;
       fresh.length = 0;

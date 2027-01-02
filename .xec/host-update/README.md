@@ -117,7 +117,9 @@ fetching artifacts, never to activation.
 
 The standard GitHub reader fetches a native ZIP of up to 160 MiB in one
 request for release qualification, `update qualify`, `update fetch` and
-`host-operator`. If the request fails before any bytes arrive, it checks
+`host-operator`. The full transfer keeps its overall deadline. Five minutes
+without a byte of progress stops the transfer, even within that deadline.
+If a transport failure occurs before any bytes arrive, the reader checks
 the selected artifact again before trying ranges within the same deadline.
 It rejects interrupted partial bodies and conflicting sizes or digests.
 The operator command writes progress to stderr and the result to stdout.

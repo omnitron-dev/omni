@@ -43,7 +43,7 @@ try {
   const ownerPkg=locations[0],options='--max-old-space-size=8192', cfg={name:'api',env:{NODE_OPTIONS:options}};
   // Execute the launch check from the package that the fixture owner actually serves.
   for (const file of ['dist/release/runtime-provenance.js', 'dist/release/installed-origin.js', 'dist/release/package-resolution.js',
-    'dist/release/target-runtime.js', 'dist/shared/shell-escape.js', 'data/operations/runtime-identity.js']) {
+    'dist/release/target-runtime.js', 'dist/shared/git-oid.js', 'dist/shared/shell-escape.js', 'data/operations/runtime-identity.js']) {
     const out = path.join(ownerPkg, file);
     await fs.mkdir(path.dirname(out), {recursive:true});
     const source = file.startsWith('dist/') ? path.join(dist, file.slice(5)) : path.resolve(import.meta.dirname, '../..', file);

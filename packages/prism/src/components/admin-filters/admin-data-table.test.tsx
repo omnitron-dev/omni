@@ -12,6 +12,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { createRef } from 'react';
 import { createPortal } from 'react-dom';
 
 import { AdminDataTable } from './admin-data-table.js';
@@ -537,6 +538,53 @@ describe('AdminDataTable', () => {
 
 describe('AdminDataTable read states', () => {
   const table = { columns, page: 0, pageSize: 10, onPageChange: () => {}, data: [], total: 0 };
+
+  it('exposes the same scroll region throughout loading, refresh, empty and error states', () => {
+    const viewportRef = createRef<HTMLDivElement>();
+    const props = { ...table, viewportRef, scrollLabel: 'Orders', maxHeight: 120 };
+    const { rerender, unmount } = render(<AdminDataTable {...props} loading />);
+    const region = screen.getByRole('region', { name: 'Orders' });
+    expect(viewportRef.current).toBe(region);
+    expect(region).toBeInstanceOf(HTMLDivElement);
+    expect(region).toHaveStyle({ overflow: 'auto', maxHeight: '120px' });
+    expect(region).toContainElement(screen.getByRole('table'));
+    const loaded = { ...props, data: rows, total: rows.length };
+    rerender(<AdminDataTable {...loaded} />);
+    expect(viewportRef.current).toBe(region);
+    expect(region).not.toContainElement(screen.getByRole('button', { name: /next page/i }));
+    rerender(<AdminDataTable {...loaded} refreshing />);
+    expect(viewportRef.current).toBe(region);
+    rerender(<AdminDataTable {...props} />);
+    expect(viewportRef.current).toBe(region);
+    rerender(<AdminDataTable {...props} loadError="Unavailable" />);
+    expect(viewportRef.current).toBe(region);
+    viewportRef.current!.focus();
+    expect(region).toHaveFocus();
+    unmount();
+    expect(viewportRef.current).toBeNull();
+  });
+
+  it('keeps row focus restoration independent of changes to the external viewport ref', () => {
+    const first = createRef<HTMLDivElement>();
+    const detach = vi.fn();
+    const next = vi.fn((_node: HTMLDivElement | null) => detach);
+    const props = { ...table, data: rows, total: rows.length, onRowClick: vi.fn() };
+    const { rerender } = render(<AdminDataTable {...props} viewportRef={first} />);
+    const region = first.current!;
+    const row = screen.getByText('Alpha').closest('tr')!;
+    row.focus();
+    rerender(<AdminDataTable {...props} viewportRef={next} refreshing />);
+    expect(first.current).toBeNull();
+    expect(next).toHaveBeenCalledExactlyOnceWith(region);
+    expect(region).toHaveFocus();
+    rerender(<AdminDataTable {...props} viewportRef={next} refreshing />);
+    expect(detach).not.toHaveBeenCalled();
+    rerender(<AdminDataTable {...props} />);
+    expect(detach).toHaveBeenCalledOnce();
+    expect(row).toHaveFocus();
+    fireEvent.keyDown(row, { key: 'Escape' });
+    expect(region).toHaveFocus();
+  });
 
   it('parks row focus during a refresh and follows only the same keyed element', async () => {
     const user = userEvent.setup();

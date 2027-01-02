@@ -8,9 +8,10 @@
  * @module components/drawer
  */
 
-import type { ReactNode, RefObject } from 'react';
-import { useOverlayFocusReturn } from '../../core/hooks/use-overlay-focus-return.js';
+import { useId, type ReactNode } from 'react';
+import { useOverlayFocusReturn, type OverlayFocusReturnOptions } from '../../core/hooks/use-overlay-focus-return.js';
 import MuiDrawer from '@mui/material/Drawer';
+import useMediaQuery from '@mui/material/useMediaQuery';
 import Box from '@mui/material/Box';
 import IconButton from '@mui/material/IconButton';
 import Typography from '@mui/material/Typography';
@@ -41,6 +42,8 @@ export interface DrawerProps {
   showCloseButton?: boolean;
   /** Close button icon */
   closeIcon?: ReactNode;
+  /** Localized accessible name for the close button. */
+  closeLabel?: string;
   /** Header actions */
   headerActions?: ReactNode;
   /** Footer content */
@@ -50,9 +53,9 @@ export interface DrawerProps {
   /** On close handler */
   onClose?: () => void;
   /** Explicit opener for temporary drawers on platforms that do not focus a tapped button. */
-  returnFocusRef?: RefObject<HTMLElement | null>;
-  /** Visible alternative when a responsive layout removes or hides the opener. */
-  fallbackFocusRef?: RefObject<HTMLElement | null>;
+  returnFocusRef?: OverlayFocusReturnOptions['returnFocusRef'];
+  /** One alternative or an ordered list. The first visible, focusable control wins. */
+  fallbackFocusRef?: OverlayFocusReturnOptions['fallbackFocusRef'];
   /** Variant: permanent, persistent, or temporary */
   variant?: 'permanent' | 'persistent' | 'temporary';
   /** Props for the Paper component */
@@ -96,6 +99,7 @@ export function Drawer({
   height = 'auto',
   showCloseButton = true,
   closeIcon,
+  closeLabel = 'Close drawer',
   headerActions,
   footer,
   children,
@@ -109,6 +113,9 @@ export function Drawer({
   const isHorizontal = anchor === 'left' || anchor === 'right';
   const drawerSize = isHorizontal ? { width } : { height };
   const temporary = variant === 'temporary';
+  const titleId = useId();
+  const labelByTitle = temporary && title && !PaperProps?.['aria-label'] && !PaperProps?.['aria-labelledby'];
+  const reducedMotion = useMediaQuery('(prefers-reduced-motion: reduce)');
   const onExited = useOverlayFocusReturn(temporary && !!open, { returnFocusRef, fallbackFocusRef, waitForExit: true });
 
   return (
@@ -125,14 +132,17 @@ export function Drawer({
           if (event.key === 'Tab' || event.key === 'Enter' || event.key === ' ') event.preventDefault();
         },
       } : undefined}
-      transitionDuration={{ enter: 300, exit: 250 }}
+      transitionDuration={reducedMotion ? 0 : { enter: 300, exit: 250 }}
       sx={sx}
       slotProps={{
         backdrop: { sx: { backdropFilter: 'blur(2px)' } },
         transition: temporary ? { onExited } : undefined,
         paper: {
+          ...(labelByTitle && { 'aria-labelledby': titleId }),
           sx: {
             ...drawerSize,
+            maxWidth: '100%',
+            boxSizing: 'border-box',
             display: 'flex',
             flexDirection: 'column',
             pointerEvents: temporary && !open ? 'none' : undefined,
@@ -148,19 +158,21 @@ export function Drawer({
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
+              flexShrink: 0,
+              gap: 1,
               p: 2,
               minHeight: 64,
             }}
           >
             {title && (
-              <Typography variant="h6" component="div">
+              <Typography id={titleId} variant="h6" component="div" sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>
                 {title}
               </Typography>
             )}
-            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, ml: 'auto' }}>
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, marginInlineStart: 'auto', flexShrink: 0 }}>
               {headerActions}
               {showCloseButton && onClose && (
-                <IconButton onClick={onClose} edge="end" size="small" aria-label="Close drawer">
+                <IconButton onClick={onClose} size="small" aria-label={closeLabel} sx={{ minWidth: 44, minHeight: 44 }}>
                   {closeIcon ?? <DefaultCloseIcon />}
                 </IconButton>
               )}

@@ -230,9 +230,51 @@ it.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_FIELD_BROWSER === 
       await press('Enter');
       await dialog.waitFor({ state: 'hidden' });
       expect(await focused(after)).toBe(true);
+      // The first fallback has a box inside the window but is fully clipped
+      // by its parent. Once the last row goes away the table stays visible.
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      await page.evaluate(() => { document.documentElement.style.fontSize = '200%'; });
+      await read('review');
+      const queue = page.getByRole('region', { name: 'Pending requests' });
+      const review = page.getByRole('button', { name: 'Review' });
+      const resolveRequest = page.getByRole('button', { name: 'Resolve' });
+      await queue.focus();
+      await press('Tab');
+      expect(await focused(review)).toBe(true);
+      await press('Enter');
+      await resolveRequest.waitFor();
+      await press('Escape');
+      await resolveRequest.waitFor({ state: 'detached' });
+      await expect.poll(() => focused(review)).toBe(true);
+      const position = () => page.evaluate(() => [window.scrollX, window.scrollY]);
+      const beforeReview = await position();
+      await press('Enter');
+      await resolveRequest.waitFor();
+      const reviewDialog = page.getByRole('dialog', { name: 'Проверка заявки №20270000000001' });
+      const closeButton = reviewDialog.getByRole('button', { name: 'Закрыть' });
+      await press('Tab');
+      expect(await focused(closeButton)).toBe(true);
+      expect(await reviewDialog.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
+      expect(await closeButton.evaluate(node => {
+        const box = node.getBoundingClientRect();
+        return box.width >= 44 && box.height >= 44 && box.left >= 0 && box.right <= innerWidth;
+      })).toBe(true);
+      await press('Tab');
+      expect(await focused(resolveRequest)).toBe(true);
+      await press('Enter');
+      await resolveRequest.waitFor({ state: 'detached' });
+      await expect.poll(() => focused(queue)).toBe(true);
+      expect(await review.count()).toBe(0);
+      expect(await position()).toEqual(beforeReview);
+      expect(await queue.evaluate(node => {
+        const box = node.getBoundingClientRect();
+        const style = getComputedStyle(node);
+        return box.top >= 0 && box.top < innerHeight && box.left >= 0 && box.right <= innerWidth
+          && node.matches(':focus-visible') && style.outlineStyle === 'solid' && parseFloat(style.outlineWidth) >= 2;
+      })).toBe(true);
       await page.close();
     }
   } finally {
     await browser.close();
   }
-}, 30_000);
+}, 45_000);

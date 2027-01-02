@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Prism's `AdminDataTable` exposes its scrollable region through `viewportRef`. Temporary drawers and `useOverlayFocusReturn` accept an ordered list of fallback refs when the original control disappears. Drawers use their title as an accessible name by default and support a localized `closeLabel`.
 - Trusted storage schedulers can record a final refusal before approval, read the same decision after a lost reply and compare the observed topology with `storageTopology`. A refusal consumes one journal slot. Schedulers persist an `attemptId` before asking for a decline guard. The guard blocks competing work in the same job and owner handoff until the application records the outcome.
 - Titan Database reports completed query counts, elapsed time, slow queries and their threshold separately from health probes. Consumers can detect unavailable measurements and counter resets without collecting SQL or parameter values.
 - Fleet operators can revalidate a sealed deployment against the current preservation plan and observe the controller receipt after an interrupted response.
@@ -22,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- If approval wins a race with a refusal, storage withdrawal waits for the controller to confirm the guard release and report a newer observation. Earlier observations leave the ready job intact.
 - Resetting a Prism upload field or rejecting a file clears the browser's stale selection. Keyboard navigation in a horizontally scrolled admin table brings partially hidden actions into view. Form alerts respect reduced motion when scrolling into view.
 - Closing a tab after a delay preserves focus when the user has moved to another field or tab.
 - Transfer eviction preserves pending preparation. A damaged archive no longer prevents cleanup of unrelated verified releases.

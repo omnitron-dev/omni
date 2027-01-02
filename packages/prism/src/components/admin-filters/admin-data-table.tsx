@@ -12,8 +12,9 @@ import { EmptyIcon } from '../../icons/empty.js';
  */
 
 import { Fragment } from 'react';
-import type { FocusEvent, ReactNode, SyntheticEvent } from 'react';
+import type { FocusEvent, ReactNode, Ref, SyntheticEvent } from 'react';
 import { useCallback, useLayoutEffect, useMemo, useRef } from 'react';
+import { useForkRef } from '@mui/material/utils';
 import MuiTable from '@mui/material/Table';
 import TableBody from '@mui/material/TableBody';
 import TableCell from '@mui/material/TableCell';
@@ -164,6 +165,12 @@ export interface AdminDataTableProps<T> {
   minWidth?: number | string;
   /** Accessible name of the scrollable table region. */
   scrollLabel?: string;
+  /**
+   * Ref to the focusable scroll region around the table, excluding pagination.
+   * The same element stays mounted through loading, refresh, empty and error
+   * states. Use it to restore focus when the originating row disappears.
+   */
+  viewportRef?: Ref<HTMLDivElement>;
   /** Container max height */
   maxHeight?: number | string;
   /**
@@ -341,6 +348,7 @@ export function AdminDataTable<T>({
   maxHeight,
   minWidth,
   scrollLabel,
+  viewportRef,
   paginationLabels,
   sx,
   selectable = false,
@@ -357,6 +365,8 @@ export function AdminDataTable<T>({
   // Native inert blurs a focused row. Keep keyboard navigation in its
   // viewport and restore only the same keyed DOM node, never a row index.
   const bodyRef = useRef<HTMLTableSectionElement>(null);
+  const viewportElement = useRef<HTMLDivElement>(null);
+  const handleViewportRef = useForkRef(viewportElement, viewportRef);
   const pager = useRef<HTMLDivElement>(null);
   const emptyPrevious = useRef<HTMLButtonElement>(null);
   const pageRequest = useRef<{ page: number; direction: 'previous' | 'next' } | null>(null);
@@ -376,7 +386,7 @@ export function AdminDataTable<T>({
     const request = pageRequest.current;
     if (!refreshing && !parked.current && !action && !request) return;
     const body = bodyRef.current;
-    const viewport = body?.closest<HTMLElement>('[role="region"]');
+    const viewport = viewportElement.current;
     if (!body || !viewport) return;
     const active = body.ownerDocument.activeElement;
     // MUI can move focus to the opposite arrow. Fall back to the results
@@ -588,6 +598,7 @@ export function AdminDataTable<T>({
         </Stack>
       )}
       <TableViewport
+        ref={handleViewportRef}
         label={scrollLabel}
         maxHeight={maxHeight}
         keyboardNavigation={!busy}

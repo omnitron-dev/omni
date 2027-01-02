@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
 import { ThemeProvider } from '@mui/material/styles';
@@ -6,6 +6,7 @@ import Button from '@mui/material/Button';
 import { createPrismTheme } from '../../src/theme/create-theme.js';
 import { AdminDataTable } from '../../src/components/admin-filters/admin-data-table.js';
 import { ConfirmDialog } from '../../src/components/confirm-dialog/confirm-dialog.js';
+import { Drawer } from '../../src/components/drawer/drawer.js';
 
 const root = createRoot(document.querySelector('main')!);
 const rows = [{ id: 'a', group: 'one' }, { id: 'b', group: 'one' }];
@@ -24,7 +25,40 @@ function Decision() {
   </>;
 }
 
+function ReviewQueue() {
+  const [open, setOpen] = useState(false);
+  const [pending, setPending] = useState(true);
+  const filters = useRef<HTMLButtonElement>(null);
+  const obscured = useRef<HTMLButtonElement>(null);
+  const viewport = useRef<HTMLDivElement>(null);
+  const opener = useRef<HTMLButtonElement>(null);
+  return <>
+    <div style={{ height: 40, overflow: 'hidden', position: 'relative' }}>
+      <button ref={obscured} type="button" style={{ position: 'absolute' }}>Category</button>
+      <div aria-hidden style={{ position: 'absolute', inset: 0, background: 'white' }} />
+      <div style={{ height: 56 }} />
+      <button ref={filters} type="button">All requests</button>
+    </div>
+    <AdminDataTable
+      data={pending ? rows.slice(0, 1) : []}
+      viewportRef={viewport} scrollLabel="Pending requests"
+      rowKey={row => row.id} page={0} pageSize={20} total={pending ? 1 : 0}
+      onPageChange={() => {}}
+      columns={[{ key: 'id', header: 'Request', render: () =>
+        <button ref={opener} type="button" onClick={() => setOpen(true)}>Review</button> }]}
+    />
+    <Drawer open={open} width={420} title="Проверка заявки №20270000000001" closeLabel="Закрыть"
+      returnFocusRef={opener} fallbackFocusRef={[filters, obscured, viewport]} onClose={() => setOpen(false)}>
+      <button type="button" onClick={() => { setPending(false); setOpen(false); }}>Resolve</button>
+    </Drawer>
+  </>;
+}
+
 function render(state: string) {
+  if (state === 'review') {
+    flushSync(() => root.render(<ThemeProvider theme={theme}><ReviewQueue /></ThemeProvider>));
+    return;
+  }
   const wide = state.startsWith('actions');
   const page = ['first', 'middle', 'last'].indexOf(state);
   const data = page >= 0 ? results.slice(20 * page, 20 * (page + 1))

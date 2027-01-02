@@ -446,7 +446,15 @@ layouts, treating a single final slash as an alias. Pass
 An explicit `onItemClick` owns routing and takes precedence. Ordinary
 Prism buttons and links keep their native behavior.
 
-The `Menu` component accepts `aria-label` or `aria-labelledby` for the menu list. A temporary `Drawer` can receive a `returnFocusRef` to its trigger and a `fallbackFocusRef` to a visible alternative if a layout change hides or removes that trigger. Focus returns after the exit transition without scrolling the page.
+The `Menu` component accepts `aria-label` or `aria-labelledby` for the menu list.
+
+Give a temporary `Drawer` a visible `title` and translate its close button with
+`closeLabel`. For an icon-only header, provide `PaperProps={{ 'aria-label': panelName }}`.
+An explicit accessible name takes precedence over the title. When a decision removes
+the opening row, pass the table's `viewportRef` as a fallback so the keyboard user
+can continue from the updated results.
+
+For a temporary `Drawer`, set `returnFocusRef` to the trigger and `fallbackFocusRef` to a single ref or an ordered list such as `[searchRef, resultsRef]`. Use `tabIndex={-1}` on a results heading if it needs to receive focus programmatically. After exit, `useOverlayFocusReturn` tries the visible trigger, previous focus and alternatives in order. It checks the current viewport, scroll containers and overlap before restoring focus without scrolling. If no visible target is usable, it preserves the original opener or previous focus when available. Focus that has moved to another control stays there. The drawer skips its slide animation when the user prefers reduced motion.
 
 For server-rendered links, import `useDocSidebarScroll` from `@omnitron-dev/prism/components/doc-layout`. Call `useDocSidebarScroll(rootRef, { title, firstItem, activeId })` with a ref to the inner navigation, a stable first item ID and the active document ID. Mark the current link with `aria-current="page"` and place the navigation inside its scrolling region. Set `enabled: false` to suspend restoration.
 

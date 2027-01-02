@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import { DaemonStateStore } from '../../src/daemon/daemon-state-store.service.js';
+import { copyRuntimeTree } from '../../src/daemon/runtime-copy.js';
 import { RuntimeInstallation } from '../../src/daemon/runtime-installation.js';
 import { sealRuntimeArtifact } from '../../src/shared/runtime-artifact.js';
 import { retireInterruptedCopy } from '../../src/commands/user-installation-retention.js';
@@ -51,11 +52,11 @@ async function fixture(extra = 0) {
   const lease = { pid: 12345, token: randomUUID(), acquiredAt: new Date(Date.now() - 1000).toISOString() };
   raw.kvSetSync('runtime.lease', lease);
   const stage = path.join(releases, '.install-' + lease.token);
-  const copy = (destination: string) => fs.cpSync(registry.releasePath(target), destination,
-    { recursive: true, verbatimSymlinks: true });
-  copy(stage);
+  // Model an interrupted installer, including the permissions of private directories.
+  const copy = (destination: string) => copyRuntimeTree(registry.releasePath(target), destination);
+  await copy(stage);
   const other = path.join(releases, '.install-' + randomUUID());
-  copy(other);
+  await copy(other);
   await new Promise(resolve => setTimeout(resolve, 5));
   const { review } = registry.recoverAbandonedInstallation();
   registry.recoverAbandonedInstallation(review);
@@ -71,6 +72,8 @@ async function fixture(extra = 0) {
 it('removes one exact retired scratch copy only and retains every published tree and original receipt', async () => {
   const f = await fixture(252); // Last batch contains only the empty root.
   const receipt = raw.kvGetSync(f.key);
+  for (const name of ['', 'packages'])
+    expect(fs.lstatSync(path.join(f.stage, name)).mode).toBe(fs.lstatSync(path.join(f.releases, f.target, name)).mode);
   await expect(f.run()).resolves.toBe(true);
   expect(f.confirm).toHaveBeenCalledWith(true);
   expect(fs.existsSync(f.stage)).toBe(false);
@@ -98,7 +101,7 @@ it('does not leave a lease or reuse a partially retired input when an unlink fai
 });
 
 it.each(['no receipt', 'wrong receipt', 'after reboot', 'live PID', 'activation', 'reserved', 'different rollback',
-  'damaged rollback', 'damaged target', 'added directory', 'replacement', 'redirect', 'hardlink', 'bind',
+  'damaged rollback', 'damaged target', 'added directory', 'different directory mode', 'replacement', 'redirect', 'hardlink', 'bind',
   'late installation', 'late owner loss', 'late rollback change', 'late file'] as const)(
   'keeps all copies when uncertain about %s', async fault => {
     const f = await fixture();
@@ -114,9 +117,10 @@ it.each(['no receipt', 'wrong receipt', 'after reboot', 'live PID', 'activation'
     if (fault === 'damaged rollback') fs.unlinkSync(path.join(rollback, 'node'));
     if (fault === 'damaged target') fs.unlinkSync(path.join(current, 'node'));
     if (fault === 'added directory') fs.mkdirSync(path.join(f.stage, 'unsealed'));
+    if (fault === 'different directory mode') fs.chmodSync(path.join(f.stage, 'packages'), 0o755);
     if (fault === 'replacement' || fault === 'redirect') {
       fs.renameSync(f.stage, f.stage + '-saved');
-      if (fault === 'replacement') f.copy(f.stage);
+      if (fault === 'replacement') await f.copy(f.stage);
       else fs.symlinkSync(current, f.stage);
     }
     if (fault === 'hardlink') fs.linkSync(path.join(f.stage, 'node'), path.join(home, 'extra'));

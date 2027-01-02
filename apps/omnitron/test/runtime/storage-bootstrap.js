@@ -5,10 +5,11 @@
  */
 import assert from 'node:assert/strict';
 import { exec } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
@@ -35,12 +36,15 @@ try {
   const consumer = path.join(temp, 'consumer.js');
   await fs.writeFile(consumer, `
     export * as api from '@omnitron-dev/omnitron/storage-bootstrap';
-    export { readStorageHeadroom } from '@omnitron-dev/omnitron/storage-batch';
+    export { openStorageJournal, readStorageHeadroom } from '@omnitron-dev/omnitron/storage-batch';
+    export const storage = import.meta.resolve('@omnitron-dev/omnitron/storage-batch');
     export { verifyInstalledRuntime } from '@omnitron-dev/omnitron/runtime';
     export const resolved = import.meta.resolve('@omnitron-dev/omnitron/storage-bootstrap');
   `);
-  const { api, readStorageHeadroom, verifyInstalledRuntime, resolved } = await import(pathToFileURL(consumer).href);
+  const { api, storage, openStorageJournal, readStorageHeadroom, verifyInstalledRuntime, resolved } =
+    await import(pathToFileURL(consumer).href);
   assert.equal(resolved, pathToFileURL(path.join(dist, 'orchestrator/storage-bootstrap.js')).href);
+  assert.equal(storage, pathToFileURL(path.join(dist, 'shared/storage-batch.js')).href);
   assert.deepEqual(Object.keys(api), ['startStorageBootstrap']);
   // The consumer and its owner must agree on compiled snapshot and debt encoding.
   const { StorageAdmission } = await load('infrastructure/storage-admission');
@@ -58,6 +62,7 @@ try {
   assert.equal(view.state, 'observed');
   assert.equal(view.minimumMarginBytes, 4 * GiB);
   assert.equal(view.writeVerified, false);
+  const journal = await verifyStorageJobs(StorageAdmission, readStorageHeadroom, openStorageJournal);
 
   const source = path.join(temp, 'source'), root = path.join(temp, 'installed');
   await fs.mkdir(path.join(source, 'dist'), { recursive: true });
@@ -204,7 +209,130 @@ try {
   assert.deepEqual(events, ['closed']);
   console.log(JSON.stringify({ test: 'installed-storage-bootstrap', commit: build.commit, artifactSha256,
     treeSha256: evidence.treeSha256, confirmed: true, explicitAlias: true,
-    revokedAfterStart: true, rejectedChangedBytes: true }));
+    revokedAfterStart: true, rejectedChangedBytes: true, peakBoundary: true, journal }));
 } finally {
   await fs.rm(temp, { recursive: true, force: true });
+}
+
+async function verifyStorageJobs(StorageAdmission, readStorageHeadroom, openStorageJournal) {
+  const { InfrastructureRpcService } = await load('services/infrastructure.rpc-service');
+  const GiB = 1024 ** 3;
+  const scope = { project: 'shop', stack: 'test', job: 'catalog' };
+  const expectedOwner = 'owner';
+  const startedAt = new Date().toISOString();
+  const pins = ['postgres-data', 'postgres-wal', 'minio-data'].map((role, i) => ({
+    service: i === 2 ? 'store' : 'db', role, containerId: (i === 2 ? 'b' : 'a').repeat(64),
+    startedAt, mount: '/' + role,
+  }));
+  const policy = { ...scope, expectedOwner, maxScratchBytes: 8,
+    destinations: pins.slice(0, 2).map(pin => ({ ...pin, maxBytes: 100 })) };
+  const peak = { scratchBytes: 8, volumes: policy.destinations.map(({ service, role }, i) =>
+    ({ service, role, bytes: i ? 42 : 75 })) };
+  const unknown = { state: 'unknown', unit: 'byte', writeVerified: false };
+  // One TiB shared by PG and MinIO. Even a PG-only job must preserve MinIO's floor.
+  const floor = Math.floor(1024 * GiB / 100) + 2 * GiB + 1;
+  let short, ledger = null, writes = 0;
+  const db = {
+    kvGetSync: () => structuredClone(ledger),
+    kvUpdateSync(_key, update) {
+      const next = update(structuredClone(ledger));
+      ledger = structuredClone(next);
+      writes++;
+      return next;
+    },
+  };
+  async function collect() {
+    const now = Date.now(), measuredAt = new Date(now).toISOString();
+    const reading = (resource, margin, reserve = 8 * GiB) => ({
+      observedAt: measuredAt, totalBytes: (resource === 'data' ? 1024 : 512) * GiB,
+      availableBytes: reserve + 10 + margin - Number(short === resource),
+    });
+    function volume(device, room, indices) {
+      return { engine: 'local', device, filesystemId: device, ...room,
+        uses: indices.map(i => ({ project: scope.project, stack: scope.stack, ...pins[i],
+          container: pins[i].service, ...room })) };
+    }
+    const volumes = [volume('100', reading('data', 125, floor), [0, 2])];
+    if (short !== 'missing-wal') volumes.push(volume('101', reading('wal', 50), [1]));
+    return { id: randomUUID(), owner: expectedOwner, measuredAt, expiresAt: new Date(now + 30_000).toISOString(),
+      gaps: [], writeVerified: false, volumes, host: ['vm', 'scratch', 'backing'].map(role =>
+        ({ role, device: role === 'backing' ? '2' : '1', ...reading(role, 125) })) };
+  }
+  function owner() {
+    const rpc = new InfrastructureRpcService(() => null);
+    rpc.setStorageAdmission(new StorageAdmission(db, collect, () => expectedOwner));
+    return rpc;
+  }
+  const authority = owner();
+  const before = await authority.observeStorage();
+  assert.equal((await readStorageHeadroom(authority, policy, before, peak)).fitsPeak, true);
+  // A second admission instance changes the same ledger without superseding
+  // the first instance's snapshot. Only a debt check can detect this race.
+  const peer = owner();
+  const hold = await peer.reserveStorage({ ...scope, job: 'other', expectedOwner, batch: 'held',
+    revision: 0, snapshot: (await peer.observeStorage()).id, volumes: [], scratchBytes: 10 });
+  assert.equal(hold.state, 'reserved');
+  const baseline = writes;
+  assert.deepEqual(await readStorageHeadroom(authority, policy, before, peak), unknown);
+  for (short of ['missing-wal', 'data', 'wal', 'vm', 'backing', undefined]) {
+    const sample = await authority.observeStorage();
+    const view = await readStorageHeadroom(authority, policy, sample, peak);
+    if (short === 'missing-wal') {
+      assert.deepEqual(view, unknown);
+      continue;
+    }
+    assert.equal(view.state, 'observed');
+    assert.equal(view.writeVerified, false);
+    assert.equal(view.fitsPeak, short === undefined);
+    assert.equal(view.volumes[0].reserveBytes, floor);
+    assert.deepEqual([...view.volumes, ...view.host].map(limit =>
+      [limit.requiredBytes, limit.heldBytes, limit.deficitBytes]), ['data', 'wal', 'vm', 'backing'].map(pool =>
+      [pool === 'wal' ? 50 : 125, 10, Number(short === pool)]));
+  }
+  assert.equal(writes, baseline);
+
+  const id = 'page-1';
+  const request = { ...scope, declineId: id };
+  assert.deepEqual((await authority.storageStatus(request)).declineCheck, { id, released: false, sampledAfterMs: 0 });
+  const sqlite = process.getBuiltinModule('node:sqlite');
+  if (typeof process.getuid !== 'function' || !sqlite?.DatabaseSync?.prototype.enableDefensive ||
+      !sqlite.StatementSync?.prototype.iterate) {
+    assert.throws(() => openStorageJournal({}), /requires POSIX and node:sqlite with defensive mode/);
+    return 'unsupported';
+  }
+  const digest = item => createHash('sha256').update(JSON.stringify(item)).digest('hex');
+  const approval = { id, revision: 0, subjectHash: digest('reader'), cursorHash: digest('start'),
+    intentHash: digest({ policy, peak }), sourceHash: digest('catalog'),
+    scratchBytes: peak.scratchBytes, volumes: peak.volumes.map((item, i) => ({ ...pins[i], bytes: item.bytes })),
+    evidence: { proofSha256: digest(peak), review: digest(policy) } };
+  const options = { file: path.join(temp, 'job.sqlite'), integrityKey: randomBytes(32), policy,
+    async execute() { assert.fail('Decline must not dispatch'); }, async readReceipt() { return undefined; } };
+  const writer = openStorageJournal({ ...options, create: true });
+  let key;
+  try {
+    const intent = { key: writer.unapprovedKey(approval), attemptId: randomUUID() };
+    await authority.guardStorageDecline({ ...intent, action: 'acquire', snapshot: (await authority.observeStorage()).id });
+    const { declineGuard } = await authority.storageStatus(scope);
+    assert(declineGuard);
+    key = writer.approve(approval);
+    assert.equal(writer.declineUnapproved(approval), undefined);
+    const result = 'approval-won';
+    await delay(2); // Release requires a sample strictly after acquisition.
+    await authority.guardStorageDecline({ ...intent, action: 'release', guardId: declineGuard.guardId, result,
+      receiptDigest: digest({ intent, declineGuard, key, result }), snapshot: (await authority.observeStorage()).id });
+  } finally { writer.close(); }
+  const reader = openStorageJournal(options);
+  try {
+    const { lastDeclineGuard, declineAfterMs, declineCheck } = await authority.storageStatus(request);
+    assert.equal(lastDeclineGuard.result, 'approval-won');
+    assert.deepEqual(declineCheck, { id, released: true, sampledAfterMs: declineAfterMs });
+    const withdrawal = { authority, approval, key };
+    await delay(2);
+    assert.equal(await reader.declineReady(withdrawal), false);
+    assert.equal((await reader.journal.resolve(id)).state, 'ready');
+    assert.equal(await reader.declineReady({ ...withdrawal, release: { lastDeclineGuard, declineAfterMs } }), true);
+    assert.equal((await reader.journal.resolve(id)).state, 'withdrawn');
+    assert.equal((await authority.storageStatus(request)).revision, 1);
+  } finally { reader.close(); }
+  return 'verified';
 }

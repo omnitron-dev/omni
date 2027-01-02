@@ -3,6 +3,7 @@ import { Box, Chip, LinearProgress, Stack, Typography } from '@mui/material';
 import { Alert } from '@omnitron-dev/prism/components/alert';
 import { deploymentConfirmed } from '@omnitron-dev/omnitron/deployment-target';
 import type { PipelineRun } from '@omnitron-dev/omnitron/dto/services';
+import { hasUnconfirmedExit } from 'src/utils/deployment-activity';
 import { formatDate, formatDuration } from 'src/utils/formatters';
 import { LiveLogOutput } from './live-log-output';
 
@@ -43,12 +44,14 @@ export function PipelineRunDetail({
   onPause?: () => void;
 }) {
   const issuer = run.steps.find(step => step.kind === 'build-issuer');
-  const lastCompleted = issuer && run.steps.filter(step => step !== issuer && step.status === 'success' && step.completedAt)
+  const unconfirmed = run.status === 'success' && hasUnconfirmedExit(run);
+  const lastCompleted = issuer && run.steps.filter(step =>
+    step !== issuer && step.status === 'success' && step.remoteOutcome !== 'unconfirmed' && step.completedAt)
     .sort((a, b) => b.completedAt!.localeCompare(a.completedAt!))[0];
   return (
     <Stack spacing={2} sx={{ minWidth: 0 }}>
       <Stack direction="row" sx={{ flexWrap: 'wrap', gap: 1, alignItems: 'center' }}>
-        <Chip size="small" label={run.status} color={runColors[run.status] ?? 'default'} />
+        <Chip size="small" label={run.status} color={unconfirmed ? 'warning' : runColors[run.status] ?? 'default'} />
         <Typography variant="caption">
           {formatDate(run.startedAt)} · requested by {run.triggeredBy}
           {run.startedBy && ` · started by ${run.startedBy}`}
@@ -63,10 +66,14 @@ export function PipelineRunDetail({
         <Typography variant="body2">Revision {run.deployment.revision}</Typography>
         <Typography variant="body2">Node {targetLabel(run.deployment.nodeId)}</Typography>
         <Typography variant="caption" color="text.secondary">Artifact SHA-256 {run.deployment.artifact}</Typography>
-        {run.status === 'success' && (deploymentConfirmed(run, run.deployment)
+        {run.status === 'success' && !unconfirmed && (deploymentConfirmed(run, run.deployment)
           ? <Alert severity="success" variant="outlined">Deployment confirmed by the workflow receipt.</Alert>
           : <Alert severity="warning" variant="outlined">Deployment unconfirmed. The workflow returned no matching receipt.</Alert>)}
       </Stack>}
+      {unconfirmed && <Alert severity="warning" variant="outlined">
+        {run.deployment ? 'Deployment unconfirmed.' : 'Remote execution unconfirmed.'}
+        {' '}Check the process and its result on the remote node before retrying.
+      </Alert>}
       {issuer && <Typography variant="body2">{lastCompleted
         ? `Last completed build step · ${lastCompleted.name} · ${formatDate(lastCompleted.completedAt!)}`
         : 'No build step has completed.'}</Typography>}
@@ -90,7 +97,8 @@ export function PipelineRunDetail({
             <Typography variant="subtitle2" sx={{ flex: 1, overflowWrap: 'anywhere' }}>
               {step.name}
             </Typography>
-            <Chip size="small" label={step.status} color={runColors[step.status] ?? 'default'} />
+            <Chip size="small" label={step.status}
+              color={step.status === 'success' && step.remoteOutcome === 'unconfirmed' ? 'warning' : runColors[step.status] ?? 'default'} />
             <Typography variant="caption" color="text.secondary">
               {formatDuration(step.duration)}
               {step.attempts ? ` · attempt ${step.attempts}` : ''}

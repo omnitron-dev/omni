@@ -1,19 +1,25 @@
-import type { BuildRecord, PipelineRunSummary, IProjectRpcService, IStackInfo } from '@omnitron-dev/omnitron/dto/services';
+import type { BuildRecord, PipelineRun, PipelineRunSummary, IProjectRpcService, IStackInfo } from '@omnitron-dev/omnitron/dto/services';
 type RemoteReleasePreparationAttempt = Awaited<ReturnType<IProjectRpcService['listRemoteReleasePreparations']>>[number];
 type StackDeploymentProgress = NonNullable<IStackInfo['deploymentOperation']>;
+type DeploymentRun = PipelineRunSummary & Partial<Pick<PipelineRun, 'steps'>>;
 
 export const launchPhase: Record<StackDeploymentProgress['phase'], string> = {
   stopping: 'Stopping previous release', stopped: 'Previous release stopped',
   selecting: 'Selecting release', selected: 'Release selected', starting: 'Starting applications', confirmed: 'Launch confirmed',
 };
 
+/** History summaries omit steps. Never let a reported unknown exit attest a build or deployment. */
+export function hasUnconfirmedExit(run: DeploymentRun) {
+  return run.steps?.some(step => step.remoteOutcome === 'unconfirmed') ?? false;
+}
+
 /** The issuer is the build host. Only captureFor identifies the registered recipient. */
-export function capturedBuild(run: PipelineRunSummary | undefined, scope: { project: string; stack: string }, nodeId?: string) {
+export function capturedBuild(run: DeploymentRun | undefined, scope: { project: string; stack: string }, nodeId?: string) {
   const a = run?.activity;
-  if (!run?.id || run.status !== 'success' || a?.kind !== 'build' || a.project !== scope.project || a.stack !== scope.stack ||
+  if (!run?.id || run.status !== 'success' || hasUnconfirmedExit(run) || a?.kind !== 'build' || a.project !== scope.project || a.stack !== scope.stack ||
     !a.releaseId || !nodeId || nodeId === 'local' || a.captureFor !== nodeId || !a.manifestSha256 || !a.declarationsSha256 ||
-    !a.testScope || ![a.manifestSha256, a.declarationsSha256, a.testScope].every(value => /^[0-9a-f]{64}$/.test(value)) ||
-    ![a.projectCommit, a.omniCommit].every(value => /^[0-9a-f]{40}$/.test(value))) return null;
+    !a.testScope || ![a.manifestSha256, a.declarationsSha256, a.testScope].every(value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)) ||
+    ![a.projectCommit, a.omniCommit].every(value => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value))) return null;
   return {
     runId: run.id, issuer: a.nodeId, project: a.project, stack: a.stack, release: a.releaseId, nodeId,
     projectCommit: a.projectCommit, omniCommit: a.omniCommit, manifestSha256: a.manifestSha256,

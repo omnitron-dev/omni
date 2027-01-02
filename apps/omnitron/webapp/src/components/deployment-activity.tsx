@@ -11,7 +11,7 @@ import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { pipelines, project as projectRpc } from 'src/netron/client';
 import { pipelineRunHref, workspaceHref } from 'src/routes/workspace';
 import { formatDate, formatDuration } from 'src/utils/formatters';
-import { launchPhase } from 'src/utils/deployment-activity';
+import { hasUnconfirmedExit, launchPhase } from 'src/utils/deployment-activity';
 import { DeployProgressList } from './deploy-progress';
 import { LaunchAttempts, LaunchLogs } from './deployment-launch-journal';
 import { fileTransferProgress } from './files/transfer-progress';
@@ -135,7 +135,8 @@ function ActivityPanel({ project, stack, nodeLabel, releaseId, build, producer, 
   const issuerStatus = workflow && producer?.issuerObservation?.status;
   const issuerProblem = producer?.status === 'failed' && (issuerStatus === 'unavailable' ? 'Builder unavailable'
     : issuerStatus === 'identity-mismatch' ? 'Builder identity changed' : undefined);
-  const buildState = issuerProblem || (workflow && producer?.status === 'success' ? 'Workflow completed' :
+  const buildState = issuerProblem || (producer?.status === 'success' && hasUnconfirmedExit(producer) ? 'Unconfirmed' :
+    workflow && producer?.status === 'success' ? 'Workflow completed' :
     (build?.state === 'done' || producer?.status === 'success' || preparation?.producer) ? 'Built'
     : build?.state ?? producer?.status ?? 'No report');
   const problem = confirmation ? undefined : operation?.error ?? failures[0]?.message ?? (!operation && failedPreparation ? preparation?.reason : undefined)

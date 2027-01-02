@@ -256,19 +256,37 @@ async function moduleConfiguration(root, reader) {
   const settings = await readPnpmSettings(root, ['nodeLinker', 'virtualStoreDir'], undefined, reader);
   return { nodeLinker: settings[0] ?? 'isolated', virtualStoreDir: path.resolve(root, settings[1] ?? 'node_modules/.pnpm') };
 }
-async function consumerInputs(root, consumers) {
-  const manifests = [...consumers.values()].map(({ directory, manifest }) => [path.relative(root, directory), manifest])
-    .sort(([left], [right]) => left.localeCompare(right));
+async function workspaceSettings(root) {
   const settings = [];
   for (const file of ['pnpm-workspace.yaml', '.npmrc']) settings.push([file,
     await fs.readFile(path.join(root, file), 'utf8').catch(error => { if (error.code === 'ENOENT') return null; throw error; })]);
-  return { manifests, settings };
+  return settings;
+}
+async function consumerInputs(root, consumers) {
+  const manifests = [...consumers.values()].map(({ directory, manifest }) => [path.relative(root, directory), manifest])
+    .sort(([left], [right]) => left.localeCompare(right));
+  return { manifests, settings: await workspaceSettings(root) };
 }
 async function consumerInputDigest(root, consumers, reader) {
   // Effective pnpm configuration can change module placement independently of workspace files.
-  const [inputs, installation] = await settledMap([() => consumerInputs(root, consumers),
+  const [inputs, installation] = await settledMap([async () => consumerInputs(root, consumers ?? await inventory(root, reader)),
     () => moduleConfiguration(root, reader)], 2, read => read());
   return sha256(JSON.stringify({ ...inputs, installation }));
+}
+
+async function distributionInputDigest(root, signal) {
+  // List and both configuration queries form one simultaneous read. Never
+  // share a reader across checkouts or across installation/launch boundaries.
+  const snapshot = async () => [
+    await fs.readFile(path.join(root, 'package.json'), 'utf8'),
+    await workspaceSettings(root),
+    process.env.OMNITRON_SDK_INSPECTION_PNPM,
+  ];
+  const before = await snapshot();
+  const reader = await inspectionCommands(root, signal);
+  const digest = await consumerInputDigest(root, undefined, reader);
+  if (!isDeepStrictEqual(before, await snapshot())) throw Error('SDK inspection inputs changed');
+  return digest;
 }
 async function desiredProfile(root, source, distribution) {
   const packages = await inventory(source), consumers = await inventory(root);
@@ -1177,7 +1195,7 @@ async function registryPreparation(root, candidate, plan, after) {
           candidate !== root && (inside(candidate, transition.source) || inside(transition.source, candidate)))
         throw Error('A legacy registry snapshot requires independent verified distributions');
       await verifyDistributionCheckout(transition.source, record.attempt.previousRevision);
-      if (candidate !== root && await consumerInputDigest(root, await inventory(root)) !== record.attempt.distribution.inputs)
+      if (candidate !== root && await distributionInputDigest(root) !== record.attempt.distribution.inputs)
         throw Error('The consumer SDK configuration differs from its confirmed launch');
     }
     if (direct || legacy) {
@@ -2486,7 +2504,7 @@ async function verifyDistributionFiles(root, attempt, launch, signal, allowRevie
   if (installed.mode !== attempt.mode || !isDeepStrictEqual(installed.release, expected.release) ||
       (!allowReviewedRevision && installed.projectCommit !== expected.revision) ||
       installed.frameworkCommit !== expected.framework || installed.verifiedImports !== expected.imports ||
-      lockIdentity(await distributionLock(root)) !== expected.lock || await consumerInputDigest(root, await inventory(root)) !== expected.inputs)
+      lockIdentity(await distributionLock(root)) !== expected.lock || await distributionInputDigest(root, signal) !== expected.inputs)
     throw Error('Vendored distribution differs from the acknowledged start');
   await verifyInstallation(root, transition.id, signal);
   await verifyDistributionCheckout(root, installed.projectCommit);

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
+import { appendFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -581,7 +582,62 @@ vi.mock('../../dist/project/sdk-checkout.js', () => import('../../src/project/sd
 vi.mock('/dist/project/sdk-checkout.js', () => import('../../src/project/sdk-checkout.js'));
 vi.mock('../../dist/commands/stack-readiness.js', () => import('../../src/commands/stack-readiness.js'));
 
-it.each([[false, 'sha1'], [true, 'sha256']] as const)('reattests once per stop without reissuing launches (%s, %s)', async (changedLaunch, format) => {
+function inspectionLaunches() {
+  const calls = vi.mocked(spawn).mock.calls.filter(([program]) => program === 'pnpm').map(([, argv]) => argv);
+  const groups: string[][] = [];
+  for (const args of calls) {
+    if (args?.includes('--version')) groups.push([]);
+    else {
+      const command = ['list', 'install', 'patchedDependencies', 'nodeLinker', 'virtualStoreDir'].find(arg => args?.includes(arg));
+      if (!command || !groups.length) throw Error('Unexpected or unpinned pnpm inspection');
+      groups.at(-1)!.push(command);
+    }
+  }
+  // Only simultaneous reads can share a pin. The isolated lock inspection,
+  // installation and subsequent inventory must each select pnpm again.
+  expect(groups.map(group => group.sort())).toEqual([
+    ['list'], ['patchedDependencies'], ['install'], ['list'], ['nodeLinker', 'virtualStoreDir'],
+    ['list'], ['list', 'nodeLinker', 'virtualStoreDir'],
+  ]);
+  expect(calls).toHaveLength(17);
+}
+
+it.each([[false, 'sha1'], [true, 'sha256']] as const)('reattests once per stop without reissuing launches (%s, %s)',
+  (changedLaunch, format) => registryWorkspace(changedLaunch, format), 120_000);
+
+it.each(['package.json', 'pnpm-workspace.yaml', '.npmrc', 'OMNITRON_SDK_INSPECTION_PNPM'])(
+  'rejects a changed %s across the final simultaneous SDK reads', async input => {
+    await registryWorkspace(false, 'sha1', async (checkout, inspect) => {
+      const actual = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+      const spy = vi.mocked(spawn);
+      let pins = 0, issued = 0, closed = 0, simultaneous = 0;
+      spy.mockClear().mockImplementation((program, args, options) => {
+        const child = actual.spawn(program, args, options);
+        if (program !== 'pnpm' || !Array.isArray(args)) return child;
+        if (args.includes('--version')) pins++;
+        else if (pins === 7) {
+          issued++;
+          child.once('close', () => {
+            if (!closed) simultaneous = issued;
+            // No sleep or mocked command output. All three pnpm processes
+            // consumed the original files before this last close is delivered.
+            if (++closed !== 3) return;
+            if (input === 'OMNITRON_SDK_INSPECTION_PNPM') vi.stubEnv(input, path.join(checkout, 'other-pnpm'));
+            else appendFileSync(path.join(checkout, input), '\n');
+          });
+        }
+        return child;
+      });
+      try {
+        await expect(inspect()).rejects.toThrow('SDK inspection inputs changed');
+        expect({ simultaneous, closed }).toEqual({ simultaneous: 3, closed: 3 });
+        inspectionLaunches();
+      } finally { spy.mockImplementation(actual.spawn); }
+    });
+  }, 45_000);
+
+async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha256',
+  probe?: (checkout: string, inspect: () => Promise<unknown>) => Promise<void>) {
   const temp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'registry-stack-')));
   const checkout = path.join(temp, 'current'), source = path.join(temp, 'previous');
   const home = path.join(temp, 'home'), records = path.join(home, 'runtime/local-updates');
@@ -690,6 +746,17 @@ it.each([[false, 'sha1'], [true, 'sha256']] as const)('reattests once per stop w
     ports.client.mockReturnValue({ status: observe, service: ports.service,
       getWatchStatus: async () => structuredClone(view), disconnect: vi.fn() });
     const args = ['reattest', '--project-dir', checkout, '--stack', 'dev', '--revision', revision];
+    if (probe) {
+      ports.files.mockClear();
+      await probe(checkout, () => sdk.sdkCommand([...args, '--check']));
+      expect(ports.runtimeFiles).not.toHaveBeenCalled();
+      expect(ports.files).not.toHaveBeenCalled();
+      expect(start).not.toHaveBeenCalled();
+      expect(stop).not.toHaveBeenCalled();
+      expect(await fs.readFile(originalFile, 'utf8')).toBe(original);
+      expect((await fs.readdir(state(checkout))).filter(name => name.startsWith('registry-review-'))).toEqual([]);
+      return;
+    }
     await expect(sdk.inspectSdk(checkout, 'dev')).rejects.toThrow('does not prove');
     expect(ports.runtimeFiles).not.toHaveBeenCalled();
     ports.files.mockClear();
@@ -702,14 +769,7 @@ it.each([[false, 'sha1'], [true, 'sha256']] as const)('reattests once per stop w
     expect(preview).toMatchObject({ state: 'reviewed', revision, confirmed: names });
     expect(preview.evidence.registrySdk).toMatchObject({ revision, tree: await git(checkout, 'rev-parse', 'HEAD^{tree}'),
       framework: distribution.framework });
-    // Count actual child launches. Each settings pair checks its own pin,
-    // including the final read after verifying the installed files.
-    const calls = vi.mocked(spawn).mock.calls.filter(([program]) => program === 'pnpm').map(([, argv]) => argv);
-    expect(calls.filter(args => args?.includes('--version'))).toHaveLength(8);
-    expect(calls.filter(args => args?.includes('list'))).toHaveLength(4);
-    for (const setting of ['nodeLinker', 'virtualStoreDir'])
-      expect(calls.filter(args => args?.includes(setting))).toHaveLength(2);
-    expect(calls).toHaveLength(18);
+    inspectionLaunches();
     expect(ports.files).toHaveBeenCalledTimes(1);
     expect(ports.runtimeFiles).toHaveBeenCalledTimes(1);
     const proofs = async () => (await fs.readdir(state(checkout))).filter(name => name.startsWith('registry-review-'));
@@ -971,4 +1031,4 @@ it.each([[false, 'sha1'], [true, 'sha256']] as const)('reattests once per stop w
     vi.unstubAllEnvs();
     await fs.rm(temp, { recursive: true, force: true });
   }
-}, 120_000);
+}

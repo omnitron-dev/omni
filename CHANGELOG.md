@@ -9,13 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Trusted storage schedulers can record a final refusal before approval, read the same decision after a lost reply and compare the observed topology with `storageTopology`. A refusal consumes one journal slot. A decline guard blocks competing work in the same job and owner handoff until the application records the outcome.
+- Trusted storage schedulers can record a final refusal before approval, read the same decision after a lost reply and compare the observed topology with `storageTopology`. A refusal consumes one journal slot. Schedulers persist an `attemptId` before asking for a decline guard. The guard blocks competing work in the same job and owner handoff until the application records the outcome.
 - Titan Database reports completed query counts, elapsed time, slow queries and their threshold separately from health probes. Consumers can detect unavailable measurements and counter resets without collecting SQL or parameter values.
 - Fleet operators can revalidate a sealed deployment against the current preservation plan and observe the controller receipt after an interrupted response.
 
 ### Changed
 
 - Automatic local updates check for uncommitted project changes before preparing a runtime. Verification overlaps bounded reads and the dependency cache reports why a build missed.
+- SDK verification reads the workspace inventory and effective module paths concurrently under one package manager check. It stops if workspace settings change during the read.
 - Linux qualification fetches the native archive in one bounded transfer and can reuse a verified private copy. Activation prepares independent rollback inputs concurrently.
 - After confirmation, receivers can retire superseded application archives and proven inactive installations. Later confirmed launches revisit deferred cleanup and reconcile lost replies. Linux runtime cleanup requires successive confirmed updates and keeps rollback and referenced releases.
 

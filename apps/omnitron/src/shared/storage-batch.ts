@@ -9,6 +9,8 @@ export {
   type StorageJournalCapacity, type StorageDeclineOptions, type StorageRecoveryOptions, type StorageObligation, type TrustedJournal,
 } from './storage-journal.js';
 export type { StorageDeclineGuard, StorageDeclineGuardRequest, StorageJobKey, StorageRecovery } from './dto/storage.js';
+/** Compare the physical destinations of an observation with the owner's guard. */
+export { storageTopology };
 
 type Owner = Pick<IOmnitronInfraService, 'storageStatus' | 'observeStorage' | 'reserveStorage' | 'submitStorage' | 'settleStorage'>;
 type Outcome = 'committed' | 'rolled-back';

@@ -241,7 +241,12 @@ const held = (await authority.storageStatus(scope)).declineGuard
 ```
 
 Before writing, check the scope, ID, revision, owner, SHA-256 of the refusal
-version string and topology against the original record. Save the returned
+version string and topology against the original record. Import
+`storageTopology` from `@omnitron-dev/omnitron/storage-batch` and compare
+`held.topology === storageTopology(checkedSnapshot)`. The fingerprint
+includes the observed owner, devices and physical destinations. It
+excludes free space and sample time. Always check freshness, coverage
+and available capacity independently. Save the returned
 `guardId`. The guard blocks reservations in that scope and planned handoff.
 It creates no ticket and survives expiry, lost responses and process
 restart. If acquisition is uncertain, read back the exact guard. A missing

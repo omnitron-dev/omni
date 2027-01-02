@@ -9,8 +9,7 @@ import type { StorageBatch, StorageSnapshot, VolumeUse } from '../../src/shared/
 import { reservedHostBytes, StorageAdmission, storageBudget } from '../../src/infrastructure/storage-admission.js';
 
 import { InfrastructureRpcService } from '../../src/services/infrastructure.rpc-service.js';
-import { runStorageBatch } from '../../src/shared/storage-batch.js';
-import { storageTopology } from '../../src/shared/storage-job-policy.js';
+import { runStorageBatch, storageTopology } from '../../src/shared/storage-batch.js';
 import { volumeChanges } from '../../src/commands/volume-changes.js';
 
 const GiB = 1024 ** 3;
@@ -725,6 +724,25 @@ it('retains the MinIO guard when a later PG reading on the same capacity is lowe
 });
 
 describe('storage decline guards', () => {
+  it('publishes the same topology identity across observations, independent of usage and order', async () => {
+    const { service, params } = fixture();
+    const first = await service.observe();
+    const expected = storageTopology(first);
+    params.room -= GiB;
+    vi.advanceTimersByTime(1);
+    const next = await service.observe();
+    next.host.reverse();
+    next.volumes[0]!.uses.reverse();
+    expect(next.id).not.toEqual(first.id);
+    expect(storageTopology(next)).toBe(expected);
+    expect(storageTopology({ ...next, owner: 'replacement' })).not.toBe(expected);
+    const changed = structuredClone(next);
+    changed.volumes[0]!.uses[0]!.mount = '/other';
+    expect(storageTopology(changed)).not.toBe(expected);
+    next.volumes[0]!.uses[0]!.startedAt = '2026-05-31T17:19:00.000000123Z';
+    expect(storageTopology(next)).not.toBe(expected);
+  });
+
   const key = { ...scope, id: 'page-1', revision: 0, owner: 'one', version: 'a'.repeat(64) };
   const receiptDigest = 'b'.repeat(64);
   const acquire = (snapshot: string) => ({ action: 'acquire' as const, key, snapshot });

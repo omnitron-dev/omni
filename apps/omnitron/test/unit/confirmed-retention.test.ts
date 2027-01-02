@@ -120,6 +120,46 @@ it('reclaims only archives in a store where every release serves static files', 
   await expect(loadRelease(prior.id, root)).resolves.toMatchObject({ id: prior.id });
 });
 
+it('keeps the latest five builds and a separate rollback across repeated cleanups of 45 static releases', async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'retention-scale-')));
+  roots.push(root);
+  const ids: string[] = [];
+  let digest = '';
+  for (let i = 0; i < 45; i++) {
+    const minute = String(i).padStart(2, '0');
+    const id = 'sample-2026122512' + minute + '-aaaaaaaa-bbbbbbbb';
+    ids.push(id);
+    const dir = path.join(root, id);
+    fs.mkdirSync(path.join(dir, 'artifacts'), { recursive: true, mode: 0o700 });
+    fs.mkdirSync(path.join(dir, 'statics'), { mode: 0o700 });
+    fs.writeFileSync(path.join(dir, 'statics', 'index.html'), 'home');
+    const artifacts = Array.from({ length: 6 }, (_, n) => ({ ...old.manifest.artifacts[0]!, app: 'app' + n }));
+    const data = JSON.stringify({ ...old.manifest, id, artifacts, builtAt: '2026-12-25T12:' + minute + ':00.000Z',
+      statics: { stack: 'live', dir: 'web', files: 1, bytes: 4 } });
+    digest = sha(data);
+    fs.writeFileSync(path.join(dir, 'manifest.json'), data, { mode: 0o600 });
+    for (const artifact of artifacts)
+      fs.writeFileSync(path.join(dir, 'artifacts', artifact.app + '-1.tar.gz'), payload, { mode: 0o600 });
+  }
+  const authority = {
+    protectedIds: async () => [ids[0]!],
+    withOwnership<T>(_candidate: unknown, work: () => T) { return work(); },
+    record: vi.fn(async () => {}),
+  };
+  const confirmed = { ...event, release: ids[44]!, manifestSha256: digest };
+  await retainConfirmedRelease(confirmed, root, authority);
+  expect(authority.record).toHaveBeenCalledTimes(39);
+  expect(listReleaseIds(root).sort()).toEqual([ids[0], ...ids.slice(-5)]);
+  for (const [index, id] of ids.entries()) {
+    const dir = path.join(root, id);
+    expect(fs.readFileSync(path.join(dir, 'statics', 'index.html'), 'utf8')).toBe('home');
+    if (!index || index >= 40) expect(fs.readdirSync(path.join(dir, 'artifacts'))).toHaveLength(6);
+    else expect(fs.readdirSync(path.join(dir, '.retired-artifacts'))).toHaveLength(0);
+  }
+  await retainConfirmedRelease(confirmed, root, authority);
+  expect(authority.record).toHaveBeenCalledTimes(39);
+}, 30_000);
+
 it('refuses conflicting detached trees and never follows a redirected static directory', async () => {
   const { root, authority, archive } = fixture();
   const dir = path.join(root, old.id);

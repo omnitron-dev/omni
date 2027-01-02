@@ -415,6 +415,12 @@ The **Tasks** tab loads the team's task bodies when opened, and `tab=tasks` in t
 
 ## Runtime operations
 
+**Nodes → Install Omnitron** starts the platform on a registered, clean Debian or Ubuntu x86-64 node. The controller verifies the destination, selects the Linux package for its exact build, prepares prerequisites and starts the owner, guardian and backend. This operation installs no applications.
+
+**Installation status** follows the original request. The live transfer steps cover the package, extraction, integrity checks and preparation of the service files. The elapsed clock starts at dispatch and continues when you reopen the dialog. Closing the dialog leaves the operation running. After a lost reply, open the status in the same tab. Console reads the controller's record again before showing a result.
+
+**Installation verified** records the three running processes, the empty application inventory and enabled startup on reboot at the time of verification. **Diagnostics** shows current health and connectivity. The management connection can take another retry interval to appear after startup.
+
 **Nodes → Managed backend updates** prepares a rollout from selected catalog builds or an exact commit. Review the node checks, owner and rollback artifacts before applying the plan. **Stage from controller catalog** explicitly transfers missing runtimes; leaving it unchecked inspects already staged artifacts.
 
 A receipt link with `?rollout=…` opens the same operation after reload. If acknowledgement is lost, use **Reconcile node status** to inspect its outcome. Browser permissions do not replace the backend's authorization or lifecycle checks.

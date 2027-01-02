@@ -8,7 +8,7 @@ import { initialNodePackage } from './fleet-receiver-inputs.js';
 import { bootstrapReceiver, type ReceiverStep } from './receiver-bootstrap.js';
 import { InitialHostError, prepareInitialHost } from './initial-node-host.js';
 import { InitialPairError, installInitialPair } from './initial-node-pair.js';
-import { InitialInstallationIssue, type InitialProgress } from './initial-node-journal.js';
+import { InitialInstallationIssue, type InitialProgress, type TransferProgress } from './initial-node-journal.js';
 
 type Authority = {
   confirm(id: string): Promise<StageFenceRecipient>;
@@ -21,7 +21,7 @@ const clean = ['/usr/bin/env', '-i', 'PATH=/usr/sbin:/usr/bin:/sbin:/bin', 'HOME
 /** One registration, one Xec SSH transport, one renewable deployment lease.
  * No executable, URL, account, path, archive, or shell input comes from the browser. */
 export async function installNode({ id, commit, target }: Request, authority: Authority, channel: Channel,
-  report: InitialProgress) {
+  report: InitialProgress, transfer: TransferProgress) {
   const check = async () => {
     if (!isDeepStrictEqual(await authority.confirm(target.nodeId), target))
       throw new InitialInstallationIssue('The administrator or registered node changed during installation.');
@@ -62,7 +62,20 @@ export async function installNode({ id, commit, target }: Request, authority: Au
       await report('transferring');
       message = 'The controller could not confirm the Linux runtime transfer.';
       await bootstrapReceiver('install', id, descriptor, {
-        step(value) { step = value; },
+        step(value) {
+          step = value;
+          // Only expose fixed milestones. Keep receiver paths and output private.
+          switch (value) {
+            case 'host platform': transfer('capacity'); break;
+            case 'verifier transfer': transfer('verifier'); break;
+            case 'archive transfer': transfer('archive'); break;
+            case 'archive extraction': transfer('extract'); break;
+            case 'source tree': transfer('source'); break;
+            case 'passive install': transfer('stage'); break;
+            case 'installed directories': transfer('verify'); break;
+            default: break; // Intermediate receiver checks keep the current public milestone.
+          }
+        },
         begin() { /* The journal and audit have both accepted transferring. */ },
         run,
         upload: async (file, destination) => {
@@ -72,6 +85,7 @@ export async function installNode({ id, commit, target }: Request, authority: Au
         },
       });
       step = undefined;
+      transfer('copy');
       // The independent administrative copy is never selected as a service runtime.
       // Copy into a fresh inaccessible directory, then grant the service account
       // access only to its copy. Do not follow links when changing ownership.

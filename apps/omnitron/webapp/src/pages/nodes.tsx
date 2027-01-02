@@ -34,7 +34,7 @@ import { FormAlert } from '@omnitron-dev/prism/components/alert';
 import { Skeleton } from '@omnitron-dev/prism/components/skeleton';
 import { useSnackbar } from '@omnitron-dev/prism/components/snackbar';
 import { FleetRollout } from 'src/components/fleet-rollout';
-import { InitialInstallDialog, initialInstallCandidate, pendingInstall } from 'src/components/initial-node-install';
+import { InitialInstallDialog, initialInstallCandidate, trackedInstall } from 'src/components/initial-node-install';
 import { RuntimeDiagnosticDetails } from 'src/components/runtime-diagnostic-details';
 import { nodes as nodesRpc } from 'src/netron/client';
 import { usePolledResource, usePollingEffect } from 'src/hooks/use-polled-resource';
@@ -1147,7 +1147,7 @@ function NodeCard({
   onRemove: (id: string) => void;
   onCheckSsh: (id: string) => void;
   onDiagnose: (n: INodeWithStatus) => void;
-  onInstall?: { open: () => void; pending: boolean };
+  onInstall?: { open: () => void; tracked: boolean };
   checking: boolean;
   uptimeData: UptimeBucket[];
   lastCheckAt: string | null;
@@ -1228,10 +1228,14 @@ function NodeCard({
           <Button size="small" variant="outlined" aria-label={`Diagnostics for ${name}`} onClick={() => onDiagnose(node)}>
             Diagnostics
           </Button>
-          {onInstall && <Button size="small" variant={onInstall.pending ? 'outlined' : 'contained'}
-            onClick={onInstall.open} sx={{ maxWidth: '100%', whiteSpace: 'normal' }}
-            aria-label={`${onInstall.pending ? 'Installation status for' : 'Install Omnitron on'} ${name}`}>
-            {onInstall.pending ? 'Installation status' : 'Install Omnitron'}
+          {onInstall && <Button size="small" variant={onInstall.tracked ? 'outlined' : 'contained'}
+            aria-haspopup="dialog" onClick={event => {
+              // Keep one return target as the same action becomes a status link.
+              event.currentTarget.focus();
+              onInstall.open();
+            }} sx={{ maxWidth: '100%', whiteSpace: 'normal' }}
+            aria-label={`${onInstall.tracked ? 'Installation status for' : 'Install Omnitron on'} ${name}`}>
+            {onInstall.tracked ? 'Installation status' : 'Install Omnitron'}
           </Button>}
           <Can permission="OmnitronNodes.getNodeDaemonStatus">
             <Button component={RouterLink} to={'/nodes?' + new URLSearchParams({ node: node.id })} size="small"
@@ -1730,7 +1734,7 @@ function NodeDirectory() {
   const { can, snapshot } = useAccess();
   const installer = snapshot?.role === 'admin' && can('OmnitronNodes.installInitialNode') &&
     can('OmnitronNodes.getInitialNodeInstall') ? snapshot.userId : null;
-  const [installNode, setInstallNode] = useState<INodeWithStatus | null>(null);
+  const [installNode, setInstallNode] = useState<{ operator: string; node: INodeWithStatus } | null>(null);
   const mayListSshKeys = can('OmnitronNodes.listSshKeys');
   const readMesh = can('OmnitronNodes.getMeshStatus');
   const readCluster = can('OmnitronNodes.getNodeClusterState');
@@ -2085,11 +2089,12 @@ function NodeDirectory() {
     readMesh && mesh.data?.[node.id]?.status === 'connected');
   const installation = (node: INodeWithStatus) => {
     if (!installer || node.isLocal) return undefined;
-    const pending = Boolean(pendingInstall(installer, node));
-    return pending || installable(node) ? { pending, open: () => setInstallNode(node) } : undefined;
+    const tracked = Boolean(trackedInstall(installer, node));
+    return tracked || installable(node) ? { tracked, open: () => setInstallNode({ operator: installer, node }) } : undefined;
   };
-  const target = installNode && nodeList.find(n => n.id === installNode.id && n.createdAt === installNode.createdAt &&
-    n.updatedAt === installNode.updatedAt && n.host === installNode.host && !n.isLocal);
+  const selected = installNode && installNode.operator === installer ? installNode.node : null;
+  const target = selected && nodeList.find(n => n.id === selected.id && n.createdAt === selected.createdAt &&
+    n.updatedAt === selected.updatedAt && n.host === selected.host && !n.isLocal);
   useEffect(() => {
     if (!installer || !target) setInstallNode(null);
   }, [installer, target]);

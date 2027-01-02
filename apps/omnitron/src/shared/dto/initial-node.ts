@@ -5,6 +5,8 @@ export interface InitialNodeInstall {
   commit: string;
   artifact: string;
   phase: 'inspecting' | 'preparing' | 'transferring' | 'installing' | 'registering' | 'starting' | 'verifying' | 'ready' | 'blocked';
+  /** Live observation only. Never authorizes a state transition or a retry. */
+  transferStep?: 'capacity' | 'verifier' | 'archive' | 'extract' | 'source' | 'stage' | 'verify' | 'copy';
   startedAt: number;
   updatedAt: number;
   error?: string;

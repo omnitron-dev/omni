@@ -585,7 +585,7 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
     const target = await authority.confirm(nodeId);
     const deployer = this.deployer();
     return this.kernel().initial.start(target, id, OWN_BUILD.commit,
-      report => installNode({ id, commit: OWN_BUILD.commit, target }, authority, deployer, report),
+      (report, transfer) => installNode({ id, commit: OWN_BUILD.commit, target }, authority, deployer, report, transfer),
       async ({ phase, commit, artifact }) => {
         await this.audit!.record({ action: 'node.initial.' + phase, resourceType: 'system-receiver', resourceId: nodeId,
           outcome: phase === 'blocked' ? 'failed' : 'ok', details: { id, phase, commit, artifact } }, true);

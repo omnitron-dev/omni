@@ -85,10 +85,21 @@ it.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_FIELD_BROWSER === 
       const success = dialog.getByRole('status').filter({ hasText: 'Installation verified' });
       await success.waitFor();
       expect(await readable(success)).toBe(true);
+      const summary = dialog.getByText(/startup on reboot was enabled and no applications were registered/);
+      await summary.scrollIntoViewIfNeeded();
+      expect(await region.evaluate(n => n.scrollWidth <= n.clientWidth + 1)).toBe(true);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       await press('Escape');
       await dialog.waitFor({ state: 'detached' });
       expect(await trigger.evaluate(n => n === document.activeElement)).toBe(true);
+      await press('Enter');
+      await success.waitFor();
+      expect(await focused(button('Close'))).toBe(true);
+      expect(await button('Install Omnitron').count()).toBe(0);
+      expect(await button('Retry installation').count()).toBe(0);
+      await press('Escape');
+      await dialog.waitFor({ state: 'detached' });
+      expect(await focused(trigger)).toBe(true);
       expect(errors).toEqual([]);
     } finally { await browser.close(); }
   }, 45_000);

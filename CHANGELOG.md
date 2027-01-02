@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Console reports progress during package transfer, extraction and verification. A completed installation keeps its status action in the same tab so operators can reopen the original result while the node connects.
+- Linux node monitoring now checks the backend under the dedicated service account created by Console, even when the login account has no Omnitron executable on its PATH.
 - Local Omnitron runtime updates can proceed while teams edit or commit application code. The controller verifies the approved registry SDK, installed dependencies and live source watches. When a stack has a replacement approval, `local-auto` rechecks it with `sdk status --runtime-review` without waiting for a clean application checkout.
 
 ## [0.4.51] - 2027-01-02

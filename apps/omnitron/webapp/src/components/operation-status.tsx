@@ -24,15 +24,17 @@ export function OperationElapsed({ label, from, until }: { label: string; from: 
 }
 
 /** Feedback for a real in-flight operation; elapsed time is never a completion percentage. */
-export function OperationStatus({ active, label, detail }: { active: boolean; label: string; detail?: string }) {
+export function OperationStatus({ active, label, detail, showWaitTime = true }: {
+  active: boolean; label: string; detail?: string; showWaitTime?: boolean;
+}) {
   const [seconds, setSeconds] = useState(0);
   useEffect(() => {
     setSeconds(0);
-    if (!active) return undefined;
+    if (!active || !showWaitTime) return undefined;
     const start = performance.now();
     const timer = window.setInterval(() => setSeconds(Math.floor((performance.now() - start) / 1000)), 1000);
     return () => window.clearInterval(timer);
-  }, [active, label]);
+  }, [active, label, showWaitTime]);
   if (!active) return null;
   return (
     <Box
@@ -55,20 +57,20 @@ export function OperationStatus({ active, label, detail }: { active: boolean; la
             {detail}
           </Typography>
         )}
-        {seconds >= 10 && (
+        {showWaitTime && seconds >= 10 && (
           <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
             Still waiting for confirmation…
           </Typography>
         )}
       </Box>
-      <Typography
+      {showWaitTime && <Typography
         aria-hidden
         variant="caption"
         color="text.secondary"
         sx={{ fontFamily: 'monospace', whiteSpace: 'nowrap', pt: '2px', fontVariantNumeric: 'tabular-nums' }}
       >
         {seconds}s
-      </Typography>
+      </Typography>}
     </Box>
   );
 }

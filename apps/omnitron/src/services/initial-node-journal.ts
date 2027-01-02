@@ -7,7 +7,9 @@ type Store = Pick<DaemonStateStore, 'kvGetSync' | 'kvUpdateSync'>;
 type Receipt = { target: StageFenceRecipient; view: InitialNodeInstall; previous: string[] };
 type Phase = InitialNodeInstall['phase'];
 export type InitialProgress = (step: Exclude<Phase, 'blocked' | 'ready'>, artifact?: string) => Promise<void>;
-type Install = (report: InitialProgress) => Promise<Required<InitialNodeInstall>['roles']>;
+export type TransferProgress = (step: NonNullable<InitialNodeInstall['transferStep']>) => void;
+type Install = (report: InitialProgress, transfer: TransferProgress) => Promise<Required<InitialNodeInstall>['roles']>;
+type Active = Pick<InitialNodeInstall, 'id' | 'transferStep'>;
 const key = (nodeId: string) => 'initial-node/1/' + nodeId;
 const terminal = (value: InitialNodeInstall) => value.phase === 'ready' || value.phase === 'blocked';
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
@@ -27,7 +29,7 @@ function match(record: Receipt, target: StageFenceRecipient) {
 
 /** Commit intent before dispatch. A new controller may report an interruption but cannot repeat it. */
 export class InitialNodeJournal {
-  private readonly active = new Set<string>();
+  private readonly active = new Map<string, Active>();
 
   constructor(private readonly store: Store, private readonly controller: () => void,
     private readonly onError: (error: unknown) => void) {}
@@ -39,10 +41,14 @@ export class InitialNodeJournal {
     if (!saved) return null;
     match(saved, target);
     const view = structuredClone(saved.view);
-    if (!terminal(view) && !this.active.has(view.nodeId)) {
+    const active = this.active.get(view.nodeId);
+    if (!terminal(view) && active?.id !== view.id) {
       return { ...view, phase: 'blocked', retryable: false,
         error: 'The controller stopped during installation. Verify the original operation before continuing.' };
     }
+    // Transfer details belong to the running attempt only. They never
+    // advance the durable phase, write the audit log or survive a restart.
+    if (view.phase === 'transferring' && active?.transferStep) view.transferStep = active.transferStep;
     return view;
   }
 
@@ -64,13 +70,14 @@ export class InitialNodeJournal {
         throw Error('This node already has an installation record. Check its original request.');
       return { target, view: initial, previous: [...prior.previous, prior.view.id] };
     });
-    this.active.add(nodeId);
-    void this.run(target, initial, install, audit).catch(this.onError).finally(() => this.active.delete(nodeId));
+    const active: Active = { id };
+    this.active.set(nodeId, active);
+    void this.run(target, initial, install, audit, active).catch(this.onError).finally(() => this.active.delete(nodeId));
     return structuredClone(initial);
   }
 
   private async run(target: StageFenceRecipient, initial: InitialNodeInstall, install: Install,
-    audit: (view: InitialNodeInstall) => Promise<void>) {
+    audit: (view: InitialNodeInstall) => Promise<void>, active: Active) {
     let view = initial;
     const save = (next: InitialNodeInstall) => {
       this.store.kvUpdateSync<Receipt>(key(initial.nodeId), current => {
@@ -89,6 +96,8 @@ export class InitialNodeJournal {
             (view.artifact && artifact !== view.artifact)) throw Error('Unexpected installation transition');
         save(update({ phase, artifact }));
         await audit(view);
+      }, step => {
+        if (view.phase === 'transferring') active.transferStep = step;
       });
       const pids = [roles.ownerPid, roles.guardianPid, roles.backendPid];
       if (view.phase !== 'verifying' || new Set(pids).size !== 3 || pids.some(p => !Number.isSafeInteger(p) || p <= 0))

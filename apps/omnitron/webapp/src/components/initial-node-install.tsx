@@ -9,7 +9,7 @@ type Receipt = NonNullable<Awaited<ReturnType<typeof nodesRpc.getInitialNodeInst
 const steps = {
   inspecting: 'Checking Linux and the existing installation',
   preparing: 'Preparing the verified build',
-  transferring: 'Transferring software',
+  transferring: 'Transferring and checking the software',
   installing: 'Installing Omnitron',
   registering: 'Registering the node',
   starting: 'Starting the platform',
@@ -17,6 +17,17 @@ const steps = {
   ready: 'Installation verified',
   blocked: 'Installation blocked',
 } satisfies Record<Receipt['phase'], string>;
+
+const transfers = {
+  capacity: 'Checking the destination and available space',
+  verifier: 'Transferring the package verifier',
+  archive: 'Transferring and checking the Linux package',
+  extract: 'Unpacking the Linux package',
+  source: 'Checking the unpacked files and runtime',
+  stage: 'Preparing the maintenance copy',
+  verify: 'Verifying the maintenance copy',
+  copy: 'Preparing files for the service account',
+} satisfies Record<NonNullable<Receipt['transferStep']>, string>;
 
 export function initialInstallCandidate(node: INodeWithStatus, connected: boolean) {
   const s = node.status;
@@ -26,14 +37,20 @@ export function initialInstallCandidate(node: INodeWithStatus, connected: boolea
     !s.omnitronVersion && !s.omnitronPid && !s.omnitronRole && s.omnitronUptime == null));
 }
 
-// Keep only the dispatch ID in this tab. Reopening the dialog always reads the controller.
+// Keep a request ID in this tab, never the receipt. Once the controller has
+// confirmed completion, this ID is only for reading that same final result.
+const receiptPrefix = 'receipt:';
 function marker(operator: string, node: INodeWithStatus) {
   return 'omnitron.initial.' + JSON.stringify([operator, node.id, node.createdAt]);
 }
 
-export function pendingInstall(operator: string, node: INodeWithStatus): string | null {
-  try { return sessionStorage.getItem(marker(operator, node)); }
-  catch { return null; }
+export function trackedInstall(operator: string, node: INodeWithStatus) {
+  try {
+    const value = sessionStorage.getItem(marker(operator, node));
+    if (!value) return null;
+    const receiptOnly = value.startsWith(receiptPrefix);
+    return { id: receiptOnly ? value.slice(receiptPrefix.length) : value, receiptOnly };
+  } catch { return null; }
 }
 
 function matches(record: Receipt, nodeId: string, id: string | null, previous?: Receipt | null) {
@@ -46,6 +63,8 @@ function matches(record: Receipt, nodeId: string, id: string | null, previous?: 
     typeof record.artifact !== 'string' || (record.artifact !== '' && !/^[a-f0-9]{64}$/.test(record.artifact)) ||
     (record.phase !== 'blocked' && (!record.commit || record.error !== undefined || record.retryable !== undefined)) ||
     (record.phase !== 'blocked' && record.phase !== 'inspecting' && !record.artifact) ||
+    (record.transferStep !== undefined && (record.phase !== 'transferring' ||
+      typeof record.transferStep !== 'string' || !Object.hasOwn(transfers, record.transferStep))) ||
     (record.error !== undefined && typeof record.error !== 'string')) return false;
   if (previous && (previous.id !== record.id || previous.startedAt !== record.startedAt ||
     previous.updatedAt > record.updatedAt || (previous.commit && record.commit !== previous.commit) ||
@@ -75,8 +94,9 @@ export function InitialInstallDialog({ node, operator, available, onClose, onVer
   const description = useId();
   const nodeId = node.id;
   const key = marker(operator, node);
-  const [attempt, setAttempt] = useState(() => pendingInstall(operator, node));
-  const [poll, setPoll] = useState(Boolean(attempt));
+  const [saved] = useState(() => trackedInstall(operator, node));
+  const [attempt, setAttempt] = useState(saved?.id ?? null);
+  const [poll, setPoll] = useState(Boolean(attempt) && !saved?.receiptOnly);
   const sent = useRef<string | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const [ack, setAck] = useState<Receipt | null>(null);
@@ -86,6 +106,7 @@ export function InitialInstallDialog({ node, operator, available, onClose, onVer
   // A lost reply, a null read or another request's result cannot unlock a repeat.
   const { data, loading, error, refresh } = usePolledResource<{ record: Receipt | null }>(async previous => {
     const record = await nodesRpc.getInitialNodeInstall({ nodeId });
+    if (saved?.receiptOnly && record?.phase !== 'ready') throw new Error(invalid);
     if (record === null) {
       if (attempt || previous?.record) throw new Error(uncertain);
     } else if (!matches(record, nodeId, attempt, previous?.record)) throw new Error(invalid);
@@ -101,7 +122,7 @@ export function InitialInstallDialog({ node, operator, available, onClose, onVer
   const verified = !warning && record?.phase === 'ready';
   const blocked = !warning && record?.phase === 'blocked';
   const finished = verified || blocked;
-  const mayStart = available && !loading && !warning &&
+  const mayStart = !saved?.receiptOnly && available && !loading && !warning &&
     (record === null || (blocked && record.retryable === true));
 
   useEffect(() => {
@@ -109,16 +130,18 @@ export function InitialInstallDialog({ node, operator, available, onClose, onVer
     setPoll(!finished);
     if (!finished) return;
     sent.current = null;
-    if (attempt === record.id) {
-      try {
-        if (sessionStorage.getItem(key) === attempt) sessionStorage.removeItem(key);
-      } catch { /* A retained marker only asks for another status read. */ }
-      if (verified && notified.current !== attempt) {
-        notified.current = attempt;
-        onVerified();
+    if (saved?.receiptOnly) return;
+    try {
+      if (sessionStorage.getItem(key) === attempt) {
+        if (verified) sessionStorage.setItem(key, receiptPrefix + record.id);
+        else if (attempt) sessionStorage.removeItem(key);
       }
+    } catch { /* A retained request still requires a fresh controller read. */ }
+    if (verified && attempt === record.id && notified.current !== attempt) {
+      notified.current = attempt;
+      onVerified();
     }
-  }, [record, warning, finished, attempt, key, verified, onVerified]);
+  }, [record, warning, finished, attempt, key, verified, onVerified, saved]);
 
   function focusResult() {
     heading.current?.focus();
@@ -166,9 +189,10 @@ export function InitialInstallDialog({ node, operator, available, onClose, onVer
           {!available && !attempt && !record && <Alert icon={false} severity="warning">
             The node details have changed or Omnitron is already running. Refresh the directory and check Diagnostics.
           </Alert>}
-          {loading && !attempt && <OperationStatus active label="Checking installation history" />}
-          {(!warning && !finished && (attempt || record)) &&
-            <OperationStatus active label={record ? steps[record.phase] : 'Waiting for confirmation'} />}
+          {loading && (!attempt || saved?.receiptOnly) && <OperationStatus active label="Checking installation history" />}
+          {(!saved?.receiptOnly && !warning && !finished && (attempt || record)) &&
+            <OperationStatus active showWaitTime={!record} label={!record ? 'Waiting for confirmation' :
+              record.transferStep ? transfers[record.transferStep] : steps[record.phase]} />}
           {verified && <Alert icon={false} role="status" severity="success">
             {steps.ready} · Owner PID {record.roles!.ownerPid} · Guardian PID {record.roles!.guardianPid} · Backend PID {record.roles!.backendPid}
           </Alert>}
@@ -177,10 +201,15 @@ export function InitialInstallDialog({ node, operator, available, onClose, onVer
             <Typography id={subject} component="p" variant="subtitle2">on {node.name}</Typography>
             <Typography variant="caption" color="text.secondary">{node.host}</Typography>
           </Box>
-          <Typography variant="body2" id={description}>
+          {verified ? <Typography variant="body2" id={description}>
+            At verification on {new Date(record.updatedAt).toLocaleString()}, startup on reboot was enabled and
+            no applications were registered. Open Diagnostics for the current connection status.
+          </Typography> : saved?.receiptOnly ? <Typography variant="body2" id={description}>
+            Console only reads the original installation record. Open Diagnostics for the current connection status.
+          </Typography> : <Typography variant="body2" id={description}>
             No applications will be installed. The controller selects the software and a verified build for x86-64 Debian
             or Ubuntu, then sets up the owner, guardian and backend to start now and on reboot.
-          </Typography>
+          </Typography>}
           {(attempt || record) && <Stack spacing={0.5}>
             {record && <OperationElapsed label={finished ? 'Duration' : 'Elapsed'} from={record.startedAt}
               until={finished ? record.updatedAt : undefined} />}
@@ -194,7 +223,7 @@ export function InitialInstallDialog({ node, operator, available, onClose, onVer
               {record && <Box>Updated {new Date(record.updatedAt).toLocaleString()}</Box>}
             </Box>
           </Stack>}
-          {attempt && !finished && <Typography variant="caption" color="text.secondary">
+          {attempt && !saved?.receiptOnly && !finished && <Typography variant="caption" color="text.secondary">
             You can close this window and return to Installation status on this node. Closing keeps the request active.
           </Typography>}
         </Stack>

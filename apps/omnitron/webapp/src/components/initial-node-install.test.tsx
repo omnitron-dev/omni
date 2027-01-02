@@ -9,7 +9,7 @@ import { InitialInstallDialog, initialInstallCandidate } from './initial-node-in
 const rpc = vi.hoisted(() => ({
   listNodes: vi.fn(), getInitialNodeInstall: vi.fn(), installInitialNode: vi.fn(), getMeshStatus: vi.fn(),
 }));
-const grants = vi.hoisted(() => ({ role: 'admin', install: true, read: true }));
+const grants = vi.hoisted(() => ({ userId: 'operator', role: 'admin', install: true, read: true }));
 vi.mock('src/netron/client', () => ({ nodes: rpc }));
 vi.mock('src/stores/realtime.store', () => ({
   useRealtimeStore: (selector: (value: object) => unknown) => selector({ initialize: () => undefined }),
@@ -17,7 +17,7 @@ vi.mock('src/stores/realtime.store', () => ({
 vi.mock('src/auth/access', () => ({
   Can: () => null,
   useAccess: () => ({
-    snapshot: { userId: 'operator', role: grants.role },
+    snapshot: { userId: grants.userId, role: grants.role },
     can: (name: string) => name === 'OmnitronNodes.getMeshStatus' ||
       (name === 'OmnitronNodes.installInitialNode' && grants.install) ||
       (name === 'OmnitronNodes.getInitialNodeInstall' && grants.read),
@@ -41,11 +41,12 @@ const page = () => <MemoryRouter><NodesPage /></MemoryRouter>;
 const dialog = (available = true) => <InitialInstallDialog node={target} operator="operator" available={available}
   onClose={() => {}} onVerified={verified} />;
 const action = () => screen.findByRole('button', { name: 'Install Omnitron on Linux node' });
+const status = () => screen.findByRole('button', { name: 'Installation status for Linux node' });
 const confirm = () => screen.findByRole('button', { name: 'Install Omnitron' });
 
 beforeEach(() => {
   vi.resetAllMocks();
-  Object.assign(grants, { role: 'admin', install: true, read: true });
+  Object.assign(grants, { userId: 'operator', role: 'admin', install: true, read: true });
   rpc.listNodes.mockResolvedValue([target]);
   rpc.getMeshStatus.mockResolvedValue([]);
   rpc.getInitialNodeInstall.mockResolvedValue(null);
@@ -93,6 +94,81 @@ it('revokes the open action when the account loses a required grant', async () =
   view.rerender(page());
   expect(screen.queryByRole('button', { name: /Install Omnitron/ })).toBeNull();
   expect(rpc.installInitialNode).not.toHaveBeenCalled();
+});
+
+it('keeps the verified request through stale diagnostics and reload, displaying only a freshly read receipt', async () => {
+  const view = render(page());
+  const trigger = await action();
+  fireEvent.click(trigger);
+  rpc.installInitialNode.mockImplementation(async ({ id }) => {
+    rpc.listNodes.mockResolvedValue([{ ...target, status: { nodeId: target.id, checkedAt: new Date().toISOString(),
+      sshConnected: true, omnitronConnected: false, omnitronError: 'omnitron: command not found' } }]);
+    rpc.getInitialNodeInstall.mockResolvedValue({ ...ready, id });
+    return { ...ready, id };
+  });
+  fireEvent.click(await confirm());
+  await screen.findByText(/Installation verified/);
+  expect(screen.getByText(/startup on reboot was enabled and no applications were registered/)).toBeTruthy();
+  expect(screen.queryByText(/No applications will be installed/)).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+  expect(await status()).toBe(trigger);
+  await waitFor(() => expect(document.activeElement).toBe(trigger));
+  expect(await screen.findByText('Not installed')).toBeTruthy();
+  const { id } = rpc.installInitialNode.mock.calls[0]![0];
+  view.unmount();
+
+  let deliver!: (value: typeof ready) => void;
+  rpc.getInitialNodeInstall.mockReturnValueOnce(new Promise(resolve => { deliver = resolve; }));
+  render(page());
+  const reopen = await status();
+  expect(screen.queryByRole('button', { name: /Install Omnitron/ })).toBeNull();
+  const reads = rpc.getInitialNodeInstall.mock.calls.length;
+  fireEvent.click(reopen);
+  expect(rpc.getInitialNodeInstall).toHaveBeenCalledTimes(reads + 1);
+  expect(screen.queryByText(/Installation verified/)).toBeNull();
+  expect(screen.queryByText(/Guardian PID/)).toBeNull();
+  await act(async () => { deliver({ ...ready, id }); });
+  await screen.findByText(/Installation verified/);
+  expect(rpc.getInitialNodeInstall).toHaveBeenLastCalledWith({ nodeId: target.id });
+  expect(rpc.installInitialNode).toHaveBeenCalledTimes(1);
+});
+
+it('remembers a discovered receipt without offering a repeat after an unavailable or contradictory read', async () => {
+  rpc.getInitialNodeInstall.mockResolvedValueOnce(ready).mockRejectedValueOnce(new Error('connection lost'))
+    .mockResolvedValueOnce(null).mockResolvedValueOnce({ ...blocked, retryable: true })
+    .mockResolvedValueOnce({ ...ready, id: 'aaaaaaaa-0000-4000-8000-123456789abc' }).mockResolvedValue(ready);
+  render(page());
+  fireEvent.click(await action());
+  await screen.findByText(/Installation verified/);
+  fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+  fireEvent.click(await status());
+  await screen.findByText(/Cannot read the installation status/);
+  for (let i = 0; i < 3; i++) {
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Check status' })); });
+    expect(screen.getByText(/does not match/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Install Omnitron|Retry installation/ })).toBeNull();
+    expect(screen.queryByText(/Installation verified/)).toBeNull();
+  }
+  fireEvent.click(screen.getByRole('button', { name: 'Check status' }));
+  await screen.findByText(/Installation verified/);
+  expect(rpc.installInitialNode).not.toHaveBeenCalled();
+});
+
+it('scopes a verified request to the same operator and node registration', async () => {
+  rpc.getInitialNodeInstall.mockResolvedValue(ready);
+  const view = render(page());
+  fireEvent.click(await action());
+  await screen.findByText(/Installation verified/);
+  grants.userId = 'other';
+  view.rerender(page());
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(await action()).toBeTruthy();
+  view.unmount();
+  grants.userId = 'operator';
+  rpc.listNodes.mockResolvedValue([{ ...target, createdAt: '2026-05-01T00:00:00Z' }]);
+  render(page());
+  expect(await action()).toBeTruthy();
+  expect(rpc.getInitialNodeInstall).toHaveBeenCalledTimes(1);
 });
 
 it('excludes local, non-Linux and running targets including a live mesh peer', async () => {
@@ -154,7 +230,31 @@ it('polls automatically after lost dispatch and status replies, then stops at th
   } finally { vi.useRealTimers(); }
 });
 
+it('shows reported transfer milestones and one elapsed clock without issuing work', async () => {
+  const transfer = { ...ready, phase: 'transferring', roles: undefined, startedAt: Date.now() - 60_000, updatedAt: Date.now() };
+  rpc.getInitialNodeInstall.mockResolvedValue(transfer);
+  vi.useFakeTimers();
+  try {
+    await act(async () => { render(dialog()); });
+    expect(screen.getByText('Transferring and checking the software')).toBeTruthy();
+    for (const [transferStep, label] of [
+      ['archive', 'Transferring and checking the Linux package'],
+      ['extract', 'Unpacking the Linux package'],
+      ['copy', 'Preparing files for the service account'],
+    ] as const) {
+      rpc.getInitialNodeInstall.mockResolvedValue({ ...transfer, transferStep });
+      await act(() => vi.advanceTimersByTimeAsync(2_000));
+      expect(screen.getByText(label)).toBeTruthy();
+      expect(screen.getByRole('timer').textContent).toMatch(/^Elapsed 1m/);
+    }
+    await act(() => vi.advanceTimersByTimeAsync(12_000));
+    expect(screen.queryByText(/Still waiting/)).toBeNull();
+    expect(rpc.installInitialNode).not.toHaveBeenCalled();
+  } finally { vi.useRealTimers(); }
+});
+
 it.each([
+  { transferStep: 'archive' }, { phase: 'transferring', transferStep: 'constructor' },
   { nodeId: 'other' }, { id: '' }, { artifact: '' }, { commit: 'invalid' }, { roles: undefined },
   { roles: { ...ready.roles, ownerPid: 0 } }, { roles: { ...ready.roles, backendPid: 42 } },
   { roles: { ...ready.roles, guardianPid: 1.5 } }, { updatedAt: 99 }, { error: 'conflicting outcome' },

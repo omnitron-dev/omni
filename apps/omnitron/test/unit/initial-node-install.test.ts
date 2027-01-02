@@ -62,6 +62,36 @@ it('binds one native install to the endpoint across concurrent calls, lost repli
   ]);
 });
 
+it('reports live transfer steps only to the matching attempt without changing the receipt or audit', async () => {
+  const { current, open, audit } = journal();
+  const id = randomUUID();
+  const received: (InitialNodeInstall | null)[] = [];
+  current.start(target, id, commit, async (report, transfer) => {
+    await report('preparing', artifact);
+    await report('transferring');
+    transfer('archive');
+    received.push(current.status(target));
+    transfer('extract');
+    received.push(current.status(target), open().status(target));
+    await report('installing');
+    transfer('copy');
+    received.push(current.status(target));
+    await report('registering');
+    await report('starting');
+    await report('verifying');
+    return roles;
+  }, audit);
+  await vi.waitFor(() => expect(current.activeCount).toBe(0));
+  expect(received[0]).toMatchObject({ id, phase: 'transferring', transferStep: 'archive' });
+  expect(received[1]).toEqual({ ...received[0], transferStep: 'extract' });
+  expect(received[2]).toMatchObject({ phase: 'blocked', retryable: false });
+  expect(received[3]).toMatchObject({ phase: 'installing' });
+  expect(open().status(target)).toMatchObject({ phase: 'ready', roles });
+  expect(audit).toHaveBeenCalledTimes(8);
+  for (const view of [...received.slice(2), open().status(target), ...audit.mock.calls.map(([v]) => v)])
+    expect(view).not.toHaveProperty('transferStep');
+});
+
 it('permits a new ID only after a confirmed refusal before preparing the host', async () => {
   const { current, open, audit } = journal();
   const id = randomUUID();
@@ -136,9 +166,18 @@ function channel(managedPid = roles.backendPid) {
 
   vi.mocked(bootstrapReceiver).mockImplementation(async (operation, job, desc, io) => {
     expect([operation, job, desc.entry]).toEqual(['install', id, entry]);
+    io.step?.('host platform');
+    io.step?.('available space');
     io.begin();
+    io.step?.('verifier transfer');
     await io.upload('binary', 'verifier');
+    io.step?.('archive transfer');
     await io.upload('archive', 'runtime.tgz');
+    io.step?.('archive extraction');
+    io.step?.('source tree');
+    io.step?.('passive install');
+    io.step?.('installed directories');
+    io.step?.('installed manifest');
   });
   vi.mocked(installInitialPair).mockImplementation(async (site, io) => {
     expect(site.rootRuntime).toBe('/root/.omnitron-maintenance/runtime/releases/' + artifact);
@@ -146,13 +185,17 @@ function channel(managedPid = roles.backendPid) {
     for (const step of ['installing', 'registering', 'starting', 'verifying'] as const) await io.phase(step);
     return roles;
   });
-  const execute = () => installNode({ id, target, commit }, authority, transport, vi.fn());
-  return { execute, authority, calls, transport };
+  const transfer = vi.fn();
+  const execute = () => installNode({ id, target, commit }, authority, transport, vi.fn(), transfer);
+  return { execute, authority, calls, transport, transfer };
 }
 
 it('uses the checked Xec transport through cleanup and confirms boot with the original PIDs', async () => {
-  const { execute, calls } = channel();
+  const { execute, calls, transfer } = channel();
   await expect(execute()).resolves.toEqual(roles);
+  expect(transfer.mock.calls.map(([step]) => step)).toEqual([
+    'capacity', 'verifier', 'archive', 'extract', 'source', 'stage', 'verify', 'copy',
+  ]);
   expect(calls).toEqual(expect.arrayContaining(['verifier', 'runtime.tgz']));
   const links = calls.filter(cmd => cmd.includes('/usr/bin/ln'));
   expect(links).toHaveLength(2);

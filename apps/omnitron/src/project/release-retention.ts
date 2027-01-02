@@ -10,7 +10,7 @@ import { remoteReleaseSourceKey } from '../release/remote-source.js';
 import type { FileTransfer } from '../shared/dto/files.js';
 import type { RemoteReleaseSourceInput } from '../shared/dto/project.js';
 import { stackExecutionKey } from '../shared/dto/stack-execution.js';
-import type { AttemptRecord } from './release-preparation.js';
+import { type AttemptRecord, retainedUpload } from './release-preparation.js';
 import type { RemoteDeploymentOperation } from './remote-release-deployment.js';
 import type { RemotePlacement } from './remote-placement.js';
 
@@ -57,16 +57,20 @@ function consumedPublication(db: Database, event: ConfirmedRelease, candidate: C
       !files || !files.rootId || path.posix.basename(files.path) !== candidate.id ||
       attempt.protocol !== (view.stageGatewayLua ? 2 : 1)) return false;
   if (view.stageGatewayLua && read<string>('release:prepared-gateway-module:' + prepared) !== candidate.digest) return false;
-  const transfer = read<{ view: FileTransfer; directoryReceipt?: string }>('files:job:' + view.fileTransferId);
+  // The original source directory must still be the one consumed by this publication.
+  const directory = fs.lstatSync(path.join(source.input.storeRoot, candidate.id), { bigint: true });
+  if (!directory.isDirectory() || attempt.source.directory !== directory.dev + ':' + directory.ino) return false;
+  if ('publicationSeal' in attempt || 'evictedPublication' in attempt) {
+    const upload = retainedUpload(db, attempt);
+    return upload ? { upload } : false;
+  }
+  const transfer = read<{ view: FileTransfer; directoryReceipt?: string; retirementAttempt?: string }>('files:job:' + view.fileTransferId);
   const job = transfer?.view;
-  if (job?.id !== view.fileTransferId || job.state !== 'completed' || job.publication !== 'complete' ||
+  if (transfer?.retirementAttempt !== undefined || job?.id !== view.fileTransferId || job.state !== 'completed' || job.publication !== 'complete' ||
       job.cleanupPending || job.error || job.archive?.output !== 'directory' || job.archive.name !== candidate.id ||
       job.destination?.nodeId !== files.nodeId || job.destination.rootId !== files.rootId ||
       path.posix.join(job.destination.path, candidate.id) !== files.path) return false;
 
-  // An identically named rebuild is not the publication that was consumed.
-  const directory = fs.lstatSync(path.join(source.input.storeRoot, candidate.id), { bigint: true });
-  if (!directory.isDirectory() || attempt.source.directory !== directory.dev + ':' + directory.ino) return false;
   return { upload: uuid(transfer?.directoryReceipt) ? transfer.directoryReceipt : undefined };
 }
 

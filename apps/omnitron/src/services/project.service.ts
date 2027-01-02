@@ -5840,8 +5840,9 @@ export class ProjectService extends EventEmitter {
 
   /** Only after physical retirement and audit on the publishing controller.
    * Revalidate the consumed Files grant again as the pinned peer is acquired. */
-  async notifyArchiveRetirement(event: ConfirmedRelease, candidate: { id: string; digest: string }, upload: string) {
-    const read = () => this.withUnreferencedRelease(event, candidate, current => {
+  async notifyArchiveRetirement(event: ConfirmedRelease, candidate: { id: string; digest: string }, upload: string,
+    stillEligible?: () => boolean) {
+    const read = () => stillEligible && !stillEligible() ? undefined : this.withUnreferencedRelease(event, candidate, current => {
       const live = this.placement(event.project, event.stack), selected = live?.selected;
       const [node] = live?.sourceStop.nodes ?? [];
       if (current !== upload || !selected || !live?.confirmation || live.sourceStop.nodes.length !== 1 ||

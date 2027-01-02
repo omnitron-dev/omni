@@ -306,14 +306,16 @@ export class AuditService {
    * stack — so the window was about 3.5 days. A stack left running longer read
    * as never deployed, and `prune` did not protect the release it runs.
    */
-  async latestPerResource(action: string): Promise<AuditRow[]> {
-    if (!this.db) return [];
-    const rows = await this.db
+  async latestPerResource(action: string, ids?: readonly string[]): Promise<AuditRow[]> {
+    if (!this.db || ids?.length === 0) return [];
+    let query = this.db
       .selectFrom('omnitron_audit_log')
       .distinctOn('resourceId')
       .selectAll()
       .where('action', '=', action)
-      .where('resourceId', 'is not', null)
+      .where('resourceId', 'is not', null);
+    if (ids) query = query.where('resourceId', 'in', ids);
+    const rows = await query
       .orderBy('resourceId')
       .orderBy('createdAt', 'desc')
       .orderBy('id', 'desc')

@@ -11,6 +11,7 @@ import { runWithAuth } from '../services/auth-context.js';
 import type { AuthService } from '../services/auth.service.js';
 import type { AuditService } from '../services/audit.service.js';
 import type { DaemonStateStore } from '../daemon/daemon-state-store.service.js';
+import { type PublicationJournal, retainEvictedPublication } from '../project/release-preparation.js';
 import type { RuntimeStackScope } from '../shared/dto/project.js';
 import { stackExecutionKey } from '../shared/dto/stack-execution.js';
 import type {
@@ -41,7 +42,9 @@ import { isConnectionGone } from '../cluster/slave-connector.js';
 class FileTransferInterrupted extends Error {}
 
 export type FileNodeCall = (nodeId: string, actor: string, request: FileNodeRequest) => Promise<unknown>;
-type Store = Pick<DaemonStateStore, 'kvGetSync' | 'kvSetSync' | 'kvDeleteSync'>;
+type Store = Pick<DaemonStateStore, 'kvGetSync' | 'kvSetSync' | 'kvDeleteSync'> & {
+  initSync?(): PublicationJournal & { transaction(work: () => void): { immediate(): unknown } };
+};
 type Plan = Array<{
   source: FileLocation;
   destination: FileLocation;
@@ -60,6 +63,8 @@ interface Job {
   upload?: string;
   /** Private recipient receipt for a completed one-directory transfer. Never part of the Files view. */
   directoryReceipt?: string;
+  /** The first verified preparation links the durable job to its private attempt. */
+  retirementAttempt?: string;
   committedBytes: number;
   request?: FileCopyRequest;
   archiveReleased?: boolean;
@@ -509,9 +514,19 @@ export class FilesRpcService implements IOmnitronFilesService {
     for (const [id, old] of this.jobs) {
       if (this.jobs.size < 100) break;
       if (!old.view.cleanupPending && (old.view.state === 'completed' || old.view.state === 'cancelled')) {
+        const remove = () => {
+          this.store.kvDeleteSync(`files:job:${id}`);
+          this.store.kvDeleteSync(`files:plan:${id}`);
+        };
+        const upload = old.directoryReceipt, db = upload && this.store.initSync?.();
+        if (db && upload) db.transaction(() => {
+          retainEvictedPublication(db, id, upload);
+          remove();
+          // A crash before the new job is planned leaves an intact shorter index.
+          this.store.kvSetSync('files:jobs:index', [...this.jobs.keys()].filter(key => key !== id));
+        }).immediate();
+        else remove();
         this.jobs.delete(id);
-        this.store.kvDeleteSync(`files:job:${id}`);
-        this.store.kvDeleteSync(`files:plan:${id}`);
       }
     }
     if (this.jobs.size >= 100) throw new Error('Resolve pending file transfers before creating another');

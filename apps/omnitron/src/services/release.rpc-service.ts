@@ -11,6 +11,7 @@
  * it is the only call that destroys evidence.
  */
 
+import { createHash } from 'node:crypto';
 import { Service, Public } from '@omnitron-dev/titan/decorators';
 import { Errors } from '@omnitron-dev/titan/errors';
 
@@ -61,15 +62,23 @@ export class ReleaseRpcService implements IOmnitronReleaseService {
     let publication: string | undefined;
     const idle = () => privateStore() && audit.available && root === releases.root() && !releases.activeBuildCount &&
       !releases.builds().some(build => build.state === 'running' || build.state === 'queued');
+    const protectedIds = async () => {
+      history = await this.deployments();
+      if (history.some(row => row.release ? !isReleaseId(row.release) : row.source === 'release'))
+        throw Error('Unknown release in deployment history');
+      const known = this.deploymentProtection(undefined, history, true);
+      if (known.unknown || !idle()) throw Error('Incomplete release retention evidence');
+      return known.protect;
+    };
+    // An audit row can schedule a check, never supply a Files grant.
+    const binding = (id: string, digest: string, upload: string) => createHash('sha256')
+      .update(JSON.stringify(['archive-retirement-v1', event.project, event.stack, id, digest, upload])).digest('hex');
+    const recordResult = (id: string, digest: string, upload: string, confirmed: boolean) =>
+      audit.record({ action: confirmed ? 'release.retention.recipient-archived' : 'release.retention.recipient-deferred',
+        resourceType: 'release', resourceId: id, details: { manifestSha256: digest, review: event.review,
+          successor: event.release, publicationSha256: binding(id, digest, upload) } }, true);
     await retainConfirmedRelease(event, root, {
-      protectedIds: async () => {
-        history = await this.deployments();
-        if (history.some(row => row.release ? !isReleaseId(row.release) : row.source === 'release'))
-          throw Error('Unknown release in deployment history');
-        const known = this.deploymentProtection(undefined, history, true);
-        if (known.unknown || !idle()) throw Error('Incomplete release retention evidence');
-        return known.protect;
-      },
+      protectedIds,
       withOwnership: (candidate, action, phase) => {
         if (!idle()) return undefined;
         return projects.withUnreferencedRelease(event, candidate, upload => {
@@ -82,11 +91,44 @@ export class ReleaseRpcService implements IOmnitronReleaseService {
       },
       record: async ({ id, digest }, historyDirectory) => {
         await audit.record({ action: 'release.retention.archived', resourceType: 'release', resourceId: id,
-          details: { manifestSha256: digest, history: historyDirectory, review: event.review, successor: event.release } }, true);
+          details: { manifestSha256: digest, history: historyDirectory, review: event.review, successor: event.release,
+            ...(publication && { project: event.project, stack: event.stack, publicationSha256: binding(id, digest, publication) }) } }, true);
         if (!publication) return;
         const confirmed = idle() && await projects.notifyArchiveRetirement(event, { id, digest }, publication).catch(() => false);
-        await audit.record({ action: confirmed ? 'release.retention.recipient-archived' : 'release.retention.recipient-deferred',
-          resourceType: 'release', resourceId: id, details: { manifestSha256: digest, review: event.review } }, true);
+        await recordResult(id, digest, publication, confirmed);
+      },
+      revisit: async (detached, eligible) => {
+        const ids = detached.map(item => item.id);
+        const receipts = async (suffix: string) => new Map((await audit.latestPerResource('release.retention.' + suffix, ids))
+          .filter(row => row.resourceType === 'release').map(row => [row.resourceId, row]));
+        const archived = await receipts('archived'), done = await receipts('recipient-archived');
+        const deferred = await receipts('recipient-deferred');
+        // Give older deferrals priority. A different confirmed launch is
+        // required and repeat work is bounded independently of store size.
+        const last = (id: string) => deferred.get(id)?.createdAt ?? '';
+        let remaining = 4;
+        for (const item of detached.sort((a, b) => last(a.id).localeCompare(last(b.id)))) {
+          if (!idle() || !remaining) break;
+          const { id, digest } = item;
+          const original = archived.get(id)?.details, recent = deferred.get(id)?.details;
+          if (!original?.['publicationSha256'] || original['manifestSha256'] !== digest ||
+              original['project'] !== event.project || original['stack'] !== event.stack ||
+              typeof original['review'] !== 'string' || !/^[0-9a-f]{64}$/.test(original['review']) ||
+              typeof original['successor'] !== 'string' || !isReleaseId(original['successor']) ||
+              original['review'] === event.review || original['successor'] === event.release ||
+              recent?.['review'] === event.review || recent?.['successor'] === event.release ||
+              done.get(id)?.details?.['publicationSha256'] === original['publicationSha256']) continue;
+          const upload = projects.withUnreferencedRelease(event, item, grant => grant);
+          if (!upload || binding(id, digest, upload) !== original['publicationSha256']) continue;
+          await protectedIds();
+          const guard = () => {
+            const current = this.deploymentProtection(undefined, history, true);
+            return idle() && !current.unknown && eligible(item, current.protect);
+          };
+          remaining--;
+          const confirmed = await projects.notifyArchiveRetirement(event, item, upload, guard).catch(() => false);
+          await recordResult(id, digest, upload, confirmed);
+        }
       },
     });
   }

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, expect, it, vi } from 'vitest';
-import { beginPreparation } from '../../src/project/release-preparation.js';
+import { beginPreparation, retainEvictedPublication } from '../../src/project/release-preparation.js';
 import type { RemoteDeploymentOperation } from '../../src/project/remote-release-deployment.js';
 import * as loader from '../../src/release/load.js';
 import { ProjectService } from '../../src/services/project.service.js';
@@ -22,7 +22,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true });
 });
 
-function fixture(withModule = true) {
+function fixture(withModule = true, sealed = false) {
   const db = new DatabaseSync(':memory:');
   databases.push(db);
   db.exec('CREATE TABLE state_kv(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)');
@@ -62,6 +62,12 @@ function fixture(withModule = true) {
     fs.mkdirSync(path.join(root, id));
     const attempt = beginPreparation(store as never, identity, registration, recipient, undefined, transfer);
     attempt.producer({ id, manifest: { gates: [{ name: 'build', status: 'passed' }], builtAt: new Date().toISOString() } } as never, root);
+    const job = { view: { id: transfer, state: 'completed', publication: 'complete',
+      archive: { output: 'directory', name: id }, destination: { nodeId, rootId: 'releases', path: 'published' } } };
+    if (sealed) {
+      put('files:job:' + transfer, { ...job, directoryReceipt: randomUUID(), archiveReleased: true });
+      put('files:plan:' + transfer, [{ archiveSource: { id: transfer, manifest: { rootName: id } } }]);
+    }
     attempt.publication(transfer, { nodeId, rootId: 'releases', path: 'published/' + id });
     const input = { sourceRoot: root + '-checkout', storeRoot: root, nodeId, manifestSha256: digest, declarationsSha256: sha('declarations') };
     // Exercise the production writer and reader against the same SQLite rows.
@@ -69,8 +75,7 @@ function fixture(withModule = true) {
     writer.retainPreparation({ receipt: { ...identity, digest: prepared }, record: { release: id, input, registration, recipient } },
       attempt, { prepared: { accountDigest: sha('account'), members: [{ app: 'api', directory: '1-' + sha('owner'),
         treeSha256: sha('app') }] }, ...(withModule && { gateway: sha('gateway').slice(0, 16) }) }, transfer, identity.stageGatewayLua);
-    put('files:job:' + transfer, { view: { id: transfer, state: 'completed', publication: 'complete',
-      archive: { output: 'directory', name: id }, destination: { nodeId, rootId: 'releases', path: 'published' } } });
+    if (!sealed) put('files:job:' + transfer, job);
     vi.setSystemTime(Date.UTC(2026, 11, 25, 12, i, 15));
     const stopId = randomUUID(), selectionDigest = sha(id + '/selection');
     const review = { ...scope, release: id, nodeId, digest: sha(id + '/review'), prepared, rollback,
@@ -104,6 +109,41 @@ function fixture(withModule = true) {
   return { db, root, rows, get, put, old, previous, anchor, live, snapshot, tryRetire, service, event };
 }
 
+it.each(['intact', 'lost job', 'changed receipt', 'changed plan', 'lost seal', 'changed link', 'ambiguous', 'wrong eviction', 'manual loss',
+  'new job', 'changed proof', 'missing proof', 'retained index'])('uses a compact receipt only after normal Files eviction: %s', fault => {
+  const { db, service, event, get, put, old, previous, snapshot, tryRetire } = fixture(true, true);
+  const grant = () => service.withUnreferencedRelease(event, old, upload => upload);
+  const key = 'files:job:' + old.transfer, plan = 'files:plan:' + old.transfer;
+  const job = get(key), upload = job.directoryReceipt;
+  expect(grant()).toBe(upload);
+  const count = snapshot().length;
+  const remove = (k: string) => db.prepare('DELETE FROM state_kv WHERE key = ?').run(k);
+  if (fault === 'lost job') remove(key);
+  if (fault === 'changed receipt') put(key, { ...job, directoryReceipt: randomUUID() });
+  if (fault === 'changed plan') put(plan, []);
+  if (fault === 'lost seal') put(old.attemptKey, { ...get(old.attemptKey), publicationSeal: undefined });
+  if (fault === 'changed link') put(key, { ...job, retirementAttempt: previous.attemptKey });
+  if (fault === 'ambiguous') put('release:prepare-attempt:alias/live:' + randomUUID(), get(old.attemptKey));
+  if (['lost job', 'changed receipt', 'changed plan', 'lost seal', 'changed link', 'ambiguous'].includes(fault))
+    expect(grant()).toBeUndefined();
+  db.exec('BEGIN IMMEDIATE');
+  if (fault !== 'manual loss') retainEvictedPublication(db, old.transfer, fault === 'wrong eviction' ? randomUUID() : upload);
+  remove(key);
+  remove(plan);
+  db.exec('COMMIT');
+  const original = get(old.attemptKey);
+  if (fault === 'retained index') put('files:jobs:index', [old.transfer]);
+  if (fault === 'new job') put(key, job);
+  if (fault === 'changed proof') put(old.attemptKey, { ...original,
+    evictedPublication: { ...original.evictedPublication, upload: randomUUID() } });
+  if (fault === 'missing proof') put(old.attemptKey, { ...original, evictedPublication: undefined });
+  if (fault === 'intact') {
+    expect(grant()).toBe(upload);
+    expect(snapshot()).toHaveLength(count - 2);
+    expect(tryRetire(previous)).toBeUndefined();
+  } else expect(grant()).toBeUndefined();
+});
+
 it('pins the consumed upload and its serving placement again at mesh dispatch', async () => {
   const { root, old, previous, live, get, put, service, event } = fixture();
   const upload = randomUUID(), key = 'files:job:' + old.transfer, job = get(key);
@@ -131,6 +171,10 @@ it('pins the consumed upload and its serving placement again at mesh dispatch', 
   expect(pinnedService).not.toHaveBeenCalled();
   expect(await service.notifyArchiveRetirement(event, old, upload)).toBe(true);
   expect(pinnedService).toHaveBeenCalledWith('recipient', 9700, nodeId, 'pinned', 'OmnitronFileNode');
+  const current = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+  await expect(service.notifyArchiveRetirement(event, old, upload, current)).rejects.toThrow('ownership changed');
+  expect(current).toHaveBeenCalledTimes(2);
+  expect(send).toHaveBeenCalledOnce();
   drift = true;
   await expect(service.notifyArchiveRetirement(event, old, upload)).rejects.toThrow('ownership changed');
   expect(send).toHaveBeenCalledOnce();

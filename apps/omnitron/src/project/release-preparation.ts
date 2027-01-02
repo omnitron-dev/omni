@@ -2,12 +2,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { parseStrict } from '../../data/operations/recovery-observations.js';
 import type { DaemonStateStore } from '../daemon/daemon-state-store.service.js';
 import { filePath } from '../files/file-node.js';
 import type { LoadedRelease } from '../release/load.js';
 import { isReleaseId } from '../shared/release-reading.js';
 import { listReleaseLogs, readReleaseLog, readReleaseManifestRecord } from '../release/store.js';
-import type { FileLocation } from '../shared/dto/files.js';
+import type { FileLocation, FileTransfer } from '../shared/dto/files.js';
 import type { RemoteReleasePreparationAttempt, RuntimeStackScope } from '../shared/dto/project.js';
 import { stackExecutionKey } from '../shared/dto/stack-execution.js';
 
@@ -36,10 +37,91 @@ export type AttemptRecord = {
   recipient: string;
   controller: string;
   view: RemoteReleasePreparationAttempt;
+  /** Private proof for retirement only. Neither field is a preparation or retry grant. */
+  publicationSeal?: string;
+  evictedPublication?: { upload: string; snapshot: string };
   files?: FileLocation;
   source?: { storeRoot: string; directory: string };
 };
 const prefix = (scope: RuntimeStackScope) => 'release:prepare-attempt:' + stackExecutionKey(scope) + ':';
+
+export interface PublicationJournal {
+  prepare(query: string): {
+    get(...values: string[]): unknown;
+    run(...values: string[]): unknown;
+  };
+}
+
+type Transfer = {
+  view: FileTransfer; directoryReceipt?: string; archiveReleased?: boolean; pendingReceipts?: unknown[];
+  retirementAttempt?: string;
+};
+
+/** Capture the exact completed transfer and its admitted plan, never an upload supplied by RPC. */
+function publicationSnapshot(db: PublicationJournal, id: string, files: FileLocation, release: string, claim?: string) {
+  const read = db.prepare('SELECT value FROM state_kv WHERE key = ?');
+  const raw = read.get('files:job:' + id) as { value: string } | undefined;
+  if (!raw) return undefined;
+  const transfer = parseStrict(raw.value) as Transfer;
+  const { view, directoryReceipt, archiveReleased, pendingReceipts } = transfer;
+  if (typeof directoryReceipt !== 'string' || !uuid.test(directoryReceipt) || view?.id !== id || view.state !== 'completed' ||
+      view.publication !== 'complete' || view.cleanupPending || view.error || archiveReleased !== true || pendingReceipts?.length ||
+      view.archive?.output !== 'directory' || view.archive.name !== release || view.destination?.nodeId !== files.nodeId ||
+      view.destination.rootId !== files.rootId || typeof view.destination.path !== 'string' ||
+      typeof release !== 'string' || path.posix.join(view.destination.path, release) !== files.path) return undefined;
+  const plan = read.get('files:plan:' + id) as { value: string } | undefined;
+  if (!plan) return undefined;
+  // A private reverse link costs one field on an existing, bounded Files
+  // job. Only its first admission can bind it. Never search every attempt
+  // (including unrelated, possibly unreadable historical rows) on eviction.
+  if (claim) {
+    if (Object.hasOwn(transfer, 'retirementAttempt')) return undefined;
+    const linked = JSON.stringify({ ...transfer, retirementAttempt: claim });
+    db.prepare('UPDATE state_kv SET value = ? WHERE key = ? AND value = ?').run(linked, 'files:job:' + id, raw.value);
+    raw.value = linked;
+  }
+  return { upload: directoryReceipt, snapshot: createHash('sha256').update(raw.value).update('\0').update(plan.value).digest('hex') };
+}
+
+function publicationSeal(record: AttemptRecord, receipt: NonNullable<AttemptRecord['evictedPublication']>) {
+  const { view, source, files, registration, recipient, protocol } = record;
+  return createHash('sha256').update(JSON.stringify(['consumed-publication-v1', protocol, record.controller, registration, recipient,
+    view, source, files, receipt.upload, receipt.snapshot])).digest('hex');
+}
+
+export function retainedUpload(db: PublicationJournal, record: AttemptRecord) {
+  const { view, files, evictedPublication } = record;
+  if (!files || !view.fileTransferId || !record.publicationSeal) return undefined;
+  const id = view.fileTransferId;
+  if (evictedPublication && db.prepare(`SELECT 1 FROM state_kv WHERE key IN (?, ?)
+      OR (key = 'files:jobs:index' AND instr(value, ?)) LIMIT 1`).get('files:job:' + id, 'files:plan:' + id, id)) return undefined;
+  const proof = evictedPublication ?? publicationSnapshot(db, id, files, view.release);
+  return proof && typeof proof.upload === 'string' && uuid.test(proof.upload) && isSha256(proof.snapshot) &&
+    publicationSeal(record, proof) === record.publicationSeal ? proof.upload : undefined;
+}
+
+/** Files calls this inside the same writer transaction that evicts a completed job and plan.
+ * Only its unique, already prepared attempt can carry the compact proof past the 100-job window. */
+export function retainEvictedPublication(db: PublicationJournal, id: string, upload: string) {
+  const read = db.prepare('SELECT value FROM state_kv WHERE key = ?');
+  const job = read.get('files:job:' + id) as { value: string } | undefined;
+  if (!job) return;
+  let key: string | undefined;
+  try { key = (parseStrict(job.value) as Transfer).retirementAttempt; } catch { return; }
+  if (typeof key !== 'string' || !key.startsWith('release:prepare-attempt:')) return;
+  const row = read.get(key) as { value: string } | undefined;
+  if (!row) return;
+  let record: AttemptRecord;
+  try { record = parseStrict(row.value) as AttemptRecord; } catch { return; }
+  if (!record?.view || !record.publicationSeal || record.evictedPublication) return;
+  const { view, files } = record;
+  if (!files || view.state !== 'prepared' || view.predecessorAttemptId || view.fileTransferId !== id ||
+      !uuid.test(view.attemptId) || key !== 'release:prepare-attempt:' + view.project + '/' + view.stack + ':' + view.attemptId) return;
+  const receipt = publicationSnapshot(db, id, files, view.release);
+  if (!receipt || receipt.upload !== upload || publicationSeal(record, receipt) !== record.publicationSeal) return;
+  db.prepare('UPDATE state_kv SET value = ? WHERE key = ? AND value = ?')
+    .run(JSON.stringify({ ...record, evictedPublication: receipt }), key, row.value);
+}
 const successorKey = (id: Identity, transfer: string) =>
   'release:installation-successor:' + stackExecutionKey(id) + ':' + id.nodeId + ':' + id.manifestSha256 + ':' + transfer;
 const currentView = (record: AttemptRecord): RemoteReleasePreparationAttempt =>
@@ -164,6 +246,7 @@ export function beginPreparation(store: Store, identity: Identity, registration:
   };
   const update = (change: (record: AttemptRecord) => AttemptRecord) =>
     store.kvUpdateSync<AttemptRecord>(key, record => change(pending(record)));
+  let publication: AttemptRecord['evictedPublication'];
   return {
     attemptId,
     producer(release: LoadedRelease, storeRoot: string) {
@@ -184,6 +267,7 @@ export function beginPreparation(store: Store, identity: Identity, registration:
           throw Error('Installation successor already issued');
         if (retry && (record.view.fileTransferId !== id || !isDeepStrictEqual(record.files, files)))
           throw Error('Installation successor publication changed');
+        if (!retry) publication = publicationSnapshot(store.initSync(), id, files, record.view.release, key);
         return { ...record, files, view: { ...record.view, fileTransferId: id } };
       });
     },
@@ -194,7 +278,9 @@ export function beginPreparation(store: Store, identity: Identity, registration:
     /** Called inside the FULL SQLite transaction which retains the grant. Both records commit together. */
     preparedInTransaction(digest: string) {
       const record = pending(store.kvGetSync<AttemptRecord>(key, { strict: true }));
-      store.kvSetSync<AttemptRecord>(key, { ...record, view: { ...record.view, finishedAt: new Date().toISOString(), state: 'prepared', preparedDigest: digest } });
+      const prepared: AttemptRecord = { ...record, view: { ...record.view, finishedAt: new Date().toISOString(), state: 'prepared', preparedDigest: digest } };
+      if (publication) prepared.publicationSeal = publicationSeal(prepared, publication);
+      store.kvSetSync(key, prepared);
     },
   };
 }

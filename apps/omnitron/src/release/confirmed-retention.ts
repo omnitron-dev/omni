@@ -27,7 +27,8 @@ const byBuild = (a: Entry, b: Entry) =>
 
 /** The same five-build floor as release prune, independently for each
  * physical project. Imported producer references survive across aliases. */
-export function supersededReleases(event: ConfirmedRelease, entries: readonly Entry[], protectedIds: readonly string[]): Candidate[] {
+export function supersededReleases(event: ConfirmedRelease, entries: readonly Entry[], protectedIds: readonly string[],
+  detached?: string): Candidate[] {
   const identity = readReleaseId(event.release);
   const anchor = entries.find(item => item.id === event.release && item.digest === event.manifestSha256);
   if (!anchor || !isReleaseId(identity.project) || !releaseInScope(event.release, identity.project)) return [];
@@ -40,7 +41,7 @@ export function supersededReleases(event: ConfirmedRelease, entries: readonly En
       if (producer) keep.add(producer.id);
     }
     for (const { chain } of artifactReleaseContexts(manifest)) for (const source of chain) keep.add(source.release);
-    if (item.retired || !releaseInScope(id, identity.project)) continue;
+    if ((item.retired && id !== detached) || !releaseInScope(id, identity.project)) continue;
     const key = readReleaseId(id);
     if (!isDeepStrictEqual(projectIdentity(manifest.project), projectIdentity(anchor.manifest.project)) ||
         !isDeepStrictEqual(projectIdentity(manifest.omni), projectIdentity(anchor.manifest.omni)) ||
@@ -138,6 +139,8 @@ export async function retainConfirmedRelease(event: ConfirmedRelease, root: stri
   protectedIds(): Promise<readonly string[]>;
   withOwnership<T>(candidate: Candidate, action: () => T, phase: 'verify' | 'retire'): T | undefined;
   record(candidate: Candidate, history: string): Promise<void>;
+  /** Reconsider only previously detached payloads. Never run retire() twice. */
+  revisit?(entries: Candidate[], eligible: (candidate: Candidate, protect: readonly string[]) => boolean): Promise<void>;
 }) {
   const initial = inventory(root);
   const required = authority.rollback;
@@ -167,4 +170,12 @@ export async function retainConfirmedRelease(event: ConfirmedRelease, root: stri
     } : undefined), 'retire');
     if (history) await authority.record(candidate, history);
   }
+  const detached = initial.filter(item => item.retired).map(({ id, digest }) => ({ id, digest }));
+  if (detached.length) await authority.revisit?.(detached, (candidate, protect) => {
+    const fresh = inventory(root), dir = path.join(root, candidate.id);
+    return fresh.some(item => item.retired && item.id === candidate.id && item.digest === candidate.digest) &&
+      !fs.lstatSync(path.join(dir, 'src'), { throwIfNoEntry: false }) &&
+      !fs.readdirSync(path.join(dir, retiredArtifacts)).length &&
+      supersededReleases(event, fresh, protect, candidate.id).some(item => isDeepStrictEqual(item, candidate));
+  });
 }

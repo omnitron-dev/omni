@@ -9,7 +9,7 @@ import type { StorageBatch, StorageSnapshot, VolumeUse } from '../../src/shared/
 import { reservedHostBytes, StorageAdmission, storageBudget } from '../../src/infrastructure/storage-admission.js';
 
 import { InfrastructureRpcService } from '../../src/services/infrastructure.rpc-service.js';
-import { runStorageBatch, storageTopology } from '../../src/shared/storage-batch.js';
+import { readStorageHeadroom, runStorageBatch, storageTopology } from '../../src/shared/storage-batch.js';
 import { volumeChanges } from '../../src/commands/volume-changes.js';
 
 const GiB = 1024 ** 3;
@@ -270,6 +270,97 @@ describe('shared storage admission', () => {
     const plan = storageBudget(snapshot, page(snapshot.id));
     if (!(plan instanceof Map)) throw Error('Missing inventory');
     expect([...plan.values()].map(b => b.requiredBytes)).toEqual([4 * GiB, 4 * GiB, 4 * GiB]);
+  });
+
+  it('keeps passive native headroom equal to the shared PG limit at the admission boundary', async () => {
+    const { service, wrote, collect } = fixture(sample => {
+      sample.host = sample.host.filter(h => h.role === 'scratch');
+      const group = sample.volumes[0]!;
+      group.uses.pop();
+      group.uses[1]!.totalBytes = 4 * GiB;
+      group.uses[1]!.availableBytes = 3 * GiB;
+    });
+    const sample = await service.observe();
+    const authority = new InfrastructureRpcService(() => null);
+    authority.setStorageAdmission(service);
+    const destinations = sample.volumes[0]!.uses.map(({ role, mount }) => ({ role, mount, service: 'db',
+      containerId: 'a'.repeat(64), startedAt: '2026-05-30T17:19:00.000000123Z', maxBytes: 2 * GiB }));
+    const policy = { ...scope, expectedOwner: sample.owner, destinations };
+    const result = await readStorageHeadroom(authority, policy, sample);
+    expect(result).toMatchObject({ state: 'observed', minimumMarginBytes: 2 * GiB,
+      volumes: [{ availableBytes: 3 * GiB, reserveBytes: GiB, marginBytes: 2 * GiB, combinedPeak: false }],
+      host: [{ roles: ['scratch'], marginBytes: 4 * GiB }] });
+    expect(wrote).not.toHaveBeenCalled();
+    expect(collect).toHaveBeenCalledOnce();
+    const request = page(sample.id);
+    request.volumes.pop();
+    delete request.scratchBytes;
+    request.volumes[1]!.bytes++;
+    expect(await service.reserve(request)).toMatchObject({ reason: 'insufficient', availableBytes: 2 * GiB });
+    request.volumes[1]!.bytes--;
+    expect((await service.reserve(request)).state).toBe('reserved');
+    const exact = await service.observe();
+    expect(await readStorageHeadroom(authority, policy, exact)).toMatchObject({ state: 'observed', minimumMarginBytes: 0 });
+    service.settle(service.status(scope).outstanding!, 'cancel-unsubmitted');
+    expect(await readStorageHeadroom(authority, policy, exact)).toMatchObject({ state: 'unknown' });
+    vi.advanceTimersByTime(1);
+    expect(await readStorageHeadroom(authority, policy, await service.observe())).toMatchObject({ minimumMarginBytes: 2 * GiB });
+  });
+
+  it('withholds headroom for an unverified host, incomplete inventory, or mismatched debt', async () => {
+    for (const change of [
+      (s: StorageSnapshot) => { s.host = []; },
+      (s: StorageSnapshot) => { s.host.pop(); },
+      (s: StorageSnapshot) => { s.gaps.push('unavailable'); },
+      (s: StorageSnapshot) => { s.volumes.push(s.volumes[0]!); },
+      (s: StorageSnapshot) => { s.volumes[0]!.uses[0]!.observedAt = new Date(Date.now() + 1).toISOString(); },
+    ]) {
+      const { service, wrote } = fixture(change);
+      expect(service.status({ ...scope, headroom: (await service.observe()).id }).headroom).toBeUndefined();
+      expect(wrote).not.toHaveBeenCalled();
+    }
+    const { service, params, wrote, db, corrupt } = fixture();
+    expect((await service.reserve(page((await service.observe()).id))).state).toBe('reserved');
+    const started = params.startedAt;
+    params.startedAt = '2026-05-31T19:00:00.000Z';
+    expect(service.status({ ...scope, headroom: (await service.observe()).id }).headroom).toBeUndefined();
+    params.startedAt = started;
+    const headroom = (await service.observe()).id;
+    expect(service.status({ ...scope, headroom }).headroom?.heldBytes).toEqual([4 * GiB, 4 * GiB, 4 * GiB]);
+    const ledger = db.kvGetSync<{ jobs: Record<string, { hold: { debts: Record<string, number> } }> }>('storage.batch.v1')!;
+    const debt = Object.values(ledger.jobs)[0]!.hold.debts;
+    debt['host/2'] = 1;
+    corrupt(ledger);
+    expect(service.status({ ...scope, headroom }).headroom).toBeUndefined();
+    delete debt['host/2'];
+    expect(service.status({ ...scope, headroom }).headroom).toBeUndefined();
+    expect(wrote).toHaveBeenCalledOnce();
+  });
+
+  it.each([null, false, 0, ''])('rejects a damaged hold (%j) even with an earlier settlement', async invalid => {
+    const { service, db, corrupt, wrote } = fixture();
+    const authority = new InfrastructureRpcService(() => null);
+    authority.setStorageAdmission(service);
+    const first = await service.reserve(page((await service.observe()).id));
+    if (first.state !== 'reserved') throw Error('Missing first reservation');
+    expect((await service.submit(first.reservation)).state).toBe('admitted');
+    service.settle(first.reservation, 'committed');
+    vi.advanceTimersByTime(1);
+    const second = { ...page((await service.observe()).id), batch: 'page-2', revision: 1 };
+    expect((await service.reserve(second)).state).toBe('reserved');
+    const sample = await service.observe();
+    const policy = { ...scope, expectedOwner: sample.owner, destinations: [], maxScratchBytes: GiB };
+    expect(await readStorageHeadroom(authority, policy, sample)).toMatchObject({ state: 'observed', minimumMarginBytes: 0 });
+    const ledger = db.kvGetSync<{ jobs: Record<string, { hold: unknown }> }>('storage.batch.v1')!;
+    const row = Object.values(ledger.jobs)[0]!;
+    expect(row).toMatchObject({ settled: { batch: 'page-1' }, hold: { lease: { batch: 'page-2' } } });
+    row.hold = invalid;
+    corrupt(ledger);
+    wrote.mockClear();
+    expect(await readStorageHeadroom(authority, policy, sample)).toEqual({ state: 'unknown', unit: 'byte', writeVerified: false });
+    expect(() => service.assertDrained()).toThrow();
+    await expect(service.reserve({ ...second, snapshot: sample.id })).rejects.toThrow(/Invalid storage ledger entry/);
+    expect(wrote).not.toHaveBeenCalled();
   });
 
   async function competingJobs(layout: 'native' | 'image' | 'backing' | 'separate') {

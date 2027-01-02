@@ -7,7 +7,7 @@ import type {
   StorageSettlement, StorageSnapshot, StorageStatus, StorageStatusRequest, StorageTicket,
 } from '../shared/dto/storage.js';
 import { storageGrant, storageSuccessor, storageTopology as topology, storageUuid } from '../shared/storage-job-policy.js';
-import { storageMargin } from '../shared/runtime-space.js';
+import { headroomDigest, storagePools } from '../shared/storage-headroom.js';
 import { observationLifetime } from './storage-observation.js';
 
 interface Budget { resource: string; requiredBytes: number; availableBytes: number }
@@ -115,7 +115,9 @@ function readLedger(current: Ledger | null): Ledger {
           (revision > 0 && !g.previous)) throw Error('Invalid storage decline guard');
       continue;
     }
-    if (!Number.isSafeInteger(revision) || revision < 0 || (!hold && !record.settled) ||
+    // A new reservation retains the previous settlement. Only deletion of
+    // the hold field can indicate that its debt has been released.
+    if (!Number.isSafeInteger(revision) || revision < 0 || (!hold && (Object.hasOwn(record, 'hold') || !record.settled)) ||
       (hold && (!valid(hold.lease.token) || jobKey(hold.lease) !== id || jobKey(hold.request) !== id ||
         hold.request.batch !== hold.lease.batch || hold.request.revision !== revision || hold.lease.revision !== revision ||
         hold.request.observedSettlement !== hold.lease.observedSettlement ||
@@ -148,20 +150,24 @@ export function reservedHostBytes(db: Pick<Store, 'kvGetSync'>, startedAt: numbe
   return total;
 }
 
+function heldBytes(ledger: Ledger, device: string, except?: Hold) {
+  let total = 0;
+  for (const { hold } of Object.values(ledger.jobs)) {
+    if (hold && hold !== except) total += hold.debts[device] ?? 0;
+  }
+  if (!Number.isSafeInteger(total)) throw Error('Unconfirmed storage debt');
+  return total;
+}
+
 /** Sum the work, never the capacities. Keep the most restrictive reserve
  * even when the job writes to another service on the shared device. */
 export function storageBudget(snapshot: StorageSnapshot, request: StorageBatch): Map<string, Budget> | StoragePressure {
+  const pools = storagePools(snapshot);
+  return pools ? budgetFor(snapshot, request, pools) : pause('unknown', 'inventory');
+}
+
+function budgetFor(snapshot: StorageSnapshot, request: StorageBatch, pools: NonNullable<ReturnType<typeof storagePools>>) {
   const result = new Map<string, Budget>();
-  const validReading = (v: { totalBytes: number; availableBytes: number; observedAt: string }) =>
-    bytes(v.totalBytes) && Number.isSafeInteger(v.availableBytes) && v.availableBytes >= 0 &&
-    v.availableBytes <= v.totalBytes && Date.parse(v.observedAt) >= Date.parse(snapshot.measuredAt) &&
-    Date.parse(v.observedAt) < Date.parse(snapshot.expiresAt);
-  if (snapshot.gaps.length || snapshot.writeVerified !== false ||
-      snapshot.host.some(v => !v.device || !validReading(v)) ||
-      new Set(snapshot.host.map(h => h.role)).size !== snapshot.host.length ||
-      snapshot.volumes.some(g => !g.device || !g.engine || !g.filesystemId ||
-        !g.uses.length || g.uses.some(u => !validReading(u))))
-    return pause('unknown', 'inventory');
   if (!Array.isArray(request.volumes) || request.volumes.length > 32 ||
     (request.scratchBytes !== undefined && !bytes(request.scratchBytes)) ||
     (!request.volumes.length && !request.scratchBytes)) throw Error('Invalid storage batch');
@@ -196,23 +202,12 @@ export function storageBudget(snapshot: StorageSnapshot, request: StorageBatch):
   // sparse images). Charge the combined peak once against each possible pool.
   const scratchBytes = request.scratchBytes ?? 0;
   const peak = growth + scratchBytes;
-  for (const group of snapshot.volumes) {
-    const protectsMinio = group.uses.some(u => u.role === 'minio-data');
+  for (const [id, pool] of pools) {
     // A write to another guest device can shrink the capacity exposed to MinIO.
-    const requiredBytes = vm && protectsMinio ? peak : (demands.get(group) ?? 0) + scratchBytes;
+    const requiredBytes = 'volume' in pool && !pool.combinedPeak
+      ? (demands.get(pool.volume) ?? 0) + scratchBytes : peak;
     if (!requiredBytes) continue;
-    const id = JSON.stringify([group.engine, group.device, group.filesystemId]);
-    if (result.has(id)) return pause('unknown', 'inventory');
-    const { reading, marginBytes } = storageMargin(group.uses, protectsMinio)!;
-    result.set(id, { resource: (reading.service ?? reading.container) + '/' + reading.role,
-      requiredBytes, availableBytes: Math.max(0, marginBytes) });
-  }
-  for (const h of snapshot.host) {
-    const id = 'host/' + h.device;
-    const availableBytes = Math.max(0, storageMargin([h])!.marginBytes);
-    const prior = result.get(id);
-    if (!prior || availableBytes < prior.availableBytes)
-      result.set(id, { resource: h.role, requiredBytes: peak, availableBytes });
+    result.set(id, { resource: pool.resource, requiredBytes, availableBytes: Math.max(0, pool.marginBytes) });
   }
   return result;
 }
@@ -271,12 +266,44 @@ export class StorageAdmission {
     return this.observe();
   }
 
+  /** Never restarts inventory or advances an observation. Only debt totals
+   * leave the ledger, in the order of this exact owner-retained sample. */
+  private headroom(ledger: Ledger, scope: StorageScope, snapshot: string): StorageStatus['headroom'] {
+    const sample = this.recent.get(snapshot);
+    if (!sample || this.latest !== snapshot || this.owner(scope) !== sample.owner ||
+        (storageGrant(sample.owner)?.epoch ?? 0) < (ledger.minimumEpoch ?? 0) ||
+        !sample.host.length || sample.host.some(h => !['vm', 'backing', 'scratch'].includes(h.role)) ||
+        sample.host.some(h => h.role === 'vm') !== sample.host.some(h => h.role === 'backing')) return undefined;
+    const pools = storagePools(sample);
+    if (!pools) return undefined;
+    const signature = topology(sample);
+    for (const { hold } of Object.values(ledger.jobs)) {
+      if (!hold) continue;
+      if (hold.topology !== signature || hold.lease.owner !== sample.owner ||
+          hold.request.expectedOwner !== sample.owner) return undefined;
+      // Never interpret a missing device in an old or damaged debt map as zero.
+      const plan = budgetFor(sample, hold.request, pools);
+      if (!(plan instanceof Map) || plan.size !== Object.keys(hold.debts).length ||
+          [...plan].some(([device, demand]) => hold.debts[device] !== demand.requiredBytes)) return undefined;
+    }
+    const debts = [...pools.keys()].map(device => heldBytes(ledger, device));
+    const now = Date.now();
+    if (!fresh(sample, now, Math.max(ledger.sampledAfter, ledger.lastGuards?.[jobKey(scope)]?.released ?? 0)) ||
+        Date.parse(sample.expiresAt) - Date.parse(sample.measuredAt) > observationLifetime ||
+        sample.host.some(h => Date.parse(h.observedAt) > now) ||
+        sample.volumes.some(g => g.uses.some(u => Date.parse(u.observedAt) > now))) return undefined;
+    const checkedAt = new Date(now).toISOString();
+    return { snapshot, checkedAt, digest: headroomDigest(scope, sample, checkedAt, debts), heldBytes: debts };
+  }
+
   status(scope: StorageStatusRequest): StorageStatus {
     const ledger = readLedger(this.db.kvGetSync<Ledger>(key, { strict: true }));
     const id = jobKey(scope);
+    const headroom = scope.headroom === undefined ? undefined : this.headroom(ledger, scope, scope.headroom);
     const query = scope.declineId === undefined ? undefined : declineCheck(ledger, id, scope.declineId);
     const job = ledger.jobs[id], last = query ? query.release : ledger.lastGuards?.[id];
     return {
+      ...(headroom && { headroom }),
       ...(job?.guard && { declineGuard: guardStatus(job.guard.pin) }),
       ...(last?.pin.attemptId && releaseStatus(last)),
       ...(query && { declineCheck: query.check }),
@@ -403,11 +430,7 @@ export class StorageAdmission {
       for (const plan of plans) {
         if (!(plan instanceof Map)) return deny(plan);
         for (const [device, budget] of plan) {
-          let availableBytes = budget.availableBytes;
-          for (const other of Object.values(ledger.jobs)) {
-            if (!other.hold || other.hold === hold) continue;
-            availableBytes = Math.max(0, availableBytes - (other.hold.debts[device] ?? 0));
-          }
+          const availableBytes = Math.max(0, budget.availableBytes - heldBytes(ledger, device, hold));
           const { requiredBytes, resource } = budget;
           if (availableBytes < requiredBytes)
             return deny({ ...pause('insufficient', resource), availableBytes, requiredBytes });

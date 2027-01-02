@@ -31,6 +31,59 @@ The general `data.complete` field describes the built-in checks only.
 Even a complete match leaves `writeVerified` false. The job still needs a
 fresh admission for its actual peak, including shared volume limits.
 
+## Reading headroom without a reservation
+
+Use the trusted scheduler's existing observation. `readStorageHeadroom` only
+calls the control-plane `storageStatus` method. It cannot refresh a measurement,
+reserve space, dispatch a job or prove that a write will succeed. Keep this
+client and the policy outside application RPC and dependency injection.
+
+```ts
+import { readStorageHeadroom } from '@omnitron-dev/omnitron/storage-batch'
+
+// snapshot is the original complete result of infra.observeStorage().
+const view = await readStorageHeadroom(infra, approvedPolicy, snapshot)
+if (view.state === 'observed') {
+  const data = view.volumes.find(v => v.destinations.some(
+    p => p.service === databaseService && p.role === 'postgres-data'))
+  const wal = view.volumes.find(v => v.destinations.some(
+    p => p.service === databaseService && p.role === 'postgres-wal'))
+  // data === wal means both draws share a single limit.
+  // Check view.host and every combinedPeak volume as well.
+}
+```
+
+Both states carry `unit: 'byte'` and `writeVerified: false`. An observed
+result identifies the `owner` and `snapshot`. Times are ISO 8601 strings.
+`measuredAt` starts the inventory, `observedAt` is the earliest limiting
+reading, `checkedAt` records the owner's debt check and `expiresAt` remains
+the original deadline. The owner binds this reading to the latest exact
+inventory and verified container destinations. A new observation, settlement
+or change of owner can invalidate the result before expiry.
+
+Each limit reports its own `observedAt`, `availableBytes` and safety floor
+`reserveBytes` from the tightest reading. `beforeHoldsBytes` is their
+difference. `heldBytes` includes every unsettled reservation on that capacity,
+including expired, submitted or temporarily hidden holds. `marginBytes`
+subtracts those holds from `beforeHoldsBytes`. Negative values are deficits.
+`minimumMarginBytes` is the smallest signed margin across all reported limits.
+It is a diagnostic value. A proposed job still requires separate admission
+with the full simultaneous peak.
+
+Never add these margins. One volume groups its `destinations` by engine,
+device and filesystem ID. Data and WAL can share that group. Host roles
+on one device share a single row. Different host devices can also draw on
+one physical backing store. The combined peak must fit **each** host row
+and every volume with `combinedPeak: true`. The latter can include a VM
+volume protecting object storage even when no job destination is on it.
+Scratch also counts against each potentially shared volume.
+
+`state: 'unknown'` has no numeric result. It covers missing evidence, a
+changed generation, stale or ambiguous readings, incomplete debt accounting,
+an unverified physical host and older controllers including 0.4.46 and
+0.4.48. On native Linux an independent host reading requires a verified
+host root. Do not count missing figures as zero debt or free space.
+
 ## Binding
 
 ```ts

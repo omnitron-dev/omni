@@ -53,6 +53,8 @@ export interface StorageScope { project: string; stack: string; job: string }
 export interface StorageStatusRequest extends StorageScope {
   /** Ask the owner to distinguish an unguarded ID from an incomplete release receipt. */
   declineId?: string;
+  /** Read the debts against exactly this existing observation. Does not refresh it. */
+  headroom?: string;
 }
 export interface StorageTicket extends StorageScope {
   batch: string;
@@ -139,6 +141,8 @@ export type StorageDeclineGuardRequest = { key: StorageJobKey; snapshot: string;
   ({ action: 'release'; guardId: string; recovery?: { successor: string; fenceDigest: string } } & StorageDeclineCompletion)
 );
 export interface StorageStatus {
+  /** Private projection in observation order, one amount per distinct capacity. */
+  headroom?: { snapshot: string; checkedAt: string; digest: string; heldBytes: number[] };
   /** Only for a declineId query. This observation floor can advance after release. */
   declineCheck?: { id: string; released: boolean; sampledAfterMs: number };
   declineGuard?: StorageDeclineGuard;

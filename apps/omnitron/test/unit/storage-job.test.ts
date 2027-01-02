@@ -1,13 +1,15 @@
+import 'reflect-metadata';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi, type TestContext } from 'vitest';
+import { METADATA_KEYS } from '@omnitron-dev/titan/decorators';
 import { StorageAdmission, reservedHostBytes } from '../../src/infrastructure/storage-admission.js';
 import { InfrastructureRpcService } from '../../src/services/infrastructure.rpc-service.js';
 import type { StorageSnapshot, VolumeUse } from '../../src/shared/dto/storage.js';
 import {
-  bindStorageJob, openStorageJournal, type StorageJobEntry, type StorageJobJournal, type StorageJobKey,
+  bindStorageJob, openStorageJournal, readStorageHeadroom, type StorageJobEntry, type StorageJobJournal, type StorageJobKey,
   type StorageJobPolicy, type StorageJobReceipt,
 } from '../../src/shared/storage-batch.js';
 
@@ -89,6 +91,116 @@ function fixture() {
 }
 
 afterEach(() => { vi.useRealTimers(); });
+
+const pg = { ...scope, expectedOwner: owner, destinations: destinations.slice(0, 2) };
+const unknown = { state: 'unknown', unit: 'byte', writeVerified: false };
+
+it('reads storage headroom on the control plane without refreshing inventory or disclosing tickets', async () => {
+  expect(Reflect.getMetadata(METADATA_KEYS.METHOD_AUTH, InfrastructureRpcService.prototype, 'storageStatus'))
+    .toEqual({ roles: ['admin', 'operator', 'service_role'] });
+  const x = fixture();
+  const reserve = async (job: string) => {
+    const result = await x.rpc.reserveStorage({ ...scope, job, expectedOwner: owner, revision: 0, batch: 'private',
+      snapshot: (await x.rpc.observeStorage()).id,
+      volumes: pg.destinations.map(({ service, role }) => ({ service, role, bytes: GiB })) });
+    if (result.state !== 'reserved') throw Error('Missing reservation');
+    return result.reservation;
+  };
+  const first = await reserve(scope.job);
+  expect((await x.rpc.submitStorage(first)).state).toBe('admitted');
+  const second = await reserve('other');
+  x.model.available = 6 * GiB;
+  expect((await x.rpc.submitStorage(second)).state).toBe('paused_capacity');
+  expect(await x.rpc.storageActivity()).toContainEqual(expect.objectContaining({ job: 'other', phase: 'paused_capacity' }));
+  for (const delay of [0, 30_001]) {
+    vi.advanceTimersByTime(delay);
+    const sample = await x.rpc.observeStorage(), before = x.status(), reads = x.model.observations.length;
+    vi.advanceTimersByTime(1);
+    const result = await readStorageHeadroom(x.rpc, pg, sample);
+    const limit = { observedAt: sample.measuredAt, availableBytes: 6 * GiB, reserveBytes: 8 * GiB,
+      beforeHoldsBytes: -2 * GiB, heldBytes: 4 * GiB, marginBytes: -6 * GiB };
+    expect(result).toEqual({ state: 'observed', unit: 'byte', writeVerified: false, owner, snapshot: sample.id,
+      measuredAt: sample.measuredAt, observedAt: sample.measuredAt, expiresAt: sample.expiresAt,
+      checkedAt: new Date().toISOString(), minimumMarginBytes: -6 * GiB,
+      volumes: [{ ...limit, engine: 'test', device: '100', filesystemId: 'one', combinedPeak: true,
+        destinations: pg.destinations.map(({ role, service }) => ({ role, service })) }],
+      host: [{ ...limit, device: '1', roles: ['vm', 'scratch'] }, { ...limit, device: '2', roles: ['backing'] }] });
+    expect(x.model.observations).toHaveLength(reads);
+    expect(x.status()).toEqual(before);
+    expect((await x.rpc.storageStatus(scope)).headroom).toBeUndefined();
+  }
+  expect(x.reserve).toHaveBeenCalledTimes(2);
+  expect(x.submit).toHaveBeenCalledTimes(2);
+  expect(x.settle).not.toHaveBeenCalled();
+});
+
+it('reports distinct PG and WAL headroom and the common VM peak once on each shared limit', async () => {
+  const x = fixture();
+  x.model.change = sample => {
+    const base = sample.volumes[0]!;
+    sample.volumes = base.uses.map((use, i) => {
+      const availableBytes = [30, 20, 17][i]! * GiB;
+      return { ...base, filesystemId: String(i), availableBytes, uses: [{ ...use, availableBytes }] };
+    });
+    for (const h of sample.host) {
+      h.device = '100';
+      if (h.role === 'backing') h.availableBytes = 17 * GiB;
+    }
+  };
+  const decision = await x.rpc.reserveStorage({ ...scope, expectedOwner: owner, revision: 0, batch: 'combined',
+    snapshot: (await x.rpc.observeStorage()).id, scratchBytes: GiB,
+    volumes: destinations.map(({ role, service }, i) => ({ role, service, bytes: (i ? 2 : 1) * GiB })) });
+  expect(decision.state).toBe('reserved');
+  const sample = await x.rpc.observeStorage();
+  const result = await readStorageHeadroom(x.rpc, pg, sample);
+  if (result.state !== 'observed') throw Error('Missing distinct limits');
+  expect(result.volumes.map(v => [v.filesystemId, v.destinations.map(d => d.role),
+    v.combinedPeak, v.heldBytes / GiB, v.marginBytes / GiB])).toEqual([
+    ['0', ['postgres-data'], false, 2, 20],
+    ['1', ['postgres-wal'], false, 3, 9],
+    ['2', [], true, 8, 1],
+  ]);
+  expect(result.host).toEqual([{ device: '100', roles: ['vm', 'backing', 'scratch'], heldBytes: 8 * GiB,
+    observedAt: sample.measuredAt, availableBytes: 17 * GiB, reserveBytes: 8 * GiB, beforeHoldsBytes: 9 * GiB,
+    marginBytes: GiB }]);
+  expect(result.minimumMarginBytes).toBe(GiB);
+});
+
+it('does not infer headroom from an altered, replaced, expired or unsupported observation', async () => {
+  const x = fixture();
+  const sample = await x.rpc.observeStorage();
+  const status = vi.spyOn(x.rpc, 'storageStatus');
+  const read = () => readStorageHeadroom(x.rpc, pg, sample);
+  expect(await readStorageHeadroom(x.rpc, { ...pg, expectedOwner: 'previous' }, sample)).toEqual(unknown);
+  expect(await readStorageHeadroom(x.rpc, { ...pg, destinations: pg.destinations.map(d => ({ ...d, mount: '/other' })) },
+    sample)).toEqual(unknown);
+  expect(status).not.toHaveBeenCalled();
+  const changed = structuredClone(sample);
+  changed.volumes[0]!.uses[0]!.availableBytes--;
+  expect(await readStorageHeadroom(x.rpc, pg, changed)).toEqual(unknown);
+  status.mockResolvedValueOnce({ submitted: false, revision: 0 });
+  expect(await read()).toEqual(unknown);
+  status.mockRejectedValueOnce(Error('private reason'));
+  expect(await read()).toEqual(unknown);
+  const raw = await x.rpc.storageStatus({ ...scope, headroom: sample.id });
+  raw.headroom!.heldBytes[0] = GiB;
+  status.mockResolvedValueOnce(raw);
+  expect(await read()).toEqual(unknown);
+  x.model.owner = 'replacement';
+  expect(await read()).toEqual(unknown);
+  x.model.owner = owner;
+  const newer = await x.rpc.observeStorage();
+  expect(await read()).toEqual(unknown);
+  status.mockImplementationOnce(async query => {
+    const reply = await InfrastructureRpcService.prototype.storageStatus.call(x.rpc, query);
+    vi.advanceTimersByTime(30_000);
+    return reply;
+  });
+  expect(await readStorageHeadroom(x.rpc, pg, newer)).toEqual(unknown);
+  expect((await x.rpc.storageStatus({ ...scope, headroom: newer.id })).headroom).toBeUndefined();
+  expect(x.reserve).not.toHaveBeenCalled();
+  expect(x.model.observations).toHaveLength(2);
+});
 
 const localJournal = it.runIf(typeof process.getuid === 'function' &&
   typeof process.getBuiltinModule('node:sqlite')?.DatabaseSync.prototype.enableDefensive === 'function');

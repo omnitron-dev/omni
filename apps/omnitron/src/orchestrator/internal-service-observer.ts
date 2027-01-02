@@ -1,4 +1,5 @@
-import type { IAppDefinition, IEcosystemAppEntry } from '../config/types.js';
+import type { IAppDefinition, IEcosystemAppEntry, IStackConfig } from '../config/types.js';
+import { bindService, networkVariant } from '../infrastructure/service-binding.js';
 import type { ResolvedContainer } from '../infrastructure/types.js';
 import { pinInternalGroup, inspectPinnedInternalGroup, type InternalGroupPin } from '../infrastructure/container-runtime.js';
 import type { InstalledAppBinding, StackExecutionScope } from '../shared/dto/stack-execution.js';
@@ -19,15 +20,30 @@ export function internalServicePlan(
   app: string,
   declaration: IAppDefinition | undefined,
   desired: readonly ResolvedContainer[],
+  overrides?: IStackConfig['serviceOverrides'],
 ): InternalServicePlan | undefined {
   const declared = declaration?.omnitronConfig?.infrastructure;
   if (!declared) return undefined;
   const members = desired.filter(c => c.internalNetwork !== undefined);
+  const required = new Map<string, string>();
+  for (const [name, requirement] of Object.entries(declared)) {
+    const override = overrides?.[app + '/' + name] ?? overrides?.[name];
+    if (!requirement.docker) continue;
+    const binding = bindService(requirement, override);
+    if (binding.provisioning !== 'docker') continue;
+    const variant = networkVariant(requirement.docker, binding.networkMode);
+    const network = override?.docker?.network ?? variant?.network ?? requirement.docker.network;
+    if (network && typeof network !== 'string' && network.internal === true) required.set(name, network.name);
+  }
   const visible = members.filter(c => {
     const service = c.labels['omnitron.service'];
     return service && Object.hasOwn(declared, service) && declared[service] &&
       (!c.labels['omnitron.app'] || c.labels['omnitron.app'] === app);
   });
+  for (const [name, network] of required) {
+    if (!visible.some(c => c.labels['omnitron.service'] === name && c.internalNetwork === network))
+      throw Error('Missing owner of an explicitly required internal service');
+  }
   if (!visible.length) return undefined;
   const group = visible[0]!.internalNetwork!;
   const whole = members.filter(c => c.internalNetwork === group);

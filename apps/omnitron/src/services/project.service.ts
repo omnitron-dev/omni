@@ -9743,7 +9743,9 @@ export class ProjectService extends EventEmitter {
         const owner = this.infraManager.getInstance(origin.project, origin.stack) ??
           (hosted?.representsStack(origin) ? hosted : undefined);
         internalServices = internalServicePlan(origin, execution, entry.name, definition,
-          bindings?.definition.containers ?? owner?.getDesiredContainers() ?? []);
+          bindings?.definition.containers ?? owner?.getDesiredContainers() ?? [], stackConfig.serviceOverrides);
+        if (internalServices) assertExecutionCapabilities(this.orchestrator.getExecutionCapabilities?.(),
+          { internalServiceObservation: 1 }, 'Installed internal service observation');
       }
       return {
         ...entry,

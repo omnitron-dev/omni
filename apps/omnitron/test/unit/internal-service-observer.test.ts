@@ -16,8 +16,8 @@ function service(name: string, network = group): ResolvedContainer {
     command: ['run', 'not-for-export'], labels, ports: [], volumes: [], ...internalNetworkSpec({ name: network, internal: true }, labels) };
 }
 
-const definition = { name: app, version: '1', processes: [],
-  omnitronConfig: { infrastructure: { writer: { type: 'daemon' }, queue: { type: 'daemon' } } } } as IAppDefinition;
+const definition: IAppDefinition = { name: app, version: '1', processes: [],
+  omnitronConfig: { infrastructure: { writer: { ports: {}, env: {} }, queue: { ports: {}, env: {} } } } };
 const consumer = { releaseId: 'approved', manifestSha256: 'a'.repeat(64), app };
 const binding = { releaseId: 'producer', manifestSha256: 'b'.repeat(64), consumer, artifactSha256: 'c'.repeat(64),
   treeSha256: 'd'.repeat(64), entrySha256: 'e'.repeat(64) };
@@ -37,6 +37,14 @@ it('binds the group revision without carrying command, environment or arbitrary 
   const prior = installedEntryRevision(entry, undefined, '/owner');
   pins[0]!.hash = '3'.repeat(16);
   expect(installedEntryRevision(entry, undefined, '/owner')).not.toEqual(prior);
+});
+
+it('rejects a missing owner before launching a process that needs internal services', () => {
+  const network = { name: group, internal: true } as const;
+  const declared = { ...definition, omnitronConfig: { infrastructure: { writer: { ports: {}, env: {}, docker: { network } } } } };
+  expect(() => internalServicePlan(origin, execution, app, declared, [])).toThrow(/Missing owner/);
+  expect(() => internalServicePlan(origin, execution, app, declared, [service('writer', 'other')])).toThrow(/Missing owner/);
+  expect(internalServicePlan(origin, execution, app, declared, [service('writer')])?.group).toBe(group);
 });
 
 it('refuses siblings, partial groups and mixed destinations', () => {

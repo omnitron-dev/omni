@@ -536,6 +536,51 @@ test('reads only the original evidenced claim across connections, dispatch, expi
   assert.deepEqual(reopened.readClaim(key, reviewedWork), sent);
 });
 
+test('a lost reply one millisecond before expiry and refusal at expiry leave distinct durable claims', async (t) => {
+  const start = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+  const x = fixture(t);
+  const calls: string[] = [];
+  const lost = new Error('synthetic acknowledgement lost');
+  const writer = x.open(true, {
+    async execute(key) {
+      calls.push(key.id);
+      throw lost;
+    },
+  });
+  const reader = x.open();
+  const deadlineMs = start + 1800;
+  const due = new Date(deadlineMs).toISOString();
+  const other = { ...reviewedWork, id: 'at-expiry', intentHash: hash('other-intent') };
+  const active = writer.approve(reviewedWork);
+  const expiring = writer.approve(other);
+  assert(await writer.journal.claim(active, due));
+  assert(await writer.journal.claim(expiring, due));
+
+  clock.mockReturnValue(deadlineMs - 1);
+  await assert.rejects(reader.journal.execute(active, due));
+  assert.equal(x.state.executes, 0);
+  await assert.rejects(writer.journal.execute(active, due), (error) => error === lost);
+  assert.deepEqual(calls, [active.id]);
+  assert.deepEqual(reader.readClaim(active, reviewedWork), { deadlineMs, dispatched: true });
+
+  clock.mockReturnValue(deadlineMs);
+  const bytes = readFileSync(x.opts.file);
+  await assert.rejects(writer.journal.execute(expiring, due));
+  assert.deepEqual(calls, [active.id]);
+  assert.deepEqual(reader.readClaim(expiring, other), { deadlineMs, dispatched: false });
+  assert.deepEqual(readFileSync(x.opts.file), bytes);
+  writer.close();
+  reader.close();
+
+  clock.mockReturnValue(deadlineMs + 1);
+  const reopened = x.open();
+  assert.deepEqual(reopened.readClaim(active, reviewedWork), { deadlineMs, dispatched: true });
+  assert.deepEqual(reopened.readClaim(expiring, other), { deadlineMs, dispatched: false });
+  assert.deepEqual(x.state, { executes: 0, reads: 0 });
+  assert.deepEqual(calls, [active.id]);
+});
+
 test('claim history requires the exact key, approval and both original evidence digests', async (t) => {
   const x = fixture(t), store = x.open(true);
   const key = store.approve(reviewedWork);

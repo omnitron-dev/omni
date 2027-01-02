@@ -1,5 +1,5 @@
 /**
- * node test/runtime/storage-bootstrap.js <built-package-dist> [expected-commit]
+ * node test/runtime/storage-bootstrap.js <built-package-dist> [expected-commit] [--require-journal]
  * Exercise the package export and the sealed launch with a dependency-free
  * fixture. All storage effects and lease decisions are private to this test.
  */
@@ -18,7 +18,11 @@ const ownerPackage = path.dirname(dist);
 const build = JSON.parse(await fs.readFile(path.join(dist, 'BUILD.json'), 'utf8'));
 assert.match(build.commit, /^[a-f0-9]{40}$/);
 assert.equal(build.dirty, false);
-if (process.argv[3] !== undefined) assert.equal(build.commit, process.argv[3]);
+const args = process.argv.slice(3);
+const requireJournal = args.at(-1) === '--require-journal';
+if (requireJournal) args.pop();
+assert(args.length <= 1);
+if (args.length) assert.equal(build.commit, args[0]);
 const load = file => import(pathToFileURL(path.join(dist, file + '.js')).href);
 const { writePortableArchive, sha256File, releaseFileHashes } = await load('release/portable-archive');
 const { extractFrozenArchive } = await load('release/frozen-installation');
@@ -36,12 +40,12 @@ try {
   const consumer = path.join(temp, 'consumer.js');
   await fs.writeFile(consumer, `
     export * as api from '@omnitron-dev/omnitron/storage-bootstrap';
-    export { openStorageJournal, readStorageHeadroom, storageSuccessor } from '@omnitron-dev/omnitron/storage-batch';
+    export { bindStorageJob, openStorageJournal, readStorageHeadroom, storageSuccessor } from '@omnitron-dev/omnitron/storage-batch';
     export const storage = import.meta.resolve('@omnitron-dev/omnitron/storage-batch');
     export { verifyInstalledRuntime } from '@omnitron-dev/omnitron/runtime';
     export const resolved = import.meta.resolve('@omnitron-dev/omnitron/storage-bootstrap');
   `);
-  const { api, storage, openStorageJournal, readStorageHeadroom, storageSuccessor, verifyInstalledRuntime, resolved } =
+  const { api, storage, bindStorageJob, openStorageJournal, readStorageHeadroom, storageSuccessor, verifyInstalledRuntime, resolved } =
     await import(pathToFileURL(consumer).href);
   assert.equal(resolved, pathToFileURL(path.join(dist, 'orchestrator/storage-bootstrap.js')).href);
   assert.equal(storage, pathToFileURL(path.join(dist, 'shared/storage-batch.js')).href);
@@ -65,7 +69,8 @@ try {
   assert.equal(view.state, 'observed');
   assert.equal(view.minimumMarginBytes, 4 * GiB);
   assert.equal(view.writeVerified, false);
-  const journal = await verifyStorageJobs(StorageAdmission, readStorageHeadroom, openStorageJournal);
+  const { journal, claimDispatches } = await verifyStorageJobs(StorageAdmission, readStorageHeadroom, openStorageJournal, bindStorageJob);
+  if (requireJournal) assert.equal(journal, 'verified');
 
   const source = path.join(temp, 'source'), root = path.join(temp, 'installed');
   await fs.mkdir(path.join(source, 'dist'), { recursive: true });
@@ -212,12 +217,12 @@ try {
   assert.deepEqual(events, ['closed']);
   console.log(JSON.stringify({ test: 'installed-storage-bootstrap', commit: build.commit, artifactSha256,
     treeSha256: evidence.treeSha256, confirmed: true, explicitAlias: true,
-    revokedAfterStart: true, rejectedChangedBytes: true, peakBoundary: true, journal }));
+    revokedAfterStart: true, rejectedChangedBytes: true, peakBoundary: true, journal, claimDispatches }));
 } finally {
   await fs.rm(temp, { recursive: true, force: true });
 }
 
-async function verifyStorageJobs(StorageAdmission, readStorageHeadroom, openStorageJournal) {
+async function verifyStorageJobs(StorageAdmission, readStorageHeadroom, openStorageJournal, bindStorageJob) {
   const { InfrastructureRpcService } = await load('services/infrastructure.rpc-service');
   const GiB = 1024 ** 3;
   const scope = { project: 'shop', stack: 'test', job: 'catalog' };
@@ -301,7 +306,7 @@ async function verifyStorageJobs(StorageAdmission, readStorageHeadroom, openStor
   if (typeof process.getuid !== 'function' || !sqlite?.DatabaseSync?.prototype.enableDefensive ||
       !sqlite.StatementSync?.prototype.iterate) {
     assert.throws(() => openStorageJournal({}), /requires POSIX and node:sqlite with defensive mode/);
-    return 'unsupported';
+    return { journal: 'unsupported' };
   }
   const digest = item => createHash('sha256').update(JSON.stringify(item)).digest('hex');
   const approval = { id, revision: 0, subjectHash: digest('reader'), cursorHash: digest('start'),
@@ -337,5 +342,40 @@ async function verifyStorageJobs(StorageAdmission, readStorageHeadroom, openStor
     assert.equal((await reader.journal.resolve(id)).state, 'withdrawn');
     assert.equal((await authority.storageStatus(request)).revision, 1);
   } finally { reader.close(); }
-  return 'verified';
+
+  // A lost executor response must survive reopening. Only an independent
+  // business receipt can finish the batch, and no retry may dispatch it.
+  const batch = 'page-2', next = { ...approval, id: batch, revision: 1 };
+  const pending = { state: 'reconcile', batch }, done = { state: 'committed', batch };
+  let dispatches = 0, receipt, deadlineMs;
+  const job = { ...options,
+    async execute() { dispatches++; throw Error('Lost response'); },
+    async readReceipt() { return receipt; } };
+  const first = openStorageJournal(job);
+  try {
+    key = first.approve(next);
+    assert.equal(first.readClaim(key, next), undefined);
+    await delay(2); // The new observation must postdate the preceding withdrawal.
+    assert.deepEqual(await bindStorageJob(authority, policy, first.journal).run(batch), pending);
+    const { outstanding, submitted } = await authority.storageStatus(scope);
+    assert(submitted && outstanding?.batch === batch);
+    deadlineMs = Date.parse(outstanding.expiresAt);
+    assert.deepEqual(first.readClaim(key, next), { deadlineMs, dispatched: true });
+  } finally { first.close(); }
+  const reopened = openStorageJournal(job);
+  try {
+    const retry = bindStorageJob(authority, policy, reopened.journal);
+    const bytes = await fs.readFile(job.file);
+    assert.equal(reopened.readClaim(key, { ...next, evidence: { ...next.evidence, review: digest('other') } }), undefined);
+    assert.deepEqual(reopened.readClaim(key, next), { deadlineMs, dispatched: true });
+    assert.deepEqual(await retry.run(batch), pending);
+    assert.deepEqual(await retry.reconcile(batch), pending);
+    assert.deepEqual(await fs.readFile(job.file), bytes);
+    receipt = { ...key, outcome: 'committed' };
+    assert.deepEqual(await retry.reconcile(batch), done);
+    assert.deepEqual(await retry.run(batch), done);
+    assert.deepEqual(reopened.readClaim(key, next), { deadlineMs, dispatched: true });
+    assert.equal(dispatches, 1);
+  } finally { reopened.close(); }
+  return { journal: 'verified', claimDispatches: dispatches };
 }

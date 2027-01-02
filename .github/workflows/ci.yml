@@ -241,6 +241,13 @@ jobs:
         run: |
           pnpm --filter @omnitron-dev/titan-telemetry-relay test
           pnpm --filter @omnitron-dev/omnitron exec vitest run test/unit/logging-delivery.test.ts
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Require durable storage claims and replay protection on Node 24
+        working-directory: apps/omnitron
+        run: node test/runtime/storage-bootstrap.js dist "$GITHUB_SHA" --require-journal
 
   console-browser:
     name: Console browser tests

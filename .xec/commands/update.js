@@ -618,7 +618,7 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
       const root = options.root ?? process.cwd();
       const result = await localAuto(root, values,
         input => runUpdate('local-sync', undefined, input, { ...options, deferAcceptanceCleanup: true, progress: () => {}, onProgress: progress }),
-        { ...options, resolveLocalRuntime, afterAccepted: (receipt, review) =>
+        { ...options, signal: getExecutionSignal(), resolveLocalRuntime, afterAccepted: (receipt, review) =>
           afterAccepted(receipt, review, root, process.env.OMNITRON_DEV_CACHE, options.scheduleAcceptedCleanup) });
       (options.progress ?? console.log)(JSON.stringify(result, null, 2));
     });

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { releaseCommand } from '@xec-sh/ops/release';
@@ -207,48 +208,98 @@ async function canReusePreparation({ prepared, runtime, receipt }, commit, { roo
   });
 }
 
+class PendingWorktrees extends Error {
+  constructor(labels) {
+    super('Automatic update stopped before preparation. Check ' + labels);
+    this.labels = labels;
+  }
+}
+
 // Negative check only. A clean checkout is never evidence for admission.
 // Inspect the previous scope before spending minutes on a new build. Allow
 // clean commits made since acceptance and leave pinned revisions to native.
-export async function checkConsumerWorktrees(stacks, run = releaseCommand) {
+export async function checkConsumerWorktrees(stacks, run = releaseCommand, signal) {
   const results = new Map(), blocked = [];
+  let uncertain = false;
   for (const stack of stacks) {
+    signal?.throwIfAborted();
     const sdk = registryIdentity(stack);
     if (!sdk) continue;
     const { root, registeredPath } = sdk;
     const label = stack.project + '/' + stack.stack;
     try {
       if (await realpath(registeredPath) !== root) {
+        uncertain = true;
         blocked.push(label + ' (registration changed)');
         continue;
       }
       if (!results.has(root)) {
         const status = await run(root, 'git', ['--no-optional-locks', '--no-replace-objects',
           '-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '--untracked-files=normal',
-          '--ignore-submodules=none'], { timeoutMs: 15_000, env: controllerEnvironment() });
+          '--ignore-submodules=none'], { timeoutMs: 15_000, env: controllerEnvironment(), ...(signal && { signal }) });
         results.set(root, Boolean(status.trim()));
       }
       if (results.get(root)) blocked.push(label + ' (uncommitted changes)');
     } catch {
+      signal?.throwIfAborted();
+      uncertain = true;
       blocked.push(label + ' (cannot verify checkout)');
     }
   }
-  if (blocked.length) throw Error('Automatic update stopped before preparation. Check ' + blocked.join(', '));
+  if (uncertain) throw Error('Automatic update stopped before preparation. Check ' + blocked.join(', '));
+  if (blocked.length) throw new PendingWorktrees(blocked.join(', '));
+}
+
+// Wait only before preparation. The local-auto lock serializes callers,
+// without locking a consumer or the native controller. A clean Git status
+// still requires the full native review before any dispatch.
+async function awaitConsumers(options, previous, commit, initial) {
+  const { checkConsumers, progress, signal, head, sync, sleep = delay } = options;
+  if (!checkConsumers) return initial;
+  const deadline = performance.now() + 10 * 60_000;
+  let waiting;
+  for (;;) {
+    signal?.throwIfAborted();
+    try {
+      await checkConsumers(previous.plan.stacks);
+      break;
+    } catch (error) {
+      if (!(error instanceof PendingWorktrees) || options.dryRun || options.expected !== commit) throw error;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) throw error;
+      if (waiting !== error.labels) progress('Waiting for clean projects before preparation: ' + error.labels);
+      waiting = error.labels;
+      await sleep(Math.min(15_000, remaining), undefined, { signal });
+      signal?.throwIfAborted();
+      if (performance.now() >= deadline) throw error;
+      same(await head(), commit, 'source revision');
+    }
+  }
+  signal?.throwIfAborted();
+  if (!waiting) return initial;
+  const fresh = await sync({ status: true });
+  acceptedDevelopment(fresh.receipt, previous.digest);
+  same(fresh.receipt.acceptance, previous.acceptance, 'accepted installation');
+  same(await head(), commit, 'source revision');
+  await checkConsumers(previous.plan.stacks);
+  signal?.throwIfAborted();
+  progress('Projects clean. Rechecking the full development scope.');
+  return fresh;
 }
 
 export async function synchronizeDevelopment(options) {
   const { head, ancestor, sync, progress, verify, dryRun = false, expected } = options;
   const commit = await head();
   if (!sha(commit) || (expected && commit !== expected)) throw Error('The requested local revision is no longer current');
-  const state = await sync({ status: true });
-  const previous = acceptedDevelopment(state.receipt);
+  const initial = await sync({ status: true });
+  const previous = acceptedDevelopment(initial.receipt);
   if (previous.plan.target.commit === commit) {
     const live = await verify(previous, false);
     same(await head(), commit, 'current source revision');
     return { state: 'current', commit, digest: previous.digest, live };
   }
   await ancestor(previous.plan.target.commit, commit);
-  await options.checkConsumers?.(previous.plan.stacks);
+  const state = await awaitConsumers(options, previous, commit, initial);
   const reuse = !dryRun && expected === commit && await canReusePreparation(state, commit, options);
   if (reuse) progress('Reusing prepared local update ' + state.prepared.digest + '. Native apply will recheck it before admission.');
   const candidate = reuse ? state.prepared : await sync({});
@@ -280,7 +331,7 @@ export async function synchronizeDevelopment(options) {
   return outcome;
 }
 
-export async function localAuto(root, values, sync, { run = releaseCommand, onProgress = console.error, resolveLocalRuntime, afterAccepted }) {
+export async function localAuto(root, values, sync, { run = releaseCommand, onProgress = console.error, resolveLocalRuntime, afterAccepted, signal }) {
   const git = args => run(root, 'git', args, { timeoutMs: 30_000 });
   const head = async () => {
     if (await git(['branch', '--show-current']) !== 'main' ||
@@ -304,7 +355,7 @@ export async function localAuto(root, values, sync, { run = releaseCommand, onPr
   return withKernelFileLock(file + '.lock', async () => {
     const result = await synchronizeDevelopment({
       root, head, sync, verify, afterAccepted, progress: onProgress, dryRun: values.dryRun, expected: values.commit,
-      checkConsumers: stacks => checkConsumerWorktrees(stacks, run),
+      signal, checkConsumers: stacks => checkConsumerWorktrees(stacks, run, signal),
       lookup: commit => resolveLocalRuntime(base, commit),
       ancestor: (old, commit) => git(['merge-base', '--is-ancestor', old, commit]),
       listStacks: async () => readCommandResult(await run(root, 'omnitron', ['--json', 'stack', 'list'],

@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Automatic local updates check for uncommitted project changes before preparing a runtime. Verification overlaps bounded reads and the dependency cache reports why a build missed.
+- A local update pinned to a commit waits up to ten minutes for unfinished edits in registered projects, then rechecks the accepted installation. Previews report changed projects immediately. Dependency installation reports progress every 30 seconds.
 - SDK verification reads the workspace inventory and effective module paths concurrently under one package manager check. It stops if workspace settings change during the read.
 - Linux qualification fetches the native archive in one bounded transfer and can reuse a verified private copy. Activation prepares independent rollback inputs concurrently.
 - After confirmation, receivers can retire superseded application archives and proven inactive installations. Later confirmed launches revisit deferred cleanup and reconcile lost replies. Linux runtime cleanup requires successive confirmed updates and keeps rollback and referenced releases.

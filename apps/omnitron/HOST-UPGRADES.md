@@ -1751,8 +1751,14 @@ Set `OMNITRON_DEV_CACHE` to a private mounted build directory first. Use
 clean revision. Only descendants on the primary main checkout qualify.
 Before preparing a different revision, the command checks the accepted
 registry projects for uncommitted changes. It reports all affected stacks
-without listing their files. A clean new commit can proceed to the full
-native review. Independent builds can still use `local-stage`.
+without listing their files. A pinned activation (`local-auto --commit SHA`)
+waits up to ten minutes for unfinished edits, polling Git every 15 seconds.
+It never commits, stashes or discards files. A preview (`--dry-run`) or an
+unpinned run reports the blockage immediately. A read failure, changed
+registration or changed producer stops the wait. Once the projects are clean,
+the command checks the accepted receipt and the worktrees again before the
+full native review. It never repeats activation to resolve a lost reply.
+Independent builds can still use `local-stage`.
 The previous receipt must be accepted and include Console. Only healthy
 working trees with identical launch reviews, infrastructure, watches and
 excluded stacks can restart. A changed selection or backup requires explicit

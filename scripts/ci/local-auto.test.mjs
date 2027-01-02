@@ -101,6 +101,64 @@ test('checks consumer status before any preparation, without pinning an old comm
   assert.deepEqual(calls, [{ status: true }, { status: true }]);
 });
 
+function pendingProject(root, status) {
+  return stacks => checkConsumerWorktrees(stacks.map(stack => ({
+    ...stack, path: root, registrySdk: { ...stack.registrySdk, registeredPath: root, root },
+  })), status);
+}
+
+test('a pinned update rechecks clean projects and dispatches exactly once after a lost reply', async () => {
+  const { review, calls, input, accepted } = fixture({ registry: true });
+  const events = [], sleeps = [];
+  let checks = 0;
+  const checkConsumers = pendingProject(await fs.realpath(os.tmpdir()), async () => ++checks < 3 ? ' M private.txt' : '');
+  const result = await synchronizeDevelopment({
+    ...review, expected: revision, checkConsumers, progress: line => events.push(line),
+    sleep: async ms => { sleeps.push(ms); assert.deepEqual(calls, [{ status: true }]); },
+    verify: async (receipt, fresh) => { assert.equal(receipt.digest, accepted.digest); assert.equal(fresh, true); },
+  });
+  assert.equal(result.state, 'accepted');
+  assert.equal(checks, 4);
+  assert.deepEqual(sleeps, [15_000, 15_000]);
+  assert.deepEqual(calls, [{ status: true }, { status: true }, {}, { status: true, journal: true },
+    { review: input.digest }, { status: true }]);
+  assert.equal(events.filter(line => line.startsWith('Waiting')).length, 1);
+  assert.ok(!events.join('').includes('private.txt'));
+});
+
+for (const [reason, message] of [
+  ['preview', /uncommitted changes/], ['deadline', /uncommitted changes/], ['abort', /cancelled/],
+  ['source', /source revision/], ['receipt', /confirmed local-sync/], ['owner', /accepted installation/],
+  ['read', /cannot verify checkout/], ['dirty again', /uncommitted changes/],
+]) test('a pinned wait never prepares or issues on ' + reason, async t => {
+  const { review, calls } = fixture({ registry: true });
+  const controller = new AbortController();
+  let now = 0, reads = 0, waits = 0;
+  t.mock.method(performance, 'now', () => now);
+  const checkConsumers = pendingProject(await fs.realpath(os.tmpdir()), async () => {
+    reads++;
+    if (reason === 'read' && reads > 1) throw Error('private path');
+    return reads === 1 || reason === 'deadline' || (reason === 'dirty again' && reads === 3) ? '?? private.txt' : '';
+  });
+  await assert.rejects(synchronizeDevelopment({
+    ...review, expected: revision, dryRun: reason === 'preview', signal: controller.signal, checkConsumers,
+    head: async () => waits && reason === 'source' ? old : revision,
+    async sleep(ms) {
+      assert.ok(++waits <= 40);
+      now += ms;
+      if (reason === 'abort') controller.abort(Error('cancelled'));
+    },
+    async sync(args) {
+      const state = structuredClone(await review.sync(args));
+      if (waits && reason === 'receipt') state.receipt.phase = 'starting';
+      if (waits && reason === 'owner') state.receipt.acceptance.ownerId = 'other';
+      return state;
+    },
+  }), message);
+  assert.ok(calls.every(call => call.status));
+  assert.equal(waits, reason === 'deadline' ? 40 : reason === 'preview' ? 0 : 1);
+});
+
 test('checks shared checkouts once, reports all affected stacks and skips unregistered projects', async () => {
   const { previous } = fixture({ registry: true });
   const stack = previous.plan.stacks[0], root = await fs.realpath(os.tmpdir());

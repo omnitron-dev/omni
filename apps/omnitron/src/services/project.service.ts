@@ -4089,6 +4089,7 @@ export class ProjectService extends EventEmitter {
     this.rememberRemoteSource(inspected.receipt, inspected.record, () => {
       const digest = inspected.receipt.digest;
       if (installation) {
+        installation.assertPrior?.();
         if (installation.pair) {
           const key = 'release:installations:' + digest;
           const previous = this.daemonStateStore.kvGetSync<string>(key, { strict: true });
@@ -4182,13 +4183,39 @@ export class ProjectService extends EventEmitter {
   private async installPublishedApplications(
     source: Awaited<ReturnType<ProjectService['inspectRemoteReleaseSource']>>, operationId: string,
     checkRetry?: () => void, stageDirectGateway?: true, rejected?: (seal: string) => void,
-  ): Promise<{ prepared: PreparedApplications; pair?: string; gateway?: string } | undefined> {
+  ): Promise<{ prepared: PreparedApplications; pair?: string; gateway?: string; assertPrior?: () => void } | undefined> {
     const context = await this.publicationContext(source, operationId, checkRetry, stageDirectGateway);
     if (!context) return undefined;
     const { admin, publisher, bundle, scope, applications, checkRegistration, statics } = context;
     const { opened, admitted } = source;
-    const sealed = await this.deployer.preparePublishedApplications(admin, bundle, scope, applications, checkRegistration);
+    const { digest, project, stack } = source.receipt;
+    const readPrior = () => ({
+      applications: this.daemonStateStore.kvGetSync<PreparedApplications>(preparedApplicationsKey(digest), { strict: true }),
+      pair: this.daemonStateStore.kvGetSync<string>('release:installations:' + digest, { strict: true }),
+    });
+    const previous = readPrior();
+    // Reopening the same publication must not keep allocating UUIDs when
+    // its deterministic base was already occupied. Never scan for siblings.
+    const prior = previous.applications;
+    const pinned = previous.pair !== null || (prior && (applications.some(item => item.requestOnly) ||
+      prior.members.some(member => member.requestDirectory !== undefined || member.requestTreeSha256 !== undefined ||
+        /-[a-f0-9]{64}-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(member.directory))));
+    const assertPrior = () => {
+      if (!isDeepStrictEqual(previous, readPrior()) || (pinned && !isDeepStrictEqual(source.record,
+        this.daemonStateStore.kvGetSync<PreparedRemoteSourceRecord>(remoteReleaseSourceKey(project, stack, digest), { strict: true }))))
+        throw Error('The retained publication changed during preparation');
+    };
+    if (pinned && !prior) throw Error('The paired installation has no retained application evidence');
+    const recheck = () => { checkRegistration(); assertPrior(); };
+    recheck();
+    const sealed = pinned && prior
+      ? await this.deployer.preparePublishedApplications(admin, bundle, scope, applications, recheck,
+        { digest, applications: prior, pair: previous.pair })
+      : await this.deployer.preparePublishedApplications(admin, bundle, scope, applications, recheck);
+    recheck();
     const installation = await this.publicationReceipt(source.receipt, context, sealed);
+    if (previous.pair !== null && previous.pair !== installation.pair)
+      throw Error('The retained installation pair changed during preparation');
     let gateway: string | undefined;
     if (statics) {
       checkRegistration();
@@ -4205,7 +4232,7 @@ export class ProjectService extends EventEmitter {
     }
     await opened.verifyTree();
     checkRegistration();
-    return { ...installation, ...(gateway && { gateway }) };
+    return { ...installation, assertPrior, ...(gateway && { gateway }) };
   }
 
   private async publicationReceipt(receipt: PreparedRemoteReleaseSource,
@@ -4219,7 +4246,8 @@ export class ProjectService extends EventEmitter {
     const seal = stackDefinitionFingerprint(['omnitron/gateway-applications/v1', receipt.digest, accountDigest, runtime,
       sealed.map(item => [item.app, item.directory, item.treeSha256, item.requestDirectory, item.requestTreeSha256])]);
     const prepared = { accountDigest,
-      members: sealed.map(({ app, directory, treeSha256 }) => ({ app, directory, treeSha256 })) };
+      members: sealed.map(({ app, directory, treeSha256, requestDirectory, requestTreeSha256 }) =>
+        ({ app, directory, treeSha256, ...(requestDirectory && requestTreeSha256 && { requestDirectory, requestTreeSha256 }) })) };
     if (applications.some(item => item.requestOnly)) {
       const { installationDigest } = await import('../project/managed-handoff.js');
       const proof = installationDigest({ release, manifestSha256, prepared: receipt.digest },

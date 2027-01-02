@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fleet checks capacity on the staging and installation volumes before transfer. Host updates verify the service definitions and retained applications needed for rollback.
 - After local acceptance a background worker checks the current owner and the installations still needed for restart or recovery. Its progress appears in update status. Completed handoffs can release references to superseded versions while preserving their journals.
 - Confirmed application deployments can retire unused archives in the controller’s private store. Linux receivers and direct transitions can discard verified duplicate uploads while preserving independent installations and rollback evidence.
+- A repeated preparation checks the exact recorded application directories, including both halves of a managed handoff. It refuses conflicting evidence before staging another copy.
 - The optional `strict-v1` JSON-RPC health probe bounds the entire process group on supported images and rejects duplicate envelope fields.
 
 ### Fixed

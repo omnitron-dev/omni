@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
-import { RemoteDeployer, artifactDirOnNode } from '../../src/services/remote-deployer.service.js';
+import { RemoteDeployer, artifactDirOnNode, installationKey } from '../../src/services/remote-deployer.service.js';
+import { ProjectService } from '../../src/services/project.service.js';
+import { installationDigest } from '../../src/project/managed-handoff.js';
 import { assertResidentApplicationRuntime, assertSameApplicationRuntime, type ApplicationRuntime } from '../../src/services/host-upgrade.js';
 import { selectNodeApps } from '../../src/project/node-app-config.js';
 
@@ -221,6 +223,95 @@ describe('verified application execution authority', () => {
   });
   const accountDigest = createHash('sha256').update(JSON.stringify(account)).digest('hex');
   const preservedOwner = createHash('sha256').update(JSON.stringify(bundle.applicationRuntime)).digest('hex');
+  describe('repeated Files preparation of an approved installation', () => {
+    const suffix = '-2caf54c3-b3f4-480d-95ac-230f2a40ef52';
+    const digest = 'f'.repeat(64);
+    const identity = { release: release.releaseId, manifestSha256: release.manifestSha256, prepared: digest };
+    const primary = dualBootstrap('dist/bootstrap.js'), listener = dualBootstrap('dist/listen.js');
+    const inputs = [{ artifact: primary, requestOnly: listener, nodeOptions: '' }];
+    const canonical = (item: typeof primary) => item.version + '-' + installationKey(item.release, runtime, '');
+    const directory = canonical(primary) + suffix;
+    const request = canonical(listener);
+    const requestTreeSha256 = '4'.repeat(64);
+    const checkOnly = (service: ReturnType<typeof splitAccountFixture>) => {
+      expect(service.sshExecData).not.toHaveBeenCalled();
+      expect(service.scpTransfer).not.toHaveBeenCalled();
+      expect(service.signalRemoteDaemon).not.toHaveBeenCalled();
+      expect(service.registerNodeApps).not.toHaveBeenCalled();
+      for (const [, command] of service.sshExec.mock.calls) {
+        expect(command).toContain('.omnitron-release.json');
+        expect(command).not.toMatch(/mkdir|writeInstalledReleaseReceipt|tar -x|test -e/);
+      }
+    };
+    function retained(legacy = false) {
+      const requestDirectory = legacy ? request : request + suffix;
+      const pair = installationDigest(identity, [{ app: artifact.app, directory, requestDirectory }]);
+      const member = { app: artifact.app, directory, treeSha256, ...(!legacy && { requestDirectory, requestTreeSha256 }) };
+      return { digest, pair, applications: { accountDigest, members: [member] } };
+    }
+    it.each([false, true])('uses the exact committed pair without another delivery, legacy=%s', async legacy => {
+      const service = splitAccountFixture(true);
+      const previous = retained(legacy);
+      const requestDirectory = legacy ? request : request + suffix;
+      service.sshExec.mockImplementation(async (_: unknown, command: string) =>
+        command.includes(directory) ? treeSha256 : command.includes(requestDirectory) ? requestTreeSha256 : 'stale');
+      const staged = await service.preparePublishedApplications(recipient, bundle, scope, inputs, vi.fn(), previous);
+      expect(staged).toEqual([{ app: artifact.app, directory, treeSha256, requestDirectory, requestTreeSha256 }]);
+      expect(service.underLease).toHaveBeenCalledOnce();
+      expect(service.sshExec).toHaveBeenCalledTimes(2);
+      checkOnly(service);
+    });
+    it.each(['stale primary', 'stale listener', 'other pair', 'missing listener pin', 'wrong principal', 'old package',
+      'new launch options', 'different tree', 'foreign path', 'new authority', 'account swap', 'lost pair'])('blocks writes on %s', async reason => {
+      const service = splitAccountFixture(true);
+      const previous = retained(reason === 'stale listener');
+      const member = previous.applications.members[0]!;
+      if (reason === 'other pair') previous.pair = 'a'.repeat(64);
+      if (reason === 'missing listener pin') delete member.requestTreeSha256;
+      if (reason === 'wrong principal') previous.applications.accountDigest = '0'.repeat(64);
+      if (reason === 'old package') member.directory = artifact.version + '-' + '2'.repeat(64);
+      if (reason === 'foreign path') member.directory = directory + '/other';
+      if (reason === 'new authority') previous.digest = '0'.repeat(64);
+      if (reason === 'account swap') service.inspectInstalledBundle.mockResolvedValueOnce(bundle)
+        .mockResolvedValueOnce({ ...bundle, managed: { applicationAccount: { ...account, uid: 1005 } } });
+      const input = reason === 'new launch options' ? [{ ...inputs[0]!, nodeOptions: '--max-old-space-size=128' }] : inputs;
+      service.sshExec.mockImplementation(async (_: unknown, command: string) => {
+        if (command.includes(directory)) return reason === 'stale primary' ? 'stale' : treeSha256;
+        if (reason === 'account swap') return requestTreeSha256;
+        return reason === 'different tree' ? treeSha256 : 'stale';
+      });
+      await expect(service.preparePublishedApplications(recipient, bundle, scope, input, vi.fn(),
+        reason === 'lost pair' ? { ...previous, pair: null } : previous)).rejects.toThrow();
+      if (reason === 'account swap') expect(service.sshExec).toHaveBeenCalledTimes(2);
+      checkOnly(service);
+    });
+    it('retrieves a private primary from the same controller journal and refuses a concurrent change', async () => {
+      const deployer = splitAccountFixture(true);
+      const member = { app: artifact.app, directory: installation + suffix, treeSha256 };
+      const record = { registration: 'registration', recipient: 'node', release: identity.release };
+      const journal = new Map<string, unknown>([
+        ['release:prepared-applications:' + digest, { accountDigest, members: [member] }],
+        ['release:remote-source:' + scope.project + '/' + scope.stack + ':' + digest, record],
+      ]);
+      const checkRegistration = vi.fn();
+      const service = Object.assign(Object.create(ProjectService.prototype), {
+        deployer,
+        daemonStateStore: { kvGetSync: (key: string) => structuredClone(journal.get(key) ?? null) },
+        publicationContext: async () => ({ admin: recipient, bundle, scope, accountDigest, runtime: preservedOwner,
+          applications: [{ artifact, nodeOptions: '' }], checkRegistration }),
+      });
+      const source = { record, receipt: { ...scope, release: identity.release, digest }, opened: { verifyTree: vi.fn() } };
+      deployer.sshExec.mockImplementation(async (_: unknown, command: string) =>
+        command.includes(member.directory) ? treeSha256 : 'stale');
+      const result = await service.installPublishedApplications(source, scope.operationId);
+      expect(result.prepared.members).toEqual([member]);
+      expect(deployer.sshExec).toHaveBeenCalledOnce();
+      result.assertPrior();
+      journal.set('release:installations:' + digest, 'a'.repeat(64));
+      expect(() => result.assertPrior()).toThrow('retained publication changed');
+      checkOnly(deployer);
+    });
+  });
   it('reactivates the exact private installation after a collision without another install or start', async () => {
     const service = splitAccountFixture(true);
     service.sshExec.mockImplementation(async (_target: object, command: string) => {

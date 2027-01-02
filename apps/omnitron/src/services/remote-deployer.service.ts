@@ -93,6 +93,16 @@ export interface PreparedApplications {
   accountDigest: string;
   members: readonly PreparedMember[];
 }
+interface RetainedPublication {
+  digest: string;
+  applications: PreparedApplications;
+  pair: string | null;
+}
+
+function matchesInstallation(directory: string, base: string) {
+  return directory === base || directory.startsWith(base + '-') &&
+    /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(directory.slice(base.length + 1));
+}
 import { withNodeLeases, type LeaseCandidate, type LeaseRunner } from './node-deploy-lease.js';
 import { hostOperationBarrierCommand, type HostOperationAllowance } from './host-operation-barrier.js';
 import { migrationOutput } from './migration-output.js';
@@ -468,7 +478,7 @@ export class RemoteDeployer {
       /** Effective settings from the same app definition used for registration. */
       launchEnv?: Readonly<Record<string, unknown>>;
       [requestOnlyFor]?: ReleaseLaunch;
-      [batchProbe]?: { owner: ApplicationRuntime; member?: PreparedMember; compareRunning: boolean };
+      [batchProbe]?: { owner: ApplicationRuntime; member?: PreparedMember; compareRunning: boolean; verifyOnly?: true };
     },
   ): Promise<DeployResult> {
     const startTime = Date.now();
@@ -513,9 +523,7 @@ export class RemoteDeployer {
       if (prepared && prepared.directory !== directory) {
         // Only the private collision suffix allocated below may differ. Never
         // let a saved path select another origin, owner package or NODE_OPTIONS.
-        const prefix = directory + '-';
-        if (!prepared.directory.startsWith(prefix) ||
-            !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(prepared.directory.slice(prefix.length)))
+        if (!matchesInstallation(prepared.directory, directory))
           throw Error('Prepared directory does not match the release and execution binding');
         directory = prepared.directory;
       }
@@ -558,7 +566,7 @@ export class RemoteDeployer {
         }
       }
 
-      if (prepared) throw Error('Prepared application failed verification; prepare the release again');
+      if (prepared || probe?.verifyOnly) throw Error('Prepared application failed verification; prepare the release again');
       if (probe) {
         // No prior Files installation. Re-observe host operations, account and
         // owner before entering the ordinary installation path.
@@ -899,21 +907,70 @@ export class RemoteDeployer {
   async preparePublishedApplications(
     admin: DeployTarget, bundle: InstalledBundle, scope: PublicationScope,
     applications: readonly PublishedApplication[], checkRegistration: () => void,
+    retained?: RetainedPublication,
   ): Promise<readonly PreparedMember[]> {
     const { owner, target } = this.publicationBinding(admin, bundle, scope, applications, false);
     checkRegistration();
     const installed: PreparedMember[] = [];
+    const checkOwner = async () => {
+      const current = await this.inspectInstalledBundle(target);
+      if (retained && !isDeepStrictEqual(current.managed?.applicationAccount, target[serviceAccount]))
+        throw Error('Retained application account changed');
+      assertSameApplicationRuntime(owner, current.applicationRuntime);
+    };
     await withDeploymentProgress(scope, () => this.underLease(admin, `prepare ${scope.project}/${scope.stack}`, async () => {
-      assertSameApplicationRuntime(owner, (await this.inspectInstalledBundle(target)).applicationRuntime);
+      await checkOwner();
       // A machine has one exclusive remote execution fence. Do not queue a
       // second writer behind an extraction that can outlive the guard wait.
+      // A second Files preparation for the same source cannot replace an
+      // already committed pair. Validate its entire directory map before
+      // reaching any installation, including the first application.
+      const prior = new Map<string, PreparedMember>();
+      if (retained) {
+        const { members, accountDigest } = retained.applications;
+        const hash = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+        if (!hash(retained.digest) || accountDigest !== stackDefinitionFingerprint(target[serviceAccount]) ||
+            !Array.isArray(members) || members.length !== applications.length ||
+            applications.some(item => !!item.requestOnly !== (retained.pair !== null)))
+          throw Error('Retained application account or authority changed');
+        const paths = applications.map(({ artifact, nodeOptions, requestOnly }) => {
+          const member = members.find(item => item.app === artifact.app);
+          const base = (item: ArtifactInfo) => item.version + '-' + installationKey(item.release!, owner, nodeOptions);
+          if (!member || typeof member.directory !== 'string' || !matchesInstallation(member.directory, base(artifact)) ||
+              !hash(member.treeSha256) || (!requestOnly && (member.requestDirectory !== undefined || member.requestTreeSha256 !== undefined)))
+            throw Error('Retained application directory or tree changed');
+          prior.set(member.app, member);
+          const primary = { app: member.app, directory: member.directory };
+          if (!requestOnly) return primary;
+          const canonical = base(requestOnly);
+          // Legacy records retained just the primary plus the hash of both
+          // names. Only a canonical second path can be reconstructed. The
+          // original group digest must prove it before any node call.
+          const requestDirectory = member.requestDirectory === undefined ? canonical : member.requestDirectory;
+          if (typeof requestDirectory !== 'string' || !matchesInstallation(requestDirectory, canonical) ||
+              (member.requestDirectory === undefined ? member.requestTreeSha256 !== undefined : !hash(member.requestTreeSha256)))
+            throw Error('Retained request-only installation changed');
+          return { ...primary, requestDirectory };
+        });
+        if (retained.pair !== null) {
+          const { installationDigest } = await import('../project/managed-handoff.js');
+          if (installationDigest({ release: scope.releaseId, manifestSha256: scope.manifestSha256, prepared: retained.digest }, paths) !== retained.pair)
+            throw Error('Retained installation pair changed before preparation');
+        }
+      }
       const install = async (artifact: ArtifactInfo, nodeOptions: string, primary?: ReleaseLaunch) => {
         checkRegistration();
+        const previous = prior.get(artifact.app);
+        const member = primary ? previous?.requestDirectory && previous.requestTreeSha256 && {
+          app: previous.app, directory: previous.requestDirectory, treeSha256: previous.requestTreeSha256,
+        } : previous;
         const result = await this.deployToNode(target, artifact, scope.project, {
-          startAfterInstall: false, launchEnv: { NODE_OPTIONS: nodeOptions }, [batchProbe]: { owner, compareRunning: false },
+          startAfterInstall: false, launchEnv: { NODE_OPTIONS: nodeOptions }, [batchProbe]: { owner, compareRunning: false,
+            ...(retained && { verifyOnly: true }), ...(member && { member }) },
           ...(primary && { [requestOnlyFor]: primary }),
         });
-        if (result.status !== 'success' || !result.directory || result.migrationNode !== owner.executable || !result.treeSha256)
+        if (result.status !== 'success' || !result.directory || result.migrationNode !== owner.executable || !result.treeSha256 ||
+            (member && (result.directory !== member.directory || result.treeSha256 !== member.treeSha256)))
           throw Error('Passive installation failed for ' + artifact.app + ': ' + (result.error ?? 'missing installation proof'));
         return { directory: assertRemotePathSegment('application directory', result.directory), treeSha256: result.treeSha256 };
       };
@@ -924,7 +981,7 @@ export class RemoteDeployer {
         installed.push({ app: artifact.app, directory, treeSha256,
           ...(listener && { requestDirectory: listener.directory, requestTreeSha256: listener.treeSha256 }) });
       }
-      assertSameApplicationRuntime(owner, (await this.inspectInstalledBundle(target)).applicationRuntime);
+      await checkOwner();
       checkRegistration();
     }));
     return installed;

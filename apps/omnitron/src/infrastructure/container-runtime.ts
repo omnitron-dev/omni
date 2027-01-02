@@ -19,7 +19,8 @@ import { nativeHealthCheck, type NativeProbeSchedule } from './health-recovery.j
 import { stopGrace } from './container-lifecycle.js';
 import { mountSourceMatches, ownedContainerId } from './owned-container.js';
 import { assertOrdinaryNetwork, internalLabels, internalProcessPin, observedInternalOwner, probeInternalPort, readInternalBridge,
-  validateInternalNetwork, verifyInternalEndpoint, verifyInternalProcess, type InternalBridge, type InternalProcessPin } from './internal-network.js';
+  validateInternalNetwork, verifyInternalEndpoint, verifyInternalProcess, type InternalBridge } from './internal-network.js';
+import type { InternalGroupPin } from '../shared/dto/internal-service.js';
 import { prepareInternalVolumes, verifyInternalVolumes } from './internal-volumes.js';
 import { HostIngressService } from './host-ingress.service.js';
 import type { CredentialVolumeState } from './service-credentials.js';
@@ -720,16 +721,6 @@ export interface InternalGroupObservation {
     volumes: Array<{ name: string; target: string; readonly: boolean }>;
     ports: Array<{ host: number; container: number; bindHost: '127.0.0.1' }>;
   }>;
-}
-
-export interface InternalGroupPin extends Pick<ResolvedContainer, 'name' | 'image' | 'labels' | 'ports' | 'volumes' | 'resources' | 'shmSize'> {
-  network: string;
-  internalNetwork: string;
-  internalProbeNetrc?: true;
-  restart: 'no';
-  hash: string;
-  process: InternalProcessPin;
-  probeDigest?: string;
 }
 
 const pinLabels = ['omnitron.managed', 'omnitron.project', 'omnitron.stack', 'omnitron.service', 'omnitron.app', 'omnitron.internal'];

@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { ProcessSpawner, type IWorkerHandle } from '@omnitron-dev/titan-pm';
 import type { ILogger } from '@omnitron-dev/titan/module/logger';
 import { expect, it, vi } from 'vitest';
-import type { InternalGroupObservation, InternalGroupPin } from '../../src/infrastructure/container-runtime.js';
+import type { InternalGroupObservation } from '../../src/infrastructure/container-runtime.js';
+import type { InternalGroupPin } from '../../src/shared/dto/internal-service.js';
 import { internalNetworkSpec } from '../../src/infrastructure/internal-network.js';
 import { internalServiceObserver, internalServicePlan } from '../../src/orchestrator/internal-service-observer.js';
 

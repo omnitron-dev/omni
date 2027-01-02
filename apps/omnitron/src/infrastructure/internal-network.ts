@@ -3,6 +3,7 @@ import { createConnection } from 'node:net';
 import { isDeepStrictEqual } from 'node:util';
 
 import type { IDockerServiceConfig, ResolvedContainer } from './types.js';
+import type { InternalProcessPin } from '../shared/dto/internal-service.js';
 
 const prefix = 'omni-internal-';
 const groupLabel = 'omnitron.network-group';
@@ -163,14 +164,6 @@ export interface InternalEndpoint {
   State?: { Status?: string };
   HostConfig?: Record<string, unknown>;
   NetworkSettings?: { Networks?: Record<string, unknown>; Ports?: unknown };
-}
-
-/** A commitment to the *effective* Docker overrides. An explicit --entrypoint
- * clears the image CMD, and every subsequent entrypoint word becomes a CMD argument.
- * Neither argv nor image defaults are persisted or returned to a consumer. */
-export interface InternalProcessPin {
-  defaults: 'image' | 'entrypoint' | 'none';
-  digest: string;
 }
 
 function words(value: unknown): string[] {

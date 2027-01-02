@@ -2,18 +2,10 @@ import { isDeepStrictEqual } from 'node:util';
 import type { IAppDefinition, IEcosystemAppEntry, IStackConfig } from '../config/types.js';
 import { bindService, networkVariant } from '../infrastructure/service-binding.js';
 import type { IServiceRequirement, ResolvedContainer } from '../infrastructure/types.js';
-import { pinInternalGroup, inspectPinnedInternalGroup, type InternalGroupPin } from '../infrastructure/container-runtime.js';
+import { pinInternalGroup, inspectPinnedInternalGroup } from '../infrastructure/container-runtime.js';
+import type { InternalServicePlan } from '../shared/dto/internal-service.js';
 import type { InstalledAppBinding, StackExecutionScope } from '../shared/dto/stack-execution.js';
 import type { RuntimeInternalGroupObservation } from '../runtime/context.js';
-
-/** Owner-generated launch data covered by installedEntryRevision. Never populated from app settings. */
-export interface InternalServicePlan {
-  origin: StackExecutionScope;
-  execution: StackExecutionScope;
-  app: string;
-  group: string;
-  pins: InternalGroupPin[];
-}
 
 export function internalServiceRequirements(
   app: string, declared: Readonly<Record<string, IServiceRequirement>>, overrides?: IStackConfig['serviceOverrides'],

@@ -57,9 +57,9 @@ function guardBinding(scope: string, pin: StoredGuard & Partial<StorageDeclineCo
 }
 
 function guardStatus(pin: StoredGuard): StorageDeclineGuard {
-  const { owner, id, revision, versionDigest, topology, attemptId, guardId } = pin;
+  const { owner, id, revision, versionDigest, attemptId, guardId } = pin;
   if (!attemptId) throw Error('Storage decline guard has no original attempt');
-  return { owner, id, revision, versionDigest, topology, attemptId, guardId };
+  return { owner, id, revision, versionDigest, topology: pin.topology, attemptId, guardId };
 }
 
 function validGuard(scope: string, pin: StoredGuard, binding: string | undefined, at: number): boolean {

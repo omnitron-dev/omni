@@ -18,7 +18,7 @@ import { healthDurationNs, startupBudget, stopGrace } from './container-lifecycl
 import { shellEscape } from '../shared/shell-escape.js';
 import { gatewayStaticLinkName } from '../services/static-carry-forward.js';
 import { CONFIG_ROOT_PREFIX, shippedMountPath } from './shipped-config.js';
-import { bindService } from './service-binding.js';
+import { bindService, networkVariant } from './service-binding.js';
 import { DEFAULT_PORT_BIND_HOST } from './types.js';
 import { OMNITRON_HOME } from '../config/defaults.js';
 import { consoleContainerName, CONSOLE_INSTANCE_LABEL } from '../webapp/console-container.js';
@@ -387,10 +387,8 @@ export function resolveServiceRequirement(
 
   // The stack's answer first: an application declares the network that is
   // right on a laptop, and a stack is the scope that knows when it is not.
-  const networkMode = override?.networkMode ?? requirement.networkMode;
-  if (networkMode && baseDocker.variants?.[networkMode]) {
-    docker = deepMergeDocker(docker, baseDocker.variants[networkMode]!);
-  }
+  const variant = networkVariant(baseDocker, binding.networkMode);
+  if (variant) docker = deepMergeDocker(docker, variant);
 
   if (override?.docker) {
     docker = deepMergeDocker(docker, override.docker);

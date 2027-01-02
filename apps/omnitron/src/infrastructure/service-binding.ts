@@ -52,7 +52,8 @@ type Requirement = {
 };
 
 export function bindService(requirement: Requirement, override?: IServiceOverride | undefined): ServiceBinding {
-  const networkMode = override?.networkMode ?? requirement.networkMode;
+  // Only omission inherits the declared network. A JSON null is not a choice.
+  const networkMode = override?.networkMode === undefined ? requirement.networkMode : override.networkMode;
   const declaredNetwork = networkMode === requirement.networkMode;
   // The declaration's credentials serve the network it declares, and no other.
   const own = declaredNetwork ? (requirement.secrets ?? {}) : {};
@@ -74,6 +75,30 @@ export function bindService(requirement: Requirement, override?: IServiceOverrid
 
   const provisioning: Provisioning =
     override?.provisioning ?? (requirement.docker ? 'docker' : requirement.bareMetal ? 'bareMetal' : 'none');
+  const block = provisioning === 'docker' ? requirement.docker : provisioning === 'bareMetal' ? requirement.bareMetal : undefined;
+  const variant = networkVariant(block, networkMode);
+
+  // An unlabelled service can share a base across environments. Once the
+  // declaration names a network, only its chosen provisioner can switch it.
+  if (requirement.networkMode !== undefined && !declaredNetwork) {
+    if (!record(block) || !variant || !Object.keys(variant).length)
+      throw Error(`Changing networkMode requires a declared ${provisioning} variant for the selected network`);
+    // A port change alone must not start the original network's command.
+    // Check the same own, enumerable settings that the provisioning plans merge.
+    const settings: Record<string, unknown> = {
+      ...variant,
+      ...(provisioning === 'docker' ? override?.docker : override?.bareMetal),
+    };
+    const fields = provisioning === 'docker' ? ['command', 'entrypoint'] : ['unitTemplate', 'configTemplate', 'installCommand'];
+    for (const field of fields) {
+      if (block[field] === undefined) continue;
+      const selected = settings[field];
+      if (provisioning === 'docker'
+        ? !Array.isArray(selected) || !selected.every(arg => typeof arg === 'string') || !selected[0]?.trim()
+        : typeof selected !== 'string' || !selected.trim())
+        throw Error(`Changing networkMode requires an explicit ${provisioning} ${field} for the selected variant`);
+    }
+  }
 
   return {
     provisioning,
@@ -82,7 +107,7 @@ export function bindService(requirement: Requirement, override?: IServiceOverrid
     // The declaration's, the network's, the stack's.
     ports: {
       ...(requirement.ports ?? {}),
-      ...networkPorts(requirement, provisioning, networkMode),
+      ...variant?.ports,
       ...(override?.ports ?? {}),
     },
     secrets: { ...own, ...(override?.secrets ?? {}) },
@@ -90,7 +115,7 @@ export function bindService(requirement: Requirement, override?: IServiceOverrid
 }
 
 /**
- * The ports a network's variant of the provisioning block names —
+ * Read only explicitly declared variants, including the ports they name —
  * `docker.variants.mainnet.ports`, `bareMetal.variants.mainnet.ports`.
  *
  * payments declares Bitcoin's per network (testnet 18332/18333, mainnet
@@ -100,16 +125,18 @@ export function bindService(requirement: Requirement, override?: IServiceOverrid
  * 18443 while the daemon listened on 8332, and a stack running it on the
  * node had to repeat 8332 in its own override.
  */
-function networkPorts(
-  requirement: Requirement,
-  provisioning: Provisioning,
-  networkMode: string | undefined
-): Record<string, number> {
-  const block =
-    provisioning === 'docker' ? requirement.docker : provisioning === 'bareMetal' ? requirement.bareMetal : undefined;
-  if (!networkMode || !block || typeof block !== 'object') return {};
-  const variants = (block as { variants?: Record<string, { ports?: Record<string, number> } | undefined> }).variants;
-  return { ...(variants?.[networkMode]?.ports ?? {}) };
+export function networkVariant<T>(block: { variants?: Record<string, T> }, mode: string | undefined): T | undefined;
+export function networkVariant(block: unknown, mode: string | undefined): (Record<string, unknown> & { ports?: Record<string, number> }) | undefined;
+export function networkVariant(block: unknown, mode: string | undefined): unknown {
+  if (!record(block) || typeof mode !== 'string' || !mode || mode !== mode.trim() || !Object.hasOwn(block, 'variants')) return;
+  const variants = block['variants'];
+  if (!record(variants) || !Object.hasOwn(variants, mode)) return;
+  const variant = variants[mode];
+  return record(variant) ? variant : undefined;
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 /**

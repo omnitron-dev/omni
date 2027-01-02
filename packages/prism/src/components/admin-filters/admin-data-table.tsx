@@ -263,6 +263,22 @@ function blockRowAction(event: SyntheticEvent) {
 
 const unavailable = (node: HTMLElement) => !node.isConnected || node.matches(':disabled, [aria-disabled="true"]');
 
+// Browsers can leave a single pixel of a tabbed button in view. Reveal its
+// complete focus ring without scrolling the page or moving focus again.
+function revealAction({ currentTarget: viewport, target }: FocusEvent<HTMLElement>) {
+  if (!viewport.contains(target) || !target.matches(':is(button, a[href], [role="button"]):focus-visible') ||
+    viewport.scrollWidth <= viewport.clientWidth) return;
+  const style = getComputedStyle(target);
+  const ring = Math.max(0, parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset));
+  const box = target.getBoundingClientRect();
+  if (box.width + 2 * ring > viewport.clientWidth) return;
+  const left = viewport.getBoundingClientRect().left + viewport.clientLeft;
+  const start = box.left - ring - left;
+  const end = box.right + ring - left - viewport.clientWidth;
+  // Physical deltas also work with negative RTL scroll offsets.
+  if (start < 0 || end > 0) viewport.scrollBy({ left: start < 0 ? Math.floor(start) : Math.ceil(end), behavior: 'instant' });
+}
+
 // =============================================================================
 // COMPONENT
 // =============================================================================
@@ -353,6 +369,7 @@ export function AdminDataTable<T>({
   };
   const scope = useMemo(() => ({ page, pageSize, sortBy, sortOrder }), [page, pageSize, sortBy, sortOrder]);
   const parked = useRef<{ node: HTMLElement; scope: typeof scope } | null>(null);
+  const restoring = useRef(false);
   const cancelReturn = () => { parked.current = null; pageRequest.current = null; };
   useLayoutEffect(() => {
     const action = pagerTarget.current;
@@ -386,7 +403,11 @@ export function AdminDataTable<T>({
       cancelReturn();
     } else if (saved && !refreshing) {
       cancelReturn();
-      if (!loadError) saved.node.focus();
+      if (!loadError) {
+        restoring.current = true;
+        try { saved.node.focus({ preventScroll: true }); }
+        finally { restoring.current = false; }
+      }
     } else if (refreshing && hasRows && active instanceof HTMLElement && body.contains(active)) {
       viewport.focus({ preventScroll: true });
       if (active.closest('tr')?.hasAttribute('data-keyed')) parked.current = { node: active, scope };
@@ -570,6 +591,7 @@ export function AdminDataTable<T>({
         label={scrollLabel}
         maxHeight={maxHeight}
         keyboardNavigation={!busy}
+        onFocusCapture={event => { if (!restoring.current) revealAction(event); }}
         onBlur={cancelReturn}
         onPointerDown={cancelReturn}
         onWheel={cancelReturn}

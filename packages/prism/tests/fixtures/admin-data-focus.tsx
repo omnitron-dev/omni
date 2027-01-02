@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
 import { ThemeProvider } from '@mui/material/styles';
+import Button from '@mui/material/Button';
 import { createPrismTheme } from '../../src/theme/create-theme.js';
 import { AdminDataTable } from '../../src/components/admin-filters/admin-data-table.js';
 import { ConfirmDialog } from '../../src/components/confirm-dialog/confirm-dialog.js';
@@ -24,6 +25,7 @@ function Decision() {
 }
 
 function render(state: string) {
+  const wide = state.startsWith('actions');
   const page = ['first', 'middle', 'last'].indexOf(state);
   const data = page >= 0 ? results.slice(20 * page, 20 * (page + 1))
     : state === 'empty' ? [] : state.startsWith('replace') ? [rows[0]!, { id: 'b', group: 'two' }] : rows;
@@ -31,7 +33,10 @@ function render(state: string) {
     <ThemeProvider theme={theme}>
       <AdminDataTable data={data}
         rowKey={row => row.group + '/' + row.id}
-        columns={[{ key: 'id', header: 'Name', render: row => row.id }]}
+        columns={wide ? [
+          { key: 'id', header: 'Name', render: row => <div style={{ width: 'var(--item-width, 253px)' }}>{row.id}</div> },
+          { key: 'action', header: 'Action', render: row => <Button size="small">{row.id === 'a' ? 'Pause' : 'Publish'}</Button> },
+        ] : [{ key: 'id', header: 'Name', render: row => row.id }]}
         loading={state === 'loading'}
         loadError={state === 'partial' ? 'Unavailable-' + 'x'.repeat(40) : undefined}
         page={page >= 0 ? page : state === 'empty' ? 1 : 0} pageSize={20}
@@ -40,6 +45,7 @@ function render(state: string) {
         onPageSizeChange={state.startsWith('size') ? size => { document.title = 'size-' + size; } : undefined}
         selectable={state.startsWith('checks')}
         scrollLabel="Items" onRowClick={row => { document.title = row.group + '/' + row.id; }} />
+      {wide && <input aria-label="Next field" />}
       <Decision />
     </ThemeProvider>
   ));

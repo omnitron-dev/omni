@@ -1,7 +1,66 @@
 // @vitest-environment node
 import { resolve } from 'node:path';
+import type { Page } from '@playwright/test';
 import { expect, it } from 'vitest';
 import { browserAssets } from '../../../tests/fixtures/browser-assets.js';
+
+async function checkCellFocus(page: Page, read: (state: string) => Promise<void>) {
+  const region = page.getByRole('region', { name: 'Items' });
+  const offset = () => region.evaluate(node => node.scrollLeft);
+  const reset = () => region.evaluate(node => { node.scrollLeft = 0; });
+  const check = async (name: string, key = 'Tab') => {
+    const top = await page.evaluate(() => window.scrollY);
+    await page.keyboard.press(key);
+    const action = region.getByRole('button', { name });
+    expect(await action.evaluate(node => {
+      const box = node.getBoundingClientRect(), style = getComputedStyle(node);
+      const viewport = node.closest<HTMLElement>('[role="region"]')!;
+      const left = viewport.getBoundingClientRect().left + viewport.clientLeft;
+      const ring = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
+      return document.activeElement === node && node.matches(':focus-visible') && ring > 0 &&
+        box.left - ring >= left && box.right + ring <= left + viewport.clientWidth;
+    }), name).toBe(true);
+    expect(await page.evaluate(() => window.scrollY)).toBe(top);
+  };
+  await page.setViewportSize({ width: 320, height: 640 });
+  await read('actions');
+  const field = page.getByRole('textbox', { name: 'Next field' });
+  for (const dir of ['ltr', 'rtl']) {
+    await page.evaluate(value => { document.documentElement.dir = value; }, dir);
+    for (const width of [253, 246, 188]) {
+      await region.evaluate((node, value) => { node.style.setProperty('--item-width', value + 'px'); }, width);
+      await region.focus();
+      await reset();
+      await check('Pause');
+      expect(Math.sign(await offset())).toBe(dir === 'rtl' ? -1 : 1);
+      await reset();
+      await check('Publish');
+      await reset();
+      await check('Pause', 'Shift+Tab');
+    }
+    // A pointer on the visible part must not shift the button under it.
+    await region.focus();
+    await reset();
+    const box = await region.getByRole('button', { name: 'Pause' }).boundingBox();
+    await page.mouse.click(box!.x + box!.width / 2, box!.y + box!.height / 2);
+    expect(await offset()).toBe(0);
+    await region.focus();
+    await check('Pause');
+    await read('actions-busy');
+    await reset();
+    await read('actions');
+    expect(await region.getByRole('button', { name: 'Pause' }).evaluate(node => node === document.activeElement)).toBe(true);
+    expect(await offset()).toBe(0);
+    await read('actions-busy');
+    await page.keyboard.press('Tab');
+    await read('actions');
+    expect(await field.evaluate(node => document.activeElement === node)).toBe(true);
+    expect(await offset()).toBe(0);
+    await check('Publish', 'Shift+Tab');
+  }
+  await page.evaluate(() => { document.documentElement.dir = 'ltr'; });
+  await page.setViewportSize({ width: 320, height: 570 });
+}
 
 it.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_FIELD_BROWSER === '1')('keeps focus on the valid row and cancels interrupted page choices', async () => {
   const { build } = await import('vite');
@@ -17,7 +76,7 @@ it.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_FIELD_BROWSER === 
   const browser = await chromium.launch({ executablePath: process.env.PRISM_CHROMIUM_PATH });
   try {
     for (const width of [320, 1280]) {
-      const page = await browser.newPage({ viewport: { width, height: 570 }, serviceWorkers: 'block' });
+      const page = await browser.newPage({ viewport: { width, height: 570 }, serviceWorkers: 'block', offline: true });
       page.setDefaultTimeout(5000);
       await page.route('**/*', route => {
         const file = files.get(route.request().url());
@@ -69,6 +128,8 @@ it.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_FIELD_BROWSER === 
       expect(await focused(region)).toBe(true);
       await read('checks');
       expect(await focused(checkbox)).toBe(true);
+
+      if (width === 320) await checkCellFocus(page, read);
 
       // A portalled size choice cannot outlive a refresh or a change of scope.
       await page.addStyleTag({ content: 'html { font-size: 200% !important; }' });

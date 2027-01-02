@@ -577,8 +577,12 @@ export function AdminDataTable<T>({
         <Stack
           direction="row"
           spacing={2}
+          useFlexGap
           sx={{
             alignItems: 'center',
+            flexWrap: 'wrap',
+            overflowWrap: 'anywhere',
+            '& > *': { maxWidth: '100%' },
             px: 2,
             py: 1,
             borderBottom: (theme) => `1px solid ${theme.palette.divider}`,
@@ -589,11 +593,11 @@ export function AdminDataTable<T>({
             variant="body2"
             sx={{
               fontWeight: 600,
+              marginInlineEnd: 'auto',
             }}
           >
             {selectionLabels?.selectedCount?.(selection.size) ?? `${selection.size} selected`}
           </Typography>
-          <Box sx={{ flex: 1 }} />
           {bulkActions(selection)}
         </Stack>
       )}

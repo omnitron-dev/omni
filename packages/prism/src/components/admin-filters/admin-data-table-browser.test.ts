@@ -33,6 +33,52 @@ async function checkPageSize(page: Page) {
   await expect.poll(measure).toEqual({ value: '50', focused: true, visible: true, fits: true });
 }
 
+async function checkBulkActions(page: Page, read: (state: string) => Promise<void>) {
+  const region = page.getByRole('region', { name: 'Items' });
+  expect(await page.evaluate(() => getComputedStyle(document.documentElement).fontSize)).toBe('32px');
+  for (const width of [320, 360]) {
+    await page.setViewportSize({ width, height: 640 });
+    for (const dir of ['ltr', 'rtl']) {
+      await page.evaluate(direction => { document.documentElement.dir = direction; }, dir);
+      for (const locale of ['ru', 'en']) {
+        const name = `${locale} ${dir} ${width}`;
+        await read('bulk-' + locale);
+        await region.focus();
+        await page.keyboard.press('Tab');
+        await page.keyboard.press('Space');
+        const count = page.getByText(locale === 'ru' ? 'Выбрано строк: 2' : '2 rows selected');
+        // The paper clips overflowing content, so a document-width check
+        // alone passes even when the second action is partly hidden.
+        expect(await count.evaluate(node => {
+          const bar = node.parentElement!;
+          const bounds = bar.getBoundingClientRect();
+          const items = [node, ...bar.querySelectorAll('button')];
+          return items.length === 3 && items.every(item => {
+            const box = item.getBoundingClientRect();
+            return box.left >= bounds.left && box.right <= bounds.right &&
+              item.scrollWidth <= item.clientWidth + 1 && item.scrollHeight <= item.clientHeight + 1;
+          });
+        }), name).toBe(true);
+        await region.focus();
+        for (const action of ['publish', 'review']) {
+          await page.keyboard.press('Shift+Tab');
+          expect(await page.evaluate(() => {
+            const button = document.activeElement;
+            if (!(button instanceof HTMLButtonElement) || !button.matches(':focus-visible')) return false;
+            const box = button.getBoundingClientRect(), style = getComputedStyle(button);
+            const bar = button.parentElement!.getBoundingClientRect();
+            const ring = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
+            return ring > 0 && box.left - ring >= Math.max(0, bar.left) && box.right + ring <= Math.min(innerWidth, bar.right)
+              && box.top - ring >= 0 && box.bottom + ring <= innerHeight;
+          }), name + ' ' + action).toBe(true);
+          await page.keyboard.press('Enter');
+          expect(await page.title(), name).toBe(action + '-2');
+        }
+      }
+    }
+  }
+}
+
 async function checkCellFocus(page: Page, read: (state: string) => Promise<void>) {
   const region = page.getByRole('region', { name: 'Items' });
   const offset = () => region.evaluate(node => node.scrollLeft);
@@ -320,6 +366,7 @@ it.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_FIELD_BROWSER === 
         return box.top >= 0 && box.top < innerHeight && box.left >= 0 && box.right <= innerWidth
           && node.matches(':focus-visible') && style.outlineStyle === 'solid' && parseFloat(style.outlineWidth) >= 2;
       })).toBe(true);
+      if (width === 320) await checkBulkActions(page, read);
       await page.close();
     }
   } finally {

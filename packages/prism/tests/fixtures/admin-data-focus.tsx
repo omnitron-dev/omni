@@ -62,7 +62,30 @@ function DensePager() {
     onPageChange={() => {}} onPageSizeChange={setSize} />;
 }
 
+function BulkSelection({ ru }: { ru: boolean }) {
+  const [keys, setKeys] = useState(new Set<string>());
+  return <AdminDataTable selectable selectedKeys={keys} onSelectionChange={setKeys}
+    data={rows} rowKey={row => row.id} scrollLabel="Items" total={rows.length} page={0} pageSize={20} onPageChange={() => {}}
+    columns={[{ key: 'id', header: 'Name', render: row => row.id }]}
+    selectionLabels={{ selectedCount: count => ru ? `Выбрано строк: ${count}` : `${count} rows selected` }}
+    bulkActions={selected => <>
+      <Button size="small" variant="outlined" onClick={() => { document.title = 'review-' + selected.size; }}>
+        {ru ? 'Отправить на проверку' : 'Send for review'}
+      </Button>
+      <Button size="small" variant="contained" onClick={() => { document.title = 'publish-' + selected.size; }}>
+        {ru ? 'Опубликовать выбранные' : 'Publish selected items'}
+      </Button>
+    </>} />;
+}
+
 function render(state: string) {
+  if (state.startsWith('bulk-')) {
+    const direction = document.documentElement.dir === 'rtl' ? 'rtl' : 'ltr';
+    flushSync(() => root.render(<ThemeProvider theme={createPrismTheme({ direction })}>
+      <BulkSelection key={state + direction} ru={state === 'bulk-ru'} />
+    </ThemeProvider>));
+    return;
+  }
   if (state === 'review' || state === 'size-dense') {
     flushSync(() => root.render(
       <ThemeProvider theme={theme}>{state === 'review' ? <ReviewQueue /> : <DensePager />}</ThemeProvider>

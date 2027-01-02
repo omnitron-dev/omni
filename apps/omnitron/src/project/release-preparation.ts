@@ -100,27 +100,32 @@ export function retainedUpload(db: PublicationJournal, record: AttemptRecord) {
     publicationSeal(record, proof) === record.publicationSeal ? proof.upload : undefined;
 }
 
-/** Files calls this inside the same writer transaction that evicts a completed job and plan.
- * Only its unique, already prepared attempt can carry the compact proof past the 100-job window. */
-export function retainEvictedPublication(db: PublicationJournal, id: string, upload: string) {
+/** Called inside the Files eviction transaction. Keep the job while this controller can still
+ * seal its admission. A failed or interrupted attempt never authorizes archive retirement. */
+export function retainEvictedPublication(db: PublicationJournal, id: string, upload: string): 'hold' | 'retained' | 'unbound' {
   const read = db.prepare('SELECT value FROM state_kv WHERE key = ?');
   const job = read.get('files:job:' + id) as { value: string } | undefined;
-  if (!job) return;
+  if (!job) return 'hold';
   let key: string | undefined;
-  try { key = (parseStrict(job.value) as Transfer).retirementAttempt; } catch { return; }
-  if (typeof key !== 'string' || !key.startsWith('release:prepare-attempt:')) return;
+  try { key = (parseStrict(job.value) as Transfer).retirementAttempt; } catch { return 'hold'; }
+  if (key === undefined) return 'unbound';
+  if (typeof key !== 'string' || !key.startsWith('release:prepare-attempt:')) return 'hold';
   const row = read.get(key) as { value: string } | undefined;
-  if (!row) return;
+  if (!row) return 'hold';
   let record: AttemptRecord;
-  try { record = parseStrict(row.value) as AttemptRecord; } catch { return; }
-  if (!record?.view || !record.publicationSeal || record.evictedPublication) return;
+  try { record = parseStrict(row.value) as AttemptRecord; } catch { return 'hold'; }
+  if (!record?.view || record.evictedPublication) return 'hold';
   const { view, files } = record;
-  if (!files || view.state !== 'prepared' || view.predecessorAttemptId || view.fileTransferId !== id ||
-      !uuid.test(view.attemptId) || key !== 'release:prepare-attempt:' + view.project + '/' + view.stack + ':' + view.attemptId) return;
+  if (!files || view.predecessorAttemptId || view.fileTransferId !== id ||
+      !uuid.test(view.attemptId) || key !== 'release:prepare-attempt:' + view.project + '/' + view.stack + ':' + view.attemptId) return 'hold';
+  const state = currentView(record).state;
+  if (state === 'refused' || state === 'interrupted') return 'unbound';
+  if (state !== 'prepared' || !record.publicationSeal) return 'hold';
   const receipt = publicationSnapshot(db, id, files, view.release);
-  if (!receipt || receipt.upload !== upload || publicationSeal(record, receipt) !== record.publicationSeal) return;
-  db.prepare('UPDATE state_kv SET value = ? WHERE key = ? AND value = ?')
-    .run(JSON.stringify({ ...record, evictedPublication: receipt }), key, row.value);
+  if (!receipt || receipt.upload !== upload || publicationSeal(record, receipt) !== record.publicationSeal) return 'hold';
+  const saved = JSON.stringify({ ...record, evictedPublication: receipt });
+  db.prepare('UPDATE state_kv SET value = ? WHERE key = ? AND value = ?').run(saved, key, row.value);
+  return (read.get(key) as { value: string } | undefined)?.value === saved ? 'retained' : 'hold';
 }
 const successorKey = (id: Identity, transfer: string) =>
   'release:installation-successor:' + stackExecutionKey(id) + ':' + id.nodeId + ':' + id.manifestSha256 + ':' + transfer;

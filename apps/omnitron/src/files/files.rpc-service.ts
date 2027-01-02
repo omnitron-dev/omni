@@ -519,13 +519,16 @@ export class FilesRpcService implements IOmnitronFilesService {
           this.store.kvDeleteSync(`files:plan:${id}`);
         };
         const upload = old.directoryReceipt, db = upload && this.store.initSync?.();
-        if (db && upload) db.transaction(() => {
-          retainEvictedPublication(db, id, upload);
-          remove();
-          // A crash before the new job is planned leaves an intact shorter index.
-          this.store.kvSetSync('files:jobs:index', [...this.jobs.keys()].filter(key => key !== id));
-        }).immediate();
-        else remove();
+        if (db && upload) {
+          const removed = db.transaction(() => {
+            if (retainEvictedPublication(db, id, upload) === 'hold') return false;
+            remove();
+            // A crash before the new job is planned leaves an intact shorter index.
+            this.store.kvSetSync('files:jobs:index', [...this.jobs.keys()].filter(key => key !== id));
+            return true;
+          }).immediate();
+          if (removed !== true) continue;
+        } else remove();
         this.jobs.delete(id);
       }
     }

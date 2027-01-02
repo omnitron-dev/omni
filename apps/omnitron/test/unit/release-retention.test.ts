@@ -5,10 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, expect, it, vi } from 'vitest';
-import { beginPreparation, retainEvictedPublication } from '../../src/project/release-preparation.js';
+import { FilesRpcService, verifiedReleasePublication } from '../../src/files/files.rpc-service.js';
+import { beginPreparation, retainedUpload, retainEvictedPublication } from '../../src/project/release-preparation.js';
 import type { RemoteDeploymentOperation } from '../../src/project/remote-release-deployment.js';
 import * as loader from '../../src/release/load.js';
+import { runWithAuth } from '../../src/services/auth-context.js';
 import { ProjectService } from '../../src/services/project.service.js';
+import { TransferAudit } from '../helpers/transfer-audit.js';
 
 const sha = (name: string) => createHash('sha256').update(name).digest('hex');
 const scope = { project: 'alias', stack: 'live' };
@@ -22,7 +25,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true });
 });
 
-function fixture(withModule = true, sealed = false) {
+function journal() {
   const db = new DatabaseSync(':memory:');
   databases.push(db);
   db.exec('CREATE TABLE state_kv(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)');
@@ -39,11 +42,17 @@ function fixture(withModule = true, sealed = false) {
       try { return work(); } finally { db.exec('COMMIT'); }
     } }) }),
     kvGetSync: get, kvSetSync: put,
+    kvDeleteSync(key: string) { db.prepare('DELETE FROM state_kv WHERE key = ?').run(key); },
     kvUpdateSync(key: string, work: (prior: unknown) => unknown) { put(key, work(get(key))); return get(key); },
   };
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'release-history-')));
   roots.push(root);
   vi.spyOn(loader, 'releasesRoot').mockReturnValue(root);
+  return { db, store, root, snapshot, get, put };
+}
+
+function fixture(withModule = true, sealed = false) {
+  const { db, store, root, snapshot, get, put } = journal();
   vi.useFakeTimers({ toFake: ['Date'] });
   const service = Object.assign(Object.create(ProjectService.prototype), {
     daemonStateStore: store, captureRecoveryState: vi.fn(), findRegisteredRemoteScope: () => ({ fingerprint: registration }),
@@ -109,6 +118,77 @@ function fixture(withModule = true, sealed = false) {
   return { db, root, rows, get, put, old, previous, anchor, live, snapshot, tryRetire, service, event };
 }
 
+it.each(['prepared', 'refused', 'no other slot', 'ignored proof'])('protects a pending publication on the 101st Files request: %s', async outcome => {
+  const { db, store, root, snapshot, get, put } = journal();
+  const release = 'sample-202612251200-aaaaaaaa-bbbbbbbb', manifestSha256 = sha(release);
+  const id = randomUUID(), upload = randomUUID(), others = Array.from({ length: 99 }, () => randomUUID());
+  const key = 'files:job:' + id, plan = 'files:plan:' + id, index = 'files:jobs:index';
+  const source = { nodeId: 'local', rootId: 'work', path: release };
+  const destination = { nodeId, rootId: 'releases', path: 'published' };
+  const archive = { output: 'directory', format: 'tar.gz', name: release };
+  put(key, { view: { id, state: 'completed', publication: 'complete', archive, source: [source], destination,
+    createdAt: new Date().toISOString() }, directoryReceipt: upload, archiveReleased: true });
+  put(plan, [{ source, destination: { ...destination, path: 'published/' + release }, archiveSource: { ...archive, id,
+    manifest: { protocol: 1, rootName: release, entries: [{ path: release + '/manifest.json', kind: 'file', sha256: manifestSha256 }] } } }]);
+  for (const other of others) put('files:job:' + other, { view: { id: other, state: outcome === 'no other slot' ? 'paused' : 'completed' } });
+  put(index, [id, ...others]);
+  const audit = new TransferAudit(), version = sha('folder');
+  const service = new FilesRpcService({} as never, async (_node, _actor, request) => {
+    if (request.op === 'stat') return { kind: 'directory', version, size: 0 };
+    if (request.op === 'list') return { entries: [] };
+    if (request.op === 'mkdir') return undefined;
+    throw Error('Unexpected Files operation');
+  }, { validateSession: async () => ({ id: 'alice', role: 'admin' }) } as never, audit, store);
+  const owner = { userId: 'alice', roles: ['admin'], permissions: [], metadata: { sessionId: 'session' } };
+  const copy = async () => {
+    const job = await runWithAuth(owner, () => service.copy({
+      sources: [{ nodeId: 'source', rootId: 'work', path: 'folder', version }], destination: { nodeId, rootId: 'other', path: '' },
+    }));
+    expect(await audit.settled(job.id)).toBe('files.copy.completed');
+  };
+  try {
+    fs.mkdirSync(path.join(root, release));
+    const attempt = beginPreparation(store as never, { ...scope, nodeId, release, manifestSha256 }, registration, recipient, undefined, id);
+    attempt.producer({ id: release, manifest: { gates: [] } } as never, root);
+    attempt.publication(id, verifiedReleasePublication(store, id, nodeId, '2000-01-01T00:00:00Z', release, manifestSha256));
+    const read = () => get('release:prepare-attempt:alias/live:' + attempt.attemptId);
+    const job = get(key), steps = get(plan);
+    if (outcome === 'no other slot') {
+      const before = snapshot();
+      await expect(copy()).rejects.toThrow('Resolve pending file transfers');
+      expect(snapshot()).toEqual(before);
+    } else {
+      await copy();
+      expect(get('files:job:' + others[0])).toBeNull();
+    }
+    expect(get(index)).toHaveLength(100);
+    expect(get(index)[0]).toBe(id);
+    expect(get(key)).toEqual(job);
+    expect(get(plan)).toEqual(steps);
+    expect(retainedUpload(store.initSync(), read())).toBeUndefined();
+    if (outcome === 'refused') attempt.refused('Preparation refused');
+    else store.initSync().transaction(() => attempt.preparedInTransaction(sha('grant'))).immediate();
+    if (outcome === 'ignored proof') {
+      db.exec(`CREATE TRIGGER ignore_proof BEFORE UPDATE ON state_kv
+        WHEN OLD.key GLOB 'release:prepare-attempt:*' BEGIN SELECT RAISE(IGNORE); END`);
+      await copy();
+      expect(get(index)[0]).toBe(id);
+      expect(get(key)).toEqual(job);
+      expect(get(plan)).toEqual(steps);
+      expect(read().evictedPublication).toBeUndefined();
+      db.exec('DROP TRIGGER ignore_proof');
+    }
+    await copy();
+    expect(get(index)).toHaveLength(100);
+    expect(get(index)).not.toContain(id);
+    expect(get(key)).toBeNull();
+    expect(get(plan)).toBeNull();
+    expect(retainedUpload(store.initSync(), read())).toBe(outcome === 'refused' ? undefined : upload);
+  } finally {
+    await service.dispose();
+  }
+});
+
 it.each(['intact', 'lost job', 'changed receipt', 'changed plan', 'lost seal', 'changed link', 'ambiguous', 'wrong eviction', 'manual loss',
   'new job', 'changed proof', 'missing proof', 'retained index'])('uses a compact receipt only after normal Files eviction: %s', fault => {
   const { db, service, event, get, put, old, previous, snapshot, tryRetire } = fixture(true, true);
@@ -127,7 +207,12 @@ it.each(['intact', 'lost job', 'changed receipt', 'changed plan', 'lost seal', '
   if (['lost job', 'changed receipt', 'changed plan', 'lost seal', 'changed link', 'ambiguous'].includes(fault))
     expect(grant()).toBeUndefined();
   db.exec('BEGIN IMMEDIATE');
-  if (fault !== 'manual loss') retainEvictedPublication(db, old.transfer, fault === 'wrong eviction' ? randomUUID() : upload);
+  if (fault !== 'manual loss') {
+    const result = retainEvictedPublication(db, old.transfer, fault === 'wrong eviction' ? randomUUID() : upload);
+    const held = ['lost job', 'changed receipt', 'changed plan', 'lost seal', 'changed link', 'wrong eviction'].includes(fault);
+    expect(result).toBe(held ? 'hold' : 'retained');
+  }
+  // Even an out-of-band loss after Files refused eviction must not authorize retirement.
   remove(key);
   remove(plan);
   db.exec('COMMIT');

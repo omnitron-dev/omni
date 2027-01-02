@@ -248,10 +248,10 @@ export function CountrySelect({
               }),
             }}
           >
-            <FlagIcon src={src} alt={label_(option)} code={option.iso2} />
+            <FlagIcon src={src} alt="" code={option.iso2} />
             <Typography
               variant="body2"
-              sx={{ flex: 1, fontWeight: isWorldRow ? 600 : 400 }}
+              sx={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere', fontWeight: isWorldRow ? 600 : 400 }}
             >
               {label_(option)}
             </Typography>
@@ -259,7 +259,7 @@ export function CountrySelect({
               <Typography
                 variant="caption"
                 sx={{
-                  color: 'text.disabled',
+                  color: 'text.secondary',
                   fontFamily: 'monospace',
                   textTransform: 'uppercase',
                 }}
@@ -276,11 +276,7 @@ export function CountrySelect({
           : null;
         const startAdornment = selected ? (
           <InputAdornment position="start" sx={{ ml: 0.75, mr: -0.5 }}>
-            <FlagIcon
-              src={src}
-              alt={selected ? label_(selected) : ''}
-              code={isWorld ? undefined : selected?.iso2}
-            />
+            <FlagIcon src={src} alt="" code={isWorld ? undefined : selected.iso2} />
           </InputAdornment>
         ) : null;
 

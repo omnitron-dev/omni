@@ -1,7 +1,7 @@
 'use client';
 
 /**
- * FlagIcon — purely visual country-flag wrapper.
+ * FlagIcon — a country flag with an optional accessible name.
  *
  * Asset-free by design. The consumer supplies the SVG / PNG URL via
  * the `src` prop; Prism stays publishable without bundling 250+ flag
@@ -24,9 +24,9 @@ export type FlagShape = 'rounded' | 'circle' | 'square';
 export interface FlagIconProps {
   /** Flag image URL. When missing, falls back to a neutral globe glyph. */
   src?: string | null;
-  /** Accessible label (country name). Falls back to `code` or empty string. */
+  /** Accessible name. Use an empty string beside a visible label to hide the entire icon. */
   alt?: string;
-  /** Optional ISO code — surfaced in the `aria-label` when `alt` isn't provided. */
+  /** Optional ISO code. Used in uppercase only when `alt` isn't provided. */
   code?: string | null;
   /** Visual shape. Default `rounded` (4px radius); `circle` clips to a disc. */
   shape?: FlagShape;
@@ -40,7 +40,12 @@ export interface FlagIconProps {
   className?: string;
 }
 
-export function FlagIcon({
+export function FlagIcon(props: FlagIconProps): ReactNode {
+  // Keep a failed request and any late error events with that source only.
+  return <FlagSource key={props.src ?? ''} {...props} />;
+}
+
+function FlagSource({
   src,
   alt,
   code,
@@ -53,18 +58,21 @@ export function FlagIcon({
   // oval). Other shapes keep the natural aspect ratio.
   const width = shape === 'circle' ? size : Math.round((size * 4) / 3);
   const radius = shape === 'circle' ? '50%' : shape === 'square' ? '0' : '3px';
-  const accessibleLabel = alt ?? (code ? code.toUpperCase() : '');
+  const accessibleLabel = (alt ?? code?.toUpperCase() ?? '').trim();
+  const decorative = !accessibleLabel;
 
   if (!src || errored) {
     return (
       <FlagFallback
         className={className}
         sx={{ width, height: size, borderRadius: radius }}
+        role={decorative ? undefined : 'img'}
+        aria-hidden={decorative || undefined}
         aria-label={accessibleLabel || undefined}
       >
         {/* Inline globe glyph — cheaper than a font / emoji,
             renders identically across platforms. */}
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" width="60%" height="60%">
+        <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" width="60%" height="60%">
           <circle cx="12" cy="12" r="9" />
           <path d="M3 12h18M12 3a14 14 0 010 18M12 3a14 14 0 000 18" />
         </svg>
@@ -76,6 +84,7 @@ export function FlagIcon({
     <FlagFrame
       className={className}
       sx={{ width, height: size, borderRadius: radius }}
+      aria-hidden={decorative || undefined}
     >
       <FlagImg
         src={src}

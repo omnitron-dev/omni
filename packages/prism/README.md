@@ -505,6 +505,50 @@ in the host application to reproduce the typography. The grid uses
 Check the first and last buttons at 320, 360 and 390 CSS pixels with Tab,
 then tap the same button and resume keyboard interaction.
 
+### Country names and flags
+
+`CountrySelect` accepts lowercase ISO codes and localized names from the
+application. Pass `null` to clear the selection. Omitting `getFlagSrc`
+shows a globe. The optional worldwide row uses its own value and label.
+
+```tsx
+import { useState } from 'react';
+import { CountrySelect, FlagIcon } from '@omnitron-dev/prism';
+
+const countries = [{ iso2: 'fi', en: 'Finland', ru: 'Финляндия' }];
+
+function Region({ locale }: { locale: 'en' | 'ru' }) {
+  const [code, setCode] = useState<string | null>('fi');
+  return (
+    <CountrySelect
+      label={locale === 'ru' ? 'Страна' : 'Country'}
+      value={code}
+      onChange={setCode}
+      options={countries}
+      getOptionLabel={country => country[locale]}
+      getFlagSrc={iso => `/flags/${iso}.svg`}
+      worldwideValue="world"
+      worldwideLabel={locale === 'ru' ? 'Весь мир' : 'Worldwide'}
+    />
+  );
+}
+
+// A standalone image keeps its name even when the file fails to load.
+<FlagIcon code="fi" src="/flags/fi.svg" alt="Finland" />
+```
+
+In the picker, the field value and the visible option text supply the
+country name. The list also displays the ISO code. Each flag and globe
+has an `aria-hidden="true"` wrapper and each image has `alt=""`. Arrow keys
+move the highlight, Enter selects it and Escape keeps the previous value.
+
+For a standalone `FlagIcon`, set `alt` to a localized name. Omitting it
+uses the uppercase code. An explicit `alt=""` keeps the icon decorative
+even when a code is present. If the URL is missing or fails, a named
+flag renders a `span` with `role="img"` and `aria-label`. Its SVG stays
+hidden from assistive technology and out of the tab order. Changing the
+URL starts a fresh image request.
+
 ### Displaying reactions without the picker
 
 Import the renderer from its own entry and mount the picker on demand.

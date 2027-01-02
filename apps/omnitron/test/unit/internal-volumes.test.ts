@@ -1,11 +1,14 @@
-import { mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const docker = vi.hoisted(() => ({
-  execute: vi.fn(), inspect: vi.fn(), start: vi.fn(), remove: vi.fn(), list: vi.fn(),
+  execute: vi.fn(), inspect: vi.fn(), start: vi.fn(), remove: vi.fn(), list: vi.fn(), home: '/mock-home',
+}));
+vi.mock('../../src/config/defaults.js', async original => ({
+  ...await original<object>(), get OMNITRON_HOME() { return docker.home; },
 }));
 vi.mock('@xec-sh/core', () => ({
   DockerAdapter: class {
@@ -18,26 +21,31 @@ vi.mock('@xec-sh/core', () => ({
   },
   ExecutionEngine: class { execute = docker.execute; async dispose() {} },
 }));
-import { createContainer, inspectInternalGroup } from '../../src/infrastructure/container-runtime.js';
+import { createContainer, inspectInternalGroup, pinInternalGroup } from '../../src/infrastructure/container-runtime.js';
+import { syncProbeNetrc } from '../../src/commands/probe-netrc.js';
+import { resolveServiceRequirement, withInfrastructureScope } from '../../src/infrastructure/service-resolver.js';
 import { InfrastructureService } from '../../src/infrastructure/infrastructure.service.js';
 import { internalNetworkSpec, validateInternalNetwork } from '../../src/infrastructure/internal-network.js';
 import { prepareInternalVolumes } from '../../src/infrastructure/internal-volumes.js';
-import type { ResolvedContainer } from '../../src/infrastructure/types.js';
+import type { IServiceRequirement, ResolvedContainer } from '../../src/infrastructure/types.js';
 
 const source = 'example-preview-database', target = '/data', id = 'a'.repeat(64), network = 'b'.repeat(64);
 let root: string;
 beforeEach(async () => {
   vi.resetAllMocks();
   root = await mkdtemp(join(await realpath(tmpdir()), 'internal-volumes-'));
+  docker.home = root;
 });
 afterEach(async () => { await rm(root, { recursive: true }); });
 
-function fixture() {
+function fixture(selected?: ResolvedContainer) {
   const labels = { 'omnitron.managed': 'true', 'omnitron.project': 'example', 'omnitron.stack': 'preview', 'omnitron.service': 'db' };
-  const spec: ResolvedContainer = {
-    name: 'example-preview-db', labels, image: 'fixture:1', restart: 'no', environment: {}, ports: [], volumes: [{ source, target }],
+  const spec: ResolvedContainer = selected ?? {
+    name: 'example-preview-db', labels, image: 'fixture:1', restart: 'no', environment: {}, ports: [],
+    volumes: [{ source: 'example-preview-database', target: '/data' }],
     ...internalNetworkSpec({ internal: true, name: 'group' }, labels),
   };
+  const { source, target, readonly } = spec.volumes[0]!;
   const owner = validateInternalNetwork(spec)!;
   const members: Record<string, { Name: string; EndpointID: string }> = {};
   const image = { id: 'sha256:' + '3'.repeat(64), cmd: ['/bin/fixture'], entrypoint: null, user: '', cwd: '' };
@@ -47,11 +55,13 @@ function fixture() {
     created: '2027-01-01T00:00:00Z' };
   const container = {
     Id: id, Name: '/' + spec.name, Image: image.id, Path: image.cmd[0], Args: [], ExecIDs: null,
-    Config: { Image: spec.image, Labels: {} as Record<string, string>, Cmd: image.cmd, Entrypoint: null, User: '', WorkingDir: '' },
+    Config: { Image: spec.image, Labels: {} as Record<string, string>, Cmd: image.cmd, Entrypoint: null, User: '', WorkingDir: '',
+      ...(spec.healthCheck && { Healthcheck: { Test: [...spec.healthCheck.test] } }) },
     HostConfig: { NetworkMode: network, Privileged: false, PublishAllPorts: false, CapAdd: null, Devices: [], DeviceRequests: null,
+      RestartPolicy: { Name: 'no', MaximumRetryCount: 0 },
       ExtraHosts: [], VolumesFrom: null, PidMode: '', UTSMode: '', IpcMode: 'private', UsernsMode: '', SecurityOpt: null },
-    State: { StartedAt: '2027-01-01T00:01:00Z', Status: 'created' },
-    Mounts: [{ Type: 'volume', Source: path, Destination: target, Name: source, RW: true }],
+    State: { StartedAt: '2027-01-01T00:01:00Z', Status: 'created', ...(spec.healthCheck && { Health: { Status: 'healthy' } }) },
+    Mounts: [{ Type: 'volume', Source: path, Destination: target, Name: source, RW: !readonly }],
     NetworkSettings: { Networks: { [owner.name]: { NetworkID: network, EndpointID: 'c'.repeat(64) } } },
   };
   const state = {
@@ -109,7 +119,7 @@ function fixture() {
     try { return await service.provision(); } finally { service.dispose(); }
   };
   const effects = () => commands.filter(args => ['create', 'start'].includes(args[1]!)).map(args => args.slice(0, 2).join(' '));
-  return { spec, volume, container, state, commands, path, run, stop, provision, effects };
+  return { spec, volume, container, state, commands, path, run, stop, provision, effects, image };
 }
 
 describe('dedicated storage for an internal Docker group', () => {
@@ -220,6 +230,16 @@ describe('dedicated storage for an internal Docker group', () => {
     expect(docker.remove).not.toHaveBeenCalled();
   });
 
+  it('rejects a native auto-restart policy change before resuming the same stopped ID', async () => {
+    const { container, stop, provision } = fixture();
+    expect((await provision()).ready).toBe(true);
+    stop();
+    container.HostConfig.RestartPolicy.Name = 'unless-stopped';
+    expect((await provision()).ready).toBe(false);
+    expect(docker.start).not.toHaveBeenCalled();
+    expect(docker.remove).not.toHaveBeenCalled();
+  });
+
   it('requires a verified local root and a successful absence check, without exposing Docker output', async () => {
     const { spec, state, run, effects } = fixture();
     state.security = [];
@@ -231,4 +251,120 @@ describe('dedicated storage for an internal Docker group', () => {
     })).rejects.toThrow(/^Could not verify internal volume allocation$/);
     expect(effects()).toEqual([]);
   });
+});
+
+function requirement(): IServiceRequirement {
+  return {
+    type: 'daemon', ports: {}, env: {},
+    docker: { image: 'fixture:1', network: { internal: true, name: 'group' }, volumes: {
+      'probe-netrc': { source: 'probe-netrc', target: '/run/probe', readonly: true },
+    } },
+    healthCheck: { type: 'jsonrpc', target: 'ready', timeout: '5s', jsonrpc: {
+      port: '9100', method: 'ready', boundedProbe: true, requireResult: true, resultProfile: 'strict-v1',
+      probeNetrcAuth: 'digest', probeNetrcFile: '/run/probe/health.netrc',
+    } },
+  };
+}
+const resolve = (input = requirement()) => withInfrastructureScope('example', 'preview', () =>
+  resolveServiceRequirement('db', input)!);
+const sync = (name: string, password = 'private-fixture') =>
+  syncProbeNetrc(root, name, async () => JSON.stringify({ user: 'fixture-user', password }));
+
+describe('owner-provisioned internal probe account', () => {
+  it.each(['basic', 'digest'] as const)('provisions one %s account on a verified read-only volume and confirms it on every launch', async auth => {
+    const input = requirement();
+    input.healthCheck!.jsonrpc!.probeNetrcAuth = auth;
+    const { spec, path, commands, container, state, provision, stop } = fixture(resolve(input));
+    const folder = await sync(spec.name);
+    const file = join(path, 'health.netrc');
+    let emptyBeforeVerification = false;
+    state.onContainer = async () => { emptyBeforeVerification = (await stat(file)).size === 0; };
+    expect((await provision()).ready).toBe(true);
+    expect(emptyBeforeVerification).toBe(true);
+    expect(await readdir(path)).toEqual(['health.netrc']);
+    expect((await stat(path)).mode & 0o777).toBe(0o700);
+    expect((await stat(file)).mode & 0o777).toBe(0o600);
+    expect((await readFile(file)).equals(await readFile(join(folder, 'health.netrc')))).toBe(true);
+    const create = commands.find(a => a[0] === 'container' && a[1] === 'create')!;
+    expect(create).toContain('type=volume,src=' + spec.name + '-probe-netrc,dst=/run/probe,volume-nocopy,readonly');
+    expect(create[create.indexOf('--health-cmd') + 1]).toContain('--' + auth);
+    const observed = await inspectInternalGroup([spec]);
+    expect(JSON.stringify([commands, spec, container, observed, pinInternalGroup([spec])])).not.toMatch(/fixture-user|private-fixture/);
+    stop();
+    expect((await provision()).ready).toBe(true);
+    expect(docker.start).toHaveBeenCalledWith(id);
+  });
+
+  it.each(['shared', 'writable', 'overlap', 'alias', 'inline', 'override', 'weak', 'file', 'source'])(
+    'rejects %s outside the dedicated strict probe contract', kind => {
+      const input = requirement();
+      const mounts = input.docker!.volumes!;
+      const check = input.healthCheck!.jsonrpc!;
+      if (kind === 'shared') Object.assign(mounts['probe-netrc']!, { source: 'shared:probe-netrc' });
+      if (kind === 'writable') Object.assign(mounts['probe-netrc']!, { readonly: false });
+      if (kind === 'overlap') mounts['extra'] = '/run';
+      if (kind === 'alias') mounts['extra'] = '/run/probe/other';
+      if (kind === 'inline') check.auth = { type: 'digest', user: 'fixture-user', password: 'private-fixture' };
+      if (kind === 'override') input.docker!.healthCheck = { test: ['CMD-SHELL', 'true'] };
+      if (kind === 'weak') delete check.resultProfile;
+      if (kind === 'file') check.probeNetrcFile = '/other/health.netrc';
+      if (kind === 'source') Object.assign(mounts['probe-netrc']!, { source: 'arbitrary' });
+      expect(() => resolve(input)).toThrow(/probe/i);
+      expect(docker.execute).not.toHaveBeenCalled();
+    });
+
+  it.each(['other-service', 'pending', 'permissions', 'folder', 'extra', 'malformed', 'hardlink', 'symlink'])(
+    'rejects a source with %s before allocating anything', async kind => {
+      const { spec, effects } = fixture(resolve());
+      const folder = await sync(kind === 'other-service' ? 'example-preview-other' : spec.name);
+      const file = join(folder, 'health.netrc');
+      if (kind === 'pending') await mkdir(join(root, 'probe-netrc', '.' + spec.name + '.pending'));
+      if (kind === 'permissions') await chmod(file, 0o644);
+      if (kind === 'folder') await chmod(folder, 0o755);
+      if (kind === 'extra') await writeFile(join(folder, 'other'), 'sample');
+      if (kind === 'malformed') await writeFile(file, '# Omnitron health probe v1\nprivate-fixture\n');
+      if (kind === 'hardlink') await link(file, join(root, 'other'));
+      if (kind === 'symlink') { await rename(file, join(root, 'other')); await symlink(join(root, 'other'), file); }
+      await expect(createContainer(spec, { pull: 'never' })).rejects.toThrow(/^Could not verify internal volume allocation$/);
+      expect(effects()).toEqual([]);
+    });
+
+  it.each(['uid', 'command', 'mount', 'receipt', 'rotation'])('withholds the account and start after %s drift during allocation', async kind => {
+    const { spec, container, image, state, effects, path } = fixture(resolve());
+    await sync(spec.name);
+    state.onContainer = async () => {
+      if (kind === 'uid') container.Config.User = image.user = '123';
+      if (kind === 'command') container.Config.Healthcheck!.Test[1] = 'true';
+      if (kind === 'mount') container.Mounts[0]!.RW = true;
+      if (kind === 'receipt') container.Config.Labels['omnitron.internal-volumes'] = 'f'.repeat(64);
+      if (kind === 'rotation') await sync(spec.name, 'next-fixture');
+    };
+    await expect(createContainer(spec, { pull: 'never' })).rejects.toThrow();
+    expect(effects()).toEqual(['volume create', 'container create']);
+    expect((await stat(join(path, 'health.netrc'))).size).toBe(0);
+  });
+
+  it.each(['content', 'permissions', 'folder', 'extra', 'replaced', 'rotation', 'hardlink'])(
+    'rejects %s after start without rewriting data on observation or resuming the service', async kind => {
+      const { spec, stop, provision, path } = fixture(resolve());
+      await sync(spec.name);
+      await createContainer(spec, { pull: 'never' });
+      const file = join(path, 'health.netrc');
+      if (kind === 'content') await writeFile(file, 'changed');
+      if (kind === 'permissions') await chmod(file, 0o640);
+      if (kind === 'folder') await chmod(path, 0o750);
+      if (kind === 'extra') await writeFile(join(path, '.extra'), 'extra');
+      if (kind === 'replaced') {
+        await rename(file, join(root, 'previous'));
+        await writeFile(file, await readFile(join(root, 'previous')), { mode: 0o600 });
+      }
+      if (kind === 'rotation') await sync(spec.name, 'next-fixture');
+      if (kind === 'hardlink') await link(file, join(root, 'other'));
+      const before = await stat(file);
+      await expect(inspectInternalGroup([spec])).rejects.toThrow(/^Could not verify internal volume allocation$/);
+      stop();
+      expect((await provision()).ready).toBe(false);
+      expect(docker.start).not.toHaveBeenCalled();
+      expect((await stat(file)).ctimeMs).toBe(before.ctimeMs);
+    });
 });

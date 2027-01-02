@@ -735,6 +735,38 @@ in this group must start successfully, even if normally optional. Replacement
 workers repeat launch admission. For delayed jobs the owner rechecks the
 group before the claim and activation phases described below.
 
+For private groups Docker restart policy is `'no'`. The owner verifies the
+allocation before it can restart a container. Use `docker.publishPorts` for a
+list of named loopback listeners. For example, `['rpc']` requires only RPC
+on the host even when a service also declares a peer port. Application
+connection templates must reference only published listeners.
+
+A stack with an authenticated JSON-RPC check can keep the declared method,
+path and port and use the owner's local probe account for this stack.
+The following fragment belongs under the service name in `serviceOverrides`.
+
+```json
+{
+  "critical": true,
+  "internalProbeAuth": "digest",
+  "docker": {
+    "network": { "name": "sandbox", "internal": true },
+    "publishPorts": ["rpc"],
+    "volumes": {
+      "probe-netrc": { "source": "probe-netrc", "target": "/run/probe", "readonly": true }
+    }
+  }
+}
+```
+
+Choose `basic` or `digest` to match the service. Provision the recipient's
+probe file with `secret sync-probe-netrc` for the resolved container name.
+This requires the tools for `strict-v1` and UID 0 inside the rootless
+container. The owner checks the probe command and dedicated volume before
+startup. A missing account, changed file or failed native health check blocks
+application admission. The previous network's cookie or inline login cannot
+serve as the private probe credential.
+
 ### Bind a worker-local port
 
 In `defineSystem()`, a process or application can declare `async afterCreate(app, RootModule)` in its hooks. Omnitron calls it after `Application.create` and before startup. For a class entry, `RootModule` is the exact constructor passed to Titan, including for named exports. Use it to bind a private application port in the worker's module. Importing the same source from an independently bundled bootstrap can give you a different class with separate state.

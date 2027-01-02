@@ -48,6 +48,7 @@ function fixture(expected = [spec()]) {
     return { Id, Name: '/' + config.name, Image: imageId, Path, Args, ExecIDs: null,
       Config: { Image: config.image, Labels: labels, Env: ['VALUE=private-input'], Cmd, Entrypoint, User: '', WorkingDir: '' },
       HostConfig: { NetworkMode: network, PortBindings: structuredClone(ports), Privileged: false, PublishAllPorts: false,
+        RestartPolicy: { Name: 'no', MaximumRetryCount: 0 },
         CapAdd: null, Devices: [], DeviceRequests: null, ExtraHosts: [], VolumesFrom: [], SecurityOpt: null,
         PidMode: '', UTSMode: '', IpcMode: 'private', UsernsMode: '' }, State: { Status: 'running', StartedAt: started, Running: true },
       NetworkSettings: { Networks: { [owner.name]: { NetworkID: network, EndpointID: '2'.repeat(64) } }, Ports: ports },
@@ -138,6 +139,19 @@ describe('explicit rootless service groups', () => {
     expect(containerSpecHash(a)).not.toBe(containerSpecHash(spec('client', 'ordinary')));
   });
 
+  it('keeps restart authority with the provisioner only on the selected internal network', () => {
+    const resolve = (restart?: string, internal = true) => withInfrastructureScope('example', 'preview', () =>
+      resolveServiceRequirement('db', { ports: {}, env: {}, docker: { image: 'fixture:1', ...(restart !== undefined && { restart }) } },
+        internal ? { docker: { network: isolated } } : undefined)!);
+    expect(resolve().restart).toBe('no');
+    expect(resolve('no').restart).toBe('no');
+    expect(resolve(undefined, false).restart).toBe('unless-stopped');
+    expect(resolve('always', false).restart).toBe('always');
+    for (const restart of ['unless-stopped', 'always', 'on-failure:2', '']) expect(() => resolve(restart)).toThrow(/restart/);
+    expect(() => pinInternalGroup([{ ...resolve(), restart: 'always' }])).toThrow(/restart/);
+    expect(docker.execute).not.toHaveBeenCalled();
+  });
+
   it.each(['public', 'bind', 'host', 'unscoped', 'name', 'image'])('rejects an invalid %s before Docker effects', async change => {
     const config = spec();
     if (change === 'public') config.ports[0]!.bindHost = '0.0.0.0';
@@ -160,6 +174,9 @@ describe('explicit rootless service groups', () => {
     expect(creations[0]).toEqual(['network', 'create', '--internal', '--driver', 'bridge',
       ...Object.entries(bridge.labels).flatMap(([k, v]) => ['--label', k + '=' + v]), '--', desired.network]);
     expect(creations[1]![creations[1]!.indexOf('--network') + 1]).toBe(network);
+    expect(creations[1]).toContain('--restart=no');
+    expect(commands.filter(args => args[0] === 'container' && args[1] === 'inspect')
+      .every(args => args.some(arg => arg.includes('RestartPolicy')))).toBe(true);
     expect(creations[1]).toContain('127.0.0.1:19100:9100');
     expect(commands.filter(args => args[0] === 'container').map(args => args[1])).toEqual(['create', 'inspect', 'start', 'inspect']);
     const actual = await getContainerState(desired.name);
@@ -272,6 +289,26 @@ describe('explicit rootless service groups', () => {
 });
 
 describe('native internal process proof', () => {
+  it.each([undefined, { Name: 'always', MaximumRetryCount: 0 }, { Name: 'no', MaximumRetryCount: 1 },
+    { Name: 'unless-stopped', MaximumRetryCount: 0 }, { Name: 'no' }])(
+    'rejects an unconfirmed native restart policy %j on launch and observation despite an unchanged receipt', async policy => {
+      const desired = spec();
+      const { entry, commands, bridge } = fixture([desired]);
+      Object.assign(entry.HostConfig, { RestartPolicy: policy });
+      const pins = pinInternalGroup([desired]);
+      await expect(inspectPinnedInternalGroup(pins)).rejects.toThrow(/process/);
+      expect(docker.probe).not.toHaveBeenCalled();
+      delete bridge.members[id];
+      await expect(createContainer(desired, { pull: 'never' })).rejects.toThrow(/process/);
+      expect(commands.some(args => args[1] === 'start')).toBe(false);
+    });
+
+  it('refuses a change of restart policy during a loopback probe', async () => {
+    const { entry } = fixture();
+    docker.probe.mockImplementationOnce(() => { entry.HostConfig.RestartPolicy.Name = 'always'; });
+    await expect(inspectInternalGroup([spec()])).rejects.toThrow(/process/);
+  });
+
   it('requires the issued volume receipt and the no-copy mount before starting an internal service', async () => {
     const desired = spec();
     desired.volumes = [{ source: 'data', target: '/data', readonly: true }];
@@ -385,5 +422,76 @@ describe('native internal process proof', () => {
       return run({ args, command });
     });
     await expect(inspectInternalGroup([spec()])).rejects.toThrow(/^Internal process, image or container privileges could not be verified$/);
+  });
+});
+
+function authenticated() {
+  const desired = withInfrastructureScope('example', 'preview', () => resolveServiceRequirement('client', {
+    type: 'daemon', ports: { rpc: 9100, p2p: 9101 }, env: { RPC: '${port:rpc}' },
+    docker: {
+      image: 'fixture:1', network: isolated, publishPorts: ['rpc'], portMappings: { rpc: 19100 },
+      volumes: { 'probe-netrc': { source: 'probe-netrc', target: '/run/probe', readonly: true } },
+    },
+    healthCheck: { type: 'jsonrpc', target: 'ready', jsonrpc: { method: 'ready', port: 'rpc', boundedProbe: true,
+      requireResult: true, resultProfile: 'strict-v1', probeNetrcAuth: 'digest', probeNetrcFile: '/run/probe/health.netrc' } },
+  })!);
+  const runtime = fixture([desired]);
+  const schedule = { Test: [...desired.healthCheck!.test] };
+  const health = { Status: 'healthy' };
+  Object.assign(runtime.entry.Config, { Healthcheck: schedule });
+  Object.assign(runtime.entry.State, { Health: health });
+  return { ...runtime, desired, health, schedule };
+}
+
+describe('private authenticated health commands', () => {
+  it.each(['', '0', '0:0'])('pins the health command for container user "%s" and probes only the published RPC port', async user => {
+    const { entry, image, desired, commands } = authenticated();
+    entry.Config.User = image.user = user;
+    const pins = pinInternalGroup([desired]);
+    expect(pins[0]?.probeDigest).toMatch(/^[a-f0-9]{64}$/);
+    expect(JSON.stringify(pins)).not.toContain('curl');
+    const observed = await inspectPinnedInternalGroup(pins);
+    expect(docker.probe.mock.calls).toEqual([[19100]]);
+    expect(JSON.stringify(observed)).not.toMatch(/curl|probeDigest|Healthcheck/);
+    const formats = commands.filter(args => args[0] === 'container' && args[1] === 'inspect').map(args => args[3]);
+    expect(formats).toHaveLength(2);
+    for (const format of formats) {
+      expect(format).toContain('"Healthcheck":{"Test"');
+      expect(format).not.toMatch(/\.Env|\.Log|\.Output/);
+    }
+    delete pins[0]!.probeDigest;
+    await expect(inspectPinnedInternalGroup(pins)).rejects.toThrow(/exact, nonempty/);
+  });
+
+  it.each(['address', 'path', 'mode', 'missing', 'uid', 'starting', 'unhealthy', 'no status', 'after', 'after status'])(
+    'fails closed on a change in %s even with the expected specification and process', async change => {
+      const { entry, image, desired, schedule, health } = authenticated();
+      const pins = pinInternalGroup([desired]);
+      const replace = () => { schedule.Test[1] = schedule.Test[1]!.replace('localhost:9100', 'localhost:9101'); };
+      if (change === 'address') replace();
+      if (change === 'path') schedule.Test[1] = schedule.Test[1]!.replace('health.netrc', 'other.netrc');
+      if (change === 'mode') schedule.Test[0] = 'CMD';
+      if (change === 'missing') schedule.Test = [];
+      if (change === 'uid') entry.Config.User = image.user = '1001';
+      if (change === 'starting' || change === 'unhealthy') health.Status = change;
+      if (change === 'no status') Object.assign(entry.State, { Health: undefined });
+      if (change === 'after') docker.probe.mockImplementationOnce(replace);
+      if (change === 'after status') docker.probe.mockImplementationOnce(() => { health.Status = 'unhealthy'; });
+      await expect(inspectPinnedInternalGroup(pins)).rejects.toThrow(/internal health command/);
+      expect(docker.probe).toHaveBeenCalledTimes(change.startsWith('after') ? 1 : 0);
+    });
+
+  it('checks the command before allowing access to the private file or starting a stopped container', async () => {
+    const { entry, desired, schedule, bridge, commands } = authenticated();
+    entry.State.Status = 'created';
+    delete bridge.members[id];
+    Object.assign(entry.State, { Health: undefined });
+    const actual = await getContainerState(desired.name, { fullId: true });
+    await expect(verifyInternalLaunch(desired, actual!)).resolves.toBeUndefined();
+    schedule.Test[1] = 'private-unapproved-command';
+    await expect(verifyInternalLaunch(desired, actual!)).rejects.toThrow(/^The internal health command, user or readiness could not be confirmed$/);
+    await expect(createContainer(desired, { pull: 'never' })).rejects.toThrow(/internal health command/);
+    expect(volumes.verifyInternalVolumes).not.toHaveBeenCalled();
+    expect(commands.some(args => args[1] === 'start')).toBe(false);
   });
 });

@@ -51,12 +51,24 @@ export function internalNetworkSpec(network: IDockerServiceConfig['network'], la
 }
 
 export function validateInternalNetwork(spec: Pick<ResolvedContainer, 'network' | 'internalNetwork' | 'name' |
-  'labels' | 'extraHosts' | 'critical' | 'image' | 'ports' | 'volumes'>): Identity | undefined {
+  'labels' | 'extraHosts' | 'critical' | 'image' | 'ports' | 'volumes' | 'restart' | 'internalProbeNetrc'>): Identity | undefined {
   if (spec.internalNetwork === undefined) {
+    if (spec.internalProbeNetrc !== undefined) throw Error('The internal health account requires an internal group');
     if (spec.network) assertOrdinaryNetwork(spec.network);
     return undefined;
   }
   const owner = identity(spec.internalNetwork, spec.labels);
+  const source = spec.name + '-probe-netrc';
+  if (spec.internalProbeNetrc !== undefined || spec.volumes.some(v => v.source === source)) {
+    const name = ['omnitron.project', 'omnitron.stack', 'omnitron.service'].map(key => spec.labels[key]).join('-');
+    if (spec.internalProbeNetrc !== true || name !== spec.name || !/^[a-z0-9][a-z0-9_-]{0,62}$/.test(name) ||
+        spec.volumes.filter(v => v.source === source).length !== 1 ||
+        !spec.volumes.some(v => v.source === source && v.target === '/run/probe' && v.readonly === true) ||
+        spec.volumes.some(v => v.source !== source && (v.target === '/' || v.target === '/run' ||
+          /^\/run\/probe(?:\/|$)/.test(v.target) || /(?:^|\/)\.{1,2}(?:\/|$)|\/\/|\/$/.test(v.target))))
+      throw Error('Expected one dedicated read-only internal probe-netrc volume and an exact container name');
+  }
+  if (spec.restart !== 'no') throw Error("Internal services require Docker restart 'no' so Omnitron can verify each launch");
   if (spec.network !== owner.name || spec.extraHosts?.length || spec.critical === false ||
       !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(spec.name) ||
       !/^[a-zA-Z0-9][a-zA-Z0-9._:/@-]*$/.test(spec.image) || !spec.labels['omnitron.service'] ||
@@ -191,8 +203,10 @@ export async function verifyInternalProcess(run: Run, pin: InternalProcessPin, i
 }) {
   try {
     const cfg = raw.Config, host = raw.HostConfig;
+    const restart = host?.['RestartPolicy'];
     const empty = (value: unknown) => value === null || Array.isArray(value) && !value.length;
-    if (!cfg || !host || !empty(raw.ExecIDs) || host['Privileged'] !== false || host['PublishAllPorts'] !== false ||
+    if (!cfg || !host || !nativeRecord(restart) || restart['Name'] !== 'no' || restart['MaximumRetryCount'] !== 0 ||
+        !empty(raw.ExecIDs) || host['Privileged'] !== false || host['PublishAllPorts'] !== false ||
         !['CapAdd', 'Devices', 'DeviceRequests', 'ExtraHosts', 'VolumesFrom'].every(key => empty(host[key])) ||
         !['PidMode', 'UTSMode', 'IpcMode', 'UsernsMode'].every(key => ['', 'private'].includes(String(host[key]))) ||
         !empty(host['SecurityOpt']) || host['NetworkMode'] === 'host') throw Error();

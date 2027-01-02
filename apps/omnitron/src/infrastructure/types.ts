@@ -495,6 +495,13 @@ export interface IDockerServiceConfig {
    */
   portMappings?: Record<string, number>;
 
+  /**
+   * Only for an explicitly internal bridge. Publish just these named ports
+   * on loopback (e.g. ['rpc']). A variant or stack replaces the entire list.
+   * Omit to publish all ports. Container health checks use the internal ports.
+   */
+  publishPorts?: readonly string[];
+
   /** Bind host side of port mappings. Default: '127.0.0.1'. */
   bindHost?: string;
 
@@ -522,7 +529,7 @@ export interface IDockerServiceConfig {
   /** Resource limits. */
   resources?: ResourceLimits;
 
-  /** Restart policy. Default: 'unless-stopped'. */
+  /** Docker restart policy. Defaults to 'unless-stopped'. Internal groups require and default to 'no'. */
   restart?: string;
 
   /** Shared memory size. */
@@ -738,6 +745,8 @@ export interface IServiceHealthCheck {
  * service to an external provider or customize Docker config.
  */
 export interface IServiceOverride {
+  /** Retain the declared JSON-RPC endpoint and require the owner's strict internal probe. */
+  internalProbeAuth?: 'basic' | 'digest';
   /** Require readiness in this stack even for an optional service. A stack cannot relax the declaration. */
   critical?: true;
   /** Override the first native probe budget for this stack, in milliseconds. */
@@ -876,4 +885,6 @@ export interface ResolvedContainer {
   network?: string | undefined;
   /** Explicit group, never inferred from networkMode, a network name or the project's environment. */
   internalNetwork?: string;
+  /** Owner-provisioned read-only health account for the strict internal JSON-RPC check. */
+  internalProbeNetrc?: true;
 }

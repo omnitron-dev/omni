@@ -400,10 +400,9 @@ export function resolveServiceRequirement(
 
   // The ports the service listens on in this stack's network are the
   // container's (`bindService`); `docker.portMappings` says where each is published.
-  const ports = Object.entries(binding.ports).map(([name, containerPort]) => ({
-    host: docker.portMappings?.[name] ?? containerPort,
-    container: containerPort,
-  }));
+  const ports = binding.publishedPorts
+    ? Object.entries(binding.publishedPorts).map(([name, host]) => ({ host, container: binding.ports[name]! }))
+    : Object.entries(binding.ports).map(([name, container]) => ({ host: docker.portMappings?.[name] ?? container, container }));
 
   // Resolve volumes
   const shippedRoots = new Set<string>();
@@ -424,8 +423,34 @@ export function resolveServiceRequirement(
   });
 
   // Convert IServiceHealthCheck → ContainerHealthCheck
-  const probe = requirement.healthCheck?.jsonrpc;
-  if (!docker.healthCheck && requirement.healthCheck?.type === 'jsonrpc' && probe?.probeNetrcAuth !== undefined) {
+  const internal = typeof docker.network === 'object' && docker.network?.internal === true;
+  let declaredCheck = requirement.healthCheck;
+  if (override?.internalProbeAuth) {
+    const rpc = declaredCheck?.jsonrpc;
+    if (!internal || declaredCheck?.type !== 'jsonrpc' || !rpc || docker.healthCheck ||
+        !Object.hasOwn(binding.ports, rpc.port) || (rpc.probeNetrcAuth && rpc.probeNetrcAuth !== override.internalProbeAuth))
+      throw Error('internalProbeAuth requires an unambiguous declared JSON-RPC probe on an internal service');
+    // Resolve the same endpoint as the original check. The original account
+    // or cookie belongs to a different network and must never be inherited.
+    declaredCheck = { ...declaredCheck, jsonrpc: {
+      port: rpc.port, method: rpc.method, ...(rpc.path !== undefined && { path: rpc.path }),
+      boundedProbe: true, requireResult: true, resultProfile: 'strict-v1',
+      probeNetrcAuth: override.internalProbeAuth, probeNetrcFile: '/run/probe/health.netrc',
+    } };
+  }
+  const probe = declaredCheck?.jsonrpc;
+  const internalProbeNetrc = internal && probe?.probeNetrcAuth !== undefined;
+  if (internal && probe?.auth !== undefined)
+    throw Error('Internal JSON-RPC probes cannot use inline authentication');
+  if (internalProbeNetrc) {
+    const mount = docker.volumes?.['probe-netrc'];
+    if (docker.healthCheck || declaredCheck?.type !== 'jsonrpc' ||
+        !probe.boundedProbe || !probe.requireResult || probe.resultProfile !== 'strict-v1' ||
+        !['basic', 'digest'].includes(probe.probeNetrcAuth!) || probe.probeNetrcFile !== '/run/probe/health.netrc' ||
+        !mount || typeof mount === 'string' || mount.source !== 'probe-netrc' || mount.readonly !== true ||
+        mount.target !== '/run/probe')
+      throw Error('Internal probeNetrcAuth requires strict-v1 and the dedicated read-only probe-netrc volume');
+  } else if (!docker.healthCheck && declaredCheck?.type === 'jsonrpc' && probe?.probeNetrcAuth !== undefined) {
     const file = probe.probeNetrcFile;
     const parent = typeof file === 'string' ? path.posix.dirname(file) : '';
     const mounts = volumes.filter(vol => path.posix.resolve('/', vol.target) === parent);
@@ -435,7 +460,7 @@ export function resolveServiceRequirement(
         volumes.some(vol => path.posix.resolve('/', vol.target) === file))
       throw Error('JSON-RPC probeNetrcAuth requires a dedicated read-only directory bind for health.netrc and no inline auth');
   }
-  const healthCheck = docker.healthCheck ?? convertHealthCheck(requirement.healthCheck, binding.ports);
+  const healthCheck = docker.healthCheck ?? convertHealthCheck(declaredCheck, binding.ports);
 
   const ownershipLabels: Record<string, string> = {
     'omnitron.managed': 'true',
@@ -451,6 +476,7 @@ export function resolveServiceRequirement(
     }
   }
   const startupTimeout = override?.startupTimeout === undefined ? requirement.startupTimeout : override.startupTimeout;
+  const network = internalNetworkSpec(docker.network, ownershipLabels);
   const spec = applyManagedDefaults({
     name: containerName(serviceName),
     image,
@@ -464,7 +490,8 @@ export function resolveServiceRequirement(
     ...(docker.stopTimeoutSeconds !== undefined && { stopTimeoutSeconds: stopGrace(docker.stopTimeoutSeconds) }),
     healthCheck,
     labels: { ...docker.labels, ...ownershipLabels },
-    restart: docker.restart ?? 'unless-stopped',
+    // Internal services need the owner's process and volume checks before every start.
+    restart: network.internalNetwork && docker.restart === undefined ? 'no' : docker.restart ?? 'unless-stopped',
     shmSize: docker.shmSize,
     resources: docker.resources,
     ...(docker.extraHosts && docker.extraHosts.length > 0 ? { extraHosts: docker.extraHosts } : {}),
@@ -472,7 +499,8 @@ export function resolveServiceRequirement(
     // a legitimate reason (host-net for low-latency wallet RPC, isolated
     // network for security boundary, etc.). When unset, applyManagedDefaults
     // stamps in the project-wide bridge.
-    ...internalNetworkSpec(docker.network, ownershipLabels),
+    ...network,
+    ...(internalProbeNetrc && { internalProbeNetrc: true }),
   });
   validateInternalNetwork(spec);
   // The content of what it mounts from shipped directories, so a changed

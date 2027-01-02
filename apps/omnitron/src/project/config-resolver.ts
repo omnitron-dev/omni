@@ -483,10 +483,8 @@ export function resolveStack(
           } else {
             // A container — localhost with its published ports.
             const docker = requirement.docker;
-            const hostPorts: Record<string, number> = {};
-            for (const [portName, containerPort] of Object.entries(binding.ports)) {
-              hostPorts[portName] = docker?.portMappings?.[portName] ?? containerPort;
-            }
+            const hostPorts = binding.publishedPorts ?? Object.fromEntries(Object.entries(binding.ports)
+              .map(([name, port]) => [name, docker?.portMappings?.[name] ?? port]));
             address = {
               host: LOCAL_INFRA_HOST,
               ports: hostPorts,

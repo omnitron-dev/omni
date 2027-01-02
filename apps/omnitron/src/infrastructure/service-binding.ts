@@ -36,6 +36,8 @@ export interface ServiceBinding {
   /** False when the stack runs another network than the declaration names. */
   declaredNetwork: boolean;
   ports: Record<string, number>;
+  /** Exact host ports when a private Docker group restricts publication. */
+  publishedPorts?: Record<string, number>;
   /** References until the master resolves them; values after. */
   secrets: Record<string, string | SecretRef>;
   /** Where an `external` service is. */
@@ -47,22 +49,41 @@ type Requirement = {
   networkMode?: string | undefined;
   secrets?: IServiceRequirement['secrets'] | undefined;
   ports?: Record<string, number> | undefined;
+  env?: IServiceRequirement['env'] | undefined;
   docker?: unknown;
   bareMetal?: unknown;
 };
 
-function assertCriticalOverride(override?: IServiceOverride): void {
+function assertServiceOverride(override?: IServiceOverride): void {
+  if (override && Object.hasOwn(override, 'internalProbeAuth') &&
+    (override.internalProbeAuth !== 'basic' && override.internalProbeAuth !== 'digest' ||
+      override.disabled || override.external || override.provisioning === 'bareMetal'))
+    throw Error('internalProbeAuth requires Basic or Digest on an internal Docker service');
   if (override && Object.hasOwn(override, 'critical') && override.critical !== true)
     throw Error('serviceOverrides may only set critical to true');
 }
 
 /** Check every declaration, including services that an application-specific override would mask. */
 export function validateServiceOverrides(overrides?: Record<string, IServiceOverride>): void {
-  for (const override of Object.values(overrides ?? {})) assertCriticalOverride(override);
+  for (const [key, override] of Object.entries(overrides ?? {})) {
+    assertServiceOverride(override);
+    const slash = key.indexOf('/');
+    if (slash < 0 || override.disabled || override.external || override.provisioning === 'bareMetal') continue;
+    // A scoped override replaces the shared override wholesale. It cannot
+    // silently revert a restricted service to publishing every listener.
+    const common = overrides?.[key.slice(slash + 1)];
+    if (common?.internalProbeAuth && override.internalProbeAuth !== common.internalProbeAuth)
+      throw Error('An application override cannot change shared internalProbeAuth');
+    const shared = common?.docker?.publishPorts;
+    const scoped = override.docker?.publishPorts;
+    if (shared !== undefined && (!Array.isArray(shared) || !Array.isArray(scoped) ||
+        scoped.some(name => !shared.includes(name))))
+      throw Error('An application override cannot drop or extend shared publishPorts');
+  }
 }
 
 export function bindService(requirement: Requirement, override?: IServiceOverride | undefined): ServiceBinding {
-  assertCriticalOverride(override);
+  assertServiceOverride(override);
   // Only omission inherits the declared network. A JSON null is not a choice.
   const networkMode = override?.networkMode === undefined ? requirement.networkMode : override.networkMode;
   const declaredNetwork = networkMode === requirement.networkMode;
@@ -88,6 +109,11 @@ export function bindService(requirement: Requirement, override?: IServiceOverrid
     override?.provisioning ?? (requirement.docker ? 'docker' : requirement.bareMetal ? 'bareMetal' : 'none');
   const block = provisioning === 'docker' ? requirement.docker : provisioning === 'bareMetal' ? requirement.bareMetal : undefined;
   const variant = networkVariant(block, networkMode);
+  if (override?.internalProbeAuth) {
+    const network = override.docker?.network ?? variant?.['network'] ?? (record(block) && block['network']);
+    if (provisioning !== 'docker' || !record(block) || !record(network) || network['internal'] !== true)
+      throw Error('internalProbeAuth requires an internal Docker group');
+  }
 
   // An unlabelled service can share a base across environments. Once the
   // declaration names a network, only its chosen provisioner can switch it.
@@ -111,18 +137,60 @@ export function bindService(requirement: Requirement, override?: IServiceOverrid
     }
   }
 
+  const ports = { ...requirement.ports, ...variant?.ports, ...override?.ports };
+  const publishedPorts = provisioning === 'docker'
+    ? internalPublications(ports, requirement, variant, override?.docker) : undefined;
   return {
     provisioning,
     networkMode,
     declaredNetwork,
-    // The declaration's, the network's, the stack's.
-    ports: {
-      ...(requirement.ports ?? {}),
-      ...variant?.ports,
-      ...(override?.ports ?? {}),
-    },
+    ports,
+    ...(publishedPorts && { publishedPorts }),
     secrets: { ...own, ...(override?.secrets ?? {}) },
   };
+}
+
+/** Keep the container's listeners independent of the addresses the application can use. */
+function internalPublications(ports: Record<string, number>, requirement: Requirement,
+  variant: Record<string, unknown> | undefined, override: IServiceOverride['docker']) {
+  const layers = [requirement.docker, variant, override].filter(record);
+  if (!layers.some(layer => Object.hasOwn(layer, 'publishPorts'))) return undefined;
+  const selected = Object.assign(Object.create(null), ...layers) as Record<string, unknown>;
+  const names = selected['publishPorts'], network = selected['network'];
+  if (!record(network) || network['internal'] !== true ||
+      (selected['bindHost'] !== undefined && selected['bindHost'] !== '127.0.0.1') ||
+      !Array.isArray(names) || !names.length || new Set(names).size !== names.length)
+    throw Error('publishPorts requires a nonempty list of distinct ports on an internal loopback network');
+
+  const mappings: Record<string, unknown> = Object.create(null);
+  for (const layer of layers) {
+    const map = layer['portMappings'];
+    if (map === undefined) continue;
+    if (!record(map)) throw Error('Invalid portMappings for publishPorts');
+    Object.assign(mappings, map);
+  }
+  const counts = new Map<number, number>();
+  for (const port of Object.values(ports)) counts.set(port, (counts.get(port) ?? 0) + 1);
+  const published = new Map<string, number>();
+  const hosts = new Set<number>();
+  for (const name of names) {
+    if (typeof name !== 'string' || !/^\w[\w-]*$/.test(name) || !Object.hasOwn(ports, name))
+      throw Error('publishPorts requires explicitly declared port names');
+    const port = ports[name]!;
+    const host = Object.hasOwn(mappings, name) ? mappings[name] : port;
+    if (!Number.isSafeInteger(port) || port < 1 || port > 65535 ||
+        typeof host !== 'number' || !Number.isSafeInteger(host) || host < 1 || host > 65535 ||
+        hosts.has(host) || counts.get(port) !== 1)
+      throw Error('publishPorts requires valid, unambiguous host and container ports');
+    hosts.add(host);
+    published.set(name, host);
+  }
+  // Never fall back to a container port in an app template for an unpublished listener.
+  for (const template of Object.values(requirement.env ?? {})) {
+    for (const [, name] of template.matchAll(/\$\{port:(\w[\w-]*)\}/g))
+      if (!published.has(name!)) throw Error('Application port template is missing from publishPorts');
+  }
+  return Object.fromEntries(published);
 }
 
 /**

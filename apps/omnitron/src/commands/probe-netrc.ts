@@ -18,6 +18,13 @@ function render(value: string | null): string {
   return '# Omnitron health probe v1\nmachine localhost login ' + record.user + ' password ' + record.password + '\n';
 }
 
+/** Accept only the exact single-account representation emitted by syncProbeNetrc. */
+export function validateProbeNetrc(bytes: Buffer): void {
+  const match = /^# Omnitron health probe v1\nmachine localhost login (\S+) password (\S+)\n$/.exec(bytes.toString('utf8'));
+  if (!match || !bytes.equals(Buffer.from(render(JSON.stringify({ user: match[1], password: match[2] })))))
+    throw Error('Invalid probe account file');
+}
+
 async function directory(dir: string, create: boolean) {
   if (create) {
     try {

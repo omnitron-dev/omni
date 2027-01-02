@@ -4,6 +4,7 @@ import { isAbsolute, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
 import { validateInternalNetwork } from './internal-network.js';
+import { internalProbeVolume } from './internal-probe-netrc.js';
 import { ownedContainerId } from './owned-container.js';
 import type { ContainerState, ResolvedContainer } from './types.js';
 
@@ -69,7 +70,7 @@ async function directory(root: string, source: string, empty: boolean) {
 
 /** No adoption by name. A new volume must echo our fresh nonce even if another
  * creator wins between the inventory and Docker's idempotent volume create. */
-async function measure(spec: Spec, run: Run, create: boolean, empty: boolean, actual?: ContainerState) {
+async function measure(spec: Spec, run: Run, create: boolean, empty: boolean, actual?: ContainerState, activate = false) {
   const volumes = declarations(spec);
   const id = actual && ownedContainerId(spec, actual);
   if (actual && (!actual.mounts || actual.mounts.length !== volumes.length))
@@ -80,8 +81,12 @@ async function measure(spec: Spec, run: Run, create: boolean, empty: boolean, ac
     if (!Array.isArray(security) || !security.includes('name=rootless') || typeof root !== 'string' ||
         !isAbsolute(root) || await realpath(root) !== root)
       throw new VolumeError('Internal volumes require a local rootless Docker engine');
-    if (create) await assertUnallocated(root, volumes.map(v => v.source), run);
-    const identities = [];
+    if (create) {
+      await assertUnallocated(root, volumes.map(v => v.source), run);
+      if (spec.internalProbeNetrc) await internalProbeVolume(spec.name);
+    }
+    const identities: unknown[] = [];
+    let probe: string | undefined;
     for (const { source, target, readOnly, owner } of volumes) {
       const nonce = create ? randomUUID() : undefined;
       if (nonce && (await run(['volume', 'create', '--driver', 'local', '--label', ownerLabel + '=' + owner,
@@ -100,7 +105,21 @@ async function measure(spec: Spec, run: Run, create: boolean, empty: boolean, ac
         throw new VolumeError('Internal volume mount differs from its allocation');
       const users = await run(['container', 'ls', '--all', '--no-trunc', '--filter', 'volume=' + source, '--format', '{{.ID}}']);
       if (users.trim() !== (id ?? '')) throw new VolumeError('Cannot verify exclusive internal volume use');
-      identities.push([owner, creation, Date.parse(volume.created), await directory(root, source, empty)]);
+      const account = spec.internalProbeNetrc && source === spec.name + '-probe-netrc';
+      const path = await directory(root, source, empty && (create || !account));
+      if (account) probe = path[0]!;
+      identities.push([owner, creation, Date.parse(volume.created), path]);
+    }
+    if (probe) {
+      return await internalProbeVolume(spec.name, {
+        path: probe, access: create ? 'reserve' : activate ? 'activate' : 'verify',
+        approve(pin) {
+          const allocation = digest([...identities, pin]);
+          if (actual && actual.labels?.[receipt] !== allocation)
+            throw new VolumeError('Internal probe volume receipt does not match');
+          return allocation;
+        },
+      });
     }
     return digest(identities);
   } catch (error) {
@@ -118,8 +137,9 @@ export async function prepareInternalVolumes(spec: ResolvedContainer, retained: 
 }
 
 export async function verifyInternalVolumes(spec: Spec, actual: ContainerState, phase: 'created' | 'running',
-  retained: string | undefined, run: Run): Promise<string | undefined> {
-  const allocation = await measure(spec, run, false, phase === 'created' && retained === undefined, actual);
+  retained: string | undefined, run: Run, firstAllocation = false): Promise<string | undefined> {
+  const fresh = phase === 'created' && retained === undefined;
+  const allocation = await measure(spec, run, false, fresh, actual, firstAllocation && fresh && actual.status === 'created');
   if (actual.labels?.[receipt] !== allocation || (retained !== undefined && retained !== allocation))
     throw new VolumeError('Internal volume receipt does not match the allocation');
   return allocation;

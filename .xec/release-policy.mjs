@@ -30,6 +30,8 @@ const policy = {
     nativeWorkflow: 'qualify-managed-handoff.yml',
     nodes: ['22.23.4', '24.10.0'],
     jobs: ['Typecheck', 'Full workspace tests', 'Workspace lint', 'Reproduce the full backend and Console', 'Standing checks'],
+    // A failed prerequisite prevents the aggregate workspace job from succeeding.
+    workspacePrerequisites: ['Workspace tests (packages)', 'Workspace tests (application)', 'Console browser tests'],
     pollMs: 15_000,
     timeoutMs: 60 * 60_000,
   },

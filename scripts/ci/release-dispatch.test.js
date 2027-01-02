@@ -74,6 +74,40 @@ test('a different attempt or skipped job cannot be downloaded after the original
   await assert.rejects(skipped.download(), /missing a required successful job/);
 });
 
+test('a failed workspace prerequisite stops the release while the archive builder is still running', async () => {
+  const saved = { ...context, runId: 21, intent: '11111111-1111-4111-8111-111111111111' };
+  const source = { id: 12, head_branch: policy.branch, head_sha: commit, event: 'push', path: '.github/workflows/ci.yml',
+    status: 'in_progress', run_attempt: 2, conclusion: null, html_url: 'https://github.com/example/repo/actions/runs/12' };
+  const archive = { ...source, id: 21, event: 'workflow_dispatch', path: '.github/workflows/prepare-npm.yml',
+    display_title: 'npm ' + context.version + ' at ' + commit + ' ' + saved.intent };
+  const job = { run_id: 12, run_attempt: 2, status: 'completed', conclusion: 'failure', name: 'Workspace tests (packages)' };
+  let observed = [job], polls = 0;
+  const provider = githubQualification({ root: '.', policy,
+    poll: async () => { polls++; throw Error('polled'); },
+    run: async (_root, cmd, [, route]) => {
+      assert.equal(cmd, 'gh');
+      if (route.endsWith('/runs/21')) return JSON.stringify(archive);
+      if (route.includes('runs?event=push')) return JSON.stringify({ workflow_runs: [source, { ...source, id: 11 }] });
+      if (route.endsWith('/runs/12')) return JSON.stringify(source);
+      if (route.endsWith('/runs/12/attempts/2/jobs?per_page=100')) return JSON.stringify({ jobs: observed });
+      throw Error('Unexpected request ' + route);
+    } });
+  const monitored = { ...context, monitorSource: true };
+  const prepare = () => provider.prepare(monitored, saved, assert.fail);
+  await assert.rejects(prepare(), /Source CI failed .*Workspace tests .*packages/);
+  await assert.rejects(provider.ci(monitored), /Source CI failed .*Workspace tests .*packages/);
+  assert.equal(polls, 0);
+  observed = [{ ...job, run_attempt: 1 }, { ...job, run_id: 11 }, { ...job, name: 'Optional' },
+    { ...job, status: 'in_progress' }, { ...job, conclusion: 'success' }];
+  await assert.rejects(prepare(), /polled/);
+  source.status = 'completed';
+  source.conclusion = 'failure';
+  await assert.rejects(prepare(), /Source CI failed .*workflow/);
+  source.conclusion = 'success';
+  await assert.rejects(prepare(), /polled/);
+  assert.equal(polls, 2);
+});
+
 test('source CI selects the latest matching main push and requires one result per gate', async () => {
   const record = { head_branch: policy.branch, head_sha: commit, event: 'push', path: '.github/workflows/ci.yml',
     status: 'completed', run_attempt: 2, conclusion: 'success', id: 12 };

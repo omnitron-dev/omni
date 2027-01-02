@@ -33,6 +33,7 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
   }
   async function wait(record, context, workflow, event, jobsRequired) {
     let last;
+    let nextSourceCheck = 0;
     const id = record.id;
     const title = record.display_title;
     const attempt = record.run_attempt;
@@ -73,10 +74,14 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
       }
       if (context.observeOnly && !context.waitForRun) throw Error(context.name + ' is still running: ' + record.html_url);
       if (Date.now() >= deadline) throw Error(context.name + ' timed out; resume to observe the same run: ' + record.id);
+      if (context.monitorSource && Date.now() >= nextSourceCheck) {
+        await rejectFailedSource(context, event === 'push' ? record : undefined);
+        nextSourceCheck = Date.now() + 60_000;
+      }
       await poll(policy.qualification.pollMs, undefined, { signal: context.signal });
     }
   }
-  async function ci(context) {
+  async function latestPush(context) {
     const { workflow } = policy.qualification;
     // The latest push run is authoritative; an old green rerun cannot mask a newer failure.
     const reply = await api('actions/workflows/' + encodeURIComponent(workflow) +
@@ -84,8 +89,37 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
     const runs = reply.workflow_runs.filter(item => item.head_sha === context.commit &&
       item.head_branch === policy.branch && item.event === 'push')
       .sort((a, b) => b.id - a.id);
-    if (!runs[0]) throw Error('No CI run for ' + context.commit + '. Push the reviewed source, then repeat xec release --qualify.');
-    return wait(check(runs[0], context.commit, workflow, 'push'), context, workflow, 'push');
+    return runs[0] && check(runs[0], context.commit, workflow, 'push');
+  }
+  // Early negative evidence only. The normal CI gate still requires a fresh
+  // successful push run and every required job after archive preparation.
+  async function rejectFailedSource(context, source) {
+    let failed;
+    try {
+      source ??= await latestPush(context);
+      if (!source) return; // The push may not have been scheduled yet.
+      if (source.status === 'completed') {
+        if (source.conclusion !== 'success') failed = 'workflow';
+      } else if (Number.isSafeInteger(source.run_attempt) && source.run_attempt > 0) {
+        const route = 'actions/runs/' + source.id + '/attempts/' + source.run_attempt + '/jobs?per_page=100';
+        const { jobs } = await api(route, [], context.signal);
+        const required = [...policy.qualification.jobs, ...(policy.qualification.workspacePrerequisites ?? [])];
+        failed = jobs.find(job => job.run_id === source.id && job.run_attempt === source.run_attempt &&
+          job.status === 'completed' && ['failure', 'timed_out', 'cancelled'].includes(job.conclusion) &&
+          required.includes(job.name))?.name;
+      }
+    } catch (error) {
+      context.signal?.throwIfAborted();
+      if (!(error instanceof Error) || !/net\/http: TLS handshake timeout\s*$/.test(error.message)) throw error;
+      progress('Source CI · early status unavailable, retrying at the next check');
+      return;
+    }
+    if (failed) throw Error('Source CI failed (' + failed + '): ' + source.html_url);
+  }
+  async function ci(context) {
+    const source = await latestPush(context);
+    if (!source) throw Error('No CI run for ' + context.commit + '. Push the reviewed source, then repeat xec release --qualify.');
+    return wait(source, context, policy.qualification.workflow, 'push');
   }
   // The workflow builds detached source trees. A later dispatch checkout must
   // preserve the bootstrap and harness used to produce the reviewed build.

@@ -33,7 +33,7 @@ const repository = policy.repository;
  * never rebuilt just because the publisher lost its connection. */
 async function prepareOnGitHub(root, version, commit, retained, run) {
   const ref = 'refs/heads/' + policy.branch;
-  const context = { version, commit, signal: getExecutionSignal(), name: 'Source CI' };
+  const context = { version, commit, signal: getExecutionSignal(), name: 'Source CI', monitorSource: true };
   const provider = githubQualification({ root, policy, run, progress: console.error });
   const { file, saved } = await preparationDispatch(root, version, commit);
   const head = () => releaseCommand(root, 'git', ['ls-remote', '--refs', 'origin', ref]);

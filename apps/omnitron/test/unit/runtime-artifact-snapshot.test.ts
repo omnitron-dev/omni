@@ -30,12 +30,21 @@ function gate() {
   return { promise, resolve };
 }
 
-function duringRead(entry: string, hold?: Promise<void>) {
+function duringRead(entry: string, hold?: Promise<void>, afterClose?: string) {
   const started = gate();
+  const closed = gate();
   const open = fs.open.bind(fs);
   const reader = vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
     const handle = await open(...args);
-    if (args[0] === entry) { started.resolve(); await hold; }
+    if (afterClose && args[0] === afterClose) {
+      const close = handle.close.bind(handle);
+      vi.spyOn(handle, 'close').mockImplementation(async () => { await close(); closed.resolve(); });
+    }
+    if (args[0] === entry) {
+      if (afterClose) await closed.promise;
+      started.resolve();
+      await hold;
+    }
     return handle;
   });
   return { reading: started.promise, reader };
@@ -69,7 +78,7 @@ it('checks a same-length rewrite after the first batch while the live review is 
   await fs.utimes(entry, fixed, fixed);
   for (let i = 10; i <= 30; i++) await fs.writeFile(path.join(root, 'files/z' + i), 'later');
   const { sha256 } = await sealRuntimeArtifact(root, 1);
-  const { reading } = duringRead(path.join(root, 'files/z30'));
+  const { reading } = duringRead(path.join(root, 'files/z30'), undefined, entry);
   await expect(reviewRetainedRuntimes([sha256], 'target', () => root, async () => {
     await reading;
     await fs.writeFile(entry, 'wrong');
@@ -189,19 +198,15 @@ it('rejects a same-size rewrite of the first batch after the final batch opens',
   const fixed = new Date('2020-01-01T00:00:00Z');
   await fs.utimes(entry, fixed, fixed);
   const manifest = await sealRuntimeArtifact(root, 1);
-  const open = fs.open.bind(fs);
-  let changed = false;
-  vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
-    const handle = await open(...args);
-    if (args[0] === path.join(root, 'files/z19')) {
-      await fs.writeFile(entry, 'wrong');
-      await fs.utimes(entry, fixed, fixed);
-      changed = true;
-    }
-    return handle;
-  });
-  await expect(inspectRuntimeArtifact(root, manifest.sha256)).rejects.toThrow('changed after verification: files/a');
-  expect(changed).toBe(true);
+  const hold = gate();
+  const { reading } = duringRead(path.join(root, 'files/z19'), hold.promise, entry);
+  const audit = inspectRuntimeArtifact(root, manifest.sha256);
+  try {
+    await reading;
+    await fs.writeFile(entry, 'wrong');
+    await fs.utimes(entry, fixed, fixed);
+  } finally { hold.resolve(); }
+  await expect(audit).rejects.toThrow('changed after verification: files/a');
 });
 
 it('estimates full allocation on a different volume without another directory or byte walk', async () => {
@@ -255,6 +260,96 @@ it('overlaps small-file reads with a bounded number of open descriptors', async 
   expect(maximum).toBeGreaterThan(1);
   expect(maximum).toBeLessThanOrEqual(16);
   expect(active).toBe(0);
+});
+
+it('keeps reading beyond a stalled batch without changing protocol 1 bytes', async () => {
+  const { root, entry } = await sealed();
+  const file = (index: number) => path.join(root, 'files', 'z' + String(index).padStart(3, '0'));
+  for (let index = 0; index < 65; index++) await fs.writeFile(file(index), String(index));
+  const expected = await runtimeArtifactDigest(root);
+  const open = fs.open.bind(fs), last = gate(), release = gate();
+  vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+    const handle = await open(...args);
+    if (args[0] === entry) await release.promise;
+    if (args[0] === file(64)) last.resolve();
+    return handle;
+  });
+  const audit = runtimeArtifactDigest(root);
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([last.promise, new Promise<never>((_, reject) => {
+      timeout = setTimeout(() => reject(Error('An idle reader waited for the first batch')), 5000);
+    })]);
+  } finally {
+    clearTimeout(timeout);
+    release.resolve();
+    expect(await audit).toBe(expected);
+  }
+});
+
+it('drains readers and reports the first protocol batch even if a later read fails first', async () => {
+  const { root, entry } = await sealed();
+  const later = path.join(root, 'files/z19');
+  for (let i = 0; i < 20; i++) await fs.writeFile(path.join(root, 'files/z' + String(i).padStart(2, '0')), 'tail');
+  const open = fs.open.bind(fs), failed = gate();
+  const handles = new Set<Awaited<ReturnType<typeof fs.open>>>();
+  const errors: string[] = [];
+  vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+    const handle = await open(...args);
+    handles.add(handle);
+    if (args[0] === later) vi.spyOn(handle, 'read').mockImplementation(async () => {
+      errors.push('later');
+      failed.resolve();
+      throw Error('later batch');
+    });
+    if (args[0] === entry) vi.spyOn(handle, 'read').mockImplementation(async () => {
+      await failed.promise;
+      errors.push('earlier');
+      throw Error('earlier batch');
+    });
+    return handle;
+  });
+  const deadline = setTimeout(failed.resolve, 5000);
+  try {
+    await expect(runtimeArtifactDigest(root)).rejects.toThrow('earlier batch');
+    expect(errors).toEqual(['later', 'earlier']);
+    expect([...handles].every(handle => handle.fd === -1)).toBe(true);
+  } finally { clearTimeout(deadline); }
+});
+
+it('preserves the failure of an earlier streamed entry over a later prefetched error', async () => {
+  const { root, entry } = await sealed();
+  await fs.writeFile(entry, Buffer.alloc(256 * 1024 + 1));
+  for (let i = 0; i < 20; i++) await fs.writeFile(path.join(root, 'files/z' + String(i).padStart(2, '0')), 'tail');
+  const open = fs.open.bind(fs);
+  const failed: string[] = [];
+  vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+    if (args[0] === path.join(root, 'files/z19')) { failed.push('later'); throw Error('small payload'); }
+    if (args[0] === entry) { failed.push('earlier'); throw Error('large payload'); }
+    return open(...args);
+  });
+  await expect(runtimeArtifactDigest(root)).rejects.toThrow('large payload');
+  expect(failed).toEqual(['later', 'earlier']);
+});
+
+it('bounds buffered payload even when more readers could start', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'runtime-window-')); roots.push(root);
+  const file = (index: number) => path.join(root, String(index).padStart(2, '0'));
+  const full = Buffer.alloc(256 * 1024, 7);
+  for (let i = 0; i < 16; i++) await fs.writeFile(file(i), full);
+  await fs.writeFile(file(16), 'another batch');
+  const open = fs.open.bind(fs);
+  let consumed = 0, beforeNext = 0;
+  vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+    if (args[0] === file(16)) beforeNext = consumed;
+    const handle = await open(...args);
+    const close = handle.close.bind(handle);
+    vi.spyOn(handle, 'close').mockImplementation(async () => { await close(); consumed++; });
+    return handle;
+  });
+  await runtimeArtifactDigest(root);
+  expect(beforeNext).toBe(16);
+  expect(consumed).toBe(17);
 });
 
 it('settles all prefetched reads and closes their descriptors before rejecting an audit', async () => {

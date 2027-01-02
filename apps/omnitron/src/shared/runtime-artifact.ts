@@ -20,6 +20,8 @@ const metadata = (stat: BigIntStats): Metadata => [stat.size, stat.dev, stat.ino
 const same = (before: Metadata, after: Metadata): boolean => before.every((value, index) => value === after[index]);
 const AUDIT_CONCURRENCY = 16;
 const SMALL_FILE_BYTES = 256n * 1024n;
+const PREFETCH_BYTES = SMALL_FILE_BYTES * BigInt(AUDIT_CONCURRENCY);
+const PREFETCH_ENTRIES = 32 * AUDIT_CONCURRENCY;
 
 /** A failed audit must settle its other filesystem operations before its caller can clean up or retry. */
 async function settle<T>(pending: Promise<T>[]): Promise<T[]> {
@@ -37,6 +39,49 @@ interface RuntimeEntry {
   children?: string[];
   link?: string;
   receive?: ((sha256: string) => void) | undefined;
+}
+
+// Keep the original batches for error order and freshness checks, but let
+// free readers advance past a pending small file. A window ends on a batch
+// boundary and retains at most the former 4 MiB of small-file payload.
+async function prefetch(
+  ordered: RuntimeEntry[], offset: number, read: (entry: RuntimeEntry) => Promise<Buffer | undefined>,
+) {
+  let end = offset, size = 0n;
+  const jobs: number[] = [];
+  while (end < ordered.length && end - offset < PREFETCH_ENTRIES) {
+    const next = Math.min(end + AUDIT_CONCURRENCY, ordered.length);
+    const prior = jobs.length;
+    for (let i = end; i < next; i++) {
+      const entry = ordered[i]!;
+      if (!entry.stat.isFile() || entry.relative === 'RUNTIME.json' || entry.stat.size > SMALL_FILE_BYTES) continue;
+      size += entry.stat.size;
+      jobs.push(i);
+    }
+    if (size > PREFETCH_BYTES) {
+      jobs.length = prior;
+      break;
+    }
+    end = next;
+  }
+  const buffers = new Map<number, Buffer>();
+  const errors = new Map<number, unknown>();
+  let cursor = 0;
+  await settle(Array.from({ length: Math.min(jobs.length, AUDIT_CONCURRENCY) }, async () => {
+    while (!errors.size && cursor < jobs.length) {
+      const index = jobs[cursor++]!;
+      try {
+        const buffer = await read(ordered[index]!);
+        if (buffer === undefined) throw Error('Expected a buffered runtime file');
+        buffers.set(index, buffer);
+      } catch (error) {
+        // All earlier jobs have already started. Drain them before selecting
+        // the earliest failed batch, including earlier large-file checks.
+        errors.set(index, error);
+      }
+    }
+  }));
+  return { end, buffers, errors };
 }
 
 // Additional read-only policy evaluated inside the existing byte audit.
@@ -139,26 +184,29 @@ async function inspectTree(root: string, unchangedSince?: number, check?: Runtim
       } finally { await handle.close(); }
       return undefined;
     };
-    for (let offset = 0; offset < ordered.length; offset += AUDIT_CONCURRENCY) {
-      const batch = ordered.slice(offset, offset + AUDIT_CONCURRENCY);
-      // At most 4 MiB of small buffers; large files stream individually in the original digest order.
-      const buffers = await settle(batch.map(entry => entry.stat.isFile() && entry.relative !== 'RUNTIME.json' &&
-        entry.stat.size <= SMALL_FILE_BYTES ? read(entry, true) : Promise.resolve(undefined)));
-      for (const [index, entry] of batch.entries()) {
-        if (entry.relative === 'RUNTIME.json') continue;
-        if (entry.link !== undefined) digest.update(runtimeDigestRecord(entry.relative, { link: entry.link }));
-        else {
-          digest.update(runtimeDigestRecord(entry.relative, { mode: Number(entry.stat.mode) }));
-          const buffer = buffers[index];
-          if (buffer !== undefined) digest.update(buffer);
-          else await read(entry, false);
-          digest.update('\0');
+    for (let offset = 0; offset < ordered.length;) {
+      const { end, buffers, errors } = await prefetch(ordered, offset, entry => read(entry, true));
+      for (; offset < end; offset += AUDIT_CONCURRENCY) {
+        const batch = ordered.slice(offset, offset + AUDIT_CONCURRENCY);
+        for (let index = offset; index < offset + batch.length; index++) {
+          if (errors.has(index)) throw errors.get(index);
         }
+        for (const [index, entry] of batch.entries()) {
+          if (entry.relative === 'RUNTIME.json') continue;
+          if (entry.link !== undefined) digest.update(runtimeDigestRecord(entry.relative, { link: entry.link }));
+          else {
+            digest.update(runtimeDigestRecord(entry.relative, { mode: Number(entry.stat.mode) }));
+            const buffer = buffers.get(offset + index);
+            if (buffer !== undefined) digest.update(buffer);
+            else await read(entry, false);
+            digest.update('\0');
+          }
+        }
+        // The sealed reader checks all names after the last byte, including
+        // early files modified while later batches were being read. Standalone
+        // digests and producers still check each batch before returning/writing.
+        if (check !== 'before-final-snapshot') await settle(batch.map(recheck));
       }
-      // The sealed reader checks all names after the last byte, including
-      // early files modified while later batches were being read. Standalone
-      // digests and producers still check each batch before returning/writing.
-      if (check !== 'before-final-snapshot') await settle(batch.map(recheck));
     }
   }
   // Metadata-only files finish at lstat; links and directories must remain stable through the whole walk.

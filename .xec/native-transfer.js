@@ -142,6 +142,25 @@ async function receive({ root, repo, artifact, context, evidence, select, timeou
   const fresh = Array.from({ length: Math.ceil(size / blockSize) }, (_, i) => i * blockSize);
   let completed = 0,
     limit = width;
+  async function readRange(from, to) {
+    signal.throwIfAborted();
+    const args = [
+      'api',
+      '--hostname',
+      'github.com',
+      '--method',
+      'GET',
+      '-i',
+      '-H',
+      'Accept-Encoding: identity',
+      '-H',
+      'Range: bytes=' + from + '-' + to,
+      'repos/' + repo + '/actions/artifacts/' + id + '/zip',
+    ];
+    const bytes = await get(root, args, signal, to - from + 1 + 65536);
+    signal.throwIfAborted();
+    sliceReply(bytes, { from, to }, size).copy(archive, from);
+  }
   async function worker(pass, retry) {
     try {
       // An outage must not generate one failed request per block in the archive.
@@ -150,36 +169,32 @@ async function receive({ root, repo, artifact, context, evidence, select, timeou
         signal.throwIfAborted();
         const from = pass.ranges.shift(),
           to = Math.min(size, from + blockSize) - 1;
-        const args = [
-          'api',
-          '--hostname',
-          'github.com',
-          '--method',
-          'GET',
-          '-i',
-          '-H',
-          'Accept-Encoding: identity',
-          '-H',
-          'Range: bytes=' + from + '-' + to,
-          'repos/' + repo + '/actions/artifacts/' + id + '/zip',
-        ];
-        let bytes;
         pass.active++;
         try {
-          bytes = await get(root, args, signal, to - from + 1 + 65536);
+          await readRange(from, to);
         } catch (error) {
           signal.throwIfAborted();
-          if (retry >= 2 || !(error instanceof Refusal) || error.message !== 'GET failed') throw error;
-          // Retire excess workers as their reads finish. A verified range
-          // never enters the retry queue.
-          limit = Math.max(2, Math.ceil(limit / 2));
-          pass.deferred.push(from);
-          continue;
+          if (!(error instanceof Refusal) || error.message !== 'GET failed') throw error;
+          if (retry < 2) {
+            // Retire excess workers as their reads finish. A verified range
+            // never enters the retry queue.
+            limit = Math.max(2, Math.ceil(limit / 2));
+            pass.deferred.push(from);
+            continue;
+          }
+          // One stranded range can otherwise waste an entire large download.
+          // Split only that hole, once, under the original deadline. Never
+          // subdivide a malformed response or retry a failed half.
+          const length = to - from + 1;
+          if (completed + length !== size || completed * 10 < size * 9 || length < 2) throw error;
+          const middle = from + Math.floor(length / 2);
+          progress('Reading the remaining ' + length + ' ' + kind + ' bytes in two ranges');
+          await readRange(from, middle - 1);
+          await readRange(middle, to);
         } finally {
           pass.active--;
         }
         signal.throwIfAborted();
-        sliceReply(bytes, { from, to }, size).copy(archive, from);
         completed += to - from + 1;
         if (completed === size || completed % (16 * blockSize) === 0)
           progress('Received ' + completed + '/' + size + ' ' + kind + ' bytes');

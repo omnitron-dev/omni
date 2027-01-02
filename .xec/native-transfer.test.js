@@ -512,6 +512,42 @@ test('transient range failures yield to fresh reads, reduce concurrency and retr
   await verify();
 });
 
+for (const outcome of ['complete', 'truncated', 'unavailable']) {
+  test('one missing range near completion is split once and verified: ' + outcome, async (t) => {
+    const { input, zip, selected, verify, events } = await fixture(t, archive({ size: 10 * block, method: 0 }));
+    const calls = [];
+    const missed = 4 * block;
+    t.mock.method(ExecutionEngine.prototype, 'execute', async ({ args, stdout }) => {
+      const [from, to] = rangeOf(args);
+      calls.push([from, to]);
+      if (from === missed && to === missed + block - 1) return { exitCode: 1 };
+      const last = from === missed + block / 2;
+      if (last && outcome === 'unavailable') return { exitCode: 1 };
+      const data = reply(zip, from, to);
+      await new Promise((resolve) => stdout.end(last && outcome === 'truncated' ? data.subarray(0, -1) : data, resolve));
+      return { exitCode: 0 };
+    });
+    if (outcome === 'complete') {
+      await receiveNative(input);
+      await verify();
+      assert.equal(selected.mock.callCount(), 1);
+      assert.equal(events.at(-1), 'Received ' + zip.length + '/' + zip.length + ' native bytes');
+    } else {
+      await assert.rejects(receiveNative(input), outcome === 'truncated' ? /length mismatch/ : /GET failed/);
+      assert.deepEqual(await readdir(input.directory), []);
+      assert.equal(selected.mock.callCount(), 0);
+    }
+    const count = Math.ceil(zip.length / block);
+    assert.equal(calls.length, count + 4);
+    assert.deepEqual(calls.slice(count), [
+      [missed, missed + block - 1],
+      [missed, missed + block - 1],
+      [missed, missed + block / 2 - 1],
+      [missed + block / 2, missed + block - 1],
+    ]);
+  });
+}
+
 test('exhaustion of one deferred range never selects or stages the incomplete archive', async (t) => {
   const { input, selected, zip } = await fixture(t, archive({ size: block, method: 0 }));
   const calls = [];

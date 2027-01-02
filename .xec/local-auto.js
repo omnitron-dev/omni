@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { realpath } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { releaseCommand } from '@xec-sh/ops/release';
@@ -206,6 +207,35 @@ async function canReusePreparation({ prepared, runtime, receipt }, commit, { roo
   });
 }
 
+// Negative check only. A clean checkout is never evidence for admission.
+// Inspect the previous scope before spending minutes on a new build. Allow
+// clean commits made since acceptance and leave pinned revisions to native.
+export async function checkConsumerWorktrees(stacks, run = releaseCommand) {
+  const results = new Map(), blocked = [];
+  for (const stack of stacks) {
+    const sdk = registryIdentity(stack);
+    if (!sdk) continue;
+    const { root, registeredPath } = sdk;
+    const label = stack.project + '/' + stack.stack;
+    try {
+      if (await realpath(registeredPath) !== root) {
+        blocked.push(label + ' (registration changed)');
+        continue;
+      }
+      if (!results.has(root)) {
+        const status = await run(root, 'git', ['--no-optional-locks', '--no-replace-objects',
+          '-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '--untracked-files=normal',
+          '--ignore-submodules=none'], { timeoutMs: 15_000, env: controllerEnvironment() });
+        results.set(root, Boolean(status.trim()));
+      }
+      if (results.get(root)) blocked.push(label + ' (uncommitted changes)');
+    } catch {
+      blocked.push(label + ' (cannot verify checkout)');
+    }
+  }
+  if (blocked.length) throw Error('Automatic update stopped before preparation. Check ' + blocked.join(', '));
+}
+
 export async function synchronizeDevelopment(options) {
   const { head, ancestor, sync, progress, verify, dryRun = false, expected } = options;
   const commit = await head();
@@ -218,6 +248,7 @@ export async function synchronizeDevelopment(options) {
     return { state: 'current', commit, digest: previous.digest, live };
   }
   await ancestor(previous.plan.target.commit, commit);
+  await options.checkConsumers?.(previous.plan.stacks);
   const reuse = !dryRun && expected === commit && await canReusePreparation(state, commit, options);
   if (reuse) progress('Reusing prepared local update ' + state.prepared.digest + '. Native apply will recheck it before admission.');
   const candidate = reuse ? state.prepared : await sync({});
@@ -273,6 +304,7 @@ export async function localAuto(root, values, sync, { run = releaseCommand, onPr
   return withKernelFileLock(file + '.lock', async () => {
     const result = await synchronizeDevelopment({
       root, head, sync, verify, afterAccepted, progress: onProgress, dryRun: values.dryRun, expected: values.commit,
+      checkConsumers: stacks => checkConsumerWorktrees(stacks, run),
       lookup: commit => resolveLocalRuntime(base, commit),
       ancestor: (old, commit) => git(['merge-base', '--is-ancestor', old, commit]),
       listStacks: async () => readCommandResult(await run(root, 'omnitron', ['--json', 'stack', 'list'],

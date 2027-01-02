@@ -1,13 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { sealRuntimeArtifact, verifyRuntimeArtifact } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
 import { controllerEnvironment } from '../../.xec/controller-cli.js';
 import { renewalDigest, renewalMembers } from '../../apps/omnitron/bin/source-renewal.js';
-import { acceptedDevelopment, automaticReview, inspectDevelopment, synchronizeDevelopment, verifyDevelopment } from '../../.xec/local-auto.js';
+import { acceptedDevelopment, automaticReview, checkConsumerWorktrees, inspectDevelopment, synchronizeDevelopment, verifyDevelopment } from '../../.xec/local-auto.js';
 
 const old = 'a'.repeat(40), revision = 'b'.repeat(40);
 const id = letter => letter.repeat(64);
@@ -75,6 +77,45 @@ const fixture = ({ mixed = false, registry = false, candidate = id('2') } = {}) 
     } };
   return { previous, input, calls, review, accepted };
 };
+
+test('checks consumer status before any preparation, without pinning an old commit or disclosing paths', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'local-auto-consumer-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const git = (...args) => promisify(execFile)('git', args, { cwd: root });
+  await git('init', '-q');
+  await git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+    'commit', '--no-gpg-sign', '--allow-empty', '-qm', 'new revision');
+  const { previous, review, calls } = fixture({ registry: true });
+  const stack = previous.plan.stacks[0];
+  stack.path = stack.registrySdk.registeredPath = stack.registrySdk.root = root;
+  previous.acceptance.stacks[0].registrySdk = structuredClone(stack.registrySdk);
+  previous.digest = digest(previous.plan);
+  await checkConsumerWorktrees([stack]);
+  const name = 'private.txt';
+  await fs.writeFile(path.join(root, name), 'pending work');
+  for (const dryRun of [true, false]) {
+    if (!dryRun) await git('add', '--', name);
+    await assert.rejects(synchronizeDevelopment({ ...review, dryRun, checkConsumers: checkConsumerWorktrees }),
+      { message: 'Automatic update stopped before preparation. Check demo/dev (uncommitted changes)' });
+  }
+  assert.deepEqual(calls, [{ status: true }, { status: true }]);
+});
+
+test('checks shared checkouts once, reports all affected stacks and skips unregistered projects', async () => {
+  const { previous } = fixture({ registry: true });
+  const stack = previous.plan.stacks[0], root = await fs.realpath(os.tmpdir());
+  stack.path = stack.registrySdk.registeredPath = stack.registrySdk.root = root;
+  let reads = 0;
+  const run = async () => { reads++; return ' M private.txt'; };
+  await assert.rejects(checkConsumerWorktrees([stack, { ...stack, stack: 'other' },
+    { ...stack, registrySdk: undefined }], run), /demo\/dev .*demo\/other /);
+  assert.equal(reads, 1);
+  await assert.rejects(checkConsumerWorktrees([stack], async () => { throw Error('private path'); }),
+    { message: 'Automatic update stopped before preparation. Check demo/dev (cannot verify checkout)' });
+  stack.registrySdk.root = path.join(root, 'changed');
+  await assert.rejects(checkConsumerWorktrees([stack], run), /registration changed/);
+  assert.equal(reads, 1);
+});
 
 test('allows only contiguous Docker renewals by the serving owner and same registrations', () => {
   const { previous, input } = fixture({ registry: true });

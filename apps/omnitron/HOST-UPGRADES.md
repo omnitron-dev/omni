@@ -1749,6 +1749,10 @@ the same preparation, review, activation and final receipt check in one run.
 Set `OMNITRON_DEV_CACHE` to a private mounted build directory first. Use
 `--dry-run` to inspect the comparison or `--commit SHA` to bind a specific
 clean revision. Only descendants on the primary main checkout qualify.
+Before preparing a different revision, the command checks the accepted
+registry projects for uncommitted changes. It reports all affected stacks
+without listing their files. A clean new commit can proceed to the full
+native review. Independent builds can still use `local-stage`.
 The previous receipt must be accepted and include Console. Only healthy
 working trees with identical launch reviews, infrastructure, watches and
 excluded stacks can restart. A changed selection or backup requires explicit

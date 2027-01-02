@@ -10,6 +10,7 @@ import { describeFailure } from './audit.service.js';
 import { assertKernelReplacement, assertRolloutOwnerAvailable, ManagedRolloutFailure, pinnedRolloutEndpoint, rolloutRecipient,
   type ManagedRolloutObservation, type ManagedSelection } from './managed-rollout.js';
 import { assertBackendHandoffAdmission } from '../daemon/backend-handoff-types.js';
+import { InitialNodeJournal } from './initial-node-journal.js';
 
 type Store = Pick<DaemonStateStore, 'kvGetSync' | 'kvSetSync' | 'kvUpdateSync' | 'kvInsertOnceSync'> &
   Partial<Pick<DaemonStateStore, 'initSync'>>;
@@ -136,11 +137,14 @@ export class KernelRolloutService {
   private readonly writer: Writer = { token: randomUUID(), pid: process.pid, started: performance.timeOrigin,
     birth: null, lifetime: processBirth(process.pid) };
   private readonly jobs = new Map<string, symbol>();
+  readonly initial: InitialNodeJournal;
   constructor(private readonly store: Store, private readonly nodes: NodeSource, private readonly driver: Driver,
     private readonly onError: (error: unknown) => void, private readonly assertController: () => void,
-    private readonly controllerOwner: () => string | null) {}
+    private readonly controllerOwner: () => string | null) {
+    this.initial = new InitialNodeJournal(store, assertController, onError);
+  }
 
-  activeCount(): number { return this.jobs.size; }
+  activeCount(): number { return this.jobs.size + this.initial.activeCount; }
 
   /** A planned direct stage is NOT terminal. The recipient must independently
    * prove its exact owner and selector were consumed by an accepted cold boot.

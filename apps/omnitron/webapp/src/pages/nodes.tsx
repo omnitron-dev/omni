@@ -34,6 +34,7 @@ import { FormAlert } from '@omnitron-dev/prism/components/alert';
 import { Skeleton } from '@omnitron-dev/prism/components/skeleton';
 import { useSnackbar } from '@omnitron-dev/prism/components/snackbar';
 import { FleetRollout } from 'src/components/fleet-rollout';
+import { InitialInstallDialog, initialInstallCandidate, pendingInstall } from 'src/components/initial-node-install';
 import { RuntimeDiagnosticDetails } from 'src/components/runtime-diagnostic-details';
 import { nodes as nodesRpc } from 'src/netron/client';
 import { usePolledResource, usePollingEffect } from 'src/hooks/use-polled-resource';
@@ -1138,7 +1139,7 @@ function NodeDiagnosisSession({
 }
 
 function NodeCard({
-  node, check, onEdit, onRemove, onCheckSsh, onDiagnose, checking, uptimeData, lastCheckAt, version, mesh,
+  node, check, onEdit, onRemove, onCheckSsh, onDiagnose, onInstall, checking, uptimeData, lastCheckAt, version, mesh,
 }: {
   node: INodeWithStatus;
   check: DirectoryCheck;
@@ -1146,6 +1147,7 @@ function NodeCard({
   onRemove: (id: string) => void;
   onCheckSsh: (id: string) => void;
   onDiagnose: (n: INodeWithStatus) => void;
+  onInstall?: { open: () => void; pending: boolean };
   checking: boolean;
   uptimeData: UptimeBucket[];
   lastCheckAt: string | null;
@@ -1226,6 +1228,11 @@ function NodeCard({
           <Button size="small" variant="outlined" aria-label={`Diagnostics for ${name}`} onClick={() => onDiagnose(node)}>
             Diagnostics
           </Button>
+          {onInstall && <Button size="small" variant={onInstall.pending ? 'outlined' : 'contained'}
+            onClick={onInstall.open} sx={{ maxWidth: '100%', whiteSpace: 'normal' }}
+            aria-label={`${onInstall.pending ? 'Installation status for' : 'Install Omnitron on'} ${name}`}>
+            {onInstall.pending ? 'Installation status' : 'Install Omnitron'}
+          </Button>}
           <Can permission="OmnitronNodes.getNodeDaemonStatus">
             <Button component={RouterLink} to={'/nodes?' + new URLSearchParams({ node: node.id })} size="small"
               aria-label={`Applications on ${name}`}>Applications</Button>
@@ -1720,7 +1727,10 @@ function NodeApplicationsPage({ nodeId }: { nodeId: string }) {
 }
 
 function NodeDirectory() {
-  const { can } = useAccess();
+  const { can, snapshot } = useAccess();
+  const installer = snapshot?.role === 'admin' && can('OmnitronNodes.installInitialNode') &&
+    can('OmnitronNodes.getInitialNodeInstall') ? snapshot.userId : null;
+  const [installNode, setInstallNode] = useState<INodeWithStatus | null>(null);
   const mayListSshKeys = can('OmnitronNodes.listSshKeys');
   const readMesh = can('OmnitronNodes.getMeshStatus');
   const readCluster = can('OmnitronNodes.getNodeClusterState');
@@ -2071,6 +2081,18 @@ function NodeDirectory() {
   });
   const attention = matching.filter(item => item.attention);
   const visible = attentionOnly ? attention : matching;
+  const installable = (node: INodeWithStatus) => !listError && initialInstallCandidate(node,
+    readMesh && mesh.data?.[node.id]?.status === 'connected');
+  const installation = (node: INodeWithStatus) => {
+    if (!installer || node.isLocal) return undefined;
+    const pending = Boolean(pendingInstall(installer, node));
+    return pending || installable(node) ? { pending, open: () => setInstallNode(node) } : undefined;
+  };
+  const target = installNode && nodeList.find(n => n.id === installNode.id && n.createdAt === installNode.createdAt &&
+    n.updatedAt === installNode.updatedAt && n.host === installNode.host && !n.isLocal);
+  useEffect(() => {
+    if (!installer || !target) setInstallNode(null);
+  }, [installer, target]);
   const grid = { display: 'grid', gap: 2, minWidth: 0,
     gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 21rem), 1fr))' };
   const refreshDirectory = async () => {
@@ -2166,6 +2188,7 @@ function NodeDirectory() {
         </Stack>
         {visible.length ? <Box sx={grid}>
           {visible.map(({ node, check, version, standing }) => <NodeCard key={node.id}
+            onInstall={installation(node)}
             node={node} check={check} onEdit={handleOpenEdit} onRemove={setConfirmRemoveId}
             onCheckSsh={handleCheckSsh} onDiagnose={setDiagnoseNode} checking={checkingIds.has(node.id)}
             uptimeData={uptimeBars[node.id] ?? []} lastCheckAt={readChecks ? lastCheckAt[node.id] ?? null : null}
@@ -2173,6 +2196,13 @@ function NodeDirectory() {
         </Box> : <EmptyContent compact title={matching.length ? 'No matching nodes need attention' : 'No matching nodes'}
           action={<Button onClick={() => { setQuery(''); setAttentionOnly(false); search.current?.focus(); }}>Clear filters</Button>} />}
       </>}
+
+      {installer && target && <InitialInstallDialog node={target} operator={installer} available={installable(target)}
+        onVerified={fetchNodes} onClose={() => {
+          setInstallNode(null);
+          if (!visible.some(item => item.node.id === target.id) || !installation(target))
+            requestAnimationFrame(() => search.current?.focus());
+        }} />}
 
       <NodeDiagnosisDialog
         cluster={readCluster && diagnoseNode ? clusterStates[diagnoseNode.id] : undefined}

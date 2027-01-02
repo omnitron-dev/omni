@@ -205,8 +205,7 @@ export async function checkNativeArchive(file: string, entry: Pick<z.infer<typeo
   } finally { await handle.close(); }
 }
 
-async function checkedInputs(dir: string, b: z.infer<typeof bindingSchema>, home: string, source?: string, previous = false) {
-  const descriptor = verifyInputs(dir, b, previous);
+async function catalogArchive(descriptor: z.infer<typeof inventory>, home: string, source?: string) {
   const { entry, catalogReview } = descriptor;
   if (source) await checkNativeArchive(path.join(source, 'runtime.tgz'), entry);
 
@@ -221,10 +220,44 @@ async function checkedInputs(dir: string, b: z.infer<typeof bindingSchema>, home
       !isDeepStrictEqual(original, identity(found.archive, entry.bytes)) ||
       !receipt.equals(Buffer.from(JSON.stringify(entry) + '\n')) || sha(receipt) !== catalogReview)
     throw Error('The receiver catalog entry changed');
+  return found.archive;
+}
+
+/** A first install takes its Linux runtime from the local publisher, never from a browser path or URI. */
+export async function initialNodePackage(commit: string, home = OMNITRON_HOME) {
+  const { listKernelBuilds } = await import('./kernel-catalog.js');
+  const entries = (await listKernelBuilds(home)).filter(row => row.commit === commit &&
+    row.platform === 'linux' && row.arch === 'x64' && row.nodeVersion === 'v24.10.0');
+  if (entries.length !== 1 || !digest.safeParse(entries[0]!.artifact).success)
+    throw Error('Missing controller Linux distribution');
+  const parent = path.join(home, 'initial-node-catalog');
+  const dir = path.join(parent, entries[0]!.artifact);
+  const binary = path.join(dir, 'verify-tree');
+  const check = () => {
+    directory(parent);
+    directory(dir);
+    const raw = read(path.join(dir, 'inventory.json'));
+    const descriptor = inventory.parse(parse(raw));
+    verifier.parse(descriptor.verifier);
+    if (!raw.equals(compact(descriptor)) || !isDeepStrictEqual(descriptor.entry, entries[0]) ||
+        descriptor.readerArtifact === descriptor.entry.artifact ||
+        sha(read(binary, 1024 ** 2)) !== descriptor.verifier.sha256)
+      throw Error('Unconfirmed Linux distribution');
+    return descriptor;
+  };
+  const descriptor = check();
+  const archive = await catalogArchive(descriptor, home);
+  if (!isDeepStrictEqual(check(), descriptor)) throw Error('Linux distribution changed during review');
+  return { archive, descriptor, binary };
+}
+
+async function checkedInputs(dir: string, b: z.infer<typeof bindingSchema>, home: string, source?: string, previous = false) {
+  const descriptor = verifyInputs(dir, b, previous);
+  const archive = await catalogArchive(descriptor, home, source);
   directory(dir);
   // Recheck the small files after the asynchronous archive reads.
   verifyInputs(dir, b, previous);
-  return { dir, descriptor, binary: path.join(dir, 'verify-tree'), archive: found.archive };
+  return { dir, descriptor, binary: path.join(dir, 'verify-tree'), archive };
 }
 
 // Recheck only the pinned predecessor. Its own earlier reference remains

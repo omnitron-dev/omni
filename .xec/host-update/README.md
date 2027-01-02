@@ -5,6 +5,62 @@ compares the registered receiver with a published release, a successful Linux
 handoff rehearsal and the retained rollback build. It supports systemd user
 and system installations. All modes leave the receiver running.
 
+## Publish a distribution for first installation
+
+The release publisher runs this step once per Linux build under the account
+that owns the local controller. In Console the administrator opens **Nodes**,
+chooses **Install Omnitron** on a registered host and confirms. Console asks
+the controller for the matching distribution and tracks the request. The
+browser does not supply software, commands or local paths.
+
+The initial target is a clean Debian or Ubuntu x86-64 system booted with
+systemd, with a pinned administrative SSH registration and the base OS tools
+for deployment leases (including flock, timeout and sync). The service runs
+under a separate locked account. The controller checks for existing homes,
+units and an active installation before provisioning missing packages with
+apt. Node ships with the release. The host does not need a project checkout,
+a global npm installation or a manually started Omnitron process.
+
+The controller records the installation ID before dispatch. If the page
+disconnects, reopen the node's installation dialog to check that ID. Only a
+confirmed refusal before preparation permits another installation attempt.
+An unconfirmed change blocks a second dispatch. A successful receipt records
+the three observed process IDs, verifies the management channel and confirms
+systemd startup on boot. No application or database is provisioned here.
+
+Use an existing physical `OMNITRON_HOME` and a separate private `TMPDIR`
+with room for a compressed runtime and its extracted tree. Run Xec under the
+Node version of a clean, independently trusted native SDK already installed
+at `$OMNITRON_HOME/runtime/releases/$READER_SHA256`. The release supplies a
+sealed Linux x64 Node v24.10.0 directory outside the controller, its full
+source commit and its protocol-1 artifact SHA-256. Use the original
+`@xec-sh/linux-fs` 0.13.10 package pinned in `linux-fs.json`.
+
+```sh
+pnpm exec xec publish-initial-runtime "$COMMIT" \
+  --source "$SEALED_LINUX_DIRECTORY" --artifact "$LINUX_ARTIFACT_SHA256" \
+  --reader-artifact "$READER_SHA256" --linux-fs "$RELEASED_LINUX_FS_TGZ"
+```
+
+The publisher verifies the native SDK and uses its kernel catalog importer.
+It inventories a private extraction of the catalog archive with the pinned
+Xec verifier. It never executes the Linux candidate. The published inventory
+retains the independent SDK's identity. The controller selects the exact
+commit at installation time, allowing a future revision to be staged.
+
+The final rename publishes `inventory.json` and `verify-tree` together under
+`$OMNITRON_HOME/initial-node-catalog/$LINUX_ARTIFACT_SHA256`. Both files
+use mode 0600 and their directory uses 0700. An identical repeat reports
+`published: false`. A different or incomplete slot fails verification and
+remains untouched. A failed preparation may leave the immutable kernel
+archive available for a later retry. Publication never contacts a target,
+starts a service, activates a release or installs applications.
+
+Run `node --test .xec/host-update/publish-initial-runtime.test.js` offline.
+For the atomic publication checks set `XEC_LINUX_FS_ARCHIVE` to the pinned
+package, or `XEC_LINUX_FS_VERIFIER` to a previously verified x64 helper.
+Only the original package is accepted by the publishing command.
+
 ## Measure allocated space before staging
 
 For a quick comparison before or after a transfer, add `--tree capacity`

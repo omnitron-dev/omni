@@ -893,6 +893,8 @@ export interface IOmnitronNodesService {
   transitionUserPair(data: import('./nodes.js').FleetUserPairRequest): Promise<import('./nodes.js').FleetUserPairReceipt>;
   inspectLegacyStageFence(data: { nodeId: string; inspectorArtifact: string; recordId?: string }): Promise<import('./nodes.js').LegacyStageFenceObservation>;
   listKernelBuilds(): Promise<import('./kernel-catalog.js').KernelCatalogEntry[]>;
+  installInitialNode(data: { nodeId: string; id: string }): Promise<import('./initial-node.js').InitialNodeInstall>;
+  getInitialNodeInstall(data: { nodeId: string }): Promise<import('./initial-node.js').InitialNodeInstall | null>;
   planKernelRollout(data: { commit: string; nodeIds?: string[]; requestId?: string; stage?: boolean }): Promise<import('./nodes.js').KernelRollout>;
   startKernelRollout(data: { id: string }): Promise<import('./nodes.js').KernelRollout>;
   getKernelRollout(data?: { id?: string }): Promise<import('./nodes.js').KernelRollout | null>;

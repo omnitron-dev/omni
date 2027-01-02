@@ -14,6 +14,20 @@ function fixture() {
   const deployer = new RemoteDeployer(logger, execution as any); return { deployer, execution };
 }
 describe('RemoteDeployer lease confirmation fences later work', () => {
+  it('locates the private administrator Node only on a registered root target', async () => {
+    const { deployer, execution } = fixture();
+    const admin = { ...target, username: 'root', registrationId: '14b46c01-6ab8-4552-afbf-72228f951bc4' };
+    await deployer.underLease(admin, 'inspect', async () => {
+      await deployer.runOnNode(admin, 'node --version');
+      await deployer.runOnNode({ ...admin, username: 'user' }, 'node --version');
+      await deployer.runOnNode({ ...target, username: 'root' }, 'node --version');
+      await deployer.runOnNode(admin, 'hostname');
+    });
+    expect(execution.ssh.mock.calls.map(call => call[1])).toEqual([
+      'guarded:PATH="/root/.omnitron/bin:$PATH" node --version',
+      'guarded:node --version', 'guarded:node --version', 'guarded:hostname',
+    ]);
+  });
   it('refuses a remote command when renewal was lost before the next step', async () => {
     const { deployer, execution } = fixture();
     await deployer.underLease(target, 'host upgrade', async () => {

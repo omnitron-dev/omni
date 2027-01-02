@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { sha } from '../../src/services/fleet-delivery-inputs.js';
-import { importReceiver, loadReceiver, receiverRequest } from '../../src/services/fleet-receiver-inputs.js';
+import { importReceiver, initialNodePackage, loadReceiver, receiverRequest } from '../../src/services/fleet-receiver-inputs.js';
 import { importKernelBuild, resolveKernelBuild } from '../../src/services/kernel-catalog.js';
 import qualified from '../../src/shared/qualified-system-operator.json' with { type: 'json' };
 import { runtimeArtifactDigest } from '../../src/shared/runtime-artifact.js';
@@ -239,6 +239,27 @@ it.each([true, false])('a confirmed original attempt requires its own native cha
 
 // Provide the qualified x64 helper for end-to-end controller admission. Never execute it in this suite.
 const supplied = process.env['XEC_LINUX_FS_VERIFIER'];
+
+it.runIf(supplied)('requires an independent reader, immutable catalog and original verifier for a first install', async () => {
+  const { home, archive, descriptor } = await fixture();
+  const { artifact, commit } = descriptor.entry;
+  const slot = path.join(home, 'initial-node-catalog', artifact);
+  fs.mkdirSync(slot, { recursive: true, mode: 0o700 });
+  const binary = path.join(slot, 'verify-tree');
+  const record = path.join(slot, 'inventory.json');
+  fs.writeFileSync(binary, fs.readFileSync(supplied!), { mode: 0o600 });
+  fs.writeFileSync(record, compact(descriptor), { mode: 0o600 });
+  await expect(initialNodePackage(commit, home)).resolves.toEqual({ descriptor, archive, binary });
+  await expect(initialNodePackage('d'.repeat(40), home)).rejects.toThrow('Missing controller');
+  fs.writeFileSync(record, compact({ ...descriptor, readerArtifact: artifact }));
+  await expect(initialNodePackage(commit, home)).rejects.toThrow('Unconfirmed');
+  fs.writeFileSync(record, compact(descriptor));
+  fs.writeFileSync(binary, 'replacement');
+  await expect(initialNodePackage(commit, home)).rejects.toThrow('Unconfirmed');
+  fs.writeFileSync(binary, fs.readFileSync(supplied!));
+  fs.writeFileSync(archive, Buffer.alloc(descriptor.entry.bytes));
+  await expect(initialNodePackage(commit, home)).rejects.toThrow('SHA-256');
+});
 it('refuses a partial or self-referential predecessor before publishing any inputs', async () => {
   const f = await fixture();
   const pin = { inboxId: randomUUID(), artifact: sha('older'), manifest: sha('binding'), review: sha('approval') };

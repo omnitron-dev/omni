@@ -37,14 +37,34 @@ export class DockerHealthIndicator extends HealthIndicator {
       return listManagedContainers({ orThrow: true, consoleEvidence: true, ...(signal && { signal }) });
     },
     private readonly getContext?: () => InfrastructureHealthContext,
+    private readonly emptyInitialHost?: () => boolean | undefined,
   ) {
     super();
   }
+
+  private dockerRequired = false;
 
   async check(signal?: AbortSignal): Promise<HealthIndicatorResult> {
     if (signal?.aborted) return this.unhealthy('Docker health check cancelled');
     const infra = this.getInfra();
     if (infra && !this.getContext) return this.judge(Object.values(infra.getState().services), 'reconciler');
+
+    // Only a proven empty initial system installation can skip discovery.
+    // Once Docker or a workload is observed, losing it must remain visible.
+    if (!this.dockerRequired && !infra && this.getContext && this.emptyInitialHost) {
+      try {
+        const empty = this.emptyInitialHost();
+        if (empty === undefined) return this.unhealthy('Waiting for the resident owner to confirm the workload inventory');
+        if (empty) {
+          const context = this.getContext();
+          if (!context.stacks.length && !context.requiredContainers.length &&
+              !context.unresolvedStacks.length && !context.observedServices?.length)
+            return this.healthy('Docker is not required yet. No workloads or infrastructure are configured on this new node.',
+              { source: 'not-required', total: 0, running: 0, services: [] });
+        }
+      } catch { /* Uncertain state must be checked through Docker. */ }
+    }
+    this.dockerRequired = true;
 
     let seen: Seen[];
     try {

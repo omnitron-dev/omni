@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { rootlessSocket } from '../daemon/initial-docker.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -91,14 +92,16 @@ export function checkInitialIntent(plan: InitialPublication, active: Buffer, byt
   if (!active.equals(Buffer.from(JSON.stringify(record))) || environment?.['OMNITRON_HOME'] !== home ||
     environment['HOME'] !== plan.actor.homedir ||
     (environment['OMNITRON_SOCKET'] !== undefined && environment['OMNITRON_SOCKET'] !== home + '/daemon.sock') ||
-    Object.entries(environment).some(([key, value]) =>
-      !/^(OMNITRON_|LANG$|LC_|PATH$|HOME$|TMPDIR$)/.test(key) || /[=\0]/.test(key) || typeof value !== 'string' || value.includes('\0')) ||
+    Object.entries(environment).some(([key, value]) => key === 'DOCKER_HOST'
+      ? value !== 'unix:///run/user/' + plan.actor.uid + '/docker.sock'
+      : !/^(OMNITRON_|LANG$|LC_|PATH$|HOME$|TMPDIR$)/.test(key) || /[=\0]/.test(key) || typeof value !== 'string' || value.includes('\0')) ||
     !isDeepStrictEqual(record, {
       protocol: 1, instanceHome: home, directory: path.join(home, 'execution'), scope: 'system',
       cwd: path.join(home, 'runtime/releases', artifact, 'packages/0'), environment,
       owner: { label: OWNER_LAUNCHD_LABEL, unit: OWNER_SYSTEMD_UNIT, artifact },
       backend: { label: LAUNCHD_LABEL, unit: SYSTEMD_UNIT, artifact },
     })) throw refuse();
+  return environment['DOCKER_HOST'];
 }
 
 // No SQLite connection, code import, command or bus lookup in the login's
@@ -167,8 +170,13 @@ export function initialRecordAnchor(plan: InitialPublication): string {
     if (!read(prepared + '/supervision.json', plan.record).equals(record)) throw refuse();
     read(prepared + '/owner.unit', plan.ownerUnit);
     read(prepared + '/backend.unit', plan.backendUnit);
-    checkInitialIntent(plan, record, read(runtime + '/initial-supervision.json'),
+    const dockerHost = checkInitialIntent(plan, record, read(runtime + '/initial-supervision.json'),
       objectId(owned(runtime + '/supervision.json')), identify(execution));
+    if (exists(init)) {
+      const endpoint = rootlessSocket(plan.actor.uid);
+      if (endpoint?.host !== dockerHost) throw refuse();
+      if (endpoint) anchors.push(identityStamp(endpoint.stat));
+    } else if (dockerHost) throw refuse();
     const releases = descend(runtime + '/releases', uid, true);
     if (!isDeepStrictEqual(fs.readdirSync(releases), [plan.selection.current])) throw refuse();
     const release = descend(releases + '/' + plan.selection.current, uid);

@@ -566,6 +566,32 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
     return listKernelBuilds();
   }
 
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async getInitialNodeInstall(data: { nodeId: string }) {
+    const recipient = await this.getSystemDeliveryRecipient(data);
+    return this.kernel().initial.status(recipient);
+  }
+
+  @Public({ auth: { roles: ADMIN_ROLES } })
+  async installInitialNode(data: { nodeId: string; id: string }) {
+    if (!data || typeof data.id !== 'string' || typeof data.nodeId !== 'string' ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(data.id) ||
+        Object.keys(data).length !== 2) throw Error('Select one registered node and a new installation ID');
+    const { nodeId, id } = data;
+    const authority = await this.systemDeliveryAuthority('system-receiver');
+    const { OWN_BUILD } = await import('../shared/build-stamp.js');
+    if (!OWN_BUILD || OWN_BUILD.dirty) throw Error('A clean controller release is required for installation');
+    const { installNode } = await import('./initial-node-install.js');
+    const target = await authority.confirm(nodeId);
+    const deployer = this.deployer();
+    return this.kernel().initial.start(target, id, OWN_BUILD.commit,
+      report => installNode({ id, commit: OWN_BUILD.commit, target }, authority, deployer, report),
+      async ({ phase, commit, artifact }) => {
+        await this.audit!.record({ action: 'node.initial.' + phase, resourceType: 'system-receiver', resourceId: nodeId,
+          outcome: phase === 'blocked' ? 'failed' : 'ok', details: { id, phase, commit, artifact } }, true);
+      });
+  }
+
   private async systemDeliveryAuthority(resourceType: 'system-delivery' | 'system-receiver' | 'system-transition' | 'user-pair') {
     const principal = await this.revalidateKernelPrincipal();
     const audit = this.audit, actor = principal.context.userId;

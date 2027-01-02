@@ -70,6 +70,7 @@ import { InfrastructureService } from '../infrastructure/infrastructure.service.
 import { resolveInfrastructureDefinition } from '../infrastructure/infrastructure-definition.js';
 import type { InfrastructureGate } from '../infrastructure/infrastructure-gate.js';
 import { DockerHealthIndicator } from '../monitoring/docker-health.indicator.js';
+import { initialHostWithoutDocker } from './initial-docker.js';
 import { AppHealthIndicator } from '../monitoring/app-health.indicator.js';
 import { EventLoopWatch } from '../monitoring/event-loop-watch.js';
 import { EventLoopStallIndicator } from '../monitoring/event-loop-stall.indicator.js';
@@ -2274,7 +2275,13 @@ export class OmnitronDaemon {
       await orchestrator.configureReadiness(this.dc.applicationReadiness ?? {});
       const projects = await this.app.container.resolveAsync<ProjectService>(PROJECT_SERVICE_TOKEN);
       titanHealth.registerIndicator(new DockerHealthIndicator(() => this.infraService, undefined,
-        () => projects.getInfrastructureHealthContext()));
+        () => projects.getInfrastructureHealthContext(), () => {
+          if (this.dc.role !== 'slave' || !this.dc.executionHost?.enabled ||
+              !initialHostWithoutDocker(OMNITRON_HOME, this.watchConfig)) return false;
+          const owner = this.execution?.state();
+          if (owner?.phase !== 'active' || owner.connection.status !== 'connected') return undefined;
+          return !orchestrator.list().length && !projects.listWorkspaceNames().length;
+        }));
 
       // Managed apps health indicator
       titanHealth.registerIndicator(new AppHealthIndicator(orchestrator));

@@ -8,6 +8,7 @@ import { runtimeArtifactDigest } from '../../src/shared/runtime-artifact.js';
 
 const build = { commit: 'a'.repeat(40), dirty: false, builtAt: '2026-01-01T00:00:00Z' };
 const policyLock = vi.fn();
+let rootless: boolean;
 let root: string, home: string, runtime: string, config: string, active: string, id: string;
 const original = { platform: process.platform, node: process.execPath, cli: process.argv[1]!, exitCode: process.exitCode };
 
@@ -62,6 +63,17 @@ describe.skipIf(!process.getuid?.() || !process.getgid?.())('empty Linux residen
     vi.stubEnv('OMNITRON_HOME', home);
     vi.stubEnv('OMNITRON_SOCKET', undefined);
     vi.stubEnv('OMNITRON_OUTPUT', 'json');
+    for (const key of ['DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_CONFIG', 'XDG_RUNTIME_DIR']) vi.stubEnv(key, undefined);
+    rootless = false;
+    const uid = process.getuid!(), dir = '/run/user/' + uid;
+    const lstat = fs.lstatSync;
+    vi.spyOn(fs, 'lstatSync').mockImplementation(((file: fs.PathLike, options?: fs.StatOptions) => {
+      if (file === '/run' || file === '/run/user') return { uid: 0n, mode: 0o755n, isDirectory: () => true };
+      if (file === dir) return { uid: BigInt(uid), mode: 0o700n, isDirectory: () => true };
+      if (file === dir + '/docker.sock')
+        return rootless ? { uid: BigInt(uid), mode: 0o660n, isSocket: () => true } : undefined;
+      return lstat(file, options);
+    }) as typeof fs.lstatSync);
     vi.spyOn(os, 'userInfo').mockReturnValue({ ...os.userInfo(), homedir: root, username: 'resident' });
     policyLock.mockClear();
     show.mockReset().mockImplementation((binary, args) => {
@@ -175,6 +187,34 @@ describe.skipIf(!process.getuid?.() || !process.getgid?.())('empty Linux residen
     });
     expect(policyLock).toHaveBeenCalledTimes(2);
     expect(fs.readdirSync(path.join(home, 'execution'))).toEqual([]);
+  });
+
+  it('binds only the service account Docker socket to the private first plan and rechecks before publication', async () => {
+    rootless = true;
+    await initialize((await initialize(undefined, true)).review);
+    vi.stubEnv('OMNITRON_OUTPUT', undefined);
+    await serviceInstall({ scope: 'system', prepare: true });
+    const prepared = path.join(runtime, 'supervision-plan');
+    const host = 'unix:///run/user/' + process.getuid!() + '/docker.sock';
+    expect(JSON.parse(fs.readFileSync(path.join(prepared, 'supervision.json'), 'utf8')).environment.DOCKER_HOST).toBe(host);
+    for (const role of ['owner', 'backend'])
+      expect(fs.readFileSync(path.join(prepared, role + '.unit'), 'utf8')).not.toContain('DOCKER_HOST');
+    vi.stubEnv('OMNITRON_OUTPUT', 'json');
+    const proposed = await publish(undefined, true);
+    rootless = false;
+    await expect(publish(proposed.review)).rejects.toThrow('Prepared supervision differs');
+    expect(fs.existsSync(active)).toBe(false);
+    rootless = true;
+    const result = await publish(proposed.review);
+    const { checkInitialIntent, parseInitialPublication } = await import('../../src/commands/systemd-pair-initial-record.js');
+    const plan = parseInitialPublication(Buffer.from(JSON.stringify(result)).toString('base64url'));
+    const intent = fs.readFileSync(path.join(runtime, 'initial-supervision.json'));
+    const { file, execution } = JSON.parse(intent.toString());
+    const bytes = fs.readFileSync(active);
+    expect(checkInitialIntent(plan, bytes, intent, file, execution)).toBe(host);
+    const changed = Buffer.from(bytes.toString().replace(host, 'unix:///run/docker.sock'));
+    expect(() => checkInitialIntent({ ...plan, record: createHash('sha256').update(changed).digest('hex') },
+      changed, intent, file, execution)).toThrow('publication');
   });
 
   it('rejects implicit approval, another account or a missing manager without creating configuration', async () => {

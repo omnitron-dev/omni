@@ -2372,6 +2372,10 @@ export class RemoteDeployer {
     const lease = this.deploymentLeases.getStore()?.get(`${target.host}:${target.sshPort ?? 22}`);
     const account = target[serviceAccount];
     if (account) command = managedApplicationCommand(account, command);
+    // A clean installation carries its own Node. Only registered administrator
+    // probes use this private path, leaving the host's global PATH unchanged.
+    else if (target.username === 'root' && target.registrationId && command.startsWith('node '))
+      command = 'PATH="/root/.omnitron/bin:$PATH" ' + command;
     if (!lease) {
       if (kernelInstallScope !== undefined) throw Error('A witnessed kernel installation requires the deployment lease');
       return { command, timeout };

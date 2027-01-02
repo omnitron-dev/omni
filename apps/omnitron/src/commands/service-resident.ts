@@ -15,6 +15,7 @@ import { RuntimeObservationPending } from '../daemon/runtime-observation.js';
 import { executionDirectory } from '../daemon/execution-launcher.js';
 import { writePrivateRecord, writePrivateFile } from '../daemon/execution-journal.js';
 import { assertManagedRuntime, readManagedRuntimeRecord, managedRuntimeFile, type ManagedRuntime } from '../daemon/managed-runtime.js';
+import { checkInitialDockerContext, initialDockerHost } from '../daemon/initial-docker.js';
 import { BackendRecoveryJournal } from '../daemon/backend-recovery-journal.js';
 import { expandPath } from '../shared/paths.js';
 import { readSavedDaemonConfig, savedDaemonOverrides } from '../config/saved.js';
@@ -31,9 +32,12 @@ export interface ResidentServiceInputs extends UnitInputs {
 
 class RecoveryCheckpointPending extends Error {}
 
-export function initialServiceEnvironment(environment: NodeJS.ProcessEnv): Record<string, string> {
-  return Object.fromEntries(Object.entries(environment).filter((pair): pair is [string, string] =>
+export function initialServiceEnvironment(environment: NodeJS.ProcessEnv, firstSystem = false): Record<string, string> {
+  const result = Object.fromEntries(Object.entries(environment).filter((pair): pair is [string, string] =>
     pair[1] !== undefined && /^(OMNITRON_|LANG$|LC_|PATH$|HOME$|TMPDIR$)/.test(pair[0])));
+  const endpoint = firstSystem && initialDockerHost(OMNITRON_HOME, environment);
+  if (endpoint) result['DOCKER_HOST'] = endpoint;
+  return result;
 }
 
 interface PreparedResidentService {
@@ -126,17 +130,21 @@ async function withPreparedService<T>(inputs: ResidentServiceInputs, mode: 'prep
       }
       preparedEnvironment = (installed ?? prepared)?.environment;
     }
+    const firstSystem = mode === 'prepare' && inputs.scope === 'system' && !backendPid && !preparedEnvironment &&
+      selection.revision === 1 && selection.previous === null && selection.current === selection.bootstrap;
     const config: ManagedRuntime = { protocol: 1, instanceHome: OMNITRON_HOME, directory,
       scope: inputs.scope, cwd: path.dirname(artifact.directory),
       // Unit files carry only the instance path. Runtime secrets stay in this
       // private record; transient supervisor and child IPC variables stay out.
       // An already reviewed private environment is copied exactly. Filtering it
       // again could silently discard a previously configured application secret.
-      environment: preparedEnvironment ? { ...preparedEnvironment } : initialServiceEnvironment(environment),
+      environment: preparedEnvironment ? { ...preparedEnvironment } : initialServiceEnvironment(environment, firstSystem),
       owner: { label: OWNER_LAUNCHD_LABEL, unit: OWNER_SYSTEMD_UNIT, artifact: ownerHash },
       backend: { label: LAUNCHD_LABEL, unit: SYSTEMD_UNIT, artifact: selection.current },
     };
     config.environment['OMNITRON_HOME'] = OMNITRON_HOME;
+    if (firstSystem && config.environment['DOCKER_HOST'])
+      await checkInitialDockerContext(config.environment['DOCKER_HOST'], path.dirname(OMNITRON_HOME));
     assertManagedRuntime(config, OMNITRON_HOME);
     const base: UnitInputs = { ...inputs, execPath: artifact.execPath, entryPath: entry,
       workdir: path.dirname(artifact.directory), environment: { OMNITRON_HOME }, nodeArgs: [],

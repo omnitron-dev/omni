@@ -144,7 +144,7 @@ function readPlan(stage: Stage, actor: Account, selected: RuntimeSelection) {
   const record = read(path.join(prepared, 'supervision.json'));
   const definitionRecord = parsePrivate(record);
   assertManagedRuntime(definitionRecord, home);
-  const environment = initialServiceEnvironment(process.env);
+  const environment = initialServiceEnvironment(process.env, true);
   // --prepare is a plain command. The structured consumer's pre-action hook
   // adds this CLI-only flag, which must never be copied to the private plan.
   if (environment['OMNITRON_OUTPUT'] === 'json') delete environment['OMNITRON_OUTPUT'];

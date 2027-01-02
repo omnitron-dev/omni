@@ -275,18 +275,41 @@ async function consumerInputDigest(root, consumers, reader) {
   return sha256(JSON.stringify({ ...inputs, installation }));
 }
 
+// Inventory and patch discovery run concurrently. Bind the existing lock's
+// importers before reading workspace settings so a manifest edit while pnpm
+// enumerates packages cannot become the baseline. Only read regular files
+// inside this checkout. pnpm still determines actual workspace membership.
+async function importerSnapshot(root, importers) {
+  return settledMap(Object.keys(importers).filter(key => key !== '.'), 8, async key => {
+    const file = path.resolve(root, key, 'package.json');
+    if (!inside(root, file)) return null;
+    try {
+      const actual = await fs.realpath(file);
+      if (!inside(root, actual) || !(await fs.stat(actual)).isFile()) return null;
+      return [actual, sha256(await fs.readFile(actual))];
+    } catch (error) {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    }
+  });
+}
+
 // Only simultaneous reads in one workspace can share a pnpm pin. Reopen
 // the reader at every validation, installation and launch boundary.
-async function inspectWorkspaceInputs(root, signal, read) {
+async function inspectWorkspaceInputs(root, signal, read, validation) {
   const snapshot = async () => [
     await fs.readFile(path.join(root, 'package.json'), 'utf8'),
+    validation && await importerSnapshot(root, validation.importers),
     await workspaceSettings(root),
     process.env.OMNITRON_SDK_INSPECTION_PNPM,
   ];
   const before = await snapshot();
   const reader = await inspectionCommands(root, signal);
   const result = await read(reader);
-  if (!isDeepStrictEqual(before, await snapshot())) throw Error('SDK inspection inputs changed');
+  if (!isDeepStrictEqual(before, await snapshot())) {
+    const stage = validation ? ` during ${validation.mode} validation` : '';
+    throw Error(`SDK inspection inputs changed${stage}; retry with stable inputs`);
+  }
   return result;
 }
 async function distributionInputDigest(root, signal) {
@@ -392,7 +415,7 @@ async function stageDistributionPatches(root, workspace, shadowRoot, sources) {
 
 // Development consumers can use a subset of the SDK. pnpm owns the frozen
 // importer semantics for both distribution channels.
-async function validateDistributionLock(root, distribution, consumers, mode) {
+async function validateDistributionLock(root, distribution, consumers, mode, importers) {
   await assertDistribution(root, lockIdentity(distribution));
   const { inputs, sources, packages } = consumers ? { packages: consumers, inputs: await consumerInputs(root, consumers) }
     : await inspectWorkspaceInputs(root, undefined, async reader => {
@@ -400,7 +423,7 @@ async function validateDistributionLock(root, distribution, consumers, mode) {
         () => inventory(root, reader), () => configuredPatchPaths(root, reader),
       ], 2, read => read());
       return { packages, sources, inputs: await consumerInputs(root, packages) };
-    });
+    }, { mode, importers });
   const scratch = await fs.mkdtemp(path.join(os.tmpdir(), 'omnitron-sdk-lock-'));
   let patches;
   try {
@@ -481,7 +504,7 @@ async function distributionBaseline(root, distribution, inventoryEntries, requir
   if (required && required !== mode) throw Error(`This project uses the ${mode} SDK distribution. Use sdk ${mode} to restore it.`);
   if (mode === 'vendored' && (typeof head !== 'string' || !fileKey || await committedSdkFile(root, head, 'pnpm-lock.yaml') !== distribution))
     throw Error('Vendored SDK installation requires a committed file: lockfile matching the working tree');
-  const { inputs, patches, packages: consumers } = await validateDistributionLock(root, distribution, inventoryEntries, mode);
+  const { inputs, patches, packages: consumers } = await validateDistributionLock(root, distribution, inventoryEntries, mode, importers);
   let proof;
   if (mode === 'vendored') {
     if (registryArtifacts !== undefined) throw Error('Vendored SDKs use only committed archives');

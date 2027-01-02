@@ -69,7 +69,8 @@ async function fixture(t) {
       await fs.mkdir(path.join(cwd, 'apps/cli/node_modules'));
       await fs.writeFile(path.join(cwd, 'apps/cli/node_modules/native'), 'native');
     };
-    return withLocalDependencies({ stage, base, env: { ...env }, command, signal, progress: text => events.push(text) }, async (cwd, buildEnv) => {
+    return withLocalDependencies({ stage, base, env: { ...env }, command, signal, history: options.history,
+      progress: text => events.push(text) }, async (cwd, buildEnv) => {
       const graph = path.join(cwd, 'node_modules');
       assert.equal(await fs.readFile(path.join(cwd, 'revision.txt'), 'utf8'), stage);
       assert.equal(await fs.readFile(path.join(graph, '.pnpm-workspace-state-v1.json'), 'utf8'), cwd);
@@ -572,6 +573,87 @@ test('any lockfile, manifest, policy, patch, tool, environment or config change 
   assert.equal(f.installs, Object.keys(f.files).length + 4);
   await f.prepare();
   assert.equal(f.installs, Object.keys(f.files).length + 4);
+});
+
+test('dependency input comparison preserves legacy receipts and the complete installation key', supported, async t => {
+  const f = await fixture(t);
+  const file = path.dirname(f.modules) + '.json';
+  const read = async () => JSON.parse(await fs.readFile(file, 'utf8')).receipt;
+  f.env.NPM_TOKEN = 'fixture-private';
+  await f.prepare();
+  const legacy = await read();
+  assert(!Object.hasOwn(legacy, 'diagnostic'));
+  let calls = 0;
+  f.history = { revision: 'a'.repeat(40), diff() { calls++; return ''; } };
+  await f.prepare();
+  const { diagnostic, ...receipt } = await read();
+  assert.deepEqual(receipt, legacy);
+  assert.deepEqual(Object.keys(diagnostic).sort(), ['protocol', 'revision', 'toolchain']);
+  assert.equal(f.installs, 1);
+  f.history.revision = 'b'.repeat(40);
+  await f.prepare();
+  assert.equal((await read()).diagnostic.revision, f.history.revision);
+  assert.equal(f.installs, 1);
+  await fs.writeFile(path.join(f.modules, 'lib.js'), 'changed');
+  await f.prepare();
+  assert.equal(f.installs, 2);
+  assert.equal(calls, 0);
+  assert.ok(f.events.includes('Installed dependency tree could not be verified'));
+  const same = (await read()).diagnostic;
+  f.env.NPM_TOKEN = 'other-private';
+  await f.prepare();
+  assert.equal(f.installs, 3);
+  assert.deepEqual((await read()).diagnostic, same);
+  assert.equal(calls, 0);
+  assert.deepEqual(f.events.filter(line => line.startsWith('Dependency input comparison')),
+    ['Dependency input comparison groups=1 (environment, settings or local inputs)']);
+  assert.doesNotMatch(JSON.stringify(await read()) + f.events.join(' '), /NPM_TOKEN|fixture-private|other-private/);
+});
+
+test('dependency input comparison reports only fixed groups, independently of order and private settings', supported, async t => {
+  const f = await fixture(t);
+  const names = ['private/name.patch', 'private/pkg/package.json', 'pnpm-lock.yaml', '.npmrc', 'second/private.tgz'];
+  const events = () => f.events.filter(line => line.startsWith('Dependency input comparison'));
+  let calls = 0;
+  f.history = { revision: '1'.repeat(40), diff(args) {
+    calls++;
+    assert.equal(args[0], '--no-lazy-fetch');
+    assert.ok(args.includes('--name-only') && args.includes('--no-ext-diff') && args.includes('--no-textconv'));
+    assert.deepEqual(args.slice(args.indexOf('--') - 2, args.indexOf('--')), [String(calls).repeat(40), f.history.revision]);
+    return names.reverse().join('\0') + '\0';
+  } };
+  await f.prepare();
+  for (const id of ['2', '3']) {
+    f.files['package.json'] += ' ';
+    f.files['pnpm-lock.yaml'] += '\n';
+    f.files['.npmrc'] = '//registry.invalid/:_authToken=private-' + id;
+    f.files['private/name.patch'] = id;
+    f.history.revision = id.repeat(40);
+    await fs.appendFile(f.tool, id);
+    await f.prepare();
+    await f.prepare();
+  }
+  const detail = 'Dependency input comparison groups=5 (lockfiles / manifests / patches or archives / project configuration / toolchain)';
+  assert.deepEqual(events(), [detail, detail]);
+  assert.equal(calls, 2);
+  assert.equal(f.installs, 3);
+  f.history.revision = '4'.repeat(40);
+  f.history.diff = () => { throw Error('private-failure'); };
+  f.env.NODE_OPTIONS = 'private-value';
+  await f.prepare();
+  assert.equal(events().at(-1), 'Dependency input comparison groups=1 (history unavailable)');
+  assert.equal(f.installs, 4);
+  const file = path.dirname(f.modules) + '.json';
+  const raw = JSON.parse(await fs.readFile(file, 'utf8'));
+  assert.doesNotMatch(JSON.stringify(raw) + f.events.join(' '), /private|NODE_OPTIONS|registry\.invalid/);
+  raw.receipt.diagnostic = { protocol: 1, revision: '--private-input', toolchain: 'a'.repeat(64) };
+  await fs.writeFile(file, JSON.stringify(raw));
+  f.history.diff = () => { calls++; };
+  f.env.NODE_OPTIONS = 'private-altered';
+  await f.prepare();
+  assert.equal(calls, 2);
+  assert.equal(events().length, 3);
+  assert.equal(f.installs, 5);
 });
 
 test('operator sessions share a frozen graph only when pnpm receives the same effective inputs', supported, async t => {

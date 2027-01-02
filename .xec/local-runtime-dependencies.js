@@ -237,7 +237,8 @@ async function inputs(source, env, command, signal, receipt, pnpmExec) {
   // Never persist the environment or registry configuration.
   const keyOf = manifests => fingerprint(JSON.stringify([source, versions, tools, environment, manifests]));
   const key = keyOf(files);
-  const input = { key, roots: roots.sort(), executables, installEnv, assertCurrent };
+  const toolchain = fingerprint(JSON.stringify([versions, tools.map(([, digest]) => digest)]));
+  const input = { key, roots: roots.sort(), executables, installEnv, assertCurrent, toolchain };
   if (!copies && lists.size) {
     if (strict && !override && receipt?.key && receipt.key !== key && (!receipt.extension || receipt.extension === key))
       input.added = addedExportLinks(source, projects, lists, files, keyOf, receipt.key);
@@ -497,7 +498,39 @@ async function detach(source, input, receipt, cache, stage, pristine) {
   await cache.publish(receipt);
 }
 
-export async function withLocalDependencies({ base, stage, env, command, signal, progress, allowReuse = true, pnpmExec }, build) {
+// Diagnostics are advisory. Retain the public revision and a single aggregate
+// of versions and executable bytes. Never hash settings or credentials in
+// isolation, even when they occur inside a tracked file. Inspect only the names
+// changed in Git on a miss. Failure to inspect history cannot affect admission.
+const revisionId = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
+async function reportInputChanges(receipt, current, history, progress) {
+  const prior = receipt.diagnostic;
+  if (!current || prior?.protocol !== 1 || !revisionId(prior.revision) ||
+      typeof prior.toolchain !== 'string' || !/^[a-f0-9]{64}$/.test(prior.toolchain)) return;
+  const groups = new Set();
+  if (prior.toolchain !== current.toolchain) groups.add('toolchain');
+  if (prior.revision !== current.revision) {
+    try {
+      const names = await history.diff(['--no-lazy-fetch', '--no-replace-objects', '--no-optional-locks',
+        'diff-tree', '-r', '-z', '--no-commit-id', '--no-renames', '--no-ext-diff', '--no-textconv',
+        '--name-only', prior.revision, current.revision, '--', ...config]);
+      if (names && !names.endsWith('\0')) throw Error('Incomplete input comparison');
+      for (const name of names.split('\0').filter(Boolean)) {
+        const leaf = path.basename(name);
+        if (name.split('/').includes('patches') || /\.(?:patch|tgz)$/.test(leaf)) groups.add('patches or archives');
+        else if (leaf === 'package.json') groups.add('manifests');
+        else if (['pnpm-lock.yaml', 'yarn.lock', 'package-lock.json', 'npm-shrinkwrap.json'].includes(leaf))
+          groups.add('lockfiles');
+        else groups.add('project configuration');
+      }
+    } catch { groups.add('history unavailable'); }
+  }
+  if (!groups.size) groups.add('environment, settings or local inputs');
+  try { progress('Dependency input comparison groups=' + groups.size + ' (' + [...groups].sort().join(' / ') + ')'); }
+  catch { /* The comparison is never required for installation. */ }
+}
+
+export async function withLocalDependencies({ base, stage, env, command, signal, progress, allowReuse = true, pnpmExec, history }, build) {
   const checkout = path.join(stage, 'source');
   const install = async (source, installEnv = env) => {
     progress('Installing locked dependencies');
@@ -516,14 +549,19 @@ export async function withLocalDependencies({ base, stage, env, command, signal,
     const inspectedInputs = await inputs(source, env, (exe, args, childEnv) => command(source, exe, args, signal, childEnv), signal,
       cache.receipt, pnpmExec);
     const input = allowReuse ? inspectedInputs : undefined;
+    const diagnostic = input && revisionId(history?.revision)
+      ? { protocol: 1, revision: history.revision, toolchain: input.toolchain } : undefined;
     inspected();
     let receipt;
     if (input && await runBuildPhase(base, 'install', signal, execution => attach(source, cache.previous, cache.receipt, input, execution, progress))) {
       receipt = input.added ? { ...cache.receipt, extension: input.key } : cache.receipt;
       progress('Reusing verified locked dependencies from an earlier local build');
     } else {
-      if (input && cache.receipt) progress(matching(cache.receipt, input)
-        ? 'Installed dependency tree could not be verified' : 'Locked dependency inputs changed');
+      if (input && cache.receipt) {
+        const matched = matching(cache.receipt, input);
+        progress(matched ? 'Installed dependency tree could not be verified' : 'Locked dependency inputs changed');
+        if (!matched) await reportInputChanges(cache.receipt, diagnostic, history, progress);
+      }
       await install(source, inspectedInputs?.installEnv);
       if (input) {
         try { receipt = await runBuildPhase(base, 'build', signal, execution => capture(source, input, execution, progress)); }
@@ -547,7 +585,7 @@ export async function withLocalDependencies({ base, stage, env, command, signal,
       ? { ...input.installEnv, pnpm_config_verify_deps_before_run: 'error' } : inspectedInputs?.installEnv ?? env;
     const result = await build(source, buildEnv);
     signal.throwIfAborted();
-    if (receipt) await detach(source, input, { ...receipt, linkedKey: input.linkedKey }, cache, stage, pristine);
+    if (receipt) await detach(source, input, { ...receipt, linkedKey: input.linkedKey, diagnostic }, cache, stage, pristine);
     return result;
   } finally {
     await fs.rename(source, checkout);

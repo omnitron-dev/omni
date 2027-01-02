@@ -1793,6 +1793,14 @@ labels stay out of the build. Each build gets fresh private temporary storage
 at a stable path under the development cache unless a configuration explicitly
 references a temporary path. Install hooks that require the original shell
 environment still require a fresh installation.
+After a dependency key miss, the optional input comparison reports fixed
+categories. It compares the last verified checkout and toolchain. A local
+Git name comparison does not fetch missing history. Concurrent environment
+changes can also contribute to a reported project change. When neither
+comparison explains the miss, inspect the build environment, settings and
+local inputs. No extra fingerprints of these inputs are stored. Older
+receipts retain their original admission rules and gain comparison metadata
+only after a successful checkout and dependency verification.
 Use `pnpm exec xec update local-auto --status` to compare the running
 installation with its last acceptance without building a new revision.
 The result reports the live commit even during work on a newer checkout.
@@ -2014,10 +2022,21 @@ or `release.retention.recipient-deferred` on a busy publisher or an uncertain re
 worker's inventory before counting space reclaimed. Never repeat deployment
 to obtain a cleanup acknowledgment.
 
+A subsequent confirmed launch can revisit up to four deferred publications.
+The controller checks the original upload and the current deployment history
+again. An audit entry alone cannot authorize removal. When Files evicts a
+completed job from its 100-job window, it retains a compact proof on the
+matching prepared attempt in the same transaction. The proof permits no
+new transfer or deployment. Missing historical proofs remain unresolved.
+
 A Linux receiver with the retention capability can discard the preceding
 upload after both ordinary installations have been verified. It keeps the
 installed copies, the verifier and the evidence for rollback. A timeout or
 an ambiguous reply defers cleanup. Inspection does not repeat the request.
+After an acknowledged retirement, Fleet records `upload-retired.json` with
+the previous delivery. If its archive is needed again, Fleet checks both
+installations, the receipt and the remaining verifier before selecting the
+catalog transfer. A missing archive without this evidence still blocks reuse.
 Neither process deletes seed transfers, database volumes or backups.
 
 ### Free space for local builds

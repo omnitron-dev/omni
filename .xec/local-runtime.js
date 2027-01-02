@@ -321,7 +321,9 @@ export async function withLocalRuntime(root, cache, run, progress, use, {
       if (await superseded()) throw stale(); // Do not move the previous dependency slot for an obsolete checkout.
       // Return normally on drift so verified dependencies are detached and
       // their receipt is published. Cancellation and build failures still throw.
-      const result = await withLocalDependencies({ base, stage, env, command, signal, progress, ...launcher }, async (checkout, buildEnv) => {
+      const history = { revision, diff: args => run(root, 'git', args, { timeoutMs: 3000, signal, envMode: 'replace',
+        env: { PATH, LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' } }) };
+      const result = await withLocalDependencies({ base, stage, env, command, signal, progress, history, ...launcher }, async (checkout, buildEnv) => {
         const execute = (exe, args, execution, timeout) => command(checkout, exe, args, execution, buildEnv, timeout);
         const phase = (name, exe, args) => runBuildPhase(base, name, signal, execution =>
           execute(exe, args, execution, name === 'seal' ? sealMs : workspaceOperationMs));

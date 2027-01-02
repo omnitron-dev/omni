@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -6,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { pairFailureSite } from '../shared/system-pair-diagnostic.js';
 import { readOwnedServiceBytes } from './service-record.js';
 import { parsePairPlan } from './systemd-pair-plan.js';
-import { systemPairUnit, systemPairHost, lockSystemPair, SystemPairBusy, verifyPriorPreparation, type SystemPairRequest } from './systemd-pair.js';
+import { systemPairUnit, systemPairHost, lockSystemPair, SystemPairBusy, trustedTool, verifyPriorPreparation, type SystemPairRequest } from './systemd-pair.js';
 import { completedReplacement, directPreparation, directTerminal, pairStore, recordPairRefusal, requireFreshDirectPreparation, requireUnusedDirectPreparation, transitionSession } from './systemd-pair-session.js';
 import { pairFrames, type NativeRequest, type PairTask } from './systemd-pair-worker.js';
 import { pairDriver, type NativePairSite } from './systemd-pair-driver.js';
@@ -28,15 +27,7 @@ interface TransitionOptions {
 
 const plain = (value: string) => typeof value === 'string' && /^\/[a-zA-Z0-9._/-]+$/.test(value) && path.resolve(value) === value;
 
-export function trustedTool(file: string) {
-  if (!plain(file) || fs.realpathSync(file) !== file) throw Error('Use an independently installed native operator');
-  for (let item = file; item !== '/'; item = path.dirname(item)) {
-    const stat = fs.lstatSync(item);
-    if (stat.uid !== 0 || stat.mode & 0o022 || !(item === file ? stat.isFile() : stat.isDirectory()))
-      throw Error('The system pair operator must be installed under an administrator-owned path');
-  }
-  return file;
-}
+export { trustedTool };
 
 /** Project the dedicated service view without inheriting the operator environment or granting systemctl authority. */
 export function workerProperties(site: NativePairSite, request: Pick<PairTask['request'], 'owner' | 'guardian' | 'target'>, group: string,

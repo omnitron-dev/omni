@@ -154,8 +154,12 @@ function fixture() {
     record: (v: string) => { state = v; }, call: (act: string, token?: string, input = request) => systemPairCommand(act, input, token, os) };
 }
 
-it('installs two reviewed native roles with their original namespace, resumes an interrupted write, and observes a repeated start', () => {
-  const f = fixture(), { review } = f.call('review');
+it.each(['legacy', 'registered'])('updates a %s pair, resumes an interrupted write and observes a repeated start', registration => {
+  const f = fixture(), original = 'a'.repeat(64);
+  f.os.marker = stage => registration === 'legacy' ? null : JSON.stringify(stage === 'intent'
+    ? { protocol: 1, review: original, publication: 'b'.repeat(64) }
+    : { protocol: 1, review: original, units: { owner: '1:4:7', backend: '1:5:9' } });
+  const { review } = f.call('review');
   f.interrupt(true);
   expect(() => f.call('install', review)).toThrow('interruption');
   expect(f.effects).toEqual(['replace owner']);

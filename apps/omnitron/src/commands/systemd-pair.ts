@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { pairJournalRoot } from '../shared/system-pair-diagnostic.js';
 import { readOwnedServiceBytes, serviceReadFlags } from './service-record.js';
 import { readServiceDefinition } from './service-definition.js';
 import { environmentLine, OWNER_SYSTEMD_UNIT, SYSTEMD_UNIT, unitValue } from './service-units.js';
@@ -16,6 +17,7 @@ const units: Pair = { owner: OWNER_SYSTEMD_UNIT, backend: SYSTEMD_UNIT };
 const system = '/etc/systemd/system';
 const hash = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 const digest = /^[0-9a-f]{64}$/;
+export const initialPairMarkers = { intent: 'initial-intent.json', installed: 'initial-installed.json' } as const;
 const accountName = /^[a-z_][a-z0-9_.-]*\$?$/;
 const nativeEnv = { PATH: '/usr/sbin:/usr/bin:/sbin:/bin', LANG: 'C', LC_ALL: 'C' };
 
@@ -31,6 +33,16 @@ export interface SystemPairRequest {
 
 function plainPath(value: string): boolean {
   return value !== '/' && /^\/[a-zA-Z0-9._/-]+$/.test(value) && path.resolve(value) === value;
+}
+
+export function trustedTool(file: string) {
+  if (!plainPath(file) || fs.realpathSync(file) !== file) throw Error('Use an independently installed native operator');
+  for (let item = file; item !== '/'; item = path.dirname(item)) {
+    const stat = fs.lstatSync(item);
+    if (stat.uid !== 0 || stat.mode & 0o022 || !(item === file ? stat.isFile() : stat.isDirectory()))
+      throw Error('The system pair operator must be installed under an administrator-owned path');
+  }
+  return file;
 }
 
 function validate(request: SystemPairRequest): void {
@@ -221,6 +233,7 @@ function activeRecord(request: SystemPairRequest, uid: number) {
 }
 
 export interface PairSystem {
+  marker?(stage: keyof typeof initialPairMarkers): string | null;
   identity(account: string): { uid: number; gid: number; group: string; machine: string };
   record(request: SystemPairRequest, uid: number): string;
   unit(role: Role): string;
@@ -262,7 +275,17 @@ export function replaceReviewedUnit(directory: string, role: Role, before: strin
   } finally { fs.rmSync(temporary, { force: true }); }
 }
 
+export function readInitialPairMarker(stage: keyof typeof initialPairMarkers) {
+  const dir = fs.lstatSync(pairJournalRoot, { throwIfNoEntry: false });
+  if (!dir) return null;
+  if (!dir.isDirectory() || dir.uid !== 0 || dir.mode & 0o077 || fs.realpathSync(pairJournalRoot) !== pairJournalRoot)
+    throw Error('Invalid system pair journal directory');
+  const file = path.join(pairJournalRoot, initialPairMarkers[stage]);
+  return fs.lstatSync(file, { throwIfNoEntry: false }) ? readOwnedServiceBytes(file, 0, 1024, true).toString('utf8') : null;
+}
+
 const host: PairSystem = {
+  marker: readInitialPairMarker,
   identity(account) {
     if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0)
       throw Error('A Linux root operator is required for the native system pair');
@@ -436,10 +459,36 @@ export function inspectSystemPair(request: SystemPairRequest, os: PairSystem, ac
   return { jobs, token, bindings, identity };
 }
 
+// Registration is terminal evidence, not a permanent pin on the first two
+// inodes. Later reviewed installations legitimately replace both units.
+function initialRegistration(os: PairSystem): string | undefined {
+  if (!os.marker) return undefined;
+  const intent = os.marker('intent'), installed = os.marker('installed');
+  if (intent === null && installed === null) return undefined; // Pre-existing installation.
+  if (intent && installed) {
+    try {
+      const { review, publication } = JSON.parse(intent);
+      const { owner, backend } = JSON.parse(installed).units;
+      const stamp = /^\d{1,20}:\d{1,20}:\d{1,20}$/;
+      if (typeof review === 'string' && digest.test(review) && typeof publication === 'string' && digest.test(publication) &&
+          typeof owner === 'string' && typeof backend === 'string' && stamp.test(owner) && stamp.test(backend) && owner !== backend &&
+          intent === JSON.stringify({ protocol: 1, review, publication }) &&
+          installed === JSON.stringify({ protocol: 1, review, units: { owner, backend } }))
+        return hash(JSON.stringify([intent, installed]));
+    } catch { /* Partial markers cannot authorize an ordinary pair operation. */ }
+  }
+  throw Error('Incomplete or inconsistent initial registration. Observe the original system-pair-initial review');
+}
+
 function operate(action: string, request: SystemPairRequest, review: string | undefined, os: PairSystem) {
   const identity = os.identity(request.account);
-  const observe = (allowReload: boolean) => inspectSystemPair(request, os, { record: request.record, pair: request.to },
-    allowReload, action === 'start', review);
+  const observe = (allowReload: boolean) => {
+    const seen = inspectSystemPair(request, os, { record: request.record, pair: request.to }, allowReload, action === 'start');
+    const registration = initialRegistration(os);
+    const token = registration ? hash(JSON.stringify(['registered-pair@1', seen.token, registration])) : seen.token;
+    if (review && review !== token) throw Error('The host, instance, account, pair or unit policy changed since review');
+    return { ...seen, token };
+  };
   const seen = observe(action === 'install');
   const requireStopped = (jobs: typeof seen.jobs) => {
     if (jobs.some(job => !job.stopped)) throw Error('Both native services must already be cold and free of jobs before installation');

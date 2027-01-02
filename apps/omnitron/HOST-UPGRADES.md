@@ -1033,6 +1033,35 @@ home. Prepare their system units as that account with
 and the private supervision record. Review the unit contents before installing
 them with administrative privileges. systemd uses the account's primary GID.
 
+For a new resident slave, initialize the account **before** preparing the
+units. Give the dedicated account its own verified unpacked runtime tree
+outside `~/.omnitron`. The account must own the entries, with no group or
+other write access. From the directory containing `RUNTIME.json` and `node`,
+set `SRC` to its physical path and `HASH` to the approved full runtime hash.
+
+```bash
+"$SRC/node" "$SRC/packages/0/dist/cli/omnitron.js" --json backend install "$SRC"
+"$SRC/node" "$SRC/packages/0/dist/cli/omnitron.js" --json backend select "$HASH"
+```
+
+The first selection writes
+`~/.omnitron/runtime/bin/omnitron`. Use that launcher for the following steps.
+Do not run `up` to initialize this host. Both the system and the account's
+user manager must confirm the absence of both roles.
+
+1. Run `omnitron --json service initialize-system-slave --check`. Check the
+   account, home, selection, launcher and proposed configuration digest.
+   The fixed policy selects the slave role and enables resident execution.
+   Its initialization timestamp is the original bootstrap selection time.
+2. Run `omnitron --json service initialize-system-slave <review>` with that
+   digest. This creates the private `config.json` under the installation
+   and policy locks. No service starts. For a lost reply, repeat the same
+   digest before proceeding and require `initialized`. A missing or different
+   file with a retained `runtime/initial-slave.json` intent requires
+   reconciliation. Existing configuration is never replaced.
+3. Run `omnitron service install --scope system --prepare` in plain output
+   mode. The private record has its own review and uses a different digest.
+
 For the **first** private record on an empty Linux host, use the selected
 `~/.omnitron/runtime/bin/omnitron` launcher for preparation and both commands
 below. Run all three as the same dedicated non-root account, with its normal
@@ -1057,9 +1086,39 @@ An unavailable user bus stops the procedure.
    publication against its retained `runtime/initial-supervision.json`
    intent. An incomplete intent, changed file identity or earlier registration
    requires reconciliation. Preserve that evidence and stop on any mismatch.
-   Only after confirmation may the administrator install the two reviewed
-   units separately. Later replacements use `publish-system-plan` with both
-   predecessor and target digests.
+   Later replacements use `publish-system-plan` with both predecessor and
+   target digests.
+
+For first registration, pass the confirmed publication to the administrator.
+Encode its exact `.data` as compact UTF-8 JSON in the original key order,
+without a trailing newline, then unpadded base64url. Keep this value in
+`P`. Retain the replies outside the service home. Leave the service home
+and runtime unchanged until both units are confirmed.
+
+Run the independent, verified administrator copy in `ROOT_RUNTIME` directly
+as root from `/`. Use physical root-owned paths and a clean environment
+with `HOME=/root` and no `NODE_OPTIONS`, `NODE_PATH` or `OMNITRON_HOME`.
+The service account launcher sets `OMNITRON_HOME` and is unsuitable here.
+
+```bash
+admin=("$ROOT_RUNTIME/node" "$ROOT_RUNTIME/packages/0/dist/cli/omnitron.js" --json service system-pair-initial)
+"${admin[@]}" review --publication "$P"
+# Verify the account, instance, runtime, private record and both unit hashes.
+# Set R to the administrator review's .data.review.
+"${admin[@]}" install --publication "$P" --review "$R"
+"${admin[@]}" observe --publication "$P" --review "$R"
+```
+
+If the install reply is lost, use only `observe` with the original inputs.
+Require `installed` and both roles present, loaded and stopped. A partial
+result requires reconciliation. Installation leaves both roles disabled.
+For the first start use a fresh `system-pair review` and `system-pair start`
+as described below. Use the same instance path for both path arguments,
+the published record digest and the same initial runtime for all four
+role hashes. Skip the replacement step on this first start.
+After starting, require a ready owner, guardian and child backend on the
+selected runtime. Confirm the application checks independently before
+opening traffic. Registration alone leaves startup on reboot unconfigured.
 
 The registered SSH administrator and the resident service can have different
 Linux accounts. When root's private Omnitron configuration is an explicit link

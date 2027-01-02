@@ -377,6 +377,16 @@ service
     await serviceInstall({ ...(options.scope ? { scope: options.scope as 'user' | 'system' } : {}), ...(options.prepare ? { prepare: true } : {}), ...(options.ownerRuntime !== undefined ? { ownerRuntime: options.ownerRuntime } : {}) });
   });
 
+service.command('initialize-system-slave [review]').allowExcessArguments(false)
+  .description('Check or initialize only the resident slave policy of an empty Linux installation')
+  .option('--check', 'Review the selected bootstrap and both service managers without creating a configuration')
+  .structuredAction(async (review: string | undefined, options: { check?: boolean }) => {
+    const { initializeSystemSlave } = await import('../commands/service-initial-system-plan.js');
+    const { emitInfo, emitJson } = await import('../commands/output.js');
+    const result = await initializeSystemSlave(review, options.check);
+    if (!emitJson(result)) emitInfo(`System slave policy ${result.phase}. Review ${result.review}.`);
+  });
+
 service.command('publish-initial-system-plan [review]').allowExcessArguments(false)
   .description('Check or publish the first private resident record on an empty Linux installation')
   .option('--check', 'Verify the prepared plan and both service managers without publishing')
@@ -627,6 +637,18 @@ service.command('system-transition <operation>').allowExcessArguments(false)
     if ('retired' in result) { emitJson(result); return; }
     if (!emitJson(result)) emitInfo(`System transition ${result.phase} · ${'review' in result ? result.review : options.review}`);
     if (result.phase === 'aborted' || (operation === 'apply' && result.phase === 'rolled-back')) process.exitCode = 1;
+  });
+
+service.command('system-pair-initial <action>').allowExcessArguments(false)
+  .description('Review, install or observe the first stopped systemd pair from a verified private publication')
+  .requiredOption('--publication <base64url>', 'Canonical JSON data of the published initial system plan')
+  .option('--review <digest>', 'Exact administrative review required by install and observe')
+  .structuredAction(async (action: string, options: { publication: string; review?: string }) => {
+    const { initialSystemPairCommand } = await import('../commands/systemd-pair-initial.js');
+    const { emitInfo, emitJson } = await import('../commands/output.js');
+    const result = await initialSystemPairCommand(action, options.publication, options.review);
+    if (!emitJson(result)) emitInfo(`Initial system pair ${result.phase}. Review ${result.review}.`);
+    if (result.phase === 'partial') process.exitCode = 1;
   });
 
 service.command('system-pair <action>')

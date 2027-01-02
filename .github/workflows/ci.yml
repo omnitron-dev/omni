@@ -45,6 +45,9 @@ jobs:
       - uses: xec-sh/xec/.github/actions/setup-pnpm@531abba3e3f0a9d22ec3702f99a928bff77634c7
       - name: Install the frozen workspace from Verdaccio
         run: node .github/registry.js
+      - name: Check Console contract isolation before the workspace build
+        working-directory: apps/omnitron
+        run: pnpm exec vitest run test/unit/console-contract-boundary.test.ts
       - name: Verify workspace versions, archive contracts, build and types
         run: pnpm exec xec verify --ci
       - name: Qualify post-write recovery across isolated Linux processes
@@ -119,7 +122,9 @@ jobs:
             test/unit/kernel-catalog.test.ts test/unit/kernel-rollout.test.ts test/unit/managed-rollout-driver.test.ts \
             test/unit/managed-fleet-rollout-cli.test.ts test/unit/legacy-stage-fence.test.ts test/unit/legacy-stage-recovery.test.ts test/unit/supervisor-transition.test.ts \
             test/unit/runtime-installation.test.ts test/unit/service-resident-plan.test.ts test/unit/independent-service-units.test.ts \
-            test/unit/system-guardian-cgroup.test.ts test/unit/execution-identity.test.ts
+            test/unit/system-guardian-cgroup.test.ts test/unit/execution-identity.test.ts \
+            test/unit/service-initial-system-plan.test.ts test/unit/service-initial-system-install.test.ts \
+            test/unit/systemd-pair-initial.test.ts
       - name: Rehearse automatic admission, interrupted direct updates and verified rollback
         working-directory: apps/omnitron
         run: |
@@ -283,7 +288,7 @@ jobs:
         run: |
           # The two workspaces can pin different Playwright browser revisions.
           pnpm exec playwright install --only-shell chromium
-          pnpm exec vitest run --maxWorkers=1 src/components/date-input/date-input-browser.test.ts src/components/map/map-labels-browser.test.ts src/components/markdown-view/math-browser.test.ts src/components/field/field-autocomplete-browser.test.ts src/components/field/field-upload-browser.test.ts src/components/research/diagram-browser.test.ts src/components/admin-filters/admin-data-table-browser.test.ts src/ui/select-browser.test.ts src/theme/compact-controls-browser.test.ts
+          pnpm exec vitest run --maxWorkers=1 src/components/date-input/date-input-browser.test.ts src/components/duration-picker/duration-picker-browser.test.ts src/components/map/map-labels-browser.test.ts src/components/markdown-view/math-browser.test.ts src/components/field/field-autocomplete-browser.test.ts src/components/field/field-upload-browser.test.ts src/components/research/diagram-browser.test.ts src/components/admin-filters/admin-data-table-browser.test.ts src/ui/select-browser.test.ts src/theme/compact-controls-browser.test.ts
       # Full workspace tests requires this job. Keep the database-dependent
       # checks on the Typecheck runner, which owns the PostgreSQL service.
       - name: Rehearse package publication against a loopback registry

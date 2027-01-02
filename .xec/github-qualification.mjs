@@ -251,6 +251,8 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
     // large, immutable artifacts through the same bounded range reader.
     const ranged = run === releaseCommand && (!process.env.GH_HOST || process.env.GH_HOST === 'github.com') &&
       artifact.size_in_bytes >= 8 * 1024 ** 2 && artifact.size_in_bytes <= maxZip;
+    if (context.nativeArchive !== undefined && (!ranged || preparation))
+      throw Error('A retained archive requires a verified public GitHub native transfer');
     if (ranged && preparation && context.preparationFiles) {
       const { receiveArtifactZip } = await import('./native-transfer.js');
       const { extractPreparationZip } = await import('./preparation-zip.js');

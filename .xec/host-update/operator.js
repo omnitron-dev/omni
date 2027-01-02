@@ -184,7 +184,7 @@ export async function prepareOperator(operator, values, options = {}) {
   const builds = direct ? pair : pinned || delivery || independent ? receiverBuilds : legacyBuilds;
   const target = builds.at(-1);
   const context = { name: 'Native handoff', commit: operator, previous: target.commit, node: target.node.slice(1),
-    observeOnly: true, signal };
+    observeOnly: true, signal, ...(values.nativeArchive !== undefined && { nativeArchive: values.nativeArchive }) };
   await provider.ci({ ...context, name: 'Source CI' });
   const evidence = await provider.native(context, { runId: nativeRun, workflowCommit: operator });
   if (evidence.id !== nativeRun || !natural(evidence.attempt) || evidence.commit !== operator || evidence.workflowCommit !== operator)

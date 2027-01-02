@@ -110,7 +110,8 @@ async function runUpdate(operation, target, values, options) {
         !/^[1-9]\d*$/.test(values.run) || !Number.isSafeInteger(runId) || !policy.qualification.nodes.includes(values.nodeVersion))
       throw new UserError('Use distinct source and previous revisions, full commit hashes, a supported native Node version and a GitHub run ID');
     const context = { commit: target, previous: values.previous, node: values.nodeVersion, name: 'Native handoff',
-      observeOnly: true, waitForRun: values.wait === true, signal: getExecutionSignal() };
+      observeOnly: true, waitForRun: values.wait === true, signal: getExecutionSignal(),
+      ...(values.nativeArchive !== undefined && { nativeArchive: values.nativeArchive }) };
     const provider = githubQualification({ root, policy, run, progress });
     await provider.ci({ ...context, name: 'Source CI' });
     const evidence = await provider.native(context, { runId });
@@ -530,6 +531,7 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .requiredOption('--previous <commit>', 'Revision the Linux handoff updated and restored')
     .requiredOption('--node-version <version>', 'Native Node version used by the receiver')
     .requiredOption('--run <id>', 'Completed native qualification workflow run')
+    .option('--native-archive <file>', 'Verify a private GitHub Actions ZIP against that exact native run instead of downloading it again')
     .option('--baseline-catalog <file>', 'Use the controller archive matching a reviewed NATIVE.json and this exact CI run')
     .option('--reader-commit <commit>', 'Use an existing sealed local build of this exact revision to extract the archive')
     .action((commit, values) => runUpdate('fetch', commit, values, options));

@@ -5,6 +5,7 @@ export function command(program, options = {}) {
     .description('Prepare the verified Linux administrator archive and isolated transition evidence locally')
     .allowExcessArguments(false)
     .requiredOption('--native-run <id>', 'Successful native handoff for the operator commit')
+    .option('--native-archive <file>', 'Verify a private GitHub Actions ZIP against that exact native run instead of downloading it again')
     .requiredOption('--proof-run <id>', 'Successful system transition at the same commit')
     .option('--direct-builds <file>', 'Physical JSON file with the two exact rehearsed native receipts in A,C order')
     .option('--require-forward', 'Also require a new-generation recovery on a separate isolated host in this run')

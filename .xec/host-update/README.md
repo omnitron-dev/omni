@@ -75,6 +75,22 @@ per-build locks. If the reader is busy, retry **fetch** with the same inputs.
 Xec checks the saved download before unpacking it. This retry applies only to
 fetching artifacts, never to activation.
 
+### Recover a native download
+
+When a range transfer fails and the original GitHub Actions ZIP is already
+available, use `--native-archive /absolute/path/to/native.zip` with
+`update fetch` or `host-operator`. Keep the original run and all build pins.
+The file must be a single physical file owned by the operator with mode 0600
+or 0400, without hard links or symbolic links in the path. Leave it compressed.
+
+This option applies to the standard GitHub native archive reader for ZIPs of
+8–160 MiB. It replaces only the download. Xec still checks CI and the
+workflow, selects the exact artifact online, verifies its size, SHA-256,
+receipt and archive contents, and repeats the selection before staging.
+A mismatch stops the command. The separate system rehearsal proof remains
+mandatory for `host-operator`. Do not resubmit a deployment to recover a
+download.
+
 ### Reuse the installed unit fingerprints
 
 For direct system deployments, `xec update deploy` reads the installed service

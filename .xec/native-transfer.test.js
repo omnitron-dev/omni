@@ -3,9 +3,9 @@ import { test } from 'node:test';
 import { createHash } from 'node:crypto';
 import { crc32, deflateRawSync, gzipSync } from 'node:zlib';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ExecutionEngine } from '@xec-sh/core';
 import { releaseCommand } from '@xec-sh/ops/release';
@@ -548,6 +548,33 @@ for (const outcome of ['complete', 'truncated', 'unavailable']) {
   });
 }
 
+for (const length of [1, 3]) {
+  test('odd final preparation range never overlaps or replays the prefix: ' + length + ' B', async (t) => {
+    const { input, selected } = await preparation(t);
+    const start = 8 * block, end = start + length - 1;
+    const stored = size => archive({ method: 0, members: [['sample.tgz', Buffer.alloc(size)]] }).zip;
+    const zip = stored(start + length - stored(0).length);
+    Object.assign(input.artifact, identify(zip));
+    const calls = [];
+    t.mock.method(ExecutionEngine.prototype, 'execute', async ({ args, stdout }) => {
+      const [from, to] = rangeOf(args);
+      calls.push([from, to]);
+      if (from === start && to === end) return { exitCode: 1 };
+      await new Promise(resolve => stdout.end(reply(zip, from, to), resolve));
+      return { exitCode: 0 };
+    });
+    if (length === 1) await assert.rejects(receiveArtifactZip(input), /GET failed/);
+    else assert.ok((await receiveArtifactZip(input)).equals(zip));
+    assert.deepEqual(calls, [
+      ...Array.from({ length: 8 }, (_, i) => [i * block, (i + 1) * block - 1]),
+      [start, end], [start, end], [start, end],
+      ...(length === 3 ? [[start, start], [start + 1, end]] : []),
+    ]);
+    assert.equal(selected.mock.callCount(), length === 3 ? 1 : 0);
+    assert.deepEqual(await readdir(input.directory), []);
+  });
+}
+
 test('exhaustion of one deferred range never selects or stages the incomplete archive', async (t) => {
   const { input, selected, zip } = await fixture(t, archive({ size: block, method: 0 }));
   const calls = [];
@@ -798,6 +825,85 @@ test('staging never overwrites an existing native receipt or archive', async (t)
     assert.equal(await readFile(reserved, 'utf8'), 'first writer');
   }
 });
+
+async function nativeFile(t, sample = archive({ method: 0 })) {
+  const { input, selected, verify, zip } = await fixture(t, sample);
+  const parent = await realpath(input.root);
+  const file = join(parent, 'native.zip');
+  await writeFile(file, zip, { mode: 0o600, flag: 'wx' });
+  input.context.nativeArchive = file;
+  // A refusal must never be satisfied by falling back to a network failure.
+  const get = t.mock.method(ExecutionEngine.prototype, 'execute', async ({ stdout }) => {
+    await new Promise(resolve => stdout.end('unexpected GET', resolve));
+    return { exitCode: 0 };
+  });
+  t.after(() => assert.equal(get.mock.callCount(), 0));
+  return { input, selected, verify, zip, file, parent };
+}
+
+test('local native archive verifies the private file, reselects before staging and never downloads', async (t) => {
+  const { input, selected, verify, file, zip } = await nativeFile(t);
+  const before = await stat(file);
+  assert.equal(before.uid, process.getuid());
+  assert.equal(before.mode & 0o7777, 0o600);
+  assert.equal(before.nlink, 1);
+  await receiveNative(input);
+  assert.equal(selected.mock.callCount(), 1);
+  await verify();
+  assert.ok((await readFile(file)).equals(zip));
+});
+
+for (const failure of ['relative', 'owner', 'readable', 'executable', 'hardlink', 'symlink', 'parent link',
+  'size', 'digest', 'corrupt ZIP', 'wrong proof']) {
+  test('local native archive refuses ' + failure + ' without selection or staging', async (t) => {
+    const sample = failure === 'wrong proof' ? archive({ proof: { attempt: evidence.attempt + 1 } }) : undefined;
+    const { input, selected, file, parent, zip } = await nativeFile(t, sample);
+    const alias = join(parent, 'alias');
+    if (failure === 'relative') input.context.nativeArchive = relative(process.cwd(), file);
+    if (failure === 'owner') {
+      const uid = process.getuid();
+      t.mock.method(process, 'getuid', () => uid + 1);
+    }
+    if (failure === 'readable') await chmod(file, 0o640);
+    if (failure === 'executable') await chmod(file, 0o700);
+    if (failure === 'hardlink') await link(file, alias);
+    if (failure === 'symlink') {
+      await symlink(file, alias);
+      input.context.nativeArchive = alias;
+    }
+    if (failure === 'parent link') {
+      await symlink(parent, alias, 'dir');
+      input.context.nativeArchive = join(alias, 'native.zip');
+    }
+    if (failure === 'size') input.artifact.size_in_bytes++;
+    if (failure === 'digest') input.artifact.digest = 'sha256:' + '0'.repeat(64);
+    if (failure === 'corrupt ZIP') {
+      zip[45] ^= 1; // The outer pin matches; the stored member no longer does.
+      await writeFile(file, zip);
+      Object.assign(input.artifact, identify(zip));
+    }
+    await assert.rejects(receiveNative(input));
+    assert.equal(selected.mock.callCount(), 0);
+    assert.deepEqual(await readdir(input.directory), []);
+  });
+}
+
+for (const reason of ['changed selection', 'cancelled']) {
+  test('local native archive cannot publish after final recheck: ' + reason, async (t) => {
+    const { input, selected } = await nativeFile(t);
+    const abort = new AbortController();
+    input.context.signal = abort.signal;
+    input.select = async () => {
+      const current = await selected();
+      if (reason === 'cancelled') abort.abort();
+      else current.id++;
+      return current;
+    };
+    await assert.rejects(receiveNative(input));
+    assert.equal(selected.mock.callCount(), 1);
+    assert.deepEqual(await readdir(input.directory), []);
+  });
+}
 
 test('caller-selected GitHub transport still owns the entire download of a large native artifact', async (t) => {
   const { input } = await fixture(t);

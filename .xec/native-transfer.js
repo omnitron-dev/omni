@@ -1,10 +1,11 @@
 // GitHub's artifact ID is immutable within an attempt. Keep bytes private until a
 // second selection and the ZIP digest agree. No mutation is retried.
 import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
 import { Writable } from 'node:stream';
 import { setTimeout as pause } from 'node:timers/promises';
-import { writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { lstat, open, realpath, writeFile } from 'node:fs/promises';
+import { isAbsolute, join } from 'node:path';
 import { $ } from '@xec-sh/core';
 import { decodeNativeZip, maxZip } from './native-zip.js';
 
@@ -92,6 +93,33 @@ function sliceReply(raw, range, size) {
     'unexpected encoding'
   );
   return body;
+}
+
+// Only the source of the ZIP bytes changes. The live run, exact length,
+// digest, two expected members and second GitHub selection remain mandatory.
+async function readArchive(file, output, signal) {
+  ensure(typeof file === 'string' && isAbsolute(file) && typeof process.getuid === 'function', 'private archive required');
+  const initial = await lstat(file, { bigint: true });
+  const same = (stat) =>
+    stat.isFile() && stat.dev === initial.dev && stat.ino === initial.ino && stat.ctimeNs === initial.ctimeNs &&
+    stat.uid === BigInt(process.getuid()) && stat.nlink === 1n &&
+    [0o400n, 0o600n].includes(stat.mode & 0o7777n) && stat.size === BigInt(output.length);
+  ensure(same(initial) && (await realpath(file)) === file, 'unsafe archive or length mismatch');
+  const source = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    ensure(same(await source.stat({ bigint: true })), 'replaced archive');
+    let offset = 0;
+    while (offset < output.length) {
+      signal.throwIfAborted();
+      const { bytesRead } = await source.read(output, offset, Math.min(blockSize, output.length - offset), offset);
+      ensure(bytesRead > 0, 'truncated archive');
+      offset += bytesRead;
+    }
+    ensure(same(await source.stat({ bigint: true })) && same(await lstat(file, { bigint: true })) &&
+      (await realpath(file)) === file, 'archive changed during verification');
+  } finally {
+    await source.close();
+  }
 }
 
 async function receive({ root, repo, artifact, context, evidence, select, timeoutMs, progress }, get, kind) {
@@ -202,6 +230,14 @@ async function receive({ root, repo, artifact, context, evidence, select, timeou
     } catch (error) {
       group.abort(error);
     }
+  }
+  if (context.nativeArchive !== undefined) {
+    ensure(kind === 'native', 'expected native archive');
+    await readArchive(context.nativeArchive, archive, signal);
+    signal.throwIfAborted();
+    completed = size;
+    fresh.length = 0;
+    progress('Read ' + size + ' retained native bytes for verification');
   }
   while (fresh.length) {
     let ranges = fresh;

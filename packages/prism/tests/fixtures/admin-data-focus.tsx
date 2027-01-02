@@ -54,9 +54,19 @@ function ReviewQueue() {
   </>;
 }
 
+function DensePager() {
+  const [size, setSize] = useState(25);
+  return <AdminDataTable dense data={rows.slice(0, 1)} rowKey={row => row.id} scrollLabel="Items"
+    columns={[{ key: 'id', header: 'Name', render: row => row.id }]}
+    page={0} total={46} pageSize={size} pageSizeOptions={[10, 25, 50]}
+    onPageChange={() => {}} onPageSizeChange={setSize} />;
+}
+
 function render(state: string) {
-  if (state === 'review') {
-    flushSync(() => root.render(<ThemeProvider theme={theme}><ReviewQueue /></ThemeProvider>));
+  if (state === 'review' || state === 'size-dense') {
+    flushSync(() => root.render(
+      <ThemeProvider theme={theme}>{state === 'review' ? <ReviewQueue /> : <DensePager />}</ThemeProvider>
+    ));
     return;
   }
   const wide = state.startsWith('actions');

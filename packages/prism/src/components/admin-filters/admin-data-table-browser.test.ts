@@ -4,6 +4,35 @@ import type { Page } from '@playwright/test';
 import { expect, it } from 'vitest';
 import { browserAssets } from '../../../tests/fixtures/browser-assets.js';
 
+async function checkPageSize(page: Page) {
+  await page.getByRole('region', { name: 'Items' }).focus();
+  await page.keyboard.press('Tab');
+  const size = page.getByRole('combobox');
+  const measure = () => size.evaluate(node => {
+    // At 200% the number can overflow both edges of a fixed-height
+    // control even when the control itself fits inside the toolbar.
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const text = range.getBoundingClientRect();
+    const field = node.getBoundingClientRect();
+    const icon = node.parentElement!.querySelector('svg')!.getBoundingClientRect();
+    return {
+      value: node.textContent,
+      focused: document.activeElement === node,
+      visible: text.width > 0 && text.height > 0 && text.left >= field.left && text.right <= icon.left &&
+        text.top >= field.top && text.bottom <= field.bottom &&
+        field.left >= 0 && field.right <= innerWidth && field.top >= 0 && field.bottom <= innerHeight,
+      fits: node.scrollHeight <= node.clientHeight + 1 && node.scrollWidth <= node.clientWidth + 1,
+    };
+  });
+  expect(await measure()).toEqual({ value: '25', focused: true, visible: true, fits: true });
+  await page.keyboard.press('Enter');
+  expect(await page.getByRole('option', { selected: true }).textContent()).toBe('25');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Enter');
+  await expect.poll(measure).toEqual({ value: '50', focused: true, visible: true, fits: true });
+}
+
 async function checkCellFocus(page: Page, read: (state: string) => Promise<void>) {
   const region = page.getByRole('region', { name: 'Items' });
   const offset = () => region.evaluate(node => node.scrollLeft);
@@ -247,10 +276,12 @@ it.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_FIELD_BROWSER === 
       await press('Enter');
       await dialog.waitFor({ state: 'hidden' });
       expect(await focused(after)).toBe(true);
-      // The first fallback has a box inside the window but is fully clipped
-      // by its parent. Once the last row goes away the table stays visible.
       await page.emulateMedia({ reducedMotion: 'reduce' });
       await page.evaluate(() => { document.documentElement.style.fontSize = '200%'; });
+      await read('size-dense');
+      await checkPageSize(page);
+      // The first fallback has a box inside the window but is fully clipped
+      // by its parent. Once the last row goes away the table stays visible.
       await read('review');
       const queue = page.getByRole('region', { name: 'Pending requests' });
       const review = page.getByRole('button', { name: 'Review' });

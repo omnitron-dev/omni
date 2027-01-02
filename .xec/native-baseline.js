@@ -43,6 +43,6 @@ export async function restoreBaseline(env, provider, retain = retainNativeRuntim
 }
 
 export function restoreQualifiedReceiver() {
-  const provider = githubQualification({ root: process.cwd(), policy, run: releaseCommand, progress: console.log });
+  const provider = githubQualification({ root: process.cwd(), policy, run: releaseCommand, nativeFullGet: true, progress: console.log });
   return restoreBaseline(process.env, provider);
 }

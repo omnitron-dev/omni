@@ -160,7 +160,7 @@ export async function qualifySystemTransition(operation, env = process.env) {
   const { inputs, readerDirectory } = rehearsalInputs(temp, builds, receiverChain);
   const root = process.cwd();
   if (operation === 'preflight') {
-    const provider = githubQualification({ root, policy, run: releaseCommand });
+    const provider = githubQualification({ root, policy, run: releaseCommand, nativeFullGet: true });
     await preflightBuilds(inputs, operator, provider);
     return;
   }
@@ -171,7 +171,7 @@ export async function qualifySystemTransition(operation, env = process.env) {
       reader.nodeVersion !== process.version || inputs.some(({ pin }) => pin.runtime === reader.sha256 || pin.commit === operator))
     throw Error('Expected a clean, distinct operator built from the requested commit');
   if (operation === 'restore') {
-    const provider = githubQualification({ root, policy, run: releaseCommand });
+    const provider = githubQualification({ root, policy, run: releaseCommand, nativeFullGet: true, progress: console.log });
     if (readerDirectory !== temp) await fs.mkdir(readerDirectory, { mode: 0o700 });
     for (const { pin, directory } of inputs) await restoreBuild(pin, operator, operatorRoot, directory, provider);
     return;

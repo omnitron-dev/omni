@@ -3,13 +3,16 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { Writable } from 'node:stream';
-import { setTimeout as pause } from 'node:timers/promises';
+import timers from 'node:timers/promises';
 import { lstat, open, realpath, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { $ } from '@xec-sh/core';
 import { decodeNativeZip, maxZip } from './native-zip.js';
 
 class Refusal extends Error {}
+class InterruptedGet extends Refusal {
+  constructor() { super('GET failed'); }
+}
 function ensure(ok, reason) {
   if (!ok) throw new Refusal('GitHub artifact: ' + reason);
 }
@@ -17,7 +20,7 @@ const width = 6,
   blockSize = 1024 ** 2;
 // Capture binary bytes in a bounded private Writable, never as decoded stdout,
 // and give Xec no stderr destination or sensitive argument.
-async function capture(root, argv, signal, max) {
+async function capture(root, argv, signal, max, destination) {
   const output = [],
     controller = new AbortController();
   let bytes = 0;
@@ -25,10 +28,18 @@ async function capture(root, argv, signal, max) {
     write(chunk, _encoding, done) {
       bytes += chunk.length;
       if (bytes > max) controller.abort();
+      else if (destination) destination.set(chunk, bytes - chunk.length);
       else output.push(Buffer.from(chunk));
       done();
     },
   });
+  function interrupted() {
+    signal.throwIfAborted();
+    ensure(bytes <= max, 'response too large');
+    // A partial or otherwise failed body is not an empty transport outage.
+    ensure(!destination || bytes === 0, 'interrupted archive response');
+    throw new InterruptedGet();
+  }
   let result;
   try {
     result = await $.execute({
@@ -54,13 +65,20 @@ async function capture(root, argv, signal, max) {
       nothrow: true,
       throwOnNonZeroExit: false,
     });
-  } catch {
-    throw new Refusal(bytes > max ? 'response too large' : 'GET failed');
+  } catch (error) {
+    signal.throwIfAborted();
+    if (destination && bytes <= max && error?.name === 'AbortError') throw new Refusal('archive GET cancelled');
+    interrupted();
   }
   signal.throwIfAborted();
   ensure(bytes <= max, 'response too large');
-  if (result.exitCode !== 0 || result.signal || result.aborted || !sink.writableFinished)
-    throw new Refusal('GET failed');
+  if (destination) {
+    ensure(!result.aborted && !result.signal, 'archive GET cancelled');
+    if (result.exitCode !== 0) interrupted();
+    ensure(sink.writableFinished && bytes === destination.length, 'archive length mismatch');
+    return destination;
+  }
+  if (result.exitCode !== 0 || result.signal || result.aborted || !sink.writableFinished) interrupted();
   return Buffer.concat(output);
 }
 function sliceReply(raw, range, size) {
@@ -122,7 +140,7 @@ async function readArchive(file, output, signal) {
   }
 }
 
-async function receive({ root, repo, artifact, context, evidence, select, timeoutMs, progress }, get, kind) {
+async function receive({ root, repo, artifact, context, evidence, select, timeoutMs, progress, fullGet }, get, kind) {
   const { id, size_in_bytes: size, digest, name } = artifact;
   const { commit, previous, node } = context;
   const source = kind === 'native' ? (evidence.workflowCommit ?? commit) : commit;
@@ -167,10 +185,20 @@ async function receive({ root, repo, artifact, context, evidence, select, timeou
   const signal = AbortSignal.any(context.signal ? [group.signal, budget, context.signal] : [group.signal, budget]);
   signal.throwIfAborted();
   const archive = Buffer.allocUnsafe(size);
+  const route = 'repos/' + repo + '/actions/artifacts/' + id + '/zip';
   const fresh = Array.from({ length: Math.ceil(size / blockSize) }, (_, i) => i * blockSize);
   let completed = 0,
     limit = width;
-  async function readRange(from, to) {
+  const wait = async ms => {
+    try {
+      await timers.setTimeout(ms, undefined, { signal });
+    } catch (error) {
+      signal.throwIfAborted();
+      throw error;
+    }
+    signal.throwIfAborted();
+  };
+  async function readRange(from, to, refresh = false) {
     signal.throwIfAborted();
     const args = [
       'api',
@@ -181,13 +209,40 @@ async function receive({ root, repo, artifact, context, evidence, select, timeou
       '-i',
       '-H',
       'Accept-Encoding: identity',
+      ...(refresh ? ['-H', 'Cache-Control: no-cache'] : []),
       '-H',
       'Range: bytes=' + from + '-' + to,
-      'repos/' + repo + '/actions/artifacts/' + id + '/zip',
+      route,
     ];
     const bytes = await get(root, args, signal, to - from + 1 + 65536);
     signal.throwIfAborted();
     sliceReply(bytes, { from, to }, size).copy(archive, from);
+  }
+  // Only one stranded native block is eligible. Reconfirm the original ID
+  // before requesting uncached ranges from the very same GitHub endpoint.
+  // At most four serial pieces, plus one split of a failed piece (six GETs
+  // total). Neither a verified prefix nor a malformed response is replayed.
+  async function repairNative(from, to) {
+    await wait(4000);
+    ensure(valid(await select(signal)), 'selection changed during download');
+    signal.throwIfAborted();
+    progress('Recovering the remaining ' + (to - from + 1) + ' native bytes after checking the artifact');
+    const step = Math.ceil((to - from + 1) / 4);
+    let split = false;
+    for (let first = from; first <= to; first += step) {
+      const last = Math.min(first + step - 1, to);
+      try {
+        await readRange(first, last, true);
+      } catch (error) {
+        signal.throwIfAborted();
+        if (split || first === last || !(error instanceof InterruptedGet)) throw error;
+        split = true;
+        await wait(8000);
+        const middle = first + Math.floor((last - first + 1) / 2);
+        await readRange(first, middle - 1, true);
+        await readRange(middle, last, true);
+      }
+    }
   }
   async function worker(pass, retry) {
     try {
@@ -202,7 +257,7 @@ async function receive({ root, repo, artifact, context, evidence, select, timeou
           await readRange(from, to);
         } catch (error) {
           signal.throwIfAborted();
-          if (!(error instanceof Refusal) || error.message !== 'GET failed') throw error;
+          if (!(error instanceof InterruptedGet)) throw error;
           if (retry < 2) {
             // Retire excess workers as their reads finish. A verified range
             // never enters the retry queue.
@@ -211,14 +266,21 @@ async function receive({ root, repo, artifact, context, evidence, select, timeou
             continue;
           }
           // One stranded range can otherwise waste an entire large download.
-          // Split only that hole, once, under the original deadline. Never
-          // subdivide a malformed response or retry a failed half.
+          // Keep the original deadline, including any native suffix repair.
           const length = to - from + 1;
           if (completed + length !== size || completed * 10 < size * 9 || length < 2) throw error;
           const middle = from + Math.floor(length / 2);
           progress('Reading the remaining ' + length + ' ' + kind + ' bytes in two ranges');
-          await readRange(from, middle - 1);
-          await readRange(middle, to);
+          let remaining = from;
+          try {
+            await readRange(from, middle - 1);
+            remaining = middle;
+            await readRange(middle, to);
+          } catch (halfError) {
+            signal.throwIfAborted();
+            if (kind !== 'native' || remaining === to || !(halfError instanceof InterruptedGet)) throw halfError;
+            await repairNative(remaining, to);
+          }
         } finally {
           pass.active--;
         }
@@ -238,6 +300,23 @@ async function receive({ root, repo, artifact, context, evidence, select, timeou
     completed = size;
     fresh.length = 0;
     progress('Read ' + size + ' retained native bytes for verification');
+  } else if (kind === 'native' && fullGet === true && get === capture) {
+    // Stream straight into the same bounded ZIP buffer. Only a transport
+    // failure before any bytes arrived may use the shared range deadline.
+    const args = ['api', '--hostname', 'github.com', '--method', 'GET', '-H', 'Accept-Encoding: identity', route];
+    try {
+      await capture(root, args, signal, size, archive);
+      signal.throwIfAborted();
+      completed = size;
+      fresh.length = 0;
+      progress('Received ' + size + '/' + size + ' native bytes');
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!(error instanceof InterruptedGet)) throw error;
+      ensure(valid(await select(signal)), 'selection changed during download');
+      signal.throwIfAborted();
+      progress('Native GET failed before any bytes arrived, trying verified ranges');
+    }
   }
   while (fresh.length) {
     let ranges = fresh;
@@ -248,25 +327,20 @@ async function receive({ root, repo, artifact, context, evidence, select, timeou
       ranges = pass.deferred;
       if (ranges.length) {
         progress('Deferred ' + ranges.length + ' ' + kind + ' ranges, retry ' + (retry + 1) + '/2');
-        try {
-          await pause(1000 * 2 ** retry, undefined, { signal });
-        } catch (error) {
-          signal.throwIfAborted();
-          throw error;
-        }
+        await wait(1000 * 2 ** retry);
       }
     }
   }
   ensure(completed === size, 'incomplete transfer');
   // The native decoder checks the same digest before reading either member.
-  // Keep both paths single-pass over the ZIP and re-select only after validation.
+  // The final re-selection after validation is mandatory even after a repair.
   let payload = archive;
   if (kind === 'native') {
     payload = decodeNativeZip(archive, { size_in_bytes: size, digest, runId, attempt, commit, previous, node });
   } else {
     ensure('sha256:' + createHash('sha256').update(archive).digest('hex') === digest, 'GitHub archive digest');
   }
-  ensure(valid(await select()), 'selection changed during download');
+  ensure(valid(await select(signal)), 'selection changed during download');
   signal.throwIfAborted();
   return { payload, signal };
 }

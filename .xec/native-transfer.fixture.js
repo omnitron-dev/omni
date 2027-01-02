@@ -37,6 +37,14 @@ if (args[1] === repo + 'runs/42/artifacts?per_page=100') {
     if (second && drift === 'artifact') artifact.id++;
     process.stdout.write(JSON.stringify({ artifacts: [artifact], total_count: 1 }));
   }
+} else if (args.at(-1) === repo + 'artifacts/71/zip' && !args.includes('-i')) {
+  assert.deepEqual(await readdir('stage'), []);
+  assert.deepEqual(args, ['api', '--hostname', 'github.com', '--method', 'GET', '-H',
+    'Accept-Encoding: identity', repo + 'artifacts/71/zip']);
+  assert.equal(process.env.GH_PROMPT_DISABLED, '1');
+  assert.equal(process.env.GH_DEBUG, '');
+  if (process.env.FIXTURE_NO_RESPONSE === '1') process.exitCode = 1;
+  else await pipeline(createReadStream('sample.zip'), process.stdout);
 } else {
   assert.deepEqual(await readdir('stage'), []);
   const range = /^Range: bytes=(\d+)-(\d+)$/.exec(args.at(-2));

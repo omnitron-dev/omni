@@ -12,10 +12,12 @@ export function verifyPreparationRequest(request, { commit, version }) {
 }
 
 /** GitHub is one explicitly selected executor, never the source of release identity. */
-export function githubQualification({ root, policy, run, progress = () => {}, poll = delay }) {
+export function githubQualification({ root, policy, run, progress = () => {}, poll = delay, nativeFullGet = false }) {
   const repo = policy.repository;
+  const publicTransfer = () => run === releaseCommand && (!process.env.GH_HOST || process.env.GH_HOST === 'github.com');
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw Error('Invalid GitHub repository in release policy');
-  const api = async (route, args = []) => JSON.parse(await run(root, 'gh', ['api', 'repos/' + repo + '/' + route, ...args]) || 'null');
+  const api = async (route, args = [], signal) => JSON.parse(await run(root, 'gh',
+    ['api', 'repos/' + repo + '/' + route, ...args], ...(signal ? [{ signal }] : [])) || 'null');
   const check = (record, commit, workflow, event) => {
     if (!record || record.head_sha !== commit || record.head_branch !== policy.branch ||
         record.path !== '.github/workflows/' + workflow || record.event !== event ||
@@ -222,10 +224,10 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
     return wait(record, { ...context, name: 'Prepare npm archives', timeoutMs: policy.preparation.recipeTimeoutMs },
       workflow, 'workflow_dispatch', ['prepare']);
   }
-  async function selectArtifact(context, evidence, name, limit, preparation) {
+  async function selectArtifact(context, evidence, name, limit, preparation, signal) {
     // A workflow can retain artifacts from several attempts.
     const route = 'actions/runs/' + evidence.id + '/artifacts?per_page=100';
-    const reply = await api(preparation ? route + '&name=' + encodeURIComponent(name) : route);
+    const reply = await api(preparation ? route + '&name=' + encodeURIComponent(name) : route, [], signal);
     const matches = reply.artifacts.filter(artifact => artifact.name === name);
     const artifact = matches[0];
     if (matches.length !== 1 || artifact.expired || !Number.isSafeInteger(artifact.size_in_bytes) ||
@@ -240,17 +242,18 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
   // verify the workflow, exact attempt, signed-off receipt and runtime.
   async function preflightNative(pin) {
     const name = 'native-' + pin.commit + '-' + pin.node.slice(1) + '-' + pin.attempt;
-    await selectArtifact({ commit: pin.commit, receiver: true }, { id: pin.runId }, name, 2 * 1024 ** 3, false);
+    const limit = nativeFullGet && publicTransfer() ? maxZip : 2 * 1024 ** 3;
+    await selectArtifact({ commit: pin.commit, receiver: true }, { id: pin.runId }, name, limit, false);
   }
   async function downloadArtifact(context, evidence, directory, name, limit, preparation = false) {
     const selection = preparation ? context : { ...context, commit: evidence.workflowCommit };
-    const select = () => selectArtifact(selection, evidence, name, limit, preparation);
+    const fullGet = !preparation && nativeFullGet && context.nativeArchive === undefined && publicTransfer();
+    const select = signal => selectArtifact(selection, evidence, name, fullGet ? Math.min(limit, maxZip) : limit, preparation, signal);
     const artifact = await select();
     progress('Receiving ' + name + ' · ' + artifact.size_in_bytes + ' bytes');
-    // Custom transports still own all their I/O. On public GitHub send
-    // large, immutable artifacts through the same bounded range reader.
-    const ranged = run === releaseCommand && (!process.env.GH_HOST || process.env.GH_HOST === 'github.com') &&
-      artifact.size_in_bytes >= 8 * 1024 ** 2 && artifact.size_in_bytes <= maxZip;
+    // Custom transports still own all their I/O. Only the CI restorers opt
+    // into one bounded binary GET, with the same verification as ranges.
+    const ranged = publicTransfer() && artifact.size_in_bytes >= 8 * 1024 ** 2 && artifact.size_in_bytes <= maxZip;
     if (context.nativeArchive !== undefined && (!ranged || preparation))
       throw Error('A retained archive requires a verified public GitHub native transfer');
     if (ranged && preparation && context.preparationFiles) {
@@ -259,9 +262,9 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
       const zip = await receiveArtifactZip({ root, repo, context, evidence, artifact, select, progress,
         timeoutMs: policy.qualification.timeoutMs });
       return extractPreparationZip(zip, directory, context.preparationFiles, context.signal);
-    } else if (ranged && !preparation) {
+    } else if ((fullGet || ranged) && !preparation) {
       const { receiveNative } = await import('./native-transfer.js');
-      return receiveNative({ root, repo, context, evidence, directory, artifact, select, progress,
+      return receiveNative({ root, repo, context, evidence, directory, artifact, select, progress, fullGet,
         timeoutMs: policy.qualification.timeoutMs });
     } else {
       await run(root, 'gh', ['run', 'download', String(evidence.id), '--repo', repo, '--name', name, '--dir', directory],

@@ -7,6 +7,7 @@ import { chmod, link, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, sym
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import timers from 'node:timers/promises';
 import { ExecutionEngine } from '@xec-sh/core';
 import { releaseCommand } from '@xec-sh/ops/release';
 import { githubQualification } from './github-qualification.mjs';
@@ -352,6 +353,7 @@ function rangeOf(args) {
     '-i',
     '-H',
     'Accept-Encoding: identity',
+    ...(args.includes('Cache-Control: no-cache') ? ['-H', 'Cache-Control: no-cache'] : []),
     '-H',
     match[0],
     'repos/' + repo + '/actions/artifacts/71/zip',
@@ -512,7 +514,7 @@ test('transient range failures yield to fresh reads, reduce concurrency and retr
   await verify();
 });
 
-for (const outcome of ['complete', 'truncated', 'unavailable']) {
+for (const outcome of ['complete', 'truncated']) {
   test('one missing range near completion is split once and verified: ' + outcome, async (t) => {
     const { input, zip, selected, verify, events } = await fixture(t, archive({ size: 10 * block, method: 0 }));
     const calls = [];
@@ -522,7 +524,6 @@ for (const outcome of ['complete', 'truncated', 'unavailable']) {
       calls.push([from, to]);
       if (from === missed && to === missed + block - 1) return { exitCode: 1 };
       const last = from === missed + block / 2;
-      if (last && outcome === 'unavailable') return { exitCode: 1 };
       const data = reply(zip, from, to);
       await new Promise((resolve) => stdout.end(last && outcome === 'truncated' ? data.subarray(0, -1) : data, resolve));
       return { exitCode: 0 };
@@ -533,7 +534,7 @@ for (const outcome of ['complete', 'truncated', 'unavailable']) {
       assert.equal(selected.mock.callCount(), 1);
       assert.equal(events.at(-1), 'Received ' + zip.length + '/' + zip.length + ' native bytes');
     } else {
-      await assert.rejects(receiveNative(input), outcome === 'truncated' ? /length mismatch/ : /GET failed/);
+      await assert.rejects(receiveNative(input), /length mismatch/);
       assert.deepEqual(await readdir(input.directory), []);
       assert.equal(selected.mock.callCount(), 0);
     }
@@ -547,6 +548,84 @@ for (const outcome of ['complete', 'truncated', 'unavailable']) {
     ]);
   });
 }
+
+for (const outcome of ['recovered', 'unavailable', 'drift', 'malformed', 'digest', 'cancelled', 'late drift', 'backoff']) {
+  test('a failed native half reads only its unconfirmed suffix: ' + outcome, async (t) => {
+    const { input, zip, selected, verify, events } = await fixture(t, archive({ size: block + 3333, method: 0 }));
+    const stop = new AbortController();
+    input.context.signal = stop.signal;
+    const from = block, end = zip.length - 1;
+    const half = from + Math.floor((end - from + 1) / 2);
+    const ranges = [], pauses = [];
+    t.mock.method(timers, 'setTimeout', async (delay, _, { signal }) => {
+      assert.ok(signal instanceof AbortSignal);
+      pauses.push(delay);
+      if (outcome === 'backoff' && delay === 8000) stop.abort(Error('cancelled before split'));
+    });
+    input.select = async (signal) => {
+      assert.ok(signal instanceof AbortSignal);
+      const result = await selected();
+      if (outcome === 'drift' || outcome === 'late drift' && selected.mock.callCount() === 2)
+        result.workflow_run.run_attempt++;
+      if (outcome === 'cancelled') stop.abort(Error('cancelled before repair'));
+      return result;
+    };
+    let next = half;
+    t.mock.method(ExecutionEngine.prototype, 'execute', async ({ args, stdout, maxBuffer }) => {
+      const [start, last] = rangeOf(args);
+      assert.equal(maxBuffer, last - start + 1 + 65536);
+      if (args.includes('Cache-Control: no-cache')) {
+        ranges.push([start, last]);
+        assert.equal(selected.mock.callCount(), 1);
+        assert.equal(start, next);
+        assert.ok(last <= end && last - start < block / 4);
+        if (ranges.length === 1 || outcome === 'unavailable') return { exitCode: 1 };
+        const bytes = reply(zip, start, last);
+        if (outcome === 'digest') bytes[bytes.length - 1] ^= 1;
+        await new Promise(resolve => stdout.end(outcome === 'malformed' ? bytes.subarray(0, -1) : bytes, resolve));
+        next = last + 1;
+      } else {
+        if (last === end) return { exitCode: 1 };
+        await new Promise(resolve => stdout.end(reply(zip, start, last), resolve));
+      }
+      return { exitCode: 0 };
+    });
+    if (outcome === 'recovered') {
+      await receiveNative(input);
+      assert.equal(next, zip.length);
+      assert.equal(ranges.length, 6);
+      assert.equal(selected.mock.callCount(), 2);
+      assert.deepEqual(pauses, [1000, 2000, 4000, 8000]);
+      assert.equal(events.at(-1), 'Received ' + zip.length + '/' + zip.length + ' native bytes');
+      await verify();
+    } else {
+      const reason = { unavailable: /GET failed/, drift: /selection changed/, malformed: /length mismatch/,
+        digest: /archive digest/, cancelled: /cancelled before repair/, 'late drift': /selection changed/,
+        backoff: /cancelled before split/ };
+      await assert.rejects(receiveNative(input), reason[outcome]);
+      assert.equal(ranges.length, { unavailable: 2, drift: 0, malformed: 2, digest: 6, cancelled: 0, 'late drift': 6, backoff: 1 }[outcome]);
+      assert.equal(selected.mock.callCount(), outcome === 'late drift' ? 2 : 1);
+      assert.deepEqual(await readdir(input.directory), []);
+    }
+  });
+}
+
+test('a failed npm half cannot trigger native recovery or another selection', async (t) => {
+  const { input, zip, selected } = await preparation(t, block + 3333);
+  const calls = [];
+  t.mock.method(timers, 'setTimeout', async () => {});
+  t.mock.method(ExecutionEngine.prototype, 'execute', async ({ args, stdout }) => {
+    const [from, to] = rangeOf(args);
+    calls.push(from);
+    if (from === block) return { exitCode: 1 };
+    await new Promise(resolve => stdout.end(reply(zip, from, to), resolve));
+    return { exitCode: 0 };
+  });
+  await assert.rejects(receiveArtifactZip(input), /GET failed/);
+  assert.deepEqual(calls, [0, block, block, block, block]);
+  assert.equal(selected.mock.callCount(), 0);
+  assert.deepEqual(await readdir(input.directory), []);
+});
 
 for (const length of [1, 3]) {
   test('odd final preparation range never overlaps or replays the prefix: ' + length + ' B', async (t) => {
@@ -847,7 +926,7 @@ test('local native archive verifies the private file, reselects before staging a
   assert.equal(before.uid, process.getuid());
   assert.equal(before.mode & 0o7777, 0o600);
   assert.equal(before.nlink, 1);
-  await receiveNative(input);
+  await receiveNative({ ...input, fullGet: true });
   assert.equal(selected.mock.callCount(), 1);
   await verify();
   assert.ok((await readFile(file)).equals(zip));
@@ -911,6 +990,7 @@ test('caller-selected GitHub transport still owns the entire download of a large
   const driver = githubQualification({
     root: input.root,
     policy,
+    nativeFullGet: true,
     run: async (cwd, command, args) => {
       assert.equal(cwd, input.root);
       assert.equal(command, 'gh');
@@ -937,7 +1017,7 @@ test('caller-selected GitHub transport still owns the entire download of a large
   ]);
 });
 
-function offlineGitHub(t, root) {
+function offlineGitHub(t, root, fail, noResponse = false) {
   const local = fileURLToPath(new URL('./native-transfer.fixture.js', import.meta.url));
   const { PATH, GH_HOST } = process.env;
   const calls = [];
@@ -957,12 +1037,14 @@ function offlineGitHub(t, root) {
     assert.equal(options.shell, false);
     assert.equal(options.cwd, root);
     calls.push(options.args);
+    if (fail && options.args.includes('-i') && fail(...rangeOf(options.args))) return Promise.resolve({ exitCode: 1 });
     return execute.call(this, {
       ...options,
       command: process.execPath,
       args: [local, ...options.args],
       envMode: 'replace',
-      env: { ...options.env, FIXTURE_VISIT: String(calls.filter((args) => args[1] === options.args[1]).length) },
+      env: { ...options.env, FIXTURE_VISIT: String(calls.filter((args) => args[1] === options.args[1]).length),
+        FIXTURE_NO_RESPONSE: noResponse ? '1' : '0' },
     });
   });
   return calls;
@@ -980,7 +1062,7 @@ for (const drift of ['none', 'artifact', 'attempt']) {
     await writeFile(join(root, 'sample.zip'), zip);
     await writeFile(join(root, 'npm.json'), JSON.stringify({ artifact, drift, files: batch }));
     const calls = offlineGitHub(t, root);
-    const provider = githubQualification({ root, policy, run: releaseCommand });
+    const provider = githubQualification({ root, policy, run: releaseCommand, nativeFullGet: true });
     const request = { version, commit, preparation: evidence, preparationFiles: batch };
     const download = provider.downloadPreparation(request, '42', stage);
     if (drift === 'artifact') await assert.rejects(download, /selection changed/);
@@ -1034,6 +1116,91 @@ test('an injected npm transport owns the transfer even with a large ZIP and plan
   assert.deepEqual(await readdir(stage), []);
 });
 
+for (const noResponse of [false, true]) {
+  test('CI native GET streams >8 MiB through Xec with an empty transport failure: ' + noResponse, async (t) => {
+    const { input, zip, verify } = await fixture(t, archive({ size: 8 * block, method: 0 }));
+    const { root, artifact, directory } = input;
+    assert.ok(zip.length > 8 * block);
+    await writeFile(join(root, 'sample.zip'), zip);
+    await writeFile(join(root, 'selection.json'), JSON.stringify({ artifacts: [artifact], total_count: 1 }));
+    const calls = offlineGitHub(t, root, undefined, noResponse);
+    const provider = githubQualification({ root, policy, run: releaseCommand, nativeFullGet: true });
+    await provider.downloadNative(input.context, input.evidence, directory);
+    const listing = ['api', 'repos/' + repo + '/actions/runs/42/artifacts?per_page=100'];
+    const whole = ['api', '--hostname', 'github.com', '--method', 'GET', '-H',
+      'Accept-Encoding: identity', 'repos/' + repo + '/actions/artifacts/71/zip'];
+    assert.deepEqual(calls.filter(args => !args.includes('-i')),
+      [listing, whole, ...(noResponse ? [listing] : []), listing]);
+    if (noResponse) {
+      assert.deepEqual(calls[2], listing);
+      assert.deepEqual(calls.slice(3, -1).map(rangeOf).sort(([a], [b]) => a - b),
+        Array.from({ length: 9 }, (_, i) => [i * block, Math.min(zip.length, (i + 1) * block) - 1]));
+    } else assert.equal(calls.length, 3);
+    await verify();
+  });
+}
+
+test('CI full GET rejects an oversized selection before issuing a binary request', async (t) => {
+  const { input } = await fixture(t);
+  const { root, directory, artifact } = input;
+  artifact.size_in_bytes = 161 * block;
+  await writeFile(join(root, 'selection.json'), JSON.stringify({ artifacts: [artifact], total_count: 1 }));
+  const calls = offlineGitHub(t, root);
+  const provider = githubQualification({ root, policy, run: releaseCommand, nativeFullGet: true });
+  await assert.rejects(provider.downloadNative(input.context, input.evidence, directory), /missing, expired or ambiguous/);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(await readdir(directory), []);
+});
+
+for (const [mode, refusal] of [
+  ['short', /archive length mismatch/],
+  ['empty', /archive length mismatch/],
+  ['long', /response too large/],
+  ['partial', /interrupted archive response/],
+  ['digest', /archive digest/],
+  ['proof', /mismatched proof/],
+  ['cancel', /stop now/],
+  ['aborted', /archive GET cancelled/],
+  ['before fallback', /selection changed/],
+  ['after success', /selection changed/],
+]) {
+  test('CI full GET refuses without retrying or staging: ' + mode, async (t) => {
+    const { input, zip, selected } = await fixture(t, mode === 'proof' ? archive({ proof: { attempt: 5 } }) : undefined);
+    const stop = new AbortController();
+    input.context.signal = stop.signal;
+    const execute = t.mock.method(ExecutionEngine.prototype, 'execute', async ({ args, stdout, maxBuffer }) => {
+      assert.equal(maxBuffer, zip.length);
+      assert.equal(args.includes('-i'), false);
+      if (mode === 'empty') return { exitCode: 0 };
+      if (mode === 'aborted') return { exitCode: 1, aborted: true };
+      if (mode === 'cancel') stop.abort(Error('stop now'));
+      if (mode === 'before fallback' || mode === 'cancel') return { exitCode: 1 };
+      if (mode === 'digest') zip[11] ^= 1;
+      const data = mode === 'short' || mode === 'partial' ? zip.subarray(0, -1) : zip;
+      if (mode === 'long') stdout.write(Buffer.from([1]));
+      await new Promise(resolve => stdout.end(data, resolve));
+      return { exitCode: mode === 'partial' ? 1 : 0 };
+    });
+    const select = async () => ({ ...await selected(), id: input.artifact.id + 1 });
+    await assert.rejects(receiveNative({ ...input, fullGet: true, select }), refusal);
+    assert.equal(execute.mock.callCount(), 1);
+    assert.equal(selected.mock.callCount(), ['before fallback', 'after success'].includes(mode) ? 1 : 0);
+    assert.deepEqual(await readdir(input.directory), []);
+  });
+}
+
+test('CI fallback retains the original deadline and propagates it into re-selection', async (t) => {
+  const { input } = await fixture(t);
+  const execute = t.mock.method(ExecutionEngine.prototype, 'execute', async () => ({ exitCode: 1 }));
+  const select = async signal => {
+    assert.ok(signal instanceof AbortSignal);
+    await timers.setTimeout(1000, undefined, { signal }).catch(() => signal.throwIfAborted());
+  };
+  await assert.rejects(receiveNative({ ...input, fullGet: true, timeoutMs: 40, select }), { name: 'TimeoutError' });
+  assert.equal(execute.mock.callCount(), 1);
+  assert.deepEqual(await readdir(input.directory), []);
+});
+
 test('public GitHub path streams binary bytes through Xec and checks the selection again', async (t) => {
   const { input, zip, verify } = await fixture(t, archive({ size: 8 * block, method: 0 }));
   const { root, artifact, directory } = input;
@@ -1053,5 +1220,23 @@ test('public GitHub path streams binary bytes through Xec and checks the selecti
       .sort((a, b) => a[0] - b[0]),
     Array.from({ length: 9 }, (_, i) => [i * block, Math.min(zip.length, (i + 1) * block) - 1])
   );
+  await verify();
+});
+
+test('public native transfer rechecks the GitHub identity before repairing a failed first half through Xec', async (t) => {
+  const { input, zip, verify } = await fixture(t, archive({ size: 10 * block, method: 0 }));
+  const { root, artifact, directory } = input;
+  await writeFile(join(root, 'sample.zip'), zip);
+  await writeFile(join(root, 'selection.json'), JSON.stringify({ artifacts: [artifact], total_count: 1 }));
+  const start = 4 * block, piece = block / 4;
+  const pause = timers.setTimeout;
+  t.mock.method(timers, 'setTimeout', (ms, ...args) =>
+    [1000, 2000, 4000].includes(ms) ? Promise.resolve() : pause(ms, ...args));
+  const calls = offlineGitHub(t, root, (from, to) => from === start && to - from + 1 > piece);
+  const provider = githubQualification({ root, policy, run: releaseCommand });
+  await provider.downloadNative(input.context, input.evidence, directory);
+  assert.equal(calls.filter(args => args[1] === 'repos/' + repo + '/actions/runs/42/artifacts?per_page=100').length, 3);
+  assert.deepEqual(calls.filter(args => args.includes('Cache-Control: no-cache')).map(rangeOf),
+    Array.from({ length: 4 }, (_, i) => [start + piece * i, start + piece * (i + 1) - 1]));
   await verify();
 });

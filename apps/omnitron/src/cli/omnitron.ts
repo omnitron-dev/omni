@@ -1914,6 +1914,18 @@ release
         registryBundle?: string; registryBundleSha256?: string;
         tests?: 'all' | 'affected' | 'none'; testBase?: string },
     ) => {
+      if (options.issuer && options.runId !== undefined) {
+        // Only an omitted ID permits a new request. Validate before resolving the test baseline.
+        const { validateRunId } = await import('../services/pipeline-admission.js');
+        try {
+          validateRunId(options.runId);
+        } catch (error) {
+          const { emitError } = await import('../commands/output.js');
+          emitError(error, { outcome: 'not-started' });
+          process.exitCode = 1;
+          return;
+        }
+      }
       const { releaseBuildCommand, issuerBuildTests } = await import('../commands/release.js');
       const { parseFrameworkSource } = await import('../shared/framework-source.js');
       const { detach, frameworkRepository, frameworkRef, issuer, runId, previewTests, ...buildOptions } = options;
@@ -1938,7 +1950,7 @@ release
         const { pipelineRunCommand } = await import('../commands/pipeline.js');
         await pipelineRunCommand(deploymentBuildDefinition({ project: projectName, stack: options.for, nodeId: issuer,
           projectCommit: options.projectCommit, omniCommit: options.omniCommit,
-          ...await issuerBuildTests(projectName, options.for, options) }), { ...(runId && { runId }) });
+          ...await issuerBuildTests(projectName, options.for, options) }), { ...(runId !== undefined && { runId }) });
         return;
       }
       if (runId !== undefined) throw Error('--run-id requires --issuer');

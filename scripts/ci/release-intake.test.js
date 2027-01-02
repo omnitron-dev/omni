@@ -32,6 +32,17 @@ test('issuer accepts only the unique proof from the reviewed successful step', (
   assert.throws(() => producerReceipt(run, { ...input, role: 'candidate' }));
 });
 
+test('a successful issuer summary cannot override an unconfirmed remote step', () => {
+  const build = { name: input.step, status: 'success', remoteOutcome: 'completed', output: JSON.stringify(proof) };
+  const check = { name: 'check-source', status: 'success' };
+  const run = { id: input.runId, pipelineId: input.pipelineId, review: { definitionRevision: input.revision }, status: 'success' };
+  assert.deepEqual(producerReceipt({ ...run, steps: [check, build] }, input), proof);
+  for (const step of [check, build]) {
+    const steps = [check, build].map(item => item === step ? { ...item, remoteOutcome: 'unconfirmed' } : item);
+    assert.throws(() => producerReceipt({ ...run, steps }, input), /unconfirmed/);
+  }
+});
+
 test('intake rejects traversal, links, duplicate and foreign files', () => {
   const declaration = '.remote-sources/' + proof.declarations + '.json';
   const base = ['sample-1/manifest.json', declaration];

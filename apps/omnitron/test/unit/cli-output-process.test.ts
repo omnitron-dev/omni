@@ -45,6 +45,17 @@ describe('actual CLI machine output boundary', () => {
     expect(result.stderr).toContain("unknown option '--unknown-cli-option'");
     expect(result.instanceCreated).toBe(false);
   });
+  it.each(['', '   '])('rejects an explicit blank issuer run ID %j before resolving the build', runId => {
+    const result = run(['--json', 'release', 'build', 'sample', '--issuer', 'builder', '--for', 'test',
+      '--project-commit', 'a'.repeat(40), '--omni-commit', 'b'.repeat(40), '--run-id', runId]);
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(JSON.parse(result.stderr)).toMatchObject({
+      ok: false, outcome: 'not-started', error: expect.stringMatching(/runId.*UUID v4/),
+    });
+    expect(result.instanceCreated).toBe(false);
+  });
   it.each([false, true])(
     'rejects lifecycle mutation before private state is created (environment=%s)',
     (environment) => {

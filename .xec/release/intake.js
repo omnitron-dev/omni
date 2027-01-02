@@ -31,6 +31,8 @@ export function producerReceipt(run, input) {
       !digest(input.revision) || !sha(input.commit) || !sha(input.sdk) || !Array.isArray(run?.steps) || run.id !== input.runId ||
       run.pipelineId !== input.pipelineId || run.review?.definitionRevision !== input.revision || run.status !== 'success')
     throw Error('Expected the successful reviewed issuer Pipeline');
+  if (run.steps.some(step => step.remoteOutcome === 'unconfirmed'))
+    throw Error('Issuer Pipeline contains unconfirmed remote work');
   const steps = run.steps.filter(step => step.name === input.step);
   if (steps.length !== 1 || steps[0].status !== 'success') throw Error('Issuer step did not succeed');
   const matches = String(steps[0].output).split('\n').flatMap(line => {

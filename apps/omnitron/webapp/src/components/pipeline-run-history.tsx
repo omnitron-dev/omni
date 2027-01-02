@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useRef, useState, type Ref, type RefObject } from 'react';
 import { Box, Button, Chip, Select, Stack, Typography, multilineChipSx, useMediaQuery } from '@omnitron-dev/prism/ui';
 import { SearchInput } from '@omnitron-dev/prism/components/search-input';
 import { AdminDataTable, type ColumnDef } from '@omnitron-dev/prism/components/admin-filters';
@@ -44,15 +44,18 @@ const tableStyle = {
   '& .MuiTablePagination-spacer': { display: 'none' },
 };
 
-export function PipelineRunHistory({ runs, loading, error, scoped, onOpen }: {
+export function PipelineRunHistory({ runs, loading, error, scoped, onOpen, viewportRef, searchRef }: {
   runs: PipelineRunSummary[];
   loading: boolean;
   error: string | null;
   scoped: boolean;
   onOpen?: (run: PipelineRunSummary) => void;
+  viewportRef?: Ref<HTMLDivElement>;
+  searchRef?: RefObject<HTMLInputElement | null>;
 }) {
   const compact = useMediaQuery('(max-width: 749px)');
-  const input = useRef<HTMLInputElement>(null);
+  const localSearch = useRef<HTMLInputElement>(null);
+  const input = searchRef ?? localSearch;
   const [query, setQuery] = useState('');
   const [status, setStatus] = useState('');
   const [page, setPage] = useState(0);
@@ -140,7 +143,7 @@ export function PipelineRunHistory({ runs, loading, error, scoped, onOpen }: {
         {onlyMatch && ' · Enter opens run'}
       </Typography>}
     </Stack>
-    <AdminDataTable<PipelineRunSummary> dense scrollLabel="Automation run history" minWidth={0}
+    <AdminDataTable<PipelineRunSummary> dense scrollLabel="Automation run history" minWidth={0} viewportRef={viewportRef}
       rowKey={run => run.id} columns={columns} sx={tableStyle} onRowClick={onOpen}
       data={rows.slice(current * pageSize, (current + 1) * pageSize)} total={rows.length}
       loading={loading} loadError={error} loadErrorLabels={{ partial: 'Showing the last available run history' }}

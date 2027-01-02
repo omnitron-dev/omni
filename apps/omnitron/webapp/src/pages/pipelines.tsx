@@ -1,6 +1,6 @@
 import { Link as RouterLink, useSearchParams } from 'react-router-dom';
 import { flowHref, useWorkspace } from 'src/routes/workspace';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
 import Dialog from '@mui/material/Dialog';
@@ -9,11 +9,12 @@ import DialogActions from '@mui/material/DialogActions';
 import DialogContent from '@mui/material/DialogContent';
 import DialogTitle from '@mui/material/DialogTitle';
 import Drawer from '@mui/material/Drawer';
+import useMediaQuery from '@mui/material/useMediaQuery';
 import IconButton from '@mui/material/IconButton';
 import Stack from '@mui/material/Stack';
 import TextField from '@mui/material/TextField';
 import Tooltip from '@mui/material/Tooltip';
-import { useCopyToClipboard } from '@omnitron-dev/prism/core';
+import { useCopyToClipboard, useOverlayFocusReturn } from '@omnitron-dev/prism/core';
 import { CheckIcon, CopyIcon } from '@omnitron-dev/prism/icons';
 import Typography from '@mui/material/Typography';
 import { Tabs } from '@omnitron-dev/prism/components/tabs';
@@ -59,6 +60,13 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
   const requested = search.getAll('run');
   const invalidRun = !workspace && (requested.length > 1 || (requested.length === 1 && !requested[0]?.trim()));
   const selectedRun = workspace ? localRun : reads.detail && !invalidRun ? search.get('run') : null;
+  // A poll may finish a run and remove its row from the active filter.
+  const runViewport = useRef<HTMLDivElement>(null);
+  const runSearch = useRef<HTMLInputElement>(null);
+  const reducedMotion = useMediaQuery('(prefers-reduced-motion: reduce)');
+  const restoreRunFocus = useOverlayFocusReturn(Boolean(selectedRun), {
+    fallbackFocusRef: [runViewport, runSearch], waitForExit: true,
+  });
   const requestedView = search.get('view');
   const defaultView = !reads.definitions && reads.runs ? 'runs' : 'definitions';
   const globalView = requestedView === 'definitions' || requestedView === 'runs' ? requestedView : defaultView;
@@ -280,6 +288,7 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
         />
       ) : (
         <PipelineRunHistory runs={runs} scoped={!!workspace}
+          viewportRef={runViewport} searchRef={runSearch}
           onOpen={readDetail ? item => { setActionError(null); setSelectedRun(item.id); } : undefined}
           loading={workspace ? scoped.loading : readRuns && history.loading} error={historyError} />
       )}
@@ -397,7 +406,10 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
         anchor="right"
         open={Boolean(selectedRun)}
         onClose={() => setSelectedRun(null)}
+        transitionDuration={reducedMotion ? 0 : undefined}
+        ModalProps={{ disableRestoreFocus: true }}
         slotProps={{
+          transition: { onExited: restoreRunFocus },
           paper: { role: 'dialog', 'aria-labelledby': 'pipeline-run-title',
             sx: { width: { xs: '100%', sm: 640 }, maxWidth: '100vw', overflow: 'hidden', boxSizing: 'border-box' } },
         }}

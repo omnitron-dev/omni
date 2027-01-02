@@ -396,6 +396,19 @@ for (const width of [320, 1360]) {
     await search.press('Escape');
     await expect(search).toHaveValue('');
     await expect(status).toHaveValue('active');
+
+    // The next poll can remove a completed run from the active filter.
+    await rows.press('ArrowDown');
+    await expect(rows.getByRole('row', { name: /Publish catalog/ })).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(drawer).toBeVisible();
+    selected.status = 'success';
+    await expect(page.getByText('No runs match these filters.')).toBeAttached();
+    await page.keyboard.press('Escape');
+    await expect(drawer).toHaveCount(0);
+    await expect(rows).toBeFocused();
+    await expect(rows).toBeInViewport();
+    await expect(status).toHaveValue('active');
     expect(new Set(calls)).toEqual(new Set([selected.id]));
   });
 }

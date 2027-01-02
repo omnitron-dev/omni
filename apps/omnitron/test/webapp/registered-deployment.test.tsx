@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import '@testing-library/jest-dom/vitest';
 import type { PipelineRun } from '../../src/shared/dto/pipelines.js';
@@ -59,6 +60,46 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('registered application deployments', () => {
+  it('returns to the filtered history when a run finishes while its details are open', async () => {
+    const run = { ...saved('run-1'), status: 'running', pipelineName: item.name };
+    api.listRuns.mockResolvedValue([run]);
+    const user = userEvent.setup();
+    draw('/pipelines?view=runs');
+    await screen.findByText(item.name);
+    await user.selectOptions(screen.getByLabelText('Run status'), 'active');
+    const history = screen.getByRole('region', { name: 'Automation run history' });
+    history.getBoundingClientRect = () => new DOMRect(8, 180, 304, 230);
+    // The table's paper clips the scrollable region. Happy DOM has no layout.
+    const paper = history.parentElement!;
+    paper.getBoundingClientRect = history.getBoundingClientRect;
+    Object.defineProperties(paper, { clientWidth: { value: 304 }, clientHeight: { value: 230 } });
+    act(() => history.focus());
+    await user.keyboard('{ArrowDown}');
+    const row = screen.getByRole('row', { name: /run-1/ });
+    expect(row).toHaveFocus();
+    await user.keyboard('{Enter}');
+    const details = await screen.findByRole('dialog');
+    const close = screen.getByTitle('Close run details');
+    act(() => close.focus());
+    api.listRuns.mockResolvedValue([{ ...run, status: 'success' }]);
+    const visibility = vi.spyOn(document, 'visibilityState', 'get');
+    try {
+      for (const state of ['hidden', 'visible'] as const) {
+        visibility.mockReturnValue(state);
+        fireEvent(document, new Event('visibilitychange'));
+      }
+      await screen.findByText('No runs match these filters.');
+      expect(row).not.toBeInTheDocument();
+      expect(close).toHaveFocus();
+      await user.keyboard('{Escape}');
+      await waitFor(() => expect(details).not.toBeInTheDocument());
+      expect(history).toHaveFocus();
+      expect(screen.getByLabelText('Run status')).toHaveValue('active');
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
   it('uses one scoped catalog read, ignores wrong destinations and refuses to guess between candidates', async () => {
     api.listPipelines.mockResolvedValueOnce({ items: [{ ...item, deployment: { ...target, nodeId: 'another' } }], total: 1 });
     const { result, rerender } = renderHook(destination => useRegisteredDeployment(destination), { initialProps: scope });

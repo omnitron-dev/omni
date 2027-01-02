@@ -26,7 +26,7 @@ const { sealReleaseArtifactCommand, verifyLaunchRelease } = await load('release/
 const temp = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'storage-bootstrap-')));
 
 try {
-  // Resolve the two public subpaths as an external ESM consumer. In particular,
+  // Resolve the public subpaths as an external ESM consumer. In particular,
   // no direct import of bootstrap-process or the attachment registry is allowed.
   const scope = path.join(temp, 'node_modules/@omnitron-dev');
   await fs.mkdir(scope, { recursive: true });
@@ -35,12 +35,29 @@ try {
   const consumer = path.join(temp, 'consumer.js');
   await fs.writeFile(consumer, `
     export * as api from '@omnitron-dev/omnitron/storage-bootstrap';
+    export { readStorageHeadroom } from '@omnitron-dev/omnitron/storage-batch';
     export { verifyInstalledRuntime } from '@omnitron-dev/omnitron/runtime';
     export const resolved = import.meta.resolve('@omnitron-dev/omnitron/storage-bootstrap');
   `);
-  const { api, verifyInstalledRuntime, resolved } = await import(pathToFileURL(consumer).href);
+  const { api, readStorageHeadroom, verifyInstalledRuntime, resolved } = await import(pathToFileURL(consumer).href);
   assert.equal(resolved, pathToFileURL(path.join(dist, 'orchestrator/storage-bootstrap.js')).href);
   assert.deepEqual(Object.keys(api), ['startStorageBootstrap']);
+  // The consumer and its owner must agree on compiled snapshot and debt encoding.
+  const { StorageAdmission } = await load('infrastructure/storage-admission');
+  const GiB = 1024 ** 3;
+  const policy = { project: 'shop', stack: 'test', job: 'catalog', expectedOwner: 'owner',
+    destinations: [], maxScratchBytes: GiB };
+  const admission = new StorageAdmission({ kvGetSync: () => null }, async () => {
+    const now = Date.now(), measuredAt = new Date(now).toISOString();
+    return { id: 'sample-1', owner: policy.expectedOwner, measuredAt, expiresAt: new Date(now + 30_000).toISOString(),
+      volumes: [], gaps: [], writeVerified: false, host: [{ role: 'scratch', device: '100', observedAt: measuredAt,
+        totalBytes: 512 * GiB, availableBytes: 12 * GiB }] };
+  }, () => policy.expectedOwner);
+  const view = await readStorageHeadroom({ storageStatus: async query => admission.status(query) },
+    policy, await admission.observe());
+  assert.equal(view.state, 'observed');
+  assert.equal(view.minimumMarginBytes, 4 * GiB);
+  assert.equal(view.writeVerified, false);
 
   const source = path.join(temp, 'source'), root = path.join(temp, 'installed');
   await fs.mkdir(path.join(source, 'dist'), { recursive: true });

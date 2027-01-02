@@ -15,6 +15,11 @@ import { FleetRpcService } from '../../src/services/fleet.rpc-service.js';
 import { TelemetryRpcService } from '../../src/services/telemetry.rpc-service.js';
 import { ClusterRpcService } from '../../src/cluster/cluster.rpc-service.js';
 import { ProjectRpcService } from '../../src/services/project.rpc-service.js';
+import { InfrastructureRpcService } from '../../src/services/infrastructure.rpc-service.js';
+import { StorageAdmission } from '../../src/infrastructure/storage-admission.js';
+import type { IOmnitronInfraService } from '../../src/shared/dto/services.js';
+import type { StorageSnapshot } from '../../src/shared/dto/storage.js';
+import { readStorageHeadroom } from '../../src/shared/storage-batch.js';
 
 @Service('SessionFixture@1.0.0')
 class SessionFixture {
@@ -28,6 +33,7 @@ class SessionFixture {
 describe('live session authority across HTTP cache and persistent WebSocket', () => {
   const secret = new TextEncoder().encode('isolated-session-authority-fixture-secret');
   const fixture = new SessionFixture();
+  const infra = new InfrastructureRpcService(() => null);
   const heartbeat = vi.fn(), receive = vi.fn();
   const reviewStackStop = vi.fn((_project: string, _stack: string, keepInfrastructure = false) => ({
     digest: null, targets: [], ...(keepInfrastructure && { keepInfrastructure: true }),
@@ -56,6 +62,7 @@ describe('live session authority across HTTP cache and persistent WebSocket', ()
     netron.registerTransport('ws', () => new WebSocketTransport());
     netron.registerTransportServer('ws', { name: 'ws', options: { host: '127.0.0.1', port: 0, invocationWrapper: wrapper } });
     await netron.start(); await netron.peer.exposeService(fixture);
+    await netron.peer.exposeService(infra);
     await netron.peer.exposeService(new SyncRpcService({ receiveBatch: receive, ackDrained: () => ({ released: 0 }),
       acknowledgeReconciliation: () => ({}), readUnverifiedMetrics: () => [] } as never));
     await netron.peer.exposeService(new FleetRpcService({ heartbeat, getSummary: () => ({ total: 0 }) } as never));
@@ -98,6 +105,52 @@ describe('live session authority across HTTP cache and persistent WebSocket', ()
   it('rejects a signed admin credential without a human session', async () => {
     expect((await request(await mint({ role: 'admin' }))).status).toBe(401);
     expect(fixture.effects).toBe(0);
+  });
+  it('reads pinned storage headroom over Netron only while the operator has authority', async () => {
+    const scope = { project: 'sample', stack: 'dev', job: 'index' };
+    const owner = randomUUID(), GiB = 1024 ** 3;
+    const destinations = (['postgres-data', 'postgres-wal'] as const).map(storageRole => ({
+      service: 'db', role: storageRole, containerId: 'a'.repeat(64), startedAt: '2026-08-01T00:00:00.000000123Z',
+      mount: '/data', maxBytes: GiB,
+    }));
+    const policy = { ...scope, expectedOwner: owner, destinations };
+    const collect = vi.fn(async (): Promise<StorageSnapshot> => {
+      const now = Date.now(), measuredAt = new Date(now).toISOString();
+      const reading = { observedAt: measuredAt, totalBytes: 512 * GiB, availableBytes: 17 * GiB };
+      return { id: randomUUID(), owner, measuredAt, expiresAt: new Date(now + 30_000).toISOString(),
+        writeVerified: false, gaps: [], host: [{ ...reading, device: '10', role: 'scratch' }],
+        volumes: [{ ...reading, engine: 'test', device: '20', filesystemId: 'same',
+          uses: destinations.map(({ service, role: storageRole, containerId, startedAt, mount }) => ({
+            ...reading, project: scope.project, stack: scope.stack, container: 'db', service, role: storageRole, containerId, startedAt, mount,
+          })) }] };
+    });
+    infra.setStorageAdmission(new StorageAdmission({
+      kvGetSync: () => null, kvUpdateSync: () => { throw Error('Unexpected storage mutation'); },
+    }, collect, () => owner));
+    const peer = await client.connect(ws);
+    if (!(peer instanceof RemotePeer)) throw Error('Expected native Netron peer');
+    try {
+      role = 'operator';
+      const credential = await mint({ role, sid: 'active' });
+      expect((await peer.runTask('authenticate', { token: credential })).success).toBe(true);
+      const remote = await peer.queryInterface<IOmnitronInfraService>('OmnitronInfra');
+      const sample = await remote.observeStorage();
+      const expected = {
+        state: 'observed', writeVerified: false, snapshot: sample.id, owner, minimumMarginBytes: 9 * GiB,
+        volumes: [{ heldBytes: 0, destinations: [{ role: 'postgres-data' }, { role: 'postgres-wal' }] }],
+      };
+      expect(await readStorageHeadroom(remote, policy, sample)).toMatchObject(expected);
+      const input = { service: 'OmnitronInfra', input: [{ ...scope, headroom: sample.id }] };
+      const reply = await request(credential, 'storageStatus', input);
+      expect(reply.status).toBe(200);
+      expect(JSON.parse(reply.body).data).toMatchObject({ headroom: { snapshot: sample.id, heldBytes: [0, 0] } });
+      expect(await remote.storageStatus(scope)).toEqual({ submitted: false, revision: 0 });
+      role = 'viewer';
+      const viewer = await mint({ role, sid: 'active' });
+      expect((await request(viewer, 'storageStatus', input)).status).toBe(403);
+      expect(await readStorageHeadroom(remote, policy, sample)).toEqual({ state: 'unknown', unit: 'byte', writeVerified: false });
+      expect(collect).toHaveBeenCalledOnce();
+    } finally { await peer.disconnect(); }
   });
   it('keeps node liveness and replicated writes off the public RPC surface for every principal', async () => {
     const claims = { userId: 'victim', roles: ['service_role'], metadata: { principalType: 'service' } };

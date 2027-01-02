@@ -30,6 +30,14 @@ export interface StorageApproval {
   volumes: StorageJobEntry['volumes'];
   scratchBytes?: number;
 }
+/** The original intent never obtained approval in this journal. This is
+ * neither a controller settlement nor an application rollback receipt. */
+export interface StorageUnapprovedDecline {
+  readonly state: 'declined-unapproved';
+  readonly key: Readonly<StorageJobKey>;
+  readonly proofSha256: string;
+  readonly review: string;
+}
 /** Private reconciliation input. Never a permit, receipt, or authorization to retry. */
 export interface StorageObligation extends StorageJobEntry {
   state: 'ready' | 'started';
@@ -82,6 +90,11 @@ export interface StorageRecoveryOptions extends StorageDeclineOptions {
 export interface TrustedJournal {
   readonly journal: StorageJobJournal;
   approve(input: Readonly<StorageApproval>): StorageJobKey;
+  /** Compete with approve for a never-used ID. Requires both evidence digests.
+   * The scheduler must guard current ownership and the original journal. */
+  declineUnapproved(input: Readonly<StorageApproval>): StorageUnapprovedDecline | undefined;
+  /** Only this read may resolve a lost pre-approval decline response. */
+  readUnapprovedDecline(input: Readonly<StorageApproval>): StorageUnapprovedDecline | undefined;
   /** Read only. A false result or error must never trigger automatic approval. */
   matchesApproval(input: Readonly<StorageApproval>, key: Readonly<StorageJobKey>): boolean;
   /** Local claim history, including expired claims. Neither dispatch marker proves the business outcome. */
@@ -111,6 +124,7 @@ type Row = {
   version: string;
   // Only null is claimable. False fences even a worker with the previous reader.
   expires: string | null | false;
+  unapproved?: true;
   dispatched: boolean;
   outcome: StorageJobReceipt['outcome'] | null;
   settling: boolean | 'recovery';
@@ -333,8 +347,14 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     throw error;
   }
 
-  const version = (businessId: string, r: Pick<Row, 'revision' | 'inputs' | 'sizes' | 'scratch' | 'evidence'>) => {
+  const version = (businessId: string, r: Pick<Row, 'revision' | 'inputs' | 'sizes' | 'scratch' | 'evidence' | 'unapproved'>) => {
     const fields = [policyHash, businessId, r.revision, r.inputs, r.sizes, r.scratch];
+    // A reader that knows only v1/v2 must reject the ID on rollback, even
+    // though the terminal row occupies the same authenticated journal slot.
+    if (r.unapproved) {
+      check(r.evidence);
+      return digest(['storage-job/declined-unapproved/1', ...fields, r.evidence.proofSha256, r.evidence.review]);
+    }
     return r.evidence
       ? digest(['storage-job/2', ...fields, r.evidence.proofSha256, r.evidence.review])
       : digest(['storage-job/1', ...fields]);
@@ -462,7 +482,7 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     if (!same(pinned, keyOf(businessId, row))) return undefined;
     return transaction(false, () => {
       const actual = read(businessId).row;
-      if (!actual || !same(keyOf(businessId, actual), pinned) || actual.inputs !== row.inputs ||
+      if (!actual || actual.unapproved || !same(keyOf(businessId, actual), pinned) || actual.inputs !== row.inputs ||
           !same(actual.evidence, row.evidence) || !same(actual.sizes, row.sizes) || actual.scratch !== row.scratch)
         return undefined;
       return actual;
@@ -484,11 +504,12 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
   function capacity() {
     return transaction(false, () => capacityOf(count()));
   }
-  function approve(input: Readonly<StorageApproval>): StorageJobKey {
-    const { businessId, row } = envelope(input);
+  // The absent-ID decision and quota admission share one writer transaction.
+  // Never create a claimable intermediate row for an unapproved intent.
+  function register(businessId: string, row: Row) {
     return transaction(true, () => {
       const item = read(businessId);
-      if (item.row) throw Error('Storage ID was already approved');
+      if (item.row) return false;
       const used = count();
       if (used >= limit) throw new StorageJournalFullError('limit');
       requireSpace();
@@ -498,8 +519,38 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
       );
       check(count() === used + 1);
       requireSpace();
-      return keyOf(businessId, row);
+      return true;
     });
+  }
+  function approve(input: Readonly<StorageApproval>): StorageJobKey {
+    const { businessId, row } = envelope(input);
+    if (!register(businessId, row)) throw Error('Storage ID was already approved or declined');
+    return keyOf(businessId, row);
+  }
+  function declinedIntent(input: Readonly<StorageApproval>) {
+    const { businessId, row } = envelope(input);
+    check(row.evidence);
+    row.expires = false;
+    row.unapproved = true;
+    row.version = version(businessId, row);
+    const result: StorageUnapprovedDecline = Object.freeze({
+      state: 'declined-unapproved', key: keyOf(businessId, row), ...row.evidence,
+    });
+    return { businessId, row, result };
+  }
+  function declineUnapproved(input: Readonly<StorageApproval>) {
+    const { businessId, row, result } = declinedIntent(input);
+    return register(businessId, row) ? result : undefined;
+  }
+  function readUnapprovedDecline(input: Readonly<StorageApproval>) {
+    let expected: ReturnType<typeof declinedIntent>;
+    try {
+      expected = declinedIntent(input);
+    } catch {
+      return undefined;
+    }
+    const { businessId, row, result } = expected;
+    return transaction(false, () => same(read(businessId).row, row) ? result : undefined);
   }
   async function receipt(input: Readonly<StorageJobKey>): Promise<StorageJobReceipt | undefined> {
     const key = verifiedKey(input);
@@ -544,7 +595,7 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
       if (!id(businessId)) return undefined;
       return transaction(false, () => {
         const { row } = read(businessId);
-        if (!row) return undefined;
+        if (!row || row.unapproved) return undefined;
         if (row.expires === null) requireSpace();
         return entryOf(businessId, row);
       });
@@ -744,6 +795,7 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     await authority.settleStorage({ ticket, outcome: 'committed', snapshot: snapshot.id, recovery });
     return confirmed(await authority.storageStatus(scope));
   }
-  return Object.freeze({ journal: Object.freeze(journal), approve, matchesApproval, readClaim, readObligation,
+  return Object.freeze({ journal: Object.freeze(journal), approve, declineUnapproved, readUnapprovedDecline,
+    matchesApproval, readClaim, readObligation,
     declineReady, recoverCommitted, capacity, close });
 }

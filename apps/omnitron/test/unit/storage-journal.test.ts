@@ -22,6 +22,7 @@ import {
   openStorageJournal,
   StorageJournalFullError,
   type StorageApproval,
+  type StorageUnapprovedDecline,
   type StorageJournalOptions,
   type TrustedJournal,
   type StorageJobPolicy,
@@ -223,6 +224,85 @@ test('only complete digest pairs can be attached at approval, never added during
   assert(!s.matchesApproval({ ...work, evidence: { ...evidence, proofSha256: hash('other') } }, key));
   assert.throws(() => x.open(false, { policy: { ...policy, destinations: policy.destinations.map(
     d => d.role === 'postgres-wal' ? { ...d, maxBytes: d.maxBytes + 1 } : d) } }));
+});
+
+test('a lost pre-approval decline response is read back without approving, dispatching or settling', async (t) => {
+  const x = fixture(t), maxEntries = 1;
+  const writer = x.open(true, { maxEntries });
+  assert.equal(writer.readUnapprovedDecline(reviewedWork), undefined);
+  assert.throws(() => writer.declineUnapproved(work));
+  assert.equal(writer.capacity().used, 0);
+  writer.declineUnapproved(reviewedWork); // Response lost after COMMIT.
+  writer.close();
+  const store = x.open(false, { maxEntries }), { journal } = store;
+  const bytes = readFileSync(x.opts.file);
+  const result: StorageUnapprovedDecline | undefined = store.readUnapprovedDecline(structuredClone(reviewedWork));
+  assert(result && Object.isFrozen(result) && Object.isFrozen(result.key));
+  const { key } = result;
+  const approved = fixture(t).open(true).approve(reviewedWork);
+  assert.notEqual(key.version, approved.version);
+  assert.match(key.version, /^[0-9a-f]{64}$/);
+  assert.deepEqual(result, { state: 'declined-unapproved', key: { ...approved, version: key.version }, ...reviewedWork.evidence });
+  assert.deepEqual(store.readUnapprovedDecline(reviewedWork), result);
+  for (const candidate of [key, approved]) {
+    assert.equal(store.matchesApproval(reviewedWork, candidate), false);
+    assert.equal(store.readClaim(candidate, reviewedWork), undefined);
+    assert.equal(await journal.claim(candidate, expires()), false);
+    await assert.rejects(journal.execute(candidate, expires()));
+    assert.equal(await journal.receipt(candidate), undefined);
+    assert.equal(await journal.claimSettlement({ ...candidate, outcome: 'rolled-back' }), false);
+    assert.equal(await journal.confirmRollback(candidate), false);
+  }
+  assert.equal(await journal.resolve(business), undefined);
+  assert.equal(await journal.rollbackConfirmation(business), undefined);
+  const unexpected = async () => { throw Error('No authority calls for an unapproved intent'); };
+  const authority = { observeStorage: unexpected, storageStatus: unexpected, settleStorage: unexpected };
+  const options = { authority, key, approval: reviewedWork };
+  assert.equal(await store.readObligation(business, authority), undefined);
+  assert.equal(await store.declineReady(options), false);
+  assert.equal(await store.recoverCommitted({ ...options, successor: 'other', readFence: unexpected }), false);
+  assert.equal(store.declineUnapproved(reviewedWork), undefined);
+  assert.throws(() => store.approve(reviewedWork), /already approved/);
+  assert.throws(() => store.approve({ ...work, revision: 1 }), /already approved/);
+  assert.equal(store.capacity().remaining, 0);
+  assert.throws(() => store.declineUnapproved({ ...reviewedWork, id: 'other' }), full('limit'));
+  assert.deepEqual(x.state, { executes: 0, reads: 0 });
+  assert.deepEqual(readFileSync(x.opts.file), bytes);
+});
+
+test('only the original evidenced intent can read a terminal decline', (t) => {
+  const x = fixture(t), s = x.open(true);
+  const result = s.declineUnapproved(reviewedWork);
+  assert(result);
+  const other = hash('different');
+  const bytes = readFileSync(x.opts.file);
+  for (const patch of [{ id: 'other' }, { revision: 1 }, { subjectHash: other }, { sourceHash: other }, { cursorHash: other },
+    { intentHash: other }, { scratchBytes: 101 }, { extra: true },
+    { evidence: { ...reviewedWork.evidence, review: other } }, { evidence: { ...reviewedWork.evidence, proofSha256: other } },
+    ...work.volumes.flatMap((_, i) => [{ bytes: 1 }, { containerId: other }, { mount: '/other' }].map(change =>
+      ({ volumes: work.volumes.map((volume, j) => i === j ? { ...volume, ...change } : volume) })))])
+    assert.equal(s.readUnapprovedDecline({ ...reviewedWork, ...patch }), undefined);
+  assert.equal(s.readUnapprovedDecline(work), undefined);
+  assert.equal(s.declineUnapproved({ ...reviewedWork, revision: 1 }), undefined);
+  assert.throws(() => x.open(false, { policy: { ...policy, expectedOwner: 'another-owner' } }));
+  assert.throws(() => x.open(false, { policy: { ...policy, maxScratchBytes: 5001 } }));
+  assert.deepEqual(s.readUnapprovedDecline(reviewedWork), result);
+  assert.deepEqual(readFileSync(x.opts.file), bytes);
+  const db = new sqlite.DatabaseSync(x.opts.file);
+  try { db.exec('DELETE FROM jobs'); } finally { db.close(); }
+  assert.throws(() => s.readUnapprovedDecline(reviewedWork));
+  assert.throws(() => s.approve(reviewedWork));
+});
+
+test('approve wins once and excludes the pre-approval decline, including after claim', async (t) => {
+  const x = fixture(t), writer = x.open(true), reader = x.open();
+  const key = writer.approve(reviewedWork);
+  assert.equal(reader.declineUnapproved(reviewedWork), undefined);
+  assert.equal(reader.readUnapprovedDecline(reviewedWork), undefined);
+  assert(writer.matchesApproval(reviewedWork, key));
+  assert(await writer.journal.claim(key, expires()));
+  assert.equal(reader.declineUnapproved(reviewedWork), undefined);
+  assert.equal(reader.readUnapprovedDecline(reviewedWork), undefined);
 });
 
 test('reads only the original evidenced claim across connections, dispatch, expiry and settlement', async (t) => {
@@ -599,6 +679,11 @@ for (const lowAt of [1, 2])
     );
     assert.throws(() => s.approve({ ...work, id: 'blocked' }), full('storage'));
     assert.equal(calls, lowAt);
+    calls = 0;
+    const refused = { ...reviewedWork, id: 'blocked' };
+    assert.throws(() => s.declineUnapproved(refused), full('storage'));
+    assert.equal(s.readUnapprovedDecline(refused), undefined);
+    assert.equal(calls, lowAt);
     assert.equal(await s.journal.resolve('blocked'), undefined);
     assert.deepEqual(s.capacity(), before);
     x.state.proof = { ...k, outcome: 'rolled-back' };
@@ -696,13 +781,21 @@ for (const reviewed of [true, false]) test(`widest job fits its fixed row at cap
     maxBytes: max,
   }));
   const s = x.open(true, { maxEntries: 1, policy: { ...policy, destinations: many, maxScratchBytes: max } });
-  const k = s.approve({
+  const input = {
     ...work,
     ...(reviewed && { evidence: { proofSha256: hash('proof'), review: hash('review') } }),
     volumes: many.map(({ maxBytes, ...v }) => ({ ...v, bytes: maxBytes })),
     scratchBytes: max,
     revision: max - 1,
-  });
+  };
+  if (reviewed) {
+    const other = fixture(t).open(true, { maxEntries: 1, policy: { ...policy, destinations: many, maxScratchBytes: max } });
+    const declined = other.declineUnapproved(input);
+    assert(declined);
+    assert.deepEqual(other.readUnapprovedDecline(input), declined);
+    assert.equal(other.capacity().remaining, 0);
+  }
+  const k = s.approve(input);
   const before = statSync(x.opts.file).size;
   const expiry = new Date(8640000000000000).toISOString();
   assert(await s.journal.claim(k, expiry));

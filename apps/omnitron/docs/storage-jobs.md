@@ -210,6 +210,53 @@ to retry a write or release capacity. Only the application receipt can
 establish the business outcome. Older approvals without evidence cannot
 recover those two digests.
 
+### Resolving a crash before approval
+
+Before calling `approve`, the scheduler must durably save the complete
+application intent and its capacity hold together. Retain the original
+business ID, revision, owner, destinations, policy, hashes and both
+`evidence` values. The journal and the application database commit
+independently. An empty journal lookup cannot prove that a delayed
+`approve` will never arrive.
+
+Only the trusted scheduler can permanently refuse that original intent.
+Reopen the same journal and reconstruct the exact approval from the
+independent record. First verify the current owner, destination bindings,
+revision and absence of competing obligations or a business receipt.
+
+```ts
+// First decision for this ID, after the checks above.
+const decision = store.declineUnapproved(originalApproval)
+
+// On a lost response, read the existing decision without replaying it.
+const saved = store.readUnapprovedDecline(originalApproval)
+```
+
+The refusal competes with `approve` in one SQLite writer transaction. It
+consumes one lifetime slot in `capacity().used`. A winning refusal creates
+no ready state. The returned `state` is `declined-unapproved`, accompanied
+by the original `proofSha256`, `review` and a journal-derived `key` with
+a version specific to the refusal. Persist that key verbatim. Older readers
+cannot verify the refusal as an approval. Use a reader with refusal support
+to reconcile this ID after a rollback. A delayed approval or claim cannot
+use this ID. For this outcome `await store.journal.resolve(id)` returns
+`undefined` and
+`store.matchesApproval(originalApproval, key)` returns `false`.
+
+If the ID is already occupied, including by a prior refusal, the write
+returns `undefined`. Only an exact positive refusal read can recover a
+lost acknowledgement. Invalid inputs, missing evidence, a failed integrity
+check or an uncertain result leave the application hold in place. If
+approval won, recover its actual key and use `declineReady` for unused
+work or reconcile a claim.
+
+Before accepting a refusal, recheck the independent owner and business
+records. In one application transaction record the matching terminal ID
+and release its local hold once. Never infer a rollback of a submitted
+operation. This local decision cannot advance the controller revision,
+settle a controller ticket or cover a different journal. Keep both
+methods out of application RPC and dependency injection.
+
 ### Inspecting a claim after settlement
 
 The trusted scheduler can call `store.readClaim(key, approval)` on the

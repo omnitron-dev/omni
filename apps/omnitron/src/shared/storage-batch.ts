@@ -5,7 +5,7 @@ import type { IOmnitronInfraService } from './dto/services.js';
 import type { StorageBatch, StorageJobKey, StoragePressure, StorageReservation, StorageScope, StorageSnapshot, StorageStatus, VolumeUse } from './dto/storage.js';
 
 export {
-  openStorageJournal, StorageJournalFullError, type StorageApproval, type StorageJournalOptions,
+  openStorageJournal, StorageJournalFullError, type StorageApproval, type StorageUnapprovedDecline, type StorageJournalOptions,
   type StorageJournalCapacity, type StorageDeclineOptions, type StorageRecoveryOptions, type StorageObligation, type TrustedJournal,
 } from './storage-journal.js';
 export type { StorageJobKey, StorageRecovery } from './dto/storage.js';

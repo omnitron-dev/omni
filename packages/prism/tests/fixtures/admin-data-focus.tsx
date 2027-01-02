@@ -107,8 +107,9 @@ function render(state: string) {
         columns={wide ? [
           { key: 'id', header: 'Name', render: row => <div style={{ width: 'var(--item-width, 253px)' }}>{row.id}</div> },
           { key: 'action', header: 'Action', render: row => <Button size="small">{row.id === 'a' ? 'Pause' : 'Publish'}</Button> },
-        ] : [{ key: 'id', header: 'Name', render: row => row.id }]}
-        loading={state === 'loading'}
+        ] : [{ key: 'id', header: 'Name', sortable: state.startsWith('sort'), render: row => row.id }]}
+        onSort={key => { document.title = 'sort-' + key; }}
+        loading={state === 'loading' || state === 'sort-loading'}
         loadError={state === 'partial' ? 'Unavailable-' + 'x'.repeat(40) : undefined}
         page={page >= 0 ? page : state === 'empty' ? 1 : 0} pageSize={20}
         total={page >= 0 ? results.length : state.startsWith('size') ? 2_000_000 : 2}

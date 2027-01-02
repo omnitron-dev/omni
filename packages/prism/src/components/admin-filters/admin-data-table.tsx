@@ -393,8 +393,8 @@ export function AdminDataTable<T>({
     const viewport = viewportElement.current;
     if (!body || !viewport) return;
     const active = body.ownerDocument.activeElement;
-    // Clearing a selection removes its focused action. Reuse the pager's
-    // fallback only if focus hasn't moved elsewhere in the meantime.
+    // A read can disable a focused header control or remove an action.
+    // Use the results only if focus hasn't moved elsewhere in the meantime.
     if (action && unavailable(action)) {
       controlTarget.current = null;
       if (active === action || active === body.ownerDocument.body) viewport.focus({ preventScroll: true });
@@ -621,7 +621,7 @@ export function AdminDataTable<T>({
         onKeyDown={cancelReturn}
       >
         <MuiTable aria-busy={busy} sx={{ minWidth }} size={dense ? 'small' : 'medium'} stickyHeader={stickyHeader}>
-          <StyledTableHead>
+          <StyledTableHead {...controlFocus}>
             <TableRow>
               {selectable && (
                 <TableCell padding="checkbox">

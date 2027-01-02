@@ -391,6 +391,28 @@ it.runIf(consumer || process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_FIELD_
         return box.top >= 0 && box.top < innerHeight && box.left >= 0 && box.right <= innerWidth
           && node.matches(':focus-visible') && style.outlineStyle === 'solid' && parseFloat(style.outlineWidth) >= 2;
       })).toBe(true);
+      // A pending read disables header controls before the new rows arrive.
+      // Keep the keyboard inside the results, then respect a deliberate exit.
+      await read('sort');
+      await region.focus();
+      await press('Tab');
+      expect(await focused(region.getByRole('button', { name: 'Name' }))).toBe(true);
+      await press('Enter');
+      expect(await page.title()).toBe('sort-id');
+      await read('sort-loading');
+      expect(await focused(region)).toBe(true);
+      await press('Tab');
+      expect(await focused(after)).toBe(true);
+      await read('sort');
+      expect(await focused(after)).toBe(true);
+      await read('checks');
+      await region.focus();
+      await press('Tab');
+      expect(await focused(region.getByRole('checkbox', { name: 'select all rows on page' }))).toBe(true);
+      await read('checks-busy');
+      expect(await focused(region)).toBe(true);
+      await read('checks');
+      expect(await focused(region)).toBe(true);
       if (width === 320) await checkBulkActions(page, read);
       await page.close();
     }

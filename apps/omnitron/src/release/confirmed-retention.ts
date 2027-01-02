@@ -8,7 +8,7 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isReleaseId, readReleaseId, releaseInScope } from '../shared/release-reading.js';
 import type { RuntimeStackScope } from '../shared/dto/project.js';
-import { loadRelease } from './load.js';
+import { archivesDetached, loadRelease, retiredArtifacts } from './load.js';
 import type { ReleaseManifest } from './manifest.js';
 import { artifactReleaseContexts } from './origin.js';
 import { matchesCommit, readReleaseManifestRecord } from './store.js';
@@ -19,7 +19,7 @@ export interface ConfirmedRelease extends RuntimeStackScope {
   review: string;
 }
 
-type Entry = { id: string; manifest: ReleaseManifest; digest: string };
+type Entry = { id: string; manifest: ReleaseManifest; digest: string; retired?: boolean };
 type Candidate = Pick<Entry, 'id' | 'digest'>;
 const projectIdentity = ({ repo, directory, workspace }: ReleaseManifest['project']) => [repo, directory, workspace];
 const byBuild = (a: Entry, b: Entry) =>
@@ -40,7 +40,7 @@ export function supersededReleases(event: ConfirmedRelease, entries: readonly En
       if (producer) keep.add(producer.id);
     }
     for (const { chain } of artifactReleaseContexts(manifest)) for (const source of chain) keep.add(source.release);
-    if (!releaseInScope(id, identity.project)) continue;
+    if (item.retired || !releaseInScope(id, identity.project)) continue;
     const key = readReleaseId(id);
     if (!isDeepStrictEqual(projectIdentity(manifest.project), projectIdentity(anchor.manifest.project)) ||
         !isDeepStrictEqual(projectIdentity(manifest.omni), projectIdentity(anchor.manifest.omni)) ||
@@ -49,7 +49,6 @@ export function supersededReleases(event: ConfirmedRelease, entries: readonly En
     // Incomplete builds are never victims, nor evidence that older complete releases expired.
     if (!manifest.artifacts.length || manifest.artifactFailures?.length || !manifest.gates.length ||
         manifest.gates.some(gate => gate.status !== 'passed')) continue;
-    if (manifest.statics) keep.add(id);
     builds.push(item);
   }
   if (!builds.includes(anchor)) return [];
@@ -80,20 +79,29 @@ function inventory(root: string): Entry[] {
     const { manifest, sha256 } = readReleaseManifestRecord(id, root, true);
     if (!manifest || !sha256) throw Error('Incomplete release inventory');
     if (!isDeepStrictEqual(before, pin(file))) throw Error('Ambiguous release inventory');
-    result.push({ id, manifest, digest: sha256 });
+    const retired = archivesDetached(dir);
+    if (retired) {
+      pin(path.join(dir, retiredArtifacts), true);
+      if (fs.lstatSync(path.join(dir, 'artifacts'), { throwIfNoEntry: false })) throw Error('Conflicting release archives');
+    }
+    result.push({ id, manifest, digest: sha256, retired });
   }
   return result;
 }
 
-function snapshot(root: string, entry: Entry) {
+function snapshot(root: string, entry: Entry, retired = false) {
   const source = path.join(root, entry.id);
   if (fs.lstatSync(path.join(source, 'src'), { throwIfNoEntry: false })) throw Error('Release source is still retained');
-  const directory = path.join(source, 'artifacts');
+  if (archivesDetached(source) !== retired || (retired && fs.lstatSync(path.join(source, 'artifacts'), { throwIfNoEntry: false })))
+    throw Error('Release retirement state changed');
+  const directory = path.join(source, retired ? retiredArtifacts : 'artifacts');
+  const location = pin(directory, true);
   const files = entry.manifest.artifacts.map(a => a.app + '-' + a.version + '.tar.gz').sort();
   if (files.some(name => !/^[A-Za-z0-9][A-Za-z0-9._+-]*\.tar\.gz$/.test(name) || name.includes('..')) ||
       !isDeepStrictEqual(fs.readdirSync(directory).sort(), files)) throw Error('Unexpected release archives');
   return {
-    root: pin(root, true), source: pin(source, true), directory: pin(directory, true),
+    root: pin(root, true), source: pin(source, true), directory: location,
+    statics: entry.manifest.statics ? pin(path.join(source, 'statics'), true) : null,
     manifest: pin(path.join(source, 'manifest.json')), files: files.map(name => ({ name, identity: pin(path.join(directory, name)) })),
   };
 }
@@ -104,20 +112,16 @@ function snapshot(root: string, entry: Entry) {
 function retire(root: string, entry: Entry, expected: ReturnType<typeof snapshot>) {
   if (!isDeepStrictEqual(snapshot(root, entry), expected)) throw Error('Release paths changed');
   const source = path.join(root, entry.id);
-  const retired = path.join(root, '.retired');
-  if (!fs.lstatSync(retired, { throwIfNoEntry: false })) fs.mkdirSync(retired, { mode: 0o700 });
-  pin(retired, true);
-  const history = fs.mkdtempSync(path.join(retired, 'release-'));
-  pin(history, true);
-  const saved = path.join(history, entry.id);
-  if (!isDeepStrictEqual(pin(source, true), expected.source)) throw Error('Release changed before retirement');
-  fs.renameSync(source, saved);
-  const moved = snapshot(history, entry);
-  if (moved.source.dev !== expected.source.dev || moved.source.ino !== expected.source.ino ||
-      !isDeepStrictEqual(moved.manifest, expected.manifest) || !isDeepStrictEqual(moved.directory, expected.directory) ||
+  const history = path.join(source, retiredArtifacts);
+  fs.renameSync(path.join(source, 'artifacts'), history);
+  const moved = snapshot(root, entry, true);
+  if (!isDeepStrictEqual(moved.root, expected.root) ||
+      moved.source.dev !== expected.source.dev || moved.source.ino !== expected.source.ino ||
+      moved.directory.dev !== expected.directory.dev || moved.directory.ino !== expected.directory.ino ||
+      !isDeepStrictEqual(moved.manifest, expected.manifest) || !isDeepStrictEqual(moved.statics, expected.statics) ||
       !isDeepStrictEqual(moved.files, expected.files)) throw Error('Retired release identity changed');
   for (const { name, identity } of moved.files) {
-    const archive = path.join(saved, 'artifacts', name);
+    const archive = path.join(history, name);
     if (!isDeepStrictEqual(pin(archive), identity)) throw Error('Retired archive changed');
     fs.unlinkSync(archive);
   }

@@ -25,6 +25,12 @@ import { assertReleaseRepositoryIdentities } from './repository-identity.js';
 
 const exec = promisify(execFile);
 
+/** An atomic rename detaches only the payloads. The original release
+ * directory remains available to the gateway and preparation log reader. */
+export const retiredArtifacts = '.retired-artifacts';
+export const archivesDetached = (directory: string) =>
+  !!fs.lstatSync(path.join(directory, retiredArtifacts), { throwIfNoEntry: false });
+
 export interface LoadedRelease {
   readonly id: string;
   readonly root: string;
@@ -118,6 +124,7 @@ export class MissingReleaseError extends Error {}
 export async function loadRelease(id: string, root: string = releasesRoot()): Promise<LoadedRelease> {
   assertReleaseId(id);
   const dir = path.join(root, id);
+  if (archivesDetached(dir)) throw Error('The release archives have been retired');
   const manifestPath = path.join(dir, 'manifest.json');
   if (!fs.existsSync(manifestPath)) {
     const Failure = fs.lstatSync(dir, { throwIfNoEntry: false }) ? Error : MissingReleaseError;

@@ -7,6 +7,8 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, expect, it, vi } from 'vitest';
 import { retainConfirmedRelease, supersededReleases } from '../../src/release/confirmed-retention.js';
+import { loadRelease } from '../../src/release/load.js';
+import { listReleaseIds, readReleaseDetail } from '../../src/release/store.js';
 import type { ReleaseManifest } from '../../src/release/manifest.js';
 import { inspectInstalledArtifacts } from '../../src/release/installed-artifacts.js';
 import { boundedInstalledNodeRead } from '../../src/release/installed-release.js';
@@ -81,12 +83,55 @@ it('checks archive bytes and scopes unlink to the sealed history folder, leaving
   await retainConfirmedRelease(event, root, authority);
   expect(authority.record).toHaveBeenCalledOnce();
   const history = authority.record.mock.calls[0]![1];
-  expect(unlink.mock.calls).toEqual([[path.join(root, history, path.relative(root, archive))]]);
-  expect(fs.readFileSync(path.join(root, history, old.id, 'build.log'), 'utf8')).toBe('evidence');
-  expect(fs.existsSync(path.join(root, history, old.id, 'manifest.json'))).toBe(true);
+  expect(unlink.mock.calls).toEqual([[path.join(root, history, path.basename(archive))]]);
+  expect(fs.readFileSync(path.join(root, old.id, 'build.log'), 'utf8')).toBe('evidence');
+  expect(fs.existsSync(path.join(root, old.id, 'manifest.json'))).toBe(true);
   expect(fs.existsSync(path.join(root, prior.id))).toBe(true);
   await retainConfirmedRelease(event, root, authority);
   expect(unlink).toHaveBeenCalledOnce();
+});
+
+it('reclaims only archives in a store where every release serves static files', async () => {
+  const { root, archive, authority } = fixture();
+  let digest = '';
+  for (const row of rows) {
+    const dir = path.join(root, row.id);
+    const manifest = JSON.stringify({ ...row.manifest, statics: { stack: 'live', dir: 'web', files: 1, bytes: 4 } });
+    fs.writeFileSync(path.join(dir, 'manifest.json'), manifest);
+    if (row.id === event.release) digest = sha(manifest);
+    fs.mkdirSync(path.join(dir, 'statics'), { mode: 0o700 });
+    fs.writeFileSync(path.join(dir, 'statics', 'index.html'), 'home');
+  }
+  const home = path.join(root, old.id);
+  const evidence = [home, path.join(home, 'manifest.json'), path.join(home, 'build.log'), path.join(home, 'statics', 'index.html')];
+  const identities = () => evidence.map(file => fs.lstatSync(file).ino);
+  const before = identities();
+  const confirmed = { ...event, manifestSha256: digest };
+  await retainConfirmedRelease(confirmed, root, authority);
+  expect(identities()).toEqual(before);
+  expect(fs.readFileSync(path.join(home, 'statics', 'index.html'), 'utf8')).toBe('home');
+  expect(fs.existsSync(archive)).toBe(false);
+  expect(fs.readdirSync(path.join(home, '.retired-artifacts'))).toEqual([]);
+  expect(listReleaseIds(root).sort()).toEqual(rows.slice(1).map(row => row.id));
+  expect(readReleaseDetail(old.id, root)).toMatchObject({ complete: false, manifest: { id: old.id } });
+  await expect(loadRelease(old.id, root)).rejects.toThrow(/retired/);
+  await retainConfirmedRelease(confirmed, root, authority);
+  expect(authority.record).toHaveBeenCalledOnce();
+  await expect(loadRelease(prior.id, root)).resolves.toMatchObject({ id: prior.id });
+});
+
+it('refuses conflicting detached trees and never follows a redirected static directory', async () => {
+  const { root, authority, archive } = fixture();
+  const dir = path.join(root, old.id);
+  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({ ...old.manifest, statics: {
+    stack: 'live', dir: 'web', files: 1, bytes: 4,
+  } }));
+  fs.symlinkSync(root, path.join(dir, 'statics'));
+  await expect(retainConfirmedRelease(event, root, authority)).rejects.toThrow(/physical/);
+  fs.mkdirSync(path.join(dir, '.retired-artifacts'), { mode: 0o700 });
+  await expect(retainConfirmedRelease(event, root, authority)).rejects.toThrow(/Conflicting/);
+  expect(fs.readFileSync(archive, 'utf8')).toBe(payload);
+  expect(authority.record).not.toHaveBeenCalled();
 });
 
 it.each(['new registration', 'writer', 'path swap', 'archive bytes', 'external link', 'unfinished', 'duplicate keys'])(

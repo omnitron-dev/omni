@@ -21,6 +21,7 @@ import { parseStrict } from '../../data/operations/recovery-observations.js';
 
 import { loadAttestations, type StoredAttestation } from './attest.js';
 import { isReleaseId, readReleaseId, releaseInScope } from '../shared/release-reading.js';
+import { archivesDetached } from './load.js';
 import { releasesRoot } from './load.js';
 import type { GateOutcome, ReleaseManifest } from './manifest.js';
 import { artifactReleaseContexts, isReadableReleaseManifest, MAX_RELEASE_MANIFEST_BYTES, validateReleaseOrigins } from './origin.js';
@@ -178,7 +179,7 @@ function summarise(id: string, dir: string, manifest: ReleaseManifest | null, ma
   return {
     id,
     project: projectOfId(id),
-    complete: manifest !== null,
+    complete: manifest !== null && !archivesDetached(dir),
     ...(manifestError && { manifestError }),
     builtAt: manifest?.builtAt ?? null,
     builtBy: manifest?.builtBy ?? null,
@@ -291,7 +292,7 @@ export function listReleaseIds(root: string = releasesRoot(), project?: string):
     return [];
   }
   return entries
-    .filter(entry => entry.isDirectory() && releaseInScope(entry.name, project))
+    .filter(entry => entry.isDirectory() && releaseInScope(entry.name, project) && !archivesDetached(path.join(root, entry.name)))
     .map(entry => entry.name);
 }
 

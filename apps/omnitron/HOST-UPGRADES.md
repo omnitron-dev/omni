@@ -1988,10 +1988,12 @@ complete builds per project, selections, running processes, rollback targets,
 static assets and referenced producer builds. A shared override through
 `OMNITRON_RELEASES_DIR`, incomplete placement evidence or an outstanding
 operation prevents automatic retirement. Under the state writer lock the
-controller rechecks ownership and moves a candidate into `.retired` on the
-same volume. Only the verified archives are removed. The manifest remains
-available for auditing. This procedure does not remove deployed application
-directories on workers.
+controller rechecks ownership and renames the release's `artifacts` directory
+to `.retired-artifacts` on the same volume. Only verified archives are removed.
+The release disappears from the deployable list. Its directory, static files,
+manifest and preparation logs stay at their original paths. If removal is
+interrupted, the detached directory stays unavailable for deployment.
+This procedure leaves deployed application directories on workers intact.
 
 A Linux receiver with the retention capability can discard the preceding
 upload after both ordinary installations have been verified. It keeps the

@@ -2,10 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import { createNullLogger } from '@omnitron-dev/titan/module/logger';
 import { SSHClient } from '@xec-sh/ssh';
+import type { Command } from '@xec-sh/core';
 import type { ExecutionService, SSHTarget } from '../../src/execution/execution.service.js';
 import { PipelineService } from '../../src/services/pipeline.service.js';
 import { bindBuildIssuer, deploymentBuildArgs, deploymentBuildDefinition } from '../../src/services/deployment-build-pipeline.js';
-import { checkPipelineDefinition } from '../../src/services/pipeline-definition.js';
+import { checkPipelineDefinition, PIPELINE_LIMITS } from '../../src/services/pipeline-definition.js';
 import { managedIssuerBundle } from '../fixtures/managed-issuer.js';
 import { createPipelineTestDatabase } from '../fixtures/pipeline-database.js';
 import { preparationFromRun } from '../../src/shared/release-reading.js';
@@ -17,7 +18,18 @@ it.each([false, true])('reads a durable issuer build and joins only its own rece
   const releaseId = 'sample-202611010101-aaaaaaaa-bbbbbbbb', manifestSha256 = 'c'.repeat(64);
   const output = { protocol: 1, ...source, releaseId, manifestSha256, ...(capture && { checks: { exitCode: 0 },
     testPlan: { mode: 'all', selected: ['build'], omitted: [] }, declarationsSha256: '5'.repeat(64) }) };
-  const execute = vi.fn(async () => ({ exitCode: 0, stdout: JSON.stringify({ ok: true, data: output }), stderr: 'verified build phase\n', duration: 1 }));
+  let prefix = '';
+  const execute = vi.fn(async (command: Command) => {
+    const json = prefix + JSON.stringify({ ok: true, detail: 'x'.repeat(4096), data: output });
+    if (capture) {
+      // The SSH adapter streams stdout into Xec and leaves the returned string empty.
+      const sink = command.stdout;
+      if (!sink || typeof sink === 'string') throw Error('Expected an Xec output stream');
+      sink.write(json.slice(0, 22));
+      sink.write(json.slice(22));
+    }
+    return { exitCode: 0, stdout: capture ? '' : json, stderr: 'verified build phase\n', duration: 1 };
+  });
   const executor = { execute } as unknown as ExecutionService;
   const nodes = { getNode: () => ({ id: 'issuer', host: 'issuer.invalid', sshUser: 'builder', sshPort: 22, isLocal: false, createdAt: '2026-01-01' }) as never,
     nodeToSshTarget: async (): Promise<SSHTarget> => ({ host: 'issuer.invalid', username: 'builder', port: 22, expectedHostFingerprint: pin,
@@ -68,7 +80,44 @@ it.each([false, true])('reads a durable issuer build and joins only its own rece
     output.omniCommit = 'd'.repeat(40);
     await service.startRun({ runId: changedSource.id, expectedDigest: changedSource.review!.digest }, 'admin');
     await vi.waitFor(async () => expect((await service.getRunStatus(changedSource.id))?.status).toBe('failed'));
-    expect((await service.getRunStatus(changedSource.id))?.activity).not.toHaveProperty('releaseId');
+    const mismatch = await service.getRunStatus(changedSource.id);
+    expect(mismatch?.activity).not.toHaveProperty('releaseId');
+    expect(mismatch?.steps[0]?.releaseBuild).toBeUndefined();
+    expect(mismatch).toMatchObject({ steps: [{ status: 'failed', exitCode: 0, remoteOutcome: 'completed',
+      error: expect.stringMatching(/manifest receipt/) }], recovery: { completed: [], pending: [], blocked: ['build-release'] } });
+    await expect(service.resumeRun({ runId: changedSource.id, expectedDigest: mismatch!.recovery!.digest }, 'admin'))
+      .rejects.toThrow(/block/i);
+    expect(execute).toHaveBeenCalledTimes(2);
+
+    // The last 32 KiB alone parse as a receipt. Never trust a truncated tail.
+    output.omniCommit = source.omniCommit;
+    prefix = 'not a receipt' + ' '.repeat(PIPELINE_LIMITS.outputBytes);
+    const truncated = await prepare();
+    await service.startRun({ runId: truncated.id, expectedDigest: truncated.review!.digest }, 'admin');
+    await vi.waitFor(async () => expect((await service.getRunStatus(truncated.id))?.status).toBe('failed'));
+    const partial = await service.getRunStatus(truncated.id);
+    expect(partial?.activity).not.toHaveProperty('releaseId');
+    expect(partial?.steps[0]?.releaseBuild).toBeUndefined();
+    expect(partial?.steps[0]?.outputTruncated).toBe(true);
+    prefix = '';
+    const withProgress = await prepare();
+    execute.mockResolvedValueOnce({ exitCode: 0, stdout: JSON.stringify({ ok: true, data: output }),
+      stderr: 'progress\n'.repeat(5000), duration: 1 });
+    await service.startRun({ runId: withProgress.id, expectedDigest: withProgress.review!.digest }, 'admin');
+    await vi.waitFor(async () => expect((await service.getRunStatus(withProgress.id))?.status).toBe('success'));
+    expect((await service.getRunStatus(withProgress.id))?.steps[0]).toMatchObject({
+      outputTruncated: true, releaseBuild: { releaseId, manifestSha256 } });
+    for (const exitCode of [2, -1]) {
+      const rejected = await prepare();
+      execute.mockResolvedValueOnce({ exitCode, stdout: JSON.stringify({ ok: true, data: output }), stderr: '', duration: 1 });
+      await service.startRun({ runId: rejected.id, expectedDigest: rejected.review!.digest }, 'admin');
+      const status = exitCode === 2 ? 'failed' : 'interrupted';
+      await vi.waitFor(async () => expect((await service.getRunStatus(rejected.id))?.status).toBe(status));
+      const saved = await service.getRunStatus(rejected.id);
+      expect(saved?.steps[0]?.remoteOutcome).toBe(exitCode === 2 ? 'completed' : 'unconfirmed');
+      expect(saved?.activity).not.toHaveProperty('releaseId');
+      expect(saved?.recovery?.blocked).toEqual(['build-release']);
+    }
     const changedRuntime = await prepare();
     inspectPipelineIssuer.mockResolvedValueOnce(managedIssuerBundle('4'.repeat(64)));
     await expect(service.startRun({ runId: changedRuntime.id, expectedDigest: changedRuntime.review!.digest }, 'admin')).rejects.toThrow('issuer changed');
@@ -86,7 +135,7 @@ it.each([false, true])('reads a durable issuer build and joins only its own rece
     pin = 'SHA256:' + 'B'.repeat(43);
     await expect(service.startRun({ runId: changedIssuer.id, expectedDigest: changedIssuer.review!.digest }, 'admin')).rejects.toThrow('issuer changed');
     expect(inspectPipelineIssuer).not.toHaveBeenCalled();
-    expect(execute).toHaveBeenCalledTimes(2);
+    expect(execute).toHaveBeenCalledTimes(6);
     expect((await service.listWorkspace({ project: source.project, stack: source.stack, activityOnly: true, limit: 1,
       activityRunId: prepared.id })).runs.map(row => row.id)).toEqual([prepared.id]);
     expect((await service.listWorkspace({ project: 'other', stack: source.stack, activityOnly: true, limit: 1,

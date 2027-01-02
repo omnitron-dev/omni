@@ -773,6 +773,10 @@ export class PipelineService {
       run.steps.map((step) => [step.name, { stdout: new PipelineOutput(secrets), stderr: new PipelineOutput(secrets), sampled: false }])
     );
     let lastWrite = 0;
+    // The canonical issuer build has one step and no retries. Xec drains its
+    // SSH streams after execute returns and retains only a bounded stdout tail.
+    let streamedBuildBytes = 0;
+    let returnedBuildBytes = 0;
     let writes = Promise.resolve();
     const save = (dispatch = false) => {
       const snapshot = JSON.stringify(run.steps);
@@ -815,6 +819,8 @@ export class PipelineService {
         step.startedAt ??= new Date(event.at).toISOString();
         step.attempts = step.kind === 'build-issuer' ? (step.attempts ?? 0) + 1 : event.attempt;
       } else if (event.type === 'step-output') {
+        if (event.stream === 'stdout' && run.activity?.kind === 'build')
+          streamedBuildBytes += Buffer.byteLength(event.text);
         journal[event.stream].append(event.text);
         if (Date.now() - lastWrite < 250) return;
         lastWrite = Date.now();
@@ -849,8 +855,16 @@ export class PipelineService {
         step.output = journal.stdout.snapshot(true);
         step.stderr = journal.stderr.snapshot(true);
         if (result.success && run.activity?.kind === 'build') {
-          const receipt = buildJournalReceipt(step.output, run.activity);
+          // Validate the complete stdout before display redaction and line
+          // clipping. A large stderr alone does not invalidate a receipt.
+          const receipt = step.remoteOutcome === 'completed' && result.exitCode === 0 && result.stdout &&
+            Buffer.byteLength(result.stdout) === (streamedBuildBytes || returnedBuildBytes)
+            ? buildJournalReceipt(result.stdout, run.activity) : undefined;
           if (receipt) step.releaseBuild = receipt;
+          else {
+            step.status = 'failed';
+            step.error = 'Missing or mismatched manifest receipt. Inspect the issuer before retrying.';
+          }
         }
         step.outputTruncated = journal.stdout.truncated || journal.stderr.truncated || result.outputTruncated === true;
         if (step.remoteOutcome === 'unconfirmed') markUnconfirmed(step);
@@ -879,8 +893,7 @@ export class PipelineService {
           if (result.aborted || result.signal || command.signal?.aborted ||
               !Number.isInteger(result.exitCode) || result.exitCode < 0 ||
               (step.kind === 'xec' && result.exitCode !== 0)) throw Error(missingRemoteExit);
-          if (run.activity?.kind === 'build' && result.exitCode === 0 && !buildJournalReceipt(result.stdout, run.activity))
-            throw Error('Issuer returned without a manifest receipt matching the reviewed build; inspect the issuer before retrying');
+          if (run.activity?.kind === 'build') returnedBuildBytes = Buffer.byteLength(result.stdout ?? '');
           step.remoteOutcome = 'completed';
           return result;
         } catch (error) {
@@ -924,6 +937,8 @@ export class PipelineService {
           execute }
       );
       run.status = result.status;
+      if (run.status === 'success' && run.activity?.kind === 'build' && !run.steps[0]?.releaseBuild)
+        run.status = 'failed';
       if (run.status === 'success' && run.deployment && !deploymentConfirmed(run, run.deployment)) {
         run.status = 'failed';
         const step = run.steps[0]!;

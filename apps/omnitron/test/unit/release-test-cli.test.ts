@@ -57,6 +57,8 @@ describe('release test selection at the CLI boundary', () => {
     for (const mismatch of [{ project: 'other' }, { stack: 'other' }, { release: 'other' }, { runId: 'other' }])
       expect(() => preparationFromRun(run, { ...identity, ...mismatch }, paths)).toThrow(/successful/);
     expect(() => preparationFromRun({ ...run, status: 'failed' }, identity, paths)).toThrow(/successful/);
+    expect(() => preparationFromRun({ ...run, steps: [{ ...run.steps[0]!, remoteOutcome: 'unconfirmed' }] },
+      identity, paths)).toThrow(/successful/);
     expect(() => preparationFromRun(run, identity, { ...paths, storeRoot: './releases' })).toThrow(/absolute/);
     run.steps[0]!.releaseBuild = { ...releaseBuild, declarationsSha256: manifestSha256 };
     expect(() => preparationFromRun(run, identity, paths)).toThrow(/successful/);

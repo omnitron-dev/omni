@@ -552,6 +552,11 @@ If the registration, SSH identity, serving artifact, process or owner generation
 Runs reviewed before the installation was pinned also require new approval. A workflow with its own loopback
 issuer check uses the separate workflow contract described below.
 The final receipt identifies the exact manifest. The preparation, recovery check and launch can then refer to the same release.
+The controller waits for the issuer's output stream to finish before checking the manifest.
+A confirmed exit with a missing, truncated or mismatched receipt fails the build. An unconfirmed
+exit interrupts the run. Both outcomes block continuation of the dispatched step. Check the original
+run and issuer before starting any new build. A long diagnostic stream on stderr is independent
+of the receipt on stdout.
 A standalone foreground build becomes visible when its verified manifest and logs reach the controller.
 
 ### Prepare a remote release from its build

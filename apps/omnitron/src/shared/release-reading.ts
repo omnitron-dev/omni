@@ -76,7 +76,7 @@ export function preparationFromRun(run: PipelineRun | null,
   const { runId, project, stack, release } = expected;
   const activity = run?.activity, step = run?.steps?.[0], evidence = step?.releaseBuild;
   if (!runId || run?.id !== runId || run.status !== 'success' || run.steps?.length !== 1 ||
-      step?.name !== 'build-release' || step.status !== 'success' || step.exitCode !== 0 ||
+      step?.name !== 'build-release' || step.status !== 'success' || step.exitCode !== 0 || step.remoteOutcome === 'unconfirmed' ||
       activity?.kind !== 'build' || activity.project !== project || activity.stack !== stack ||
       !release || activity.releaseId !== release || !activity.captureFor || activity.captureFor === 'local' ||
       !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(activity.captureFor) ||

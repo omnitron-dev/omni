@@ -26,6 +26,7 @@ import Badge from '@mui/material/Badge';
 import { alpha } from '@mui/material/styles';
 import type { SxProps, Theme } from '@mui/material/styles';
 
+import { multilineChipSx } from '../../theme/components/Chip.js';
 import { DateRangeInput, type DateRangeInputProps } from '../date-range-picker/date-range-input.js';
 import { SearchInput } from '../search-input/search-input.js';
 
@@ -397,58 +398,47 @@ export function FilterToolbar({
               key={key}
               label={label}
               variant={values[key] ? 'filled' : 'outlined'}
+              aria-pressed={Boolean(values[key])}
               color={values[key] ? 'primary' : 'default'}
               onClick={() => handleChange(key, !values[key])}
               size="small"
-              sx={{
+              sx={[multilineChipSx, {
                 borderRadius: 1,
                 fontWeight: 500,
-                height: 32,
+                '&.MuiChip-sizeSmall': { minHeight: '2rem' },
                 cursor: 'pointer',
                 transition: (theme) =>
                   theme.transitions.create(['background-color', 'color', 'border-color'], {
                     duration: theme.transitions.duration.shorter,
                   }),
-              }}
+              }]}
             />
           );
 
         case 'number-range':
           return (
-            <Stack
-              key={key}
-              direction="row"
-              spacing={1}
-              sx={{
-                alignItems: 'center',
-              }}
-            >
-              <TextField
-                type="number"
-                size="small"
-                label={`${label} min`}
-                value={(values[`${key}Min`] as string) ?? ''}
-                onChange={(e: ChangeEvent<HTMLInputElement>) => handleChange(`${key}Min`, e.target.value)}
-                sx={{ flex: 1, minWidth: 0 }}
-              />
-              <Typography
-                variant="body2"
-                sx={{
-                  color: 'text.disabled',
-                  px: 0.5,
-                }}
-              >
-                —
+            <Box key={key} component="fieldset" sx={{ m: 0, p: 0, border: 0, minWidth: 0 }}>
+              {/* Keep the distinguishing min/max text visible even when the shared label spans lines. */}
+              <Typography component="legend" variant="caption" sx={{ p: 0, maxWidth: '100%', overflowWrap: 'anywhere' }}>
+                {label}
               </Typography>
-              <TextField
-                type="number"
-                size="small"
-                label={`${label} max`}
-                value={(values[`${key}Max`] as string) ?? ''}
-                onChange={(e: ChangeEvent<HTMLInputElement>) => handleChange(`${key}Max`, e.target.value)}
-                sx={{ flex: 1, minWidth: 0 }}
-              />
-            </Stack>
+              <Box sx={{
+                display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 7rem), 1fr))',
+                gap: '0.75rem', pt: '0.75rem',
+              }}>
+                {(['Min', 'Max'] as const).map(bound => (
+                  <TextField
+                    key={bound}
+                    type="number"
+                    size="small"
+                    label={bound.toLowerCase()}
+                    slotProps={{ htmlInput: { 'aria-label': `${label} ${bound.toLowerCase()}` } }}
+                    value={(values[key + bound] as string) ?? ''}
+                    onChange={(e: ChangeEvent<HTMLInputElement>) => handleChange(key + bound, e.target.value)}
+                  />
+                ))}
+              </Box>
+            </Box>
           );
 
         default:

@@ -2,6 +2,7 @@ import { useState } from 'react';
 import type {} from '@mui/material/themeCssVarsAugmentation';
 import { createRoot } from 'react-dom/client';
 import CssBaseline from '@mui/material/CssBaseline';
+import { FilterToolbar, type FilterValues } from '../../src/components/admin-filters/filter-toolbar.js';
 import { ComparisonScale } from '../../src/components/table/index.js';
 import { Button, ButtonBase, Chip, MenuItem, PrismThemeProvider, Stack, Tab, Tabs, TextField } from '../../src/ui/index.js';
 import { createPrismTheme, iconFocusRingProps } from '../../src/theme/index.js';
@@ -42,11 +43,30 @@ function Scale() {
   );
 }
 
+function Filters() {
+  const [values, setValues] = useState<FilterValues>({ countMin: '1200', countMax: '3500' });
+  return (
+    <section aria-label="Shipment filters">
+      <FilterToolbar
+        filters={[
+          { key: 'count', type: 'number-range', label: 'Number of items per shipment' },
+          { key: 'ready', type: 'boolean', label: 'Show only items available for immediate shipping' },
+        ]}
+        values={values}
+        onChange={setValues}
+        resetLabel="Clear all filters"
+        total={1234567890123456}
+        resultsLabel={count => `${count} results`}
+      />
+    </section>
+  );
+}
+
 function FormControls() {
   return (
     <Stack data-testid="form-controls" spacing={2} sx={{ p: 2 }}>
       {(['small', 'medium'] as const).map(size => (
-        <Stack key={size} spacing={2} direction={{ xs: 'column', sm: 'row' }} alignItems="center">
+        <Stack key={size} spacing={2} direction={{ xs: 'column', sm: 'row' }} sx={{ alignItems: 'center' }}>
           {(['outlined', 'filled', 'standard'] as const).map(variant => (
             <TextField key={variant} size={size} variant={variant} fullWidth select label="Группа" defaultValue="one">
               <MenuItem value="one">Первая</MenuItem>
@@ -65,6 +85,7 @@ createRoot(document.querySelector('main')!).render(
   <PrismThemeProvider theme={createPrismTheme({ mode })} defaultMode={mode} storageManager={null}>
     <CssBaseline />
     {query.has('form') && <FormControls />}
+    {query.has('form') && <Filters />}
     <CompactControls locale={locale} />
     <ButtonBase data-testid="no-icon" {...iconFocusRingProps()}>
       Fallback

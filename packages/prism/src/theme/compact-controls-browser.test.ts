@@ -162,6 +162,43 @@ describe.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_COMPACT_BROW
     }
   });
 
+  it('keeps both range bounds, toggle and results readable through a keyboard reset', async () => {
+    const { page, open } = test;
+    for (const width of [320, 1280]) {
+      await open(width, 'en', 'light', true);
+      const filters = page.getByRole('region', { name: 'Shipment filters' });
+      const min = filters.getByRole('spinbutton', { name: 'Number of items per shipment min' });
+      const max = filters.getByRole('spinbutton', { name: 'Number of items per shipment max' });
+      const toggle = filters.getByRole('button', { name: 'Show only items available for immediate shipping' });
+      await min.waitFor();
+      expect(await filters.getByRole('group', { name: 'Number of items per shipment' }).isVisible()).toBe(true);
+      expect(await filters.locator('label').allTextContents()).toEqual(['min', 'max']);
+      for (const size of [16, 32]) {
+        await page.evaluate(px => document.documentElement.style.setProperty('font-size', px + 'px', 'important'), size);
+        const cut = await filters.evaluate(root => {
+          const labels = root.querySelectorAll('label, input, .MuiChip-label, .MuiTypography-caption');
+          return [...labels].filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.textContent);
+        });
+        expect(cut, `${width}px, root ${size}px`).toEqual([]);
+        expect(await filters.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+      }
+      const focused = (locator: Locator) => locator.evaluate(el => document.activeElement === el);
+      await min.focus();
+      await page.keyboard.press('Tab');
+      expect(await focused(max)).toBe(true);
+      await page.keyboard.press('Tab');
+      expect(await focused(toggle)).toBe(true);
+      await page.keyboard.press('Space');
+      await expect.poll(() => toggle.getAttribute('aria-pressed')).toBe('true');
+      await page.keyboard.press('Tab');
+      expect(await focused(filters.getByRole('button', { name: 'Clear all filters' }))).toBe(true);
+      await page.keyboard.press('Enter');
+      await expect.poll(() => toggle.getAttribute('aria-pressed')).toBe('false');
+      expect(await min.inputValue()).toBe('');
+      expect(await max.inputValue()).toBe('');
+    }
+  });
+
   it('keeps the complete keyboard outline inside the first and last scrollable tabs', async () => {
     const { open, page } = test;
     for (const width of [320, 1280]) {

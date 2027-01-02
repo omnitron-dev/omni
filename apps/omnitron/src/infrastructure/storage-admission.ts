@@ -492,12 +492,14 @@ export class StorageAdmission {
   /** A durable ready -> withdrawn CAS precludes claim, even for an accepted
    * submission. Consume the exact revision also when a late reserve is in flight. */
   declineReady(input: Extract<StorageSettlement, { outcome: 'declined-ready' }>): void {
-    const { key: intent, ticket, snapshot, submitted, proof } = input;
+    const { key: intent, ticket, snapshot, submitted, proof, release } = input;
     const scope = jobKey(intent);
     const { project, stack, job, owner, revision, version, id } = intent;
     if (!valid(id) || !digest(version) || !digest(proof) || typeof owner !== 'string' || !owner ||
         !Number.isSafeInteger(revision) || revision < 0 || !Number.isSafeInteger(revision + 1) ||
-        !isDeepStrictEqual(intent, { project, stack, job, owner, id, revision, version }) || 'recovery' in input)
+        !isDeepStrictEqual(intent, { project, stack, job, owner, id, revision, version }) ||
+        !isDeepStrictEqual(input, { outcome: 'declined-ready', key: intent, proof, snapshot, submitted,
+          ...(ticket && { ticket }), ...(release && { release }) }))
       throw Error('Invalid withdrawal');
     const withdrawalDigest = createHash('sha256').update(proof).digest('hex');
     this.db.kvUpdateSync<Ledger>(key, current => {
@@ -515,8 +517,8 @@ export class StorageAdmission {
         throw Error('Storage withdrawal changed');
       // The trusted journal verifies the winning approval. The controller
       // can independently exclude the refusal key, even without a ticket.
-      if (check.released !== (input.release !== undefined) ||
-          (last && (!last.pin.attemptId || !isDeepStrictEqual(input.release, releaseStatus(last)) ||
+      if (check.released !== (release !== undefined) ||
+          (last && (!last.pin.attemptId || !isDeepStrictEqual(release, releaseStatus(last)) ||
             last.pin.result !== 'approval-won' || last.pin.owner !== owner ||
             last.pin.revision !== revision || last.pin.topology !== topology(sample) ||
             last.pin.versionDigest === createHash('sha256').update(version).digest('hex'))))

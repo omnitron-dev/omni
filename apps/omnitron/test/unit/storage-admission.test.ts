@@ -915,6 +915,25 @@ describe('storage decline guards', () => {
     expect(wrote).toHaveBeenCalledTimes(phase === 'active' ? 1 : 2);
   });
 
+  it('rejects misplaced release fields before an ordinary ready withdrawal consumes the revision', async () => {
+    const { service, wrote } = fixture();
+    const rpc = new InfrastructureRpcService(() => null);
+    rpc.setStorageAdmission(service);
+    const request = { outcome: 'declined-ready' as const, key, submitted: false, proof: 'c'.repeat(64),
+      snapshot: (await rpc.observeStorage()).id };
+    for (const fields of [
+      { declineAfterMs: Date.now() }, { lastDeclineGuard: {} }, { declineId: key.id },
+      { releases: {} }, { guardId: randomUUID() },
+    ]) {
+      const malformed = { ...request, ...fields };
+      await expect(rpc.settleStorage(malformed)).rejects.toThrow(/withdrawal/);
+    }
+    expect(wrote).not.toHaveBeenCalled();
+    await rpc.settleStorage(request);
+    expect(wrote).toHaveBeenCalledTimes(1);
+    expect(service.status(scope)).toMatchObject({ revision: 1, declined: key });
+  });
+
   it.each(['declined-unapproved', 'approval-won'] as const)(
     'fences late ready withdrawals, then allows a fresh one only for a winning approval (%s)', async result => {
       const { service, open } = fixture();
@@ -934,7 +953,11 @@ describe('storage decline guards', () => {
       const ack = { lastDeclineGuard, declineAfterMs };
       const fresh = { ...unbound, release: ack };
       expect(() => peer.declineReady(unbound)).toThrow();
+      const ambiguous = { ...fresh, declineAfterMs: declineAfterMs - 1 };
+      expect(() => peer.declineReady(ambiguous)).toThrow();
       for (const changed of [
+        { ...ack, guardId },
+        { ...ack, lastDeclineGuard: { ...lastDeclineGuard, declineAfterMs } },
         { ...ack, declineAfterMs: declineAfterMs - 1 },
         { ...ack, lastDeclineGuard: { ...lastDeclineGuard, attemptId: randomUUID() } },
         { ...ack, lastDeclineGuard: { ...lastDeclineGuard, receiptDigest: 'c'.repeat(64) } },

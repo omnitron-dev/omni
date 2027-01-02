@@ -143,6 +143,19 @@ it.each([false, true])('reads a durable issuer build and joins only its own rece
     const arbitrary = await service.createPipeline({ ...def, name: 'other-command', steps: [{ name: 'build-release', kind: 'shell', run: 'echo done' }] });
     const unrelated = await service.prepareRun({ id: arbitrary.id, expectedRevision: arbitrary.revision, runId: randomUUID() }, 'admin');
     expect(unrelated.activity).toBeUndefined();
+    // Full reads and compact history must make the same decision for an
+    // inconsistent historical row, while retaining the original evidence.
+    const success = (await service.getRunStatus(prepared.id))!;
+    await db.updateTable('pipeline_runs').set({ steps: JSON.stringify([
+      { ...success.steps[0], remoteOutcome: 'unconfirmed' },
+    ]) }).where('id', '=', prepared.id).executeTakeFirstOrThrow();
+    const conflict = await service.getRunStatus(prepared.id);
+    expect(conflict?.steps[0]?.releaseBuild?.releaseId).toBe(releaseId);
+    expect(conflict?.activity).not.toHaveProperty('releaseId');
+    const summary = await service.listWorkspace({ project: source.project, stack: source.stack, activityOnly: true,
+      activityRunId: prepared.id, limit: 1 });
+    expect(summary.runs[0]?.id).toBe(prepared.id);
+    expect(summary.runs[0]?.activity).toEqual(conflict?.activity);
   } finally { await service.dispose(); await db.destroy(); }
 });
 

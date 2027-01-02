@@ -72,7 +72,7 @@ export function deploymentConfirmed(run: PipelineRun, target: RegisteredDeployme
   if (run.status !== 'success' || !sameDeploymentTarget(run.deployment, target) ||
       run.review?.protocol !== 1 || run.review.parameterNames.length || Object.keys(run.params ?? {}).length ||
       run.steps.length !== 1 || step?.status !== 'success' || step.kind !== 'xec' || step.nodeId !== target.nodeId ||
-      step.exitCode !== 0 || !step.output) return false;
+      step.remoteOutcome === 'unconfirmed' || step.exitCode !== 0 || !step.output) return false;
   const stdout = step.output.trimEnd();
   try {
     const receipt = JSON.parse(stdout.slice(stdout.lastIndexOf('\n') + 1));

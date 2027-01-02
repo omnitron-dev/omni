@@ -79,6 +79,7 @@ it('runs Xec through the real journal once and retains the exact receipt through
   const replay = await service.startRun(request, 'operator');
   expect(replay.completedAt).toBe(run.completedAt);
   expect(deploymentConfirmed(replay, target)).toBe(true);
+  expect(deploymentConfirmed({ ...run, steps: [{ ...run.steps[0]!, remoteOutcome: 'unconfirmed' }] }, target)).toBe(false);
   expect(deploymentConfirmed(run, { ...target, revision: 'd'.repeat(40) })).toBe(false);
 });
 

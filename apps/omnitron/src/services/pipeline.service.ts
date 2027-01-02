@@ -1118,7 +1118,9 @@ export class PipelineService {
       .select(['id', 'pipelineId', 'status', 'startedAt', 'completedAt', 'triggeredBy'])
       .select(name.as('pipelineName'))
       .select(sql<string | null>`admission ->> 'activity'`.as('activityJson'))
-      .select(sql<string | null>`steps -> 0 ->> 'releaseBuild'`.as('buildReceipt'))
+      .select(sql<string | null>`CASE WHEN status = 'success'
+        AND COALESCE(steps -> 0 ->> 'remoteOutcome', '') <> 'unconfirmed'
+        THEN steps -> 0 ->> 'releaseBuild' END`.as('buildReceipt'))
       .select(sql<string | null>`steps -> 0 ->> 'issuerObservation'`.as('issuerCheck'))
       .$if(activityRunId !== undefined, q => q.orderBy(sql<boolean>`id = ${activityRunId}`, 'desc'))
       .orderBy('startedAt', 'desc')
@@ -1159,7 +1161,8 @@ export class PipelineService {
       : row.steps) as unknown as PipelineRunStepResult[];
     if (row.status === 'interrupted')
       for (const step of steps) if (live.includes(step.status)) step.status = 'interrupted';
-    const activity = readActivity(admission?.activity, steps[0]?.releaseBuild) ?? this.historicRehearsals.get(row.id);
+    const receipt = row.status === 'success' && steps[0]?.remoteOutcome !== 'unconfirmed' ? steps[0]?.releaseBuild : undefined;
+    const activity = readActivity(admission?.activity, receipt) ?? this.historicRehearsals.get(row.id);
     const deployment = admission?.definition && !admission.review.parameterNames.length
       ? registeredDeploymentTarget(JSON.parse(admission.definition) as Pipeline) : undefined;
     return {

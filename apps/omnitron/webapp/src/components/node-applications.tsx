@@ -80,8 +80,6 @@ function Processes({ nodeId, status, report, checking, compact }: {
   const logs = can('OmnitronLogs.queryLogs');
   const health = can('OmnitronNodes.getNodeDaemonHealth');
   const input = useRef<HTMLInputElement>(null);
-  // AdminDataTable groups the expanded row with its details, remounting the toggle.
-  const focusToggle = useRef<string | null>(null);
   const panelId = useId();
   const [query, setQuery] = useState('');
   const [attention, setAttention] = useState(false);
@@ -140,13 +138,7 @@ function Processes({ nodeId, status, report, checking, compact }: {
           {!!readiness?.checks.length && <Button size="small" aria-expanded={expanded === key}
             aria-controls={expanded === key ? panelId : undefined} aria-label={'Checks for ' + app.name}
             sx={{ minWidth: 0, minHeight: 36, gap: 0.5, textAlign: 'start', px: 0, lineHeight: 1.35 }}
-            ref={button => {
-              if (button && focusToggle.current === key) {
-                focusToggle.current = null;
-                button.focus({ preventScroll: true });
-              }
-            }}
-            onClick={() => { focusToggle.current = key; setExpanded(expanded === key ? null : key); }}>
+            onClick={() => setExpanded(expanded === key ? null : key)}>
             <ChevronRightIcon sx={{ fontSize: 16, transform: expanded === key ? 'rotate(90deg)' : undefined }} />
             {readiness.checks.filter(check => check.status === 'pass').length}/{readiness.checks.length} checks passed
           </Button>}

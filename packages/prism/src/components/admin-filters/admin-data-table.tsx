@@ -11,7 +11,6 @@ import { EmptyIcon } from '../../icons/empty.js';
  * @module components/admin-filters
  */
 
-import { Fragment } from 'react';
 import type { FocusEvent, ReactNode, Ref, SyntheticEvent } from 'react';
 import { useCallback, useLayoutEffect, useMemo, useRef } from 'react';
 import { useForkRef } from '@mui/material/utils';
@@ -683,7 +682,7 @@ export function AdminDataTable<T>({
           >
             {showPlaceholders
               ? skeletonRows
-              : data.map((row, index) => {
+              : data.flatMap((row, index) => {
                   const key = getRowKey(row, index);
                   const keyed = !!rowKey || (row as Record<string, unknown>)['id'] != null;
                   const reactKey = (keyed ? 'key:' : 'position:') + key;
@@ -730,22 +729,16 @@ export function AdminDataTable<T>({
                   );
                   const detail = renderExpanded?.(row, index);
                   if (detail == null) return body;
-                  return (
-                    <Fragment key={`group:${reactKey}`}>
-                      {body}
-                      {/*
-                        `hover` and the row styling are deliberately absent:
-                        this is a continuation of the row above, not a row of
-                        its own, and giving it its own hover state makes the
-                        pair read as two records.
-                      */}
-                      <TableRow data-keyed={keyed || undefined}>
-                        <TableCell colSpan={columns.length + (selectable ? 1 : 0)} sx={{ py: 0, borderBottom: 0 }}>
-                          {detail}
-                        </TableCell>
-                      </TableRow>
-                    </Fragment>
-                  );
+                  // Keep the keyed row at the same depth so toggling its
+                  // sibling preserves focus and unsaved cell edits.
+                  return [
+                    body,
+                    <TableRow key={`detail:${reactKey}`} data-keyed={keyed || undefined}>
+                      <TableCell colSpan={columns.length + (selectable ? 1 : 0)} sx={{ py: 0, borderBottom: 0 }}>
+                        {detail}
+                      </TableCell>
+                    </TableRow>,
+                  ];
                 })}
           </TableBody>
         </MuiTable>

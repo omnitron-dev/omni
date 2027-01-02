@@ -12,7 +12,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { createRef } from 'react';
+import { createRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
 import { AdminDataTable } from './admin-data-table.js';
@@ -1057,6 +1057,43 @@ describe('renderExpanded', () => {
     { id: '1', name: 'nightly' },
     { id: '2', name: 'release' },
   ];
+
+  it('keeps the same focused toggle and unsaved edit through expansion, sorting and collapse', async () => {
+    const user = userEvent.setup();
+    function Jobs({ reversed = false }) {
+      const [open, setOpen] = useState<string | null>(null);
+      return <AdminDataTable
+        data={reversed ? [...expandableRows].reverse() : expandableRows}
+        total={expandableRows.length} page={0} pageSize={10} onPageChange={() => {}}
+        sortBy="name" sortOrder={reversed ? 'desc' : 'asc'}
+        columns={[{ key: 'name', header: 'Name', render: row => <>
+          <input aria-label={row.name} />
+          <button type="button" aria-expanded={open === row.id}
+            onClick={() => setOpen(open === row.id ? null : row.id)}>Details for {row.name}</button>
+        </> }]}
+        renderExpanded={row => open === row.id ? `Steps for ${row.name}` : null}
+      />;
+    }
+    const { rerender } = render(<Jobs />);
+    const input = screen.getByRole('textbox', { name: 'nightly' });
+    const toggle = screen.getByRole('button', { name: 'Details for nightly' });
+    await user.type(input, 'draft');
+    await user.tab();
+    expect(toggle).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(toggle).toHaveFocus();
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    rerender(<Jobs reversed />);
+    expect(toggle).toHaveFocus();
+    expect(toggle.closest('tr')!.nextElementSibling).toHaveTextContent('Steps for nightly');
+    expect(screen.getByRole('textbox', { name: 'release' })).toHaveValue('');
+    await user.keyboard('{Enter}');
+    expect(toggle).toHaveFocus();
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByText('Steps for nightly')).toBeNull();
+    expect(screen.getByRole('textbox', { name: 'nightly' })).toBe(input);
+    expect(input).toHaveValue('draft');
+  });
 
   it('puts the detail in a full-width row under the row it belongs to', () => {
     const { container } = render(

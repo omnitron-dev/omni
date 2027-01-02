@@ -126,7 +126,8 @@ export class ReleaseRpcService implements IOmnitronReleaseService {
             return idle() && !current.unknown && eligible(item, current.protect);
           };
           remaining--;
-          const confirmed = await projects.notifyArchiveRetirement(event, item, upload, guard).catch(() => false);
+          const previous = { review: original['review'], successor: original['successor'] };
+          const confirmed = await projects.notifyArchiveRetirement(event, item, upload, guard, previous).catch(() => false);
           await recordResult(id, digest, upload, confirmed);
         }
       },

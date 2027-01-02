@@ -2024,10 +2024,18 @@ to obtain a cleanup acknowledgment.
 
 A subsequent confirmed launch can revisit up to four deferred publications.
 The controller checks the original upload and the current deployment history
-again. An audit entry alone cannot authorize removal. When Files evicts a
-completed job from its 100-job window, it retains a compact proof on the
-matching prepared attempt in the same transaction. The proof permits no
-new transfer or deployment. Missing historical proofs remain unresolved.
+again. An audit entry alone cannot authorize removal. If the worker already
+retired the archives and its reply was lost, it can confirm the saved outcome
+after verifying the original publication, the new launch, the rollback and
+the empty directory at its original device and inode. This path never
+unlinks a second time. Older receipts without this binding stay unresolved.
+
+Files keeps a transfer in its 100-job window while the controller is checking
+the preparation. It can evict a completed transfer once it saves a compact
+proof on the matching prepared attempt in the same transaction. If proof
+storage fails, Files tries another eligible slot or refuses the new transfer.
+The proof permits no new transfer or deployment. A refused or interrupted
+preparation grants no cleanup authority.
 
 A Linux receiver with the retention capability can discard the preceding
 upload after both ordinary installations have been verified. It keeps the

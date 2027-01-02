@@ -446,6 +446,7 @@ function localMesh(service: FileNodeRpcService) {
 
 function memoryState() {
   const state = new DatabaseSync(':memory:');
+  const beforeWriter = vi.fn(() => {});
   state.exec('CREATE TABLE state_kv(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)');
   let clock = Date.now();
   const put = (key: string, value: unknown) => {
@@ -454,7 +455,7 @@ function memoryState() {
   };
   const remove = (key: string) => state.prepare('DELETE FROM state_kv WHERE key = ?').run(key);
   return {
-    close: () => state.close(),
+    beforeWriter, close: () => state.close(),
     kvSetSync: put, kvDeleteSync: remove,
     kvUpdateSync<T>(key: string, update: (value: T | null) => T) {
       const value = update(this.kvGetSync<T>(key));
@@ -466,6 +467,7 @@ function memoryState() {
       return row ? JSON.parse(String(row['value'])) : null;
     },
     initSync: () => ({ prepare: state.prepare.bind(state), transaction: (work: () => unknown) => ({ immediate() {
+      beforeWriter();
       state.exec('BEGIN IMMEDIATE');
       try { const result = work(); state.exec('COMMIT'); return result; }
       catch (error) { state.exec('ROLLBACK'); throw error; }
@@ -491,13 +493,15 @@ it('retires only the exact acknowledged Netron publication behind the managed st
   const app = { name: handle, generation, pid: 1234, status: 'online',
     release: { state: 'confirmed', basis: 'verified-launch', launchId: generation, releaseId: latest.id, manifestSha256: latest.digest } };
   const run = { ...runtime, revision: 9, phase: 'running', apps: [{ name: handle, generation }] };
-  const definition = sha('allocation'), revision = 8, previous = randomUUID();
+  const definition = sha('allocation');
+  let revision = 8, previous = randomUUID();
+  let former: typeof old = returned;
   const priorRun = { ...runtime, revision: revision - 1, phase: 'running' as const, apps: [{ name: handle, generation: previous }] };
   let stopped = false;
   const nodeStackStop = new NodeStackStop(store, {
     execution: {
-      list: () => [{ ...app, status: 'online', generation: previous, release: { ...app.release, releaseId: returned.id,
-        manifestSha256: returned.digest, launchId: previous } }] as never,
+      list: () => [{ ...app, status: 'online', generation: previous, release: { ...app.release, releaseId: former.id,
+        manifestSha256: former.digest, launchId: previous } }] as never,
       inspectStackExecution: async () => stopped ? { ...priorRun, phase: 'stopped', revision } : priorRun,
       stopStackExecution: async ({ operationId }) => {
         stopped = true;
@@ -535,7 +539,7 @@ it('retires only the exact acknowledged Netron publication behind the managed st
     const uploads = new Map<string, string>();
     let originalAttempt = '', originalTransfer = '';
     let priorSelection = sha('initial'), priorStop: string | null = null, rollback = { release: 'base', prepared: sha('base') };
-    for (const { id, digest } of [old, returned, latest]) {
+    const publish = async ({ id, digest }: typeof old) => {
       if (id === latest.id) {
         await files.dispose();
         // A restarted coordinator sees two real publications and 98 unrelated jobs.
@@ -601,7 +605,8 @@ it('retires only the exact acknowledged Netron publication behind the managed st
       priorStop = stopId;
       priorSelection = selectionDigest;
       rollback = { release: id, prepared };
-    }
+    };
+    for (const row of [old, returned, latest]) await publish(row);
     const upload = uploads.get(old.id)!;
     const history = journal.kvGetSync<string[]>('files:jobs:index')!;
     expect(history).toHaveLength(100);
@@ -695,28 +700,94 @@ it('retires only the exact acknowledged Netron publication behind the managed st
         receipt: { digest: priorSelection, stopId: priorStop } }),
       getLoadedConfig: () => ({}), listProjectRegistrations: () => [{ name: origin.project }],
       listStacks: () => [{ name: origin.stack, type: 'remote', status: 'running', apps: [app], selectedRelease: confirmation,
-        launchConfirmation: confirmation, deploymentOperation: { phase: 'confirmed', release: latest.id, rollbackRelease: returned.id } }],
+        launchConfirmation: confirmation, deploymentOperation: { phase: 'confirmed', release: confirmation.id, rollbackRelease: former.id } }],
     });
-    const audit: string[] = [];
+    const audit: Array<{ action: string; resourceId: string; resourceType: string; details: Record<string, unknown> }> = [];
     new ReleaseRpcService({ root: () => source, activeBuildCount: 0, builds: () => [] } as never,
-      { available: true, latestPerResource: async () => [], record: async ({ action }: { action: string }) => audit.push(action) } as never,
+      { available: true, latestPerResource: async (action: string, ids?: string[]) => audit.filter(row =>
+        row.action === action && ids?.includes(row.resourceId)), record: async (row: typeof audit[number]) => audit.push(row) } as never,
       publisher);
     // An unresolved reference on either side suppresses the automatic operation.
     journal.kvSetSync('pipeline:job:pending', { release: old.id });
     expect(publisher.withUnreferencedRelease(event, old, () => true)).toBeUndefined();
     journal.kvDeleteSync('pipeline:job:pending');
     expect(publisher.withUnreferencedRelease(event, old, id => id)).toBe(upload);
+    const deliver = publisher.notifyArchiveRetirement.bind(publisher);
+    const notify = vi.spyOn(publisher, 'notifyArchiveRetirement').mockImplementationOnce(async (...args) => {
+      await deliver(...args);
+      throw Error('reply lost after receipt commit');
+    });
     writer.afterReleaseConfirmed(event);
-    await vi.waitFor(() => expect(audit).toEqual(['release.retention.archived', 'release.retention.recipient-archived']),
+    await vi.waitFor(() => expect(audit.map(row => row.action)).toEqual(['release.retention.archived', 'release.retention.recipient-deferred']),
       { timeout: 3000 });
+    // A lost reply must be recoverable from the same authenticated notice.
+    const unlink = vi.spyOn(fs, 'unlinkSync');
+    const receipt = store.kvGetSync<Record<string, string>>(key)!;
+    expect(await send()).toBe(true);
+    expect(await send({ event: { ...event, review: sha('other') } })).toBe(false);
+    expect(await send({ stop: randomUUID() })).toBe(false);
+    expect(await send({ upload: randomUUID() })).toBe(false);
+    for (const field of ['retired', 'successor', 'decision', 'acknowledgement']) {
+      put(key, { ...receipt, [field]: undefined });
+      expect(await send()).toBe(false);
+    }
+    put(key, receipt);
+    run.revision++;
     expect(await send()).toBe(false);
-    expect(store.kvGetSync(key)).toMatchObject({ retired: event.review, successor: latest.id });
+    run.revision--;
+    const fragment = path.join(root, old.id, loader.retiredArtifacts, 'fragment');
+    // Another writer can create a fragment after eligibility was read but
+    // before BEGIN IMMEDIATE grants the receiver its final check.
+    store.beforeWriter.mockImplementationOnce(() => { fs.writeFileSync(fragment, 'partial'); });
+    expect(await send()).toBe(false);
+    expect(fs.existsSync(fragment)).toBe(true);
+    expect(await send()).toBe(false);
+    expect(unlink).not.toHaveBeenCalled();
+    unlink.mockRestore();
+    fs.unlinkSync(fragment);
+    expect(receipt).toMatchObject({ retired: event.review, successor: latest.id });
     expect(fs.existsSync(archive)).toBe(false);
     expect(fs.existsSync(path.join(root, old.id, 'manifest.json'))).toBe(true);
     for (const dir of [source, root]) {
       expect(fs.readdirSync(path.join(dir, old.id, loader.retiredArtifacts))).toEqual([]);
       for (const row of builds.slice(1)) await expect(loadRelease(row.id, dir)).resolves.toMatchObject({ manifestSha256: row.digest });
     }
+    // The normal scheduler revisits this receipt only on another confirmed
+    // launch, with a different stop, rollback, deployment and generation.
+    const next = sample(7), nextEvent = { ...origin, release: next.id, manifestSha256: next.digest, review: sha(next.id) };
+    fs.renameSync(path.join(fixture(false, [next]).root, next.id), path.join(source, next.id));
+    await publish(next);
+    former = latest;
+    previous = generation;
+    revision += 2;
+    stopped = false;
+    Object.assign(priorRun, { revision: revision - 1, apps: [{ name: handle, generation }] });
+    const held = await nodeStackStop.execute(await nodeStackStop.prepare({ ...origin, applications: true }));
+    app.generation = randomUUID();
+    Object.assign(app.release, { launchId: app.generation, releaseId: next.id, manifestSha256: next.digest });
+    Object.assign(run, { revision: revision + 1, apps: [{ name: handle, generation: app.generation }] });
+    Object.assign(sourceStop, { id: priorStop, nodes: [{ nodeId, outcome: 'stopped', operationId: held.operationId,
+      definition, execution: { ...runtime, revision } }] });
+    journal.kvSetSync('stack:alias/live:last-stop', { ...sourceStop, deploymentReview: nextEvent.review });
+    journal.kvSetSync('pipeline:job:other', { protected: [returned.id, rows[2]!.id] });
+    Object.assign(selected, rollback, { manifestSha256: next.digest });
+    Object.assign(confirmation, { id: next.id, manifestSha256: next.digest, apps: [{ handle, generation: app.generation, pid: app.pid }] });
+    const repeated = vi.spyOn(fs, 'unlinkSync');
+    const original = { review: event.review, successor: event.release };
+    const later = { event: nextEvent, rollback: latest.id, revision, apps: confirmation.apps, stop: held.operationId };
+    expect(await send(later)).toBe(false);
+    expect(await send({ ...later, previous: { ...original, review: sha('wrong') } })).toBe(false);
+    expect(await send({ ...later, previous: { ...original, successor: returned.id } })).toBe(false);
+    const checks = fresh.mock.calls.length;
+    expect(await deliver(nextEvent, old, upload, () => true, { ...original, successor: returned.id })).toBe(false);
+    expect(fresh.mock.calls).toHaveLength(checks);
+    writer.afterReleaseConfirmed(nextEvent);
+    await vi.waitFor(() => expect(audit.at(-1)?.action).toBe('release.retention.recipient-archived'), { timeout: 3000 });
+    expect(notify).toHaveBeenCalledTimes(2);
+    expect(notify).toHaveBeenLastCalledWith(nextEvent, { id: old.id, digest: old.digest }, upload, expect.any(Function), original);
+    expect(store.kvGetSync(key)).toEqual(receipt);
+    expect(repeated).not.toHaveBeenCalled();
+    repeated.mockRestore();
   } finally {
     await files.dispose();
     await mesh.close();

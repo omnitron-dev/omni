@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -5,7 +6,7 @@ import type { DaemonStateStore } from '../daemon/daemon-state-store.service.js';
 import { recoveryState } from '../daemon/recovery-state.js';
 import type { OrchestratorControl } from '../orchestrator/execution-contract.js';
 import { retainConfirmedRelease, type ConfirmedRelease } from '../release/confirmed-retention.js';
-import { releasesRoot } from '../release/load.js';
+import { loadRelease, releasesRoot, retiredArtifacts } from '../release/load.js';
 import { stackExecutionKey, type StackExecutionScope } from '../shared/dto/stack-execution.js';
 import { isReleaseId } from '../shared/release-reading.js';
 import { validReleaseConsumer } from '../shared/release-consumer.js';
@@ -22,11 +23,14 @@ export interface ArchiveNotice {
   definition: string;
   revision: number;
   apps: Array<{ handle: string; generation: string; pid: number | null }>;
+  /** Original controller archive audit, only when revisiting on a later launch. */
+  previous?: { review: string; successor: string };
 }
 
 type Directory = { device: string; inode: string };
 type Publication = { peer: string; rootId: string; release: string; digest: string;
-  directory: Directory; artifacts: Directory; retired?: string };
+  directory: Directory; artifacts: Directory; retired?: string; successor?: string; decision?: string; acknowledgement?: string };
+const hash = (values: unknown[]) => createHash('sha256').update(JSON.stringify(values)).digest('hex');
 const digest = (v: unknown) => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
 const uuid = (v: unknown) => typeof v === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(v);
 const directory = (file: string, pin: Directory) => {
@@ -38,9 +42,11 @@ export async function retainRecipientArchive(notice: ArchiveNotice, store: Daemo
   confirmOwner: () => Promise<void>,
   guard: (root: string, release: string) => { peer: string; registration: string; runtime: StackExecutionScope;
     stopped: ReturnType<NodeStackStop['archiveStop']> }) {
-  const { event, upload, rollback, apps, stop, definition, revision } = notice;
+  const { event, upload, rollback, apps, stop, definition, revision, previous } = notice;
   const scope = stackExecutionKey(event), token = recoveryState.token();
-  if (Object.keys(notice).sort().join(',') !== 'apps,definition,digest,event,revision,rollback,stop,upload' ||
+  if (Object.keys(notice).sort().join(',') !== 'apps,definition,digest,event,' + (previous ? 'previous,' : '') + 'revision,rollback,stop,upload' ||
+      (previous && (Object.keys(previous).sort().join(',') !== 'review,successor' || !digest(previous.review) ||
+        !isReleaseId(previous.successor) || previous.review === event.review || previous.successor === event.release)) ||
       Object.keys(event).sort().join(',') !== 'manifestSha256,project,release,review,stack' ||
       token === null || process.env['OMNITRON_RELEASES_DIR'] !== undefined ||
       !uuid(upload) || !uuid(stop) || !Number.isSafeInteger(revision) || revision < 1 ||
@@ -52,8 +58,9 @@ export async function retainRecipientArchive(notice: ArchiveNotice, store: Daemo
   const key = 'files:release-ack:' + upload;
   const read = () => store.kvGetSync<Publication>(key, { strict: true });
   const grant = read();
-  if (!grant || grant.retired !== undefined || !isReleaseId(grant.release) || grant.digest !== notice.digest ||
-      [event.release, rollback].includes(grant.release) || grant.digest === event.manifestSha256) return false;
+  if (!grant || !isReleaseId(grant.release) || grant.digest !== notice.digest ||
+      [event.release, rollback, previous?.successor].includes(grant.release) || grant.digest === event.manifestSha256) return false;
+  const retired = grant.retired !== undefined;
   const owner = () => guard(grant.rootId, grant.release);
   const before = owner(), root = releasesRoot(), runtime = stackExecutionKey(before.runtime);
   if (before.peer !== grant.peer || !before.registration) return false;
@@ -85,34 +92,70 @@ export async function retainRecipientArchive(notice: ArchiveNotice, store: Daemo
   };
   let archived = false;
   let runningRevision: number | undefined;
+  // Keep one bounded receipt on the original upload. Bind the first audited
+  // publication even when the first successful notification arrives later.
+  const decision = () => hash([event.review, event.release, event.manifestSha256, stop, definition, revision, runningRevision,
+    rollback, prior.manifestSha256, apps.map(a => [a.handle, a.generation, a.pid])]);
+  const acknowledgement = (review: string, successor: string, outcome: string) => hash([
+    'recipient-archive-v1', upload, grant.peer, grant.rootId, grant.release, grant.digest,
+    grant.directory.device, grant.directory.inode, grant.artifacts.device, grant.artifacts.inode,
+    scope, runtime, before.registration, previous?.review ?? event.review, previous?.successor ?? event.release,
+    review, successor, outcome,
+  ]);
+  if (grant.retired !== undefined) {
+    if (!digest(grant.retired) || !grant.successor || !isReleaseId(grant.successor) || !grant.decision || !digest(grant.decision) ||
+        grant.acknowledgement !== acknowledgement(grant.retired, grant.successor, grant.decision)) return false;
+  } else if (grant.successor !== undefined || grant.decision !== undefined || grant.acknowledgement !== undefined) return false;
+  const candidate = { id: grant.release, digest: grant.digest };
+  const checked = <T>(action: () => T) => {
+    if (db.inTransaction) return undefined;
+    return db.transaction(() => {
+      if (!recoveryState.unchanged(token) || process.env['OMNITRON_RELEASES_DIR'] !== undefined || root !== releasesRoot() ||
+          !isDeepStrictEqual(owner(), before) || !isDeepStrictEqual(grant, read()) || !live() ||
+          !directory(dir, grant.directory) || !directory(path.join(dir, retired ? retiredArtifacts : 'artifacts'), grant.artifacts) ||
+          db.prepare("SELECT 1 FROM state_kv WHERE key GLOB 'files:upload:*' OR key GLOB 'files:archive:*' LIMIT 1").get() ||
+          !unreferencedArchive(db, event, candidate)) return undefined;
+      if (retired && (fs.lstatSync(path.join(dir, 'artifacts'), { throwIfNoEntry: false }) ||
+          fs.readdirSync(path.join(dir, retiredArtifacts)).length)) return undefined;
+      return action();
+    }).immediate();
+  };
+  const protectedIds = async () => {
+    const run = await execution.inspectStackExecution(before.runtime);
+    runningRevision ??= run.revision;
+    await confirmOwner();
+    if (run.phase !== 'running' || stackExecutionKey(run) !== runtime ||
+        !Number.isSafeInteger(run.revision) || run.revision <= revision || run.revision !== runningRevision ||
+        run.apps.length !== apps.length ||
+        !apps.every(a => run.apps.some(m => m.name === a.handle && m.generation === a.generation)) || !live())
+      throw Error('Launch confirmation changed');
+    return [rollback];
+  };
   await retainConfirmedRelease(event, root, {
     rollback: { id: prior.id, digest: prior.manifestSha256 },
-    protectedIds: async () => {
-      const run = await execution.inspectStackExecution(before.runtime);
-      runningRevision ??= run.revision;
-      await confirmOwner();
-      if (run.phase !== 'running' || stackExecutionKey(run) !== runtime ||
-          !Number.isSafeInteger(run.revision) || run.revision <= revision || run.revision !== runningRevision ||
-          run.apps.length !== apps.length ||
-          !apps.every(a => run.apps.some(m => m.name === a.handle && m.generation === a.generation)) || !live())
-        throw Error('Launch confirmation changed');
-      return [rollback];
-    },
-    withOwnership: (candidate, action, phase) => {
-      if (candidate.id !== grant.release || candidate.digest !== grant.digest || db.inTransaction) return undefined;
-      return db.transaction(() => {
-        if (!recoveryState.unchanged(token) || process.env['OMNITRON_RELEASES_DIR'] !== undefined || root !== releasesRoot() ||
-            !isDeepStrictEqual(owner(), before) || !isDeepStrictEqual(grant, read()) || !live() ||
-            !directory(dir, grant.directory) || !directory(path.join(dir, 'artifacts'), grant.artifacts) ||
-            db.prepare("SELECT 1 FROM state_kv WHERE key GLOB 'files:upload:*' OR key GLOB 'files:archive:*' LIMIT 1").get() ||
-            !unreferencedArchive(db, event, candidate)) return undefined;
+    protectedIds,
+    withOwnership: (item, action, phase) => {
+      if (retired || !isDeepStrictEqual(item, candidate)) return undefined;
+      return checked(() => {
         const result = action();
         if (phase === 'retire') {
-          store.kvSetSync(key, { ...grant, retired: event.review, successor: event.release });
+          const outcome = decision();
+          store.kvSetSync(key, { ...grant, retired: event.review, successor: event.release, decision: outcome,
+            acknowledgement: acknowledgement(event.review, event.release, outcome) });
           archived = true;
         }
         return result;
-      }).immediate();
+      });
+    },
+    async revisit(entries, eligible) {
+      // The tombstone never reaches retire(). An exact replay must still
+      // describe its launch. A later launch proves its own live allocation
+      // and supplies the original publication identity from the audit.
+      if (!retired || !entries.some(item => isDeepStrictEqual(item, candidate))) return;
+      if ((!previous || event.review === grant.retired || event.release === grant.successor) && grant.decision !== decision()) return;
+      if ((await loadRelease(rollback, root)).manifestSha256 !== prior.manifestSha256) return;
+      const protect = await protectedIds();
+      if (eligible(candidate, protect)) archived = checked(() => true) === true;
     },
     record: async () => { /* The recipient's receipt is committed under its state writer. */ },
   });

@@ -5841,7 +5841,7 @@ export class ProjectService extends EventEmitter {
   /** Only after physical retirement and audit on the publishing controller.
    * Revalidate the consumed Files grant again as the pinned peer is acquired. */
   async notifyArchiveRetirement(event: ConfirmedRelease, candidate: { id: string; digest: string }, upload: string,
-    stillEligible?: () => boolean) {
+    stillEligible?: () => boolean, previous?: ArchiveNotice['previous']) {
     const read = () => stillEligible && !stillEligible() ? undefined : this.withUnreferencedRelease(event, candidate, current => {
       const live = this.placement(event.project, event.stack), selected = live?.selected;
       const [node] = live?.sourceStop.nodes ?? [];
@@ -5849,6 +5849,11 @@ export class ProjectService extends EventEmitter {
           node?.nodeId !== selected.nodeId || node.outcome !== 'stopped' || !node.operationId || !node.definition ||
           !node.execution || this.registeredRemoteScope(event.project, event.stack).fingerprint !== live.registration ||
           process.env['OMNITRON_RELEASES_DIR'] !== undefined) return undefined;
+      if (previous) {
+        const original = this.recordedDeployment(event.project, event.stack, previous.review);
+        if (original?.phase !== 'confirmed' || original.review.nodeId !== selected.nodeId ||
+            original.review.release !== previous.successor || original.startRefusal) return undefined;
+      }
       const stop = this.daemonStateStore.kvGetSync<StackStopProgress>('stack:' + stackExecutionKey(event) + ':last-stop', { strict: true });
       const rollback = this.deploymentProgress(event.project, event.stack, live, stop)?.rollbackRelease;
       if (!rollback || rollback === candidate.id) return undefined;
@@ -5859,6 +5864,7 @@ export class ProjectService extends EventEmitter {
       const target = this.placementRecipient(selected.nodeId, selected);
       return { target, nodeId: selected.nodeId, notice: {
         event, upload, digest: candidate.digest, rollback, stop: node.operationId, definition: node.definition,
+        ...(previous && { previous }),
         revision: node.execution.revision, apps: live.confirmation.apps.map(({ handle, generation, pid }) => ({ handle, generation, pid })),
       } satisfies ArchiveNotice };
     });

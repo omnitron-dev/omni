@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A trusted storage scheduler can bind recovery to a single successor session. With `retainCommit` enabled on a new journal, the scheduler can also look up a settled operation by its original key and approval after a later batch has started. Acknowledge the receipt only after committing the local result.
+- A reviewed local working-tree start that preserves infrastructure can use `--wait-healthy` to wait for two healthy observations of the same application generations.
+
+### Changed
+
+- `local-auto` can verify an independently accepted SDK launch after a project revision changes. It rechecks the approval against the installed owner and exact plan before activation. Uncommitted changes and an unapproved restart still block the update.
+- Native archive transfers retry stalled ranges within the overall deadline. The installer verifies the entire archive before accepting it.
+
+### Fixed
+
+- Prism keeps keyboard focus in the results when loading disables a table header or removes a bulk action. Expanding and sorting rows preserve focused controls and unsaved edits. Long duration labels and validation messages wrap at high zoom.
+- Console keeps the focused control visible in narrow layouts during managed updates.
+- SDK diagnostics identify the affected stack and distinguish a changed working copy from a mismatched rollback revision. Titan Database reports when a permanent error stops automatic connection retries.
+
 ## [0.4.49] - 2027-01-02
 
 ### Added

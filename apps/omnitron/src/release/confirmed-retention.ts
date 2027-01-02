@@ -1,0 +1,149 @@
+/**
+ * Automatic retention is deliberately narrower than reviewed release prune.
+ * Keep evidence, workspaces and every unresolved owner. Retire only verified
+ * application archives in the confirming controller's physical store.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { isReleaseId, readReleaseId, releaseInScope } from '../shared/release-reading.js';
+import type { RuntimeStackScope } from '../shared/dto/project.js';
+import { loadRelease } from './load.js';
+import type { ReleaseManifest } from './manifest.js';
+import { artifactReleaseContexts } from './origin.js';
+import { matchesCommit, readReleaseManifestRecord } from './store.js';
+
+export interface ConfirmedRelease extends RuntimeStackScope {
+  release: string;
+  manifestSha256: string;
+  review: string;
+}
+
+type Entry = { id: string; manifest: ReleaseManifest; digest: string };
+type Candidate = Pick<Entry, 'id' | 'digest'>;
+const projectIdentity = ({ repo, directory, workspace }: ReleaseManifest['project']) => [repo, directory, workspace];
+const byBuild = (a: Entry, b: Entry) =>
+  a.manifest.builtAt === b.manifest.builtAt ? (a.id < b.id ? 1 : -1) : a.manifest.builtAt < b.manifest.builtAt ? 1 : -1;
+
+/** The same five-build floor as release prune, independently for each
+ * physical project. Imported producer references survive across aliases. */
+export function supersededReleases(event: ConfirmedRelease, entries: readonly Entry[], protectedIds: readonly string[]): Candidate[] {
+  const identity = readReleaseId(event.release);
+  const anchor = entries.find(item => item.id === event.release && item.digest === event.manifestSha256);
+  if (!anchor || !isReleaseId(identity.project) || !releaseInScope(event.release, identity.project)) return [];
+  const keep = new Set([event.release, ...protectedIds]);
+  const builds: Entry[] = [];
+  for (const item of entries) {
+    const { id, manifest } = item;
+    for (const imported of manifest.imports ?? []) {
+      const producer = entries.find(source => source.digest === imported.sha256);
+      if (producer) keep.add(producer.id);
+    }
+    for (const { chain } of artifactReleaseContexts(manifest)) for (const source of chain) keep.add(source.release);
+    if (!releaseInScope(id, identity.project)) continue;
+    const key = readReleaseId(id);
+    if (!isDeepStrictEqual(projectIdentity(manifest.project), projectIdentity(anchor.manifest.project)) ||
+        !isDeepStrictEqual(projectIdentity(manifest.omni), projectIdentity(anchor.manifest.omni)) ||
+        !matchesCommit(manifest.project.commit, key.projectCommit) || !matchesCommit(manifest.omni.commit, key.omniCommit) ||
+        new Date(manifest.builtAt).toISOString() !== manifest.builtAt) return [];
+    // Incomplete builds are never victims, nor evidence that older complete releases expired.
+    if (!manifest.artifacts.length || manifest.artifactFailures?.length || !manifest.gates.length ||
+        manifest.gates.some(gate => gate.status !== 'passed')) continue;
+    if (manifest.statics) keep.add(id);
+    builds.push(item);
+  }
+  if (!builds.includes(anchor)) return [];
+  return builds.sort(byBuild).slice(5).filter(item => !keep.has(item.id) && item.manifest.builtAt < anchor.manifest.builtAt)
+    .map(({ id, digest }) => ({ id, digest }));
+}
+
+function pin(file: string, directory = false) {
+  const stat = fs.lstatSync(file, { bigint: true });
+  if (fs.realpathSync.native(file) !== file || !process.getuid || stat.uid !== BigInt(process.getuid()) ||
+      (stat.mode & 0o022n) || (directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1n))
+    throw Error('Release retention requires an owned physical store');
+  return { dev: stat.dev, ino: stat.ino, changed: stat.ctimeNs, size: stat.size };
+}
+
+function inventory(root: string): Entry[] {
+  pin(root, true);
+  const result: Entry[] = [];
+  let bytesRead = 0;
+  for (const id of fs.readdirSync(root)) {
+    if (!isReleaseId(id)) continue;
+    const dir = path.join(root, id);
+    pin(dir, true);
+    const file = path.join(dir, 'manifest.json');
+    const before = pin(file);
+    bytesRead += Number(before.size);
+    if (result.length >= 1024 || bytesRead > 64 * 1024 * 1024) throw Error('Release inventory exceeds the automatic retention budget');
+    const { manifest, sha256 } = readReleaseManifestRecord(id, root, true);
+    if (!manifest || !sha256) throw Error('Incomplete release inventory');
+    if (!isDeepStrictEqual(before, pin(file))) throw Error('Ambiguous release inventory');
+    result.push({ id, manifest, digest: sha256 });
+  }
+  return result;
+}
+
+function snapshot(root: string, entry: Entry) {
+  const source = path.join(root, entry.id);
+  if (fs.lstatSync(path.join(source, 'src'), { throwIfNoEntry: false })) throw Error('Release source is still retained');
+  const directory = path.join(source, 'artifacts');
+  const files = entry.manifest.artifacts.map(a => a.app + '-' + a.version + '.tar.gz').sort();
+  if (files.some(name => !/^[A-Za-z0-9][A-Za-z0-9._+-]*\.tar\.gz$/.test(name) || name.includes('..')) ||
+      !isDeepStrictEqual(fs.readdirSync(directory).sort(), files)) throw Error('Unexpected release archives');
+  return {
+    root: pin(root, true), source: pin(source, true), directory: pin(directory, true),
+    manifest: pin(path.join(source, 'manifest.json')), files: files.map(name => ({ name, identity: pin(path.join(directory, name)) })),
+  };
+}
+
+/** One atomic retirement before freeing payloads. A crash or unlink failure
+ * leaves evidence and any remaining files out of the deployable namespace.
+ * Never recursively remove a directory or follow a manifest-supplied path. */
+function retire(root: string, entry: Entry, expected: ReturnType<typeof snapshot>) {
+  if (!isDeepStrictEqual(snapshot(root, entry), expected)) throw Error('Release paths changed');
+  const source = path.join(root, entry.id);
+  const retired = path.join(root, '.retired');
+  if (!fs.lstatSync(retired, { throwIfNoEntry: false })) fs.mkdirSync(retired, { mode: 0o700 });
+  pin(retired, true);
+  const history = fs.mkdtempSync(path.join(retired, 'release-'));
+  pin(history, true);
+  const saved = path.join(history, entry.id);
+  if (!isDeepStrictEqual(pin(source, true), expected.source)) throw Error('Release changed before retirement');
+  fs.renameSync(source, saved);
+  const moved = snapshot(history, entry);
+  if (moved.source.dev !== expected.source.dev || moved.source.ino !== expected.source.ino ||
+      !isDeepStrictEqual(moved.manifest, expected.manifest) || !isDeepStrictEqual(moved.directory, expected.directory) ||
+      !isDeepStrictEqual(moved.files, expected.files)) throw Error('Retired release identity changed');
+  for (const { name, identity } of moved.files) {
+    const archive = path.join(saved, 'artifacts', name);
+    if (!isDeepStrictEqual(pin(archive), identity)) throw Error('Retired archive changed');
+    fs.unlinkSync(archive);
+  }
+  return path.relative(root, history);
+}
+
+/** Authority must run the final comparison and file operation synchronously
+ * under the state writer lock. Hashing never runs inside that transaction. */
+export async function retainConfirmedRelease(event: ConfirmedRelease, root: string, authority: {
+  protectedIds(): Promise<readonly string[]>;
+  withOwnership<T>(candidate: Candidate, action: () => T): T | undefined;
+  record(candidate: Candidate, history: string): Promise<void>;
+}) {
+  const initial = inventory(root);
+  const candidates = supersededReleases(event, initial, await authority.protectedIds());
+  for (const candidate of candidates) {
+    const entry = initial.find(item => item.id === candidate.id)!;
+    if (fs.lstatSync(path.join(root, entry.id, 'src'), { throwIfNoEntry: false })) continue;
+    if (!authority.withOwnership(candidate, () => true)) continue;
+    const expected = snapshot(root, entry);
+    const verified = await loadRelease(entry.id, root);
+    if (verified.manifestSha256 !== candidate.digest) throw Error('Release changed during verification');
+    const protect = await authority.protectedIds();
+    const fresh = inventory(root);
+    if (!supersededReleases(event, fresh, protect).some(item => isDeepStrictEqual(item, candidate))) continue;
+    const history = authority.withOwnership(candidate, () => retire(root, entry, expected));
+    if (history) await authority.record(candidate, history);
+  }
+}

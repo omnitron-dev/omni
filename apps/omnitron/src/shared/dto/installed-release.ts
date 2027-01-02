@@ -8,6 +8,8 @@ export interface InstalledArtifactObservation {
   entrySha256: string | null;
   frameworkCommit: string | null;
   archives: Array<{ sha256: string; bytes: number; entrySha256: string | null }>;
+  /** Positive retention hints only, never proof of a loaded tree or permission to reclaim any other directory. */
+  retentionPins?: Array<{ releaseId: string; manifestSha256: string }>;
   reasons: string[];
 }
 

@@ -17,6 +17,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { parseStrict } from '../../data/operations/recovery-observations.js';
 
 import { loadAttestations, type StoredAttestation } from './attest.js';
 import { isReleaseId, readReleaseId, releaseInScope } from '../shared/release-reading.js';
@@ -226,7 +227,7 @@ function summarise(id: string, dir: string, manifest: ReleaseManifest | null, ma
 type ManifestReading = { manifest: ReleaseManifest | null; sha256: string | null; manifestError?: string };
 const INVALID_MANIFEST = 'Release metadata is invalid or unsafe; admission is refused';
 
-function readManifestRecord(dir: string): ManifestReading {
+function readManifestRecord(dir: string, strict = false): ManifestReading {
   const file = path.join(dir, 'manifest.json');
   let descriptor: number | undefined;
   try {
@@ -236,7 +237,7 @@ function readManifestRecord(dir: string): ManifestReading {
     if (!stat.isFile() || stat.size > MAX_RELEASE_MANIFEST_BYTES) throw Error(INVALID_MANIFEST);
     const raw = fs.readFileSync(descriptor);
     if (raw.length > MAX_RELEASE_MANIFEST_BYTES) throw Error(INVALID_MANIFEST);
-    const manifest: unknown = JSON.parse(raw.toString('utf8'));
+    const manifest: unknown = strict ? parseStrict(raw) : JSON.parse(raw.toString('utf8'));
     assertReleaseRepositoryIdentities(manifest);
     if (!isReadableReleaseManifest(manifest) || manifest.id !== path.basename(dir)) throw Error(INVALID_MANIFEST);
     // Detail returns exact embedded JSON too. Check every producer before serializing any
@@ -259,9 +260,9 @@ function readManifest(dir: string): ReleaseManifest | null {
 }
 
 /** Check the recorded bytes without walking the release tree or opening its logs. */
-export function readReleaseManifestRecord(id: string, root: string): ManifestReading {
+export function readReleaseManifestRecord(id: string, root: string, strict = false): ManifestReading {
   if (!isReleaseId(id)) throw Error('Invalid release ID');
-  return readManifestRecord(path.join(root, id));
+  return readManifestRecord(path.join(root, id), strict);
 }
 
 /** One bounded interpretation shared by CLI JSON/text and Console detail. Archive verification

@@ -18,6 +18,7 @@ import { buildEnv, checkedEnv, missingTools } from '../release/build-run.js';
 import { selectedTestBase, validateTestSelection } from '../release/test-selection.js';
 import { previewReleaseTests } from '../release/test-preview.js';
 import type { ReleaseDetail, ReleaseSummary } from '../release/store.js';
+import { retainConfirmedRelease, type ConfirmedRelease } from '../release/confirmed-retention.js';
 import { isReleaseId, releaseInScope } from '../shared/release-reading.js';
 import { ADMIN_ROLES, OPERATOR_ROLES, VIEWER_ROLES } from '../shared/roles.js';
 import { parseFrameworkSource } from '../shared/framework-source.js';
@@ -40,7 +41,49 @@ export class ReleaseRpcService implements IOmnitronReleaseService {
     private readonly projects?: import('./project.service.js').ProjectService | undefined,
     private readonly auth?: Pick<AuthService, 'validateSession'> | undefined,
     private readonly storeStatus?: () => NonNullable<ReleasePreflightDto['store']>,
-  ) {}
+  ) {
+    projects?.on?.('release:confirmed', (event: ConfirmedRelease) => {
+      void this.afterConfirmation(event).catch(async () => {
+        await audit?.record({ action: 'release.retention.deferred', resourceType: 'release', resourceId: event.release,
+          details: { review: event.review } });
+      }).catch(() => {});
+    });
+  }
+
+  private async afterConfirmation(event: ConfirmedRelease): Promise<void> {
+    const { projects, audit, releases } = this;
+    // Only the daemon-private default store participates in this owner's
+    // writer fence. An override can be shared by independent controllers.
+    const privateStore = () => process.env['OMNITRON_RELEASES_DIR'] === undefined;
+    if (!projects || !audit?.available || releases.activeBuildCount || !privateStore()) return;
+    const root = releases.root();
+    let history: ReleaseDeploymentDto[] | null = null;
+    const idle = () => privateStore() && audit.available && root === releases.root() && !releases.activeBuildCount &&
+      !releases.builds().some(build => build.state === 'running' || build.state === 'queued');
+    await retainConfirmedRelease(event, root, {
+      protectedIds: async () => {
+        history = await this.deployments();
+        if (history.some(row => row.release ? !isReleaseId(row.release) : row.source === 'release'))
+          throw Error('Unknown release in deployment history');
+        const known = this.deploymentProtection(undefined, history, true);
+        if (known.unknown || !idle()) throw Error('Incomplete release retention evidence');
+        return known.protect;
+      },
+      withOwnership: (candidate, action) => {
+        if (!idle()) return undefined;
+        return projects.withUnreferencedRelease(event, candidate, () => {
+          // Re-read all in-memory registrations after the last await too.
+          const current = this.deploymentProtection(undefined, history, true);
+          if (!idle() || current.unknown || current.protect.includes(candidate.id)) return undefined;
+          return action();
+        });
+      },
+      record: async ({ id, digest }, historyDirectory) => {
+        await audit.record({ action: 'release.retention.archived', resourceType: 'release', resourceId: id,
+          details: { manifestSha256: digest, history: historyDirectory, review: event.review, successor: event.release } }, true);
+      },
+    });
+  }
 
   /**
    * Whether this master can build at all, before anyone presses Build.
@@ -262,7 +305,7 @@ export class ReleaseRpcService implements IOmnitronReleaseService {
     return { ...result, project: project ?? null, keep, applied, protectedByDeployment: known.protect, unknown: known.unknown };
   }
 
-  private deploymentProtection(project: string | undefined, history: ReleaseDeploymentDto[] | null) {
+  private deploymentProtection(project: string | undefined, history: ReleaseDeploymentDto[] | null, automatic = false) {
     const protect = new Set<string>();
     const evidence: string[] = [];
     const retain = (id: string | undefined, ...binding: (string | undefined)[]) => {
@@ -284,6 +327,14 @@ export class ReleaseRpcService implements IOmnitronReleaseService {
       if (!this.projects.getLoadedConfig(name)) throw Error('Cannot verify release selections for ' + name);
       for (const stack of this.projects.listStacks(name)) {
         const scope = [name, stack.name];
+        if (automatic && (stack.status !== 'running' && stack.status !== 'stopped' ||
+            stack.stopOperation && !stack.stopOperation.supersededAt &&
+              (stack.stopOperation.phase !== 'stopped' || !stack.stopOperation.completedAt) ||
+            stack.deploymentOperation && (stack.deploymentOperation.phase !== 'confirmed' ||
+              !stack.deploymentOperation.rollbackRelease || stack.deploymentOperation.error || stack.deploymentOperation.startRefusal) ||
+            stack.type !== 'local' && stack.selectedRelease && (stack.selectedRelease.id !== stack.launchConfirmation?.id ||
+              stack.selectedRelease.manifestSha256 !== stack.launchConfirmation.manifestSha256)))
+          throw Error('A stack has unfinished release ownership');
         retain(stack.selectedRelease?.id, 'selection', ...scope, stack.selectedRelease?.manifestSha256);
         retain(stack.launchConfirmation?.id, 'launch', ...scope, stack.launchConfirmation?.manifestSha256);
         const op = stack.deploymentOperation;
@@ -291,7 +342,12 @@ export class ReleaseRpcService implements IOmnitronReleaseService {
           retain(op.release, 'target', ...scope, op.review);
           retain(op.rollbackRelease, 'rollback', ...scope, op.review);
         }
-        for (const { name: app, release } of stack.apps) {
+        if (automatic && stack.placements?.some(node => !node.appsObserved || node.errors.length))
+          throw Error('Incomplete deployment placement evidence');
+        const applications = automatic ? [...stack.apps, ...(stack.placements ?? []).flatMap(node =>
+          node.apps.map(app => ({ name: app.name, release: app.process?.release })))] : stack.apps;
+        for (const { name: app, release } of applications) {
+          if (automatic && release && release.state !== 'confirmed') throw Error('Unconfirmed application release');
           retain(release?.releaseId, 'worker', ...scope, app);
           if (release?.state === 'confirmed') retain(release.consumer?.releaseId, 'consumer', ...scope, app);
         }

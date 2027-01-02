@@ -41,6 +41,7 @@ import type { InstalledStackResumeResult, NodeStartPolicy, NodeStartPolicyReques
 import type { ClusterPermit, StackEffectPlan } from '../cluster/stop-authority.js';
 import { isDeepStrictEqual } from 'node:util';
 import { diagnoseContainers } from '../project/stack-diagnosis.js';
+import type { ConfirmedRelease } from '../release/confirmed-retention.js';
 import { diagnosisStatus, type StackDiagnosis, type StackDiagnosisCheck } from '../shared/dto/stack-diagnosis.js';
 import { buildInfraFromRequirements, requirementsFromDefinitions } from '../project/requirements-scanner.js';
 import { randomUUID, createHash } from 'node:crypto';
@@ -5780,6 +5781,55 @@ export class ProjectService extends EventEmitter {
     return op;
   }
 
+  private afterReleaseConfirmed(event: ConfirmedRelease): void {
+    // Leave the dispatch single-flight before checking for other owners. No
+    // maintenance error, including a bad observer, may reject a deployment.
+    setImmediate(() => {
+      try { this.emit('release:confirmed', event); }
+      catch { this.logger.warn('Release retention could not start'); }
+    });
+  }
+
+  /** In-process only. Hold the same SQLite writer as stop, selection,
+   * preparation and handoff for the final synchronous retirement. */
+  withUnreferencedRelease<T>(event: ConfirmedRelease, candidate: { id: string; digest: string },
+    commit: () => T): T | undefined {
+    const db = this.daemonStateStore.initSync();
+    if (db.inTransaction) return undefined;
+    return db.transaction(() => {
+      if (this.activeReleasePreparationCount || this.handingOff || this.installedResume?.busy || this.coordinatingResume) return undefined;
+      this.captureRecoveryState();
+      const { project, stack, release, review, manifestSha256 } = event;
+      const live = this.placement(project, stack);
+      const stop = this.daemonStateStore.kvGetSync<StackStopProgress>('stack:' + stackExecutionKey(event) + ':last-stop', { strict: true });
+      const op = live && this.deploymentProgress(project, stack, live, stop);
+      if (!live?.selected || !live.activated || !live.confirmation || live.confirmation.id !== release ||
+          live.confirmation.manifestSha256 !== manifestSha256 || live.selected.release !== release ||
+          live.selected.manifestSha256 !== manifestSha256 || live.selected.nodeId !== live.confirmation.nodeId ||
+          op?.phase !== 'confirmed' || op.nodeId !== live.selected.nodeId || op.review !== review || op.release !== release ||
+          op.manifestSha256 !== manifestSha256 ||
+          !op.rollbackRelease || op.error || op.startRefusal || [release, op.rollbackRelease].includes(candidate.id)) return undefined;
+      // A registration may have disappeared. Preserve references in EVERY
+      // retained journal, including prepared return sources and origin pins.
+      // Only the exact successful build record is history rather than a pin.
+      // Never omit a retained workspace or an unconfirmed publication.
+      // Do not return the contents of any state document to the caller.
+      const referenced = db.prepare(`SELECT 1 FROM state_kv WHERE
+        (key GLOB 'release:*' OR key GLOB 'lifecycle:*' OR key GLOB 'stack:*' OR key GLOB 'pipeline:*')
+        AND NOT coalesce(key GLOB 'release:build:*' AND json_extract(value, '$.state') = 'done'
+          AND json_extract(value, '$.finishedAt') IS NOT NULL AND json_extract(value, '$.error') IS NULL
+          AND json_extract(value, '$.releaseId') = ? AND json_extract(value, '$.manifestSha256') = ?
+          AND coalesce(json_extract(value, '$.request.keepSource'), 0) = 0
+          AND (coalesce(json_extract(value, '$.request.publish'), 0) = 0 OR length(json_extract(value, '$.publication.indexSha256')) = 64), 0)
+        AND (NOT json_valid(value) OR instr(key, ?) OR instr(key, ?) OR instr(value, ?) OR instr(value, ?)
+          OR (key GLOB 'release:prepare-attempt:*' AND coalesce(json_extract(value, '$.view.state'), '') NOT IN ('prepared','refused'))
+          OR (key GLOB 'stack:*:last-stop' AND json_extract(value, '$.supersededAt') IS NULL
+            AND json_extract(value, '$.completedAt') IS NULL))
+        LIMIT 1`).get(candidate.id, candidate.digest, candidate.id, candidate.digest, candidate.id, candidate.digest);
+      return referenced ? undefined : commit();
+    }).immediate();
+  }
+
   private async runReviewedHandoff(scope: StackExecutionScope, release: string, digest: string, dispatch?: DeploymentDispatch): Promise<IStackInfo> {
     await this.requireNoColdBatch();
     this.migrations.assertIdle(scope);
@@ -5849,6 +5899,7 @@ export class ProjectService extends EventEmitter {
     const overlap = handoffDeployment(request, ticket).preservation;
     journal.confirmHandoff(scope, { revision, registration, source: selected, target, overlap,
       route: receipt.to, confirmation, execution: receipt.plan, operationId: ticket.operationId, review: digest }, recheck);
+    this.afterReleaseConfirmed({ ...scope, release, review: digest, manifestSha256: confirmation.manifestSha256 });
     return read();
   }
 
@@ -6083,8 +6134,10 @@ export class ProjectService extends EventEmitter {
     else if (op.phase !== 'confirmed') info.launchConfirmation = await this.confirmReviewedStart(scope, live, info);
     if (!matchesReviewedLaunch(info, plan.nodeId))
       throw Error('The current processes no longer confirm the reviewed launch. Inspect the original receipt and stack status.');
-    if (op.phase !== 'confirmed') advance({ phase: 'confirmed' });
+    const fresh = op.phase !== 'confirmed';
+    if (fresh) advance({ phase: 'confirmed' });
     info.deploymentOperation = currentDeployment('confirmed').progress;
+    if (fresh) this.afterReleaseConfirmed({ ...scope, release, review: digest, manifestSha256: selected.manifestSha256 });
     return info;
   }
 

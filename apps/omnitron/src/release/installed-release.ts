@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import type { ReleaseManifest } from './manifest.js';
 import { artifactReleaseContext, validateReleaseOrigins, MAX_RELEASE_MANIFEST_BYTES } from './origin.js';
 import { projectOfId } from './store.js';
+import { isReleaseId } from '../shared/release-reading.js';
 import type { InstalledArtifactObservation, InstalledReleaseCandidate, InstalledReleaseInspection } from '../shared/dto/installed-release.js';
 
 export interface InstalledReleaseCatalog {
@@ -26,6 +27,10 @@ export async function boundedInstalledNodeRead(read: () => Promise<unknown>): Pr
   if (!Array.isArray(value) || value.length > 32 || value.some(item => !item || typeof item.app !== 'string' || item.app.length > 256 ||
     !['observed', 'unavailable', 'changed-during-inspection'].includes(item.state) || typeof item.observedAt !== 'string' ||
     !(item.entrySha256 === null || digest(item.entrySha256)) || !(item.frameworkCommit === null || typeof item.frameworkCommit === 'string' && /^[a-f0-9]{7,40}$/.test(item.frameworkCommit)) ||
+    item.retentionPins !== undefined && (item.state !== 'observed' || !Array.isArray(item.retentionPins) ||
+      !item.retentionPins.length || item.retentionPins.length > 2 ||
+      item.retentionPins.some((pin: { releaseId: string; manifestSha256: string }) => !pin ||
+        Object.keys(pin).sort().join(',') !== 'manifestSha256,releaseId' || !isReleaseId(pin.releaseId) || !digest(pin.manifestSha256))) ||
     !Array.isArray(item.archives) || item.archives.length > 8 || item.archives.some((archive: InstalledArtifactObservation['archives'][number]) => !archive || !digest(archive.sha256) || !Number.isSafeInteger(archive.bytes) || archive.bytes <= 0 || !(archive.entrySha256 === null || digest(archive.entrySha256))) ||
     !Array.isArray(item.reasons) || item.reasons.length > 32 || item.reasons.some((reason: unknown) => typeof reason !== 'string' || reason.length > 1024))) throw new Error('Invalid inspection response');
   return value as InstalledArtifactObservation[];
@@ -123,6 +128,7 @@ export function installedReleaseReport(project: string, stack: string, catalog: 
     apps: nodes.flatMap(node => (node.observations ?? []).map(observation => ({ ...observation, node: node.node, candidates: installedReleaseCandidates(observation, catalog) }))),
     nodes: nodes.filter(node => node.error).map(node => ({ node: node.node, error: node.error! })),
     limitations: ['Installed files were inspected now; this does not prove what a running process loaded.',
+      'Receipt pins identify retained producer and consumer releases only. Missing pins never authorize removal.',
       'Archive matches require SHA-256 and byte count. All matching catalog releases are shown; multiple matches are ambiguous.',
       'Only the entry point and reported framework build are compared. A matching entry is not a full installation integrity check.'] };
 }

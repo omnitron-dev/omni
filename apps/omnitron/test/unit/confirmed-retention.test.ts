@@ -1,0 +1,235 @@
+import 'reflect-metadata';
+import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { afterEach, expect, it, vi } from 'vitest';
+import { retainConfirmedRelease, supersededReleases } from '../../src/release/confirmed-retention.js';
+import type { ReleaseManifest } from '../../src/release/manifest.js';
+import { inspectInstalledArtifacts } from '../../src/release/installed-artifacts.js';
+import { boundedInstalledNodeRead } from '../../src/release/installed-release.js';
+import { ProjectService } from '../../src/services/project.service.js';
+import { ReleaseRpcService } from '../../src/services/release.rpc-service.js';
+
+const sha = (bytes: string) => createHash('sha256').update(bytes).digest('hex');
+const payload = 'archive';
+const sample = (minute: number, name = 'sample') => {
+  const id = name + '-20261225120' + minute + '-aaaaaaaa-bbbbbbbb';
+  const manifest: ReleaseManifest = {
+    id, project: { repo: 'local-project', commit: 'a'.repeat(40) }, omni: { repo: 'local-sdk', commit: 'b'.repeat(40) },
+    artifacts: [{ app: 'alpha', version: '1', bytes: payload.length, sha256: sha(payload),
+      packageSource: { directory: 'app', manifestBlob: 'c'.repeat(40), migrations: {} }, closureSha256: 'd'.repeat(64) }],
+    gates: [{ name: 'build', status: 'passed' }], builtWith: { omnitron: '1', packages: [],
+      target: { platform: 'linux', arch: 'x64', node: 'v24.13.0', abi: '137', executableSha256: '1'.repeat(64), libc: 'glibc' } },
+    builtAt: '2026-12-25T12:0' + minute + ':00.000Z', builtBy: 'builder',
+  };
+  return { id, manifest, digest: sha(JSON.stringify(manifest)) };
+};
+const rows = Array.from({ length: 7 }, (_, minute) => sample(minute));
+const old = sample(0), prior = sample(1), latest = sample(6);
+const event = { project: 'alias', stack: 'live', release: latest.id, manifestSha256: latest.digest, review: 'e'.repeat(64) };
+const roots: string[] = [];
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true });
+});
+
+function fixture() {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'retention-test-')));
+  roots.push(root);
+  for (const row of rows) {
+    const dir = path.join(root, row.id);
+    fs.mkdirSync(path.join(dir, 'artifacts'), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(row.manifest), { mode: 0o600 });
+    fs.writeFileSync(path.join(dir, 'artifacts', 'alpha-1.tar.gz'), payload, { mode: 0o600 });
+    fs.writeFileSync(path.join(dir, 'build.log'), 'evidence');
+  }
+  const record = vi.fn(async (_candidate: unknown, _history: string) => {});
+  const authority = {
+    protectedIds: vi.fn(async () => [prior.id]),
+    busy: false,
+    withOwnership<T>(_candidate: unknown, work: () => T) { return this.busy ? undefined : work(); }, record,
+  };
+  const archive = path.join(root, old.id, 'artifacts', 'alpha-1.tar.gz');
+  return { root, archive, authority };
+}
+
+it('uses the native project and its five newest successful builds, preserving failed and protected releases', () => {
+  const other = sample(0, 'sample-extra');
+  const failed = sample(7);
+  const incomplete = { ...failed, manifest: { ...failed.manifest, gates: [] } };
+  expect(supersededReleases(event, [...rows, other, incomplete], [prior.id])).toEqual([{ id: old.id, digest: old.digest }]);
+  expect(supersededReleases({ ...event, manifestSha256: old.digest }, rows, [])).toEqual([]);
+  expect(supersededReleases({ ...event, manifestSha256: old.digest, release: old.id }, rows, [])).toEqual([]);
+  const otherSource = { ...old, manifest: { ...old.manifest, project: { ...old.manifest.project, directory: 'other' } } };
+  expect(supersededReleases(event, [otherSource, ...rows.slice(1)], [])).toEqual([]);
+});
+
+it('retains imported origins across different projects', () => {
+  const consumer = sample(0, 'foreign');
+  const manifest = { ...consumer.manifest, imports: [{ manifestJson: JSON.stringify(old.manifest), sha256: old.digest }],
+    artifacts: [{ ...old.manifest.artifacts[0]!, origin: { release: old.id, manifestSha256: old.digest, app: 'alpha' } }] };
+  expect(supersededReleases(event, [...rows, { ...consumer, manifest }], [prior.id])).toEqual([]);
+});
+
+it('checks archive bytes and scopes unlink to the sealed history folder, leaving all evidence intact', async () => {
+  const { root, archive, authority } = fixture();
+  const unlink = vi.spyOn(fs, 'unlinkSync').mockImplementation(() => {});
+  await retainConfirmedRelease(event, root, authority);
+  expect(authority.record).toHaveBeenCalledOnce();
+  const history = authority.record.mock.calls[0]![1];
+  expect(unlink.mock.calls).toEqual([[path.join(root, history, path.relative(root, archive))]]);
+  expect(fs.readFileSync(path.join(root, history, old.id, 'build.log'), 'utf8')).toBe('evidence');
+  expect(fs.existsSync(path.join(root, history, old.id, 'manifest.json'))).toBe(true);
+  expect(fs.existsSync(path.join(root, prior.id))).toBe(true);
+  await retainConfirmedRelease(event, root, authority);
+  expect(unlink).toHaveBeenCalledOnce();
+});
+
+it.each(['new registration', 'writer', 'path swap', 'archive bytes', 'external link', 'unfinished', 'duplicate keys'])(
+  'does not retire archives after %s', async variant => {
+    const { root, archive, authority } = fixture();
+    if (variant === 'new registration') authority.protectedIds.mockResolvedValueOnce([prior.id]).mockResolvedValue([old.id, prior.id]);
+    if (variant === 'writer') authority.protectedIds.mockResolvedValueOnce([prior.id]).mockImplementation(async () => {
+      authority.busy = true;
+      return [prior.id];
+    });
+    if (variant === 'path swap') authority.protectedIds.mockResolvedValueOnce([prior.id]).mockImplementation(async () => {
+      fs.renameSync(archive, archive + '.moved');
+      fs.writeFileSync(archive, payload);
+      return [prior.id];
+    });
+    if (variant === 'archive bytes') fs.writeFileSync(archive, 'changed');
+    if (variant === 'external link') fs.linkSync(archive, path.join(root, '.link'));
+    if (variant === 'unfinished') fs.mkdirSync(path.join(root, sample(8).id));
+    if (variant === 'duplicate keys') fs.writeFileSync(path.join(root, old.id, 'manifest.json'),
+      '{"id":"other",' + JSON.stringify(old.manifest).slice(1));
+    const unlink = vi.spyOn(fs, 'unlinkSync').mockImplementation(() => {});
+    const work = retainConfirmedRelease(event, root, authority);
+    if (variant === 'new registration' || variant === 'writer') await work;
+    else await expect(work).rejects.toThrow();
+    expect(unlink).not.toHaveBeenCalled();
+    expect(authority.record).not.toHaveBeenCalled();
+    expect(fs.existsSync(archive)).toBe(true);
+  });
+
+function owner() {
+  const db = new DatabaseSync(':memory:');
+  db.exec('CREATE TABLE state_kv(key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+  const selected = { release: latest.id, manifestSha256: latest.digest, nodeId: 'recipient' };
+  const confirmation = { ...selected, id: latest.id };
+  const operation = { ...selected, rollbackRelease: prior.id, review: event.review, phase: 'confirmed' };
+  const stack = { type: 'remote', name: 'live', status: 'running', selectedRelease: confirmation,
+    launchConfirmation: confirmation, deploymentOperation: operation, apps: [] as object[] };
+  const service = Object.assign(new EventEmitter(), {
+    onConfirmation: (ProjectService.prototype as unknown as { afterReleaseConfirmed: (e: typeof event) => void }).afterReleaseConfirmed,
+    withUnreferencedRelease: ProjectService.prototype.withUnreferencedRelease,
+    daemonStateStore: { initSync: () => ({
+      prepare: db.prepare.bind(db), transaction: (work: () => string) => ({ immediate: work }),
+    }), kvGetSync: () => null },
+    placement: () => ({ selected, confirmation, activated: true }), deploymentProgress: () => operation,
+    captureRecoveryState: vi.fn(), listProjectRegistrations: () => [{ name: 'alias' }],
+    getLoadedConfig: () => ({}), listStacks: () => [stack],
+  });
+  return { db, service, stack, operation };
+}
+
+it('enforces pending, rollback, receiving and detached journal ownership inside the writer fence', () => {
+  const { service, db, operation } = owner();
+  const effect = vi.fn(() => 'accepted');
+  const apply = () => service.withUnreferencedRelease(event, old, effect);
+  try {
+    const built = { releaseId: old.id, manifestSha256: old.digest, state: 'done', finishedAt: old.manifest.builtAt,
+      error: null, request: { publish: false } };
+    db.prepare('INSERT INTO state_kv VALUES (?, ?)').run('release:build:complete', JSON.stringify(built));
+    expect(apply()).toBe('accepted');
+    for (const [key, value] of [
+      ['release:build:pending', { ...built, state: 'running' }],
+      ['release:build:unpublished', { ...built, request: { publish: true } }],
+      ['release:build:workspace', { ...built, request: { keepSource: true } }],
+      ['release:build:different', { ...built, manifestSha256: latest.digest }],
+      ['release:prepare-attempt:other', { view: { state: 'checking' } }],
+      ['release:remote-source:removed', { release: old.id }],
+      ['release:private-migration:other', { proof: { rollback: old.digest } }],
+      ['lifecycle:stack-targets:other', { consumers: [{ release: old.id }] }],
+      ['stack:other:last-stop', { phase: 'stopping' }],
+    ] as const) {
+      db.prepare('INSERT INTO state_kv VALUES (?, ?)').run(key, JSON.stringify(value));
+      expect(apply()).toBeUndefined();
+      db.prepare('DELETE FROM state_kv WHERE key = ?').run(key);
+    }
+    operation.rollbackRelease = old.id;
+    expect(apply()).toBeUndefined();
+    operation.rollbackRelease = prior.id;
+    operation.nodeId = 'replaced';
+    expect(apply()).toBeUndefined();
+    operation.nodeId = 'recipient';
+    operation.phase = 'starting';
+    expect(apply()).toBeUndefined();
+    expect(effect).toHaveBeenCalledOnce();
+  } finally { db.close(); }
+});
+
+it('retains both receipt references on an installed receiver without an archive, never paths or launch authority', async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'retention-owner-')));
+  roots.push(root);
+  const name = 'sample/live/alpha';
+  const handle = { name, pid: 42, startedAt: 1234, generation: 'one',
+    entry: { releaseRoot: root, bootstrap: path.join(root, 'bootstrap.js') } };
+  const refreshObservation = vi.fn(async () => {});
+  const read = () => inspectInstalledArtifacts({ getHandle: () => handle, refreshObservation } as never, [name]);
+  const producer = { releaseId: old.id, manifestSha256: old.digest };
+  const consumer = { releaseId: latest.id, manifestSha256: latest.digest };
+  fs.writeFileSync(handle.entry.bootstrap, 'export default {}');
+  fs.writeFileSync(path.join(root, '.omnitron-release.json'), JSON.stringify({
+    version: 2, root, treeSha256: sha('tree'), target: latest.manifest.builtWith.target, ownerPackage: root, nodeOptions: '',
+    installedFrameworkCommit: 'b'.repeat(40), artifactPayloadUnchanged: true, frameworkContentUnchanged: true,
+    origin: { ...producer, app: 'alpha', artifactSha256: sha('fixture'), artifactBytes: 7, frameworkCommit: 'b'.repeat(40),
+      runtimeOrigin: { projectCommit: 'a'.repeat(40), producerApp: 'original', consumer: { ...consumer, app: 'alpha' },
+        entry: { mode: 'bootstrap', relativeFile: 'bootstrap.js' } } },
+  }), { mode: 0o600 });
+  const [report] = await boundedInstalledNodeRead(read);
+  expect(report).toMatchObject({ state: 'observed', archives: [], retentionPins: [producer, consumer] });
+  expect(JSON.stringify(report)).not.toContain(root);
+  await expect(boundedInstalledNodeRead(async () => [{ ...report, retentionPins: [{ ...producer, root }] }]))
+    .rejects.toThrow('Invalid inspection response');
+  refreshObservation.mockResolvedValueOnce(undefined).mockImplementationOnce(async () => { handle.generation = 'two'; });
+  const [stale] = await boundedInstalledNodeRead(read);
+  expect(stale?.state).toBe('changed-during-inspection');
+  expect(stale?.retentionPins).toBeUndefined();
+});
+
+it.each(['external store', 'new override', 'busy', 'unconfirmed', 'worker', 'history', 'other stack', 'cleanup failure', 'eligible'])(
+  'observes the post-confirmation path once for %s without retrying the deployment', async variant => {
+    const { service, db, operation, stack } = owner();
+    const { root } = fixture();
+    vi.stubEnv('OMNITRON_RELEASES_DIR', variant === 'external store' ? root : undefined);
+    const retry = vi.fn();
+    const unlink = vi.spyOn(fs, 'unlinkSync').mockImplementation(() => {
+      if (variant === 'cleanup failure') throw Error('storage unavailable');
+    });
+    const audit = { available: true, record: vi.fn(async () => {}), latestPerResource: async () => {
+      if (variant === 'new override') vi.stubEnv('OMNITRON_RELEASES_DIR', root);
+      return variant === 'history' ? [{ resourceId: 'prior/other', details: { release: old.id } }] : [];
+    } };
+    if (variant === 'worker') stack.apps.push({ name: 'renderer', release: { state: 'confirmed', releaseId: old.id } });
+    if (variant === 'other stack') stack.status = 'degraded';
+    if (variant === 'unconfirmed') operation.phase = 'selected';
+    const releases = { root: () => root, activeBuildCount: variant === 'busy' ? 1 : 0, builds: () => [] };
+    new ReleaseRpcService(releases as never, audit as never, service as never);
+    try {
+      const deployed = Promise.resolve().then(() => { service.onConfirmation(event); return 'confirmed'; }).catch(retry);
+      expect(await deployed).toBe('confirmed');
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (['cleanup failure', 'eligible'].includes(variant)) {
+        await vi.waitFor(() => expect(audit.record).toHaveBeenCalledOnce());
+        expect(audit.record).toHaveBeenCalledWith(expect.objectContaining({ action: variant === 'eligible'
+          ? 'release.retention.archived' : 'release.retention.deferred' }), ...(variant === 'eligible' ? [true] : []));
+        expect(unlink).toHaveBeenCalledOnce();
+      } else expect(unlink).not.toHaveBeenCalled();
+      expect(retry).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });

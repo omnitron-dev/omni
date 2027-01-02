@@ -7,6 +7,7 @@ import path from 'node:path';
 import type { FileHandle } from 'node:fs/promises';
 import type { OrchestratorControl } from '../orchestrator/execution-contract.js';
 import type { InstalledArtifactObservation } from '../shared/dto/installed-release.js';
+import { readInstalledReleaseReceipt } from './installed-origin.js';
 
 const MAX_FILE_BYTES = 512 * 1024 * 1024;
 const MAX_ENTRY_BYTES = 16 * 1024 * 1024;
@@ -89,7 +90,8 @@ function identity(orchestrator: OrchestratorControl, name: string) {
   const handle = orchestrator.getHandle(name);
   if (!handle || handle.name !== name) return null;
   const entry = handle.entry;
-  return { pid: handle.pid ?? null, startedAt: handle.startedAt, cwd: entry.cwd, bootstrap: entry.bootstrap, script: entry.script, releaseRoot: entry.releaseRoot };
+  return { pid: handle.pid ?? null, startedAt: handle.startedAt, generation: 'generation' in handle ? handle.generation : undefined,
+    cwd: entry.cwd, bootstrap: entry.bootstrap, script: entry.script, releaseRoot: entry.releaseRoot };
 }
 
 /** Legacy deployment layout locates files only; archive bytes, never this path, identify their release. */
@@ -153,6 +155,19 @@ export async function inspectInstalledArtifacts(orchestrator: OrchestratorContro
           });
         }
         observation.state = 'observed';
+        // A frozen install normally discards its incoming tarball. A private
+        // receipt can require retention, never establish archive/tree equality.
+        // The path comes exclusively from this process owner, never an RPC.
+        if (before.releaseRoot === root) {
+          const receipt = await readInstalledReleaseReceipt(root).catch(() => null);
+          const origin = receipt?.origin, runtime = origin?.runtimeOrigin;
+          if (receipt?.version === 2 && origin && runtime && origin.app === name.split('/').at(-1) &&
+              runtime.entry.mode === (before.bootstrap ? 'bootstrap' : 'script') && runtime.entry.relativeFile === relative) {
+            const refs = [origin, runtime.consumer].map(({ releaseId, manifestSha256 }) => ({ releaseId, manifestSha256 }));
+            observation.retentionPins = refs.filter((item, i) => i === 0 || item.releaseId !== refs[0]!.releaseId ||
+              item.manifestSha256 !== refs[0]!.manifestSha256);
+          }
+        }
         if (!archives.length) observation.reasons.push('No retained release archive exists in the installation directory');
         if (!observation.frameworkCommit) observation.reasons.push('Installed framework has no clean, readable build stamp');
       } catch (error) {
@@ -164,6 +179,7 @@ export async function inspectInstalledArtifacts(orchestrator: OrchestratorContro
       await orchestrator.refreshObservation?.();
       if (JSON.stringify(before) !== JSON.stringify(identity(orchestrator, name))) {
         observation.state = 'changed-during-inspection';
+        delete observation.retentionPins;
         observation.archives = [];
         observation.entrySha256 = null;
         observation.reasons.push('Owner PID, start time or entry changed during inspection; repeat the inspection');

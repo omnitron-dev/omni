@@ -831,20 +831,27 @@ async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha25
       sdk.inspectRuntimeRegistrySdk(checkout, stack, live.stopOperation.id, undefined, owner);
     const gate = (reviewed?: (typeof runtime)[]) => sdk.preflightRuntimeRegistrySdks(
       [{ registeredPath: checkout, stack: runtime, stop: live.stopOperation.id }], authority, reviewed);
+    // Match the entire diagnostic. Git paths, file names and commit IDs stay private.
+    const checkoutError = (detail: string) =>
+      new Error('Expected clean vendored checkouts including lifecycle scripts at their reviewed revisions. SDK ' + detail);
+    const dirtyConsumer = checkoutError('consumer for workspace/dev has uncommitted changes.');
+    const dirtyPrevious = checkoutError('rollback checkout (--previous) for workspace/dev has uncommitted changes.');
     if (!changedLaunch) {
       await gate();
       const baseline = await inspect();
       expect(baseline?.revision).toBe(revision);
       expect(baseline?.scopedReview).toBeUndefined();
       await fs.writeFile(path.join(checkout, 'research/notes.md'), 'changed notes');
-      await expect(gate()).rejects.toThrow('clean vendored checkouts');
+      await expect(gate()).rejects.toThrow(dirtyConsumer);
+      await expect(inspect()).rejects.toThrow(dirtyConsumer);
       await commit(checkout, 'Update notes');
       await gate();
       const fresh = await inspect();
       expect(fresh).toEqual({ ...baseline, revision: await git(checkout, 'rev-parse', 'HEAD'),
         tree: await git(checkout, 'rev-parse', 'HEAD^{tree}') });
       expect(fresh?.revision).not.toBe(revision);
-      await expect(gate([{ ...runtime, registrySdk: baseline! }])).rejects.toThrow('clean vendored checkouts');
+      await expect(gate([{ ...runtime, registrySdk: baseline! }])).rejects.toThrow(
+        checkoutError('consumer for workspace/dev is at a different revision.'));
       await gate([{ ...runtime, registrySdk: fresh! }]);
       await git(checkout, 'checkout', '-q', '--detach', revision);
     }
@@ -934,11 +941,13 @@ async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha25
       const archives = ports.archive.mock.calls.length;
       await gate();
       await fs.writeFile(path.join(source, 'entry.js'), 'void 2');
-      await expect(gate()).rejects.toThrow('clean vendored checkouts');
+      await expect(gate()).rejects.toThrow(dirtyPrevious);
       expect(ports.archive).toHaveBeenCalledTimes(archives);
       expect(ports.runtimeFiles).not.toHaveBeenCalled();
-      await expect(inspect()).rejects.toThrow('clean vendored checkouts');
-      await fs.writeFile(path.join(source, 'entry.js'), 'void 0');
+      await expect(inspect()).rejects.toThrow(dirtyPrevious);
+      await commit(source, 'Changed rollback checkout');
+      await expect(gate()).rejects.toThrow(checkoutError('rollback checkout (--previous) for workspace/dev is at a different revision.'));
+      await git(source, 'checkout', '-q', '--detach', previousRevision);
       const pin = await inspect();
       expect(ports.archive.mock.calls.at(-1)?.[4]).toBe(authority.archiveScope);
       expect(ports.runtimeFiles).toHaveBeenCalledTimes(2);
@@ -947,7 +956,7 @@ async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha25
       await gate(approved);
       const parsed = ports.archive.mock.calls.length;
       await fs.writeFile(path.join(checkout, 'entry.js'), 'void 3');
-      await expect(gate()).rejects.toThrow(/^Expected clean vendored checkouts including lifecycle scripts at their reviewed revisions$/);
+      await expect(gate()).rejects.toThrow(dirtyConsumer);
       await commit(checkout, 'changed checkout');
       for (const prior of [undefined, approved])
         await expect(gate(prior)).rejects.toThrow(/clean vendored checkouts.*revision differs from scopedReview for workspace\/dev.*local-sync --status/);
@@ -1015,7 +1024,7 @@ async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha25
         [{ registeredPath: checkout, stack: inherited, stop: live.stopOperation.id }], successorOwner);
       await readNative();
       await fs.writeFile(path.join(checkout, 'research/notes.md'), 'changed notes');
-      await expect(readNative()).rejects.toThrow('clean vendored checkouts');
+      await expect(readNative()).rejects.toThrow(dirtyConsumer);
       await commit(checkout, 'Update notes');
       const notes = await git(checkout, 'rev-parse', 'HEAD');
       await expect(readNative()).rejects.toThrow('revision differs from scopedReview');

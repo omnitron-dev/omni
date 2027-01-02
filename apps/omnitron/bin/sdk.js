@@ -1165,17 +1165,22 @@ async function cleanDistributionCheckout(directory, signal) {
   return !stdout;
 }
 
-function scopedSdkError(stack, reason) {
-  const label = [stack.project, stack.stack].every(name => typeof name === 'string' && /^[\w.-]{1,128}$/.test(name))
+function checkoutLabel(stack) {
+  return [stack.project, stack.stack].every(name => typeof name === 'string' && /^[\w-][\w.-]{0,127}$/.test(name))
     ? ' for ' + stack.project + '/' + stack.stack : '';
-  return Error(reason + label + '. Watch status cannot renew a scoped SDK approval. Inspect xec update local-sync --status and review the stack launch manually.');
 }
 
-async function verifyDistributionCheckout(directory, revision, signal, scopedStack) {
+function scopedSdkError(stack, reason) {
+  return Error(reason + checkoutLabel(stack) + '. Watch status cannot renew a scoped SDK approval. Inspect xec update local-sync --status and review the stack launch manually.');
+}
+
+async function verifyDistributionCheckout(directory, revision, signal, { target, previous, scoped } = {}) {
   const clean = await cleanDistributionCheckout(directory, signal);
   if (!clean || await checkoutRevision(directory, signal) !== revision) {
     const reason = 'Expected clean vendored checkouts including lifecycle scripts at their reviewed revisions';
-    if (clean && scopedStack) throw scopedSdkError(scopedStack, reason + '. Project revision differs from scopedReview');
+    if (clean && scoped) throw scopedSdkError(target, reason + '. Project revision differs from scopedReview');
+    if (target) throw Error(reason + '. SDK ' + (previous ? 'rollback checkout (--previous)' : 'consumer') + checkoutLabel(target) +
+      (clean ? ' is at a different revision.' : ' has uncommitted changes.'));
     throw Error(reason);
   }
 }
@@ -2545,8 +2550,9 @@ async function verifyDistributionFiles(root, attempt, launch, signal, allowRevie
       lockIdentity(await distributionLock(root)) !== expected.lock || await distributionInputDigest(root, signal) !== expected.inputs)
     throw Error('Vendored distribution differs from the acknowledged start');
   await verifyInstallation(root, transition.id, signal);
-  await verifyDistributionCheckout(root, installed.projectCommit);
-  await verifyDistributionCheckout(transition.source, attempt.previousRevision);
+  const target = attempt.mode === 'registry' ? attempt.target : undefined;
+  await verifyDistributionCheckout(root, installed.projectCommit, undefined, { target });
+  await verifyDistributionCheckout(transition.source, attempt.previousRevision, undefined, { target, previous: true });
   return installed;
 }
 
@@ -2603,7 +2609,7 @@ async function registryAnchor(registeredPath, root, attempt, installed, stop) {
     lock: attempt.distribution.lock, inputs: attempt.distribution.inputs, release: installed.release?.sha256,
     framework: installed.frameworkCommit, imports: installed.verifiedImports };
   if (!matchesRegistryAnchor(attempt, anchor, stop)) throw Error('Registry SDK or retained stop is not eligible for local review');
-  await verifyDistributionCheckout(root, revision);
+  await verifyDistributionCheckout(root, revision, undefined, { target: attempt.target });
   return anchor;
 }
 
@@ -2649,8 +2655,8 @@ export async function preflightRuntimeRegistrySdks(reads, owner, reviewed, signa
     }
     if (pin && (pin.registeredPath !== registeredPath || pin.root !== root || !matchesRegistryAnchor(attempt, pin, stop)))
       throw Error('Registry SDK evidence changed during local review');
-    await verifyDistributionCheckout(root, pin?.revision ?? await checkoutRevision(root, signal), signal, scoped ? stack : undefined);
-    await verifyDistributionCheckout(attempt.profile.source, attempt.previousRevision, signal);
+    await verifyDistributionCheckout(root, pin?.revision ?? await checkoutRevision(root, signal), signal, { target: stack, scoped });
+    await verifyDistributionCheckout(attempt.profile.source, attempt.previousRevision, signal, { target: stack, previous: true });
   }
 }
 
@@ -2754,7 +2760,7 @@ async function verifyDistributionAcceptance(root, attempt, launch, service, sign
   if (evidence?.registrySdk) {
     if (startReview !== attempt.digest || evidence.kind === 'stack-reattest')
       await verifyLaunchReview(service, attempt.target, startReview);
-    await verifyDistributionCheckout(root, installed.projectCommit);
+    await verifyDistributionCheckout(root, installed.projectCommit, undefined, { target: attempt.target });
     if (!isDeepStrictEqual(registration, await registryRegistration(root, service, project, current, launch.scope, true)))
       throw Error('Registry SDK project registration changed');
   }

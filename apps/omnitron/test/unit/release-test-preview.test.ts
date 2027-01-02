@@ -13,7 +13,7 @@ import { ReleaseRpcService } from '../../src/services/release.rpc-service.js';
 import { ProjectService } from '../../src/services/project.service.js';
 import { remoteReleaseSourceKey } from '../../src/release/remote-source.js';
 
-it('previews the committed workspace without loading code, installing, or deepening a shallow checkout', async () => {
+it.each(['sha1', 'sha256'])('previews the committed %s workspace without loading code, installing, or deepening a shallow checkout', async format => {
   const root = await mkdtemp(join(tmpdir(), 'preview-'));
   const repo = join(root, 'project'), workspace = join(repo, 'workspace');
   const app = join(workspace, 'apps', 'web');
@@ -26,7 +26,7 @@ it('previews the committed workspace without loading code, installing, or deepen
   };
   try {
     await mkdir(app, { recursive: true });
-    await git('init', '-q');
+    await git('init', '-q', '--object-format=' + format);
     await writeFile(join(workspace, 'pnpm-lock.yaml'), 'importers:\n  .: {}\n  apps/web: {}\n  apps/api: {}\n  apps/storage: {}\n');
     const testSelection = { always: ['build'], tests: { web: ['apps/web'], api: ['apps/api'], storage: ['apps/storage'] } };
     await writeFile(join(workspace, 'package.json'), JSON.stringify({ omnitron: { release: { testSelection } } }));
@@ -55,6 +55,10 @@ it('previews the committed workspace without loading code, installing, or deepen
     await writeFile(join(workspace, 'package.json'), '{}');
     const dirty = await git('status', '--porcelain');
     const options = { tests: 'affected' as const, forStack: 'stage', testBase: base };
+    if (format === 'sha256') {
+      await expect(previewReleaseTests(app, { ...options, projectCommit: head.slice(0, 40) })).rejects.toThrow(/exact full project commit/);
+      await expect(previewReleaseTests(app, { ...options, testBase: base.slice(0, 40) })).rejects.toThrow(/full Git SHA/);
+    }
     const full = await previewReleaseTests(app, options);
     expect(full).toEqual({ projectCommit: head, shallow: false, workspace: 'workspace', stackPolicy: 'declared',
       testPlan: { mode: 'affected', base, changedPackages: ['apps/web'], selected: ['build', 'web', 'api'], omitted: ['storage'] } });

@@ -31,6 +31,7 @@ import { emitError, emitJson, isJsonMode } from './output.js';
 import { runReleaseBuild, type ReleaseBuildOptions } from '../release/build-run.js';
 import { selectRegistryBundle } from '../release/registry-bundle.js';
 import { requestedTests, selectedTestBase, validateTestSelection } from '../release/test-selection.js';
+import { isGitOid } from '../shared/git-oid.js';
 import type { ReleaseArtifact, ReleaseManifest } from '../release/manifest.js';
 import {
   listReleases,
@@ -238,8 +239,8 @@ export async function pinnedBuildTests(project: string, stack: string | undefine
         const base = preview.testPlan?.base;
         if (preview.baseRelease?.id !== selection.id || preview.baseRelease.manifestSha256 !== selection.manifestSha256 ||
             typeof selection.manifestSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(selection.manifestSha256) ||
-            typeof preview.projectCommit !== 'string' || !/^[a-f0-9]{40}$/.test(preview.projectCommit) || preview.testPlan?.mode !== 'affected' ||
-            typeof base !== 'string' || !/^[a-f0-9]{40}$/.test(base) ||
+            !isGitOid(preview.projectCommit) || preview.testPlan?.mode !== 'affected' ||
+            !isGitOid(base) || base.length !== preview.projectCommit.length ||
             (options.projectCommit !== undefined && options.projectCommit !== preview.projectCommit))
           throw Error('The controller preview does not match the selected release. Retry or use --test-base with a verified full Git commit');
         return { tests: 'affected' as const, testBase: base };
@@ -254,8 +255,10 @@ export async function pinnedBuildTests(project: string, stack: string | undefine
 export async function issuerBuildTests(project: string, stack: string, options: TestOptions & { projectCommit?: string; captureFor?: string }) {
   const tests = await pinnedBuildTests(project, stack, options);
   if (!tests.tests && options.captureFor === undefined) return tests;
-  if (!options.projectCommit || !/^[a-f0-9]{40}$/.test(options.projectCommit))
+  if (!isGitOid(options.projectCommit))
     throw Error('A scoped issuer build requires a full project commit');
+  if (tests.testBase && tests.testBase.length !== options.projectCommit.length)
+    throw Error('The test base and project commit must use the same Git object format');
   const target = await localBuildTarget(project, stack);
   const { releaseLocation, releaseTestScope, releaseWorkspaceDirectory } = await import('../release/workspace-source.js');
   const { root, configuration } = await releaseLocation(target.path);

@@ -87,6 +87,17 @@ it('separates imported producer from consumer and returns deep immutable proof w
   assertArtifactIdentity(r.producer);
   for (const o of [r, r.producer, r.consumer, r.entry]) expect(Object.isFrozen(o)).toBe(true);
 });
+it('preserves an exact SHA-256 project commit independently of the SDK build', async () => {
+  const projectCommit = 'b'.repeat(64);
+  receipt.origin.runtimeOrigin!.projectCommit = projectCommit;
+  await save();
+  const verified = await verifyInstalledRuntime(entry);
+  expect(verified).toMatchObject({ state: 'verified', producer: { projectCommit, frameworkCommit: 'a'.repeat(40) } });
+  if (verified.state !== 'verified') throw Error('proof');
+  for (const length of [39, 41, 63, 65])
+    expect(() => assertArtifactIdentity({ ...verified.producer, projectCommit: 'b'.repeat(length) }))
+      .toThrow(RuntimeOriginVerificationError);
+});
 it('preserves ordinary TS development when no admitted receipt exists', async () => {
   await fs.unlink(path.join(root, '.omnitron-release.json'));
   await fs.writeFile(path.join(root, 'bootstrap.ts'), 'export default {};');

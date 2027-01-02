@@ -12,6 +12,7 @@ import { readLocalGit } from './workspace-source.js';
 import { withDeclaredConfig, type DeclaredConfig } from '../project/declared-config.js';
 import { isSshHostFingerprint } from '../services/node-host-key.js';
 import type { RemoteReleaseSourceInput } from '../shared/dto/project.js';
+import { isGitOid } from '../shared/git-oid.js';
 import { loadRelease, treeEqualsCommit } from './load.js';
 
 const exec = promisify(execFile);
@@ -43,15 +44,45 @@ async function physicalDirectory(directory: string): Promise<string> {
   return directory;
 }
 
-async function git(directory: string, args: string[], alternates?: string, base: NodeJS.ProcessEnv = process.env): Promise<string> {
-  const env = { ...base, GIT_NO_REPLACE_OBJECTS: '1', GIT_OPTIONAL_LOCKS: '0',
-    ...(alternates && { GIT_ALTERNATE_OBJECT_DIRECTORIES: alternates }) };
-  return (await exec('git', ['-C', directory, ...args], { env, timeout: 30_000 })).stdout.trimEnd();
+// Missing objects are missing evidence. Do not fetch, refresh the index or
+// inherit a developer's alternate repository, hooks or filesystem monitor.
+function gitEnvironment(): NodeJS.ProcessEnv {
+  return { PATH: process.env['PATH'] ?? '', GIT_NO_REPLACE_OBJECTS: '1', GIT_OPTIONAL_LOCKS: '0',
+    GIT_ALLOW_PROTOCOL: '', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false',
+    GIT_CONFIG_KEY_1: 'core.hooksPath', GIT_CONFIG_VALUE_1: devNull, GIT_GRAFT_FILE: devNull };
+}
+
+async function git(directory: string, args: string[], alternates?: string): Promise<string> {
+  const env = gitEnvironment();
+  if (alternates) env['GIT_ALTERNATE_OBJECT_DIRECTORIES'] = JSON.stringify(alternates);
+  return (await exec('git', ['-C', directory, ...args], { env, timeout: 30_000, maxBuffer: 16 * 1024 * 1024 })).stdout.trimEnd();
+}
+
+const format = (oid: string) => oid.length === 64 ? 'sha256' : 'sha1';
+
+// Even a diff with textconv disabled can run a clean filter or recurse into
+// another repository. Do not trust skip-worktree or assume-unchanged entries.
+async function reviewable(directory: string): Promise<boolean> {
+  const [keys, entries] = await Promise.all([
+    git(directory, ['config', '--includes', '--name-only', '--null', '--list']),
+    git(directory, ['ls-files', '--stage', '-v', '-z', '--', ':/']),
+  ]);
+  return !keys.split('\0').some(key => /^filter\..+\.(?:clean|process)$/i.test(key)) &&
+    entries.split('\0').every(entry => !entry || /^H (?:100644|100755|120000) /.test(entry));
+}
+
+async function cleanTree(directory: string, commit: string) {
+  // A staged change can be hidden by an opposing working-tree edit.
+  return !await git(directory, ['diff', '--cached', '--no-ext-diff', '--no-textconv', '--name-only', '-z', commit, '--']) &&
+    (await treeEqualsCommit(directory, commit, undefined, gitEnvironment())).equal;
 }
 
 /** Read a historical stack declaration as data. No project code is evaluated. */
 export async function registeredStackAtCommit(directory: string, commit: string, stack: string): Promise<IStackConfig> {
-  if (!/^[a-f0-9]{40}$/.test(commit) || !validName.test(stack)) throw Error('An exact prior declaration commit and stack are required');
+  if (!isGitOid(commit) || !validName.test(stack) ||
+      await git(directory, ['rev-parse', '--show-object-format=storage']) !== format(commit))
+    throw Error('An exact prior declaration commit and stack are required');
   const object = commit + ':./omnitron.stacks.json';
   if (await git(directory, ['cat-file', '-t', commit]) !== 'commit') throw Error('Prior declaration must come from a Git commit');
   const declarations = JSON.parse(await git(directory, ['cat-file', 'blob', object]));
@@ -61,9 +92,10 @@ export async function registeredStackAtCommit(directory: string, commit: string,
 }
 
 export async function cleanRegisteredCommit(directory: string): Promise<string | null> {
-  const head = () => git(directory, ['rev-parse', '--verify', 'HEAD']);
-  const commit = await head();
-  return /^[a-f0-9]{40}$/.test(commit) && (await treeEqualsCommit(directory, commit)).equal && await head() === commit ? commit : null;
+  const head = () => git(directory, ['rev-parse', '--show-object-format=storage', '--verify', 'HEAD']);
+  const initial = await head(), [algorithm, commit] = initial.split('\n');
+  return isGitOid(commit) && initial === algorithm + '\n' + commit && algorithm === format(commit) &&
+    await reviewable(directory) && await cleanTree(directory, commit) && await head() === initial ? commit : null;
 }
 
 /** Prove the registered declaration itself against Git; unrelated workspace changes do not affect the proof. */
@@ -102,37 +134,33 @@ export async function previousStackDeclaration(directory: string, stack: string,
  * commit establishes project lineage even when the producer used a private local mirror. */
 export async function verifyRemoteSourceTree(source: string, registered: string, commit: string, directory = ''): Promise<void> {
   const original = await fs.realpath(registered);
+  source = await fs.realpath(source);
   const fromOriginal = path.relative(original, source);
   const fromSource = path.relative(source, original);
   const outside = (relative: string) => relative === '..' || relative.startsWith('..' + path.sep);
   if (!outside(fromOriginal) || !outside(fromSource)) throw Error('A separate source checkout is required');
-  if (!/^[a-f0-9]{40}$/.test(commit)) throw Error('Release source checkout or project directory differs from its manifest');
-  // Missing Git objects are missing evidence. Never fetch, refresh the index, run a
-  // filesystem monitor or inherit a developer's Git configuration for these reads.
-  const env = { PATH: process.env['PATH'] ?? '', GIT_NO_REPLACE_OBJECTS: '1', GIT_OPTIONAL_LOCKS: '0',
-    GIT_ALLOW_PROTOCOL: '', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1',
-    GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false',
-    GIT_CONFIG_KEY_1: 'core.hooksPath', GIT_CONFIG_VALUE_1: devNull };
-  const read = (root: string, args: string[], alternates?: string) => git(root, args, alternates, env);
-  const location = ['rev-parse', '--show-prefix', 'HEAD'];
+  if (!isGitOid(commit)) throw Error('Release source checkout or project directory differs from its manifest');
+  const location = ['rev-parse', '--show-object-format=storage', '--show-prefix', 'HEAD'];
   const [sourceLocation, originalLocation, objects] = await Promise.all([
-    read(source, location), read(original, location), read(original, ['rev-parse', '--path-format=absolute', '--git-path', 'objects']),
+    git(source, location), git(original, location), git(original, ['rev-parse', '--path-format=absolute', '--git-path', 'objects']),
   ]);
-  const prefix = (directory ? directory + '/' : '') + '\n';
-  const originalHead = originalLocation.slice(-40);
-  if (sourceLocation !== prefix + commit || !/^[a-f0-9]{40}$/.test(originalHead) || originalLocation !== prefix + originalHead)
+  const prefix = format(commit) + '\n' + (directory ? directory + '/' : '') + '\n';
+  const originalHead = originalLocation.slice(prefix.length);
+  if (sourceLocation !== prefix + commit || !originalLocation.startsWith(prefix) ||
+      !isGitOid(originalHead) || originalHead.length !== commit.length)
     throw Error('Release source checkout or project directory differs from its manifest');
   // Do not add refs, git alternates, worktrees or objects to the registered development checkout.
-  try { await read(source, ['merge-base', originalHead, commit], objects); }
+  try {
+    const base = await git(source, ['merge-base', originalHead, commit], objects);
+    if (!isGitOid(base) || base.length !== commit.length) throw Error('Missing common commit');
+  }
   catch { throw Error('Release source shares no verified history with the registered project'); }
-  // Even a diff with textconv disabled can run a clean filter or recurse into another repository.
-  const [keys, modes] = await Promise.all([
-    read(source, ['config', '--includes', '--name-only', '--null', '--list']),
-    read(source, ['ls-files', '--format=%(objectmode)', '--', ':/']),
-  ]);
-  if (keys.split('\0').some(key => /^filter\..+\.(?:clean|process)$/i.test(key)) || modes.split('\n').includes('160000'))
-    throw Error('A release source review requires an independent checkout without filter commands or submodules');
-  if (!(await treeEqualsCommit(source, commit, undefined, env)).equal) throw Error('The release source checkout differs from its immutable commit');
+  if (!await reviewable(source))
+    throw Error('A release source review requires an independent checkout without filter commands, hidden entries or submodules');
+  if (!await cleanTree(source, commit)) throw Error('The release source checkout differs from its immutable commit');
+  const [afterSource, afterOriginal] = await Promise.all([git(source, location), git(original, location)]);
+  if (afterSource !== sourceLocation || afterOriginal !== originalLocation)
+    throw Error('Release source or registered project changed during review');
 }
 
 export function confirmReleaseRecipient(stack: IStackConfig | undefined, nodeId: string, recipient: ReleaseRecipient): IStackNode {
@@ -185,7 +213,7 @@ export async function openRemoteReleaseSource(registration: RemoteSourceRegistra
  * verified archive. Controller admission neither imports a bootstrap nor uses live metadata. */
 export async function remoteSourceDeclarations(root: string, commit: string, entries: IEcosystemAppEntry[],
   archived: ReadonlyMap<string, DeclaredConfig>, captured: CapturedSource['declarations']) {
-  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) throw Error('Expected an exact release commit');
+  if (!isGitOid(commit)) throw Error('Expected an exact release commit');
   const repository = await fs.realpath(await readLocalGit(root, ['rev-parse', '--show-toplevel']));
   const inside = (file: string) => {
     const relative = path.relative(repository, file);
@@ -206,8 +234,8 @@ export async function remoteSourceDeclarations(root: string, commit: string, ent
     if (!listing.endsWith('\0')) throw Error('Incomplete committed bootstrap inventory');
     for (const row of listing.slice(0, -1).split('\0')) {
       const tab = row.indexOf('\t'), file = row.slice(tab + 1);
-      const oid = /^100(?:644|755) blob ([a-f0-9]{40}|[a-f0-9]{64})$/.exec(row.slice(0, tab))?.[1];
-      if (tab < 0 || !oid || oid.length !== commit.length || !paths.delete(file)) throw Error('Unexpected committed bootstrap entry');
+      const oid = /^100(?:644|755) blob (\S+)$/.exec(row.slice(0, tab))?.[1];
+      if (tab < 0 || !isGitOid(oid) || oid.length !== commit.length || !paths.delete(file)) throw Error('Unexpected committed bootstrap entry');
       blobs.set(file, oid);
     }
     if (paths.size) throw Error('Incomplete committed bootstrap inventory');

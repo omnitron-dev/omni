@@ -28,7 +28,10 @@ import { captureRemoteSource, readCapturedSource, sourceFileDigest } from '../..
 import { loadRelease } from '../../src/release/load.js';
 import { releaseMigrationSources } from '../../src/release/migrations.js';
 import { validateRecoveryQualification } from '../../src/services/recovery-qualification.js';
-import { confirmRegisteredReleaseNode, confirmReleaseRecipient, verifyRemoteSourceTree } from '../../src/release/remote-source.js';
+import {
+  cleanRegisteredCommit, committedStackDeclaration, confirmRegisteredReleaseNode, confirmReleaseRecipient,
+  previousStackDeclaration, registeredStackAtCommit, verifyRemoteSourceTree,
+} from '../../src/release/remote-source.js';
 import { resolveProjectStacks } from '../../src/config/project-stacks.js';
 import type { GatewayModuleRequest, PlacementProvisionIntent, PreparedRemoteReleaseSource } from '../../src/shared/dto/project.js';
 import type { StoppedReleaseEvidence } from '../../src/project/node-stack-stop.js';
@@ -126,6 +129,64 @@ function fixture() {
 }
 
 describe('prepared source of one registered remote release', () => {
+  it.each(['sha1', 'sha256'] as const)('preserves the full Git %s project identity across divergent nested checkouts', async format => {
+    const repo = path.join(root, format + '-registered'), copy = path.join(root, format + '-source');
+    const dir = 'nested', registration = path.join(repo, dir), checkout = path.join(copy, dir);
+    const file = 'omnitron.stacks.json';
+    fs.mkdirSync(registration, { recursive: true });
+    git(repo, 'init', '-q', '--object-format=' + format);
+    fs.writeFileSync(path.join(registration, file), JSON.stringify(stacks(oldNode)));
+    git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'common');
+    const common = git(repo, 'rev-parse', 'HEAD');
+    git(root, 'clone', '-q', '--no-local', repo, copy);
+    for (const [folder, message] of [[registration, 'registered'], [checkout, 'released']] as const) {
+      fs.writeFileSync(path.join(folder, file), JSON.stringify(stacks(candidateNode)));
+      git(folder, 'commit', '-qam', message);
+    }
+    const registered = git(repo, 'rev-parse', 'HEAD'), commit = git(copy, 'rev-parse', 'HEAD');
+    expect(commit).toHaveLength(format === 'sha256' ? 64 : 40);
+    expect(commit).not.toBe(registered);
+    const declaration = await registeredStackAtCommit(registration, registered, 'test');
+    expect(declaration).toEqual(stacks(candidateNode).test);
+    expect(await committedStackDeclaration(registration, 'test', declaration)).toBe(registered);
+    expect(await previousStackDeclaration(registration, 'test', [registered], prior =>
+      prior.nodes?.[0]?.nodeId === oldNode.nodeId)).toBe(common);
+    expect(await cleanRegisteredCommit(registration)).toBe(registered);
+    await expect(verifyRemoteSourceTree(checkout, registration, commit, dir)).resolves.toBeUndefined();
+    await expect(verifyRemoteSourceTree(checkout, registration, commit)).rejects.toThrow(/project directory/);
+    await expect(verifyRemoteSourceTree(checkout, registration, common, dir)).rejects.toThrow(/project directory/);
+    if (format === 'sha256') {
+      // Git itself resolves this 40-character abbreviation. Approval must not.
+      const partial = commit.slice(0, 40);
+      expect(git(copy, 'rev-parse', '--verify', partial)).toBe(commit);
+      await expect(registeredStackAtCommit(checkout, partial, 'test')).rejects.toThrow(/exact prior/);
+      await expect(verifyRemoteSourceTree(checkout, registration, partial, dir)).rejects.toThrow(/project directory/);
+    }
+    for (const other of ['sha1', 'sha256']) {
+      const unrelated = path.join(root, format + '-other-' + other);
+      fs.mkdirSync(path.join(unrelated, dir), { recursive: true });
+      git(unrelated, 'init', '-q', '--object-format=' + other);
+      git(unrelated, 'commit', '--allow-empty', '-qm', 'unrelated');
+      await expect(verifyRemoteSourceTree(checkout, path.join(unrelated, dir), commit, dir))
+        .rejects.toThrow(format === other ? /no verified history/ : /project directory/);
+    }
+    fs.writeFileSync(path.join(repo, 'untracked'), 'untracked');
+    expect(await cleanRegisteredCommit(registration)).toBeNull();
+    // The immutable declaration remains readable amid unrelated workspace edits.
+    expect(await committedStackDeclaration(registration, 'test', declaration)).toBe(registered);
+    fs.writeFileSync(path.join(checkout, file), 'changed');
+    await expect(verifyRemoteSourceTree(checkout, registration, commit, dir)).rejects.toThrow(/immutable commit/);
+    git(checkout, 'update-index', '--assume-unchanged', file);
+    expect(git(copy, 'diff', '--name-only', commit)).toBe('');
+    await expect(verifyRemoteSourceTree(checkout, registration, commit, dir)).rejects.toThrow(/hidden entries/);
+    expect(await cleanRegisteredCommit(checkout)).toBeNull();
+    git(checkout, 'update-index', '--no-assume-unchanged', file);
+    git(checkout, 'add', file);
+    fs.writeFileSync(path.join(checkout, file), JSON.stringify(stacks(candidateNode)));
+    await expect(verifyRemoteSourceTree(checkout, registration, commit, dir)).rejects.toThrow(/immutable commit/);
+    expect(git(repo, 'rev-parse', 'HEAD')).toBe(registered);
+  });
+
   it('resolves file activity only for a registered remote stack at its enrolled endpoint', async () => {
     const f = fixture();
     f.registration.path = source;

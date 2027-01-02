@@ -1,3 +1,4 @@
+import { isGitOid } from '../shared/git-oid.js';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -152,7 +153,7 @@ function matchesPublication(record: AttemptRecord, retry?: Publication): record 
   return !!manifest && manifest.id === view.release && sha256 === view.manifestSha256 &&
     (!record.protocol || (manifest.statics?.stack === view.stack && manifest.statics.files > 0 &&
       manifest.artifacts.every(app => app.launch && app.requestOnlyLaunch && app.requestOnlyLaunch.file !== app.launch.file))) &&
-    /^[a-f0-9]{40}$/.test(manifest.project.commit) && (!retry || manifest.project.commit === retry.commit) &&
+    isGitOid(manifest.project.commit) && (!retry || manifest.project.commit === retry.commit) &&
     manifest.artifacts.length > 0 && manifest.artifacts.every(app => isSha256(app.sha256) && app.bytes > 0) &&
     isDeepStrictEqual(producerGates(manifest), view.producer.gates) && view.producer.builtAt === manifest.builtAt &&
     directoryIdentity(source.storeRoot, view.release) === source.directory;

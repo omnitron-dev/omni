@@ -5,6 +5,8 @@ import type { DeployProgressRecord, ReleaseDeploymentDto } from './dto/services.
 import { recoveryFromDeployment } from './dto/project.js';
 import type { DeploymentRecoveryInput, IProjectInfo, IStackInfo, ReleaseAdmission, ReleaseMigrationHistory, StackStartReview } from './dto/project.js';
 import { reviewTargetFailures } from './command-result.js';
+import { isGitOid } from './git-oid.js';
+export { isGitOid };
 import { validReleaseConsumer } from './release-consumer.js';
 import type { RuntimeReleaseEvidence } from '../config/types.js';
 import type { PipelineRun } from './dto/pipelines.js';
@@ -114,7 +116,7 @@ export function reviewedDeploymentRecovery(admission: ReleaseAdmission, requeste
   const plan = admission.deployment;
   const proof = plan?.postWriteRecovery;
   if (admission.ok && proof && (!plan?.rollback.release || !proof.incumbent?.release || !proof.runId ||
-      !/^[a-f0-9]{40}$/.test(proof.probeCommit) || !/^[a-f0-9]{64}$/.test(proof.proofDigest)))
+      !isGitOid(proof.probeCommit) || !/^[a-f0-9]{64}$/.test(proof.proofDigest)))
     throw Error('The controller returned an incomplete post-write recovery review.');
   if (admission.ok && requested && (!proof || plan?.rollback.release !== requested.release || proof.runId !== requested.runId || proof.probeCommit !== requested.probeCommit))
     throw Error('The controller did not confirm the requested recovery release, qualification run and probe commit. Review the deployment again.');

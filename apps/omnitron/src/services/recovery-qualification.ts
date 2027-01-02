@@ -1,3 +1,4 @@
+import { isGitOid } from '../shared/git-oid.js';
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
 import { chmod, link, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
@@ -39,7 +40,6 @@ export interface RecoveryQualificationExpected {
 
 type Nodes = Pick<NodeManagerService, 'getNode' | 'nodeToSshTarget'>;
 const sha = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
-const oid = (v: unknown): v is string => typeof v === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(v);
 const label = (v: unknown): v is string => typeof v === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(v);
 const hash = (v: string | Buffer) => createHash('sha256').update(v).digest('hex');
 const exec = promisify(execFile);
@@ -98,7 +98,9 @@ export async function readRecoveryQualificationProbe(root: string, candidateComm
 /** Keep the exact Git bytes that passed policy review. Staging must not run
  * a second Git command with a different environment or path interpretation. */
 export async function readRecoveryProbeObject(root: string, candidateCommit: string, probeCommit: string) {
-  requireProof(oid(candidateCommit) && oid(probeCommit), 'full candidate and probe commits required');
+  requireProof(isGitOid(candidateCommit) && isGitOid(probeCommit) && candidateCommit.length === probeCommit.length, 'full candidate and probe commits required');
+  const format = (await git(root, 'rev-parse', '--show-object-format=storage')).toString().trim();
+  requireProof(format === (candidateCommit.length === 64 ? 'sha256' : 'sha1'), 'full candidate and probe commits required in the project Git format');
   for (const commit of new Set([candidateCommit, probeCommit])) requireProof((await git(root, 'cat-file', '-t', commit)).toString().trim() === 'commit',
     'probe and candidate must identify commit objects');
   await git(root, 'merge-base', '--is-ancestor', candidateCommit, probeCommit);
@@ -106,7 +108,7 @@ export async function readRecoveryProbeObject(root: string, candidateCommit: str
   const blob = async (file: string) => {
     const listing = (await git(root, 'ls-tree', '--full-tree', '-z', probeCommit, '--', file)).toString();
     const row = /^(100644|100755) blob ([a-f0-9]{40}|[a-f0-9]{64})\t([^\0]+)\0$/.exec(listing);
-    requireProof(row && row[3] === file, 'reviewed regular Git file is missing: ' + file);
+    requireProof(row && row[2]!.length === probeCommit.length && row[3] === file, 'reviewed regular Git file is missing: ' + file);
     return git(root, 'cat-file', 'blob', row[2]!);
   };
   const policyBytes = await blob(recoveryPolicyPath);
@@ -171,9 +173,9 @@ export async function readRecoveryStaticIndex(root: string) {
 
 export async function readRecoveryQualificationRelease(release: LoadedRelease, sourceRoot: string): Promise<RecoveryQualificationRelease> {
   const { id, manifest, manifestSha256 } = release;
-  requireProof(id === manifest.id && oid(manifest.project.commit) && sha(manifestSha256), 'invalid loaded release');
+  requireProof(id === manifest.id && isGitOid(manifest.project.commit) && sha(manifestSha256), 'invalid loaded release');
   const tree = (await git(sourceRoot, 'rev-parse', '--verify', manifest.project.commit + '^{tree}')).toString().trim();
-  requireProof(oid(tree), 'release Git tree unavailable');
+  requireProof(isGitOid(tree) && tree.length === manifest.project.commit.length, 'release Git tree unavailable');
   const artifacts = Object.fromEntries(release.files.map(f => [f.app, f.sha256]));
   let staticsIndexSha256 = null;
   if (manifest.statics || release.staticsDir) {
@@ -198,7 +200,7 @@ export function validateRecoveryQualification(spec: RecoveryQualificationExpecte
   requireProof(Array.isArray(spec.addedMigrations) && spec.addedMigrations.length > 0 && spec.addedMigrations.length <= 64 &&
     spec.addedMigrations.every(physicalPath) && new Set(spec.addedMigrations).size === spec.addedMigrations.length,
     'exact ordered migration additions required');
-  requireProof(oid(spec.probe.commit) && sha(spec.probe.sha256) && typeof spec.probe.image === 'string' && /^sha256:[a-f0-9]{64}$/.test(spec.probe.image) &&
+  requireProof(isGitOid(spec.probe.commit) && sha(spec.probe.sha256) && typeof spec.probe.image === 'string' && /^sha256:[a-f0-9]{64}$/.test(spec.probe.image) &&
     recordSets(spec.probe.recordSets), 'invalid immutable probe');
   if (spec.probe.replayRecordSet !== undefined) requireProof(spec.probe.runner === 'xec' &&
     label(spec.probe.replayRecordSet) && spec.probe.recordSets.includes(spec.probe.replayRecordSet),
@@ -207,7 +209,8 @@ export function validateRecoveryQualification(spec: RecoveryQualificationExpecte
   for (const release of releases) {
     requireProof(exactFields(release, ['id', 'commit', 'tree', 'manifestSha256', 'artifacts', 'staticsIndexSha256']) &&
       release.artifacts && typeof release.artifacts === 'object' && !Array.isArray(release.artifacts) &&
-      typeof release.id === 'string' && isReleaseId(release.id) && sha(release.manifestSha256) && oid(release.commit) && oid(release.tree) &&
+      typeof release.id === 'string' && isReleaseId(release.id) && sha(release.manifestSha256) && isGitOid(release.commit) && isGitOid(release.tree) &&
+      release.commit.length === release.tree.length &&
       (release.staticsIndexSha256 === null || sha(release.staticsIndexSha256)) &&
       Object.keys(release.artifacts).length > 0 && Object.keys(release.artifacts).length <= 256 &&
       Object.entries(release.artifacts).every(([app, sum]) => label(app) && sha(sum)), 'invalid release closure');

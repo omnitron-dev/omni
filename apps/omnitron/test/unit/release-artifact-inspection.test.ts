@@ -290,6 +290,9 @@ describe('public read-only release artifact inspection', () => {
     expect(a.sourceCommit).not.toBe(b.sourceCommit);
     expect(a.sha256).not.toBe(b.sha256);
     expect(a.outputsSha256).toBe(b.outputsSha256);
+    const extended = await read('a'.repeat(64));
+    expect(extended.sourceCommit).toBe('a'.repeat(64));
+    expect(extended.outputsSha256).toBe(a.outputsSha256);
     expect((await read(b.sourceCommit, 'other')).outputsSha256).not.toBe(a.outputsSha256);
     await f.write('dist/native/service', 'other ELF');
     const changed = await read(b.sourceCommit);

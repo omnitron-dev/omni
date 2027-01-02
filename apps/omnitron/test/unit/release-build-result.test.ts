@@ -173,6 +173,17 @@ describe('recovering the exact release after a controller restart', () => {
     expect(pending.publisher).not.toHaveBeenCalled();
   });
 
+  it('never recovers a SHA-256 manifest for a 40-digit project pin with the same prefix', async () => {
+    const commit = 'a'.repeat(64);
+    const { restart, store, job, digest } = await interruptedBuild({ ...manifest, project: { ...manifest.project, commit } });
+    expect(await restart()).toMatchObject({ state: 'interrupted' });
+    for (const projectCommit of [commit, commit.slice(0, 12)]) {
+      store.kvSetSync('release:build:' + job.buildId, { ...job, request: { ...job.request, projectCommit } });
+      expect(await restart()).toMatchObject({ state: 'done', manifestSha256: digest });
+    }
+    expect(runner).toHaveBeenCalledOnce();
+  });
+
   it('rejects another job, different source pins, overwritten bytes or inconsistent checkpoints', async () => {
     const { restart, store, job } = await interruptedBuild();
     const changes: Partial<BuildRecord>[] = [

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DaemonStateStore } from '../../src/daemon/daemon-state-store.service.js';
 import { StackTargets } from '../../src/project/stack-targets.js';
-import type { RemoteHandoffEvidence, RemotePlacement, RemotePlacementSource } from '../../src/project/remote-placement.js';
+import { validateRemotePlacement, type RemoteHandoffEvidence, type RemotePlacement, type RemotePlacementSource } from '../../src/project/remote-placement.js';
 import type { StackLaunchConfirmation } from '../../src/shared/dto/project.js';
 
 const scope = { project: 'sample', stack: 'prod' };
@@ -109,6 +109,21 @@ describe('confirmed traffic and worker transfer', () => {
     const before = targets.inspect(scope);
     return { store, targets, before, forward: evidence(before.placement!, before.revision) };
   }
+
+  it('keeps migration and declaration revisions in the original project Git format', () => {
+    const record = structuredClone(serving().before.placement!);
+    record.originCommit = 'b'.repeat(64);
+    record.receipt.migrationBaseline = { registeredCommit: record.originCommit };
+    const change = record.receipt.registrationChange = { previous: 'c'.repeat(64), current: record.registration,
+      previousDeclarationCommit: '1'.repeat(64), currentDeclarationCommit: '2'.repeat(64) };
+    validateRemotePlacement(record, scope);
+    change.currentDeclarationCommit = '2'.repeat(40);
+    expect(() => validateRemotePlacement(record, scope)).toThrow(/registration change/);
+    change.previousDeclarationCommit = '1'.repeat(40);
+    expect(() => validateRemotePlacement(record, scope)).toThrow(/registration change/);
+    record.receipt.migrationBaseline = { registeredCommit: record.originCommit.slice(0, 40) };
+    expect(() => validateRemotePlacement(record, scope)).toThrow(/migration baseline/);
+  });
 
   it('persists the actual launch atomically and returns through a new generation while preserving the historical stop', async () => {
     const { store, targets, before, forward } = serving();

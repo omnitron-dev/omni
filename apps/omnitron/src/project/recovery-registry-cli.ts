@@ -7,6 +7,7 @@ import { digest, parseStrict } from '../../data/operations/recovery-observations
 import { inspectRegistryCliArtifact } from '../release/artifact-inspection.js';
 import { matchesGitBlob } from '../release/source-data.js';
 import { readLocalGit, releaseLocation } from '../release/workspace-source.js';
+import { isGitOid } from '../shared/git-oid.js';
 import { handlerOutput, type HandlerChange } from './recovery-handlers.js';
 import type { RecoveryInventory } from './recovery-inventory.js';
 import type { RegistryIssuance, RegistryIssuerScope } from './recovery-registry-issuance.js';
@@ -69,8 +70,9 @@ async function tracked(repository: string, commit: string, paths: string[]) {
   const tree = await readLocalGit(repository, ['--literal-pathspecs', 'ls-tree', '-rz', '--full-tree', commit, '--', ...paths]);
   const objects = new Map<string, string>(), seen = new Set<string>();
   for (const line of tree.split('\0').filter(Boolean)) {
-    const match = /^100(?:644|755) blob ([0-9a-f]{40})\t([^\0]+)$/.exec(line);
-    if (!match || objects.size >= 50_000) throw Error('Invalid registry CLI source inventory');
+    const match = /^100(?:644|755) blob (\S+)\t([^\0]+)$/.exec(line);
+    if (!match || !isGitOid(match[1]) || match[1].length !== commit.length || objects.size >= 50_000)
+      throw Error('Invalid registry CLI source inventory');
     const name = match[2]!, folded = name.normalize('NFC').toLowerCase();
     if (seen.has(folded) || /[\\:\p{Cc}]/u.test(name) || name.split('/').some(part => !part || part === '.' || part === '..'))
       throw Error('Ambiguous registry CLI source path');

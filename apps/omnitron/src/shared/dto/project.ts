@@ -5,6 +5,7 @@
  * and the daemon's ProjectService.
  */
 
+import { isGitOid } from '../git-oid.js';
 import type { DaemonRole, IStackConfig, AppStatus } from '../../config/types.js';
 
 export interface ConfigurationImport {
@@ -625,7 +626,7 @@ export function isDeploymentRecoveryInput(value: unknown): value is DeploymentRe
   const input = value as Record<string, unknown>;
   return Object.keys(input).length === 3 && ['release', 'runId', 'probeCommit'].every(key => Object.hasOwn(input, key)) &&
     typeof input['release'] === 'string' && input['release'].trim().length > 0 && typeof input['runId'] === 'string' && input['runId'].trim().length > 0 &&
-    typeof input['probeCommit'] === 'string' && /^[a-f0-9]{40}$/.test(input['probeCommit']);
+    isGitOid(input['probeCommit']);
 }
 
 export interface PlanRecoveryQualificationRequest extends RuntimeStackScope {

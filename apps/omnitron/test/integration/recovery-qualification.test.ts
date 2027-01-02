@@ -207,11 +207,12 @@ describe('native recovery qualification', () => {
     } finally { await rm(home, { recursive: true, force: true }); }
   });
 
-  it.each([1, 2, 3])('stages the reviewed protocol %i Git probe in a detached checkout and rejects unrelated changes', async protocol => {
+  it.each([[1, 'sha1'], [2, 'sha1'], [3, 'sha1'], [3, 'sha256']] as const)(
+    'stages the reviewed protocol %i Git probe (%s) in a detached checkout and rejects unrelated changes', async (protocol, format) => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'omni-probe-source-'));
     const git = async (...args: string[]) => (await exec('git', ['-c', 'user.name=Test', '-c', 'user.email=test@invalid', ...args], { cwd: root })).stdout.trim();
     try {
-      await git('init', '-q');
+      await git('init', '-q', '--object-format=' + format);
       await mkdir(path.join(root, '.omnitron'));
       await writeFile(path.join(root, recoveryPolicyPath), JSON.stringify({ protocol: 1, image: 'sha256:' + hex('base'), recordSets: ['award'] }));
       await git('add', recoveryPolicyPath);
@@ -230,6 +231,11 @@ describe('native recovery qualification', () => {
       const reviewed = await git('rev-parse', 'HEAD');
       await writeFile(path.join(root, filePath), 'working tree is deliberately different');
       const probe = await readRecoveryQualificationProbe(root, candidate, reviewed);
+      if (format === 'sha256') {
+        expect(reviewed).toHaveLength(64);
+        await expect(readRecoveryQualificationProbe(root, candidate.slice(0, 40), reviewed.slice(0, 40)))
+          .rejects.toThrow(/project Git format/);
+      }
       expect(probe).toMatchObject({ commit: reviewed, recordSets });
       expect(probe.sha256).toBe(hex(code));
       expect(probe.runner).toBe(runner);

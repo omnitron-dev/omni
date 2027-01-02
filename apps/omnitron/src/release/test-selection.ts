@@ -1,4 +1,5 @@
 import { posix as path } from 'node:path';
+import { isGitOid } from '../shared/git-oid.js';
 import type { BuildRequest } from '../shared/dto/releases.js';
 import type { SelectedRelease } from '../shared/dto/project.js';
 import type { readReleaseGraph } from './layout.js';
@@ -9,7 +10,6 @@ import { releaseLocation, releaseWorkspaceDirectory } from './workspace-source.j
 type Selection = Pick<BuildRequest, 'tests' | 'testBase' | 'skipGates'>;
 type Workspace = Pick<ReturnType<typeof readReleaseGraph>, 'links' | 'localDirectories' | 'importers' | 'workspaceWide'>;
 type Git = (args: string[]) => Promise<string>;
-const commit = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 
 /** New requests always pin a mode. Old build receipts keep their original semantics. */
 export function requestedTests({ tests, skipGates }: Selection) {
@@ -20,7 +20,7 @@ export function validateTestSelection({ tests, testBase, skipGates }: Selection)
   if (tests !== undefined && tests !== 'all' && tests !== 'affected' && tests !== 'none')
     throw Error('Choose all, affected or none for release tests');
   if (skipGates && tests !== undefined) throw Error('Do not combine diagnostic --skip-gates with --tests');
-  if (testBase !== undefined && (tests !== 'affected' || !commit(testBase)))
+  if (testBase !== undefined && (tests !== 'affected' || !isGitOid(testBase)))
     throw Error('A test base must be a full lowercase Git SHA with --tests affected');
 }
 
@@ -33,7 +33,7 @@ export async function selectedTestBase(
   if (selection && /^[a-f0-9]{64}$/.test(selection.manifestSha256)) {
     const detail = await read(selection.id);
     if (detail.id === selection.id && detail.manifestSha256 === selection.manifestSha256 &&
-        detail.manifest?.id === selection.id && commit(detail.manifest.project.commit)) {
+        detail.manifest?.id === selection.id && isGitOid(detail.manifest.project.commit)) {
       const { commit: base, directory = '', workspace = directory } = detail.manifest.project;
       if (projectPath === undefined) {
         if (directory === '' && workspace === '') return base;
@@ -77,7 +77,8 @@ export function readTestCatalog(value: unknown, importers: string[]): Policy {
 
 /** NUL framing and disabled renames retain both sides of moves and unusual path names. */
 async function changes(git: Git, base: string, head: string): Promise<string[]> {
-  if (!commit(base) || !commit(head)) throw Error('Affected tests need a full Git SHA for both the base and the release');
+  if (!isGitOid(base) || !isGitOid(head) || base.length !== head.length)
+    throw Error('Affected tests need a full Git SHA for both the base and the release');
   let output: string;
   try {
     await git(['--no-replace-objects', 'merge-base', '--is-ancestor', base, head]);

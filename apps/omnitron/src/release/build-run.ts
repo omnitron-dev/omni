@@ -35,6 +35,7 @@ import { checkoutFrameworkSource, projectFrameworkSource, assertFrameworkInput }
 import type { FrameworkSource } from '../shared/framework-source.js';
 import { OWN_BUILD } from '../shared/build-stamp.js';
 import { readBuildChecks } from '../shared/release-reading.js';
+import { isGitOid } from '../shared/git-oid.js';
 import { importReleaseArtifacts, producerGateRequirements } from './import-artifacts.js';
 import { MAX_RELEASE_MANIFEST_BYTES, validateReleaseOrigins } from './origin.js';
 import { readReleaseSource } from './source.js';
@@ -451,7 +452,10 @@ async function buildRelease(
     say(`framework source: ${source.repository}${source.ref ? ' [' + source.ref + ']' : ''} @ ${commit}`, 2);
 
   say('reading project and framework sources', 2);
-  const projectSha = await git(['rev-parse', '--verify', `${options.projectCommit ?? 'HEAD'}^{commit}`], project.path);
+  const projectSha = await git(['--no-replace-objects', 'rev-parse', '--verify', '--end-of-options', `${options.projectCommit ?? 'HEAD'}^{commit}`], project.path);
+  if (options.projectCommit !== undefined && (options.captureFor || options.testScope || bundleSelection || isGitOid(options.projectCommit)) &&
+      projectSha !== options.projectCommit)
+    throw Error('The release must use the exact full project commit from the reviewed checkout');
   env['SOURCE_DATE_EPOCH'] = await git(['show', '-s', '--format=%ct', projectSha], project.path);
   const projectPath = fs.realpathSync(project.path);
   const repositoryPath = fs.realpathSync(await git(['rev-parse', '--show-toplevel'], projectPath));

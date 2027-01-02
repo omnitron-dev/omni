@@ -32,7 +32,8 @@ it('rejects ambiguous, remote and unpinned choices before submitting a job or st
   expect(selectRegistryBundle({})).toBeUndefined();
   for (const override of [
     { registryBundle: '' }, { registryBundle: './input' }, { registryBundleSha256: '' }, { registryBundleSha256: '0'.repeat(63) },
-    { projectCommit: 'HEAD' }, { omniCommit: 'main' }, { previewTests: true }, { publish: true }, { skipGates: true },
+    { projectCommit: 'HEAD' }, { projectCommit: 'a'.repeat(63) }, { omniCommit: 'main' }, { omniCommit: 'b'.repeat(64) },
+    { previewTests: true }, { publish: true }, { skipGates: true },
     { frameworkRepository: '/upstream' }, { frameworkRef: 'refs/heads/main' }, { issuer: 'other' },
   ]) expect(() => selectRegistryBundle({ ...flags, ...override })).toThrow(/registry-bundle/);
   await expect(releaseBuildCommand('sample', flags, true)).rejects.toThrow(/foreground/);
@@ -59,7 +60,7 @@ describe('foreground issuer with a prepared registry bundle', () => {
 
   // The Git and package-manager commands operate on a small fixture only.
   // The graph, SHA-512, gitHead, stamp, installed files and CLI receipt are checked by the issuer.
-  async function fixture(workspace = '', gitHead = omniCommit) {
+  async function fixture(workspace = '', gitHead = omniCommit, projectCommit = flags.projectCommit) {
     const repository = path.join(root, 'repository'), project = path.join(repository, workspace);
     const registryBundle = path.join(root, 'bundle'), pkg = path.join(root, 'package');
     for (const dir of [project, path.join(pkg, 'dist'), ...['archives', 'store', 'cache'].map(dir => path.join(registryBundle, dir))])
@@ -90,7 +91,7 @@ describe('foreground issuer with a prepared registry bundle', () => {
     } as unknown as ProjectRegistry);
     mocks.command.mockImplementation(async (cwd, command, args, options) => {
       if (command === 'git') {
-        if (args[0] === 'rev-parse') return args.includes('--show-toplevel') ? repository : projectCommit;
+        if (args.includes('rev-parse')) return args.includes('--show-toplevel') ? repository : projectCommit;
         if (args.includes('ls-tree')) {
           // Git omits absent literal paths, including a runner alongside package gates.
           const separator = args.indexOf('--');
@@ -101,8 +102,8 @@ describe('foreground issuer with a prepared registry bundle', () => {
           const runnerPath = path.posix.join(workspace, 'scripts/gates.mjs');
           const terminator = args.includes('-z') ? '\0' : '\n';
           return paths.map(file => {
-            if (file === lockPath) return '100644 blob ' + 'd'.repeat(40) + '\t' + file + terminator;
-            if (file === runnerPath) return state.hasRunner ? '100644 blob ' + 'e'.repeat(40) + '\t' + file + terminator : '';
+            if (file === lockPath) return '100644 blob ' + 'd'.repeat(projectCommit.length) + '\t' + file + terminator;
+            if (file === runnerPath) return state.hasRunner ? '100644 blob ' + 'e'.repeat(projectCommit.length) + '\t' + file + terminator : '';
             if (file.endsWith('/pnpm-lock.yaml') || file === 'pnpm-lock.yaml') return '';
             throw Error('Unexpected Git path ' + file);
           }).join('');
@@ -136,14 +137,14 @@ describe('foreground issuer with a prepared registry bundle', () => {
     return { options: await write(), write, state, steps, archive, receipt, pin };
   }
 
-  it.each(['', 'work/app'])('keeps the verified bundle through gates and the journal for "%s"', async workspace => {
-    const { options, steps } = await fixture(workspace);
+  it.each([['', projectCommit], ['work/app', projectCommit], ['work/app', 'a'.repeat(64)]])('keeps the verified bundle through gates and the journal for "%s" at %s', async (workspace, revision) => {
+    const { options, steps } = await fixture(workspace, omniCommit, revision);
     vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     await releaseBuildCommand('sample', { ...options, forStack: 'test', journal: true });
     expect(mocks.error.mock.calls).toEqual([]);
     expect(steps).toEqual([['--version'], ['install', '--offline', '--frozen-lockfile', '--store-dir',
       path.join(options.registryBundle, 'store')], ['run', 'check']]);
-    expect(mocks.json).toHaveBeenCalledWith(expect.objectContaining({ protocol: 1, projectCommit, omniCommit,
+    expect(mocks.json).toHaveBeenCalledWith(expect.objectContaining({ protocol: 1, projectCommit: revision, omniCommit,
       registryBundleSha256: options.registryBundleSha256, manifestSha256: expect.stringMatching(/^[0-9a-f]{64}$/) }));
   });
 

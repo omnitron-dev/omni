@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { moduleResolve } from 'import-meta-resolve';
 import { parseBuildStamp } from '../shared/build-stamp.js';
+import { isGitOid } from '../shared/git-oid.js';
 import { frameworkDependencyDigest } from './runtime-provenance.js';
 import { parseStrict } from '../../data/operations/recovery-observations.js';
 import { CLOSURE_FILE } from './application-closure.js';
@@ -156,7 +157,7 @@ function stampedHash(raw: Buffer, key: 'sourceCommit' | 'payloadSha256', expecte
 }
 
 async function inspectStamp(payload: string, name: string, commit: string, closure: Buffer, payloadSha256: string) {
-  if (!/^[a-f0-9]{40}$/.test(commit) || !/^(?:[\w.-]+\/)*asset\.json$/.test(name) ||
+  if (!isGitOid(commit) || !/^(?:[\w.-]+\/)*asset\.json$/.test(name) ||
       name.split('/').includes('node_modules')) throw Error('Expected a physical asset.json and full producer commit');
   const stamp = await readPhysical(await physicalMember(payload, name), 65536);
   const metadata = stampedHash(stamp, 'sourceCommit', commit);

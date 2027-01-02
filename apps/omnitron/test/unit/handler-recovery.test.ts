@@ -360,8 +360,9 @@ it('selects only the application graph in an independently pinned two-document p
     expect(() => registryCliLock(bad, digest(bad))).toThrow();
 });
 
-it('reconstructs directly issued CLI programs for all six request-only applications without rewriting legacy evidence', async () => {
-  const project = path.join(temp, 'cli-repo');
+it.each(['sha1', 'sha256'])('reconstructs all six CLI programs from a %s project without rewriting legacy evidence', async format => {
+  const storeRoot = path.join(temp, 'registry-store-' + format);
+  const project = path.join(temp, 'cli-repo-' + format);
   fs.mkdirSync(project);
   const local = (...args: string[]) => git('-C', project, ...args);
   const checkin = (id: string) => {
@@ -369,7 +370,7 @@ it('reconstructs directly issued CLI programs for all six request-only applicati
     local('commit', '-qm', id);
     return local('rev-parse', 'HEAD');
   };
-  local('init', '-q');
+  local('init', '-q', '--object-format=' + format);
   local('remote', 'add', 'origin', origin);
   const apps = ['shop', 'orders', 'events', 'shipping', 'accounts', 'stock'];
   const worker = apps[0]!, titan = '@omnitron-dev/titan', omni = '@omnitron-dev/omnitron';
@@ -396,7 +397,7 @@ it('reconstructs directly issued CLI programs for all six request-only applicati
     const derived = new Map<string, string>();
     for (const name of apps) {
       const directory = 'apps/' + name;
-      const payload = path.join(temp, 'registry-' + id, name);
+      const payload = path.join(temp, format, 'registry-' + id, name);
       const metadata = JSON.stringify({ name, type: 'module', version: '1.0.0', dependencies });
       const code = handler(name === worker ? id : name);
       const inputs = new Map([
@@ -463,7 +464,7 @@ it('reconstructs directly issued CLI programs for all six request-only applicati
     const raw = JSON.stringify(manifest);
     write(path.join(storeRoot, id), 'manifest.json', raw);
     write(path.join(storeRoot, id), 'statics/index.html', 'web');
-    const sourceRoot = path.join(temp, 'checkout-' + id);
+    const sourceRoot = path.join(temp, format, 'checkout-' + id);
     local('worktree', 'add', '--detach', sourceRoot, commit);
     return { commit, pins: { sdkCommit, lockSha256: digest(rawLock) }, derived,
       input: { release: id, storeRoot, sourceRoot, manifestSha256: digest(raw) } };
@@ -539,7 +540,7 @@ it('reconstructs directly issued CLI programs for all six request-only applicati
   const registration = { registeredHead: next.commit, registeredOriginSha256: digest(origin) };
   function mirror(source: typeof old, candidate?: { runId: string; manifestSha256: string }) {
     const { commit, input: { release, sourceRoot } } = source;
-    const store = path.join(temp, 'issuer-store', 'qualified-' + release);
+    const store = path.join(temp, format, 'issuer-store', 'qualified-' + release);
     const root = path.join(store, release);
     fs.cpSync(path.join(storeRoot, release), root, { recursive: true });
     const original = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'));

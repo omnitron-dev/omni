@@ -1,4 +1,5 @@
 import type { BuildRecord, PipelineRun, PipelineRunSummary, IProjectRpcService, IStackInfo } from '@omnitron-dev/omnitron/dto/services';
+import { isGitOid } from '@omnitron-dev/omnitron/release-reading';
 type RemoteReleasePreparationAttempt = Awaited<ReturnType<IProjectRpcService['listRemoteReleasePreparations']>>[number];
 type StackDeploymentProgress = NonNullable<IStackInfo['deploymentOperation']>;
 type DeploymentRun = PipelineRunSummary & Partial<Pick<PipelineRun, 'steps'>>;
@@ -19,7 +20,7 @@ export function capturedBuild(run: DeploymentRun | undefined, scope: { project: 
   if (!run?.id || run.status !== 'success' || hasUnconfirmedExit(run) || a?.kind !== 'build' || a.project !== scope.project || a.stack !== scope.stack ||
     !a.releaseId || !nodeId || nodeId === 'local' || a.captureFor !== nodeId || !a.manifestSha256 || !a.declarationsSha256 ||
     !a.testScope || ![a.manifestSha256, a.declarationsSha256, a.testScope].every(value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)) ||
-    ![a.projectCommit, a.omniCommit].every(value => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value))) return null;
+    ![a.projectCommit, a.omniCommit].every(isGitOid)) return null;
   return {
     runId: run.id, issuer: a.nodeId, project: a.project, stack: a.stack, release: a.releaseId, nodeId,
     projectCommit: a.projectCommit, omniCommit: a.omniCommit, manifestSha256: a.manifestSha256,

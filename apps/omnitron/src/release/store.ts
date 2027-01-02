@@ -20,6 +20,7 @@ import { createHash } from 'node:crypto';
 import { parseStrict } from '../../data/operations/recovery-observations.js';
 
 import { loadAttestations, type StoredAttestation } from './attest.js';
+import { isGitOid } from '../shared/git-oid.js';
 import { isReleaseId, readReleaseId, releaseInScope } from '../shared/release-reading.js';
 import { archivesDetached } from './load.js';
 import { releasesRoot } from './load.js';
@@ -400,11 +401,13 @@ export function readReleaseLog(
   } finally { fs.closeSync(fd); }
 }
 
-// Refs may have moved since the build. Check the resolved ID, plus any explicit
-// commit pin (including a longer prefix than the eight digits in the ID).
+// Refs may have moved since the build. A full pin is never an abbreviation
+// in another object format, even when the short release ID also matches.
 export function matchesCommit(actual: string | null, resolved: string | null, requested?: string): boolean {
-  return actual !== null && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(actual) && resolved === actual.slice(0, 8) &&
-    (!requested || !/^[a-f0-9]{4,64}$/i.test(requested) || actual.startsWith(requested.toLowerCase()));
+  if (!isGitOid(actual) || resolved !== actual.slice(0, 8)) return false;
+  if (!requested || !/^[a-f0-9]{4,64}$/i.test(requested)) return true;
+  const pin = requested.toLowerCase();
+  return isGitOid(pin) ? actual === pin : actual.startsWith(pin);
 }
 
 export interface PruneResult {

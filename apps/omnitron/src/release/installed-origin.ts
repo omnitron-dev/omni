@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { isGitOid } from '../shared/git-oid.js';
 import { releaseNodeOptions, type TargetRuntime } from './target-runtime.js';
 
 export interface ReleaseArtifactOrigin {
@@ -59,7 +60,7 @@ export function validRuntimeOrigin(value: unknown): value is InstalledRuntimeOri
     return false;
   const file = entry['relativeFile'];
   return (
-    commit(value['projectCommit']) &&
+    isGitOid(value['projectCommit']) &&
     identifier(value['producerApp']) &&
     identifier(consumer['releaseId']) &&
     hash(consumer['manifestSha256']) &&

@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { isGitOid } from '../shared/git-oid.js';
 import type { BuildRequest } from '../shared/dto/releases.js';
 import { readReleaseGraph } from './layout.js';
 import { validateProducerGates } from './origin.js';
@@ -25,11 +26,11 @@ export interface ReleaseTestPreview {
 
 export async function previewReleaseTests(projectPath: string, options: PreviewOptions = {}): Promise<ReleaseTestPreview> {
   validateTestSelection(options);
-  if (options.projectCommit !== undefined && !/^[a-f0-9]{40}$/.test(options.projectCommit))
+  if (options.projectCommit !== undefined && !isGitOid(options.projectCommit))
     throw Error('Preview requires a full project SHA or omit --project-commit for HEAD');
   const { root, configuration } = await releaseLocation(projectPath);
   const git = (args: string[]) => readLocalGit(root, args);
-  const projectCommit = await git(['rev-parse', '--verify', (options.projectCommit ?? 'HEAD') + '^{commit}']);
+  const projectCommit = options.projectCommit ?? await git(['rev-parse', '--verify', 'HEAD^{commit}']);
   const workspace = await releaseWorkspaceDirectory(root, projectCommit, configuration);
   const packageFile = path.posix.join(workspace, 'package.json');
   const stackFile = path.posix.join(configuration, 'omnitron.stacks.json');
@@ -37,7 +38,8 @@ export async function previewReleaseTests(projectPath: string, options: PreviewO
   const files = await git(['--literal-pathspecs', 'ls-tree', '-z', '--full-tree', projectCommit, '--', packageFile, stackFile, runner]);
   const available = new Set<string>();
   for (const entry of files.split('\0').filter(Boolean)) {
-    if (!/^100(?:644|755) blob [a-f0-9]{40}\t/.test(entry)) throw Error('Preview expects regular files in Git');
+    const blob = /^100(?:644|755) blob ([^\t]+)\t/.exec(entry)?.[1];
+    if (!isGitOid(blob) || blob.length !== projectCommit.length) throw Error('Preview expects regular files in Git');
     available.add(entry.slice(entry.indexOf('\t') + 1));
   }
   const blob = (name: string) => git(['cat-file', 'blob', projectCommit + ':' + name]);

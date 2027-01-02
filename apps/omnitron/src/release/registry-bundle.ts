@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import { lstat, open, readdir } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { isGitOid } from '../shared/git-oid.js';
 import { must, runStep } from './build-step.js';
 import type { RegistryPackage } from './layout.js';
 import { sha256File } from './portable-archive.js';
@@ -29,7 +30,7 @@ export function selectRegistryBundle(options: RegistryBundleOptions & {
   if (typeof directory !== 'string' || !path.isAbsolute(directory) || directory.includes('\0') ||
       typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256))
     throw Error('Supply an absolute --registry-bundle directory and the exact --registry-bundle-sha256 digest');
-  if (typeof projectCommit !== 'string' || !/^[a-f0-9]{40}$/.test(projectCommit) ||
+  if (!isGitOid(projectCommit) ||
       typeof frameworkCommit !== 'string' || !/^[a-f0-9]{40}$/.test(frameworkCommit))
     throw Error('--registry-bundle requires full --project-commit and --omni-commit revisions');
   if (detach || options.publish || options.forPublication || options.issuer !== undefined || options.previewTests ||

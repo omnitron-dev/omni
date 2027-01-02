@@ -29,6 +29,7 @@ import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
 
 import type { BuildRecord, IStackInfo } from '@omnitron-dev/omnitron/dto/services';
+import { isGitOid } from '@omnitron-dev/omnitron/release-reading';
 import { parseFrameworkSource } from '@omnitron-dev/omnitron/release-source';
 import { releaseApi, type ReleasePreflightView, type TestPreviewRequest } from 'src/netron/release-wire';
 import { type PolledResource, usePolledResource } from 'src/hooks/use-polled-resource';
@@ -157,7 +158,8 @@ export default function BuildReleaseDialog({ open, onClose, defaultProject, defa
   const skipGates = tests === 'diagnostic';
   const base = testBase.trim();
   const needsBase = tests === 'affected' && !forStack;
-  const invalidBase = tests === 'affected' && (base ? !/^[0-9a-f]{40}$/.test(base) : needsBase);
+  const mixedFormats = isGitOid(projectCommit.trim()) && isGitOid(base) && base.length !== projectCommit.trim().length;
+  const invalidBase = tests === 'affected' && (base ? !isGitOid(base) || mixedFormats : needsBase);
   const missingCapability = !supportsTests && (tests === 'affected' || tests === 'none');
   // Only source selectors go to the read-only RPC. Build environment, SDK overrides
   // and publication settings stay local until the explicit Build action.
@@ -192,7 +194,7 @@ export default function BuildReleaseDialog({ open, onClose, defaultProject, defa
   }, [request, canPreview, reviewed]);
   const restored = canPreview && request?.retired ? request.pins : undefined;
   const waiting = requested && (!canPreview || (request.retired ? !restored : preview.loading || (tests !== 'all' && !reviewed)));
-  const invalidPreviewCommit = !!selection.projectCommit && !/^[0-9a-f]{40}$/.test(selection.projectCommit);
+  const invalidPreviewCommit = !!selection.projectCommit && !isGitOid(selection.projectCommit);
   const buildBlocked = !project || Boolean(existing) || starting || Boolean(unavailable) || checking || preflight?.canBuild === false || invalidBase ||
     waiting || missingCapability || (publish && (preflight?.publish !== 1 || skipGates)) || (pinned && (!forStack || project !== defaultProject));
 
@@ -373,7 +375,8 @@ export default function BuildReleaseDialog({ open, onClose, defaultProject, defa
             required={needsBase} value={testBase} onChange={e => setTestBase(e.target.value)}
             placeholder={reviewed?.testPlan.base ?? restored?.testBase ?? (forStack ? 'Selected release on ' + forStack : 'Full Git commit')}
             error={invalidBase}
-            helperText={invalidBase ? 'Enter a 40-character lowercase Git commit.' :
+            helperText={mixedFormats ? 'Use the same Git object format as the project commit.' :
+              invalidBase ? 'Enter a full lowercase Git commit (40 or 64 characters).' :
               reviewed || restored ? 'The next build will use the reviewed base.' :
               forStack ? 'Leave blank to use the selected release, or enter a full Git commit.' : undefined}
           />}

@@ -83,21 +83,45 @@ describe('release test selection at the CLI boundary', () => {
     expect(process.exitCode).toBe(1);
   });
 
-  it('pins the remote comparison to the controller preview and refuses a changed selection', async () => {
+  it.each([40, 64])('pins the remote comparison to the controller preview for %i-digit project OIDs', async length => {
     mock.getStack.mockResolvedValue({ type: 'remote', selectedRelease: selection });
     mock.preflight.mockResolvedValue({ testPreview: 1 });
-    const request = { tests: 'affected' as const, projectCommit: scope.projectCommit };
-    const preview = { baseRelease: selection, testPlan: { mode: 'affected', base: testBase }, projectCommit: scope.projectCommit };
+    const projectCommit = 'a'.repeat(length), base = 'c'.repeat(length);
+    const request = { tests: 'affected' as const, projectCommit };
+    const preview = { baseRelease: selection, testPlan: { mode: 'affected', base }, projectCommit };
     mock.previewTests.mockResolvedValueOnce(preview)
       .mockResolvedValueOnce({ ...preview, baseRelease: { ...selection, manifestSha256: '0'.repeat(64) } })
-      .mockResolvedValueOnce({ ...preview, projectCommit: '0'.repeat(40) })
+      .mockResolvedValueOnce({ ...preview, projectCommit: '0'.repeat(length) })
+      .mockResolvedValueOnce({ ...preview, testPlan: { mode: 'affected', base: 'c'.repeat(length === 40 ? 64 : 40) } })
       .mockResolvedValueOnce({ ...preview, testPlan: { mode: 'affected', base: 'abbrev' } });
     const resolve = () => pinnedBuildTests(scope.project, scope.stack, request);
-    await expect(resolve()).resolves.toEqual({ tests: 'affected', testBase });
+    await expect(resolve()).resolves.toEqual({ tests: 'affected', testBase: base });
     expect(mock.previewTests).toHaveBeenCalledWith({ project: scope.project, forStack: scope.stack, ...request });
-    for (let attempt = 0; attempt < 3; attempt++) await expect(resolve()).rejects.toThrow(/test-base/);
+    for (let attempt = 0; attempt < 4; attempt++) await expect(resolve()).rejects.toThrow(/test-base/);
     expect(mock.get).not.toHaveBeenCalled();
     expect(mock.build).not.toHaveBeenCalled();
+  });
+
+  it('keeps full SHA-256 project and comparison OIDs through capture, the activity and its receipt', () => {
+    const projectCommit = 'a'.repeat(64), base = 'c'.repeat(64), testScope = '1'.repeat(64), captureFor = 'recipient';
+    const input = { ...scope, projectCommit, tests: 'affected' as const, testBase: base, testScope, captureFor };
+    const step = deploymentBuildDefinition(input).steps[0]!;
+    if (step.kind !== 'shell') throw Error('Expected an issuer command');
+    const activity = deploymentBuildInput(step)!;
+    expect(activity).toEqual({ kind: 'build', ...input });
+    expect(readActivity(activity)).toEqual(activity);
+    const captured = { releaseId: 'release-1', manifestSha256, captureFor, declarationsSha256: '2'.repeat(64) };
+    const testPlan = { mode: 'affected', base, changedPackages: ['.'], selected: ['build'], omitted: [] };
+    const journal = JSON.stringify({ ok: true, data: { protocol: 1, ...scope, projectCommit, ...captured,
+      testPlan, checks: { exitCode: 0 }, testScope } });
+    expect(buildJournalReceipt(journal, activity)).toEqual(captured);
+    for (const field of ['projectCommit', 'testBase'] as const) {
+      const full = input[field], prefix = full.slice(0, 40);
+      expect(() => deploymentBuildDefinition({ ...input, [field]: prefix })).toThrow(/object format/);
+      expect(deploymentBuildInput({ ...step, run: step.run.replace(full, prefix) })).toBeUndefined();
+      expect(readActivity({ ...activity, [field]: prefix })).toBeUndefined();
+      expect(buildJournalReceipt(journal.replace(full, prefix), activity)).toBeUndefined();
+    }
   });
 
   it('checks a local manifest instead of trusting a legacy preview with no selection receipt', async () => {

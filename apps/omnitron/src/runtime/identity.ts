@@ -1,3 +1,4 @@
+import { isGitOid } from '../shared/git-oid.js';
 export type ArtifactIdentity = Readonly<{
   releaseId: string;
   manifestSha256: string;
@@ -23,7 +24,7 @@ export function assertArtifactIdentity(value: unknown): asserts value is Artifac
     !id(v.releaseId) ||
     !id(v.producerApp) ||
     ![v.manifestSha256, v.artifactSha256].every((s) => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s)) ||
-    ![v.projectCommit, v.frameworkCommit].every((s) => typeof s === 'string' && /^[a-f0-9]{40}$/.test(s)) ||
+    !isGitOid(v.projectCommit) || typeof v.frameworkCommit !== 'string' || !/^[a-f0-9]{40}$/.test(v.frameworkCommit) ||
     Object.keys(v).sort().join(',') !==
       'artifactSha256,frameworkCommit,manifestSha256,producerApp,projectCommit,releaseId'
   )

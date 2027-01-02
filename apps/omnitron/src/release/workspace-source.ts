@@ -2,6 +2,7 @@ import { releaseCommand } from '@xec-sh/ops/release';
 import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import path from 'node:path';
+import { isGitOid } from '../shared/git-oid.js';
 
 /** Metadata reads must not lazily fetch objects, execute text converters or update the index. */
 export function readLocalGit(repository: string, args: string[]): Promise<string> {
@@ -30,8 +31,11 @@ export function releaseTestScope(configuration: string, workspace: string): stri
 
 /** The registration selects a config; its nearest committed pnpm lock selects the build workspace. */
 export async function releaseWorkspaceDirectory(repository: string, commit: string, configuration: string): Promise<string> {
-  if (!/^[a-f0-9]{40}$/.test(commit) || (configuration && (configuration.includes('\\') ||
+  if (!isGitOid(commit) || (configuration && (configuration.includes('\\') ||
     configuration.split('/').some(s => !s || s === '.' || s === '..')))) throw Error('Invalid release source location');
+  // Git accepts a unique SHA-256 prefix of SHA-1 length and peels annotated tags.
+  if (await readLocalGit(repository, ['rev-parse', '--verify', commit + '^{commit}']) !== commit)
+    throw Error('Expected the exact full project commit for the release workspace');
   const candidates = [];
   for (let dir = configuration; ; dir = path.posix.dirname(dir) === '.' ? '' : path.posix.dirname(dir)) {
     candidates.push(path.posix.join(dir, 'pnpm-lock.yaml'));
@@ -45,7 +49,8 @@ export async function releaseWorkspaceDirectory(repository: string, commit: stri
   for (const file of candidates) {
     const object = files.get(file);
     if (object === undefined) continue;
-    if (!/^100(?:644|755) blob [a-f0-9]{40}$/.test(object)) throw Error('Release lock must be a regular committed file: ' + file);
+    const blob = /^100(?:644|755) blob (.+)$/.exec(object)?.[1];
+    if (!isGitOid(blob) || blob.length !== commit.length) throw Error('Release lock must be a regular committed file: ' + file);
     const dir = path.posix.dirname(file);
     return dir === '.' ? '' : dir;
   }

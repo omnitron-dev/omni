@@ -8,6 +8,7 @@ import { committedMigrationSources, releaseMigrationSources } from '../release/m
 import { artifactReleaseContexts, assertImportableArtifact, importedReleaseRefusal } from '../release/origin.js';
 import { assertReleaseTarget } from '../release/target-runtime.js';
 import { readLocalGit, releaseLocation, releaseWorkspaceDirectory } from '../release/workspace-source.js';
+import { isGitOid } from '../shared/git-oid.js';
 import { RecoveryInputDifference, verifyRecoveryConsumerSources } from './recovery-consumer-source.js';
 import type { RegistryIssuerHistory } from './recovery-registry-issuance.js';
 
@@ -15,7 +16,7 @@ type Source = { manifest: ReleaseManifest; root: string };
 const location = (name?: string) => name === '.' || name === undefined ? '' : name;
 const configuration = (m: ReleaseManifest) => location(m.project.directory);
 const workspace = (m: ReleaseManifest) => location(m.project.workspace ?? m.project.directory);
-const oid = /^[a-f0-9]{40}$/;
+const frameworkCommit = /^[a-f0-9]{40}$/;
 type ProofStage = 'consumer-inventory' | 'import-history' | 'producer-lineage' | 'producer-inventory' |
   'producer-workspace' | 'producer-sdk' | 'producer-files' | 'producer-history' | 'producer-package' |
   'producer-ownership' | 'producer-program' |
@@ -53,14 +54,16 @@ async function scope(repository: string, manifest: ReleaseManifest, requireRegis
   const dir = configuration(manifest), prefix = workspace(manifest), commit = manifest.project.commit;
   // Legacy first-party repository roots have no workspace boundary to infer.
   await checkRecoveryProof(historical ? 'producer-workspace' : 'consumer-inventory', async () => {
-    if (!oid.test(commit) || ((dir || prefix || requireRegistry) && await releaseWorkspaceDirectory(repository, commit, dir) !== prefix))
+    if (!isGitOid(commit) || (dir || prefix || requireRegistry
+      ? await releaseWorkspaceDirectory(repository, commit, dir) !== prefix
+      : await readLocalGit(repository, ['rev-parse', '--verify', commit + '^{commit}']) !== commit))
       throw Error('The committed build workspace differs from the release');
   });
   if (requireRegistry) await checkRecoveryProof(historical ? 'producer-sdk' : 'consumer-inventory', async () => {
     const lock = await readLocalGit(repository, ['cat-file', 'blob', commit + ':' + path.posix.join(prefix, 'pnpm-lock.yaml')]);
     const layout = readFrameworkLayout(lock);
     const packages = manifest.omni.registry?.packages;
-    if (!oid.test(manifest.omni.commit) || layout.kind !== 'registry' || !packages || manifest.omni.reproduced ||
+    if (!frameworkCommit.test(manifest.omni.commit) || layout.kind !== 'registry' || !packages || manifest.omni.reproduced ||
         !isDeepStrictEqual(layout.packages, [...packages].sort((a, b) => a.name.localeCompare(b.name))))
       throw Error('Recovery requires the exact committed registry SDK inventory');
   });
@@ -133,10 +136,11 @@ async function registeredHistory(registeredRoot: string, repository: string, ori
       await read('config', '--get-all', 'remote.origin.url') !== origin)
     throw Error('Unconfirmed recovery producer repository');
   for (const { project: { commit } } of producer ? [producer, consumer] : [consumer]) {
-    if (!oid.test(commit)) throw Error('Expected a full release commit');
+    if (!isGitOid(commit) || commit.length !== consumer.project.commit.length) throw Error('Expected a full release commit');
     const args = ['rev-parse', '--verify', commit + '^{tree}'];
-    if (await read('cat-file', '-t', commit) !== 'commit' ||
-        await read(...args) !== await readLocalGit(repository, args))
+    const tree = await read(...args);
+    if (!isGitOid(tree) || tree.length !== commit.length || await read('cat-file', '-t', commit) !== 'commit' ||
+        tree !== await readLocalGit(repository, args))
       throw Error('Producer or consumer differs from registered history');
   }
   if (producer) await read('merge-base', '--is-ancestor', producer.project.commit, consumer.project.commit);
@@ -155,9 +159,10 @@ async function verifiedPin(repository: string, consumer: ReleaseManifest, produc
   const file = path.posix.join(configuration(consumer), 'selected-release.json');
   const listing = await readLocalGit(repository, ['--literal-pathspecs', 'ls-tree', '--full-tree', '-z',
     consumer.project.commit, '--', file]);
-  const match = /^100644 blob ([0-9a-f]{40})\t([^\0]+)\0$/.exec(listing);
-  if (!match || match[2] !== file) throw Error('Expected a committed, regular producer selection');
-  const raw = await readLocalGit(repository, ['cat-file', 'blob', match[1]!]);
+  const match = /^100644 blob (\S+)\t([^\0]+)\0$/.exec(listing);
+  if (!match || !isGitOid(match[1]) || match[1].length !== consumer.project.commit.length || match[2] !== file)
+    throw Error('Expected a committed, regular producer selection');
+  const raw = await readLocalGit(repository, ['cat-file', 'blob', match[1]]);
   const value = parseStrict(raw) as Record<string, unknown>;
   const nativeRevision = value?.['nativeRevision'];
   const { platform, arch } = producer.builtWith.target!;
@@ -270,6 +275,8 @@ export async function verifyDirectIssue(inventory: RecoveryInventory, registered
     const origin = history === undefined ? original.project.repo :
       await (await import('./recovery-registry-issuance.js')).registeredIssuerOrigin(history, inventory.source, registeredRoot);
     await registeredHistory(registeredRoot, repository, origin, manifest);
+    if (!isGitOid(original.project.commit) || original.project.commit.length !== manifest.project.commit.length)
+      throw Error('Expected a full original release commit');
     await readLocalGit(registeredRoot, ['merge-base', '--is-ancestor', original.project.commit, manifest.project.commit]);
   });
 }

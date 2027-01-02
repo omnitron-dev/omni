@@ -18,7 +18,7 @@ async function commit(directory: string) {
   return command(directory, 'git', 'rev-parse', 'HEAD');
 }
 
-async function linkedConsumerFixture() {
+async function linkedConsumerFixture(projectFormat: 'sha1' | 'sha256' = 'sha1') {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'linked-source-release-')); cleanup.push(root);
   const origin = path.join(root, 'selected-origin'), project = path.join(root, 'consumer');
   await fs.mkdir(origin); await fs.mkdir(project);
@@ -50,7 +50,7 @@ async function linkedConsumerFixture() {
   await fs.writeFile(path.join(project, 'omnitron.stacks.json'), JSON.stringify({ production: { type: 'remote', release: { mode: 'required' } } }));
   await command(project, 'pnpm', 'install', '--lockfile-only', '--ignore-scripts');
   await fs.unlink(nominal);
-  await command(project, 'git', 'init', '-q'); await commit(project);
+  await command(project, 'git', 'init', '-q', '--object-format=' + projectFormat); await commit(project);
   vi.stubEnv('OMNITRON_HOME', path.join(root, 'instance')); vi.resetModules();
   const { ProjectRegistry } = await import('../../src/project/registry.js');
   vi.spyOn(ProjectRegistry, 'open').mockReturnValue({
@@ -60,6 +60,45 @@ async function linkedConsumerFixture() {
   const { runReleaseBuild } = await import('../../src/release/build-run.js');
   return { root, origin, project, sha, nominal, runReleaseBuild };
 }
+
+it('binds a full SHA-256 project commit to the reviewed issuer build and captured declarations', async () => {
+  const { project, sha, runReleaseBuild } = await linkedConsumerFixture('sha256');
+  const { issuerBuildTests, releaseBuildCommand } = await import('../../src/commands/release.js');
+  const { deploymentBuildDefinition, deploymentBuildInput, buildJournalReceipt } = await import('../../src/services/deployment-build-pipeline.js');
+  const { loadRelease } = await import('../../src/release/load.js');
+  await fs.writeFile(path.join(project, 'omnitron.stacks.json'), JSON.stringify({
+    production: { type: 'remote', release: { mode: 'required' },
+      nodes: [{ nodeId: 'recipient', host: 'recipient.invalid', port: 9700, role: 'app' }] },
+  }));
+  const projectCommit = await commit(project);
+  const source = { projectCommit, omniCommit: sha, captureFor: 'recipient', tests: 'all' as const };
+  const prefix = { ...source, projectCommit: projectCommit.slice(0, 40) };
+  expect(projectCommit).toHaveLength(64);
+  expect(sha).toHaveLength(40);
+  expect(await command(project, 'git', 'rev-parse', '--verify', prefix.projectCommit)).toBe(projectCommit);
+  await expect(issuerBuildTests('consumer', 'production', prefix)).rejects.toThrow(/exact full project commit/);
+  await expect(runReleaseBuild('consumer', { ...prefix, forStack: 'production' })).rejects.toThrow(/exact full project commit/);
+  const admission = await issuerBuildTests('consumer', 'production', source);
+  const definition = deploymentBuildDefinition({ ...source, ...admission, project: 'consumer', stack: 'production', nodeId: 'issuer' });
+  const activity = deploymentBuildInput(definition.steps[0]!)!;
+  expect(activity.projectCommit).toBe(projectCommit);
+  vi.stubEnv('OMNITRON_OUTPUT', 'json');
+  const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+  let output: string;
+  try {
+    await releaseBuildCommand('consumer', { ...source, ...admission, forStack: 'production', journal: true });
+    output = stdout.mock.calls.map(([chunk]) => String(chunk)).join('');
+  } finally { stdout.mockRestore(); stderr.mockRestore(); }
+  const receipt = buildJournalReceipt(output, activity);
+  expect(receipt).toMatchObject({ captureFor: 'recipient', declarationsSha256: expect.stringMatching(/^[a-f0-9]{64}$/) });
+  const loaded = await loadRelease(receipt!.releaseId);
+  expect(loaded.manifest.project.commit).toBe(projectCommit);
+  expect(loaded.manifest.omni.commit).toBe(sha);
+  const bytes = await fs.readFile(path.join(loaded.root, '..', '.remote-sources', receipt!.declarationsSha256 + '.json'));
+  expect(createHash('sha256').update(bytes).digest('hex')).toBe(receipt!.declarationsSha256);
+  expect(JSON.parse(bytes.toString())).toMatchObject({ commit: projectCommit, manifestSha256: loaded.manifestSha256 });
+}, 120_000);
 
 it('rejects a local esbuild recovery bootstrap without migration programs before gates or packing', async () => {
   const { project, sha, runReleaseBuild } = await linkedConsumerFixture();

@@ -33,7 +33,7 @@ import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
 
 import type { DeploymentRecoveryInput, DeployProgressRecord, IStackInfo, ReleaseAdmission, ReleaseSummary } from '@omnitron-dev/omnitron/dto/services';
-import { migrationHistoryAdvice, observeStackStart, readPreservationReview, reviewedDeploymentRecovery } from '@omnitron-dev/omnitron/release-reading';
+import { isGitOid, migrationHistoryAdvice, observeStackStart, readPreservationReview, reviewedDeploymentRecovery } from '@omnitron-dev/omnitron/release-reading';
 import { useAccess } from 'src/auth/access';
 import { usePolledResource } from 'src/hooks/use-polled-resource';
 import { invokeStackLifecycle, project as projectRpc } from 'src/netron/client';
@@ -530,7 +530,7 @@ function RecoverySelection({ disabled, onReview }: { disabled: boolean; onReview
     <TextField size="small" label="Recovery qualification run ID" value={runId} disabled={disabled} onChange={event => setRunId(event.target.value)} />
     <TextField size="small" label="Recovery probe commit" value={commit} disabled={disabled}
       helperText="Full Git SHA used to qualify the application’s new writes" onChange={event => setCommit(event.target.value)} />
-    <Button size="small" sx={{ alignSelf: 'flex-start' }} disabled={disabled || !release.trim() || !runId.trim() || !/^[a-f0-9]{40}$/.test(commit.trim())}
+    <Button size="small" sx={{ alignSelf: 'flex-start' }} disabled={disabled || !release.trim() || !runId.trim() || !isGitOid(commit.trim())}
       onClick={() => onReview({ release: release.trim(), runId: runId.trim(), probeCommit: commit.trim() })}>Review recovery release</Button>
   </Stack>;
 }

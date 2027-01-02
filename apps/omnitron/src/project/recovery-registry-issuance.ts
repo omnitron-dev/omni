@@ -1,3 +1,4 @@
+import { isGitOid } from '../shared/git-oid.js';
 import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -100,7 +101,7 @@ interface Checkpoint {
 async function registration(root: string, pins: RegistryRegistrationPin, scope: RegistryIssuerScope) {
   if (![scope.project, scope.stack, scope.nodeId].every(n => typeof n === 'string' &&
       /^[A-Za-z0-9][A-Za-z0-9_.-]{0,126}$/.test(n) && !n.includes('..')) || scope.nodeId === 'local' ||
-      !sha(pins.registeredOriginSha256) || typeof pins.registeredHead !== 'string' || !/^[a-f0-9]{40}$/.test(pins.registeredHead))
+      !sha(pins.registeredOriginSha256) || !isGitOid(pins.registeredHead))
     throw Error('Invalid issuer registration');
   const origin = await readLocalGit(root, ['config', '--get-all', 'remote.origin.url']);
   assertRepositoryIdentity(origin);
@@ -157,7 +158,7 @@ async function issued(reg: Awaited<ReturnType<typeof registration>>, source: Sou
   const { manifest, root } = source;
   const { commit, repo } = manifest.project;
   // A local transport path is an opaque producer label. Never open it.
-  if (!/^[a-f0-9]{40}$/.test(commit) || (repo !== reg.origin && (!path.posix.isAbsolute(repo) ||
+  if (!isGitOid(commit) || commit.length !== reg.head.length || (repo !== reg.origin && (!path.posix.isAbsolute(repo) ||
       path.posix.normalize(repo) !== repo || repo === '/' || /[\\:\p{Cc}]/u.test(repo))))
     throw Error('Unsupported issuer source transport');
   const filename = candidate ? 'return-' + commit + '.json' :

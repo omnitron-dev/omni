@@ -1,3 +1,4 @@
+import { isGitOid } from '../shared/git-oid.js';
 import { isDeepStrictEqual } from 'node:util';
 import { reverseLuaPair, validLuaPair } from '../infrastructure/gateway-lua-pair.js';
 import type { PlacementProvisionIntent, PlacementReceipt, PreparedRemoteReleaseSource, ReleaseOverlap, ReleasePreservation, StackLaunchConfirmation, StackStartReview, StackStopProgress } from '../shared/dto/project.js';
@@ -256,18 +257,20 @@ export function validateRemotePlacement(value: RemotePlacement, scope: StackExec
       throw Error('Corrupt preserved remote stack placement');
   }
   if (baseline !== undefined && (!baseline || typeof baseline !== 'object' || ('registeredCommit' in baseline
-    ? Object.keys(baseline).length !== 1 || !/^[a-f0-9]{40}$/.test(baseline.registeredCommit) || baseline.registeredCommit !== value.originCommit
+    ? Object.keys(baseline).length !== 1 || !isGitOid(baseline.registeredCommit) || baseline.registeredCommit !== value.originCommit
     : Object.keys(baseline).length !== 2 || typeof baseline.release !== 'string' || !name.test(baseline.release) ||
       typeof baseline.manifestSha256 !== 'string' || !digest.test(baseline.manifestSha256))))
     throw Error('Corrupt remote placement migration baseline');
   if (change && (!digest.test(change.previous) || change.current !== value.registration || change.previous === change.current ||
-      !/^[a-f0-9]{40}$/.test(change.previousDeclarationCommit) ||
-      (change.currentDeclarationCommit !== undefined && !/^[a-f0-9]{40}$/.test(change.currentDeclarationCommit)) ||
+      !isGitOid(change.previousDeclarationCommit) ||
+      (value.originCommit !== null && value.originCommit?.length !== change.previousDeclarationCommit.length) ||
+      (change.currentDeclarationCommit !== undefined && (!isGitOid(change.currentDeclarationCommit) ||
+        change.currentDeclarationCommit.length !== change.previousDeclarationCommit.length)) ||
       !value.selected || value.from?.nodeId !== value.selected.nodeId || value.from.host !== value.selected.host ||
       value.from.port !== value.selected.port || value.from.pin !== value.selected.pin))
     throw Error('Corrupt remote placement registration change');
   if (!value || !value.receipt || !digest.test(value.registration) || !endpoint(value.origin) || !endpoint(value.from) ||
-      (value.originCommit !== null && (typeof value.originCommit !== 'string' || !/^[0-9a-f]{40}$/.test(value.originCommit))) || typeof value.activated !== 'boolean' ||
+      (value.originCommit !== null && !isGitOid(value.originCommit)) || typeof value.activated !== 'boolean' ||
       !value.sourceStop || value.sourceStop.id !== value.receipt.stopId || value.from.nodeId !== value.receipt.fromNodeId ||
       (value.selected !== null && !releaseSource(value.selected)) ||
       !digest.test(value.receipt.digest) || value.receipt.project !== scope.project || value.receipt.stack !== scope.stack ||

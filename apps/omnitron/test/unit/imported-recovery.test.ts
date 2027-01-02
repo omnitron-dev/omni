@@ -106,7 +106,9 @@ function issue(id: string, producer: ReleaseManifest, nativeRevision = 'model-v1
 }
 
 fs.mkdirSync(repo);
-git('init', '-q');
+// The project, its imported producer and the probe use SHA-256. The
+// independently published framework still has its own SHA-1 identity.
+git('init', '-q', '--object-format=sha256');
 git('remote', 'add', 'origin', url);
 for (const dir of [registeredRoot, path.join(repo, 'suite')]) put(path.join(dir, 'pnpm-lock.yaml'), lock);
 for (const name of names) put(path.join(repo, 'suite/apps', name, 'package.json'), JSON.stringify({ name }));
@@ -133,6 +135,9 @@ describe('post-write source proof for nested consumers', () => {
       registeredRoot, before.input, next.manifest.id, back.manifest.id);
     const result = await recoveryQualificationInputs({ project: 'example', stack: 'test' }, 'offline', registeredRoot, probe, ...sources);
     validateRecoveryQualification(result);
+    expect(result.probe.commit).toBe(probe);
+    expect(result.probe.commit).toHaveLength(64);
+    expect(sources.every(s => s.release.manifest.project.commit.length === 64 && s.release.manifest.omni.commit.length === 40)).toBe(true);
     expect(new Set([first, second, third, ...sources.map(s => s.release.manifest)].map(m => m.project.commit)).size).toBe(6);
     expect(result.addedMigrations).toEqual(expected);
     expect(result.probe.replayRecordSet).toBe('records');
@@ -141,6 +146,22 @@ describe('post-write source proof for nested consumers', () => {
     expect(Object.keys(after).filter(file => !Object.hasOwn(previous, file))).toEqual(result.addedMigrations);
     expect(after).toEqual(recoveryHistory(back.manifest));
   }, 60_000);
+
+  it('rejects unique 40-digit abbreviations of project, imported producer and probe commits', async () => {
+    const project = next.manifest.project;
+    for (const commit of [project.commit, second.project.commit, probe])
+      expect(git('rev-parse', '--verify', commit.slice(0, 40))).toBe(commit);
+    await expect(recoveryInventory({ ...next, manifest: { ...next.manifest,
+      project: { ...project, commit: project.commit.slice(0, 40) } } }, apps, registeredRoot))
+      .rejects.toMatchObject({ stage: 'consumer-inventory' });
+    const shortProducer = { ...second, project: { ...second.project, commit: second.project.commit.slice(0, 40) } };
+    await expect(recoveryInventory({ ...next, manifest: compose('next', shortProducer, project.commit) }, apps, registeredRoot))
+      .rejects.toMatchObject({ stage: 'producer-lineage' });
+    const sources = await loadIssuedRecoverySources({ incumbent: before.store, candidate: next.store, recovery: back.store },
+      registeredRoot, before.input, next.manifest.id, back.manifest.id);
+    await expect(recoveryQualificationInputs({ project: 'example', stack: 'test' }, 'offline', registeredRoot, probe.slice(0, 40), ...sources))
+      .rejects.toThrow('exact qualification probe');
+  });
 
   it('requires a real addition, full membership and the registered repository', async () => {
     await expect(verifyPostWriteRecoveryMigrations(next, next, back, apps, registeredRoot)).rejects.toThrow('requires added migration');

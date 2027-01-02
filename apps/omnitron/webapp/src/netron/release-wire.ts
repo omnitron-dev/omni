@@ -28,14 +28,13 @@ import type {
   StoredAttestation,
 } from '@omnitron-dev/omnitron/dto/services';
 
-import { deploymentsAnswer, isReleaseId, readReleaseId, releaseInScope, validProducerGates, type DeploymentsAnswer } from '@omnitron-dev/omnitron/release-reading';
+import { deploymentsAnswer, isGitOid, isReleaseId, readReleaseId, releaseInScope, validProducerGates, type DeploymentsAnswer } from '@omnitron-dev/omnitron/release-reading';
 
 import { audit, releases } from './client';
 
 const deploymentReads = new Map<number, Promise<DeploymentsAnswer>>();
 export type TestPreviewRequest = Parameters<IOmnitronReleaseService['previewTests']>[0];
 
-const commit = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 const names = (value: unknown) => Array.isArray(value) && value.every(name => typeof name === 'string');
 
 /** A summary with every later field present — `null` / empty meaning «this daemon did not report it». */
@@ -164,9 +163,9 @@ export const releaseApi = {
   async previewTests(request: TestPreviewRequest) {
     const result = await releases.previewTests(request);
     const plan = result?.testPlan;
-    if (!plan || plan.mode !== (request.tests ?? 'none') || !commit(result.projectCommit) ||
+    if (!plan || plan.mode !== (request.tests ?? 'none') || !isGitOid(result.projectCommit) ||
         (request.projectCommit !== undefined && request.projectCommit !== result.projectCommit) ||
-        (plan.mode === 'affected' ? !commit(plan.base) : plan.base !== undefined) ||
+        (plan.mode === 'affected' ? !isGitOid(plan.base) || plan.base.length !== result.projectCommit.length : plan.base !== undefined) ||
         (request.testBase !== undefined && request.testBase !== plan.base) ||
         !names(plan.selected) || !names(plan.omitted) || (plan.changedPackages !== undefined && !names(plan.changedPackages)) ||
         typeof result.shallow !== 'boolean' || typeof result.workspace !== 'string' ||

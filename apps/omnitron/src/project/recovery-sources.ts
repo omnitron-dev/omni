@@ -2,6 +2,8 @@ import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { loadRelease, type LoadedRelease } from '../release/load.js';
 import { verifyRemoteSourceTree } from '../release/remote-source.js';
+import { readLocalGit } from '../release/workspace-source.js';
+import { isGitOid } from '../shared/git-oid.js';
 import type { RecoveryReleaseStore, RecoveryReleaseStores, RuntimeStackScope } from '../shared/dto/project.js';
 import { readRecoveryQualificationProbe, readRecoveryQualificationRelease } from '../services/recovery-qualification.js';
 import { verifyPostWriteRecoveryMigrations } from './remote-release-deployment.js';
@@ -11,7 +13,11 @@ type Source = { release: LoadedRelease; root: string };
 /** Both issuance-time rehearsal and live deployment reconstruct the same content-bound request. */
 export async function recoveryQualificationInputs(scope: RuntimeStackScope, nodeId: string, root: string, probeCommit: string,
   incumbent: Source, candidate: Source, recovery: Source) {
-  if (!/^[a-f0-9]{40}$/.test(probeCommit)) throw Error('An exact qualification probe commit is required');
+  if (!isGitOid(probeCommit) || [incumbent, candidate, recovery].some(source => {
+    const commit = source.release.manifest.project.commit;
+    return !isGitOid(commit) || commit.length !== probeCommit.length;
+  }) || await readLocalGit(root, ['rev-parse', '--verify', probeCommit + '^{commit}']) !== probeCommit)
+    throw Error('An exact qualification probe commit is required');
   const migrations = (s: Source) => ({ root: s.root, manifest: s.release.manifest });
   const addedMigrations = await verifyPostWriteRecoveryMigrations(migrations(incumbent), migrations(candidate),
     migrations(recovery), candidate.release.files.map(file => file.app), root);

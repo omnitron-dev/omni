@@ -1,3 +1,4 @@
+import { isGitOid } from '../shared/git-oid.js';
 import { assertDispatchOwner, claimDispatch, inspectDispatch } from '../project/deployment-dispatch.js';
 import { readColdBatch, reviewedColdStart, claimColdStart, type ColdStartPermit } from '../project/cold-stack-start.js';
 import { readRestartConfiguration, restartLaunchIntent } from '../project/runtime-restart.js';
@@ -3922,7 +3923,7 @@ export class ProjectService extends EventEmitter {
     const { project, stack, release, input, fileTransferId, predecessorAttemptId, commit } = request;
     const scope = { project, stack };
     const uuid = (value: string) => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
-    if (!uuid(fileTransferId) || !uuid(predecessorAttemptId) || typeof commit !== 'string' || !/^[a-f0-9]{40}$/.test(commit) ||
+    if (!uuid(fileTransferId) || !uuid(predecessorAttemptId) || !isGitOid(commit) ||
         !input || (gateway && (input.stageGatewayLua !== true || input.stageDirectGateway !== true)) ||
         Object.keys(input).some(key => !['storeRoot', 'sourceRoot', 'nodeId', 'manifestSha256', 'declarationsSha256', 'stageDirectGateway', 'stageGatewayLua'].includes(key)))
       throw Error('Expected an exact reviewed installation refusal');
@@ -7221,11 +7222,13 @@ export class ProjectService extends EventEmitter {
     if (!project) throw new Error(`Project '${projectName}' is not in the registry`);
     const commit = release.manifest.project.commit;
     if (stackConfig.type === 'local') {
-      if (!/^[a-f0-9]{40}$/.test(commit)) throw new Error('A local release requires a full source commit');
+      if (!isGitOid(commit)) throw new Error('A local release requires a full source commit');
       const { promisify } = await import('node:util');
       const { execFile } = await import('node:child_process');
-      const { stdout } = await promisify(execFile)('git', ['rev-parse', '--show-prefix'], { cwd: project.path });
-      const directory = stdout.trimEnd().replace(/\/$/, '');
+      const { stdout } = await promisify(execFile)('git', ['rev-parse', '--show-object-format=storage', '--show-prefix'], { cwd: project.path });
+      const format = commit.length === 64 ? 'sha256\n' : 'sha1\n';
+      if (!stdout.startsWith(format)) throw Error('The release commit differs from the project Git format');
+      const directory = stdout.slice(format.length).replace(/\/?\n$/, '');
       if (directory !== (release.manifest.project.directory ?? ''))
         throw new Error('This local release belongs to another project directory in the repository');
     }

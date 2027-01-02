@@ -450,10 +450,10 @@ jobs:
             test/integration/release-migration-worker.test.ts \
             test/integration/telemetry-reset.test.ts \
             test/unit/registry-cli-graph.test.ts
-      # Balance the long offline rehearsal across the existing runners. The
-      # package runner has a full build and no concurrent application suite.
+      # Use the shortest application shard's clean build before Compose starts.
+      # The packages runner can start its full suite as soon as PG checks finish.
       - name: Verify offline application delivery and owner-bound launch receipts
-        if: matrix.suite == 'packages'
+        if: matrix.suite == 'application-2'
         working-directory: apps/omnitron
         run: |
           node test/runtime/application-closure.mjs dist

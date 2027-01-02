@@ -36,6 +36,21 @@ test('CI partitions only Omnitron and Xec monitors every prerequisite of full wo
   assert.doesNotMatch(step.run, /--exclude|--passWithNoTests/);
 });
 
+test('offline delivery runs once on the built second shard before the database suite', () => {
+  const steps = suites.steps;
+  const rehearsals = steps.filter(step => step.run?.includes('test/runtime/application-closure.mjs'));
+  assert.equal(rehearsals.length, 1);
+  const [rehearsal] = rehearsals;
+  assert.equal(rehearsal.if, "matrix.suite == 'application-2'");
+  assert.equal(rehearsal['working-directory'], 'apps/omnitron');
+  assert.ok(!rehearsal['continue-on-error']);
+  const build = steps.findIndex(step => step.run === 'pnpm build');
+  const run = steps.findIndex(step => step.run?.includes('pnpm test:ci'));
+  assert.ok(build >= 0 && build < steps.indexOf(rehearsal) && steps.indexOf(rehearsal) < run);
+  assert.match(rehearsal.run, /installed-runtime-context\.mjs dist dist \.\.\/\.\. --reconcile-stack/);
+  assert.match(rehearsal.run, /development-watch-recovery\.js dist/);
+});
+
 const commit = 'a'.repeat(40);
 const gateway = 'application-2/gateway-lua-linux.sha';
 const pipeline = 'application-3/pipeline-proof.json';
@@ -339,6 +354,8 @@ for (const [up, suite, down] of [[0, 0, 0], [2, 0, 0], [0, 7, 0], [0, 0, 9], [0,
     const directory = await mkdtemp(join(tmpdir(), 'omni-test-ci-'));
     t.after(() => rm(directory, { recursive: true, force: true }));
     await copyFile(new URL('./workspace-test.mjs', import.meta.url), join(directory, 'test-ci.mjs'));
+    // The extensionless docker fixture must not inherit a parent workspace's ESM mode.
+    await writeFile(join(directory, 'package.json'), JSON.stringify({ type: 'commonjs' }));
     const trace = join(directory, 'trace');
     const source = "const fs = require('node:fs'); fs.appendFileSync(process.env.TRACE, JSON.stringify(process.argv.slice(2)) + '\\n');";
     await writeFile(join(directory, 'docker'), '#!/usr/bin/env node\n' + source +

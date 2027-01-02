@@ -12,8 +12,11 @@ import type { ILogger } from '@omnitron-dev/titan/module/logger';
 import { ExecutionService, type SSHTarget, type ExecResult } from '../execution/execution.service.js';
 import type { NodeCheckConfig } from '../shared/dto/nodes.js';
 import { readNodeStatus } from '../project/node-app-health.js';
-import { fromDataChannel, throughDataChannel } from '../execution/data-channel.js';
+import { dataChannelRequest, fromDataChannel, throughDataChannel } from '../execution/data-channel.js';
 import { NOT_INSTALLED, NOT_RUNNING } from '../shared/node-check.js';
+import { isSshHostFingerprint } from './node-host-key.js';
+import { initialNodeAccount, initialNodeCommands } from './initial-node-account.js';
+import { shellEscape } from '../shared/shell-escape.js';
 
 export type { NodeCheckConfig } from '../shared/dto/nodes.js';
 
@@ -278,6 +281,63 @@ export class RemoteOpsService {
   // ===========================================================================
 
   /**
+   * A Console installation enrolls the service account behind the login's
+   * private config link. Read metadata only. No path, account or command is
+   * built from remote output. Never fall back to root's CLI on a broken link.
+   */
+  private async checkEnrolledBackend(target: SSHTarget, remaining: () => number): Promise<RemoteOmnitronStatus | undefined> {
+    const { account, home } = initialNodeAccount;
+    const { admin, launcher, instanceHome, json } = initialNodeCommands();
+    const login = '/root/.omnitron', link = login + '/config.json', config = instanceHome + '/config.json';
+    const read = async (args: string[], readingLink = false) => {
+      const request = dataChannelRequest(args.map(shellEscape).join(' '), readingLink);
+      const reply = await this.exec.ssh(target, request.command, { timeout: remaining() });
+      remaining();
+      if (readingLink && reply.exitCode === 1 && !reply.stderr && !reply.stdout) return null;
+      const frame = fromDataChannel(reply.stdout);
+      if (reply.exitCode !== 0 || reply.stderr || !frame.ok) throw Error('Unconfirmed managed backend');
+      return frame.text;
+    };
+    // The sentinel preserves even a trailing newline in a link target through
+    // shell command substitution. The transport trims only the encoded frame.
+    const binding = async () => {
+      const dest = await read([...admin, '/usr/bin/readlink', '--', link], true);
+      if (dest === null) return null;
+      if (dest !== config + '\n') throw Error('Unexpected service enrollment');
+      const identity = await read([...admin, '/usr/bin/id', '--', account]);
+      const ids = /^uid=([1-9]\d{0,8})\(omnitron\) gid=([1-9]\d{0,8})\(omnitron\) groups=\2\(omnitron\)$/.exec(identity ?? '');
+      if (!ids || ids[1] === '65534' || ids[2] === '65534') throw Error('Unexpected service identity');
+      const owner = ids[1] + ':' + ids[2];
+      const paths = ['/', '/var', '/var/lib', '/root', login, link, home, instanceHome, config,
+        instanceHome + '/runtime', instanceHome + '/runtime/bin', launcher];
+      const metadata = await read([...admin, '/usr/bin/stat', '-c', '%u:%g:%f:%d:%i', '--', ...paths]);
+      const rows = metadata?.split('\n');
+      if (!rows || rows.length !== paths.length) throw Error('Incomplete service paths');
+      for (const [i, file] of paths.entries()) {
+        const item = /^(\d+:\d+):([a-f0-9]+):\d+:\d+$/.exec(rows[i]!);
+        const mode = parseInt(item?.[2] ?? '', 16);
+        const expected = file === link ? 0o120777 : file === config ? 0o100600 : file === launcher ? 0o100700 : 0o40700;
+        if (!item || item[1] !== (file.startsWith(home) ? owner : '0:0') ||
+            (i < 3 ? (mode & 0o170022) !== 0o40000 : mode !== expected)) throw Error('Untrusted service path');
+      }
+      return metadata;
+    };
+    const before = await binding();
+    if (before === null) return undefined;
+    // backend status reads the live IPC endpoint. Ordinary status may remove
+    // stale PID files, and inspecting a full installation hashes whole trees.
+    const result = JSON.parse(await read([...json, 'backend', 'status']) ?? '');
+    if (before !== await binding()) throw Error('Service enrollment changed during observation');
+    const { pid, execution, build } = result?.data ?? {};
+    if (result?.ok !== true || !Number.isSafeInteger(pid) || pid <= 0 || execution?.mode !== 'resident')
+      throw Error('Invalid managed backend status');
+    // A rolling backend update can leave the owner on another release.
+    const version = build?.dirty === false && execution.ownerBuild?.dirty === false &&
+      typeof build.commit === 'string' && build.commit === execution.ownerBuild.commit ? execution.ownerVersion : undefined;
+    return { connected: true, pid, ...(typeof version === 'string' && { version }) };
+  }
+
+  /**
    * Check if omnitron daemon is running on a remote node.
    * Executes `omnitron status --json` via SSH.
    *
@@ -288,9 +348,25 @@ export class RemoteOpsService {
    */
   async checkRemoteOmnitron(
     target: SSHTarget,
-    timeoutMs = DEFAULT_CHECK_CONFIG.omnitronCheckTimeout
+    timeoutMs = DEFAULT_CHECK_CONFIG.omnitronCheckTimeout,
+    registration?: { id: string; daemonPort: number }
   ): Promise<RemoteOmnitronStatus & { error?: string }> {
     try {
+      const deadline = performance.now() + timeoutMs;
+      const remaining = () => {
+        const ms = Math.ceil(deadline - performance.now());
+        if (ms <= 0) throw Error('Omnitron status timed out');
+        return ms;
+      };
+      if (registration?.id && registration.daemonPort === 9700 && target.username === 'root' &&
+          isSshHostFingerprint(target.expectedHostFingerprint)) {
+        try {
+          const enrolled = await this.checkEnrolledBackend(target, remaining);
+          if (enrolled) return enrolled;
+        } catch {
+          return { connected: false, error: 'Could not verify the registered service account or its running backend' };
+        }
+      }
       // The answer is data, so it comes through the data channel, past the
       // transport's masker; the reason for a refusal is words, on stderr,
       // masked — see `execution/data-channel.ts`.
@@ -299,7 +375,7 @@ export class RemoteOpsService {
         throughDataChannel(
           `command -v omnitron >/dev/null 2>&1 || { echo "${NOT_INSTALLED}" >&2; exit 127; }; omnitron status --json`
         ),
-        { timeout: timeoutMs }
+        { timeout: remaining() }
       );
 
       if (result.exitCode !== 0) {

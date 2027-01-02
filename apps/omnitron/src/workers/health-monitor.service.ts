@@ -406,7 +406,8 @@ export class HealthMonitorService {
 
     // 3. Omnitron (only if SSH connected)
     if (result.sshConnected) {
-      const omn = await this.remoteOps.checkRemoteOmnitron(sshTarget, this.config.omnitronCheckTimeout);
+      const omn = await this.remoteOps.checkRemoteOmnitron(sshTarget, this.config.omnitronCheckTimeout,
+        ssh.os?.platform === 'linux' ? { id: node.id, daemonPort: node.daemonPort } : undefined);
       result.omnitronConnected = omn.connected;
       if (omn.version) result.omnitronVersion = omn.version;
       if (omn.pid) result.omnitronPid = omn.pid;

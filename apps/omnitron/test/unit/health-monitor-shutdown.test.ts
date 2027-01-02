@@ -39,6 +39,27 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
+it('forwards the pinned monitor registration on demand and on the periodic round', async () => {
+  const { monitor, remote } = fixture();
+  const expectedHostFingerprint = 'SHA256:' + 'A'.repeat(43);
+  const node = { id: 'first', host: 'node.example', sshPort: 22, sshUser: 'root', expectedHostFingerprint, daemonPort: 9700 };
+  remote.checkSsh.mockImplementation(async () => ({ connected: true, latencyMs: 1, os: { platform: 'linux' } }));
+  monitor.updateNodes(JSON.stringify([node]));
+  monitor.updateConfig(JSON.stringify({ intervalMs: 10, omnitronCheckTimeout: 15000 }));
+  await monitor.triggerCheck(node.id);
+  await vi.advanceTimersByTimeAsync(10);
+  expect(remote.checkRemoteOmnitron).toHaveBeenCalledTimes(2);
+  for (const index of [1, 2]) {
+    expect(remote.checkRemoteOmnitron).toHaveBeenNthCalledWith(index,
+      { host: node.host, username: node.sshUser, port: node.sshPort, expectedHostFingerprint },
+      15000, { id: node.id, daemonPort: 9700 });
+  }
+  remote.checkSsh.mockImplementation(async () => ({ connected: true, latencyMs: 1, os: { platform: 'darwin' } }));
+  await monitor.triggerCheck(node.id);
+  expect(remote.checkRemoteOmnitron).toHaveBeenLastCalledWith(expect.anything(), 15000, undefined);
+  await monitor.shutdown();
+});
+
 it('does not resume a scheduled round, start another node or send a late IPC batch after shutdown', async () => {
   const { monitor, remote, db, sendIpc } = fixture();
   const pending = deferred<{ reachable: boolean; latencyMs: number }>();

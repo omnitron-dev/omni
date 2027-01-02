@@ -4,6 +4,7 @@ import { isDeepStrictEqual as same } from 'node:util';
 import { z } from 'zod';
 import { initialHash, initialUnits, parseInitialPublication } from '../commands/systemd-pair-initial-record.js';
 import { OWNER_SYSTEMD_UNIT, SYSTEMD_UNIT } from '../commands/service-units.js';
+import { initialNodeCommands } from './initial-node-account.js';
 
 export class InitialPairError extends Error {}
 
@@ -43,8 +44,6 @@ function data(output: string): unknown {
 }
 
 const cli = (root: string) => [root + '/node', root + '/packages/0/dist/cli/omnitron.js', '--json'];
-const clean = ['/usr/bin/env', '--ignore-environment', '--chdir=/', 'PATH=/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL=C'];
-const admin = [...clean, 'HOME=/root'];
 const within = (file: string, dir: string) => file === dir || file.startsWith(dir + '/');
 
 /** The caller pins both independently verified unpacked trees and holds the
@@ -54,14 +53,13 @@ export async function installInitialPair(site: Site, io: PairTransport) {
   let refusal = 'The initial Linux installation inputs are invalid.';
   try {
     const { rootRuntime, userRuntime, account, home, artifact, commit } = siteSchema.parse(site);
-    const instanceHome = home + '/.omnitron', directory = instanceHome + '/runtime';
-    const release = directory + '/releases/' + artifact, launcher = directory + '/bin/omnitron';
+    const { instanceHome, launcher, admin, user, json } = initialNodeCommands({ account, home });
+    const directory = instanceHome + '/runtime', release = directory + '/releases/' + artifact;
     if (within(rootRuntime, home) || within(home, rootRuntime) || within(userRuntime, rootRuntime) ||
         within(rootRuntime, userRuntime) || within(userRuntime, instanceHome) || within(instanceHome, userRuntime)) throw invalid();
-    const user = [...admin, '/usr/sbin/runuser', '--user', account, '--', ...clean, 'HOME=' + home, 'OMNITRON_HOME=' + instanceHome];
     const run = async (argv: string[], ms = 180_000) => data(await io.exec(argv, ms));
     const bootstrap = (...args: string[]) => run([...user, ...cli(userRuntime), 'backend', ...args]);
-    const local = (...args: string[]) => run([...user, launcher, '--json', ...args]);
+    const local = (...args: string[]) => run([...json, ...args]);
     const operator = (...args: string[]) => run([...admin, ...cli(rootRuntime), 'service', ...args]);
 
     await io.phase('installing');
@@ -156,7 +154,7 @@ export async function installInitialPair(site: Site, io: PairTransport) {
     const sample = async (...args: string[]) => {
       const remaining = Math.floor(deadline - performance.now());
       if (remaining <= 0) throw new InitialPairError('Timed out waiting for the first backend and health checks.');
-      return run([...user, launcher, '--json', ...args], Math.min(remaining, 30_000));
+      return run([...json, ...args], Math.min(remaining, 30_000));
     };
     const observation = await readyBackend(() => sample('backend', 'status'), ownerPid, guardianPid, commit);
     const status = async () => {

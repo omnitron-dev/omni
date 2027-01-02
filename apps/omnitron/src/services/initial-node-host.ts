@@ -1,5 +1,6 @@
 import { runtimeReserveBytes } from '../shared/runtime-space.js';
 import { pairJournalRoot } from '../shared/system-pair-diagnostic.js';
+import { initialNodeAccount } from './initial-node-account.js';
 
 /** Only fixed diagnostics from this boundary may appear in the operator UI. */
 export class InitialHostError extends Error {}
@@ -9,7 +10,7 @@ interface HostIO {
   phase(step: 'preparing'): Promise<void>;
 }
 
-const account = 'omnitron', home = '/var/lib/omnitron-node';
+const { account, home } = initialNodeAccount;
 const path = 'PATH=/usr/sbin:/usr/bin:/sbin:/bin';
 const env = ['/usr/bin/env', '-i', '--chdir=/', path, 'LC_ALL=C', 'HOME=/root', 'SYSTEMD_COLORS=0'];
 const tools: Record<string, string[]> = {

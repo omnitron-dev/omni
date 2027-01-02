@@ -92,6 +92,99 @@ describe('checkSsh — reading a remote machine', () => {
  */
 const answered = (text: string) => ok(Buffer.from(text, 'utf8').toString('hex'));
 
+describe('checkRemoteOmnitron — registered service account', () => {
+  const target = { host: 'node.example', username: 'root', expectedHostFingerprint: 'SHA256:' + 'A'.repeat(43) };
+  const registration = { id: 'sample', daemonPort: 9700 };
+  const alias = '/var/lib/omnitron-node/.omnitron/config.json\n';
+  const user = 'uid=990(omnitron) gid=989(omnitron) groups=989(omnitron)';
+  const files = ['41ed', '41ed', '41ed', '41c0', '41c0', 'a1ff', '41c0', '41c0', '8180', '41c0', '41c0', '81c0']
+    .map((mode, i) => (i < 6 ? '0:0:' : '990:989:') + mode + ':1:' + (i + 1)).join('\n');
+  const binding = [answered(alias), answered(user), answered(files)];
+  function mock(...replies: ReturnType<typeof ok>[]) {
+    sshMock.mockReset();
+    for (const reply of replies) sshMock.mockResolvedValueOnce(reply);
+  }
+  const build = { dirty: false, commit: 'a'.repeat(40) };
+  const execution = { mode: 'resident', ownerVersion: '0.4.51', ownerBuild: build };
+  const status = { ok: true, data: { pid: 41, build, execution } };
+  const check = () => new RemoteOpsService(silentLogger).checkRemoteOmnitron(target, 15_000, registration);
+
+  it('uses the enrolled launcher with the proven account and reads live backend status without a tree scan', async () => {
+    mock(...binding, answered(JSON.stringify(status)), ...binding);
+    expect(await check()).toEqual({ connected: true, pid: 41, version: '0.4.51' });
+    const calls = sshMock.mock.calls;
+    expect(calls).toHaveLength(7);
+    for (const [address, , options] of calls) {
+      expect(address).toBe(target);
+      expect(options.timeout).toBeGreaterThan(0);
+      expect(options.timeout).toBeLessThanOrEqual(15_000);
+    }
+    expect(calls[0]![1]).toContain('readlink');
+    expect(calls[1]![1]).toContain('/usr/bin/id');
+    expect(calls[2]![1]).toContain('/usr/bin/stat');
+    const command = calls[3]![1];
+    expect(command).toContain('/usr/sbin/runuser');
+    expect(command).toContain('--ignore-environment');
+    expect(command).toContain('OMNITRON_HOME=/var/lib/omnitron-node/.omnitron');
+    expect(command).toMatch(/--user.*omnitron.*runtime\/bin\/omnitron.*--json.*backend.*status/);
+    expect(command).not.toMatch(/command -v omnitron|runtime verify|inspectServingArtifact|--input-type/);
+    expect(calls.slice(4).map(c => c[1])).toEqual(calls.slice(0, 3).map(c => c[1]));
+  });
+
+  it('never reports a different owner release as the backend version', async () => {
+    mock(...binding, answered(JSON.stringify({ ok: true, data: { pid: 41, execution, build: { ...build, commit: 'b'.repeat(40) } } })), ...binding);
+    expect(await check()).toEqual({ connected: true, pid: 41 });
+  });
+
+  it('only consults the original CLI when the registration has no account link', async () => {
+    sshMock.mockReset().mockResolvedValueOnce({ ...ok(''), exitCode: 1 })
+      .mockResolvedValueOnce(answered(JSON.stringify({ ok: true, data: { pid: 26 } })));
+    expect(await check()).toEqual({ connected: true, pid: 26 });
+    expect(sshMock.mock.calls[1]![1]).toContain('command -v omnitron');
+    for (const [address, node] of [[{ ...target, username: 'other' }, registration],
+      [{ ...target, expectedHostFingerprint: '' }, registration], [target, undefined], [target, { ...registration, daemonPort: 9999 }]] as const) {
+      sshMock.mockReset().mockResolvedValueOnce(answered(JSON.stringify({ ok: true, data: { pid: 26 } })));
+      await new RemoteOpsService(silentLogger).checkRemoteOmnitron(address, 15_000, node);
+      expect(sshMock).toHaveBeenCalledTimes(1);
+      expect(sshMock.mock.calls[0]![1]).toContain('command -v omnitron');
+    }
+  });
+
+  it('keeps partial enrollment, malformed replies and transport failures distinct from not installed', async () => {
+    for (const replies of [
+      [{ ...ok(''), exitCode: 1, stderr: 'transport failed' }],
+      [answered('/unrelated/.omnitron/config.json\n')],
+      [answered(alias + '\n')],
+      [answered(alias), answered(user.replace('990', '0'))],
+      [answered(alias), answered(user + ',0(root)')],
+      [answered(alias), answered(user), answered(files.replace('81c0', 'a1ff'))],
+      [answered(alias), answered(user), answered(files.replace('8180', '81a4'))],
+      [answered(alias), answered(user), answered(files.replace('990:989', '0:0'))],
+      [...binding, { ...ok(''), exitCode: 127, stderr: 'omnitron: command not found' }],
+      [...binding, answered(JSON.stringify({ ...status, ok: false })), ...binding],
+      [...binding, answered(JSON.stringify({ ...status, data: { pid: 0, execution } })), ...binding],
+      [...binding, answered(JSON.stringify(status)), answered(alias), answered(user), answered(files + '1')],
+      [...binding, answered(JSON.stringify(status)), { ...ok(''), exitCode: 1 }],
+      [...binding, ok('bad frame')],
+    ]) {
+      mock(...replies);
+      expect(await check()).toEqual({ connected: false, error: expect.stringMatching(/Could not verify/) });
+      expect(sshMock).toHaveBeenCalledTimes(replies.length);
+    }
+  });
+
+  it('spends one deadline across metadata and backend reads', async () => {
+    const now = vi.spyOn(performance, 'now').mockReturnValue(0);
+    try {
+      sshMock.mockReset().mockImplementationOnce(async () => { now.mockReturnValue(9000); return answered(alias); })
+        .mockImplementationOnce(async () => { now.mockReturnValue(15_001); return answered(user); });
+      expect(await check()).toMatchObject({ connected: false });
+      expect(sshMock).toHaveBeenCalledTimes(2);
+      expect(sshMock.mock.calls[1]![2].timeout).toBe(6000);
+    } finally { now.mockRestore(); }
+  });
+});
+
 describe('checkRemoteOmnitron — absent is not the same as down', () => {
   it('says so when omnitron is not installed', async () => {
     sshMock.mockReset();

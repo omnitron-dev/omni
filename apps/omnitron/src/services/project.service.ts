@@ -72,6 +72,7 @@ import { assertPlacementOpen, drainingEndpoints, type PlacementFleet } from '../
 import { assertRestoredReplicas, assertRolloutCapacity, checkCapacity, orderReplicaRepairs } from '../project/cluster-capacity.js';
 import { topologySpec } from '../project/topology-plan.js';
 import { StackTargets, type StackTarget } from '../project/stack-targets.js';
+import { type PreparedRemoteSourceRecord, unreferencedArchive } from '../project/release-retention.js';
 import { confirmStoppedPlacement, inversePreservedLaunch, placementProvisionIntent, remotePlacementReview, reviewReleasePreservation, reviewUnchangedGatewayReturn, type PlacementEndpoint, type RemotePlacement } from '../project/remote-placement.js';
 import { cleanRegisteredCommit, committedStackDeclaration, confirmRegisteredReleaseNode, confirmReleaseRecipient, previousStackDeclaration, registeredStackAtCommit, remoteReleaseSourceKey, remoteReleaseSourcePrefix, type ReleaseRecipient } from '../release/remote-source.js';
 import { accountsForPartialStart, confirmsRelease, launchConfirmation, deploymentApplications, planApplicationChange,
@@ -218,12 +219,6 @@ import type { InfrastructureService, InfrastructureStartMode } from '../infrastr
 import type { InfrastructureHealthContext } from '../monitoring/infrastructure-health.js';
 import { ExecutionService, type SSHTarget } from '../execution/execution.service.js';
 
-interface PreparedRemoteSourceRecord {
-  input: RemoteReleaseSourceInput;
-  release: string;
-  registration: string;
-  recipient: string;
-}
 type RecordedStackRelease = { id: string; manifestSha256?: string };
 const preparedApplicationsKey = (digest: string) => 'release:prepared-applications:' + digest;
 const preparedGatewayKey = (digest: string) => 'release:prepared-gateway:' + digest;
@@ -5837,24 +5832,7 @@ export class ProjectService extends EventEmitter {
           op?.phase !== 'confirmed' || op.nodeId !== live.selected.nodeId || op.review !== review || op.release !== release ||
           op.manifestSha256 !== manifestSha256 ||
           !op.rollbackRelease || op.error || op.startRefusal || [release, op.rollbackRelease].includes(candidate.id)) return undefined;
-      // A registration may have disappeared. Preserve references in EVERY
-      // retained journal, including prepared return sources and origin pins.
-      // Only the exact successful build record is history rather than a pin.
-      // Never omit a retained workspace or an unconfirmed publication.
-      // Do not return the contents of any state document to the caller.
-      const referenced = db.prepare(`SELECT 1 FROM state_kv WHERE
-        (key GLOB 'release:*' OR key GLOB 'lifecycle:*' OR key GLOB 'stack:*' OR key GLOB 'pipeline:*')
-        AND NOT coalesce(key GLOB 'release:build:*' AND json_extract(value, '$.state') = 'done'
-          AND json_extract(value, '$.finishedAt') IS NOT NULL AND json_extract(value, '$.error') IS NULL
-          AND json_extract(value, '$.releaseId') = ? AND json_extract(value, '$.manifestSha256') = ?
-          AND coalesce(json_extract(value, '$.request.keepSource'), 0) = 0
-          AND (coalesce(json_extract(value, '$.request.publish'), 0) = 0 OR length(json_extract(value, '$.publication.indexSha256')) = 64), 0)
-        AND (NOT json_valid(value) OR instr(key, ?) OR instr(key, ?) OR instr(value, ?) OR instr(value, ?)
-          OR (key GLOB 'release:prepare-attempt:*' AND coalesce(json_extract(value, '$.view.state'), '') NOT IN ('prepared','refused'))
-          OR (key GLOB 'stack:*:last-stop' AND json_extract(value, '$.supersededAt') IS NULL
-            AND json_extract(value, '$.completedAt') IS NULL))
-        LIMIT 1`).get(candidate.id, candidate.digest, candidate.id, candidate.digest, candidate.id, candidate.digest);
-      return referenced ? undefined : commit();
+      return unreferencedArchive(db, event, candidate, live) ? commit() : undefined;
     }).immediate();
   }
 

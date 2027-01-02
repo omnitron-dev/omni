@@ -28,7 +28,7 @@ const isSha256 = (value: unknown): value is string => typeof value === 'string' 
 const timestamp = (value: unknown): value is string => typeof value === 'string' && Number.isFinite(Date.parse(value)) &&
   new Date(value).toISOString() === value;
 export const installationRefusal = 'The published applications could not be prepared on their registered recipient';
-type AttemptRecord = {
+export type AttemptRecord = {
   protocol?: 1 | 2;
   /** Only written on a terminal failure inside direct staging after both installations were sealed. */
   gatewayFailure?: string;

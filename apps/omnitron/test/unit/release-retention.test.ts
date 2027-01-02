@@ -1,0 +1,150 @@
+import 'reflect-metadata';
+import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { afterEach, expect, it, vi } from 'vitest';
+import { beginPreparation } from '../../src/project/release-preparation.js';
+import type { RemoteDeploymentOperation } from '../../src/project/remote-release-deployment.js';
+import * as loader from '../../src/release/load.js';
+import { ProjectService } from '../../src/services/project.service.js';
+
+const sha = (name: string) => createHash('sha256').update(name).digest('hex');
+const scope = { project: 'alias', stack: 'live' };
+const registration = sha('registration'), recipient = sha('recipient'), nodeId = 'node';
+const roots: string[] = [];
+const databases: DatabaseSync[] = [];
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+  for (const db of databases.splice(0)) db.close();
+  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true });
+});
+
+function fixture(withModule = true) {
+  const db = new DatabaseSync(':memory:');
+  databases.push(db);
+  db.exec('CREATE TABLE state_kv(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)');
+  const get = (key: string) => {
+    const row = db.prepare('SELECT value FROM state_kv WHERE key = ?').get(key);
+    return row ? JSON.parse(String(row['value'])) : null;
+  };
+  const put = (key: string, value: unknown) => db.prepare('INSERT OR REPLACE INTO state_kv VALUES (?, ?, ?)')
+    .run(key, JSON.stringify(value), new Date().toISOString());
+  const snapshot = () => db.prepare('SELECT * FROM state_kv ORDER BY key').all();
+  const store = {
+    initSync: () => ({ prepare: db.prepare.bind(db), transaction: (work: () => unknown) => ({ immediate() {
+      db.exec('BEGIN IMMEDIATE');
+      try { return work(); } finally { db.exec('COMMIT'); }
+    } }) }),
+    kvGetSync: get, kvSetSync: put,
+    kvUpdateSync(key: string, work: (prior: unknown) => unknown) { put(key, work(get(key))); return get(key); },
+  };
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'release-history-')));
+  roots.push(root);
+  vi.spyOn(loader, 'releasesRoot').mockReturnValue(root);
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const service = Object.assign(Object.create(ProjectService.prototype), {
+    daemonStateStore: store, captureRecoveryState: vi.fn(), findRegisteredRemoteScope: () => ({ fingerprint: registration }),
+  }) as ProjectService;
+  const writer = service as unknown as {
+    retainPreparation(source: object, attempt: ReturnType<typeof beginPreparation>, installation: object,
+      transfer: string, stageGatewayLua?: true): void;
+  };
+  let priorStop: string | null = null, priorSelection = sha('base');
+  let rollback = { release: 'base', prepared: sha('base grant') };
+  const rows = Array.from({ length: 7 }, (_, i) => {
+    vi.setSystemTime(Date.UTC(2026, 11, 25, 12, i));
+    const id = 'sample-20261225120' + i + '-aaaaaaaa-bbbbbbbb';
+    const digest = sha(id), transfer = randomUUID(), prepared = sha(id + '/grant');
+    const identity = { ...scope, nodeId, release: id, manifestSha256: digest, ...(withModule && { stageGatewayLua: true as const }) };
+    fs.mkdirSync(path.join(root, id));
+    const attempt = beginPreparation(store as never, identity, registration, recipient, undefined, transfer);
+    attempt.producer({ id, manifest: { gates: [{ name: 'build', status: 'passed' }], builtAt: new Date().toISOString() } } as never, root);
+    attempt.publication(transfer, { nodeId, rootId: 'releases', path: 'published/' + id });
+    const input = { sourceRoot: root + '-checkout', storeRoot: root, nodeId, manifestSha256: digest, declarationsSha256: sha('declarations') };
+    // Exercise the production writer and reader against the same SQLite rows.
+    const source = 'release:remote-source:alias/live:' + prepared;
+    writer.retainPreparation({ receipt: { ...identity, digest: prepared }, record: { release: id, input, registration, recipient } },
+      attempt, { prepared: { accountDigest: sha('account'), members: [{ app: 'api', directory: '1-' + sha('owner'),
+        treeSha256: sha('app') }] }, ...(withModule && { gateway: sha('gateway').slice(0, 16) }) }, transfer, identity.stageGatewayLua);
+    put('files:job:' + transfer, { view: { id: transfer, state: 'completed', publication: 'complete',
+      archive: { output: 'directory', name: id }, destination: { nodeId, rootId: 'releases', path: 'published' } } });
+    vi.setSystemTime(Date.UTC(2026, 11, 25, 12, i, 15));
+    const stopId = randomUUID(), selectionDigest = sha(id + '/selection');
+    const review = { ...scope, release: id, nodeId, digest: sha(id + '/review'), prepared, rollback,
+      ...(withModule && { preservation: { mode: 'applications-only' as const, continuity: 'interrupted' as const,
+        sourcePlacement: priorSelection, owner: sha('owner'), inventory: sha('inventory'), infrastructure: sha('infra'),
+        forward: sha(id + '/forward'), rollback: sha(id + '/rollback') } }),
+      stop: { digest: sha(id + '/stop'), applications: ['api'], containers: [] } };
+    const op: RemoteDeploymentOperation = { review, priorSelection, priorStop, phase: 'confirmed', stopId, selectionDigest };
+    const key = 'release:deployment:alias/live:' + review.digest;
+    put(key, op);
+    priorSelection = selectionDigest;
+    priorStop = stopId;
+    rollback = { release: id, prepared };
+    return { id, digest, op, key, source, attemptKey: 'release:prepare-attempt:alias/live:' + attempt.attemptId,
+      transfer, prepared, review: review.digest };
+  });
+  const anchor = rows.at(-1)!, old = rows[0]!, previous = rows.at(-2)!;
+  const event = { ...scope, release: anchor.id, manifestSha256: anchor.digest, review: anchor.review };
+  const stop = { id: anchor.op.stopId, intentCommitted: true, phase: 'stopped',
+    ...(withModule && { keepInfrastructure: true, deploymentReview: anchor.review }),
+    completedAt: new Date().toISOString() };
+  put('stack:alias/live:last-stop', { ...stop, deploymentReview: anchor.review });
+  const live = { selected: { release: anchor.id, manifestSha256: anchor.digest, nodeId, pin: recipient, prepared: anchor.prepared },
+    confirmation: { id: anchor.id, manifestSha256: anchor.digest, nodeId }, sourceStop: stop,
+    registration, activated: true, receipt: { digest: anchor.op.selectionDigest, stopId: stop.id } };
+  Object.assign(service, { placement: () => live });
+  const tryRetire = (candidate = old) => service.withUnreferencedRelease(event, candidate, () => {
+    expect(db.isTransaction).toBe(true);
+    return 'eligible';
+  });
+  return { db, root, rows, get, put, old, previous, anchor, live, snapshot, tryRetire };
+}
+
+it.each([false, true])('recognizes consumed Files history while preserving the current release and its rollback, module=%s', module => {
+  const { snapshot, tryRetire, anchor, previous, old } = fixture(module);
+  const original = snapshot();
+  expect(tryRetire(old)).toBe('eligible');
+  expect(tryRetire(previous)).toBeUndefined();
+  expect(tryRetire(anchor)).toBeUndefined();
+  expect(snapshot()).toEqual(original);
+});
+
+it.each(['late prepare', 'another prepare', 'refused', 'replaced', 'cross registration', 'other recipient',
+  'broken selection', 'broken stop', 'wrong rollback', 'unfinished', 'recovery', 'stale scope', 'missing link',
+  'other deployment', 'interrupted Files', 'another Files transfer', 'another grant owner', 'no publication',
+  'wrong module', 'missing Files', 'handoff', 'other pipeline'])('retains a historical publication with %s', condition => {
+  const { db, root, put, get, rows, old, live, tryRetire } = fixture();
+  const middle = rows[3]!, prepared = get(old.attemptKey);
+  expect(tryRetire()).toBe('eligible');
+  switch (condition) {
+    case 'late prepare': put(old.attemptKey, { ...prepared, view: { ...prepared.view, finishedAt: new Date().toISOString() } }); break;
+    case 'another prepare': put('release:prepare-attempt:alias/live:' + randomUUID(), prepared); break;
+    case 'refused': put(old.attemptKey, { ...prepared, view: { ...prepared.view, state: 'refused' } }); break;
+    case 'replaced': fs.renameSync(path.join(root, old.id), path.join(root, 'saved')); fs.mkdirSync(path.join(root, old.id)); break;
+    case 'cross registration': put(old.source, { ...get(old.source), registration: sha('foreign') }); break;
+    case 'other recipient': put(old.source, { ...get(old.source), recipient: sha('other node') }); break;
+    case 'broken selection': put(middle.key, { ...middle.op, priorSelection: sha('other') }); break;
+    case 'broken stop': put(middle.key, { ...middle.op, priorStop: randomUUID() }); break;
+    case 'wrong rollback': put(middle.key, { ...middle.op, review: { ...middle.op.review,
+      rollback: { ...middle.op.review.rollback, prepared: sha('alias') } } }); break;
+    case 'unfinished': put(middle.key, { ...middle.op, phase: 'starting' }); break;
+    case 'recovery': put(middle.key, { ...middle.op, review: { ...middle.op.review, recoveryOf: sha('recovery') } }); break;
+    case 'stale scope': put(old.key, { ...old.op, review: { ...old.op.review, stack: 'prior' } }); break;
+    case 'missing link': db.prepare('DELETE FROM state_kv WHERE key = ?').run(middle.key); break;
+    case 'other deployment': put('release:deployment:other/live:' + old.review, old.op); break;
+    case 'interrupted Files': put('files:job:' + old.transfer, { view: { state: 'interrupted', archive: { name: old.id } } }); break;
+    case 'missing Files': db.prepare('DELETE FROM state_kv WHERE key = ?').run('files:job:' + old.transfer); break;
+    case 'another Files transfer': put('files:job:' + randomUUID(), { view: { state: 'running' } }); break;
+    case 'another grant owner': put('lifecycle:stack-targets:other/live', { prepared: old.prepared }); break;
+    case 'no publication': put(old.attemptKey, { ...prepared, files: undefined }); break;
+    case 'wrong module': put('release:prepared-gateway-module:' + old.prepared, sha('different')); break;
+    case 'handoff': Object.assign(live, { handoff: { review: rows.at(-1)!.review, source: { release: rows.at(-2)!.id } } }); break;
+    case 'other pipeline': put('pipeline:job:current', { release: old.id }); break;
+    default: throw Error('Missing history fixture');
+  }
+  expect(tryRetire()).toBeUndefined();
+});

@@ -136,7 +136,15 @@ function useDropGuard(name: string, value: UploadValue, disabled = false, multip
 function useUploadDropzone(name: string, value: UploadValue, options: DropzoneOptions) {
   const { control } = useFormContext();
   const zone = useDropzone(options);
-  const { inputRef, clearFiles } = zone;
+  const { inputRef, clearFiles, fileRejections } = zone;
+  // A fully rejected picker selection leaves RHF unchanged. Clear only the
+  // matching native selection, preserving feedback and any newer async drop.
+  useIsomorphicLayoutEffect(() => {
+    const input = inputRef.current;
+    if (!fileRejections.length || !input?.files?.length) return;
+    const rejected = new Set<File>(fileRejections.map(({ file }) => file));
+    if (Array.from(input.files).some((file) => rejected.has(file))) input.value = '';
+  }, [fileRejections, inputRef]);
   useIsomorphicLayoutEffect(() => {
     const selected = inputRef.current?.files;
     if (!selected?.length) return;

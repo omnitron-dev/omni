@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import { act, render, screen, fireEvent } from '@testing-library/react';
 import { renderToString } from 'react-dom/server';
@@ -210,6 +211,59 @@ describe('Tabs', () => {
       expect(first).toHaveFocus();
       rerender(<Tabs value="b" tabs={tabs.slice(1)} onClose={onClose} />);
       expect(screen.getByRole('tab', { name: 'B' })).toHaveFocus();
+    });
+
+    it('hands keyboard focus to the next enabled tab on immediate removal', async () => {
+      const user = userEvent.setup();
+      function Editor() {
+        const [items, setItems] = useState(['A', 'B', 'C']);
+        return <Tabs tabs={items.map(value => ({ value, label: value, closable: true, disabled: value === 'B' }))}
+          onClose={key => setItems(items.filter(item => item !== key))} />;
+      }
+      render(<Editor />);
+      await user.tab();
+      expect(screen.getByRole('tab', { name: 'A' })).toHaveFocus();
+      await user.keyboard('{Delete}');
+      expect(screen.getByRole('tab', { name: 'C', selected: true })).toHaveFocus();
+    });
+
+    it.each(['field', 'another tab', 'blur'] as const)('does not reclaim focus after Delete and a move to %s', async destination => {
+      const user = userEvent.setup();
+      const onClose = vi.fn();
+      const items = ['A', 'B', 'C'].map(value => ({ value, label: value, closable: true }));
+      const view = (removed: boolean) => (
+        <>
+          <Tabs value={removed ? 'B' : 'A'} tabs={removed ? items.slice(1) : items} onClose={onClose} />
+          <input aria-label="Search" />
+        </>
+      );
+      const { rerender } = render(view(false));
+      const first = screen.getByRole('tab', { name: 'A' });
+      act(() => first.focus());
+      await user.keyboard('{Delete}');
+      expect(onClose).toHaveBeenCalledExactlyOnceWith('A');
+      const target = destination === 'another tab' ? screen.getByRole('tab', { name: 'C' }) : screen.getByRole('textbox');
+      act(() => target.focus());
+      if (destination === 'blur') act(() => target.blur());
+      const expected = destination === 'blur' ? document.body : target;
+      expect(document.activeElement).toBe(expected);
+      rerender(view(true));
+      expect(document.activeElement).toBe(expected);
+    });
+
+    it('does not restore a cancelled close when the tab disappears later', async () => {
+      const user = userEvent.setup();
+      const onClose = vi.fn();
+      const tabs = ['A', 'B'].map(value => ({ value, label: value, closable: true }));
+      const { rerender } = render(<Tabs value="A" tabs={tabs} onClose={onClose} />);
+      const first = screen.getByRole('tab', { name: 'A' });
+      act(() => first.focus());
+      await user.keyboard('{Delete}{Escape}');
+      expect(onClose).toHaveBeenCalledExactlyOnceWith('A');
+      expect(first).toHaveFocus();
+      act(() => first.blur());
+      rerender(<Tabs value="B" tabs={tabs.slice(1)} onClose={onClose} />);
+      expect(document.activeElement).toBe(document.body);
     });
 
     it('can suspend closure while keeping selection enabled', () => {

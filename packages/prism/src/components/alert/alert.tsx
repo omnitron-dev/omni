@@ -252,7 +252,9 @@ export function FormAlert({
     // jumping to the very top, which would feel jarring if the
     // alert is already visible.
     const id = requestAnimationFrame(() => {
-      ref.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+      const view = ref.current?.ownerDocument.defaultView;
+      const reduceMotion = view?.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+      ref.current?.scrollIntoView?.({ block: 'nearest', behavior: reduceMotion ? 'instant' : 'smooth' });
     });
     return () => cancelAnimationFrame(id);
   }, [autoScroll]);

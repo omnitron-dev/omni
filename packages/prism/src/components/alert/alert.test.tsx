@@ -15,6 +15,31 @@ import userEvent from '@testing-library/user-event';
 import { Alert, InlineAlert, FormAlert } from './alert.js';
 
 describe('FormAlert', () => {
+  it.each([
+    [true, 'instant'],
+    [false, 'smooth'],
+  ] as const)('respects reduced motion (%s) and allows the form to opt out of scrolling', (matches, behavior) => {
+    const frame = vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(1);
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query === '(prefers-reduced-motion: reduce)' && matches,
+    }));
+    try {
+      const { rerender } = render(<FormAlert autoScroll={false}>Could not save</FormAlert>);
+      const alert = screen.getByRole('alert');
+      const scroll = vi.fn();
+      Object.defineProperty(alert, 'scrollIntoView', { configurable: true, value: scroll });
+      for (const [callback] of frame.mock.calls) callback(0);
+      expect(scroll).not.toHaveBeenCalled();
+      frame.mockClear();
+      rerender(<FormAlert autoScroll>Could not save</FormAlert>);
+      frame.mock.calls.at(-1)?.[0](0);
+      expect(scroll).toHaveBeenCalledExactlyOnceWith({ block: 'nearest', behavior });
+    } finally {
+      frame.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('announces an error even in a renderer without scrolling', () => {
     const frame = vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(1);
     try {

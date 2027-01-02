@@ -21,7 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Resetting a Prism upload field clears the browser's file selection. Keyboard navigation in a horizontally scrolled admin table brings partially hidden actions into view.
+- Resetting a Prism upload field or rejecting a file clears the browser's stale selection. Keyboard navigation in a horizontally scrolled admin table brings partially hidden actions into view. Form alerts respect reduced motion when scrolling into view.
+- Closing a tab after a delay preserves focus when the user has moved to another field or tab.
 - Transfer eviction preserves pending preparation. A damaged archive no longer prevents cleanup of unrelated verified releases.
 
 ## [0.4.48] - 2027-01-02

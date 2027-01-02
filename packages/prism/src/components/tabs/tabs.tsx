@@ -8,7 +8,7 @@
  * @module components/tabs
  */
 
-import type { ReactNode, ReactElement, SyntheticEvent, ComponentProps, KeyboardEvent } from 'react';
+import type { ReactNode, ReactElement, SyntheticEvent, ComponentProps, KeyboardEvent, FocusEvent } from 'react';
 import { useState, useCallback, Children, isValidElement, useMemo, useId, useRef, useLayoutEffect } from 'react';
 import MuiTabs from '@mui/material/Tabs';
 import MuiTab from '@mui/material/Tab';
@@ -202,7 +202,7 @@ export function Tabs({
     ? tab.panelId || undefined
     : `${id}-panel-${encodeURIComponent(tab.value)}`;
   const tabRefs = useRef(new Map<string, HTMLElement>());
-  const closing = useRef<{ value: string; next?: string } | null>(null);
+  const closing = useRef<{ value: string; next?: string; restoreFocus: boolean } | null>(null);
 
   const handleChange = useCallback(
     (_event: SyntheticEvent, newValue: string) => {
@@ -221,7 +221,13 @@ export function Tabs({
         .slice(0, index)
         .reverse()
         .find((item) => !item.disabled);
-    closing.current = { value: tab.value, next: next?.value };
+    const node = tabRefs.current.get(tab.value);
+    const focused = node?.ownerDocument.activeElement;
+    closing.current = {
+      value: tab.value,
+      next: next?.value,
+      restoreFocus: !!node && (focused === node.ownerDocument.body || node.contains(focused ?? null)),
+    };
     onClose(tab.value);
   };
 
@@ -231,7 +237,8 @@ export function Tabs({
     if (pending && !tabItems.some((tab) => tab.value === pending.value)) {
       closing.current = null;
       const next = tabItems.find((tab) => tab.value === pending.next && !tab.disabled)?.value ?? firstEnabled;
-      if (next !== undefined) tabRefs.current.get(next)?.focus();
+      const target = next === undefined ? undefined : tabRefs.current.get(next);
+      if (pending.restoreFocus && target && target.ownerDocument.activeElement === target.ownerDocument.body) target.focus();
       if (controlledValue === undefined && internalValue === pending.value) {
         setInternalValue(next);
         if (next !== undefined) onChange?.(next);
@@ -355,6 +362,14 @@ export function Tabs({
             icon={tab.icon}
             iconPosition="start"
             disabled={tab.disabled}
+            onBlurCapture={(event: FocusEvent<HTMLElement>) => {
+              // A deferred close may outlive both the confirmation and the
+              // user's next focus. Losing focus to removal itself is expected.
+              const pending = closing.current;
+              if (pending?.value === tab.value && tabRefs.current.has(tab.value) && !event.currentTarget.contains(event.relatedTarget)) {
+                pending.restoreFocus = false;
+              }
+            }}
             onKeyDown={(event: KeyboardEvent<HTMLElement>) => {
               if (event.key === 'Delete' && closable && !tab.closeDisabled) {
                 event.preventDefault();

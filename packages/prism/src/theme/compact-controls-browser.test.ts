@@ -99,7 +99,7 @@ async function checkPointer(action: Locator, tap: boolean) {
   expect(state, JSON.stringify({ tap, ...state })).toMatchObject({ root: 'none', ring: 'none', active: true });
 }
 
-describe.runIf(process.env.PRISM_CHROMIUM_PATH)('compact controls', () => {
+describe.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_COMPACT_BROWSER === '1')('compact controls', () => {
   let test: Awaited<ReturnType<typeof launchCompactBrowser>>;
 
   beforeAll(async () => {

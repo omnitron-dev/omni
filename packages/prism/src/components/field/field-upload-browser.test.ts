@@ -89,6 +89,15 @@ it.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_FIELD_BROWSER === 
         expect(await clicks.evaluate(read => read()), mode).toBe(expected);
         expect(openings, mode).toBe(expected);
       }
+      // A rejected file never changes the controlled value. The browser must
+      // also discard it so selecting the same path fires another change.
+      for (const attempt of [1, 2]) {
+        await input.setInputFiles({ name: 'large.png', mimeType: 'image/png', buffer: Buffer.alloc(1025) });
+        await page.getByText('Rejected ' + attempt).waitFor();
+        expect(await output.textContent()).toBe('Empty');
+        expect(await count()).toBe(0);
+        expect(await input.inputValue()).toBe('');
+      }
     } finally {
       await browser.close();
       await rm(directory, { recursive: true, force: true });

@@ -113,12 +113,47 @@ test('dependency progress separates attachment and both walks without exposing p
     'Local preparation seal bytes done entries=7 files=4 bytes=' + (14 + Buffer.byteLength(root)),
     'Local preparation seal metadata done entries=7 total=7',
   ];
-  assert.deepEqual(totals(), ['Local preparation dependency inputs done', ...scan]);
+  assert.deepEqual(totals(), ['Local preparation dependency inputs done', 'Local preparation install done', ...scan]);
   f.events.length = 0;
   await f.prepare();
   assert.deepEqual(totals(), ['Local preparation dependency inputs done', 'Local preparation attach done roots=2', ...scan]);
   assert.equal(f.installs, 1);
   assert.deepEqual(await receipts(), original);
+});
+
+for (const outcome of ['success', 'error', 'cancel']) test('install progress stops on ' + outcome, supported, async t => {
+  const f = await fixture(t);
+  const controller = new AbortController();
+  const reports = () => f.events.filter(line => line.startsWith('Local preparation install '));
+  const expected = ['Local preparation install running elapsedMs=30005', 'Local preparation install running elapsedMs=60001'];
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  f.duringInstall = () => {
+    now = 29_999; t.mock.timers.tick(29_999);
+    assert.deepEqual(reports(), []);
+    // A small delay on the first tick must not suppress the next one.
+    now = 30_005; t.mock.timers.tick(1);
+    now = 60_001; t.mock.timers.tick(30_000);
+    assert.deepEqual(reports(), expected);
+    if (outcome === 'error') throw Error('fixture install failed');
+    if (outcome === 'cancel') {
+      controller.abort(Error('fixture install cancelled'));
+      // The child can still be draining after cancellation.
+      now = 90_001; t.mock.timers.tick(30_000);
+      assert.deepEqual(reports(), expected);
+    }
+  };
+  const prepared = f.prepare(undefined, controller.signal);
+  if (outcome === 'success') {
+    await prepared;
+    expected.push('Local preparation install done elapsedMs=60001');
+  } else {
+    await assert.rejects(prepared, outcome === 'error' ? /fixture install failed/ : /fixture install cancelled/);
+    assert.ok(!f.events.some(line => line.startsWith('Local preparation seal ')));
+  }
+  now += 60_000; t.mock.timers.tick(60_000);
+  assert.deepEqual(reports(), expected);
 });
 
 test('preparation progress throttles intermediate counts and always reports completion', t => {

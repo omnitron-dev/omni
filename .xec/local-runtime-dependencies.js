@@ -302,15 +302,17 @@ async function missingWorkspaceBinary(source, file, target, dest, executables) {
   return false;
 }
 
-// Keep progress separate from the receipt and report only at batch boundaries.
+const reportIntervalMs = 30_000;
+// Keep progress separate from the receipt. Batch reports are throttled
+// here, while scheduled reports already have their own interval.
 // A failed observer must not turn a verified cache hit into another install.
-export function preparationTimer(progress, stage, counts = () => '') {
+export function preparationTimer(progress, stage, counts = () => '', throttleMs = reportIntervalMs) {
   const start = performance.now();
-  let next = start + 30_000;
+  let next = start + throttleMs;
   return (done = true) => {
     const now = performance.now();
     if (!done && now < next) return;
-    next = now + 30_000;
+    next = now + throttleMs;
     const line = 'Local preparation ' + stage + (done ? ' done' : ' running') +
       ' elapsedMs=' + Math.round(now - start) + counts();
     try { progress(line); } catch { /* Diagnostic output is optional. */ }
@@ -534,7 +536,22 @@ export async function withLocalDependencies({ base, stage, env, command, signal,
   const checkout = path.join(stage, 'source');
   const install = async (source, installEnv = env) => {
     progress('Installing locked dependencies');
-    await runBuildPhase(base, 'install', signal, execution => command(source, 'pnpm', ['install', '--frozen-lockfile'], execution, installEnv));
+    const installed = await runBuildPhase(base, 'install', signal, async execution => {
+      const report = preparationTimer(progress, 'install', undefined, 0);
+      const timer = setInterval(() => report(false), reportIntervalMs);
+      const stop = () => clearInterval(timer);
+      execution.addEventListener('abort', stop, { once: true });
+      try {
+        await command(source, 'pnpm', ['install', '--frozen-lockfile'], execution, installEnv);
+        return report;
+      } finally {
+        execution.removeEventListener('abort', stop);
+        stop();
+      }
+    });
+    // A late cancellation or failed volume check also rejects the install.
+    signal.throwIfAborted();
+    installed();
   };
   if (!await inspect(path.join(checkout, 'pnpm-lock.yaml'))) {
     await install(checkout);

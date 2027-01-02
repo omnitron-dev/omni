@@ -16,15 +16,16 @@ export function storageTopology(snapshot: StorageSnapshot) {
 export const identifier = (value: unknown): value is string =>
   typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(value);
 export const positive = (value: number) => Number.isSafeInteger(value) && value > 0;
+export const storageUuid = (value: unknown): value is string =>
+  typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
 
 // Only a controlled execution owner has a durable, monotonically increasing
 // grant. A standalone daemon UUID or a different root policy is insufficient.
 export function storageGrant(authority: string) {
   if (typeof authority !== 'string') return undefined;
   const [instance, executor, generation, roots, ...extra] = authority.split('/');
-  const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
   const epoch = Number(generation);
-  if (!instance || !uuid.test(instance) || !executor || !uuid.test(executor) ||
+  if (!storageUuid(instance) || !storageUuid(executor) ||
       !positive(epoch) || String(epoch) !== generation || !roots || !/^[a-f0-9]{64}$/.test(roots) || extra.length)
     return undefined;
   return { instance, epoch, roots };

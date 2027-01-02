@@ -232,22 +232,31 @@ need additional application exclusion. Unrelated jobs can continue.
 
 In the trusted scheduler, derive `key = store.unapprovedKey(originalApproval)`.
 This does not write the journal or prove refusal. Under the exclusive
-scheduler lease, durably record the scope, key and original evidence. After
-checking the owner, revision and physical destinations, acquire once.
+scheduler lease, generate an independent lowercase UUIDv4 with
+`crypto.randomUUID()`. Durably save this `attemptId` with the scope, key,
+original evidence, verified owner, revision and physical destinations
+**before** sending the request. Never accept the ID from the application,
+copy it from a status reply or reuse it for another attempt. Acquire once.
 
 ```ts
-await authority.guardStorageDecline({ action: 'acquire', key, snapshot: checkedSnapshot.id })
+await authority.guardStorageDecline({ action: 'acquire', key, attemptId, snapshot: checkedSnapshot.id })
+
+// Also the only recovery path after an uncertain acquire. Reload attemptId
+// from the scheduler's durable intent, even if the original process died.
 const held = (await authority.storageStatus(scope)).declineGuard
+if (!held || held.attemptId !== attemptId) throw Error('Unconfirmed decline attempt')
 ```
 
-Before writing, check the scope, ID, revision, owner, SHA-256 of the refusal
+Before writing, also check the scope, ID, revision, owner, SHA-256 of the refusal
 version string and topology against the original record. Import
 `storageTopology` from `@omnitron-dev/omnitron/storage-batch` and compare
 `held.topology === storageTopology(checkedSnapshot)`. The fingerprint
 includes the observed owner, devices and physical destinations. It
 excludes free space and sample time. Always check freshness, coverage
-and available capacity independently. Save the returned
-`guardId`. The guard blocks reservations in that scope and planned handoff.
+and available capacity independently. Save the controller's distinct
+`guardId` beside the original `attemptId`. Compare both on every subsequent
+read. Neither identifier grants authority. The guard blocks reservations
+in that scope and planned handoff.
 It creates no ticket and survives expiry, lost responses and process
 restart. If acquisition is uncertain, read back the exact guard. A missing
 method or inconclusive result leaves the hold in place. The guard does not
@@ -293,16 +302,20 @@ decision, use a new checked observation of the same topology and release once.
 
 ```ts
 await authority.guardStorageDecline({
-  action: 'release', key, snapshot: checkedAfterCommit.id, guardId,
+  action: 'release', key, snapshot: checkedAfterCommit.id, attemptId, guardId,
   result, // 'declined-unapproved' or 'approval-won'
   receiptDigest, // SHA-256 of the independent local decision
 })
 ```
 
-Confirm `storageStatus(scope).lastDeclineGuard` against every held field,
-the result and receipt digest. After a lost response read this same record.
-Save the matching confirmation before another refusal. The controller
-retains one confirmation per scope. The journal permanently excludes
+Confirm `storageStatus(scope).lastDeclineGuard` against every held field
+including both IDs, the result and receipt digest. After a lost response
+read this same record without reissuing release. Save the matching
+confirmation before another refusal. The controller rejects reuse of
+attempt IDs in active guards and the last confirmation of each scope.
+Older requests also need the latest unexpired snapshot taken strictly
+after release and the current revision. Keep the scheduler's own durable
+record of attempts beyond that bounded history. The journal permanently excludes
 refused IDs. Neither guard operation advances the storage revision.
 If a recorded refusal attempt lacks a provable decision, leave the guard
 in place. Never repeat a refusal to repair missing evidence.
@@ -310,10 +323,14 @@ in place. Never repeat a refusal to repair missing evidence.
 After unplanned owner loss, only a controlled successor with a higher
 execution epoch on the original roots can release. First exclude the
 previous writer permanently and verify the original guard, journal outcome,
-application commit and physical destinations. Supply the original key and
-guard ID with `recovery: { successor, fenceDigest }` identifying the retained
-fencing evidence. Earlier controllers reject an active guard. Resolve it
-before downgrade.
+application commit and physical destinations. Supply the original key,
+`attemptId` and `guardId` with `recovery: { successor, fenceDigest }`
+identifying the retained fencing evidence. Resolve active guards before
+changing controller versions. A legacy active guard without an attempt ID
+still blocks admission and handoff. Its scoped status fails and no new ID
+can release it. Reconcile it under the original protocol. A legacy completed
+guard still fences stale observations and declined IDs, but cannot supply
+`lastDeclineGuard` as evidence of a specific attempt.
 
 ### Inspecting a claim after settlement
 

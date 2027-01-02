@@ -745,9 +745,10 @@ describe('storage decline guards', () => {
 
   const key = { ...scope, id: 'page-1', revision: 0, owner: 'one', version: 'a'.repeat(64) };
   const receiptDigest = 'b'.repeat(64);
-  const acquire = (snapshot: string) => ({ action: 'acquire' as const, key, snapshot });
-  const release = (snapshot: string, guardId: string) => ({
-    action: 'release' as const, key, snapshot, guardId, result: 'declined-unapproved' as const, receiptDigest,
+  const originalAttempt = randomUUID();
+  const acquire = (snapshot: string, attemptId: string = originalAttempt) => ({ action: 'acquire' as const, key, snapshot, attemptId });
+  const release = (snapshot: string, guardId: string, attemptId: string = originalAttempt) => ({
+    action: 'release' as const, key, snapshot, attemptId, guardId, result: 'declined-unapproved' as const, receiptDigest,
   });
 
   it.each(['declined-unapproved', 'approval-won'] as const)(
@@ -774,8 +775,9 @@ describe('storage decline guards', () => {
         expect(await pending).toMatchObject({ state: 'paused_capacity', reason: 'busy' });
         const pin = right.status(scope).declineGuard;
         if (!pin) throw Error('Missing decline guard');
-        expect(pin).toEqual({ id: key.id, owner: key.owner, revision: 0, guardId: expect.any(String),
+        expect(pin).toEqual({ id: key.id, owner: key.owner, revision: 0, attemptId: originalAttempt, guardId: expect.any(String),
           topology: storageTopology(sample), versionDigest: createHash('sha256').update(key.version).digest('hex') });
+        expect(pin.guardId).not.toBe(originalAttempt);
         expect(right.activity()).toEqual([{ ...scope, batch: key.id, phase: 'reconcile', measuredAt: sample.measuredAt }]);
         await close();
         vi.advanceTimersByTime(31_000);
@@ -784,6 +786,10 @@ describe('storage decline guards', () => {
         expect(() => recovered.assertDrained()).toThrow();
         const snapshot = (await recovered.observe()).id;
         expect(() => recovered.guardDecline(acquire(snapshot))).toThrow();
+        const otherAttempt = randomUUID();
+        expect(() => recovered.guardDecline(acquire(snapshot, otherAttempt))).toThrow();
+        expect(() => recovered.guardDecline(release(snapshot, pin.guardId, otherAttempt))).toThrow();
+        expect(recovered.status(scope).declineGuard).toEqual(pin);
         expect(() => recovered.guardDecline({ ...acquire(snapshot), key: { ...key, id: 'page-2' } })).toThrow();
         expect(() => recovered.declineReady({ outcome: 'declined-ready', key, snapshot, submitted: false,
           proof: 'c'.repeat(64) })).toThrow();
@@ -804,6 +810,10 @@ describe('storage decline guards', () => {
         vi.advanceTimersByTime(1);
         const fresh = (await restored.observe()).id;
         expect(() => restored.guardDecline(acquire(fresh))).toThrow();
+        expect(() => restored.guardDecline(acquire(fresh, otherAttempt))).toThrow();
+        expect(() => restored.guardDecline({ ...acquire(fresh), key: { ...key, id: 'page-2' } })).toThrow();
+        expect(() => restored.guardDecline({ ...finish, snapshot: fresh })).toThrow();
+        expect(restored.status(scope).lastDeclineGuard?.attemptId).toBe(originalAttempt);
         const next = await restored.reserve(page(fresh));
         expect(next).toMatchObject(result === 'approval-won' ? { state: 'reserved' } : { state: 'paused_capacity', reason: 'changed' });
       } finally {
@@ -812,6 +822,92 @@ describe('storage decline guards', () => {
         rmSync(dir, { recursive: true });
       }
     });
+
+  it('requires the original UUIDv4 on both operations and refuses reuse across retained scopes', async () => {
+    const { service, wrote } = fixture();
+    const start = acquire((await service.observe()).id);
+    const invalid = ['', '0'.repeat(64), '00000000-0000-0000-0000-000000000000',
+      'd830b620-ad72-4994-4a3a-f43296ed2020', 'D830B620-AD72-4994-8A3A-F43296ED2020'];
+    const missingStart = { ...start };
+    Reflect.deleteProperty(missingStart, 'attemptId');
+    expect(() => service.guardDecline(missingStart)).toThrow();
+    for (const attemptId of invalid) expect(() => service.guardDecline({ ...start, attemptId })).toThrow();
+    expect(wrote).not.toHaveBeenCalled();
+    service.guardDecline(start);
+    const pin = service.status(scope).declineGuard!;
+    vi.advanceTimersByTime(1);
+    const finish = release((await service.observe()).id, pin.guardId);
+    const missingFinish = { ...finish };
+    Reflect.deleteProperty(missingFinish, 'attemptId');
+    expect(() => service.guardDecline(missingFinish)).toThrow();
+    for (const attemptId of [...invalid, pin.guardId]) expect(() => service.guardDecline({ ...finish, attemptId })).toThrow();
+    const other = { ...acquire(finish.snapshot), key: { ...key, job: 'index' } };
+    expect(() => service.guardDecline(other)).toThrow();
+    expect(wrote).toHaveBeenCalledTimes(1);
+    service.guardDecline(finish);
+    vi.advanceTimersByTime(1);
+    const retry = { ...other, snapshot: (await service.observe()).id };
+    expect(() => service.guardDecline(retry)).toThrow();
+    service.guardDecline({ ...retry, attemptId: randomUUID() });
+    expect(wrote).toHaveBeenCalledTimes(3);
+  });
+
+  it('rejects a changed decision, timestamp or independent receipt on reopening', async () => {
+    const { db, service, open, corrupt } = fixture();
+    service.guardDecline(acquire((await service.observe()).id));
+    const { guardId } = service.status(scope).declineGuard!;
+    vi.advanceTimersByTime(1);
+    service.guardDecline(release((await service.observe()).id, guardId));
+    type Receipt = { released: number; pin: { result: string; receiptDigest: string } };
+    const ledger = db.kvGetSync<{ lastGuards: Record<string, Receipt> }>('storage.batch.v1')!;
+    const id = JSON.stringify([scope.project, scope.stack, scope.job]);
+    const row = ledger.lastGuards[id]!;
+    for (const changed of [
+      { ...row, released: row.released + 1 },
+      { ...row, pin: { ...row.pin, result: 'approval-won' } },
+      { ...row, pin: { ...row.pin, receiptDigest: '0'.repeat(64) } },
+    ]) {
+      corrupt({ ...ledger, lastGuards: { [id]: changed } });
+      expect(() => open().status(scope)).toThrow(/decline confirmation/);
+    }
+  });
+
+  it.each(['active', 'completed'])('retains the %s fence without inventing a legacy attempt', async phase => {
+    const { db, service, open, corrupt, wrote } = fixture();
+    service.guardDecline(acquire((await service.observe()).id));
+    const { guardId } = service.status(scope).declineGuard!;
+    vi.advanceTimersByTime(1);
+    if (phase === 'completed') service.guardDecline(release((await service.observe()).id, guardId));
+    type Row = { pin: { attemptId?: string }; binding?: string };
+    const ledger = db.kvGetSync<{ jobs: Record<string, { guard: Row }>; lastGuards: Record<string, Row> }>('storage.batch.v1')!;
+    const id = JSON.stringify([scope.project, scope.stack, scope.job]);
+    const row = phase === 'active' ? ledger.jobs[id]!.guard : ledger.lastGuards[id]!;
+    // A different well-formed UUID or a partial pin must not turn into a fresh receipt.
+    row.pin.attemptId = randomUUID();
+    corrupt(ledger);
+    expect(() => open().status(scope)).toThrow();
+    delete row.pin.attemptId;
+    corrupt(ledger);
+    expect(() => open().status(scope)).toThrow();
+    delete row.binding;
+    corrupt(ledger);
+    vi.advanceTimersByTime(1);
+    const reopened = open(), snapshot = (await reopened.observe()).id;
+    expect(() => reopened.guardDecline(release(snapshot, guardId))).toThrow();
+    expect(() => reopened.guardDecline(acquire(snapshot, randomUUID()))).toThrow();
+    expect(await reopened.reserve(page(snapshot))).toMatchObject({ state: 'paused_capacity',
+      reason: phase === 'active' ? 'busy' : 'changed' });
+    if (phase === 'active') {
+      expect(() => reopened.status(scope)).toThrow(/no original attempt/);
+      expect(() => reopened.assertDrained()).toThrow();
+      expect(reopened.activity()).toMatchObject([{ phase: 'reconcile' }]);
+    } else {
+      expect(reopened.status(scope)).toEqual({ revision: 0, submitted: false });
+      reopened.assertDrained();
+    }
+    expect(reopened.status({ ...scope, job: 'index' })).toEqual({ revision: 0, submitted: false });
+    expect(wrote).toHaveBeenCalledTimes(phase === 'active' ? 1 : 2);
+  });
 
   it.each(['declined-unapproved', 'approval-won'] as const)(
     'fences late ready withdrawals, then allows a fresh one only for a winning approval (%s)', async result => {
@@ -899,15 +995,19 @@ describe('storage decline guards', () => {
     service.guardDecline(finished);
     vi.advanceTimersByTime(1);
     const nextKey = { ...key, id: 'page-2' };
-    service.guardDecline({ ...acquire((await service.observe()).id), key: nextKey });
+    const nextAttempt = randomUUID();
+    service.guardDecline({ ...acquire((await service.observe()).id, nextAttempt), key: nextKey });
     vi.advanceTimersByTime(1);
     const snapshot = (await service.observe()).id;
     expect(() => service.guardDecline({ ...finished, snapshot })).toThrow();
     expect(() => service.guardDecline({ ...finished, snapshot, key: nextKey })).toThrow();
     const nextPin = service.status(scope).declineGuard!;
     expect(nextPin.guardId).not.toBe(pin.guardId);
+    expect(nextPin.attemptId).toBe(nextAttempt);
+    expect(service.status(scope).lastDeclineGuard?.attemptId).toBe(originalAttempt);
     expect(service.status(scope).lastDeclineGuard?.guardId).toBe(pin.guardId);
-    service.guardDecline({ ...release(snapshot, nextPin.guardId), key: nextKey });
+    expect(() => service.guardDecline({ ...release(snapshot, nextPin.guardId), key: nextKey })).toThrow();
+    service.guardDecline({ ...release(snapshot, nextPin.guardId, nextAttempt), key: nextKey });
     expect(service.status(scope).lastDeclineGuard?.guardId).toBe(nextPin.guardId);
     expect(wrote).toHaveBeenCalledTimes(4);
   });
@@ -942,6 +1042,7 @@ describe('storage decline guards', () => {
     params.startedAt = startedAt;
     const finish = await close(successor);
     expect(() => next.guardDecline(finish)).toThrow();
+    expect(() => next.guardDecline({ ...finish, recovery, attemptId: randomUUID() })).toThrow();
     expect(() => next.guardDecline({ ...finish, recovery: { ...recovery, fenceDigest: '' } })).toThrow();
     expect(next.status(scope).declineGuard).toEqual(pin);
     next.guardDecline({ ...finish, recovery });
@@ -955,7 +1056,7 @@ describe('storage decline guards', () => {
     expect(await restored.reserve({ ...page(attempt.snapshot), batch: other.id, expectedOwner: original }))
       .toMatchObject({ state: 'paused_capacity', reason: 'changed', resource: 'owner' });
     params.owner = successor;
-    restored.guardDecline({ ...acquire((await restored.observe()).id), key: { ...other, owner: successor } });
+    restored.guardDecline({ ...acquire((await restored.observe()).id, randomUUID()), key: { ...other, owner: successor } });
     expect(restored.status(scope).declineGuard?.owner).toBe(successor);
   });
 
@@ -971,6 +1072,7 @@ describe('storage decline guards', () => {
     await rpc.guardStorageDecline(request);
     const pin = service.status(scope).declineGuard!;
     expect(JSON.stringify(await rpc.storageActivity())).not.toContain(pin.guardId);
+    expect(JSON.stringify(await rpc.storageActivity())).not.toContain(pin.attemptId);
     vi.advanceTimersByTime(1);
     const finish = release((await rpc.observeStorage()).id, pin.guardId);
     gate.mockImplementationOnce(() => { throw Error('fenced'); });

@@ -114,6 +114,8 @@ export interface StorageDeclineGuard {
   owner: string;
   revision: number;
   versionDigest: string;
+  /** Independent UUIDv4 saved by the trusted scheduler before acquisition. */
+  attemptId: string;
   guardId: string;
   topology: string;
 }
@@ -122,7 +124,7 @@ export interface StorageDeclineCompletion {
   /** Digest of the independently retained application decision. */
   receiptDigest: string;
 }
-export type StorageDeclineGuardRequest = { key: StorageJobKey; snapshot: string } & (
+export type StorageDeclineGuardRequest = { key: StorageJobKey; snapshot: string; attemptId: string } & (
   { action: 'acquire' } |
   ({ action: 'release'; guardId: string; recovery?: { successor: string; fenceDigest: string } } & StorageDeclineCompletion)
 );

@@ -14,6 +14,7 @@ import { localCleanup, physicalCache, scheduleAcceptedCleanup } from './local-ru
 import { inspectRuntimeUsage } from './local-runtime-usage.js';
 import { checkCacheVolume } from './local-runtime-space.js';
 import { cleanupAccepted } from './local-runtime-retirement.js';
+import { readRetentionSummary } from './local-runtime-retention.js';
 
 export async function requirePrimaryCheckout(root, run) {
   if ((await run(root, 'git', ['branch', '--show-current'])).trim() !== 'main' ||
@@ -58,6 +59,7 @@ export async function acceptedCleanupStatus(instance) {
       result[key] = { state: layer.state };
       for (const field of ['pending', 'retained', 'queued', 'retired', 'protected'])
         if (Number.isSafeInteger(layer[field]) && layer[field] >= 0) result[key][field] = layer[field];
+      if (key === 'installed') Object.assign(result[key], readRetentionSummary(layer));
     }
     return result;
   } catch { return { state: 'deferred', reason: 'cleanup-status-unavailable' }; }

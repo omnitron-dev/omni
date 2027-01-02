@@ -2246,6 +2246,26 @@ async function collectorFixture(t) {
   return { home, cache, put, grant, receipt, schedule, run, commands };
 }
 
+test('automatic cleanup status reads legacy counters and only complete public retention summaries', cleanupOptions, async t => {
+  const { home, put, receipt } = await collectorFixture(t);
+  const legacy = { state: 'complete', retired: 1, protected: 2 };
+  const show = async extra => {
+    await put('runtime/accepted-cleanup.json', { protocol: 1, id: randomUUID(), queuedAt: Date.now(),
+      review: receipt.digest, state: 'complete', installed: { ...legacy, ...extra } });
+    return (await acceptedCleanupStatus(home)).installed;
+  };
+  assert.deepEqual(await show({}), legacy);
+  const policy = { keepNewest: 5, minAgeDays: 7 };
+  const reasons = { current: 1, previous: 1, newest: 2, recent: 2 };
+  assert.deepEqual(await show({ policy: { ...policy, path: home }, reasons, private: home }),
+    { ...legacy, policy, reasons });
+  for (const invalid of [{ [home]: 1 }, { [receipt.digest]: 1 }, { newest: 3 }, { recent: -1 },
+    { current: '1' }, { inUse: 0.5 }, { constructor: 1 }])
+    assert.deepEqual(await show({ policy, reasons: { ...reasons, ...invalid } }), legacy);
+  assert.deepEqual(await show({ policy, reasons: { recent: 1 } }), legacy);
+  assert.deepEqual(await show({ policy: { ...policy, minAgeDays: home }, reasons }), legacy);
+});
+
 test('the acceptance handoff does not wait for a scan or invoke an operator', cleanupOptions, async t => {
   const { home, cache, schedule, run, commands } = await collectorFixture(t);
   const queue = path.join(cache, '.runtime-workspaces');

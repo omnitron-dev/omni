@@ -1,17 +1,58 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { isIP } from 'node:net';
 import { isDeepStrictEqual } from 'node:util';
+import { parseStrict } from '../apps/omnitron/data/operations/recovery-observations.js';
 import { parseBuildStamp } from '../apps/omnitron/src/shared/build-stamp.ts';
 import { readRuntimeManifest } from '../apps/omnitron/src/shared/runtime-artifact.ts';
 import { RUNTIME_UPDATE_TERMINAL_PHASES } from '../apps/omnitron/src/shared/dto/runtime-update.ts';
 
 const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
-const week = 7 * 24 * 60 * 60 * 1000;
+const policy = Object.freeze({ keepNewest: 5, minAgeDays: 7 });
+const minimumAge = policy.minAgeDays * 86_400_000;
+
+// Only fixed public labels may reach automatic receipts. Raw reasons can
+// identify private files. Count a release once per label, even on overlap.
+const labels = new Map([
+  ['current', 'current'], ['previous', 'previous'], ['bootstrap', 'bootstrap'],
+  ['owner', 'supervised'], ['backend', 'supervised'], ['active backend', 'activeBackend'],
+  ['in use', 'inUse'], ['recovery', 'recovery'], ['registry history', 'registryHistory'],
+  ['current.json', 'currentReview'], ['prepared.json', 'preparedReview'],
+  ['runtime/local-updates', 'updateRecords'], ['runtime', 'runtimeRecords'],
+  ['runtime/bin', 'launcher'], ['runtime/policy', 'runtimePolicy'], ['runtime/supervision-plan', 'supervisionPlan'],
+  ['execution', 'executionRecords'], ['execution/owner-reconciliations', 'ownerReconciliations'],
+  ['execution/state.db', 'executionState'], ['execution/recovery.db', 'recoveryState'],
+  ['data/daemon-state.db', 'daemonState'], ['newest', 'newest'], ['recent', 'recent'],
+]);
+const publicLabels = new Set([...labels.values(), 'other']);
+
+export function retentionSummary(rows) {
+  const reasons = {};
+  for (const row of rows) {
+    const keys = new Set(row.reasons.map(reason => labels.get(reason) ?? 'other'));
+    for (const key of keys) reasons[key] = (reasons[key] ?? 0) + 1;
+  }
+  return { policy, reasons };
+}
+
+// A progress file is not authority. Never expose its free-form fields, and
+// never attribute today's policy to an older receipt without a breakdown.
+export function readRetentionSummary(layer) {
+  const { policy: saved, reasons, protected: count } = layer;
+  if (layer.state !== 'complete' || !Number.isSafeInteger(count) || count < 0 ||
+      !Number.isSafeInteger(saved?.keepNewest) || saved.keepNewest < 1 ||
+      !Number.isSafeInteger(saved.minAgeDays) || saved.minAgeDays < 1 ||
+      !reasons || typeof reasons !== 'object' || Array.isArray(reasons)) return;
+  const entries = Object.entries(reasons);
+  if (entries.some(([key, n]) => !publicLabels.has(key) || !Number.isSafeInteger(n) || n < 1 || n > count) ||
+      entries.reduce((sum, [, n]) => sum + n, 0) < count) return;
+  return { policy: { keepNewest: saved.keepNewest, minAgeDays: saved.minAgeDays }, reasons: Object.fromEntries(entries) };
+}
 const required = (ok, reason) => { if (!ok) throw Error('Cannot prove runtime retention: ' + reason); };
-function decode(text) {
+function decode(text, strict = false) {
   // Do not include fragments of private state in a SyntaxError.
-  try { return JSON.parse(text); } catch { throw Error('Invalid runtime retention record'); }
+  try { return strict ? parseStrict(text) : JSON.parse(text); } catch { throw Error('Invalid runtime retention record'); }
 }
 
 async function boundary(file, directory = false, mask = 0o077n) {
@@ -109,6 +150,7 @@ function handoff(record, name, home) {
       timeline.some((at, i) => typeof at !== 'string' || !Number.isFinite(Date.parse(at)) ||
         (i && Date.parse(at) < Date.parse(timeline[i - 1])))) return;
   return { revision, start: Date.parse(times.draining), end: Date.parse(times.accepted),
+    review: record.digest, console: consoleLink(record),
     from: [before.backend, before.backendCommit, before.ownerId, publication?.containerId],
     to: [target.artifact, target.commit, acceptance.ownerId, web.containerId] };
 }
@@ -118,11 +160,11 @@ function retainHistory(history, head, selection, observe) {
   // Do not skip a gap or release the unknown incumbent before the first step.
   if (!head || head.revision + 1 !== selection.revision || head.to[0] !== selection.current ||
       head.from[0] !== selection.previous || [...history.keys()].some(revision => revision >= head.revision)) head = undefined;
-  const replaced = new Set();
+  const replaced = new Map();
   while (head) {
     const prior = history.get(head.revision - 1);
     if (!prior || !isDeepStrictEqual(prior.to, head.from) || prior.end > head.start) break;
-    replaced.add(prior);
+    replaced.set(prior, head);
     head = prior;
   }
   for (const row of history.values()) {
@@ -130,10 +172,102 @@ function retainHistory(history, head, selection, observe) {
     if (!replaced.has(row)) observe(row.to, 'runtime/local-updates');
     if (!replaced.has(row) || row === head) observe(row.from, 'runtime/local-updates');
   }
+  return replaced;
 }
 
-async function journals(home, pin, observe, signal, selection) {
+const exact = (record, keys) => record && typeof record === 'object' && !Array.isArray(record) &&
+  Object.keys(record).length === keys.length && keys.every(k => Object.hasOwn(record, k));
+
+function consoleLink(record) {
+  const { plan, consoleAllocation, acceptance } = record;
+  const p = plan.consolePublication, a = consoleAllocation?.target;
+  if (!exact(plan, ['protocol', 'stackAdmissionProtocol', 'instance', 'target', 'before', 'consolePublication',
+        'configuration', 'backupOperations', 'stacks', 'excluded', 'watches', 'infrastructure']) ||
+      Object.keys(plan.before).some(k => !['scope', 'owner', 'ownerId', 'ownerCommit', 'ownerLifetime', 'ownerPid',
+        'guardian', 'guardianPid', 'backend', 'backendCommit', 'backendPid', 'console', 'consoleCommit',
+        'processInventory', 'retiredPids', 'revision'].includes(k)) ||
+      !exact(acceptance, ['ownerId', 'owner', 'backend', 'guardian', 'console', 'stacks', 'watches']) ||
+      !exact(record, ['protocol', 'digest', 'plan', 'phase', 'phaseEnteredAt', 'updatedAt',
+        'admissionRequestedAt', 'consoleAllocation', 'acceptance']) ||
+      !exact(plan.target, ['artifact', 'commit']) || !exact(acceptance.console, ['artifact', 'commit', 'containerId']) ||
+      !exact(consoleAllocation, ['target']) || !exact(a, ['startedAt', 'readyAt', 'creation']) ||
+      typeof a.creation !== 'string' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(a.creation) ||
+      !exact(p, ['address', 'port', 'configuration', 'containerId']) || typeof p.address !== 'string' ||
+      !isIP(p.address) || !Number.isInteger(p.port) || p.port < 1 || p.port > 65533 ||
+      !exact(p.configuration, ['device', 'inode', 'sha256']) || !digest(p.configuration.sha256) ||
+      ![p.configuration.device, p.configuration.inode].every(v => typeof v === 'string' && /^[0-9]+$/.test(v))) return;
+  return { publication: p, timing: a };
+}
+
+// Only the exact forward publication may outlive its release without pinning
+// the bytes. No older shapes, reservations, timeouts or unknown properties.
+function published(link, record, specification) {
+  if (!link.console || !exact(record, ['protocol', 'digest', 'direction', 'artifact', 'commit', 'specHash',
+    'creation', 'originalConfig', 'sourceHash', 'desiredHash', 'phase', 'id', 'acknowledgedId',
+    'createIssuedAt', 'createAcknowledgedAt', 'firstObservedAt'])) return false;
+  const { publication, timing } = link.console;
+  const times = [Date.parse(timing.startedAt), record.createIssuedAt, record.createAcknowledgedAt,
+    record.firstObservedAt, Date.parse(timing.readyAt)];
+  return record.protocol === 1 && record.direction === 'target' && record.phase === 'published' &&
+    record.digest === link.review && record.artifact === link.to[0] && record.commit === link.to[1] &&
+    record.id === link.to[3] && record.acknowledgedId === record.id && record.creation === timing.creation &&
+    times.every((n, i) => Number.isSafeInteger(n) && n > 0 && (!i || n >= times[i - 1])) &&
+    typeof record.originalConfig === 'string' && record.sourceHash === publication.configuration.sha256 &&
+    createHash('sha256').update(record.originalConfig).digest('hex') === record.sourceHash &&
+    digest(record.desiredHash) && record.specHash === specification(record.artifact, publication);
+}
+
+async function retainConsoles(home, targets, removals, replaced, usage, observe) {
+  if (!targets.size) return;
+  const released = new Set();
+  if (replaced.size && typeof usage?.containsContainer === 'function' && typeof usage.mountsConsole === 'function') {
+    const { tsImport } = await import('tsx/esm/api');
+    const { consoleSpecification } = await tsImport('../apps/omnitron/src/webapp/console-allocation.ts', import.meta.url);
+    const { containerSpecHash } = await tsImport('../apps/omnitron/src/infrastructure/container-runtime.ts', import.meta.url);
+    const specification = (artifact, p) => containerSpecHash(consoleSpecification(home,
+      path.join(home, 'runtime/releases', artifact, 'packages/0/webapp/dist'), p.port, p.address));
+    const seen = new Set(), duplicates = new Set();
+    for (const record of targets.values()) {
+      for (const key of [record.id, record.creation]) {
+        if (seen.has(key)) duplicates.add(key);
+        seen.add(key);
+      }
+    }
+    const confirmed = (link, record) => published(link, record, specification) && !duplicates.has(record.id) &&
+      !duplicates.has(record.creation) &&
+      isDeepStrictEqual(removals.get(link.review), { digest: link.review, id: link.from[3], state: 'issued' });
+    // Follow only the unique, already reviewed suffix. The removal journal
+    // ends at 'issued'. It proves neither absence nor success by itself.
+    for (const [prior, next] of replaced) {
+      const old = targets.get(prior.review), newer = targets.get(next.review);
+      if (!confirmed(prior, old) || !confirmed(next, newer) ||
+          old.creation === newer.creation || old.id === newer.id || old.desiredHash !== newer.sourceHash ||
+          !isDeepStrictEqual({ ...prior.console.publication.configuration, sha256: old.desiredHash },
+            next.console.publication.configuration) ||
+          prior.console.publication.port !== next.console.publication.port ||
+          prior.console.publication.address !== next.console.publication.address ||
+          (!released.size && (usage.containsContainer(newer.id) !== true ||
+            usage.mountsConsole(newer.id, newer.artifact) !== true)) ||
+          usage.containsContainer(old.id) !== false) break;
+      released.add(prior.review);
+    }
+  }
+  for (const prior of replaced.keys()) {
+    // Even a missing allocation or one naming the wrong artifact retains the
+    // expected target of the accepted parent until the evidence is coherent.
+    if (prior.to[3] && !released.has(prior.review)) observe(prior.to[0], 'runtime/local-updates');
+  }
+  for (const [review, record] of targets) {
+    // Discard one field from the private copy only. Observe even hashes inside
+    // stored configuration text. Explicit current/previous pins always win.
+    if (released.has(review)) delete record.artifact;
+    observe(record, 'runtime/local-updates');
+  }
+}
+
+async function journals(home, pin, observe, signal, selection, usage) {
   const history = new Map();
+  const targets = new Map(), removals = new Map();
   let head, ownerId;
   const requiredRecords = new Set(['runtime/bin/omnitron', 'runtime/supervision.json',
     'runtime/local-updates/current.json', 'runtime/local-updates/prepared.json',
@@ -158,7 +292,8 @@ async function journals(home, pin, observe, signal, selection) {
       const file = path.join(directory, name);
       await boundary(file);
       const text = await fs.readFile(file, 'utf8');
-      const record = json ? decode(text) : text;
+      const updates = relative === 'runtime/local-updates';
+      const record = json ? decode(text, updates) : text;
       required(json ? record && typeof record === 'object' : text.trim(), 'empty ' + key);
       requiredRecords.delete(key);
       if (key === 'execution/controller.json' && record.protocol === 1 && record.owner?.id === record.grant?.ownerId &&
@@ -182,7 +317,18 @@ async function journals(home, pin, observe, signal, selection) {
         }
       }
       if (key === 'runtime/local-updates/current.json') head = handoff(record, name, home);
-      if (relative === 'runtime/local-updates' && /^[a-f0-9]{64}\.json$/.test(name)) {
+      if (updates && /^[a-f0-9]{64}-console-target\.json$/.test(name)) {
+        targets.set(name.slice(0, 64), record);
+        continue;
+      }
+      if (updates && /^[a-f0-9]{64}-console-/.test(name)) {
+        const review = name.slice(0, 64);
+        // A reverse allocation, extra retirement or unrecognised sibling
+        // cannot serve as an unambiguous forward handoff.
+        removals.set(review, !removals.has(review) && digest(record.id) &&
+          name === review + '-console-retire-' + record.id + '.json' ? record : null);
+      }
+      if (updates && /^[a-f0-9]{64}\.json$/.test(name)) {
         const link = handoff(record, name, home);
         const revision = record.plan?.before?.revision;
         const other = history.get(revision);
@@ -209,7 +355,8 @@ async function journals(home, pin, observe, signal, selection) {
     }
   }
   required(!requiredRecords.size, 'missing ' + [...requiredRecords].join(', '));
-  retainHistory(history, head?.to[2] === ownerId ? head : undefined, selection, observe);
+  const replaced = retainHistory(history, head?.to[2] === ownerId ? head : undefined, selection, observe);
+  await retainConsoles(home, targets, removals, replaced, usage, observe);
   await boundary(path.join(home, 'data'), true);
   let recovery;
   for (const name of ['execution/state.db', 'execution/recovery.db', 'data/daemon-state.db']) {
@@ -269,16 +416,17 @@ export async function runtimeRetention(instance, { inspectUsage, installation, n
       releases.get(hash.toLowerCase())?.reasons.add(reason);
   };
   const before = await registry(instance, installation, pin, observe);
-  const used = await inspectUsage(root);
+  const usage = await inspectUsage(root);
+  const used = Array.isArray(usage) ? usage : usage?.artifacts;
   required(Array.isArray(used), 'incomplete usage inspection');
   for (const artifact of used) pin(artifact, 'in use');
-  const stamps = await journals(instance, pin, observe, signal, before.selection);
+  const stamps = await journals(instance, pin, observe, signal, before.selection, usage);
   const rows = [...releases.values()].sort((a, b) => b.time - a.time);
   const result = { selection: before.selection, protected: [], candidates: [] };
   for (const [index, row] of rows.entries()) {
     signal?.throwIfAborted();
-    if (index < 5) row.reasons.add('newest');
-    if (row.time >= now - week) row.reasons.add('recent');
+    if (index < policy.keepNewest) row.reasons.add('newest');
+    if (row.time >= now - minimumAge) row.reasons.add('recent');
     if (row.reasons.size) result.protected.push({ artifact: row.artifact, reasons: [...row.reasons].sort() });
     else result.candidates.push(await candidate(root, row));
   }

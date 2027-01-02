@@ -6,7 +6,7 @@ import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { ExecutionJournal, readPrivateRecord } from '../apps/omnitron/src/daemon/execution-journal.ts';
 import { verifyRuntimeArtifact } from '../apps/omnitron/src/shared/runtime-artifact.ts';
 import { cleanWorkspace, registerRuntimeWorkspace, registeredRuntimeWorkspaces, syncDirectory } from './local-runtime-cleanup.js';
-import { runtimeRetention } from './local-runtime-retention.js';
+import { retentionSummary, runtimeRetention } from './local-runtime-retention.js';
 
 async function plan(instance, scope, options) {
   const { selection, ...inventory } = await runtimeRetention(instance, options);
@@ -110,7 +110,8 @@ export async function cleanupAccepted(instance, receipt, { review, verify, clean
   try {
     await confirm();
     const result = await retirement(instance, { inspectUsage, signal, confirm });
-    installed = { state: 'complete', retired: result.retired.length, protected: result.protected.length };
+    installed = { state: 'complete', retired: result.retired.length, protected: result.protected.length,
+      ...retentionSummary(result.protected) };
   } catch { installed = { state: 'deferred', reason: 'check-installed-status' }; }
   return { state: cache.state === 'complete' && installed.state === 'complete' ? 'complete' : 'deferred', cache, installed };
 }

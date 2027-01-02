@@ -5,9 +5,10 @@ const hash = /^[a-f0-9]{64}$/;
 const invalid = () => { throw Error('Cannot confirm local runtime consumers'); };
 
 // Consult live handles and the mounts of *all* containers, even stopped ones.
-// Only return the digests. Paths of unrelated open files are private.
+// Keep Docker IDs inside the observation. Neither they nor the paths of
+// unrelated open files belong in a retirement report.
 export async function inspectRuntimeUsage(releases, run, signal, env = process.env) {
-  const pins = new Set();
+  const pins = new Set(), consoles = new Map();
   const command = async (program, args) => {
     let incomplete = false;
     try {
@@ -64,7 +65,11 @@ export async function inspectRuntimeUsage(releases, run, signal, env = process.e
       if (!Array.isArray(mounts)) invalid();
       for (const mount of mounts) {
         if (mount.Type === 'tmpfs') continue;
-        if (mount.Type === 'bind') await bind(mount.Source);
+        if (mount.Type === 'bind') {
+          await bind(mount.Source);
+          if (mount.Destination === '/usr/share/nginx/html' && mount.RW === false)
+            consoles.set(batch[index], mount.Source);
+        }
         else if (mount.Type === 'volume' && typeof mount.Name === 'string' && /^[\w][\w.-]*$/.test(mount.Name))
           volumes.add(mount.Name);
         else invalid();
@@ -94,5 +99,7 @@ export async function inspectRuntimeUsage(releases, run, signal, env = process.e
   if (!handles.startsWith('p') || !handles.endsWith('\0') || !handles.includes('\0n/')) invalid();
   for (const field of handles.split('\0')) if (field.startsWith('n/')) pin(field.slice(1));
   if (ids.join() !== (await listing()).join()) invalid();
-  return [...pins].sort();
+  const complete = new Set(ids);
+  return { artifacts: [...pins].sort(), containsContainer: id => complete.has(id),
+    mountsConsole: (id, artifact) => consoles.get(id) === path.join(releases, artifact, 'packages/0/webapp/dist') };
 }

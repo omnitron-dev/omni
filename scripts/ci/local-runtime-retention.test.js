@@ -8,10 +8,12 @@ import test from 'node:test';
 import { withKernelFileLock } from '@xec-sh/ops/utils/file-lock';
 import { sealRuntimeArtifact } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
 import { localCleanup } from '../../.xec/local-runtime-cleanup.js';
-import { runtimeRetention } from '../../.xec/local-runtime-retention.js';
+import { retentionSummary, runtimeRetention } from '../../.xec/local-runtime-retention.js';
 import { cleanupAccepted, retireRuntimes } from '../../.xec/local-runtime-retirement.js';
 
 const id = index => index.toString(16).padStart(64, '0');
+const config = n => 'fixture-' + n;
+const configHash = n => createHash('sha256').update(config(n)).digest('hex');
 const stamp = { dirty: false, commit: 'd'.repeat(40), builtAt: new Date(0).toISOString() };
 const options = () => ({ now: Date.now() + 8 * 86400_000, inspectUsage: async () => [] });
 const supported = { skip: !['darwin', 'linux'].includes(process.platform) };
@@ -95,7 +97,8 @@ async function historyFixture(t) {
     const plan = { protocol: 1, stackAdmissionProtocol: 1, instance: home, target: { artifact: target, commit: commit(n) },
       before: { scope: 'user', revision: n, ownerId: 'owner-' + (n - 1), owner: from, backend: from, guardian: from,
         ownerCommit: commit(n - 1), backendCommit: commit(n - 1), console: from, consoleCommit: commit(n - 1) },
-      consolePublication: { containerId: id(100 + n - 1), address: '127.0.0.1', port: 8888 },
+      consolePublication: { containerId: id(100 + n - 1), address: '127.0.0.1', port: 8888,
+        configuration: { device: '8', inode: '42', sha256: configHash(n - 1) } },
       configuration: { basis: 'retained-next-start', sha256: id(200 + n) }, backupOperations: [],
       stacks: [], excluded: [], watches: [], infrastructure: { digest: id(300 + n), containers: [], database: null } };
     const actions = { prepare: async () => plan, async prepareConsole() {}, async admit() {}, async validateStop() {},
@@ -121,6 +124,91 @@ async function historyFixture(t) {
   t.mock.method(Date, 'now', () => now);
   return { home, file, put, state, receipts, artifacts, execute, read: digest => readRuntimeUpdateReceipt(directory, digest) };
 }
+
+async function consoleHistory(t) {
+  const fixture = await historyFixture(t);
+  const { home, file, put, receipts, artifacts } = fixture;
+  const { tsImport } = await import('tsx/esm/api');
+  const { consoleSpecification } = await tsImport('../../apps/omnitron/src/webapp/console-allocation.ts', import.meta.url);
+  const { containerSpecHash } = await tsImport('../../apps/omnitron/src/infrastructure/container-runtime.ts', import.meta.url);
+  const children = [];
+  for (const receipt of receipts) {
+    const { plan, digest, acceptance, consoleAllocation } = receipt;
+    const { port, address, containerId } = plan.consolePublication;
+    const base = 'runtime/local-updates/' + digest + '-console-';
+    const start = Date.parse(consoleAllocation.target.startedAt);
+    const revision = plan.before.revision;
+    const dist = file('runtime/releases/' + plan.target.artifact + '/packages/0/webapp/dist');
+    const target = { protocol: 1, digest, direction: 'target', ...plan.target,
+      specHash: containerSpecHash(consoleSpecification(home, dist, port, address)),
+      creation: consoleAllocation.target.creation, phase: 'published',
+      originalConfig: config(revision - 1), sourceHash: configHash(revision - 1), desiredHash: configHash(revision),
+      createIssuedAt: start, createAcknowledgedAt: start, firstObservedAt: start,
+      acknowledgedId: acceptance.console.containerId, id: acceptance.console.containerId };
+    const removal = { digest, id: containerId, state: 'issued' };
+    const name = base + 'target.json', retire = base + 'retire-' + containerId + '.json';
+    children.push({ base, name, retire, target, removal });
+    await put(name, target);
+    await put(retire, removal);
+  }
+  const live = async () => ({ artifacts: artifacts.slice(-1), containsContainer: key => key === children.at(-1).target.id,
+    mountsConsole: (key, artifact) => key === children.at(-1).target.id && artifact === artifacts.at(-1) });
+  const candidates = async (inspectUsage = live) => (await runtimeRetention(home, { ...options(), inspectUsage }))
+    .candidates.map(c => c.artifact);
+  return { ...fixture, children, candidates, live };
+}
+
+test('only superseded published Console targets lose their own artifact pin, never the receipts or other references', supported, async t => {
+  const { home, file, put, children, artifacts, receipts, live, candidates } = await consoleHistory(t);
+  assert.deepEqual(await candidates(), artifacts.slice(1, 6).reverse());
+  assert.deepEqual(await candidates(async () => artifacts.slice(-1)), []);
+  assert.deepEqual(await candidates(async () => ({ ...await live(), mountsConsole: () => false })), []);
+  assert.deepEqual(await candidates(async () => ({ ...await live(), containsContainer: () => false })), []);
+  assert.deepEqual(await candidates(async () => ({ ...await live(), containsContainer: () => true })), []);
+  await put('runtime/other.json', { entry: file('runtime/releases/' + artifacts[2]) });
+  const inspectUsage = async () => ({ ...await live(), artifacts: [artifacts.at(-1), artifacts[3]] });
+  const current = receipts.at(-1);
+  const result = await cleanupAccepted(home, current, { review: current.digest, verify: async () => {},
+    cleanupCache: async () => ({ jobs: [] }), inspectUsage });
+  assert.equal(result.installed.retired, 3);
+  assert.deepEqual((await fs.readdir(file('runtime/releases'))).sort(),
+    [artifacts[0], artifacts[2], artifacts[3], ...artifacts.slice(-5)].sort());
+  for (const { name, retire, target, removal } of children) {
+    assert.deepEqual(JSON.parse(await fs.readFile(file(name))), target);
+    assert.deepEqual(JSON.parse(await fs.readFile(file(retire))), removal);
+  }
+});
+
+test('an issued retirement cannot release a Console on its own or across an uncertain child', supported, async t => {
+  const { file, put, children, receipts, candidates } = await consoleHistory(t);
+  const { base, name, retire, target, removal } = children[7];
+  for (const change of [{ phase: 'allocated' }, { phase: 'discarded' }, { direction: 'previous' },
+    { digest: id(999) }, { artifact: id(999) }, { acknowledgedId: id(999) }, { specHash: '0'.repeat(16) },
+    { claimedFrom: id(999) }, { reserve: {} }, { outcomeUnknownAt: 1 }, { future: true },
+    { firstObservedAt: 1 }, { createIssuedAt: undefined }, { creation: children[6].target.creation },
+    { originalConfig: 'changed' }, { desiredHash: id(999) }]) {
+    await put(name, { ...target, ...change });
+    assert.deepEqual(await candidates(), [], Object.keys(change).join());
+  }
+  await put(name, JSON.stringify(target).replace('{', '{"id":"duplicate",'));
+  await assert.rejects(candidates(), /Invalid runtime retention record/);
+  await fs.unlink(file(name));
+  assert.deepEqual(await candidates(), []);
+  await put(name, target);
+  for (const change of [{ state: 'refused' }, { id: id(999) }, { digest: id(999) }, { future: true }]) {
+    await put(retire, { ...removal, ...change });
+    assert.deepEqual(await candidates(), []);
+  }
+  await fs.unlink(file(retire));
+  assert.deepEqual(await candidates(), []);
+  await put(retire, removal);
+  await put(base + 'previous.json', { digest: target.digest });
+  assert.deepEqual(await candidates(), []);
+  await fs.unlink(file(base + 'previous.json'));
+  assert.equal((await candidates()).length, 5);
+  await fs.unlink(file('runtime/local-updates/' + receipts[7].digest + '.json'));
+  assert.deepEqual(await candidates(), []);
+});
 
 test('ten accepted updates retain the current rollback and all receipts without pinning replaced bytes forever', supported, async t => {
   const { home, file, receipts, artifacts, execute, read } = await historyFixture(t);
@@ -194,6 +282,10 @@ test('keeps all selected, reviewed, staged, supervised, executing and historical
   assert.deepEqual(candidate, { artifact: candidate.artifact, device: String(info.dev), inode: String(info.ino), revision: stamp.commit });
   assert.deepEqual(await runtimeRetention(home, opts), result);
   assert.deepEqual((await runtimeRetention(home, { ...opts, now: Date.now() })).candidates, []);
+  const cutoff = Math.max(Number(info.ctimeMs), Number(info.mtimeMs), Number(info.birthtimeMs)) + 7 * 86_400_000;
+  const boundary = await runtimeRetention(home, { ...opts, now: cutoff });
+  assert.deepEqual(boundary.protected.find(row => row.artifact === candidate.artifact).reasons, ['recent']);
+  assert.deepEqual((await runtimeRetention(home, { ...opts, now: cutoff + 1 })).candidates, [candidate]);
 });
 
 test('rejects a missing proof of use, in-progress update, absent role or a changed selection', supported, async t => {
@@ -289,6 +381,15 @@ async function acceptedFixture(t) {
   return { ...context, receipt, cleanup, grant };
 }
 
+test('automatic summaries count overlapping holds once per category without copying private reasons', () => {
+  const result = retentionSummary([
+    { artifact: id(1), reasons: ['current', 'owner', 'backend', 'newest', 'recent', '/private/example', id(2)] },
+    { artifact: id(3), reasons: ['previous', 'recent', 'in use'] },
+  ]);
+  assert.deepEqual(result, { policy: { keepNewest: 5, minAgeDays: 7 },
+    reasons: { current: 1, supervised: 1, newest: 1, recent: 2, other: 1, previous: 1, inUse: 1 } });
+});
+
 test('after acceptance only an unused sealed installation is retired and busy work stays visible', supported, async t => {
   const { cleanup, file, installed, release } = await acceptedFixture(t);
   const result = await cleanup({ cleanupCache: async confirm => {
@@ -297,7 +398,11 @@ test('after acceptance only an unused sealed installation is retired and busy wo
   } });
   assert.equal(result.state, 'deferred');
   assert.deepEqual(result.cache, { state: 'deferred', pending: 1, retained: 1, queued: 0 });
-  assert.deepEqual(result.installed, { state: 'complete', retired: 1, protected: 19 });
+  assert.deepEqual(result.installed, { state: 'complete', retired: 1, protected: 19,
+    policy: { keepNewest: 5, minAgeDays: 7 },
+    reasons: { current: 1, previous: 1, bootstrap: 1, supervised: 2, activeBackend: 1, inUse: 6, recovery: 1,
+      currentReview: 4, preparedReview: 5, updateRecords: 5, runtimeRecords: 2, launcher: 1,
+      executionRecords: 1, recoveryState: 1, newest: 5 } });
   await assert.rejects(fs.lstat(installed), { code: 'ENOENT' });
   for (const n of [1, 2, 3, 7, 8, 12]) assert.ok((await fs.lstat(file(release(n)))).isDirectory());
   const next = await cleanup();

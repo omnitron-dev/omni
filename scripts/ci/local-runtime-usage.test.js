@@ -33,9 +33,21 @@ function probe(options = {}) {
 }
 
 test('open files and bind mounts of stopped containers both retain installations', async () => {
-  assert.deepEqual(await probe(), [running, stopped]);
+  const usage = await probe();
+  assert.deepEqual(usage.artifacts, [running, stopped]);
+  assert.equal(usage.containsContainer(container), true);
+  assert.equal(usage.containsContainer('f'.repeat(64)), false);
+  assert.equal(usage.mountsConsole(container, stopped), false);
+  const mount = { Type: 'bind', Source: root + '/' + stopped + '/packages/0/webapp/dist',
+    Destination: '/usr/share/nginx/html', RW: false };
+  const web = await probe({ mounts: [mount] });
+  assert.equal(web.mountsConsole(container, stopped), true);
+  assert.equal(web.mountsConsole(container, running), false);
+  assert.equal(web.mountsConsole('f'.repeat(64), stopped), false);
+  assert.equal((await probe({ mounts: [{ ...mount, RW: true }] })).mountsConsole(container, stopped), false);
+  assert.equal(JSON.stringify(usage).includes(container), false);
   const volume = 'd'.repeat(64);
-  assert.deepEqual(await probe({ volume: 'data local "' + root + '/' + volume + '"' }), [running, stopped, volume]);
+  assert.deepEqual((await probe({ volume: 'data local "' + root + '/' + volume + '"' })).artifacts, [running, stopped, volume]);
 });
 
 test('unavailable or changing local inventory cannot authorize retirement', async () => {

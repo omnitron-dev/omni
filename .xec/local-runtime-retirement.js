@@ -69,7 +69,7 @@ async function verifyDetached(tree, job) {
 
 // Only an exact accepted update can authorize the automatic path. Pin the
 // serving grant across both inventories, including the one under exclusive().
-export async function cleanupAccepted(instance, receipt, { review, verify, cleanupCache, inspectUsage, signal }) {
+export async function cleanupAccepted(instance, receipt, { review, verify, cleanupCache, inspectUsage, signal, enqueue }) {
   const { plan, acceptance } = receipt ?? {};
   const current = path.join(instance, 'runtime/local-updates/current.json');
   const journal = new ExecutionJournal(path.join(instance, 'execution/controller.json'));
@@ -93,7 +93,11 @@ export async function cleanupAccepted(instance, receipt, { review, verify, clean
     await identity(journal.file, false);
     authority = await journal.read();
     if (authority?.owner.id !== acceptance.ownerId) throw Error('Unconfirmed execution owner');
-    await verify();
+    if (enqueue) {
+      await confirm();
+      return await enqueue(authority, confirm);
+    }
+    await verify(authority);
     await confirm();
   } catch { return { state: 'deferred', reason: 'acceptance-unconfirmed' }; }
   let cache, installed;

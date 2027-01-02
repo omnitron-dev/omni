@@ -253,9 +253,16 @@ export async function localCleanup(base, { status = false, run = releaseCommand,
 /** The worker runs from this checkout so its module and Xec dependencies share the project package boundary. */
 export async function scheduleLocalCleanup(base, newJob) {
   if (!await stat(registry(base))) return;
-  const args = ['--import=tsx/esm', fileURLToPath(import.meta.url), base];
-  if (newJob) args.push(newJob);
-  const worker = spawn(process.execPath, args, {
+  return spawnWorker(import.meta.url, newJob ? [base, newJob] : [base]);
+}
+
+export function scheduleAcceptedCleanup(id, cache) {
+  if (!uuid.test(id) || !path.isAbsolute(cache)) throw Error('Invalid automatic cleanup request');
+  return spawnWorker(new URL('./local-runtime-collector.js', import.meta.url), [id, cache]);
+}
+
+async function spawnWorker(module, args) {
+  const worker = spawn(process.execPath, ['--import=tsx/esm', fileURLToPath(module), ...args], {
     cwd: fileURLToPath(new URL('../', import.meta.url)), detached: true, stdio: 'ignore',
   });
   await new Promise((resolve, reject) => { worker.once('error', reject); worker.once('spawn', resolve); });

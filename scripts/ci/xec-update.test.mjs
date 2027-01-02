@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { localCleanup, scheduleLocalCleanup, workspaceOperationMs } from '../../.xec/local-runtime-cleanup.js';
+import { localCleanup, scheduleAcceptedCleanup, scheduleLocalCleanup, workspaceOperationMs } from '../../.xec/local-runtime-cleanup.js';
+import { acceptedCleanupStatus, collectAccepted, queueAcceptedCleanup } from '../../.xec/local-runtime-collector.js';
 import { existsSync } from 'node:fs';
 import { installedCopies, resolveLocalRuntime, verifyLocalRuntime, withLocalReader, withLocalRuntime } from '../../.xec/local-runtime.js';
 import { ExecutionEngine, within } from '@xec-sh/core';
@@ -2211,4 +2212,121 @@ test('the independent worker reclaims a registered checkout after the staging pr
     await new Promise(resolve => setTimeout(resolve, 50));
   }
   await verifyRuntimeArtifact(fixture.directory);
+});
+
+async function collectorFixture(t) {
+  const home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'runtime-collector-')));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  const cache = path.join(home, 'cache');
+  const put = async (name, row) => {
+    const file = path.join(home, name);
+    await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+    await fs.writeFile(file, JSON.stringify(row), { mode: 0o600 });
+  };
+  const artifact = 'a'.repeat(64);
+  const plan = { protocol: 1, instance: home, before: { scope: 'user' }, target: { artifact, commit: 'b'.repeat(40) } };
+  const review = createHash('sha256').update(JSON.stringify(plan)).digest('hex');
+  const receipt = { protocol: 1, phase: 'accepted', digest: review, plan, acceptance: {
+    ownerId: 'active', backend: artifact, owner: artifact, guardian: artifact } };
+  const grant = epoch => put('execution/controller.json', { protocol: 1,
+    owner: { id: 'active', pid: 123, startedAt: new Date(0).toISOString() },
+    grant: { ownerId: 'active', controllerId: 'controller', epoch } });
+  await grant(1);
+  await put('runtime/local-updates/current.json', receipt);
+  const schedule = callback => queueAcceptedCleanup(home, receipt, review, cache, undefined, callback);
+  const commands = [];
+  const run = async (root, program, args) => {
+    commands.push(program);
+    if (program === 'git') return args[0] === 'branch' ? 'main' : path.join(root, '.git');
+    assert.equal(program, 'omnitron');
+    assert.deepEqual(args, ['--json', 'status']);
+    return JSON.stringify({ ok: true, data: { execution: { phase: 'active', owner: { id: 'active' },
+      connection: { status: 'connected' }, observedAgeMs: 1 } } });
+  };
+  return { home, cache, put, grant, receipt, schedule, run, commands };
+}
+
+test('the acceptance handoff does not wait for a scan or invoke an operator', cleanupOptions, async t => {
+  const { home, cache, schedule, run, commands } = await collectorFixture(t);
+  const queue = path.join(cache, '.runtime-workspaces');
+  await fs.mkdir(queue, { recursive: true, mode: 0o700 });
+  for (let n = 0; n < 40; n++)
+    await fs.mkdir(path.join(home, 'runtime/releases', n.toString(16).padStart(64, '0')), { recursive: true, mode: 0o700 });
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  const readdir = fs.readdir;
+  let scans = 0;
+  t.mock.method(fs, 'readdir', async (file, ...args) => {
+    if (file === queue || file === path.join(home, 'runtime/releases')) {
+      scans++;
+      entered.resolve();
+      await resume.promise;
+    }
+    return readdir(file, ...args);
+  });
+  let scheduled;
+  const job = await schedule((id, base) => { scheduled = { id, base }; });
+  assert.deepEqual(scheduled, { id: job.id, base: cache });
+  assert.equal(job.state, 'queued');
+  assert.equal(scans, 0);
+  assert.deepEqual(commands, []);
+  const worker = collectAccepted(home, job.id, cache, run);
+  await Promise.race([entered.promise, worker.then(() => assert.fail('no scan'))]);
+  try {
+    assert.deepEqual(commands, ['git', 'git', 'omnitron']);
+    assert.equal((await acceptedCleanupStatus(home)).state, 'started');
+    assert.equal(await collectAccepted(home, job.id, cache, run), undefined);
+  } finally { resume.resolve(); }
+  const result = await worker;
+  assert.equal(result.cache.state, 'complete');
+  assert.equal(result.installed.state, 'deferred'); // no real registry
+  assert.equal((await acceptedCleanupStatus(home)).state, 'deferred');
+  assert.deepEqual(commands, ['git', 'git', 'omnitron']);
+});
+
+test('the worker refuses a changed grant, cache, receipt or live owner before collection', cleanupOptions, async t => {
+  for (const change of ['grant', 'cache', 'receipt', 'live']) {
+    const { home, cache, grant, put, receipt, schedule, run, commands } = await collectorFixture(t);
+    const queued = await schedule(() => {});
+    if (change === 'grant') await grant(2);
+    if (change === 'receipt') await put('runtime/local-updates/current.json', { ...receipt, updatedAt: 'later' });
+    const call = (root, program, args) => change === 'live' && program === 'omnitron'
+      ? JSON.stringify({ ok: true, data: { execution: { phase: 'active', owner: { id: 'changed' },
+        connection: { status: 'connected' }, observedAgeMs: 1 } } }) : run(root, program, args);
+    const result = await collectAccepted(home, queued.id, change === 'cache' ? cache + '-new' : cache, call);
+    assert.equal(result.reason, 'acceptance-unconfirmed');
+    assert.deepEqual(commands, change === 'live' ? ['git', 'git'] : []);
+    assert.equal((await acceptedCleanupStatus(home)).state, 'deferred');
+  }
+});
+
+test('a superseded or unavailable worker cannot report success or replay an update', cleanupOptions, async t => {
+  const { home, cache, schedule, run, commands } = await collectorFixture(t);
+  const old = await schedule(() => {});
+  const failed = await schedule(() => { throw Error('private process details'); });
+  assert.equal(failed.state, 'deferred');
+  assert.equal(await collectAccepted(home, old.id, cache, run), undefined);
+  const latest = await acceptedCleanupStatus(home);
+  assert.equal(latest.state, 'deferred');
+  assert.notEqual(latest.id, old.id);
+  assert.doesNotMatch(JSON.stringify(latest), /private|pin|ownerId/);
+  assert.deepEqual(commands, []);
+});
+
+test('the independent acceptance worker observes a replaced receipt without issuing commands', cleanupOptions, async t => {
+  const { home, put, receipt, schedule } = await collectorFixture(t);
+  t.mock.property(process, 'env', { ...process.env, OMNITRON_HOME: home });
+  const queued = await schedule(async (id, cache) => {
+    await put('runtime/local-updates/current.json', { ...receipt, phase: 'stopping' });
+    await scheduleAcceptedCleanup(id, cache);
+  });
+  assert.equal(queued.state, 'queued');
+  const until = Date.now() + 20_000;
+  while ((await acceptedCleanupStatus(home)).state !== 'deferred') {
+    if (Date.now() >= until) assert.fail('independent acceptance worker did not finish');
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  const final = await acceptedCleanupStatus(home);
+  assert.equal(final.id, queued.id);
+  assert.equal(final.cache, undefined);
+  assert.equal(final.installed, undefined);
 });

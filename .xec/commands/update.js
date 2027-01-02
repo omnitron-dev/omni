@@ -11,9 +11,9 @@ import { planStackRecovery, runStackProfile, stackTransitions } from '../release
 import { privateFile, stackAuto } from '../release/stack-auto.js';
 import { deploy, sealDeployment, supersedeDeployment } from '../host-update/deploy.js';
 import { retainNativeHandoff } from '../native-delivery.mjs';
-import { installedCopies, resolveLocalRuntime, withLocalReader, withLocalRuntime, verifyLocalRuntime } from '../local-runtime.js';
-import { localCleanup, physicalCache } from '../local-runtime-cleanup.js';
-import { checkCacheVolume } from '../local-runtime-space.js';
+import { resolveLocalRuntime, withLocalReader, withLocalRuntime, verifyLocalRuntime } from '../local-runtime.js';
+import { physicalCache } from '../local-runtime-cleanup.js';
+import { acceptedCleanupStatus, cleanupCache, queueAcceptedCleanup, requirePrimaryCheckout } from '../local-runtime-collector.js';
 import { developmentCacheDirectory } from '../../apps/omnitron/bin/sdk-transition.js';
 import { consumerObjectId, sameConsumerFormat } from '../../apps/omnitron/bin/sdk-git.js';
 import { getExecutionSignal } from '@xec-sh/core';
@@ -26,7 +26,7 @@ import { saveEvidence } from '../evidence.js';
 import { isDeepStrictEqual } from 'node:util';
 import { qualificationSample, stagePublication } from '../host-update/plan.js';
 import { hostAuto } from '../host-update/auto.js';
-import { localAuto, verifyAcceptedOwner } from '../local-auto.js';
+import { localAuto } from '../local-auto.js';
 import { controllerEnvironment } from '../controller-cli.js';
 
 export { receiverQualification } from '../host-update/plan.js';
@@ -71,41 +71,12 @@ async function confirmReattestation(reply, directory, { stack, revision, dryRun,
     throw new UserError('Unconfirmed stack reattestation. Inspect sdk status --stack before taking further action.');
 }
 
-async function requirePrimaryCheckout(root, run) {
-  if ((await run(root, 'git', ['branch', '--show-current'])).trim() !== 'main' ||
-      (await run(root, 'git', ['rev-parse', '--absolute-git-dir'])).trim() !== path.join(root, '.git'))
-    throw new UserError('This operation requires the primary main checkout');
-}
-
-async function cleanupCache(root, cache, { status, run, progress, signal, confirm }) {
-  const requested = developmentCacheDirectory(cache && path.resolve(root, cache));
-  if (confirm) await checkCacheVolume(requested);
-  const directory = await physicalCache(requested);
-  const existing = await localCleanup(directory, { status: true });
-  const copies = await installedCopies(directory, existing.jobs, { status, progress, signal, confirm });
-  await confirm?.();
-  const report = status ? existing : await localCleanup(directory, { run, signal });
-  if (copies.length) report.copies = copies;
-  return report;
-}
-
-// The native receipt is final. Never turn a housekeeping failure into a
-// failed activation, retry or recovery, even if a dependency cannot load.
-async function afterAccepted(receipt, review, { root, cache, run, progress, live }) {
+// Wait only for the private handoff and spawn. The accepted owner must be
+// observed live in the worker, not inferred from the command that queued it.
+async function afterAccepted(receipt, review, root, cache, schedule) {
   try {
-    const { cleanupAccepted } = await import('../local-runtime-retirement.js');
-    const signal = getExecutionSignal();
-    return await cleanupAccepted(OMNITRON_HOME, receipt, {
-      review, signal,
-      verify: async () => {
-        if (live?.ownerId === receipt.acceptance.ownerId && live.commit === receipt.plan.target.commit) return;
-        await requirePrimaryCheckout(root, run);
-        const status = await run(root, 'omnitron', ['--json', 'status'], { timeoutMs: 30_000, env: controllerEnvironment(), signal });
-        verifyAcceptedOwner(readCommandResult(status, 'status', 0), receipt.acceptance.ownerId);
-      },
-      cleanupCache: confirm => cleanupCache(root, cache, { run, progress, signal, confirm }),
-      inspectUsage: releases => inspectRuntimeUsage(releases, run, signal),
-    });
+    return await queueAcceptedCleanup(OMNITRON_HOME, receipt, review,
+      developmentCacheDirectory(cache && path.resolve(root, cache)), getExecutionSignal(), schedule);
   } catch { return { state: 'deferred', reason: 'cleanup-unavailable' }; }
 }
 
@@ -164,7 +135,9 @@ async function runUpdate(operation, target, values, options) {
       return report;
     }
     if (values.review !== undefined) throw new UserError('--review requires --installed');
-    const report = await cleanupCache(root, cache, { status: values.status, run, progress, signal: getExecutionSignal() });
+    const requested = developmentCacheDirectory(cache && path.resolve(root, cache));
+    const report = await cleanupCache(requested, { status: values.status, run, progress, signal: getExecutionSignal() });
+    if (values.status) report.automatic = await acceptedCleanupStatus(OMNITRON_HOME);
     output(JSON.stringify(report, null, 2));
     if (!values.status && !report.busy && report.jobs.some(job => ['failed', 'invalid'].includes(job.state)))
       throw new UserError('Some build workspaces still require cleanup. Inspect xec update local-cleanup --status.');
@@ -428,7 +401,11 @@ async function runUpdate(operation, target, values, options) {
   }
   if (operation === 'local-sync' && values.review && !values.rollback && !values.status &&
       !options.deferAcceptanceCleanup && result?.phase === 'accepted') {
-    result = { ...result, cleanup: await afterAccepted(result, values.review, { root, cache, run, progress }) };
+    result = { ...result, cleanup: await afterAccepted(result, values.review, root, cache, options.scheduleAcceptedCleanup) };
+  }
+  if (operation === 'local-sync' && values.status && result?.receipt?.digest) {
+    const cleanup = await acceptedCleanupStatus(OMNITRON_HOME);
+    if (cleanup?.review === result.receipt.digest) result = { ...result, cleanup };
   }
   output(JSON.stringify(result, null, 2));
   return result;
@@ -618,8 +595,8 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
       const root = options.root ?? process.cwd();
       const result = await localAuto(root, values,
         input => runUpdate('local-sync', undefined, input, { ...options, deferAcceptanceCleanup: true, progress: () => {}, onProgress: progress }),
-        { ...options, resolveLocalRuntime, afterAccepted: (receipt, review, live) => afterAccepted(receipt, review,
-          { root, cache: process.env.OMNITRON_DEV_CACHE, run: options.run ?? releaseCommand, progress, live }) });
+        { ...options, resolveLocalRuntime, afterAccepted: (receipt, review) =>
+          afterAccepted(receipt, review, root, process.env.OMNITRON_DEV_CACHE, options.scheduleAcceptedCleanup) });
       (options.progress ?? console.log)(JSON.stringify(result, null, 2));
     });
   operation('local-sync', 'Prepare or apply a reviewed local batch, including Console and selected stacks')

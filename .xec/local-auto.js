@@ -166,9 +166,10 @@ export async function verifyDevelopment(receipt, status, readConsole, fresh) {
 }
 
 export async function inspectDevelopment(sync, verify) {
-  const previous = acceptedDevelopment((await sync({ status: true })).receipt);
+  const { receipt, cleanup } = await sync({ status: true });
+  const previous = acceptedDevelopment(receipt);
   const live = await verify(previous, false);
-  return { state: 'verified', digest: previous.digest, live };
+  return { state: 'verified', digest: previous.digest, live, ...(cleanup && { cleanup }) };
 }
 
 // Reuse only a prepared installation from this producer. The native apply

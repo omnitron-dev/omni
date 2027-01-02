@@ -183,7 +183,11 @@ test('version changes with identity, authorization, input, cursor, policy, desti
   }
   const base = version({});
   assert.equal(version({}), base);
+  const evidence = { proofSha256: hash('proof'), review: hash('review') };
   const alternatives = [
+    version({ evidence }),
+    version({ evidence: { ...evidence, proofSha256: hash('other') } }),
+    version({ evidence: { ...evidence, review: hash('other') } }),
     version({ revision: 1 }),
     version({ id: business + 'x' }),
     version({ subjectHash: hash('a') }),
@@ -202,6 +206,22 @@ test('version changes with identity, authorization, input, cursor, policy, desti
     ),
   ];
   assert.equal(new Set([base, ...alternatives]).size, serial - 1);
+});
+
+test('only complete digest pairs can be attached at approval, never added during recovery', (t) => {
+  const x = fixture(t), s = x.open(true);
+  const evidence = { proofSha256: hash('proof'), review: hash('review') };
+  for (const invalid of [null, undefined, {}, { review: evidence.review }, { proofSha256: evidence.proofSha256 },
+    { ...evidence, proofSha256: 'not a digest' }, { ...evidence, review: 'A'.repeat(64) }, { ...evidence, extra: 1 }]) {
+    assert.throws(() => s.approve({ ...work, evidence: invalid } as StorageApproval));
+  }
+  const key = s.approve({ ...work, evidence });
+  assert(s.matchesApproval({ ...work, evidence }, key));
+  assert(!s.matchesApproval(work, key));
+  assert(!s.matchesApproval({ ...work, evidence: { ...evidence, review: hash('other') } }, key));
+  assert(!s.matchesApproval({ ...work, evidence: { ...evidence, proofSha256: hash('other') } }, key));
+  assert.throws(() => x.open(false, { policy: { ...policy, destinations: policy.destinations.map(
+    d => d.role === 'postgres-wal' ? { ...d, maxBytes: d.maxBytes + 1 } : d) } }));
 });
 
 test('strict input, exact pins, no untrusted extras or zero/oversized estimates', (t) => {
@@ -611,7 +631,7 @@ for (const lowAt of [1, 2])
     assert.equal(x.state.executes, 0);
   });
 
-test('widest possible job finishes inside its reserved row at exact lifetime capacity', async (t) => {
+for (const reviewed of [true, false]) test(`widest job fits its fixed row at capacity, reviewed=${reviewed}`, async (t) => {
   const x = fixture(t);
   const max = Number.MAX_SAFE_INTEGER;
   const many = Array.from({ length: 32 }, (_, i) => ({
@@ -622,6 +642,7 @@ test('widest possible job finishes inside its reserved row at exact lifetime cap
   const s = x.open(true, { maxEntries: 1, policy: { ...policy, destinations: many, maxScratchBytes: max } });
   const k = s.approve({
     ...work,
+    ...(reviewed && { evidence: { proofSha256: hash('proof'), review: hash('review') } }),
     volumes: many.map(({ maxBytes, ...v }) => ({ ...v, bytes: maxBytes })),
     scratchBytes: max,
     revision: max - 1,

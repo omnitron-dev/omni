@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Trusted schedulers can retain the proof and review of an approved storage job and inspect the outstanding reservation by ID after a lost reply. The read checks both the journal and the live owner without submitting the operation again.
 - A dedicated worker can use `@omnitron-dev/omnitron/storage-bootstrap` to attach a trusted storage executor to the exact application and root constructor created by Titan. The launcher checks the installed release, process, declaration and lease, cancels unused approvals, waits for attachment and closes the executor once. Applications with a release alias can pin the declaration separately with `definitionName`.
 - Xec can report allocated Linux filesystem usage for a registered machine. Independent receivers can inspect the outcome of an interrupted passive installation. A separate review can close an unconfirmed preparation without repeating the delivery.
 

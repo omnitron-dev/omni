@@ -192,6 +192,24 @@ call `store.close()`. A change of file or directory identity, owner, policy
 or key requires an independent review. A valid older copy cannot prove the
 latest state without the owner's revision and the application's evidence.
 
+### Inspecting an outstanding reservation
+
+If the scheduler needs to recover the original operation proof after a
+lost reply, include `evidence: { proofSha256, review }` in the initial
+approval. Each value must be a lowercase SHA-256 digest. Both values are
+part of that job's version and must also be supplied to `matchesApproval`.
+Reopen the original journal and call `await store.readObligation(id, authority)`
+with the owner's read-only `storageStatus` and `observeStorage` methods.
+
+The result includes the key, policy, destinations, reserved bytes, both
+digests, submission and claim states, and the original deadline in epoch
+milliseconds. The owner must still have the same outstanding reservation.
+An expired reservation can still be outstanding. A missing result or an
+exception leaves the outcome unresolved. Never use this read as permission
+to retry a write or release capacity. Only the application receipt can
+establish the business outcome. Older approvals without evidence cannot
+recover those two digests.
+
 ### Capacity
 
 `store.capacity()` reports `limit`, `used`, `remaining`, `maxDatabaseBytes`,

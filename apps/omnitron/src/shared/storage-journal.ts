@@ -25,8 +25,19 @@ export interface StorageApproval {
   sourceHash: string;
   cursorHash: string;
   intentHash: string;
+  /** Optional reviewed operation. Both digests are retained and bound to the business version. */
+  evidence?: { proofSha256: string; review: string };
   volumes: StorageJobEntry['volumes'];
   scratchBytes?: number;
+}
+/** Private reconciliation input. Never a permit, receipt, or authorization to retry. */
+export interface StorageObligation extends StorageJobEntry {
+  state: 'ready' | 'started';
+  submitted: boolean;
+  proofSha256: string;
+  review: string;
+  deadlineMs: number;
+  policy: StorageJobPolicy;
 }
 export interface StorageJournalOptions {
   file: string;
@@ -73,6 +84,11 @@ export interface TrustedJournal {
   approve(input: Readonly<StorageApproval>): StorageJobKey;
   /** Read only. A false result or error must never trigger automatic approval. */
   matchesApproval(input: Readonly<StorageApproval>, key: Readonly<StorageJobKey>): boolean;
+  /** Read an unresolved, evidenced obligation without issuing, claiming or settling it. */
+  readObligation(
+    id: string,
+    authority: Pick<IOmnitronInfraService, 'storageStatus' | 'observeStorage'>
+  ): Promise<StorageObligation | undefined>;
   /** Permanently prevent dispatch before acknowledging an unused approval. */
   declineReady(options: StorageDeclineOptions): Promise<boolean>;
   /** True only after reading back the successor's exact committed receipt. */
@@ -84,6 +100,7 @@ export interface TrustedJournal {
 type Row = {
   revision: number;
   inputs: string;
+  evidence?: NonNullable<StorageApproval['evidence']>;
   sizes: number[];
   scratch: number | null;
   version: string;
@@ -311,8 +328,12 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     throw error;
   }
 
-  const version = (businessId: string, r: Pick<Row, 'revision' | 'inputs' | 'sizes' | 'scratch'>) =>
-    digest(['storage-job/1', policyHash, businessId, r.revision, r.inputs, r.sizes, r.scratch]);
+  const version = (businessId: string, r: Pick<Row, 'revision' | 'inputs' | 'sizes' | 'scratch' | 'evidence'>) => {
+    const fields = [policyHash, businessId, r.revision, r.inputs, r.sizes, r.scratch];
+    return r.evidence
+      ? digest(['storage-job/2', ...fields, r.evidence.proofSha256, r.evidence.review])
+      : digest(['storage-job/1', ...fields]);
+  };
   const keyOf = (businessId: string, r: Row): StorageJobKey =>
     Object.freeze({ project, stack, job, owner, id: businessId, revision: r.revision, version: r.version });
   function verifiedKey(key: Readonly<StorageJobKey>) {
@@ -342,8 +363,11 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
   function save(slot: string, prefix: string, r: Row, insert = false) {
     // Persist terminal space at registration. Existing entries only update
     // equal-length cells, so a full quota cannot crowd out settlement.
-    const record = JSON.stringify(r).padEnd(rowBytes, ' ');
-    check(Buffer.byteLength(record) === rowBytes);
+    // Only v2 records reserve two extra digests at insertion. They still fit
+    // within a single local SQLite cell. Legacy rows never grow or change version.
+    const bytes = r.evidence ? rowBytes + 192 : rowBytes;
+    const record = JSON.stringify(r).padEnd(bytes, ' ');
+    check(Buffer.byteLength(record) === bytes);
     const tag = sign('job', slot, record);
     const changed = insert
       ? db.prepare('INSERT INTO jobs VALUES (?,?,?)').run(slot, record, tag)
@@ -360,6 +384,7 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     });
   }
   function envelope(input: Readonly<StorageApproval>) {
+    const reviewed = !!input && Object.hasOwn(input, 'evidence');
     check(
       exact(input, [
         'id',
@@ -368,11 +393,16 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
         'sourceHash',
         'cursorHash',
         'intentHash',
+        ...(reviewed ? ['evidence'] : []),
         'volumes',
         ...(scratch === undefined ? [] : ['scratchBytes']),
       ])
     );
     const { id: businessId, revision, subjectHash, sourceHash, cursorHash, intentHash, volumes, scratchBytes } = input;
+    const evidence = reviewed ? input.evidence : undefined;
+    if (reviewed) {
+      check(evidence && exact(evidence, ['proofSha256', 'review']) && sha(evidence.proofSha256) && sha(evidence.review));
+    }
     check(
       id(businessId) &&
         Number.isSafeInteger(revision) &&
@@ -399,7 +429,10 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
       return item.bytes;
     });
     const inputs = digest([subjectHash, sourceHash, cursorHash, intentHash]);
-    const base = { revision, inputs, sizes, scratch: scratchBytes ?? null };
+    const base = {
+      revision, inputs, sizes, scratch: scratchBytes ?? null,
+      ...(evidence && { evidence: { proofSha256: evidence.proofSha256, review: evidence.review } }),
+    };
     const row: Row = {
       ...base,
       version: version(businessId, base),
@@ -428,6 +461,7 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
         !!actual &&
         same(keyOf(businessId, actual), pinned) &&
         actual.inputs === row.inputs &&
+        same(actual.evidence, row.evidence) &&
         same(actual.sizes, row.sizes) &&
         actual.scratch === row.scratch
       );
@@ -482,6 +516,14 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
   }
   const withdrawal = (key: Readonly<StorageJobKey>) => sign('withdraw-ready/1', key.version);
   const withdrawalDigest = (key: Readonly<StorageJobKey>) => createHash('sha256').update(withdrawal(key)).digest('hex');
+  function entryOf(businessId: string, row: Row): StorageJobEntry {
+    return {
+      key: keyOf(businessId, row),
+      state: row.expires === null ? 'ready' : row.expires === false ? 'withdrawn' : 'started',
+      volumes: pins.map(({ maxBytes, ...pin }, i) => ({ ...pin, bytes: row.sizes[i]! })),
+      ...(row.scratch === null ? {} : { scratchBytes: row.scratch }),
+    };
+  }
   const journal: StorageJobJournal = {
     withdrawalDigest,
     async resolve(businessId) {
@@ -490,12 +532,7 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
         const { row } = read(businessId);
         if (!row) return undefined;
         if (row.expires === null) requireSpace();
-        return {
-          key: keyOf(businessId, row),
-          state: row.expires === null ? 'ready' : row.expires === false ? 'withdrawn' : 'started',
-          volumes: pins.map(({ maxBytes, ...pin }, i) => ({ ...pin, bytes: row.sizes[i]! })),
-          ...(row.scratch === null ? {} : { scratchBytes: row.scratch }),
-        };
+        return entryOf(businessId, row);
       });
     },
     async claim(input, expiresAt) {
@@ -559,7 +596,7 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
       });
     },
   };
-  async function observe(authority: StorageDeclineOptions['authority'], expected: string, current: StorageStatus) {
+  async function observe(authority: Pick<IOmnitronInfraService, 'observeStorage'>, expected: string, current: StorageStatus) {
     const snapshot = await authority.observeStorage();
     const now = Date.now();
     if (snapshot.owner !== expected || !id(snapshot.id) || snapshot.gaps.length || snapshot.writeVerified !== false ||
@@ -573,6 +610,37 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     }
     return snapshot;
   }
+
+  const readObligation: TrustedJournal['readObligation'] = async (businessId, authority) => {
+    if (!id(businessId)) return undefined;
+    const load = () => transaction(false, () => read(businessId).row);
+    const row = load();
+    if (!row?.evidence || row.expires === false) return undefined;
+    const entry = entryOf(businessId, row);
+    const { key } = entry;
+    const scope = { project, stack, job };
+    const current = structuredClone(await authority.storageStatus(scope));
+    const { outstanding: ticket, submitted } = current;
+    if (!ticket || typeof submitted !== 'boolean' || !id(ticket.token) || current.revision !== key.revision ||
+        current.lastCommitted === businessId || current.recovered !== undefined || current.declined !== undefined ||
+        current.outstandingVersionDigest !== createHash('sha256').update(key.version).digest('hex') ||
+        current.withdrawalDigest !== withdrawalDigest(key) ||
+        !same(ticket, { ...scope, batch: businessId, revision: key.revision, owner, token: ticket.token,
+          expiresAt: ticket.expiresAt, observedSettlement: true })) return undefined;
+    // Before claim, only the owner has the original deadline. Once claimed
+    // both stores must agree. Expiry never erases or renews this debt.
+    const deadlineMs = Date.parse(ticket.expiresAt);
+    if (!Number.isFinite(deadlineMs) || new Date(deadlineMs).toISOString() !== ticket.expiresAt ||
+        (row.expires !== null && (!submitted || ticket.expiresAt !== row.expires)) ||
+        !await observe(authority, owner, current) ||
+        !same(await authority.storageStatus(scope), current) || !same(load(), row)) return undefined;
+    return {
+      ...entry, state: row.expires === null ? 'ready' : 'started', submitted, deadlineMs,
+      proofSha256: row.evidence.proofSha256, review: row.evidence.review,
+      policy: { ...scope, expectedOwner: owner, destinations: structuredClone(pins),
+        ...(scratch === undefined ? {} : { maxScratchBytes: scratch }) },
+    };
+  };
 
   function released(s: StorageStatus) {
     return s.submitted === false && s.outstanding === undefined && s.withdrawalDigest === undefined &&
@@ -662,5 +730,6 @@ export function openStorageJournal(options: StorageJournalOptions): TrustedJourn
     await authority.settleStorage({ ticket, outcome: 'committed', snapshot: snapshot.id, recovery });
     return confirmed(await authority.storageStatus(scope));
   }
-  return Object.freeze({ journal: Object.freeze(journal), approve, matchesApproval, declineReady, recoverCommitted, capacity, close });
+  return Object.freeze({ journal: Object.freeze(journal), approve, matchesApproval, readObligation,
+    declineReady, recoverCommitted, capacity, close });
 }

@@ -93,11 +93,11 @@ afterEach(() => { vi.useRealTimers(); });
 const localJournal = it.runIf(typeof process.getuid === 'function' &&
   typeof process.getBuiltinModule('node:sqlite')?.DatabaseSync.prototype.enableDefensive === 'function');
 
-function readyFixture({ onTestFinished }: TestContext) {
+function readyFixture({ onTestFinished }: TestContext, evidence?: { proofSha256: string; review: string }) {
   const x = fixture();
   const dir = mkdtempSync(join(tmpdir(), 'unused-storage-'));
   const file = join(dir, 'job.sqlite'), integrityKey = randomBytes(32);
-  const approval = { id, revision: 0, volumes: x.entry.volumes, scratchBytes: 1024,
+  const approval = { id, revision: 0, volumes: x.entry.volumes, scratchBytes: 1024, ...(evidence && { evidence }),
     subjectHash: 'a'.repeat(64), sourceHash: 'b'.repeat(64), cursorHash: 'c'.repeat(64), intentHash: 'd'.repeat(64) };
   const open = (create = false) => openStorageJournal({ file, integrityKey, policy, create, maxEntries: 1,
     execute: x.execute, readReceipt: async () => x.records.proof });
@@ -105,8 +105,110 @@ function readyFixture({ onTestFinished }: TestContext) {
   const saved = writer.approve(approval);
   onTestFinished(() => { writer.close(); operator.close(); rmSync(dir, { recursive: true, force: true }); });
   const options = { key: saved, approval, authority: x.rpc };
-  return { ...x, writer, operator, saved, options, jobs: bindStorageJob(x.rpc, policy, writer.journal) };
+  return { ...x, writer, operator, saved, options, jobs: bindStorageJob(x.rpc, policy, writer.journal), open };
 }
+
+const evidence = { proofSha256: 'e'.repeat(64), review: 'f'.repeat(64) };
+for (const lost of ['reserve', 'submit', 'execute'] as const) localJournal(
+  `reads the exact obligation after a lost ${lost} reply without issuing or settling work`, async context => {
+    const x = readyFixture(context, evidence);
+    if (lost === 'reserve') x.reserve.mockImplementationOnce(async request => {
+      await InfrastructureRpcService.prototype.reserveStorage.call(x.rpc, request);
+      throw Error('Lost reserve reply');
+    });
+    if (lost === 'submit') x.submit.mockImplementationOnce(async ticket => {
+      await InfrastructureRpcService.prototype.submitStorage.call(x.rpc, ticket);
+      throw Error('Lost submit reply');
+    });
+    if (lost === 'execute') x.execute.mockRejectedValueOnce(Error('Lost application reply'));
+    expect(await x.jobs.run(id)).toEqual(pending);
+    const before = x.status();
+    const deadlineMs = Date.parse(before.outstanding!.expiresAt);
+    x.writer.close();
+    x.operator.close();
+    const rpc = new InfrastructureRpcService(() => null);
+    rpc.setStorageAdmission(x.openAdmission());
+    const reader = { storageStatus: rpc.storageStatus.bind(rpc), observeStorage: rpc.observeStorage.bind(rpc) };
+    vi.advanceTimersByTime(60_000); // Expiry never cancels an unresolved obligation.
+    const reopened = x.open();
+    try {
+      const read = (businessId = id) => reopened.readObligation(businessId, reader);
+      expect(await read('other')).toBeUndefined();
+      const expected = { ...x.entry, key: x.saved, state: lost === 'execute' ? 'started' : 'ready',
+        policy, submitted: lost !== 'reserve', ...evidence, deadlineMs };
+      const first = await read();
+      expect(first).toStrictEqual(expected);
+      first!.policy.destinations[0]!.mount = '/untrusted';
+      first!.volumes[1]!.bytes = 1;
+      expect(await read()).toStrictEqual(expected);
+      expect(JSON.stringify(before)).not.toContain(evidence.review);
+      expect(JSON.stringify(before)).not.toContain(evidence.proofSha256);
+      expect(x.status()).toStrictEqual(before);
+      expect(x.reserve).toHaveBeenCalledTimes(1);
+      expect(x.submit).toHaveBeenCalledTimes(lost === 'reserve' ? 0 : 1);
+      expect(x.execute).toHaveBeenCalledTimes(lost === 'execute' ? 1 : 0);
+      expect(x.settle).not.toHaveBeenCalled();
+    } finally {
+      reopened.close();
+    }
+  }
+);
+
+localJournal('refuses a mixed obligation when the writer claims during observation', async context => {
+  const x = readyFixture(context, evidence);
+  x.submit.mockImplementationOnce(async ticket => {
+    await InfrastructureRpcService.prototype.submitStorage.call(x.rpc, ticket);
+    throw Error('Lost submit reply');
+  });
+  expect(await x.jobs.run(id)).toEqual(pending);
+  const hold = x.status();
+  vi.spyOn(x.rpc, 'observeStorage').mockImplementationOnce(async () => {
+    expect(await x.writer.journal.claim(x.saved, hold.outstanding!.expiresAt)).toBe(true);
+    return InfrastructureRpcService.prototype.observeStorage.call(x.rpc);
+  });
+  expect(await x.operator.readObligation(id, x.rpc)).toBeUndefined();
+  expect(await x.operator.readObligation(id, x.rpc)).toMatchObject({ state: 'started', key: x.saved });
+  expect(x.status()).toStrictEqual(hold);
+  expect(x.execute).not.toHaveBeenCalled();
+  expect(x.settle).not.toHaveBeenCalled();
+});
+
+localJournal('reads no obligation for legacy approvals, missing holds, or a changed owner, ticket or topology', async context => {
+  const legacy = readyFixture(context);
+  legacy.execute.mockRejectedValueOnce(Error('Lost reply'));
+  expect(await legacy.jobs.run(id)).toEqual(pending);
+  expect(await legacy.operator.readObligation(id, legacy.rpc)).toBeUndefined();
+  const x = readyFixture(context, evidence);
+  const read = () => x.operator.readObligation(id, x.rpc);
+  expect(await read()).toBeUndefined();
+  x.execute.mockRejectedValueOnce(Error('Lost reply'));
+  expect(await x.jobs.run(id)).toEqual(pending);
+  const before = x.status(), ticket = before.outstanding!;
+  const status = vi.spyOn(x.rpc, 'storageStatus');
+  for (const change of [
+    { submitted: false }, { revision: 1 }, { outstandingVersionDigest: '0'.repeat(64) },
+    { withdrawalDigest: '0'.repeat(64) }, { outstandingTopology: '0'.repeat(64) },
+    { outstanding: { ...ticket, owner: 'other' } }, { outstanding: { ...ticket, batch: 'other' } },
+    { outstanding: { ...ticket, expiresAt: new Date(Date.now() + 1).toISOString() } },
+  ]) {
+    status.mockResolvedValueOnce({ ...before, ...change });
+    expect(await read()).toBeUndefined();
+  }
+  status.mockResolvedValueOnce(before).mockResolvedValueOnce({ revision: 1, submitted: false });
+  expect(await read()).toBeUndefined();
+  for (const i of [0, 1]) {
+    x.model.change = snapshot => { snapshot.volumes[0]!.uses[i]!.mount = '/replaced'; };
+    expect(await read()).toBeUndefined();
+  }
+  x.model.change = () => {};
+  x.model.owner = 'new-owner';
+  expect(await read()).toBeUndefined();
+  x.model.owner = owner;
+  expect((await read())?.key).toStrictEqual(x.saved);
+  expect(x.status()).toStrictEqual(before);
+  expect(x.execute).toHaveBeenCalledTimes(1);
+  expect(x.settle).not.toHaveBeenCalled();
+});
 
 localJournal('refuses a non-withdrawable owner before requesting a signed reservation', async context => {
   const x = readyFixture(context);

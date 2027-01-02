@@ -6,7 +6,7 @@ import type { StorageBatch, StorageJobKey, StoragePressure, StorageReservation, 
 
 export {
   openStorageJournal, StorageJournalFullError, type StorageApproval, type StorageJournalOptions,
-  type StorageJournalCapacity, type StorageDeclineOptions, type StorageRecoveryOptions, type TrustedJournal,
+  type StorageJournalCapacity, type StorageDeclineOptions, type StorageRecoveryOptions, type StorageObligation, type TrustedJournal,
 } from './storage-journal.js';
 export type { StorageJobKey, StorageRecovery } from './dto/storage.js';
 

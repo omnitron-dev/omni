@@ -236,7 +236,7 @@ export interface PipelineRunStepResult {
   issuerObservation?: BuildIssuerObservation;
   lastIssuerFailure?: BuildIssuerObservation;
   executions?: PipelineReleaseExecution[];
-  /** A command sent to another node may outlive its local executor. */
+  /** Exit of the admitted command. For Xec this covers the script as a whole. */
   remoteOutcome?: 'unconfirmed' | 'completed';
   deployment?: PipelineDeploymentEvidence;
   /** Successful build on the issuer, bound to the approved project and framework revisions. */

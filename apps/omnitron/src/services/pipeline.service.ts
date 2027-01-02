@@ -580,7 +580,8 @@ export class PipelineService {
       await checkPipelineDefinition(storedDefinition(definition));
       const startedAt = new Date();
       pipelineAdmissionCheck.getStore()?.();
-      executionAdmission = JSON.stringify({ ...admission, approvedBy: actor, executionId: randomUUID(),
+      const executionId = randomUUID();
+      executionAdmission = JSON.stringify({ ...admission, approvedBy: actor, executionId,
         ...(recovering ? { resumedFrom: request.expectedDigest } : {}) });
       const claim = await this.db.updateTable('pipeline_runs').set({ status: 'running', startedAt,
         completedAt: null, admission: executionAdmission })
@@ -726,7 +727,7 @@ export class PipelineService {
             .map(([, value]) => value as string),
         ]),
       ].sort((a, b) => b.length - a.length);
-      handle.done = this.executeRun(run, executionAdmission, graph, abort.signal, secrets, prepared, commands, deployments, issuer?.target).finally(() =>
+      handle.done = this.executeRun(run, executionAdmission, executionId, graph, abort.signal, secrets, prepared, commands, deployments, issuer?.target).finally(() =>
         this.activeRuns.delete(runId)
       );
       finishAdmission();
@@ -754,6 +755,7 @@ export class PipelineService {
   private async executeRun(
     run: PipelineRun,
     executionAdmission: string,
+    executionId: string,
     graph: import('@xec-sh/ops').Pipeline,
     signal: AbortSignal,
     secrets: string[],
@@ -772,11 +774,14 @@ export class PipelineService {
     );
     let lastWrite = 0;
     let writes = Promise.resolve();
-    const save = () => {
+    const save = (dispatch = false) => {
       const snapshot = JSON.stringify(run.steps);
+      // Keep the full pinned definition off the hot path for progress samples.
+      const fence = dispatch ? sql<boolean>`admission = ${executionAdmission}`
+        : sql<boolean>`admission ->> 'executionId' = ${executionId}`;
       writes = writes
         .then(() => this.db.updateTable('pipeline_runs').set({ steps: snapshot }).where('id', '=', run.id)
-          .where('status', 'in', live).where(sql<boolean>`admission = ${executionAdmission}`).execute())
+          .where('status', 'in', live).where(fence).execute())
         .then(([update]) => {
           if (update?.numUpdatedRows !== 1n) throw Error('Pipeline attempt lost its claim before execution');
         });
@@ -848,6 +853,7 @@ export class PipelineService {
           if (receipt) step.releaseBuild = receipt;
         }
         step.outputTruncated = journal.stdout.truncated || journal.stderr.truncated || result.outputTruncated === true;
+        if (step.remoteOutcome === 'unconfirmed') markUnconfirmed(step);
       }
       await save();
     };
@@ -865,8 +871,8 @@ export class PipelineService {
         // Persist before dispatch, including the interval before onSpawn. A
         // crash or lost reply cannot turn this attempt into retriable work.
         step.remoteOutcome = 'unconfirmed';
-        await save();
         try {
+          await save(true);
           await this.assertLifecycle?.();
           command.signal?.throwIfAborted();
           const result = await this.execution.execute(command);
@@ -972,8 +978,15 @@ export class PipelineService {
     const { admission, ...result } = receipt;
     // A retry may follow a lost acknowledgement or a newer execution of the same run.
     // Only the process that claimed this attempt may finish its journal.
-    await this.db.updateTable('pipeline_runs').set(result).where('id', '=', runId)
+    const [write] = await this.db.updateTable('pipeline_runs').set(result).where('id', '=', runId)
       .where('status', 'in', ['running', 'cancelling']).where(sql<boolean>`admission = ${admission}`).execute();
+    if (write?.numUpdatedRows !== 1n) {
+      // A concurrent flush or a newer claim may already have advanced the row.
+      // A live copy of this claim still needs its receipt on the next read.
+      const open = await this.db.selectFrom('pipeline_runs').select('status').where('id', '=', runId)
+        .where('status', 'in', live).where(sql<boolean>`admission = ${admission}`).executeTakeFirst();
+      if (open) throw Error('Pipeline completion has not been recorded. Check the original run ID.');
+    }
     if (this.pendingCompletions.get(runId) === receipt) this.pendingCompletions.delete(runId);
   }
   async cancelRun(runId: string): Promise<void> {

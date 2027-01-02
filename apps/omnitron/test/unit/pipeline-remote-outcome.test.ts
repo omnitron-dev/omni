@@ -98,6 +98,27 @@ it.each(['shell', 'xec'] as const)('does not certify remote %s termination after
   expect(f.execute).toHaveBeenCalledTimes(1);
 });
 
+it('retains a rejected completion so a later status read can settle cancellation without replay', async () => {
+  const f = await dispatch('shell', { retries: 2, dependent: true });
+  await sql`CREATE TRIGGER reject_completion BEFORE UPDATE OF status ON pipeline_runs
+    WHEN NEW.status = 'interrupted' BEGIN SELECT RAISE(IGNORE); END`.execute(f.db);
+  f.command.signal!.addEventListener('abort', () => {
+    f.reply.reject(new ExecutionOutcomeUnknownError({ adapter: 'ssh' }));
+  }, { once: true });
+
+  await expect(f.service.cancelRun(f.runId)).rejects.toThrow();
+  expect(f.service.activeRunCount()).toBe(0);
+  const stored = () => f.db.selectFrom('pipeline_runs').select('status').where('id', '=', f.runId).executeTakeFirstOrThrow();
+  expect(await stored()).toEqual({ status: 'cancelling' });
+
+  await sql`DROP TRIGGER reject_completion`.execute(f.db);
+  const receipt = await f.read();
+  expectBlocked(receipt);
+  expect(await stored()).toEqual({ status: 'interrupted' });
+  expect(await f.read()).toEqual(receipt);
+  expect(f.execute).toHaveBeenCalledTimes(1);
+});
+
 it('treats a failed local Xec wrapper as missing remote confirmation even without a typed SSH error', async () => {
   const f = await dispatch('xec', { retries: 2 });
   f.reply.resolve(exit(1));

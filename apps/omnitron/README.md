@@ -2253,6 +2253,10 @@ the destination against the expected contents. If you cannot confirm the
 outcome, retain the run ID and avoid repeating the operation. Deployment
 reconciliation cannot establish the outcome of an arbitrary shell command.
 
+For a targeted Xec script, `completed` describes the script's own exit.
+If the script handles a failure from a nested operation, verify that
+operation using its own receipt before treating it as complete.
+
 ### Run history and recovery
 
 `OmnitronPipelines.listWorkspace({ project, stack?, limit? })` returns matching

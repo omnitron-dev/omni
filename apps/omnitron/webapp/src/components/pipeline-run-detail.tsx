@@ -105,7 +105,7 @@ export function PipelineRunDetail({
             {step.kind === 'deploy'
               ? (step.deployment ? `Deployment · ${step.deployment.target.project}/${step.deployment.target.stack}` : 'Deployment')
               : `${step.kind ?? 'shell'} · ${targetLabel(step.nodeId)}`}
-            {step.remoteOutcome === 'completed' && ' · Remote command completed'}
+            {step.remoteOutcome === 'completed' && (step.kind === 'xec' ? ' · Script exited' : ' · Remote command exited')}
             {step.remoteOutcome === 'unconfirmed' && !activeRun(run) && ' · Remote command unconfirmed'}
           </Typography>
           {step.error && (

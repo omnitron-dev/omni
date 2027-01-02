@@ -196,14 +196,42 @@ describe('pipeline CLI uses the shared machine output protocol', () => {
   );
   it('points to the original run after a lost cancel reply without issuing another cancellation', async () => {
     setEnvOverride({ OMNITRON_OUTPUT: 'human' });
-    vi.spyOn(log, 'error').mockImplementation(() => {});
+    const error = vi.spyOn(log, 'error').mockImplementation(() => {});
     const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
     service.cancelRun.mockRejectedValue(Error('Reply lost'));
+    service.getRunStatus.mockResolvedValue({ id: 'copy-id', status: 'running' });
     await pipelineCancelCommand('copy-id');
     expect(service.cancelRun).toHaveBeenCalledExactlyOnceWith({ runId: 'copy-id' });
+    expect(service.getRunStatus).toHaveBeenCalledExactlyOnceWith({ runId: 'copy-id' });
+    expect(error).toHaveBeenCalledWith('Cancellation was not confirmed. Observed run status: running.');
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('omnitron pipeline status copy-id'));
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('remote node before retrying'));
     expect(process.exitCode).toBe(1);
+  });
+  it.each([
+    ['live', { id: 'copy-id', status: 'running' }, 'running'],
+    ['terminal', { id: 'copy-id', status: 'cancelled' }, 'cancelled'],
+    ['unknown exit', { id: 'copy-id', status: 'interrupted' }, 'interrupted'],
+    ['another run', { id: 'other-id', status: 'success' }, null],
+    ['no ID', { status: 'success' }, null],
+    ['invalid status', { id: 'copy-id', status: 'private-status' }, null],
+    ['missing', null, null],
+    ['failed read', Error('private-read-error'), null],
+  ] as const)('projects only the observed status after a lost cancellation reply (%s)', async (_, read, observedStatus) => {
+    service.cancelRun.mockRejectedValue(Object.assign(Error('private-reply'), { code: 'ECONNRESET' }));
+    if (read instanceof Error) service.getRunStatus.mockRejectedValue(read);
+    else service.getRunStatus.mockResolvedValue(read && { ...read, params: { source: 'private-input' },
+      steps: [{ name: 'private-step', output: 'private-output', stderr: 'private-stderr' }] });
+    const result = await capture(() => pipelineCancelCommand('copy-id'));
+    expect(result.exitCode).toBe(1);
+    expect(result.out).toBe('');
+    expect(JSON.parse(result.err)).toEqual({ ok: false, runId: 'copy-id', outcome: 'unconfirmed', observedStatus,
+      error: expect.stringContaining('Cancellation was not confirmed') });
+    expect(result.err).not.toMatch(/other-id|private-|acknowledged/);
+    expect(service.cancelRun).toHaveBeenCalledExactlyOnceWith({ runId: 'copy-id' });
+    expect(service.getRunStatus).toHaveBeenCalledExactlyOnceWith({ runId: 'copy-id' });
+    expect(service.startRun).not.toHaveBeenCalled();
+    expect(service.resumeRun).not.toHaveBeenCalled();
   });
   it('preserves both cancellation and status receipts without mixing warnings into machine output', async () => {
     const result = { success: true, status: 'interrupted', unconfirmed: ['copy'] };

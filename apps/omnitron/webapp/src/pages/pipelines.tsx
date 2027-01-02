@@ -1,10 +1,10 @@
 import { Link as RouterLink, useSearchParams } from 'react-router-dom';
 import { flowHref, useWorkspace } from 'src/routes/workspace';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
 import Dialog from '@mui/material/Dialog';
-import { PipelineRunDetail, activeRun as active, pipelineCodeSx as codeSx } from 'src/components/pipeline-run-detail';
+import { PipelineRunDetail, activeRun as active, pipelineCodeSx as codeSx, runColors } from 'src/components/pipeline-run-detail';
 import DialogActions from '@mui/material/DialogActions';
 import DialogContent from '@mui/material/DialogContent';
 import DialogTitle from '@mui/material/DialogTitle';
@@ -137,10 +137,16 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
     enabled: mayReadSelection,
     resourceKey: selectedRun,
   });
+  // Scope the notice to this reader. Changing selection or losing read access
+  // retires the poller, even when the same ID is subsequently opened again.
+  const reader = useMemo(() => ({ selectedRun, mayReadSelection }), [selectedRun, mayReadSelection]);
+  const [cancelCheck, setCancelCheck] = useState<{ reader: typeof reader; pipelineId: string } | null>(null);
+  const lostReply = cancelCheck?.reader === reader;
   const selected = runs.find(item => item.id === selectedRun);
   // Project history already resolves imported runtime aliases on the controller.
   // Check the returned identities, never infer membership from display names.
   const mismatch = detail.data && (detail.data.id !== selectedRun ||
+    (lostReply && detail.data.pipelineId !== cancelCheck.pipelineId) ||
     (selected && detail.data.pipelineId !== selected.pipelineId));
   const run = mayReadSelection && !mismatch ? detail.data : null;
   const stale = detail.error !== null || (!!workspace && scoped.error !== null);
@@ -148,11 +154,30 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
   const act = async (operation: () => Promise<unknown>) => {
     setPending(true);
     setActionError(null);
+    setCancelCheck(null);
     try {
       await operation();
       await refresh();
     } catch (cause) {
       setActionError(message(cause));
+    } finally {
+      setPending(false);
+    }
+  };
+  const cancelRun = async (current: PipelineRun) => {
+    setPending(true);
+    setActionError(null);
+    setCancelCheck(null);
+    try {
+      try {
+        await pipelines.cancelRun({ runId: current.id });
+      } catch {
+        setCancelCheck({ reader, pipelineId: current.pipelineId });
+        await detail.refresh();
+        return;
+      }
+      await detail.refresh();
+      await refresh();
     } finally {
       setPending(false);
     }
@@ -439,6 +464,13 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
         </Alert>}
         <Box key={selectedRun} role="region" aria-label="Run details" tabIndex={0}
           sx={{ minWidth: 0, minHeight: 0, overflow: 'auto', p: { xs: 1.5, sm: 2 }, overflowWrap: 'anywhere' }}>
+          {lostReply && (
+            <Alert severity="warning" variant="outlined" sx={{ mb: 2 }}>
+              Cancellation was not confirmed. {pending ? 'Checking run status…' :
+                run && !stale && Object.hasOwn(runColors, run.status) ? `Observed run status: ${run.status}.` : 'Current run status unavailable.'}
+              {' '}Check any remote work on the node before retrying.
+            </Alert>
+          )}
           {actionError && (
             <Alert severity="error" variant="outlined" sx={{ mb: 2 }}>
               {actionError}
@@ -476,12 +508,7 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
                     variant="outlined"
                     aria-describedby={run.status === 'pending' || run.status === 'running' ? 'pipeline-cancel-advice' : undefined}
                     disabled={blocked || run.status === 'cancelling'}
-                    onClick={() =>
-                      act(async () => {
-                        await pipelines.cancelRun({ runId: run.id });
-                        await detail.refresh();
-                      })
-                    }
+                    onClick={() => cancelRun(run)}
                   >
                     Cancel run
                   </Button>

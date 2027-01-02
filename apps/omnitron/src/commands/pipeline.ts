@@ -350,16 +350,26 @@ export async function pipelineCheckCommand(file: string): Promise<void> {
 
 export async function pipelineCancelCommand(runId: string): Promise<void> {
   const check = `Inspect "omnitron pipeline status ${runId}". ${remoteWorkWarning}`;
+  let result;
   try {
-    const result = await withPipelines((svc) => svc.cancelRun({ runId }));
-    if (emitJson({ runId, ...result })) return;
-    const status = result.status ? ` Run status: ${result.status}.` : '';
-    const pending = result.unconfirmed?.length ? ` Unconfirmed steps: ${result.unconfirmed.join(', ')}.` : '';
-    log.warn(`Controller acknowledged the cancellation request.${status}${pending} ${check}`);
-  } catch (error) {
-    if (!emitError(`Failed: ${(error as Error).message}`)) log.warn(check);
+    result = await withPipelines(svc => svc.cancelRun({ runId }));
+  } catch {
+    // An independent read cannot establish what happened to this request.
+    // Neither the RPC errors nor the full run belong in a cancellation error.
+    const run = await withPipelines(svc => svc.getRunStatus({ runId })).catch(() => null);
+    const observedStatus = run?.id === runId &&
+      ['awaiting-review', 'pending', 'running', 'cancelling', 'success', 'failed', 'cancelled', 'interrupted'].includes(run.status)
+      ? run.status : null;
+    const observation = observedStatus ? `Observed run status: ${observedStatus}.` : 'Current run status unavailable.';
+    if (!emitError(`Cancellation was not confirmed. ${observation}`, { runId, outcome: 'unconfirmed', observedStatus }))
+      log.warn(check);
     process.exitCode = 1;
+    return;
   }
+  if (emitJson({ runId, ...result })) return;
+  const status = result.status ? ` Run status: ${result.status}.` : '';
+  const pending = result.unconfirmed?.length ? ` Unconfirmed steps: ${result.unconfirmed.join(', ')}.` : '';
+  log.warn(`Controller acknowledged the cancellation request.${status}${pending} ${check}`);
 }
 
 /** Start only the exact prepared request. Duplicate delivery returns its receipt. */

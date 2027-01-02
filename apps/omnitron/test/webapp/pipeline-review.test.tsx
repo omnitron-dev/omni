@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { createMemoryRouter, MemoryRouter, RouterProvider } from 'react-router-dom';
 import '@testing-library/jest-dom/vitest';
 
 const { definition, prepare, execute, readRun, cancel } = vi.hoisted(() => ({
@@ -50,6 +50,73 @@ import PipelinesPage from '../../webapp/src/pages/pipelines.js';
 import { PipelineRunDetail } from '../../webapp/src/components/pipeline-run-detail.js';
 
 describe('automation review', () => {
+  it.each([
+    ['running', { status: 'running' }, 'running'],
+    ['cancelled', { status: 'cancelled' }, 'cancelled'],
+    ['missing', null, null],
+    ['missing ID', { id: undefined }, null],
+    ['another ID', { id: 'foreign-run' }, null],
+    ['another pipeline', { pipelineId: 'foreign-definition' }, null],
+    ['read denied', Object.assign(Error('private-denial'), { code: 403 }), null],
+    ['read failed', Error('private-failure'), null],
+  ] as const)('checks the same run once without asserting cancellation after a lost reply (%s)', async (_, result, expected) => {
+    const run = { id: 'copy-id', pipelineId: definition.id, startedAt: definition.createdAt,
+      status: 'running', triggeredBy: 'operator', steps: [] };
+    readRun.mockResolvedValueOnce(run);
+    if (result instanceof Error) readRun.mockRejectedValueOnce(result);
+    else readRun.mockResolvedValueOnce(result && { ...run, ...result, params: { source: 'private-input' },
+      steps: [{ name: 'Copy', status: 'running', duration: 10, output: 'private-output' }] });
+    cancel.mockRejectedValueOnce(Error('private-reply'));
+    try {
+      render(<MemoryRouter initialEntries={['/pipelines?view=runs&run=copy-id']}><PipelinesPage /></MemoryRouter>);
+      fireEvent.click(await screen.findByRole('button', { name: 'Cancel run' }));
+      const warning = await screen.findByText(expected ? `Observed run status: ${expected}.` : 'Current run status unavailable.', { exact: false });
+      expect(warning).toHaveTextContent('Cancellation was not confirmed');
+      expect(warning).not.toHaveTextContent(/private-|foreign-|acknowledged/);
+      expect(screen.queryByText(/private-reply|foreign-run|foreign-definition|private-denial|private-failure/)).toBeNull();
+      if (!expected) expect(screen.queryByText('private-output')).toBeNull();
+      expect(readRun.mock.calls).toEqual([[{ runId: run.id }], [{ runId: run.id }]]);
+      expect(cancel).toHaveBeenCalledExactlyOnceWith({ runId: run.id });
+      expect(execute).not.toHaveBeenCalled();
+    } finally {
+      readRun.mockReset();
+      cancel.mockReset();
+    }
+  });
+
+  it('retires the lost-reply notice and late status when the operator changes runs', async () => {
+    const first = { id: 'copy-id', pipelineId: definition.id, startedAt: definition.createdAt,
+      status: 'running', triggeredBy: 'operator', steps: [] };
+    let finish!: () => void;
+    readRun.mockResolvedValueOnce(first)
+      .mockImplementationOnce(() => new Promise(resolve => {
+        finish = () => resolve({ ...first, status: 'cancelled', steps: [{ name: 'Late response', status: 'cancelled' }] });
+      }))
+      .mockResolvedValueOnce({ ...first, id: 'second-id' });
+    cancel.mockRejectedValueOnce(Error('Lost reply'));
+    const router = createMemoryRouter([{ path: '/pipelines', element: <PipelinesPage /> }],
+      { initialEntries: ['/pipelines?view=runs&run=copy-id'] });
+    try {
+      render(<RouterProvider router={router} />);
+      const button = await screen.findByRole('button', { name: 'Cancel run' });
+      fireEvent.click(button);
+      await screen.findByText(/Checking run status/);
+      expect(button).toBeDisabled();
+      fireEvent.click(button);
+      await act(async () => { await router.navigate('/pipelines?view=runs&run=second-id'); });
+      await screen.findByText('second-id');
+      await act(async () => { finish(); });
+      expect(screen.queryByText(/Cancellation was not confirmed|Late response/)).toBeNull();
+      expect(screen.getByText('second-id')).toBeVisible();
+      expect(cancel).toHaveBeenCalledExactlyOnceWith({ runId: first.id });
+      expect(readRun.mock.calls.map(([arg]) => arg.runId)).toEqual([first.id, first.id, 'second-id']);
+    } finally {
+      router.dispose();
+      readRun.mockReset();
+      cancel.mockReset();
+    }
+  });
+
   it('warns before cancellation and identifies the remote command still needing verification afterwards', async () => {
     const run = { id: 'copy-id', pipelineId: definition.id, status: 'running', startedAt: definition.createdAt,
       triggeredBy: 'operator', steps: [{ name: 'Copy', status: 'running', nodeId: 'node-id', duration: 10, remoteOutcome: 'unconfirmed' }] };

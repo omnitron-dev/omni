@@ -3,12 +3,14 @@ import type { PipelineRun, PipelineRecoveryReview, PipelineRunStepResult } from 
 
 /** A host projects the remaining graph; Xec still owns scheduling and execution. */
 export function completedStep(step: PipelineRunStepResult): boolean {
+  if (step.remoteOutcome === 'unconfirmed') return false;
   // The issuer's reachability can change while a run is stopped. Recheck it on every continuation.
   if (step.kind === 'build-issuer') return false;
   return step.status === 'success' || (step.status === 'skipped' && step.exitCode === 0);
 }
 
 export function recoverableStep(step: PipelineRunStepResult): boolean {
+  if (step.remoteOutcome === 'unconfirmed') return false;
   if (completedStep(step)) return false;
   if (step.kind === 'build-issuer') return true;
   // Persisting step-start precedes dispatch. No such record means no effect was authorized.

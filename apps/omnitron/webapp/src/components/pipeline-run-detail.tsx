@@ -14,7 +14,7 @@ export const runColors: Record<string, 'success' | 'error' | 'info' | 'warning' 
   pending: 'default',
   cancelling: 'warning',
   interrupted: 'warning',
-  cancelled: 'default',
+  cancelled: 'warning',
 };
 export const activeRun = (run: Pick<PipelineRun, 'status'>) => ['pending', 'running', 'cancelling'].includes(run.status);
 export const pipelineCodeSx = {
@@ -73,9 +73,10 @@ export function PipelineRunDetail({
       {issuer?.lastIssuerFailure && issuer.issuerObservation?.status === 'reachable' && <Typography variant="caption">
         Previous builder check · {issuer.lastIssuerFailure.status} · {formatDate(issuer.lastIssuerFailure.observedAt)}
       </Typography>}
-      {run.status === 'interrupted' && (
+      {(['cancelling', 'cancelled', 'interrupted'].includes(run.status) || run.steps.some(step => step.status === 'cancelled')) && (
         <Alert severity="warning" variant="outlined">
-          The executor stopped before recording completion.
+          {run.status === 'interrupted' ? 'The controller could not confirm completion.' : 'Cancellation does not undo changes.'}
+          {' '}Remote work may still be running. Check the process and its result on the remote node before retrying.
         </Alert>
       )}
       {run.recovery && <Alert severity={run.recovery.blocked.length ? 'warning' : 'info'} variant="outlined" sx={{ overflowWrap: 'anywhere' }}>
@@ -104,6 +105,8 @@ export function PipelineRunDetail({
             {step.kind === 'deploy'
               ? (step.deployment ? `Deployment · ${step.deployment.target.project}/${step.deployment.target.stack}` : 'Deployment')
               : `${step.kind ?? 'shell'} · ${targetLabel(step.nodeId)}`}
+            {step.remoteOutcome === 'completed' && ' · Remote command completed'}
+            {step.remoteOutcome === 'unconfirmed' && !activeRun(run) && ' · Remote command unconfirmed'}
           </Typography>
           {step.error && (
             <Alert severity="error" variant="outlined" sx={{ mb: 1, overflowWrap: 'anywhere' }}>

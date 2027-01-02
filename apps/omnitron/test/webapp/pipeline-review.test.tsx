@@ -4,7 +4,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import '@testing-library/jest-dom/vitest';
 
-const { definition, prepare, execute } = vi.hoisted(() => ({
+const { definition, prepare, execute, readRun, cancel } = vi.hoisted(() => ({
   definition: {
     id: 'definition',
     name: 'inspect',
@@ -29,6 +29,8 @@ const { definition, prepare, execute } = vi.hoisted(() => ({
   prepare: vi.fn(async ({ runId }: { runId: string }) => ({ id: runId, status: 'awaiting-review',
     review: { protocol: 1, digest: 'b'.repeat(64), projects: [], parameterNames: [] } })),
   execute: vi.fn(async ({ runId }: { runId: string }) => ({ id: runId, status: 'running' })),
+  readRun: vi.fn(),
+  cancel: vi.fn(),
 }));
 vi.mock('src/netron/client', () => ({
   pipelines: {
@@ -37,7 +39,8 @@ vi.mock('src/netron/client', () => ({
     listRuns: async () => [],
     prepareRun: prepare,
     startRun: execute,
-    getRunStatus: async () => null,
+    getRunStatus: readRun,
+    cancelRun: cancel,
   },
   nodes: { listNodes: async () => [{ id: 'node-id', name: 'edge-a' }] },
 }));
@@ -47,6 +50,37 @@ import PipelinesPage from '../../webapp/src/pages/pipelines.js';
 import { PipelineRunDetail } from '../../webapp/src/components/pipeline-run-detail.js';
 
 describe('automation review', () => {
+  it('warns before cancellation and identifies the remote command still needing verification afterwards', async () => {
+    const run = { id: 'copy-id', pipelineId: definition.id, status: 'running', startedAt: definition.createdAt,
+      triggeredBy: 'operator', steps: [{ name: 'Copy', status: 'running', nodeId: 'node-id', duration: 10, remoteOutcome: 'unconfirmed' }] };
+    readRun.mockResolvedValue(run);
+    cancel.mockImplementationOnce(async () => {
+      readRun.mockResolvedValue({ ...run, status: 'interrupted',
+        steps: [{ ...run.steps[0], status: 'interrupted', error: 'Remote completion was not confirmed.' }] });
+      return { success: true, status: 'interrupted', unconfirmed: ['Copy'] };
+    });
+    try {
+      render(<MemoryRouter initialEntries={['/pipelines?view=runs&run=copy-id']}><PipelinesPage /></MemoryRouter>);
+      const control = await screen.findByRole('button', { name: 'Cancel run' });
+      expect(control).toHaveAccessibleDescription(/remote process can continue after cancellation/);
+      expect(screen.queryByText(/Remote command unconfirmed/)).toBeNull();
+      fireEvent.click(control);
+      expect(await screen.findByText(/edge-a.*Remote command unconfirmed/)).toBeInTheDocument();
+      expect(screen.getByText('Remote completion was not confirmed.')).toBeInTheDocument();
+      expect(screen.getByText(/Remote work may still be running/)).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Cancel run' })).toBeNull();
+      expect(cancel).toHaveBeenCalledExactlyOnceWith({ runId: run.id });
+    } finally {
+      readRun.mockReset();
+      cancel.mockReset();
+    }
+  });
+  it.each(['cancelling', 'cancelled'] as const)('warns on reopening a %s run from an older controller', status => {
+    render(<PipelineRunDetail run={{ id: 'copy-id', pipelineId: definition.id, status,
+      startedAt: definition.createdAt, completedAt: null, triggeredBy: 'operator', params: {}, steps: [],
+    }} />);
+    expect(screen.getByRole('alert')).toHaveTextContent('Check the process and its result on the remote node before retrying');
+  });
   it('shows a release attempt identity and unconfirmed effects in the existing run detail', () => {
     render(<PipelineRunDetail run={{ id: 'release-run', pipelineId: 'definition', status: 'failed',
       startedAt: '2026-11-12T00:00:00Z', completedAt: '2026-11-12T00:00:01Z', triggeredBy: 'operator', params: {},

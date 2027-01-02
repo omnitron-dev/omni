@@ -104,10 +104,13 @@ export class PipelineRpcService implements IOmnitronPipelinesService {
   }
 
   @Public({ auth: { roles: ADMIN_ROLES } })
-  async cancelRun(data: { runId: string }): Promise<{ success: boolean }> {
+  async cancelRun(data: { runId: string }) {
     await this.authorize('cancel.requested', data.runId);
     await this.pipelines.cancelRun(data.runId);
-    return { success: true };
+    const run = await this.pipelines.getRunStatus(data.runId);
+    if (!run) throw Error('Cancellation outcome unavailable. Check the original run ID.');
+    const unconfirmed = run.steps.filter(step => step.remoteOutcome === 'unconfirmed').map(step => step.name);
+    return { success: true, status: run.status, unconfirmed };
   }
 
   @Public({ auth: { roles: ADMIN_ROLES } })

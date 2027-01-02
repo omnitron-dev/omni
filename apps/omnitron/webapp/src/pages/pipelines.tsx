@@ -464,11 +464,17 @@ function PipelineInventory({ workspace, reads, workspaceSection, setWorkspaceSec
                 </Can>
               )}
               <Can permission="OmnitronPipelines.cancelRun">
+                {(run.status === 'pending' || run.status === 'running') && (
+                  <Typography id="pipeline-cancel-advice" variant="body2">
+                    A remote process can continue after cancellation. Check its result on the node before retrying.
+                  </Typography>
+                )}
                 {(active(run) || run.status === 'awaiting-review') && (
                   <Button
                     sx={{ mt: 2 }}
                     color="warning"
                     variant="outlined"
+                    aria-describedby={run.status === 'pending' || run.status === 'running' ? 'pipeline-cancel-advice' : undefined}
                     disabled={blocked || run.status === 'cancelling'}
                     onClick={() =>
                       act(async () => {

@@ -317,6 +317,12 @@ When a search leaves one result and your account can read
 the panel and restores focus. Use **Copy run ID** to share the exact request.
 If an update fails, **Refresh run details** before continuing or cancelling a run.
 
+**Cancel run** requests cancellation from the controller. After a lost reply,
+refresh the same run ID. Even when the run shows **Cancelled**, a remote step
+may still be running and any writes can remain in place. Before retrying or
+cleaning up, verify that the process has finished and check the result on the
+remote node. For a copy, inspect the destination contents as well.
+
 **Notifications** in the header combines up to 100 firing alerts across workspaces with the latest 64 flow messages for the selected project and stack. Changing workspace switches the flow list. The unread count covers both sources even with desktop alerts and sound off.
 
 Open **Notifications** with Enter or Space, select **Unread**, then filter by source. Open a title to review the firing list or the corresponding flow when your account has access. Choose **Mark read** on one row or **Mark visible as read** for the filtered list. Later arrivals stay unread. Reading an alert never acknowledges the incident. Escape closes the center and returns focus to the header.

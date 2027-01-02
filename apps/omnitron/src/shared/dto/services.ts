@@ -748,7 +748,7 @@ export interface IOmnitronPipelinesService {
   prepareRun(data: PreparePipelineRun): Promise<PipelineRun>;
   startRun(data: StartPipelineRun): Promise<PipelineRun>;
   executePipeline(data: PreparePipelineRun): Promise<PipelineRun>;
-  cancelRun(data: { runId: string }): Promise<{ success: boolean }>;
+  cancelRun(data: { runId: string }): Promise<{ success: boolean; status?: PipelineRun['status']; unconfirmed?: string[] }>;
   getRunStatus(data: { runId: string }): Promise<PipelineRun | null>;
   listRuns(data?: { pipelineId?: string; limit?: number }): Promise<PipelineRunSummary[]>;
 }

@@ -236,6 +236,8 @@ export interface PipelineRunStepResult {
   issuerObservation?: BuildIssuerObservation;
   lastIssuerFailure?: BuildIssuerObservation;
   executions?: PipelineReleaseExecution[];
+  /** A command sent to another node may outlive its local executor. */
+  remoteOutcome?: 'unconfirmed' | 'completed';
   deployment?: PipelineDeploymentEvidence;
   /** Successful build on the issuer, bound to the approved project and framework revisions. */
   releaseBuild?: { releaseId: string; manifestSha256: string; captureFor?: string; declarationsSha256?: string };

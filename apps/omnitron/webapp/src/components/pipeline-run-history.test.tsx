@@ -27,6 +27,13 @@ function view(runs: PipelineRunSummary[], onOpen?: (row: PipelineRunSummary) => 
 }
 afterEach(() => cleanup());
 
+it.each(['cancelled', 'cancelling', 'interrupted'] as const)('flags remote work for a %s run even without detail access', status => {
+  render(view([summary, { ...failed, status }]));
+  const warning = 'Check any remote work on the node.';
+  expect(within(screen.getByRole('row', { name: /run-02/ })).getByText(warning)).toBeVisible();
+  expect(within(screen.getByRole('row', { name: /run-01/ })).queryByText(warning)).toBeNull();
+});
+
 it('does not infer a name from another definition or report elapsed time for an unfinished failure', () => {
   render(view([summary, failed]));
   const first = within(screen.getByRole('row', { name: /run-01/ }));

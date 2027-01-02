@@ -193,6 +193,16 @@ async function issuerPipeline(svc: IOmnitronPipelinesService, definition: Pipeli
   }
 }
 
+const remoteWorkWarning = 'Remote work may still be running. Check the process and its result on the remote node before retrying.';
+
+function describeRun(run: PipelineRun, label: string, print = log.info) {
+  if (['cancelling', 'cancelled', 'interrupted'].includes(run.status) || run.steps?.some(step => step.status === 'cancelled')) {
+    log.warn(`${label}. ${remoteWorkWarning}`);
+  } else {
+    print(label);
+  }
+}
+
 export async function pipelineRunCommand(id: string | PipelineDef, options: { paramsFile?: string; runId?: string; prepare?: boolean; expectedRevision?: string } = {}): Promise<void> {
   const runId = options.runId ?? randomUUID();
   try {
@@ -226,7 +236,7 @@ export async function pipelineRunCommand(id: string | PipelineDef, options: { pa
       return finish(svc, prepared);
     }, LONG_REQUEST_TIMEOUT);
     if (['failed', 'interrupted', 'cancelled'].includes(run.status)) process.exitCode = 1;
-    if (!emitJson(run)) log.success(`Pipeline run ${run.id}: ${run.status}${run.review ? ` · review ${run.review.digest}` : ''}`);
+    if (!emitJson(run)) describeRun(run, `Pipeline run ${run.id}: ${run.status}${run.review ? ` · review ${run.review.digest}` : ''}`, log.success);
   } catch (err) {
     emitError(`Run ${runId}: ${(err as Error).message}. Inspect pipeline status ${runId}; retain this ID when retrying.`);
     process.exitCode = 1;
@@ -266,12 +276,14 @@ export async function pipelineStatusCommand(runId: string, options: { output?: b
     if (['failed', 'cancelled', 'interrupted'].includes(run.status)) process.exitCode = 1;
     if (emitJson(run)) return;
 
-    log.info(`Run ${run.id}: ${run.status}`);
+    describeRun(run, `Run ${run.id}: ${run.status}`);
 
     if (Array.isArray(run.steps)) {
       for (const step of run.steps) {
-        const icon = step.status === 'success' ? '[OK]' : step.status === 'failed' ? '[FAIL]' : '[SKIP]';
-        log.info(`  ${icon} ${step.name} (${step.duration}ms)${step.error ? ` — ${step.error}` : ''}`);
+        const icon = step.status === 'success' ? '[OK]' : step.status === 'failed' ? '[FAIL]'
+          : step.status === 'skipped' ? '[SKIP]' : `[${step.status.toUpperCase()}]`;
+        const remote = step.remoteOutcome ? ` · remote command ${step.remoteOutcome}` : '';
+        log.info(`  ${icon} ${step.name} (${step.duration}ms)${remote}${step.error ? ` — ${step.error}` : ''}`);
         if (options.output) {
           if (step.output) console.log(step.output);
           if (step.stderr) console.error(step.stderr);
@@ -281,7 +293,8 @@ export async function pipelineStatusCommand(runId: string, options: { output?: b
     }
 
     if (run.completedAt) {
-      log.info(`Completed: ${new Date(run.completedAt).toLocaleString()}`);
+      const label = ['cancelled', 'interrupted'].includes(run.status) ? 'Run record closed' : 'Completed';
+      log.info(`${label}: ${new Date(run.completedAt).toLocaleString()}`);
     }
   } catch (err) {
     emitError(`Failed: ${(err as Error).message}`);
@@ -336,11 +349,15 @@ export async function pipelineCheckCommand(file: string): Promise<void> {
 }
 
 export async function pipelineCancelCommand(runId: string): Promise<void> {
+  const check = `Inspect "omnitron pipeline status ${runId}". ${remoteWorkWarning}`;
   try {
     const result = await withPipelines((svc) => svc.cancelRun({ runId }));
-    if (!emitJson({ runId, ...result })) log.success(`Run ${runId} is no longer executing`);
+    if (emitJson({ runId, ...result })) return;
+    const status = result.status ? ` Run status: ${result.status}.` : '';
+    const pending = result.unconfirmed?.length ? ` Unconfirmed steps: ${result.unconfirmed.join(', ')}.` : '';
+    log.warn(`Controller acknowledged the cancellation request.${status}${pending} ${check}`);
   } catch (error) {
-    emitError(`Failed: ${(error as Error).message}`);
+    if (!emitError(`Failed: ${(error as Error).message}`)) log.warn(check);
     process.exitCode = 1;
   }
 }
@@ -350,7 +367,7 @@ export async function pipelineStartCommand(runId: string, options: { expectedDig
   try {
     const params = options.paramsFile ? JSON.parse(await readFile(options.paramsFile, 'utf8')) : undefined;
     const run = await withPipelines(svc => svc[resume ? 'resumeRun' : 'startRun']({ runId, expectedDigest: options.expectedDigest, params }), LONG_REQUEST_TIMEOUT);
-    if (!emitJson(run)) log.info(`Run ${run.id}: ${run.status}`);
+    if (!emitJson(run)) describeRun(run, `Run ${run.id}: ${run.status}`);
     if (['failed', 'interrupted', 'cancelled'].includes(run.status)) process.exitCode = 1;
   } catch (error) {
     emitError(`Run ${runId}: ${(error as Error).message}. Inspect its receipt before retrying.`);
@@ -361,7 +378,7 @@ export async function pipelineStartCommand(runId: string, options: { expectedDig
 export async function pipelineReconcileCommand(runId: string): Promise<void> {
   try {
     const run = await withPipelines(svc => svc.reconcileRun({ runId }));
-    if (!emitJson(run)) log.info(`Run ${run.id}: ${run.status} · recovery ${run.recovery?.digest ?? 'unavailable'}`);
+    if (!emitJson(run)) describeRun(run, `Run ${run.id}: ${run.status} · recovery ${run.recovery?.digest ?? 'unavailable'}`);
     if (run.recovery?.blocked.length) process.exitCode = 1;
   } catch (error) { emitError(`Reconciliation failed: ${(error as Error).message}`); process.exitCode = 1; }
 }

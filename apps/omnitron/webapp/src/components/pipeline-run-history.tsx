@@ -95,6 +95,8 @@ export function PipelineRunHistory({ runs, loading, error, scoped, onOpen, viewp
       render: run => <Stack spacing={0.5} sx={{ alignItems: 'flex-start', pt: 0.5 }}>
         <Chip size="small" variant="outlined" label={statusLabels[run.status] ?? run.status}
           color={runColors[run.status] ?? 'default'} sx={[multilineChipSx, { textAlign: 'center' }]} />
+        {['cancelled', 'cancelling', 'interrupted'].includes(run.status) &&
+          <Typography variant="caption">Check any remote work on the node.</Typography>}
         {compact && <Typography variant="caption" color="text.secondary">
           {formatDate(run.startedAt)}<br />Duration {duration(run)}
         </Typography>}

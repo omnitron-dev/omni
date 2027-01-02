@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { log } from '@xec-sh/kit';
 import { readFile } from 'node:fs/promises';
 import { resetEnvCache, setEnvOverride } from '../../src/shared/env-config.js';
 
-const { service } = vi.hoisted(() => ({ service: { prepareRun: vi.fn(), resumeRun: vi.fn(), reconcileRun: vi.fn(), startRun: vi.fn(), executePipeline: vi.fn(), getRunStatus: vi.fn(), listPipelines: vi.fn(), getPipeline: vi.fn(), updatePipeline: vi.fn(), createPipeline: vi.fn() } }));
+const { service } = vi.hoisted(() => ({ service: { cancelRun: vi.fn(), prepareRun: vi.fn(), resumeRun: vi.fn(), reconcileRun: vi.fn(), startRun: vi.fn(), executePipeline: vi.fn(), getRunStatus: vi.fn(), listPipelines: vi.fn(), getPipeline: vi.fn(), updatePipeline: vi.fn(), createPipeline: vi.fn() } }));
 vi.mock('node:fs/promises', async (importOriginal) => ({
   ...await importOriginal<typeof import('node:fs/promises')>(), readFile: vi.fn(),
 }));
@@ -10,7 +11,7 @@ vi.mock('../../src/daemon/daemon-client.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../src/daemon/daemon-client.js')>(),
   createDaemonClient: () => ({ service: async () => service, disconnect: async () => {} }),
 }));
-import { pipelineShowCommand, pipelineCheckCommand, pipelineListCommand, pipelineStatusCommand, pipelineSaveCommand, pipelineRunCommand, pipelineStartCommand, pipelineReconcileCommand } from '../../src/commands/pipeline.js';
+import { pipelineCancelCommand, pipelineShowCommand, pipelineCheckCommand, pipelineListCommand, pipelineStatusCommand, pipelineSaveCommand, pipelineRunCommand, pipelineStartCommand, pipelineReconcileCommand } from '../../src/commands/pipeline.js';
 import { hasEmittedJson } from '../../src/commands/output.js';
 import { pipelineShellReceipt } from '../../data/operations/pipeline-shell-receipt.js';
 import { deploymentBuildDefinition } from '../../src/services/deployment-build-pipeline.js';
@@ -171,6 +172,65 @@ describe('pipeline CLI uses the shared machine output protocol', () => {
     expect(service.reconcileRun).toHaveBeenCalledWith({ runId: 'run' });
     expect(service.resumeRun).toHaveBeenCalledWith({ runId: 'run', expectedDigest: 'c'.repeat(64), params: undefined });
     expect(service.startRun).not.toHaveBeenCalled();
+  });
+  it.each([{ success: true }, { success: true, status: 'interrupted', unconfirmed: ['copy'] }])(
+    'reports cancellation as a controller acknowledgement for %j', async result => {
+      setEnvOverride({ OMNITRON_OUTPUT: 'human' });
+      const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+      const success = vi.spyOn(log, 'success').mockImplementation(() => {});
+      service.cancelRun.mockResolvedValue(result);
+      await pipelineCancelCommand('copy-id');
+      expect(service.cancelRun).toHaveBeenCalledExactlyOnceWith({ runId: 'copy-id' });
+      expect(service.getRunStatus).not.toHaveBeenCalled();
+      expect(success).not.toHaveBeenCalled();
+      const message = warn.mock.calls[0]?.[0];
+      expect(message).toContain('omnitron pipeline status copy-id');
+      expect(message).toContain('Remote work may still be running');
+      expect(message).toContain('Check the process and its result on the remote node before retrying');
+      expect(message).not.toContain('no longer executing');
+      if ('status' in result) {
+        expect(message).toContain('interrupted');
+        expect(message).toContain('Unconfirmed steps: copy');
+      }
+    }
+  );
+  it('points to the original run after a lost cancel reply without issuing another cancellation', async () => {
+    setEnvOverride({ OMNITRON_OUTPUT: 'human' });
+    vi.spyOn(log, 'error').mockImplementation(() => {});
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    service.cancelRun.mockRejectedValue(Error('Reply lost'));
+    await pipelineCancelCommand('copy-id');
+    expect(service.cancelRun).toHaveBeenCalledExactlyOnceWith({ runId: 'copy-id' });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('omnitron pipeline status copy-id'));
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('remote node before retrying'));
+    expect(process.exitCode).toBe(1);
+  });
+  it('preserves both cancellation and status receipts without mixing warnings into machine output', async () => {
+    const result = { success: true, status: 'interrupted', unconfirmed: ['copy'] };
+    const run = { id: 'copy-id', status: result.status, steps: [{ name: 'copy', remoteOutcome: 'unconfirmed' }] };
+    service.cancelRun.mockResolvedValue(result);
+    service.getRunStatus.mockResolvedValue(run);
+    const cancelled = await capture(() => pipelineCancelCommand(run.id));
+    expect(JSON.parse(cancelled.out)).toEqual({ ok: true, data: { runId: run.id, ...result } });
+    expect(cancelled.err).toBe('');
+    const status = await capture(() => pipelineStatusCommand(run.id));
+    expect(JSON.parse(status.out)).toEqual({ ok: true, data: run });
+    expect(status.err).toBe('');
+    expect(status.exitCode).toBe(1);
+  });
+  it.each(['cancelling', 'cancelled', 'interrupted'])('never labels a %s step as skipped', async status => {
+    setEnvOverride({ OMNITRON_OUTPUT: 'human' });
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    const info = vi.spyOn(log, 'info').mockImplementation(() => {});
+    service.getRunStatus.mockResolvedValue({ id: 'copy-id', status, steps: [
+      { name: 'copy', status, duration: 50, ...(status === 'interrupted' && { remoteOutcome: 'unconfirmed' }) },
+      { name: 'publish', status: 'skipped', duration: 0 },
+    ] });
+    await pipelineStatusCommand('copy-id');
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('remote node before retrying'));
+    expect(info).toHaveBeenCalledWith(expect.stringContaining(`[${status.toUpperCase()}] copy (50ms)`));
+    if (status === 'interrupted') expect(info).toHaveBeenCalledWith(expect.stringContaining('remote command unconfirmed'));
+    expect(info).toHaveBeenCalledWith(expect.stringContaining('[SKIP] publish'));
   });
   it.each(['success', 'running', 'failed', 'cancelled', 'interrupted'])(
     'returns one record for a %s run',

@@ -2234,6 +2234,27 @@ share a separate two-slot budget. These are admission limits, not tenant isolati
 or a distributed fair scheduler. A capacity rejection leaves the same request
 available for later admission. Cancel waiting requests without starting them.
 
+### Cancelling a pipeline run
+
+Use `omnitron pipeline cancel <run-id>` to request cancellation, then check
+`omnitron pipeline status <run-id>` with the same ID, including after a lost
+reply. A successful cancel reply means the controller handled the request.
+The run may already have finished. `cancelling` and `cancelled` describe the
+controller's run record. A remote command can keep running after either status
+appears. Cancellation does not undo writes. The controller records
+`remoteOutcome: "unconfirmed"` before dispatch. If a step still has this
+value when the run ends, the run becomes `interrupted`. Check the step on
+the node. An older controller may omit this field even if the step reached
+the node.
+
+Before retrying or cleaning up, check the process and its result on the
+remote node. For a file copy, verify that the writer has finished and check
+the destination against the expected contents. If you cannot confirm the
+outcome, retain the run ID and avoid repeating the operation. Deployment
+reconciliation cannot establish the outcome of an arbitrary shell command.
+
+### Run history and recovery
+
 `OmnitronPipelines.listWorkspace({ project, stack?, limit? })` returns matching
 definitions and recent run summaries for Console and SDK clients. It resolves
 imported stack names through the project catalogue and applies the run limit

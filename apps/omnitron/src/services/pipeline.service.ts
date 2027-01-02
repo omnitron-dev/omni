@@ -113,7 +113,16 @@ interface ReleaseCommand {
   spawned: boolean;
   unconfirmed: boolean;
 }
+type CommandBindings = Map<NonNullable<Command['onSpawn']>, ReleaseCommand | {
+  name: string; stopRetries: AbortController;
+} | null>;
 const live = ['pending', 'running', 'cancelling'];
+const missingRemoteExit = 'Remote completion was not confirmed. Check the original operation on the node before retrying.';
+
+function markUnconfirmed(step: PipelineRunStepResult): void {
+  step.status = 'interrupted';
+  step.error = missingRemoteExit;
+}
 const secretKey = /password|passphrase|secret|token|credential|private.?key|api.?key/i;
 
 /** Incomplete known secrets are withheld across stream chunk boundaries. */
@@ -234,6 +243,7 @@ export class PipelineService {
         const run = this.mapRun(row);
         for (const step of run.steps) {
           if (live.includes(step.status)) step.status = 'interrupted';
+          if (step.remoteOutcome === 'unconfirmed') markUnconfirmed(step);
           // Spawn and its acknowledgement cannot be one database transaction.
           // A prepared record therefore does not prove that effects never began.
           for (const attempt of step.executions ?? [])
@@ -559,7 +569,7 @@ export class PipelineService {
     const handle: ActiveRun = { pipelineId: row.pipelineId, projects, abort, done: admitted, ...(deploymentKey && { deploymentKey }) };
     this.activeRuns.set(runId, handle);
     const prepared: PreparedScript[] = [];
-    const commands = new Map<NonNullable<Command['onSpawn']>, ReleaseCommand | null>();
+    const commands: CommandBindings = new Map();
     let executionAdmission: string | undefined;
     try {
       await this.assertLifecycle?.();
@@ -690,7 +700,11 @@ export class PipelineService {
         if (step.kind !== 'release') {
           const original = command.onSpawn;
           const onSpawn: NonNullable<Command['onSpawn']> = child => original?.(child);
-          commands.set(onSpawn, null);
+          // A targeted Xec script runs locally and can still submit work to the remote node.
+          const remote = target ? { name: step.name, stopRetries: new AbortController() } : null;
+          commands.set(onSpawn, remote);
+          if (remote) command.signal = command.signal
+            ? AbortSignal.any([command.signal, remote.stopRetries.signal]) : remote.stopRetries.signal;
           command = { ...command, onSpawn };
         }
         graph.step(step.name, {
@@ -707,7 +721,7 @@ export class PipelineService {
         ...new Set([
           ...Object.values(params).filter((value): value is string => typeof value === 'string' && value.length > 0),
           ...[process.env, ...definition.steps.map((step) => step.env),
-            ...[...commands.values()].flatMap(binding => binding ? [binding.operation.command.env] : [])].flatMap(env => Object.entries(env ?? {}))
+            ...[...commands.values()].flatMap(binding => binding && 'operation' in binding ? [binding.operation.command.env] : [])].flatMap(env => Object.entries(env ?? {}))
             .filter(([key, value]) => secretKey.test(key) && typeof value === 'string' && value.length > 0)
             .map(([, value]) => value as string),
         ]),
@@ -744,7 +758,7 @@ export class PipelineService {
     signal: AbortSignal,
     secrets: string[],
     prepared: PreparedScript[],
-    commands: Map<NonNullable<Command['onSpawn']>, ReleaseCommand | null>,
+    commands: CommandBindings,
     deployments: Map<string, DeploymentBinding>,
     issuer?: PipelineBuildIssuer,
   ): Promise<void> {
@@ -761,8 +775,11 @@ export class PipelineService {
     const save = () => {
       const snapshot = JSON.stringify(run.steps);
       writes = writes
-        .then(() => this.db.updateTable('pipeline_runs').set({ steps: snapshot }).where('id', '=', run.id).execute())
-        .then(() => undefined);
+        .then(() => this.db.updateTable('pipeline_runs').set({ steps: snapshot }).where('id', '=', run.id)
+          .where('status', 'in', live).where(sql<boolean>`admission = ${executionAdmission}`).execute())
+        .then(([update]) => {
+          if (update?.numUpdatedRows !== 1n) throw Error('Pipeline attempt lost its claim before execution');
+        });
       return writes;
     };
     for (const [name, binding] of deployments) binding.run = async () => {
@@ -841,11 +858,30 @@ export class PipelineService {
       command.signal?.throwIfAborted();
       if (!command.onSpawn || !commands.has(command.onSpawn)) throw Error('Xec did not retain the admitted pipeline command binding');
       const binding = commands.get(command.onSpawn);
-      if (!binding) {
-        const result = await this.execution.execute(command);
-        if (run.activity?.kind === 'build' && result.exitCode === 0 && !buildJournalReceipt(result.stdout, run.activity))
-          throw Error('Issuer returned without a manifest receipt matching the reviewed build; inspect the issuer before retrying');
-        return result;
+      if (!binding) return this.execution.execute(command);
+      if ('stopRetries' in binding) {
+        const step = run.steps.find(item => item.name === binding.name)!;
+        if (step.remoteOutcome === 'unconfirmed') throw Error(missingRemoteExit);
+        // Persist before dispatch, including the interval before onSpawn. A
+        // crash or lost reply cannot turn this attempt into retriable work.
+        step.remoteOutcome = 'unconfirmed';
+        await save();
+        try {
+          await this.assertLifecycle?.();
+          command.signal?.throwIfAborted();
+          const result = await this.execution.execute(command);
+          if (result.aborted || result.signal || command.signal?.aborted ||
+              !Number.isInteger(result.exitCode) || result.exitCode < 0 ||
+              (step.kind === 'xec' && result.exitCode !== 0)) throw Error(missingRemoteExit);
+          if (run.activity?.kind === 'build' && result.exitCode === 0 && !buildJournalReceipt(result.stdout, run.activity))
+            throw Error('Issuer returned without a manifest receipt matching the reviewed build; inspect the issuer before retrying');
+          step.remoteOutcome = 'completed';
+          return result;
+        } catch (error) {
+          // Stop this step's Xec retry loop without cancelling independent work.
+          binding.stopRetries.abort();
+          throw error;
+        }
       }
       if (binding.unconfirmed) throw new Error('Prior release execution is unconfirmed; inspect its evidence before retrying');
       const { operation } = binding;
@@ -908,6 +944,11 @@ export class PipelineService {
       } catch (error) {
         run.status = 'failed';
         this.logger.error({ runId: run.id, error: safeError(error) }, 'Pipeline temporary script cleanup failed');
+      }
+      for (const step of run.steps) {
+        if (step.remoteOutcome !== 'unconfirmed') continue;
+        markUnconfirmed(step);
+        run.status = 'interrupted';
       }
       await writes.catch(() => undefined);
       run.completedAt = new Date().toISOString();

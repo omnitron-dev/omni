@@ -17,6 +17,11 @@ function fixture() {
     resumeRun: vi.fn(async () => ({ id: 'run' })),
     reconcileRun: vi.fn(async () => ({ id: 'run' })),
     cancelRun: vi.fn(async () => {}),
+    getRunStatus: vi.fn(async () => ({
+      status: 'interrupted', steps: [
+        { name: 'guard', remoteOutcome: 'completed' }, { name: 'copy', remoteOutcome: 'unconfirmed' },
+      ],
+    })),
     listRuns: vi.fn(async () => []),
   };
   const auth = { validateSession: vi.fn(async (): Promise<any> => ({ id: 'alice', role: 'admin' })) };
@@ -51,6 +56,15 @@ describe('automation authority at the execution boundary', () => {
     expect(f.pipelines[method]).not.toHaveBeenCalled();
     await runWithAuth(actor(), invoke);
     expect(f.pipelines[method]).toHaveBeenCalledWith(expect.objectContaining({ runId: request.runId }), 'alice');
+  });
+  it('reports unconfirmed work separately from accepting the cancellation request', async () => {
+    const f = fixture();
+    const data = { runId: request.runId };
+    await expect(runWithAuth(actor(), () => f.service.cancelRun(data))).resolves.toEqual({
+      success: true, status: 'interrupted', unconfirmed: ['copy'],
+    });
+    expect(f.pipelines.cancelRun).toHaveBeenCalledOnce();
+    expect(f.pipelines.getRunStatus).toHaveBeenCalledWith(data.runId);
   });
   it('revalidates the principal before remote reconciliation', async () => {
     const f = fixture();

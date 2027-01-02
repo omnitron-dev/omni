@@ -2470,7 +2470,7 @@ pipeline.command('save <file>').description('Create a pipeline from JSON, or upd
     const { pipelineSaveCommand } = await import('../commands/pipeline.js');
     await pipelineSaveCommand(file, options);
   });
-pipeline.command('cancel <runId>').description('Cancel a run and wait for its executor to stop')
+pipeline.command('cancel <runId>').description('Request run cancellation. Verify any remote work on the target node before retrying')
   .structuredAction(async runId => {
     const { pipelineCancelCommand } = await import('../commands/pipeline.js');
     await pipelineCancelCommand(runId);

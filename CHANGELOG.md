@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.52] - 2027-01-02
+
 ### Added
 
 - An administrator can request a complete Linux update from Nodes in Console. Xec binds the request to a verified release and an independent rehearsal, then checks the new owner, guardian, backend and installed service files twice before acceptance.

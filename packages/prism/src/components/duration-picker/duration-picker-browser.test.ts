@@ -38,6 +38,13 @@ it.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_FIELD_BROWSER === 
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
       await press('Enter');
       await press('ArrowDown');
+      expect(await page.evaluate(() => document.activeElement?.textContent)).toBe('Дни');
+      await press('Escape');
+      expect(await unit.evaluate(node => document.activeElement === node)).toBe(true);
+      await press('Enter');
+      expect(await page.evaluate(() => document.activeElement?.textContent)).toBe('Часы');
+      expect(await page.getByRole('option', { selected: true }).textContent()).toBe('Часы');
+      await press('ArrowDown');
       await press('Enter');
       await page.locator('[role="listbox"]').waitFor({ state: 'detached' });
       expect(await unit.textContent()).toBe('Дни');

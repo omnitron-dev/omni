@@ -247,6 +247,42 @@ describe('ConfirmDialog', () => {
     expect(onClose).toHaveBeenCalledOnce();
   });
 
+  it('keeps Escape in the dialog if confirmation is revoked while focused', async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+    const onClose = vi.fn();
+    const view = (disabled: boolean) => <ConfirmDialog open onConfirm={onConfirm} onClose={onClose} disabled={disabled} />;
+    const { rerender } = render(view(false));
+    act(() => screen.getByRole('button', { name: 'Confirm' }).focus());
+    rerender(view(true));
+    expect(screen.getByRole('dialog')).toHaveFocus();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeEnabled();
+    await user.keyboard('{Enter}{Escape}');
+    expect(onConfirm).not.toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it('leaves Cancel focused on revocation and blocks dismissal throughout loading', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    const view = (disabled: boolean, loading = false) => (
+      <ConfirmDialog open onConfirm={vi.fn()} onClose={onClose} disabled={disabled} loading={loading} />
+    );
+    const { rerender } = render(view(false));
+    const cancel = screen.getByRole('button', { name: 'Cancel' });
+    act(() => cancel.focus());
+    rerender(view(true));
+    expect(cancel).toHaveFocus();
+    rerender(view(true, true));
+    expect(cancel).toBeDisabled();
+    expect(screen.getByRole('dialog')).toHaveFocus();
+    await user.keyboard('{Enter}{Escape}');
+    expect(onClose).not.toHaveBeenCalled();
+    rerender(view(true));
+    await user.keyboard('{Escape}');
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
   it('keeps a revoked action unavailable through completion and lets the user leave', async () => {
     const user = userEvent.setup();
     let settle!: () => void;

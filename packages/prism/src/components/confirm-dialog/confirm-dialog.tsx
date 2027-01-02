@@ -115,12 +115,14 @@ export function ConfirmDialog({
   const actions = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     // Disabling the focused button can send focus to the document body.
-    // Keep Escape in this dialog even when a rejection is immediate.
+    // This also happens when permission is revoked before confirmation.
+    // Leave Cancel focused if only the confirmation became unavailable.
     const bar = actions.current;
-    if (open && busy && bar?.contains(bar.ownerDocument.activeElement)) {
+    const active = bar?.ownerDocument.activeElement;
+    if (open && active && bar?.contains(active) && (busy || (disabled && active.matches(':disabled')))) {
       bar.closest<HTMLElement>('[role="dialog"]')?.focus({ preventScroll: true });
     }
-  }, [open, busy]);
+  }, [open, busy, disabled]);
 
   const handleAction = (confirm: boolean) => {
     if (!open || busy || acting.current || (confirm && disabled)) return;

@@ -597,17 +597,18 @@ function inspectionLaunches() {
   // Only simultaneous reads can share a pin. The isolated lock inspection,
   // installation and subsequent inventory must each select pnpm again.
   expect(groups.map(group => group.sort())).toEqual([
-    ['list'], ['patchedDependencies'], ['install'], ['list'], ['nodeLinker', 'virtualStoreDir'],
+    ['list', 'patchedDependencies'], ['install'], ['list'], ['nodeLinker', 'virtualStoreDir'],
     ['list'], ['list', 'nodeLinker', 'virtualStoreDir'],
   ]);
-  expect(calls).toHaveLength(17);
+  expect(calls).toHaveLength(16);
 }
 
 it.each([[false, 'sha1'], [true, 'sha256']] as const)('reattests once per stop without reissuing launches (%s, %s)',
   (changedLaunch, format) => registryWorkspace(changedLaunch, format), 120_000);
 
-it.each(['package.json', 'pnpm-workspace.yaml', '.npmrc', 'OMNITRON_SDK_INSPECTION_PNPM'])(
-  'rejects a changed %s across the final simultaneous SDK reads', async input => {
+it.each(['package.json', 'pnpm-workspace.yaml', '.npmrc', 'OMNITRON_SDK_INSPECTION_PNPM'].flatMap(input => [
+  { input, stage: 'initial', pin: 1, count: 2 }, { input, stage: 'final', pin: 6, count: 3 },
+]))('rejects a changed $input across the $stage simultaneous SDK reads', async ({ input, pin, count }) => {
     await registryWorkspace(false, 'sha1', async (checkout, inspect) => {
       const actual = await vi.importActual<typeof import('node:child_process')>('node:child_process');
       const spy = vi.mocked(spawn);
@@ -616,13 +617,13 @@ it.each(['package.json', 'pnpm-workspace.yaml', '.npmrc', 'OMNITRON_SDK_INSPECTI
         const child = actual.spawn(program, args, options);
         if (program !== 'pnpm' || !Array.isArray(args)) return child;
         if (args.includes('--version')) pins++;
-        else if (pins === 7) {
+        else if (pins === pin) {
           issued++;
           child.once('close', () => {
             if (!closed) simultaneous = issued;
-            // No sleep or mocked command output. All three pnpm processes
+            // No sleep or mocked command output. All simultaneous readers
             // consumed the original files before this last close is delivered.
-            if (++closed !== 3) return;
+            if (++closed !== count) return;
             if (input === 'OMNITRON_SDK_INSPECTION_PNPM') vi.stubEnv(input, path.join(checkout, 'other-pnpm'));
             else appendFileSync(path.join(checkout, input), '\n');
           });
@@ -631,8 +632,11 @@ it.each(['package.json', 'pnpm-workspace.yaml', '.npmrc', 'OMNITRON_SDK_INSPECTI
       });
       try {
         await expect(inspect()).rejects.toThrow('SDK inspection inputs changed');
-        expect({ simultaneous, closed }).toEqual({ simultaneous: 3, closed: 3 });
-        inspectionLaunches();
+        expect({ simultaneous, closed }).toEqual({ simultaneous: count, closed: count });
+        if (pin === 1) {
+          expect(pins).toBe(1);
+          expect(spy.mock.calls.some(([, args]) => args?.includes('install'))).toBe(false);
+        } else inspectionLaunches();
       } finally { spy.mockImplementation(actual.spawn); }
     });
   }, 45_000);

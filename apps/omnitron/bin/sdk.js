@@ -275,9 +275,9 @@ async function consumerInputDigest(root, consumers, reader) {
   return sha256(JSON.stringify({ ...inputs, installation }));
 }
 
-async function distributionInputDigest(root, signal) {
-  // List and both configuration queries form one simultaneous read. Never
-  // share a reader across checkouts or across installation/launch boundaries.
+// Only simultaneous reads in one workspace can share a pnpm pin. Reopen
+// the reader at every validation, installation and launch boundary.
+async function inspectWorkspaceInputs(root, signal, read) {
   const snapshot = async () => [
     await fs.readFile(path.join(root, 'package.json'), 'utf8'),
     await workspaceSettings(root),
@@ -285,9 +285,12 @@ async function distributionInputDigest(root, signal) {
   ];
   const before = await snapshot();
   const reader = await inspectionCommands(root, signal);
-  const digest = await consumerInputDigest(root, undefined, reader);
+  const result = await read(reader);
   if (!isDeepStrictEqual(before, await snapshot())) throw Error('SDK inspection inputs changed');
-  return digest;
+  return result;
+}
+async function distributionInputDigest(root, signal) {
+  return inspectWorkspaceInputs(root, signal, reader => consumerInputDigest(root, undefined, reader));
 }
 async function desiredProfile(root, source, distribution) {
   const packages = await inventory(source), consumers = await inventory(root);
@@ -360,13 +363,13 @@ async function installDevelopment(root, profile, expectedDistribution = profile.
   await verifyLinks(root, profile);
   await atomic(path.join(dir, 'install.json'), JSON.stringify(profile, null, 2) + '\n');
 }
-async function configuredPatchPaths(directory) {
-  const value = await readOnlyPnpm(directory, ['--config.lockfile=false', 'config', 'get', 'patchedDependencies', '--json']);
+async function configuredPatchPaths(directory, reader) {
+  const run = reader ?? await inspectionCommands(directory);
+  const value = await run(['--config.lockfile=false', 'config', 'get', 'patchedDependencies', '--json']);
   return JSON.parse(value || 'null') ?? {};
 }
 
-async function stageDistributionPatches(root, workspace, shadowRoot) {
-  const sources = await configuredPatchPaths(root);
+async function stageDistributionPatches(root, workspace, shadowRoot, sources) {
   const patches = [];
   if (!Object.keys(sources).length) return patches;
   const targets = await configuredPatchPaths(workspace);
@@ -391,7 +394,13 @@ async function stageDistributionPatches(root, workspace, shadowRoot) {
 // importer semantics for both distribution channels.
 async function validateDistributionLock(root, distribution, consumers, mode) {
   await assertDistribution(root, lockIdentity(distribution));
-  const inputs = await consumerInputs(root, consumers);
+  const { inputs, sources, packages } = consumers ? { packages: consumers, inputs: await consumerInputs(root, consumers) }
+    : await inspectWorkspaceInputs(root, undefined, async reader => {
+      const [packages, sources] = await settledMap([
+        () => inventory(root, reader), () => configuredPatchPaths(root, reader),
+      ], 2, read => read());
+      return { packages, sources, inputs: await consumerInputs(root, packages) };
+    });
   const scratch = await fs.mkdtemp(path.join(os.tmpdir(), 'omnitron-sdk-lock-'));
   let patches;
   try {
@@ -412,7 +421,7 @@ async function validateDistributionLock(root, distribution, consumers, mode) {
       if (contents !== null) await fs.writeFile(path.join(workspace, name), contents);
     // pnpm 12 records a patch hash in the lock and resolves the patch path
     // from configuration. Its frozen check must read the same patch bytes.
-    patches = await stageDistributionPatches(root, workspace, shadowRoot);
+    patches = await stageDistributionPatches(root, workspace, shadowRoot, sources ?? await configuredPatchPaths(root));
     await fs.writeFile(path.join(workspace, 'pnpm-lock.yaml'), distribution);
     // pnpm owns effective manifest semantics (overrides, catalogs, patches and
     // relative file references). A dry-run is insufficient: it exits zero even
@@ -436,7 +445,7 @@ async function validateDistributionLock(root, distribution, consumers, mode) {
     try { await assertDistribution(root, lockIdentity(distribution)); }
     finally { await fs.rm(scratch, { recursive: true, force: true }); }
   }
-  return { inputs, patches };
+  return { inputs, patches, packages };
 }
 
 async function committedSdkFile(root, head, file) {
@@ -462,7 +471,7 @@ async function distributionChannel(root, graph, runtimeRevision) {
   return { mode: policy ?? working ?? (typeof head === 'string' && fileKey ? 'vendored' : 'registry'), head, fileKey };
 }
 
-async function distributionBaseline(root, distribution, consumers, required, channel, registryArtifacts, previous = false,
+async function distributionBaseline(root, distribution, inventoryEntries, required, channel, registryArtifacts, previous = false,
   { archiveScope, runtimeRevision } = {}) {
   if (distribution === null) throw Error('No distribution lock is available. Restore the project lock before selecting its SDK distribution.');
   const graph = applicationDocument(distribution);
@@ -472,8 +481,7 @@ async function distributionBaseline(root, distribution, consumers, required, cha
   if (required && required !== mode) throw Error(`This project uses the ${mode} SDK distribution. Use sdk ${mode} to restore it.`);
   if (mode === 'vendored' && (typeof head !== 'string' || !fileKey || await committedSdkFile(root, head, 'pnpm-lock.yaml') !== distribution))
     throw Error('Vendored SDK installation requires a committed file: lockfile matching the working tree');
-  consumers ??= await inventory(root);
-  const { inputs, patches } = await validateDistributionLock(root, distribution, consumers, mode);
+  const { inputs, patches, packages: consumers } = await validateDistributionLock(root, distribution, inventoryEntries, mode);
   let proof;
   if (mode === 'vendored') {
     if (registryArtifacts !== undefined) throw Error('Vendored SDKs use only committed archives');
@@ -507,7 +515,7 @@ async function distributionBaseline(root, distribution, consumers, required, cha
       result.set(key + '\0' + name, { version: mode === 'vendored' ? archive.version : version, locator: version, importer: key, entry, resolution: archive.resolution });
     }
   }
-  return { root, mode, imports: result, graph: { importers, packages, snapshots }, proof, distribution, inputs, patches };
+  return { root, mode, imports: result, graph: { importers, packages, snapshots }, proof, distribution, inputs, patches, consumers };
 }
 
 async function verifyDistributionInputs(root, baseline, runtimeRevision) {
@@ -3427,10 +3435,9 @@ async function inspectSdkBindings(projectDirectory, stack, options) {
       const { installed, refresh } = await observeAcknowledgedLaunch(root, stack, record, false, true);
       return { ...installed, refresh };
     }
-    const consumers = await inventory(root);
     const required = options?.runtimeRevision === undefined ? undefined : 'registry';
-    const baseline = await distributionBaseline(root, distribution, consumers, required, undefined, options?.registryArtifacts, false, options);
-    return { mode: baseline.mode, ...(baseline.proof?.release && { release: baseline.proof.release }), verifiedImports: await verifyLinks(root, null, consumers, baseline, options),
+    const baseline = await distributionBaseline(root, distribution, undefined, required, undefined, options?.registryArtifacts, false, options);
+    return { mode: baseline.mode, ...(baseline.proof?.release && { release: baseline.proof.release }), verifiedImports: await verifyLinks(root, null, baseline.consumers, baseline, options),
       ...(baseline.proof && { projectCommit: baseline.proof.projectCommit, frameworkCommit: baseline.proof.frameworkCommit }),
       ...(transition && { transition }) };
   }

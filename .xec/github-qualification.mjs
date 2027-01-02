@@ -15,6 +15,7 @@ export function verifyPreparationRequest(request, { commit, version }) {
 export function githubQualification({ root, policy, run, progress = () => {}, poll = delay, nativeFullGet = false }) {
   const repo = policy.repository;
   const publicTransfer = () => run === releaseCommand && (!process.env.GH_HOST || process.env.GH_HOST === 'github.com');
+  const nativeLimit = () => publicTransfer() ? maxZip : 2 * 1024 ** 3;
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw Error('Invalid GitHub repository in release policy');
   const api = async (route, args = [], signal) => JSON.parse(await run(root, 'gh',
     ['api', 'repos/' + repo + '/' + route, ...args], ...(signal ? [{ signal }] : [])) || 'null');
@@ -276,18 +277,17 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
   // verify the workflow, exact attempt, signed-off receipt and runtime.
   async function preflightNative(pin) {
     const name = 'native-' + pin.commit + '-' + pin.node.slice(1) + '-' + pin.attempt;
-    const limit = nativeFullGet && publicTransfer() ? maxZip : 2 * 1024 ** 3;
-    await selectArtifact({ commit: pin.commit, receiver: true }, { id: pin.runId }, name, limit, false);
+    await selectArtifact({ commit: pin.commit, receiver: true }, { id: pin.runId }, name, nativeLimit(), false);
   }
   async function downloadArtifact(context, evidence, directory, name, limit, preparation = false) {
     const selection = preparation ? context : { ...context, commit: evidence.workflowCommit };
-    const fullGet = !preparation && nativeFullGet && context.nativeArchive === undefined && publicTransfer();
-    const select = signal => selectArtifact(selection, evidence, name, fullGet ? Math.min(limit, maxZip) : limit, preparation, signal);
+    const select = signal => selectArtifact(selection, evidence, name, limit, preparation, signal);
     const artifact = await select();
     progress('Receiving ' + name + ' · ' + artifact.size_in_bytes + ' bytes');
-    // Custom transports still own all their I/O. Only the CI restorers opt
-    // into one bounded binary GET, with the same verification as ranges.
+    // Large local transfers can repair an interrupted range without losing
+    // the other blocks. CI restorers may opt into one bounded request.
     const ranged = publicTransfer() && artifact.size_in_bytes >= 8 * 1024 ** 2 && artifact.size_in_bytes <= maxZip;
+    const fullGet = !preparation && publicTransfer() && context.nativeArchive === undefined && (nativeFullGet || !ranged);
     if (context.nativeArchive !== undefined && (!ranged || preparation))
       throw Error('A retained archive requires a verified public GitHub native transfer');
     if (ranged && preparation && context.preparationFiles) {
@@ -328,7 +328,7 @@ export function githubQualification({ root, policy, run, progress = () => {}, po
         throw Error('Installed receiver qualification changed before download');
     }
     return downloadArtifact(context, { ...evidence, workflowCommit }, directory,
-      'native-' + context.commit + '-' + context.node + '-' + evidence.attempt, 2 * 1024 ** 3);
+      'native-' + context.commit + '-' + context.node + '-' + evidence.attempt, nativeLimit());
   }
   async function downloadPreparation(context, runId, directory) {
     if (!/^[1-9][0-9]*$/.test(runId) || !Number.isSafeInteger(Number(runId))) throw Error('Supply a numeric GitHub preparation run ID');

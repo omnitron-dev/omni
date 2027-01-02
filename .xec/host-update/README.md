@@ -115,13 +115,17 @@ fetching artifacts, never to activation.
 
 ### Recover a native download
 
-The standard GitHub reader fetches a native ZIP of up to 160 MiB in one
-request for release qualification, `update qualify`, `update fetch` and
-`host-operator`. The full transfer keeps its overall deadline. Five minutes
-without a byte of progress stops the transfer, even within that deadline.
-If a transport failure occurs before any bytes arrive, the reader checks
-the selected artifact again before trying ranges within the same deadline.
-It rejects interrupted partial bodies and conflicting sizes or digests.
+The standard GitHub reader accepts a native ZIP of up to 160 MiB. For
+release qualification, `update qualify`, `update fetch` and `host-operator`,
+it downloads archives of at least 8 MiB in parallel 1 MiB ranges. Within
+one run it retries interrupted ranges and retains completed blocks in memory.
+It checks the complete archive digest and the selected artifact before use.
+
+Small archives and CI restorations use a single request with a five-minute
+inactivity limit. If the connection fails before any bytes arrive, the
+reader verifies the selection again before trying ranges. It rejects
+interrupted partial bodies and conflicting sizes or digests. All attempts
+share the original deadline.
 The operator command writes progress to stderr and the result to stdout.
 
 When a transfer fails and the original GitHub Actions ZIP is already

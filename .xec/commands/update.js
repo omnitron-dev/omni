@@ -113,7 +113,7 @@ async function runUpdate(operation, target, values, options) {
     const context = { commit: target, previous: values.previous, node: values.nodeVersion, name: 'Native handoff',
       observeOnly: true, waitForRun: values.wait === true, signal: getExecutionSignal(),
       ...(values.nativeArchive !== undefined && { nativeArchive: values.nativeArchive }) };
-    const provider = githubQualification({ root, policy, run, progress, nativeFullGet: true });
+    const provider = githubQualification({ root, policy, run, progress });
     await provider.ci({ ...context, name: 'Source CI' });
     const evidence = await provider.native(context, { runId });
     const base = await physicalCache(developmentCacheDirectory(cache), true);
@@ -300,7 +300,7 @@ async function runUpdate(operation, target, values, options) {
       const reader = values.readerCommit ?? context.previous;
       if (!/^[a-f0-9]{40}$/.test(reader)) throw Error('Expected the exact local archive reader revision');
       const base = await physicalCache(developmentCacheDirectory(cache), true);
-      const provider = githubQualification({ root, policy, run, progress, nativeFullGet: true });
+      const provider = githubQualification({ root, policy, run, progress });
       await provider.ci({ ...context, name: 'Source CI' });
       const file = path.join(base, ['handoff', context.commit, context.previous, baseline.runtime, context.node].join('-') + '.json');
       const evidence = await withKernelFileLock(file + '.lock', async () => {

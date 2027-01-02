@@ -270,6 +270,10 @@ async function receive({ root, repo, artifact, context, evidence, select, timeou
       // An outage must not generate one failed request per block in the archive.
       // At most one window of missing ranges can accumulate before backoff.
       while (pass.ranges.length && pass.active < limit && pass.active + pass.deferred.length < width) {
+        // With one slot left, a single worker would consume the entire
+        // untouched tail before any retry. Only the fresh queue survives
+        // the outer loop, so always drain a retry pass completely.
+        if (retry === 0 && pass.deferred.length === width - 1) break;
         signal.throwIfAborted();
         const from = pass.ranges.shift(),
           to = Math.min(size, from + blockSize) - 1;

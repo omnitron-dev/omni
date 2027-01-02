@@ -134,7 +134,7 @@ export async function prepareOperator(operator, values, options = {}) {
       (await fs.realpath(path.dirname(output))) !== path.dirname(output))
     throw Error('Use an exact operator commit, two run IDs and a new physical directory');
   const provider = options.provider ?? githubQualification({
-    root, policy, run, nativeFullGet: true, progress: options.onProgress ?? console.error,
+    root, policy, run, progress: options.onProgress ?? console.error,
   });
   const api = async endpoint => JSON.parse(await run(root, 'gh',
     ['api', 'repos/' + policy.repository + '/actions/runs/' + runId + endpoint], { signal, timeoutMs: 60_000 }));

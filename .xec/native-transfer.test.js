@@ -695,6 +695,24 @@ test('recovery after a full failed window resumes untouched ranges without a new
   await verify();
 });
 
+test('five interruptions cannot serialize the rest of a large archive behind one worker', async (t) => {
+  const { input, zip, verify } = await fixture(t, archive({ size: 14 * block, method: 0 }));
+  const calls = [];
+  t.mock.method(ExecutionEngine.prototype, 'execute', async ({ args, stdout }) => {
+    const [from, to] = rangeOf(args);
+    const index = from / block;
+    const first = !calls.includes(index);
+    calls.push(index);
+    if (first && index < 5) return { exitCode: 1 };
+    await new Promise((resolve) => stdout.end(reply(zip, from, to), resolve));
+    return { exitCode: 0 };
+  });
+  await receiveNative(input);
+  assert.deepEqual(calls.slice(0, 11), [0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4]);
+  assert.deepEqual(calls.slice(11), Array.from({ length: Math.ceil(zip.length / block) - 6 }, (_, i) => i + 6));
+  await verify();
+});
+
 test('an oversized transfer or an unrelated GET error is never deferred', async (t) => {
   const { input, selected } = await fixture(t);
   const read = t.mock.fn(async () => {
@@ -1140,15 +1158,19 @@ for (const noResponse of [false, true]) {
   });
 }
 
-test('CI full GET rejects an oversized selection before issuing a binary request', async (t) => {
+test('local and CI native downloads apply the same size limit at preflight and selection', async (t) => {
   const { input } = await fixture(t);
   const { root, directory, artifact } = input;
   artifact.size_in_bytes = 161 * block;
   await writeFile(join(root, 'selection.json'), JSON.stringify({ artifacts: [artifact], total_count: 1 }));
   const calls = offlineGitHub(t, root);
-  const provider = githubQualification({ root, policy, run: releaseCommand, nativeFullGet: true });
-  await assert.rejects(provider.downloadNative(input.context, input.evidence, directory), /missing, expired or ambiguous/);
-  assert.equal(calls.length, 1);
+  const pin = { ...context, node: 'v' + context.node, attempt: evidence.attempt, runId: evidence.id };
+  for (const nativeFullGet of [false, true]) {
+    const provider = githubQualification({ root, policy, run: releaseCommand, nativeFullGet });
+    await assert.rejects(provider.preflightNative(pin), /missing, expired or ambiguous/);
+    await assert.rejects(provider.downloadNative(input.context, input.evidence, directory), /missing, expired or ambiguous/);
+  }
+  assert.equal(calls.length, 4);
   assert.deepEqual(await readdir(directory), []);
 });
 

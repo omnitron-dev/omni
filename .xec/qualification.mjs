@@ -78,7 +78,7 @@ async function runQualification(root, version, options, recordedIdentity) {
   };
   const context = { commit, previous, observeOnly: options.observeOnly === true, signal: options.signal };
   const provider = options.provider ?? (selected.qualification.provider === 'github'
-    ? githubQualification({ root, policy: selected, run, progress, nativeFullGet: true }) : null);
+    ? githubQualification({ root, policy: selected, run, progress }) : null);
   if (!provider) throw Error('No configured qualification executor');
   const pipeline = Pipeline.create('release-' + version);
   let build = path.join(directory, state.buildDirectory ?? 'build');

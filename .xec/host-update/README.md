@@ -115,7 +115,14 @@ fetching artifacts, never to activation.
 
 ### Recover a native download
 
-When a range transfer fails and the original GitHub Actions ZIP is already
+The standard GitHub reader fetches a native ZIP of up to 160 MiB in one
+request for release qualification, `update qualify`, `update fetch` and
+`host-operator`. If the request fails before any bytes arrive, it checks
+the selected artifact again before trying ranges within the same deadline.
+It rejects interrupted partial bodies and conflicting sizes or digests.
+The operator command writes progress to stderr and the result to stdout.
+
+When a transfer fails and the original GitHub Actions ZIP is already
 available, use `--native-archive /absolute/path/to/native.zip` with
 `update fetch` or `host-operator`. Keep the original run and all build pins.
 The file must be a single physical file owned by the operator with mode 0600

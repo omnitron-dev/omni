@@ -129,22 +129,28 @@ async function splitDirectory(dir, relative, names, child, append, signal) {
             workerData: { kind: 'sdk-measure-run', dir, relative, shared }, execArgv: [],
           });
           readers.push({ worker, pages: on(worker, 'message', { close: ['exit'] }) });
+          const offset = start + run * (i + 1);
+          worker.postMessage(names.slice(offset, offset + run));
         }
       }
-      const active = readers.filter((_, i) => start + run * (i + 1) < names.length);
-      for (const [i, { worker }] of active.entries()) {
-        const offset = start + run * (i + 1);
-        worker.postMessage(names.slice(offset, offset + run));
-      }
       for (const name of names.slice(start, start + run)) await child(dir, relative, name);
-      for (const { worker, pages } of active) {
+      for (let i = 0; i < count; i++) {
+        const offset = start + run * (i + 1);
+        if (offset >= names.length) break;
+        const { worker, pages } = readers[i];
         for (;;) {
           const next = await pages.next();
           signal.throwIfAborted();
           if (next.done) throw Error('SDK reader exited before completing its run');
           const [page] = next.value;
           if (page.text) append(page.text, page.bytes, page.count);
-          if (page.done) break;
+          if (page.done) {
+            // Start this reader's next run without waiting for its slower
+            // neighbour. Each reader can still buffer only one ordered page.
+            const following = offset + run * (1 + count);
+            if (following < names.length) worker.postMessage(names.slice(following, following + run));
+            break;
+          }
           worker.postMessage(null);
         }
       }

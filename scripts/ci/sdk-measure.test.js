@@ -91,27 +91,35 @@ test('a wide package store preserves ordered rows, byte counts and cancellation 
   assert.deepEqual(changed, await measureEntry(root, before, undefined, synchronous));
 });
 
-test('a busy store borrows helpers released during the walk, but not for the short tail', async t => {
+test('a busy store pipelines newly available helpers in order, but does not start any for the short tail', async t => {
   const { root } = await fixture(t, [19]);
   for (let i = 1; i < 512; i++) await fs.link(path.join(root, '000'), path.join(root, String(i).padStart(3, '0')));
   const before = await fs.lstat(root, { bigint: true });
   const expected = await measureEntry(root, before, undefined, synchronous);
-  for (const releaseAfter of [8, 504]) {
+  for (const [releaseAfter, cancel] of [[8, false], [8, true], [504, false]]) {
     const extraReaders = new Int32Array(new SharedArrayBuffer(4));
     const shared = new Int32Array(new SharedArrayBuffer(4));
     const opened = new Int32Array(new SharedArrayBuffer(4));
+    const pipeline = new Int32Array(new SharedArrayBuffer(4));
     const worker = new Worker(new URL('./sdk-measure-contention.fixture.js', import.meta.url), {
-      workerData: { kind: 'sdk-measure', file: root, before, shared, extraReaders, opened, releaseAfter }, execArgv: [],
+      workerData: { kind: 'sdk-measure', file: root, before, shared, extraReaders, opened, releaseAfter, pipeline, cancel }, execArgv: [],
     });
     let result;
-    await new Promise((resolve, reject) => {
+    const completed = new Promise((resolve, reject) => {
       worker.once('message', value => { result = value; });
       worker.once('error', reject);
       worker.once('exit', code => code ? reject(Error('Measurement failed')) : resolve());
     });
-    assert.deepEqual(result, expected);
+    if (cancel) {
+      await assert.rejects(completed, /measurement cancelled/);
+      assert.equal(result, undefined);
+    } else {
+      await completed;
+      assert.deepEqual(result, expected);
+    }
     assert.equal(Atomics.load(extraReaders, 0), 2);
-    assert.equal(Atomics.load(opened, 0), releaseAfter === 8 ? 8 + (512 - 8) / 3 : 512);
+    assert.equal(Atomics.load(pipeline, 0), releaseAfter === 8 ? 1 : 0);
+    if (!cancel) assert.equal(Atomics.load(opened, 0), releaseAfter === 8 ? 8 + (512 - 8) / 3 : 512);
   }
 });
 

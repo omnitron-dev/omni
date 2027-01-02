@@ -78,6 +78,7 @@ export async function internalServiceObserver(
   binding: InstalledAppBinding,
   fence: () => () => void,
   inspect = inspectPinnedInternalGroup,
+  captureWorkers?: (processId: string, pid: number) => (() => boolean) | undefined,
 ) {
   if (!entry.internalServices) return undefined;
   const { origin, execution, app, group, pins } = structuredClone(entry.internalServices);
@@ -97,14 +98,21 @@ export async function internalServiceObserver(
   const initial = structuredClone(await inspect(pins));
   checkLaunch();
   if (initial.group !== group) throw Error('Unexpected internal service group at launch');
-  return async ({ signal }: { signal: AbortSignal }): Promise<RuntimeInternalGroupObservation> => {
+  return async ({ signal, processId, pid }: {
+    signal: AbortSignal; processId?: string; pid?: number;
+  }): Promise<RuntimeInternalGroupObservation> => {
     signal.throwIfAborted();
     const assertCurrent = fence();
     assertCurrent();
+    // Only PM supplies the requesting fork. Pre-spawn and activation checks
+    // have no requester and must never wait for the workers they are admitting.
+    const confirm = typeof processId === 'string' && processId && typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0
+      ? captureWorkers?.(processId, pid) : undefined;
     const observation = await inspect(pins);
     signal.throwIfAborted();
     assertCurrent();
     if (!isDeepStrictEqual(observation, initial)) throw Error('Installed service group changed');
-    return { project, stack, consumer: { ...consumer }, observedAt: new Date().toISOString(), observation };
+    return { project, stack, consumer: { ...consumer }, workersReady: confirm?.() === true,
+      observedAt: new Date().toISOString(), observation };
   };
 }

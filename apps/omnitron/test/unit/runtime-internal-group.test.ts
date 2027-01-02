@@ -14,7 +14,7 @@ function response(requestId: string) {
   return {
     type: 'omnitron:internal-services', requestId, ok: true,
     observation: {
-      project: 'catalog', stack: 'test', consumer: { ...consumer }, observedAt: new Date().toISOString(),
+      project: 'catalog', stack: 'test', consumer: { ...consumer }, workersReady: false, observedAt: new Date().toISOString(),
       observation: {
         group: 'ledger', networkId: 'b'.repeat(64),
         containers: [{
@@ -87,6 +87,7 @@ it('offers only the installed bootstrap a non-serialized observer before start, 
     });
     expect(JSON.parse(JSON.stringify(context))).toEqual(installed);
     expect(startup?.consumer).toEqual(consumer);
+    expect(startup?.workersReady).toBe(false);
     expect(channel.send).toHaveBeenCalledOnce();
     expect(channel.send.mock.calls[0]![0]).toEqual({
       type: 'omnitron:observe-internal-services', requestId: expect.stringMatching(/^[a-f0-9]{32}$/),
@@ -94,6 +95,7 @@ it('offers only the installed bootstrap a non-serialized observer before start, 
     const read = context.observeInternalGroup!;
     const pending = read('ledger');
     const reply = channel.reply(1);
+    reply.observation.workersReady = true;
     channel.emit('message', reply);
     await expect(pending).resolves.toEqual(reply.observation);
     const abandoned = read('ledger');
@@ -144,6 +146,9 @@ it('rejects mismatched, stale, incomplete or expanded observations without discl
     r => { r.ok = false; },
     r => { r.type = 'other'; },
     r => { Object.assign(r, { error: 'private' }); },
+    r => { Reflect.deleteProperty(r.observation, 'workersReady'); },
+    r => { Object.assign(r.observation, { workersReady: 'true' }); },
+    r => { Object.assign(r.observation, { workersReady: 1 }); },
     r => { r.observation.consumer.releaseId = 'producer-1'; },
     r => { r.observation.consumer.app = 'sources'; },
     r => { r.observation.consumer.manifestSha256 = '1'.repeat(64); },

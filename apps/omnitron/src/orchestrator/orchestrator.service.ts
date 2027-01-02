@@ -3278,7 +3278,7 @@ export class OrchestratorService extends EventEmitter {
               installedEntryRevision(handle.entry, config, this.cwd) !== installed.binding.entrySha256)
             throw Error('Installed service observation no longer belongs to this launch');
         };
-      }) : undefined;
+      }, undefined, (processId, pid) => this.captureInternalWorkers(handle, installed, processId, pid)) : undefined;
     const intent = deferred.length ? this.appStopIntents.get(entry.name) : undefined;
     const runtime = await this.bootstrapRuntime(bootstrapAbsPath);
     if (entry.internalServices && (!observeInternalServices || !beforeSpawn ||
@@ -3888,6 +3888,43 @@ export class OrchestratorService extends EventEmitter {
           this.appStopIntents.get(handle.name) !== intent || intent?.stopped ||
           handle.status === 'stopping' || handle.status === 'stopped')
         throw new Error('Application lifecycle changed during release verification');
+    };
+  }
+
+  /** The worker can query its group during DI, before PM has even registered
+   * its fork. Never wait for activation or try to refresh a release here. */
+  private captureInternalWorkers(handle: AppHandle, launch: InstalledLaunch, processId: string, pid: number) {
+    const { generation, supervisor, release, releaseRevision } = handle;
+    const current = () => {
+      const observation = launch.membership;
+      const standby = this.standby.get(handle);
+      if (handle.status !== 'online' || handle.cancelActivation || (standby && !standby.activated) ||
+          !observation?.active || observation.checking || observation.requested ||
+          handle.generation !== generation || handle.supervisor !== supervisor ||
+          handle.releaseRevision !== releaseRevision || handle.release !== release ||
+          release.state !== 'confirmed' || release.basis !== 'verified-launch' || release.launchId !== generation)
+        return undefined;
+      try {
+        requireInstalledBinding(release, launch.binding.entrySha256, launch.binding);
+        const { workers, pools } = this.releaseMembership(handle, true);
+        if (!workers.some(item => item.id === processId && item.worker.pid === pid) ||
+            new Set(workers.map(item => item.worker.pid)).size !== workers.length ||
+            workers.some(({ id, worker }) => worker.id !== id || this.pm.getProcess(id)?.pid !== worker.pid ||
+              !observation.observedWorkers.has(worker)) ||
+            pools.some(({ name, ids }) => ids.length !== handle.topologyProcesses?.find(p => p.name === name)?.instances))
+          return undefined;
+        return { workers, pools };
+      } catch { return undefined; }
+    };
+    const before = current();
+    if (!before) return undefined;
+    const confirm = captureMembers(before.workers);
+    return () => {
+      const after = current();
+      if (!after || before.pools.length !== after.pools.length || before.pools.some(({ pool, ids }, i) =>
+        pool !== after.pools[i]!.pool || ids.join('\0') !== after.pools[i]!.ids.join('\0'))) return false;
+      confirm(after.workers);
+      return true;
     };
   }
 

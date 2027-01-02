@@ -16,7 +16,7 @@ const reply = z.strictObject({
   type: z.literal('omnitron:internal-services'), requestId: z.string(), ok: z.literal(true),
   observation: z.strictObject({
     project: name, stack: name, consumer: z.strictObject({ releaseId: name, manifestSha256: digest, app: name }),
-    observedAt: z.iso.datetime({ precision: 3 }),
+    workersReady: z.boolean(), observedAt: z.iso.datetime({ precision: 3 }),
     observation: z.strictObject({ group: groupName, networkId: digest, containers: z.array(container).min(1) }),
   }),
 });

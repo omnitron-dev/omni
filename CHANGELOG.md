@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Installed workers can inspect a private group of rootless Docker services through `RUNTIME_CONTEXT.observeInternalGroup`. The execution owner verifies the initial containers, commands, dedicated volumes and loopback listeners. The stack can require an optional service, limit port publication and select strict authenticated probes.
+- Trusted storage planners can read available capacity after commitments and check a combined data, WAL and scratch peak before requesting admission. Stale or incomplete evidence leaves availability unknown.
 - Prism's `AdminDataTable` exposes its scrollable region through `viewportRef`. Temporary drawers and `useOverlayFocusReturn` accept an ordered list of fallback refs when the original control disappears. Drawers use their title as an accessible name by default and support a localized `closeLabel`.
 - Trusted storage schedulers can record a final refusal before approval, read the same decision after a lost reply and compare the observed topology with `storageTopology`. A refusal consumes one journal slot. Schedulers persist an `attemptId` before asking for a decline guard. The guard blocks competing work in the same job and owner handoff until the application records the outcome.
 - Titan Database reports completed query counts, elapsed time, slow queries and their threshold separately from health probes. Consumers can detect unavailable measurements and counter resets without collecting SQL or parameter values.
@@ -23,9 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Deployment history keeps an uncertain command outcome visible after a transfer is interrupted. Release validation accepts complete Git SHA-256 project revisions alongside SHA-1 revisions.
+- A change of service network mode requires an explicit variant for the chosen provider. The controller rejects remote service overrides that would be lost on the receiving node.
 - If approval wins a race with a refusal, pass the saved release acknowledgement to `declineReady` on withdrawal and recovery. The journal checks the attempt, receipt and release time against the controller before withdrawing the job. A missing or mismatched acknowledgement leaves the job ready.
 - Console restores keyboard focus to the run history when a completed run leaves the active filter while its details are open.
 - Prism scales input line boxes, floating labels, buttons and chips with the root font size. Labels and values remain separate at 200% text size.
+- Table selection counts and bulk action buttons wrap at narrow widths, including right-to-left layouts. Keyboard focus stays visible at 200% text size.
 - Resetting a Prism upload field or rejecting a file clears the browser's stale selection. Keyboard navigation in a horizontally scrolled admin table brings partially hidden actions into view. Form alerts respect reduced motion when scrolling into view.
 - Closing a tab after a delay preserves focus when the user has moved to another field or tab.
 - Transfer eviction preserves pending preparation. A damaged archive no longer prevents cleanup of unrelated verified releases.

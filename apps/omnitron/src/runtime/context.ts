@@ -31,6 +31,10 @@ export interface RuntimeInternalGroupObservation {
   readonly project: string;
   readonly stack: string;
   readonly consumer: RuntimeConsumer;
+  /** This requesting worker and its complete installed launch were online
+   * before and after the reading. False during bootstrap and activation.
+   * This snapshot is not permission to start work. */
+  readonly workersReady: boolean;
   readonly observedAt: string;
   readonly observation: InternalGroupObservation;
 }

@@ -11,6 +11,7 @@ const failure = /Internal service group was not confirmed/;
 assert.doesNotMatch(process.env['TITAN_WORKER_CONTEXT']!, /observeInternalServices|internalServices|owner-only/);
 assert.equal(process.env['OMNITRON_STACK'], 'untrusted');
 const startup = await observeInternalGroup('ledger');
+assert.equal(startup.workersReady, false);
 assert.deepEqual(startup.consumer, consumer);
 assert.equal(startup.project, 'catalog');
 assert.equal(startup.stack, 'test');
@@ -23,6 +24,7 @@ assert.deepEqual(message, { type: 'check' });
 // A replacement with the same service name and image is outside the launch.
 await assert.rejects(observeInternalGroup('ledger'), failure);
 const current = await observeInternalGroup('ledger');
+assert.equal(current.workersReady, true);
 assert.equal(current.observation.containers[0]?.id, 'b'.repeat(64));
 await assert.rejects(internalGroupObserver({ ...consumer, manifestSha256: '0'.repeat(64) }, signal)('ledger'), failure);
 await assert.rejects(observeInternalGroup('other'), failure);

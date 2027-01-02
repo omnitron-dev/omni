@@ -86,7 +86,7 @@ function fixture(selected?: ResolvedContainer) {
     if (args[0] === 'volume') {
       if (args[1] === 'ls') return state.allocated ? source + '\n' : '';
       if (args[1] === 'create') {
-        await mkdir(path, { recursive: true });
+        await mkdir(path, { recursive: true, mode: 0o755 });
         volume.labels = readLabels(args);
         state.allocated = true;
         await state.onVolume();

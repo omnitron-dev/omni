@@ -31,13 +31,17 @@ it('binds the runtime reader to this fork before readiness and revokes it on dis
       imageId: 'sha256:' + 'e'.repeat(64), startedAt: '2025-01-01T00:00:00.000Z', volumes: [], ports: [],
     }] };
   });
+  let handle: IWorkerHandle | undefined;
   const observeInternalServices = vi.fn((await internalServiceObserver({
     name: 'catalog/deployed/reports', bootstrap: './bootstrap.js', releaseRoot: '/fixture', internalServices: plan,
   }, {
     entrySha256: '1'.repeat(64), treeSha256: '2'.repeat(64), artifactSha256: '3'.repeat(64),
     releaseId: 'producer', manifestSha256: '4'.repeat(64),
     consumer: { app: 'reports', releaseId: 'installed', manifestSha256: 'a'.repeat(64) },
-  }, () => () => {}, inspect))!);
+  }, () => () => {}, inspect, (id, pid) => {
+    const fork = handle;
+    return fork && (() => fork.id === id && fork.pid === pid && fork.isAlive());
+  }))!);
 
   // As in Titan PM's startup tests, use its real fork without a Netron
   // listener. The fixture loads the runtime source through tsx.
@@ -46,7 +50,6 @@ it('binds the runtime reader to this fork before readiness and revokes it on dis
   const spawner = new ProcessSpawner(logger, { isolation: 'none', forwardChildLogs: false, advanced: { tempDir: directory } });
   const file = fileURLToPath(new URL('../fixtures/internal-group-reader.ts', import.meta.url));
   Object.assign(spawner, { forkWorkerPath: file });
-  let handle: IWorkerHandle | undefined;
   try {
     handle = await spawner.spawn(file, { startupTimeout: 8000, execArgv: ['--import', import.meta.resolve('tsx/esm')],
       env: { OMNITRON_PROJECT: 'untrusted', OMNITRON_STACK: 'untrusted', TSX_DISABLE_CACHE: '1' }, observeInternalServices });

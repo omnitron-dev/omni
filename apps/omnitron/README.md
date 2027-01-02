@@ -735,6 +735,15 @@ in this group must start successfully, even if normally optional. Replacement
 workers repeat launch admission. For delayed jobs the owner rechecks the
 group before the claim and activation phases described below.
 
+During startup the application can inspect the group while `workersReady`
+is false. Keep request handlers and job dispatch closed until a fresh reading
+returns `workersReady: true`. The owner requires the requesting process, its
+peers and their release to be confirmed across the reading. Never wait for
+this flag inside startup, claim or activation. The application must first
+finish those steps. Recheck before taking new work. The flag describes
+the workers at the time of observation and cannot guarantee atomic effects
+across processes.
+
 For private groups Docker restart policy is `'no'`. The owner verifies the
 allocation before it can restart a container. Use `docker.publishPorts` for a
 list of named loopback listeners. For example, `['rpc']` requires only RPC

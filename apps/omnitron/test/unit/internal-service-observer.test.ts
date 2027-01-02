@@ -100,7 +100,7 @@ it('rechecks each request for the exact consumer and public stack, ignoring sele
   const observe = (await internalServiceObserver(owner, binding, () => () => {}, inspect))!;
   owner.internalServices!.origin.stack = 'other';
   const extra = { ...request(), stack: 'other', group: 'other' };
-  await expect(observe(extra)).resolves.toMatchObject({ ...origin, consumer, observation: reading });
+  await expect(observe(extra)).resolves.toMatchObject({ ...origin, consumer, observation: reading, workersReady: false });
   await expect(observe(request())).resolves.toMatchObject({ ...origin, consumer });
   expect(inspect).toHaveBeenCalledTimes(3);
   inspect.mockResolvedValueOnce({ ...reading, group: 'changed' });

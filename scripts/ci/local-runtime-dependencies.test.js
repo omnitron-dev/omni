@@ -419,6 +419,42 @@ test('a missing workspace bin cannot traverse an intermediate symlink', supporte
   assert.equal(f.installs, 2);
 });
 
+test('rejects a known bad link graph before reading its payload, still reads every replacement and every valid hit', supported, async t => {
+  for (const mode of ['missing', 'redirected', 'external hard link', 'valid']) {
+    const f = await fixture(t);
+    f.payloads = Array.from({ length: 32 }, (_, i) => Buffer.alloc(48, i));
+    f.files['package.json'] = json({ ...f.pkg, devDependencies: { cli: 'workspace:*' } });
+    const manifest = { name: 'cli', files: ['dist'] };
+    f.files['apps/cli/package.json'] = json(manifest);
+    await f.prepare();
+    if (mode === 'external hard link') await fs.link(path.join(f.modules, 'lib.js'), path.join(f.env.HOME, 'alias'));
+    if (mode === 'missing' || mode === 'redirected') {
+      const link = path.join(f.modules, 'cli');
+      await fs.unlink(link);
+      if (mode === 'redirected') await fs.symlink('../apps', link);
+    }
+    manifest.files.push('bin/worker.js');
+    f.files['apps/cli/package.json'] = json(manifest);
+    const open = fs.open, reads = [0, 0];
+    const mock = t.mock.method(fs, 'open', async (name, ...args) => {
+      const fd = await open(name, ...args);
+      if (path.basename(name).startsWith('payload-')) {
+        const read = fd.read.bind(fd);
+        fd.read = async (...input) => {
+          const result = await read(...input);
+          reads[f.installs - 1] += result.bytesRead;
+          return result;
+        };
+      }
+      return fd;
+    });
+    await f.prepare();
+    mock.mock.restore();
+    assert.equal(f.installs, mode === 'valid' ? 1 : 2, mode);
+    assert.deepEqual(reads, mode === 'valid' ? [32 * 48, 0] : [0, 32 * 48], mode);
+  }
+});
+
 test('only the pack list of a direct, linked workspace may differ across verified installs', supported, async t => {
   const f = await fixture(t);
   f.files['package.json'] = json({ ...f.pkg, devDependencies: { cli: 'workspace:*' } });

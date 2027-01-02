@@ -379,6 +379,12 @@ async function seal(source, roots, signal, executables, progress, requiredLinks)
       }
       if (i < pending.length) scanned(false);
     }
+    // Only the final window knows all names. Refuse an impossible hit now,
+    // before reading the old payload and then sealing its replacement.
+    if (i === pending.length) {
+      if (requiredLinks?.size) throw Error('Expected a direct workspace dependency link');
+      for (const group of links.values()) if (group.remaining) throw Error('External dependency hard link');
+    }
     // APFS clones get new inodes in import order but share blocks allocated
     // when the store files were written. Group by that time on Darwin, using
     // inode order for ties. Neither hint is evidence: read and recheck every
@@ -389,8 +395,6 @@ async function seal(source, roots, signal, executables, progress, requiredLinks)
     if (i < pending.length) scanned(false);
   }
   const aliases = [...links.values()];
-  if (requiredLinks?.size) throw Error('Expected a direct workspace dependency link');
-  if (aliases.some(link => link.remaining)) throw Error('External dependency hard link');
   graph.update(JSON.stringify(aliases.map(link => link.names.sort()).sort((a, b) => a[0] < b[0] ? -1 : 1)));
   scanned();
   let checked = 0;

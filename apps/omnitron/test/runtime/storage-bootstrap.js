@@ -40,13 +40,14 @@ try {
   const consumer = path.join(temp, 'consumer.js');
   await fs.writeFile(consumer, `
     export * as api from '@omnitron-dev/omnitron/storage-bootstrap';
-    export { bindStorageJob, openStorageJournal, readStorageHeadroom, storageSuccessor } from '@omnitron-dev/omnitron/storage-batch';
+    export * as batches from '@omnitron-dev/omnitron/storage-batch';
     export const storage = import.meta.resolve('@omnitron-dev/omnitron/storage-batch');
     export { verifyInstalledRuntime } from '@omnitron-dev/omnitron/runtime';
     export const resolved = import.meta.resolve('@omnitron-dev/omnitron/storage-bootstrap');
   `);
-  const { api, storage, bindStorageJob, openStorageJournal, readStorageHeadroom, storageSuccessor, verifyInstalledRuntime, resolved } =
+  const { api, storage, batches, verifyInstalledRuntime, resolved } =
     await import(pathToFileURL(consumer).href);
+  const { readStorageHeadroom, storageSuccessor } = batches;
   assert.equal(resolved, pathToFileURL(path.join(dist, 'orchestrator/storage-bootstrap.js')).href);
   assert.equal(storage, pathToFileURL(path.join(dist, 'shared/storage-batch.js')).href);
   assert.deepEqual(Object.keys(api), ['startStorageBootstrap']);
@@ -69,7 +70,7 @@ try {
   assert.equal(view.state, 'observed');
   assert.equal(view.minimumMarginBytes, 4 * GiB);
   assert.equal(view.writeVerified, false);
-  const { journal, claimDispatches } = await verifyStorageJobs(StorageAdmission, readStorageHeadroom, openStorageJournal, bindStorageJob);
+  const { journal, claimDispatches, recovery } = await verifyStorageJobs(StorageAdmission, batches, grant);
   if (requireJournal) assert.equal(journal, 'verified');
 
   const source = path.join(temp, 'source'), root = path.join(temp, 'installed');
@@ -217,12 +218,13 @@ try {
   assert.deepEqual(events, ['closed']);
   console.log(JSON.stringify({ test: 'installed-storage-bootstrap', commit: build.commit, artifactSha256,
     treeSha256: evidence.treeSha256, confirmed: true, explicitAlias: true,
-    revokedAfterStart: true, rejectedChangedBytes: true, peakBoundary: true, journal, claimDispatches }));
+    revokedAfterStart: true, rejectedChangedBytes: true, peakBoundary: true, journal, claimDispatches, recovery }));
 } finally {
   await fs.rm(temp, { recursive: true, force: true });
 }
 
-async function verifyStorageJobs(StorageAdmission, readStorageHeadroom, openStorageJournal, bindStorageJob) {
+async function verifyStorageJobs(StorageAdmission, batches, grant) {
+  const { readStorageHeadroom, openStorageJournal, bindStorageJob } = batches;
   const { InfrastructureRpcService } = await load('services/infrastructure.rpc-service');
   const GiB = 1024 ** 3;
   const scope = { project: 'shop', stack: 'test', job: 'catalog' };
@@ -249,7 +251,7 @@ async function verifyStorageJobs(StorageAdmission, readStorageHeadroom, openStor
       return next;
     },
   };
-  async function collect() {
+  async function collect(identity) {
     const now = Date.now(), measuredAt = new Date(now).toISOString();
     const reading = (resource, margin, reserve = 8 * GiB) => ({
       observedAt: measuredAt, totalBytes: (resource === 'data' ? 1024 : 512) * GiB,
@@ -262,13 +264,13 @@ async function verifyStorageJobs(StorageAdmission, readStorageHeadroom, openStor
     }
     const volumes = [volume('100', reading('data', 125, floor), [0, 2])];
     if (short !== 'missing-wal') volumes.push(volume('101', reading('wal', 50), [1]));
-    return { id: randomUUID(), owner: expectedOwner, measuredAt, expiresAt: new Date(now + 30_000).toISOString(),
+    return { id: randomUUID(), owner: identity, measuredAt, expiresAt: new Date(now + 30_000).toISOString(),
       gaps: [], writeVerified: false, volumes, host: ['vm', 'scratch', 'backing'].map(role =>
         ({ role, device: role === 'backing' ? '2' : '1', ...reading(role, 125) })) };
   }
-  function owner() {
+  function owner(store = db, identity = expectedOwner) {
     const rpc = new InfrastructureRpcService(() => null);
-    rpc.setStorageAdmission(new StorageAdmission(db, collect, () => expectedOwner));
+    rpc.setStorageAdmission(new StorageAdmission(store, () => collect(identity), () => identity));
     return rpc;
   }
   const authority = owner();
@@ -309,10 +311,13 @@ async function verifyStorageJobs(StorageAdmission, readStorageHeadroom, openStor
     return { journal: 'unsupported' };
   }
   const digest = item => createHash('sha256').update(JSON.stringify(item)).digest('hex');
-  const approval = { id, revision: 0, subjectHash: digest('reader'), cursorHash: digest('start'),
-    intentHash: digest({ policy, peak }), sourceHash: digest('catalog'),
+  const approvalFor = (target, batchId = id, revision = 0) => ({
+    id: batchId, revision, subjectHash: digest('reader'), cursorHash: digest('start'),
+    intentHash: digest({ policy: target, peak }), sourceHash: digest('catalog'),
     scratchBytes: peak.scratchBytes, volumes: peak.volumes.map((item, i) => ({ ...pins[i], bytes: item.bytes })),
-    evidence: { proofSha256: digest(peak), review: digest(policy) } };
+    evidence: { proofSha256: digest(peak), review: digest(target) },
+  });
+  const approval = approvalFor(policy);
   const options = { file: path.join(temp, 'job.sqlite'), integrityKey: randomBytes(32), policy,
     async execute() { assert.fail('Decline must not dispatch'); }, async readReceipt() { return undefined; } };
   const writer = openStorageJournal({ ...options, create: true });
@@ -377,5 +382,117 @@ async function verifyStorageJobs(StorageAdmission, readStorageHeadroom, openStor
     assert.deepEqual(reopened.readClaim(key, next), { deadlineMs, dispatched: true });
     assert.equal(dispatches, 1);
   } finally { reopened.close(); }
-  return { journal: 'verified', claimDispatches: dispatches };
+  const recovery = await verifyAssignedRecovery({ batches, owner, grant, scope, policy, approvalFor, digest });
+  return { journal: 'verified', claimDispatches: dispatches, recovery };
+}
+
+// Use separate SQLite files for the controller and trusted scheduler. Discard both
+// instances at every lost response so no in-memory assignment can pass this check.
+async function verifyAssignedRecovery({ batches, owner, grant, scope, policy, approvalFor, digest }) {
+  const { DaemonStateStore } = await load('daemon/daemon-state-store.service');
+  const { mock } = await import('node:test');
+  const previous = grant(8), successor = grant(9);
+  const original = { ...policy, expectedOwner: previous };
+  const intent = approvalFor(original);
+  let dispatches = 0, settlements = 0, receipt;
+  const options = { file: path.join(temp, 'recovery.sqlite'), integrityKey: randomBytes(32), policy: original,
+    async execute() { dispatches++; throw Error('Lost dispatch response'); }, async readReceipt() { return receipt; } };
+  const storePath = path.join(temp, 'controller.sqlite');
+  let store, journal, duringDelivery;
+  async function reopen(identity, create = false) {
+    journal?.close();
+    await store?.dispose();
+    store = new DaemonStateStore({ info() {} }, storePath);
+    journal = batches.openStorageJournal({ ...options, create });
+    const rpc = owner(store, identity);
+    const settle = rpc.settleStorage.bind(rpc);
+    rpc.settleStorage = async request => {
+      assert.equal(++settlements, 1);
+      if (!duringDelivery) return settle(request);
+      await duringDelivery();
+      await settle(request);
+      throw Error('Lost settlement response');
+    };
+    return rpc;
+  }
+  // Advance the ticket and observation deadlines independently of machine load.
+  mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  try {
+    const first = await reopen(previous, true);
+    const key = journal.approve(intent);
+    const jobs = batches.bindStorageJob(first, original, journal.journal);
+    assert.deepEqual(await jobs.run(key.id), { state: 'reconcile', batch: key.id });
+    const { outstanding, submitted } = await first.storageStatus(scope);
+    assert(submitted && outstanding?.batch === key.id);
+    receipt = { ...key, outcome: 'committed' };
+    mock.timers.tick(Date.parse(outstanding.expiresAt) - Date.now() + 1);
+
+    const acquiring = await reopen(successor);
+    const sample = await acquiring.observeStorage();
+    const permit = { key, ...intent.evidence, successor, permitId: randomUUID(),
+      sessionDigest: digest('receiver session'), effectDigest: digest(receipt),
+      snapshotId: sample.id, measuredAt: sample.measuredAt, expiresAt: sample.expiresAt };
+    const permitDigest = batches.storageRecoveryDigest(permit);
+    assert.match(permitDigest, /^[a-f0-9]{64}$/);
+    assert.equal(await acquiring.readStorageRecovery(permit), undefined);
+    await acquiring.guardStorageRecovery({ action: 'acquire', permit });
+
+    const assigned = { permit, digest: permitDigest, state: 'assigned' };
+    const recovering = await reopen(successor);
+    mock.timers.tick(30_001);
+    assert.deepEqual(await recovering.readStorageRecovery(permit), assigned);
+    const rival = { ...permit, sessionDigest: digest('different session') };
+    assert.equal(await recovering.readStorageRecovery(rival), undefined);
+    const later = await recovering.observeStorage();
+    await assert.rejects(recovering.guardStorageRecovery({ action: 'acquire', permit: {
+      ...rival, permitId: randomUUID(), snapshotId: later.id, measuredAt: later.measuredAt, expiresAt: later.expiresAt,
+    } }), /assignment changed/);
+    const recovery = { ...receipt, successor, permitDigest, fenceDigest: digest('synthetic receiver fence') };
+    const recover = (authority, reader = journal) => reader.recoverCommitted({
+      authority, permit, successor, key, approval: intent, readFence: async () => recovery,
+    });
+    duringDelivery = async () => {
+      // A second observer during delivery must not supersede the snapshot
+      // on the only settlement allowed by the durable journal.
+      const reader = batches.openStorageJournal(options);
+      try { assert.equal(await recover(recovering, reader), false); }
+      finally { reader.close(); }
+    };
+    await assert.rejects(recover(recovering), /Lost settlement response/);
+    duringDelivery = undefined;
+
+    const releasing = await reopen(successor);
+    mock.timers.tick(1);
+    const settled = { ...assigned, state: 'settled', recovery };
+    assert.deepEqual(await releasing.readStorageRecovery(permit), settled);
+    assert.equal(await recover(releasing), true);
+    const reserve = async authority => authority.reserveStorage({ ...scope, expectedOwner: successor, revision: 1,
+      batch: 'next', volumes: [], scratchBytes: 1, snapshot: (await authority.observeStorage()).id });
+    assert.equal((await reserve(releasing)).reason, 'busy');
+    // An early cancellation must not strand the next approval as withdrawn.
+    const nextPolicy = { ...policy, expectedOwner: successor };
+    const next = batches.openStorageJournal({ ...options, create: true, file: path.join(temp, 'next.sqlite'),
+      policy: nextPolicy, async readReceipt() { return undefined; } });
+    try {
+      const pending = approvalFor(nextPolicy, 'next', 1);
+      const approved = next.approve(pending);
+      assert.equal(await next.declineReady({ authority: releasing, key: approved, approval: pending }), false);
+      assert.equal((await next.journal.resolve(pending.id)).state, 'ready');
+    } finally { next.close(); }
+    await releasing.guardStorageRecovery({ action: 'release', permit, recovery, snapshot: (await releasing.observeStorage()).id });
+
+    const restored = await reopen(successor);
+    mock.timers.tick(1);
+    const released = { ...settled, state: 'released' };
+    assert.deepEqual(await restored.readStorageRecovery(permit), released);
+    assert.equal((await reserve(restored)).state, 'reserved');
+    assert.deepEqual(await restored.readStorageRecovery(permit), released);
+    assert.equal(dispatches, 1);
+    assert.equal(settlements, 1);
+    return { state: released.state, dispatches, settlements };
+  } finally {
+    mock.timers.reset();
+    journal?.close();
+    await store?.dispose();
+  }
 }

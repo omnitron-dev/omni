@@ -45,6 +45,27 @@ describe('actual CLI machine output boundary', () => {
     expect(result.stderr).toContain("unknown option '--unknown-cli-option'");
     expect(result.instanceCreated).toBe(false);
   });
+  it.each([
+    { args: ['--runtime-review', 'a'.repeat(64)], error: /requires --stack/ },
+    { args: ['--stack', 'dev', '--explain', '--runtime-review', 'a'.repeat(64)], error: /--explain.*--runtime-review/ },
+    { args: ['--stack', 'dev', '--runtime-review', ''], error: /SHA-256 digest/ },
+  ])('rejects invalid SDK runtime review arguments $args before contacting an owner', ({ args, error }) => {
+    const result = run(['--json', 'sdk', 'status', ...args]);
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(JSON.parse(result.stderr)).toMatchObject({ ok: false, outcome: 'not-started', error: expect.stringMatching(error) });
+    expect(result.instanceCreated).toBe(false);
+  });
+  it('routes an SDK runtime review to the approval reader and refuses a workspace without an SDK lock', () => {
+    const result = run(['--json', 'sdk', 'status', '--project-dir', '.', '--stack', 'dev', '--runtime-review', 'a'.repeat(64)],
+      root => fs.writeFileSync(path.join(root, 'package.json'), '{"name":"sample"}'));
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(JSON.parse(result.stderr)).toMatchObject({ ok: false, error: expect.stringContaining('existing empty SDK workspace lock') });
+    expect(result.instanceCreated).toBe(false);
+  });
   it.each(['', '   '])('rejects an explicit blank issuer run ID %j before resolving the build', runId => {
     const result = run(['--json', 'release', 'build', 'sample', '--issuer', 'builder', '--for', 'test',
       '--project-commit', 'a'.repeat(40), '--omni-commit', 'b'.repeat(40), '--run-id', runId]);

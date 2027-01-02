@@ -12,7 +12,7 @@ import { RedisHealthIndicator } from '@omnitron-dev/titan-health';
 import { register } from 'tsx/esm/api';
 const loader = register({ namespace: 'runtime-update-test' });
 const { runRuntimeUpdate, readRuntimeUpdateReceipt, readPreparedRuntimeUpdate, runtimeUpdateHealthRegression } = await loader.import('../../src/daemon/runtime-update.ts', import.meta.url);
-const { reviewRuntimeInfrastructure, assertRetiringOwnerExited, assertLocalIdle, assertLocalReview, assertReviewedBoot, assertSameSavedSelection, registeredStackInventory, assertRegistryScope, assertRegistryInventory, assertRegistryServing, inspectRegistryGroup, assertLocalServiceTargets, assertRetainedRuntimeInfrastructure, assertRollbackStackScope, withServingRollbackAdmission } = await loader.import('../../src/daemon/runtime-update-host.ts', import.meta.url);
+const { reviewRuntimeInfrastructure, assertRetiringOwnerExited, assertLocalIdle, assertLocalReview, assertReviewedBoot, assertSameSavedSelection, registeredStackInventory, assertRegistryScope, assertRegistryInventory, assertRegistryServing, inspectRegistryGroup, assertLocalServiceTargets, assertRetainedRuntimeInfrastructure, assertRollbackStackScope, withServingRollbackAdmission, readRuntimeWatches } = await loader.import('../../src/daemon/runtime-update-host.ts', import.meta.url);
 const { readRetiringRuntimeProcesses } = await loader.import('../../src/daemon/runtime-update-processes.ts', import.meta.url);
 const { assertReviewableBackendActivity, retainReviewedBackups } = await loader.import('../../src/shared/backup-admission.ts', import.meta.url);
 const { observeRuntimeUntil, RuntimeObservationPending, RuntimeObservationTimeout, RuntimeObservationUnconfirmed } = await loader.import('../../src/daemon/runtime-observation.ts', import.meta.url);
@@ -287,6 +287,87 @@ async function registryReaders(t, projects = ['site', 'site-api', 'jobs']) {
   }
   return { directory, owner, reads };
 }
+
+function watchReader() {
+  const registration = { name: 'sample/dev/http', directory: '/workspace/sample/src', generation: 'serving', definitionRevision: 0 };
+  const app = { handleKey: registration.name, generation: registration.generation };
+  const stacks = [{ apps: [app, { handleKey: 'sample/dev/static', generation: 'other' }] }];
+  const view = { enabled: true, watching: true, apps: [registration] };
+  const current = { name: registration.name, online: true, registration: { ...registration },
+    build: { state: 'stable', attempt: 3, accepted: 3 }, receipt: null, sameBinding: false };
+  const reader = {
+    getWatchStatus: async () => structuredClone(view),
+    inspectSourceWatch: async ({ name }) => {
+      assert.equal(name, registration.name);
+      return structuredClone(current);
+    },
+  };
+  return { app, view, current, registration, reader, stacks,
+    read: (expected, verify = true) => readRuntimeWatches(stacks, reader, verify, expected) };
+}
+
+test('runtime review carries only verified active watch coordinates through each registry phase', async t => {
+  const { read, registration } = watchReader();
+  const { reads, owner } = await registryReaders(t, ['sample']);
+  owner.watches = await read();
+  assert.deepEqual(owner.watches, [{ name: registration.name, directory: registration.directory }]);
+  for (const phase of ['prepare', 'admit', 'shutdown', 'start', 'restore', 'accept']) {
+    const verified = await inspectRegistryGroup(reads, phase, owner, async (_root, stack, _stop, _signal, actual) => {
+      assert.deepEqual(actual.watches, owner.watches);
+      return stack.registrySdk;
+    }, () => {});
+    assert.deepEqual(verified, [reads[0].stack.registrySdk]);
+  }
+});
+
+test('runtime review rejects stale generations, unfinished builds and changed registrations after the SDK scan', async () => {
+  for (const change of [
+    r => { r.current.online = false; },
+    r => { r.current.name = 'other'; },
+    r => { r.current.registration = null; },
+    r => { r.current.registration.directory = '/another'; },
+    r => { r.current.registration.generation = 'later'; },
+    r => { r.current.registration.definitionRevision = 1; r.registration.definitionRevision = 1; },
+    r => { r.registration.directory = '/another'; r.current.registration.directory = '/another'; },
+    r => { r.view.apps = []; },
+    r => { r.view.apps.push(r.registration); },
+    r => { r.view.enabled = false; },
+    r => { r.app.generation = 'restarted'; },
+    r => { r.current.build.state = 'failed'; },
+    r => { r.current.build.accepted = 2; },
+  ]) {
+    const r = watchReader(), expected = await r.read();
+    change(r);
+    await assert.rejects(r.read(expected), /watch|publication/);
+  }
+  const r = watchReader(), expected = await r.read();
+  r.current.build.state = 'pending';
+  await assert.rejects(r.read(expected), RuntimeObservationPending);
+  // Scope checks on an incomplete candidate must still permit a rollback.
+  assert.deepEqual(await r.read(expected, false), expected);
+});
+
+test('missing or expired watch evidence cannot confirm a new owner or authorize rollback', async () => {
+  for (const build of [undefined, { state: 'stable', attempt: 0, accepted: 0 },
+    { state: 'stable', attempt: 1.25, accepted: 1.25 }, { state: 'stable', attempt: 1 },
+    { state: 'unknown', attempt: 1, accepted: 1 }]) {
+    const r = watchReader(), expected = await r.read();
+    r.current.build = build;
+    await assert.rejects(r.read(expected), RuntimeObservationUnconfirmed);
+  }
+  const { reader, stacks, current, view, registration } = watchReader();
+  const controller = new AbortController();
+  const expired = new RuntimeObservationTimeout('deadline', 100);
+  view.apps.push({ ...registration, name: 'sample/dev/static', generation: 'other' });
+  const calls = [];
+  reader.inspectSourceWatch = async ({ name }) => {
+    calls.push(name);
+    controller.abort(expired);
+    return current;
+  };
+  await assert.rejects(readRuntimeWatches(stacks, reader, true, undefined, controller.signal), expired);
+  assert.deepEqual(calls, [registration.name]);
+});
 
 test('registry SDK checks overlap three projects and keep plan order after reversed completion', async t => {
   const { reads, owner } = await registryReaders(t);

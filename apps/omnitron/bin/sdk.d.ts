@@ -75,7 +75,8 @@ export function inspectRuntimeRegistrySdk(registeredPath: string, target: {
   selection: { kind: string }; savedSelection: { kind: string }; preservationRenewal?: unknown;
   apps: readonly { handleKey: string; name: string; generation?: string | null; pid?: number | null }[];
 }, stopId?: string, signal?: AbortSignal,
-  owner?: { instance: string; ownerId: string; archiveScope?: object }): Promise<RuntimeRegistrySdk | undefined>;
+  owner?: { instance: string; ownerId: string; archiveScope?: object;
+    watches?: readonly { name: string; directory: string }[] }): Promise<RuntimeRegistrySdk | undefined>;
 export function preflightRuntimeRegistrySdks(
   reads: readonly { registeredPath: string; stack: Parameters<typeof inspectRuntimeRegistrySdk>[1]; stop: string | undefined }[],
   owner: { instance: string; ownerId: string },
@@ -100,6 +101,15 @@ export function prepareDevelopmentSdk(projectDirectory: string, checkout?: strin
   projectRevision: string | { unborn: string } | null; sourceRevision: string | { unborn: string } | null;
 }>;
 export function inspectSdk(projectDirectory?: string, stack?: string): Promise<DevelopmentSdkStatus>;
+/** Read an existing launch decision for local runtime review only. Grants no SDK mutation authority. */
+export function inspectRuntimeApproval(projectDirectory: string, stack: string, digest: string): Promise<
+  Omit<DevelopmentSdkStatus, 'refresh'> & {
+    mode: 'registry';
+    refresh: Omit<NonNullable<DevelopmentSdkStatus['refresh']>, 'evidence'> & {
+      evidence: Omit<RegistryStackEvidence, 'kind'> & { kind: 'runtime-reattest' };
+    };
+  }
+>;
 export function explainSdkStatus(projectDirectory: string, stack: string): Promise<{
   kind: 'sdk-diagnostic';
   admission: 'not-checked';

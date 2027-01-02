@@ -101,7 +101,7 @@ async function runUpdate(operation, target, values, options) {
   const inspection = operation === 'local-sync' && (values.status || values.rollback || values.reconcile);
   if (local && values.cli && !inspection) throw new UserError('Local updates require the candidate and its own CLI');
   if (consoleAction) await requirePrimary();
-  if (operation === 'local-sync' && target) throw new UserError('local-sync finalizes the current clean checkout');
+  if (operation === 'local-sync' && target) throw new UserError('local-sync finalizes the current clean Omnitron checkout');
   if ((values.rollback || values.reconcile) && values.cacheDir) throw new UserError('Recovery uses the reviewed installed runtime; inspect local-sync --status');
   const cache = values.cacheDir ?? process.env.OMNITRON_DEV_CACHE;
   if (operation === 'fetch') {
@@ -608,9 +608,9 @@ operation inspect status; use reconciliation/recovery instead of replaying apply
     .option('--review <digest>', 'Accept only this reviewed launch')
     .action((directory, values, command) => runUpdate('reattest', directory,
       { ...values, dryRun: values.dryRun || command.optsWithGlobals().dryRun }, options));
-  update.command('local-auto').description('Sync a clean descendant of the last accepted dev installation with unchanged scope')
+  update.command('local-auto').description('Update from clean Omnitron main with unchanged runtime scope, preserving application worktrees')
     .allowExcessArguments(false)
-    .option('--commit <sha>', 'Limit this run to the exact approved revision')
+    .option('--commit <sha>', 'Limit this run to the exact approved Omnitron revision')
     .addOption(program.createOption('--status', 'Verify live roles, CLI, Console and apps against the last acceptance without a build').conflicts(['commit', 'dryRun']))
     .option('--dry-run', 'Prepare and compare the restart with the accepted scope without stopping services')
     .action(async values => {

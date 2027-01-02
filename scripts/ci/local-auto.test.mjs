@@ -9,7 +9,7 @@ import path from 'node:path';
 import { sealRuntimeArtifact, verifyRuntimeArtifact } from '../../apps/omnitron/src/shared/runtime-artifact.ts';
 import { controllerEnvironment } from '../../.xec/controller-cli.js';
 import { renewalDigest, renewalMembers } from '../../apps/omnitron/bin/source-renewal.js';
-import { acceptedDevelopment, automaticReview, checkConsumerWorktrees, inspectDevelopment, synchronizeDevelopment, verifyDevelopment } from '../../.xec/local-auto.js';
+import { acceptedDevelopment, automaticReview, inspectDevelopment, synchronizeDevelopment, verifyDevelopment } from '../../.xec/local-auto.js';
 
 const old = 'a'.repeat(40), revision = 'b'.repeat(40);
 const id = letter => letter.repeat(64);
@@ -23,7 +23,8 @@ test('operator commands skip workspace shims while preserving user search order 
   assert.throws(() => controllerEnvironment([workspace, '..', ''].join(path.delimiter)), /installed Omnitron/);
   assert.equal(process.env.PATH, before);
 });
-const sdk = { protocol: 1, registeredPath: '/source', root: '/physical/demo',
+const consumerRoot = await fs.realpath(os.tmpdir());
+const sdk = { protocol: 1, registeredPath: consumerRoot, root: consumerRoot,
   revision: 'd'.repeat(40), tree: 'e'.repeat(40), framework: 'f'.repeat(40),
   transition: '6be854be-13b0-4a47-8109-aece34c4c732', stop: '55b2c90b-7f1d-4f54-ac3f-667620680394',
   review: id('2'), attemptSha256: id('3'), lock: id('4'), inputs: id('5'), release: id('6'), imports: 107 };
@@ -45,7 +46,7 @@ const fixture = ({ mixed = false, registry = false, candidate = id('2') } = {}) 
       apps: [{ handleKey: 'import/worker/mail', health: 'healthy', generation: 'second', status: 'online' }] });
     plan.infrastructure.containers.push({ name: 'queue', id: id('c') });
   }
-  if (registry) plan.stacks[0].registrySdk = structuredClone(sdk);
+  if (registry) Object.assign(plan.stacks[0], { path: consumerRoot, registrySdk: structuredClone(sdk) });
   const prepared = plan => ({ protocol: 1, digest: digest(plan), plan });
   const accept = (plan, artifact, ownerId, containerId) => ({
     ...prepared(plan), phase: 'accepted', acceptance: { backend: artifact, owner: artifact, guardian: artifact, ownerId,
@@ -78,61 +79,6 @@ const fixture = ({ mixed = false, registry = false, candidate = id('2') } = {}) 
   return { previous, input, calls, review, accepted };
 };
 
-test('checks consumer status before any preparation, without pinning an old commit or disclosing paths', async t => {
-  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'local-auto-consumer-')));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
-  const git = (...args) => promisify(execFile)('git', args, { cwd: root });
-  await git('init', '-q');
-  await git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-    'commit', '--no-gpg-sign', '--allow-empty', '-qm', 'new revision');
-  const { previous, review, calls } = fixture({ registry: true });
-  const stack = previous.plan.stacks[0];
-  stack.path = stack.registrySdk.registeredPath = stack.registrySdk.root = root;
-  previous.acceptance.stacks[0].registrySdk = structuredClone(stack.registrySdk);
-  previous.digest = digest(previous.plan);
-  await checkConsumerWorktrees([stack]);
-  const name = 'private.txt';
-  await fs.writeFile(path.join(root, name), 'pending work');
-  for (const dryRun of [true, false]) {
-    if (!dryRun) await git('add', '--', name);
-    await assert.rejects(synchronizeDevelopment({ ...review, dryRun, checkConsumers: checkConsumerWorktrees }),
-      { message: 'Automatic update stopped before preparation. Check demo/dev (uncommitted changes)' });
-  }
-  assert.deepEqual(calls, [{ status: true }, { status: true }]);
-});
-
-for (const format of ['sha1', 'sha256']) test('stops at a clean docs commit before building only for scopedReview (' + format + ')', async t => {
-  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'local-auto-scope-')));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
-  const git = async (...args) => (await promisify(execFile)('git', args, { cwd: root })).stdout.trim();
-  const commit = () => git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-    'commit', '--no-gpg-sign', '-qam', 'notes');
-  await git('init', '-q', '--object-format=' + format);
-  await fs.mkdir(path.join(root, 'research'));
-  const file = path.join(root, 'research', 'notes.md');
-  await fs.writeFile(file, 'original');
-  await git('add', '--', 'research/notes.md');
-  await commit();
-  const { previous, review, calls } = fixture({ registry: true });
-  const stack = previous.plan.stacks[0];
-  stack.path = root;
-  Object.assign(stack.registrySdk, { root, registeredPath: root, revision: await git('rev-parse', 'HEAD'),
-    tree: await git('rev-parse', 'HEAD^{tree}'), scopedReview: { startReview: stack.startReview, digest: id('e') } });
-  previous.acceptance.stacks[0].registrySdk = structuredClone(stack.registrySdk);
-  previous.digest = digest(previous.plan);
-  await checkConsumerWorktrees([stack]);
-  await fs.writeFile(file, 'revised');
-  await assert.rejects(checkConsumerWorktrees([stack]), /uncommitted changes/);
-  await commit();
-  await assert.rejects(synchronizeDevelopment({
-    ...review, expected: revision, checkConsumers: checkConsumerWorktrees,
-    sleep: () => assert.fail('a scoped mismatch cannot wait for a clean checkout'),
-  }), /demo\/dev .*scopedReview.*local-sync --status/);
-  assert.deepEqual(calls, [{ status: true }]);
-  delete stack.registrySdk.scopedReview;
-  await checkConsumerWorktrees([stack]);
-});
-
 async function approvedStop(t, format = 'sha1') {
   const fixtureRoot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'local-auto-approval-')));
   t.after(() => fs.rm(fixtureRoot, { recursive: true, force: true }));
@@ -144,7 +90,7 @@ async function approvedStop(t, format = 'sha1') {
     await fs.writeFile(path.join(root, 'notes'), text);
     await git('add', 'notes');
     await git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-      'commit', '--no-gpg-sign', '-qm', text);
+      'commit', '--no-gpg-sign', '-qm', text, '--', '.gitignore', 'notes');
     return { revision: await git('rev-parse', 'HEAD'), tree: await git('rev-parse', 'HEAD^{tree}') };
   };
   await git('init', '-q', '--object-format=' + format);
@@ -172,34 +118,130 @@ async function approvedStop(t, format = 'sha1') {
       stop: '8524f073-c719-4cd7-84e6-14bfbf2ad0b7', digest: id('1'), scope: { project: 'demo', stack: 'dev' },
       target: { project: 'demo', stack: 'dev', workingTree: true, infrastructure: 'preserve' } } },
     refresh: { stack: 'demo/dev', confirmed: ['api'], inactive: [], unaffected: [], optedOut: [],
-      evidence: { kind: 'stack-reattest', ownerId, epoch: 2, registrySdk, review: scopedReview.digest, updates: [previous.digest] } } };
+      evidence: { kind: 'runtime-reattest', ownerId, epoch: 2, registrySdk, review: scopedReview.digest, updates: [previous.digest] } } };
   const reads = [];
   review.root = fixtureRoot;
   review.run = async (cwd, program, args, options) => {
     assert.deepEqual(options.env, controllerEnvironment());
-    if (program === 'git') {
-      assert.equal(cwd, root);
-      return git(...args);
-    }
     assert.equal(program, 'omnitron');
     assert.equal(cwd, fixtureRoot);
-    assert.deepEqual(args, ['--json', 'sdk', 'status', '--project-dir', root, '--stack', 'dev']);
+    assert.deepEqual(args, ['--json', 'sdk', 'status', '--project-dir', root, '--stack', 'dev',
+      '--runtime-review', input.plan.stacks[0].registrySdk.scopedReview.digest]);
     reads.push(args);
     return JSON.stringify({ ok: true, data: status });
   };
-  return { ...f, reads, status, root, registeredPath };
+  return { ...f, reads, status, root, registeredPath, git, commit };
 }
 
-for (const format of ['sha1', 'sha256']) test('admits an independently accepted stop for a linked checkout (' + format + ')', async t => {
-  const { previous, input, review, calls, reads } = await approvedStop(t, format);
+function pinConsumer(f, pin) {
+  const { input, accepted } = f;
+  const stack = input.plan.stacks[0];
+  stack.registrySdk = structuredClone(pin);
+  accepted.acceptance.stacks[0] = structuredClone(stack);
+  accepted.digest = input.digest = digest(input.plan);
+}
+
+for (const format of ['sha1', 'sha256']) {
+  test('retained SDK accepts ongoing edits and a moving consumer HEAD without reading Git (' + format + ')', async t => {
+    const f = await approvedStop(t, format);
+    const { previous, review, calls, root, git, commit } = f;
+    const retained = previous.plan.stacks[0].registrySdk;
+    pinConsumer(f, retained);
+    assert.notEqual(await git('rev-parse', 'HEAD'), retained.revision);
+    const pending = path.join(root, 'private.txt');
+    await fs.writeFile(pending, 'staged');
+    await git('add', 'private.txt');
+    await fs.writeFile(pending, 'unstaged');
+    await fs.writeFile(path.join(root, 'scratch'), 'untracked');
+    const changes = await git('status', '--porcelain');
+    assert.match(changes, /AM private\.txt/);
+    const events = [];
+    review.progress = line => events.push(line);
+    review.run = () => assert.fail('the retained decision requires no consumer Git or SDK command');
+    const preview = await synchronizeDevelopment({ ...review, dryRun: true });
+    assert.equal(preview.state, 'reviewed');
+    calls.length = 0;
+    const result = await synchronizeDevelopment({ ...review, expected: revision,
+      async sync(args) {
+        if (args.journal) await commit('another edit');
+        return review.sync(args);
+      },
+    });
+    assert.equal(result.state, 'accepted');
+    assert.equal(result.digest, preview.digest);
+    assert.deepEqual(calls, [{ status: true }, {}, { status: true, journal: true },
+      { review: preview.digest }, { status: true }]);
+    assert.ok(!events.join('').includes('private.txt'));
+    assert.equal(await fs.readFile(pending, 'utf8'), 'unstaged');
+    assert.equal(await fs.readFile(path.join(root, 'scratch'), 'utf8'), 'untracked');
+    assert.equal(await git('status', '--porcelain'), changes);
+    assert.equal(await git('log', '-1', '--format=%s'), 'another edit');
+    assert.deepEqual(previous.plan.stacks[0].registrySdk, retained);
+  });
+}
+
+test('a new stop on the same source revision still needs independent confirmation', async t => {
+  const f = await approvedStop(t);
+  const { previous, input, review, reads, status, calls } = f;
+  const { revision, tree } = previous.plan.stacks[0].registrySdk;
+  pinConsumer(f, { ...input.plan.stacks[0].registrySdk, revision, tree });
+  status.projectCommit = revision;
+  Object.assign(status.refresh.evidence.registrySdk, { revision, tree });
+  assert.equal((await synchronizeDevelopment(review)).state, 'accepted');
+  assert.equal(reads.length, 2);
+  assert.equal(calls.filter(c => c.review).length, 1);
+});
+
+test('a CLI without runtime review stops automatic activation without falling back to checkout status', async t => {
+  const { review, calls, root, input } = await approvedStop(t);
+  await fs.writeFile(path.join(root, 'notes'), 'pending changes');
+  const commands = [];
+  review.run = async (_cwd, command, args) => {
+    commands.push([command, ...args]);
+    throw Error('Unknown option --runtime-review. Private checkout details: ' + root);
+  };
+  await assert.rejects(synchronizeDevelopment({ ...review, expected: revision }), error => {
+    assert.match(error.message, /scopedReview for demo\/dev.*xec update local-sync --review/);
+    assert.doesNotMatch(error.message, /Private checkout|local-auto-approval/);
+    return true;
+  });
+  assert.deepEqual(commands, [['omnitron', '--json', 'sdk', 'status', '--project-dir', root, '--stack', 'dev',
+    '--runtime-review', input.plan.stacks[0].registrySdk.scopedReview.digest]]);
+  assert.deepEqual(calls, [{ status: true }, {}]);
+  assert.equal(await fs.readFile(path.join(root, 'notes'), 'utf8'), 'pending changes');
+});
+
+for (const format of ['sha1', 'sha256']) test('reopens the exact new stop twice during edits to a linked checkout (' + format + ')', async t => {
+  const { previous, input, review, calls, reads, root, git, commit } = await approvedStop(t, format);
   const baseline = structuredClone(previous);
+  const pending = path.join(root, 'pending.txt');
+  await fs.writeFile(pending, 'staged');
+  await git('add', 'pending.txt');
+  await fs.writeFile(pending, 'edited');
+  const changes = await git('status', '--porcelain');
+  assert.match(changes, /AM pending\.txt/);
   assert.throws(() => automaticReview(previous, input, revision), /scopedReview/);
   assert.equal((await synchronizeDevelopment({ ...review, dryRun: true })).digest, input.digest);
   assert.equal(reads.length, 1);
   assert.deepEqual(calls, [{ status: true }, {}]);
   calls.length = 0;
-  assert.equal((await synchronizeDevelopment(review)).state, 'accepted');
-  assert.equal(reads.length, 3);
+  reads.length = 0;
+  const result = await synchronizeDevelopment({ ...review, expected: revision,
+    async sync(args) {
+      if (args.journal) {
+        assert.equal(reads.length, 1);
+        const later = await commit('more work');
+        assert.notEqual(later.revision, input.plan.stacks[0].registrySdk.revision);
+      }
+      if (args.review) assert.equal(reads.length, 2);
+      return review.sync(args);
+    },
+  });
+  assert.equal(result.state, 'accepted');
+  assert.equal(reads.length, 2);
+  assert.deepEqual(reads[0], reads[1]);
+  assert.equal(await fs.readFile(pending, 'utf8'), 'edited');
+  assert.equal(await git('status', '--porcelain'), changes);
   assert.deepEqual(previous, baseline);
   assert.deepEqual(calls.filter(call => call.review), [{ review: input.digest }]);
 });
@@ -226,6 +268,7 @@ test('a clean HEAD and a candidate pin never replace the original owner and stop
   const saved = structuredClone(status);
   for (const change of [
     s => { s.mode = 'development'; },
+    s => { s.projectCommit = old; },
     s => { s.transition.phase = 'preparing'; },
     s => { s.transition.launch.target.infrastructure = 'reconcile'; },
     s => { s.transition.launch.scope.stack = 'other'; },
@@ -235,6 +278,8 @@ test('a clean HEAD and a candidate pin never replace the original owner and stop
     s => { s.refresh.unconfirmed = ['api']; },
     s => { s.refresh.confirmed = ['other']; },
     s => { s.refresh.evidence.kind = 'local-sync'; },
+    s => { s.refresh.evidence.kind = 'stack-reattest'; },
+    s => { s.refresh.evidence.extra = true; },
     s => { s.refresh.evidence.ownerId = '00000000-0000-4000-a000-000000000001'; },
     s => { s.refresh.evidence.updates = [id('c')]; },
     s => { s.refresh.evidence.review = id('d'); },
@@ -248,56 +293,55 @@ test('a clean HEAD and a candidate pin never replace the original owner and stop
     change(status);
     await assert.rejects(synchronizeDevelopment(review), /scopedReview for demo\/dev/);
   }
-  assert.ok(calls.every(call => call.status));
+  assert.ok(!calls.some(call => call.review));
 });
 
 test('an accepted checkout cannot replace the planned digest, launch or watches', async t => {
   const { review, calls, input } = await approvedStop(t);
   const plan = structuredClone(input.plan);
-  for (const change of [
-    s => { s.registrySdk.scopedReview.digest = id('1'); },
-    s => { s.registrySdk.revision = '1'.repeat(40); },
-    s => { s.registrySdk.stop = sdk.stop; },
-    s => { s.apps[0].name = 'replacement'; },
-    s => { s.startReview = s.infrastructureReview = id('3'); },
-    () => { input.plan.watches = []; },
+  const unconfirmed = /scopedReview for demo\/dev.*xec update local-sync --review/;
+  for (const [change, reason] of [
+    [s => { s.registrySdk.scopedReview.digest = id('1'); }, unconfirmed],
+    [s => { s.registrySdk.revision = '1'.repeat(40); }, unconfirmed],
+    [s => { s.registrySdk.stop = sdk.stop; }, unconfirmed],
+    [s => { s.apps[0].name = 'replacement'; }, /stopped at approved stack applications/],
+    [s => { s.startReview = s.infrastructureReview = id('3'); }, /stopped at stacks/],
+    [() => { input.plan.watches = []; }, /stopped at watches/],
   ]) {
     input.plan = structuredClone(plan);
     change(input.plan.stacks[0]);
     input.digest = digest(input.plan);
-    await assert.rejects(synchronizeDevelopment(review), /Automatic review stopped/);
+    await assert.rejects(synchronizeDevelopment(review), reason);
   }
   assert.ok(!calls.some(call => call.review));
 });
 
-test('rejects changed static inputs, dirty projects and a redirected nested configuration before preparation', async t => {
+test('rejects changed static inputs and a redirected nested configuration before dispatch', async t => {
   const { review, previous, reads, calls, root, registeredPath, status } = await approvedStop(t);
   const stack = previous.plan.stacks[0];
   status.refresh.evidence.registrySdk.lock = id('0');
   await assert.rejects(synchronizeDevelopment(review), /scopedReview/);
   status.refresh.evidence.registrySdk.lock = sdk.lock;
-  await fs.writeFile(path.join(root, 'notes'), 'unfinished edit');
-  await assert.rejects(synchronizeDevelopment(review), /uncommitted changes/);
-  await fs.writeFile(path.join(root, 'notes'), 'new');
   stack.path = path.join(registeredPath, 'nested');
   await fs.symlink(review.root, path.join(root, 'nested'), 'dir');
   previous.digest = digest(previous.plan);
   status.refresh.evidence.updates = [previous.digest];
-  await assert.rejects(synchronizeDevelopment(review), /scopedReview/);
+  calls.length = 0;
+  await assert.rejects(synchronizeDevelopment(review), /registry SDK registration/);
   assert.equal(reads.length, 1);
-  assert.ok(calls.every(call => call.status));
+  assert.deepEqual(calls, [{ status: true }]);
 });
 
-for (const mode of ['approval', 'owner', 'dirty', 'alias', 'unavailable']) {
+for (const mode of ['approval', 'owner', 'alias', 'unavailable', 'checkout evidence']) {
   test('rechecks independent admission before dispatch on changed ' + mode, async t => {
-    const { review, calls, status, root, registeredPath } = await approvedStop(t);
+    const { review, calls, status, registeredPath } = await approvedStop(t);
     const sync = review.sync;
     review.sync = async args => {
       const result = await sync(args);
       if (args.journal) {
         if (mode === 'approval') status.refresh.evidence.review = id('f');
         if (mode === 'owner') status.refresh.evidence.epoch++;
-        if (mode === 'dirty') await fs.writeFile(path.join(root, 'private-file'), 'private contents');
+        if (mode === 'checkout evidence') status.refresh.evidence.kind = 'stack-reattest';
         if (mode === 'alias') {
           await fs.unlink(registeredPath);
           await fs.symlink(review.root, registeredPath, 'dir');
@@ -307,7 +351,7 @@ for (const mode of ['approval', 'owner', 'dirty', 'alias', 'unavailable']) {
       return result;
     };
     await assert.rejects(synchronizeDevelopment(review), error => {
-      assert.match(error.message, /scopedReview|registry SDK launch approvals/);
+      assert.match(error.message, /scopedReview|registry SDK launch approvals|registry SDK registration/);
       assert.doesNotMatch(error.message, /private|local-auto-approval|[a-f0-9]{64}/);
       return true;
     });
@@ -315,96 +359,42 @@ for (const mode of ['approval', 'owner', 'dirty', 'alias', 'unavailable']) {
   });
 }
 
-test('one clean HEAD per shared root, each scoped revision checked independently without exposing Git output', async () => {
-  const { previous } = fixture({ registry: true });
-  const stack = previous.plan.stacks[0], root = await fs.realpath(os.tmpdir());
-  stack.path = stack.registrySdk.registeredPath = stack.registrySdk.root = root;
-  const scoped = { ...stack, registrySdk: { ...stack.registrySdk, scopedReview: { startReview: stack.startReview, digest: id('e') } } };
-  const second = { ...scoped, stack: 'other', registrySdk: { ...scoped.registrySdk, revision: old } };
-  const calls = [];
-  await assert.rejects(checkConsumerWorktrees([stack, scoped, second], async (_, program, args) => {
-    assert.equal(program, 'git');
-    calls.push(args.find(arg => arg === 'status' || arg === 'rev-parse'));
-    return args.includes('status') ? '' : stack.registrySdk.revision;
-  }), /^Error: Automatic update stopped before preparation\. Check demo\/other .*scopedReview/);
-  assert.deepEqual(calls, ['status', 'rev-parse']);
-  await assert.rejects(checkConsumerWorktrees([scoped], async (_, __, args) => args.includes('status') ? '' : 'private'),
-    { message: 'Automatic update stopped before preparation. Check demo/dev (cannot verify checkout)' });
-});
-
-function pendingProject(root, status) {
-  return stacks => checkConsumerWorktrees(stacks.map(stack => ({
-    ...stack, path: root, registrySdk: { ...stack.registrySdk, registeredPath: root, root },
-  })), status);
+for (const mode of ['missing', 'alias', 'configuration', 'cancelled', 'owner']) {
+  test('a retained approval still fences ' + mode + ' before issuing a restart', async t => {
+    const f = await approvedStop(t);
+    const { review, calls, previous, root, registeredPath } = f;
+    const stack = previous.plan.stacks[0];
+    const controller = new AbortController();
+    if (mode === 'configuration') {
+      stack.path = path.join(registeredPath, 'nested');
+      await fs.mkdir(stack.path);
+      f.input.plan.stacks[0].path = stack.path;
+      previous.digest = digest(previous.plan);
+    }
+    pinConsumer(f, stack.registrySdk);
+    await assert.rejects(synchronizeDevelopment({ ...review, signal: controller.signal,
+      async sync(args) {
+        const state = structuredClone(await review.sync(args));
+        if (!args.journal) return state;
+        if (mode === 'owner') state.receipt.acceptance.ownerId = 'another';
+        if (mode === 'cancelled') controller.abort(Error('cancelled'));
+        if (mode === 'configuration') {
+          await fs.rmdir(stack.path);
+          await fs.symlink(review.root, path.join(root, 'nested'), 'dir');
+        }
+        if (mode === 'missing' || mode === 'alias') await fs.unlink(registeredPath);
+        if (mode === 'alias') await fs.symlink(review.root, registeredPath, 'dir');
+        return state;
+      },
+    }), error => {
+      assert.match(error.message, /registry SDK registration for demo\/dev|cancelled|accepted owner receipt/);
+      assert.doesNotMatch(error.message, /local-auto-approval|[a-f0-9]{64}/);
+      return true;
+    });
+    assert.deepEqual(calls, [{ status: true }, {}, { status: true, journal: true }]);
+    assert.equal(f.reads.length, 0);
+  });
 }
-
-test('a pinned update rechecks clean projects and dispatches exactly once after a lost reply', async () => {
-  const { review, calls, input, accepted } = fixture({ registry: true });
-  const events = [], sleeps = [];
-  let checks = 0;
-  const checkConsumers = pendingProject(await fs.realpath(os.tmpdir()), async () => ++checks < 3 ? ' M private.txt' : '');
-  const result = await synchronizeDevelopment({
-    ...review, expected: revision, checkConsumers, progress: line => events.push(line),
-    sleep: async ms => { sleeps.push(ms); assert.deepEqual(calls, [{ status: true }]); },
-    verify: async (receipt, fresh) => { assert.equal(receipt.digest, accepted.digest); assert.equal(fresh, true); },
-  });
-  assert.equal(result.state, 'accepted');
-  assert.equal(checks, 4);
-  assert.deepEqual(sleeps, [15_000, 15_000]);
-  assert.deepEqual(calls, [{ status: true }, { status: true }, {}, { status: true, journal: true },
-    { review: input.digest }, { status: true }]);
-  assert.equal(events.filter(line => line.startsWith('Waiting')).length, 1);
-  assert.ok(!events.join('').includes('private.txt'));
-});
-
-for (const [reason, message] of [
-  ['preview', /uncommitted changes/], ['deadline', /uncommitted changes/], ['abort', /cancelled/],
-  ['source', /source revision/], ['receipt', /confirmed local-sync/], ['owner', /accepted installation/],
-  ['read', /cannot verify checkout/], ['dirty again', /uncommitted changes/],
-]) test('a pinned wait never prepares or issues on ' + reason, async t => {
-  const { review, calls } = fixture({ registry: true });
-  const controller = new AbortController();
-  let now = 0, reads = 0, waits = 0;
-  t.mock.method(performance, 'now', () => now);
-  const checkConsumers = pendingProject(await fs.realpath(os.tmpdir()), async () => {
-    reads++;
-    if (reason === 'read' && reads > 1) throw Error('private path');
-    return reads === 1 || reason === 'deadline' || (reason === 'dirty again' && reads === 3) ? '?? private.txt' : '';
-  });
-  await assert.rejects(synchronizeDevelopment({
-    ...review, expected: revision, dryRun: reason === 'preview', signal: controller.signal, checkConsumers,
-    head: async () => waits && reason === 'source' ? old : revision,
-    async sleep(ms) {
-      assert.ok(++waits <= 40);
-      now += ms;
-      if (reason === 'abort') controller.abort(Error('cancelled'));
-    },
-    async sync(args) {
-      const state = structuredClone(await review.sync(args));
-      if (waits && reason === 'receipt') state.receipt.phase = 'starting';
-      if (waits && reason === 'owner') state.receipt.acceptance.ownerId = 'other';
-      return state;
-    },
-  }), message);
-  assert.ok(calls.every(call => call.status));
-  assert.equal(waits, reason === 'deadline' ? 40 : reason === 'preview' ? 0 : 1);
-});
-
-test('checks shared checkouts once, reports all affected stacks and skips unregistered projects', async () => {
-  const { previous } = fixture({ registry: true });
-  const stack = previous.plan.stacks[0], root = await fs.realpath(os.tmpdir());
-  stack.path = stack.registrySdk.registeredPath = stack.registrySdk.root = root;
-  let reads = 0;
-  const run = async () => { reads++; return ' M private.txt'; };
-  await assert.rejects(checkConsumerWorktrees([stack, { ...stack, stack: 'other' },
-    { ...stack, registrySdk: undefined }], run), /demo\/dev .*demo\/other /);
-  assert.equal(reads, 1);
-  await assert.rejects(checkConsumerWorktrees([stack], async () => { throw Error('private path'); }),
-    { message: 'Automatic update stopped before preparation. Check demo/dev (cannot verify checkout)' });
-  stack.registrySdk.root = path.join(root, 'changed');
-  await assert.rejects(checkConsumerWorktrees([stack], run), /registration changed/);
-  assert.equal(reads, 1);
-});
 
 test('allows only contiguous Docker renewals by the serving owner and same registrations', () => {
   const { previous, input } = fixture({ registry: true });
@@ -708,7 +698,7 @@ test('names a changed scoped launch approval without dispatching or printing pri
     if (mode !== 'removed') input.plan.stacks[0].registrySdk.scopedReview = { startReview: id('8'), digest: id('f') };
     input.digest = digest(input.plan);
     await assert.rejects(synchronizeDevelopment(review), error => {
-      assert.match(error.message, /stopped at stacks.*demo\/dev.*scopedReview.*xec update local-sync --status/);
+      assert.match(error.message, /(?:stopped at stacks.*demo\/dev.*scopedReview|scopedReview for demo\/dev).*xec update local-sync --status/);
       assert.doesNotMatch(error.message, /\/source|\/physical|[a-f0-9]{64}/);
       return true;
     });

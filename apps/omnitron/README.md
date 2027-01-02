@@ -2047,9 +2047,14 @@ This read-only report always says `admission: "not-checked"`. It skips owner,
 archive and full installation checks and cannot authorize a start or recovery.
 Use ordinary `sdk status --stack dev` to verify the serving launch.
 
-For a confirmed registry installation, a reviewed local update can attest a new clean consumer
-revision on the same SDK after a separate retained stop and working-tree start. Check the
-stack's `registrySdk` in the prepared plan. Its `registeredPath` may point to a linked checkout.
+For a confirmed registry installation, a [local Omnitron runtime update](HOST-UPGRADES.md#registry-sdk-checks-during-a-local-runtime-update)
+uses the SDK revision and tree from the original launch or the approval for
+the retained stop. The consumer can have uncommitted application edits or a
+later `HEAD`. Check the stack's `registrySdk` in the prepared plan. Keep its
+Git objects, installed SDK, dependency inputs and clean rollback checkout
+available. A runtime update leaves the consumer's source approval unchanged.
+
+The `registeredPath` may point to a linked checkout.
 The CLI resolves that boundary to the recorded physical `root` before examining SDK state
 and checks the link again after the scan. Paths within the SDK state must stay physical.
 For an imported local stack, the reviewed stack's `path` identifies its configuration
@@ -2058,14 +2063,18 @@ The SDK journal stays at the registered project root. A nested configuration can
 the installation only when its path remains inside that checkout without redirected
 directories, intervening package manifests, package-manager settings, module trees
 or a separate SDK selection.
-The proof binds both paths, the project commit and tree, retained
-stop, original SDK review and transition, distribution lock, release, framework and inputs.
-The local update rechecks them before shutdown and startup, then compares the target owner's
-observations with the plan. Only an accepted target with matching generations, watches and
-live health can supply `refresh.evidence.registrySdk` to `sdk status --stack`.
-This is a new baseline for inspection. The intervening start remains unverified.
-An aborted plan, rollback, plain stop/start or changed checkout cannot issue this evidence.
-SDK selection, recovery, reconciliation and migration use their original authorization rules.
+The local update verifies the paths, retained stop, SDK transition, distribution
+lock, release, framework and inputs before shutdown and startup. It checks the
+running generations, stable watches and health again under the new owner.
+
+The ordinary `sdk status --stack` check still verifies the consumer checkout.
+It can report an unconfirmed launch after source edits even when the runtime
+update succeeded. When an accepted launch approval changes, `local-auto`
+uses `sdk status --stack NAME --runtime-review DIGEST` to verify that exact
+approval independently of subsequent application edits. This read cannot
+create or renew an approval. Use `pnpm exec xec update local-auto --status` in the
+Omnitron checkout to compare the running platform with its last acceptance.
+SDK selection, recovery, reconciliation and migration retain their own checks.
 
 Once the current owner has an accepted `registrySdk`, use
 [`sdk reattest`](SDK-REATTEST.md) after a fresh application-only stop and

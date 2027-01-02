@@ -14,7 +14,8 @@ import { localStackInventory } from '../project/local-stack-inventory.js';
 import { assertRenewalAuthority, renewalOwnerInventory, reviewRetainedPreservation } from '../project/preservation-renewal.js';
 import { assertBackendHandoffReview } from './backend-handoff-types.js';
 import { sourceControllerJournalCheck } from './controller-journal-compatibility.js';
-import type { LocalRuntimeInventory, RuntimeRegistrySdk } from '../shared/dto/runtime-update.js';
+import type { LocalRuntimeInventory, RuntimeRegistrySdk, RuntimeUpdateWatch } from '../shared/dto/runtime-update.js';
+import type { IDaemonService } from '../shared/dto/services.js';
 import { readRestartConfiguration, saveRestartConfiguration, restartConfigurationDigest, restartIntentDigest, restartLaunchIntent, assertRestartOwnerDefaults } from '../project/runtime-restart.js';
 import { privateControlClient } from './private-control-client.js';
 import { runtimeUpdateHealthRegression, runtimeUpdatePlanDigest } from './runtime-update.js';
@@ -371,6 +372,47 @@ type RegistryPhase = 'prepare' | 'admit' | 'shutdown' | 'accept' | 'restore' | '
 type RegistryInventory = LocalRuntimeInventory & { ownerId: string | undefined };
 type RegistryRead = { stack: ReviewedRuntimeUpdateStack; registeredPath: string; stop: string | undefined };
 
+/** A registration alone cannot distinguish a pending or failed build from
+ * the previous generation still serving traffic. Read the same registration
+ * from the owner, including its verified publication, before projecting it
+ * to the portable watch coordinates shared across a cold restart. */
+export async function readRuntimeWatches(stacks: RuntimeUpdateStack[],
+  client: Pick<IDaemonService, 'getWatchStatus' | 'inspectSourceWatch'>, verifyBuilds: boolean,
+  expected?: readonly RuntimeUpdateWatch[], signal?: AbortSignal) {
+  const all = new Map(stacks.flatMap(s => s.apps.map(a => [a.handleKey, a])));
+  signal?.throwIfAborted();
+  const view = await client.getWatchStatus();
+  signal?.throwIfAborted();
+  if (!Array.isArray(view.apps) || (view.apps.length && (view.enabled !== true || view.watching !== true)))
+    throw Error('Development source watches cannot be verified');
+  const seen = new Set<string>();
+  const registrations = view.apps.map(watch => {
+    if (seen.has(watch.name) || !all.has(watch.name) || !watch.generation ||
+        watch.generation !== all.get(watch.name)!.generation || !path.isAbsolute(watch.directory))
+      throw Error('Source watch disagrees with the running application generation: ' + watch.name);
+    seen.add(watch.name);
+    return { name: watch.name, directory: watch.directory };
+  }).sort((a, b) => a.name.localeCompare(b.name));
+  if (expected && !isDeepStrictEqual(registrations, expected))
+    throw new RuntimeObservationConflict('The development source watches differ from the reviewed registrations');
+  if (verifyBuilds) for (const watch of view.apps) {
+    const observed = await client.inspectSourceWatch({ name: watch.name });
+    signal?.throwIfAborted();
+    if (observed.name !== watch.name || observed.online !== true || watch.definitionRevision !== 0 ||
+        !isDeepStrictEqual(observed.registration, watch))
+      throw new RuntimeObservationConflict('Source watch changed during registry review: ' + watch.name);
+    const build = observed.build;
+    if (!build || !Number.isSafeInteger(build.attempt) || build.attempt < 1 ||
+        !Number.isSafeInteger(build.accepted) || build.accepted < 0 || !['pending', 'stable', 'failed'].includes(build.state))
+      throw new RuntimeObservationUnconfirmed('Incomplete source publication evidence: ' + watch.name);
+    if (build.state === 'pending')
+      throw new RuntimeObservationPending('applications', 'Waiting for source publication: ' + watch.name);
+    if (build.state !== 'stable' || build.accepted !== build.attempt)
+      throw new RuntimeObservationConflict('Source publication was not accepted: ' + watch.name);
+  }
+  return registrations;
+}
+
 // Independent projects share the process-wide file and tree limits in
 // registry-framework and sdk-transition. Never multiply those pools here.
 const REGISTRY_PROJECT_CONCURRENCY = 3;
@@ -378,7 +420,8 @@ const REGISTRY_PROJECT_CONCURRENCY = 3;
 /** Refill free slots within one phase. Drain every issued read on failure
  * and preserve the original order of the proofs. */
 export async function inspectRegistryGroup(reads: readonly RegistryRead[], phase: RegistryPhase,
-  owner: { instance: string; ownerId: string; archiveScope?: object }, inspect: typeof import('../../bin/sdk.js').inspectRuntimeRegistrySdk,
+  owner: { instance: string; ownerId: string; archiveScope?: object; watches?: readonly RuntimeUpdateWatch[] },
+  inspect: typeof import('../../bin/sdk.js').inspectRuntimeRegistrySdk,
   progress: (message: string) => void, signal?: AbortSignal) {
   const started = performance.now();
   const proofs: (RuntimeRegistrySdk | undefined)[] = new Array(reads.length);
@@ -759,12 +802,16 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
         assertRegistryServing(stack, current, phase);
       }
     };
-    if (live) for (const stack of plan.stacks) if (stack.registrySdk) verifyScope(live, stack);
+    if (live) {
+      for (const stack of plan.stacks) if (stack.registrySdk) verifyScope(live, stack);
+      // Acceptance already read the replacement owner's watches.
+      if (phase !== 'accept') await watches(live.targets, observation, true, plan.watches);
+    }
     // Between retirement and startup only the approved stop ID is available.
     // The new owner must independently confirm it again before acceptance.
     const reads = plan.stacks.flatMap(stack => stack.registrySdk
       ? [{ stack, registeredPath: stack.registrySdk.registeredPath, stop: stack.registrySdk.stop }] : []);
-    await inspectRegistryGroup(reads, phase, { instance: home, ownerId: plan.before.ownerId, archiveScope },
+    await inspectRegistryGroup(reads, phase, { instance: home, ownerId: plan.before.ownerId, archiveScope, watches: plan.watches },
       inspectRuntimeRegistrySdk, progress, observation?.signal);
     if (!live) return undefined;
     // The byte scan can outlast an owner or a worker. Never publish the old
@@ -774,21 +821,14 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
     const fresh = await inventory(status, observation);
     assertRegistryInventory(phase, live, fresh);
     for (const stack of plan.stacks) if (stack.registrySdk) verifyScope(fresh, stack);
+    await watches(fresh.targets, observation, true, plan.watches);
     return status;
   };
-  const watches = async (stacks: RuntimeUpdateStack[], observation?: RuntimeObservation) => {
+  const watches = async (stacks: RuntimeUpdateStack[], observation?: RuntimeObservation, verifyBuilds = false,
+    expected?: readonly RuntimeUpdateWatch[]) => {
     const client = createDaemonClient(undefined, observation?.remaining());
     try {
-      const all = new Map(stacks.flatMap(s => s.apps.map(a => [a.handleKey, a])));
-      const view = await client.getWatchStatus();
-      if (!Array.isArray(view.apps) || (view.apps.length && (!view.enabled || !view.watching))) throw Error('Development source watches cannot be verified');
-      const seen = new Set<string>();
-      return view.apps.map(watch => {
-        if (seen.has(watch.name) || !all.has(watch.name) || watch.generation !== all.get(watch.name)!.generation || !path.isAbsolute(watch.directory))
-          throw Error('Source watch disagrees with the running application generation: ' + watch.name);
-        seen.add(watch.name);
-        return { name: watch.name, directory: watch.directory };
-      }).sort((a, b) => a.name.localeCompare(b.name));
+      return await readRuntimeWatches(stacks, client, verifyBuilds, expected, observation?.signal);
     } finally { await client.disconnect(); }
   };
   const runtimeControl = async <T>(body: (service: BackendControlService, status: Awaited<ReturnType<BackendControlService['status']>>) => Promise<T>, expectedPid?: number): Promise<T> => {
@@ -972,7 +1012,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
           ...(target && prior.registrySdk && { registrySdk: prior.registrySdk }),
           apps: now.apps.map(({ handleKey, generation, health, release }) => ({ handleKey, generation, health, release })) };
       });
-      const watching = await watches(stacks.targets, observation);
+      const watching = await watches(stacks.targets, observation, plan.stacks.some(stack => stack.registrySdk));
       if (!isDeepStrictEqual(watching, plan.watches)) throw new RuntimeObservationConflict('The development stack has not restored its original source watches');
       await verifyRetainedLaunches(plan, roles.ownerId, observation);
       for (const prior of plan.configuration ? [] : plan.stacks) {
@@ -1094,21 +1134,22 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
           consumers.push(target);
         targets.push(target);
       }
-      let readConsumers: (() => Promise<void>) | undefined;
+      let readConsumers: ((watching: RuntimeUpdateWatch[]) => Promise<void>) | undefined;
       if (consumers.length) {
         const { inspectRuntimeRegistrySdk, preflightRuntimeRegistrySdks, retainedStopId } = await import('../../bin/sdk.js');
         const reads = consumers.map(stack => ({ stack, registeredPath: stacks.projectRootFor(stack), stop: retainedStopId(stacks.stopFor(stack)) }));
         const owner = { instance: home, ownerId: before.ownerId, archiveScope };
         await preflightRuntimeRegistrySdks(reads, owner, reviewed?.stacks);
-        readConsumers = async () => {
-          const proofs = await inspectRegistryGroup(reads, 'prepare', owner, inspectRuntimeRegistrySdk, progress);
+        readConsumers = async watching => {
+          const proofs = await inspectRegistryGroup(reads, 'prepare', { ...owner, watches: watching }, inspectRuntimeRegistrySdk, progress);
           for (const [i, proof] of proofs.entries()) if (proof) consumers[i]!.registrySdk = proof;
         };
       }
       const watching = await reviewRetainedRuntimes([before.backend, before.owner, before.guardian, web.artifact],
         candidate.id, installed, async () => {
-          await readConsumers?.();
-          return watches(stacks.targets);
+          const active = await watches(stacks.targets, undefined, !!readConsumers);
+          await readConsumers?.(active);
+          return active;
         }, progress);
       const finalStatus = await call<RuntimeUpdateStatusObservation>(['status']);
       assertLocalReview(finalStatus);
@@ -1116,6 +1157,7 @@ export async function runtimeUpdateActions({ runtime: reference, instance: home,
         const { retainedStopId } = await import('../../bin/sdk.js');
         const latest = await inventory(finalStatus);
         assertRegistryInventory('prepare', stacks, latest);
+        await watches(latest.targets, undefined, true, watching);
         for (const stack of targets) {
           if (!stack.registrySdk) continue;
           const current = latest.targets.find(item => projectKey(item) === projectKey(stack));

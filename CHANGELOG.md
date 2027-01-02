@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Local Omnitron runtime updates can proceed while teams edit or commit application code. The controller verifies the approved registry SDK, installed dependencies and live source watches. When a stack has a replacement approval, `local-auto` rechecks it with `sdk status --runtime-review` without waiting for a clean application checkout.
+
 ## [0.4.51] - 2027-01-02
 
 ### Added

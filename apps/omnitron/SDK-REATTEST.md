@@ -1,7 +1,16 @@
 # Confirm one local stack after an application update
 
-Use this path for a registered development checkout with a previously
-accepted registry SDK. The latest local platform receipt must contain
+For an Omnitron update with the same registry SDK and launch approval,
+follow the [local runtime procedure](HOST-UPGRADES.md#registry-sdk-checks-during-a-local-runtime-update).
+Uncommitted application edits, new commits and a completed rebuild under
+the same verified watch do not by themselves require reattestation. A
+runtime update keeps the approved SDK revision. It grants no approval for
+new application source.
+
+Use `sdk reattest` to confirm a new application launch or an eligible static
+asset revision. Both require a registered development checkout, clean at
+the specified commit, with a previously accepted registry SDK.
+The latest local platform receipt must contain
 `registrySdk` for this stack in both the reviewed plan and target acceptance.
 The same independent owner and build must still serve. The registered
 checkout may have advanced to a new clean revision. Keep both original
@@ -75,8 +84,13 @@ omnitron --json sdk status --project-dir "$PROJECT" --stack "$STACK"
 The CLI rechecks the installation and current owner. A scoped success has
 `refresh.evidence.kind` equal to `stack-reattest`. A later accepted platform
 update establishes its own baseline and supersedes this observation.
+When `local-auto` verifies a replacement approval, it uses the separate
+[`--runtime-review` check](HOST-UPGRADES.md#registry-sdk-checks-during-a-local-runtime-update).
+Its `runtime-reattest` result covers the recorded launch after further
+application edits. It cannot confirm the current checkout.
+
 An owner change, a different generation, a changed watch or an altered
-receipt invalidates the scoped evidence. Investigate the observed state
+receipt invalidates the original `stack-reattest` evidence. Investigate the observed state
 before planning a fresh application change. A failed check grants no
 authority to repeat a start, issue a migration or restore files.
 

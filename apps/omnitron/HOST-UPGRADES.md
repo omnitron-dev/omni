@@ -1771,16 +1771,17 @@ exceed its allocated space.
 
 ## Local development rollout
 
-Finish a reviewed batch on a macOS development machine from its clean main
-checkout. Xec builds the backend, Console and their transitive build dependencies
-from local Git using the frozen pnpm lockfile and the Turbo cache.
+Finish a reviewed batch on a macOS development machine from Omnitron's clean
+primary `main` checkout. Xec builds the backend, Console and their transitive
+build dependencies from local Git using the frozen pnpm lockfile and the Turbo cache.
 `OMNITRON_DEV_CACHE` selects a private build cache on the development
 volume. During preparation, Xec reuses the sealed runtime for the same commit,
 platform and Node version. Omnitron installs that runtime and records its identity
 in the plan. Applying a reviewed plan resolves the installed runtime by digest
 and uses its bundled Node, even if the shell now runs another Node version or
-the build cache has been cleared. The checkout must still match the reviewed
-commit and have a clean working tree.
+the build cache has been cleared. The Omnitron checkout must stay clean at
+the reviewed commit. Teams can keep editing their applications during a
+[runtime update with an unchanged registry SDK](#registry-sdk-checks-during-a-local-runtime-update).
 
 For a fresh build, run Xec with a standalone Node distribution such as the
 official Node binary. Xec checks the producer before creating the build
@@ -1831,37 +1832,29 @@ container ID, the recorded name and the creation label. Missing or conflicting
 observations block the reservation. A late container remains tied to its
 original cleanup record and can never satisfy the new review.
 
-For a qualified development batch, `pnpm exec xec update local-auto` performs
-the same preparation, review, activation and final receipt check in one run.
-Set `OMNITRON_DEV_CACHE` to a private mounted build directory first. Use
-`--dry-run` to inspect the comparison or `--commit SHA` to bind a specific
-clean revision. Only descendants on the primary main checkout qualify.
-Before preparing a different revision, the command checks the accepted
-registry projects for uncommitted changes. It reports all affected stacks
-without listing their files. A pinned activation (`local-auto --commit SHA`)
-waits up to ten minutes for unfinished edits, polling Git every 15 seconds.
-It never commits, stashes or discards files. A preview (`--dry-run`) or an
-unpinned run reports the blockage immediately. A read failure, changed
-registration or changed producer stops the wait. Once the projects are clean,
-the command checks the accepted receipt and the worktrees again before the
-full native review. It never repeats activation to resolve a lost reply.
-An accepted `scopedReview` binds the exact project commit to a retained
-stop. Even a documentation-only change needs review. If the same owner has
-already accepted a separate stack reattestation for the new clean commit
-and a fresh keep/preserve stop and start, `local-auto` checks it through
-`omnitron --json sdk status --project-dir <root> --stack <stack>` before
-preparation and again before activation. It requires the same prior platform
-receipt, registration, SDK installation, static inputs and launch parameters.
-The new native plan must match that approval exactly. A saved file alone,
-a watch restart or a checkout-only review cannot authorize this change.
-If the check fails, inspect `pnpm exec xec update local-sync --status` and
-review the named stack manually.
-Independent builds can still use `local-stage`.
+For an unchanged development scope, `local-auto` performs preparation,
+comparison, activation and final verification through `local-sync`. Set
+`OMNITRON_DEV_CACHE` to a private mounted build directory and `COMMIT` to
+the full qualified Omnitron commit. It must descend from the last accepted
+build. The preview leaves services running.
+
+```sh
+pnpm exec xec update local-auto --commit "$COMMIT" --dry-run
+```
+
+Check the listed stacks and plan for the interruption. Activation restarts
+the reviewed applications.
+
+```sh
+pnpm exec xec update local-auto --commit "$COMMIT"
+```
+
 The previous receipt must be accepted and include Console. Only healthy
-working trees with identical launch reviews, infrastructure, watches and
-excluded stacks can restart. A changed selection or backup requires explicit
-review. Lost responses are checked against the exact accepted digest. Inspect
-`local-sync --status` for interrupted operations before trying another batch.
+working-tree stacks with the same launch reviews, infrastructure, watches
+and excluded stacks qualify. A changed selection or backup requires explicit
+review. Use `local-stage` to prepare a build independently. After a lost
+response, Xec checks the exact accepted digest without repeating activation.
+Inspect `local-sync --status` for interrupted operations before another batch.
 
 For a review followed by activation, pass the same full `--commit SHA` to
 both invocations. The second invocation can reuse the prepared runtime and
@@ -1914,17 +1907,71 @@ work concurrently, with results hashed in path traversal order. A slow file
 leaves other readers available. Cancellation drains open reads before moving
 the workspace. Use the separate byte and metadata timings to identify slow
 storage. Each registry SDK verification also reports its phase and elapsed
-milliseconds. Before reading SDK trees, preparation checks the Git status
-of all active registry consumers. A new review can use a clean later revision.
-An existing review requires the exact revisions it recorded.
+milliseconds.
 
-Each phase checks up to two independent SDK roots at once. When one finishes,
+### Registry SDK checks during a local runtime update
+
+For a confirmed registry installation, both `local-sync` and `local-auto`
+can update Omnitron while the application team edits files, stages changes
+or advances `HEAD`. Xec leaves the team's index and files alone. A successful
+runtime update does not certify the application's current source revision.
+
+The controller takes `registrySdk.revision` from the original SDK launch
+or the accepted stack review for the exact retained stop. It resolves that
+commit and tree in the consumer repository. Keep those Git objects available.
+The registered path must still resolve to the same physical project root
+and configuration directory. The controller checks the working root manifest
+and lockfile against the recorded revision, then verifies workspace manifests,
+effective pnpm settings, imports, installed files and release archives.
+Keep the separate rollback checkout clean at its recorded revision.
+
+An earlier watch rebuild can supply a new application generation when the
+same watch is still registered and the owner confirms its latest build.
+Use `omnitron --json watch status <app>` to check that the application is online,
+the registration matches the running generation and the build is `stable`
+with `accepted` equal to `attempt`. A pending, failed or unverifiable build
+cannot pass. A generation change during the scan invalidates the observation.
+After the watch stabilizes, obtain a fresh plan before activation. The
+replacement owner must confirm the watches and running applications again.
+
+With the same launch approval, `local-auto` skips `sdk status`. If the
+prepared plan replaces an existing `scopedReview`, Xec requires a new stop
+with `--keep-infrastructure` and an independently approved [preserve
+launch](SDK-REATTEST.md), even at the same application revision. The
+installed CLI reopens the new `registrySdk.scopedReview.digest` when
+comparing the plan and again before activation. Xec issues this read
+automatically, even if the team has made further edits since approval.
+Here `ROOT` is the physical project root, `STACK` is the local stack name
+and `SCOPED_DIGEST` is the approval's 64-character lowercase SHA-256 digest.
+This operation requires the owner and cannot be combined with `--explain`.
+
+```sh
+omnitron --json sdk status --project-dir "$ROOT" --stack "$STACK" --runtime-review "$SCOPED_DIGEST"
+```
+
+Both replies must contain `refresh.evidence.kind` equal to `runtime-reattest`
+and confirm the same approval, owner, epoch and previous platform receipt.
+Registration, SDK installation, application membership, start review and
+watches must match. A watch rebuild or static asset review cannot authorize
+another stop. Adding or removing a `scopedReview` requires explicit review.
+
+If the installed CLI lacks `--runtime-review` or the replies differ, Xec
+stops before activation. Ordinary `sdk status` still checks the application
+checkout and cannot substitute for this evidence. Inspect
+`pnpm exec xec update local-sync --status`. Resolve any missing
+launch evidence, review a fresh `local-sync` plan and use
+`pnpm exec xec update local-sync --review <plan-sha256>` only for the plan
+you approved. Native admission still checks the installation and live scope.
+
+Each phase checks up to three independent SDK roots at once. When one finishes,
 the next eligible project can start. Stacks sharing a project, a physical
 directory or a parent directory remain sequential. Every consumer verifies
 its installed files and the SHA-512 of every archive. During one update only
 the parsed contents of an identical, unpatched archive can be reused.
 The controller rechecks the live inventory after the scan whenever an owner
 is available. Timings never authorize reuse or a restart.
+
+### Retained infrastructure during a local runtime update
 
 For a local working tree, an earlier Redis preset may have inherited the
 two-minute infrastructure wait. The current preset waits up to 30 minutes for

@@ -114,21 +114,36 @@ sdk.command('status').description('Verify the currently installed SDK and its wo
   .option('--project-dir <path>', 'Consumer workspace directory', process.cwd())
   .option('--stack <name>', 'Verify existing application refresh receipts against the execution owner')
   .option('--explain', 'Compare local registry metadata with the original launch without contacting the owner (requires --stack)')
-  .structuredAction(async ({ projectDir, stack, explain }) => {
-    const { inspectSdk, explainSdkStatus } = await import('../../bin/sdk.js');
-    const { emitJson, emitInfo } = await import('../commands/output.js');
+  .option('--runtime-review <digest>', 'Verify a previously approved stack launch for a local runtime update only (requires --stack)')
+  .structuredAction(async ({ projectDir, stack, explain, runtimeReview }) => {
+    const { emitJson, emitInfo, emitError } = await import('../commands/output.js');
+    if (runtimeReview !== undefined) {
+      let error;
+      if (explain) error = 'Use either --explain or --runtime-review, never both.';
+      else if (!stack?.trim()) error = '--runtime-review requires --stack NAME.';
+      else if (!/^[a-f0-9]{64}$/.test(runtimeReview)) error = '--runtime-review requires a 64-character lowercase SHA-256 digest.';
+      if (error) {
+        emitError(error, { outcome: 'not-started' });
+        process.exitCode = 1;
+        return;
+      }
+    }
+    const { inspectSdk, explainSdkStatus, inspectRuntimeApproval } = await import('../../bin/sdk.js');
     if (explain) {
       const report = await explainSdkStatus(projectDir, stack);
       if (!emitJson(report)) emitInfo(JSON.stringify(report, null, 2));
       return;
     }
-    const status = await inspectSdk(projectDir, stack);
+    const status = runtimeReview === undefined ? await inspectSdk(projectDir, stack)
+      : await inspectRuntimeApproval(projectDir, stack, runtimeReview);
     if (!emitJson(status)) {
       emitInfo([status.mode, status.source, status.verifiedImports + ' verified imports',
         ...(status.distributionLock === 'absent' ? ['no distribution lock'] : []),
         ...(status.distributionLock === 'manager-only' ? ['package-manager metadata only'] : []),
         ...(status.distributionLockChanged ? ['distribution lock changed'] : [])].filter(Boolean).join(' · '));
       if (status.build) emitInfo('Installed SDK build is current.');
+      if (status.refresh?.evidence?.kind === 'runtime-reattest')
+        emitInfo('Verified existing launch approval for local runtime update only · ' + status.refresh.evidence.review);
       if (status.consumerProfileChanged === true)
         emitInfo('Consumer manifests or pnpm settings changed. Run sdk prepare --check before stopping applications.');
       if (status.consumerProfileChanged === null)

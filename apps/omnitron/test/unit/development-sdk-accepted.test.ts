@@ -577,6 +577,7 @@ vi.mock('../../bin/sdk-transition.js', async (actual) => ({
 }));
 vi.mock('../../dist/release/vendored-sdk.js', () => ({ inspectRegistrySdk: ports.archive }));
 vi.mock('../../dist/daemon/runtime-update.js', () => import('../../src/daemon/runtime-update.js'));
+vi.mock('../../dist/daemon/runtime-update-host.js', () => import('../../src/daemon/runtime-update-host.js'));
 vi.mock('../../dist/project/local-stack-inventory.js', () => import('../../src/project/local-stack-inventory.js'));
 vi.mock('../../dist/project/sdk-checkout.js', () => import('../../src/project/sdk-checkout.js'));
 vi.mock('/dist/project/sdk-checkout.js', () => import('../../src/project/sdk-checkout.js'));
@@ -685,6 +686,10 @@ async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha25
       }
       await commit(dir, 'Initial fixture');
     }
+    const installationRevision = await git(checkout, 'rev-parse', 'HEAD');
+    const installationTree = await git(checkout, 'rev-parse', 'HEAD^{tree}');
+    await fs.writeFile(path.join(checkout, 'research/notes.md'), 'second revision');
+    await commit(checkout, 'Edit notes after SDK installation');
     const store = path.join(checkout, 'node_modules/.pnpm'), entry = path.join(store, 'probe');
     await fs.mkdir(entry, { recursive: true });
     await fs.mkdir(path.join(checkout, 'node_modules/@omnitron-dev'));
@@ -697,8 +702,9 @@ async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha25
     const initial = scopedFixture();
     const { attempt, receipt, status, live, view } = initial;
     receipt.plan.watches[0]!.directory = receipt.acceptance.watches[0]!.directory = view.apps[0]!.directory = api.cwd;
+    view.apps[0]!.definitionRevision = 0;
     const release = { ...attempt.distribution.release, directory: path.join(temp, 'archives') };
-    const distribution = { ...attempt.distribution, directory: checkout, revision: previousRevision, release, imports: 1,
+    const distribution = { ...attempt.distribution, directory: checkout, revision: installationRevision, release, imports: 1,
       lock: createHash('sha256').update(lock).digest('hex'), inputs: digest({ manifests: [['', manifest]],
         settings: [['pnpm-workspace.yaml', settings], ['.npmrc', null]],
         installation: { nodeLinker: 'isolated', virtualStoreDir: store } }) };
@@ -708,7 +714,7 @@ async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha25
     const planned = receipt.plan.stacks[0]!, accepted = receipt.acceptance.stacks[0]!;
     planned.path = checkout;
     const base = { ...planned.registrySdk!, root: checkout, registeredPath: checkout, attemptSha256: digest(attempt),
-      revision: previousRevision, tree: await git(source, 'rev-parse', 'HEAD^{tree}'),
+      revision: installationRevision, tree: installationTree,
       review: attempt.review, lock: distribution.lock, inputs: distribution.inputs, imports: 1 };
     planned.registrySdk = accepted.registrySdk = base;
     receipt.plan.instance = home;
@@ -745,7 +751,9 @@ async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha25
       getStack, assertSdkMutable: vi.fn(), startStack: start, stopStack: stop,
       reviewStackStart: reviewStart });
     const observe = vi.fn(async () => structuredClone(status));
+    const publication = { attempt: 2, accepted: 2, state: 'stable' };
     ports.client.mockReturnValue({ status: observe, service: ports.service,
+      inspectSourceWatch: async ({ name }: { name: string }) => ({ name, online: true, registration: structuredClone(view.apps[0]), build: publication }),
       getWatchStatus: async () => structuredClone(view), disconnect: vi.fn() });
     const args = ['reattest', '--project-dir', checkout, '--stack', 'dev', '--revision', revision];
     if (probe) {
@@ -834,25 +842,36 @@ async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha25
     // Match the entire diagnostic. Git paths, file names and commit IDs stay private.
     const checkoutError = (detail: string) =>
       new Error('Expected clean vendored checkouts including lifecycle scripts at their reviewed revisions. SDK ' + detail);
-    const dirtyConsumer = checkoutError('consumer for workspace/dev has uncommitted changes.');
     const dirtyPrevious = checkoutError('rollback checkout (--previous) for workspace/dev has uncommitted changes.');
     if (!changedLaunch) {
       await gate();
       const baseline = await inspect();
-      expect(baseline?.revision).toBe(revision);
+      expect(baseline?.revision).toBe(installationRevision);
+      expect(baseline?.tree).toBe(installationTree);
       expect(baseline?.scopedReview).toBeUndefined();
+      await fs.writeFile(path.join(checkout, 'research/notes.md'), 'staged notes');
+      await git(checkout, 'add', 'research/notes.md');
       await fs.writeFile(path.join(checkout, 'research/notes.md'), 'changed notes');
-      await expect(gate()).rejects.toThrow(dirtyConsumer);
-      await expect(inspect()).rejects.toThrow(dirtyConsumer);
-      await commit(checkout, 'Update notes');
+      await fs.writeFile(path.join(checkout, 'draft.txt'), 'private draft');
+      const dirty = await git(checkout, 'status', '--porcelain');
       await gate();
-      const fresh = await inspect();
-      expect(fresh).toEqual({ ...baseline, revision: await git(checkout, 'rev-parse', 'HEAD'),
-        tree: await git(checkout, 'rev-parse', 'HEAD^{tree}') });
-      expect(fresh?.revision).not.toBe(revision);
-      await expect(gate([{ ...runtime, registrySdk: baseline! }])).rejects.toThrow(
-        checkoutError('consumer for workspace/dev is at a different revision.'));
-      await gate([{ ...runtime, registrySdk: fresh! }]);
+      expect(await inspect()).toEqual(baseline);
+      expect(await git(checkout, 'status', '--porcelain')).toBe(dirty);
+      expect(await git(checkout, 'show', ':research/notes.md')).toBe('staged notes');
+      await expect(sdk.reattestRegistrySdk(checkout, 'dev', revision, { check: true })).rejects.toThrow();
+      await commit(checkout, 'Update notes');
+      await gate([{ ...runtime, registrySdk: baseline! }]);
+      expect(await inspect()).toEqual(baseline);
+      await expect(gate([{ ...runtime, registrySdk: { ...baseline!, revision } }])).rejects.toThrow('evidence changed');
+      await expect(gate([{ ...runtime, registrySdk: { ...baseline!, tree: await git(checkout, 'rev-parse', 'HEAD^{tree}') } }]))
+        .rejects.toThrow('evidence changed');
+      await json(path.join(checkout, 'package.json'), { ...manifest, omnitron: { release: { frameworkInput: 'vendored' } } });
+      await expect(inspect()).rejects.toThrow('manifest differs');
+      await json(path.join(checkout, 'package.json'), manifest);
+      await fs.writeFile(path.join(checkout, 'pnpm-lock.yaml'), lock + '\n');
+      await expect(inspect()).rejects.toThrow(/lock|differs/i);
+      await fs.writeFile(path.join(checkout, 'pnpm-lock.yaml'), lock);
+      expect(await inspect()).toEqual(baseline);
       await git(checkout, 'checkout', '-q', '--detach', revision);
     }
     if (changedLaunch) {
@@ -921,6 +940,7 @@ async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha25
     expect(JSON.parse(String(log.mock.calls.at(-1)![0]))).toMatchObject({ state: 'accepted', digest: preview.digest });
     expect(await proofs()).toHaveLength(1);
     const proof = path.join(state(checkout), (await proofs())[0]!);
+    const bytes = await fs.readFile(proof, 'utf8');
     const first = await fs.stat(proof);
     expect((await sdk.reattestRegistrySdk(checkout, 'dev', revision, { review: preview.digest })).digest).toBe(preview.digest);
     expect((await fs.stat(proof)).ino).toBe(first.ino);
@@ -937,6 +957,15 @@ async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha25
       const otherGeneration = structuredClone(runtime);
       otherGeneration.apps[1]!.generation = randomUUID();
       await expect(inspect(otherGeneration)).rejects.toThrow(/owner or serving generations.*workspace\/dev.*Watch status.*local-sync --status/);
+      const rebuilt = structuredClone(runtime);
+      rebuilt.apps[0]!.generation = randomUUID();
+      rebuilt.apps[0]!.pid++;
+      const watcher = { name: rebuilt.apps[0]!.handleKey, directory: api.cwd };
+      await expect(inspect(rebuilt)).rejects.toThrow('owner or serving generations');
+      await expect(inspect(rebuilt, { ...authority, watches: [{ ...watcher, directory: worker.cwd }] }))
+        .rejects.toThrow('owner or serving generations');
+      await expect(inspect(otherGeneration, { ...authority, watches: [watcher] })).rejects.toThrow('owner or serving generations');
+      expect(await inspect(rebuilt, { ...authority, watches: [watcher] })).toEqual(await inspect());
       ports.runtimeFiles.mockClear();
       const archives = ports.archive.mock.calls.length;
       await gate();
@@ -956,13 +985,32 @@ async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha25
       await gate(approved);
       const parsed = ports.archive.mock.calls.length;
       await fs.writeFile(path.join(checkout, 'entry.js'), 'void 3');
-      await expect(gate()).rejects.toThrow(dirtyConsumer);
-      await commit(checkout, 'changed checkout');
-      for (const prior of [undefined, approved])
-        await expect(gate(prior)).rejects.toThrow(/clean vendored checkouts.*revision differs from scopedReview for workspace\/dev.*local-sync --status/);
-      await git(checkout, 'checkout', '-q', '--detach', revision);
+      await gate(approved);
+      const runtimeStatus = (id: string) =>
+        sdk.sdkCommand(['status', '--project-dir', checkout, '--stack', 'dev', '--runtime-review', id]);
+      await expect(runtimeStatus(digest('unapproved'))).rejects.toThrow('Missing or changed runtime stop approval');
       expect(ports.archive).toHaveBeenCalledTimes(parsed);
       expect(ports.runtimeFiles).toHaveBeenCalledTimes(2);
+      await runtimeStatus(preview.digest);
+      const result = JSON.parse(String(log.mock.calls.at(-1)![0]));
+      expect(result).toMatchObject({ projectCommit: revision, refresh: { evidence: {
+        ...preview.evidence, kind: 'runtime-reattest', review: preview.digest } } });
+      await expect(sdk.inspectSdk(checkout, 'dev')).rejects.toThrow('uncommitted changes');
+      await commit(checkout, 'changed checkout');
+      for (const prior of [undefined, approved]) await gate(prior);
+      const generation = live.apps[0]!.generation;
+      const rebuild = (id: string) => {
+        live.apps[0]!.generation = status.apps[0]!.generation = view.apps[0]!.generation = id;
+      };
+      rebuild(randomUUID());
+      await runtimeStatus(preview.digest);
+      expect(JSON.parse(String(log.mock.calls.at(-1)![0]))).toEqual(result);
+      publication.accepted--;
+      await expect(runtimeStatus(preview.digest)).rejects.toThrow('not accepted');
+      publication.accepted++;
+      rebuild(generation);
+      expect(await fs.readFile(proof, 'utf8')).toBe(bytes);
+      await git(checkout, 'checkout', '-q', '--detach', revision);
       // Two Docker renewals before the first handoff keep the original scoped
       // approval. Both the live SDK reader and the cold admission must agree.
       const renewed = twice(initial, false, checkout);
@@ -1009,7 +1057,6 @@ async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha25
       expect(await inspect(inherited, successorOwner)).toEqual(pin);
       expect(await sdk.inspectSdk(checkout, 'dev')).toMatchObject({ refresh: { confirmed: names,
         evidence: { kind: 'local-sync', registrySdk: pin } } });
-      const bytes = await fs.readFile(proof, 'utf8');
       const tampered = JSON.parse(bytes);
       tampered.plan.epoch++;
       tampered.digest = digest(tampered.plan);
@@ -1024,11 +1071,12 @@ async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha25
         [{ registeredPath: checkout, stack: inherited, stop: live.stopOperation.id }], successorOwner);
       await readNative();
       await fs.writeFile(path.join(checkout, 'research/notes.md'), 'changed notes');
-      await expect(readNative()).rejects.toThrow(dirtyConsumer);
+      await readNative();
+      expect(await inspect(inherited, successorOwner)).toEqual(pin);
       await commit(checkout, 'Update notes');
       const notes = await git(checkout, 'rev-parse', 'HEAD');
-      await expect(readNative()).rejects.toThrow('revision differs from scopedReview');
-      await expect(inspect(inherited, successorOwner)).rejects.toThrow('exact accepted');
+      await readNative();
+      expect(await inspect(inherited, successorOwner)).toEqual(pin);
       await expect(sdk.reattestRegistrySdk(checkout, 'dev', notes, { check: true })).rejects.toThrow('outside the accepted static boundary');
       await git(checkout, 'checkout', '-q', '--detach', revision);
       await readNative();
@@ -1054,7 +1102,10 @@ async function registryWorkspace(changedLaunch: boolean, format: 'sha1' | 'sha25
         return stored;
       };
       const firstAsset = await changeStyle('navy'), firstBytes = await approve(firstAsset);
-      await expect(readNative()).rejects.toThrow('revision differs from scopedReview');
+      // A separately reviewed stylesheet does not replace the installation
+      // or its original stop approval in an Omnitron-only update.
+      await readNative();
+      expect(await inspect(inherited, successorOwner)).toEqual(pin);
       const nextAsset = await changeStyle('green');
       const replay = () => sdk.reattestRegistrySdk(checkout, 'dev', nextAsset.revision, { review: nextAsset.digest });
       const physical = live.runtimeScope;

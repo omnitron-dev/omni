@@ -374,8 +374,13 @@ dependencies. Online process status alone cannot authorize business actions.
 ## Local shutdown and infrastructure ownership
 
 For an unchanged development installation, `local-auto` compares the complete
-infrastructure and launch reviews with the last acceptance. A stack whose
-normal startup uses reconciliation can participate alongside a preserved
+infrastructure and launch reviews with the last acceptance. Pin `--commit`
+to the qualified Omnitron revision on clean primary `main`. Teams can keep
+editing applications with a [confirmed registry SDK](HOST-UPGRADES.md#registry-sdk-checks-during-a-local-runtime-update)
+while Omnitron verifies the installation and live watches. Activation still
+restarts the applications in the reviewed scope.
+
+A stack whose normal startup uses reconciliation can participate alongside a preserved
 stack only when its existing working tree has a verified one-time preserve
 review. An automatic update cannot change either startup policy. Reusable
 dependency graphs are verified against the effective installer configuration,

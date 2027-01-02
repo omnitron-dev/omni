@@ -65,9 +65,10 @@ export async function checkPackageArchives(root, artifacts, { consumer, reader, 
 
   async function verifyConsumers(runtime) {
     const lumen = path.join(temporary, 'lumen-runtime');
+    const allPublic = path.join(temporary, 'all-public');
     const profiles = [
       { name: 'runtime', cwd: runtime, roots: ['@omnitron-dev/omnitron', '@omnitron-dev/netron-react'] },
-      { name: 'all-public', cwd: path.join(temporary, 'all-public'), roots: archives.keys() },
+      { name: 'all-public', cwd: allPublic, roots: archives.keys() },
       { name: 'lumen', cwd: lumen, roots: ['@omnitron-dev/lumen'] },
     ];
     const install = Pipeline.create('npm-consumer-install');
@@ -103,7 +104,7 @@ export async function checkPackageArchives(root, artifacts, { consumer, reader, 
     else await dependencies();
     await runPipeline(verify);
     await execute(root, process.execPath, [path.join(root, 'packages/lumen/tests/npm-glob-consumer.js'), lumen, runtime]);
-    return lumen;
+    return { lumenConsumer: lumen, allPublic };
   }
 
   try {
@@ -203,7 +204,7 @@ export async function checkPackageArchives(root, artifacts, { consumer, reader, 
     if (packages !== selected.size) throw new Error('Archive inventory contains unexpected packages');
     if (!failures.length && prismConsumer) await checkPrismConsumer(prismConsumer);
     if (!failures.length && consumer) {
-      const lumenConsumer = await verifyConsumers(consumer);
+      const { lumenConsumer, allPublic } = await verifyConsumers(consumer);
       await execute(root, process.execPath, [path.join(root, 'packages/lumen-ast/test/runtime/bundle-consumer.js'), lumenConsumer]);
       const consumerEnv = { ...(env ?? process.env), LUMEN_CONSUMER_ROOT: lumenConsumer };
       // Reuse the official-client, native SSR and real-browser suites against this installation.
@@ -214,6 +215,12 @@ export async function checkPackageArchives(root, artifacts, { consumer, reader, 
       });
       const browserCwd = path.join(root, 'packages/lumen-ui');
       await execute(browserCwd, 'pnpm', ['exec', 'playwright', 'install', '--only-shell', 'chromium'], { timeoutMs: 300_000, onEvent: streamOutput });
+      const prism = path.join(root, 'packages/prism');
+      fs.copyFileSync(path.join(prism, 'tests/fixtures/admin-data-focus.tsx'), path.join(allPublic, 'admin-data-focus.tsx'), fs.constants.COPYFILE_EXCL);
+      await execute(prism, 'pnpm', ['exec', 'vitest', 'run', 'src/components/admin-filters/admin-data-table-browser.test.ts',
+        '--maxWorkers', '1', '--no-cache', '--fsModuleCachePath', path.join(temporary, 'prism-cache')], {
+        env: { ...(env ?? process.env), PRISM_CONSUMER_ROOT: allPublic }, timeoutMs: 120_000, onEvent: streamOutput,
+      });
       // The suite builds independent browser fixtures from the installed archives.
       // Keep per-test deadlines and allow their aggregate work on external storage.
       await execute(browserCwd, 'pnpm', ['run', 'test:browser', '--output', path.join(temporary, 'browser-results')], {

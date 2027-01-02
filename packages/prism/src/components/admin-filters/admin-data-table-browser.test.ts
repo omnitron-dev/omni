@@ -153,15 +153,25 @@ async function checkCellFocus(page: Page, read: (state: string) => Promise<void>
   await page.setViewportSize({ width: 320, height: 570 });
 }
 
-it.runIf(process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_FIELD_BROWSER === '1')('keeps focus on the valid row and cancels interrupted page choices', async () => {
+const consumer = process.env.PRISM_CONSUMER_ROOT;
+it.runIf(consumer || process.env.PRISM_CHROMIUM_PATH || process.env.PRISM_FIELD_BROWSER === '1')('keeps focus on the valid row and cancels interrupted page choices', async () => {
   const { build } = await import('vite');
   const { chromium } = await import('@playwright/test');
   const origin = 'https://table.invalid/';
+  // The release check runs the same scenario from the verified npm installation.
+  // No alias or workspace config can satisfy an absent public export there.
+  const root = consumer || resolve(import.meta.dirname, '../../..');
+  const input = resolve(root, consumer ? 'admin-data-focus.tsx' : 'tests/fixtures/admin-data-focus.tsx');
   const files = browserAssets(origin, await build({
+    root,
+    resolve: consumer ? undefined : { alias: {
+      '@omnitron-dev/prism/components': resolve(root, 'src/components/index.ts'),
+      '@omnitron-dev/prism/theme': resolve(root, 'src/theme/index.ts'),
+    } },
     configFile: false, publicDir: false, logLevel: 'error',
     build: {
       write: false, emptyOutDir: false, minify: false,
-      rolldownOptions: { input: resolve(import.meta.dirname, '../../../tests/fixtures/admin-data-focus.tsx') },
+      rolldownOptions: { input },
     },
   }));
   const browser = await chromium.launch({ executablePath: process.env.PRISM_CHROMIUM_PATH });

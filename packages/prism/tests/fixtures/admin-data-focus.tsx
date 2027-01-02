@@ -3,10 +3,8 @@ import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
 import { ThemeProvider } from '@mui/material/styles';
 import Button from '@mui/material/Button';
-import { createPrismTheme } from '../../src/theme/create-theme.js';
-import { AdminDataTable } from '../../src/components/admin-filters/admin-data-table.js';
-import { ConfirmDialog } from '../../src/components/confirm-dialog/confirm-dialog.js';
-import { Drawer } from '../../src/components/drawer/drawer.js';
+import { createPrismTheme } from '@omnitron-dev/prism/theme';
+import { AdminDataTable, ConfirmDialog, Drawer } from '@omnitron-dev/prism/components';
 
 const root = createRoot(document.querySelector('main')!);
 const rows = [{ id: 'a', group: 'one' }, { id: 'b', group: 'one' }];

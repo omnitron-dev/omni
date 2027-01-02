@@ -307,6 +307,24 @@ describe('shared storage admission', () => {
     expect(await readStorageHeadroom(authority, policy, await service.observe())).toMatchObject({ minimumMarginBytes: 2 * GiB });
   });
 
+  it('limits a failed initial debt read to passive headroom and does not reread on internal scans', async () => {
+    const { service, db, wrote } = fixture();
+    const read = vi.spyOn(db, 'kvGetSync').mockImplementationOnce(() => { throw Error('unavailable'); });
+    const sample = await service.observe();
+    expect(service.status({ ...scope, headroom: sample.id }).headroom).toBeUndefined();
+    expect(wrote).not.toHaveBeenCalled();
+    read.mockClear();
+    const result = await service.reserve(page(sample.id));
+    if (result.state !== 'reserved') throw Error('Missing reservation');
+    expect(read).not.toHaveBeenCalled();
+    expect((await service.submit(result.reservation)).state).toBe('admitted');
+    // One existing ticket lookup, no additional observation read.
+    expect(read).toHaveBeenCalledOnce();
+    expect(wrote).toHaveBeenCalledTimes(2);
+    expect(service.status({ ...scope, headroom: (await service.observe()).id }).headroom?.heldBytes)
+      .toEqual([4 * GiB, 4 * GiB, 4 * GiB]);
+  });
+
   it('withholds headroom for an unverified host, incomplete inventory, or mismatched debt', async () => {
     for (const change of [
       (s: StorageSnapshot) => { s.host = []; },

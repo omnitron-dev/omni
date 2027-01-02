@@ -7,10 +7,9 @@ import type {
   StorageSettlement, StorageSnapshot, StorageStatus, StorageStatusRequest, StorageTicket,
 } from '../shared/dto/storage.js';
 import { storageGrant, storageSuccessor, storageTopology as topology, storageUuid } from '../shared/storage-job-policy.js';
-import { headroomDigest, storagePools } from '../shared/storage-headroom.js';
+import { budgetFor, headroomDigest, insufficientSpace, storagePools, type Budget } from '../shared/storage-headroom.js';
 import { observationLifetime } from './storage-observation.js';
 
-interface Budget { resource: string; requiredBytes: number; availableBytes: number }
 interface Hold {
   request: StorageBatch;
   lease: StorageReservation;
@@ -159,57 +158,18 @@ function heldBytes(ledger: Ledger, device: string, except?: Hold) {
   return total;
 }
 
+// An equal sum is not evidence that the same obligations survived the scan.
+// Keep identities and tickets inside the owner, never in a snapshot or response.
+function holdBinding(ledger: Ledger) {
+  const holds = Object.entries(ledger.jobs).filter(([, job]) => job.hold);
+  return createHash('sha256').update(JSON.stringify(holds)).digest('hex');
+}
+
 /** Sum the work, never the capacities. Keep the most restrictive reserve
  * even when the job writes to another service on the shared device. */
 export function storageBudget(snapshot: StorageSnapshot, request: StorageBatch): Map<string, Budget> | StoragePressure {
   const pools = storagePools(snapshot);
   return pools ? budgetFor(snapshot, request, pools) : pause('unknown', 'inventory');
-}
-
-function budgetFor(snapshot: StorageSnapshot, request: StorageBatch, pools: NonNullable<ReturnType<typeof storagePools>>) {
-  const result = new Map<string, Budget>();
-  if (!Array.isArray(request.volumes) || request.volumes.length > 32 ||
-    (request.scratchBytes !== undefined && !bytes(request.scratchBytes)) ||
-    (!request.volumes.length && !request.scratchBytes)) throw Error('Invalid storage batch');
-  let growth = 0;
-  const demands = new Map<StorageSnapshot['volumes'][number], number>();
-  const seen = new Set<string>();
-  for (const { role, service, bytes: count } of request.volumes) {
-    const label = service + '/' + role;
-    if (!bytes(count) || !valid(service) || !['minio-data', 'postgres-data', 'postgres-wal'].includes(role) ||
-        seen.has(label)) throw Error('Invalid storage demand');
-    if (role !== 'minio-data') {
-      const peer = role === 'postgres-data' ? 'postgres-wal' : 'postgres-data';
-      if (!request.volumes.some(v => v.service === service && v.role === peer))
-        return pause('unknown', service + '/' + peer);
-    }
-    seen.add(label);
-    const matches = snapshot.volumes.flatMap(group => group.uses.filter(u => u.project === request.project &&
-      u.stack === request.stack && u.service === service && u.role === role).map(use => ({ group, use })));
-    const entry = matches[0];
-    if (matches.length !== 1 || !entry?.use.containerId || !entry.use.startedAt) return pause('unknown', label);
-    const cost = role === 'minio-data' ? 2 * count : count;
-    demands.set(entry.group, (demands.get(entry.group) ?? 0) + cost);
-    growth += cost;
-  }
-  if (!Number.isSafeInteger(growth + (request.scratchBytes ?? 0))) throw Error('Storage demand exceeds safe integer range');
-  const scratch = snapshot.host.find(h => h.role === 'scratch');
-  const vm = snapshot.host.find(h => h.role === 'vm');
-  const backing = snapshot.host.find(h => h.role === 'backing');
-  if (request.scratchBytes && !scratch) return pause('unknown', 'scratch');
-  if (!!vm !== !!backing) return pause('unknown', 'backing');
-  // Different st_dev values do not prove separate capacity (APFS siblings,
-  // sparse images). Charge the combined peak once against each possible pool.
-  const scratchBytes = request.scratchBytes ?? 0;
-  const peak = growth + scratchBytes;
-  for (const [id, pool] of pools) {
-    // A write to another guest device can shrink the capacity exposed to MinIO.
-    const requiredBytes = 'volume' in pool && !pool.combinedPeak
-      ? (demands.get(pool.volume) ?? 0) + scratchBytes : peak;
-    if (!requiredBytes) continue;
-    result.set(id, { resource: pool.resource, requiredBytes, availableBytes: Math.max(0, pool.marginBytes) });
-  }
-  return result;
 }
 
 function fresh(snapshot: StorageSnapshot, now: number, settled: number): boolean {
@@ -227,6 +187,7 @@ export class StorageAdmission {
   private readonly denied = new Map<string, StorageActivity>();
   private readonly recent = new Map<string, StorageSnapshot>();
   private latest?: string;
+  private observedHolds: string | undefined;
 
   constructor(
     private readonly db: Store,
@@ -248,13 +209,27 @@ export class StorageAdmission {
   }
 
   async observe(): Promise<StorageSnapshot> {
-    if (!this.current) this.current = this.collect().then(snapshot => {
-      this.latest = snapshot.id;
-      this.recent.set(snapshot.id, structuredClone(snapshot));
-      for (const [id, sample] of this.recent)
-        if (this.recent.size > 16 || Date.parse(sample.expiresAt) <= Date.now()) this.recent.delete(id);
-      return snapshot;
-    }).finally(() => { this.current = undefined; });
+    return this.scan(true);
+  }
+
+  private scan(pinHolds: boolean) {
+    if (!this.current) {
+      // Only explicit observations can back a passive projection. A failure
+      // here must not change admission or prevent an ordinary inventory read.
+      let binding: string | undefined;
+      if (pinHolds) {
+        try { binding = holdBinding(readLedger(this.db.kvGetSync<Ledger>(key, { strict: true }))); }
+        catch { /* No verified baseline for headroom. */ }
+      }
+      this.current = this.collect().then(snapshot => {
+        this.latest = snapshot.id;
+        this.observedHolds = binding;
+        this.recent.set(snapshot.id, structuredClone(snapshot));
+        for (const [id, sample] of this.recent)
+          if (this.recent.size > 16 || Date.parse(sample.expiresAt) <= Date.now()) this.recent.delete(id);
+        return snapshot;
+      }).finally(() => { this.current = undefined; });
+    }
     return this.current;
   }
 
@@ -263,14 +238,14 @@ export class StorageAdmission {
     // never its result. Requests waiting together share the next scan, even
     // when they arrive in the same millisecond.
     try { await this.current; } catch { /* The earlier scan reports to its own callers. */ }
-    return this.observe();
+    return this.scan(false);
   }
 
   /** Never restarts inventory or advances an observation. Only debt totals
    * leave the ledger, in the order of this exact owner-retained sample. */
   private headroom(ledger: Ledger, scope: StorageScope, snapshot: string): StorageStatus['headroom'] {
     const sample = this.recent.get(snapshot);
-    if (!sample || this.latest !== snapshot || this.owner(scope) !== sample.owner ||
+    if (!sample || this.latest !== snapshot || this.owner(scope) !== sample.owner || this.observedHolds !== holdBinding(ledger) ||
         (storageGrant(sample.owner)?.epoch ?? 0) < (ledger.minimumEpoch ?? 0) ||
         !sample.host.length || sample.host.some(h => !['vm', 'backing', 'scratch'].includes(h.role)) ||
         sample.host.some(h => h.role === 'vm') !== sample.host.some(h => h.role === 'backing')) return undefined;
@@ -430,11 +405,9 @@ export class StorageAdmission {
       for (const plan of plans) {
         if (!(plan instanceof Map)) return deny(plan);
         for (const [device, budget] of plan) {
-          const availableBytes = Math.max(0, budget.availableBytes - heldBytes(ledger, device, hold));
-          const { requiredBytes, resource } = budget;
-          if (availableBytes < requiredBytes)
-            return deny({ ...pause('insufficient', resource), availableBytes, requiredBytes });
-          debts[device] = requiredBytes;
+          const pressure = insufficientSpace(budget, heldBytes(ledger, device, hold));
+          if (pressure) return deny(pressure);
+          debts[device] = budget.requiredBytes;
         }
       }
       const lease = hold?.lease ?? { project, stack, job, batch, revision, token: randomUUID(),

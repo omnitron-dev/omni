@@ -84,6 +84,52 @@ an unverified physical host and older controllers including 0.4.46 and
 0.4.48. On native Linux an independent host reading requires a verified
 host root. Do not count missing figures as zero debt or free space.
 
+### Checking a proposed peak
+
+Pass a fourth argument to compare a concrete peak with these limits in
+the trusted scheduler. The three-argument form still returns margins alone.
+Both forms use one `storageStatus` read of the supplied observation.
+
+```ts
+// The policy here pins exactly these two database destinations and scratch.
+const check = await readStorageHeadroom(infra, approvedPolicy, snapshot, {
+  volumes: [
+    { service: databaseService, role: 'postgres-data', bytes: 75 },
+    { service: databaseService, role: 'postgres-wal', bytes: 42 },
+  ],
+  scratchBytes: 8,
+})
+if (check.state === 'observed' && !check.fitsPeak) {
+  const blocked = [...check.volumes, ...check.host].filter(limit => limit.deficitBytes > 0)
+  // Show the limiting pools and defer this page.
+}
+```
+
+The package exports `StoragePeak` and `StoragePeakHeadroom`. Supply every
+approved service and role exactly once and include scratch exactly when
+the policy budgets it. Use positive safe integers in bytes within each
+approved maximum. Missing, duplicate, extra or unsafe demands yield
+`unknown`. The proposal carries no destination overrides or job identity.
+
+Each pool reports `requiredBytes` and `deficitBytes`. The latter is the
+additional space needed to cover the peak and any existing shortfall below
+the safety floor after holds. Equality fits. In this example a separate WAL
+pool needs 50 bytes and a separate data pool needs 83. A shared data and
+WAL pool needs 125. Each host pool and every VM volume protecting MinIO
+also needs 125, even without a PUT. An actual PUT adds twice its known
+byte count to its destination and the combined peak. A hold consumes space
+only once on each pool.
+
+The owner checks the same outstanding reservations at the start of an
+explicit observation and at the status read. A changed ticket or submission,
+an unverifiable baseline or a scan shared with an internal admission check
+yields `unknown` for this projection. The original inventory can still serve
+the normal admission protocol. Neither the reading nor `fitsPeak: true`
+reserves capacity or verifies a job's eligibility. Circumstances may change
+after `checkedAt`. Always let the owner check the ledger and fresh inventory
+again at reserve and before submission. The latter excludes only that
+reservation's own hold.
+
 ## Binding
 
 ```ts

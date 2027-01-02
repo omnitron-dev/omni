@@ -11,7 +11,7 @@ export {
 export type { StorageDeclineGuard, StorageDeclineGuardRequest, StorageDeclineRelease, StorageJobKey, StorageRecovery } from './dto/storage.js';
 /** Compare the physical destinations of an observation with the owner's guard. */
 export { storageTopology };
-export { readStorageHeadroom, type StorageHeadroom } from './storage-headroom.js';
+export { readStorageHeadroom, type StorageHeadroom, type StoragePeak, type StoragePeakHeadroom } from './storage-headroom.js';
 
 type Owner = Pick<IOmnitronInfraService, 'storageStatus' | 'observeStorage' | 'reserveStorage' | 'submitStorage' | 'settleStorage'>;
 type Outcome = 'committed' | 'rolled-back';

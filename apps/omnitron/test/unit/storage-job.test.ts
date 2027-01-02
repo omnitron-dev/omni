@@ -10,7 +10,7 @@ import { InfrastructureRpcService } from '../../src/services/infrastructure.rpc-
 import type { StorageSnapshot, VolumeUse } from '../../src/shared/dto/storage.js';
 import {
   bindStorageJob, openStorageJournal, readStorageHeadroom, type StorageJobEntry, type StorageJobJournal, type StorageJobKey,
-  type StorageJobPolicy, type StorageJobReceipt,
+  type StorageJobPolicy, type StorageJobReceipt, type StoragePeak, type StoragePeakHeadroom,
 } from '../../src/shared/storage-batch.js';
 
 const GiB = 1024 ** 3;
@@ -94,6 +94,138 @@ afterEach(() => { vi.useRealTimers(); });
 
 const pg = { ...scope, expectedOwner: owner, destinations: destinations.slice(0, 2) };
 const unknown = { state: 'unknown', unit: 'byte', writeVerified: false };
+const pgPeak = { volumes: [
+  { service: 'db', role: 'postgres-data', bytes: 75 },
+  { service: 'db', role: 'postgres-wal', bytes: 42 },
+], scratchBytes: 8 } as const satisfies StoragePeak;
+
+it.each(['fits', 'data', 'wal', 'vm', 'backing'])(
+  'matches the peak to admission at the byte boundary including outstanding holds (%s)', async short => {
+    const x = fixture();
+    const floor = Math.floor(1024 * GiB / 100) + 2 * GiB + 1;
+    const missing = (limit: string) => Number(short === limit);
+    x.model.change = sample => {
+      const group = sample.volumes[0]!;
+      // Data shares the VM group with object storage, WAL does not.
+      const data = { totalBytes: 1024 * GiB, availableBytes: floor + 10 + 125 - missing('data') };
+      const wal = { availableBytes: 8 * GiB + 10 + 50 - missing('wal') };
+      sample.volumes = [
+        { ...group, ...data, uses: [group.uses[0]!, group.uses[2]!].map(use => ({ ...use, ...data })) },
+        { ...group, ...wal, device: '101', filesystemId: 'two', uses: [{ ...group.uses[1]!, ...wal }] },
+      ];
+      for (const h of sample.host) h.availableBytes = 8 * GiB + 10 + 125 - missing(h.role);
+    };
+    const hold = await x.rpc.reserveStorage({ ...scope, job: 'other', expectedOwner: owner,
+      revision: 0, batch: 'held', snapshot: (await x.rpc.observeStorage()).id, volumes: [], scratchBytes: 10 });
+    expect(hold.state).toBe('reserved');
+    const sample = await x.rpc.observeStorage(), reads = x.model.observations.length;
+    const status = vi.spyOn(x.rpc, 'storageStatus');
+    const view: StoragePeakHeadroom = await readStorageHeadroom(x.rpc, { ...pg, maxScratchBytes: 8 }, sample, pgPeak);
+    expect(view).toMatchObject({ state: 'observed', writeVerified: false, fitsPeak: short === 'fits', volumes: [
+      { combinedPeak: true, reserveBytes: floor, requiredBytes: 125, heldBytes: 10, deficitBytes: missing('data') },
+      { combinedPeak: false, requiredBytes: 50, heldBytes: 10, deficitBytes: missing('wal') },
+    ], host: [
+      { roles: ['vm', 'scratch'], requiredBytes: 125, heldBytes: 10, deficitBytes: missing('vm') },
+      { roles: ['backing'], requiredBytes: 125, heldBytes: 10, deficitBytes: missing('backing') },
+    ] });
+    expect(status).toHaveBeenCalledExactlyOnceWith({ ...scope, headroom: sample.id });
+    expect(x.model.observations).toHaveLength(reads);
+    expect(x.reserve).toHaveBeenCalledOnce();
+    expect(x.submit).not.toHaveBeenCalled();
+    expect(x.settle).not.toHaveBeenCalled();
+    const actual = await x.rpc.reserveStorage({ ...scope, expectedOwner: owner, revision: 0, batch: id,
+      snapshot: sample.id, volumes: [...pgPeak.volumes], scratchBytes: pgPeak.scratchBytes });
+    if (short === 'fits') {
+      if (actual.state !== 'reserved') throw Error('Expected a reservation at equality');
+      expect((await x.rpc.submitStorage(actual.reservation)).state).toBe('admitted');
+    } else {
+      const requiredBytes = short === 'wal' ? 50 : 125;
+      expect(actual).toMatchObject({ reason: 'insufficient', requiredBytes, availableBytes: requiredBytes - 1 });
+    }
+  });
+
+it('charges the peak to unselected VM object storage and doubles only the requested PUT', async () => {
+  const x = fixture();
+  x.model.change = sample => {
+    const group = sample.volumes[0]!;
+    sample.volumes = [
+      { ...group, uses: group.uses.slice(0, 2) },
+      { ...group, filesystemId: 'two', uses: [{ ...group.uses[2]!, availableBytes: 8 * GiB - 1 }] },
+    ];
+  };
+  const sample = await x.rpc.observeStorage();
+  expect(await readStorageHeadroom(x.rpc, { ...pg, maxScratchBytes: 8 }, sample, pgPeak)).toMatchObject({
+    fitsPeak: false, volumes: [{ requiredBytes: 125, deficitBytes: 0 },
+      { requiredBytes: 125, destinations: [], combinedPeak: true, marginBytes: -1, deficitBytes: 126 }],
+  });
+  const put: StoragePeak = { volumes: [...pgPeak.volumes, { role: 'minio-data', service: 'store', bytes: 3 }], scratchBytes: 8 };
+  expect(await readStorageHeadroom(x.rpc, policy, sample, put)).toMatchObject({
+    fitsPeak: false, volumes: [{ requiredBytes: 125 }, { requiredBytes: 131, deficitBytes: 132 }],
+    host: [{ requiredBytes: 131 }, { requiredBytes: 131 }],
+  });
+  expect(x.reserve).not.toHaveBeenCalled();
+});
+
+it('withholds all peak figures on invalid, incomplete or unbounded demands and unsafe arithmetic', async () => {
+  const x = fixture(), sample = await x.rpc.observeStorage();
+  const pins = { ...pg, maxScratchBytes: 8 };
+  const [data, wal] = pgPeak.volumes;
+  const status = vi.spyOn(x.rpc, 'storageStatus');
+  for (const invalid of [
+    undefined, null, {}, { volumes: [data, wal] }, { ...pgPeak, scratchBytes: 9 }, { ...pgPeak, owner },
+    { ...pgPeak, volumes: [data] }, { ...pgPeak, volumes: [data, data] }, { ...pgPeak, volumes: [data, wal, wal] },
+    { ...pgPeak, volumes: [{ ...data, mount: '/foreign' }, wal] },
+    { ...pgPeak, volumes: [{ ...data, service: 'other' }, wal] },
+    ...[0, -1, 1.5, NaN, Infinity, GiB + 1, Number.MAX_SAFE_INTEGER + 1]
+      .map(bytes => ({ ...pgPeak, volumes: [{ ...data, bytes }, wal] })),
+  ]) expect(await readStorageHeadroom(x.rpc, pins, sample, invalid as StoragePeak)).toEqual(unknown);
+  expect(await readStorageHeadroom(x.rpc, pg, sample, pgPeak)).toEqual(unknown);
+  const large = { ...pg, destinations: pg.destinations.map(d => ({ ...d, maxBytes: Number.MAX_SAFE_INTEGER })) };
+  expect(await readStorageHeadroom(x.rpc, large, sample, { volumes: [{ ...data, bytes: Number.MAX_SAFE_INTEGER }, wal] }))
+    .toEqual(unknown);
+  expect(status).not.toHaveBeenCalled();
+  expect(x.reserve).not.toHaveBeenCalled();
+});
+
+it('rejects a changed hold set, even when submission leaves the peak debt unchanged', async () => {
+  const x = fixture(), writer = x.openAdmission();
+  const view = (sample: StorageSnapshot) => readStorageHeadroom(x.rpc, { ...pg, maxScratchBytes: 8 }, sample, pgPeak);
+  const initial = await x.rpc.observeStorage();
+  const reserved = await writer.reserve({ ...scope, job: 'other', expectedOwner: owner,
+    revision: 0, batch: 'held', snapshot: (await writer.observe()).id, volumes: [], scratchBytes: 10 });
+  if (reserved.state !== 'reserved') throw Error('Expected hold');
+  expect(await view(initial)).toEqual(unknown);
+  const held = await x.rpc.observeStorage();
+  expect(await view(held)).toMatchObject({ state: 'observed', volumes: [{ heldBytes: 10 }] });
+  expect((await writer.submit(reserved.reservation)).state).toBe('admitted');
+  expect(await view(held)).toEqual(unknown);
+  const submitted = await x.rpc.observeStorage();
+  expect(await view(submitted)).toMatchObject({ state: 'observed', volumes: [{ heldBytes: 10 }] });
+  writer.settle(reserved.reservation, 'committed');
+  expect(await view(submitted)).toEqual(unknown);
+  vi.advanceTimersByTime(1);
+  expect(await view(await x.rpc.observeStorage())).toMatchObject({ state: 'observed', volumes: [{ heldBytes: 0 }] });
+  expect(x.reserve).not.toHaveBeenCalled();
+  expect(x.submit).not.toHaveBeenCalled();
+  expect(x.settle).not.toHaveBeenCalled();
+});
+
+it('withholds the peak for an incomplete VM, replaced mount, changed owner or expired sample', async () => {
+  const x = fixture(), pins = { ...pg, maxScratchBytes: 8 };
+  const view = (sample: StorageSnapshot) => readStorageHeadroom(x.rpc, pins, sample, pgPeak);
+  x.model.change = sample => { sample.host = sample.host.filter(h => h.role !== 'backing'); };
+  expect(await view(await x.rpc.observeStorage())).toEqual(unknown);
+  x.model.change = sample => { sample.volumes[0]!.uses[1]!.mount = '/changed'; };
+  expect(await view(await x.rpc.observeStorage())).toEqual(unknown);
+  x.model.change = () => {};
+  const sample = await x.rpc.observeStorage();
+  x.model.owner = 'replacement';
+  expect(await view(sample)).toEqual(unknown);
+  x.model.owner = owner;
+  vi.advanceTimersByTime(30_000);
+  expect(await view(sample)).toEqual(unknown);
+  expect(x.reserve).not.toHaveBeenCalled();
+});
 
 it('reads storage headroom on the control plane without refreshing inventory or disclosing tickets', async () => {
   expect(Reflect.getMetadata(METADATA_KEYS.METHOD_AUTH, InfrastructureRpcService.prototype, 'storageStatus'))

@@ -3,7 +3,8 @@ import type { UserPairBinding, UserPairInvocation } from '../services/user-pair-
 import type { PreparationInvocation } from '../services/user-pair-files.js';
 import type { UserPairProposal } from './user-pair-preparation.js';
 
-type Input = UserPairInvocation | PreparationInvocation;
+type Input = UserPairInvocation | PreparationInvocation |
+  { operation: 'retire'; history: import('../shared/runtime-retention.js').RuntimeRetention };
 type Scope = UserPairBinding | UserPairProposal;
 
 // The operator starts its own sealed module with an empty loader environment.
@@ -32,6 +33,20 @@ async function run(input: Input, binding: Scope) {
   }
   if (!binding.activationAuthorized) throw Error('Missing approved command');
   const { runUserPairUpdate, readUserPairUpdate } = await import('./user-pair-update.js');
+  if (input.operation === 'retire') {
+    const { history } = input;
+    const { retentionPurpose } = await import('../shared/runtime-retention.js');
+    const { retireSupersededRuntime } = await import('./controller-retention.js');
+    const { OMNITRON_HOME } = await import('../config/defaults.js');
+    const { userLifecycleJournal } = await import('./user-pair-journal.js');
+    return withUserWorkerLease(binding.account, retentionPurpose(history), async ({ signal, check }) => {
+      const lease = { signal, current(fresh?: boolean) { check(fresh); return binding.intent; } };
+      const journal = userLifecycleJournal(lease, binding.request);
+      return journal.locked(() => retireSupersededRuntime(OMNITRON_HOME, history, async () => {
+        await readUserPairUpdate(lease, binding.request);
+      }, async () => { journal.terminal(); check(true); }));
+    });
+  }
   const { checkUserMaintenanceWorkload } = await import('./user-pair-maintenance.js');
   return runUserPairWorker(input, binding, {
     async execute(lease, request) {

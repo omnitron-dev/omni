@@ -12,6 +12,8 @@ import { approvalBytes, importPurpose, importSelector, preparationInvocation, pr
   privateDirectory, readApprovalFile, readUserPairInput, type PreparationInvocation,
   readUserPairBinding, readUserPairOperator, userOperatorEvidence, userOperatorRoot, userPairInbox } from '../services/user-pair-files.js';
 import { fleetTransitionTiming } from '../shared/fleet-transition-timing.js';
+import { readRetention, retentionPurpose, type RuntimeRetention } from '../shared/runtime-retention.js';
+import { requireUnusedRuntime } from './controller-runtime-users.js';
 import { openMachineLeaseDirectory, readStageMachineIdentity } from './legacy-stage-fence.js';
 import { adminDirectory, checkHostPin, sha256 } from './system-delivery-site.js';
 import { verifyOperatorRuntime } from './system-delivery-runtime.js';
@@ -120,7 +122,8 @@ export async function receiveUserPair(options: { commandId: string; review: stri
   });
 }
 
-function launch(input: UserPairInvocation | PreparationInvocation, binding: UserPairBinding | UserPairProposal, signal: AbortSignal) {
+function launch(input: UserPairInvocation | PreparationInvocation | { operation: 'retire'; history: RuntimeRetention },
+  binding: UserPairBinding | UserPairProposal, signal: AbortSignal) {
   signal.throwIfAborted();
   const module = fileURLToPath(new URL('./user-pair-runner.js', import.meta.url));
   const child = fork(module, [], { cwd: '/', execPath: process.execPath, execArgv: [],
@@ -212,5 +215,42 @@ export async function operateUserPair(raw: unknown) {
         },
       }, (scope, signal) => launch(input, scope, signal));
     });
+  });
+}
+
+export async function retireUserRuntime(hex: string) {
+  const history = readRetention(hex);
+  const { commandId, after } = history;
+  if (history.scope !== 'user' || !commandId) throw Error('Missing user pair acceptance');
+  const { dir, metadata, qualification } = installedUserOperator();
+  const purpose = retentionPurpose(history), timeout = fleetTransitionTiming.inspection;
+  return guarded(purpose, timeout, async check => {
+    const current = () => {
+      check();
+      adminDirectory(userPairInbox, 0o700);
+      const b = readUserPairBinding(path.join(userPairInbox, approved(commandId)), undefined, commandId);
+      if (b.qualification !== qualification || b.intent.action !== 'apply' || b.intent.ownerId !== after.ownerId ||
+          b.intent.coldReview !== history.review || b.intent.hostReview !== history.hostReview ||
+          b.request.target !== after.candidate || b.request.owner !== after.previous || b.request.revision !== after.selectionRevision + 1)
+        throw Error('Unconfirmed runtime predecessor');
+      enrolled(b);
+      return b;
+    };
+    const binding = current();
+    const operator = readUserPairOperator(metadata, binding, true);
+    await verifyOperatorRuntime(dir, operator);
+    return withUserPairMaintenance(binding, 'observe', async maintenance =>
+      superviseUserWorker(binding, {
+        signal: maintenance.signal,
+        async confirm() {
+          await maintenance.confirm();
+          requireUnusedRuntime(binding.account.uid, history.before.previous);
+        },
+        current() {
+          maintenance.check();
+          if (!same(operator, readUserPairOperator(metadata, binding, true))) throw Error('Operator delivery changed');
+          return current();
+        },
+      }, purpose, timeout, (scope, signal) => launch({ operation: 'retire', history }, scope, signal)));
   });
 }

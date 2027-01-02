@@ -66,6 +66,36 @@ function fixture() {
 }
 
 describe('durable managed fleet kernel controller', () => {
+  it.each(['system', 'user'] as const)('derives consecutive %s runtime edges from full staged records and pins overlapping plans', async scope => {
+    const { service, observer, driver, nodes, proof } = fixture();
+    const target = { ...await nodes.nodeToDeployTarget('a'), registrationId: 'a' };
+    const edge = (n: number) => ({
+      previous: String(n).repeat(64), candidate: String(n + 1).repeat(64), ownerId: randomUUID(), selectionRevision: n + 1,
+    });
+    const earlier = edge(0), before = edge(1), after = edge(2);
+    const review = { scope, after, review: 'a'.repeat(64), hostReview: 'b'.repeat(64),
+      ...(scope === 'user' && { commandId: 'c'.repeat(64) }) };
+    const obtain = () => observer.retention(target, review);
+    expect(obtain).toThrow();
+    for (const next of [earlier, before, after, { ...edge(3), candidate: before.previous }]) {
+      const raw = proof('a');
+      const value = { ...raw, ...next };
+      value.admission.backend.controller.ownerId = next.ownerId;
+      driver.inspectManagedRollout.mockResolvedValueOnce(value);
+      const { id } = await service.plan(commit, ['a'], undefined, true);
+      await vi.waitFor(() => expect(observer.get(id)?.state).toBe('planned'));
+      if (scope === 'user' && next.selectionRevision <= 3) {
+        service.start(id);
+        await vi.waitFor(() => expect(observer.get(id)?.state).toBe('succeeded'));
+      }
+      if (next === after) {
+        expect(obtain()).toEqual({ ...review, before, earlier });
+        expect(() => observer.retention({ ...target, expectedHostFingerprint: 'changed' }, review)).toThrow();
+        expect(() => observer.retention(target, { ...review, after: { ...after, ownerId: randomUUID() } })).toThrow();
+      } else expect(obtain).toThrow();
+    }
+  });
+
   it('projects only the saved selection revision per target without touching historical stage evidence', async () => {
     const { service, observer, store, driver, nodes, proof } = fixture();
     driver.inspectManagedRollout.mockImplementation(async target => {

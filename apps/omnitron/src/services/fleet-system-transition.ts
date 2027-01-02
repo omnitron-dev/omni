@@ -12,6 +12,7 @@ import { checkDeliveryReply, deliveryCommand, type DeliveryAuthority } from './f
 import { loadDelivery, recordDelivery, sha } from './fleet-delivery-inputs.js';
 import { deploymentExecuting } from './node-deploy-lease.js';
 import { supervisedApply, transitionArgv } from './fleet-transition-argv.js';
+import { retireAfterAcceptance, type RetentionAuthority } from './fleet-runtime-retention.js';
 import { readPrepareDiagnostic } from './fleet-prepare-diagnostic.js';
 import { stageFenceRecipient } from './legacy-stage-fence.js';
 import type { RemoteDeployer } from './remote-deployer.service.js';
@@ -206,7 +207,7 @@ export async function loadTransition(request: Request, home?: string): Promise<I
   return input;
 }
 
-type Authority = Pick<DeliveryAuthority, 'confirm' | 'resolve'> & { audit(q: Request, phase: string): Promise<void> };
+type Authority = Pick<DeliveryAuthority, 'confirm' | 'resolve'> & RetentionAuthority & { audit(q: Request, phase: string): Promise<void> };
 type Channel = Pick<RemoteDeployer, 'admitMaintenanceRuntime' | 'underLease' | 'readFromNode' | 'confirmLease'>;
 
 const pending = { phase: 'pending' } as const;
@@ -373,6 +374,29 @@ export async function runFleetTransition(request: Request, authority: Authority,
     await confirm();
     if (observing || confirmUnderLease) {
       if (result.phase === 'pending') await authority.audit(q, 'pending');
+      if (direct && result.phase === 'accepted') {
+        const { ownerId, request: source } = input.binding;
+        const retained = async () => {
+          await confirm();
+          requireRecord(dir, confirmed('apply'), { request: q, result });
+          if (present(dir, attempt('recover')) || !isDeepStrictEqual(await loadDelivery(delivery.q, home), delivery))
+            throw Error('Changed original installation after acceptance');
+        };
+        await retireAfterAcceptance(authority, deployer, target, {
+          scope: 'system', review: result.review, hostReview: result.hostReview,
+          after: { previous: source.owner, candidate: source.target, ownerId, selectionRevision: q.revision },
+        }, retained, async (hex, timeout, recheck) => {
+          const reply = await deployer.readFromNode(target, deliveryCommand(delivery, 'inspect-return'), timeout);
+          const body = JSON.parse(reply.stdout);
+          if (reply.code !== 0 || body?.ok !== true) throw Error('Unconfirmed independent operator');
+          const site = checkDeliveryReply(delivery, 'inspect-return', body.data);
+          if (!('planFile' in site)) throw Error('Missing retained plan');
+          const { node, cli, planFile, hostReview } = site;
+          await recheck();
+          const argv = transitionArgv({ ...q, operation: 'retire', node, cli, planFile, hostReview, account, instance, state });
+          return deployer.readFromNode(target, [...argv, '--retention', hex].map(shellEscape).join(' '), timeout);
+        });
+      }
       return result;
     }
     await authority.audit(q, result.phase);

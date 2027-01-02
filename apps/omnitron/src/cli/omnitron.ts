@@ -500,6 +500,14 @@ service.command('user-pair-maintenance', { hidden: true }).allowExcessArguments(
     emitJson(await operateUserHold(options.selector));
   });
 
+service.command('user-pair-retention', { hidden: true }).allowExcessArguments(false)
+  .requiredOption('--request <hex>', 'Accepted controller history')
+  .structuredAction(async options => {
+    const { retireUserRuntime } = await import('../commands/user-pair-operator.js');
+    const { emitJson } = await import('../commands/output.js');
+    emitJson(await retireUserRuntime(options.request));
+  });
+
 service.command('user-pair <operation>').allowExcessArguments(false)
   .description('Execute or observe just the authorized user manager command under the active Fleet lease')
   .requiredOption('--command-id <digest>', 'Original reviewed command')
@@ -601,10 +609,12 @@ service.command('system-transition <operation>').allowExcessArguments(false)
   .requiredOption('--host-review <digest>', 'SHA-256 of the independently checked Xec plan')
   .option('--review <digest>', 'Exact prepared transition digest for apply, reconcile or recover')
   .option('--recovery-review <digest>', 'Forward boot review, or SHA-256 of the preceding prepared.json when replacing a refused direct operator')
+  .option('--retention <hex>', 'Accepted controller history for a separate retirement lease')
   .structuredAction(async (operation: string, options) => {
     const { systemTransitionCommand } = await import('../commands/systemd-pair-transition.js');
     const { emitInfo, emitJson } = await import('../commands/output.js');
     const result = await systemTransitionCommand(operation, options);
+    if ('retired' in result) { emitJson(result); return; }
     if (!emitJson(result)) emitInfo(`System transition ${result.phase} · ${'review' in result ? result.review : options.review}`);
     if (result.phase === 'aborted' || (operation === 'apply' && result.phase === 'rolled-back')) process.exitCode = 1;
   });

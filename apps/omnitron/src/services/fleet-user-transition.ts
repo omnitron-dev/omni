@@ -9,6 +9,7 @@ import type { DeliveryAuthority } from './fleet-delivery.js';
 import { recordDelivery } from './fleet-delivery-inputs.js';
 import { stageFenceRecipient } from './legacy-stage-fence.js';
 import { userOperatorCommand } from './user-pair-files.js';
+import { retireAfterAcceptance, type RetentionAuthority } from './fleet-runtime-retention.js';
 import type { RemoteDeployer } from './remote-deployer.service.js';
 import {
   userPairBinding, userPairInvocation, userPairPurpose, userPairResult, userPairSelector, userPairTimeout,
@@ -17,7 +18,7 @@ import {
 
 type Request = Omit<UserPairInvocation, 'nonce'>;
 type Channel = Pick<RemoteDeployer, 'admitMaintenanceRuntime' | 'underLease' | 'confirmLease' | 'readReceiverOutput'>;
-interface UserAuthority extends Pick<DeliveryAuthority, 'confirm' | 'resolve'> {
+interface UserAuthority extends Pick<DeliveryAuthority, 'confirm' | 'resolve'>, RetentionAuthority {
   /** Revalidate the reviewed operator build, dedicated user authorization and maintenance window. */
   approved(request: Readonly<Request>): Promise<UserPairBinding>;
   audit(request: Readonly<Request>, phase: 'requested' | 'unconfirmed' | 'confirmed'): Promise<void>;
@@ -79,6 +80,14 @@ export async function runFleetUserTransition(input: Request, authority: UserAuth
     }, undefined, confirm);
     await confirm();
     await authority.audit(request, 'confirmed');
+    const { intent, request: source } = approval;
+    if (request.operation === 'execute' && intent.action === 'apply') {
+      await retireAfterAcceptance(authority, deployer, target, {
+        scope: 'user', review: intent.coldReview, hostReview: intent.hostReview, commandId: intent.commandId,
+        after: { previous: source.owner, candidate: source.target, ownerId: intent.ownerId, selectionRevision: source.revision - 1 },
+      }, async () => { await confirm(); attempt(home, approval, false); }, (hex, timeout) =>
+        deployer.readReceiverOutput(target, userOperatorCommand(approval.qualification, ['user-pair-retention', '--request', hex]), timeout));
+    }
     return result;
   } catch {
     await authority.audit(request, 'unconfirmed');

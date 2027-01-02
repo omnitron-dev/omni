@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { OMNITRON_HOME } from '../config/defaults.js';
 import { RuntimeObservationUnconfirmed } from '../daemon/runtime-observation.js';
 import { verifyRuntimeUpdateTarget } from '../daemon/runtime-update-host.js';
-import { runSystemPairUpdate, type SystemPairOperator } from '../daemon/system-pair-update.js';
+import { inspectDirectAcceptance, runSystemPairUpdate, type SystemPairOperator } from '../daemon/system-pair-update.js';
 import { runForwardBoot } from '../daemon/system-pair-forward.js';
 import type { IdleTarget } from './systemd-pair-driver.js';
 import { readPreparedRuntimeUpdate, readRuntimeUpdateReceipt, runtimeUpdatePlanDigest } from '../daemon/runtime-update.js';
@@ -22,6 +22,7 @@ export type PairTask = {
   hostReview: string;
   review?: string;
   recoveryReview?: string;
+  retirement?: import('../shared/runtime-retention.js').RuntimeRetention;
   resident?: ResidentPairReview;
   projects?: SystemPairProject[];
   classicParents?: string[];
@@ -58,7 +59,7 @@ export async function executePairTask(task: PairTask, invoke: Invoke) {
     throw Error('Unbound system pair task');
   const forward = operation === 'review-forward' || operation === 'resume-forward' || operation === 'verify-forward';
   const reconcile = operation === 'reconcile' || forward;
-  const resident = operation === 'recover' || reconcile ? task.resident! : await residentPairCommand('review', request);
+  const resident = operation === 'recover' || reconcile || task.retirement ? task.resident! : await residentPairCommand('review', request);
   if (task.resident && !isDeepStrictEqual(resident, task.resident)) throw Error('The resident review changed');
   const nativeReview = await invoke({ method: 'bind', resident });
   if (typeof nativeReview !== 'string' || !sha.test(nativeReview)) throw Error('Missing native system pair binding');
@@ -146,6 +147,23 @@ export async function executePairTask(task: PairTask, invoke: Invoke) {
     });
     await invoke({ method: 'result', digest: runtimeUpdatePlanDigest(plan), plan,
       phase: operation === 'review-forward' ? 'forward-prepared' : 'accepted' });
+    return;
+  }
+  if (task.retirement) {
+    if (operation !== 'apply' || request.previousBackend || !review || task.retirement.review !== review ||
+        task.retirement.scope !== 'system') throw Error('Unexpected runtime retirement');
+    const { retireSupersededRuntime } = await import('./controller-retention.js');
+    const current = await readRuntimeUpdateReceipt(path.join(instance, 'runtime/local-updates'));
+    if (!current || current.digest !== review) throw Error('Missing current acceptance');
+    await retireSupersededRuntime(instance, task.retirement, async receipt => {
+      await inspectDirectAcceptance({ operation, digest: review, instance, target: request.target,
+        hostReview, nativeReview, residentReview: resident.review, native, stackReviews: task.stackReviews,
+        ...(task.projects && { projects: task.projects }), ...(task.classicParents && { classicParents: task.classicParents }),
+        call: (args, options) => callRuntime(runtime, args, options?.timeoutMs, options?.signal) }, receipt);
+    }, async () => {
+      if (await invoke({ method: 'bind', resident }) !== nativeReview) throw Error('Lost runtime retirement grant');
+    });
+    await invoke({ method: 'result', digest: review, phase: 'retired', plan: current.plan });
     return;
   }
   if (reconcile) {

@@ -585,6 +585,13 @@ export class NodeManagerRpcService implements IOmnitronNodesService {
     return {
       confirm,
       resolve: (id: string) => this.nodeManager.nodeToDeployTarget(id),
+      retention: (target: import('./remote-deployer.service.js').DeployTarget, review: import('../shared/runtime-retention.js').RetentionReview) =>
+        this.kernel().retention(target, review),
+      reportRetention: async (review: import('../shared/runtime-retention.js').RuntimeRetention, phase: 'requested' | 'retired' | 'unconfirmed') => {
+        await audit.record({ action: 'node.runtime.retention', resourceType, resourceId: review.review,
+          outcome: phase === 'unconfirmed' ? 'failed' : 'ok', details: { phase, scope: review.scope, review: review.review,
+            artifact: review.before.previous, rollback: review.after.previous, current: review.after.candidate } }, true);
+      },
       audit: (q: FleetDeliveryRequest | FleetReceiverRequest | FleetTransitionRequest | import('../shared/dto/nodes.js').FleetPreviewRequest
         | import('../shared/dto/receiver-completion.js').ReceiverCompletionRequest
         | import('../shared/dto/user-enrollment.js').UserEnrollmentRequest

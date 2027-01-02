@@ -4,13 +4,15 @@ import { isDeepStrictEqual } from 'node:util';
 import type { DaemonStateStore } from '../daemon/daemon-state-store.service.js';
 import type { KernelRollout, KernelRolloutTarget, LegacyStageFenceObservation, StageFenceRecipient } from '../shared/dto/nodes.js';
 import { readNativeFence } from './legacy-stage-fence.js';
+import { runtimeRetention, type RetentionReview, type RuntimeRetention } from '../shared/runtime-retention.js';
 import type { DeployTarget, RemoteDeployer } from './remote-deployer.service.js';
 import { describeFailure } from './audit.service.js';
 import { assertKernelReplacement, assertRolloutOwnerAvailable, ManagedRolloutFailure, pinnedRolloutEndpoint, rolloutRecipient,
   type ManagedRolloutObservation, type ManagedSelection } from './managed-rollout.js';
 import { assertBackendHandoffAdmission } from '../daemon/backend-handoff-types.js';
 
-type Store = Pick<DaemonStateStore, 'kvGetSync' | 'kvSetSync' | 'kvUpdateSync' | 'kvInsertOnceSync'>;
+type Store = Pick<DaemonStateStore, 'kvGetSync' | 'kvSetSync' | 'kvUpdateSync' | 'kvInsertOnceSync'> &
+  Partial<Pick<DaemonStateStore, 'initSync'>>;
 type Revalidate = () => Promise<void>;
 type Driver = Pick<RemoteDeployer, 'inspectManagedRollout' | 'observeSupersedingRuntime'> & {
   activateManagedRollout(target: DeployTarget, preflight: ManagedRolloutObservation, beforeDispatch: () => Promise<void>): Promise<void>;
@@ -139,6 +141,51 @@ export class KernelRolloutService {
     private readonly controllerOwner: () => string | null) {}
 
   activeCount(): number { return this.jobs.size; }
+
+  /** A planned direct stage is NOT terminal. The recipient must independently
+   * prove its exact owner and selector were consumed by an accepted cold boot.
+   * Keep overlapping plans and unconfirmed operations pinned. */
+  retention(target: DeployTarget, review: RetentionReview): RuntimeRetention {
+    this.assertController();
+    const db = this.store.initSync?.();
+    const id = target.registrationId, endpoint = pinnedRolloutEndpoint(target);
+    if (!db || !id || db.inTransaction) throw Error('No independent runtime inventory');
+    const machine = rolloutRecipient(endpoint);
+    return db.transaction(() => {
+      const index = checkIndex(this.store.kvGetSync<Index>(INDEX, { strict: true }));
+      const prefix = recordKey('');
+      const rows = db.prepare('SELECT key FROM state_kv WHERE key GLOB ? LIMIT 4097').all(prefix + '*') as { key: string }[];
+      if (!index || !rows.length || rows.length > 4096 || holders(index).length ||
+          !rows.some(row => row.key === recordKey(index.latest))) throw Error('Incomplete or busy runtime inventory');
+      const plans: Array<{ edge: RuntimeRetention['after']; staged: boolean }> = [];
+      for (const row of rows) {
+        const record = this.read(row.key.slice(prefix.length));
+        if (!record || ['planning', 'running', 'uncertain'].includes(record.rollout.state))
+          throw Error('Unconfirmed rollout in runtime inventory');
+        const { rollout, observations } = record;
+        rollout.targets.forEach((node, i) => {
+          const pin = observations[i];
+          const address = pin && rolloutRecipient(pin.endpoint);
+          if (node.nodeId !== id && address?.fingerprint !== machine.fingerprint && address?.address !== machine.address) return;
+          if (!pin || node.nodeId !== id || pin.endpoint !== endpoint || !pin.preflight.admission)
+            throw Error('Unconfirmed recipient in runtime inventory');
+          const { previous, candidate, selectionRevision, ownerId } = pin.preflight;
+          const staged = rollout.stage === true && record.stageEndpoints?.[i] === endpoint &&
+            (review.scope === 'system' ? rollout.state === 'planned' && node.state === 'ready'
+              : rollout.state === 'succeeded' && node.state === 'succeeded');
+          plans.push({ edge: { previous, candidate, selectionRevision, ownerId }, staged });
+        });
+      }
+      const after = plans.filter(p => p.staged && isDeepStrictEqual(p.edge, review.after));
+      const before = plans.filter(p => p.staged && p.edge.candidate === review.after.previous &&
+        p.edge.selectionRevision + 1 === review.after.selectionRevision);
+      if (after.length !== 1 || before.length !== 1) throw Error('Missing consecutive rollout evidence');
+      const source = before[0]!.edge;
+      const other = plans.filter(p => p !== before[0] && [p.edge.previous, p.edge.candidate].includes(source.previous));
+      if (other.length > 1 || other.some(p => !p.staged)) throw Error('Additional rollout retains the predecessor');
+      return runtimeRetention.parse({ ...review, before: source, ...(other.length && { earlier: other[0]!.edge }) });
+    }).deferred();
+  }
 
   /** A recorded observation is independent of every rollout and grants no execution authority. */
   stageFenceEvidence(id: string, actorId: string, scope: StageFenceRecipient & { inspectorArtifact: string },

@@ -302,6 +302,18 @@ export class RuntimeInstallation {
     }).immediate();
   }
 
+  /** Serialize only the retirement rename. A long-lived cleanup lease must
+   * neither replace an abandoned installer nor strand startup after SIGKILL. */
+  withSupersededRuntime(expected: RuntimeSelection, artifact: string, retire: () => void): void {
+    this.store.initSync().transaction(() => {
+      if (!HASH.test(artifact) || !expected.bootstrap || !expected.previous ||
+          [expected.bootstrap, expected.previous, expected.current].includes(artifact) ||
+          this.activation() || this.read('runtime.lease') || !isDeepStrictEqual(this.selection(), expected))
+        throw Error('Unsettled or retained runtime selection');
+      retire();
+    }).immediate();
+  }
+
   private read<T extends object>(key: string): T | null {
     const row = (this.inspection ?? this.store.initSync()).prepare('SELECT value FROM state_kv WHERE key = ?').get(key) as { value: string } | undefined;
     // Invalid state is never interpreted as an empty installation.

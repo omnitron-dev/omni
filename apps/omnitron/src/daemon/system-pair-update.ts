@@ -504,6 +504,14 @@ export async function runSystemPairUpdate(options: SystemPairUpdateOptions): Pro
     ...(digest !== undefined && { digest }), actions: actionsFor(options) });
 }
 
+/** Re-read an accepted direct replacement. No stop, restart or recovery. */
+export async function inspectDirectAcceptance(options: SystemPairUpdateOptions, receipt: RuntimeUpdateReceipt) {
+  if (options.operation !== 'apply' || !receipt.plan.systemPair?.direct || receipt.phase !== 'accepted' ||
+      options.digest !== receipt.digest || !isDeepStrictEqual(receipt.acceptance,
+        await actionsFor(options).accept(receipt.plan, 'target', true)))
+    throw Error('Unconfirmed direct replacement at runtime retention');
+}
+
 /** An independently reviewed boot must pass every retained target observation.
  * This exposes no stop, rollback or native publication operation. */
 export async function observeForwardBoot(options: SystemPairUpdateOptions, plan: RuntimeUpdatePlan) {

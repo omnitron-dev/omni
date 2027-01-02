@@ -7,9 +7,12 @@ import { pairFailureSite } from '../shared/system-pair-diagnostic.js';
 import { readOwnedServiceBytes } from './service-record.js';
 import { parsePairPlan } from './systemd-pair-plan.js';
 import { systemPairUnit, systemPairHost, lockSystemPair, SystemPairBusy, verifyPriorPreparation, type SystemPairRequest } from './systemd-pair.js';
-import { directPreparation, directTerminal, recordPairRefusal, requireFreshDirectPreparation, requireUnusedDirectPreparation, transitionSession } from './systemd-pair-session.js';
+import { completedReplacement, directPreparation, directTerminal, pairStore, recordPairRefusal, requireFreshDirectPreparation, requireUnusedDirectPreparation, transitionSession } from './systemd-pair-session.js';
 import { pairFrames, type NativeRequest, type PairTask } from './systemd-pair-worker.js';
-import type { NativePairSite } from './systemd-pair-driver.js';
+import { pairDriver, type NativePairSite } from './systemd-pair-driver.js';
+import { readRetention, retentionPurpose } from '../shared/runtime-retention.js';
+import { fleetTransitionTiming } from '../shared/fleet-transition-timing.js';
+import { requireUnusedRuntime } from './controller-runtime-users.js';
 
 interface TransitionOptions {
   account: string;
@@ -20,6 +23,7 @@ interface TransitionOptions {
   hostReview: string;
   review?: string;
   recoveryReview?: string;
+  retention?: string;
 }
 
 const plain = (value: string) => typeof value === 'string' && /^\/[a-zA-Z0-9._/-]+$/.test(value) && path.resolve(value) === value;
@@ -105,7 +109,10 @@ async function supervise(task: PairTask, properties: string[], session: ReturnTy
   return result;
 }
 
-export async function systemTransitionCommand(operation: string, options: TransitionOptions) {
+export async function systemTransitionCommand(requested: string, options: TransitionOptions) {
+  const retiring = requested === 'retire';
+  if (retiring !== (options.retention !== undefined)) throw Error('Separate runtime retirement review required');
+  const operation = retiring ? 'observe' : requested;
   const { account, instance, state, revision, hostReview, review } = options;
   const observingPreparation = operation === 'observe-prepare';
   const replacing = operation === 'prepare' && options.recoveryReview !== undefined;
@@ -156,6 +163,51 @@ export async function systemTransitionCommand(operation: string, options: Transi
       requireUnusedDirectPreparation(task);
       verifyPriorPreparation(site, uid, options.recoveryReview!, hostReview);
     } else if (direct && operation === 'prepare') requireFreshDirectPreparation(task);
+    if (retiring) {
+      const history = readRetention(options.retention!);
+      if (history.scope !== 'system' || history.review !== review || history.hostReview !== hostReview ||
+          history.after.candidate !== binding.request.target || history.after.previous !== binding.request.owner ||
+          history.after.selectionRevision !== Number(revision) || history.after.ownerId !== binding.ownerId)
+        throw Error('Different system runtime authorization');
+      const { guarded } = await import('./user-pair-operator.js');
+      return await guarded(retentionPurpose(history), fleetTransitionTiming.inspection, async check => {
+        const terminal = directTerminal(site, task, operator);
+        const entry = pairStore(false).load(history.review);
+        if (!('review' in terminal) || terminal.phase !== 'accepted' || !entry) throw Error('Missing direct acceptance');
+        const started = completedReplacement(entry);
+        const driver = pairDriver(site, entry.resident, entry.token, () => { throw Error('No service actions during retirement'); });
+        let attested: import('../shared/dto/runtime-update.js').RuntimeUpdateIdentity | undefined;
+        let completed = false;
+        await supervise({ ...task, resident: entry.resident, retirement: history }, properties, {
+          handle(message) {
+            check();
+            if (!isDeepStrictEqual(terminal, directTerminal(site, task, operator)))
+              throw Error('Changed direct acceptance');
+            if (message.method === 'result' && attested && message.digest === history.review && message.phase === 'retired') {
+              completed = true;
+              return true;
+            }
+            if (message.method === 'attest' && message.current.owner === history.after.candidate &&
+                message.current.ownerPid === started.pid && message.current.ownerLifetime === started.lifetime &&
+                (!attested || isDeepStrictEqual(attested, message.current))) {
+              driver.attest(message.current);
+              attested = message.current;
+              return true;
+            }
+            if (message.method !== 'bind' || !isDeepStrictEqual(message.resident, entry.resident))
+              throw Error('Only accepted pair inspection is authorized');
+            if (attested) {
+              driver.attest(attested);
+              requireUnusedRuntime(uid, history.before.previous);
+            }
+            check();
+            return terminal.nativeReview;
+          },
+          result: () => completed ? terminal : undefined,
+        });
+        return { retired: history.before.previous };
+      });
+    }
     if (operation === 'observe') return directTerminal(site, task, operator);
     if (direct && operation === 'apply' && directTerminal(site, task, operator).phase !== 'pending')
       throw Error('A terminal result already exists for this direct transition');

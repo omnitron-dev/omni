@@ -1,6 +1,7 @@
 import { StrictMode } from 'react';
 import { renderToString } from 'react-dom/server';
 import { FormProvider, useForm } from 'react-hook-form';
+import type { FileRejection } from 'react-dropzone';
 import { act, fireEvent, render, renderHook } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -155,6 +156,69 @@ it.each([
   act(() => result.current.setValue('picture', replacement));
   expect(input.files).toHaveLength(0);
   expect(result.current.getValues('picture')).toBe(replacement);
+});
+
+it('discards the native selection even when validation rejects a transformed File', async () => {
+  const user = userEvent.setup();
+  const { result } = renderHook(() => useUpload(null));
+  const rejected = vi.fn<(errors: FileRejection[]) => void>();
+  const { container, getByText, queryByText } = render(
+    <FormProvider {...result.current}>
+      <FieldUpload name="picture" maxSize={3} onDropRejected={rejected}
+        getFilesFromEvent={async (event) => {
+          if (!('target' in event) || !(event.target instanceof HTMLInputElement)) return [];
+          return Array.from(event.target.files ?? [], file => new File([file], file.name, { type: file.type }));
+        }} />
+    </FormProvider>
+  );
+  const input = container.querySelector('input')!;
+  await user.upload(input, image('same.png'));
+  expect(rejected).toHaveBeenCalledTimes(1);
+  expect(getByText('same.png')).toBeInTheDocument();
+  expect(result.current.getValues('picture')).toBeNull();
+  expect(input.files).toHaveLength(0);
+  expect(input.value).toBe('');
+  const error = rejected.mock.calls[0]![0][0]!.errors[0]!.message;
+  expect(getByText(error)).toBeInTheDocument();
+  await user.upload(input, new File(['ok'], 'same.png', { type: 'image/png' }));
+  expect(result.current.getValues('picture')).toMatchObject({ name: 'same.png', size: 2 });
+  expect(queryByText(error)).toBeNull();
+});
+
+it('does not clear the newer selection when an earlier file read finishes late', async () => {
+  const user = userEvent.setup();
+  const { result } = renderHook(() => useUpload(null));
+  const { complete, pending } = deferredFiles();
+  const next = new File(['ok'], 'next.png', { type: 'image/png' });
+  const previous = image('previous.png');
+  const read = vi.fn().mockReturnValueOnce(pending).mockResolvedValueOnce([next]);
+  const { container } = render(
+    <FormProvider {...result.current}>
+      <FieldUpload name="picture" maxSize={3} getFilesFromEvent={read} />
+    </FormProvider>
+  );
+  const input = container.querySelector('input')!;
+  await user.upload(input, previous);
+  await user.upload(input, next);
+  await act(async () => complete([previous]));
+  expect(result.current.getValues('picture')).toBe(next);
+  expect(input.files?.[0]).toBe(next);
+});
+
+it('clears a mixed picker batch but keeps the accepted file, stored URL and rejection message', async () => {
+  const user = userEvent.setup();
+  const { result } = renderHook(() => useUpload(['existing.png']));
+  const { container, getByText } = render(
+    <FormProvider {...result.current}>
+      <FieldUpload name="picture" multiple maxSize={3} />
+    </FormProvider>
+  );
+  const input = container.querySelector('input')!;
+  const small = new File(['ok'], 'small.png', { type: 'image/png' });
+  await user.upload(input, [small, image('large.png')]);
+  expect(result.current.getValues('picture')).toEqual(['existing.png', small]);
+  expect(getByText('large.png')).toBeInTheDocument();
+  expect(input.files).toHaveLength(0);
 });
 
 it('clears the native batch after removing a selected file without clearing retained RHF files', async () => {

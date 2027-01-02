@@ -135,16 +135,21 @@ function useDropGuard(name: string, value: UploadValue, disabled = false, multip
 /** RHF owns the selection. A native FileList can only be cleared as a whole. */
 function useUploadDropzone(name: string, value: UploadValue, options: DropzoneOptions) {
   const { control } = useFormContext();
-  const zone = useDropzone(options);
-  const { inputRef, clearFiles, fileRejections } = zone;
-  // A fully rejected picker selection leaves RHF unchanged. Clear only the
-  // matching native selection, preserving feedback and any newer async drop.
-  useIsomorphicLayoutEffect(() => {
-    const input = inputRef.current;
-    if (!fileRejections.length || !input?.files?.length) return;
-    const rejected = new Set<File>(fileRejections.map(({ file }) => file));
-    if (Array.from(input.files).some((file) => rejected.has(file))) input.value = '';
-  }, [fileRejections, inputRef]);
+  const zone = useDropzone({
+    ...options,
+    onDropRejected(rejections, event) {
+      // Dropzone discards superseded reads. The surviving event identifies
+      // the picker even when getFilesFromEvent returned transformed files.
+      const input = zone.inputRef.current;
+      const selection = input && event?.target === input ? input.files : null;
+      try {
+        options.onDropRejected?.(rejections, event);
+      } finally {
+        if (input && selection && input.files === selection) input.value = '';
+      }
+    },
+  });
+  const { inputRef, clearFiles } = zone;
   useIsomorphicLayoutEffect(() => {
     const selected = inputRef.current?.files;
     if (!selected?.length) return;

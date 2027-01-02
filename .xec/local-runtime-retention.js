@@ -65,7 +65,76 @@ async function registry(home, installation, pin, observe) {
   return { selection, lease };
 }
 
-async function journals(home, pin, observe, signal) {
+// Recover and reconcile require current.json. A completed archived step may
+// prove a handoff, but must never be mistaken for a live rollback authority.
+function handoff(record, name, home) {
+  const { plan, acceptance, phaseEnteredAt: times, consoleAllocation } = record;
+  const { target, before, consolePublication: publication } = plan ?? {};
+  const revision = before?.revision;
+  const commit = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
+  const owner = value => typeof value === 'string' && !!value;
+  if (record.protocol !== 1 || record.phase !== 'accepted' || plan?.protocol !== 1 || plan.stackAdmissionProtocol !== 1 || plan.instance !== home ||
+      before?.scope !== 'user' || plan.systemPair || plan.retryAfter || !Number.isSafeInteger(revision) || revision < 1 ||
+      record.digest !== createHash('sha256').update(JSON.stringify(plan)).digest('hex') ||
+      (name !== 'current.json' && name !== record.digest + '.json') ||
+      ['rollbackOwner', 'restoreAttempted', 'restoreGuardian', 'consoleCleanup', 'error', 'recoveryError'].some(k => Object.hasOwn(record, k)) ||
+      !digest(before.backend) || !digest(target?.artifact) || before.backend === target.artifact ||
+      !commit(before.backendCommit) || !commit(target.commit) || before.backendCommit !== before.ownerCommit ||
+      !owner(before.ownerId) || !owner(acceptance?.ownerId) || before.ownerId === acceptance.ownerId ||
+      before.owner !== before.backend || before.guardian !== before.backend ||
+      ![acceptance.backend, acceptance.guardian, acceptance.owner].every(id => id === target.artifact) ||
+      !Array.isArray(plan.stacks) || !Array.isArray(acceptance.stacks) || plan.stacks.length !== acceptance.stacks.length ||
+      plan.stacks.some((stack, i) => {
+        const result = acceptance.stacks[i];
+        return !stack || !result || stack.project !== result.project || stack.stack !== result.stack ||
+          !isDeepStrictEqual(stack.selection, result.selection) || !isDeepStrictEqual(stack.registrySdk, result.registrySdk) ||
+          !Array.isArray(stack.apps) || !Array.isArray(result.apps) || stack.apps.length !== result.apps.length ||
+          stack.apps.some(app => !app?.handleKey || !result.apps.some(a => a?.handleKey === app.handleKey &&
+            a.generation && a.generation !== app.generation && a.health === 'healthy'));
+      }) ||
+      !Array.isArray(plan.watches) || !isDeepStrictEqual(plan.watches, acceptance.watches)) return;
+  const web = acceptance.console;
+  if (publication) {
+    const allocation = consoleAllocation?.target;
+    if (before.console !== before.backend || before.consoleCommit !== before.backendCommit ||
+        web?.artifact !== target.artifact || web.commit !== target.commit || !digest(publication.containerId) ||
+        !digest(web.containerId) || publication.containerId === web.containerId || !allocation?.readyAt ||
+        consoleAllocation.previous || (plan.consoleReservation && (plan.consoleReservation.containerId !== web.containerId ||
+          plan.consoleReservation.creation !== allocation.creation))) return;
+  } else if (before.console !== null || before.consoleCommit !== null || web?.artifact !== null || web.commit !== null ||
+      consoleAllocation || plan.consoleReservation || record.admissionRequestedAt) return;
+  const timeline = [times?.draining, ...(publication ? [consoleAllocation.target.startedAt,
+    consoleAllocation.target.readyAt, record.admissionRequestedAt] : []), times?.stopping, times?.starting, times?.verifying, times?.accepted];
+  if (!times || Object.keys(times).length !== 5 || record.updatedAt !== times.accepted ||
+      timeline.some((at, i) => typeof at !== 'string' || !Number.isFinite(Date.parse(at)) ||
+        (i && Date.parse(at) < Date.parse(timeline[i - 1])))) return;
+  return { revision, start: Date.parse(times.draining), end: Date.parse(times.accepted),
+    from: [before.backend, before.backendCommit, before.ownerId, publication?.containerId],
+    to: [target.artifact, target.commit, acceptance.ownerId, web.containerId] };
+}
+
+function retainHistory(history, head, selection, observe) {
+  // Match backwards from the live selection, one unique revision at a time.
+  // Do not skip a gap or release the unknown incumbent before the first step.
+  if (!head || head.revision + 1 !== selection.revision || head.to[0] !== selection.current ||
+      head.from[0] !== selection.previous || [...history.keys()].some(revision => revision >= head.revision)) head = undefined;
+  const replaced = new Set();
+  while (head) {
+    const prior = history.get(head.revision - 1);
+    if (!prior || !isDeepStrictEqual(prior.to, head.from) || prior.end > head.start) break;
+    replaced.add(prior);
+    head = prior;
+  }
+  for (const row of history.values()) {
+    if (!row) continue;
+    if (!replaced.has(row)) observe(row.to, 'runtime/local-updates');
+    if (!replaced.has(row) || row === head) observe(row.from, 'runtime/local-updates');
+  }
+}
+
+async function journals(home, pin, observe, signal, selection) {
+  const history = new Map();
+  let head, ownerId;
   const requiredRecords = new Set(['runtime/bin/omnitron', 'runtime/supervision.json',
     'runtime/local-updates/current.json', 'runtime/local-updates/prepared.json',
     'execution/active-backend.json', 'execution/supervisor-state.json', 'execution/managed-owner.json']);
@@ -92,6 +161,8 @@ async function journals(home, pin, observe, signal) {
       const record = json ? decode(text) : text;
       required(json ? record && typeof record === 'object' : text.trim(), 'empty ' + key);
       requiredRecords.delete(key);
+      if (key === 'execution/controller.json' && record.protocol === 1 && record.owner?.id === record.grant?.ownerId &&
+          Number.isSafeInteger(record.grant?.epoch) && record.grant.epoch > 0 && record.grant.controllerId) ownerId = record.owner.id;
       if (key === 'execution/active-backend.json') pin(record.artifact?.runtimeHash, 'active backend');
       if (key === 'execution/supervisor-state.json')
         required(record.state === 'ready' && !record.persistenceError, 'supervisor not ready');
@@ -110,10 +181,35 @@ async function journals(home, pin, observe, signal) {
           if (role !== 'console' || plan.before.console !== null) pin(plan.before[role], name);
         }
       }
+      if (key === 'runtime/local-updates/current.json') head = handoff(record, name, home);
+      if (relative === 'runtime/local-updates' && /^[a-f0-9]{64}\.json$/.test(name)) {
+        const link = handoff(record, name, home);
+        const revision = record.plan?.before?.revision;
+        const other = history.get(revision);
+        if (history.has(revision)) {
+          if (other) observe([other.from, other.to], relative);
+          history.set(revision, null);
+        } else {
+          history.set(revision, link);
+          if (link) {
+            // Only the role references above are conditional. Preserve all
+            // other pins (including paths) in this private in-memory copy.
+            const { plan, acceptance } = record;
+            for (const role of ['owner', 'guardian', 'backend']) {
+              delete plan.before[role];
+              delete acceptance[role];
+            }
+            delete plan.before.console;
+            delete plan.target.artifact;
+            delete acceptance.console.artifact;
+          }
+        }
+      }
       observe(record, relative);
     }
   }
   required(!requiredRecords.size, 'missing ' + [...requiredRecords].join(', '));
+  retainHistory(history, head?.to[2] === ownerId ? head : undefined, selection, observe);
   await boundary(path.join(home, 'data'), true);
   let recovery;
   for (const name of ['execution/state.db', 'execution/recovery.db', 'data/daemon-state.db']) {
@@ -176,7 +272,7 @@ export async function runtimeRetention(instance, { inspectUsage, installation, n
   const used = await inspectUsage(root);
   required(Array.isArray(used), 'incomplete usage inspection');
   for (const artifact of used) pin(artifact, 'in use');
-  const stamps = await journals(instance, pin, observe, signal);
+  const stamps = await journals(instance, pin, observe, signal, before.selection);
   const rows = [...releases.values()].sort((a, b) => b.time - a.time);
   const result = { selection: before.selection, protected: [], candidates: [] };
   for (const [index, row] of rows.entries()) {

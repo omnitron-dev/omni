@@ -16,7 +16,7 @@ const stamp = { dirty: false, commit: 'd'.repeat(40), builtAt: new Date(0).toISO
 const options = () => ({ now: Date.now() + 8 * 86400_000, inspectUsage: async () => [] });
 const supported = { skip: !['darwin', 'linux'].includes(process.platform) };
 
-async function fixture(t) {
+async function fixture(t, history = false) {
   const home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'runtime-retention-')));
   t.after(() => fs.rm(home, { recursive: true, force: true }));
   const file = name => path.join(home, name);
@@ -43,7 +43,7 @@ async function fixture(t) {
   state('execution/recovery.db', 'backend.recovery', { status: 'ready', record: { runtimeHash: id(12) } });
   const release = n => 'runtime/releases/' + id(n);
   const start = Date.now();
-  for (let n = 1; n <= 20; n++) {
+  for (let n = 1; n <= (history ? 11 : 20); n++) {
     await put(release(n) + '/RUNTIME.json', { protocol: 1, sha256: id(n), platform: process.platform,
       arch: process.arch, nodeVersion: process.version, packages: 1 });
     await put(release(n) + '/node', 'mock');
@@ -64,10 +64,114 @@ async function fixture(t) {
     await put('runtime/local-updates/' + name + '.json', { protocol: 1, plan, phase,
       digest: createHash('sha256').update(JSON.stringify(plan)).digest('hex') });
   };
-  await update('current', 1, 'accepted');
-  await update('prepared', 7);
+  if (!history) {
+    await update('current', 1, 'accepted');
+    await update('prepared', 7);
+  }
   return { home, put, file, state, selection, release, update };
 }
+
+async function historyFixture(t) {
+  const { tsImport } = await import('tsx/esm/api');
+  const { runRuntimeUpdate, readRuntimeUpdateReceipt } = await tsImport('../../apps/omnitron/src/daemon/runtime-update.ts', import.meta.url);
+  const { home, put, file, state, selection, release } = await fixture(t, true);
+  const directory = file('runtime/local-updates');
+  const commit = n => n.toString(16).padStart(40, '0');
+  const artifacts = [id(1)], receipts = [];
+  const time = Date.now();
+  const execute = (operation, digest, actions) => runRuntimeUpdate({ operation, digest, actions, directory });
+  for (let n = 1; n <= 10; n++) {
+    const source = release(n + 1);
+    for (const output of ['dist', 'webapp/dist'])
+      await put(source + '/packages/0/' + output + '/BUILD.json', { ...stamp, commit: commit(n) });
+    await fs.unlink(file(source + '/RUNTIME.json'));
+    const { sha256: target } = await sealRuntimeArtifact(file(source), 1);
+    const installed = file('runtime/releases/' + target);
+    await fs.rename(file(source), installed);
+    const later = new Date(time + n * 60_000);
+    await fs.utimes(installed, later, later);
+    const from = artifacts.at(-1);
+    artifacts.push(target);
+    const plan = { protocol: 1, stackAdmissionProtocol: 1, instance: home, target: { artifact: target, commit: commit(n) },
+      before: { scope: 'user', revision: n, ownerId: 'owner-' + (n - 1), owner: from, backend: from, guardian: from,
+        ownerCommit: commit(n - 1), backendCommit: commit(n - 1), console: from, consoleCommit: commit(n - 1) },
+      consolePublication: { containerId: id(100 + n - 1), address: '127.0.0.1', port: 8888 },
+      configuration: { basis: 'retained-next-start', sha256: id(200 + n) }, backupOperations: [],
+      stacks: [], excluded: [], watches: [], infrastructure: { digest: id(300 + n), containers: [], database: null } };
+    const actions = { prepare: async () => plan, async prepareConsole() {}, async admit() {}, async validateStop() {},
+      async stop() {}, async assertStopped() {}, async retireConsole() {}, async start() {},
+      accept: async () => ({ ownerId: 'owner-' + n, owner: target, backend: target, guardian: target,
+        console: { artifact: target, commit: commit(n), containerId: id(100 + n) }, stacks: [], watches: [] }) };
+    const prepared = await execute('prepare', undefined, actions);
+    const accepted = await execute('apply', prepared.digest, actions);
+    assert.equal(accepted.phase, 'accepted');
+    receipts.push(accepted);
+    Object.assign(selection, { revision: n + 1, previous: from, current: target, bootstrap: id(1) });
+    state('runtime/state.db', 'runtime.selection', selection);
+  }
+  const current = selection.current;
+  state('execution/recovery.db', 'backend.recovery', { status: 'ready', record: { runtimeHash: current } });
+  await put('runtime/bin/omnitron', 'exec ' + file(release(1) + '/node'));
+  await put('runtime/supervision.json', { protocol: 1, instanceHome: home, directory: file('execution'),
+    scope: 'user', owner: { artifact: current }, backend: { artifact: current } });
+  await put('execution/active-backend.json', { protocol: 1, artifact: { runtimeHash: current } });
+  await put('execution/controller.json', { protocol: 1, owner: { id: 'owner-10', pid: 1234, startedAt: stamp.builtAt },
+    grant: { ownerId: 'owner-10', controllerId: 'active', epoch: 1 } });
+  const now = options().now;
+  t.mock.method(Date, 'now', () => now);
+  return { home, file, put, state, receipts, artifacts, execute, read: digest => readRuntimeUpdateReceipt(directory, digest) };
+}
+
+test('ten accepted updates retain the current rollback and all receipts without pinning replaced bytes forever', supported, async t => {
+  const { home, file, receipts, artifacts, execute, read } = await historyFixture(t);
+  const current = receipts.at(-1);
+  const report = await cleanupAccepted(home, current, { review: current.digest, verify: async () => {},
+    cleanupCache: async () => ({ jobs: [] }), inspectUsage: () => [] });
+  assert.equal(report.state, 'complete');
+  assert.equal(report.installed.retired, 5);
+  assert.deepEqual((await fs.readdir(file('runtime/releases'))).sort(), [artifacts[0], ...artifacts.slice(-5)].sort());
+  for (const receipt of receipts) assert.deepEqual(await read(receipt.digest), receipt);
+  await assert.rejects(execute('recover', receipts[0].digest, {}), /not the current receipt/);
+});
+
+test('a broken, restored or ambiguous handoff never suppresses archival pins', supported, async t => {
+  const { home, put, file, receipts } = await historyFixture(t);
+  const old = receipts[7];
+  const archive = 'runtime/local-updates/' + old.digest + '.json';
+  const candidates = async () => (await runtimeRetention(home, options())).candidates.length;
+  assert.equal(await candidates(), 5);
+  for (const change of [r => { r.phase = 'rolled-back'; }, r => { r.phase = 'recovery-required'; },
+    r => { r.restoreAttempted = true; }, r => { r.rollbackOwner = {}; }, r => { r.consoleCleanup = {}; },
+    r => { r.acceptance.ownerId = 'another'; }, r => { r.acceptance.console.containerId = id(555); },
+    r => { r.acceptance.backend = id(555); }, r => { r.plan.before.revision++; },
+    r => { r.phaseEnteredAt.accepted = stamp.builtAt; }, r => { r.plan.instance = '/elsewhere'; }]) {
+    const record = structuredClone(old);
+    change(record);
+    await put(archive, record);
+    assert.equal(await candidates(), 0);
+  }
+  await put(archive, old);
+  const fork = structuredClone(old);
+  fork.plan.before.ownerId = 'different';
+  fork.digest = createHash('sha256').update(JSON.stringify(fork.plan)).digest('hex');
+  await put('runtime/local-updates/' + fork.digest + '.json', fork);
+  assert.equal(await candidates(), 0);
+  await fs.unlink(file('runtime/local-updates/' + fork.digest + '.json'));
+  assert.equal(await candidates(), 5);
+  await fs.unlink(file(archive));
+  assert.equal(await candidates(), 0);
+});
+
+test('historical eligibility cannot override pending work, external use, unfamiliar fields or recovery records', supported, async t => {
+  const { home, state, put, receipts, artifacts } = await historyFixture(t);
+  const old = receipts[1];
+  await put('runtime/local-updates/' + old.digest + '.json', { ...old, futureUse: { directory: home + '/runtime/releases/' + artifacts[2] } });
+  state('runtime/state.db', 'runtime.stage-fence:' + id(401), { selection: { current: artifacts[3] } });
+  state('runtime/state.db', 'runtime.recovery-history.' + id(402), { selection: { previous: artifacts[4] } });
+  await put('runtime/local-updates/console-reservation.json', { target: { artifact: artifacts[5] } });
+  const result = await runtimeRetention(home, { ...options(), inspectUsage: () => [artifacts[1]] });
+  assert.deepEqual(result.candidates, []);
+});
 
 test('keeps all selected, reviewed, staged, supervised, executing and historical references', supported, async t => {
   const { home, put, file, state, release } = await fixture(t);
